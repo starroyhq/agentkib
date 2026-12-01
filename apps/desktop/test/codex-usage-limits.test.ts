@@ -59,6 +59,7 @@ async function fixture(
     });
   const limits = open();
   cleanup.push(async () => {
+    vi.useRealTimers();
     limits.stopTimers();
     await rm(dataDir, { recursive: true, force: true });
   });
@@ -115,6 +116,24 @@ async function fixture(
 }
 
 describe("Codex quota reads after a terminal usage-limit error", () => {
+  it("retains a due quota continuation until the user's delegation resumes", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    let paused = true;
+    const { limits, hit, controlSession } = await fixture(false, {
+      userDelegationPaused: () => paused,
+    });
+    hit("first")(Math.ceil(Date.now() / 1000) + 1);
+    await setImmediate();
+    const due = limits.view("session")!.continueAt!;
+    await vi.advanceTimersByTimeAsync(due - Date.now() + 60_000);
+    expect(controlSession).not.toHaveBeenCalled();
+    expect(limits.view("session")?.continueAt).toBe(due);
+    paused = false;
+    limits.resumeDueUsageLimit("session");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(controlSession).toHaveBeenCalledTimes(1);
+  });
+
   it("retires a restored deadline missed by 31 minutes unless a usage-limited goal can resume", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const f = await fixture();

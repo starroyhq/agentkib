@@ -1,3 +1,4 @@
+import { withPersonStop } from "./sessions/person-stop";
 import { Context } from "./context";
 import { SessionReaders } from "./session-readers";
 import type { NativeHistoryWork } from "./native-history-work";
@@ -889,9 +890,7 @@ export class TypeScriptBackend {
           },
         });
         this.#dshBridge = dshBridge;
-        const dshProvider = new DshSessionProvider(dshBridge, (id, operation) =>
-          this.#noteDshControl(id, operation),
-        );
+        const dshProvider = new DshSessionProvider(dshBridge, this.#workerObserver.controlled);
         this.#dshSessionProvider = dshProvider;
         this.#sessions = new SessionReaders(
           store.sessions,
@@ -953,6 +952,7 @@ export class TypeScriptBackend {
               this.#claudeBridge?.retainedUsage(sessionId, source, observation, readEarlier),
             // On unless the person turned it off; a worker reads it when it starts.
             backgroundTasks: () => readPreferences(dataDir).claude_background_tasks !== false,
+            userDelegationPaused: (id) => this.#orchestration?.userDelegationPaused(id) === true,
             leadTools: (sessionId) =>
               this.#orchestration?.leadTools(sessionId) ?? Promise.resolve(null),
             userSent: (sessionId) => {
@@ -1143,10 +1143,7 @@ export class TypeScriptBackend {
                 ? null
                 : { stopAs: lead.deviceId };
             },
-            paused: (sessionId) => {
-              const lead = this.#orchestration?.status(sessionId);
-              return lead?.paused ? (lead.reason ?? "paused") : null;
-            },
+            paused: (sessionId) => this.#orchestration?.leadPauseReason(sessionId) ?? null,
             ownedReportIds: (sessionId) => claudeOwner.ownedTerminalReportIds(sessionId),
             drainReturnedReports: (sessionId, save) =>
               claudeOwner.drainReturnedReports(sessionId, save),
@@ -2414,7 +2411,7 @@ export class TypeScriptBackend {
         await orchestration.release(sessionId);
         break;
       case "lead-pause":
-        orchestration.pause(sessionId);
+        orchestration.pause(sessionId, "user-paused", params.resumeOnMessage === true);
         break;
       case "lead-resume":
         orchestration.resume(sessionId, deviceId, authorizedLeadWorkspaces(params), workspaceId);
@@ -2445,16 +2442,14 @@ export class TypeScriptBackend {
         orchestration.removeWorker(sessionId, projectAgentId(params.worker));
         break;
       case "lead-worker-stop": {
-        const result = await orchestration.stopWorker(
-          sessionId,
-          projectAgentId(params.worker),
-          deviceId,
-        );
+        const worker = projectAgentId(params.worker);
+        const result = await orchestration.stopWorker(sessionId, worker, deviceId);
         if (!result.accepted)
           throw new ProjectAgentCommandRefusal(
             result.reason ?? REMOTE_ERROR_CODES.projectAgentFailed,
             result.rpcReason,
           );
+        if (!result.cancelled && !result.dismissed) this.#claudeManaged?.recordPersonStop(worker);
         break;
       }
       default:
@@ -2581,41 +2576,26 @@ export class TypeScriptBackend {
   #codexControl(params: Record<string, unknown>, restrictCodexNativePolicy = false) {
     const sessionId = params.sessionId;
     const operation = String(params.operation);
-    if (typeof sessionId === "string") {
-      const agent = this.#store?.sessions.get(sessionId)?.agent;
-      if (agent === "devin" || agent === "antigravity")
-        return this.#withWebRead((owner) => owner.managedControl(params)).then((result) => {
-          if (
-            result &&
-            typeof result === "object" &&
-            "accepted" in result &&
-            result.accepted === true
-          )
-            this.#workerObserver.controlled(sessionId, operation);
-          return result;
-        });
-    }
     const noteControl = () => {
-      try {
-        if (typeof params.sessionId === "string") {
-          this.#orchestration?.laneControlled(params.sessionId, String(params.operation));
-          // The person wrote to a Codex Project Agent: its turns without them start over.
-          if (
-            ["send", "steer", "queue-add"].includes(String(params.operation)) &&
-            this.#orchestration?.status(params.sessionId)
-          )
-            this.#orchestration.userSpoke(params.sessionId);
-        }
-      } catch {
-        /* A lead's bookkeeping never blocks the person's control. */
-      }
+      if (typeof sessionId === "string") this.#workerObserver.controlled(sessionId, operation);
     };
-    if (!restrictCodexNativePolicy) {
+    const run = (restrict: boolean) =>
+      withPersonStop(
+        params,
+        () =>
+          this.#withWebRead((owner) =>
+            restrict ? owner.managedControl(params, true) : owner.managedControl(params),
+          ),
+        (id) => this.#workerObserver.controlled(id, "stop", true),
+      );
+    const agent =
+      typeof sessionId === "string" ? this.#store?.sessions.get(sessionId)?.agent : undefined;
+    if (!restrictCodexNativePolicy && agent !== "devin" && agent !== "antigravity") {
       noteControl();
-      return this.#withWebRead((owner) => owner.managedControl(params));
+      return run(false);
     }
-    // A restricted device reaches lane bookkeeping only once its new control is admitted.
-    return this.#withWebRead((owner) => owner.managedControl(params, true)).then((result) => {
+    // Worker bookkeeping still follows acceptance. A lead's stop waits for a fresh dispatch.
+    return run(restrictCodexNativePolicy).then((result) => {
       if (result && typeof result === "object" && "accepted" in result && result.accepted === true)
         noteControl();
       return result;
@@ -2667,6 +2647,11 @@ export class TypeScriptBackend {
     const claudeLimit = (sessionId: string) =>
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
+      resumeDueUsageLimit: (id) => {
+        this.#webRead?.resumeDueUsageLimit(id);
+        this.#claudeBridge?.leadChanged(id);
+        this.#publishSession(id, "invalidate", { domains: ["queue"] });
+      },
       antigravityAcpEnabled: antigravityAcpEnabled(this.environment),
       assignmentProjectKey: assignmentProjectLookup(
         store,
@@ -3458,9 +3443,10 @@ export class TypeScriptBackend {
         () => this.#catalogChanged("session-publish", false),
         this.#claudeSessionProvider,
         this.#dshSessionProvider,
-        (sessionId, operation) => this.#workerObserver.controlled(sessionId, operation),
+        this.#workerObserver.controlled,
         async (request) => this.#requestWebSession(request),
         {
+          userDelegationPaused: (id) => this.#orchestration?.userDelegationPaused(id) === true,
           checkDeferredCodexSend: (owner) =>
             this.#orchestration?.checkDeferredCodexSend(owner) ?? "revoked",
           deferredCodexSendResult: (owner, requestId, result) =>
@@ -3484,20 +3470,6 @@ export class TypeScriptBackend {
       );
     }
     return await operation(this.#webRead);
-  }
-
-  /** The person's control keeps the existing lead and worker bookkeeping. */
-  #noteDshControl(sessionId: string, operation: string) {
-    try {
-      this.#orchestration?.laneControlled(sessionId, operation);
-      if (
-        ["send", "steer", "queue-add"].includes(operation) &&
-        this.#orchestration?.status(sessionId)
-      )
-        this.#orchestration.userSpoke(sessionId);
-    } catch {
-      /* A lead's bookkeeping never blocks the person's control. */
-    }
   }
 
   #requestClaudeManaged(params: Record<string, unknown>) {

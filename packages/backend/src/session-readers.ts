@@ -60,6 +60,7 @@ import {
   type SessionHistoryProvider,
 } from "./sessions/history-provider";
 import { getSessionProviderReader } from "./sessions/providers";
+import { readClaudeSourceInScope } from "./sessions/claude-read-scope";
 
 export type { DshSessionSource, NativeListing } from "./sessions/history-provider";
 
@@ -555,6 +556,10 @@ export class SessionReaders {
   }
   /** Read-only resolution checks the indexed identity without parsing or hashing its history. */
   verifiedClaudeReadSource(id: string) {
+    return readClaudeSourceInScope(this, id, () => this.#locateClaudeReadSource(id));
+  }
+
+  #locateClaudeReadSource(id: string) {
     const summary = this.store.get(id);
     if (!summary) throw new Error("session-unavailable");
     if (summary.agent !== "claude-code" || summary.sidechain)

@@ -31,7 +31,10 @@ import {
   claudeQuestionHistory,
   claudeQuestionHistoryResult,
 } from "./agents/claude/claude-question-history";
-import { claudeInsertedInput } from "./agents/claude/claude-inserted-input";
+import {
+  claudeInsertedInput,
+  claudeInsertedInputRequest,
+} from "./agents/claude/claude-inserted-input";
 import {
   nativeClaudeBlockIdentity,
   type ClaudeBlockSource,
@@ -330,8 +333,9 @@ function message(
   page: ConversationEvent[],
   id = `event-${offset}`,
   images: ConversationImage[] = [],
-  workerReportRequestId?: string,
+  provenance?: { workerReportRequestId?: string; clientUserMessageId?: string },
 ): void {
+  const { workerReportRequestId, clientUserMessageId } = provenance ?? {};
   // AgentKib's continue after a usage limit is an instruction to the model, not the person's
   // message; Claude Code does not show its own either.
   if (kind === "user-message" && isAutoContinueText(content)) return;
@@ -345,6 +349,7 @@ function message(
     duration_ms: null,
     attachment_count: Math.max(attachments, images.length),
     ...(images.length ? { images } : {}),
+    ...(clientUserMessageId ? { clientUserMessageId } : {}),
     ...(workerReportRequestId ? { worker_report_request_id: workerReportRequestId } : {}),
   };
   if (turn !== null) event.turn_id = turn;
@@ -855,6 +860,11 @@ function parseRecord(
   if (state.format === "claude-code") {
     if (row?.type === "attachment") {
       const text = messageText(claudeInsertedInput(row.attachment));
+      const id =
+        typeof row.uuid === "string" && claudeMessageIdPattern.test(row.uuid)
+          ? row.uuid
+          : undefined;
+      const source = id && claudeInsertedInputRequest(row);
       if (hasText(text))
         message(
           state,
@@ -867,9 +877,11 @@ function parseRecord(
           null,
           undefined,
           page,
-          typeof row.uuid === "string" && claudeMessageIdPattern.test(row.uuid)
-            ? row.uuid
-            : `event-${offset}`,
+          id,
+          undefined,
+          {
+            clientUserMessageId: source && claudeMessageIdPattern.test(source) ? source : undefined,
+          },
         );
       return;
     }
@@ -1239,7 +1251,7 @@ function parseRecord(
         page,
         `event-${offset}`,
         images,
-        workerReportRequestId,
+        { workerReportRequestId },
       );
   } else if (row?.type === "response_item" && payload?.type === "message") {
     if (!["user", "assistant"].includes(payload.role)) return;
@@ -1274,7 +1286,7 @@ function parseRecord(
       page,
       `event-${offset}`,
       images,
-      workerReportRequestId,
+      { workerReportRequestId },
     );
   } else if (
     row?.type === "response_item" &&

@@ -49,6 +49,7 @@ import {
   openManagedLedger,
   readManagedEvents,
   readManagedRecord,
+  readManagedUsageLimit,
   readUnknownManagedCommands,
   saveManagedRecord,
 } from "../../../packages/backend/src/managed-ledger";
@@ -131,6 +132,7 @@ function fixture(
     live: Record<string, unknown>,
   ) => void,
   codexHomeDirectory?: string,
+  userDelegationPaused?: (sessionId: string) => boolean,
 ) {
   const prefix = codexHomeDirectory === undefined ? "agentkib-codex-auto-" : "ak-codex-";
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), prefix)));
@@ -432,6 +434,15 @@ function fixture(
     () => observed,
     undefined,
     catalogChanged,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    userDelegationPaused && {
+      checkDeferredCodexSend: () => "ready",
+      deferredCodexSendResult: () => undefined,
+      userDelegationPaused,
+    },
   );
   cleanups.push(() => web.closeAsync());
   const live = () =>
@@ -7742,6 +7753,58 @@ describe("a managed Codex turn that meets the usage limit", () => {
     // The continue went through: the limit is over.
     f.servers.at(-1)!.complete();
     await vi.waitFor(async () => expect((await f.live()).usageLimit ?? null).toBeNull());
+  });
+
+  it("preserves a due continuation when delegation pauses during native dispatch preflight", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const armed = Promise.withResolvers<number>();
+    let paused = false;
+    const f = fixture(
+      false,
+      undefined,
+      {},
+      (_id, type, payload) => {
+        const limit = payload.usageLimit as { continueAt?: number } | undefined;
+        if (type === "state" && typeof limit?.continueAt === "number")
+          armed.resolve(limit.continueAt);
+      },
+      undefined,
+      () => paused,
+    );
+    f.setRateLimits(windows(Math.floor(Date.now() / 1000) + 60));
+    expect(await f.send({ deviceId: "desktop-local" })).toMatchObject({ accepted: true });
+    meetLimit(f);
+    const due = await armed.promise;
+    const original = readManagedUsageLimit(f.root, f.summary.id);
+    const preflight = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const starts = () => f.methods.filter((method) => method === "turn/start").length;
+    f.beforeNativeDispatch((method) => {
+      if (method !== "turn/start") return;
+      preflight.resolve();
+      return release.promise;
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(due - Date.now() + 1);
+      await preflight.promise;
+      paused = true;
+      release.resolve();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(starts()).toBe(1);
+      expect(readManagedUsageLimit(f.root, f.summary.id)).toEqual(original);
+
+      paused = false;
+      f.web.resumeDueUsageLimit(f.summary.id);
+      // The account's next slot stays staggered after the interrupted attempt.
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect(starts()).toBe(2);
+      expect(readManagedUsageLimit(f.root, f.summary.id)?.limit.continueAt).toBeNull();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(starts()).toBe(2);
+    } finally {
+      release.resolve();
+    }
   });
 
   it("staggers overdue resumes after sleep and preserves them during an account refresh", async () => {

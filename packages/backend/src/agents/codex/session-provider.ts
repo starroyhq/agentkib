@@ -379,6 +379,7 @@ type CodexSessionHost = {
   observeLane(notify: (observer: LaneObserver) => void): void;
   isShuttingDown(): boolean;
   isClosing(): boolean;
+  userDelegationPaused?(sessionId: string): boolean;
   assertOpen(): void;
   runOperation<T>(run: () => Promise<T>): Promise<T>;
   admitControl(value: Record<string, unknown>, execute: ApplyManagedControl): Promise<unknown>;
@@ -513,6 +514,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       dataDir: host.dataDir,
       runtimeBootId: host.runtimeBootId,
       isShuttingDown: () => host.isShuttingDown(),
+      userDelegationPaused: host.userDelegationPaused,
       readLive: (sessionId) => this.#managedLive(sessionId, true),
       controlSession: (value, restrictNativePolicy) =>
         host.controlSession(value, restrictNativePolicy),
@@ -541,8 +543,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           throw new Error("session-busy");
       },
     });
-    this.#retirementTimer = setInterval(() => void this.#retireIdleRunners(), 1000);
-    this.#retirementTimer.unref();
+    this.#retirementTimer = setInterval(() => void this.#retireIdleRunners(), 1000).unref();
   }
   async #readUsageAccount(id: string, method: string, params: Record<string, unknown>) {
     const executable = this.#codexReader();
@@ -555,16 +556,15 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   create(value: Record<string, unknown>) {
     return this.managedLifecycle(value);
   }
+  resumeDueUsageLimit = (id: string) => this.#usageLimits.resumeDueUsageLimit(id);
   settingsState(value: Record<string, unknown>) {
     return this.#managedSettingsState(sessionSettingsStateSchema.parse(value));
   }
-
   control(value: Record<string, unknown>, restrictNativePolicy = false) {
     return this.host.admitControl(value, (request, fingerprint) =>
       this.#codexControl(request, fingerprint, { restrictNativePolicy }),
     );
   }
-
   deferCodexSend(
     value: Record<string, unknown>,
     owner: DeferredCodexSendOwner,
@@ -4623,8 +4623,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           throw new Error("stale-or-disabled-control");
       };
       const beforeDispatch = () => {
-        assertDispatchable();
         this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
+        assertDispatchable();
         if (method === "thread/queue/add")
           this.#usageLimits.assertQueueAdmission(request.sessionId, changedAccount);
         workerRestart?.beforeDispatch();

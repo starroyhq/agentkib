@@ -190,7 +190,10 @@ export function usageLimitContinue(
 export type UsageLimitView = Omit<UsageLimit, "deviceId" | "bootId" | "accountKey">;
 
 function usageLimitFromEarlierRun(limit: UsageLimit, bootId: string): boolean {
-  return !DURABLE_USAGE_LIMITS[limit.agent] && limit.bootId !== bootId;
+  return (
+    (!DURABLE_USAGE_LIMITS[limit.agent] || limit.accountKey === undefined) &&
+    limit.bootId !== bootId
+  );
 }
 
 /** The public hold excludes the account binding and device identity. */

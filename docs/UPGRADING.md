@@ -45,6 +45,8 @@ Devin sends its usage-limit continuation directly. A scheduled continuation can 
 
 **Empty the Codex queue before switching Codex accounts.** After a switch, the native queue can take and fail each pending item. Each failure produces its own report for a Project Agent, and AgentKib does not replay those items. Check that a new message succeeds on the new account before queueing more work.
 
+Restored Codex quota holds are cleared if the session was archived, deleted, or had a new turn that ended after the hold was saved. A Claude quota hold saved before account binding keeps the earlier version’s manual recovery behavior across an app restart.
+
 ### macOS signing and historical packages
 
 macOS releases starting with v0.3.2 are signed with the AgentKib Developer ID Application certificate and notarized by Apple. After verifying the checksum, drag AgentKib to Applications and open it normally.
@@ -110,6 +112,8 @@ Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍�
 ### 更新至 0.37.4
 
 **切换 Codex 账号前，队列里不要留待发。** 换号后，Codex 原生队列可能逐条取出待发项并失败。项目 Agent 会收到逐条失败汇报，AgentKib 不会重派这些条目。换号后先发一条消息确认可用，再排后续任务。
+
+Codex 会话已归档、删除，或额度保持落盘后已有新轮次结束时，升级后会清除旧的保持。旧版留下且没有账号绑定的 Claude 额度保持，重启后仍按旧版规则手动恢复。
 
 ### macOS 签名与历史包
 

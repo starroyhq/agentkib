@@ -4,9 +4,12 @@ import {
   usageLimitContinue,
   type UsageLimitResumeSpacing,
 } from "../../usage-limit";
-import { usageLimitAccountChanged } from "../../usage-limit-account";
 import type { ClaudeHostState } from "./claude-host-state";
-import { claudeScheduleBlocksWork, clearClaudeSchedulePause } from "./claude-schedule-recovery";
+import {
+  claudeScheduleBlocksWork,
+  clearClaudeSchedulePause,
+  mayResumeClaudeOnAccountChange,
+} from "./claude-schedule-recovery";
 
 /** The next scheduler tick dispatches queued work with the sending device's current authority. */
 export function continueClaudeAfterLimit(
@@ -19,7 +22,11 @@ export function continueClaudeAfterLimit(
 ): "continued" | "off" | "wait" | "never" {
   const limit = state.usageLimit;
   if (!limit || !state.paused || state.reason !== "usage-limit") return "never";
-  const changed = usageLimitAccountChanged(limit.accountKey, accountKey);
+  const changed = mayResumeClaudeOnAccountChange(
+    limit,
+    () => accountKey,
+    () => usageLimitAutoContinue(dataDir),
+  );
   const due = usageLimitContinue(limit, state.bootId, now);
   if (!changed && due !== "due") return due;
   if (!changed && !usageLimitAutoContinue(dataDir)) {
@@ -27,11 +34,12 @@ export function continueClaudeAfterLimit(
     state.revision++;
     return "off";
   }
+  const queueCanResume = !claudeScheduleBlocksWork({ ...state, paused: false }, "queue", now);
   const waiting = state.work.some(
     (work) =>
       work.status === "pending" &&
       !work.requiresUpgradeResume &&
-      (work.kind === "report" || work.kind === "queue"),
+      (work.kind === "report" || (work.kind === "queue" && queueCanResume)),
   );
   const goal = state.goal;
   const goalResumes = goal?.status === "paused" && goal.reason === "usage-limit";

@@ -310,6 +310,78 @@ describe("the host state of a session its usage limit holds", () => {
     ...overrides,
   });
 
+  it.each(["cancelled", "global-off"] as const)(
+    "does not release Claude queued work on account change when %s",
+    async (setting) => {
+      const { store, sessionId, directory } = await fixture();
+      store.update(sessionId, (state) => state.work.push(queued()));
+      store.complete(sessionId, randomUUID(), {
+        success: false,
+        usage: null,
+        usageLimit: limit(Date.now() + HOUR),
+        accountKey: "a".repeat(64),
+      });
+      if (setting === "cancelled")
+        store.update(sessionId, (state) => {
+          state.usageLimit!.manual = "cancelled";
+          state.usageLimit!.continueAt = null;
+        });
+      else {
+        const { writePreference } = await import("../../../packages/backend/src/preferences");
+        writePreference(directory, "usage_limit_auto_continue", false);
+      }
+      const { claudeScheduleListEntry } =
+        await import("../../../packages/backend/src/agents/claude/claude-schedule-recovery");
+      const accountKey = () => "b".repeat(64);
+      const previous = store.read(sessionId);
+      expect(
+        claudeScheduleListEntry({ id: sessionId, workspaceId: "workspace" }, {}, previous, null, {
+          accountKey,
+          autoContinue: () => setting !== "global-off",
+        }).continueAt,
+      ).toBe(previous.usageLimit!.continueAt);
+      expect(store.continueAfterLimit(sessionId, "continue", Date.now(), accountKey())).not.toBe(
+        "continued",
+      );
+      expect(store.next(sessionId)).toBeNull();
+      expect(store.read(sessionId)).toMatchObject({ paused: true, work: [{ kind: "queue" }] });
+    },
+  );
+
+  it("does not resume a pre-upgrade hold lacking an account binding", async () => {
+    const { store, sessionId, directory } = await fixture();
+    store.update(sessionId, (state) => state.work.push(queued()));
+    store.complete(sessionId, randomUUID(), {
+      success: false,
+      usage: null,
+      usageLimit: limit(Date.now() + HOUR),
+    });
+    store.update(sessionId, (state) => {
+      delete state.usageLimit!.accountKey;
+    });
+    const later = new ClaudeHostStateStore(directory, randomUUID());
+    expect(later.continueAfterLimit(sessionId, "continue", Date.now() + 2 * HOUR)).toBe("never");
+    expect(later.next(sessionId)).toBeNull();
+  });
+
+  it("continues the interrupted turn without releasing a user-stopped queue", async () => {
+    const { store, sessionId } = await fixture();
+    store.update(sessionId, (state) => state.work.push(queued()));
+    store.stopUserSchedule(sessionId);
+    store.complete(sessionId, randomUUID(), {
+      success: false,
+      usage: null,
+      usageLimit: limit(Date.now() + HOUR),
+    });
+    const due = store.read(sessionId).usageLimit!.continueAt!;
+    expect(store.continueAfterLimit(sessionId, "continue", due)).toBe("continued");
+    expect(store.next(sessionId)).toMatchObject({ kind: "continue" });
+    expect(store.read(sessionId)).toMatchObject({
+      userScheduleStopped: true,
+      work: [{ kind: "queue", status: "pending" }, { kind: "continue" }],
+    });
+  });
+
   it("holds the queue after the person's message meets the limit, then continues in their name", async () => {
     const { store, sessionId } = await fixture();
     const resetsAt = Date.now() + HOUR;

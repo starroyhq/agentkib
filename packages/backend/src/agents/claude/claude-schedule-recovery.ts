@@ -3,7 +3,7 @@ import { REMOTE_CONTROL_OUTCOMES } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
-import { armUsageLimit, usageLimitContinue } from "../../usage-limit";
+import { armUsageLimit, usageLimitContinue, type UsageLimit } from "../../usage-limit";
 import { usageLimitAccountChanged } from "../../usage-limit-account";
 import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
 
@@ -349,17 +349,30 @@ export function fenceClaudeSchedulePermit(
   return true;
 }
 
+export function mayResumeClaudeOnAccountChange(
+  limit: UsageLimit | null | undefined,
+  accountKey: (() => string | null | undefined) | undefined,
+  autoContinue: (() => boolean) | undefined,
+): boolean {
+  return (
+    !!limit?.accountKey &&
+    limit.manual !== "cancelled" &&
+    usageLimitAccountChanged(limit.accountKey, accountKey?.()) &&
+    autoContinue?.() === true
+  );
+}
+
 export function claudeScheduleListEntry(
   record: { id: string; workspaceId: string },
   live: { revision?: unknown; ownershipReason?: unknown },
   host: ClaudeHostState,
   next: ClaudeHostWork | null,
-  accountKey?: () => string | null,
+  options: { accountKey?: () => string | null; autoContinue?: () => boolean } = {},
 ) {
   const limit = host.usageLimit;
   const held = host.paused && host.reason === "usage-limit";
   const changed =
-    held && limit?.accountKey && usageLimitAccountChanged(limit.accountKey, accountKey?.());
+    held && mayResumeClaudeOnAccountChange(limit, options.accountKey, options.autoContinue);
   return {
     sessionId: record.id,
     workspaceId: record.workspaceId,

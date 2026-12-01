@@ -527,6 +527,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       limitEnded: (sessionId) => host.observeLane((observer) => observer.limitEnded?.(sessionId)),
       home: () => host.sessions.codexHome(),
       accountSalt: () => host.store.sessions.identitySalt(),
+      target: (id) => ({
+        stored: readManagedRecord(host.dataDir, id),
+        indexed: host.store.sessions.get(id),
+      }),
+      endedTurns: (id) => this.endedTurns(id),
       readAccountLimit: (id) =>
         this.#readUsageAccount(id, CODEX_ACCOUNT_LIMIT_METHOD, CODEX_ACCOUNT_LIMIT_PARAMS),
       readAccount: (id) => this.#readUsageAccount(id, CODEX_ACCOUNT_SESSIONS_METHOD, {}),
@@ -539,24 +544,17 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     this.#retirementTimer = setInterval(() => void this.#retireIdleRunners(), 1000);
     this.#retirementTimer.unref();
   }
-
   async #readUsageAccount(id: string, method: string, params: Record<string, unknown>) {
     const executable = this.#codexReader();
     if (!executable) throw new Error("codex-cli-unavailable");
     const record = await this.#inactiveRecord(id);
-    return this.#codex.request(
-      executable,
-      this.#managedCwd(record),
-      this.#assertManagedHome(record),
-      method,
-      params,
-    );
+    const cwd = this.#managedCwd(record),
+      home = this.#assertManagedHome(record);
+    return this.#codex.request(executable, cwd, home, method, params);
   }
-
   create(value: Record<string, unknown>) {
     return this.managedLifecycle(value);
   }
-
   settingsState(value: Record<string, unknown>) {
     return this.#managedSettingsState(sessionSettingsStateSchema.parse(value));
   }
@@ -2690,6 +2688,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     if (this.host.sessionIndex) this.host.sessionIndex.forget(indexed);
     else this.host.store.sessions.forget(indexed);
     for (const id of ids) {
+      this.#usageLimits.forget(id);
       this.#ownership.delete(id);
       this.#catalogObservations.delete(id);
     }
@@ -4815,6 +4814,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       if (request.operation === "archive") {
         runner.state.commitManagedMutation({ archived: true }, "archived");
         runner.persist(runner.state);
+        this.#usageLimits.forget(request.sessionId);
         await this.#closeManagedRunner(request.sessionId, runner);
       }
       if (["goal-set", "goal-pause", "goal-resume"].includes(request.operation)) {

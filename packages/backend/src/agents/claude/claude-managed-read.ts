@@ -2608,7 +2608,12 @@ export class ClaudeManagedReadOwner {
     const requested = id ? this.#load(id) : null;
     const candidates = id ? (requested ? [id] : []) : this.#hostState.scheduleCandidateIds();
     const sessions: Array<Record<string, unknown>> = [];
-    let accountKey: string | null | undefined;
+    let accountKey: string | null | undefined, autoContinue: boolean | undefined;
+    const quota = {
+      accountKey: () =>
+        accountKey === undefined ? (accountKey = this.#usageLimitAccount()) : accountKey,
+      autoContinue: () => (autoContinue ??= usageLimitAutoContinue(this.dataDir)),
+    };
     for (const candidate of candidates) {
       try {
         const record = requested ?? this.#load(candidate);
@@ -2642,11 +2647,7 @@ export class ClaudeManagedReadOwner {
             : null;
         const live = await this.#live(record.id, true);
         const host = this.#hostState.read(record.id);
-        sessions.push(
-          claudeScheduleListEntry(record, live, host, next, () =>
-            accountKey === undefined ? (accountKey = this.#usageLimitAccount()) : accountKey,
-          ),
-        );
+        sessions.push(claudeScheduleListEntry(record, live, host, next, quota));
       } catch {
         /* Invalid or concurrently owned sessions are never scheduled. */
       }

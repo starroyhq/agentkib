@@ -1094,6 +1094,14 @@ export class ClaudeHostStateStore {
     });
   }
 
+  recoverReleasedPause(sessionId: string): void {
+    try {
+      if (this.peek(sessionId)?.reason === "released") this.recoverObservedPause(sessionId);
+    } catch {
+      // The scheduler rechecks independently of the accepted send.
+    }
+  }
+
   /** Prevent the scheduler from using the gap between interrupting the turn and closing the host. */
   pauseQueueForQuit(sessionId: string): boolean {
     return this.#transaction(sessionId, (state) => {

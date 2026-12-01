@@ -1342,12 +1342,7 @@ export class ClaudeManagedReadOwner {
       );
       receipt.finish(result);
       if (operation === "send") {
-        try {
-          if (this.#hostState.peek(id)?.reason === "released")
-            this.#hostState.recoverObservedPause(id);
-        } catch {
-          // The scheduler will recheck the pause independently of the accepted send.
-        }
+        this.#hostState.recoverReleasedPause(id);
         if (snapshot.status !== "idle")
           publishClaudeLive(this.#publishConversationEvent, id, () =>
             this.#streamLive(id, snapshot, current),

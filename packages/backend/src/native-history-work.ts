@@ -6,7 +6,11 @@ import { BackendTaskError, BoundedTaskQueue } from "./task-executor";
 
 type NativeRead = Extract<
   HandoffReadKind,
-  `devin-${string}` | "dsh-history" | "claude-catalog-transcripts"
+  | `devin-${string}`
+  | "dsh-history"
+  | "claude-catalog-transcripts"
+  | "codex-indexed-ref-hints"
+  | "read-state-transcript"
 >;
 
 /** Native reads share one bounded lane, separate from handoffs and search. */

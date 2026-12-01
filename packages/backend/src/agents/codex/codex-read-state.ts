@@ -112,6 +112,7 @@ export class CodexReadStateObserver {
     readonly changed: () => void,
     readonly start = CodexAppServerSession.start,
     readonly activeTurn: CodexReadActiveTurn = () => null,
+    private readonly resolveExecutable?: (environment: NodeJS.ProcessEnv) => string | null,
   ) {}
 
   close(): Promise<void> {
@@ -171,8 +172,16 @@ export class CodexReadStateObserver {
         try {
           if (this.#closed || connection.retiring)
             throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
+          // A process must use the winner at spawn, not the projected read
+          // path. If the winner changed, leave this pool and let the next read
+          // select its own key.
+          const executable = this.resolveExecutable
+            ? this.resolveExecutable(this.environment)
+            : target.executable;
+          if (!executable || executable !== target.executable || this.#poolKey(target) !== key)
+            throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
           const child = await this.start(
-            target.executable,
+            executable,
             target.workspace,
             target.home,
             this.environment,
@@ -330,6 +339,25 @@ export class CodexReadStateObserver {
   }
   revision(target: CodexReadTarget): string | null {
     return this.#snapshots.get(this.#cacheKey(target))?.receipt.revision ?? null;
+  }
+
+  /** Retain the last projection only when a new native receipt and the file still agree. */
+  keepUnchangedPoll(target: CodexReadTarget): boolean {
+    const old = this.#snapshots.get(this.#cacheKey(target));
+    const entry = this.#directory.get(`${this.#poolKey(target)}\0${target.nativeId}`);
+    if (
+      !old?.fileVersion ||
+      old.stale ||
+      !entry ||
+      Date.now() - entry.checkedAt > 2_000 ||
+      old.receipt.revision !== entry.receipt.revision ||
+      JSON.stringify(old.receipt.firstUnread) !== JSON.stringify(entry.receipt.firstUnread) ||
+      this.#fileVersion(target, entry.thread) !== old.fileVersion ||
+      old.ownerTurnId !== this.activeTurn(target)
+    )
+      return false;
+    old.checkedAt = entry.checkedAt;
+    return true;
   }
 
   /** Directory observation includes old, unopened conversations and native manual unread. */

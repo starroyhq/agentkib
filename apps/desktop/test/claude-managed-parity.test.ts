@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { withPersonStop } from "../../../packages/backend/src/sessions/person-stop";
 import {
   appendFileSync,
   existsSync,
@@ -4704,6 +4705,28 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           { uuid: turnId, message: { content: "Initial input" } },
           { uuid: requestId, priority: "next", message: { content: text } },
         ]);
+      },
+    );
+
+    it.each(["person", "project agent"] as const)(
+      "preserves the Claude Worker queue on a stop from the %s according to its source",
+      async (source) => {
+        const f = fixture("2.1.286", 0, "steer");
+        const { sessionId } = await create(f.owner);
+        const turn = randomUUID();
+        await control(f.owner, sessionId, "send", { requestId: turn, text: "Running Worker" });
+        const queued = await control(f.owner, sessionId, "queue-add", { text: "Next Worker task" });
+        const request = { operation: "stop", sessionId, requestId: randomUUID(), turnId: turn };
+        const stop = () => control(f.owner, sessionId, "stop", request);
+        const result =
+          source === "person"
+            ? await withPersonStop(request, stop, f.owner.recordPersonStop)
+            : await stop();
+        expect(result).toMatchObject({ accepted: true });
+        const schedule = await next(f.owner, sessionId);
+        expect(schedule.next?.itemId ?? null).toBe(
+          source === "person" ? null : queued.queuedSubmission.id,
+        );
       },
     );
 

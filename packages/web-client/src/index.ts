@@ -535,6 +535,7 @@ export interface Live extends SessionStateLiveFields {
     | "background-ended"
     | "background-limit"
     | "lead-turn-limit"
+    | "lead-user-paused"
     | typeof REMOTE_ERROR_CODES.ownerOpenedElsewhere
     | null;
   /** Ephemeral retirement event identity; a newly opened client must not replay an old notice. */

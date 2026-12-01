@@ -25,16 +25,24 @@ export function requestScopedCatalog(
   claim: SessionScopeClaim,
   registry: () => ScopeRegistry,
   read: (params: Record<string, unknown>, selection: CatalogSelection) => Promise<unknown>,
-  project: (rows: unknown[], readerScope: string) => unknown[],
+  project: (rows: unknown[], readerScope: string, observationSource: string) => unknown[],
 ): Promise<ScopedSessionReply> {
   const { params, readerScope, caller } = catalogRequestParams(request);
   if (Object.keys(params).length !== 1) invalidParams("Invalid catalog parameters");
+  const observationSource = JSON.stringify([
+    "scoped",
+    claim.workspaces === "registered" ? claim.workspaces : [...claim.workspaces].sort(),
+    claim.agents ? [...claim.agents].sort() : null,
+  ]);
   return readScopedCatalog(claim, registry, async (workspaces, agents) => {
     recordCatalogRead(caller ?? "remote");
     const result = await read(params, { workspaces, agents });
     if (!readerScope || !isCatalogRecord(result) || !Array.isArray(result.sessions)) return result;
     const startedAt = startCatalogReadStage();
-    const projected = { ...result, sessions: project(result.sessions, readerScope) };
+    const projected = {
+      ...result,
+      sessions: project(result.sessions, readerScope, observationSource),
+    };
     finishCatalogReadStage("projection", startedAt);
     return projected;
   });

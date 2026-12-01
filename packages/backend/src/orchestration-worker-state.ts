@@ -19,18 +19,33 @@ export function workerMessageOperation(
   mode: "queue" | "steer",
   running: boolean,
   canWaitForOwner: boolean,
+  queue: ReturnType<typeof workerHostQueue>,
 ): "send" | "queue-add" | "steer" {
   if (canWaitForOwner) return "send";
   if (running) return mode === "steer" ? "steer" : "queue-add";
-  // A terminal can accept a queue entry while its outbox prevents a direct send.
   if (
     mode === "queue" &&
-    live.executionMode === "claude-follower" &&
-    live.sendEnabled !== true &&
-    live.queueEnabled === true
+    (queue?.canQueue === true ||
+      // A terminal can accept a queue entry while its outbox prevents a direct send.
+      (live.executionMode === "claude-follower" &&
+        live.sendEnabled !== true &&
+        live.queueEnabled === true))
   )
     return "queue-add";
   return "send";
+}
+
+export function workerHostQueue(live: Record<string, unknown> | null) {
+  const queue = live?.workerQueue;
+  if (!isObject(queue) || queue.paused !== true) return;
+  const { reason, requiresResume, canQueue } = queue;
+  if (
+    (reason !== "user" && reason !== "system" && reason !== "usage-limit") ||
+    typeof requiresResume !== "boolean" ||
+    typeof canQueue !== "boolean"
+  )
+    return;
+  return { paused: true, reason, requiresResume, canQueue } as const;
 }
 
 export function reasonCode(value: unknown): string | null {

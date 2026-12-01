@@ -36,6 +36,30 @@ type Candidate = {
 
 const observationWindowMs = 12_000;
 const maxPollActiveMs = 50;
+const catalogWindowSize = 20;
+const backgroundWindowSize = 8;
+const pendingObservationLimit = 64;
+
+function recentCatalogIds(
+  rows: readonly Record<string, unknown>[],
+  known: (id: string) => boolean,
+) {
+  const recent: Array<{ id: string; at: number }> = [];
+  for (const { id, origin, updated_at } of rows) {
+    if (typeof id !== "string" || origin === "auxiliary" || !known(id)) continue;
+    if (recent.some((entry) => entry.id === id)) continue;
+    const time = typeof updated_at === "string" ? Date.parse(updated_at) : NaN;
+    const at = Number.isFinite(time) ? time : -Infinity;
+    const position = recent.findIndex((entry) => entry.at < at);
+    if (position === -1) {
+      if (recent.length < catalogWindowSize) recent.push({ id, at });
+    } else {
+      recent.splice(position, 0, { id, at });
+      if (recent.length > catalogWindowSize) recent.pop();
+    }
+  }
+  return recent.map(({ id }) => id);
+}
 
 type MeasurePollWork = <T>(work: () => T) => T;
 const unmetered: MeasurePollWork = (work) => work();
@@ -99,12 +123,14 @@ export class ConversationReadStates {
   readonly #native = new Map<ReadStateProvider, NativeReadStateObserver>();
   readonly #managedReaders: NonNullable<ReadStateProvider["managed"]>[] = [];
   #candidates = new Map<string, Candidate>();
-  #catalogCandidates = new Set<string>();
-  #catalogWindow = new Set<string>();
-  #catalogWindowAt = -Infinity;
+  #catalogWindows = new Map<string, { ids: readonly string[]; at: number }>();
+  #pendingObservation = new Set<string>();
+  #stopIndexActivity: () => void;
+  #indexedAgents: string[] = [];
+  #backgroundCursor = "";
+  #pollRound = 0;
   #interested = new Map<string, number>();
   #nativeSeeds = new Map<string, { id: string; target: Target }>();
-  #catalogObservedAt = -Infinity;
   #timer: ReturnType<typeof setInterval>;
   #cursor = 0;
   #homeCursor = 0;
@@ -113,6 +139,7 @@ export class ConversationReadStates {
   #flights = new Map<string, Promise<Target>>();
   #sources = new Map<string, ConversationReadState["source"]>();
   #lastNative = new Map<string, ConversationReadState>();
+  #proofViews = new Map<string, { state: ConversationReadState; result: ConversationReadState }>();
   constructor(
     readonly store: BackendStore,
     readonly sessions: SessionReaders,
@@ -125,12 +152,23 @@ export class ConversationReadStates {
   ) {
     this.ledger = new ReadStateLedger(dataDir);
     for (const { readState } of sessionProviderReaders()) {
+      if (readState) this.#indexedAgents.push(readState.agent);
       if (readState?.native)
         this.#native.set(readState, readState.native.observe(environment, changed, activeTurn));
       if (readState?.managed) this.#managedReaders.push(readState.managed);
     }
     // A managed session may have a readable identity before it appears in the index.
     this.#managedReaders.sort((left, right) => left.priority - right.priority);
+    this.#stopIndexActivity = store.sessions.observeIndexActivity(
+      new Set(this.#indexedAgents),
+      (ids) => {
+        for (const id of ids) {
+          this.#pendingObservation.add(id);
+          if (this.#pendingObservation.size > pendingObservationLimit)
+            this.#pendingObservation.delete(this.#pendingObservation.keys().next().value!);
+        }
+      },
+    );
     this.#timer = setInterval(() => void this.#poll(), 5_000);
     this.#timer.unref();
   }
@@ -138,6 +176,7 @@ export class ConversationReadStates {
   async close(): Promise<void> {
     this.#closed = true;
     clearInterval(this.#timer);
+    this.#stopIndexActivity();
     await Promise.all([...this.#native.values()].map((observer) => observer.close()));
   }
 
@@ -258,7 +297,12 @@ export class ConversationReadStates {
     const { ledgerOnly, readTranscript, transcriptProvider } = target.reader;
     try {
       measure(() => this.ledger.retryObservations(target.key, !!ledgerOnly));
-      if (ledgerOnly) return measure(() => ledgerOnly(this.ledger.get(target.key, scope)));
+      if (ledgerOnly)
+        return measure(() => {
+          const state = ledgerOnly(this.ledger.get(target.key, scope));
+          if (!isDeepStrictEqual(ledgerOnly(before), state)) this.changed();
+          return state;
+        });
       if (target.transcript && transcriptProvider) {
         const transcript = target.transcript;
         const file = readTranscript ? await measure(() => readTranscript(transcript)) : transcript;
@@ -300,8 +344,6 @@ export class ConversationReadStates {
         })();
         return measure(() => {
           if (this.#closed) throw new Error(REMOTE_ERROR_CODES.readStateUnavailableDetail);
-          if (observation.changed || (before.status === "unknown" && observation.complete))
-            this.changed();
           if (native && this.#sources.get(sourceKey) !== "agentkib" && observation.complete) {
             const persisted = this.ledger.nativeSnapshot(target.key);
             const verified = persisted?.state ?? native.observer.lastVerified(native.target, scope);
@@ -313,6 +355,7 @@ export class ConversationReadStates {
             this.#sources.set(sourceKey, "agentkib");
           }
           const state = this.ledger.get(target.key, scope);
+          if (!isDeepStrictEqual(before, state)) this.changed();
           if (!observation.complete) {
             const verified = native ? this.ledger.nativeSnapshot(target.key)?.state : null;
             return verified?.status === "unread" && state.status !== "unread"
@@ -423,7 +466,24 @@ export class ConversationReadStates {
         ] as const,
     );
     const value = await this.#observe(id, target, scope, measure)
-      .then((state) => measure(() => this.#withResultProof(target, scope, state)))
+      .then(async (state) => {
+        const result = await measure(() => this.#withResultProof(target, scope, state));
+        if (scope !== "observer" && this.#requiresResultProof(target, state)) {
+          const key = JSON.stringify([target.key, scope]);
+          const prior = this.#proofViews.get(key);
+          if (
+            prior &&
+            isDeepStrictEqual(prior.state, state) &&
+            !isDeepStrictEqual(prior.result, result)
+          )
+            this.changed();
+          this.#proofViews.delete(key);
+          this.#proofViews.set(key, { state, result });
+          if (this.#proofViews.size > 256)
+            this.#proofViews.delete(this.#proofViews.keys().next().value!);
+        }
+        return result;
+      })
       .catch((error: unknown) => {
         throw readStateFailure(error);
       });
@@ -506,28 +566,32 @@ export class ConversationReadStates {
     } catch (error) {
       throw readStateFailure(error);
     }
-    this.changed();
+    if (!isDeepStrictEqual(current, result)) this.changed();
     return target.reader.ledgerOnly?.(result) ?? result;
   }
 
-  /** Renew a paired catalog's observation without projecting the directory again. */
-  touchCatalogObservation(rows?: readonly { id: string }[]): void {
-    if (rows) {
-      const candidates = new Set<string>();
-      for (const { id } of rows) {
-        if (this.#candidates.has(id)) candidates.add(id);
-        if (candidates.size === 20) break;
-      }
-      this.#catalogCandidates = candidates;
-    }
-    this.#catalogObservedAt = Date.now();
+  /** A not-modified reply renews only the window of the requesting source. */
+  touchCatalogObservation(source: string, rows?: readonly Record<string, unknown>[]): void {
+    const ids = rows
+      ? recentCatalogIds(rows, (id) => this.#candidates.has(id))
+      : this.#catalogWindows.get(source)?.ids;
+    if (!ids) return;
+    this.#catalogWindows.delete(source);
+    this.#catalogWindows.set(source, { ids, at: Date.now() });
+    if (this.#catalogWindows.size > 64)
+      this.#catalogWindows.delete(this.#catalogWindows.keys().next().value!);
   }
 
   /** Does not await N native processes on a catalog request; the observer visits bounded pages. */
-  project<T>(rows: T[], scope: string): T[] {
+  project<T>(
+    rows: T[],
+    scope: string | undefined,
+    observationSource: string | null = "catalog",
+  ): T[] {
+    if (!scope) return rows;
     const fallbackKeys = new Map<string, boolean>();
     const executables = new Map<ReadStateProvider, string | null>();
-    const catalog = new Set<string>();
+    const catalog: Record<string, unknown>[] = [];
     const projections = rows.map((row) => {
       if (
         !row ||
@@ -539,13 +603,13 @@ export class ConversationReadStates {
         return { row };
       const reader = readStateProvider(row.agent);
       if (!reader) return { row };
-      if (catalog.size < 20) catalog.add(row.id);
       let candidate = this.#candidates.get(row.id);
       if (!candidate) {
         if (this.#candidates.size >= 20_000) return { row };
         candidate = { reader, stale: true };
         this.#candidates.set(row.id, candidate);
       }
+      if (observationSource !== null) catalog.push(row as Record<string, unknown>);
       const { target, stale } = candidate;
       const nativeSource = candidate.reader.native?.source;
       if (!target) return { row, state: unknown(nativeSource ?? "agentkib") };
@@ -563,8 +627,8 @@ export class ConversationReadStates {
       fallbackKeys.set(target.key, !!nativeSource);
       return { row, fallbackKey: target.key, stale, ledgerOnly: target.reader.ledgerOnly };
     });
-    this.#catalogWindow = catalog;
-    this.#catalogWindowAt = Date.now();
+    if (observationSource !== null)
+      this.touchCatalogObservation(JSON.stringify([observationSource, scope]), catalog);
     const fallbackStates = this.ledger.catalogStates(fallbackKeys, scope);
     return projections.map(({ row, state, fallbackKey, stale, ledgerOnly }) => {
       let readState = state;
@@ -584,7 +648,6 @@ export class ConversationReadStates {
     try {
       const budget = new ReadStatePollBudget();
       const now = Date.now();
-      const paired = now - this.#catalogObservedAt < observationWindowMs;
       const ids: string[] = [];
       for (const [id, touched] of this.#interested) {
         if (now - touched >= observationWindowMs && !this.observed(id)) {
@@ -594,9 +657,8 @@ export class ConversationReadStates {
         ids.push(id);
       }
       const onScreen = new Set(ids);
-      if (this.observed("") || now - this.#catalogWindowAt < observationWindowMs)
-        for (const id of this.#catalogWindow) onScreen.add(id);
-      if (paired) for (const id of this.#catalogCandidates) onScreen.add(id);
+      for (const { ids, at } of this.#catalogWindows.values())
+        if (now - at < observationWindowMs) for (const id of ids) onScreen.add(id);
       // A catalog may refresh native receipts in one batch. Its rows do not
       // schedule individual history reads as though their details were open.
       const seeds = this.observed("") ? new Map(this.#nativeSeeds) : new Map();
@@ -610,26 +672,65 @@ export class ConversationReadStates {
         const native = this.#nativeTarget(target);
         if (native) await native.observer.pollPage(native.target);
       }
-      const candidates = [...onScreen];
-      const count = Math.min(20, candidates.length);
+      const recent = [...onScreen];
+      const start = recent.length ? this.#cursor % recent.length : 0;
+      const visible = [...recent.slice(start), ...recent.slice(0, start)];
+      const changed = [...this.#pendingObservation].slice(0, catalogWindowSize);
+      const background = budget.measure(() =>
+        this.store.sessions.nextReadObservations(
+          this.#backgroundCursor,
+          this.#indexedAgents,
+          backgroundWindowSize,
+        ),
+      );
+      // Rotate the first slot among index activity, visible rows and background work.
+      // Even a pass that can afford only one read moves a queue forward.
+      const first = this.#pollRound++ % 3;
+      const foreground = [
+        ...new Set(first === 1 ? [...visible, ...changed] : [...changed, ...visible]),
+      ].slice(0, catalogWindowSize);
+      const firstBackground = first === 2 ? background[0] : undefined;
+      const remainingBackground = firstBackground ? background.slice(1) : background;
+      const candidates = [
+        ...(firstBackground ? [{ id: firstBackground, slow: true }] : []),
+        ...foreground.map((id) => ({ id, slow: false })),
+        ...remainingBackground.map((id) => ({ id, slow: true })),
+      ];
       const deadline = now + 4_500;
       let freshnessChanged = false;
-      for (let n = 0; n < count && !this.#closed; n++) {
+      let resolvedNewBackground = false;
+      const visited = new Set<string>();
+      for (const { id, slow } of candidates) {
+        if (visited.has(id)) {
+          if (slow) this.#backgroundCursor = id;
+          continue;
+        }
         // An async resolver may complete synchronously. Give the IPC and heartbeat
         // an event-loop turn, then stop starting reads after this round's budget.
         await new Promise<void>((resolve) => setImmediate(resolve));
-        if (this.#closed || (n > 0 && (budget.used >= maxPollActiveMs || Date.now() >= deadline)))
+        if (
+          this.#closed ||
+          (visited.size > 0 && (budget.used >= maxPollActiveMs || Date.now() >= deadline))
+        )
           break;
-        const id = candidates[this.#cursor++ % candidates.length]!;
         const candidate = this.#candidates.get(id);
-        if (!candidate) continue;
-        const target = candidate.target;
-        const wasStale = candidate.stale;
+        const target = candidate?.target;
+        // Leave the cursor before the first deferred target for the next round.
+        if (slow && !target && resolvedNewBackground) break;
+        visited.add(id);
+        if (onScreen.has(id)) this.#cursor++;
+        if (slow) {
+          this.#backgroundCursor = id;
+          resolvedNewBackground ||= !target;
+        }
+        const needsRead = this.#pendingObservation.delete(id);
+        const wasStale = candidate?.stale ?? true;
         const unchanged = budget.measure(() => {
           if (
+            needsRead ||
             !target ||
             wasStale ||
-            !candidate.observedWorkspace ||
+            !candidate?.observedWorkspace ||
             candidate.observedWorkspace !== this.#observedWorkspace(id, target)
           )
             return false;
@@ -641,13 +742,17 @@ export class ConversationReadStates {
                 transcriptStamp(target.transcript) === candidate.observedFile.version;
         });
         if (unchanged) continue;
+        let stale = true;
         try {
           const value = await budget.measure(() => this.get(id, "observer", budget.measure));
-          candidate.stale = value.freshness !== "current";
+          stale = value.freshness !== "current";
         } catch {
-          candidate.stale = true;
+          // Failed observation stays stale and can be retried on the next visit.
         }
-        freshnessChanged ||= wasStale !== candidate.stale;
+        const observed = this.#candidates.get(id);
+        if (observed) observed.stale = stale;
+        // Background discovery alone does not change a result or a reader cursor.
+        if (!slow) freshnessChanged ||= wasStale !== stale;
       }
       // Native receipts and fallback results emit their own semantic invalidations.
       // An unchanged five-second revalidation must not restart the catalog refresh loop.
@@ -663,12 +768,14 @@ export class ConversationReadStates {
     options?: { turnStartedAt?: string | null },
   ): void {
     if (this.#closed) return;
-    this.ledger.record(
-      conversationReadKey(target.provider, target.home, target.nativeId),
-      result,
-      !!readStateProvider(target.provider)?.ledgerOnly,
-      options?.turnStartedAt,
-    );
-    this.changed();
+    if (
+      this.ledger.record(
+        conversationReadKey(target.provider, target.home, target.nativeId),
+        result,
+        !!readStateProvider(target.provider)?.ledgerOnly,
+        options?.turnStartedAt,
+      )
+    )
+      this.changed();
   }
 }

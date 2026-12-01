@@ -237,12 +237,82 @@ describe("Antigravity read-only history aggregation", () => {
     expect(sources.local.events).not.toHaveBeenCalled();
     expect(sources.acp.readEvents).not.toHaveBeenCalled();
   });
+  it("browses read-only history from local files only: no local-service request, no daemon metadata read", async () => {
+    localRecords([{ ...record("app"), availability: "metadata-only" }]);
+    const history = new AntigravityHistory({});
+    const listing = await history.list(workspace);
+    expect(listing.sessions).toMatchObject([{ native_ref: antigravityLocalRef("app", ID) }]);
+    // Only the title is left locally: an empty page, not an error.
+    await expect(
+      history.readEvents(antigravityLocalRef("app", ID), null, 20, workspace),
+    ).resolves.toMatchObject({ events: [], next_cursor: null });
+    expect(sources.runtime.available).not.toHaveBeenCalled();
+    expect(sources.runtime.list).not.toHaveBeenCalled();
+    expect(sources.runtime.events).not.toHaveBeenCalled();
+  });
+
+  it("reads a title-only record as empty only while its local source reads cleanly", async () => {
+    const ref = antigravityLocalRef("app", ID);
+    const titleOnly = { ...record("app"), availability: "metadata-only" as const };
+    const read = () => new AntigravityHistory({}).readEvents(ref, null, 20, workspace);
+    sources.local.events.mockImplementation(() => {
+      throw new Error("session-workspace-mismatch");
+    });
+    localRecords([titleOnly]);
+    await expect(read()).resolves.toMatchObject({ events: [], next_cursor: null });
+    expect(sources.local.events).not.toHaveBeenCalled();
+
+    // The body database is temporarily unreadable: the summary still lists the title.
+    sources.local.list.mockImplementation(() => ({
+      records: [titleOnly],
+      incomplete: true,
+      issues: [{ surface: "app", code: "antigravity-database-source", scope: "source" }],
+    }));
+    await expect(read()).rejects.toThrow("session-workspace-mismatch");
+
+    // Found on the first look, gone on the second: ownership is no longer proven.
+    let calls = 0;
+    sources.local.list.mockImplementation(() => ({
+      records: calls++ ? [] : [titleOnly],
+      incomplete: false,
+    }));
+    await expect(read()).rejects.toThrow("session-workspace-mismatch");
+    expect(sources.runtime.events).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["app", "ide", undefined, true],
+    ["ide", "app", undefined, true],
+    ["app", "ide", "ide", false],
+  ] as const)(
+    "reads a %s title-only record when only %s fails, unless that summary proved it (%s)",
+    async (surface, failing, evidenceSurface, empty) => {
+      const ref = antigravityLocalRef(surface, ID);
+      const titleOnly = {
+        ...record(surface),
+        availability: "metadata-only" as const,
+        ...(evidenceSurface && { evidenceSurface }),
+      };
+      sources.local.events.mockImplementation(() => {
+        throw new Error("session-workspace-mismatch");
+      });
+      sources.local.list.mockImplementation(() => ({
+        records: [titleOnly],
+        incomplete: true,
+        issues: [{ surface: failing, code: "antigravity-database-source", scope: "source" }],
+      }));
+      const read = new AntigravityHistory({}).readEvents(ref, null, 20, workspace);
+      if (empty) await expect(read).resolves.toMatchObject({ events: [], next_cursor: null });
+      else await expect(read).rejects.toThrow("session-workspace-mismatch");
+    },
+  );
+
   it("prefers verified native body over offline search text", async () => {
     const source = record("app");
     localRecords([source]);
     sources.runtime.events.mockResolvedValue(page("native body"));
     expect(
-      await new AntigravityHistory({}).readEvents(
+      await new AntigravityHistory(acpOptIn).readEvents(
         antigravityLocalRef("app", ID),
         null,
         20,
@@ -255,7 +325,7 @@ describe("Antigravity read-only history aggregation", () => {
   it("uses offline FTS when no native daemon is running", async () => {
     localRecords([record("app")]);
     expect(
-      await new AntigravityHistory({}).readEvents(
+      await new AntigravityHistory(acpOptIn).readEvents(
         antigravityLocalRef("app", ID),
         null,
         20,
@@ -268,7 +338,7 @@ describe("Antigravity read-only history aggregation", () => {
     localRecords([record("app")]);
     sources.runtime.events.mockRejectedValue(new Error("daemon disappeared"));
     expect(
-      await new AntigravityHistory({}).readEvents(
+      await new AntigravityHistory(acpOptIn).readEvents(
         antigravityLocalRef("app", ID),
         null,
         20,
@@ -278,7 +348,12 @@ describe("Antigravity read-only history aggregation", () => {
     localRecords([{ ...record("app"), availability: "metadata-only" }]);
     sources.local.events.mockClear();
     await expect(
-      new AntigravityHistory({}).readEvents(antigravityLocalRef("app", ID), null, 20, workspace),
+      new AntigravityHistory(acpOptIn).readEvents(
+        antigravityLocalRef("app", ID),
+        null,
+        20,
+        workspace,
+      ),
     ).rejects.toThrow();
     expect(sources.local.events).not.toHaveBeenCalled();
   });
@@ -286,7 +361,7 @@ describe("Antigravity read-only history aggregation", () => {
     localRecords([record("app")]);
     sources.runtime.events.mockRejectedValue(new Error("native cursor changed"));
     await expect(
-      new AntigravityHistory({}).readEvents(
+      new AntigravityHistory(acpOptIn).readEvents(
         antigravityLocalRef("app", ID),
         "native-cursor",
         20,
@@ -299,7 +374,7 @@ describe("Antigravity read-only history aggregation", () => {
     localRecords([record("app")]);
     sources.runtime.events.mockResolvedValue(null);
     await expect(
-      new AntigravityHistory({}).readEvents(
+      new AntigravityHistory(acpOptIn).readEvents(
         antigravityLocalRef("app", ID),
         `antigravity-local-native-v1-${"a".repeat(24)}-10`,
         20,
@@ -314,7 +389,7 @@ describe("Antigravity read-only history aggregation", () => {
     sources.runtime.events.mockResolvedValue(page("new live native body"));
     const cursor = `antigravity-local-v1-${"b".repeat(64)}-10`;
     expect(
-      await new AntigravityHistory({}).readEvents(
+      await new AntigravityHistory(acpOptIn).readEvents(
         antigravityLocalRef("app", ID),
         cursor,
         20,
@@ -329,7 +404,7 @@ describe("Antigravity read-only history aggregation", () => {
     const source = record("ide");
     sources.runtime.list.mockImplementation(async (surface) => (surface === "ide" ? [source] : []));
     sources.runtime.events.mockResolvedValue(page("IDE native body"));
-    const history = new AntigravityHistory({});
+    const history = new AntigravityHistory(acpOptIn);
     expect(await history.list(workspace)).toMatchObject({
       incomplete: false,
       sessions: [{ native_ref: antigravityLocalRef("ide", ID), availability: "readable" }],
@@ -342,9 +417,14 @@ describe("Antigravity read-only history aggregation", () => {
   it("does not leak native runtime records belonging to a different workspace", async () => {
     sources.runtime.available.mockReturnValue(true);
     sources.runtime.list.mockResolvedValue([record("ide", ID, otherWorkspace)]);
-    expect((await new AntigravityHistory({}).list(workspace)).sessions).toEqual([]);
+    expect((await new AntigravityHistory(acpOptIn).list(workspace)).sessions).toEqual([]);
     await expect(
-      new AntigravityHistory({}).readEvents(antigravityLocalRef("ide", ID), null, 20, workspace),
+      new AntigravityHistory(acpOptIn).readEvents(
+        antigravityLocalRef("ide", ID),
+        null,
+        20,
+        workspace,
+      ),
     ).rejects.toThrow("workspace");
     expect(sources.runtime.events).not.toHaveBeenCalled();
   });
@@ -355,7 +435,7 @@ describe("Antigravity read-only history aggregation", () => {
       surface === "app" ? [record("app", ID, otherWorkspace)] : [],
     );
     sources.runtime.events.mockResolvedValue(page("moved private history"));
-    const history = new AntigravityHistory({});
+    const history = new AntigravityHistory(acpOptIn);
     expect((await history.list(workspace)).sessions).toEqual([]);
     await expect(
       history.readEvents(antigravityLocalRef("app", ID), null, 20, workspace),
@@ -368,7 +448,7 @@ describe("Antigravity read-only history aggregation", () => {
     localRecords([record("app")]);
     sources.runtime.available.mockReturnValue(true);
     sources.runtime.list.mockRejectedValue(new Error("runtime unavailable"));
-    expect(await new AntigravityHistory({}).list(workspace)).toMatchObject({
+    expect(await new AntigravityHistory(acpOptIn).list(workspace)).toMatchObject({
       incomplete: true,
       sessions: [{ native_ref: antigravityLocalRef("app", ID) }],
       issues: [

@@ -6,6 +6,7 @@ import {
   lstatSync,
   openSync,
   readdirSync,
+  statSync,
   type BigIntStats,
 } from "node:fs";
 import type { SessionCollection } from "@agentkib/runtime-protocol";
@@ -32,6 +33,17 @@ export type { CodexHistoricalSettings } from "./codex-historical-fields";
 // The built-in section installed by the Codex state database migration.
 export const CODEX_PINNED_SECTION = "01984de2-8f74-7c91-a3b2-5c5e937cf318";
 const MAX_PIN_THREADS = 100_000;
+
+type ListingSelection = {
+  collection?: SessionCollection;
+  nativeRef?: string;
+  nativeRefs?: Iterable<string>;
+  matches?: (nativeRef: string) => boolean;
+  /** Filter before rollout I/O and preserve matches from distinct scopes in a batch. */
+  matchesScope?: (nativeRef: string, cwd: string, collection: SessionCollection | null) => boolean;
+  parents?: ReadonlySet<string>;
+  limit?: number;
+};
 
 type ThreadPin = { pinned: boolean; available: boolean; cwd: string | null };
 
@@ -704,22 +716,88 @@ export class CodexSessions {
     }
     return verified;
   }
-  list(
+  #listingRows(file: string, selection: ListingSelection, ids?: readonly string[], timeout = 5000) {
+    return this.#state.read(file, timeout, (database) => {
+      const columns = new Set(
+        database.sql.rows("PRAGMA table_info(threads)").map((row) => String(row.name)),
+      );
+      if (["id", "cwd", "rollout_path"].some((column) => !columns.has(column))) return null;
+      const first = (names: string[], fallback = "NULL") =>
+          names.find((name) => columns.has(name)) ?? fallback,
+        titleColumns = ["name", "title", "preview"]
+          .filter((name) => columns.has(name))
+          .map((name) => `NULLIF(TRIM(${name}), '')`),
+        title =
+          titleColumns.length > 1
+            ? `COALESCE(${titleColumns.join(",")})`
+            : (titleColumns[0] ?? "NULL");
+      const expressions = [
+        "id",
+        "rollout_path",
+        "cwd",
+        title,
+        first(["created_at_ms", "created_at"]),
+        first(["recency_at_ms", "updated_at_ms", "recency_at", "updated_at"]),
+        first(["git_branch"]),
+        first(["archived"], "0"),
+        first(["source"]),
+        first(["parent_thread_id"]),
+        first(["forked_from_id"]),
+        first(["thread_source"]),
+        first(["agent_path"]),
+        first(["agent_nickname"]),
+        first(["project_id"]),
+        first(["git_origin_url"]),
+      ];
+      const query = `SELECT ${expressions.map((expression, index) => `${expression} AS k${index}`).join(",")} FROM threads`;
+      return selection.nativeRef === undefined
+        ? database.rows(query, ids, true)
+        : database.sql.rows(`${query} WHERE id=?`, selection.nativeRef);
+    });
+  }
+
+  *#listingBatches(
+    databases: readonly string[],
+    selection: ListingSelection,
+    ids?: readonly string[],
+  ) {
+    for (const file of databases) yield this.#listingRows(file, selection, ids);
+  }
+
+  /** Thread rows for catalog observation only. No rollout or cwd has been opened. */
+  catalogThreadRows() {
+    const identity = (file: string) => {
+      const stat = statSync(file, { bigint: true });
+      return [file, stat.dev, stat.ino, stat.birthtimeNs].join("\0");
+    };
+    const rows = new Map<string, Row>();
+    const databases: string[] = [];
+    let incomplete = false;
+    for (const file of this.#stateDatabases(this.home())) {
+      const before = identity(file);
+      const batch = this.#listingRows(file, {}, undefined, 50);
+      if (identity(file) !== before) throw new Error("codex-state-database-changed");
+      databases.push(before);
+      if (!batch) incomplete = true;
+      else for (const row of batch) rows.set(String(row.k0), row);
+    }
+    return { rows, databases, incomplete };
+  }
+
+  /** Only the observation worker passes a slice of a freshly read native snapshot. */
+  catalogThreadSources(rows: Iterable<Row>, ownership: CodexSessionOwnership) {
+    return this.#listing(null, {}, rows, ownership).sessions;
+  }
+
+  list(workspace: string | null, selection: ListingSelection = {}) {
+    return this.#listing(workspace, selection);
+  }
+
+  #listing(
     workspace: string | null,
-    selection: {
-      collection?: SessionCollection;
-      nativeRef?: string;
-      nativeRefs?: Iterable<string>;
-      matches?: (nativeRef: string) => boolean;
-      /** Filter before rollout I/O and preserve matches from distinct scopes in a batch. */
-      matchesScope?: (
-        nativeRef: string,
-        cwd: string,
-        collection: SessionCollection | null,
-      ) => boolean;
-      parents?: ReadonlySet<string>;
-      limit?: number;
-    } = {},
+    selection: ListingSelection,
+    observedRows?: Iterable<Row>,
+    observedOwnership?: CodexSessionOwnership,
   ) {
     const home = this.home();
     const sessions = new Map<string, NativeSessionSource>();
@@ -731,49 +809,13 @@ export class CodexSessions {
     const targeted =
       selection.nativeRef !== undefined || ids !== undefined || !!selection.matchesScope;
     const acrossScopes = ids !== undefined && workspace === null && !!selection.matchesScope;
-    const ownership = new CodexSessionOwnership(home, this.environment);
+    const ownership = observedOwnership ?? new CodexSessionOwnership(home, this.environment);
     const workspaceIdentity = workspace === null ? null : pathIdentity(workspace);
-    const databases = this.#stateDatabases(home);
+    const databases = observedRows ? [] : this.#stateDatabases(home);
     // A targeted ownership read needs a native source before it can attest no match.
     let incomplete = acrossScopes && databases.length === 0;
-    for (const file of databases) {
-      const rows = this.#state.read(file, 5000, (database) => {
-        const columns = new Set(
-          database.sql.rows("PRAGMA table_info(threads)").map((row) => String(row.name)),
-        );
-        if (["id", "cwd", "rollout_path"].some((column) => !columns.has(column))) return null;
-        const first = (names: string[], fallback = "NULL") =>
-            names.find((name) => columns.has(name)) ?? fallback,
-          titleColumns = ["name", "title", "preview"]
-            .filter((name) => columns.has(name))
-            .map((name) => `NULLIF(TRIM(${name}), '')`),
-          title =
-            titleColumns.length > 1
-              ? `COALESCE(${titleColumns.join(",")})`
-              : (titleColumns[0] ?? "NULL");
-        const expressions = [
-          "id",
-          "rollout_path",
-          "cwd",
-          title,
-          first(["created_at_ms", "created_at"]),
-          first(["recency_at_ms", "updated_at_ms", "recency_at", "updated_at"]),
-          first(["git_branch"]),
-          first(["archived"], "0"),
-          first(["source"]),
-          first(["parent_thread_id"]),
-          first(["forked_from_id"]),
-          first(["thread_source"]),
-          first(["agent_path"]),
-          first(["agent_nickname"]),
-          first(["project_id"]),
-          first(["git_origin_url"]),
-        ];
-        const query = `SELECT ${expressions.map((expression, index) => `${expression} AS k${index}`).join(",")} FROM threads`;
-        return selection.nativeRef === undefined
-          ? database.rows(query, ids, true)
-          : database.sql.rows(`${query} WHERE id=?`, selection.nativeRef);
-      });
+    const batches = observedRows ? [observedRows] : this.#listingBatches(databases, selection, ids);
+    for (const rows of batches) {
       if (!rows) {
         incomplete = true;
         continue;

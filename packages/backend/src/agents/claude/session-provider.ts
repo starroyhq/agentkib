@@ -18,12 +18,14 @@ import { legacySessionFields, sessionQuerySchema } from "../../sessions/routing"
 import { validateClaudeControl } from "../../sessions/validate/claude-code";
 import type { UsageLimitView } from "../../usage-limit";
 import type { ClaudeBridge, ClaudeTerminalHandoverSource } from "./claude-bridge";
-import { claudeExecutionSource } from "./claude-execution";
+import { claudeExecutionSource, projectClaudeWorkerTerminalLive } from "./claude-execution";
+import { object } from "./claude-managed-io";
 import {
   ClaudeHostControlPreflightError,
   type ClaudeManagedReadOwner,
 } from "./claude-managed-read";
 import { recordClaudeControlPreflightRefusal } from "./claude-receipt-scope";
+import { claudeTakeoverPending } from "./claude-terminal-auto-adoption";
 
 type NativeRequest = (value: Record<string, unknown>) => Promise<unknown>;
 type Route = { run: NativeRequest; legacy?: NativeRequest };
@@ -134,6 +136,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   #adoptOpenedWorker({ sessionId, workspaceId, stillAssigned }: OpenedWorker) {
     const pending = this.#openedWorkerAdoptions.get(sessionId);
     if (pending) return pending;
+    let refused = false;
     const adoption = this.managed
       .adoptExitedTerminal(
         sessionId,
@@ -145,6 +148,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
           this.bridge.workspaceOf(sessionId) === workspaceId &&
           stillAssigned(),
         (reason, observed) => {
+          refused = true;
           const opened = this.#openedWorker;
           // A refusal while a live lease owns the session becomes stale when it disconnects.
           if (
@@ -162,9 +166,22 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
           }
         },
       )
+      .then(async (adopted) => {
+        if (refused && !adopted)
+          await this.#publishSendAfterRefusedTakeover(sessionId).catch(() => undefined);
+        return adopted;
+      })
       .finally(() => this.#openedWorkerAdoptions.delete(sessionId));
     this.#openedWorkerAdoptions.set(sessionId, adoption);
     return adoption;
+  }
+
+  async #publishSendAfterRefusedTakeover(sessionId: string) {
+    if (!this.bridge.handles(sessionId) || this.executionSource(sessionId)) return;
+    // The managed pending projection has ended. Re-read through the same route as the composer.
+    const live = await this.live(sessionId, true);
+    if (object(live) && !this.executionSource(sessionId))
+      this.managed.publishLiveState(sessionId, live);
   }
 
   async workerLive(sessionId: string, intent?: "send"): Promise<Record<string, unknown>> {
@@ -177,6 +194,10 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
       source = this.executionSource(sessionId);
     }
     if (source === "terminal") return this.#terminalWorkerLive(sessionId);
+    const refusal =
+      source === null
+        ? await this.managed.idleSendRefusal(sessionId, { freshOwnership: intent === "send" })
+        : null;
     const live = (await this.native({
       operation: "live",
       sessionId,
@@ -186,16 +207,13 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
     // Its revision and operation flags must come from the new bridge lease.
     source = this.executionSource(sessionId);
     if (source === "terminal") return this.#terminalWorkerLive(sessionId);
-    if (live.status === "idle" && this.bridge.handles(sessionId) && !source)
-      return {
-        ...live,
-        workerTerminalDisconnected: true,
-        reason:
-          live.reason ||
-          this.#openedWorkerRefusal(sessionId) ||
-          REMOTE_ERROR_CODES.workerTerminalDisconnected,
-        sendEnabled: false,
-      };
+    if (source === null) {
+      if (refusal)
+        return { ...live, workerTerminalDisconnected: true, reason: refusal, sendEnabled: false };
+      // The composer may show an in-flight takeover for an otherwise dispatchable Worker.
+      if (live.status === "starting" && live.executionLocation !== "agentkib")
+        return { ...live, status: "idle", sendEnabled: true };
+    }
     return source === "agentkib"
       ? { ...live, workerQueue: this.managed.workerQueueAdmission(sessionId) }
       : live;
@@ -211,7 +229,11 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   }
 
   #terminalWorkerLive(sessionId: string) {
-    const live = this.bridge.live(sessionId, true);
+    const live = projectClaudeWorkerTerminalLive(
+      this.bridge,
+      sessionId,
+      this.bridge.live(sessionId, true),
+    );
     if (live.status !== "idle" || live.terminalSend === true) return live;
     return {
       ...live,
@@ -231,7 +253,12 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
     usageLimit: () => UsageLimitView | null,
   ): Promise<Record<string, unknown>> {
     const source = this.executionSource(sessionId);
-    if (source === "terminal") return this.bridge.workerObservation(sessionId);
+    if (source === "terminal")
+      return projectClaudeWorkerTerminalLive(
+        this.bridge,
+        sessionId,
+        this.bridge.workerObservation(sessionId),
+      );
     if (source === "agentkib") {
       const state = this.managed.catalogContinuation(sessionId);
       if (state?.status === "running") {
@@ -368,8 +395,17 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
           // A rejected automatic takeover does not disable the explicit action.
           const automaticReason =
             source === null ? this.#openedWorkerRefusal(sessionId, handover) : undefined;
+          const opened = this.#openedWorker;
+          const awaitingAutomaticTakeover =
+            source === null &&
+            flag.available &&
+            opened?.sessionId === sessionId &&
+            opened.workspaceId === handover.target.workspaceId &&
+            opened.stillAssigned() &&
+            this.#openedWorkerAdoptions.has(sessionId) &&
+            !automaticReason;
           return {
-            ...live,
+            ...(awaitingAutomaticTakeover ? claudeTakeoverPending(live) : live),
             terminalHandover: { ...flag, ...(automaticReason && { automaticReason }) },
           };
         }

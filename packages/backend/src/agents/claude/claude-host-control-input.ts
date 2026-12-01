@@ -48,16 +48,24 @@ export function assertClaudeHostControlInput(value: Record<string, unknown>, boo
     throw new Error("invalid-public-input-hash");
 }
 
-// Only the in-process Project Agent route can opt into task queue admission.
-const workerQueue = Symbol("claude-worker-queue");
+// Only in-process Project Agent calls can request delegated dispatch.
+const workerControl = Symbol("claude-worker-control");
 
 export function claudeWorkerControlInput(value: Record<string, unknown>) {
-  return value.operation === "queue-add" ? { ...value, [workerQueue]: true } : value;
+  return value.operation === "send" || value.operation === "queue-add"
+    ? { ...value, [workerControl]: true }
+    : value;
+}
+
+export function isClaudeWorkerControl(value: Record<string, unknown>): boolean {
+  return Reflect.get(value, workerControl) === true;
 }
 
 export function claudeWorkerQueueBlocked(value: Record<string, unknown>, host: ClaudeHostState) {
   return (
-    Reflect.get(value, workerQueue) === true && claudeWorkerQueueAdmission(host)?.canQueue === false
+    value.operation === "queue-add" &&
+    isClaudeWorkerControl(value) &&
+    claudeWorkerQueueAdmission(host)?.canQueue === false
   );
 }
 

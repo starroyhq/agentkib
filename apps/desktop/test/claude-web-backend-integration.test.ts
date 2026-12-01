@@ -44,10 +44,12 @@ import {
 } from "@agentkib/conversation-state";
 import { RuntimeRequestError } from "../electron/main/runtime-host";
 import { projectAgentResponseError } from "../electron/main/web/project-agent-response-error";
+import { approveLegacyBrowser } from "../electron/main/web/legacy-pairing-fixture";
 import { AttachmentStore } from "../electron/main/web/attachments";
 import { WebAccessService, createWebControlState } from "../electron/main/web/service";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
+import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/claude/session-provider";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
@@ -2787,6 +2789,161 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       };
       return { local, post, snapshot, reconnect };
     }
+
+    async function exitedTerminalForSend(assigned = false, observeWhileConnected = false) {
+      const { nativeId, sessionId } = await terminalSession();
+      const { post, snapshot } = await connectTerminal(sessionId, nativeId);
+      if (assigned) {
+        const leadId = await createReportLead();
+        expect(
+          await rpc("claude.managed", {
+            sessionId: leadId,
+            operation: "lead-assign-workers",
+            deviceId: "agentkib-local-owner",
+            workers: [sessionId],
+          }),
+        ).toMatchObject({ lead: { workers: [expect.objectContaining({ sessionId })] } });
+      }
+      if (observeWhileConnected)
+        expect(
+          await rpc(RUNTIME_METHODS.sessionRequest, {
+            host: { request: { operation: "observe-worker", sessionId } },
+          }),
+        ).toBe(false);
+      await post("/v1/events", {
+        events: [
+          {
+            seq: 2,
+            event: {
+              type: "snapshot",
+              snapshot: {
+                ...snapshot,
+                revision: 1,
+                status: "disconnected",
+                terminalModelAtExit: true,
+                capabilities: { ...snapshot.capabilities, read: false },
+              },
+            },
+          },
+          { seq: 3, event: { type: "invalidated", revision: 1, reason: "native-session-ended" } },
+        ],
+      });
+      return sessionId;
+    }
+
+    async function sendOnceAfterTerminalExit(
+      sessionId: string,
+      state: { revision: number },
+      route: "desktop" | "send-only phone",
+    ) {
+      const requestId = randomUUID();
+      const text = "Send once after the terminal exits";
+      const desktop = route === "desktop";
+      const access = desktop ? await service.localRequest("/access") : await http("/access");
+      await awaitTurnResult(sessionId, async () => {
+        const input = {
+          sessionId,
+          requestId,
+          bootId: (access.body as { bootId: string }).bootId,
+          expectedRevision: state.revision,
+          text,
+        };
+        const result = desktop
+          ? await service.localRequest("/send", input)
+          : await http("/send", input);
+        expect(result).toMatchObject({ status: 200, body: { accepted: true } });
+      });
+      expect(frames().filter((frame) => frame.type === "user")).toEqual([
+        expect.objectContaining({
+          uuid: requestId,
+          message: expect.objectContaining({ content: text }),
+        }),
+      ]);
+      expect(await live(sessionId)).toMatchObject({ executionLocation: "agentkib" });
+    }
+
+    it
+      .skipIf(process.platform !== "darwin")
+      .each(["desktop", "send-only phone", "unopened Worker"] as const)(
+      "sends once after a terminal exit from %s without automatic adoption",
+      async (route) => {
+        const sessionId = await exitedTerminalForSend(route === "unopened Worker");
+        if (route === "send-only phone") {
+          const access = await http("/access", undefined, "");
+          cookie = access.cookies![0]!.split(";")[0]!;
+          csrf = access.body.csrfToken;
+          await approveLegacyBrowser(service, cookie, { send: true, manage: false });
+          expect((await http("/access")).body.device).toMatchObject({ send: true, manage: false });
+        }
+        const state = await live(sessionId);
+        expect(state).toMatchObject({ status: "idle", sendEnabled: true });
+        await sendOnceAfterTerminalExit(
+          sessionId,
+          state,
+          route === "send-only phone" ? route : "desktop",
+        );
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin")(
+      "keeps the composer enabled when a terminal exits after its Worker is opened",
+      async () => {
+        const sessionId = await exitedTerminalForSend(true, true);
+        const state = await live(sessionId);
+        expect(state).toMatchObject({ status: "idle", sendEnabled: true });
+        await sendOnceAfterTerminalExit(sessionId, state, "desktop");
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin")(
+      "reopens sending for the subscribed Worker when automatic adoption is refused",
+      async () => {
+        const sessionId = await exitedTerminalForSend(true);
+        const entered = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        const refuse = vi
+          .spyOn(ClaudeManagedReadOwner.prototype, "adoptTerminal")
+          .mockImplementationOnce(async () => {
+            entered.resolve();
+            await resume.promise;
+            throw new Error("session-managed-by-another-runtime");
+          });
+        const subscription = await rpc("sessions.subscribe", { sessionId });
+        const restored = Promise.withResolvers<SessionStreamEvent>();
+        sessionNotifications = (value) => {
+          const event = value as SessionStreamEvent;
+          if (
+            event.subscriptionId === subscription.subscriptionId &&
+            event.type === "state" &&
+            event.payload.sendEnabled === true
+          )
+            restored.resolve(event);
+        };
+        try {
+          const observing = rpc(RUNTIME_METHODS.sessionRequest, {
+            host: { request: { operation: "observe-worker", sessionId } },
+          });
+          try {
+            await entered.promise;
+            expect(await live(sessionId)).toMatchObject({ status: "starting", sendEnabled: false });
+          } finally {
+            resume.resolve();
+            expect(await observing).toBe(false);
+          }
+          const state = await live(sessionId);
+          expect(state).toMatchObject({ status: "idle", sendEnabled: true });
+          expect((await restored.promise).payload).toMatchObject({
+            status: "idle",
+            revision: state.revision,
+          });
+        } finally {
+          refuse.mockRestore();
+          sessionNotifications = undefined;
+          await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });
+        }
+        await sendOnceAfterTerminalExit(sessionId, await live(sessionId), "desktop");
+      },
+    );
 
     it.skipIf(process.platform !== "darwin")(
       "keeps a running terminal Claude's AgentKib title across reindex, restart and adoption",

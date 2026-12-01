@@ -3,6 +3,7 @@ import { createServer, Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { schedulesMayBeReady } from "@agentkib/runtime-protocol";
 import {
   ClaudeHostScheduler,
   type ClaudeScheduledSession,
@@ -17,7 +18,7 @@ afterEach(() => {
 });
 
 function useScheduleClock() {
-  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
 }
 
 function fixture(agent?: ClaudeScheduledSession["agent"], deviceId = "phone") {
@@ -63,6 +64,145 @@ function fixture(agent?: ClaudeScheduledSession["agent"], deviceId = "phone") {
       invoke.mock.calls.map(([value]) => (value as Record<string, unknown>).operation),
   };
 }
+
+describe("idle host scheduling", () => {
+  function idle() {
+    useScheduleClock();
+    const f = fixture();
+    f.session.next = null;
+    return {
+      ...f,
+      scans: () => f.operations().filter((operation) => operation === "schedule-list").length,
+    };
+  }
+
+  it("checks 100 empty queues 20 times over ten minutes", async () => {
+    const f = idle();
+    f.invoke.mockResolvedValue({
+      sessions: Array.from({ length: 100 }, (_, i) => ({
+        ...f.session,
+        sessionId: String(i),
+      })),
+    });
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(f.scans()).toBe(20);
+  });
+
+  it("starts on the first idle event and coalesces 100 idle events across one second", async () => {
+    const f = idle();
+    const starts: number[] = [];
+    f.invoke.mockImplementation(async () => {
+      starts.push(performance.now());
+      return { sessions: [] };
+    });
+    for (let index = 0; index < 100; index++) {
+      if (schedulesMayBeReady("state", { status: "idle" })) f.scheduler.wake();
+      if (index === 0) expect(starts).toEqual([0]);
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(starts).toEqual([0, 250, 500, 750, 1_000]);
+    await vi.advanceTimersByTimeAsync(249);
+    expect(f.scans()).toBe(5);
+  });
+
+  it.each([
+    ["enqueue", "invalidate", { domains: ["queue"] }],
+    ["ready", "state", { status: "idle" }],
+    ["resume", "invalidate", { domains: ["queue", "receipts"] }],
+  ] as const)("wakes for the runtime %s event", async (_name, type, payload) => {
+    const f = idle();
+    await vi.advanceTimersByTimeAsync(1_250);
+    if (schedulesMayBeReady(type, payload)) f.scheduler.wake();
+    expect(f.scans()).toBe(2);
+  });
+
+  it("wakes immediately after waking the computer", async () => {
+    const f = idle();
+    await vi.advanceTimersByTimeAsync(1_250);
+    f.scheduler.wake();
+    expect(f.scans()).toBe(2);
+  });
+
+  it("wakes immediately on a device authorization change", async () => {
+    const f = idle();
+    await vi.advanceTimersByTimeAsync(1_250);
+    f.scheduler.authorizationChanged("phone");
+    expect(f.scans()).toBe(2);
+  });
+
+  it("coalesces wakeups during a scan and checks once more after it settles", async () => {
+    const f = idle();
+    let resolve!: (result: { sessions: [] }) => void;
+    const read = new Promise<{ sessions: [] }>((done) => (resolve = done));
+    f.invoke.mockImplementationOnce(() => read);
+    const first = f.scheduler.tick();
+    f.scheduler.wake();
+    f.scheduler.wake();
+    expect(f.scans()).toBe(1);
+    resolve({ sessions: [] });
+    await first;
+    await vi.advanceTimersByTimeAsync(249);
+    expect(f.scans()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.scans()).toBe(2);
+  });
+
+  it("wakes at the quota deadline without waiting for the fallback scan", async () => {
+    const f = idle();
+    const continueAt = Date.now() + 10_000;
+    Object.assign(f.session, { paused: true, continueAt });
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(f.scans()).toBe(1);
+    expect(f.operations()).not.toContain("schedule-continue");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.operations()).toContain("schedule-continue");
+  });
+
+  it("finds durable work on the next fallback scan when its wake is lost", async () => {
+    const f = idle();
+    await vi.advanceTimersByTimeAsync(1_000);
+    f.session.pending = true;
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(f.scans()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.scans()).toBe(2);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(f.scans()).toBe(5);
+  });
+
+  it.each(["skipped", "serialQueueUnavailable", "rejected"] as const)(
+    "retries an incomplete schedule list in one second (%s)",
+    async (failure) => {
+      const f = idle();
+      await vi.advanceTimersByTimeAsync(1_250);
+      if (failure === "rejected") f.invoke.mockRejectedValueOnce(new Error("database is locked"));
+      else f.invoke.mockResolvedValueOnce({ sessions: [], [failure]: true });
+      f.scheduler.wake();
+      await vi.advanceTimersByTimeAsync(999);
+      expect(f.scans()).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.scans()).toBe(3);
+    },
+  );
+
+  it("immediately checks due quota work when elected primary", async () => {
+    const f = idle();
+    f.scheduler.setSharedRuntimePrimary(false);
+    Object.assign(f.session, { paused: true, continueAt: Date.now() });
+    await vi.advanceTimersByTimeAsync(1_250);
+    expect(f.operations()).toEqual(["schedule-list"]);
+    f.scheduler.setSharedRuntimePrimary(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.operations()).toEqual(["schedule-list", "schedule-list", "schedule-continue"]);
+  });
+
+  it("keeps one-second scans while an item is already dispatchable", async () => {
+    useScheduleClock();
+    const f = fixture();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(f.operations().filter((operation) => operation === "schedule-list")).toHaveLength(5);
+  });
+});
 describe("shared Claude host scheduler", () => {
   it("authorizes the original device before prepare and again immediately before dispatch", async () => {
     const f = fixture();
@@ -942,12 +1082,12 @@ describe("shared Claude host scheduler", () => {
     expect(f.operations()).toEqual(["schedule-list", "schedule-list"]);
   });
 
-  it("picks up an idle queue on the next one-second tick after an empty list", async () => {
+  it("dispatches a newly queued item on a fallback scan after an empty list", async () => {
     useScheduleClock();
     const f = fixture();
     f.invoke.mockResolvedValueOnce({ sessions: [] });
     await f.scheduler.tick();
-    await vi.advanceTimersByTimeAsync(999);
+    await vi.advanceTimersByTimeAsync(29_999);
     expect(f.operations()).toEqual(["schedule-list"]);
     await vi.advanceTimersByTimeAsync(1);
     expect(f.operations()).toEqual([

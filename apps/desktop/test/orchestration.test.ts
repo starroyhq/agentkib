@@ -15,6 +15,7 @@ vi.mock("../../../packages/backend/src/local-runtime-activity", async (importOri
 }));
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
+import type { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { codexTurnErrorEvent } from "../../../packages/backend/src/agents/codex/codex-turn-error";
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
@@ -829,6 +830,65 @@ describe("Project Agent worker settings", () => {
       reason: "worker-running",
     });
     expect(write).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows the idle Codex effort while running and never a catalog default", async () => {
+    const f = await fixture();
+    let selected: Record<string, unknown> = { model: "fixture-model-a", effort: "high" };
+    f.lanes.sessionSettings = async () => ({
+      available: true,
+      revision: 4,
+      runtimeBootId: "boot",
+      models: [
+        {
+          id: "fixture-model-a",
+          name: "Fixture A",
+          efforts: ["low", "high"],
+          defaultEffort: "low",
+        },
+      ],
+      settings: {
+        selected,
+        current: { model: "fixture-model-a", effort: null },
+        defaults: { model: "fixture-model-a", effort: "low" },
+        writable: { model: true, effort: true },
+      },
+    });
+    f.lives.set(WORKER, { status: "running", turnId: "turn", runtimeBootId: "boot", revision: 4 });
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: { reasoningEffort: "high", editable: false } }],
+    });
+    selected = { model: "fixture-model-a", effort: null };
+    f.lives.set(WORKER, { status: "running", turnId: "turn", runtimeBootId: "boot", revision: 5 });
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: { reasoningEffort: null } }],
+    });
+  });
+
+  it("shows the idle Claude effort while running and never the native default", async () => {
+    const f = await fixture("claude-code");
+    let selected: Record<string, unknown> = { model: "fable", effort: "max" };
+    f.lanes.sessionSettings = async () => ({
+      available: true,
+      revision: 4,
+      runtimeBootId: "boot",
+      selected,
+      current: { model: "claude-fable-5-2", effort: null },
+      defaults: { model: "fable", effort: "low", permissionMode: null },
+      models: [
+        { id: "fable", resolvedModel: "claude-fable-5-2", name: "Fable", efforts: ["low", "max"] },
+      ],
+      writable: { model: true, effort: true },
+    });
+    f.lives.set(WORKER, { status: "running", turnId: "turn", runtimeBootId: "boot", revision: 4 });
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: { reasoningEffort: "max", editable: false } }],
+    });
+    selected = { model: "fable" };
+    f.lives.set(WORKER, { status: "running", turnId: "turn", runtimeBootId: "boot", revision: 5 });
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: { reasoningEffort: null } }],
+    });
   });
 
   it("shows the selected standard speed even when the previous turn used a faster tier", async () => {
@@ -2801,6 +2861,57 @@ describe("Worker interruptions during app quit", () => {
 });
 
 describe("lead registry", () => {
+  it.each([true, false])(
+    "retains 43 paused report batches across restart and resume (can merge: %s)",
+    async (canMerge) => {
+      const root = directory();
+      const { lanes } = host();
+      const before = service(lanes, root);
+      before.designate(OWNER);
+      await assignWorker(before);
+      const lane = before.status(LEAD)!.lanes[0]!;
+      before.pause(LEAD);
+      const exactPrefix = "界".repeat(5_330);
+      const texts = Array.from({ length: 43 }, (_, index) =>
+        index === 0
+          ? "Legacy report"
+          : !canMerge
+            ? `Part ${index}: ${"界".repeat(3_000)}`
+            : index === 1
+              ? exactPrefix
+              : index === 2
+                ? "12345678"
+                : `Part ${index}`,
+      );
+      for (const [index, text] of texts.entries())
+        before.registry.update(LEAD, (lead) => {
+          lead.pendingReports.push(text);
+          (lead.pendingReportParts ??= []).push(
+            index === 0 ? null : [{ text, occurredAt: index, sourceLaneIds: [lane.id] }],
+          );
+        });
+      await before.close();
+
+      const deliver = vi.fn((_id, _device, _text: string) => true);
+      const after = service(lanes, root, "next-boot", deliver);
+      const stored = after.status(LEAD)!;
+      expect(stored.pendingReports.join("\n\n")).toBe(texts.join("\n\n"));
+      expect(stored.pendingReportParts?.[0]).toBeNull();
+      expect(
+        stored.pendingReportParts?.flatMap((parts) => parts?.map(({ text }) => text) ?? []),
+      ).toEqual(texts.slice(1));
+      expect(stored.pendingReports).toHaveLength(canMerge ? 32 : 43);
+      if (canMerge) expect(Buffer.byteLength(stored.pendingReports[1]!)).toBe(16_000);
+      await after.catchUp();
+      expect(deliver).not.toHaveBeenCalled();
+
+      after.resume(LEAD, DEVICE);
+      await after.catchUp();
+      expect(deliver.mock.calls.map(([, , text]) => text).join("\n\n")).toBe(texts.join("\n\n"));
+      expect(after.status(LEAD)?.reportDeliveries ?? []).toEqual([]);
+    },
+  );
+
   it("keeps active delegation across processes after a restart", () => {
     const root = directory();
     const first = new LeadRegistry(root, "boot-1");
@@ -3240,15 +3351,49 @@ describe("orchestration service", () => {
   );
 
   describe("assigning existing sessions", () => {
-    it("reports a disconnected Claude terminal only when its owner was observed", async () => {
-      const terminal = vi.fn(async () => false);
+    it("preserves the original terminal receipt fence when the Claude Worker is offline", async () => {
+      const live = {
+        executionMode: "claude-follower",
+        executionLocation: null,
+        reason: "claude-bridge-disconnected",
+        status: "unsupported",
+      };
+      const bridge = {
+        claimsExecution: () => true,
+        live: () => live,
+        leadToolsReady: () => null,
+        terminalHandoverSource: () => ({ reason: codes.controlOutcomeUnconfirmed }),
+      } as unknown as ClaudeBridge;
+      const roles = projectAgentRoleAdapters({
+        session: () => ({ agent: "claude-code", workspaceId: "w1", title: null }),
+        bridge: () => bridge,
+        web: () => {
+          throw new Error("unexpected Web read");
+        },
+        antigravityEnabled: false,
+      });
+
+      expect(await roles(WORKER, "worker")).toMatchObject({
+        reason: codes.controlOutcomeUnconfirmed,
+      });
+      expect(await roles(WORKER, "worker", live)).toMatchObject({
+        reason: codes.controlOutcomeUnconfirmed,
+      });
+      expect(await roles(WORKER, "lead")).toMatchObject({
+        reason: codes.leadClaudeTerminalDisconnected,
+      });
+    });
+
+    it("uses the provider send refusal for an idle Claude Worker candidate", async () => {
+      const idleSendRefusal = vi.fn<() => Promise<string | null>>(async () => null);
       const roles = projectAgentRoleAdapters({
         session: () => ({ agent: "claude-code", workspaceId: "w1", title: null }),
         claude: {
           managedWorkspace: () => null,
-          hasRunningNativeTerminal: terminal,
+          hasRunningNativeTerminal: async () => false,
+          idleSendRefusal,
           projectAgentToolsReady: () => null,
-          projectAgentControlRefusal: () => undefined,
+          projectAgentControlRefusal: async () => undefined,
           externalTurn: () => undefined,
         },
         web: () => {
@@ -3256,14 +3401,11 @@ describe("orchestration service", () => {
         },
         antigravityEnabled: false,
       });
-      expect(await roles("native-history", "worker")).toMatchObject({
+      expect(await roles("native-history", "worker")).toEqual({ executionSide: null });
+      idleSendRefusal.mockResolvedValue("claude-owner-busy");
+      expect(await roles("native-history", "worker")).toEqual({
         executionSide: null,
-        reason: "worker-not-controllable",
-      });
-      terminal.mockResolvedValue(true);
-      expect(await roles("native-history", "worker")).toMatchObject({
-        executionSide: "terminal",
-        reason: "worker-terminal-disconnected",
+        reason: "claude-owner-busy",
       });
     });
 

@@ -160,6 +160,26 @@ export function completeAcceptedStopReceipt(
   return readControlReceipt(dataDir, { requestId, deviceId });
 }
 
+function projectControlAck(
+  ack: Record<string, unknown>,
+  evidence: Record<string, unknown>,
+): Record<string, unknown> {
+  const { executionMode, operation, nativeMessageId } = evidence;
+  const result = projectCodexControlAck(ack, executionMode);
+  if (
+    (executionMode !== "claude-managed" && executionMode !== "claude-follower") ||
+    (operation !== "send" && operation !== "steer")
+  )
+    return result;
+  if (ack.recovery === "orphaned-claude-command") return { ...result, nativeMessageId: null };
+  if (
+    executionMode === "claude-follower" &&
+    requestSchema.shape.requestId.safeParse(nativeMessageId).success
+  )
+    return { ...result, nativeMessageId };
+  return result;
+}
+
 /** Resolve a device-bound control receipt from the durable managed-session ledger. */
 export function readControlReceipt(dataDir: string, value: unknown) {
   const { requestId, deviceId } = requestSchema.parse(value);
@@ -238,7 +258,7 @@ export function readControlReceipt(dataDir: string, value: unknown) {
         ? { publicInputHash: evidenceRecord.publicInputHash }
         : {}),
       status,
-      ack: object(ack) ? projectCodexControlAck(ack, evidenceRecord.executionMode) : ack,
+      ack: object(ack) ? projectControlAck(ack, evidenceRecord) : ack,
       completionObserved:
         status === "accepted" &&
         ackRecord.completed === true &&

@@ -161,6 +161,7 @@ import { CodexTitleThreads, codexUserMessageText } from "./codex-thread-title";
 import {
   CODEX_ACCOUNT_LIMIT_METHOD,
   CODEX_ACCOUNT_LIMIT_PARAMS,
+  CODEX_ACCOUNT_SESSIONS_METHOD,
   CodexUsageLimits,
 } from "./usage-limits";
 import {
@@ -378,6 +379,7 @@ type CodexSessionHost = {
   observeLane(notify: (observer: LaneObserver) => void): void;
   isShuttingDown(): boolean;
   isClosing(): boolean;
+  userDelegationPaused?(sessionId: string): boolean;
   assertOpen(): void;
   runOperation<T>(run: () => Promise<T>): Promise<T>;
   admitControl(value: Record<string, unknown>, execute: ApplyManagedControl): Promise<unknown>;
@@ -512,6 +514,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       dataDir: host.dataDir,
       runtimeBootId: host.runtimeBootId,
       isShuttingDown: () => host.isShuttingDown(),
+      userDelegationPaused: host.userDelegationPaused,
       readLive: (sessionId) => this.#managedLive(sessionId, true),
       controlSession: (value, restrictNativePolicy) =>
         host.controlSession(value, restrictNativePolicy),
@@ -525,42 +528,43 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       },
       limitEnded: (sessionId) => host.observeLane((observer) => observer.limitEnded?.(sessionId)),
       home: () => host.sessions.codexHome(),
-      readAccountLimit: async (id) => {
-        const executable = this.#codexReader();
-        if (!executable) throw new Error("codex-cli-unavailable");
-        const record = await this.#inactiveRecord(id);
-        return this.#codex.request(
-          executable,
-          this.#managedCwd(record),
-          this.#assertManagedHome(record),
-          CODEX_ACCOUNT_LIMIT_METHOD,
-          CODEX_ACCOUNT_LIMIT_PARAMS,
-        );
-      },
+      accountSalt: () => host.store.sessions.identitySalt(),
+      target: (id) => ({
+        stored: readManagedRecord(host.dataDir, id),
+        indexed: host.store.sessions.get(id),
+      }),
+      endedTurns: (id) => this.endedTurns(id),
+      readAccountLimit: (id) =>
+        this.#readUsageAccount(id, CODEX_ACCOUNT_LIMIT_METHOD, CODEX_ACCOUNT_LIMIT_PARAMS),
+      readAccount: (id) => this.#readUsageAccount(id, CODEX_ACCOUNT_SESSIONS_METHOD, {}),
       reloadIdleRunner: async (id) => {
         await this.restartManagedRunner(id);
         if (this.#managedRunners.has(id) || this.#startingRunners.has(id))
           throw new Error("session-busy");
       },
     });
-    this.#retirementTimer = setInterval(() => void this.#retireIdleRunners(), 1000);
-    this.#retirementTimer.unref();
+    this.#retirementTimer = setInterval(() => void this.#retireIdleRunners(), 1000).unref();
   }
-
+  async #readUsageAccount(id: string, method: string, params: Record<string, unknown>) {
+    const executable = this.#codexReader();
+    if (!executable) throw new Error("codex-cli-unavailable");
+    const record = await this.#inactiveRecord(id);
+    const cwd = this.#managedCwd(record),
+      home = this.#assertManagedHome(record);
+    return this.#codex.request(executable, cwd, home, method, params);
+  }
   create(value: Record<string, unknown>) {
     return this.managedLifecycle(value);
   }
-
+  resumeDueUsageLimit = (id: string) => this.#usageLimits.resumeDueUsageLimit(id);
   settingsState(value: Record<string, unknown>) {
     return this.#managedSettingsState(sessionSettingsStateSchema.parse(value));
   }
-
   control(value: Record<string, unknown>, restrictNativePolicy = false) {
     return this.host.admitControl(value, (request, fingerprint) =>
       this.#codexControl(request, fingerprint, { restrictNativePolicy }),
     );
   }
-
   deferCodexSend(
     value: Record<string, unknown>,
     owner: DeferredCodexSendOwner,
@@ -2684,6 +2688,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     if (this.host.sessionIndex) this.host.sessionIndex.forget(indexed);
     else this.host.store.sessions.forget(indexed);
     for (const id of ids) {
+      this.#usageLimits.forget(id);
       this.#ownership.delete(id);
       this.#catalogObservations.delete(id);
     }
@@ -3907,11 +3912,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         fingerprint,
       );
     if (record?.archived) throw new Error("session-archived");
-    if (
-      record &&
-      (!request.experimentalEnabled || request.runtimeBootId !== this.host.runtimeBootId)
-    )
-      throw new Error("stale-or-disabled-control");
     const waiting = this.#ownerWait.read(request.sessionId);
     if (
       waiting &&
@@ -4073,6 +4073,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       const rejectInactive = (reason: string) => reject(reason, inactive.workspace_id);
       if (workerTurn) return rejectInactive("stale-or-disabled-control");
       const wait = () =>
+        !this.#usageLimits.isAutomaticContinue(request.sessionId, request.requestId) &&
         !ownerWaitDispatch &&
         request.operation === "send" &&
         (workerOwner || !desktopOwnerHandoff) &&
@@ -4540,6 +4541,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
 
       await runner.bridge.flush();
       const dispatchRunner = runner;
+      const changedAccount =
+        method === "thread/queue/add"
+          ? await this.#usageLimits.prepareQueueAdmission(request.sessionId, runner.session)
+          : undefined;
       // Read the live state synchronously at the write boundary; an awaited snapshot can
       // become stale before its caller resumes. Rejected writes must remain undispatched.
       const assertDispatchable = () => {
@@ -4618,7 +4623,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           throw new Error("stale-or-disabled-control");
       };
       const beforeDispatch = () => {
+        this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
         assertDispatchable();
+        if (method === "thread/queue/add")
+          this.#usageLimits.assertQueueAdmission(request.sessionId, changedAccount);
         workerRestart?.beforeDispatch();
         ownerWaitDispatch?.();
         dispatchManagedCommand(this.host.dataDir, request.requestId);
@@ -4803,6 +4811,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       if (request.operation === "archive") {
         runner.state.commitManagedMutation({ archived: true }, "archived");
         runner.persist(runner.state);
+        this.#usageLimits.forget(request.sessionId);
         await this.#closeManagedRunner(request.sessionId, runner);
       }
       if (["goal-set", "goal-pause", "goal-resume"].includes(request.operation)) {
@@ -4841,6 +4850,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         runtimeBootId: this.host.runtimeBootId,
       };
       finishManagedCommand(this.host.dataDir, request.requestId, result);
+      if (method === "thread/queue/add") this.#usageLimits.probeQueuedRunnerAccount(runner.session);
       return result;
     } catch (error) {
       if (quitResume && error instanceof CodexQuitQueueManual) {
@@ -5282,6 +5292,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           params,
           request.expectedRevision,
           () => {
+            this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
             dispatchManagedCommand(this.host.dataDir, request.requestId);
             dispatched = true;
           },
@@ -5968,6 +5979,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         captureRunner,
       );
       captureRunner(session);
+      this.#usageLimits.trackRunnerAccount(session);
       // The version check above may have tried a CLI whose `--version` it could not read;
       // the release the server reports settles it before the first turn.
       const served = codexServerVersion(session.userAgent);

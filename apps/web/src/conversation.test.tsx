@@ -888,6 +888,22 @@ describe("stale direct send", () => {
     expect(view.result.current.message).toBe("Next draft");
   });
 
+  it("keeps an accepted send visible while native history is delayed and after a revisit", async () => {
+    const { writes, perform, view } = await openIdleSession();
+    await act(async () => expect(await perform()).toBe(true));
+    const requestId = writes[0]!.requestId;
+    expect(view.result.current.pendingMessagePreviews).toEqual([
+      expect.objectContaining({ requestId, text: "First message after takeover" }),
+    ]);
+    await act(async () => view.result.current.choose("second"));
+    expect(view.result.current.pendingMessagePreviews).toBeUndefined();
+    await act(async () => view.result.current.choose("first"));
+    expect(view.result.current.pendingMessagePreviews).toEqual([
+      expect.objectContaining({ requestId }),
+    ]);
+    expect(writes).toHaveLength(1);
+  });
+
   it("keeps a refused message available without overwriting a newer draft", async () => {
     const { send, writes, perform, view } = await openIdleSession();
     const response = deferred<{ accepted: boolean }>();

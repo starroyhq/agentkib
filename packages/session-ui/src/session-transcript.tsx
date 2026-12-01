@@ -1,4 +1,8 @@
-import type { ConversationEvent, UserQuestionRequest } from "@agentkib/web-client";
+import type {
+  ConversationEvent,
+  ConversationSentAttachment,
+  UserQuestionRequest,
+} from "@agentkib/web-client";
 import { groupConversationEvents, turnFileActivity } from "@agentkib/conversation-state";
 import { ChevronRight, CircleAlert } from "lucide-react";
 import { Fragment, useId, useMemo, useState, type ComponentProps, type ReactNode } from "react";
@@ -198,7 +202,11 @@ function projectTranscript(
             candidate &&
             !usedMessages.has(candidate.id) &&
             candidate.role === message.role &&
-            candidate.turnId === message.turnId,
+            (candidate.turnId === message.turnId ||
+              (candidate.role === "user" &&
+                candidate.events.some(
+                  (event) => event.ephemeral && message.events.some((next) => next.id === event.id),
+                ))),
         ) ?? (status && !usedMessages.has(status.id) ? status : undefined);
     if (prior) usedMessages.add(prior.id);
     message.id = prior?.id ?? `message:${nextKey++}`;
@@ -384,17 +392,56 @@ function EventRow({
   );
 }
 
+const optimisticRasterTypes = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+function pendingFileMetadata(preview: PendingSend): ConversationSentAttachment[] | undefined {
+  return preview.attachmentFiles?.map((file, index) => {
+    const raster = optimisticRasterTypes.has(file.type) && file.size <= 8 * 1024 * 1024;
+    return {
+      name: file.name,
+      size: file.size,
+      mimeType: file.type,
+      kind: raster ? "image" : "file",
+      available: true,
+      ...(raster && { imageId: String(index) }),
+    };
+  });
+}
+
+function pendingImageLoader(preview: PendingSend): MessageImageLoader | undefined {
+  if (!preview.attachmentFiles?.length) return;
+  return Object.assign(
+    (id: string, signal: AbortSignal) => {
+      const file = preview.attachmentFiles?.[Number(id)];
+      if (!file || signal.aborted) return Promise.reject(new Error("pending image unavailable"));
+      return new Promise<{ mimeType: string; base64: string }>((resolve, reject) => {
+        const reader = new FileReader();
+        const abort = () => reader.abort();
+        reader.addEventListener("loadend", () => signal.removeEventListener("abort", abort), {
+          once: true,
+        });
+        reader.onerror = reader.onabort = () => reject(new Error("pending image unavailable"));
+        reader.onload = () =>
+          resolve({ mimeType: file.type, base64: String(reader.result).split(",")[1] });
+        signal.addEventListener("abort", abort, { once: true });
+        reader.readAsDataURL(file);
+      });
+    },
+    { cacheScope: `outgoing:${preview.requestId}` },
+  );
+}
+
 function MessageRows({
   events,
   beforeActions,
   receiptPhase,
-  recover,
+  pending,
   ...rowProps
 }: Omit<ComponentProps<typeof EventRow>, "event"> & {
   events: ConversationEvent[];
   beforeActions?: ReactNode;
   receiptPhase?: MessageReceiptPhase;
-  recover?: () => void;
+  pending?: PendingSend;
 }) {
   const isUser = events[0]?.kind === "user-message";
   const timestamp = [...events].reverse().find((event) => event.timestamp)?.timestamp;
@@ -402,12 +449,20 @@ function MessageRows({
     .map(messageBody)
     .filter((body) => body.trim())
     .join("\n\n");
+  const localImages = useMemo(() => pending && pendingImageLoader(pending), [pending]);
   return (
     <div
       className={`group/message relative flex min-w-0 max-w-full flex-col ${isUser ? "items-end" : "gap-1"}`}
     >
       {events.map((event) => (
-        <EventRow event={event} {...rowProps} key={event.id} />
+        <EventRow
+          event={event}
+          {...rowProps}
+          imageLoader={
+            event.ephemeral ? (localImages ?? rowProps.imageLoader) : rowProps.imageLoader
+          }
+          key={event.id}
+        />
       ))}
       {beforeActions}
       <MessageActions
@@ -418,7 +473,7 @@ function MessageRows({
         role={isUser ? "user" : "assistant"}
         align={isUser ? "end" : "start"}
         receiptPhase={isUser ? receiptPhase : undefined}
-        recover={isUser ? recover : undefined}
+        recover={isUser ? pending?.recover : undefined}
       />
     </div>
   );
@@ -441,7 +496,7 @@ function MessageBlock({
 }: {
   message: TranscriptMessage;
   messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
-  recoverPending?: PendingSend;
+  recoverPending?: readonly PendingSend[];
   labels: ReaderLabels;
   locale: string;
   imageLoader?: MessageImageLoader;
@@ -541,11 +596,9 @@ function MessageBlock({
                     key={group.events[0].id}
                     beforeActions={group === fileActivityReply ? fileActivity : undefined}
                     receiptPhase={messageReceiptPhases?.get(group.events[0].id)}
-                    recover={
-                      recoverPending?.requestId === group.events[0].id
-                        ? recoverPending?.recover
-                        : undefined
-                    }
+                    pending={recoverPending?.find(
+                      (preview) => preview.requestId === group.events[0].id,
+                    )}
                     labels={labels}
                     locale={locale}
                     imageLoader={imageLoader}
@@ -821,11 +874,15 @@ export function SessionTranscript({
       )
         continue;
       const id = preview.requestId ?? "session-pending:user";
+      const attachments = pendingFileMetadata(preview);
       projected.splice(index, 0, {
         id,
         kind: "user-message",
-        content: [preview.text, ...(preview.attachmentNames ?? [])].filter(Boolean).join("\n"),
-        attachment_count: 0,
+        content: [preview.text, ...(!attachments?.length ? (preview.attachmentNames ?? []) : [])]
+          .filter(Boolean)
+          .join("\n"),
+        attachment_count: attachments?.length ?? 0,
+        attachments,
         truncated: false,
         ephemeral: true,
       });
@@ -904,7 +961,10 @@ export function SessionTranscript({
           <MessageBlock
             message={message}
             messageReceiptPhases={messageReceiptPhases}
-            recoverPending={pendingMessage}
+            recoverPending={[
+              ...(pendingMessagePreviews ?? []),
+              ...(pendingMessage ? [pendingMessage] : []),
+            ]}
             labels={labels}
             locale={locale}
             imageLoader={imageLoader}

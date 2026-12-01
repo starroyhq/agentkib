@@ -1,4 +1,4 @@
-import { useCallback, useRef, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import {
   ApiError,
   isClaudeCommandRefusal,
@@ -11,6 +11,7 @@ import {
   sessionProviderDeclaration,
   type Access,
   type Approval,
+  type ConversationEvent,
   type ConversationEventPage,
   type ConversationSessionSummary,
   type ClaudeCommandRefusal,
@@ -54,6 +55,7 @@ export interface PendingSend {
   sending?: boolean;
   recover?: () => void;
   attachmentNames?: readonly string[];
+  attachmentFiles?: readonly File[];
 }
 export type PendingSendPreview = PendingSend & { requestId: string };
 
@@ -181,9 +183,53 @@ interface LastControlReceipt {
   observedActive: boolean;
 }
 
+type SendPreviewEntry = {
+  scope: string;
+  sessionId: string;
+  preview: PendingSendPreview;
+};
+
+/** A dispatch receipt is independent of the native transcript reaching the renderer. */
+export function useSendPreviews(sessionId: string, events?: readonly ConversationEvent[]) {
+  const [entries, setEntries] = useState<SendPreviewEntry[]>([]);
+  const [pendingSend, setPendingSend] = useState<PendingSend & { sessionId: string }>();
+  useEffect(() => {
+    if (!events?.length) return;
+    setEntries((current) => {
+      if (!current.some((entry) => entry.sessionId === sessionId)) return current;
+      const native = new Set(
+        events
+          .filter((event) => event.kind === "user-message" && !event.ephemeral)
+          .map(({ id }) => id),
+      );
+      const remaining = current.filter(
+        ({ sessionId: id, preview }) => id !== sessionId || !native.has(preview.requestId),
+      );
+      return remaining.length === current.length ? current : remaining;
+    });
+  }, [sessionId, events]);
+  const put = (scope: string, sessionId: string, preview: PendingSendPreview) =>
+    setEntries((current) => {
+      const index = current.findIndex((item) => item.preview.requestId === preview.requestId);
+      const entry = { scope, sessionId, preview };
+      if (index < 0) return [...current, entry];
+      return current.map((item, at) => (at === index ? entry : item));
+    });
+  const drop = (requestId: string) =>
+    setEntries((current) => current.filter((item) => item.preview.requestId !== requestId));
+  const read = (scope: string | undefined, sessionId: string) => {
+    if (!scope) return;
+    const previews = entries
+      .filter((entry) => entry.scope === scope && entry.sessionId === sessionId)
+      .map((entry) => entry.preview);
+    return previews.length ? previews : undefined;
+  };
+  return { put, drop, read, pendingSend, setPendingSend };
+}
+
 type ComposerSendDraft = {
   hasContext: boolean;
-  take: () => { restore: () => void; attachmentNames: string[] };
+  take: () => { restore: () => void; attachmentNames: string[]; attachmentFiles: File[] };
 };
 
 export function useSendDraftRegistration() {
@@ -242,6 +288,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   message: string;
   messageValue: RefObject<string>;
   sendDraftVersion: ReturnType<typeof useSendDraftRegistration>["sendDraftVersion"];
+  sendPreviews: Pick<ReturnType<typeof useSendPreviews>, "put" | "drop" | "read">;
   sessions: ConversationSessionSummary[];
   page?: ConversationEventPage;
   accessRef: RefObject<Access | undefined>;
@@ -270,10 +317,6 @@ interface SessionControlContext<Pending extends SessionControlPending> {
     entry: SessionControlPending & { interaction?: InteractionIdentity },
     status: "accepted",
   ) => void;
-  inputPreviews: (
-    entries: readonly Pending[],
-    scope: string | undefined,
-  ) => PendingSendPreview[] | undefined;
   keepOutcomeDraft: (
     sessionId: string,
     requestId: string,
@@ -319,6 +362,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
   message,
   messageValue,
   sendDraftVersion,
+  sendPreviews,
   sessions,
   page,
   accessRef,
@@ -341,7 +385,6 @@ export function createSessionControl<Pending extends SessionControlPending>({
   blocksOutcome,
   interactionOutcome,
   recordInteractionOutcome,
-  inputPreviews,
   keepOutcomeDraft,
   detachOutcomeDraft,
   settleResources,
@@ -516,10 +559,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
       preview && live.executionMode === "claude-managed" && command === undefined
         ? {
             ...preview,
-            precedingRequestIds: inputPreviews(
-              durablePending.current.filter((entry) => entry.sessionId === id),
-              scope,
-            )
+            precedingRequestIds: sendPreviews
+              .read(scope, id)
               ?.filter((earlier) => earlier.afterEventId === preview.afterEventId)
               .map((earlier) => earlier.requestId)
               .reverse(),
@@ -553,23 +594,23 @@ export function createSessionControl<Pending extends SessionControlPending>({
       context?.restore();
       setHistoryReferences(historyReferences);
       setDraftText(message || text);
+      sendPreviews.drop(requestId);
       setPendingSend(undefined);
       return true;
     };
     let keepRefusedPreview = false;
+    const previewForRequest = (sending: boolean) =>
+      identifiedPreview && {
+        ...identifiedPreview,
+        requestId,
+        sending,
+        attachmentNames: context?.attachmentNames,
+        attachmentFiles: context?.attachmentFiles,
+      };
     function showPendingSend() {
-      if (preview)
-        setPendingSend({
-          sessionId: id,
-          ...(identifiedPreview
-            ? {
-                ...identifiedPreview,
-                requestId,
-                sending: true,
-                attachmentNames: context?.attachmentNames,
-              }
-            : preview),
-        });
+      const projected = previewForRequest(true);
+      if (scope && projected) sendPreviews.put(scope, id, projected);
+      if (preview) setPendingSend({ sessionId: id, ...(projected ?? preview) });
     }
     showPendingSend();
     const attachmentIds = [...(extra?.attachmentIds ?? [])];
@@ -759,6 +800,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
           throw error;
         }
         activeReceipts.current.delete(requestId);
+        sendPreviews.drop(requestId);
         requestId = crypto.randomUUID();
         showPendingSend();
         return attempt(revision);
@@ -768,6 +810,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
           recordInteractionOutcome({ ...pending, requestId }, "accepted");
         finishPending();
       }
+      const acceptedPreview = previewForRequest(false);
+      if (scope && acceptedPreview) sendPreviews.put(scope, id, acceptedPreview);
       if (g !== generation.current) return;
       // An accepted queue entry owns no native turn yet. The current owner may run its own turns.
       receipt.current =
@@ -799,7 +843,13 @@ export function createSessionControl<Pending extends SessionControlPending>({
       return true;
     } catch (e) {
       activeReceipts.current.delete(requestId);
-      if (scope && e instanceof ApiError && e.controlOutcome === "not-dispatched") {
+      const refused = e instanceof ApiError && e.controlOutcome === "not-dispatched";
+      if (refused) sendPreviews.drop(requestId);
+      else {
+        const uncertainPreview = previewForRequest(false);
+        if (scope && uncertainPreview) sendPreviews.put(scope, id, uncertainPreview);
+      }
+      if (scope && refused) {
         try {
           finishPending();
         } catch {
@@ -815,15 +865,14 @@ export function createSessionControl<Pending extends SessionControlPending>({
           if (e instanceof ApiError && e.controlOutcome === "not-dispatched") {
             if (identifiedPreview && !restoreDraft()) {
               keepRefusedPreview = true;
-              setPendingSend({
-                ...identifiedPreview,
-                sessionId: id,
-                requestId,
-                attachmentNames: context?.attachmentNames,
+              const refusedPreview = {
+                ...previewForRequest(false)!,
                 recover: () => {
                   if (restoreDraft()) setNotice("notDispatched", undefined, "send");
                 },
-              });
+              };
+              if (scope) sendPreviews.put(scope, id, refusedPreview);
+              setPendingSend({ ...refusedPreview, sessionId: id });
             }
             setNotice(
               "notDispatched",

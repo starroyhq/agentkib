@@ -309,8 +309,12 @@ export function SessionReader({
       );
     }
   }
-  if (pendingMessage?.sending && pendingMessage.requestId)
-    messageReceiptPhases.set(pendingMessage.requestId, "sending");
+  for (const preview of [
+    ...(session.pendingMessagePreviews ?? []),
+    ...(pendingMessage ? [pendingMessage] : []),
+  ])
+    if (preview.sending && preview.requestId)
+      messageReceiptPhases.set(preview.requestId, "sending");
   return (
     <ArtifactWorkspace
       browser={

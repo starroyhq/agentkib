@@ -327,6 +327,37 @@ describe("conversation reading position", () => {
     }
   });
 
+  it.each([false, true])(
+    "hands off the exact preview with a native turn id and optional batched reply (%s)",
+    (withReply) => {
+      const sent = {
+        requestId: "submission",
+        text: "/init",
+        afterEventId: "tail",
+        attachmentNames: ["screenshot.png"],
+      };
+      state.pendingMessagePreviews = [sent];
+      const view = render(<SessionReader />);
+      const user = () => view.container.querySelector('[data-event-id="submission"]');
+      const original = user();
+      expect(original).toBeInTheDocument();
+      expect(original).toHaveTextContent("screenshot.png");
+      const native = {
+        ...message(sent.requestId, sent.text),
+        kind: "user-message" as const,
+        turn_id: "new-native-turn",
+      };
+      state.page = {
+        events: [...state.page!.events, native, ...(withReply ? [message("reply", "Ready")] : [])],
+        warnings: [],
+      };
+      view.rerender(<SessionReader />);
+      expect(view.container.querySelectorAll('[data-event-id="submission"]')).toHaveLength(1);
+      expect(user()).toBe(original);
+      expect(user()).toHaveTextContent("/init");
+    },
+  );
+
   it("keeps same-text submissions in send order and settles each receipt independently", () => {
     vi.useFakeTimers();
     try {

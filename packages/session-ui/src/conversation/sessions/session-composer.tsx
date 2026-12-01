@@ -585,6 +585,7 @@ export function SessionComposer({
           setResources([]);
           return {
             attachmentNames: uploads.map(({ name }) => name),
+            attachmentFiles: uploads.flatMap(({ file }) => (file ? [file] : [])),
             restore: () => {
               if (visit !== generation.current) return;
               restoreSubmitted();

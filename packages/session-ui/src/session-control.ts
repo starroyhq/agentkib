@@ -35,7 +35,17 @@ import type {
   InteractionOutcome,
 } from "./interaction-outcomes";
 import { DEVIN_TURN_REASONS } from "./devin-terminal";
-import { sameModelSendState, sessionStopCapabilityAllows } from "./agents/session-turn-controls";
+import { retryBusyRead } from "./session-read-retry";
+import {
+  sameModelSendState,
+  sessionControlAvailability,
+  sessionStopCapabilityAllows,
+} from "./agents/session-turn-controls";
+import {
+  matchingSendSettings,
+  settingsRevisionForSend,
+  type CommittedSettings,
+} from "./composer-model-draft";
 import { correlateSendPreviews } from "./send-preview-correlation";
 
 export interface OutcomeDraftItems {
@@ -403,7 +413,7 @@ export function useRefusedSends(client: WebClient, selected: string, access?: Ac
 
 interface SessionControlContext<Pending extends SessionControlPending> {
   client: WebClient;
-  modelRevision?: () => number | undefined;
+  committedModel: RefObject<CommittedSettings | undefined>;
   access?: Access;
   live?: Live;
   online: boolean;
@@ -419,6 +429,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   page?: ConversationEventPage;
   accessRef: RefObject<Access | undefined>;
   liveValue: RefObject<Live | undefined>;
+  controlReadyRef: RefObject<boolean>;
   historyReferencesValue: RefObject<ResolvedHistoryReference[]>;
   generation: RefObject<number>;
   selection: RefObject<string>;
@@ -478,7 +489,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
 
 export function createSessionControl<Pending extends SessionControlPending>({
   client,
-  modelRevision = () => undefined,
+  committedModel,
   access,
   live,
   online,
@@ -494,6 +505,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
   page,
   accessRef,
   liveValue,
+  controlReadyRef,
   historyReferencesValue,
   generation,
   selection,
@@ -808,14 +820,55 @@ export function createSessionControl<Pending extends SessionControlPending>({
           throw new ApiError(409, "session-state-unavailable", "not-dispatched");
         }
       }
-      const currentLive = extra?.draft ? liveValue.current : undefined;
-      if (
-        extra?.draft &&
-        (!currentLive ||
-          !sameModelSendState(live, currentLive) ||
-          capabilityAccessBinding(accessRef.current) !== accessBinding)
-      )
-        throw new ApiError(409, "session-state-unavailable", "not-dispatched");
+      let expectedRevision = live.revision;
+      if (kind === "send" && (live.executionMode === "claude-managed" || extra?.draft)) {
+        const admissionRefused = () =>
+          new ApiError(409, "session-state-unavailable", "not-dispatched");
+        // A transcript may show the completed reply before its host control frame arrives.
+        // Read Claude's authoritative state before its revision-gated dispatch.
+        const requiresRead = live.executionMode === "claude-managed";
+        const before = liveValue.current;
+        const signal = AbortSignal.timeout(4000);
+        const host = requiresRead
+          ? await retryBusyRead(() => client.live(id, signal), signal).catch(() => {
+              throw admissionRefused();
+            })
+          : before;
+        const streamed = liveValue.current;
+        if (
+          !host ||
+          !streamed ||
+          !sameModelSendState(live, host) ||
+          !sameModelSendState(live, streamed) ||
+          g !== generation.current ||
+          selection.current !== id ||
+          excludedIds.current.has(id) ||
+          capabilityAccessBinding(accessRef.current) !== accessBinding ||
+          accessRef.current?.historySearchScope !== access.historySearchScope
+        )
+          throw admissionRefused();
+        const latest = streamed.revision > host.revision ? streamed : host;
+        const { canSend } = sessionControlAvailability({
+          ready: controlReadyRef.current && streamReady.current && !refreshRequired.current,
+          access: accessRef.current,
+          live: latest,
+          capabilities,
+          selected: id,
+          provider: sessionProviderDeclaration(
+            catalogSessions.current.find((item) => item.id === id)?.agent,
+          ),
+          canWriteSend: !blocksOutcome(id, kind),
+          canWriteStop: false,
+        });
+        if (
+          !canSend ||
+          latest.revision < live.revision ||
+          !matchingSendSettings(live, latest, committedModel.current, g, !!extra?.draft)
+        )
+          throw admissionRefused();
+        expectedRevision =
+          settingsRevisionForSend(committedModel.current, latest, g) ?? latest.revision;
+      }
       if (durableReceipt) {
         try {
           if (!scope) throw new Error("missing_device_scope");
@@ -848,8 +901,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
         sessionId: id,
         requestId,
         bootId: access.bootId,
-        expectedRevision:
-          (kind === "send" ? modelRevision() : undefined) ?? currentLive?.revision ?? live.revision,
+        expectedRevision,
         ...(kind === "send"
           ? {
               text,

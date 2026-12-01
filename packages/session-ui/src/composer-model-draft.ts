@@ -520,18 +520,95 @@ export function verifySettingsReadback(
           Math.max(desktop ? 0 : expectedRevision, liveValue.current?.revision ?? 0)));
 }
 
-type CommittedSettings = { live: Live; revision: number; generation: number };
+export type CommittedSettings = {
+  live: Live;
+  revision: number;
+  generation: number;
+  fields?: Pick<SessionActionBody, "model" | "effort" | "serviceTierId">;
+};
 export function committedSettingsReceipt(
   committed: RefObject<CommittedSettings | undefined>,
   result: unknown,
-  expected: number,
-  live: Live,
-  generation: number,
+  written: CommittedSettings,
 ) {
   const ack = nextTurnSettingsAck(result);
-  if (!ack || ack.revision <= expected) return false;
-  committed.current = { live, revision: ack.revision, generation };
+  if (!ack || ack.revision <= written.revision) return false;
+  const fields = written.fields;
+  committed.current = {
+    ...written,
+    revision: ack.revision,
+    fields: {
+      ...(fields?.model !== undefined && {
+        model: ack.settings.model ?? ack.settings.modelId ?? fields.model,
+      }),
+      ...(fields?.effort !== undefined && { effort: ack.settings.effort ?? fields.effort }),
+      ...(fields?.serviceTierId !== undefined && { serviceTierId: fields.serviceTierId }),
+    },
+  };
   return true;
+}
+
+export function rememberModelSettingsRead(
+  committed: RefObject<CommittedSettings | undefined>,
+  written: CommittedSettings | undefined,
+  latest: Live | undefined,
+) {
+  if (written && latest && sameModelSendState(written.live, latest))
+    committed.current = { ...written, revision: latest.revision };
+}
+
+function projectedSendSettings(settings: SessionSettings | undefined) {
+  if (!settings?.available || settings.applicationStatus === "unknown") return;
+  const current = { ...settings.current, ...settings.selected };
+  // Staged Claude settings carry the original selector as model.
+  const selected = settings.selected as (SessionSettingValues & { model?: string }) | undefined;
+  return {
+    modelId: selected?.model ?? current.modelId,
+    effort: current.effort,
+    serviceTierId: current.serviceTierId,
+    permissionMode: current.permissionMode,
+    policyId: current.policyId,
+    mode: current.mode,
+  };
+}
+
+export function matchingSendSettings(
+  clicked: Live,
+  latest: Live,
+  receipt: CommittedSettings | undefined,
+  generation: number,
+  waitedForSettings: boolean,
+) {
+  if (
+    clicked.settings?.writeScope &&
+    latest.settings?.writeScope &&
+    clicked.settings.writeScope !== latest.settings.writeScope
+  )
+    return false;
+  const committed =
+    receipt?.generation === generation &&
+    sameModelSendState(clicked, receipt.live) &&
+    (waitedForSettings || clicked.revision <= receipt.revision)
+      ? receipt
+      : undefined;
+  // An older projection does not override a later next-turn acknowledgement.
+  if (committed && latest.revision < committed.revision) return true;
+  const before = projectedSendSettings(clicked.settings);
+  const after = projectedSendSettings(latest.settings);
+  if (!after) return true;
+  const fields = committed?.fields;
+  const expected = {
+    ...before,
+    ...(fields?.model !== undefined && { modelId: fields.model }),
+    ...(fields?.effort !== undefined && { effort: fields.effort ?? undefined }),
+    ...(fields?.serviceTierId !== undefined && {
+      serviceTierId: fields.serviceTierId ?? undefined,
+    }),
+  };
+  return (Object.keys(after) as (keyof typeof after)[]).every(
+    (key) =>
+      expected[key] === undefined || after[key] === undefined || expected[key] === after[key],
+  );
 }
 
 export async function writeDetachedModelDraft({

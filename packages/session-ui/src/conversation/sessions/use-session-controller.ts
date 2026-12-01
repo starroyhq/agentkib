@@ -1,6 +1,8 @@
 import {
   committedSettingsReceipt,
+  rememberModelSettingsRead,
   settingsRevisionForSend,
+  type CommittedSettings,
   settleModelDraftReceipt,
   trackModelDraftReceipt,
   verifySettingsReadback,
@@ -357,7 +359,7 @@ export function useSessionController<Words extends ControllerWords>(
   const entryNotice = useRef<{ sessionId: string; ignoredId?: string } | undefined>(undefined);
   const liveValue = useRef<Live | undefined>(undefined);
   const controlProjection = useRef<Live | undefined>(undefined);
-  const committedModel = useRef<{ live: Live; revision: number; generation: number }>(undefined);
+  const committedModel = useRef<CommittedSettings>(undefined);
   const setLive = useCallback(
     (value: SetStateAction<Live | undefined>, display?: Live, observationOnly = false) => {
       let next = typeof value === "function" ? value(liveValue.current) : value;
@@ -2458,14 +2460,15 @@ export function useSessionController<Words extends ControllerWords>(
             sessionControlRefusalReason(sessionAgent, ...outcome.reasons),
           );
         if (modelDraftWrite && outcome.status === "not-dispatched") throw outcome.error;
-        if (
-          modelDraftWrite &&
-          outcome.status === "accepted" &&
-          committedSettingsReceipt(committedModel, outcome.result, expectedRevision, live, g)
-        )
+        const written =
+          modelDraftWrite && outcome.status === "accepted"
+            ? { live, revision: expectedRevision, generation: g, fields }
+            : undefined;
+        if (written && committedSettingsReceipt(committedModel, outcome.result, written))
           return outcome.result;
         await readBack();
         if (!stillCurrent()) return;
+        rememberModelSettingsRead(committedModel, written, liveValue.current);
         if (!desktop) setCapabilitiesEpoch((value) => value + 1);
         return outcome.status === "accepted" ? outcome.result : undefined;
       } catch (error) {
@@ -2602,7 +2605,7 @@ export function useSessionController<Words extends ControllerWords>(
     settingsRevisionForSend(committedModel.current, liveValue.current, generation.current);
   const { sendDraftVersion, registerSendDraft } = useSendDraftRegistration();
   const control = createSessionControl({
-    modelRevision,
+    committedModel,
     client,
     access,
     live,
@@ -2619,6 +2622,7 @@ export function useSessionController<Words extends ControllerWords>(
     page,
     accessRef,
     liveValue,
+    controlReadyRef,
     historyReferencesValue,
     generation,
     selection,

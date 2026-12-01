@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Button as ButtonPrimitive } from "@base-ui/react/button";
 import { Popover } from "@base-ui/react/popover";
 import {
@@ -45,12 +45,15 @@ import {
   SessionComposerInput,
   slashCommandCopy,
   useNewSessionAdd,
+  useNewSessionComposerDraft,
   useSlashCommandMenu,
   offerNewSessionDraft,
+  pendingScope,
   type NewSessionOpenResult,
   readNewSessionTarget,
   rememberNewSessionTarget,
   type NewSessionDraft,
+  type NewSessionDraftStore,
 } from "@agentkib/session-ui";
 import { Button, buttonVariants } from "@agentkib/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@agentkib/ui/dialog";
@@ -68,6 +71,7 @@ import { sessionCopyForSurface, sessionReason } from "@/features/conversation/se
 import { composerLayoutCopy, DelayedSpinner } from "@agentkib/session-ui";
 import { sessionMessageFits, sessionMessageLimit } from "@agentkib/web-client";
 import type { Locale } from "@/features/conversation/i18n";
+import { webNewSessionDraft } from "./web-new-session-draft";
 import { failureOf, useNewSession } from "./use-new-session";
 
 const MAX_FILES = 10;
@@ -115,37 +119,48 @@ export function NewSessionComposer({
   );
   const copy = newSessionCopy(locale);
   const conversationCopy = sessionCopyForSurface(locale, "web");
-  const [target] = useState(readNewSessionTarget);
+  const store = webNewSessionDraft(client, access?.device?.id ?? "");
+  const { snapshot, setText, setFiles } = useNewSessionComposerDraft(store);
+  const target = snapshot.draft.target ?? readNewSessionTarget();
   const [agent, setAgent] = useState<ManagedAgent>(target.agent ?? DEFAULT_NEW_SESSION_AGENT);
   const [workspaceId, setWorkspaceId] = useState(target.workspaceId ?? "");
   const workspace =
     workspaces.find((item) => item.id === workspaceId) ??
     recentWorkspaces(workspaces, sessions, 1)[0] ??
     workspaces[0];
-  const [text, setText] = useState("");
-  const [files, setFiles] = useState<File[]>([]);
+  const { text, files } = snapshot.draft;
   const [planning, setPlanning] = useState(false);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [agentPreset, setAgentPreset] = useState<string>();
   const [sending, setSending] = useState(false);
   const [sessionNotListed, setSessionNotListed] = useState(false);
-  const draft = useRef<NewSessionDraft>({ text, files });
-  // Reconciliation can finish after options have refreshed; use the mode of the submitted request.
-  const sentWithPrompt = useRef(false);
+  type Submission = {
+    store: NewSessionDraftStore;
+    snapshot: typeof snapshot;
+    draft: NewSessionDraft;
+    promptAtCreate: boolean;
+    manualScope: string;
+  };
   // The composer stays busy until the new session opens.
-  const handOff = async (sessionId: string) => {
-    setSending(true);
-    const reclaimDraft = sentWithPrompt.current
+  const handOff = async (sessionId: string, submission: Submission, active: boolean) => {
+    const reclaimDraft = submission.promptAtCreate
       ? undefined
-      : offerNewSessionDraft(sessionId, draft.current);
+      : offerNewSessionDraft(
+          sessionId,
+          submission.draft,
+          Date.now(),
+          active ? undefined : submission.manualScope,
+        );
+    if (!active) {
+      submission.store.consume(submission.snapshot, submission.draft);
+      return;
+    }
+    setSending(true);
     try {
       const timedOut = (await onCreated(sessionId)) === "timed-out";
       setSessionNotListed(timedOut);
-      if (!timedOut || !reclaimDraft?.()) {
-        setText("");
-        setFiles([]);
-        add.clearDraftAdditions();
-      }
+      if (!timedOut || !reclaimDraft?.())
+        submission.store.consume(submission.snapshot, submission.draft);
     } finally {
       setSending(false);
     }
@@ -153,11 +168,6 @@ export function NewSessionComposer({
   const session = useNewSession({
     agent,
     workspaceId: workspace?.id,
-    // A create checked after its outcome was unknown opens the session it made, with this
-    // composer's draft, only while that draft is still here.
-    onReconciled: (sessionId, own) => {
-      if (own) void handOff(sessionId);
-    },
   });
   const options = session.options;
   const provider = newSessionProvider(agent, options);
@@ -185,6 +195,8 @@ export function NewSessionComposer({
     agent,
     workspaceId: workspace?.id,
     client,
+    draft: snapshot.draft,
+    store,
     resourceAuthority,
     resourcesAllowed,
     resourcesOffered,
@@ -194,14 +206,6 @@ export function NewSessionComposer({
     resourceReason: (code) => sessionReason(locale, code, "web").text,
   });
   const { resources, goal } = add;
-  useEffect(() => {
-    draft.current = {
-      text,
-      files,
-      ...(resources.length ? { resources } : {}),
-      ...(goal ? { goal } : {}),
-    };
-  }, [text, files, resources, goal]);
   const attachments =
     access?.device?.attachments === true &&
     (provider?.create.attachments ?? true) &&
@@ -285,7 +289,7 @@ export function NewSessionComposer({
   });
 
   async function send() {
-    if (!canSend || !workspace) return;
+    if (!canSend || !workspace || !access?.device?.id) return;
     setSending(true);
     setSessionNotListed(false);
     const fields = newSessionCreateFields(
@@ -305,10 +309,26 @@ export function NewSessionComposer({
       provider?.create,
     );
     rememberNewSessionTarget({ workspaceId: workspace.id, agent });
-    sentWithPrompt.current = promptAtCreate;
-    const sessionId = await session.create(promptAtCreate ? { ...fields, prompt: text } : fields);
-    if (sessionId) await handOff(sessionId);
-    else setSending(false);
+    const submission: Submission = {
+      store,
+      snapshot,
+      promptAtCreate,
+      manualScope: pendingScope(client.origin, access.device.id),
+      draft: {
+        text,
+        files,
+        ...(resources.length ? { resources } : {}),
+        ...(goal ? { goal } : {}),
+      },
+    };
+    try {
+      await session.create(
+        promptAtCreate ? { ...fields, prompt: text } : fields,
+        (sessionId, active) => handOff(sessionId, submission, active),
+      );
+    } finally {
+      setSending(false);
+    }
   }
 
   function addFiles(list: File[]) {
@@ -364,6 +384,7 @@ export function NewSessionComposer({
               sessionModel.reset();
               setAgentPreset(undefined);
             }
+            store.selectTarget({ agent, workspaceId: id });
             setWorkspaceId(id);
           }}
         />
@@ -387,6 +408,7 @@ export function NewSessionComposer({
                 onClick={() => {
                   if (item === agent) return;
                   setAgent(item);
+                  if (workspace) store.selectTarget({ agent: item, workspaceId: workspace.id });
                   sessionModel.reset();
                   permission.reset();
                   setPlanning(false);

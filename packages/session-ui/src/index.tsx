@@ -205,6 +205,7 @@ export {
 export { livePreviewCopy } from "./conversation/sessions/live-preview-copy";
 export {
   offerNewSessionDraft,
+  keepNewSessionDraftUnsent,
   takeNewSessionDraft,
   readNewSessionTarget,
   rememberNewSessionTarget,
@@ -615,6 +616,14 @@ export {
   useNewSessionAdd,
 } from "./new-session-add";
 
+export {
+  createNewSessionDraftStore,
+  useNewSessionComposerDraft,
+  trackNewSessionDraftReceipt,
+  takeNewSessionDraftReceipt,
+  type NewSessionComposerDraft,
+  type NewSessionDraftStore,
+} from "./new-session-composer-draft";
 export {
   parseGoalDraft,
   useNewSessionGoalDraft,

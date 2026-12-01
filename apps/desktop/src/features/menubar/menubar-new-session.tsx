@@ -13,6 +13,7 @@ import {
   readNewSessionTarget,
   rememberNewSessionTarget,
   useNewSessionPermission,
+  useNewSessionComposerDraft,
 } from "@agentkib/session-ui";
 import { cn } from "cn";
 import { Button } from "@agentkib/ui/button";
@@ -30,6 +31,7 @@ import type { WorkspaceSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { recentContinuationWorkspaces } from "@/features/home/home-continuations";
 import { sessionReason } from "@/features/sessions/conversation/session-copy";
+import { desktopNewSessionDraft } from "@/features/sessions/new-session/desktop-new-session-draft";
 import { failureOf, useNewSession } from "@/features/sessions/new-session/use-new-session";
 
 /** Workspaces the target menu lists, most recently active first. */
@@ -44,34 +46,34 @@ export function MenuBarNewSession({
   workspaces,
   notInstalled,
   onCreated,
+  onOpenComposer,
 }: {
   workspaces: WorkspaceSummary[];
   notInstalled: ReadonlySet<string>;
   onCreated: (sessionId: string, draft?: string) => void;
+  onOpenComposer: () => void;
 }) {
   const { locale, tr } = useI18n();
   const copy = newSessionCopy(locale);
-  const [target, setTarget] = useState(readNewSessionTarget);
+  const store = desktopNewSessionDraft;
+  const { snapshot, setText } = useNewSessionComposerDraft(store);
+  const target = snapshot.draft.target ?? readNewSessionTarget();
+  const { text, files, additions } = snapshot.draft;
+  const needsComposer = files.length > 0 || !!additions?.items.length || !!additions?.goal;
   const agent: ManagedAgent =
     target.agent && !notInstalled.has(target.agent) ? target.agent : "codex";
   const workspace =
     workspaces.find((item) => item.id === target.workspaceId) ??
     recentContinuationWorkspaces(workspaces, 1)[0];
-  const [text, setText] = useState("");
   // The Agent's options are read once the person starts here: the first Codex read starts an
   // app-server, which merely opening the menu bar should not do.
   const [engaged, setEngaged] = useState(false);
-  const submittedDraft = useRef<string>(undefined);
   const composing = useRef(false);
   const session = useNewSession({
     agent,
     workspaceId: workspace?.id,
     locale,
     readOptions: engaged,
-    // A create checked after its outcome was unknown opens the session it made.
-    onReconciled: (sessionId, own) => {
-      if (own) onCreated(sessionId, submittedDraft.current);
-    },
   });
   const options = session.optionsData;
   const permission = useNewSessionPermission(agent, options, locale, session.fullAccess);
@@ -97,6 +99,10 @@ export function MenuBarNewSession({
     !!text.trim();
 
   async function send() {
+    if (needsComposer) {
+      onOpenComposer();
+      return;
+    }
     if (!canSend || !workspace) return;
     const fresh = options ? undefined : await session.options.refetch();
     const read = options ?? (fresh?.isSuccess ? fresh.data : undefined);
@@ -119,12 +125,15 @@ export function MenuBarNewSession({
     )
       return;
     const draft = promptAtCreate ? undefined : value;
-    submittedDraft.current = draft;
     rememberNewSessionTarget({ workspaceId: workspace.id, agent });
-    const sessionId = await session.create(promptAtCreate ? { ...fields, prompt: value } : fields);
-    if (!sessionId) return;
-    setText("");
-    onCreated(sessionId, draft);
+    await session.create(
+      promptAtCreate ? { ...fields, prompt: value } : fields,
+      (sessionId, active) => {
+        if (!active && !promptAtCreate) return;
+        store.consume(snapshot);
+        if (active) onCreated(sessionId, draft);
+      },
+    );
   }
 
   const notice = !workspaces.length
@@ -217,9 +226,7 @@ export function MenuBarNewSession({
               <DropdownMenuLabel>{copy.workspace}</DropdownMenuLabel>
               <DropdownMenuRadioGroup
                 value={workspace.id}
-                onValueChange={(value) =>
-                  setTarget((current) => ({ ...current, workspaceId: String(value) }))
-                }
+                onValueChange={(value) => store.selectTarget({ agent, workspaceId: String(value) })}
               >
                 {recent.map((item) => (
                   <DropdownMenuRadioItem key={item.id} value={item.id}>
@@ -233,7 +240,7 @@ export function MenuBarNewSession({
                 value={agent}
                 onValueChange={(value) => {
                   permission.reset();
-                  setTarget((current) => ({ ...current, agent: value as ManagedAgent }));
+                  store.selectTarget({ agent: value as ManagedAgent, workspaceId: workspace.id });
                 }}
               >
                 {NEW_SESSION_AGENTS.map((item) => (

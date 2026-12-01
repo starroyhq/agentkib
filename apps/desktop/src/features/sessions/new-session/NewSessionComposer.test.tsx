@@ -13,6 +13,7 @@ import {
 } from "@agentkib/web-client";
 import {
   composerAddCopy,
+  createNewSessionDraftStore,
   composerGoalCopy,
   composerModelCopy,
   NEW_SESSION_AGENTS,
@@ -23,6 +24,8 @@ import {
 import { initializeI18n } from "@/core/i18n";
 import type { ConversationSessionSummary } from "@/core/types";
 import { composerLayoutCopy } from "@agentkib/session-ui";
+import { desktopNewSessionDraft } from "./desktop-new-session-draft";
+import { MenuBarNewSession } from "@/features/menubar/menubar-new-session";
 import { NewSessionComposer, type NewSessionComposerProps } from "./NewSessionComposer";
 import { useOpenWhenListed } from "./use-open-when-listed";
 
@@ -196,6 +199,12 @@ describe("NewSessionComposer", () => {
   beforeAll(() => initializeI18n("en-US"));
   beforeEach(() => {
     vi.resetAllMocks();
+    desktopNewSessionDraft.update(() => ({
+      text: "",
+      files: [],
+      additions: undefined,
+      target: undefined,
+    }));
     // BaseUI measures the slider before it exposes the thumb; jsdom has no layout.
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
       function (this: HTMLElement) {
@@ -460,6 +469,104 @@ describe("NewSessionComposer", () => {
     await act(refresh);
     expect(optionSlot(copy.model)).toHaveAttribute("aria-disabled", "true");
     expect(send()).toBeDisabled();
+  });
+
+  it("keeps the first message, attachment, resource and goal when moving from home to sessions", async () => {
+    doubles.client.managedOptions.mockResolvedValue({
+      ...options.codex,
+      provider: sessionProviderCapabilities("codex"),
+    });
+    doubles.client.newSessionResources.mockResolvedValue({
+      workspaceId: "north",
+      revision: 0,
+      resources: [{ id: "guide", kind: "file", name: "Guide.md", available: true }],
+    });
+    renderComposer();
+    const user = userEvent.setup();
+    await write("Continue on the sessions page");
+    const file = new File(["screenshot"], "screen.png", { type: "image/png" });
+    fireEvent.change(screen.getByLabelText("Add files", { selector: "input" }), {
+      target: { files: [file] },
+    });
+    await user.click(addContext());
+    await user.click(await screen.findByRole("button", { name: goalCopy.title }));
+    await user.type(screen.getByRole("textbox", { name: goalCopy.objective }), "Improve docs");
+    await user.click(screen.getByRole("button", { name: goalCopy.saveDraft }));
+    await user.click(addContext());
+    await user.click(await screen.findByRole("button", { name: addCopy.filesAndFolders }));
+    await user.click(await screen.findByRole("checkbox", { name: /Guide.md/ }));
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    expect(screen.getByText("Guide.md")).toBeVisible();
+
+    cleanup();
+    renderComposer({ placement: "page" });
+    expect(message()).toHaveValue("Continue on the sessions page");
+    expect(screen.getByRole("button", { name: "Remove screen.png" })).toBeVisible();
+    expect(screen.getByText("Guide.md")).toBeVisible();
+    expect(screen.getByRole("button", { name: goalCopy.title })).toHaveAttribute(
+      "title",
+      "Improve docs",
+    );
+  });
+
+  it("shares a live draft with a later window and preserves edits when an older submission completes", async () => {
+    const channelName = "new session draft " + crypto.randomUUID();
+    const mainChannel = new BroadcastChannel(channelName);
+    const menuChannel = new BroadcastChannel(channelName);
+    try {
+      const mainDraft = createNewSessionDraftStore(mainChannel);
+      mainDraft.update(() => ({ text: "Original draft" }));
+      const submitted = mainDraft.read();
+      const menuDraft = createNewSessionDraftStore(menuChannel);
+      await waitFor(() => expect(menuDraft.read().draft.text).toBe("Original draft"));
+
+      menuDraft.update(() => ({ text: "Edited in the other window" }));
+      await waitFor(() => expect(mainDraft.read().draft.text).toBe("Edited in the other window"));
+      mainDraft.consume(submitted);
+      expect(mainDraft.read().draft.text).toBe("Edited in the other window");
+    } finally {
+      mainChannel.close();
+      menuChannel.close();
+    }
+  });
+
+  it("uses the same draft in the menu bar and opens the full composer for attachments", async () => {
+    renderComposer();
+    await write("Continue in the menu bar");
+    fireEvent.change(screen.getByLabelText("Add files", { selector: "input" }), {
+      target: { files: [new File(["screenshot"], "screen.png", { type: "image/png" })] },
+    });
+
+    cleanup();
+    const openComposer = vi.fn();
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MenuBarNewSession
+          workspaces={workspaces.map((workspace) => ({
+            ...workspace,
+            path: `/demo/${workspace.name}`,
+            status: "healthy",
+            asset_count: 0,
+            warning_count: 0,
+            sources: [],
+          }))}
+          notInstalled={new Set()}
+          onCreated={vi.fn()}
+          onOpenComposer={openComposer}
+        />
+      </QueryClientProvider>,
+    );
+    const menuMessage = screen.getByRole("textbox", { name: "New session" });
+    expect(menuMessage).toHaveValue("Continue in the menu bar");
+    fireEvent.change(menuMessage, { target: { value: "Updated in the menu bar" } });
+    fireEvent.keyDown(menuMessage, { key: "Enter" });
+    expect(openComposer).toHaveBeenCalledOnce();
+    expect(doubles.client.managedAction).not.toHaveBeenCalled();
+
+    cleanup();
+    renderComposer();
+    expect(message()).toHaveValue("Updated in the menu bar");
+    expect(screen.getByRole("button", { name: "Remove screen.png" })).toBeVisible();
   });
 
   it("starts a Codex session with the chosen permission and hands it the first message", async () => {

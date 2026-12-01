@@ -17,6 +17,7 @@ import {
   composerModelCopy,
   newSessionCopy,
   planModeCopy,
+  pendingScope,
   takeNewSessionDraft,
 } from "@agentkib/session-ui";
 import { composerLayoutCopy } from "@agentkib/session-ui";
@@ -200,6 +201,53 @@ describe("Web NewSessionComposer", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+  });
+
+  it("keeps the first message and attachment when the new session dialog closes and reopens", async () => {
+    const { onCreated, view } = setup();
+    await write("Continue after closing");
+    fireEvent.change(screen.getByLabelText("Add files", { selector: "input" }), {
+      target: { files: [new File(["screenshot"], "screen.png", { type: "image/png" })] },
+    });
+    expect(screen.getByRole("button", { name: "Remove screen.png" })).toBeVisible();
+
+    view.rerender(<></>);
+    view.rerender(<NewSessionComposer onCreated={onCreated} />);
+    expect(message()).toHaveValue("Continue after closing");
+    expect(screen.getByRole("button", { name: "Remove screen.png" })).toBeVisible();
+  });
+
+  it("settles the original create after reopening without clearing a newer draft", async () => {
+    const { client, onCreated, view } = setup();
+    client.managedAction.mockRejectedValueOnce(new ApiError(504, "request_timeout"));
+    await write("Original draft");
+    fireEvent.click(send());
+    await screen.findByText("Result unconfirmed");
+    const requestId = String(client.managedAction.mock.calls[0]![1].requestId);
+
+    view.rerender(<></>);
+    client.receipt.mockResolvedValue({
+      found: true,
+      requestId,
+      operation: "create",
+      status: "accepted",
+      workspaceId: "atlas",
+      sessionId: "created-after-reopen",
+    } as Awaited<ReturnType<typeof client.receipt>>);
+    view.rerender(<NewSessionComposer onCreated={onCreated} />);
+    expect(message()).toHaveValue("Original draft");
+    fireEvent.change(message(), { target: { value: "Newer draft" } });
+    await waitFor(() => expect(send()).toBeEnabled());
+    expect(message()).toHaveValue("Newer draft");
+    expect(onCreated).not.toHaveBeenCalled();
+    expect(client.managedAction).toHaveBeenCalledOnce();
+    expect(takeNewSessionDraft("created-after-reopen")).toBeUndefined();
+    expect(
+      takeNewSessionDraft("created-after-reopen", Date.now(), pendingScope("", "browser")),
+    ).toMatchObject({
+      text: "Original draft",
+      send: false,
+    });
   });
 
   it("starts in the most recent workspace and hands the new session its first message", async () => {

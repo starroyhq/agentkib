@@ -11,13 +11,19 @@ import type { NewSessionAgent } from "../../new-session";
 const SEND_WINDOW_MS = 60_000;
 const drafts = new Map<string, { draft: NewSessionDraft; at: number; manual?: boolean }>();
 
-export function offerNewSessionDraft(sessionId: string, draft: NewSessionDraft, now = Date.now()) {
-  const offer = { draft, at: now };
-  drafts.set(sessionId, offer);
+export function offerNewSessionDraft(
+  sessionId: string,
+  draft: NewSessionDraft,
+  now = Date.now(),
+  manualScope?: string,
+) {
+  const key = manualScope ? JSON.stringify([manualScope, sessionId]) : sessionId;
+  const offer = { draft, at: now, manual: manualScope !== undefined };
+  drafts.set(key, offer);
   // If nobody took this offer, the creating composer can still keep the draft.
   return () => {
-    if (drafts.get(sessionId) !== offer) return false;
-    return drafts.delete(sessionId);
+    if (drafts.get(key) !== offer) return false;
+    return drafts.delete(key);
   };
 }
 
@@ -34,9 +40,12 @@ export function keepNewSessionDraftUnsent(sessionId: string) {
 export function takeNewSessionDraft(
   sessionId: string,
   now = Date.now(),
+  manualScope?: string,
 ): (NewSessionDraft & { send: boolean }) | undefined {
-  const offer = drafts.get(sessionId);
-  drafts.delete(sessionId);
+  const scoped = manualScope ? JSON.stringify([manualScope, sessionId]) : undefined;
+  const key = scoped && drafts.has(scoped) ? scoped : sessionId;
+  const offer = drafts.get(key);
+  drafts.delete(key);
   return offer && { ...offer.draft, send: !offer.manual && now - offer.at < SEND_WINDOW_MS };
 }
 

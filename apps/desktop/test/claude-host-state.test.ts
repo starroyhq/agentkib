@@ -1737,6 +1737,34 @@ describe("Claude scheduler pause recovery", () => {
     expect(recovered.work[0]!.requestId).not.toBe(work.requestId);
   });
 
+  it.each(["dispatched", "unknown"])(
+    "keeps a user message stopped after a %s attempt is confirmed not dispatched",
+    async (status) => {
+      const { directory, sessionId, store } = await fixture();
+      const work = queued();
+      store.update(sessionId, (state) => state.work.push(work));
+      originalReceipt(directory, sessionId, work);
+      dispatchManagedCommand(directory, work.requestId);
+      dispatch(store, sessionId);
+      if (status === "unknown")
+        expect(store.recoverScheduleDispatch(sessionId, identity(work))).toBe("unknown");
+      expect(store.read(sessionId).work[0]?.status).toBe(status);
+
+      store.stopUserSchedule(sessionId);
+      const restarted = new ClaudeHostStateStore(directory, randomUUID());
+      finishManagedCommand(directory, work.requestId, {
+        accepted: false,
+        controlOutcome: "not-dispatched",
+      });
+      expect(restarted.recoverScheduleDispatch(sessionId, identity(work))).toBe("not-dispatched");
+      expect(restarted.read(sessionId).work[0]).toMatchObject({ id: work.id, status: "pending" });
+      expect(restarted.next(sessionId)).toBeNull();
+
+      restarted.update(sessionId, (state) => resumeClaudeScheduleQueue(state));
+      expect(restarted.next(sessionId)).toMatchObject({ id: work.id, input: work.input });
+    },
+  );
+
   it.each([
     "bare",
     "delivered",

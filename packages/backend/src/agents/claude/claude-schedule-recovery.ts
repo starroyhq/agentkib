@@ -56,9 +56,7 @@ export function claudeUserScheduleStopped(state: ClaudeHostState): boolean {
 }
 
 function hasPendingUserQueue(state: ClaudeHostState): boolean {
-  return state.work.some(
-    ({ kind, status }) => kind === "queue" && (status === "pending" || status === "claimed"),
-  );
+  return state.work.some((item) => item.kind === "queue" && active(item));
 }
 
 export function normalizeClaudeScheduleStop(

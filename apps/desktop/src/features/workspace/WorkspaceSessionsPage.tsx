@@ -1,3 +1,4 @@
+import { WindowedSessionRows } from "@agentkib/session-ui";
 import { useI18n } from "@/core/useI18n";
 import {
   DelayedSpinner,
@@ -229,6 +230,7 @@ export function WorkspaceSessionsPage({
   const [resumedRequest, setResumedRequest] = useState<
     (SessionContinuationResume & { autoPrepare: boolean }) | undefined
   >();
+  const sessionListViewport = useRef<HTMLDivElement>(null);
   const consumedInitialSession = useRef<string | undefined>(undefined);
   const revealSession = useSessionViewStore((state) => state.revealSession);
 
@@ -750,90 +752,104 @@ export function WorkspaceSessionsPage({
             refreshing={refreshing}
             onRetry={catalog.refresh}
           />
-          <div role="list" className="min-h-0 flex-1 overflow-auto p-2">
-            {filtered.map((session) => {
-              const sourceLabel = sessionSourceLabel(session, indexedSessions, tr, formatDateTime);
-              return (
-                <Button
-                  variant="bare"
-                  size="content"
-                  key={session.id}
-                  role="listitem"
-                  title={sourceLabel || undefined}
-                  className={
-                    onOpenSession
-                      ? "session-directory-item mb-1 flex min-h-10 w-full items-center gap-2 rounded-lg px-3 py-2 text-left transition-colors hover:bg-sidebar-accent/70 [&>div]:shrink-0"
-                      : `group mb-1 grid min-h-[82px] w-full grid-cols-[36px_minmax(0,1fr)_16px] items-start gap-3 rounded-xl border px-3 py-3 text-left transition-colors duration-200 ${selected?.id === session.id ? "border-primary/20 bg-accent-soft ring-1 ring-primary/5" : "border-transparent hover:border-border/70 hover:bg-muted/60"}`
-                  }
-                  onClick={() => {
-                    if (onOpenSession) {
-                      prepareSessionNavigation(session);
-                      onOpenSession(session.id);
-                      return;
+          <div ref={sessionListViewport} role="list" className="min-h-0 flex-1 overflow-auto p-2">
+            <WindowedSessionRows
+              items={filtered}
+              rowKey={(session) => session.id}
+              estimate={onOpenSession ? 44 : 86}
+              viewport={sessionListViewport}
+              enabled={filtered.length > 96}
+              render={(session, index) => {
+                const sourceLabel = sessionSourceLabel(
+                  session,
+                  indexedSessions,
+                  tr,
+                  formatDateTime,
+                );
+                return (
+                  <Button
+                    variant="bare"
+                    size="content"
+                    key={session.id}
+                    role="listitem"
+                    aria-posinset={index + 1}
+                    aria-setsize={filtered.length}
+                    title={sourceLabel || undefined}
+                    className={
+                      onOpenSession
+                        ? "session-directory-item mb-1 flex min-h-10 w-full items-center gap-2 rounded-lg px-3 py-2 text-left transition-colors hover:bg-sidebar-accent/70 [&>div]:shrink-0"
+                        : `group mb-1 grid min-h-[82px] w-full grid-cols-[36px_minmax(0,1fr)_16px] items-start gap-3 rounded-xl border px-3 py-3 text-left transition-colors duration-200 ${selected?.id === session.id ? "border-primary/20 bg-accent-soft ring-1 ring-primary/5" : "border-transparent hover:border-border/70 hover:bg-muted/60"}`
                     }
-                    setHiddenSessionNotice(false);
-                    setSelectedId(session.id);
-                    setShowDetail(true);
-                  }}
-                >
-                  {onOpenSession ? (
-                    <SessionDirectoryEntry session={session} sessions={indexedSessions} />
-                  ) : (
-                    <>
-                      <AgentIcon agent={session.agent} />
-                      <span className="min-w-0">
-                        <span className="flex min-w-0 items-center gap-2">
-                          <strong className="truncate text-sm">
-                            {displaySessionTitle(session.title, tr)}
-                          </strong>
-                          {isInteractiveFork(session) && (
-                            <GitBranch
-                              size={12}
-                              aria-label={`${tr("conversations.forked")}: ${sourceLabel}`}
-                            />
-                          )}
-                          {session.availability === "metadata-only" && (
-                            <Badge
-                              variant="secondary"
-                              className="shrink-0 !rounded-full !px-1.5 !py-0 !text-[10px]"
-                            >
-                              {tr("conversations.metadataOnly")}
-                            </Badge>
-                          )}
+                    onClick={() => {
+                      if (onOpenSession) {
+                        prepareSessionNavigation(session);
+                        onOpenSession(session.id);
+                        return;
+                      }
+                      setHiddenSessionNotice(false);
+                      setSelectedId(session.id);
+                      setShowDetail(true);
+                    }}
+                  >
+                    {onOpenSession ? (
+                      <SessionDirectoryEntry session={session} sessions={indexedSessions} />
+                    ) : (
+                      <>
+                        <AgentIcon agent={session.agent} />
+                        <span className="min-w-0">
+                          <span className="flex min-w-0 items-center gap-2">
+                            <strong className="truncate text-sm">
+                              {displaySessionTitle(session.title, tr)}
+                            </strong>
+                            {isInteractiveFork(session) && (
+                              <GitBranch
+                                size={12}
+                                aria-label={`${tr("conversations.forked")}: ${sourceLabel}`}
+                              />
+                            )}
+                            {session.availability === "metadata-only" && (
+                              <Badge
+                                variant="secondary"
+                                className="shrink-0 !rounded-full !px-1.5 !py-0 !text-[10px]"
+                              >
+                                {tr("conversations.metadataOnly")}
+                              </Badge>
+                            )}
+                          </span>
+                          <small className="mt-1 block truncate text-xs text-muted-foreground">
+                            {session.updated_at
+                              ? formatRelativeTime(session.updated_at)
+                              : tr("conversations.unknownTime")}
+                            {session.message_count != null
+                              ? ` · ${tr("conversations.messageCount", { count: session.message_count })}`
+                              : ""}
+                          </small>
+                          <em className="mt-1.5 flex min-h-4 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground not-italic">
+                            {session.git_branch && (
+                              <span className="inline-flex min-w-0 max-w-full items-center gap-1 truncate">
+                                <GitBranch size={11} className="shrink-0" />
+                                {session.git_branch}
+                              </span>
+                            )}
+                            {session.archived && (
+                              <span className="inline-flex items-center gap-1">
+                                <Archive size={11} />
+                                {tr("conversations.archived")}
+                              </span>
+                            )}
+                            {session.sidechain && <span>{tr("conversations.sidechain")}</span>}
+                          </em>
                         </span>
-                        <small className="mt-1 block truncate text-xs text-muted-foreground">
-                          {session.updated_at
-                            ? formatRelativeTime(session.updated_at)
-                            : tr("conversations.unknownTime")}
-                          {session.message_count != null
-                            ? ` · ${tr("conversations.messageCount", { count: session.message_count })}`
-                            : ""}
-                        </small>
-                        <em className="mt-1.5 flex min-h-4 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground not-italic">
-                          {session.git_branch && (
-                            <span className="inline-flex min-w-0 max-w-full items-center gap-1 truncate">
-                              <GitBranch size={11} className="shrink-0" />
-                              {session.git_branch}
-                            </span>
-                          )}
-                          {session.archived && (
-                            <span className="inline-flex items-center gap-1">
-                              <Archive size={11} />
-                              {tr("conversations.archived")}
-                            </span>
-                          )}
-                          {session.sidechain && <span>{tr("conversations.sidechain")}</span>}
-                        </em>
-                      </span>
-                      <ChevronRight
-                        size={15}
-                        className={`mt-1 transition-transform duration-200 ${selected?.id === session.id ? "text-foreground" : "text-muted-foreground/60 group-hover:translate-x-0.5 group-hover:text-foreground"}`}
-                      />
-                    </>
-                  )}
-                </Button>
-              );
-            })}
+                        <ChevronRight
+                          size={15}
+                          className={`mt-1 transition-transform duration-200 ${selected?.id === session.id ? "text-foreground" : "text-muted-foreground/60 group-hover:translate-x-0.5 group-hover:text-foreground"}`}
+                        />
+                      </>
+                    )}
+                  </Button>
+                );
+              }}
+            />
             {!filtered.length && (
               <div className="grid min-h-[220px] place-content-center justify-items-center gap-3 p-6 text-center text-muted-foreground">
                 <span className="grid size-10 place-items-center rounded-xl bg-muted">

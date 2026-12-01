@@ -1,3 +1,4 @@
+import { WindowedSessionRows } from "./windowed-session-rows";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import {
   isRetryableReadStateUpdateError,
@@ -178,45 +179,60 @@ export function PendingReviewLane<
   locale,
   onSelect,
   context,
+  viewport,
 }: {
   sessions: readonly T[];
   locale: string;
   onSelect: (id: string) => void;
   context?: object | string | ((session: T) => object | string);
+  viewport?: import("react").RefObject<HTMLElement | null>;
 }) {
   const rows = pendingReviewSessions(sessions);
   const copy = readStateCopy(locale);
   if (!rows.length) return null;
+  const render = (row: T) => (
+    <button
+      type="button"
+      key={row.id}
+      data-windowed-session-button
+      className="flex min-h-11 w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
+      onClick={() => {
+        requestReadReview(
+          row.id,
+          row.readState!,
+          typeof context === "function" ? context(row) : context,
+        );
+        onSelect(row.id);
+      }}
+    >
+      <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-primary" />
+      <span className="min-w-0 flex-1 truncate">{row.title || copy.unread}</span>
+      <span className="shrink-0 text-xs text-muted-foreground">
+        {row.readState?.freshness === "stale"
+          ? copy.stale
+          : row.readState?.latestResult
+            ? copy[row.readState.latestResult.outcome]
+            : copy.manualUnread}
+      </span>
+    </button>
+  );
   return (
     <section aria-label={copy.pending} className="mx-3 mb-3 rounded-lg border border-border p-2">
       <h2 className="px-2 py-1 text-xs font-medium text-muted-foreground">
         {copy.pending} · {rows.length}
       </h2>
-      {rows.map((row) => (
-        <button
-          type="button"
-          key={row.id}
-          className="flex min-h-11 w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
-          onClick={() => {
-            requestReadReview(
-              row.id,
-              row.readState!,
-              typeof context === "function" ? context(row) : context,
-            );
-            onSelect(row.id);
-          }}
-        >
-          <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-primary" />
-          <span className="min-w-0 flex-1 truncate">{row.title || copy.unread}</span>
-          <span className="shrink-0 text-xs text-muted-foreground">
-            {row.readState?.freshness === "stale"
-              ? copy.stale
-              : row.readState?.latestResult
-                ? copy[row.readState.latestResult.outcome]
-                : copy.manualUnread}
-          </span>
-        </button>
-      ))}
+      {viewport ? (
+        <WindowedSessionRows
+          items={rows}
+          rowKey={(row) => row.id}
+          estimate={44}
+          viewport={viewport}
+          enabled={rows.length > 96}
+          render={render}
+        />
+      ) : (
+        rows.map(render)
+      )}
     </section>
   );
 }

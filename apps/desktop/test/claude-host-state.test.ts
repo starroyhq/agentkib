@@ -67,22 +67,24 @@ it.each([false, true])(
   },
 );
 
-it.each(["owner-opened-elsewhere", "authorization-revoked"])(
-  "reports a %s pause only while it holds pending work",
-  async (reason) => {
-    const { store, sessionId } = await fixture();
-    store.pause(sessionId, reason);
-    expect(claudeScheduleView(store.read(sessionId))).toMatchObject({
-      paused: false,
-      reason: null,
-    });
-    const work = queued();
-    store.update(sessionId, (state) => state.work.push(work));
-    const stalled = store.read(sessionId);
-    expect(claudeScheduleView(stalled)).toMatchObject({ paused: true, reason });
-    expect(projectClaudeQueue(stalled)).toMatchObject({ paused: true, reason });
-  },
-);
+it.each([
+  ["owner-opened-elsewhere", false],
+  ["turn-failed", false],
+  ["authorization-revoked", true],
+] as const)("shows a queued %s pause only if the user must act", async (reason, paused) => {
+  const { store, sessionId } = await fixture();
+  store.pause(sessionId, reason);
+  expect(claudeScheduleView(store.read(sessionId))).toMatchObject({
+    paused: false,
+    reason: null,
+  });
+  store.update(sessionId, (state) => state.work.push(queued()));
+  const stalled = store.read(sessionId);
+  expect(stalled).toMatchObject({ paused: true, reason });
+  const displayed = { paused, reason: paused ? reason : null };
+  expect(claudeScheduleView(stalled)).toMatchObject(displayed);
+  expect(projectClaudeQueue(stalled)).toMatchObject({ ...displayed, requiresResume: paused });
+});
 
 it("preserves a user queue pause across a terminal handback and adoption", async () => {
   const { store, sessionId } = await fixture();
@@ -1366,8 +1368,13 @@ describe("Claude scheduler pause recovery", () => {
       queueResumeRequired: true,
     });
 
+    expect(claudeScheduleView(store.read(sessionId))).toMatchObject({ paused: true });
     expect(store.recoverObservedPause(sessionId)).toBe(true);
     expect(store.next(sessionId)).toBeNull();
+    expect(claudeScheduleView(store.read(sessionId))).toMatchObject({
+      paused: true,
+      reason: "scheduled-input-unconfirmed",
+    });
     expect(store.read(sessionId)).toMatchObject({
       paused: true,
       reason: "scheduled-input-unconfirmed",

@@ -1351,7 +1351,7 @@ export class ClaudeManagedReadOwner {
       );
       receipt.finish(result);
       if (operation === "send") {
-        this.#hostState.recoverReleasedPause(id);
+        if (!current.released) this.#hostState.recoverReleasedPause(id);
         if (snapshot.status !== "idle")
           publishClaudeLive(this.#publishConversationEvent, id, () =>
             this.#streamLive(id, snapshot, current),

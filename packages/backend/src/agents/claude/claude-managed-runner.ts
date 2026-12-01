@@ -2303,7 +2303,12 @@ export class ClaudeManagedRunnerProcess {
   }
 
   canStageIdleSettings(): boolean {
-    return this.#canRetireInactive(true) && !this.state.durableJobs();
+    return (
+      this.#settingsAcknowledged &&
+      this.state.initialized &&
+      this.#canRetireInactive(true) &&
+      !this.state.durableJobs()
+    );
   }
 
   retireIfInactive(preservePendingWakes = false, revalidate?: () => void): Promise<boolean> | null {

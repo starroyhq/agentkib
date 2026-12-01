@@ -29,6 +29,7 @@ import {
 } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { ClaudeStartupDiscovery } from "../../../packages/backend/src/agents/claude/claude-startup-discovery";
 import * as claudeRunnerSpawn from "../../../packages/backend/src/agents/claude/claude-runner-spawn";
 import {
   ClaudeOwnershipCache,
@@ -110,7 +111,9 @@ let firstSteerTurn;
 const args = process.argv.slice(2);
 const autoHandover = JSON.parse(process.env.PARITY_AUTO_HANDOVER || 'null');
 const resumed = args.some(arg=>arg.startsWith('--resume='));
-const sessionCatalog = mode==='session-model-catalog' ? [
+const sessionCatalog = mode==='long-context-model' ? [
+ {value:'opus',resolvedModel:'claude-opus-5-5',displayName:'Opus',supportedEffortLevels:['max']},
+] : mode==='session-model-catalog' ? [
  {value:args.includes('--no-session-persistence')?'claude-fable-5-2':'fable',
   resolvedModel:'claude-fable-5-2',displayName:'Fable 5.2',supportedEffortLevels:['high','max']},
 ] : undefined;
@@ -136,7 +139,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   if(frame.request.subtype==='initialize' && process.env.PARITY_MODE==='model-alias')
    send({type:'system',subtype:'init',model:'fixture-actual-model',permissionMode:'plan'});
   if(frame.request.subtype==='initialize' && sessionCatalog)
-   send({type:'system',subtype:'init',model:'claude-fable-5-2',permissionMode:'plan'});
+   send({type:'system',subtype:'init',model:mode==='long-context-model'?'claude-opus-5-5[1m]':'claude-fable-5-2',permissionMode:'plan'});
   if(frame.request.subtype==='initialize' && process.env.PARITY_MODE==='startup-permission-mismatch')
    send({type:'system',subtype:'init',model:'fixture-model',permissionMode:'default'});
   if(frame.request.subtype==='initialize' && process.env.PARITY_MODE==='inherited-plan')
@@ -1663,15 +1666,15 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(f.frames()).toEqual(before);
     });
 
-    it("stages effort for the verified handover model despite an old settings receipt", async () => {
-      const f = fixture("2.1.332", 0, "inherited-plan");
+    it("preserves the inherited long-context model and stages an explicit choice despite an old settings receipt", async () => {
+      const f = fixture("2.1.333", 0, "long-context-model");
       const { sessionId } = await create(f.owner);
       await start(f.owner, sessionId);
       const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
       host.update(sessionId, (state) => {
         state.nativeHandoverModel = {
           generation: 1,
-          evidence: { turnId: randomUUID(), model: "fixture-model" },
+          evidence: { turnId: randomUUID(), model: "claude-opus-5-5" },
         };
       });
       const oldRequestId = randomUUID();
@@ -1684,13 +1687,27 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       const frames = f.frames();
 
       expect(await f.owner.settingsState(sessionId)).toMatchObject({
-        current: { model: "fixture-model" },
-        writable: { effort: { available: true } },
+        current: { model: "claude-opus-5-5" },
+        selected: { model: null },
+        writable: { effort: { available: false, reason: "native-model-unconfirmed" } },
       });
-      expect(await control(f.owner, sessionId, "settings", { effort: "high" })).toMatchObject({
+      await expect(
+        control(f.owner, sessionId, "settings", { effort: "max" }),
+      ).rejects.toMatchObject({
+        result: { controlOutcome: "not-dispatched", error: "native-model-unconfirmed" },
+      });
+      expect(f.frames()).toEqual(frames);
+      expect(host.read(sessionId).settings).toEqual({});
+
+      const staged = await control(f.owner, sessionId, "settings", {
+        model: "opus",
+        effort: "max",
+      });
+      expect(staged).toMatchObject({
         accepted: true,
         appliesTo: "next-turn",
-        settings: { model: "fixture-model", effort: "high" },
+        settings: { model: "opus", effort: "max" },
+        revision: (await f.owner.live(sessionId, true)).revision,
       });
       expect(f.frames()).toEqual(frames);
       expect(readControlReceipt(f.root, { requestId: oldRequestId, deviceId })).toMatchObject({
@@ -1701,9 +1718,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         .frames()
         .filter(({ args }) => args)
         .at(-1)!.args;
-      expect(launch).toEqual(
-        expect.arrayContaining(["--model", "fixture-model", "--effort", "high"]),
-      );
+      expect(launch).toEqual(expect.arrayContaining(["--model", "opus", "--effort", "max"]));
     });
 
     it.each(["retired", "restarted"])(
@@ -2394,6 +2409,34 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it("returns the native revision at commit when it advances during settings verification", async () => {
+      const f = fixture("2.1.333", 0, "stage-next-settings");
+      const { sessionId: id } = await create(f.owner, { model: "fixture-model" });
+      const send = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send");
+      expect(await control(f.owner, id, "send", { text: "Active turn" })).toMatchObject({
+        accepted: true,
+      });
+      const runner = send.mock.contexts[0] as ClaudeManagedRunnerProcess;
+      const before = await f.owner.live(id, true);
+      const revision = runner.snapshot().revision;
+      const discovery = vi
+        .spyOn(ClaudeStartupDiscovery.prototype, "read")
+        .mockImplementationOnce(async () => {
+          runner.state.frame({ type: "system", subtype: "status", status: null });
+          return { ...runner.optionsSnapshot, autoPermissionAvailable: true };
+        });
+      const receipt = await control(f.owner, id, "settings", { permissionMode: "auto" });
+      expect(discovery).toHaveBeenCalledOnce();
+      expect(runner.snapshot().revision).toBeGreaterThan(revision);
+      const after = await f.owner.live(id, true);
+      expect(after).toMatchObject({ status: "running", turnId: before.turnId });
+      expect(receipt).toMatchObject({
+        appliesTo: "next-turn",
+        revision: after.revision,
+        settings: { permissionMode: "auto" },
+      });
+    });
+
     it.skipIf(process.platform !== "darwin")(
       "keeps running settings unavailable when the worker can start its own turns",
       async () => {
@@ -2659,7 +2702,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 
       if (keepsReport) {
         await pausing;
-        await expect(resetting).resolves.toMatchObject({ accepted: true, completed: true });
+        const receipt = await resetting;
+        expect(receipt).toMatchObject({ accepted: true, completed: true });
+        expect(receipt).not.toHaveProperty("revision");
         const after = host.read(f.id);
         expect(after.settings.model).toBeUndefined();
         expect(
@@ -2763,10 +2808,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     it("still restores defaults when the request also names an unlisted model", async () => {
       const f = fixture();
       const created = await create(f.owner, { model: "fixture-model", effort: "high" });
-      await control(f.owner, created.sessionId, "settings", {
+      const reset = await control(f.owner, created.sessionId, "settings", {
         resetDefaults: true,
         model: "no-such-model",
       });
+      expect(reset).not.toHaveProperty("revision");
       expect(
         new ClaudeHostStateStore(f.root, f.owner.bootId).read(created.sessionId).settings,
       ).toEqual({});

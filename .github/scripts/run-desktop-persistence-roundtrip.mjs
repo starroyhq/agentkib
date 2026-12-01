@@ -16,6 +16,7 @@ import { verifyDesktopPersistenceInventory } from "./desktop-persistence-invento
 const model = "claude-haiku-5-5";
 const fixtureName = "Persistence terminal lead";
 const returnedTitle = "Persistence returned terminal";
+const restartLeadTitle = "Persistence restart lead";
 const declinedTitle = "Persistence declined terminal";
 const options = {
   desktopEnabled: false,
@@ -264,6 +265,12 @@ async function prepare(context) {
   await mkdir(path.join(workspace, ".git"), { recursive: true });
   const lead = await terminalTranscript(context.home, workspace, transcripts, fixtureName);
   const returned = await terminalTranscript(context.home, workspace, transcripts, returnedTitle);
+  const restartLead = await terminalTranscript(
+    context.home,
+    workspace,
+    transcripts,
+    restartLeadTitle,
+  );
   const declined = await terminalTranscript(context.home, workspace, transcripts, declinedTitle);
   const fake = await readFile(new URL("./desktop-persistence-claude.cjs", import.meta.url), "utf8");
   const fakePath = fixtureFile(context, "claude.cjs");
@@ -280,6 +287,7 @@ async function prepare(context) {
   return {
     ...lead,
     returned,
+    restartLead,
     declined,
     transcripts,
     bootIds: [],
@@ -288,7 +296,7 @@ async function prepare(context) {
   };
 }
 
-async function verifyReturnedTerminal(context, page, fixture, stage) {
+async function verifyReturnedTerminal(context, page, fixture, stage, onConnect) {
   const target = fixture.returned;
   if (stage === 0) {
     target.lead = await until(
@@ -324,7 +332,6 @@ async function verifyReturnedTerminal(context, page, fixture, stage) {
     );
   }
   const record = await json(path.join(context.data, "claude-managed", target.lead + ".json"));
-  assert.equal(record.released, true);
   const handoverSecond = Math.floor(Date.parse(record.terminalHandoverAt) / 1_000);
   await until(
     "foreground starts in a later clock second",
@@ -367,6 +374,7 @@ async function verifyReturnedTerminal(context, page, fixture, stage) {
     );
     const bridge = await terminalBridge(context, target, page);
     assert.equal((await live(page, target.lead)).execution?.owner, "terminal");
+    await onConnect?.();
     await bridge.close();
     return true;
   } finally {
@@ -374,6 +382,76 @@ async function verifyReturnedTerminal(context, page, fixture, stage) {
     child.kill();
     await stopped;
   }
+}
+
+async function primeRestartHandover(context, page, fixture) {
+  const target = fixture.returned;
+  const lead = fixture.restartLead;
+  lead.lead = (await desktop(page, "/catalog")).sessions.find(
+    ({ title }) => title === lead.title,
+  )?.id;
+  assert(lead.lead, "Restart project Agent is missing from the directory");
+  const project = await terminalBridge(context, lead, page);
+  await project.reports();
+  await verifyReturnedTerminal(context, page, fixture, 1, async () => {
+    const assigned = await local(page, lead.lead, "lead-assign-workers", {
+      workers: [target.lead],
+    });
+    target.lane = assigned.lead?.workers?.find(({ sessionId }) => sessionId === target.lead)?.name;
+    assert(target.lane, "Candidate could not assign the connected terminal Worker");
+    target.preRestartBoot = (await live(page, target.lead)).runtimeBootId;
+    assert(target.preRestartBoot);
+  });
+  await project.close();
+  assert(!(await local(page, target.lead, "bridge-status")).connected);
+  const record = await json(path.join(context.data, "claude-managed", target.lead + ".json"));
+  assert(record.released && record.terminalReturn === "terminal");
+  return { stage: "terminal-exit", disconnected: true };
+}
+
+async function adoptWorkerAfterRestart(context, page, fixture) {
+  const target = fixture.returned;
+  const before = await live(page, target.lead);
+  assert(before.runtimeBootId && before.runtimeBootId !== target.preRestartBoot);
+  assert.notEqual(before.execution?.owner, "agentkib");
+  assert(!(await local(page, target.lead, "bridge-status")).connected);
+  const opened = "/sessions?sessionId=" + encodeURIComponent(target.lead);
+  await page.evaluate((route) => {
+    location.hash = route;
+  }, opened);
+  await until("Worker adopted after open", context.signal, async () => {
+    const state = await live(page, target.lead);
+    return state.execution?.owner === "agentkib" && state.sendEnabled === true;
+  });
+  const bridge = await terminalBridge(context, fixture.restartLead, page);
+  await bridge.reports();
+  const marker = "roundtrip-recovered-terminal-worker";
+  const sent = await bridge.call("worker_send", {
+    worker: target.lane,
+    text: marker,
+    title: marker,
+  });
+  assert(sent.accepted, "Project Agent could not dispatch to the automatically adopted Worker");
+  await until("new backend finishes adopted Worker turn", context.signal, async () => {
+    const inputs = (await turnLog(trace(context))).filter(({ text }) => text.includes(marker));
+    assert(inputs.length <= 1, "Adopted Worker received duplicate native input");
+    if (inputs.length !== 1 || (await live(page, target.lead)).status !== "idle") return false;
+    const rows = await turnLog(target.leadTranscript);
+    assert.equal(
+      rows.filter((row) => row.type === "user" && String(row.message?.content).includes(marker))
+        .length,
+      1,
+    );
+    return true;
+  });
+  await bridge.close();
+  await page.evaluate(() => {
+    location.hash = "/";
+  });
+  await verifyReturnedTerminal(context, page, fixture, 1);
+  const record = await json(path.join(context.data, "claude-managed", target.lead + ".json"));
+  assert(record.released && record.terminalReturn === "terminal");
+  return { runtimeRestarted: true, automaticAdoption: true, nativeDispatches: 1 };
 }
 
 async function verifyDeclinedTerminal(context, page, fixture, stage) {
@@ -472,6 +550,10 @@ async function receive(context, fixture, bridge, names) {
   });
   for (const item of entries) {
     const name = names.find((name) => fixture.reports[name] === item.id);
+    assert.deepEqual(
+      ["A", "B", "C"].filter((name) => item.text.includes(marker(name))),
+      [name],
+    );
     assert.equal(fixture.deliveries[name] ?? 0, 0);
     fixture.deliveries[name] = 1;
     // The mock terminal writes the same native report ID that it acknowledges to the real broker.
@@ -540,6 +622,7 @@ async function sendManaged(context, page, id, stage) {
     ).length,
     1,
   );
+  return delivered.sessionId;
 }
 
 async function notificationState(page) {
@@ -736,7 +819,8 @@ async function verifyHeldState(context, page, fixture) {
 }
 
 async function drive(context, result) {
-  const { prepared: fixture, stage } = context;
+  const { prepared: fixture, stage: launch } = context;
+  const stage = launch > 1 ? launch - 1 : launch;
   const browser = await chromium.connectOverCDP(context.cdpUrl, { timeout: 7_000 });
   try {
     const page = browser
@@ -753,6 +837,12 @@ async function drive(context, result) {
       "notification-desktop-permission-requested",
     );
     await assert.rejects(lstat(authorizationMarker), { code: "ENOENT" });
+    if (launch === 1) {
+      const stats = { stage: "terminal-exit", version: runtime.app_version };
+      result.stages.push(stats);
+      stats.restartHandover = await primeRestartHandover(context, page, fixture);
+      return;
+    }
     if (stage === 0) {
       fixture.workspaceId = (
         await page.evaluate(
@@ -795,7 +885,12 @@ async function drive(context, result) {
       fixture.notification = next;
     }
     if (stage > 0) stats.heldState = await verifyHeldState(context, page, fixture);
-    stats.returnedTerminal = await verifyReturnedTerminal(context, page, fixture, stage);
+    if (stage === 1) {
+      stats.restartHandover = await adoptWorkerAfterRestart(context, page, fixture);
+      stats.returnedTerminal = true;
+    } else {
+      stats.returnedTerminal = await verifyReturnedTerminal(context, page, fixture, stage);
+    }
     stats.declinedTerminal = await verifyDeclinedTerminal(context, page, fixture, stage);
     const catalog = await desktop(page, "/catalog");
     assert(
@@ -811,15 +906,13 @@ async function drive(context, result) {
     );
     assert.equal(settings.selected.permissionMode, "plan");
     await page.evaluate(() => window.agentkibDesktop.home.interruptedQuitWork());
-    await sendManaged(context, page, fixture.ordinary, stage);
+    const ordinaryNativeId = await sendManaged(context, page, fixture.ordinary, stage);
+    fixture.ordinaryNativeId ??= ordinaryNativeId;
+    assert.equal(ordinaryNativeId, fixture.ordinaryNativeId);
     stats.managed = true;
     const bridge = await terminalBridge(context, fixture, page);
     if (stage === 0) await local(page, fixture.lead, "bridge-auto-connect", { enabled: false });
     assert.equal((await local(page, fixture.lead, "bridge-status")).autoConnect.enabled, false);
-    assert(
-      !(await bridge.reports()).some(({ id }) => id === fixture.reports.A) || stage === 1,
-      "A was offered again after the terminal acknowledged it",
-    );
     stats.connected = true;
     if (stage === 0) {
       const picked = await local(page, fixture.lead, "lead-assign-workers", {
@@ -840,6 +933,7 @@ async function drive(context, result) {
       );
     }
     if (stage === 1) await receive(context, fixture, bridge, ["A"]);
+    if (stage === 2) await receive(context, fixture, bridge, ["B"]);
     if (stage < 3) {
       const name = "ABC"[stage];
       // Report A must come from the old version. Stage 1 writes B and stage 2 writes C.
@@ -847,7 +941,7 @@ async function drive(context, result) {
       stats.reportPersisted = name;
     } else {
       try {
-        await receive(context, fixture, bridge, ["B", "C"]);
+        await receive(context, fixture, bridge, ["C"]);
       } finally {
         result.finalOffers = fixture.lastOffers;
       }
@@ -855,19 +949,35 @@ async function drive(context, result) {
       const rows = await turnLog(fixture.leadTranscript);
       const inputs = await turnLog(trace(context));
       for (const [name, reportId] of Object.entries(fixture.reports)) {
-        assert.equal(inputs.filter((entry) => entry.reportId === reportId).length, 1);
-        assert.equal(
-          rows.filter((entry) =>
-            String(entry.message?.content).includes("[AgentKib report ID: " + reportId + "]"),
-          ).length,
-          1,
+        const acknowledgements = inputs.filter((entry) => entry.reportId === reportId);
+        const native = rows.filter((entry) =>
+          String(entry.message?.content).includes("[AgentKib report ID: " + reportId + "]"),
         );
+        assert.equal(acknowledgements.length, 1);
+        assert.equal(native.length, 1);
+        for (const text of [acknowledgements[0].text, native[0].message.content])
+          assert.deepEqual(
+            ["A", "B", "C"].filter((key) => text.includes(marker(key))),
+            [name],
+          );
         assert.equal(
           inputs.filter((entry) => !entry.reportId && entry.text.includes(marker(name))).length,
           1,
         );
       }
+      const ordinary = await turnLog(
+        path.join(fixture.transcripts, fixture.ordinaryNativeId + ".jsonl"),
+      );
+      for (const phase of [0, 1, 2, 3]) {
+        const text = "roundtrip-probe-" + phase;
+        assert.equal(inputs.filter((entry) => entry.text === text).length, 1);
+        assert.equal(
+          ordinary.filter((row) => row.type === "user" && row.message?.content === text).length,
+          1,
+        );
+      }
       result.deliveries = fixture.deliveries;
+      result.ordinarySends = 4;
     }
   } finally {
     await browser.close();
@@ -887,7 +997,7 @@ assert.notEqual(
 const result = { passed: false, stages: [] };
 try {
   await withDesktopAcceptanceSequence({
-    executables: [previous, candidate, previous, candidate],
+    executables: [previous, candidate, candidate, previous, candidate],
     prepare,
     exercise: (context) => drive(context, result),
     afterStop: async (context) => {

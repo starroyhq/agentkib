@@ -4120,8 +4120,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         });
         const accepted = await action(worker, "queue-add", { text: "Keep this queued draft" });
         expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+        expect(await live(worker)).toMatchObject({ schedule: { paused: userPaused } });
         expect((await http(`/managed/queue?sessionId=${worker}`)).body).toMatchObject({
-          paused: true,
+          paused: userPaused,
+          requiresResume: userPaused,
           data: [
             ...(userPaused
               ? []

@@ -444,6 +444,7 @@ export class ClaudeManagedReadOwner {
   ) {
     this.#hostState = new ClaudeHostStateStore(dataDir, bootId, {
       quitContinuationPending: continuation.quitContinuationPending,
+      userDelegationPaused: continuation.userDelegationPaused,
     });
     this.#turnMeta = new ClaudeTurnMetaStore(dataDir);
     this.#publishConversationEvent = publishers?.publish;
@@ -2631,7 +2632,15 @@ export class ClaudeManagedReadOwner {
             : null;
         const live = await this.#live(record.id, true);
         const host = this.#hostState.read(record.id);
-        sessions.push(claudeScheduleListEntry(record, live, host, next));
+        sessions.push(
+          claudeScheduleListEntry(
+            record,
+            live,
+            host,
+            next,
+            this.continuation.userDelegationPaused?.(record.id),
+          ),
+        );
       } catch {
         /* Invalid or concurrently owned sessions are never scheduled. */
       }

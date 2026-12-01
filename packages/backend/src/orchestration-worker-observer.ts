@@ -31,9 +31,9 @@ export function workerObserver(
         ?.laneWaiting(sessionId, turnId, status)
         .catch(() => undefined);
     },
-    controlled: (sessionId, operation) => {
+    controlled: (sessionId, operation, beforeDispatch) => {
       try {
-        orchestration()?.laneControlled(sessionId, operation);
+        orchestration()?.laneControlled(sessionId, operation, beforeDispatch);
       } catch {
         // The person's control has its own result, independent of delegation.
       }

@@ -3491,6 +3491,23 @@ describe.skipIf(process.platform === "win32")(
     const leadPoll = (f: Awaited<ReturnType<typeof fixture>>, extra: object = {}) =>
       f.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true, ...extra });
 
+    it("offers retained terminal reports once the user resumes delegation", async () => {
+      const l = terminalLead();
+      let paused: string | null = "user-paused";
+      const f = await fixture(1000, { ...l.lead, paused: () => paused });
+      l.setLeading(true);
+      const id = randomUUID();
+      expect(f.bridge.queueReport(f.target.sessionId, "waiting", id)).toBe(false);
+      expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([]);
+      await f.reconnect();
+      expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([]);
+      paused = null;
+      expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([
+        { id, text: "waiting" },
+      ]);
+      expect((await leadPoll(f, { reportAckIds: [id] })).body.lead.reports).toEqual([]);
+    });
+
     it("offers only assigned-worker tools and refuses retired calls through the bridge", async () => {
       const lead = projectAgentFixture("indexed-session", "workspace");
       cleanups.push(lead.close);

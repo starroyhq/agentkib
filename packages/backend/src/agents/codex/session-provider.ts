@@ -378,6 +378,7 @@ type CodexSessionHost = {
   observeLane(notify: (observer: LaneObserver) => void): void;
   isShuttingDown(): boolean;
   isClosing(): boolean;
+  userDelegationPaused?(sessionId: string): boolean;
   assertOpen(): void;
   runOperation<T>(run: () => Promise<T>): Promise<T>;
   admitControl(value: Record<string, unknown>, execute: ApplyManagedControl): Promise<unknown>;
@@ -512,6 +513,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       dataDir: host.dataDir,
       runtimeBootId: host.runtimeBootId,
       isShuttingDown: () => host.isShuttingDown(),
+      userDelegationPaused: host.userDelegationPaused,
       readLive: (sessionId) => this.#managedLive(sessionId, true),
       controlSession: (value, restrictNativePolicy) =>
         host.controlSession(value, restrictNativePolicy),
@@ -549,6 +551,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
 
   create(value: Record<string, unknown>) {
     return this.managedLifecycle(value);
+  }
+
+  resumeDueUsageLimit(sessionId: string): void {
+    this.#usageLimits.resumeDueUsageLimit(sessionId);
   }
 
   settingsState(value: Record<string, unknown>) {

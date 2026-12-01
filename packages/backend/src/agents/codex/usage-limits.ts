@@ -31,6 +31,7 @@ type CodexUsageLimitDependencies = {
   dataDir: string;
   runtimeBootId: string;
   isShuttingDown(): boolean;
+  userDelegationPaused?(sessionId: string): boolean;
   readLive(sessionId: string): Promise<Record<string, unknown>>;
   controlSession(value: Record<string, unknown>, restrictNativePolicy: boolean): Promise<unknown>;
   publishLimit(sessionId: string, view: UsageLimitView | null): void;
@@ -68,6 +69,12 @@ export class CodexUsageLimits {
 
   stopTimers(): void {
     for (const entry of this.#limits.values()) clearTimeout(entry.timer);
+  }
+
+  resumeDueUsageLimit(sessionId: string): void {
+    const held = this.#limits.get(sessionId);
+    if (held && !held.continuing && held.limit.continueAt !== null)
+      this.#arm(sessionId, held.limit, { publish: false });
   }
 
   view(sessionId: string): UsageLimitView | null {
@@ -332,6 +339,7 @@ export class CodexUsageLimits {
   async #fireContinue(sessionId: string): Promise<void> {
     const held = this.#limits.get(sessionId);
     if (!held || this.dependencies.isShuttingDown()) return;
+    if (this.dependencies.userDelegationPaused?.(sessionId)) return;
     const next = this.#resumeSpacing.plan(held.limit, this.dependencies);
     if (next === "never") return;
     if (next !== "due") return this.#arm(sessionId, next);
@@ -343,6 +351,8 @@ export class CodexUsageLimits {
     );
     const live = await this.dependencies.readLive(sessionId).catch(() => null);
     if (this.#limits.get(sessionId)?.continuing !== requestId) return;
+    if (this.dependencies.userDelegationPaused?.(sessionId))
+      return this.#arm(sessionId, held.limit);
     if (!usageLimitAutoContinue(this.dependencies.dataDir))
       return this.#arm(sessionId, { ...held.limit, continueAt: null, manual: "off" });
     if (!live || live.status !== "idle") {

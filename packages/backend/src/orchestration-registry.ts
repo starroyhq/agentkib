@@ -167,6 +167,8 @@ export type Lead = {
   revision: number;
   paused: boolean;
   reason: string | null;
+  /** A person's next message resumes the pause created by Stop. */
+  resumeOnMessage?: true;
   scope: LeadScope;
   autoTurns: number;
   lanes: Lane[];
@@ -353,6 +355,19 @@ export class LeadRegistry {
 
   get(sessionId: string): Lead | null {
     return this.#transaction(sessionId, (lead) => ({ lead, value: lead && structuredClone(lead) }));
+  }
+
+  userDelegationPaused(sessionId: string): boolean {
+    return (
+      withManagedLedgerReader(this.dataDir, (db) => {
+        if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='orchestration_leads'").get())
+          return false;
+        const row = db
+          .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+          .get(sessionId) as { record: string } | undefined;
+        return row !== undefined && this.#readRecord(row.record).lead.reason === "user-paused";
+      }) === true
+    );
   }
 
   /** Every lead, with any restart migration projected without writing it back. */

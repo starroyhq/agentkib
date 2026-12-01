@@ -178,7 +178,7 @@ export interface WorkerObserver {
     replyText?: string | null,
   ): void;
   waiting(sessionId: string, turnId: string | null, status: string): void;
-  controlled(sessionId: string, operation: string): void;
+  controlled(sessionId: string, operation: string, beforeDispatch?: boolean): void;
   isWorker(sessionId: string): boolean;
 }
 
@@ -218,6 +218,7 @@ export type DeferredCodexSendResult =
  * The existing session controls and reads. Calls about a Worker go to its assigned provider.
  */
 export type LaneHost = {
+  resumeDueUsageLimit?(sessionId: string): void;
   antigravityAcpEnabled?: boolean;
   hostResources?(): Promise<HostResourceSummary>;
   /** `send`, `steer`, `queue-add`, `stop`, `approve` and `answer` on a lane's session. */
@@ -758,13 +759,19 @@ export class OrchestrationService {
     if (this.registry.get(sessionId)) await this.release(sessionId);
   }
 
-  pause(sessionId: string, reason = "user-paused"): Lead {
+  pause(sessionId: string, reason = "user-paused", resumeOnMessage = false): Lead {
     const paused = this.registry.update(sessionId, (lead) => {
       // Pausing again cannot restore the device's authorization.
       if (lead.reason === "authorization-changed") return structuredClone(lead);
+      if (lead.paused && lead.reason === "user-paused" && reason !== "authorization-changed") {
+        // A later Stop cannot turn the person's explicit pause into a message-resumable one.
+        if (resumeOnMessage || reason !== "user-paused") return structuredClone(lead);
+      }
       if (!lead.paused) addLeadRecord(lead, "pause", null, null, reason);
       lead.paused = true;
       lead.reason = reason;
+      if (reason === "user-paused" && resumeOnMessage) lead.resumeOnMessage = true;
+      else delete lead.resumeOnMessage;
       return structuredClone(lead);
     });
     if (reason !== "usage-limit") {
@@ -773,6 +780,10 @@ export class OrchestrationService {
       this.#endedUsageHolds.delete(sessionId);
     }
     return paused;
+  }
+
+  userDelegationPaused(sessionId: string): boolean {
+    return this.registry.userDelegationPaused(sessionId);
   }
 
   resume(
@@ -790,6 +801,7 @@ export class OrchestrationService {
       if (lead.reason === "usage-limit") this.#sortUsageReports(lead);
       lead.paused = false;
       lead.reason = null;
+      delete lead.resumeOnMessage;
       lead.autoTurns = 0;
       // Whoever resumes now answers for what the lead does.
       lead.deviceId = deviceId;
@@ -798,6 +810,7 @@ export class OrchestrationService {
     this.#leadUsageHolds.delete(sessionId);
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);
+    this.lanes.resumeDueUsageLimit?.(sessionId);
     this.#kickReports(sessionId, Date.now(), true, true);
     return this.registry.get(sessionId)!;
   }
@@ -884,21 +897,30 @@ export class OrchestrationService {
 
   #resumeOnMessage(sessionId: string): void {
     if (!this.#enabledLead(sessionId)) return;
+    let resumeAfterStop = false;
     const hold = this.#leadUsageHolds.get(sessionId);
     const dsh = hold
       ? hold.resumeWhen !== "native-reset"
       : this.lanes.session(sessionId)?.agent === "deepseek-harness";
     const waitForUsage = this.registry.update(sessionId, (lead) => {
       lead.autoTurns = 0;
-      if (!lead.paused || !RESUMED_BY_MESSAGE.has(lead.reason ?? "")) return false;
+      if (
+        !lead.paused ||
+        (!RESUMED_BY_MESSAGE.has(lead.reason ?? "") &&
+          !(lead.reason === "user-paused" && lead.resumeOnMessage))
+      )
+        return false;
       // Wait for the person's native send before using its next control revision.
       if (lead.reason === "usage-limit") return true;
+      resumeAfterStop = lead.resumeOnMessage === true;
       lead.paused = false;
       lead.reason = null;
+      delete lead.resumeOnMessage;
       addLeadRecord(lead, "resume", null, null, "user-message");
       queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry));
       return false;
     });
+    if (resumeAfterStop) this.lanes.resumeDueUsageLimit?.(sessionId);
     if (waitForUsage) {
       this.#leadUsageHolds.set(sessionId, {
         resumeWhen: dsh ? "native-ready" : "native-reset",
@@ -918,6 +940,7 @@ export class OrchestrationService {
     if (!this.#enabledLead(sessionId)) return false;
     if (!this.registry.get(sessionId)) return true;
     return this.registry.update(sessionId, (lead) => {
+      if (lead.reason === "user-paused") return false;
       if (
         lead.autoTurns + Number(this.#reservingReportTurn.has(sessionId)) <
         lead.scope.maxAutoTurns
@@ -1550,8 +1573,18 @@ export class OrchestrationService {
   }
 
   /** The person sent to or stopped a lane themselves; called for requests the service did not make. */
-  laneControlled(sessionId: string, operation: string): void {
+  laneControlled(sessionId: string, operation: string, beforeDispatch = false): void {
     if (!["send", "steer", "queue-add", "stop"].includes(operation)) return;
+    const lead = this.registry.get(sessionId);
+    if (lead && this.#enabledLead(sessionId)) {
+      if (operation === "stop") {
+        if (lead.reason === "user-paused" || lead.reason === "authorization-changed") return;
+        this.pause(sessionId, "user-paused", true);
+        this.delegationChanged();
+      } else this.userSpoke(sessionId);
+      return;
+    }
+    if (beforeDispatch) return;
     const owner = this.registry.leadOfLane(sessionId);
     if (!owner) return;
     if (operation === "send" || operation === "stop") this.#clearStall(owner.lane.id, null);
@@ -1806,7 +1839,8 @@ export class OrchestrationService {
       while (!this.#closed) {
         if (!this.#enabledLead(leadId)) return;
         const lead = this.registry.get(leadId);
-        if (!lead || lead.reason === "authorization-changed") return;
+        if (!lead || lead.reason === "authorization-changed" || lead.reason === "user-paused")
+          return;
         const canUseHeldReport = (current: Lead) =>
           !current.paused ||
           (current.reason === "usage-limit" && this.#readyUsageHolds.has(leadId));
@@ -1832,7 +1866,8 @@ export class OrchestrationService {
         const started = performance.now();
         const allowed = (current: Lead) =>
           report.quitLaneId
-            ? current.lanes.some(
+            ? current.reason !== "user-paused" &&
+              current.lanes.some(
                 (lane) => lane.id === report.quitLaneId && this.#inAssignedWorkspace(lane),
               )
             : canUseHeldReport(current) && this.#assignedReport(current, report);

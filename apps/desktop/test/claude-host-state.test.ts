@@ -151,6 +151,41 @@ function pendingReport(stepId: string, outcome: "continue" | "complete" | "block
 }
 
 describe("Claude scheduling candidates", () => {
+  it("keeps automatic reports and continuations pending, including a prepared dispatch", async () => {
+    const { directory, sessionId, store } = await fixture();
+    let paused = false;
+    const lead = new ClaudeHostStateStore(directory, store.bootId, {
+      userDelegationPaused: () => paused,
+    });
+    const report = queued({ kind: "report" });
+    lead.update(sessionId, (state) => state.work.push(report));
+    lead.claim(sessionId, report.id, report.deviceId);
+    paused = true;
+    expect(() => lead.dispatched(sessionId, report.id)).toThrow("schedule-paused");
+    lead.releaseClaim(sessionId, report.id);
+    expect(lead.next(sessionId)).toBeNull();
+    expect(() => lead.claim(sessionId, report.id, report.deviceId)).toThrow("schedule-paused");
+    expect(lead.read(sessionId).work).toMatchObject([{ status: "pending", id: report.id }]);
+
+    lead.complete(sessionId, randomUUID(), {
+      success: false,
+      usage: null,
+      deviceId: report.deviceId,
+      usageLimit: {
+        resetsAt: Date.now() + 60_000,
+        kind: "five-hour",
+        scope: null,
+        message: "Quota",
+      },
+    });
+    const due = lead.read(sessionId).usageLimit!.continueAt!;
+    expect(lead.continueAfterLimit(sessionId, "continue", due)).toBe("wait");
+    expect(lead.read(sessionId).usageLimit?.continueAt).toBe(due);
+    paused = false;
+    expect(lead.continueAfterLimit(sessionId, "continue", due)).toBe("continued");
+    expect(lead.next(sessionId)).toEqual(report);
+  });
+
   it("keeps live work, active goals and resumable pauses without reading unrelated records", async () => {
     const { directory, store } = await fixture();
     expect(store.scheduleCandidateIds()).toEqual([]);

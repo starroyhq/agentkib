@@ -9,6 +9,8 @@ export type ClaudeContinuationOptions = {
   /** Ownership checks still need to run after the backend's ordinary commands are stopped. */
   quitCommands?: () => Commands;
   quitContinuationPending?: (sessionId: string) => boolean;
+  /** Explicit user pause applies to scheduled work even outside an open conversation. */
+  userDelegationPaused?: (sessionId: string) => boolean;
   /** Whether the person lets managed sessions do background work; read when a worker starts. */
   backgroundTasks?: () => boolean;
   /**

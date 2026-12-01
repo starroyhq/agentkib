@@ -2682,7 +2682,7 @@ export class ClaudeBridge {
             );
           const now = Date.now();
           const offered =
-            connection.leadReportsPaused || handover
+            connection.leadReportsPaused || paused === "user-paused" || handover
               ? []
               : reportCandidates()
                   .filter(({ id }) => (nativeOffers?.get(id) ?? 0) <= now)

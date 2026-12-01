@@ -9,7 +9,6 @@ import {
   dispatchManagedCommand,
   finishManagedCommand,
   managedSessionHasUnknownCommands,
-  readManagedUsageLimit,
   replayManagedCommand,
   saveManagedUsageLimit,
 } from "../../managed-ledger";
@@ -40,10 +39,8 @@ import {
   AUTO_CONTINUE_TEXT,
   armUsageLimit,
   holdUsageLimit,
-  parseUsageLimit,
   usageLimitArmable,
   usageLimitAutoContinue,
-  usageLimitContinue,
   UsageLimitResumeSpacing,
   usageLimitTimerDelay,
   usageLimitView,
@@ -54,7 +51,12 @@ import { DevinRoleLogin } from "./devin-role-login";
 import { devinExecutable } from "./devin-executable";
 import { devinCreateSchema } from "./devin-session-create";
 import { devinSessionHome } from "./devin-sessions";
-import { devinLimitReset, readDevinUsage, type DevinUsageWindow } from "./devin-usage";
+import {
+  devinLimitReset,
+  readDevinUsage,
+  restoreDevinUsageLimit,
+  type DevinUsageWindow,
+} from "./devin-usage";
 import { DEVIN_DEFAULT_PERMISSION_MODE, DevinSessionSettings } from "./devin-session-settings";
 import { devinWorkerRestartEvidence, reconcileDevinWorkerRestart } from "./devin-worker-restart";
 import {
@@ -258,7 +260,6 @@ function devinSettingsChoice(
 }
 
 /** A usage limit's notice kept longer than this is not shown after a restart. */
-const KEPT_LIMIT_MS = 7 * 24 * 60 * 60_000;
 /** A read of Devin's `/usage`; `known` once it ended, whether it named any window. */
 type DevinUsageRead = { at: number; read: Promise<DevinUsageWindow[] | null>; known?: boolean };
 
@@ -295,6 +296,7 @@ type DevinSessionHost = {
   taskStarted?(sessionId: string, requestId: string, turnId?: string): void;
   laneWaiting?(sessionId: string, turnId: string): void;
   isShuttingDown(): boolean;
+  userDelegationPaused?(sessionId: string): boolean;
   serialQueueTarget(sessionId: string): SerialQueueTarget | undefined;
   admitControl(value: Record<string, unknown>, execute: ApplyManagedControl): Promise<unknown>;
   queue: NonNullable<DevinExecutor["queue"]>;
@@ -303,7 +305,7 @@ type DevinSessionHost = {
   readSettingsSessionId(value: Record<string, unknown>): string;
   settingsState(value: Record<string, unknown>): Promise<unknown>;
   controlSession(value: Record<string, unknown>): Promise<unknown>;
-  personControlled?(sessionId: string, operation: string): void;
+  personControlled?(sessionId: string, operation: string, beforeDispatch?: boolean): void;
   normalizeContextUsage(snapshot: { usage?: unknown; reason?: unknown }): ContextUsage;
 };
 
@@ -527,6 +529,8 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       case "settings-state":
         return this.host.settingsState(request);
       default: {
+        if (request.operation === "stop")
+          this.host.personControlled?.(request.sessionId, request.operation, true);
         const result = await this.host.controlSession(request);
         if (isObject(result) && result.accepted === true)
           this.host.personControlled?.(request.sessionId, request.operation);
@@ -770,22 +774,9 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   #showUsageLimit(sessionId: string, runner: DevinManagedRunner): void {
     let limit = this.#limits.get(sessionId)?.limit;
     if (!limit) {
-      let kept: ReturnType<typeof readManagedUsageLimit> = null;
-      try {
-        kept = readManagedUsageLimit(this.host.dataDir, sessionId);
-      } catch {
-        kept = null;
-      }
-      const parsed = kept ? parseUsageLimit(kept.limit, "devin") : null;
-      if (parsed && Date.now() - kept!.savedAt < KEPT_LIMIT_MS) {
-        // A continue an earlier run armed ended with it: the person continues, or arms it again.
-        limit =
-          usageLimitContinue(parsed, this.host.runtimeBootId) === "never" &&
-          parsed.continueAt !== null
-            ? { ...parsed, continueAt: null, manual: "restarted" }
-            : parsed;
-        this.#limits.set(sessionId, { limit });
-      }
+      limit =
+        restoreDevinUsageLimit(this.host.dataDir, sessionId, this.host.runtimeBootId) ?? undefined;
+      if (limit) this.#limits.set(sessionId, { limit });
     }
     if (limit) runner.showUsageLimit(usageLimitView(limit, this.host.runtimeBootId));
   }
@@ -794,9 +785,16 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
    * The continue armed after a Devin usage limit is due: AgentKib sends its continue in the name
    * of the device whose turn met the limit, as for Codex.
    */
+  resumeDueUsageLimit(sessionId: string): void {
+    const held = this.#limits.get(sessionId);
+    if (held && !held.continuing && held.limit.continueAt !== null)
+      this.#armUsageLimit(sessionId, held.limit, undefined, false);
+  }
+
   async #fireContinue(sessionId: string): Promise<void> {
     const held = this.#limits.get(sessionId);
     if (!held || this.host.isShuttingDown()) return;
+    if (this.host.userDelegationPaused?.(sessionId)) return;
     const next = this.#resumeSpacing.plan(held.limit, this.host);
     if (next === "never") return;
     if (next !== "due") return this.#armUsageLimit(sessionId, next);
@@ -809,6 +807,8 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     );
     const live = await this.live(sessionId).catch(() => null);
     if (this.#limits.get(sessionId)?.continuing !== requestId) return;
+    if (this.host.userDelegationPaused?.(sessionId))
+      return this.#armUsageLimit(sessionId, held.limit);
     if (!usageLimitAutoContinue(this.host.dataDir))
       return this.#armUsageLimit(sessionId, { ...held.limit, continueAt: null, manual: "off" });
     if (!live || live.status !== "idle" || live.sendEnabled !== true)

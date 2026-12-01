@@ -15,15 +15,17 @@ afterEach(async () => {
   for (const close of cleanup.splice(0)) await close();
 });
 
-async function fixture() {
+async function fixture(userDelegationPaused = () => false) {
   const dataDir = await mkdtemp(path.join(tmpdir(), "agentkib-codex-usage-limits-"));
   const publishLimit = vi.fn();
+  const controlSession = vi.fn(async () => ({ accepted: true }));
   const limits = new CodexUsageLimits({
     dataDir,
     runtimeBootId: "boot",
     isShuttingDown: () => false,
-    readLive: async () => ({}),
-    controlSession: async () => ({}),
+    userDelegationPaused,
+    readLive: async () => ({ status: "idle" }),
+    controlSession,
     publishLimit,
     limitEnded: () => undefined,
     home: () => dataDir,
@@ -31,6 +33,7 @@ async function fixture() {
     reloadIdleRunner: async () => undefined,
   });
   cleanup.push(async () => {
+    vi.useRealTimers();
     limits.stopTimers();
     await rm(dataDir, { recursive: true, force: true });
   });
@@ -70,10 +73,26 @@ async function fixture() {
       false,
     );
   const live = () => limits.projectLive("session", { executionMode: "codex-managed" });
-  return { limits, hit, publishLimit, userSend, live };
+  return { limits, hit, publishLimit, userSend, live, controlSession };
 }
 
 describe("Codex quota reads after a terminal usage-limit error", () => {
+  it("retains a due quota continuation until the user's delegation resumes", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    let paused = true;
+    const { limits, hit, controlSession } = await fixture(() => paused);
+    hit("first")(Math.ceil(Date.now() / 1000) + 1);
+    await setImmediate();
+    const due = limits.view("session")!.continueAt!;
+    await vi.advanceTimersByTimeAsync(due - Date.now() + 60_000);
+    expect(controlSession).not.toHaveBeenCalled();
+    expect(limits.view("session")?.continueAt).toBe(due);
+    paused = false;
+    limits.resumeDueUsageLimit("session");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(controlSession).toHaveBeenCalledTimes(1);
+  });
+
   it("holds the session before the account read supplies a reset time", async () => {
     const { limits, hit, live, publishLimit } = await fixture();
     const resolveQuota = hit("first");

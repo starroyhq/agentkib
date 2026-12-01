@@ -353,6 +353,7 @@ export function claudeScheduleListEntry(
   live: { revision?: unknown; ownershipReason?: unknown },
   host: ClaudeHostState,
   next: ClaudeHostWork | null,
+  delegationPaused = false,
 ) {
   return {
     sessionId: record.id,
@@ -365,6 +366,7 @@ export function claudeScheduleListEntry(
     reason: host.reason,
     // The scheduler asks the backend to continue when the usage limit clears.
     continueAt:
+      !delegationPaused &&
       host.paused &&
       host.reason === "usage-limit" &&
       usageLimitContinue(host.usageLimit, host.bootId) !== "never"

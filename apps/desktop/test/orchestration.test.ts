@@ -2583,7 +2583,7 @@ describe("Worker interruptions during app quit", () => {
   });
 
   it.each(["user-paused", "auto-turn-limit"])(
-    "delivers while %s, then resumes without repeating the report",
+    "honors the quit report delivery rules while %s and delivers once",
     async (reason) => {
       const { lanes } = host();
       const root = directory();
@@ -2600,6 +2600,11 @@ describe("Worker interruptions during app quit", () => {
         leadId: LEAD,
         laneId: assignment.lane.id,
       });
+      if (reason === "user-paused") {
+        await after.catchUp();
+        expect(deliver).not.toHaveBeenCalled();
+        after.resume(LEAD, DEVICE);
+      }
       await vi.waitFor(() =>
         expect(deliver).toHaveBeenCalledExactlyOnceWith(
           LEAD,
@@ -2610,8 +2615,8 @@ describe("Worker interruptions during app quit", () => {
         ),
       );
       expect(after.status(LEAD)).toMatchObject({
-        paused: true,
-        reason,
+        paused: reason !== "user-paused",
+        reason: reason === "user-paused" ? null : reason,
         pendingReports: [],
       });
       after.resume(LEAD, DEVICE);
@@ -2621,7 +2626,7 @@ describe("Worker interruptions during app quit", () => {
     },
   );
 
-  it("retains reports across restart at a provider limit, then delivers without lifting a manual pause", async () => {
+  it("retains quit reports across restart and quota recovery until the user resumes", async () => {
     const root = directory();
     const { lanes } = host();
     const before = service(lanes, root);
@@ -2661,13 +2666,17 @@ describe("Worker interruptions during app quit", () => {
       throw new LeadReportUsageLimit("usage-limit");
     });
     reopened.limitEnded(LEAD);
+    await reopened.catchUp();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(reopened.status(LEAD)).toMatchObject({ paused: true, reason: "user-paused" });
+    reopened.resume(LEAD, DEVICE);
     await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(1));
     reopened.limitEnded(LEAD);
     await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(2));
     expect(deliver.mock.calls[1]?.[2]).toContain("AgentKib has started a continuation");
     expect(reopened.status(LEAD)).toMatchObject({
-      paused: true,
-      reason: "user-paused",
+      paused: false,
+      reason: null,
       autoTurns: 1,
     });
   });
@@ -2764,6 +2773,54 @@ describe("Worker interruptions during app quit", () => {
 });
 
 describe("lead registry", () => {
+  it.each(["send", "steer", "queue-add"])(
+    "persists a stop pause and lifts it when the user uses %s",
+    async (operation) => {
+      const root = directory();
+      const { lanes } = host();
+      const before = service(lanes, root);
+      before.designate(OWNER);
+      await assignWorker(before);
+      const lane = before.registry.leadOfLane(WORKER)!.lane;
+      before.laneControlled(LEAD, "stop");
+      await before.close();
+
+      const deliver = vi.fn(() => false);
+      const after = service(lanes, root, "next-boot", deliver);
+      expect(after.status(LEAD)).toMatchObject({ paused: true, reason: "user-paused" });
+      expect(after.leadSelfTurn(LEAD)).toBe(false);
+      after.workerInterruptedByQuit(WORKER, "fixture-turn", "continued", {
+        leadId: LEAD,
+        laneId: lane.id,
+      });
+      await after.limitEnded(LEAD);
+      await after.catchUp();
+      expect(deliver).not.toHaveBeenCalled();
+
+      after.laneControlled(LEAD, operation);
+      await after.catchUp();
+      expect(after.status(LEAD)).toMatchObject({ paused: false });
+      expect(deliver).toHaveBeenCalledTimes(1);
+      await after.catchUp();
+      expect(deliver).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("keeps an explicit pause despite a later stop, and never pauses a lead when stopping a worker", async () => {
+    const { lanes } = host();
+    const orchestration = service(lanes);
+    orchestration.designate(OWNER);
+    await assignWorker(orchestration);
+    orchestration.laneControlled(WORKER, "stop");
+    expect(orchestration.status(LEAD)?.paused).toBe(false);
+    orchestration.pause(LEAD);
+    orchestration.laneControlled(LEAD, "stop");
+    orchestration.laneControlled(LEAD, "send");
+    expect(orchestration.status(LEAD)).toMatchObject({ paused: true, reason: "user-paused" });
+    orchestration.resume(LEAD, DEVICE);
+    expect(orchestration.status(LEAD)?.paused).toBe(false);
+  });
+
   it("keeps active delegation across processes after a restart", () => {
     const root = directory();
     const first = new LeadRegistry(root, "boot-1");

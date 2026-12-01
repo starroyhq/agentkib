@@ -952,6 +952,7 @@ export class TypeScriptBackend {
               this.#claudeBridge?.retainedUsage(sessionId, source, observation, readEarlier),
             // On unless the person turned it off; a worker reads it when it starts.
             backgroundTasks: () => readPreferences(dataDir).claude_background_tasks !== false,
+            userDelegationPaused: (id) => this.#orchestration?.userDelegationPaused(id) === true,
             leadTools: (sessionId) =>
               this.#orchestration?.leadTools(sessionId) ?? Promise.resolve(null),
             userSent: (sessionId) => {
@@ -2413,7 +2414,7 @@ export class TypeScriptBackend {
         await orchestration.release(sessionId);
         break;
       case "lead-pause":
-        orchestration.pause(sessionId);
+        orchestration.pause(sessionId, "user-paused", params.resumeOnMessage === true);
         break;
       case "lead-resume":
         orchestration.resume(sessionId, deviceId, authorizedLeadWorkspaces(params), workspaceId);
@@ -2580,9 +2581,14 @@ export class TypeScriptBackend {
   #codexControl(params: Record<string, unknown>, restrictCodexNativePolicy = false) {
     const sessionId = params.sessionId;
     const operation = String(params.operation);
+    const noteControl = (beforeDispatch?: boolean) => {
+      if (typeof sessionId === "string")
+        this.#workerObserver.controlled(sessionId, operation, beforeDispatch);
+    };
     if (typeof sessionId === "string") {
       const agent = this.#store?.sessions.get(sessionId)?.agent;
-      if (agent === "devin" || agent === "antigravity")
+      if (agent === "devin" || agent === "antigravity") {
+        if (operation === "stop") noteControl(true);
         return this.#withWebRead((owner) => owner.managedControl(params)).then((result) => {
           if (
             result &&
@@ -2590,29 +2596,16 @@ export class TypeScriptBackend {
             "accepted" in result &&
             result.accepted === true
           )
-            this.#workerObserver.controlled(sessionId, operation);
+            noteControl();
           return result;
         });
-    }
-    const noteControl = () => {
-      try {
-        if (typeof params.sessionId === "string") {
-          this.#orchestration?.laneControlled(params.sessionId, String(params.operation));
-          // The person wrote to a Codex Project Agent: its turns without them start over.
-          if (
-            ["send", "steer", "queue-add"].includes(String(params.operation)) &&
-            this.#orchestration?.status(params.sessionId)
-          )
-            this.#orchestration.userSpoke(params.sessionId);
-        }
-      } catch {
-        /* A lead's bookkeeping never blocks the person's control. */
       }
-    };
+    }
     if (!restrictCodexNativePolicy) {
       noteControl();
-      return this.#withWebRead((owner) => owner.managedControl(params));
+      return this.#withWebRead((owner) => owner.managedControl(params, restrictCodexNativePolicy));
     }
+    if (operation === "stop") noteControl(true);
     // A restricted device reaches lane bookkeeping only once its new control is admitted.
     return this.#withWebRead((owner) => owner.managedControl(params, true)).then((result) => {
       if (result && typeof result === "object" && "accepted" in result && result.accepted === true)
@@ -2666,6 +2659,7 @@ export class TypeScriptBackend {
     const claudeLimit = (sessionId: string) =>
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
+      resumeDueUsageLimit: (id) => this.#webRead?.resumeDueUsageLimit(id),
       antigravityAcpEnabled: antigravityAcpEnabled(this.environment),
       assignmentProjectKey: assignmentProjectLookup(
         store,
@@ -3457,9 +3451,10 @@ export class TypeScriptBackend {
         () => this.#catalogChanged("session-publish", false),
         this.#claudeSessionProvider,
         this.#dshSessionProvider,
-        (sessionId, operation) => this.#workerObserver.controlled(sessionId, operation),
+        this.#workerObserver.controlled,
         async (request) => this.#requestWebSession(request),
         {
+          userDelegationPaused: (id) => this.#orchestration?.userDelegationPaused(id) === true,
           checkDeferredCodexSend: (owner) =>
             this.#orchestration?.checkDeferredCodexSend(owner) ?? "revoked",
           deferredCodexSendResult: (owner, requestId, result) =>
@@ -3487,16 +3482,7 @@ export class TypeScriptBackend {
 
   /** The person's control keeps the existing lead and worker bookkeeping. */
   #noteDshControl(sessionId: string, operation: string) {
-    try {
-      this.#orchestration?.laneControlled(sessionId, operation);
-      if (
-        ["send", "steer", "queue-add"].includes(operation) &&
-        this.#orchestration?.status(sessionId)
-      )
-        this.#orchestration.userSpoke(sessionId);
-    } catch {
-      /* A lead's bookkeeping never blocks the person's control. */
-    }
+    this.#workerObserver.controlled(sessionId, operation);
   }
 
   #requestClaudeManaged(params: Record<string, unknown>) {

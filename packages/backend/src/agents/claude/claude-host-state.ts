@@ -61,6 +61,7 @@ import {
   unconfirmedQueuePause,
   type TaskStartObserver,
 } from "./claude-schedule-recovery";
+import { recoverGoalUsage } from "./claude-goal-usage";
 import { claudeTurnTokens } from "./claude-context-usage";
 import {
   acceptNativeHandoverModel,
@@ -398,30 +399,6 @@ function retireLegacyArchive(state: ClaudeHostState & { archived?: unknown }): b
   return true;
 }
 
-function recoverGoalUsage(state: ClaudeHostState): void {
-  const goal = state.goal;
-  if (!goal) return;
-  goal.missingUsageStepIds ??= [];
-  for (const work of state.work) {
-    if (
-      work.kind !== "goal" ||
-      (work.goalGeneration !== goal.generation && work.goalId !== goal.id)
-    )
-      continue;
-    work.goalId ??= goal.id;
-    const executed =
-      ["succeeded", "failed", "unknown"].includes(work.status) ||
-      (work.status === "cancelled" &&
-        (work.dispatchedAt !== undefined || work.goalGeneration === goal.generation));
-    if (!executed) continue;
-    const known = work.status !== "unknown" && claudeTurnTokens(work.usage) !== null;
-    // Legacy terminal usage was already included in tokensUsed. Unknown outcomes were not.
-    work.usageAccounted ??= known;
-    if (!work.usageAccounted && !goal.missingUsageStepIds.includes(work.id))
-      goal.missingUsageStepIds.push(work.id);
-  }
-  goal.usageIncomplete = goal.usageIncomplete === true || goal.missingUsageStepIds.length > 0;
-}
 const stable = (value: unknown): string => {
   if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
   if (value && typeof value === "object")
@@ -478,6 +455,7 @@ export class ClaudeHostStateStore {
     private readonly scheduling: {
       requireQueueConfirmation?: true;
       quitContinuationPending?: (sessionId: string) => boolean;
+      userDelegationPaused?: (sessionId: string) => boolean;
     } = {},
   ) {}
 
@@ -770,7 +748,7 @@ export class ClaudeHostStateStore {
       if (state.work.some(unsettledWork)) return null;
       const now = Date.now();
       const pending = (kind: ClaudeHostWork["kind"]) =>
-        claudeScheduleBlocksWork(state, kind, now)
+        this.#automaticWorkPaused(sessionId, kind) || claudeScheduleBlocksWork(state, kind, now)
           ? undefined
           : state.work.find(
               (work) =>
@@ -779,7 +757,12 @@ export class ClaudeHostStateStore {
       // The person's queue takes priority over reports, continues and goal steps.
       let item = pending("queue") ?? pending("report") ?? pending("continue");
       const goal = state.goal;
-      if (!item && goal?.status === "active" && !claudeScheduleBlocksWork(state, "goal", now)) {
+      if (
+        !item &&
+        goal?.status === "active" &&
+        !this.#automaticWorkPaused(sessionId, "goal") &&
+        !claudeScheduleBlocksWork(state, "goal", now)
+      ) {
         if (goal.tokenBudget !== null && goal.usageIncomplete) {
           goal.status = "paused";
           goal.reason = "usage-unavailable";
@@ -976,7 +959,11 @@ export class ClaudeHostStateStore {
       const item = state.work.find((work) => work.id === itemId);
       if (!item || item.status !== "pending" || item.deviceId !== deviceId)
         throw new Error("stale-schedule-item");
-      if (item.requiresUpgradeResume || claudeScheduleBlocksWork(state, item.kind))
+      if (
+        item.requiresUpgradeResume ||
+        this.#automaticWorkPaused(sessionId, item.kind) ||
+        claudeScheduleBlocksWork(state, item.kind)
+      )
         throw new Error("schedule-paused");
       if (
         item.kind === "goal" &&
@@ -1002,6 +989,7 @@ export class ClaudeHostStateStore {
         !item ||
         item.status !== "claimed" ||
         item.requiresUpgradeResume ||
+        this.#automaticWorkPaused(sessionId, item.kind) ||
         claudeScheduleBlocksWork(state, item.kind)
       )
         throw new Error("schedule-paused");
@@ -1220,6 +1208,7 @@ export class ClaudeHostStateStore {
     text: string,
     now = Date.now(),
   ): "continued" | "off" | "wait" | "never" {
+    if (this.#automaticWorkPaused(sessionId, "continue")) return "wait";
     return this.#transaction(sessionId, (state) => {
       const limit = state.usageLimit;
       if (!limit) return "never";
@@ -1276,6 +1265,10 @@ export class ClaudeHostStateStore {
       state.revision++;
       return "continued";
     });
+  }
+
+  #automaticWorkPaused(sessionId: string, kind: ClaudeHostWork["kind"]): boolean {
+    return kind !== "queue" && this.scheduling.userDelegationPaused?.(sessionId) === true;
   }
 
   /**

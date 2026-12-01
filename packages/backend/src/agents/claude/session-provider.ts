@@ -70,7 +70,11 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
     private readonly managed: ClaudeManagedReadOwner,
     private readonly bridge: ClaudeBridge,
     deleted: (value: Record<string, unknown>, result: Promise<unknown>) => Promise<unknown>,
-    private readonly personControlled: (sessionId: string, operation: string) => void,
+    private readonly personControlled: (
+      sessionId: string,
+      operation: string,
+      beforeDispatch?: boolean,
+    ) => void,
     private readonly leadDevice: (sessionId: string) => string | undefined = () => undefined,
   ) {
     for (const operation of new Set([
@@ -281,6 +285,8 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
     }
     if (!personOperations.has(operation)) return request;
     return async (value) => {
+      if (operation === "stop" && typeof value.sessionId === "string")
+        this.personControlled(value.sessionId, operation, true);
       const result = await request(value);
       if (
         typeof value.sessionId === "string" &&

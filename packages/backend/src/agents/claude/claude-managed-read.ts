@@ -185,7 +185,7 @@ import { userHome } from "../../mcp-config-read";
 import {
   assertClaudeControlRevision,
   claudeNativeControlFingerprint,
-  claudeSendAdmission,
+  ClaudeSendAdmissions,
 } from "./claude-send-admission";
 import {
   CLAUDE_BACKGROUND_TASKS_MINIMUM,
@@ -382,6 +382,7 @@ type ClaudeManagedOperationScope = {
 
 /** Manages Claude session ownership, CLI runners, and read-side state. */
 export class ClaudeManagedReadOwner {
+  #sendAdmissions = new ClaudeSendAdmissions();
   /** The installation managed sessions run; `value` is its version line when it qualifies. */
   #installation = new ClaudeInstallationObserver();
   #startupDiscovery = new ClaudeStartupDiscovery();
@@ -1217,6 +1218,7 @@ export class ClaudeManagedReadOwner {
       }
       return claimed;
     }
+    if (operation === "send") this.#sendAdmissions.claimed(id, requestId);
     if (prepareAdoption) {
       prepareAdoption();
       this.#catalogChanged?.();
@@ -5235,7 +5237,8 @@ export class ClaudeManagedReadOwner {
     live.schedule = claudeScheduleView(host, record.released);
     live.usageLimit = usageLimitView(host.usageLimit, this.bootId);
     live.queueAppendScope = this.#ownershipCache.queueScope(id, record, live);
-    if (controls && !unconfirmed) live.sendAdmission = claudeSendAdmission(live, record, host);
+    if (controls && !unconfirmed)
+      live.sendAdmission = this.#sendAdmissions.proof(live, record, host);
     if (record.released) this.#lastPermission.delete(id);
     const settingsUnknown =
       record.terminalHandover &&

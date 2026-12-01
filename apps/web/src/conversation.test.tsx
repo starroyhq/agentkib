@@ -863,9 +863,10 @@ describe("stale direct send", () => {
       expect(view.result.current.capabilities?.features.send?.available).toBe(true);
     });
     act(() => view.result.current.setMessage("First message after takeover"));
-    const perform = () =>
+    const perform = (attachmentIds = ["staged-screenshot"], stillCurrentDraft?: () => boolean) =>
       view.result.current.control("send", undefined, undefined, undefined, undefined, {
-        attachmentIds: ["staged-screenshot"],
+        attachmentIds,
+        stillCurrentDraft,
       });
     return { client, host, sessions, view, live, nativeLive, writes, send, perform };
   }
@@ -980,7 +981,7 @@ describe("stale direct send", () => {
       const { live, nativeLive, send, perform, writes, view } = await openIdleSession();
       const next = { ...(await nativeLive("first")), revision: 2 };
       const held = deferred<Live>();
-      const unregisterDraft = view.result.current.registerSendDraft();
+      let originalDraft = true;
       send.mockImplementationOnce(async () => {
         live.mockImplementation((id) => (id === "first" ? held.promise : nativeLive(id)));
         throw new ApiError(409, "stale_state", "not-dispatched");
@@ -988,14 +989,11 @@ describe("stale direct send", () => {
       live.mockClear();
       let sending: ReturnType<typeof perform>;
       act(() => {
-        sending = perform();
+        sending = perform(undefined, () => originalDraft);
       });
       await waitFor(() => expect(live).toHaveBeenCalledWith("first"));
       if (change === "text") act(() => view.result.current.setMessage("New draft"));
-      if (change === "attachment") {
-        unregisterDraft();
-        view.result.current.registerSendDraft();
-      }
+      if (change === "attachment") originalDraft = false;
       if (change === "session") await act(async () => view.result.current.choose("second"));
       await act(async () => {
         held.resolve(next);

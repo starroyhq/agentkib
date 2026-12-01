@@ -1,4 +1,4 @@
-import { useCallback, useRef, type RefObject } from "react";
+import type { RefObject } from "react";
 import {
   ApiError,
   isClaudeCommandRefusal,
@@ -318,7 +318,6 @@ export function createSessionControl<Pending extends SessionControlPending>({
   capabilities,
   message,
   messageValue,
-  sendDraftVersion,
   sessions,
   page,
   accessRef,
@@ -370,6 +369,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       resourceIds?: string[];
       resourceSelections?: readonly symbol[];
       requiresGoal?: boolean;
+      stillCurrentDraft?: () => boolean;
       nativeDecision?: unknown;
       answerNotes?: Record<string, string>;
       /**

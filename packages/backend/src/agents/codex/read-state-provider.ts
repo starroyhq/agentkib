@@ -8,7 +8,7 @@ import {
   type ReadStateProviderContext,
   type ReadStateTarget,
 } from "../../sessions/read-state-provider";
-import { codexExecutable } from "./codex-executable";
+import { cachedCodexReadExecutable, codexExecutable } from "./codex-executable";
 import { CodexReadStateObserver } from "./codex-read-state";
 import { codexRollouts } from "./codex-rollout-files";
 import { hasManagedCatalogWorkspace, managedRecordSchema } from "./managed-session-catalog";
@@ -76,8 +76,8 @@ export const codexReadStateProvider: ReadStateProvider = {
   transcriptProvider: "codex",
   native: {
     source: "codex-native",
-    executable: codexExecutable,
+    executable: cachedCodexReadExecutable,
     observe: (environment, changed, activeTurn) =>
-      new CodexReadStateObserver(environment, changed, undefined, activeTurn),
+      new CodexReadStateObserver(environment, changed, undefined, activeTurn, codexExecutable),
   },
 };

@@ -28,13 +28,10 @@ import { CodexSessions } from "./agents/codex/codex-sessions";
 import { DevinSessions } from "./agents/devin/devin-sessions";
 import { readVerifiedDshHistory } from "./agents/dsh/dsh-local-readers";
 import { catalogClaudeTranscripts } from "./agents/claude/claude-sessions";
-import { observeReadHistory } from "./read-state-history";
-import { ReadStateLedger } from "./read-state-ledger";
+import { readHistorySlice } from "./read-state-history";
 import { readCatalogCheckoutFacts } from "./git-checkouts";
 import { executeMcpCatalogRead } from "./mcp-read-worker-task";
 import { listNativeImportsAt } from "./session-native-imports";
-
-type Tail<T extends unknown[]> = T extends [unknown, ...infer Rest] ? Rest : never;
 
 type Profile = CursorBridgeContext["profile"];
 type Source = {
@@ -87,8 +84,8 @@ type Tasks = DevinTasks & {
   ];
   "codex-indexed-ref-hints": [[home: string, salt: string], Map<string, string>];
   "read-state-transcript": [
-    [dataDir: string, ...args: Tail<Parameters<typeof observeReadHistory>>],
-    ReturnType<typeof observeReadHistory>,
+    Parameters<typeof readHistorySlice>,
+    ReturnType<typeof readHistorySlice>,
   ];
   "claude-catalog-transcripts": [
     Parameters<typeof catalogClaudeTranscripts>,
@@ -222,11 +219,9 @@ export async function executeHandoffRead<K extends HandoffReadKind>(
       value = new CodexSessions({ CODEX_HOME: home }).indexedRefHints(salt);
       break;
     }
-    case "read-state-transcript": {
-      const [dataDir, ...args] = input as Tasks["read-state-transcript"][0];
-      value = observeReadHistory(new ReadStateLedger(dataDir), ...args);
+    case "read-state-transcript":
+      value = readHistorySlice(...(input as Tasks["read-state-transcript"][0]));
       break;
-    }
     case "claude-catalog-transcripts":
       value = catalogClaudeTranscripts(...(input as Tasks["claude-catalog-transcripts"][0]));
       break;

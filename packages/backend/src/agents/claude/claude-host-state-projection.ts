@@ -1,4 +1,5 @@
 import {
+  CLAUDE_CREATION_PERMISSION_MODES,
   REMOTE_CAPABILITIES,
   REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT,
   REMOTE_ERROR_CODES,
@@ -7,13 +8,13 @@ import {
 } from "@agentkib/runtime-protocol";
 import { stableJson } from "../../sessions/control-admission";
 import { displayNativeHandoverModel } from "./claude-handover-model-state";
+import type { ClaudeRecord } from "./claude-managed-record";
 import { claudeEffortNeedsModel } from "./claude-runner-options";
 import type {
   ClaudeManagedRunnerProcess,
   ClaudeObservedPermissionMode,
   ClaudeRunnerOptionsSnapshot,
 } from "./claude-managed-runner";
-import type { ClaudeRecord } from "./claude-managed-record";
 import {
   canSteerClaudeQueueItem,
   claudeScheduleView,
@@ -237,5 +238,62 @@ export function projectManagedClaudeSettings(
     current: projectClaudeCurrentSettings(host, options?.settings),
     selected: host.settings,
     applicationStatus: confirmed ? "confirmed" : "pending",
+  };
+}
+
+export function captureClaudeSettings(
+  host: ClaudeHostState,
+  status: unknown,
+  record: ClaudeRecord | null,
+  runner: ClaudeManagedRunnerProcess | undefined,
+  blocked: boolean,
+) {
+  const options = runner?.optionsSnapshot;
+  return {
+    host,
+    record,
+    runner,
+    blocked,
+    hasWorker: runner?.hasWorker === true,
+    native: options?.settingsAcknowledged ? options : host.lastConfirmedOptions?.options,
+    settings: projectManagedClaudeSettings(host, status, runner),
+  };
+}
+
+export function projectClaudeSettingsMenu(
+  live: Record<string, unknown>,
+  snapshot: ReturnType<typeof captureClaudeSettings>,
+  models: ClaudeRunnerOptionsSnapshot["models"],
+  selected: ClaudeRunnerOptionsSnapshot["settings"],
+  defaults: ClaudeRunnerOptionsSnapshot["settings"] | undefined,
+  historicalModel: string | undefined,
+  writable: { mutable: boolean; auto: boolean; restoreDefaults: boolean },
+) {
+  return {
+    available: true,
+    executionMode: "claude-managed",
+    revision: live.revision,
+    tokenUsage: live.tokenUsage ?? null,
+    current: snapshot.settings.current,
+    selected,
+    ...(historicalModel ? { historicalSettings: { model: historicalModel } } : {}),
+    settings: selected,
+    defaults: projectClaudeCatalogDefaults(models, defaults),
+    applicationStatus: snapshot.settings.applicationStatus,
+    models: projectClaudeModelOptions(models),
+    permissionModes: [
+      ...CLAUDE_CREATION_PERMISSION_MODES.map((id) => ({ id, name: id })),
+      { id: "auto", name: "auto", available: writable.auto },
+    ],
+    writable: {
+      model: { available: writable.mutable && models.length > 0 },
+      effort: projectClaudeWritableEffort(writable.mutable, models, snapshot.host),
+      permissionMode: { available: writable.mutable },
+      restoreDefaults: { available: writable.restoreDefaults },
+    },
+    skills: [],
+    plugins: [],
+    apps: [],
+    contextReferences: { supportedTypes: ["file", "directory", "skill"] },
   };
 }

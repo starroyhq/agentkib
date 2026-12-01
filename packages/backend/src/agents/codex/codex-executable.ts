@@ -1,6 +1,12 @@
 import path from "node:path";
 import { statSync } from "node:fs";
-import { resolveCommand, resolveCommands } from "../../command-resolution";
+import {
+  commandEnvironment,
+  commandFileNames,
+  commandSearchDirectories,
+  resolveCommand,
+  resolveCommands,
+} from "../../command-resolution";
 import { pathIdentity } from "../../paths";
 
 /**
@@ -66,4 +72,70 @@ export function codexExecutables(environment: NodeJS.ProcessEnv): string[] {
  */
 export function codexExecutable(environment: NodeJS.ProcessEnv): string | null {
   return resolveCommand("codex", environment) ?? codexDesktopExecutables(environment)[0] ?? null;
+}
+
+// Revalidate lookup locations before the next five-second native observation.
+// Use monotonic time so a clock adjustment cannot extend the reuse window.
+const READ_PROBE_INTERVAL_MS = 1_000;
+const commandEnvironmentKeys = [
+  "PATH",
+  "HOME",
+  "PATHEXT",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "XDG_DATA_HOME",
+  "PNPM_HOME",
+  "NVM_BIN",
+  "ASDF_DATA_DIR",
+  "MISE_DATA_DIR",
+  "npm_config_prefix",
+];
+
+function fileStamp(file: string): string {
+  const info = statSync(file, { bigint: true, throwIfNoEntry: false });
+  return info
+    ? `${info.dev}:${info.ino}:${info.mode}:${info.birthtimeNs}:${info.ctimeNs}:${info.mtimeNs}`
+    : "-";
+}
+
+function readLookupStamp(environment: NodeJS.ProcessEnv): string {
+  const roots = [
+    ...new Set(commandSearchDirectories(environment).map((root) => path.resolve(root))),
+  ];
+  const names = commandFileNames("codex", environment);
+  const paths = roots.flatMap((root) => [root, ...names.map((name) => path.join(root, name))]);
+  if (process.platform === "darwin") {
+    for (const root of applicationDirectories(environment))
+      paths.push(root, ...DESKTOP_CLIS.map((file) => path.join(root, file)));
+  }
+  // Include the candidate files as well as directories: chmod and a changed
+  // symlink target can change the winner without changing the directory entry.
+  return JSON.stringify(
+    paths.map((file) => {
+      try {
+        return [file, fileStamp(file)];
+      } catch {
+        return [file, "?"];
+      }
+    }),
+  );
+}
+
+type ReadLookup = { key: string; stamp: string; until: number; value: string | null };
+const readLookups = new WeakMap<NodeJS.ProcessEnv, ReadLookup>();
+
+/** Fast lookup for read projections only. Process startup uses the original resolver. */
+export function cachedCodexReadExecutable(environment: NodeJS.ProcessEnv): string | null {
+  const key = JSON.stringify([
+    process.cwd(),
+    ...commandEnvironmentKeys.map((name) => commandEnvironment(environment, name)),
+  ]);
+  const now = performance.now();
+  const cached = readLookups.get(environment);
+  if (cached?.key === key && now < cached.until) return cached.value;
+  const stamp = readLookupStamp(environment);
+  const value =
+    cached?.key === key && cached.stamp === stamp ? cached.value : codexExecutable(environment);
+  readLookups.set(environment, { key, stamp, until: now + READ_PROBE_INTERVAL_MS, value });
+  return value;
 }

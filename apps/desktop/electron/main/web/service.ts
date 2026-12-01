@@ -2832,6 +2832,18 @@ export class WebAccessService {
         server.close(() => resolve());
         server.closeAllConnections();
       });
+    // An expired grant can enqueue an atomic snapshot write without waiting for it.
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.persistence,
+        new Promise<void>((resolve) => {
+          deadline = setTimeout(resolve, 2_000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(deadline);
+    }
   }
   runtimeUnavailable() {
     void this.changeAuthorization({ restart: REMOTE_ERROR_CODES.runtimeUnavailable });

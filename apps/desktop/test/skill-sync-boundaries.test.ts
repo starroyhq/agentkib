@@ -1,4 +1,5 @@
 import { promises as fs } from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +12,11 @@ import type {
 import { Skills } from "../../../packages/backend/src/skills";
 import { createSkillRequestTracker } from "./fixtures/skill-request-tracker";
 import { SkillStateStore } from "../../../packages/backend/src/skill-state";
+
+vi.mock("node:crypto", async (load) => {
+  const crypto = await load<typeof import("node:crypto")>();
+  return { ...crypto, createHash: vi.fn(crypto.createHash) };
+});
 
 const folders: string[] = [];
 const requests = createSkillRequestTracker();
@@ -57,13 +63,13 @@ async function fixture() {
   const libraryId = adopted.results[0]!.library_id!;
   const library = path.join(root, "skills", libraryId);
   const receiptFile = path.join(workspace, ".agentkib/skill-deployments.json");
-  async function second() {
+  async function second(agent = "cursor") {
     const targets = (await skills.request("skills.targets", {})) as Array<{
       id: string;
       agent: string;
       scope: string;
     }>;
-    const cursor = targets.find((row) => row.agent === "cursor" && row.scope === "workspace")!;
+    const cursor = targets.find((row) => row.agent === agent && row.scope === "workspace")!;
     const preview = (await skills.request("skills.prepareDeployment", {
       operation: "deploy",
       library_id: libraryId,
@@ -84,8 +90,8 @@ async function fixture() {
     const result = await apply(await prepare({ operation: "pull", deployment_id: firstId }));
     expect(result.results[0], JSON.stringify(result)).toMatchObject({ success: true });
   }
-  async function follow(id: string, mode: "follow" | "manual" = "follow") {
-    const row = (await state()).deployments.find((item) => item.id === id)!;
+  async function follow(ids: string | string[], mode: "follow" | "manual" = "follow") {
+    const snapshot = await state();
     const policy = (await skills.request("skills.syncPolicy", {})) as SkillSyncPolicy;
     return skills.request("skills.saveSyncPolicy", {
       revision: policy.revision,
@@ -93,9 +99,15 @@ async function fixture() {
         ...policy,
         default_mode: "manual",
         libraries: {},
-        deployments: {
-          [id]: { mode, approve_home: false, owner_key: row.owner_key, target_key: row.target_key },
-        },
+        deployments: Object.fromEntries(
+          [ids].flat().map((id) => {
+            const row = snapshot.deployments.find((item) => item.id === id)!;
+            return [
+              id,
+              { mode, approve_home: false, owner_key: row.owner_key, target_key: row.target_key },
+            ];
+          }),
+        ),
       },
     });
   }
@@ -120,6 +132,144 @@ async function fixture() {
 }
 
 describe("Skill synchronization filesystem boundaries", () => {
+  it("opens only policy and schedule for 300 non-due libraries with 10,000 files, then reads only the due library", () =>
+    requests.run(async () => {
+      const f = await fixture();
+      const ids = Array.from({ length: 300 }, (_, index) => `scheduled-${index}`);
+      const at = "2026-01-01T00:00:00.000Z";
+      const lock = path.join(f.root, "skills.lock.json");
+      const runs = path.join(f.root, "skill-sync-runs.json");
+      const policies = path.join(f.root, "skill-sync.json");
+      await fs.writeFile(policies, JSON.stringify(await f.skills.sync.policy()));
+      for (const id of ids) {
+        const directory = path.join(f.root, "skills", id);
+        await fs.mkdir(directory, { recursive: true });
+        await fs.writeFile(path.join(directory, "SKILL.md"), f.text(id));
+      }
+      const key = (value: unknown) =>
+        createHash("sha256").update(JSON.stringify(value)).digest("hex");
+      const lockContents = (replacement?: string) =>
+        JSON.stringify({
+          schema_version: 2,
+          skills: Object.fromEntries(
+            ids.map((id) => [
+              id,
+              {
+                installed_at: id === replacement ? "2026-02-01T00:00:00.000Z" : at,
+                updated_at: at,
+                content_sha256: "fixture-hash",
+                source: null,
+              },
+            ]),
+          ),
+        });
+      await fs.writeFile(lock, lockContents());
+      const schedule = {
+        schema_version: 1,
+        last_due_at: null,
+        runs: [],
+        libraries: Object.fromEntries(
+          ids.map((id) => [
+            id,
+            {
+              next_at: "2099-01-01T00:00:00.000Z",
+              failures: 0,
+              owner_key: key([f.root, id, at]),
+              source_key: key(null),
+            },
+          ]),
+        ),
+      };
+      await fs.writeFile(runs, JSON.stringify(schedule));
+      expect(await f.skills.sync.runDue()).toBeNull();
+      for (const [index, id] of ids.entries()) {
+        const resources = Array.from({ length: index < 100 ? 33 : 32 }, (_, number) =>
+          fs.writeFile(path.join(f.root, "skills", id, `resource-${number}.txt`), "fixture\n"),
+        );
+        await Promise.all(resources);
+      }
+      const readdir = vi.spyOn(fs, "readdir");
+      const open = vi.spyOn(fs, "open");
+      const readFile = vi.spyOn(fs, "readFile");
+      const get = vi.spyOn(f.skills.sync.hooks, "get");
+      const hash = vi.mocked(createHash);
+      hash.mockClear();
+      expect(await f.skills.sync.runDue()).toBeNull();
+      expect(readdir).not.toHaveBeenCalled();
+      expect(readFile).not.toHaveBeenCalled();
+      expect(open.mock.calls.map(([file]) => file).sort()).toEqual([policies, runs].sort());
+      expect(get).not.toHaveBeenCalled();
+      expect(hash).not.toHaveBeenCalled();
+
+      const due = ids[170]!;
+      schedule.libraries[due]!.next_at = at;
+      await fs.writeFile(runs, JSON.stringify(schedule));
+      expect(await f.skills.sync.runDue()).toMatchObject({
+        results: [{ library_id: due, status: "current", success: true }],
+      });
+      expect(get.mock.calls).toEqual([[due]]);
+      expect(readdir.mock.calls.map(([file]) => file)).toEqual([path.join(f.root, "skills", due)]);
+      const prefixes = new Set(ids.map((id) => path.join(f.root, "skills", id)));
+      expect(
+        new Set(
+          readFile.mock.calls
+            .map(([file]) => path.dirname(String(file)))
+            .filter((file) => prefixes.has(file)),
+        ),
+      ).toEqual(new Set([path.join(f.root, "skills", due)]));
+
+      const replaced = ids[140]!;
+      await fs.writeFile(`${lock}.new`, lockContents(replaced));
+      await fs.rename(`${lock}.new`, lock);
+      get.mockClear();
+      expect(await f.skills.sync.runDue()).toMatchObject({
+        results: [{ library_id: replaced, status: "current", success: true }],
+      });
+      expect(get.mock.calls).toEqual([[replaced]]);
+    }));
+
+  it("probes only followed packages, skips unchanged hashes, and detects a changed target file", () =>
+    requests.run(async () => {
+      const f = await fixture();
+      const firstFollow = await f.second();
+      const secondFollow = await f.second("codex");
+      await f.follow([firstFollow.id, secondFollow.id]);
+      const unrelated = path.join(f.workspace, ".cursor/skills/external");
+      await fs.mkdir(unrelated);
+      await fs.writeFile(path.join(unrelated, "SKILL.md"), f.text("observation"));
+      const readdir = vi.spyOn(fs, "readdir");
+      const readFile = vi.spyOn(fs, "readFile");
+      expect(await f.skills.sync.runDue()).toBeNull();
+      const packages = [firstFollow.target, secondFollow.target, f.target, unrelated];
+      const readPackages = () =>
+        new Set(
+          readdir.mock.calls
+            .map(([file]) => String(file))
+            .filter((file) => packages.includes(file)),
+        );
+      expect(readPackages()).toEqual(new Set([firstFollow.target, secondFollow.target]));
+      readdir.mockClear();
+      readFile.mockClear();
+      const hash = vi.mocked(createHash);
+      hash.mockClear();
+      expect(await f.skills.sync.runDue()).toBeNull();
+      expect(hash).not.toHaveBeenCalled();
+      const changed = path.join(firstFollow.target, "SKILL.md");
+      const unchanged = path.join(secondFollow.target, "SKILL.md");
+      expect(readFile.mock.calls.map(([file]) => file)).not.toContain(changed);
+      expect(readFile.mock.calls.map(([file]) => file)).not.toContain(unchanged);
+      await fs.writeFile(changed, f.text("edited on this machine"));
+      expect(await f.skills.sync.runDue()).toMatchObject({
+        results: [{ deployment_id: firstFollow.id, status: "blocked" }],
+      });
+      expect(readFile.mock.calls.map(([file]) => file)).toContain(changed);
+      expect(readFile.mock.calls.map(([file]) => file)).not.toContain(unchanged);
+      expect(await fs.readFile(changed, "utf8")).toBe(f.text("edited on this machine"));
+      hash.mockClear();
+      expect(await f.skills.sync.runDue()).toBeNull();
+      expect(hash).not.toHaveBeenCalled();
+    }));
+
   it("advances a converged baseline without rewriting native or library package files", () =>
     requests.run(async () => {
       const f = await fixture();
@@ -257,22 +407,33 @@ describe("Skill synchronization filesystem boundaries", () => {
       );
     }));
 
-  it("does not start a write when automatic authorization is revoked during preparation", () =>
-    requests.run(async () => {
-      const f = await fixture();
-      const second = await f.second();
-      await f.follow(second.id);
-      await f.advance();
-      const before = await fs.readFile(path.join(second.target, "SKILL.md"), "utf8");
-      const prepare = f.skills.sync.prepare.bind(f.skills.sync);
-      vi.spyOn(f.skills.sync, "prepare").mockImplementation(async (params) => {
-        const preview = await prepare(params);
-        await f.follow(second.id, "manual");
-        return preview;
-      });
-      const commit = vi.spyOn(f.skills.manager, "commitSync");
-      await f.skills.request("skills.runDueSync", {});
-      expect(commit).not.toHaveBeenCalled();
-      expect(await fs.readFile(path.join(second.target, "SKILL.md"), "utf8")).toBe(before);
-    }));
+  it.each(["policy", "ownership"] as const)(
+    "does not start an automatic write when %s changes during preparation",
+    (change) =>
+      requests.run(async () => {
+        const f = await fixture();
+        const second = await f.second();
+        await f.follow(second.id);
+        await f.advance();
+        const before = await fs.readFile(path.join(second.target, "SKILL.md"), "utf8");
+        const prepare = f.skills.sync.prepare.bind(f.skills.sync);
+        vi.spyOn(f.skills.sync, "prepare").mockImplementation(async (params) => {
+          const preview = await prepare(params);
+          if (change === "policy") await f.follow(second.id, "manual");
+          else {
+            const document = JSON.parse(await fs.readFile(f.receiptFile, "utf8"));
+            document.deployments.find((row: { id: string }) => row.id === second.id).updated_at =
+              "2030-01-01T00:00:00.000Z";
+            await fs.writeFile(f.receiptFile, JSON.stringify(document));
+          }
+          return preview;
+        });
+        const commit = vi.spyOn(f.skills.manager, "commitSync");
+        expect(await f.skills.request("skills.runDueSync", {})).toMatchObject({
+          results: [{ success: false, error: expect.stringContaining(`${change} changed`) }],
+        });
+        expect(commit).not.toHaveBeenCalled();
+        expect(await fs.readFile(path.join(second.target, "SKILL.md"), "utf8")).toBe(before);
+      }),
+  );
 });

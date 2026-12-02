@@ -77,8 +77,9 @@ export const CLAUDE_BRIDGE_PATHS = {
  *   in `reportAckMessages`. Reports without a verified UUID still use `reportAckIds`.
  * - `lead-worker-settings`: the plugin confirms `leadWorkerSettings: true` in its command
  *   poll before the host offers `worker_settings` or accepts a call to it.
- * - `lead-worker-review`, `lead-worker-notice`: corresponding opt-in for `worker_review`
- *   and `worker_notice` via `leadWorkerReview` and `leadWorkerNotice` on the same lease.
+ * - `lead-worker-review`: opt-in for `worker_review` via `leadWorkerReview` on the same lease.
+ * - `lead-worker-notice`: reserved opt-in for `worker_notice` via `leadWorkerNotice`.
+ *   Hosts advertise it once they provide the tool.
  * - `lead-host-resources`: a `worker_list` call can include `leadHostResources: true` to
  *   request the host's resource snapshot.
  * - `open-model-picker`: a plugin may advertise the terminal's built-in interactive model picker.
@@ -114,7 +115,6 @@ export const CLAUDE_BRIDGE_FEATURES = [
   "lead-rate-limit-pause",
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
   CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
-  CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
   CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
 ] as const;
 

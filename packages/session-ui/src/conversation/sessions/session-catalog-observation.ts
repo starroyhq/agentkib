@@ -67,6 +67,31 @@ export function applyCatalogReadState(
   setSessions(sessionsRef.current);
 }
 
+export function catalogVisibility(
+  records: ConversationSessionSummary[],
+  isSessionListed: (
+    record: ConversationSessionSummary,
+    visibility: { execution: boolean },
+  ) => boolean,
+  { execution, selectedId }: { execution: boolean; selectedId: string },
+) {
+  const listed = (record: ConversationSessionSummary) =>
+    isSessionListed(record, { execution }) ||
+    (record.origin === "execution" && record.id === selectedId);
+  return {
+    excluded: new Set(records.filter((record) => !listed(record)).map(({ id }) => id)),
+    visible: records.filter(listed),
+  };
+}
+
+export function isHiddenSelection(
+  record: ConversationSessionSummary | undefined,
+  showExecution: boolean,
+  excluded: boolean,
+) {
+  return excluded || (record?.origin === "execution" && !showExecution);
+}
+
 export function changesCatalogMembership(patch: ConversationCatalogPatch) {
   return patch.updates.some(
     ({ row, removed, archived }) => row || removed || archived !== undefined,

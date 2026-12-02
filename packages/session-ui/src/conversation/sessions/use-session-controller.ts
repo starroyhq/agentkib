@@ -23,6 +23,7 @@ import {
   type NotDispatchedReason,
 } from "../../session-control";
 import { warmSessionAuthority } from "../../warm-session-stream";
+import { keepVisibleHistoryEvent } from "../../history-scroll-anchor";
 import {
   createEarlierSessionHistory,
   recordRefreshedHistory,
@@ -71,7 +72,12 @@ import { SESSION_OUTCOME_GRACE_MS, useSessionOutcomeRetry } from "./use-session-
 import { useSessionForegroundRefresh } from "./use-session-foreground-refresh";
 import { blockedWhileCompacting } from "./session-activity";
 import { settingsTurnLocked } from "../../session-settings-access";
-import { checkLiveSession, readHistoryAndLive, retryBusyRead } from "../../session-read-retry";
+import {
+  checkLiveSession,
+  readHistoryAndLive,
+  retryBusyRead,
+  waitForSessionRead,
+} from "../../session-read-retry";
 import { capabilityAccessBinding, useSessionCapabilities } from "../../use-session-capabilities";
 import { catalogCopy } from "../../catalog-copy";
 import { sessionLiveText, type unavailableReasonText } from "../live-status";
@@ -273,7 +279,7 @@ export function useSessionController<Words extends ControllerWords>(
   const readSettingsControls = useRef<
     ((sessionId: string, accept?: (live: Live) => boolean) => Promise<void>) | undefined
   >(undefined);
-  const controlReconciliationPending = useRef(false);
+  const controlReconciliationPending = useRef<AbortController>(undefined);
   const nativeCoverage = useRef<NativeCoverage>({
     items: [],
     authoritativeTurnIds: [],
@@ -1246,7 +1252,11 @@ export function useSessionController<Words extends ControllerWords>(
       manual = false,
       preserveHistory = false,
       initial = false,
+      signal?: AbortSignal,
     ): Promise<void> {
+      if (signal?.aborted) return;
+      const wait = <T>(read: Promise<T>) => waitForSessionRead(read, signal);
+      const restart = (keepHistory: boolean) => refreshCurrent(manual, keepHistory, false, signal);
       if (!desktop) setCatalogStatus((previous) => (previous === "ready" ? previous : "loading"));
       if (manual) {
         setPairingError(undefined);
@@ -1260,24 +1270,22 @@ export function useSessionController<Words extends ControllerWords>(
       const flight = { generation: g, readiness: epoch };
       refreshFlight.current = flight;
       deferredRefresh.current = undefined;
-      // Concurrent access notifications share their latest accepted read with
-      // this refresh; the full refresh still owns clearing this control fence.
+      // The full refresh owns the fence even when an access notification supersedes its read.
       refreshRequired.current = true;
       setError(!!nativeCoverage.current.historyRecoveryFailed);
       setControlReady(false);
       let historyScope: { epoch?: string } | undefined;
       let catalogOrder: number | undefined;
       try {
-        const next = await syncAccess();
+        const next = await wait(syncAccess());
         if (
           !next &&
           g === generation.current &&
           epoch === readinessEpoch.current &&
           accessRef.current?.status === "approved"
         ) {
-          // A newer catalog access read may have been discarded with its stream.
-          // This refresh still owns its fence: complete it with a fresh read.
-          await refreshCurrent(manual, preserveHistory);
+          // The newer catalog access read may have been discarded with its stream.
+          await restart(preserveHistory);
           return;
         }
         if (next?.status !== "approved") return;
@@ -1293,8 +1301,9 @@ export function useSessionController<Words extends ControllerWords>(
         }
         if (g !== generation.current) return;
         catalogOrder = beginCatalogRead();
+        const readCatalog = () => (signal ? client.catalog(signal) : client.catalog());
         const catalog =
-          cached ?? (await retryStaleCatalogRead(() => retryBusyRead(() => client.catalog())));
+          cached ?? (await wait(retryStaleCatalogRead(() => retryBusyRead(readCatalog, signal))));
         if (g !== generation.current) return;
         if (contention !== readContention.current.version)
           throw new ApiError(409, "operation_busy");
@@ -1302,24 +1311,23 @@ export function useSessionController<Words extends ControllerWords>(
           applyCatalogRead(catalog);
           if (!catalog.indexEnabled) return;
         }
-        // The full refresh still owns calibrating selected history and control
-        // readiness when a notification superseded only its catalog response.
+        // A newer catalog response does not satisfy the pending detail refresh.
         const id = selection.current;
         if (id) {
-          const viewport = scroll.current;
-          const anchor =
-            viewport &&
-            Array.from(viewport.querySelectorAll<HTMLElement>("[data-event-id]")).find(
-              (node) => node.getBoundingClientRect().bottom >= viewport.getBoundingClientRect().top,
+          const restoreAnchor =
+            isLan &&
+            keepVisibleHistoryEvent(
+              scroll.current,
+              () => generation.current === g && selection.current === id,
             );
-          const anchorId = anchor?.dataset.eventId;
-          const anchorTop = anchor?.getBoundingClientRect().top;
           const delivered = liveDelivery.current;
           const liveAtRead = controlProjection.current;
           const historyCacheEpoch = nativeCoverage.current.historyCacheEpoch;
           historyScope = { epoch: historyCacheEpoch };
-          const historyPromise = readHistory(id, g, historyCacheEpoch).then((historyRead) => {
+          const reading = readHistory(id, g, historyCacheEpoch, undefined, signal);
+          const historyPromise = reading.then((historyRead) => {
             if (
+              signal?.aborted ||
               g !== generation.current ||
               selection.current !== id ||
               historyCacheEpoch !== nativeCoverage.current.historyCacheEpoch ||
@@ -1386,27 +1394,16 @@ export function useSessionController<Words extends ControllerWords>(
                 events: mergeNativeCoverage(result.events, nativeCoverage.current),
               };
             });
-            if (isLan && viewport && anchorId && anchorTop !== undefined)
-              requestAnimationFrame(() => {
-                if (g !== generation.current || selection.current !== id) return;
-                const node = Array.from(
-                  viewport.querySelectorAll<HTMLElement>("[data-event-id]"),
-                ).find((node) => node.dataset.eventId === anchorId);
-                if (node) viewport.scrollTop += node.getBoundingClientRect().top - anchorTop;
-              });
+            if (restoreAnchor) restoreAnchor();
             return historyRead;
           });
-          const [historyRead, state] = await readHistoryAndLive(historyPromise, client.live(id));
+          const readingLive = signal ? client.live(id, signal) : client.live(id);
+          const [historyRead, state] = await wait(readHistoryAndLive(historyPromise, readingLive));
           if (g !== generation.current || selection.current !== id) return;
           if (historyCacheEpoch !== nativeCoverage.current.historyCacheEpoch) {
-            // A replaced cache requires a new calibration, never completion
-            // using the old scope's live response or history. Only the refresh
-            // still owning this fence may restart; newer controls remain fenced.
+            // A replaced cache needs a fresh read by the current fence owner.
             if (epoch === readinessEpoch.current)
-              await refreshCurrent(
-                manual,
-                preserveHistory || contention !== readContention.current.version,
-              );
+              await restart(preserveHistory || contention !== readContention.current.version);
             return;
           }
           // A sibling read saw newer admission contention. Its busy response
@@ -1443,6 +1440,7 @@ export function useSessionController<Words extends ControllerWords>(
             );
         }
       } catch (e) {
+        if (signal?.aborted) return;
         if (!historyScope || historyScope.epoch === nativeCoverage.current.historyCacheEpoch) {
           if ((e instanceof ApiError && e.code === "operation_busy") || isStaleCatalogRead(e)) {
             if (g !== generation.current || epoch !== readinessEpoch.current) return;
@@ -1452,7 +1450,7 @@ export function useSessionController<Words extends ControllerWords>(
               generation: g,
               readiness: epoch,
               sessionId: selection.current,
-              resume: () => void refreshCurrent(manual, true),
+              resume: () => void restart(true),
             };
             // Settlement may already have arrived while the busy response was
             // in transit. Consume that wakeup once; a repeated busy waits again.
@@ -1474,8 +1472,7 @@ export function useSessionController<Words extends ControllerWords>(
             fail(e, g);
           }
         } else if (g === generation.current && epoch === readinessEpoch.current)
-          await refreshCurrent(
-            manual,
+          await restart(
             preserveHistory ||
               contention !== readContention.current.version ||
               (e instanceof ApiError && e.code === "operation_busy"),
@@ -2634,6 +2631,7 @@ export function useSessionController<Words extends ControllerWords>(
     accessRef,
     liveValue,
     controlReadyRef,
+    controlReconciliationPending,
     generation,
     readinessEpoch,
     refreshRequired,

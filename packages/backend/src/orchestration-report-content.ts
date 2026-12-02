@@ -104,8 +104,8 @@ export async function turnReport(
               (event) =>
                 (event.turn_id === replyTurnId || (historyTurnId && event.id === historyTurnId)) &&
                 event.kind === "agent-message" &&
-                event.message_phase !== "commentary" &&
                 event.cli_output !== true &&
+                event.message_phase !== "commentary" &&
                 typeof event.content === "string" &&
                 event.content.trim() !== "",
             )

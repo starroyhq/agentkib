@@ -23,7 +23,8 @@ import { readControlReceipt } from "../../../packages/backend/src/control-receip
 import * as runtimeActivity from "../../../packages/backend/src/local-runtime-activity";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
-import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import { LeadRegistry, type Lane } from "../../../packages/backend/src/orchestration-registry";
+import { turnReport } from "../../../packages/backend/src/orchestration-report-content";
 import { openLeadEndpoint } from "../../../packages/backend/src/orchestration-endpoint";
 import {
   LeadReportNotDispatched,
@@ -1900,6 +1901,43 @@ describe("Project Agent supervision", () => {
     expect(delivered[2]).toContain("turn ended: failed");
     await tick(140_000);
     expect(delivered).toHaveLength(3);
+  });
+
+  it("excludes a mid-turn summary from a stopped Claude Worker report", async () => {
+    const lane = {
+      id: "w",
+      name: "worker-1",
+      sessionId: "worker",
+      agent: "claude-code",
+      workspaceId: "workspace",
+      policyId: null,
+      title: null,
+      createdAt: new Date(0).toISOString(),
+      reportedTurns: [],
+      lastReport: null,
+    } satisfies Lane;
+    const report = await turnReport(
+      {
+        events: async () => [
+          {
+            turn_id: "turn",
+            kind: "agent-message",
+            content: "Only the interim summary",
+            message_phase: "commentary",
+          },
+        ],
+      },
+      lane,
+      "turn",
+      "cancelled",
+      1_000,
+      undefined,
+      undefined,
+      Date.now(),
+    );
+    expect(report?.text).toContain("turn ended: cancelled");
+    expect(report?.text).not.toContain("Only the interim summary");
+    expect(report?.reply).toBeNull();
   });
 
   it("counts a Worker result while its history read is outstanding and while it awaits batching", async () => {

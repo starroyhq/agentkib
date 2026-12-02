@@ -98,6 +98,9 @@ AgentKib 正在运行一轮时，按同一轮次标识记为已取消，确认�
 
 场景源是 `packages/runtime-protocol/test/fixtures/send-admission-scenarios.json`。帧的
 `atMs` 以用户点击为零点，省略的语义事实沿用上一帧，发起设备字段只属于当前帧。
+如有 `expected.firstAttempt`，首个请求按该结果回放；`refreshAtMs` 是刷新读取的时刻。
+`expected` 的其余结果按完整操作断言，包括原生输入总数。重试使用不同的请求号和
+`shown.revision`。
 宿主跑法在 `apps/desktop/test/claude-send-admission.test.ts`。桌面与 Web 客户端使用相同
 时间线回放，Dart 镜像按现有共享夹具的 `sourceBlob` 方式同步。
 标有 `clientBuild: "11-12"` 的行保留已发布手机客户端的本地预检，宿主断言只覆盖请求

@@ -57,6 +57,9 @@ const hostSessionEnvelope = z.strictObject({
   host: z.strictObject({
     target: z.enum(["codex", "claude-code"]).optional(),
     request: z.record(z.string(), z.unknown()),
+    claudeSendPhase: z
+      .union([z.literal("wait"), z.strictObject({ grant: z.string().min(1).max(64) })])
+      .optional(),
     terminalDisplay: z.literal(true).optional(),
     catalogDisplay: z.literal(true).optional(),
     catalogProof: z.literal(true).optional(),

@@ -470,9 +470,21 @@ it.each(["not-dispatched", "unknown", undefined] as const)(
         ? []
         : [expect.objectContaining({ requestId: original!.requestId, kind: "send" })],
     );
-    if (stage !== "not-dispatched")
+    if (stage !== "not-dispatched") {
       expect(host.calls.filter((call) => call.startsWith("requests/"))).toEqual([
         `requests/${original!.requestId}`,
       ]);
+      const next = "A separate follow-up";
+      act(() => host.view.result.current.setMessage(next));
+      expect(host.view.result.current.canSend).toBe(true);
+      second.resolve({ status: "accepted" });
+      await act(async () => host.send());
+      expect(host.writes).toHaveLength(2);
+      expect(host.writes[1]).toMatchObject({ text: next });
+      expect(host.writes[1]?.requestId).not.toBe(original!.requestId);
+      expect(readPending(pendingScope("", device))).toMatchObject([
+        { requestId: original!.requestId },
+      ]);
+    }
   },
 );

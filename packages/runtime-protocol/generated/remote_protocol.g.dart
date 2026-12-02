@@ -126,6 +126,7 @@ abstract final class AgentKibRemoteContract {
       "session-scope-proof",
       "session-scope-http-refusals",
       "claude-send-admission-v1",
+      "claude-send-admission-phases",
       "memory",
       "native-memory",
       "git",

@@ -13,7 +13,7 @@ import {
 /** How often to check workers and catch up on unreported turns. */
 export const CATCH_UP_MS = 20_000;
 /** A turn this recent is left to the live observers, which report it with Codex's own measure. */
-const CATCH_UP_GRACE_MS = 15_000;
+export const CATCH_UP_GRACE_MS = 15_000;
 /** A fresh end keeps its normal report through the first scheduled catch-up that can see it. */
 const FRESH_END_MS = CATCH_UP_GRACE_MS + CATCH_UP_MS;
 
@@ -100,11 +100,15 @@ export async function scanWorkers(
             workerStatus(live) === "idle" && scan.lanes.endedTurns
               ? scan.registry.unreportedStartedTasks(lead.sessionId, lane.id)
               : [];
-          turns = (await scan.lanes.endedTurns?.(lane.sessionId)) ?? [];
+          turns = scan.registry.workerReportHistory(
+            lead.sessionId,
+            lane,
+            (await scan.lanes.endedTurns?.(lane.sessionId)) ?? [],
+          );
           reported = scan.registry.reportedKeys(
             lead,
             lane,
-            turns.map(({ turnId }) => turnId),
+            turns.flatMap(({ turnId, reportTurnIds }) => [turnId, ...(reportTurnIds ?? [])]),
           );
           if (tasks.length) {
             const seen = scan.registry.workerHistoryTurnIds(lead.sessionId, lane, turns);
@@ -132,14 +136,31 @@ export async function scanWorkers(
             sample.current = false;
           // A long DeepSeek Harness turn can begin before the history it is read from.
           const since = turn.startedAt === null ? ended : started;
+          const turnKeys = [...new Set([turn.turnId, ...(turn.reportTurnIds ?? [])])];
           if (
-            reported.has(turn.turnId) ||
-            scan.isUpgradeInterruption(lane.sessionId, turn.turnId) ||
+            turnKeys.every((id) => reported.has(id)) ||
+            turnKeys.some((id) => scan.isUpgradeInterruption(lane.sessionId, id)) ||
             (turn.startedAt === null && scan.requireHistoryStart(lane)) ||
             !(since >= joined) ||
             !(now - ended >= CATCH_UP_GRACE_MS)
           )
             continue;
+          const identity = {
+            turnKeys,
+            taskTurnId: turn.taskTurnId,
+            pairedNativeTurnId: turn.pairedNativeTurn?.turnId,
+          };
+          if (turnKeys.some((id) => reported.has(id))) {
+            reports.push({
+              laneId: lane.id,
+              key: turn.turnId,
+              occurredAt: ended,
+              text: null,
+              reply: null,
+              ...identity,
+            });
+            continue;
+          }
           const skipEmpty =
             (turn.outcome === "completed" || turn.outcome === "ended") &&
             now - ended > FRESH_END_MS &&
@@ -156,7 +177,7 @@ export async function scanWorkers(
             skipEmpty,
           );
           if (report && !scan.isUpgradeInterruption(lane.sessionId, turn.turnId))
-            reports.push({ ...report, taskTurnId: turn.taskTurnId });
+            reports.push({ ...report, ...identity });
         }
       }
       if (scan.closed()) return;

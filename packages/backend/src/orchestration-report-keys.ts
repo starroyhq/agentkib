@@ -34,11 +34,20 @@ export function reportKeyWriter(database: DatabaseSync, leadId: string) {
     has,
     remember,
     rememberDurable,
-    turnKeys(lane: Lane, key: string, aliases: readonly string[], nativePrompt?: string) {
+    turnKeys(
+      lane: Lane,
+      key: string,
+      aliases: readonly string[],
+      nativePrompt?: string,
+      pairedNativeTurnId?: string,
+    ) {
       if (nativePrompt) {
         const live = workerTurnsByNativeReceipt(database, leadId, lane, [nativePrompt]).get(
           nativePrompt,
         );
+        // A receipt can arrive while the report is reading history. Leave this candidate
+        // for the next scan, which will report it with the exact turn and the right reply.
+        if (live && pairedNativeTurnId && live !== key) return null;
         if (live)
           return linkWorkerTurn(
             database,

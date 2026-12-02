@@ -47,7 +47,12 @@ import {
   type ReportPart,
   scopedPendingReportCount,
 } from "./report-delivery";
-import { CATCH_UP_MS, scanWorkers, type WorkerObservation } from "./orchestration/worker-scan";
+import {
+  CATCH_UP_GRACE_MS,
+  CATCH_UP_MS,
+  scanWorkers,
+  type WorkerObservation,
+} from "./orchestration/worker-scan";
 import { rememberWorkerReport } from "./worker-report-ledger";
 import {
   attributeTurnReport,
@@ -153,13 +158,20 @@ import {
   type WorkerLimit,
 } from "./orchestration-worker-state";
 
-export type LaneEndedTurn = {
+export type LaneTurnEnd = {
   turnId: string;
   outcome: string;
   startedAt: string | null;
   endedAt: string | null;
   historyTurnId?: string;
   taskTurnId?: string;
+};
+
+export type LaneEndedTurn = LaneTurnEnd & {
+  /** Provisional time pairing. The assignment's native receipt can override this. */
+  pairedNativeTurn?: LaneTurnEnd;
+  /** Other verified IDs for this completion, scoped to the same Worker assignment. */
+  reportTurnIds?: readonly string[];
   replyText?: string | null;
   /** Native history confirms a different turn started after this one ended. */
   superseded?: boolean;
@@ -1005,6 +1017,10 @@ export class OrchestrationService {
     const now = Date.now();
     const endedAt =
       occurredAt !== undefined && occurredAt > 0 && occurredAt <= now ? occurredAt : now;
+    const history =
+      now - endedAt >= CATCH_UP_GRACE_MS
+        ? await this.#lateWorkerTurn(owner.lead, owner.lane, turnId)
+        : undefined;
     this.#clearStall(owner.lane.id, turnId, historyTurnId);
     await this.#notifications.prepareReport(
       owner.lead.sessionId,
@@ -1023,9 +1039,39 @@ export class OrchestrationService {
         ),
       (report) => {
         if (report && !this.isUpgradeInterruption(sessionId, turnId))
-          this.#reportBatch(owner.lead.sessionId, [report]);
+          this.#reportBatch(owner.lead.sessionId, [
+            {
+              ...report,
+              ...(history && {
+                turnKeys: [turnId, history.turnId, ...(history.reportTurnIds ?? [])],
+                taskTurnId: history.taskTurnId,
+                pairedNativeTurnId: history.pairedNativeTurn?.turnId,
+              }),
+            },
+          ]);
       },
     );
+  }
+
+  async #lateWorkerTurn(
+    lead: Lead,
+    lane: Lane,
+    turnId: string,
+  ): Promise<LaneEndedTurn | undefined> {
+    const started = performance.now();
+    try {
+      const turns = (await this.lanes.endedTurns?.(lane.sessionId)) ?? [];
+      return this.registry
+        .workerReportHistory(lead.sessionId, lane, turns)
+        .find((turn) => turn.turnId === turnId || turn.reportTurnIds?.includes(turnId));
+    } catch (error) {
+      traceWorkerFailure(
+        "worker-turn-scan",
+        started,
+        workerToolReason(error) ?? REMOTE_ERROR_CODES.workerHistoryReadFailed,
+      );
+      return undefined;
+    }
   }
 
   /** Report a verified quit interruption to the same Project Agent assignment. */
@@ -1476,7 +1522,14 @@ export class OrchestrationService {
           if (!lane) continue;
           const turnKeys =
             report.turnKeys &&
-            keys.turnKeys(lane, report.turnKeys[0]!, report.turnKeys.slice(1), report.taskTurnId);
+            keys.turnKeys(
+              lane,
+              report.turnKeys[0]!,
+              report.turnKeys.slice(1),
+              report.taskTurnId,
+              report.pairedNativeTurnId,
+            );
+          if (turnKeys === null) continue;
           if (turnKeys?.some((key) => keys.has(lane, key))) {
             if (!report.missingTerminalTask) keys.rememberTurn(lane, turnKeys);
             continue;

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -17,7 +17,10 @@ import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import type { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
-import { claudeWorkerHistoryTurns } from "../../../packages/backend/src/agents/claude/claude-worker-turns";
+import {
+  claudeWorkerHistoryTurns,
+  claudeWorkerUnobservedTurns,
+} from "../../../packages/backend/src/agents/claude/claude-worker-turns";
 import { codexTurnErrorEvent } from "../../../packages/backend/src/agents/codex/codex-turn-error";
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
@@ -32,6 +35,11 @@ import {
 } from "../../../packages/backend/src/managed-ledger";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { openLeadEndpoint } from "../../../packages/backend/src/orchestration-endpoint";
+import { observeReadHistory } from "../../../packages/backend/src/read-state-history";
+import {
+  conversationReadKey,
+  ReadStateLedger,
+} from "../../../packages/backend/src/read-state-ledger";
 import {
   LeadReportNotDispatched,
   LeadReportUsageLimit,
@@ -2682,6 +2690,120 @@ describe("Worker completion report identities", () => {
     expect(read()).toEqual(new Set(["native-history", prompt, liveId]));
     add(worker, randomUUID());
     expect(read()).toEqual(new Set(["native-history", prompt]));
+  });
+
+  it("reports 60 terminal completions once each across the observation window, including three receipts", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const now = Date.now();
+    const at = (offset: number) => new Date(now + offset).toISOString();
+    const root = directory();
+    const nativeId = randomUUID();
+    const file = path.join(root, "fixture.jsonl");
+    const key = conversationReadKey("claude-code", root, nativeId);
+    const ledger = new ReadStateLedger(root);
+    const worker = "claude-other";
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const { lanes } = host({
+      managed: async () => true,
+      endedTurns: async () => {
+        const observed = ledger
+          .recentTerminalResults(key)
+          .flatMap(({ result, startedAt }) =>
+            result.turnId && result.completedAt
+              ? [
+                  {
+                    turnId: result.turnId,
+                    startedAt,
+                    endedAt: result.completedAt,
+                    outcome: "completed",
+                  },
+                ]
+              : [],
+          );
+        return [
+          ...observed.filter((turn) => turn.startedAt !== null),
+          ...claudeWorkerUnobservedTurns(claudeWorkerHistoryTurns(file, nativeId), observed),
+        ]
+          .sort((a, b) => Date.parse(a.endedAt!) - Date.parse(b.endedAt!))
+          .slice(-50);
+      },
+    });
+    const orchestration = service(lanes, root, "boot", send);
+    await assignWorker(orchestration, worker);
+    await orchestration.update({ ...OWNER, scope: { maxAutoTurns: 100 } });
+    const lane = orchestration.status(LEAD)!.lanes[0]!;
+    const keys: string[] = [];
+    for (let index = 0; index < 60; index++) {
+      const end = 6_000 + index * 30_000;
+      const live = randomUUID();
+      const prompt = randomUUID();
+      const marker = randomUUID();
+      keys.push(live, `claude-history:${marker}`);
+      if ([0, 25, 59].includes(index)) {
+        const requestId = randomUUID();
+        const identity = { commandId: randomUUID(), bindingId: randomUUID(), nativeId };
+        orchestration.registry.rememberWorkerTask(LEAD, lane.id, requestId);
+        claimManagedCommand(root, requestId, worker, "fixture", DEVICE, {
+          ...identity,
+          operation: "send",
+          executionMode: "claude-follower",
+        });
+        dispatchManagedCommand(root, requestId);
+        annotateManagedInputMessage(root, {
+          ...identity,
+          requestId,
+          sessionId: worker,
+          messageId: prompt,
+        });
+        expect(orchestration.registry.taskStarted(worker, requestId, live)).toBe(true);
+      }
+      // Repeated text must not collapse adjacent native rounds.
+      const reply = "Identical reply";
+      const rows = [
+        { type: "user", uuid: prompt, timestamp: at(end - 4_000), message: { content: "Run" } },
+        {
+          type: "assistant",
+          uuid: randomUUID(),
+          timestamp: at(end - 1),
+          message: { content: reply },
+        },
+        { type: "system", subtype: "turn_duration", uuid: marker, timestamp: at(end + 1) },
+      ];
+      appendFileSync(
+        file,
+        rows
+          .map((row) => JSON.stringify({ ...row, entrypoint: "cli", sessionId: nativeId }))
+          .join("\n") + "\n",
+      );
+      ledger.record(
+        key,
+        { id: `turn:${live}`, turnId: live, itemId: null, outcome: "ended", completedAt: at(end) },
+        false,
+        at(end - 4_000),
+      );
+      observeReadHistory(ledger, key, "claude-code", file);
+      vi.setSystemTime(now + end);
+      await orchestration.laneTurnEnded(
+        worker,
+        live,
+        "completed",
+        4_000,
+        undefined,
+        reply,
+        now + end,
+      );
+      if (index % 10 === 9) {
+        vi.setSystemTime(now + end + 20_000);
+        await orchestration.catchUp();
+      }
+    }
+    expect(send).toHaveBeenCalledTimes(60);
+    expect(send.mock.calls.every((call) => call[2].includes("Identical reply"))).toBe(true);
+    expect(send.mock.calls.filter((call) => call[2].includes("Task requests:"))).toHaveLength(3);
+    const reopened = new LeadRegistry(root, "another-boot");
+    const lead = reopened.get(LEAD)!;
+    expect(reopened.reportedKeys(lead, lead.lanes[0]!, keys)).toEqual(new Set(keys));
   });
 
   it("does not regenerate a delivered completion after retention, restart, and assigning another Worker", async () => {

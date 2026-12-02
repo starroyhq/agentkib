@@ -1,5 +1,12 @@
 import type { LaneEndedTurn, LaneTurnEnd } from "../orchestration-service";
 
+export function sameNativeReportTurn(history: LaneTurnEnd, observed: LaneTurnEnd): boolean {
+  return (
+    history.turnId === observed.turnId ||
+    (!!history.historyTurnId && history.historyTurnId === observed.historyTurnId)
+  );
+}
+
 /** Match one native end to one observed end, preferring explicit IDs and then the closest end. */
 export function pairNativeReportTurns(
   history: readonly LaneTurnEnd[],
@@ -11,9 +18,7 @@ export function pairNativeReportTurns(
     const nativeStart = Date.parse(turn.startedAt ?? "");
     for (const [bridge, live] of observed.entries()) {
       const liveEnd = Date.parse(live.endedAt ?? "");
-      const exact =
-        turn.turnId === live.turnId ||
-        (turn.historyTurnId !== undefined && turn.historyTurnId === live.historyTurnId);
+      const exact = sameNativeReportTurn(turn, live);
       const distance = Math.abs(nativeEnd - liveEnd);
       if (
         exact ||

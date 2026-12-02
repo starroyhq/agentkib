@@ -105,6 +105,12 @@ export class WorkerReviewLedger {
     )
       return false;
     return this.#write(() => {
+      if (
+        previous.delivery.status === "pending" &&
+        next.delivery.status === "dispatching" &&
+        !this.#mayClaim(previous)
+      )
+        return false;
       const result = this.database
         .prepare(`UPDATE orchestration_worker_reviews
           SET revision = ?, updated_at = ?, finished_at = ?, record = ?
@@ -121,6 +127,29 @@ export class WorkerReviewLedger {
         );
       return Number(result.changes) === 1;
     });
+  }
+
+  /** Serialize each recipient's review messages in the same write that claims a dispatch. */
+  #mayClaim(review: WorkerReview): boolean {
+    return (
+      this.database
+        .prepare(
+          `SELECT 1 FROM orchestration_worker_reviews
+        WHERE finished_at IS NULL AND (lead_id, exchange) <> (?, ?)
+          AND json_extract(record, '$.participants.' || json_extract(record, '$.waitingFor') || '.sessionId') = ?
+          AND (json_extract(record, '$.delivery.status') IN ('dispatching', 'unknown', 'queued', 'running')
+            OR (json_extract(record, '$.createdAt'), lead_id, exchange) < (?, ?, ?))
+        LIMIT 1`,
+        )
+        .get(
+          review.leadId,
+          review.exchange,
+          review.participants[review.waitingFor].sessionId,
+          review.createdAt,
+          review.leadId,
+          review.exchange,
+        ) === undefined
+    );
   }
 
   prune(now: number): void {

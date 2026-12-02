@@ -16,7 +16,7 @@ export type ReviewPreflight =
   | {
       state: "ready";
       busy: boolean;
-      pause?: ReviewStopReason | "auto-turn-limit" | "lead-usage-limit";
+      pause?: ReviewStopReason | "lead-usage-limit";
     }
   | { state: "removed" | "limited" | "waiting-limit" }
   | { state: "refused"; reason: string };
@@ -127,10 +127,7 @@ export class WorkerReviewDeliveryPump {
     if (gate.state === "removed") return this.#finish(review, "participant-removed");
     if (gate.state === "limited") return this.#finish(review, "participant-limited");
     if (gate.state === "waiting-limit") return this.#hold(review, "participant-usage-limit");
-    if (
-      gate.state === "ready" &&
-      (gate.pause === "user-paused" || gate.pause === "authorization-changed")
-    )
+    if (gate.state === "ready" && gate.pause !== undefined && gate.pause !== "lead-usage-limit")
       return this.#hold(review, gate.pause);
     const resumed = this.#replaceHold(review, undefined);
     if (!resumed) return;

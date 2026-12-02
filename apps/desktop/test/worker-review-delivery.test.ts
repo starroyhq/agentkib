@@ -92,7 +92,7 @@ describe("Worker review delivery", () => {
   it("persists the claim before sending a pending step recovered after restart", async () => {
     const initial = firstReview();
     const f = fixture(initial);
-    f.options.preflight.mockResolvedValue({ state: "ready", busy: true, pause: "auto-turn-limit" });
+    f.options.preflight.mockResolvedValue({ state: "ready", busy: true });
     f.options.dispatch.mockImplementation(async (claimed) => {
       expect(f.current()).toEqual(claimed);
       expect(claimed.delivery).toMatchObject({
@@ -114,7 +114,7 @@ describe("Worker review delivery", () => {
     expect(f.options.dispatch).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["user-paused", "authorization-changed"] as const)(
+  it.each(["user-paused", "authorization-changed", "auto-turn-limit"] as const)(
     "records an in-flight verdict while %s and dispatches the saved follow-up once after resuming",
     async (pause) => {
       const f = fixture();

@@ -21,7 +21,7 @@ export type ReviewRequest = {
   maxRounds?: 2 | 3;
 };
 
-export type ReviewStopReason = "user-paused" | "authorization-changed";
+export type ReviewStopReason = "user-paused" | "authorization-changed" | "auto-turn-limit";
 
 export type ReviewDelivery = {
   /** Stable for the step. Attempts change only after a verified not-dispatched receipt. */

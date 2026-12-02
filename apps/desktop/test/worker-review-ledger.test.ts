@@ -117,6 +117,41 @@ it("persists the conclusion and the next outbox message in a single revision acr
   }
 });
 
+it.each(["dispatching", "unknown", "queued", "running"] as const)(
+  "keeps a second review pending while the same Worker is %s, then opens it once",
+  (inflight) => {
+    const { database, ledger } = memoryLedger();
+    const otherPump = new WorkerReviewLedger(database);
+    const first = review(10, "lead-a", 1_000);
+    const second = review(20, "lead-b", 2_000);
+    const independent = { ...review(30, "lead-a", 3_000), waitingFor: "author" as const };
+    const claimed = (previous: WorkerReview): WorkerReview => ({
+      ...previous,
+      revision: previous.revision + 1,
+      delivery: { ...previous.delivery, status: "dispatching" },
+    });
+    for (const entry of [second, first, independent]) expect(ledger.create(entry)).toBe(true);
+    expect(otherPump.replace(second, claimed(second))).toBe(false);
+    const dispatching = claimed(first);
+    expect(ledger.replace(first, dispatching)).toBe(true);
+    let current = dispatching;
+    if (inflight !== "dispatching") {
+      current = {
+        ...dispatching,
+        revision: dispatching.revision + 1,
+        delivery: { ...dispatching.delivery, status: inflight },
+      };
+      expect(ledger.replace(dispatching, current)).toBe(true);
+    }
+    expect(otherPump.replace(second, claimed(second))).toBe(false);
+    expect(ledger.get(second.leadId, second.exchange)).toEqual(second);
+    expect(otherPump.replace(independent, claimed(independent))).toBe(true);
+    expect(ledger.replace(current, finish(current))).toBe(true);
+    expect(otherPump.replace(second, claimed(second))).toBe(true);
+    expect(ledger.replace(second, claimed(second))).toBe(false);
+  },
+);
+
 it("keeps terminal reports in the outbox until their revision is acknowledged or the lead is deleted", () => {
   const { database, ledger } = memoryLedger();
   const withoutReport = review(0);

@@ -24,7 +24,7 @@ import {
   projectAssignmentOptions,
 } from "./orchestration-assignment";
 import type { AssignmentProject, AssignWorkersInput } from "./orchestration-assignment-project";
-import { ProjectAgentCommandRefusal, leadDesignationWireReason } from "./project-agent-refusal";
+import { ProjectAgentCommandRefusal } from "./project-agent-refusal";
 import {
   recoverWorkerRestartLeases,
   settledWorkerRestart,
@@ -72,6 +72,7 @@ import {
 import {
   bounded,
   delegatedApproval,
+  workerApprovalDispatch,
   waitingItems,
   waitingReportDetails,
   workerReportPart,
@@ -107,6 +108,7 @@ import {
   workerControl,
   workerControlText,
   workerControlUnavailable,
+  workerDecisionResult,
   workerRefusal as refuse,
   workerStopCancellationUnknown,
   workerStopPanelResult,
@@ -236,6 +238,7 @@ export type LaneHost = {
     value: Record<string, unknown>,
     intent?: "desktop-owner-handoff" | "codex-worker-turn",
     interaction?: Record<string, unknown>,
+    beforeAcpDispatch?: () => void,
   ): Promise<unknown>;
   restart?(request: WorkerRestartRequest, beforeDispatch: () => void): Promise<WorkerRestartResult>;
   reconcileWorkerRestart?(lease: WorkerRestartLease): Promise<boolean>;
@@ -2823,10 +2826,14 @@ export class OrchestrationService {
         decision: delegated[decision],
       },
       approval,
+      workerApprovalDispatch(
+        live,
+        delegated.kind,
+        () => this.#currentAssignment(lead, lane, true).scope,
+      ),
     );
   }
 
-  /** Answers a question card its lane waits for, where the person let the lead. */
   async #answer(lead: Lead, input: Record<string, unknown>): Promise<EndpointResult> {
     const lane = this.#lane(lead, input);
     const id = stringField(input, "question", 256);
@@ -2867,13 +2874,13 @@ export class OrchestrationService {
     );
   }
 
-  /** An approval or answer through the session's own control, recorded as the lead's. */
   async #decide(
     lead: Lead,
     lane: Lane,
     operation: "approve" | "answer",
     fields: Record<string, unknown>,
     interaction: Record<string, unknown>,
+    beforeAcpDispatch?: () => void,
   ): Promise<EndpointResult> {
     const request = {
       operation,
@@ -2883,18 +2890,11 @@ export class OrchestrationService {
       experimentalEnabled: true,
       ...fields,
     };
-    const { result } = await workerControl(this.registry.dataDir, request, () =>
-      this.lanes.control(request, undefined, interaction),
+    return workerDecisionResult(this.registry, lead.sessionId, lane.id, request, () =>
+      beforeAcpDispatch
+        ? this.lanes.control(request, undefined, interaction, beforeAcpDispatch)
+        : this.lanes.control(request, undefined, interaction),
     );
-    recordWorkerControl(
-      this.registry,
-      lead.sessionId,
-      lane.id,
-      operation,
-      request.requestId,
-      result.accepted ? String(fields.decision ?? "answered") : result.controlOutcome,
-    );
-    return workerControlText(result);
   }
 
   async #stop(lead: Lead, input: Record<string, unknown>): Promise<EndpointResult> {

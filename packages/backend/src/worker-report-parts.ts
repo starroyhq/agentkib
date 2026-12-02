@@ -1,3 +1,4 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { WorkerReportPart, WorkerReportWaitingItem } from "@agentkib/runtime-protocol";
 import type { Lane, LeadApproval, LeadScope } from "./orchestration-registry";
 import { sanitizeSessionText } from "./session-handoff";
@@ -103,6 +104,19 @@ export function delegatedApproval(
     return;
   if (tool === "execute") return { kind: "command", accept, decline };
   if (tool === "edit") return { kind: "file-change", accept, decline };
+}
+
+/** ACP permission writes may wait behind native checks and the transport's write queue. */
+export function workerApprovalDispatch(
+  live: Record<string, unknown>,
+  kind: LeadApproval,
+  currentScope: () => LeadScope,
+): (() => void) | undefined {
+  if (live.executionMode !== "acp-managed") return;
+  return () => {
+    if (!currentScope().approvals?.includes(kind))
+      throw new Error(REMOTE_ERROR_CODES.approvalNotDelegated);
+  };
 }
 
 function fileChanges(value: unknown): WaitingItem["changes"] {

@@ -1,10 +1,25 @@
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { ProviderDisableImpact } from "@agentkib/runtime-protocol";
-import type { ClaudeHostState } from "../agents/claude/claude-host-state";
-import { active } from "../agents/claude/claude-schedule-recovery";
+import { antigravityAcpEnabled } from "../agents/antigravity/acp-enabled";
+import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
+import {
+  active,
+  receiptObject,
+  retireScheduleWork,
+  scheduleReceipt,
+} from "../agents/claude/claude-schedule-recovery";
+import { beginManagedLedgerWrite, openManagedLedger } from "../managed-ledger";
 import type { Lead } from "../orchestration-registry";
 import { takeHeldReports, type ReportDelivery } from "../report-delivery";
 import type { UsageLimit } from "../usage-limit";
+import {
+  activationQueueKey,
+  activationReportKey,
+  activationWorkTable,
+  knowsActivationWork,
+  recordActivationWork,
+} from "./provider-activation-work";
 import { switchableProviders, type SwitchableProvider } from "./provider-policy";
 
 import { SERIAL_QUEUE_PREFIX } from "./serial-session-queue";
@@ -108,9 +123,11 @@ export function restoreParkedProviderReports(
   const parked: ReportDelivery[] = [];
   const ready: ReportDelivery[] = [];
   for (const report of lead.providerParkedReports) {
-    const target = disabled.some(({ agent, lanes }) => belongsToProvider(report, lanes, agent))
-      ? parked
-      : ready;
+    const target =
+      report.failure?.code === "legacy-outcome-unknown" ||
+      disabled.some(({ agent, lanes }) => belongsToProvider(report, lanes, agent))
+        ? parked
+        : ready;
     target.push(report);
   }
   (lead.reportDeliveries ??= []).unshift(...ready);
@@ -135,14 +152,120 @@ export function reportAllowedWithoutProviderControl(
   );
 }
 
+/** Seal pre-activation ACP work before any runtime that can consume it is published. */
+export function parkAntigravityActivationWork(dataDir: string, session: SessionSummary): void {
+  const database = openManagedLedger(dataDir, true)!;
+  try {
+    beginManagedLedgerWrite(database);
+    database.exec(activationWorkTable);
+    parkProviderWork(database, "antigravity", session, true);
+    database.exec("COMMIT");
+  } finally {
+    database.close();
+  }
+}
+
+export function initializeProviderWork(
+  dataDir: string,
+  store: { sessions: { get: SessionSummary }; close: () => void },
+  environment: NodeJS.ProcessEnv,
+) {
+  if (!antigravityAcpEnabled(environment)) return;
+  try {
+    parkAntigravityActivationWork(dataDir, (id) => store.sessions.get(id));
+  } catch (error) {
+    store.close();
+    throw error;
+  }
+}
+
+function knownReportSource(report: ReportDelivery, lead: Lead): boolean {
+  const assigned = new Set(lead.lanes.map(({ id }) => id));
+  const sources = report.sourceLaneIds ?? (report.quitLaneId ? [report.quitLaneId] : []);
+  if (!report.parts?.length) return sources.length > 0 && sources.every((id) => assigned.has(id));
+  return report.parts.every(
+    ({ meta, sourceLaneIds }) =>
+      !!meta?.agent || (!!sourceLaneIds?.length && sourceLaneIds.every((id) => assigned.has(id))),
+  );
+}
+
+function settleActivationReport(db: DatabaseSync, lead: Lead, report: ReportDelivery) {
+  const row = scheduleReceipt(db, report.reportId);
+  if (!row && !report.attempted) {
+    if (!knownReportSource(report, lead))
+      report.failure = { phase: "confirmation", code: "legacy-outcome-unknown" };
+    return true;
+  }
+  const evidence = receiptObject(row?.evidence ?? null);
+  const result = receiptObject(row?.result ?? null);
+  if (
+    row?.phase === "resolved" &&
+    row.session_id === lead.sessionId &&
+    row.device_id === lead.deviceId &&
+    ["send", "queue-add", "queue-update"].includes(String(evidence?.operation))
+  ) {
+    if (
+      result?.accepted === true &&
+      (result.controlOutcome === undefined || result.controlOutcome === "accepted")
+    )
+      return false;
+    if (
+      !report.attempts &&
+      result?.accepted === false &&
+      result.controlOutcome === "not-dispatched"
+    )
+      return true;
+  }
+  report.failure = { phase: "confirmation", code: "legacy-outcome-unknown" };
+  return true;
+}
+
+function retireActivationQueue(
+  db: DatabaseSync,
+  queue: ClaudeHostState,
+  id: string,
+  unseen: ClaudeHostWork[],
+) {
+  queue.settledRequests ??= [];
+  for (const item of unseen) {
+    const row = scheduleReceipt(db, item.requestId);
+    // A cold reservation is only eligible again if no command could have reached
+    // ACP. Keep the old receipt and queue identity when using a new native attempt.
+    const evidence = receiptObject(row?.evidence ?? null);
+    const result =
+      row?.phase === "resolved" &&
+      row.session_id === id &&
+      row.device_id === item.deviceId &&
+      evidence?.operation === "send" &&
+      evidence.executionMode === "antigravity-acp-managed"
+        ? receiptObject(row.result)
+        : null;
+    const definitelyUnsent =
+      result?.accepted === false && result.controlOutcome === "not-dispatched";
+    if (definitelyUnsent || (!row && (item.status === "pending" || item.status === "claimed"))) {
+      item.status = "pending";
+      item.requiresUpgradeResume = true;
+      if (definitelyUnsent) item.requestId = randomUUID();
+      delete item.dispatchedAt;
+      continue;
+    }
+    const delivered =
+      result?.accepted === true &&
+      (result.controlOutcome === undefined || result.controlOutcome === "accepted");
+    retireScheduleWork(queue, item, delivered);
+  }
+}
+
 /** Called under the policy write lock. Changes only owned state, never the native session. */
 export function parkProviderWork(
   db: DatabaseSync,
   agent: SwitchableProvider,
   session: SessionSummary,
+  activation = false,
 ) {
   const assigned = new Set<string>();
   for (const lead of leads(db)) {
+    const unconfirmedPending = lead.reason === "report-undelivered" && !lead.reportRetryable;
     const owner = session(lead.sessionId)?.agent === agent;
     const lanes = new Set(
       lead.lanes
@@ -153,16 +276,52 @@ export function parkProviderWork(
         }),
     );
     if (owner) assigned.add(lead.sessionId);
-    if (owner && lead.reason !== "authorization-changed") {
+    const parkLead =
+      owner && (!activation || !knowsActivationWork(db, "lead", lead.sessionId, lead.createdAt));
+    if (parkLead && lead.reason !== "authorization-changed") {
       lead.paused = true;
       lead.reason = "user-paused";
       delete lead.resumeOnMessage;
     }
-    const deliveryBelongs = (report: ReportDelivery) => belongsToProvider(report, lanes, agent);
+    if (parkLead && activation) recordActivationWork(db, "lead", lead.sessionId, lead.createdAt);
+    const deliveryBelongs = (report: ReportDelivery) =>
+      (belongsToProvider(report, lanes, agent) ||
+        (activation && (owner || !knownReportSource(report, lead)))) &&
+      (!activation ||
+        !knowsActivationWork(db, "report", lead.sessionId, activationReportKey(report)));
+    let retiredQuitReport = false;
+    if (activation && lead.pendingQuitReports?.length) {
+      lead.pendingQuitReports = lead.pendingQuitReports.filter((report) => {
+        const delivery = { reportId: randomUUID(), quitLaneId: report.laneId, text: report.text };
+        if (!deliveryBelongs(delivery)) return true;
+        if (report.attempted) {
+          (lead.legacyUnconfirmedReports ??= []).push(report.text);
+          retiredQuitReport = true;
+        } else (lead.reportDeliveries ??= []).push(delivery);
+        return false;
+      });
+    }
     const pending = takeHeldReports(lead);
+    if (activation && unconfirmedPending)
+      for (const report of pending)
+        if (deliveryBelongs(report))
+          report.failure = { phase: "confirmation", code: "legacy-outcome-unknown" };
     const parked = [...(lead.reportDeliveries ?? []), ...pending].filter(deliveryBelongs);
-    if (!owner && !parked.length) continue;
-    if (parked.length) (lead.providerParkedReports ??= []).push(...parked);
+    let settledParked = false;
+    if (activation && lead.providerParkedReports?.length) {
+      lead.providerParkedReports = lead.providerParkedReports.filter((report) => {
+        if (!deliveryBelongs(report)) return true;
+        const before = report.failure?.code;
+        const keep = settleActivationReport(db, lead, report);
+        settledParked ||= !keep || before !== report.failure?.code;
+        return keep;
+      });
+    }
+    if (!parkLead && !parked.length && !retiredQuitReport && !settledParked) continue;
+    const keep = activation
+      ? parked.filter((report) => settleActivationReport(db, lead, report))
+      : parked;
+    if (keep.length) (lead.providerParkedReports ??= []).push(...keep);
     lead.reportDeliveries = (lead.reportDeliveries ?? []).filter(
       (report) => !deliveryBelongs(report),
     );
@@ -189,13 +348,26 @@ export function parkProviderWork(
       const id = session_id.slice(SERIAL_QUEUE_PREFIX.length, session_id.lastIndexOf(":"));
       if (!matches(id)) continue;
       const queue = JSON.parse(record) as ClaudeHostState;
-      if (!queue.work.some(active)) continue;
+      const unseen = activation
+        ? queue.work.filter(
+            (item) =>
+              active(item) &&
+              !knowsActivationWork(db, "queue", session_id, activationQueueKey(item)),
+          )
+        : queue.work.filter(active);
+      if (!unseen.length) continue;
       if (!queue.paused || queue.reason === "usage-limit") {
         queue.paused = true;
         queue.reason = "user-paused";
       }
       // A native dispatch already recorded in the ledger must still settle on its own receipt.
-      for (const item of queue.work) if (item.status === "claimed") item.status = "pending";
+      if (activation) {
+        const previousReason = queue.reason;
+        retireActivationQueue(db, queue, id, unseen);
+        for (const item of unseen)
+          recordActivationWork(db, "queue", session_id, activationQueueKey(item));
+        queue.reason = previousReason;
+      } else for (const item of queue.work) if (item.status === "claimed") item.status = "pending";
       queue.revision++;
       update.run(JSON.stringify(queue), session_id);
     }

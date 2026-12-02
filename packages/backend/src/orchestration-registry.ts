@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { activationReportKeys, recordActivationReports } from "./sessions/provider-activation-work";
 import {
   REMOTE_ERROR_CODES,
   PROJECT_AGENT_MAX_WORKERS,
@@ -233,6 +234,7 @@ export class LeadRegistry {
   constructor(
     readonly dataDir: string,
     readonly bootId: string,
+    private readonly recordsActivationWork = false,
   ) {}
 
   #open() {
@@ -259,6 +261,8 @@ export class LeadRegistry {
         .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
         .get(sessionId) as { record: string } | undefined;
       const stored = row ? this.#readRecord(row.record) : null;
+      const previousReports =
+        this.recordsActivationWork && stored ? activationReportKeys(stored.lead) : undefined;
       const laneIds = stored?.lead.lanes.map(({ id }) => id) ?? [];
       if (stored) importReportKeys(database, stored.lead);
       const { lead, value } = fn(stored?.lead ?? null, database, stored?.unsupportedLanes ?? []);
@@ -267,6 +271,7 @@ export class LeadRegistry {
           database.prepare("DELETE FROM orchestration_leads WHERE session_id=?").run(sessionId);
       } else {
         lead.records = lead.records.slice(-MAX_RECORDS);
+        if (this.recordsActivationWork) recordActivationReports(database, lead, previousReports);
         lead.pendingReports ??= [];
         if (lead.reason !== "usage-limit" && !lead.reportRetryable && !lead.deliveringReports)
           compactHeldReports(lead, MAX_PENDING_REPORTS);

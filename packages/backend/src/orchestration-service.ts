@@ -415,7 +415,7 @@ export class OrchestrationService {
       assignment: { leadId: string; laneId: string },
     ) => boolean = () => false,
   ) {
-    this.registry = new LeadRegistry(dataDir, bootId);
+    this.registry = new LeadRegistry(dataDir, bootId, lanes.antigravityAcpEnabled === true);
     this.#notifications = new OrchestrationNotifications({
       leads: () => this.registry.list(),
       leadEnabled: (id) => this.#enabledLead(id),

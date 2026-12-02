@@ -689,7 +689,7 @@ export class ClaudeHostStateStore {
     sessionId: string,
     value: Record<string, unknown>,
     workspaceId: string,
-    mutate: (state: ClaudeHostState) => Record<string, unknown>,
+    mutate: (state: ClaudeHostState, database: DatabaseSync) => Record<string, unknown>,
     resolveDispatched = false,
     receipt?: { sessionId: string; executionMode: string },
   ): Record<string, unknown> {
@@ -706,7 +706,7 @@ export class ClaudeHostStateStore {
         resolveDispatched,
       );
       if (previous !== undefined) return previous;
-      const payload = mutate(state);
+      const payload = mutate(state, database);
       if (payload.controlOutcome !== REMOTE_CONTROL_OUTCOMES.notDispatched) state.revision++;
       const result = {
         accepted: true,

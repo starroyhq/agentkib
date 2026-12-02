@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { parkAntigravityActivationWork } from "../../../packages/backend/src/sessions/provider-policy-work";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -3287,6 +3288,60 @@ describe("orchestration service", () => {
     expect(await after.assignmentOptions(LEAD, "w1", ["codex-branch"])).toMatchObject({
       candidates: [{ sessionId: "codex-branch", reason: null }],
     });
+  });
+
+  it("keeps legacy Antigravity reports parked through a new personal turn, quota reset and a device change", async () => {
+    const root = directory();
+    const { lanes } = host({ antigravityAcpEnabled: true, managed: async () => true });
+    const hostWithLead = {
+      ...lanes,
+      session: (id: string) =>
+        id === LEAD ? { agent: "antigravity", workspaceId: "w1", title: null } : lanes.session(id),
+    };
+    const before = service(hostWithLead, root, "legacy-boot");
+    await assignWorker(before);
+    const lane = before.registry.get(LEAD)!.lanes[0]!;
+    const report = {
+      reportId: "legacy-batch",
+      sourceLaneIds: [lane.id],
+      text: "Verified unsent report",
+    };
+    before.registry.update(LEAD, (lead) => {
+      lead.paused = true;
+      lead.reason = "usage-limit";
+      lead.reportDeliveries = [report];
+    });
+    await before.close();
+    parkAntigravityActivationWork(root, (id) => {
+      const current = hostWithLead.session(id);
+      return current
+        ? { agent: current.agent, title: current.title, workspace_id: current.workspaceId }
+        : null;
+    });
+
+    const delivered = Promise.withResolvers<void>();
+    const send = vi.fn<OrchestrationService["sendReport"]>(async () => {
+      delivered.resolve();
+      return true;
+    });
+    const after = service(hostWithLead, root, "upgraded-boot", send);
+    after.userSpoke(LEAD);
+    await after.limitEnded(LEAD);
+    await after.catchUp();
+    expect(after.leadPauseReason(LEAD)).toBe("user-paused");
+    expect(after.registry.get(LEAD)?.providerParkedReports).toEqual([report]);
+    expect(send).not.toHaveBeenCalled();
+    after.invalidateDevice(DEVICE);
+    expect(after.leadPauseReason(LEAD)).toBe("authorization-changed");
+    expect(() => after.resume(LEAD, "other-device", ["w9"], "w1")).toThrow();
+    await after.catchUp();
+    expect(send).not.toHaveBeenCalled();
+    after.resume(LEAD, DEVICE, ["w1"], "w1");
+    await delivered.promise;
+    await after.catchUp();
+    const expectedReport = send.mock.calls.map(([, device, text, , id]) => [device, text, id]);
+    expect(expectedReport).toEqual([[DEVICE, report.text, report.reportId]]);
+    expect(after.registry.get(LEAD)?.providerParkedReports).toBeUndefined();
   });
 
   it("keeps legacy and new assignments, without exposing or losing a future Worker type", async () => {

@@ -58,13 +58,16 @@ const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
 );
 
-test("session activity samples keep the legacy shape and supply host-ordered rows", () => {
+test("session activity samples separate host order and stable panel grouping", () => {
   const samples = JSON.parse(
     readFileSync(new URL("./fixtures/session-activities.json", import.meta.url), "utf8"),
   ) as Record<
     "legacy" | "legacyWithActivities" | "clear" | "claude-code" | "codex" | "deepseek-harness",
     { live: Live }
-  > & { statePatches: { type: "state"; payload: Partial<Live> }[] };
+  > & {
+    "claude-code": { panelOrder: string[] };
+    statePatches: { type: "state"; payload: Partial<Live> }[];
+  };
   const contract = REMOTE_SESSION_ACTIVITIES_CONTRACT;
   const {
     container,
@@ -125,9 +128,20 @@ test("session activity samples keep the legacy shape and supply host-ordered row
       ["background-task", "pnpm test", "running"],
       ["subagent", "Review test evidence", "running"],
       ["subagent", "Explore", "failed"],
+      ["background-task", "Build index", "completed"],
       ["subagent", "Compare the two plans", "completed"],
       ["subagent", contract.unnamedTitle, unprovenStatus],
     ],
+  );
+  const hostOrder = claude.map(({ id }) => id);
+  const { panelOrder } = samples["claude-code"];
+  assert.notDeepEqual(panelOrder, hostOrder);
+  assert.deepEqual(
+    panelOrder,
+    [
+      ...claude.filter(({ kind }) => kind === "subagent"),
+      ...claude.filter(({ kind }) => kind !== "subagent"),
+    ].map(({ id }) => id),
   );
   assert.equal(claude.at(-1)?.childId, undefined);
   const [first, second] = samples.codex.live.activities!;

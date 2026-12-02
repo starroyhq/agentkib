@@ -614,6 +614,8 @@ describe("Project Agent worker notice", () => {
     const sendReport = vi.fn(() => true);
     const before = service(lanes, root, "notice-before", sendReport);
     await assignWorker(before);
+    expect(await before.overview(LEAD)).not.toHaveProperty("notice");
+    const changed = vi.spyOn(before, "delegationChanged");
     expect(parse(await before.call(LEAD, "worker_notice", notice))).toEqual({
       accepted: true,
       notice,
@@ -622,13 +624,18 @@ describe("Project Agent worker notice", () => {
     expect(parse(await before.call(LEAD, "worker_notice", latest))).toMatchObject({
       notice: latest,
     });
+    expect(changed).toHaveBeenCalledTimes(2);
+    expect(await before.overview(LEAD, "w1", ["w1"])).toMatchObject({ notice: latest });
+    expect(await before.overview(LEAD, "w1", ["w9"])).toBeNull();
     await before.close();
 
     const after = service(lanes, root, "notice-after", sendReport);
     const list = () => after.call(LEAD, "worker_list", {}).then(parse);
     expect(await list()).toMatchObject({ notice: latest });
+    expect(await after.overview(LEAD)).toMatchObject({ notice: latest });
     time.mockReturnValue(notice.expiresAt);
     expect(await list()).not.toHaveProperty("notice");
+    expect(await after.overview(LEAD)).not.toHaveProperty("notice");
     expect(parse(await after.call(LEAD, "worker_notice", { text: null }))).toEqual({
       accepted: true,
       notice: null,

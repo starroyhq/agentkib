@@ -520,6 +520,32 @@ abstract final class AgentKibRemoteContract {
     "assignSuccessOutcome": "accepted",
   };
 
+  static const remoteProjectAgentOverviewContract = {
+    "leadField": "lead",
+    "noticeField": "notice",
+    "noticeOptional": true,
+    "notice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "expiresAt",
+      ],
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+        },
+        "expiresAt": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Expiry as Unix epoch milliseconds.",
+        },
+      },
+    },
+  };
+
   static const remoteSentAttachmentContract = {
     "field": "attachments",
     "eventKind": "user-message",

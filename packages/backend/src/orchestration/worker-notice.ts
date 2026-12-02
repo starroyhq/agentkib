@@ -1,10 +1,14 @@
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT,
+  type ProjectAgentNotice,
+} from "@agentkib/runtime-protocol";
 import type { EndpointResult, EndpointTool } from "../orchestration-endpoint";
 import type { Lead, LeadRegistry } from "../orchestration-registry";
 
-export type WorkerNotice = { text: string; expiresAt: number };
+export type WorkerNotice = ProjectAgentNotice;
 
-const MAX_NOTICE_LENGTH = 300;
+const MAX_NOTICE_LENGTH = REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT.notice.properties.text.maxLength;
 const MAX_NOTICE_DURATION_MS = 24 * 60 * 60_000;
 const NOTICE_HEADER = "Project Agent notice:\n";
 const NOTICE_END = "\n\n";
@@ -47,11 +51,11 @@ function readNoticeInput(input: Record<string, unknown>, now: number): WorkerNot
 }
 
 export function applyWorkerNotice(
-  registry: LeadRegistry,
+  host: { registry: LeadRegistry; delegationChanged: () => void },
   lead: Lead,
   input: Record<string, unknown>,
 ): EndpointResult {
-  const notice = registry.update(lead.sessionId, (current) => {
+  const notice = host.registry.update(lead.sessionId, (current) => {
     if (current.createdAt !== lead.createdAt) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
     if (current.paused || current.deviceId !== lead.deviceId)
       throw new Error(REMOTE_ERROR_CODES.delegationPaused);
@@ -60,11 +64,14 @@ export function applyWorkerNotice(
     else delete current.notice;
     return next;
   });
+  host.delegationChanged();
   return { text: JSON.stringify({ accepted: true, notice }) };
 }
 
 export function workerNoticeView(notice: WorkerNotice | undefined): { notice?: WorkerNotice } {
-  return notice && notice.expiresAt > Date.now() ? { notice } : {};
+  return notice && notice.expiresAt > Date.now()
+    ? { notice: { text: notice.text, expiresAt: notice.expiresAt } }
+    : {};
 }
 
 export function workerNoticePrefix(notice: WorkerNotice | undefined): string {

@@ -46,6 +46,10 @@ AgentKib 正在运行一轮时，按同一轮次标识记为已取消，确认�
 
 ## 版本协商
 
+项目 Agent 的概览可包含 `lead.notice`，字段为 `text` 和 Unix 纪元毫秒 `expiresAt`。
+旧宿主、公告已清除或已到期时省略该字段，面板不占位。概览只有读取入口，现有项目
+Agent 面板的会话及工作区授权同样适用。
+
 主机通过 `/access` 一起声明 `sessionStateVersion: 1` 和 `sessionStateProviders`。列表使用 Provider 的协议标识，只列出本设备、授权范围内确实为每条可读会话提供完整 v1 的 Provider。例如只接线 Claude 时，列表为 `["claude-code"]`，同一主机的 Codex 会话仍走已有字段。主机开始发送符合契约的状态后才公告。首批契约仅定义这两个可选字段，协议主版本沿用现值。
 
 客户端在快照和整个 `live.state` 替换到达时，用当前 `/access` 和所选会话自己的 Provider 调用 `negotiateSessionState`。TypeScript 和生成的 Dart 提供同样的三种结论。

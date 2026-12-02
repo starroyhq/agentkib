@@ -2119,6 +2119,7 @@ export class OrchestrationService {
           )
         : this.#effectiveScope(current, workspaceId),
       autoTurns: current.autoTurns,
+      ...workerNotices.workerNoticeView(current.notice),
       pendingReports: authorized
         ? scopedPendingReportCount(current, visibleIds)
         : current.pendingReports.length + (current.reportDeliveries?.length ?? 0),
@@ -2240,7 +2241,7 @@ export class OrchestrationService {
       if (mutating && lead.paused) return refuse("delegation-paused", { why: lead.reason });
       switch (name) {
         case "worker_notice":
-          return workerNotices.applyWorkerNotice(this.registry, lead, input);
+          return workerNotices.applyWorkerNotice(this, lead, input);
         case "worker_list":
           return await this.#authorizedWorkerRead(lead, name, () =>
             withClaudeReadSources(() => this.#list(lead, options.hostResources !== false)),

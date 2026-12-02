@@ -172,7 +172,8 @@ export function useSessionHistoryRead({
       const attempt = beginHistoryRead(nativeCoverage.current);
       const sourceAtDispatch = nativeCoverage.current.historyPagination?.blockSourceScope;
       try {
-        return { type: "page" as const, page: await client.events(id, cursor, signal), attempt };
+        const page = await (signal ? client.events(id, cursor, signal) : client.events(id, cursor));
+        return { type: "page" as const, page, attempt };
       } catch (error) {
         if (
           !signal?.aborted &&

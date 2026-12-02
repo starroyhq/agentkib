@@ -192,7 +192,7 @@ export function observeWorkerReviewStart(
     ...review,
     revision: review.revision + 1,
     updatedAt: now,
-    delivery: { ...review.delivery, status: "running", text: "" },
+    delivery: { ...review.delivery, status: "running", runningAt: now, text: "" },
   };
 }
 

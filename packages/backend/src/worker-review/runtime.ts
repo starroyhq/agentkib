@@ -28,7 +28,7 @@ import {
 } from "./delivery";
 import { WorkerReviewLedger } from "./ledger";
 import type { WorkerReviewReply } from "./messages";
-import type { ReviewParticipant, WorkerReview } from "./model";
+import type { ReviewParticipant, ReviewStopReason, WorkerReview } from "./model";
 import {
   createWorkerReview,
   finishWorkerReview,
@@ -55,6 +55,18 @@ const view = (review: WorkerReview) => ({
   status: review.outcome ?? review.hold ?? review.delivery.status,
   createdAt: new Date(review.createdAt).toISOString(),
 });
+
+function reviewLeadPause(lead: Lead): ReviewStopReason | undefined {
+  if (!lead.paused || lead.reason === "usage-limit") return;
+  const { reason } = lead;
+  if (
+    reason === "user-paused" ||
+    reason === "authorization-changed" ||
+    reason === "auto-turn-limit"
+  )
+    return reason;
+  return "lead-paused";
+}
 
 type WorkerReviewAccess = {
   closed(): boolean;
@@ -152,20 +164,15 @@ export class WorkerReviewRuntime {
     const lead = this.registry.get(review.leadId);
     if (!lead || !this.validAssignment(lead, review)) return { state: "removed" };
     const pause =
-      lead.reason === "usage-limit"
-        ? "lead-usage-limit"
-        : lead.reason === "user-paused" ||
-            lead.reason === "authorization-changed" ||
-            lead.reason === "auto-turn-limit"
-          ? lead.reason
-          : undefined;
-    const ready = (busy: boolean): ReviewPreflight => ({
+      lead.paused && lead.reason === "usage-limit" ? "lead-usage-limit" : reviewLeadPause(lead);
+    const ready = (status: string): ReviewPreflight => ({
       state: "ready",
-      busy,
+      busy: workerIsRunning(status),
+      ...(status === "idle" && { idle: true }),
       pause,
       deviceId: lead.deviceId,
     });
-    if (pause && pause !== "lead-usage-limit") return ready(false);
+    if (pause && pause !== "lead-usage-limit") return ready("paused");
     const { live, reason } = await this.options.readState(worker.sessionId);
     if (!live)
       return { state: "refused", reason: reason ?? REMOTE_ERROR_CODES.workerNotControllable };
@@ -174,7 +181,7 @@ export class WorkerReviewRuntime {
       return {
         state: limit.continueAt != null && limit.manual == null ? "waiting-limit" : "limited",
       };
-    return ready(workerIsRunning(workerStatus(live)));
+    return ready(workerStatus(live));
   }
 
   async #dispatchReview(review: WorkerReview, worker: ReviewParticipant): Promise<ReviewDispatch> {

@@ -849,7 +849,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         if (change === "other send" || change === "other settings") {
           expect(result).toMatchObject({
             status: 409,
-            body: { error: "stale_state", controlOutcome: "not-dispatched" },
+            body: {
+              error: "stale_state",
+              reason: change === "other send" ? "turn-interleaved" : "settings-changed",
+              controlOutcome: "not-dispatched",
+            },
           });
           expect(frames().some((row) => row.type === "user" && row.uuid === requestId)).toBe(false);
         } else {
@@ -975,6 +979,60 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       // Reading the child never resumes it or dispatches additional model input.
       expect(frames().filter((frame) => frame.type === "user")).toHaveLength(1);
     });
+
+    it.each(["desktop-local", "paired HTTP"])(
+      "uses the displayed Claude revision after the same device changes settings over %s",
+      async (channel) => {
+        await service.dispose();
+        await startService(true);
+        const access = await http("/access");
+        csrf = access.body.csrfToken;
+        bootId = access.body.bootId;
+        expect(access.body).toMatchObject({ sendAdmissionVersion: 1 });
+        const sessionId = await create();
+        await awaitTurnResult(sessionId, async () => {
+          expect((await send(sessionId, "Warm runner")).status).toBe(200);
+        });
+        const shown = await live(sessionId);
+        const requestId = randomUUID();
+        if (channel === "desktop-local") {
+          const access = await service.localRequest("/access");
+          expect(access.body).toMatchObject({ sendAdmissionVersion: 1 });
+          const local = (path: string, input: Record<string, unknown>) =>
+            service.localRequest(path, {
+              sessionId,
+              bootId: (access.body as { bootId: string }).bootId,
+              expectedRevision: shown.revision,
+              ...input,
+            });
+          expect(
+            await local("/managed/action", {
+              operation: "settings",
+              agent: "claude-code",
+              requestId: randomUUID(),
+              model: "low-model",
+            }),
+          ).toMatchObject({ status: 200 });
+          expect(
+            await local("/send", { requestId, text: "Send under selected settings" }),
+          ).toMatchObject({ status: 200, body: { accepted: true } });
+        } else {
+          expect((await action(sessionId, "settings", { model: "low-model" })).status).toBe(200);
+          expect(
+            (
+              await send(sessionId, "Send under selected settings", {
+                requestId,
+                expectedRevision: shown.revision,
+              })
+            ).status,
+          ).toBe(200);
+        }
+        await idle(sessionId);
+        expect(
+          frames().filter((row) => row.type === "user" && row.uuid === requestId),
+        ).toHaveLength(1);
+      },
+    );
 
     it("persists the original send rejection and releases the host fence when ownership races its live preflight", async () => {
       const sessionId = await create();
@@ -3187,6 +3245,21 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         await expectTitle(localTitle);
         expect(readFileSync(transcript, "utf8")).toBe(terminalTurn + nativeRename);
         expect(frames()).toEqual([]);
+        const requestId = randomUUID();
+        await awaitTurnResult(sessionId, async () => {
+          expect(
+            await service.localRequest("/send", {
+              sessionId,
+              bootId,
+              requestId,
+              expectedRevision: state.revision,
+              text: "First message after my takeover",
+            }),
+          ).toMatchObject({ status: 200, body: { accepted: true } });
+        });
+        expect(
+          frames().filter((frame) => frame.type === "user" && frame.uuid === requestId),
+        ).toHaveLength(1);
       },
     );
 

@@ -1,13 +1,48 @@
-import { REMOTE_ERROR_CODES, REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  REMOTE_ERROR_CONTRACT,
+  REMOTE_FEATURE_VERSIONS,
+} from "@agentkib/runtime-protocol";
 import { RuntimeRequestError } from "../runtime-host";
+import { sendAdmissionRefusal } from "./continuation-reason";
+import { HttpError } from "./http-error";
 import type { HostSessionRequest } from "./service";
+
+export function claudeSendAccess(scopeRuntime?: () => { capabilities: string[] } | undefined) {
+  return !scopeRuntime || scopeRuntime()?.capabilities.includes("claude-send-admission-v1")
+    ? { sendAdmissionVersion: REMOTE_FEATURE_VERSIONS.sendAdmissionVersion }
+    : {};
+}
+
+export function assertLegacySendPreflight(snapshot: { sendEnabled?: unknown }, semantic: boolean) {
+  if (semantic) return;
+  if ((snapshot as { activity?: unknown }).activity === "compacting")
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionCompacting);
+  if (snapshot.sendEnabled !== true) throw new HttpError(409, ...sendAdmissionRefusal(snapshot));
+}
+
+export function usesClaudeSendAdmission(
+  operation: unknown,
+  snapshot: {
+    executionMode?: unknown;
+    sendAdmissionVersion?: unknown;
+  },
+): boolean {
+  return (
+    operation === "send" &&
+    snapshot.executionMode === "claude-managed" &&
+    typeof snapshot.sendAdmissionVersion === "number" &&
+    snapshot.sendAdmissionVersion >= 1
+  );
+}
 
 export function carryClaudeSendAdmission(
   params: Record<string, unknown>,
-  snapshot: { executionMode?: unknown; sendAdmission?: unknown },
+  snapshot: { executionMode?: unknown; sendAdmission?: unknown; sendAdmissionVersion?: unknown },
 ) {
   // Legacy runtime snapshots omit sendAdmission and keep exact revision checks.
   if (
+    !usesClaudeSendAdmission(params.operation, snapshot) &&
     params.operation === "send" &&
     snapshot.executionMode === "claude-managed" &&
     typeof snapshot.sendAdmission === "string" &&

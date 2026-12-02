@@ -64,6 +64,7 @@ export function projectClaudeManagedLiveSource(
     workspaceId: record?.workspaceId ?? null,
     runtimeBootId: bootId,
     executionMode: "claude-managed",
+    ...(record && !record.released && { sendAdmissionVersion: 1 }),
     ...(record &&
       !record.released &&
       typeof blockScope === "function" && {

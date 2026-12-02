@@ -383,6 +383,13 @@ test("the shared info and access responses negotiate current and legacy hosts", 
     fixture.access.approved[REMOTE_CAPABILITIES.access.taskSummaryVersion],
     REMOTE_FEATURE_VERSIONS.taskSummaryVersion,
   );
+  const sendAdmission = REMOTE_CAPABILITIES.access.sendAdmissionVersion;
+  assert.equal(
+    fixture.access.approvedWithAnswerNotes[sendAdmission],
+    REMOTE_FEATURE_VERSIONS.sendAdmissionVersion,
+  );
+  assert.equal(fixture.access.approved[sendAdmission], undefined);
+  assert.equal(fixture.access.unpaired[sendAdmission], undefined);
   const notesCapability = REMOTE_CAPABILITIES.access.answerNotesVersion;
   assert.equal(
     fixture.access.approvedWithAnswerNotes[notesCapability],

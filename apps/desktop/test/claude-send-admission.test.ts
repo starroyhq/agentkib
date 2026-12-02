@@ -1,0 +1,197 @@
+import { REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
+import { readFileSync } from "node:fs";
+import { expect, it } from "vitest";
+import { claudeSendAccess } from "../electron/main/web/claude-dispatch";
+import { ClaudeSendHistory } from "../../../packages/backend/src/agents/claude/claude-send-history";
+
+import type { ClaudeRecord } from "../../../packages/backend/src/agents/claude/claude-managed-record";
+import type { ClaudeHostState } from "../../../packages/backend/src/agents/claude/claude-host-state";
+
+type Frame = {
+  revision: number;
+  atMs: number;
+  boot?: string;
+  binding?: string;
+  managed?: boolean;
+  settings?: string;
+  settingsActor?: string;
+  takeoverActor?: string;
+  turn?: string;
+  turnActor?: string;
+  status?: string;
+};
+
+const { scenarios } = JSON.parse(
+  readFileSync(
+    new URL(
+      "../../../packages/runtime-protocol/test/fixtures/send-admission-scenarios.json",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+) as {
+  scenarios: {
+    id: string;
+    hostSendAdmissionVersion: number | null;
+    shown: { revision: number };
+    action: { actor: string };
+    timeline: Frame[];
+    expected: {
+      nativeInputs: number;
+      outcome: string;
+      reason: string | null;
+      keepDraft: boolean;
+      automaticRetries: number;
+      maxClientHoldMs: number;
+    };
+  }[];
+};
+
+it.each(scenarios)("checks host send admission for $id", async (scenario) => {
+  let now = 0;
+  const history = new ClaudeSendHistory({
+    now: () => now,
+    read: (read) => read(),
+    sleep: async (milliseconds) => {
+      now += milliseconds;
+    },
+  });
+  const pending = [...scenario.timeline];
+  let facts = {
+    revision: 0,
+    boot: "boot",
+    binding: "managed",
+    source: "native",
+    workspace: "workspace",
+    managed: true,
+    settings: "default",
+    turn: null as string | null,
+  };
+  let live: Record<string, unknown>;
+  const project = () => {
+    while (pending[0] && pending[0].atMs <= now) {
+      const { status = "idle", atMs: _at, ...frame } = pending.shift()!;
+      facts = { ...facts, ...frame };
+      // Attribution applies to a transition, not later incidental projections.
+      history.observe("s", { ...facts });
+      delete (facts as Partial<Frame>).settingsActor;
+      delete (facts as Partial<Frame>).takeoverActor;
+      delete (facts as Partial<Frame>).turnActor;
+      live = {
+        revision: facts.revision,
+        runtimeBootId: facts.boot,
+        turnId: facts.turn,
+        status: status === "reconciling" ? "idle" : status,
+        sendEnabled: status === "idle",
+        ...(status === "reconciling" && { reconciliation: { phase: status } }),
+      };
+    }
+    return live!;
+  };
+  let nativeInputs = 0;
+  let reason: string | null = null;
+  try {
+    const initial = project();
+    if (scenario.hostSendAdmissionVersion)
+      await history.admit(
+        "s",
+        { expectedRevision: scenario.shown.revision, deviceId: scenario.action.actor },
+        initial,
+        async () => project(),
+      );
+    else {
+      if (initial.revision !== scenario.shown.revision) throw new Error("stale_state");
+      if (!initial.sendEnabled) throw new Error("control_unavailable");
+    }
+    nativeInputs++;
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    reason = error.message;
+  }
+  const retry = Object.values(REMOTE_ERROR_CONTRACT).find((entry) => entry.code === reason)?.retry;
+  expect({ nativeInputs, outcome: reason ? "not-dispatched" : "accepted", reason }).toEqual({
+    nativeInputs: scenario.expected.nativeInputs,
+    outcome: scenario.expected.outcome,
+    reason: scenario.expected.reason,
+  });
+  expect(reason !== null).toBe(scenario.expected.keepDraft);
+  expect(retry === "after-refresh" ? 1 : 0).toBe(scenario.expected.automaticRetries);
+  expect(now).toBeLessThanOrEqual(scenario.expected.maxClientHoldMs);
+});
+
+it("shares one deadline with the reconciliation ahead of the send", async () => {
+  let now = 0;
+  const history = new ClaudeSendHistory({
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms;
+    },
+    read: (read) => read(),
+  });
+  const input = { expectedRevision: 1, deviceId: "this-device" };
+  const reconciliation = Promise.withResolvers<void>();
+  const waiting = history.waitForReconciliation(input, reconciliation.promise);
+  now = 3_700;
+  reconciliation.resolve();
+  await expect(waiting).resolves.toBe(true);
+  const live = {
+    revision: 1,
+    sendEnabled: true,
+    status: "idle",
+    reconciliation: { phase: "reconciling" },
+  };
+  await expect(history.admit("s", input, live, async () => live)).rejects.toThrow(
+    "send-admission-unsettled",
+  );
+  expect(now).toBe(4_000);
+});
+
+it("does not advertise admission if the connected runtime is starting or older", () => {
+  expect(claudeSendAccess(() => undefined)).toEqual({});
+  expect(claudeSendAccess(() => ({ capabilities: [] }))).toEqual({});
+  expect(claudeSendAccess(() => ({ capabilities: ["claude-send-admission-v1"] }))).toEqual({
+    sendAdmissionVersion: 1,
+  });
+});
+
+it("checks binding and settings without treating a rollback before stdin as a turn", () => {
+  const history = new ClaudeSendHistory();
+  const record = { nativeId: "native", workspaceId: "workspace", released: false } as ClaudeRecord;
+  const host = { revision: 0, settings: {} } as ClaudeHostState;
+  history.capture(
+    "s",
+    {
+      revision: 5,
+      runtimeBootId: "boot",
+      executionMode: "claude-managed",
+      turnId: null,
+    },
+    record,
+    host,
+  );
+  const input = {
+    expectedRevision: 5,
+    runtimeBootId: "boot",
+    requestId: "pending",
+    deviceId: "this-device",
+  };
+  history.beforeWrite(
+    "s",
+    input,
+    { revision: 6, turnId: "pending" },
+    record,
+    host,
+    () => undefined,
+  );
+  expect(history.reason("s", 5, 5, "other-device")).toBeUndefined();
+  expect(() =>
+    history.beforeWrite(
+      "s",
+      input,
+      { revision: 6, turnId: "pending" },
+      record,
+      { ...host, settings: { effort: "high" } },
+      () => undefined,
+    ),
+  ).toThrow("settings-changed");
+});

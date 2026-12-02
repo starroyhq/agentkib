@@ -29,6 +29,7 @@
       "sessionStateVersion": 1,
       "projectAgentAssignmentVersion": 1,
       "taskSummaryVersion": 1,
+      "sendAdmissionVersion": 1,
       "approvalRulesVersion": 1,
       "approvalAuditVersion": 1,
       "pushPolicyVersion": 2,
@@ -1482,6 +1483,7 @@
       "sessionStateProviders": "sessionStateProviders",
       "projectAgentAssignmentVersion": "projectAgentAssignmentVersion",
       "taskSummaryVersion": "taskSummaryVersion",
+      "sendAdmissionVersion": "sendAdmissionVersion",
       "approvalRulesVersion": "approvalRulesVersion",
       "approvalAuditVersion": "approvalAuditVersion",
       "pushPolicyVersion": "pushPolicyVersion",
@@ -1526,6 +1528,7 @@
       "catalog-read-caller",
       "session-scope-proof",
       "session-scope-http-refusals",
+      "claude-send-admission-v1",
       "memory",
       "native-memory",
       "git",
@@ -6770,6 +6773,84 @@
         "kind": "rpc",
         "rpcCode": -32000,
         "detail": "TRANSCRIPT_CURSOR_STALE"
+      }
+    },
+    "sendAdmissionUnsettled": {
+      "code": "send-admission-unsettled",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state"
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "send-admission-unsettled"
+      }
+    },
+    "sendAdmissionRevisionUnavailable": {
+      "code": "send-admission-revision-unavailable",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state"
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "send-admission-revision-unavailable"
+      }
+    },
+    "turnInterleaved": {
+      "code": "turn-interleaved",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state"
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "turn-interleaved"
+      }
+    },
+    "settingsChanged": {
+      "code": "settings-changed",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state"
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "settings-changed"
+      }
+    },
+    "bindingChanged": {
+      "code": "binding-changed",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state"
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "binding-changed"
+      }
+    },
+    "runtimeRestarted": {
+      "code": "runtime-restarted",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state"
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "runtime-restarted"
       }
     },
     "staleState": {

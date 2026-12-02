@@ -65,3 +65,29 @@ AgentKib 正在运行一轮时，按同一轮次标识记为已取消，确认�
 3. 桌面与 Web 从共享 `session-ui` 迁移 `session-display-state.ts`、`use-session-controller.ts`、`session-composer.tsx`。优先收拢 Claude 的模型与权限选择、审批和交接面板、目录行和托盘的归属判断。模型入口遵循 `modelEntry`。独立的 `SessionWorkerAssignmentDialog.tsx` 使用宿主返回的候选结论。
 4. 手机把协商字段接入 `packages/agentkib_client/lib/src/models.dart` 的 `Access`，用生成的 `negotiateSessionState` 读取快照和增量。迁移 `LiveState.isTerminalClaude`、`ConversationController.canSend/canStop`、`conversation_controls.dart` 和 `conversation_status.dart`，同步核对设置、提问卡和接管入口。远端只展示授权投影给出的实际操作。
 5. 用同一个案例核对宿主准入、目录、详情、发消息及指派，包含设置孤儿回执、重启和旧插件结束事件迟到。协商夹具覆盖同一主机的已覆盖和未覆盖 Provider，以及覆盖内状态丢失或无效。界面接收自动核对的结论和失效通知。
+
+## 托管 Claude 发送准入 v1
+
+`GET /access` 对已授权设备公告可选的数字字段 `sendAdmissionVersion: 1`。客户端用
+`>= 1` 判断。它只覆盖 AgentKib 托管态的 Claude `send`，并沿用当前请求格式。发送时传
+用户所见的 `expectedRevision`，各端照常校验草稿、附件和授权。能力缺失时保留旧端的发前检查。
+新宿主同样接受旧客户端发出的请求。
+
+宿主在串行派发点按执行绑定、设置、轮次身份和发起设备判断。显示变化和本设备的已知操作可
+跨修订通过。历史窗口只保留最近 64 份投影，窗口外要求修订号精确匹配。确认同一设备的轮次
+仍在收尾、或当前正在核对时，宿主至多等四秒，随后重新核验。所有权和授权仍在写入前核验。
+
+| 已明确未派发的语义原因                                                                                                | `retry`         |
+| --------------------------------------------------------------------------------------------------------------------- | --------------- |
+| `send-admission-unsettled`                                                                                            | `after-refresh` |
+| `turn-interleaved`、`settings-changed`、`binding-changed`、`runtime-restarted`、`send-admission-revision-unavailable` | `never`         |
+
+语义拒绝的 HTTP 主码是 `409 stale_state`，细项在 `reason`，结果为 `not-dispatched`。
+原信封启动号过期仍沿用 `stale_boot`。只有明确未派发且原因登记为 `after-refresh` 时，
+客户端可以刷新并用新请求号自动重试一次。重试保留原来显示的修订号，由宿主再检查期间
+有没有别人插入操作。结果未知按原请求号只读回执，原稿保留。
+
+场景源是 `packages/runtime-protocol/test/fixtures/send-admission-scenarios.json`。帧的
+`atMs` 以用户点击为零点，省略的语义事实沿用上一帧，发起设备字段只属于当前帧。
+宿主跑法在 `apps/desktop/test/claude-send-admission.test.ts`。桌面与 Web 客户端使用相同
+时间线回放，Dart 镜像按现有共享夹具的 `sourceBlob` 方式同步。

@@ -120,7 +120,7 @@ export function recordClaudeControlPreflightRefusal(
   if (
     !hostMutation &&
     !["steer", "stop", "approve", "answer"].some((name) => name === operation) &&
-    (operation !== "send" || runtimeBootId !== bootId)
+    (operation !== "send" || (runtimeBootId !== bootId && reason !== "runtime-restarted"))
   )
     return;
   if (

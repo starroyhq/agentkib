@@ -75,7 +75,10 @@ import {
 import { isReadStateUpdateBody } from "./read-state-request";
 import {
   dispatchClaude,
+  assertLegacySendPreflight,
   carryClaudeSendAdmission,
+  claudeSendAccess,
+  usesClaudeSendAdmission,
   requestSessionWithTerminalDisplay,
   settingsWriteStateRequest,
   terminalHandoverRefusal,
@@ -115,11 +118,7 @@ import { CLAUDE_LOCAL_OWNER, localClaudeRequest } from "./local-claude";
 import { requestProjectAgent } from "./project-agent-request";
 import { HttpError, rejectAccessRead } from "./http-error";
 import { newPairingCode, tryPairingCode, type PairingCode } from "./pairing-code";
-import {
-  continuationPreflightReason,
-  continuationRuntimeRefusal,
-  sendAdmissionRefusal,
-} from "./continuation-reason";
+import { continuationPreflightReason, continuationRuntimeRefusal } from "./continuation-reason";
 import { replayClaudeAttachments, settleClaudeAttachments } from "./claude-attachment-receipts";
 import {
   readScopeRegistry,
@@ -7043,6 +7042,7 @@ export class WebAccessService {
           ? {
               [REMOTE_CAPABILITIES.access.answerNotesVersion]:
                 REMOTE_FEATURE_VERSIONS.answerNotesVersion,
+              ...claudeSendAccess(this.options.scopeRuntime),
             }
           : {}),
         ...(device && !browser.ended && this.options.conversationHub
@@ -7688,6 +7688,7 @@ export class WebAccessService {
           turnId?: string;
           sendEnabled?: boolean;
           sendAdmission?: string;
+          sendAdmissionVersion?: number;
           stopEnabled?: boolean;
           questions?: {
             requestId: unknown;
@@ -7730,10 +7731,12 @@ export class WebAccessService {
               )
             : undefined;
         const managedStop = operation === "stop" && snapshot?.executionMode === "claude-managed";
+        const semanticSend = usesClaudeSendAdmission(operation, snapshot);
         if (
           !snapshot?.runtimeBootId ||
           (interactionRuntimeBootId && snapshot.runtimeBootId !== interactionRuntimeBootId) ||
           (!claudeReplay &&
+            !semanticSend &&
             !(managedStop && Number(body.expectedRevision) < Number(snapshot.revision)) &&
             snapshot.revision !== body.expectedRevision)
         ) {
@@ -7756,14 +7759,8 @@ export class WebAccessService {
             interactionDecisionId ? REMOTE_ERROR_CODES.interactionStateChanged : undefined,
           );
         }
-        if (
-          !claudeReplay &&
-          operation === "send" &&
-          (snapshot as { activity?: string }).activity === "compacting"
-        )
-          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionCompacting);
-        if (!claudeReplay && operation === "send" && snapshot.sendEnabled !== true)
-          throw new HttpError(409, ...sendAdmissionRefusal(snapshot));
+        if (!claudeReplay && operation === "send")
+          assertLegacySendPreflight(snapshot, semanticSend);
         if (
           !claudeReplay &&
           operation === "stop" &&

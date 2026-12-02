@@ -163,7 +163,7 @@ export class ClaudeMissingHistory {
     read: () => ClaudeRecord | null;
     blocked: (record: ClaudeRecord) => boolean;
     verifyNoOwner: (nativeId: string) => Promise<void>;
-    forget: (record: ClaudeRecord) => void;
+    forget: (record: ClaudeRecord) => Promise<void>;
   }) {
     const release = options.lock();
     if (release === null) return;
@@ -174,7 +174,7 @@ export class ClaudeMissingHistory {
       if (!(await this.recheck(record))) return;
       const current = options.read();
       if (!current || !this.confirmed(current) || options.blocked(current)) return;
-      options.forget(current);
+      await options.forget(current);
       this.forget(current.id);
     } finally {
       release?.();

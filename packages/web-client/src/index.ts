@@ -1787,7 +1787,7 @@ export async function sessionManagementFeatures(
   const features: SessionManagementFeatures = capabilities.reason
     ? { sessionReason: capabilities.reason }
     : {};
-  for (const action of sessionManagementCapabilities(agent)) {
+  for (const action of sessionManagementCapabilities(agent, capabilities)) {
     const feature = capabilities.features[action];
     if (feature) features[action] = feature;
   }

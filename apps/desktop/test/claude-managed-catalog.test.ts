@@ -13,6 +13,7 @@ import {
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readClaudeCatalog } from "../../../packages/backend/src/agents/claude/claude-catalog";
+import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import type { ClaudeRecord } from "../../../packages/backend/src/agents/claude/claude-managed-record";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
@@ -28,6 +29,7 @@ import {
 } from "../../../packages/backend/src/managed-ledger";
 import { Commands } from "../../../packages/backend/src/commands";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
+import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { SessionIndex } from "../../../packages/backend/src/session-index";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
@@ -47,6 +49,7 @@ function managedRuntime(
   workspace: string,
   environment: NodeJS.ProcessEnv,
   maintenanceIntervalMs?: number,
+  sessionGone?: (id: string) => Promise<void>,
 ) {
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const commands = new Commands();
@@ -83,7 +86,7 @@ function managedRuntime(
       environment,
       randomUUID(),
       undefined,
-      { maintenanceIntervalMs },
+      { maintenanceIntervalMs, sessionGone },
     );
     cleanups.push(() => owner.shutdown());
     return owner;
@@ -94,6 +97,7 @@ function managedRuntime(
 async function fixture(
   titleKind: "prompt" | "ai" | "custom" = "prompt",
   maintenanceIntervalMs?: number,
+  sessionGone?: (id: string) => Promise<void>,
 ) {
   const { root, workspace, config, environment } = createFakeClaude("agentkib-claude-catalog-");
   const { commands, store, sessions, makeOwner } = managedRuntime(
@@ -101,6 +105,7 @@ async function fixture(
     workspace,
     environment,
     maintenanceIntervalMs,
+    sessionGone,
   );
   const project = path.join(config, "projects", "fixture");
   mkdirSync(project, { recursive: true, mode: 0o700 });
@@ -259,6 +264,105 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
       expect(f.store.sessions.get(f.id)).toBeNull();
     },
   );
+
+  it.each(["worker", "lead"] as const)(
+    "forgets the %s assignment when its native transcript is retired",
+    async (role) => {
+      const sessionGone = vi.fn<(id: string) => Promise<void>>();
+      const f = await fixture("prompt", 15, sessionGone);
+      const lead = role === "lead" ? f.id : "surviving-lead";
+      const worker = role === "worker" ? f.id : "surviving-worker";
+      const orchestration = new OrchestrationService(
+        f.root,
+        f.owner.bootId,
+        {
+          control: async () => {
+            throw new Error("unexpected native control");
+          },
+          live: async () => ({ status: "idle", sendEnabled: true }),
+          events: async () => [],
+          session: (id) =>
+            [lead, worker].includes(id)
+              ? { agent: "claude-code", workspaceId: "workspace", title: null }
+              : null,
+          workspaces: () => [{ id: "workspace", name: "Offline" }],
+          projectAgentRole: async () => ({ executionSide: "agentkib" }),
+        },
+        () => true,
+      );
+      cleanups.push(() => orchestration.close());
+      sessionGone.mockImplementation((id) => orchestration.sessionGone(id));
+      const owner = { sessionId: lead, workspaceId: "workspace", deviceId: "browser-device-a" };
+      orchestration.designate(owner);
+      await orchestration.assignWorkers({ ...owner, workers: [worker] });
+      expect(orchestration.registry.leadOfLane(worker)?.lead.sessionId).toBe(lead);
+
+      const { file } = persistColdOutcome(f);
+      rmSync(f.file);
+      const advance = advanceMissingHistory();
+      expect(readClaudeCatalog(f.owner).records).toHaveLength(1);
+      await expect
+        .poll(() => {
+          advance();
+          return existsSync(file);
+        })
+        .toBe(false);
+      expect(sessionGone).toHaveBeenCalledExactlyOnceWith(f.id);
+      expect(orchestration.registry.leadOfLane(worker)).toBeNull();
+      if (role === "lead") expect(orchestration.status(lead)).toBeNull();
+      else
+        expect(orchestration.status(lead)?.records.at(-1)).toMatchObject({
+          kind: "close",
+          outcome: "session-deleted",
+        });
+    },
+  );
+
+  it("does not restore old host state when an externally deleted transcript comes back", async () => {
+    const f = await fixture("prompt", 15);
+    const { file } = persistColdOutcome(f);
+    const state = new ClaudeHostStateStore(f.root, f.owner.bootId);
+    const revision = 9;
+    state.renameLocalTitle(
+      {
+        operation: "rename",
+        name: "Old local title",
+        sessionId: f.id,
+        runtimeBootId: f.owner.bootId,
+        deviceId: "browser-device-a",
+        requestId: randomUUID(),
+        expectedRevision: revision,
+        experimentalEnabled: true,
+      },
+      { sessionId: f.id, workspaceId: "workspace", executionMode: "claude-managed", revision },
+    );
+    expect(state.peek(f.id)?.localTitle).toBe("Old local title");
+    const transcript = readFileSync(f.file);
+    rmSync(f.file);
+    const advance = advanceMissingHistory();
+    expect(readClaudeCatalog(f.owner).records).toHaveLength(1);
+    await expect
+      .poll(() => {
+        advance();
+        return existsSync(file);
+      })
+      .toBe(false);
+    expect(state.peek(f.id)).toBeNull();
+
+    writeFileSync(f.file, transcript);
+    f.store.sessions.sync(
+      "workspace",
+      "claude-code",
+      (await f.sessions.list("claude-code", f.workspace)).sessions,
+    );
+    expect(f.store.sessions.get(f.id)?.id).toBe(f.id);
+    await f.send();
+    expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
+      id: f.id,
+      nativeId: f.nativeId,
+    });
+    expect(state.peek(f.id)?.localTitle).toBeUndefined();
+  });
 
   it("waits for a native writer to leave before retiring missing history", async () => {
     const f = await fixture("prompt", 15);

@@ -463,17 +463,34 @@ export function isSessionProviderAgent(agent: unknown): agent is SessionProvider
 
 const MANAGEMENT_CAPABILITIES = {
   codex: ["rename", "archive", "unarchive", "delete", "fork"],
-  "claude-code": ["rename", "archive", "delete", "fork"],
+  "claude-code": ["rename", "delete", "fork"],
   "deepseek-harness": ["rename", "archive", "unarchive", "fork"],
   devin: [],
   antigravity: [],
 } satisfies Record<SessionProviderAgent, readonly SessionManagementCapability[]>;
 
-/** Registered actions are stable; the session and device determine their current availability. */
+const CONDITIONAL_MANAGEMENT_CAPABILITIES: Partial<
+  Record<SessionProviderAgent, { action: SessionManagementCapability; reason: string }>
+> = {
+  "claude-code": { action: "archive", reason: "claude-transcript-missing" },
+};
+
+/** A conditional action occupies a menu slot only when the host offers it for this session. */
 export function sessionManagementCapabilities(
   agent: unknown,
+  capabilities?: {
+    reason?: string | null;
+    features?: Partial<Record<SessionManagementCapability, { available: boolean }>>;
+  },
 ): readonly SessionManagementCapability[] {
-  return isSessionProviderAgent(agent) ? MANAGEMENT_CAPABILITIES[agent] : [];
+  if (!isSessionProviderAgent(agent)) return [];
+  const registered = MANAGEMENT_CAPABILITIES[agent];
+  const conditional = CONDITIONAL_MANAGEMENT_CAPABILITIES[agent];
+  return conditional &&
+    capabilities?.reason === conditional.reason &&
+    capabilities.features?.[conditional.action]?.available === true
+    ? [...registered, conditional.action]
+    : registered;
 }
 
 /** The providers wired through the shared session registry. */

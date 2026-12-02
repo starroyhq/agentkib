@@ -3837,7 +3837,7 @@ export class ClaudeManagedReadOwner {
         return result;
       }
       deleted = true;
-      this.#forgetDeletedSession(id, nativeId, home);
+      this.#forgetSession(id, nativeId, home);
       const result = outcome({
         accepted: true,
         completed: true,
@@ -3867,20 +3867,21 @@ export class ClaudeManagedReadOwner {
     }
   }
 
-  /** Every AgentKib copy of a deleted session: its records, aliases, host state and index rows. */
-  #forgetDeletedSession(id: string, nativeId: string, home: string): void {
+  /** An explicit deletion includes aliases in the same HOME. Retirement only owns its record. */
+  #forgetSession(id: string, nativeId: string, aliasHome?: string): void {
     const ids = new Set([id]);
-    for (const alias of this.#listRecords())
-      if (alias.nativeId.toLowerCase() === nativeId.toLowerCase() && alias.home === home)
+    for (const alias of aliasHome ? this.#listRecords() : [])
+      if (alias.nativeId.toLowerCase() === nativeId.toLowerCase() && alias.home === aliasHome)
         ids.add(alias.id);
     for (const sessionId of ids) {
+      this.#hostState.forget(sessionId);
+      this.#automaticReconciliation.forget(sessionId);
       try {
         unlinkSync(this.#path(sessionId));
         this.#attributionChanged?.({ sessions: [sessionId], nativeIds: [nativeId] });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
-      this.#hostState.forget(sessionId);
       this.#ownershipCache.forget(sessionId);
       this.#ownershipCache.invalidateQueue(sessionId);
       this.#catalogUnconfirmed.delete(sessionId);
@@ -4109,15 +4110,6 @@ export class ClaudeManagedReadOwner {
     );
   }
 
-  #forgetMissingHistoryRecord({ id, nativeId }: ClaudeRecord) {
-    const indexed = this.store.sessions.id("claude-code", nativeId);
-    (this.#forgetIndexed ?? ((ids) => this.store.sessions.forget(ids)))([id, indexed]);
-    unlinkSync(this.#path(id));
-    this.#attributionChanged?.({ sessions: [id], nativeIds: [nativeId] });
-    this.#automaticReconciliation.forget(id);
-    this.#catalogChanged?.();
-  }
-
   #retireMissingHistory({ id }: ClaudeRecord) {
     return this.#serializeSession(id, () =>
       this.#missingHistory.retire({
@@ -4130,7 +4122,10 @@ export class ClaudeManagedReadOwner {
           this.#activeHostClaims.has(id) ||
           this.#missingHistoryBlocked(record),
         verifyNoOwner: (nativeId) => this.#ensureNoExternalOwner(nativeId),
-        forget: (record) => this.#forgetMissingHistoryRecord(record),
+        forget: async ({ nativeId }) => {
+          this.#forgetSession(id, nativeId);
+          await this.continuation.sessionGone?.(id);
+        },
       }),
     );
   }

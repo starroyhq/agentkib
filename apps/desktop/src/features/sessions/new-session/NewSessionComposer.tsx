@@ -106,7 +106,12 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
   const { locale, localizeMessage, tr } = useI18n();
   const copy = newSessionCopy(locale);
   const store = desktopNewSessionDraft;
-  const { snapshot, setText, setFiles } = useNewSessionComposerDraft(store);
+  const {
+    snapshot,
+    setText,
+    setFiles,
+    setPlanning: setStartupPlanning,
+  } = useNewSessionComposerDraft(store);
   const [savedTarget] = useState(readNewSessionTarget);
   const [initial] = useState(props.initial);
   const target = snapshot.draft.target;
@@ -122,14 +127,13 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     [target?.workspaceId, initial?.workspaceId, savedTarget?.workspaceId]
       .map((candidate) => workspaces.find((item) => item.id === candidate))
       .find(Boolean) ?? recentContinuationWorkspaces(workspaces as WorkspaceSummary[], 1)[0];
-  const { text, files, additions } = snapshot.draft;
+  const { text, files, additions, planning = false } = snapshot.draft;
   useLayoutEffect(() => {
-    if (target || !workspace || (!text && !files.length && !additions)) return;
+    if (target || !workspace || (!text && !files.length && !additions && !planning)) return;
     const defaultTarget = { agent, workspaceId: workspace.id };
     store.update(({ target }) => (target ? {} : { target: defaultTarget }));
-  }, [store, target, workspace, agent, text, files.length, additions]);
+  }, [store, target, workspace, agent, text, files.length, additions, planning]);
   const [terminalNote, setTerminalNote] = useState<{ detail: string; text: string }>();
-  const [startupPlanning, setStartupPlanning] = useState(false);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [agentPreset, setAgentPreset] = useState<string>();
   const [sending, setSending] = useState(false);
@@ -247,7 +251,6 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
   const permission = useNewSessionPermission(agent, options, locale, session.fullAccess);
   const { permissions, selected: selectedPermission, shown: shownPermission } = permission;
   const permissionChoices = permissions?.choices ?? [];
-  const planning = startupPlanning;
   const permissionUnavailable =
     permission.unavailable && !(planning && planField === "permissionMode");
   const planOption = useMemo(() => planSlashOption(locale), [locale]);

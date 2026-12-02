@@ -60,8 +60,9 @@ export function MenuBarNewSession({
   const { snapshot } = useNewSessionComposerDraft(store);
   const saved = readNewSessionTarget();
   const target = snapshot.draft.target;
-  const { text, files, additions } = snapshot.draft;
-  const needsComposer = files.length > 0 || !!additions?.items.length || !!additions?.goal;
+  const { text, files, additions, planning } = snapshot.draft;
+  const needsComposer =
+    files.length > 0 || !!additions?.items.length || !!additions?.goal || !!planning;
   const agent = defaultDesktopNewSessionAgent([target?.agent, saved.agent], notInstalled);
   const workspace =
     workspaces.find((item) => item.id === target?.workspaceId) ??

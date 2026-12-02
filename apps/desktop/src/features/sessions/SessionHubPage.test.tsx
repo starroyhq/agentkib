@@ -259,16 +259,37 @@ describe("SessionHubPage", () => {
     expect(hub.select).toHaveBeenCalledExactlyOnceWith();
   });
 
-  it("resolves defaults from the local reader, then the eligible local filter", () => {
+  it("uses the explicit Agent filter while keeping the local reader workspace", () => {
     const from = { workspaceId: workspace.id, agent: "claude-code" };
     const filter = { host: "all", agent: "codex" } as const;
     const workspaces = [workspace];
     expect(
       initialDesktopNewSessionTarget({ from, filter, workspaces, notInstalled: new Set() }),
-    ).toEqual({
-      workspaceId: workspace.id,
-      agent: "claude-code",
-    });
+    ).toEqual({ workspaceId: workspace.id, agent: "codex" });
+    expect(
+      initialDesktopNewSessionTarget({
+        from,
+        filter: { ...filter, agent: "all" },
+        workspaces,
+        notInstalled: new Set(),
+      }),
+    ).toEqual({ workspaceId: workspace.id, agent: "claude-code" });
+    expect(
+      initialDesktopNewSessionTarget({
+        from,
+        filter: { ...filter, host: "other-computer" },
+        workspaces,
+        notInstalled: new Set(),
+      }),
+    ).toEqual({ workspaceId: workspace.id });
+    expect(
+      initialDesktopNewSessionTarget({
+        from: { ...from, remote: true },
+        filter,
+        workspaces,
+        notInstalled: new Set(),
+      }),
+    ).toEqual({});
     expect(
       initialDesktopNewSessionTarget({
         from: { ...from, workspaceId: "removed" },

@@ -11,9 +11,10 @@ type Additions = NewSessionTarget & {
 export type NewSessionComposerDraft = Pick<NewSessionDraft, "text" | "files"> & {
   target?: NewSessionTarget;
   additions?: Additions;
+  planning?: boolean;
 };
 
-const fields = ["text", "files", "target", "additions"] as const;
+const fields = ["text", "files", "target", "additions", "planning"] as const;
 type Field = (typeof fields)[number];
 type Stamp = { clock: number; author: string };
 type Snapshot = {
@@ -89,6 +90,7 @@ export function createNewSessionDraftStore(
     selectTarget(target: NewSessionTarget) {
       update((draft) => ({
         target,
+        ...(draft.target?.agent !== target.agent ? { planning: false } : {}),
         ...(draft.additions?.agent !== target.agent ||
         draft.additions.workspaceId !== target.workspaceId
           ? { additions: undefined }
@@ -101,6 +103,8 @@ export function createNewSessionDraftStore(
         const patch: Partial<NewSessionComposerDraft> = {};
         if (current.stamps.text === submitted.stamps.text) patch.text = "";
         if (current.stamps.files === submitted.stamps.files && draft.files.length) patch.files = [];
+        if (current.stamps.planning === submitted.stamps.planning && draft.planning)
+          patch.planning = false;
         if (
           current.stamps.additions === submitted.stamps.additions &&
           (payload?.goal || payload?.resources?.length)
@@ -108,7 +112,12 @@ export function createNewSessionDraftStore(
           patch.additions = undefined;
         if (releaseTargetOnSuccess) {
           const remaining = { ...draft, ...patch };
-          if (!remaining.text && !remaining.files.length && !remaining.additions)
+          if (
+            !remaining.text &&
+            !remaining.files.length &&
+            !remaining.additions &&
+            !remaining.planning
+          )
             patch.target = undefined;
         }
         return patch;
@@ -124,6 +133,7 @@ export function useNewSessionComposerDraft(store: NewSessionDraftStore) {
   return {
     snapshot,
     setText: (text: string) => store.update(() => ({ text })),
+    setPlanning: (planning: boolean) => store.update(() => ({ planning })),
     setFiles: (change: (files: File[]) => File[]) =>
       store.update(({ files }) => ({ files: change(files) })),
   };

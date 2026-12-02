@@ -42,12 +42,11 @@ export function useDesktopNewSessionEntry(hub: Hub) {
 
 export function startDesktopNewSession({ selected, select }: Pick<Hub, "selected" | "select">) {
   if (selected) {
-    useSessionViewStore
-      .getState()
-      .setCreatingConversation(
-        true,
-        selected.remote ? undefined : { workspaceId: selected.workspace_id, agent: selected.agent },
-      );
+    useSessionViewStore.getState().setCreatingConversation(true, {
+      workspaceId: selected.workspace_id,
+      agent: selected.agent,
+      ...(selected.remote && { remote: true }),
+    });
     select();
   }
   useSessionViewStore.setState(({ newSessionFocus }) => ({ newSessionFocus: newSessionFocus + 1 }));
@@ -85,13 +84,12 @@ export function initialDesktopNewSessionTarget({
   workspaces: WorkspaceSummary[];
   notInstalled: ReadonlySet<string>;
 }) {
+  if (from?.remote) return {};
   const workspaceId = workspaces.some(({ id }) => id === from?.workspaceId)
     ? from?.workspaceId
     : undefined;
-  const candidates = [
-    from?.agent,
-    filter.host === "all" || filter.host === "local" ? filter.agent : undefined,
-  ];
+  const localFilter = filter.host === "all" || filter.host === "local";
+  const candidates = localFilter ? [filter.agent, from?.agent] : [];
   const agent = availableNewSessionAgent(candidates, notInstalled);
   return { ...(workspaceId ? { workspaceId } : {}), ...(agent ? { agent } : {}) };
 }

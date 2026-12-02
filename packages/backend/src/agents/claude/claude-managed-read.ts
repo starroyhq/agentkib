@@ -43,7 +43,9 @@ import {
 import {
   captureClaudeSettings,
   prepareClaudeSettingsRevision,
+  projectClaudeLiveOwnership,
   projectClaudeManagedLiveSource,
+  projectClaudeMissingHistory,
   projectClaudeModelOptions,
   projectClaudePermissionView,
   projectClaudeQueue,
@@ -1051,6 +1053,8 @@ export class ClaudeManagedReadOwner {
     if (!record) throw new Error("session-unavailable");
     if (record.released) throw new Error("session-released");
     this.#validate(record);
+    if (this.#missingHistory.confirmed(record))
+      throw new ClaudeUndispatchedError(CLAUDE_HISTORY_MISSING);
     let existingRunner = this.#runners.get(id);
     if (operation !== "send" && !existingRunner) throw new Error("session-runner-unavailable");
     if (claudeHasPendingOwnership(this.dataDir, id)) throw new Error("control-outcome-unconfirmed");
@@ -3753,6 +3757,7 @@ export class ClaudeManagedReadOwner {
           read: () => this.#validatedRecord(id),
           reject,
           commit: (current) => {
+            if (this.#protectProjectAgentRecord(current)) return reject("operation-unavailable");
             const claimed = claim();
             if (claimed) return claimed;
             this.#save({ ...current, catalogDismissed: true });
@@ -3770,7 +3775,9 @@ export class ClaudeManagedReadOwner {
         });
       const home = this.#home();
       // Only an earlier delete may still be unconfirmed: retrying it is how that outcome resolves.
-      const unconfirmed = readUnknownManagedCommands(this.dataDir, id);
+      const unconfirmed = this.#missingHistory.confirmed(record)
+        ? readPendingManagedCommands(this.dataDir, id)
+        : readUnknownManagedCommands(this.dataDir, id);
       if (unconfirmed.some((command) => command.evidence?.operation !== "delete"))
         return reject("control-outcome-unconfirmed");
       if ((await this.#installationVersion()) === null) return reject(this.#installationMissing());
@@ -3800,9 +3807,13 @@ export class ClaudeManagedReadOwner {
       try {
         transcript = this.sessions.verifiedClaudeControlTarget(nativeId, workspace);
       } catch (error) {
-        // A session AgentKib created that Claude Code never wrote has no transcript yet; an
-        // earlier unconfirmed delete may have removed it already.
-        if (!record?.fresh && unconfirmed.length === 0)
+        // Fresh sessions and earlier deletes can lack a transcript. Other sessions need a
+        // renewed absence proof before the user can delete their remaining records.
+        if (
+          !record?.fresh &&
+          unconfirmed.length === 0 &&
+          !(record && (await this.#missingHistory.recheck(record)))
+        )
           return reject(error instanceof Error ? error.message : "session-unavailable");
         transcript = null;
       }
@@ -4096,11 +4107,18 @@ export class ClaudeManagedReadOwner {
     }
   }
 
+  #protectProjectAgentRecord({ id, nativeId }: ClaudeRecord) {
+    const indexed = this.store.sessions.id("claude-code", nativeId);
+    const member = this.continuation.isProjectAgentMember;
+    return member?.(id) || (indexed !== id && member?.(indexed));
+  }
+
   #missingHistoryBlocked(record: ClaudeRecord) {
     const { id, nativeId } = record;
     const indexed = this.store.sessions.id("claude-code", nativeId);
     return (
       this.#shuttingDown ||
+      this.#protectProjectAgentRecord(record) ||
       this.#isSessionBridged(record, true) ||
       [...(this.continuation.terminalHandover?.inflightInputSessions?.() ?? [])].some(
         (input) => input === id || input === indexed,
@@ -4110,10 +4128,15 @@ export class ClaudeManagedReadOwner {
     );
   }
 
+  #catalogMaintenanceLock(id: string) {
+    if (this.#shuttingDown) return null;
+    return this.#ownerLocks.has(id) ? undefined : this.#tryLock(id, true);
+  }
+
   #retireMissingHistory({ id }: ClaudeRecord) {
     return this.#serializeSession(id, () =>
       this.#missingHistory.retire({
-        lock: () => (this.#ownerLocks.has(id) ? undefined : this.#tryLock(id, true)),
+        lock: () => this.#catalogMaintenanceLock(id),
         read: () => this.#validatedRecord(id),
         blocked: (record) =>
           this.#runners.get(id)?.hasWorker === true ||
@@ -4122,10 +4145,7 @@ export class ClaudeManagedReadOwner {
           this.#activeHostClaims.has(id) ||
           this.#missingHistoryBlocked(record),
         verifyNoOwner: (nativeId) => this.#ensureNoExternalOwner(nativeId),
-        forget: async ({ nativeId }) => {
-          this.#forgetSession(id, nativeId);
-          await this.continuation.sessionGone?.(id);
-        },
+        forget: ({ nativeId }) => this.#forgetSession(id, nativeId),
       }),
     );
   }
@@ -4477,14 +4497,21 @@ export class ClaudeManagedReadOwner {
         this.#validate(record);
         if (record.released && record.adopted) return [];
         if (facts === "scope") return [{ ...identity, agent: "claude-code" }];
-        if (record.catalogDismissed === true) {
+        const native = record.fresh
+          ? undefined
+          : this.#nativeMetadata(record.nativeId, record.workspace, metadataShare);
+        if (record.catalogDismissed && !native) {
           selection?.hiddenAliases.add(identity.indexedSessionId);
           selection?.hiddenAliases.add(identity.id);
           return [];
         }
-        const native = record.fresh
-          ? undefined
-          : this.#nativeMetadata(record.nativeId, record.workspace, metadataShare);
+        if (record.catalogDismissed)
+          this.#missingHistory.reveal(record.id, (run) => this.#serializeSession(record.id, run), {
+            lock: () => this.#catalogMaintenanceLock(record.id),
+            read: () => this.#validatedRecord(record.id),
+            present: ({ nativeId, workspace }) => !!this.#nativeMetadata(nativeId, workspace),
+            save: (current) => this.#save(current),
+          });
         this.#missingHistory.observe(record, native !== undefined);
         const title = claudeCatalogRecordTitle(
           record,
@@ -4547,6 +4574,7 @@ export class ClaudeManagedReadOwner {
   #projectAgentControlRefusal(id: string, includeInput = false) {
     if (this.#starting.has(id)) return "session-busy";
     const record = this.#load(id);
+    if (this.#missingHistory.confirmed(record)) return CLAUDE_HISTORY_MISSING;
     if (
       claudeHasPendingOwnership(this.dataDir, id, includeInput) ||
       claudeReconcileBlockReason(record) === "claude-owner-check-unavailable" ||
@@ -4823,7 +4851,9 @@ export class ClaudeManagedReadOwner {
    */
   /** Returns whether it joined a report still waiting, so that no new turn is needed. */
   queueReport(id: string, deviceId: string, text: string, reportId?: string): boolean {
-    if (!this.hasManagedSession(id)) throw new LeadReportNotDispatched("session-unavailable");
+    const record = sessionIdPattern.test(id) ? this.#load(id) : null;
+    if (!record || this.#missingHistory.confirmed(record))
+      throw new LeadReportNotDispatched("session-unavailable");
     return this.#hostState.addReport(id, deviceId, text, reportId);
   }
 
@@ -5236,27 +5266,7 @@ export class ClaudeManagedReadOwner {
       live.stopEnabled = false;
       if (runner?.startupPending) live.reason = null;
     }
-    if (ownershipReason) {
-      live.sendEnabled = false;
-      if (live.status !== "outcome-unknown") live.reason = ownershipReason;
-      if (
-        [
-          "claude-owner-busy",
-          "claude-background-session-running",
-          "owner-opened-elsewhere",
-        ].includes(ownershipReason)
-      )
-        live.executionLocation = "external";
-    } else if (
-      typeof live.reason === "string" &&
-      [
-        "claude-owner-busy",
-        "claude-background-session-running",
-        "owner-opened-elsewhere",
-        "claude-owner-check-unavailable",
-      ].includes(live.reason)
-    )
-      live.reason = null;
+    projectClaudeLiveOwnership(live, ownershipReason);
     this.#rememberConfirmedOptions(id);
     const host = this.#observedHostState(id);
     live.revision = Number(live.revision ?? 0) + host.revision;
@@ -5265,12 +5275,7 @@ export class ClaudeManagedReadOwner {
     live.usageLimit = usageLimitView(host.usageLimit, this.bootId);
     live.queueAppendScope = this.#ownershipCache.queueScope(id, record, live);
     if (!runner?.hasWorker && this.#missingHistory.confirmed(record))
-      Object.assign(live, {
-        status: "outcome-unknown",
-        reason: CLAUDE_HISTORY_MISSING,
-        sendEnabled: false,
-        stopEnabled: false,
-      });
+      projectClaudeMissingHistory(live);
     if (controls && !unconfirmed) live.sendAdmission = claudeSendAdmission(live, record, host);
     if (record.released) this.#lastPermission.delete(id);
     const settingsUnknown =
@@ -5681,6 +5686,7 @@ export class ClaudeManagedReadOwner {
           return refused("worker-restart-user-only");
         this.#validate(record);
         if (request.workspaceId !== record.workspaceId) return refused("workspace-not-allowed");
+        if (this.#missingHistory.confirmed(record)) return refused(CLAUDE_HISTORY_MISSING);
         if (claudeHasPendingOwnership(this.dataDir, id))
           return refused("control-outcome-unconfirmed", "unknown");
         const runner = this.#runners.get(id);
@@ -6274,7 +6280,9 @@ export class ClaudeManagedReadOwner {
             },
       ]),
     );
-    if (live.reason === CLAUDE_HISTORY_MISSING) features.archive = { available: controls };
+    const missingHistory = live.reason === CLAUDE_HISTORY_MISSING;
+    if (missingHistory && record && !this.#protectProjectAgentRecord(record))
+      features.archive = { available: controls };
     if (reconcileBlock) features.reconcile = { available: false, reason: reconcileBlock };
     // Deleting needs no worker. It waits for AgentKib's own to be idle, and refuses while
     // Claude Code or Claude Desktop still has the session.
@@ -6285,10 +6293,11 @@ export class ClaudeManagedReadOwner {
         ? "unverified-installation"
         : !controls
           ? "control-disabled"
-          : live.status === "outcome-unknown" ||
-              readUnknownManagedCommands(this.dataDir, id).some(
-                (command) => command.evidence?.operation !== "delete",
-              )
+          : (live.status === "outcome-unknown" && !missingHistory) ||
+              (missingHistory
+                ? readPendingManagedCommands(this.dataDir, id)
+                : readUnknownManagedCommands(this.dataDir, id)
+              ).some((command) => command.evidence?.operation !== "delete")
             ? "control-outcome-unconfirmed"
             : typeof live.ownershipReason === "string"
               ? live.ownershipReason

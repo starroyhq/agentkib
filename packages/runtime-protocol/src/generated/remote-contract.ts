@@ -2224,6 +2224,7 @@ export const REMOTE_ERROR_CODES = {
   claudeTerminalHandoverWorkspaceUnavailable: "claude-terminal-handover-workspace-unavailable",
   claudeTerminalReportOwnerUnavailable: "claude-terminal-report-owner-unavailable",
   claudeTerminalReportUnconfirmed: "claude-terminal-report-unconfirmed",
+  claudeTranscriptMissing: "claude-transcript-missing",
   clientLimit: "client_limit",
   codexCliUnavailable: "codex-cli-unavailable",
   codexCliVersionTooOld: "codex-cli-version-too-old",
@@ -3958,6 +3959,18 @@ export const REMOTE_ERROR_CONTRACT = {
       kind: "result",
       field: "error",
       reason: "claude-terminal-report-unconfirmed",
+    },
+  },
+  claudeTranscriptMissing: {
+    code: "claude-transcript-missing",
+    retry: "after-refresh",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "claude-transcript-missing",
     },
   },
   clientLimit: {

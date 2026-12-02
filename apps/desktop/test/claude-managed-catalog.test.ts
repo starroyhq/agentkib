@@ -27,6 +27,7 @@ import {
   dispatchManagedCommand,
   readPendingManagedCommands,
 } from "../../../packages/backend/src/managed-ledger";
+import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { Commands } from "../../../packages/backend/src/commands";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
@@ -49,7 +50,7 @@ function managedRuntime(
   workspace: string,
   environment: NodeJS.ProcessEnv,
   maintenanceIntervalMs?: number,
-  sessionGone?: (id: string) => Promise<void>,
+  isProjectAgentMember?: (id: string) => boolean,
 ) {
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const commands = new Commands();
@@ -86,7 +87,7 @@ function managedRuntime(
       environment,
       randomUUID(),
       undefined,
-      { maintenanceIntervalMs, sessionGone },
+      { maintenanceIntervalMs, isProjectAgentMember },
     );
     cleanups.push(() => owner.shutdown());
     return owner;
@@ -97,7 +98,7 @@ function managedRuntime(
 async function fixture(
   titleKind: "prompt" | "ai" | "custom" = "prompt",
   maintenanceIntervalMs?: number,
-  sessionGone?: (id: string) => Promise<void>,
+  isProjectAgentMember?: (id: string) => boolean,
 ) {
   const { root, workspace, config, environment } = createFakeClaude("agentkib-claude-catalog-");
   const { commands, store, sessions, makeOwner } = managedRuntime(
@@ -105,7 +106,7 @@ async function fixture(
     workspace,
     environment,
     maintenanceIntervalMs,
-    sessionGone,
+    isProjectAgentMember,
   );
   const project = path.join(config, "projects", "fixture");
   mkdirSync(project, { recursive: true, mode: 0o700 });
@@ -265,56 +266,143 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
     },
   );
 
-  it.each(["worker", "lead"] as const)(
-    "forgets the %s assignment when its native transcript is retired",
+  it.each(["worker", "lead", "assigned during retirement"] as const)(
+    "keeps a %s with missing native history assigned and refuses archive",
     async (role) => {
-      const sessionGone = vi.fn<(id: string) => Promise<void>>();
-      const f = await fixture("prompt", 15, sessionGone);
+      const isMember = vi.fn<(id: string) => boolean>();
+      const f = await fixture("prompt", 15, isMember);
       const lead = role === "lead" ? f.id : "surviving-lead";
-      const worker = role === "worker" ? f.id : "surviving-worker";
+      const worker = role === "lead" ? "surviving-worker" : f.id;
+      const deleteOwner = {
+        sessionId: lead,
+        workspaceId: "workspace",
+        deviceId: "browser-device-a",
+      };
+      const session = (id: string) =>
+        [lead, worker].includes(id)
+          ? { agent: "claude-code", workspaceId: "workspace", title: null }
+          : null;
+      const roles = projectAgentRoleAdapters({
+        session,
+        claude: f.owner,
+        web: async () => {
+          throw new Error("unexpected web read");
+        },
+        antigravityEnabled: false,
+      });
+      const control = vi.fn(async () => {
+        throw new Error("unexpected native control");
+      });
       const orchestration = new OrchestrationService(
         f.root,
         f.owner.bootId,
         {
-          control: async () => {
-            throw new Error("unexpected native control");
-          },
-          live: async () => ({ status: "idle", sendEnabled: true }),
+          control,
+          live: (id) =>
+            id === f.id && f.owner.hasManagedSession(id)
+              ? f.owner.live(id, true)
+              : Promise.resolve({ status: "idle", sendEnabled: true }),
           events: async () => [],
-          session: (id) =>
-            [lead, worker].includes(id)
-              ? { agent: "claude-code", workspaceId: "workspace", title: null }
-              : null,
+          session,
           workspaces: () => [{ id: "workspace", name: "Offline" }],
-          projectAgentRole: async () => ({ executionSide: "agentkib" }),
+          projectAgentRole: (id, kind, live) =>
+            id === f.id && f.owner.hasManagedSession(id) && live
+              ? roles(id, kind, live)
+              : Promise.resolve({ executionSide: "agentkib" }),
         },
         () => true,
+        (id, device, report, _allowed, reportId) =>
+          f.owner.queueReport(id, device, report, reportId),
       );
       cleanups.push(() => orchestration.close());
-      sessionGone.mockImplementation((id) => orchestration.sessionGone(id));
-      const owner = { sessionId: lead, workspaceId: "workspace", deviceId: "browser-device-a" };
-      orchestration.designate(owner);
-      await orchestration.assignWorkers({ ...owner, workers: [worker] });
-      expect(orchestration.registry.leadOfLane(worker)?.lead.sessionId).toBe(lead);
+      isMember.mockImplementation(
+        (id) => !!(orchestration.registry.get(id) || orchestration.registry.leadOfLane(id)),
+      );
+      orchestration.designate(deleteOwner);
+      const assign = () => orchestration.assignWorkers({ ...deleteOwner, workers: [worker] });
+      if (role !== "assigned during retirement") await assign();
 
       const { file } = persistColdOutcome(f);
       rmSync(f.file);
       const advance = advanceMissingHistory();
+      const ownerCheck = Promise.withResolvers<void>();
+      const proceed = Promise.withResolvers<void>();
+      if (role === "assigned during retirement") {
+        vi.spyOn(ClaudeSessionOwnerProbe.prototype, "check").mockImplementationOnce(async () => {
+          ownerCheck.resolve();
+          await proceed.promise;
+          return { kind: "idle" };
+        });
+        cleanups.push(() => proceed.resolve());
+      }
       expect(readClaudeCatalog(f.owner).records).toHaveLength(1);
       await expect
         .poll(() => {
           advance();
-          return existsSync(file);
+          return readClaudeCatalog(f.owner).records[0]?.continuation;
         })
-        .toBe(false);
-      expect(sessionGone).toHaveBeenCalledExactlyOnceWith(f.id);
+        .toMatchObject({ reason: "claude-transcript-missing" });
+      if (role === "assigned during retirement") {
+        await ownerCheck.promise;
+        try {
+          await assign();
+        } finally {
+          proceed.resolve();
+        }
+        await expect
+          .poll(() => isMember.mock.results.some(({ value }) => value === true))
+          .toBe(true);
+      }
+
+      expect(existsSync(file)).toBe(true);
+      expect(orchestration.registry.leadOfLane(worker)?.lead.sessionId).toBe(lead);
+      const capabilities = await f.owner.capabilities(f.id, true);
+      expect(capabilities.features).not.toHaveProperty("archive");
+      expect(capabilities.features).toMatchObject({ delete: { available: true } });
+      await expect(f.control("archive")).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+      });
+      expect(readClaudeCatalog(f.owner).records).toHaveLength(1);
+      expect(existsSync(file)).toBe(true);
+
+      if (role === "lead") {
+        expect(orchestration.status(lead)?.lanes).toHaveLength(1);
+        const report = {
+          reportId: randomUUID(),
+          text: "Park this Worker report",
+          sourceLaneIds: [orchestration.registry.leadOfLane(worker)!.lane.id],
+        };
+        orchestration.registry.update(lead, (current) => {
+          current.reportDeliveries = [report];
+        });
+        await orchestration.catchUp();
+        expect(orchestration.registry.get(lead)?.reportDeliveries).toMatchObject([
+          { ...report, failure: { code: "session-unavailable" } },
+        ]);
+        expect(f.owner.queuedReports(lead)).toBe(0);
+      } else {
+        const workerName = orchestration.status(lead)!.lanes[0]!.name;
+        for (const [tool, args] of [
+          ["worker_send", { text: "Try to dispatch" }],
+          ["worker_settings", { modelId: "sonnet" }],
+          ["worker_stop", {}],
+        ] as const) {
+          const response = await orchestration.call(lead, tool, { worker: workerName, ...args });
+          expect(JSON.parse(response.text)).toMatchObject({
+            accepted: false,
+            reason: "claude-transcript-missing",
+            controlOutcome: "not-dispatched",
+          });
+        }
+        expect(control).not.toHaveBeenCalled();
+      }
+
+      await expect(f.control("delete")).resolves.toMatchObject({ deleted: true });
+      await orchestration.sessionGone(f.id);
+      expect(existsSync(file)).toBe(false);
       expect(orchestration.registry.leadOfLane(worker)).toBeNull();
       if (role === "lead") expect(orchestration.status(lead)).toBeNull();
-      else
-        expect(orchestration.status(lead)?.records.at(-1)).toMatchObject({
-          kind: "close",
-          outcome: "session-deleted",
-        });
     },
   );
 
@@ -453,7 +541,14 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
       });
       expect(readPendingManagedCommands(f.root, f.id)).toEqual(before);
       await f.owner.shutdown();
-      expect(readClaudeCatalog(f.makeOwner()).records).toHaveLength(0);
+      const reopened = f.makeOwner();
+      expect(readClaudeCatalog(reopened).records).toHaveLength(0);
+      writeFileSync(f.file, originalHistory);
+      expect(readClaudeCatalog(reopened).records).toMatchObject([{ id: f.id }]);
+      await expect
+        .poll(() => JSON.parse(readFileSync(file, "utf8")).catalogDismissed)
+        .toBeUndefined();
+      expect(readPendingManagedCommands(f.root, f.id)).toEqual(before);
     },
   );
 

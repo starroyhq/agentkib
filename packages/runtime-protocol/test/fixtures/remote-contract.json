@@ -250,6 +250,7 @@
     "runtimeUnavailable": "after-backoff",
     "claudeTerminalHandoverWorkspaceUnavailable": "after-user-action",
     "claudeTerminalReportUnconfirmed": "reconcile-only",
+    "claudeTranscriptMissing": "after-refresh",
     "controlOutcomeUnconfirmed": "reconcile-only",
     "outcomeUnknown": "reconcile-only",
     "interactionNoLongerPending": "after-refresh",
@@ -1598,6 +1599,21 @@
         "id": "example",
         "result": {
           "error": "claude-terminal-report-unconfirmed"
+        }
+      }
+    },
+    "claudeTranscriptMissing": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "claude-transcript-missing"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "reason": "claude-transcript-missing"
         }
       }
     },

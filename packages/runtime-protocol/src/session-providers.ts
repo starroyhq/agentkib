@@ -3,6 +3,7 @@ import type { ManagedAgent } from "./agents";
 import type { ApprovalRuleCapability } from "./approval-oversight";
 import type { SubagentStatus } from "./subagents";
 import { claudeModelIdentity, claudeModelOption } from "./claude-models";
+import { REMOTE_ERROR_CODES } from "./generated/remote-contract";
 
 export const SESSION_RESOURCE_LIMIT = 10;
 export const SESSION_OUTCOME_GRACE_MS = 2 * 60_000;
@@ -472,7 +473,7 @@ const MANAGEMENT_CAPABILITIES = {
 const CONDITIONAL_MANAGEMENT_CAPABILITIES: Partial<
   Record<SessionProviderAgent, { action: SessionManagementCapability; reason: string }>
 > = {
-  "claude-code": { action: "archive", reason: "claude-transcript-missing" },
+  "claude-code": { action: "archive", reason: REMOTE_ERROR_CODES.claudeTranscriptMissing },
 };
 
 /** A conditional action occupies a menu slot only when the host offers it for this session. */

@@ -64,6 +64,40 @@ export function projectClaudePermissionView(
   }
 }
 
+export function projectClaudeLiveOwnership(
+  live: Record<string, unknown>,
+  ownershipReason: string | null,
+): void {
+  if (ownershipReason) {
+    live.sendEnabled = false;
+    if (live.status !== "outcome-unknown") live.reason = ownershipReason;
+    if (
+      ["claude-owner-busy", "claude-background-session-running", "owner-opened-elsewhere"].includes(
+        ownershipReason,
+      )
+    )
+      live.executionLocation = "external";
+  } else if (
+    typeof live.reason === "string" &&
+    [
+      "claude-owner-busy",
+      "claude-background-session-running",
+      "owner-opened-elsewhere",
+      "claude-owner-check-unavailable",
+    ].includes(live.reason)
+  )
+    live.reason = null;
+}
+
+export function projectClaudeMissingHistory(live: Record<string, unknown>): void {
+  Object.assign(live, {
+    status: "outcome-unknown",
+    reason: REMOTE_ERROR_CODES.claudeTranscriptMissing,
+    sendEnabled: false,
+    stopEnabled: false,
+  });
+}
+
 export function projectClaudeManagedLiveSource(
   record: Pick<ClaudeRecord, "nativeId" | "workspaceId" | "released"> | null | undefined,
   bootId: string,

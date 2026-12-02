@@ -937,7 +937,10 @@ export class TypeScriptBackend {
           {
             isSessionObserved: (id) => this.#sessionStream?.hasSubscribers(id) ?? false,
             isCatalogObserved: () => this.#sessionStream?.hasSubscribers("") ?? false,
-            sessionGone: (id) => this.#sessionGone(id),
+            isProjectAgentMember: (id) => {
+              const registry = this.#orchestration?.registry;
+              return !!(registry?.get(id) || registry?.leadOfLane(id));
+            },
             quitContinuationPending: (id) => this.#quitWork?.continuationPending(id) ?? true,
             isSessionBridged: (sessionId, ignoreManagedReceipts) => {
               this.#claudeBridge?.assertRegistryValid();
@@ -2529,13 +2532,9 @@ export class TypeScriptBackend {
         typeof value === "object" &&
         (value as { deleted?: unknown }).deleted === true
       )
-        await this.#sessionGone(params.sessionId);
+        await this.#orchestration?.sessionGone(params.sessionId).catch(() => undefined);
       return value;
     });
-  }
-
-  async #sessionGone(id: string): Promise<void> {
-    await this.#orchestration?.sessionGone(id).catch(() => undefined);
   }
 
   /** Reports for Codex Project Agents, sent through AgentKib's own Codex controls. */

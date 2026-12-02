@@ -1,3 +1,4 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { readPendingManagedCommands } from "../../managed-ledger";
 import { constants } from "node:fs";
 import { access, lstat, opendir, realpath } from "node:fs/promises";
@@ -6,7 +7,7 @@ import { claudeConfigFiles } from "./claude-config";
 import type { ClaudeHostState } from "./claude-host-state";
 import type { ClaudeRecord } from "./claude-managed-record";
 
-export const CLAUDE_HISTORY_MISSING = "claude-transcript-missing";
+export const CLAUDE_HISTORY_MISSING = REMOTE_ERROR_CODES.claudeTranscriptMissing;
 export const CLAUDE_HISTORY_ABSENCE_MS = 15_000;
 const CHECK_INTERVAL_MS = 5_000;
 const MAX_PENDING = 128;
@@ -114,6 +115,7 @@ async function probe(record: ClaudeRecord): Promise<string | undefined> {
 export class ClaudeMissingHistory {
   #candidates = new Map<string, Candidate>();
   #checking = false;
+  #revealing = new Set<string>();
 
   constructor(readonly changed: (id: string) => void = () => undefined) {}
 
@@ -131,7 +133,8 @@ export class ClaudeMissingHistory {
     if (current?.confirmed) this.changed(record.id);
   }
 
-  confirmed(record: ClaudeRecord) {
+  confirmed(record: ClaudeRecord | null) {
+    if (!record) return false;
     const candidate = this.#candidates.get(record.id);
     return (
       record.catalogDismissed !== true &&
@@ -163,7 +166,7 @@ export class ClaudeMissingHistory {
     read: () => ClaudeRecord | null;
     blocked: (record: ClaudeRecord) => boolean;
     verifyNoOwner: (nativeId: string) => Promise<void>;
-    forget: (record: ClaudeRecord) => Promise<void>;
+    forget: (record: ClaudeRecord) => void;
   }) {
     const release = options.lock();
     if (release === null) return;
@@ -174,11 +177,41 @@ export class ClaudeMissingHistory {
       if (!(await this.recheck(record))) return;
       const current = options.read();
       if (!current || !this.confirmed(current) || options.blocked(current)) return;
-      await options.forget(current);
+      options.forget(current);
       this.forget(current.id);
     } finally {
       release?.();
     }
+  }
+
+  reveal(
+    id: string,
+    serialize: (run: () => Promise<void>) => Promise<void>,
+    options: {
+      lock: () => (() => void) | null | undefined;
+      read: () => ClaudeRecord | null;
+      present: (record: ClaudeRecord) => boolean;
+      save: (record: ClaudeRecord) => void;
+    },
+  ) {
+    if (this.#revealing.has(id)) return;
+    this.#revealing.add(id);
+    void serialize(async () => {
+      const release = options.lock();
+      if (release === null) return;
+      try {
+        const record = options.read();
+        if (!record?.catalogDismissed || !options.present(record)) return;
+        delete record.catalogDismissed;
+        options.save(record);
+        this.forget(id);
+        this.changed(id);
+      } finally {
+        release?.();
+      }
+    })
+      .catch(() => undefined)
+      .finally(() => this.#revealing.delete(id));
   }
 
   async archive(

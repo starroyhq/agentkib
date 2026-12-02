@@ -37,3 +37,21 @@ export function captureHistoryScrollAnchor(viewport: HTMLElement): () => void {
     viewport.scrollTop = scroll + viewport.scrollHeight - height;
   };
 }
+
+/** Preserve the visible event during a paired Web detail refresh. */
+export function keepVisibleHistoryEvent(viewport: HTMLElement | null, current: () => boolean) {
+  if (!viewport) return;
+  const events = () => Array.from(viewport.querySelectorAll<HTMLElement>("[data-event-id]"));
+  const anchor = events().find(
+    (node) => node.getBoundingClientRect().bottom >= viewport.getBoundingClientRect().top,
+  );
+  if (!anchor?.dataset.eventId) return;
+  const anchorId = anchor.dataset.eventId;
+  const anchorTop = anchor.getBoundingClientRect().top;
+  return () =>
+    requestAnimationFrame(() => {
+      if (!current()) return;
+      const node = events().find((event) => event.dataset.eventId === anchorId);
+      if (node) viewport.scrollTop += node.getBoundingClientRect().top - anchorTop;
+    });
+}

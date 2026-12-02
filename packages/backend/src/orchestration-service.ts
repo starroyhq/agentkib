@@ -15,8 +15,13 @@ import {
   type RemoteErrorCode,
   type ProjectAgentLeadEligibility,
 } from "@agentkib/runtime-protocol";
-import type { ProviderRoleFacts } from "./agents/project-agent-role-adapters";
-import { boundRoleProbe, leadEligibility, workerEligibility } from "./project-agent-eligibility";
+import type { ProviderRoleFacts, ProviderRolePurpose } from "./agents/project-agent-role-adapters";
+import {
+  boundRoleProbe,
+  externalWorker,
+  leadEligibility,
+  readWorkerEligibility,
+} from "./project-agent-eligibility";
 import {
   ActiveAssignmentAdmissions,
   assignmentWorkspaceAccess,
@@ -59,7 +64,6 @@ import {
   hasLaterTurn,
   MAX_REPLY,
   turnReport,
-  WORKER_CAPABILITIES,
   workerReport,
   type LaneReport,
 } from "./orchestration-report-content";
@@ -275,6 +279,7 @@ export type LaneHost = {
     id: string,
     role: "lead" | "worker",
     live?: Record<string, unknown> | null,
+    purpose?: ProviderRolePurpose,
   ): Promise<ProviderRoleFacts>;
   workspaces(): Array<{ id: string; name: string }>;
   assignmentProjectKey?(
@@ -311,15 +316,6 @@ const OFFLINE_GRACE_MS = 60_000;
 const LONG_COMMAND_FACTOR = 6;
 /** Pauses that end when the person sends the lead a message (`userSpoke`). */
 const RESUMED_BY_MESSAGE = new Set(["auto-turn-limit", "usage-limit"]);
-
-function externalWorker(live: Record<string, unknown> | null): boolean {
-  return (
-    live?.executionLocation === "external" ||
-    live?.executionLocation === "terminal" ||
-    live?.executionMode === "claude-follower" ||
-    live?.executionMode === "codex-follower"
-  );
-}
 
 function deferredCodexSend(
   lane: Lane,
@@ -476,25 +472,12 @@ export class OrchestrationService {
     return leadEligibility(facts);
   }
 
-  async #workerEligibility(
+  #workerEligibility = (
     id: string,
     agent: LaneAgent | undefined,
+    purpose: ProviderRolePurpose,
     live?: Record<string, unknown> | null,
-  ) {
-    const read = this.lanes.projectAgentRole?.(id, "worker", live);
-    const facts = read
-      ? await boundRoleProbe(read)
-      : await boundRoleProbe(
-          (WORKER_CAPABILITIES[agent ?? "codex"].requiresReachability
-            ? (this.lanes.managed?.(id) ?? Promise.resolve(false))
-            : Promise.resolve(true)
-          ).then((managed) => ({
-            executionSide: externalWorker(live ?? null) ? "external" : null,
-            reason: managed ? undefined : REMOTE_ERROR_CODES.workerNotControllable,
-          })),
-        );
-    return workerEligibility(agent, facts, live);
-  }
+  ) => readWorkerEligibility(this.lanes, id, agent, purpose, live);
 
   designate(input: {
     sessionId: string;
@@ -531,7 +514,8 @@ export class OrchestrationService {
       leads: () => this.registry.list(),
       workspaceOf: (id) => this.lanes.session(id)?.workspaceId,
       leadEligibility: () => this.leadEligibility(sessionId, workspaceId),
-      workerEligibility: (id) => this.#workerEligibility(id, this.#workerSession(id).agent),
+      workerEligibility: (id) =>
+        this.#workerEligibility(id, this.#workerSession(id).agent, "assign"),
     });
   }
 
@@ -583,7 +567,7 @@ export class OrchestrationService {
       workers.map(async (id) => {
         access.require(id);
         const summary = this.#workerSession(id);
-        const { availability } = await this.#workerEligibility(id, summary.agent);
+        const { availability } = await this.#workerEligibility(id, summary.agent, "assign");
         if (!availability.available) throw new Error(availability.reason);
         return { ...summary, id };
       }),
@@ -2088,7 +2072,12 @@ export class OrchestrationService {
             stopEnabled: typeof live?.turnId === "string" && live.stopEnabled === true,
             ...(enabled &&
               this.lanes.projectAgentRole && {
-                eligibility: await this.#workerEligibility(lane.sessionId, lane.agent, live),
+                eligibility: await this.#workerEligibility(
+                  lane.sessionId,
+                  lane.agent,
+                  "dispatch",
+                  live,
+                ),
               }),
             title: lane.title,
             lastReportAt: lane.lastReport?.at ?? null,
@@ -2467,7 +2456,12 @@ export class OrchestrationService {
     if (mode !== "queue" && mode !== "steer") return refuse("invalid-mode");
     let { live, reason: stateReason } = await this.#readState(lane.sessionId, "send");
     if (this.lanes.projectAgentRole) {
-      const { availability } = await this.#workerEligibility(lane.sessionId, lane.agent, live);
+      const { availability } = await this.#workerEligibility(
+        lane.sessionId,
+        lane.agent,
+        "dispatch",
+        live,
+      );
       if (!availability.available)
         return availability.reason === REMOTE_ERROR_CODES.workerNotControllable
           ? workerControlUnavailable(stateReason ?? workerToolReason(workerReason(live)))
@@ -3108,7 +3102,12 @@ export class OrchestrationService {
       return { accepted: true, requestId: wait.requestId, cancelled: true };
     }
     if (!live || typeof live.turnId !== "string" || live.stopEnabled !== true) {
-      const { availability } = await this.#workerEligibility(lane.sessionId, lane.agent, live);
+      const { availability } = await this.#workerEligibility(
+        lane.sessionId,
+        lane.agent,
+        "dispatch",
+        live,
+      );
       const reason = availability.available
         ? REMOTE_ERROR_CODES.workerNotRunning
         : availability.reason;

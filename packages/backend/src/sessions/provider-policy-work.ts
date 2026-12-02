@@ -322,7 +322,7 @@ export function parkProviderWork(
       lead.reason !== "authorization-changed" &&
       (!lead.paused || lead.reason !== "user-paused" || lead.resumeOnMessage === true);
     if (
-      !parkLead &&
+      !(activation && parkLead) &&
       !parked.length &&
       !retiredQuitReport &&
       !settledParked &&
@@ -384,7 +384,10 @@ export function parkProviderWork(
           )
         : queue.work.filter(active);
       if (!unseen.length) continue;
-      if (!queue.paused || queue.reason === "usage-limit") {
+      const needsPause = !queue.paused || queue.reason === "usage-limit";
+      if (!activation && !needsPause && !unseen.some(({ status }) => status === "claimed"))
+        continue;
+      if (needsPause) {
         queue.paused = true;
         queue.reason = "user-paused";
       }

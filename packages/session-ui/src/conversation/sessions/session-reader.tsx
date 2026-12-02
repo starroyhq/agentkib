@@ -23,6 +23,7 @@ import { SessionActivities } from "../../session-activities";
 import { extractProjectAgentFailure } from "../../project-agent-reasons";
 import { sessionComposerSurface } from "../../session-composer-access";
 import { SessionDetail, type SessionDetailProps } from "../../session-detail";
+import { refreshRefusedSend, type SessionRefresh } from "../../session-read-retry";
 import {
   BasicSessionComposer,
   SessionDetailComposerNotices,
@@ -90,7 +91,7 @@ type ReaderSession = ReadState["session"] &
     canRetryNotDispatchedAction?: boolean;
     retryNotDispatchedAction?: () => Promise<unknown>;
     blocksOutcome?: (action: SessionAction) => boolean;
-    refresh: (manual?: boolean, preserveHistory?: boolean) => Promise<void>;
+    refresh: SessionRefresh;
     forkContinuation?: () => Promise<unknown>;
     liveContentVersion?: number;
     historySearchOpen: boolean;
@@ -329,7 +330,8 @@ export function SessionReader({
         }
       : slotNotDispatched && session.noticeSource === "send"
         ? async () => {
-            if (composerSurface === "managed") await retrySendRef.current?.();
+            if (!session.controlReady) await refreshRefusedSend(session.refresh);
+            else if (composerSurface === "managed") await retrySendRef.current?.();
             else if (composerSurface === "basic") await control("send");
           }
         : undefined;

@@ -98,6 +98,7 @@ dir="\${0%/*}"
 if [ "$1" = "--version" ]; then
   echo probe >> "$dir/version.log"
   if [ -f "$dir/version" ]; then cat "$dir/version"; else echo "devin 3000.14.30833 (a165b2eb0a68)"; fi
+  if [ -f "$dir/version-warning" ]; then cat "$dir/version-warning" >&2; fi
   exit 0
 fi
 if [ "$1" = "auth" ]; then
@@ -479,9 +480,19 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     expect(f.log("prompts.log")).toBe("");
   });
 
+  it("reports an unrecognized CLI version before attempting login", async () => {
+    const f = fixture();
+    f.version("unexpected build identifier\ndevin 3001.0.11");
+    await expect(f.web.devinSessionProvider().projectAgentRefusal(f.id)).resolves.toBe(
+      "devin-cli-unavailable",
+    );
+    expect(f.log("auth.log")).toBe("");
+  });
+
   it("uses an owned in-process ACP and scopes trust evidence to an unchanged native store", async () => {
     const f = fixture();
-    f.version("devin 3000.16.11 (75828d707425)");
+    f.version("devin v3001.0.11 (75828d707425)\nBuild notes");
+    writeFileSync(path.join(f.root, "bin", "version-warning"), "Update warning\n");
     mkdirSync(path.dirname(f.trustMarker), { recursive: true });
     writeFileSync(f.trustMarker, "opaque synthetic vendor state");
     const refusal = () => f.web.devinSessionProvider().projectAgentRefusal(f.id);
@@ -1664,8 +1675,10 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
         endedTurns: (id) => f.web.devinEndedTurns(id),
         session,
         ...(providerEligibility && {
-          projectAgentRole: (id, role, live) =>
-            id === lead ? Promise.resolve({ executionSide: "agentkib" }) : roles(id, role, live),
+          projectAgentRole: (id, role, live, purpose) =>
+            id === lead
+              ? Promise.resolve({ executionSide: "agentkib" })
+              : roles(id, role, live, purpose),
         }),
         managed: async () => true,
         workspaces: () => [{ id: "workspace", name: "Fixture" }],
@@ -1749,6 +1762,86 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
       }
     },
   );
+
+  async function establishAssignment(f: ReturnType<typeof fixture>) {
+    mkdirSync(path.dirname(f.trustMarker), { recursive: true });
+    writeFileSync(f.trustMarker, "synthetic workspace trust");
+    expect(await f.send("Establish workspace proof")).toMatchObject({ accepted: true });
+    await f.ended();
+    const lead = project(f, true);
+    await expect(lead.assign()).resolves.toMatchObject({ designated: true });
+    return lead;
+  }
+
+  it("still requires workspace evidence on both candidate read and assignment", async () => {
+    const f = fixture();
+    const lead = project(f, true);
+    await expect(lead.options()).resolves.toMatchObject({
+      candidates: [{ sessionId: f.id, reason: "worker-not-controllable" }],
+    });
+    await expect(lead.assign()).rejects.toThrow("worker-not-controllable");
+    expect(f.log("initialize.log")).toBe("");
+  });
+
+  it("dispatches an assigned Worker across a cold host restart", async () => {
+    const f = fixture();
+    const previous = await establishAssignment(f);
+    await previous.orchestration.close();
+    await f.restart();
+    const lead = project(f, true);
+    await expect(f.web.devinSessionProvider().projectAgentRefusal(f.id)).resolves.toBe(
+      "worker-not-controllable",
+    );
+    await expect(
+      lead.call("worker_send", { worker: "worker-1", text: "After restart" }),
+    ).resolves.toMatchObject({ accepted: true, controlOutcome: "accepted" });
+    await f.ended();
+    expect(f.log("prompts.log")).toBe("Establish workspace proof\nAfter restart\n");
+  });
+
+  it("passes through native workspace refusal, clears evidence and does not retry", async () => {
+    const f = fixture();
+    const lead = await establishAssignment(f);
+    const before = f.log("initialize.log");
+    writeFileSync(path.join(f.root, "bin", "refuse-attach"), "Error: this workspace is untrusted");
+    await expect(
+      lead.call("worker_send", { worker: "worker-1", text: "Do not send" }),
+    ).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "devin-workspace-untrusted",
+    });
+    await expect(lead.orchestration.catchUp()).resolves.toBeUndefined();
+    expect(f.log("initialize.log")).toBe(before + "initialize\n");
+    expect(f.log("prompts.log")).toBe("Establish workspace proof\n");
+    await expect(f.web.devinSessionProvider().projectAgentRefusal(f.id)).resolves.toBe(
+      "worker-not-controllable",
+    );
+  });
+
+  it("preserves workspace evidence and assigned dispatch after cycling the Provider switch", async () => {
+    const f = fixture();
+    const lead = await establishAssignment(f);
+    const policy = f.web.providerSettings;
+    const disable = {
+      action: "change",
+      agent: "devin",
+      enabled: false,
+      expectedRevision: 0,
+    } as const;
+    const reply = policy.request(disable);
+    if (reply.status !== "confirmation-required") throw new Error("expected disable confirmation");
+    expect(
+      policy.request({ ...disable, confirmationToken: reply.impact.confirmationToken }).status,
+    ).toBe("ok");
+    expect(policy.request({ ...disable, enabled: true, expectedRevision: 1 }).status).toBe("ok");
+    await expect(f.web.devinSessionProvider().projectAgentRefusal(f.id)).resolves.toBeUndefined();
+    await expect(
+      lead.call("worker_send", { worker: "worker-1", text: "After reopening" }),
+    ).resolves.toMatchObject({ accepted: true, controlOutcome: "accepted" });
+    await f.ended();
+    expect(f.log("prompts.log")).toBe("Establish workspace proof\nAfter reopening\n");
+  });
 
   function recordAnswer(f: ReturnType<typeof fixture>, prompt: string, reply: string) {
     const turnId = `worker-${f.history.length}`;

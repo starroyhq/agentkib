@@ -89,14 +89,19 @@ export class ProviderPolicy {
   parkForced(park: (database: DatabaseSync, agent: SwitchableProvider) => void): void {
     const forced = switchableProviders.filter((agent) => this.#forced.has(agent));
     if (!forced.length) return;
-    const database = openManagedLedger(this.dataDir);
-    if (!database) return;
     try {
-      beginManagedLedgerWrite(database);
-      for (const agent of forced) park(database, agent);
-      database.exec("COMMIT");
-    } finally {
-      database.close();
+      const database = openManagedLedger(this.dataDir);
+      if (!database) return;
+      try {
+        beginManagedLedgerWrite(database);
+        for (const agent of forced) park(database, agent);
+        database.exec("COMMIT");
+      } finally {
+        database.close();
+      }
+    } catch {
+      // The environment gate still rejects launches if parking cannot be persisted.
+      console.warn("Could not persist emergency Provider suspension");
     }
   }
 

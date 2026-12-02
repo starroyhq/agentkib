@@ -1,4 +1,5 @@
 import { lazy, Suspense, useMemo } from "react";
+import { useAgentProviderPolicy } from "./agent-provider-policy";
 import { useAgentTools } from "@/features/settings/agent-tools-query";
 import { AgentsSkeleton } from "@/features/agents/AgentsSkeleton";
 import { Button } from "@agentkib/ui/button";
@@ -35,6 +36,7 @@ export function ConnectedAgents({
   const installationsQuery = useHomeInstallations();
   // The Agent settings list only consumes existing version data. It does not start probes.
   const cachedTools = useAgentTools({ enabled: false });
+  const agentSwitchSettings = useAgentProviderPolicy();
   const catalogQuery = useHomeCatalog();
   const assets = useMemo(
     () => (catalogQuery.data ?? []).filter((asset) => asset.scope === "agent-home"),
@@ -67,6 +69,7 @@ export function ConnectedAgents({
         <AgentsPageLazy
           installations={installations}
           agentTools={cachedTools.data?.tools}
+          agentSwitchSettings={agentSwitchSettings}
           assets={assets}
           workspaces={workspaces}
           remoteGateways={remoteGateways}

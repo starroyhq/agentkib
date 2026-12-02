@@ -47,11 +47,7 @@ const agentKinds: AgentKind[] = [
   "devin",
 ];
 
-const readOnlyAgentSwitches: AgentSwitchSettings = {
-  codex: { enabled: true },
-  "claude-code": { enabled: true },
-  "deepseek-harness": { enabled: true },
-};
+const stagedAgentSwitches = new Set<AgentKind>(["antigravity", "devin"]);
 
 function moveRowFocus(event: KeyboardEvent<HTMLElement>) {
   if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
@@ -105,10 +101,12 @@ export function AgentsPage({
 }) {
   const { tr } = useI18n();
   const eligibleSwitches = useMemo(() => {
-    const supported = { ...readOnlyAgentSwitches, ...agentSwitchSettings };
     const eligible: AgentSwitchSettings = {};
     for (const { agent, installed, configured } of installations) {
-      if ((installed || configured) && supported[agent]) eligible[agent] = supported[agent];
+      if (!installed && !configured) continue;
+      const setting = agentSwitchSettings?.[agent];
+      if (setting) eligible[agent] = setting;
+      else if (!stagedAgentSwitches.has(agent)) eligible[agent] = { enabled: true };
     }
     return eligible;
   }, [agentSwitchSettings, installations]);

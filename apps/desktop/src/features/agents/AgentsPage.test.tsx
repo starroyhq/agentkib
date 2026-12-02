@@ -6,6 +6,7 @@ import { useState } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { changeLocale, initializeI18n, tr } from "@/core/i18n";
 import { AgentsPage } from "./AgentsPage";
+import { bindAgentProviderPolicy } from "./agent-provider-policy";
 import type { ComponentProps } from "react";
 import type { AgentKind, ProviderStatus, WorkspaceSummary } from "@/core/types";
 import { useAgentViewStore } from "./agent-view-store";
@@ -73,6 +74,7 @@ describe("AgentsPage", () => {
             { ...agent, warnings: [] },
             { agent: "devin", installed: false, configured: true, warnings: [] },
             { agent: "deepseek-harness", installed: false, configured: true, warnings: [] },
+            { agent: "cursor", installed: false, configured: true, warnings: [] },
           ]}
           workspaces={enabled ? [workspace("antigravity")] : []}
           selectedAgent="codex"
@@ -92,7 +94,7 @@ describe("AgentsPage", () => {
     render(<Example />);
     const sidebar = within(screen.getByRole("complementary", { name: tr("nav.agents") }));
     const toggle = sidebar.getByRole("switch", { name: "Enable Antigravity" });
-    for (const name of ["Codex", "Claude Code", "DeepSeek Harness"]) {
+    for (const name of ["Codex", "Claude Code", "DeepSeek Harness", "Cursor"]) {
       const readOnly = sidebar.getByRole("switch", { name: `Enable ${name}` });
       expect(readOnly.matches(":disabled")).toBe(true);
       expect(readOnly.getAttribute("aria-checked")).toBe("true");
@@ -169,6 +171,85 @@ describe("AgentsPage", () => {
       within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Disable" }),
     );
     expect(confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses the host's forced state, revision and confirmation count", async () => {
+    const user = userEvent.setup();
+    const token = "fixture-confirmation";
+    const rows = [
+      {
+        agent: "antigravity",
+        enabled: false,
+        savedEnabled: true,
+        forcedOff: true,
+        canChange: false,
+        revision: 0,
+      },
+      {
+        agent: "devin",
+        enabled: true,
+        savedEnabled: true,
+        forcedOff: false,
+        canChange: true,
+        revision: 2,
+      },
+    ] as const;
+    const change = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: "confirmation-required",
+        providers: rows,
+        impact: {
+          agent: "devin",
+          revision: 2,
+          total: 5,
+          confirmationToken: token,
+          objects: [
+            { id: "lead", title: "Lead", kind: "lead" },
+            { id: "running", title: "Running", kind: "running" },
+            { id: "worker", title: "Worker", kind: "worker" },
+          ],
+        },
+      })
+      .mockResolvedValueOnce({ status: "ok", providers: rows });
+    const base = props();
+    render(
+      <AgentsPage
+        {...base}
+        installations={rows.map(({ agent }) => ({
+          agent,
+          installed: true,
+          configured: true,
+          warnings: [],
+        }))}
+        agentSwitchSettings={bindAgentProviderPolicy([...rows], change)}
+        selectedAgent="antigravity"
+      />,
+    );
+    for (const toggle of screen.getAllByRole("switch", { name: "Enable Antigravity" })) {
+      expect(toggle.matches(":disabled")).toBe(true);
+      expect(toggle.getAttribute("aria-checked")).toBe("false");
+      expect(toggle.getAttribute("title")).toBeNull();
+    }
+    expect(screen.getByText("Local data kept")).toBeTruthy();
+    const devin = screen.getByRole("switch", { name: "Enable Devin" });
+    await user.click(devin);
+    const dialog = within(await screen.findByRole("alertdialog", { name: "Disable Devin?" }));
+    expect(dialog.getByText("2 more")).toBeTruthy();
+    expect(devin.getAttribute("aria-checked")).toBe("true");
+    await user.click(dialog.getByRole("button", { name: "Disable" }));
+    expect(change.mock.calls).toEqual([
+      [{ action: "change", agent: "devin", enabled: false, expectedRevision: 2 }],
+      [
+        {
+          action: "change",
+          agent: "devin",
+          enabled: false,
+          expectedRevision: 2,
+          confirmationToken: token,
+        },
+      ],
+    ]);
   });
 
   it("renders OpenCode without unsupported usage UI", () => {

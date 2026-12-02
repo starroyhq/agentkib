@@ -20,7 +20,11 @@ const impactOrder = { lead: 0, running: 1, worker: 2 } as const;
 
 type DisableImpact = { id: string; title: string; kind: keyof typeof impactOrder };
 type ChangePolicy = () => Promise<DisableConfirmation | void>;
-type DisableConfirmation = { objects: readonly DisableImpact[]; confirm: ChangePolicy };
+export type DisableConfirmation = {
+  objects: readonly DisableImpact[];
+  total?: number;
+  confirm: ChangePolicy;
+};
 
 /** Renderer inputs. The caller owns the authoritative state and revalidates any confirmation. */
 export type AgentSwitchSettings = Partial<
@@ -79,6 +83,7 @@ export function useAgentSwitchSettings(settings: AgentSwitchSettings | undefined
       key={confirmation.agent}
       agent={confirmation.agent}
       objects={confirmation.request.objects}
+      total={confirmation.request.total ?? confirmation.request.objects.length}
       trigger={confirmation.trigger}
       onCancel={() => dismiss(confirmation.agent)}
       onConfirm={() => {
@@ -155,12 +160,14 @@ export function DisabledAgentDetails({ agent, control }: { agent: AgentKind; con
 function DisableAgentDialog({
   agent,
   objects,
+  total,
   trigger,
   onCancel,
   onConfirm,
 }: {
   agent: AgentKind;
   objects: readonly DisableImpact[];
+  total: number;
   trigger?: HTMLElement;
   onCancel: () => void;
   onConfirm: () => void;
@@ -180,7 +187,10 @@ function DisableAgentDialog({
         </AlertDialogTitle>
         <ul className="divide-y divide-border overflow-hidden rounded-[10px] border border-border bg-muted/25">
           {rows.slice(0, 3).map(({ id, title, kind }) => (
-            <li key={id} className="flex min-w-0 items-center gap-2 px-2.5 py-2 text-sm">
+            <li
+              key={`${kind}:${id}`}
+              className="flex min-w-0 items-center gap-2 px-2.5 py-2 text-sm"
+            >
               <AgentIcon agent={agent} compact />
               <span className="min-w-0 flex-1 truncate">{title}</span>
               <Badge variant="outline" className="shrink-0">
@@ -192,9 +202,9 @@ function DisableAgentDialog({
               </Badge>
             </li>
           ))}
-          {rows.length > 3 && (
+          {total > 3 && (
             <li className="px-2.5 py-2 text-xs text-muted-foreground tabular-nums">
-              {tr("agents.disableConfirm.more", { count: rows.length - 3 })}
+              {tr("agents.disableConfirm.more", { count: total - 3 })}
             </li>
           )}
         </ul>

@@ -870,11 +870,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           release.resolve();
         }
         const result = await sending;
-        if (
-          change === "other send" ||
-          change === "same-device send" ||
-          change === "other settings"
-        ) {
+        if (change === "other send" || change === "other settings") {
           expect(result).toMatchObject({
             status: 409,
             body: {
@@ -891,6 +887,91 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             frames().filter((row) => row.type === "user" && row.uuid === requestId),
           ).toHaveLength(1);
         }
+      },
+    );
+
+    it.each(["send", "settings"] as const)(
+      "treats Project Agent %s as a different actor from the person on its device",
+      async (operation) => {
+        const lead = await create();
+        const worker = await create();
+        await awaitTurnResult(worker, async () => {
+          expect((await send(worker, "Initialize Worker settings")).status).toBe(200);
+        });
+        expect(
+          await rpc("claude.managed", {
+            operation: "lead-assign-workers",
+            sessionId: lead,
+            deviceId: "agentkib-local-owner",
+            workers: [worker],
+          }),
+        ).toMatchObject({ lead: { workers: [{ sessionId: worker }] } });
+        await awaitTurnResult(lead, async () => {
+          expect((await send(lead, "Open Project Agent tools")).status).toBe(200);
+        });
+        const before = await live(worker);
+        const args = frames().find((row) => row.args?.includes("--mcp-config"))!.args as string[];
+        const config = JSON.parse(readFileSync(args[args.indexOf("--mcp-config") + 1]!, "utf8"));
+        const headers = new Headers({
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        });
+        const post = (message: Record<string, unknown>) =>
+          fetch(config.mcpServers.agentkib_workers.url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ jsonrpc: "2.0", ...message }),
+          });
+        const initialized = await post({
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "actor-fixture", version: "1" },
+          },
+        });
+        const mcpSession = initialized.headers.get("mcp-session-id");
+        expect(mcpSession).toBeTruthy();
+        headers.set("mcp-session-id", mcpSession!);
+        await initialized.text();
+        await (await post({ method: "notifications/initialized" })).text();
+        const invoke = async () => {
+          const response = await post({
+            id: 2,
+            method: "tools/call",
+            params:
+              operation === "send"
+                ? {
+                    name: "worker_send",
+                    arguments: { worker: "worker-1", text: "Task from the Project Agent" },
+                  }
+                : {
+                    name: "worker_settings",
+                    arguments: { worker: "worker-1", modelId: "low-model" },
+                  },
+          });
+          const result = JSON.parse((await response.json()).result.content[0].text);
+          expect(result, JSON.stringify(result)).toMatchObject({ accepted: true });
+        };
+        if (operation === "send") await awaitTurnResult(worker, invoke);
+        else await invoke();
+        const requestId = randomUUID();
+        const result = await rpc("claude.managed", {
+          operation: "send",
+          sessionId: worker,
+          deviceId: "agentkib-local-owner",
+          runtimeBootId: before.runtimeBootId,
+          experimentalEnabled: true,
+          text: "Person's independent message",
+          requestId,
+          expectedRevision: before.revision,
+        });
+        expect(result, JSON.stringify(result)).toMatchObject({
+          error: operation === "send" ? "turn-interleaved" : "settings-changed",
+          controlOutcome: "not-dispatched",
+        });
+        expect(frames().filter((row) => row.type === "user" && row.uuid === requestId)).toEqual([]);
       },
     );
 

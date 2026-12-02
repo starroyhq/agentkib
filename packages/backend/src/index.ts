@@ -3123,7 +3123,7 @@ export class TypeScriptBackend {
       agent === "deepseek-harness"
         ? await this.#dshSessionProvider.request(request)
         : agent === "claude-code"
-          ? await this.#claudeSessionProvider!.request(request)
+          ? await this.#claudeSessionProvider!.request(request, source)
           : await this.#withWebRead((owner) => {
               const provider = owner.sessionProviders.typed(
                 agent,

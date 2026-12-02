@@ -65,6 +65,11 @@ export function claudeNativeControlFingerprint(value: Record<string, unknown>): 
   return stableJson(logical);
 }
 
+export function snapshotBeforeClaudeSend(live: Record<string, unknown>) {
+  const { sendAdmission: _admission, sendClaimSequence: _claim, ...snapshot } = live;
+  return { ...snapshot, status: "outcome-unknown" as const };
+}
+
 const allowedClaudeControlFields = new Set([
   "operation",
   "sessionId",

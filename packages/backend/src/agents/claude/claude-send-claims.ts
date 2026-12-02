@@ -6,7 +6,7 @@ import type { ClaudeSendHistory } from "./claude-send-history";
 import { recordClaudeControlPreflightRefusal } from "./claude-receipt-scope";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
 
-type Claim = { sequence: number; requestId: string; deviceId: string };
+type Claim = { sequence: number; requestId: string; deviceId: string; personal: boolean };
 type ClaimTimeline = { sequence: number; claims: Claim[] };
 
 /** Process-local admission cursors expire with the authenticated runtime boot. */
@@ -23,11 +23,11 @@ export class ClaudeSendClaims {
     return this.#timelines.get(sessionId)?.sequence ?? 0;
   }
 
-  claimed(sessionId: string, requestId: string, deviceId: string) {
+  claimed(sessionId: string, requestId: string, deviceId: string, personal: boolean) {
     const timeline = this.#timelines.get(sessionId) ?? { sequence: 0, claims: [] };
     const sequence = ++this.#sequence;
     timeline.sequence = sequence;
-    timeline.claims.push({ sequence, requestId, deviceId });
+    timeline.claims.push({ sequence, requestId, deviceId, personal });
     this.#timelines.set(sessionId, timeline);
     // Keep the predecessor so a preflight whose successor is retained remains verifiable.
     if (timeline.claims.length > this.limit + 1) timeline.claims.shift();
@@ -44,6 +44,7 @@ export class ClaudeSendClaims {
     bootId: string,
     input: Record<string, unknown>,
     history: ClaudeSendHistory,
+    priorWork?: Promise<void>,
   ) {
     try {
       if (typeof input.requestId === "string") {
@@ -55,6 +56,8 @@ export class ClaudeSendClaims {
         if (replay) return replay;
       }
       await history.waitForClaims(sessionId, input, this);
+      if (!(await history.waitForReconciliation(input, priorWork)))
+        throw new ClaudeUndispatchedError("send-admission-unsettled");
     } catch (error) {
       if (!(error instanceof ClaudeUndispatchedError)) throw error;
       const refusal = recordClaudeControlPreflightRefusal(
@@ -86,7 +89,7 @@ export class ClaudeSendClaims {
     )
       throw new ClaudeUndispatchedError("send-admission-revision-unavailable");
     const later = claims.slice(index + 1).filter(({ requestId }) => requestId !== input.requestId);
-    if (later.some(({ deviceId }) => deviceId !== input.deviceId))
+    if (later.some(({ deviceId, personal }) => !personal || deviceId !== input.deviceId))
       throw new ClaudeUndispatchedError("turn-interleaved");
 
     if (!later.length) return false;
@@ -97,7 +100,6 @@ export class ClaudeSendClaims {
           for (const claim of later) {
             const row = scheduleReceipt(database, claim.requestId);
             const evidence = receiptObject(row?.evidence ?? null);
-            const ack = receiptObject(row?.result ?? null);
             if (
               row?.session_id !== sessionId ||
               row.device_id !== claim.deviceId ||
@@ -107,19 +109,9 @@ export class ClaudeSendClaims {
               unknown = true;
               continue;
             }
-            if (
-              row.phase === "dispatched" ||
-              (row.phase === "resolved" &&
-                ack?.accepted === true &&
-                (ack.controlOutcome === undefined || ack.controlOutcome === "accepted"))
-            )
-              throw new ClaudeUndispatchedError("turn-interleaved");
-            if (
-              row.phase !== "resolved" ||
-              ack?.controlOutcome !== "not-dispatched" ||
-              ack.accepted !== false
-            )
-              unknown = true;
+            // Committed rows leave the turn check to live history. A repeated request ID
+            // uses its original receipt, including unknown, before reaching this check.
+            if (row.phase !== "dispatched" && row.phase !== "resolved") unknown = true;
           }
           return unknown;
         }) ?? true

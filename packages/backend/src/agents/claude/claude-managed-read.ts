@@ -186,6 +186,7 @@ import {
   assertClaudeControlRevision,
   claudeNativeControlFingerprint,
   claudeSendAdmission,
+  snapshotBeforeClaudeSend,
   validClaudeControlFields,
 } from "./claude-send-admission";
 import { ClaudeSendClaims } from "./claude-send-claims";
@@ -866,7 +867,13 @@ export class ClaudeManagedReadOwner {
           });
     if (!id) return run();
     if (name === "send" && this.#sendClaims.changed(id, value)) {
-      const replay = await this.#sendClaims.preflight(id, this.bootId, value, this.#sendHistory);
+      const replay = await this.#sendClaims.preflight(
+        id,
+        this.bootId,
+        value,
+        this.#sendHistory,
+        this.#sessionQueues.get(id),
+      );
       if (replay) return replay;
     }
     if (name === "reconcile")
@@ -1019,12 +1026,8 @@ export class ClaudeManagedReadOwner {
     let record = this.#load(id);
     const grantAtAdmission = this.#scheduleGeneration(undefined, value.deviceId);
     const personalSend = operation === "send" && !value.schedulePermitId && !quit;
-    const semanticSend =
-      personalSend &&
-      record &&
-      !record.released &&
-      !isClaudeWorkerControl(value) &&
-      value.sendAdmission === undefined;
+    const person = personalSend && !isClaudeWorkerControl(value);
+    const semanticSend = person && record && !record.released && value.sendAdmission === undefined;
     let terminalAdoption: StagedTerminalAdoption | undefined;
     if (operation === "send" && (!record || record.released)) {
       if (value.sendAdmission !== undefined)
@@ -1202,7 +1205,7 @@ export class ClaudeManagedReadOwner {
       }
       return claimed;
     }
-    if (operation === "send") this.#sendClaims.claimed(id, requestId, value.deviceId);
+    if (operation === "send") this.#sendClaims.claimed(id, requestId, value.deviceId, person);
     if (prepareAdoption) {
       prepareAdoption();
       this.#catalogChanged?.();
@@ -1210,12 +1213,7 @@ export class ClaudeManagedReadOwner {
     }
 
     const previousSnapshot = structuredClone(record.snapshot);
-    const {
-      sendAdmission: _sendAdmission,
-      sendClaimSequence: _claimSequence,
-      ...snapshotBeforeWrite
-    } = live;
-    record.snapshot = { ...snapshotBeforeWrite, status: "outcome-unknown" };
+    record.snapshot = snapshotBeforeClaudeSend(live);
     this.#save(record);
     let dispatched = false;
     let nativeAccepted = false;
@@ -1232,7 +1230,7 @@ export class ClaudeManagedReadOwner {
     try {
       switch (operation) {
         case "send": {
-          this.#sendHistory.starting(id, requestId, personalSend ? value.deviceId : undefined);
+          this.#sendHistory.starting(id, requestId, person ? value.deviceId : undefined);
           const dispatch = runner.send(
             executable!,
             content,
@@ -2640,7 +2638,7 @@ export class ClaudeManagedReadOwner {
         record,
         this.#hostState.read(id),
         state.revision,
-        value.deviceId,
+        isClaudeWorkerControl(value) ? undefined : value.deviceId,
         this.#runners.get(id)?.snapshot(),
       );
     this.invalidateSchedulePermits(id);

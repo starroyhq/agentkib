@@ -52,7 +52,7 @@ export function assertClaudeHostControlInput(value: Record<string, unknown>, boo
 const workerControl = Symbol("claude-worker-control");
 
 export function claudeWorkerControlInput(value: Record<string, unknown>) {
-  return value.operation === "send" || value.operation === "queue-add"
+  return ["send", "queue-add", "settings"].includes(String(value.operation))
     ? { ...value, [workerControl]: true }
     : value;
 }

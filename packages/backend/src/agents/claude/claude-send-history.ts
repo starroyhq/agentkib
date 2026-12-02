@@ -88,7 +88,7 @@ export class ClaudeSendHistory {
     record: ClaudeRecord | null,
     host: ClaudeHostState,
     oldHostRevision: number,
-    actor: string,
+    actor: string | undefined,
     native?: Live,
   ) {
     if (host.revision === oldHostRevision) return;
@@ -204,6 +204,7 @@ export class ClaudeSendHistory {
     if (!sample.turnActor && sample.turn && origin === "host") {
       if (timeline.nextTurn?.id === sample.turn) sample.turnActor = timeline.nextTurn.actor;
       else if (previous?.turn === sample.turn) sample.turnActor = previous.turnActor;
+      else sample.turnActor = timeline.samples.find(({ turn }) => turn === sample.turn)?.turnActor;
     }
     if (previous && sample.revision < previous.revision) {
       // A stale projection cannot overwrite an already witnessed boundary.
@@ -230,6 +231,7 @@ export class ClaudeSendHistory {
     if (samples.length && samples.at(-1)?.revision !== latest)
       return "send-admission-revision-unavailable";
     if (first < 0) return expected === latest ? undefined : "send-admission-revision-unavailable";
+    const seenTurns = new Set(samples.slice(0, first + 1).map(({ turn }) => turn));
     for (let index = first + 1; index < samples.length; index++) {
       const previous = samples[index - 1]!;
       const sample = samples[index]!;
@@ -255,8 +257,9 @@ export class ClaudeSendHistory {
         sample.takeoverActor !== actor
       )
         return "settings-changed";
-      if (sample.turn && sample.turn !== previous.turn && sample.turnActor !== actor)
+      if (sample.turn && !seenTurns.has(sample.turn) && sample.turnActor !== actor)
         return "turn-interleaved";
+      seenTurns.add(sample.turn);
     }
   }
 

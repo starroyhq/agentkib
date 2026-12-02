@@ -1,4 +1,6 @@
+import { useState } from "react";
 import { displaySessionTitle, isSessionListed } from "@agentkib/session-catalog";
+import { WebClient } from "@agentkib/web-client";
 import {
   useSessionController as useSharedSessionController,
   type SessionOptions as SharedSessionOptions,
@@ -12,13 +14,23 @@ const usePlatform = () => webSessionPlatform;
 const words = (locale: Locale) => dictionaries[locale];
 
 export function useSessionController(options: SessionOptions) {
-  return useSharedSessionController(options, {
-    usePlatform,
-    words,
-    sessionImages,
-    displaySessionTitle,
-    isSessionListed,
-  });
+  const [client] = useState(
+    () =>
+      options.client ??
+      new WebClient(undefined, options.connection ?? options.origin, undefined, {
+        claudeUpdates: true,
+      }),
+  );
+  return useSharedSessionController(
+    { ...options, client },
+    {
+      usePlatform,
+      words,
+      sessionImages,
+      displaySessionTitle,
+      isSessionListed,
+    },
+  );
 }
 
 export type SessionController = ReturnType<typeof useSessionController>;

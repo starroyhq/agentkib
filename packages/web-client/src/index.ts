@@ -49,6 +49,7 @@ export {
 import { accessRequestPath, readAccessWithStartupRetry, type AccessOptions } from "./access";
 export type { AccessOptions } from "./access";
 export { SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
+export { requestClaudeUpdateSummaries } from "@agentkib/runtime-protocol";
 export { sessionMessageFits, sessionMessageLimit };
 export { mergeCatalogSessions, isStaleCatalogRead, retryStaleCatalogRead } from "./catalog";
 export type { IncompleteSessionSource } from "./catalog";
@@ -86,6 +87,7 @@ import {
   managedAgentOf,
   parseRemoteErrorCode,
   CONVERSATION_PROTOCOL_VERSION,
+  requestClaudeUpdateSummaries,
   REMOTE_CAPABILITIES,
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
@@ -1125,6 +1127,7 @@ export class WebClient {
     private readonly transport?: typeof fetch,
     connection: WebConnection | string = { type: "same-origin" },
     private readonly bridge?: ConversationClientBridge,
+    private readonly options: { claudeUpdates?: boolean } = {},
   ) {
     this.connection = resolveWebConnection(connection);
     this.origin = this.connection.type === "lan-http" ? this.connection.origin : "";
@@ -1289,8 +1292,10 @@ export class WebClient {
     }
     if (this.bridge) return this.bridge.stream(sessionId, handlers);
     const query = new URLSearchParams({ protocolVersion: String(CONVERSATION_PROTOCOL_VERSION) });
-    if (sessionId) query.set("sessionId", sessionId);
-    else {
+    if (sessionId) {
+      query.set("sessionId", sessionId);
+      if (this.options.claudeUpdates) requestClaudeUpdateSummaries(query);
+    } else {
       if (catalogPatch) query.set("catalogPatch", catalogPatch === 2 ? "2" : "1");
       if (taskSummary) query.set("taskSummary", "1");
     }
@@ -1744,6 +1749,7 @@ export class WebClient {
   events(sessionId: string, cursor?: string, signal?: AbortSignal) {
     const q = new URLSearchParams({ sessionId, limit: "50" });
     if (cursor) q.set("cursor", cursor);
+    if (this.options.claudeUpdates) requestClaudeUpdateSummaries(q);
     return this.request<ConversationEventPage>(
       `${REMOTE_REQUEST_PATH.events}?${q}`,
       undefined,

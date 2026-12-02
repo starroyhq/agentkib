@@ -86,7 +86,7 @@ describe("Worker review reply", () => {
 
 describe("Worker review messages", () => {
   it("keeps the original scope, reply, and verdict instructions within the dispatch budget", () => {
-    const message = formatWorkerReviewMessage({
+    const { text: message } = formatWorkerReviewMessage({
       exchange,
       round: 2,
       role: "reviewer",
@@ -114,6 +114,33 @@ describe("Worker review messages", () => {
     expect(message).toMatch(
       /```agentkib\n\{"exchange":"x-3f9a12c0","round":2,"result":"approve","head":"H1"\}\n```$/,
     );
+  });
+
+  it("reserves the full brief even when quoted metadata expands", () => {
+    const brief = "x".repeat(11_999) + "!";
+    const { text, previousShortened } = formatWorkerReviewMessage({
+      exchange,
+      round: 1,
+      role: "reviewer",
+      subject: '"'.repeat(200),
+      head: "\ud800".repeat(64),
+      text: brief,
+      previous: {
+        verdict: { ...changes, result: "ready", ref: "\u0001".repeat(512) },
+        reply: "y".repeat(4_000),
+      },
+    });
+    const dispatch = workerTaskWithRole(text, {
+      label: "\ud800".repeat(48),
+      description: "r".repeat(1_200),
+      updatedAt: "2026-12-02T00:00:00Z",
+      updatedBy: "user",
+    });
+    expect(text.includes(brief)).toBe(true);
+    expect(previousShortened).toBe(true);
+    expect(text).toContain("[Previous worker result shortened]");
+    expect(text.endsWith("\n```")).toBe(true);
+    expect(dispatch.length).toBeLessThanOrEqual(16_000);
   });
 
   it("reports each round and both heads without including unredacted Worker output", () => {

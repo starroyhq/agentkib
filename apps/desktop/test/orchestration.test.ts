@@ -3286,6 +3286,99 @@ describe("Worker completion report identities", () => {
     expect(read()).toEqual(new Set(["native-history", prompt]));
   });
 
+  it.each(["unpaired", "receipt"] as const)(
+    "reports the late native completion after a mistaken time pair and restart (%s)",
+    async (evidence) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      cleanups.push(() => vi.useRealTimers());
+      const root = directory();
+      const now = Date.now();
+      const worker = "claude-other";
+      const live = {
+        turnId: randomUUID(),
+        startedAt: new Date(now + 1_000).toISOString(),
+        endedAt: new Date(now + 5_000).toISOString(),
+        outcome: "completed",
+      };
+      const native = {
+        turnId: `claude-history:${randomUUID()}`,
+        taskTurnId: randomUUID(),
+        historyTurnId: randomUUID(),
+        startedAt: new Date(now + 5_001).toISOString(),
+        endedAt: new Date(now + 6_000).toISOString(),
+        outcome: "completed",
+        replyText: "An independent native result",
+      };
+      let haveLiveObservation = true;
+      const { lanes } = host({
+        managed: async () => true,
+        events: async () => [
+          { id: native.historyTurnId, kind: "agent-message", content: native.replyText },
+        ],
+        endedTurns: async () => {
+          const observed = haveLiveObservation ? [{ ...live }] : [];
+          return [...observed, ...claudeWorkerUnobservedTurns([native], observed)];
+        },
+      });
+      const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+      const before = service(lanes, root, "before-restart", send);
+      await assignWorker(before, worker);
+      const lead = before.status(LEAD)!;
+      const lane = lead.lanes[0]!;
+      vi.setSystemTime(now + 25_000);
+      await before.laneTurnEnded(
+        worker,
+        live.turnId,
+        "completed",
+        4_000,
+        undefined,
+        "The first result",
+        now + 5_000,
+      );
+      expect(send).toHaveBeenCalledOnce();
+      expect(send.mock.calls[0]?.[2]).toContain("The first result");
+      expect(
+        before.registry.reportedKeys(lead, lane, [live.turnId, native.turnId, native.taskTurnId]),
+      ).toEqual(new Set([live.turnId]));
+      expect(before.registry.workerHistoryTurnIds(LEAD, lane, [live])).toEqual(
+        new Set([live.turnId]),
+      );
+      await before.close();
+
+      const after = service(lanes, root, "after-restart", send);
+      if (evidence === "unpaired") {
+        haveLiveObservation = false;
+      } else {
+        // Keep the incorrect time match in the scan when a receipt proves a different turn.
+        const receiptTurn = randomUUID();
+        const requestId = randomUUID();
+        const identity = {
+          commandId: randomUUID(),
+          bindingId: randomUUID(),
+          nativeId: randomUUID(),
+        };
+        after.registry.rememberWorkerTask(LEAD, lane.id, requestId);
+        claimManagedCommand(root, requestId, worker, "fixture", DEVICE, {
+          ...identity,
+          operation: "send",
+          executionMode: "claude-follower",
+        });
+        dispatchManagedCommand(root, requestId);
+        annotateManagedInputMessage(root, {
+          ...identity,
+          requestId,
+          sessionId: worker,
+          messageId: native.taskTurnId,
+        });
+        expect(after.registry.taskStarted(worker, requestId, receiptTurn)).toBe(true);
+      }
+      await after.catchUp();
+      await after.catchUp();
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[1]?.[2]).toContain("An independent native result");
+    },
+  );
+
   it("reports 60 terminal completions once each across the observation window, including three receipts", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     cleanups.push(() => vi.useRealTimers());
@@ -3326,13 +3419,16 @@ describe("Worker completion report identities", () => {
     await orchestration.update({ ...OWNER, scope: { maxAutoTurns: 100 } });
     const lane = orchestration.status(LEAD)!.lanes[0]!;
     const keys: string[] = [];
+    const receiptKeys: string[] = [];
     for (let index = 0; index < 60; index++) {
       const end = 6_000 + index * 30_000;
       const live = randomUUID();
       const prompt = randomUUID();
       const marker = randomUUID();
-      keys.push(live, `claude-history:${marker}`);
+      keys.push(live);
+      const nativeTurnId = `claude-history:${marker}`;
       if ([0, 25, 59].includes(index)) {
+        receiptKeys.push(nativeTurnId);
         const requestId = randomUUID();
         const identity = { commandId: randomUUID(), bindingId: randomUUID(), nativeId };
         orchestration.registry.rememberWorkerTask(LEAD, lane.id, requestId);
@@ -3395,7 +3491,9 @@ describe("Worker completion report identities", () => {
     expect(send.mock.calls.filter((call) => call[2].includes("Task requests:"))).toHaveLength(3);
     const reopened = new LeadRegistry(root, "another-boot");
     const lead = reopened.get(LEAD)!;
-    expect(reopened.reportedKeys(lead, lead.lanes[0]!, keys)).toEqual(new Set(keys));
+    expect(reopened.reportedKeys(lead, lead.lanes[0]!, [...keys, ...receiptKeys])).toEqual(
+      new Set([...keys, ...receiptKeys]),
+    );
   });
 
   it("does not regenerate a delivered completion after retention, restart, and assigning another Worker", async () => {

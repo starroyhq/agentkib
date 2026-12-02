@@ -433,7 +433,7 @@ function pendingImageLoader(preview: PendingSend): MessageImageLoader | undefine
         reader.readAsDataURL(file);
       });
     },
-    { cacheScope: `outgoing:${preview.requestId}` },
+    { cacheScope: `outgoing:${preview.presentationId ?? preview.requestId}` },
   );
 }
 
@@ -596,15 +596,17 @@ function MessageBlock({
             )}
             {blocks.map((group) => {
               if (group.kind === "message") {
+                const eventId = group.events[0].id;
+                const pending = recoverPending?.find(
+                  (preview) => (preview.presentationId ?? preview.requestId) === eventId,
+                );
                 return (
                   <MessageRows
                     events={group.events}
                     key={group.events[0].id}
                     beforeActions={group === fileActivityReply ? fileActivity : undefined}
-                    receiptPhase={messageReceiptPhases?.get(group.events[0].id)}
-                    pending={recoverPending?.find(
-                      (preview) => preview.requestId === group.events[0].id,
-                    )}
+                    receiptPhase={messageReceiptPhases?.get(pending?.requestId ?? eventId)}
+                    pending={pending}
                     labels={labels}
                     locale={locale}
                     imageLoader={imageLoader}
@@ -899,7 +901,7 @@ export function SessionTranscript({
           )
       )
         continue;
-      const id = preview.requestId ?? "session-pending:user";
+      const id = preview.presentationId ?? preview.requestId ?? "session-pending:user";
       const attachments = pendingFileMetadata(preview);
       projected.splice(index, 0, {
         id,

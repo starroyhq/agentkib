@@ -1287,9 +1287,106 @@ describe("direct send draft", () => {
     },
   );
 
-  it("restores an empty draft after a stale refusal and waits for an explicit retry", async () => {
+  it.each([
+    "accepted",
+    "refused",
+    "unknown",
+    "another turn",
+    "changed settings",
+    "changed device",
+  ] as const)("only repeats a safely refused managed send once (%s)", async (mode) => {
+    const { client, host, view, send, writes, perform } = await openIdleSession();
+    const original = view.result.current.live!;
+    const reread = deferred<Live>();
+    const readStarted = deferred<void>();
+    vi.spyOn(client, "live")
+      .mockResolvedValueOnce(original)
+      .mockImplementationOnce(() => {
+        readStarted.resolve();
+        return reread.promise;
+      });
+    const first = deferred<{ accepted: boolean }>();
+    const second = deferred<{ accepted: boolean }>();
+    send.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const scope = pendingScope("", "local");
+    const nativeWrites: string[] = [];
+    let sending: ReturnType<typeof perform>;
+    act(() => {
+      sending = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    const firstId = writes[0]!.requestId;
+    if (mode === "unknown") {
+      // The unknown path can refresh the UI, but must not dispatch again.
+      await act(async () => {
+        reread.resolve(original);
+        first.reject(new ApiError(409, "stale_state", "unknown"));
+        await sending;
+      });
+      expect(writes).toHaveLength(1);
+      expect(readPending(scope)).toMatchObject([{ requestId: firstId }]);
+      return;
+    }
+    if (mode === "changed device") host.deviceId = "different-device";
+    await act(async () => {
+      first.reject(new ApiError(409, "stale_state", "not-dispatched"));
+      await readStarted.promise;
+    });
+    expect(view.result.current.pendingMessagePreviews).toEqual([
+      expect.objectContaining({ requestId: firstId, sending: true }),
+    ]);
+    await act(async () =>
+      reread.resolve({
+        ...original,
+        revision: original.revision + 1,
+        ...(mode === "another turn" && { transcriptTurnId: "from-another-device" }),
+        ...(mode === "changed settings" && { model: "fable" }),
+      }),
+    );
+    if (mode !== "accepted" && mode !== "refused") {
+      await act(async () => sending);
+      expect(writes).toHaveLength(1);
+      if (mode === "changed device") {
+        expect(view.result.current.pendingMessagePreviews).toBeUndefined();
+        expect(view.result.current.message).toBe("");
+      } else expect(view.result.current.notice).toBe("notDispatched");
+      return;
+    }
+    await waitFor(() => expect(writes).toHaveLength(2));
+    const secondId = writes[1]!.requestId;
+    expect(secondId).not.toBe(firstId);
+    expect(writes[1]).toEqual({
+      ...writes[0],
+      requestId: secondId,
+      expectedRevision: original.revision + 1,
+      attachmentIds: ["staged-screenshot"],
+    });
+    expect(readPending(scope)).toMatchObject([{ requestId: secondId }]);
+    expect(view.result.current.pendingMessagePreviews).toEqual([
+      expect.objectContaining({ requestId: secondId, presentationId: firstId, sending: true }),
+    ]);
+    await act(async () => {
+      if (mode === "accepted") {
+        nativeWrites.push(secondId);
+        second.resolve({ accepted: true });
+      } else second.reject(new ApiError(409, "stale_state", "not-dispatched"));
+      await sending;
+    });
+    expect(writes).toHaveLength(2);
+    expect(readPending(scope)).toEqual([]);
+    if (mode === "accepted") {
+      expect(nativeWrites).toEqual([secondId]);
+      expect(view.result.current.message).toBe("");
+    } else {
+      expect(nativeWrites).toEqual([]);
+      expect(view.result.current.notice).toBe("notDispatched");
+      expect(view.result.current.message).toBe("First message after takeover");
+    }
+  });
+
+  it("restores an empty draft after a different refusal and waits for an explicit retry", async () => {
     const { send, perform, view, writes } = await openIdleSession();
-    send.mockRejectedValueOnce(new ApiError(409, "stale_state", "not-dispatched"));
+    send.mockRejectedValueOnce(new ApiError(409, "operation_unavailable", "not-dispatched"));
     await act(async () => perform());
     expect(writes).toHaveLength(1);
     expect(view.result.current.notice).toBe("notDispatched");

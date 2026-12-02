@@ -572,6 +572,18 @@ function projectedSendSettings(settings: SessionSettings | undefined) {
   };
 }
 
+export function sameRetrySendSettings(previous: Live, current: Live) {
+  return (
+    previous.model === current.model &&
+    previous.permission?.mode === current.permission?.mode &&
+    previous.settings?.writeScope === current.settings?.writeScope &&
+    previous.settings?.applicationStatus !== "unknown" &&
+    current.settings?.applicationStatus !== "unknown" &&
+    JSON.stringify(projectedSendSettings(previous.settings)) ===
+      JSON.stringify(projectedSendSettings(current.settings))
+  );
+}
+
 export function matchingSendSettings(
   clicked: Live,
   latest: Live,

@@ -480,6 +480,37 @@ describe("conversation reading position", () => {
     },
   );
 
+  it("keeps the same bubble while replacing a refused submission ID", () => {
+    const preview = {
+      requestId: "refused",
+      text: "Send once",
+      afterEventId: "tail",
+      sending: true,
+    };
+    state.pendingMessagePreviews = [preview];
+    const view = render(<SessionReader />);
+    const row = () => view.container.querySelector('[data-event-id="refused"]');
+    const mounted = row();
+    expect(mounted).toHaveTextContent("Send once");
+    state.pendingMessagePreviews = [
+      { ...preview, requestId: "retried", presentationId: "refused" },
+    ];
+    view.rerender(<SessionReader />);
+    expect(row()).toBe(mounted);
+    expect(screen.getAllByText("Send once")).toHaveLength(1);
+
+    state.page = {
+      warnings: [],
+      events: [
+        ...state.page!.events,
+        { ...message("retried", "Send once"), kind: "user-message", turn_id: "native" },
+      ],
+    };
+    view.rerender(<SessionReader />);
+    expect(row()).toBeNull();
+    expect(screen.getAllByText("Send once")).toHaveLength(1);
+  });
+
   it.each(["input source", "receipt alias", "same UUID"] as const)(
     "replaces an authoritative %s in place and anchors the next send",
     (evidence) => {

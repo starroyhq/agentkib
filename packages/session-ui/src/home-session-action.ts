@@ -3,12 +3,13 @@ import {
   type Access,
   type ConversationSessionSummary,
 } from "@agentkib/web-client";
-import { sessionCatalogReadOnly } from "./session-continuation";
+import { sessionCatalogReadOnly, type SessionListSession } from "./session-continuation";
 import { sessionProviderControlsDisabled } from "./session-provider";
 
 /** A recommendation uses catalog evidence. Opening a session still asks the host for live grants. */
 export function homeSessionAction(
-  session: Pick<ConversationSessionSummary, "agent" | "continuation" | "externalTurn" | "remote">,
+  session: Pick<SessionListSession, "agent" | "availability" | "continuation" | "remote"> &
+    Pick<ConversationSessionSummary, "externalTurn">,
   options: {
     access?: Omit<Access, "bearerToken">;
     platform?: string;

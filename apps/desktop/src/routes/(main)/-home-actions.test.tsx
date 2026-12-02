@@ -172,6 +172,7 @@ describe("home add actions", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("opens the workspaces that need attention from the upkeep card without checking tools", async () => {
@@ -403,6 +404,19 @@ describe("home add actions", () => {
   });
 
   it("exits First-Minute Resume onboarding when resuming a discovered session from Home", async () => {
+    vi.stubGlobal("desktopConversation", {
+      request: vi.fn().mockResolvedValue({
+        status: 200,
+        body: {
+          status: "approved",
+          protocolVersion: 2,
+          experimentalEnabled: true,
+          csrfToken: "desktop-local",
+          device: { id: "desktop-local", send: true, manage: true },
+        },
+      }),
+      onControlChanged: () => () => {},
+    });
     doubles.workspaces = [workspace];
     const onboarding = {
       version: 1,

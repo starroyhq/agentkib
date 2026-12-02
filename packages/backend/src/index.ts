@@ -209,7 +209,11 @@ import {
 } from "./session-catalog-stream";
 import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream";
 import { SessionSnapshotHistory, snapshotHistoryFromPage } from "./session-snapshot-history";
-import { observeManagedCommandResolutions, retainManagedLedgerReaders } from "./managed-ledger";
+import {
+  observeManagedCommandResolutions,
+  retainManagedLedgerReaders,
+  startManagedCommandRetention,
+} from "./managed-ledger";
 import { projectCatalogRoles } from "./orchestration-notifications";
 import {
   finishCatalogReadStage,
@@ -288,6 +292,7 @@ export class TypeScriptBackend {
   #dataDir?: string;
   #approvalAudit?: SessionApprovalAuditStore;
   #releaseManagedLedgerReaders?: () => void;
+  #stopManagedCommandRetention?: () => void;
   #commands = new Commands();
   #git?: Git;
   #context?: Context;
@@ -357,6 +362,8 @@ export class TypeScriptBackend {
   /** Cancel producers before draining RPC requests; keep their stores open until they settle. */
   cancelPendingOperations(): void {
     this.#stopping = true;
+    this.#stopManagedCommandRetention?.();
+    this.#stopManagedCommandRetention = undefined;
     this.#methodScheduler.stop();
     this.#nativeMemory?.close();
     this.#skills?.stop();
@@ -693,6 +700,7 @@ export class TypeScriptBackend {
         const nativeHistory = (this.#nativeHistory ??= this.createNativeHistory?.());
         this.#approvalAudit = new SessionApprovalAuditStore(dataDir);
         this.#releaseManagedLedgerReaders = retainManagedLedgerReaders(dataDir);
+        this.#stopManagedCommandRetention = startManagedCommandRetention(dataDir);
         this.#nativeMemory = new NativeMemoryOwner({
           store,
           environment: { ...process.env, ...this.environment },

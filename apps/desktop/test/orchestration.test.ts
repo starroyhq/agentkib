@@ -29,6 +29,8 @@ import {
 } from "../../../packages/backend/src/managed-ledger";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
+import { serialQueuePrefix } from "../../../packages/backend/src/sessions/worker-queue-withdrawal";
+import { projectAgentRpcRefusal } from "../../../packages/backend/src/project-agent-refusal";
 import { openLeadEndpoint } from "../../../packages/backend/src/orchestration-endpoint";
 import {
   LeadReportNotDispatched,
@@ -4505,6 +4507,39 @@ describe("orchestration service", () => {
     expect(state.peek(session)!.work.find(({ id }) => id === claimed.id)).toEqual(claimed);
     expect(receipt(claimed.originRequestId)).toMatchObject({ status: "accepted" });
 
+    const snapshot = () => ({
+      lead: orchestration.registry.get(LEAD),
+      queue: state.peek(session),
+      receipts: [pending.originRequestId, claimed.originRequestId, claimed.requestId].map(receipt),
+    });
+    const beforeRemoval = snapshot();
+    // The valid queue sorts before this row, so tracking it requires a transaction rollback.
+    const invalidKey = `${serialQueuePrefix}${session}:${"f".repeat(64)}`;
+    const db = openManagedLedger(root)!;
+    try {
+      const insert = db.prepare("INSERT OR REPLACE INTO claude_host_states VALUES (?,?)");
+      for (const record of ["{", JSON.stringify({ ...beforeRemoval.queue, version: 2 })]) {
+        insert.run(invalidKey, record);
+        let failure: unknown;
+        try {
+          orchestration.removeWorker(LEAD, session);
+        } catch (error) {
+          failure = error;
+        }
+        expect(projectAgentRpcRefusal(failure, "lead-worker-remove").data).toEqual({
+          detail: codes.projectAgentFailed,
+          reason: codes.workerStateUnavailable,
+        });
+        expect(snapshot()).toEqual(beforeRemoval);
+        expect(
+          db.prepare("SELECT record FROM claude_host_states WHERE session_id=?").get(invalidKey),
+        ).toEqual({ record });
+      }
+      db.prepare("DELETE FROM claude_host_states WHERE session_id=?").run(invalidKey);
+    } finally {
+      db.close();
+    }
+
     orchestration.removeWorker(LEAD, session);
     const saved = new Map(state.peek(session)!.work.map((work) => [work.id, work]));
     for (const item of [pending, claimed])
@@ -4536,9 +4571,14 @@ describe("orchestration service", () => {
     ).toEqual([pending.originRequestId, claimed.originRequestId]);
   });
 
-  it.each(["devin", "antigravity"] as const)(
-    "withdraws a claimed %s host task without pausing the person's following task",
-    async (agent) => {
+  it.each([
+    { agent: "devin", edited: false },
+    { agent: "antigravity", edited: false },
+    { agent: "devin", edited: true },
+    { agent: "antigravity", edited: true },
+  ] as const)(
+    "withdraws a claimed $agent host task (edited=$edited) without blocking the person's next item",
+    async ({ agent, edited }) => {
       const root = directory();
       const { lanes } = host({ managed: async () => true });
       const orchestration = service(lanes, root);
@@ -4563,6 +4603,7 @@ describe("orchestration service", () => {
       const lastAdmissionRead = Promise.withResolvers<void>();
       const finishAdmission = Promise.withResolvers<void>();
       const inputs: unknown[] = [];
+      const delegatedText = edited ? "edited delegated task" : "delegated task";
       let holdAdmission = false;
       const queue = new SerialSessionQueue(
         root,
@@ -4576,7 +4617,7 @@ describe("orchestration service", () => {
           return ready;
         },
         async (request, beforeDispatch) => {
-          if (request.text === "delegated task") {
+          if (request.text === delegatedText) {
             sending.resolve();
             await resume.promise;
           }
@@ -4602,6 +4643,27 @@ describe("orchestration service", () => {
       const delegated = await add(workerRequestId, "delegated task", true);
       const personal = await add(randomUUID(), "personal task");
       expect([delegated.accepted, personal.accepted]).toEqual([true, true]);
+      if (edited) {
+        const { id, requestId } = delegated.queuedSubmission as { id: string; requestId: string };
+        expect(
+          await queue.control({
+            sessionId,
+            runtimeBootId: fields.runtimeBootId,
+            expectedRevision: fields.expectedRevision,
+            operation: "queue-update",
+            deviceId: "paired-phone",
+            experimentalEnabled: true,
+            requestId: randomUUID(),
+            queuedSubmissionId: id,
+            text: delegatedText,
+          }),
+        ).toMatchObject({ accepted: true, queuedSubmission: { id, requestId } });
+        expect((await queue.scheduleList())[0]?.next).toMatchObject({
+          itemId: id,
+          requestId,
+          deviceId: DEVICE,
+        });
+      }
       const dispatch = async (ack: Record<string, unknown>) => {
         const { id, requestId } = ack.queuedSubmission as { id: string; requestId: string };
         const request = {

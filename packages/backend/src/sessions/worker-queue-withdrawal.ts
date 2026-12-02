@@ -6,6 +6,26 @@ export const serialQueuePrefix = "serial-session-queue:";
 
 type WithdrawnTask = { origin: string; attempt: string | undefined };
 
+function readWithdrawalState(record: string): ClaudeHostState {
+  let state: ClaudeHostState;
+  try {
+    state = JSON.parse(record) as ClaudeHostState;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new Error(REMOTE_ERROR_CODES.workerStateUnavailable);
+  }
+  if (
+    state?.version !== 1 ||
+    !Number.isSafeInteger(state.revision) ||
+    state.revision < 0 ||
+    !Array.isArray(state.work) ||
+    state.work.some((item) => !item || typeof item !== "object" || Array.isArray(item)) ||
+    (state.settledRequests !== undefined && !Array.isArray(state.settledRequests))
+  )
+    throw new Error(REMOTE_ERROR_CODES.workerStateUnavailable);
+  return state;
+}
+
 /** Change only queue entries whose original, device-bound admission belongs to this lane. */
 export function withdrawWorkerQueue(
   database: DatabaseSync,
@@ -38,7 +58,8 @@ export function withdrawWorkerQueue(
   const prefix = `${serialQueuePrefix}${session}:`;
   const states = database
     .prepare(`SELECT session_id,record FROM claude_host_states
-    WHERE session_id=? OR (session_id>=? AND session_id<? AND length(session_id)=length(?)+64)`)
+    WHERE session_id=? OR (session_id>=? AND session_id<? AND length(session_id)=length(?)+64)
+    ORDER BY session_id`)
     .all(session, prefix, `${prefix}\uffff`, prefix) as { session_id: string; record: string }[];
   const attemptEvidence = database.prepare(`SELECT session_id,device_id,phase,result,
     CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.operation') END AS operation,
@@ -50,9 +71,7 @@ export function withdrawWorkerQueue(
   const save = database.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?");
   const withdrawn: WithdrawnTask[] = [];
   for (const row of states) {
-    const state = JSON.parse(row.record) as ClaudeHostState;
-    if (state.version !== 1 || !Array.isArray(state.work) || !Number.isSafeInteger(state.revision))
-      throw new Error("invalid-Claude-host-state");
+    const state = readWithdrawalState(row.record);
     const before = withdrawn.length;
     for (const item of state.work) {
       const origin = byItem.get(item.id);

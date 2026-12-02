@@ -25,6 +25,12 @@ import {
 } from "../../project-agent-reasons";
 import { useSessionPlatform } from "../../session-platform";
 import { OperationCopy, OperationGroup, OperationRow, TOUCH_TARGET } from "./operation-layout";
+import { ProjectAgentNoticeRow } from "./project-agent-notice";
+import {
+  ProjectAgentReviewLoops,
+  projectReviewLoops,
+  WorkerReviewBadge,
+} from "./project-agent-review-loops";
 import { WorkerRoleEditor } from "./worker-role-editor";
 
 type ProjectAgentCommand = Parameters<WebClient["manageProjectAgent"]>[0];
@@ -627,6 +633,7 @@ export function ProjectAgentPanel({
   const mayStop = desktop || (full && !!device?.send);
   const workerNames = new Map(agent.workers.map((worker) => [worker.sessionId, worker.name]));
   const roleChanges = agent.roleChanges ? [...agent.roleChanges].reverse() : [];
+  const { loops, workerBadges } = projectReviewLoops(agent);
 
   return (
     <OperationGroup title={text.title}>
@@ -648,6 +655,8 @@ export function ProjectAgentPanel({
           {!recovering && !agent.workers.length && <p>{text.none}</p>}
         </OperationCopy>
       </OperationRow>
+      {agent.notice && <ProjectAgentNoticeRow notice={agent.notice} copy={text} />}
+      <ProjectAgentReviewLoops loops={loops} copy={text} choose={choose} />
       {!mayTakeOver && (
         <StallThreshold
           label={text.stallMinutes}
@@ -655,6 +664,7 @@ export function ProjectAgentPanel({
         />
       )}
       {agent.workers.map((worker) => {
+        const reviewBadge = workerBadges.get(worker.sessionId);
         const stopAction =
           worker.eligibility?.actions && "stop" in worker.eligibility.actions
             ? worker.eligibility.actions.stop
@@ -723,6 +733,7 @@ export function ProjectAgentPanel({
                     {executionBadge}
                   </span>
                 )}
+                {reviewBadge && <WorkerReviewBadge badge={reviewBadge} copy={text} />}
                 {workerUnavailable && (
                   <span
                     data-worker-availability-reason=""

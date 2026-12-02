@@ -159,7 +159,11 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
         const reason = await sources.web((owner) =>
           (owner.devinSessionProvider() as DevinSessionProvider).projectAgentRefusal(id),
         );
-        return { executionSide: "agentkib", reason, toolsReady: null };
+        return {
+          executionSide: reason === codes.sessionOpenElsewhere ? "external" : "agentkib",
+          reason,
+          toolsReady: null,
+        };
       }
       case "codex":
         return sources.web(async (owner) => {

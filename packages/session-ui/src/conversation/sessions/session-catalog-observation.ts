@@ -74,10 +74,16 @@ export function catalogVisibility(
     visibility: { execution: boolean },
   ) => boolean,
   { execution, selectedId }: { execution: boolean; selectedId: string },
+  previous: readonly ConversationSessionSummary[] | undefined,
 ) {
+  // Turning off the list filter keeps a known execution open. An authoritative
+  // change of origin is a different event and can exclude the record.
+  const keepSelected = previous?.some(
+    (record) => record.id === selectedId && record.origin === "execution",
+  );
   const listed = (record: ConversationSessionSummary) =>
     isSessionListed(record, { execution }) ||
-    (record.origin === "execution" && record.id === selectedId);
+    (keepSelected && record.origin === "execution" && record.id === selectedId);
   return {
     excluded: new Set(records.filter((record) => !listed(record)).map(({ id }) => id)),
     visible: records.filter(listed),

@@ -156,6 +156,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    send({type:'control_response',response:{subtype:'success',request_id:frame.request_id,response:{applied:{model,effort:'medium'}}}});
    return;
   }
+  if(mode==='drop-effort-ack' && frame.request.subtype==='apply_flag_settings') return;
   setTimeout(()=>send({type:'control_response',response:{subtype:'success',request_id:frame.request_id,response:
    frame.request.subtype==='initialize'?{models:sessionCatalog ?? (process.env.PARITY_MODE==='model-alias'
     ? [{value:'fixture-alias',resolvedModel:'fixture-actual-model',displayName:'Fixture',supportedEffortLevels:['low','high']}]
@@ -1990,6 +1991,182 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         .filter(({ args }) => args)
         .at(-1)!.args;
       expect(launch).toEqual(expect.arrayContaining(["--model", "opus", "--effort", "max"]));
+    });
+
+    async function effortHandover(mode = "effort-models") {
+      const f = fixture("2.1.333", 0, mode);
+      const send = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send");
+      const settings = { model: "fixture-model", effort: "low" };
+      const { sessionId } = await create(f.owner, settings);
+      await start(f.owner, sessionId);
+      const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      host.update(sessionId, (state) => {
+        state.nativeHandoverModel = {
+          generation: 1,
+          evidence: { turnId: randomUUID(), model: settings.model },
+        };
+      });
+      const controls = () =>
+        f.frames().filter((frame) => frame.request?.subtype === "apply_flag_settings");
+      const launches = () => f.frames().filter((frame) => frame.args);
+      return {
+        ...f,
+        sessionId,
+        host,
+        settings,
+        runner: send.mock.contexts[0]!,
+        controls,
+        launches,
+      };
+    }
+
+    it.each(["next send", "native wake", "after restart"] as const)(
+      "applies a confirmed idle handover's effort to its current process (%s)",
+      async (scenario) => {
+        const f = await effortHandover();
+        const pid = f.runner.processId;
+        expect(pid).not.toBeNull();
+        if (scenario === "native wake") f.runner.state.pendingWakes = 1;
+        const changed = await control(f.owner, f.sessionId, "settings", { effort: "high" });
+        expect(changed).toMatchObject({
+          accepted: true,
+          completed: true,
+          settings: { ...f.settings, effort: "high" },
+        });
+        expect(changed).not.toHaveProperty("appliesTo");
+        expect(f.host.read(f.sessionId).settings).toEqual({ ...f.settings, effort: "high" });
+        expect(f.controls()).toMatchObject([
+          { request: { subtype: "apply_flag_settings", settings: { effortLevel: "high" } } },
+        ]);
+        expect(f.runner.optionsSnapshot.settings.effort).toBe("high");
+        expect(f.runner.processId).toBe(pid);
+        expect(f.launches()).toHaveLength(1);
+
+        if (scenario === "native wake") {
+          expect(f.runner.state.pendingWakes).toBe(1);
+          return;
+        }
+        if (scenario === "after restart") {
+          await f.owner.shutdown();
+          await start(f.makeOwner(), f.sessionId);
+          expect(f.launches()).toHaveLength(2);
+          expect(f.launches()[1]!.args).toEqual(
+            expect.arrayContaining(["--model", f.settings.model, "--effort", "high"]),
+          );
+        } else {
+          await start(f.owner, f.sessionId);
+          expect(f.runner.processId).toBe(pid);
+          expect(f.launches()).toHaveLength(1);
+        }
+        expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(2);
+        expect(f.controls()).toHaveLength(1);
+      },
+    );
+
+    it.each(["model", "pending selection", "permission", "clear effort", "defaults"] as const)(
+      "preserves the existing handover setting route for %s",
+      async (scenario) => {
+        const f = await effortHandover();
+        if (scenario === "pending selection")
+          f.host.update(f.sessionId, (state) => {
+            state.settings.permissionMode = "plan";
+          });
+        const fields = {
+          model: { model: "fixture-low-model" },
+          "pending selection": { effort: "high" },
+          permission: { permissionMode: "plan" },
+          "clear effort": { effort: null },
+          defaults: { resetDefaults: true },
+        }[scenario];
+        const result = await control(f.owner, f.sessionId, "settings", fields);
+        expect(result).toMatchObject({ accepted: true });
+        expect(f.controls()).toEqual([]);
+        if (scenario === "model" || scenario === "pending selection") {
+          expect(result).toMatchObject({ appliesTo: "next-turn" });
+          expect(f.launches()).toHaveLength(1);
+          await start(f.owner, f.sessionId);
+          expect(f.launches()).toHaveLength(2);
+        } else if (scenario === "permission") {
+          expect(
+            f.frames().filter((frame) => frame.request?.subtype === "set_permission_mode"),
+          ).toMatchObject([{ request: { mode: "plan" } }]);
+          expect(f.launches()).toHaveLength(1);
+        } else {
+          expect(f.host.read(f.sessionId).settings.effort).toBeUndefined();
+          if (scenario === "defaults") expect(f.host.read(f.sessionId).settings).toEqual({});
+        }
+      },
+    );
+
+    it.each([
+      "running",
+      "compacting",
+      "missing initialization",
+      "unsupported effort",
+      "no process",
+    ] as const)(
+      "does not apply effort to the current process when there is %s",
+      async (scenario) => {
+        const f = await effortHandover();
+        const change = () =>
+          control(f.owner, f.sessionId, "settings", {
+            effort: scenario === "unsupported effort" ? "max" : "high",
+          });
+        if (scenario === "running") {
+          f.runner.state.status = "running";
+          await expect(change()).resolves.toMatchObject({ accepted: true, appliesTo: "next-turn" });
+          f.runner.state.status = "idle";
+        } else if (scenario === "no process") {
+          await expect(f.runner.retireIfInactive()).resolves.toBe(true);
+          await expect(change()).resolves.toMatchObject({ accepted: true });
+          expect(f.launches()).toHaveLength(1);
+        } else {
+          if (scenario === "compacting") f.runner.state.activity = "compacting";
+          if (scenario === "missing initialization") f.runner.state.initialized = false;
+          await expect(change()).rejects.toMatchObject({
+            result: { accepted: false, controlOutcome: "not-dispatched" },
+          });
+          expect(f.host.read(f.sessionId).settings).toEqual(f.settings);
+        }
+        expect(f.controls()).toEqual([]);
+      },
+    );
+
+    it("keeps the stored effort and retires the process when the native effort ACK is lost", async () => {
+      const f = await effortHandover("drop-effort-ack");
+      const fireTimeout = deferred<() => void>();
+      const setTimer = globalThis.setTimeout;
+      const timers = vi
+        .spyOn(globalThis, "setTimeout")
+        .mockImplementation((callback, ms, ...args) => {
+          const timer = setTimer(callback, ms, ...args);
+          if (ms === 30_000)
+            fireTimeout.resolve(() => {
+              clearTimeout(timer);
+              callback(...args);
+            });
+          return timer;
+        });
+      const requestId = randomUUID();
+      const failure = control(f.owner, f.sessionId, "settings", {
+        requestId,
+        effort: "high",
+      }).catch((error: unknown) => error);
+      await expect.poll(f.controls).toHaveLength(1);
+      (await fireTimeout.promise)();
+      timers.mockRestore();
+      expect(await failure).toMatchObject({ message: "Claude control acknowledgement timed out" });
+      await expect.poll(() => f.runner.hasWorker).toBe(false);
+      expect(f.host.read(f.sessionId).settings).toEqual(f.settings);
+      expect(readControlReceipt(f.root, { requestId, deviceId: "browser-device-a" })).toMatchObject(
+        { status: "unknown" },
+      );
+
+      const restored = f.makeOwner();
+      await f.owner.shutdown();
+      await start(restored, f.sessionId);
+      expect(f.launches()[1]!.args).toEqual(expect.arrayContaining(["--effort", "low"]));
+      expect(f.controls()).toHaveLength(1);
     });
 
     it.each(["retired", "restarted"])(

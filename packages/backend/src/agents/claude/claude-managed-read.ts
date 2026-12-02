@@ -46,6 +46,7 @@ import {
   readClaudeHostSettingsInput,
   readClaudeSettingsInput,
   rememberClaudeConfirmedOptions,
+  shouldStageClaudeNativeSelection,
   verifyClaudeCatalogSelection,
 } from "./claude-host-state-projection";
 import { claudeProjectSkills, claudeResourceInput } from "./claude-resource-input";
@@ -2173,27 +2174,28 @@ export class ClaudeManagedReadOwner {
     const state = this.#hostState.read(id);
     const idle = live.status === "idle" && live.activity !== "compacting";
     const settingsRunner = this.#runners.get(id);
+    const pendingSelection =
+      operation === "settings" &&
+      !!settingsRunner &&
+      this.#runnerSelectionPending(settingsRunner, state.settings);
     const resumeNativeDefaults = value.resetDefaults === true && Boolean(state.nativeHandoverModel);
     const checkRestoreAuthorization = () => {
       if (this.#scheduleGeneration(undefined, value.deviceId) !== authorizationGeneration)
         throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.authorizationChanged);
       this.#validate(record);
     };
-    const stageNativeSelection =
-      operation === "settings" &&
-      state.nativeHandoverModel &&
-      value.resetDefaults !== true &&
-      value.permissionMode === undefined &&
-      (value.model !== undefined || typeof value.effort === "string") &&
-      !this.#goalEndpoints.has(id) &&
-      settingsRunner?.canStageIdleSettings();
+    const stageNativeSelection = shouldStageClaudeNativeSelection(
+      value,
+      state,
+      settingsRunner,
+      pendingSelection,
+      this.#goalEndpoints.has(id),
+    );
     const stageSettings =
       operation === "settings" &&
       settingsRunner &&
       (idle
-        ? resumeNativeDefaults ||
-          stageNativeSelection ||
-          this.#runnerSelectionPending(settingsRunner, state.settings)
+        ? resumeNativeDefaults || stageNativeSelection || pendingSelection
         : !resumeNativeDefaults && this.#canStageRunningSettings(id, live));
     if ((operation === "settings" || operation === "rename") && live.ownershipReason)
       throw new Error(String(live.ownershipReason));

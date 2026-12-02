@@ -187,7 +187,10 @@ D10、D11 的同 Agent 续接以“能否继续、在哪里运行”为准。用
 | 桌面、Web 会话页与电脑断开约 2 秒（槽位 A） | 连接中断 | 連線中斷 | 接続が切れました | Connection lost |
 | 手机与电脑断开、重连（槽位 A） | 电脑离线 / 重连中 | 電腦離線 / 重新連線中 | オフライン / 再接続中 | Computer offline / Reconnecting |
 | 目录拉取失败 | 目录未更新 | 目錄未更新 | 一覧が未更新 | Catalog not updated |
-| 对方版本太旧（仅桌面） | 需要更新 | 需要更新 | アップデートが必要 | Update required |
+| 电脑配对时对方版本太旧（仅桌面） | 需要更新 | 需要更新 | アップデートが必要 | Update required |
+| Web 与电脑的连接协议不兼容（会话错误行；会话页仅局域网 HTTP 连接显示这句，其他连接显示通用的“请求失败，请重试。”） | 连接协议不兼容，请更新电脑上的 AgentKib 后重新连接。 | 連線協定不相容，請更新電腦上的 AgentKib 後重新連線。 | 接続プロトコルが非対応です。コンピューター上の AgentKib を更新して再接続してください。 | The connection protocol is incompatible. Update AgentKib on your computer before reconnecting. |
+| 手机：Agent 或协议版本不支持（槽位 B，原因 `dsh-version-unsupported`、`cli-version-unsupported`、`protocol-incompatible`） | 版本不兼容 | 版本不相容 | 非対応バージョン | Incompatible version |
+| 手机：与电脑的协议不兼容（`incompatible_protocol`，没有专门词条） | 操作未完成 | 操作未完成 | 操作を完了できませんでした | Action not completed |
 | 控制或消息结果未确认 | 结果未确认 | 結果未確認 | 結果未確認 | Outcome unconfirmed |
 | 使用已有客户端继续 | 在原客户端继续 | 在原客戶端繼續 | 元のクライアントで続ける | Continue in the original client |
 | 复制执行电脑上的续接命令 | 复制续接命令 | 複製續接命令 | 再開コマンドをコピー | Copy resume command |
@@ -198,7 +201,7 @@ D10、D11 的同 Agent 续接以“能否继续、在哪里运行”为准。用
 
 “会话”指实体，正文可称消息、内容或历史；用户输入、引用原文与文件正文不做术语替换。繁体界面使用“對話”，日文沿用“会話”，按地区自然表达保持各语言内部一致。英文实体统一为 `Session`，协议名与第三方产品的正式名称保持原样。
 
-空闲时不显示额外状态徽标。等待你用琥珀色；启动中、运行中、已连接终端、跟随 Codex 桌面端、外部占用、仅可查看使用中性色或主色；首页、侧栏和详情沿用同一概念。首页和侧栏只显示主机已经报告、不必检查其他客户端的状态，和手机一致：等待你（琥珀色圆点）；一轮正在运行（转动的圆环，悬停写出在 AgentKib、终端还是 Codex 应用里运行）；终端（连接终端里空闲的 Claude Code）；仅可查看。AgentKib 的后台进程空闲驻留、只在别处打开、结果待核对和已归档的会话不显示；“正在 {agent} 中使用”在打开会话后显示。分组标题在会话数前标出在等和运行中的数量，收起时仍显示。侧栏用圆点时，悬停及无障碍标签写出对应状态；仅可查看不增加运行圆点。同一个原因在一屏只说明一次。客户端版本、会话 ID、来源文件放在“会话操作 → 会话详情”，输入区不堆放这些技术信息。
+空闲时不显示额外状态徽标。等待你用琥珀色；启动中、运行中、已连接终端、跟随 Codex 桌面端、外部占用、仅可查看使用中性色或主色；首页、侧栏和详情沿用同一概念。首页和侧栏只显示主机已经报告、不必检查其他客户端的状态，和手机一致：等待你（琥珀色圆点）；一轮正在运行（转动的圆环，悬停写出在 AgentKib、终端还是 Codex 应用里运行）；终端（连接终端里空闲的 Claude Code）；仅可查看。AgentKib 的后台进程空闲驻留、只在别处打开、结果未确认和已归档的会话不显示；“正在 {agent} 中使用”在打开会话后显示。分组标题在会话数前标出在等和运行中的数量，收起时仍显示。侧栏用圆点时，悬停及无障碍标签写出对应状态；仅可查看不增加运行圆点。同一个原因在一屏只说明一次。客户端版本、会话 ID、来源文件放在“会话操作 → 会话详情”，输入区不堆放这些技术信息。
 
 外部占用且暂时无法连接时，保留普通输入框及草稿，显示一行占用说明。`{agent}` 使用实际产品名（Claude Code、Codex）。桌面端可跟随时，页头显示已连接状态，并按当前执行能力开放发送。占用解除后自动恢复发送，分支仍可从会话操作菜单发起。只读时给出具体原因；校验中、未知操作结果、连接异常、缺少权限分别解释，不能统一当作平台或版本不支持，也不能承诺自动重发。
 
@@ -347,15 +350,15 @@ Claude Code 自动结束仅在用户停留期间真实回收进程时显示一�
 | `long-command` | 命令运行较久 | 命令執行較久 | 長時間コマンド | Long-running command |
 | `restart-user-only` | 需你重连或重启 | 需你重連或重啟 | 再接続または再起動が必要 | Reconnect or restart |
 | `restart-rate-limit` | 重启次数达上限 | 重啟次數達上限 | 再起動回数の上限 | Restart limit reached |
-| `restart-result`（已受理 / 被拒 / 结果不明 / 有未确认操作） | 已发起重启 / 重启被拒 / 重启待核对 / 控制待核对 | 已發起重啟 / 重啟被拒 / 重啟待核對 / 控制待核對 | 再起動を開始 / 再起動を拒否 / 再起動を要確認 / 操作結果を要確認 | Restart started / Restart refused / Verify restart / Verify control |
+| `restart-result`（已受理 / 被拒 / 结果不明 / 有未确认操作） | 已发起重启 / 重启被拒 / 重启结果未确认 / 结果未确认 | 已發起重啟 / 重啟被拒 / 重啟結果未確認 / 結果未確認 | 再起動を開始 / 再起動を拒否 / 再起動結果未確認 / 結果未確認 | Restart started / Restart refused / Restart unconfirmed / Outcome unconfirmed |
 | `offline`（需用户处理 / 暂时） | 离线 · 需处理 / 暂时离线 | 離線 · 需處理 / 暫時離線 | オフライン · 要対応 / 一時オフライン | Offline · Action needed / Temporarily offline |
 | `recovered` | 已恢复连接 | 已恢復連線 | 接続が回復 | Reconnected |
 | `usage-limit`（需用户处理 / 会自动继续） | 使用上限 · 需处理 / 达到使用上限 | 使用上限 · 需處理 / 達到使用上限 | 利用上限 · 要対応 / 利用上限に到達 | Usage limit · Action needed / Usage limit reached |
-| `interrupted-by-quit`（已继续 / 未继续 / 不明） | 中断后已自动继续 / 中断后未继续 / 继续情况待核对 | 中斷後已自動繼續 / 中斷後未繼續 / 繼續情況待核對 | 中断後に自動再開 / 中断後に未再開 / 再開状況を要確認 | Continued after interruption / Stopped after interruption / Verify continuation |
+| `interrupted-by-quit`（已继续 / 未继续 / 不明） | 中断后已自动继续 / 中断后未继续 / 结果未确认 | 中斷後已自動繼續 / 中斷後未繼續 / 結果未確認 | 中断後に自動再開 / 中断後に未再開 / 結果未確認 | Continued after interruption / Stopped after interruption / Outcome unconfirmed |
 | `deferred-send`（已送达 / 被拒） | 延迟消息已送达 / 延迟消息被拒 | 延遲訊息已送達 / 延遲訊息被拒 | 保留メッセージを送信 / 保留メッセージを拒否 | Queued message sent / Queued message refused |
 | `user-intervention` | 你已直接介入 | 你已直接介入 | 直接操作しました | You intervened directly |
 | 组头计数（需处理 / 失败 / 已完成 / 其他） | {N} 需你处理 / {N} 失败 / {N} 已完成 / {N} 其他 | {N} 需你處理 / {N} 失敗 / {N} 已完成 / {N} 其他 | 要対応 {N} / 失敗 {N} / 完了 {N} / その他 {N} | {N} needs you / {N} failed / {N} completed / {N} other |
-| 卡片操作按钮（需处理 / 待核对 / 查看） | 去处理 / 去核对 / 查看会话 | 去處理 / 去核對 / 檢視對話 | 対応する / 確認する / 会話を開く | Handle / Verify / View session |
+| 卡片操作按钮（需处理 / 结果未确认 / 查看） | 去处理 / 查看会话 / 查看会话 | 去處理 / 檢視對話 / 檢視對話 | 対応する / 会話を開く / 会話を開く | Handle / View session / View session |
 | 细节省略说明 | 部分较长的汇报已省略细节，完整记录在对应的 Worker 会话里。 | 部分較長的回報已省略細節，完整記錄在對應的 Worker 對話裡。 | 一部の長い報告は詳細を省略しています。全文は各ワーカーの会話で確認できます。 | Details were omitted from some long reports. The full record is in each Worker session. |
 
 ### 会话状态表（2026-11-27）
@@ -386,7 +389,7 @@ Claude Code 自动结束仅在用户停留期间真实回收进程时显示一�
 | 原生 / Native | 仅用于区分 Agent 自身提供的配置、队列、审批或续接能力与 AgentKib 提供的能力。首次相关说明应指出由哪个 Agent 提供，不将其改写成不受条件限制的“可用”。 |
 | 电脑（主机） / Computer (Host) | 指运行 AgentKib 或 Agent 执行服务的电脑，与浏览器、手机等访问设备区分。普通界面按上文使用“这台电脑”“其他电脑”或“电脑上的……”；“主机 / Host”仅用于技术详情及网络目标等精确概念。远程 Web 只客观说明当前状态，不指引用户回电脑操作；仅在首次配对等必须于电脑端完成的引导步骤里写“电脑上的 AgentKib”并给出实际页面路径，不提供浏览器中不存在的设置入口。 |
 | 回执 / Receipt、指纹 / Fingerprint、UUID、哈希 / Hash | 在诊断详情、确认依据及恢复流程中保留精确含义；普通反馈优先说明是否完成、是否需要确认及下一步。标识值和诊断码保持原文。 |
-| 核对 / Verify、Reconcile | 用于事实或结果尚未确认的操作。“结果待核对”不能改成“失败”或“成功”，核对结果不能表达成自动重发。 |
+| 核对 / Verify、Reconcile | 用于事实或结果尚未确认的操作。“结果未确认”不能改成“失败”或“成功”，也不能表达成会自动重发。 |
 | Agent、Claude Code、Codex、GitHub、CLI、API、JSON、TOML | 产品名、协议名、工具名和文件格式按正式名称保留。普通技能项目不因代码中使用 `Skill` 类型而保留英文。 |
 
 ## 本轮应用范围与验证边界

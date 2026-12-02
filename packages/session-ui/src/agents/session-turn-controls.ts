@@ -124,7 +124,11 @@ export function sessionControlAvailability({
 }
 
 export function hostAdmitsManagedSend(access: Access | undefined, live: Live | undefined) {
-  return (access?.sendAdmissionVersion ?? 0) >= 1 && live?.executionMode === "claude-managed";
+  return (
+    (access?.sendAdmissionVersion ?? 0) >= 1 &&
+    live?.executionMode === "claude-managed" &&
+    (live.sendAdmissionVersion ?? 0) >= 1
+  );
 }
 
 export function sameModelSendState(previous: Live, current: Live) {

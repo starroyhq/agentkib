@@ -13,3 +13,8 @@ export function matchesSettingsAck(
     (!runtimeBootId || result.runtimeBootId === runtimeBootId)
   );
 }
+
+/** Settings-related receipts refresh the composer without reloading the transcript. */
+export function isSessionSettingsAction(kind: string): kind is "settings" | "open-model-picker" {
+  return kind === "settings" || kind === "open-model-picker";
+}

@@ -153,6 +153,7 @@ function createHost({
       status: "idle",
       revision: 1,
       executionMode: "claude-managed",
+      sendAdmissionVersion,
       executionLocation: null,
       sendEnabled: true,
       approvals: [],

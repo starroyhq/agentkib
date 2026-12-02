@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { pendingScope, readPending } from "@agentkib/session-ui";
+import { forgetPending, pendingScope, readPending, rememberPending } from "@agentkib/session-ui";
 import {
   ApiError,
   WebClient,
@@ -20,6 +20,7 @@ type Scenario = {
   client: string;
   executionMode: Live["executionMode"];
   hostSendAdmissionVersion: number | null;
+  liveSendAdmissionVersion?: number | null;
   shown: { revision: number; transcriptTurn?: string };
   timeline: { atMs: number; revision: number; status?: string }[];
   expected: {
@@ -42,8 +43,16 @@ afterEach(cleanup);
 
 type Accepted = { status: "accepted" };
 
-async function open(scenario: Scenario, respondToSend: (attempt: number) => Promise<Accepted>) {
-  const { shown, hostSendAdmissionVersion } = scenario;
+async function open(
+  scenario: Scenario,
+  respondToSend: (attempt: number, expectedRevision: number) => Promise<Accepted>,
+  respondToStop = async (): Promise<Accepted> => ({ status: "accepted" }),
+) {
+  const {
+    shown,
+    hostSendAdmissionVersion,
+    liveSendAdmissionVersion = hostSendAdmissionVersion,
+  } = scenario;
   const access: Access = {
     status: "approved",
     protocolVersion: 2,
@@ -59,14 +68,17 @@ async function open(scenario: Scenario, respondToSend: (attempt: number) => Prom
     status: "idle",
     approvals: [],
     revision: shown.revision,
+    sendAdmissionVersion: liveSendAdmissionVersion ?? undefined,
     sendEnabled: true,
     transcriptTurnId: shown.transcriptTurn,
     ...(hostSendAdmissionVersion && { runtimeBootId: "runtime" }),
   };
+  let observedLive = shownLive;
   let now = 0;
   let sending = false;
   let holdLive: Promise<void> | undefined;
   let notifyControl: (() => void) | undefined;
+  let emitLive: ((patch: Partial<Live>) => void) | undefined;
   const calls: string[] = [];
   const writes: {
     requestId: string;
@@ -74,16 +86,22 @@ async function open(scenario: Scenario, respondToSend: (attempt: number) => Prom
     text: string;
     attachmentIds: string[];
   }[] = [];
+  const stops: { turnId: string; expectedRevision: number }[] = [];
   const bridge: ConversationClientBridge = {
     async request<Result>(path: string, body?: unknown) {
       const operation = path.split("?")[0]!;
       if (sending) calls.push(operation);
       const respond = (value: unknown) => value as Result;
       if (operation === "send") {
-        writes.push(body as (typeof writes)[number]);
-        const result = respondToSend(writes.length);
+        const write = body as (typeof writes)[number];
+        writes.push(write);
+        const result = respondToSend(writes.length, write.expectedRevision);
         now = scenario.timeline.at(-1)?.atMs ?? now;
         return respond(await result);
+      }
+      if (operation === "stop") {
+        stops.push(body as (typeof stops)[number]);
+        return respond(await respondToStop());
       }
       if (operation === "access") return respond(access);
       if (operation === "live") {
@@ -97,8 +115,8 @@ async function open(scenario: Scenario, respondToSend: (attempt: number) => Prom
             ? scenario.timeline.filter(({ atMs }) => atMs <= now).at(-1)
             : undefined;
         return respond({
-          ...shownLive,
-          revision: current?.revision ?? shown.revision,
+          ...observedLive,
+          revision: current?.revision ?? observedLive.revision,
           ...(current?.status === "running" && { sendEnabled: false, status: "running" }),
         });
       }
@@ -122,15 +140,38 @@ async function open(scenario: Scenario, respondToSend: (attempt: number) => Prom
           sessionId: shownLive.sessionId,
           executionMode: shownLive.executionMode,
           status: shownLive.status,
-          features: { send: { available: true }, attachments: { available: true } },
+          features: {
+            send: { available: true },
+            stop: { available: true },
+            attachments: { available: true },
+          },
         });
       if (operation.startsWith("requests/")) return respond({ found: false });
       return respond({ available: false });
     },
     stream(id, handlers) {
       let closed = false;
-      if (id)
+      if (id) {
+        let seq = 0;
         notifyControl = () => handlers.event("control-changed", JSON.stringify({ sessionId: id }));
+        emitLive = (patch) => {
+          observedLive = { ...observedLive, ...patch };
+          handlers.event(
+            "session-event",
+            JSON.stringify({
+              protocolVersion: 2,
+              subscriptionId: "stream",
+              sessionId: id,
+              runtimeBootId: "runtime",
+              epoch: "epoch",
+              seq: ++seq,
+              cursor: `cursor-${seq}`,
+              type: "state",
+              payload: patch,
+            }),
+          );
+        };
+      }
       queueMicrotask(() => {
         if (closed) return;
         handlers.open();
@@ -175,8 +216,10 @@ async function open(scenario: Scenario, respondToSend: (attempt: number) => Prom
   return {
     calls,
     writes,
+    stops,
     view,
     send,
+    publishLive: (patch: Partial<Live>) => emitLive!(patch),
     startControlRead() {
       const gate = deferred<void>();
       holdLive = gate.promise;
@@ -218,6 +261,126 @@ it.each(desktopScenarios)("uses the expected client path for $id", async (scenar
 });
 
 const nextRevision = desktopScenarios.find(({ id }) => id === "W2-own-settings-v1-desktop")!;
+
+it("uses legacy preflight when access advertises admission but the snapshot omits it", async () => {
+  const revision = nextRevision.shown.revision + 1;
+  const host = await open(
+    {
+      ...nextRevision,
+      liveSendAdmissionVersion: null,
+      timeline: [{ revision, atMs: 0, status: "idle" }],
+    },
+    async (_attempt, expectedRevision) => {
+      if (expectedRevision !== revision) throw new ApiError(409, "stale_state", "not-dispatched");
+      return { status: "accepted" };
+    },
+  );
+
+  await act(async () => host.send());
+
+  expect(host.calls.slice(0, 3)).toEqual(["managed/capabilities", "live", "send"]);
+  expect(host.writes).toMatchObject([{ expectedRevision: revision }]);
+  expect(host.view.result.current.message).toBe("");
+  expect(host.view.result.current.notice).not.toBe("notDispatched");
+});
+
+it("holds a v1 send until this session's unknown settings write is settled", async () => {
+  const host = await open(nextRevision, async () => ({ status: "accepted" }));
+  const scope = pendingScope("", device);
+  const waiting = {
+    requestId: crypto.randomUUID(),
+    sessionId: "session",
+    kind: "settings",
+  } as const;
+  act(() => {
+    rememberPending(scope, { ...waiting, sessionId: "other", requestId: crypto.randomUUID() });
+    rememberPending(scope, waiting);
+  });
+
+  expect(host.view.result.current.canSend).toBe(false);
+  await act(async () => host.send());
+  expect(host.writes).toHaveLength(0);
+  expect(host.view.result.current.message).toBe(draft);
+
+  act(() => forgetPending(scope, waiting.requestId));
+  expect(host.view.result.current.canSend).toBe(true);
+  await act(async () => host.send());
+  expect(host.writes).toHaveLength(1);
+});
+
+it.each([
+  { phase: "first attempt", retry: false, stopFirst: true },
+  { phase: "retry", retry: true, stopFirst: false },
+])(
+  "can stop during the $phase without unlocking another send or a duplicate stop",
+  async ({ retry, stopFirst }) => {
+    const first = deferred<Accepted>();
+    const second = deferred<Accepted>();
+    const stopped = deferred<Accepted>();
+    const host = await open(
+      nextRevision,
+      (attempt) => (attempt === 1 ? first.promise : second.promise),
+      () => stopped.promise,
+    );
+    let sending!: ReturnType<typeof host.send>;
+    act(() => {
+      sending = host.send();
+    });
+    if (retry) {
+      await act(async () => {
+        first.reject(
+          new ApiError(409, "stale_state", "not-dispatched", "send-admission-unsettled"),
+        );
+      });
+      expect(host.writes).toHaveLength(2);
+    }
+    const sendingResponse = retry ? second : first;
+    const revision = nextRevision.shown.revision + 1;
+    act(() =>
+      host.publishLive({
+        status: "running",
+        revision,
+        turnId: "running-turn",
+        stopEnabled: true,
+        sendEnabled: false,
+      }),
+    );
+    expect(host.view.result.current.canStop).toBe(true);
+
+    let stopping!: ReturnType<typeof host.view.result.current.control>;
+    act(() => {
+      stopping = host.view.result.current.control("stop");
+    });
+    expect(host.view.result.current.canStop).toBe(false);
+    expect(host.stops).toMatchObject([{ expectedRevision: revision, turnId: "running-turn" }]);
+    await act(async () => {
+      await host.view.result.current.control("stop");
+      await host.send();
+    });
+    expect(host.stops).toHaveLength(1);
+    expect(host.writes).toHaveLength(retry ? 2 : 1);
+
+    await act(async () => {
+      if (stopFirst) {
+        stopped.resolve({ status: "accepted" });
+        await stopping;
+      } else {
+        sendingResponse.resolve({ status: "accepted" });
+        await sending;
+      }
+    });
+    expect(host.view.result.current.busy).toBe(true);
+    if (stopFirst) {
+      expect(host.view.result.current.pendingMessagePreviews).toMatchObject([{ sending: true }]);
+    }
+    await act(async () => {
+      if (stopFirst) sendingResponse.resolve({ status: "accepted" });
+      else stopped.resolve({ status: "accepted" });
+      await Promise.all([sending, stopping]);
+    });
+    expect(host.view.result.current.busy).toBe(false);
+  },
+);
 it("keeps the original draft if the send refresh still shows a running turn", async () => {
   const host = await open(
     {

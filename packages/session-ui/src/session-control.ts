@@ -478,6 +478,9 @@ export function useRefusedSends(
   return { keep, reset, previews };
 }
 
+/** Other writes are exclusive. A send and one stop may overlap. */
+export type SessionMutation = boolean | "send" | "send-and-stop";
+
 interface SessionControlContext<Pending extends SessionControlPending> {
   client: WebClient;
   committedModel: RefObject<CommittedSettings | undefined>;
@@ -509,7 +512,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   streamReady: RefObject<boolean>;
   catalogSessions: RefObject<ConversationSessionSummary[]>;
   excludedIds: RefObject<ReadonlySet<string>>;
-  mutating: RefObject<boolean>;
+  mutating: RefObject<SessionMutation>;
   activeReceipts: RefObject<Map<string, ActiveControlReceipt>>;
   durableScope: RefObject<string | undefined>;
   durablePending: RefObject<Pending[]>;
@@ -534,7 +537,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   ) => void;
   detachOutcomeDraft: (sessionId: string, requestId: string) => void;
   settleResources: (submitted: readonly symbol[] | undefined) => void;
-  setBusy: (busy: boolean) => void;
+  setBusy: (busy: SessionMutation) => void;
   setNotice: (notice?: ControlNotice, reason?: NotDispatchedReason, source?: ControlKind) => void;
   setControlReady: (ready: boolean) => void;
   setPendingSend: (pending?: PendingSend & { sessionId: string }) => void;
@@ -670,8 +673,9 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const settingsRefused = kind === "send" && extra?.draft?.settingsRefused === true;
     const hostAdmission = kind === "send" && hostAdmitsManagedSend(access, live);
     const currentAccess = accessRef.current;
+    const stopWhileSending = kind === "stop" && mutating.current === "send";
     if (
-      (!settingsRefused && mutating.current) ||
+      (!settingsRefused && mutating.current && !stopWhileSending) ||
       !access ||
       !live ||
       !online ||
@@ -784,8 +788,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
         : undefined;
     if (card && interactionOutcome(card.kind, card.item)) return;
     if (!settingsRefused) {
-      mutating.current = true;
-      setBusy(true);
+      mutating.current = kind === "send" ? "send" : stopWhileSending ? "send-and-stop" : true;
+      setBusy(mutating.current);
       setNotice(undefined);
       readinessEpoch.current++;
     }
@@ -1101,7 +1105,13 @@ export function createSessionControl<Pending extends SessionControlPending>({
           ]);
           return { currentAccess, next };
         }).catch(() => undefined);
-        if (!checked || !sameAccess(checked.currentAccess) || !stillCurrent()) throw error;
+        if (
+          !checked ||
+          !sameAccess(checked.currentAccess) ||
+          !stillCurrent() ||
+          blocksOutcome(id, kind)
+        )
+          throw error;
         const streamed = liveValue.current;
         if (hostAdmission) {
           const { next, currentAccess } = checked;
@@ -1234,9 +1244,10 @@ export function createSessionControl<Pending extends SessionControlPending>({
       }
     } finally {
       activeReceipts.current.delete(requestId);
-      if (g === generation.current) setPendingSend(undefined);
-      mutating.current = false;
-      setBusy(false);
+      if (kind === "send" && g === generation.current) setPendingSend(undefined);
+      mutating.current =
+        mutating.current === "send-and-stop" ? (kind === "send" ? true : "send") : false;
+      setBusy(mutating.current);
     }
   };
 }

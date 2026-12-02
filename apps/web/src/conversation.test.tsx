@@ -829,9 +829,13 @@ describe("active control receipt ownership", () => {
 });
 
 describe("direct send draft", () => {
-  async function openIdleSession(sendAdmissionVersion?: number) {
+  async function openIdleSession(
+    sendAdmissionVersion?: number,
+    liveSendAdmissionVersion: number | null | undefined = sendAdmissionVersion,
+  ) {
     const { client, host } = fixture(false, {
       executionMode: "claude-managed",
+      sendAdmissionVersion: liveSendAdmissionVersion ?? undefined,
       runtimeBootId: "runtime",
       executionLocation: "agentkib",
       model: "haiku",
@@ -873,6 +877,22 @@ describe("direct send draft", () => {
       });
     return { client, host, view, writes, send, perform };
   }
+
+  it("keeps the send preflight when only access advertises admission", async () => {
+    const { client, writes, perform, view } = await openIdleSession(1, null);
+    const shown = view.result.current.live!;
+    const read = vi
+      .spyOn(client, "live")
+      .mockResolvedValue({ ...shown, revision: shown.revision + 1 });
+    const capability = vi.spyOn(client, "sessionCapabilities").mockClear();
+
+    await act(async () => perform());
+
+    expect(read).toHaveBeenCalled();
+    expect(capability).toHaveBeenCalled();
+    expect(writes).toMatchObject([{ expectedRevision: shown.revision + 1 }]);
+    expect(view.result.current.message).toBe("");
+  });
 
   it("sends the displayed revision directly to a host with send admission", async () => {
     const { client, send, writes, perform, view } = await openIdleSession(1);

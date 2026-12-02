@@ -1232,10 +1232,11 @@ export class WebAccessService {
         throw new Error(REMOTE_ERROR_CODES.controlUnavailable);
       return { restrictNativePolicy: !this.isFullAccess(current) };
     }
+    const antigravity = session.agent === "antigravity";
     const verified =
       session.agent === "devin"
         ? this.options.verifiedDevinManaged
-        : session.agent === "antigravity"
+        : antigravity
           ? this.options.verifiedAntigravityManaged &&
             !this.options.disabledSessionProviders?.antigravity
           : this.options.verifiedClaudeManaged;
@@ -1264,6 +1265,7 @@ export class WebAccessService {
     if (work.requiresAttachments) this.grant(hash, REMOTE_CAPABILITIES.device.attachments);
     if (!this.controlsEnabled(session.sessionId, current))
       throw new Error(REMOTE_ERROR_CODES.controlUnavailable);
+    if (antigravity) return { restrictNativePolicy: !this.isFullAccess(current) };
   }
 
   private invalidateScheduledDevice(deviceId: string, source: ScheduleInvalidationSource) {

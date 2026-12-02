@@ -235,7 +235,8 @@ async function fixture() {
     );
     const live = (sessionId: string) =>
       web.request({ operation: "live", sessionId, experimentalEnabled: true }) as Promise<View>;
-    const control = (value: View) => web.managedControl(value) as Promise<View>;
+    const control = (value: View, restrictNativePolicy = false) =>
+      web.managedControl(value, restrictNativePolicy) as Promise<View>;
     const queue = (sessionId: string) =>
       web.managedQueueList({ sessionId, limit: 10 }) as Promise<{ data: View[]; paused: boolean }>;
     const reports = new MessageLeadReports({
@@ -305,18 +306,21 @@ async function fixture() {
       waitEnd: (turnId: string) => matching(ended, endEvents, (item) => item.turnId === turnId),
       invoke: async (name: string, input: View) =>
         JSON.parse((await orchestration.call(leadId, name, input)).text) as View,
-      async direct(sessionId: string, operation: string, body: View = {}) {
+      async direct(sessionId: string, operation: string, body: View = {}, restricted = false) {
         const current = await live(sessionId);
-        return control({
-          sessionId,
-          operation,
-          deviceId,
-          experimentalEnabled: true,
-          requestId: randomUUID(),
-          runtimeBootId: current.runtimeBootId,
-          expectedRevision: current.revision,
-          ...body,
-        });
+        return control(
+          {
+            sessionId,
+            operation,
+            deviceId,
+            experimentalEnabled: true,
+            requestId: randomUUID(),
+            runtimeBootId: current.runtimeBootId,
+            expectedRevision: current.revision,
+            ...body,
+          },
+          restricted,
+        );
       },
       async assign() {
         expect(await web.prepareAntigravityLead(leadId)).toBe(true);
@@ -382,6 +386,114 @@ it("restores only thought level after native model and mode change outside Agent
       .map(({ params }) => [params?.configId, params?.value]),
   ).toEqual([["thought_level", "low"]]);
   expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
+});
+
+it.each(["turbo", "auto", "default", undefined])(
+  "rejects a restricted cold send in native mode %s until switched to Request Review",
+  async (mode) => {
+    const f = await fixture();
+    f.setNativeConfig(mode === undefined ? {} : { mode });
+    const run = f.makeRuntime("restricted");
+    const send = () => run.direct(f.workerId, "send", { text: "Restricted input" }, true);
+    const result = await send();
+    expect(result).toMatchObject({
+      accepted: false,
+      completed: false,
+      reason: "permission_denied",
+      controlOutcome: "not-dispatched",
+    });
+    expect(receipt(f.root, result.requestId)).toMatchObject({ status: "not-dispatched" });
+    const lane = f.peer("test-worker");
+    expect(lane.prompts()).toEqual([]);
+    if (mode === undefined) return;
+    expect(
+      await run.direct(f.workerId, "settings", { permissionMode: "request-review" }, true),
+    ).toMatchObject({ accepted: true });
+    expect(await send()).toMatchObject({ accepted: true });
+    expect(lane.prompts().map(promptText)).toEqual(["Restricted input"]);
+    lane.finish(lane.prompts()[0]!.id);
+  },
+);
+
+it("rechecks a native mode update at the actual prompt write", async () => {
+  const f = await fixture();
+  f.setNativeConfig({ mode: "plan" });
+  const run = f.makeRuntime("native-update");
+  await run.web.sessionProviderSettingsState({
+    operation: "settings-state",
+    sessionId: f.workerId,
+  });
+  const lane = f.peer("test-worker");
+  const prompt = lane.client.prompt.bind(lane.client);
+  vi.spyOn(lane.client, "prompt").mockImplementationOnce(async (...args) => {
+    const enteredNextRead = Promise.withResolvers<void>();
+    const nextEvent = lane.client.nextEvent.bind(lane.client);
+    vi.spyOn(lane.client, "nextEvent").mockImplementationOnce((...readArgs) => {
+      enteredNextRead.resolve();
+      return nextEvent(...readArgs);
+    });
+    lane.update({
+      sessionUpdate: "config_option_update",
+      configOptions: [{ id: "mode", type: "select", currentValue: "turbo" }],
+    });
+    await enteredNextRead.promise;
+    return prompt(...args);
+  });
+  expect(await run.direct(f.workerId, "send", { text: "Restricted input" }, true)).toMatchObject({
+    accepted: false,
+    reason: "permission_denied",
+    controlOutcome: "not-dispatched",
+  });
+  expect(lane.prompts()).toEqual([]);
+});
+
+it("does not lend a queue owner's full access to another device's replacement input", async () => {
+  const f = await fixture();
+  f.setNativeConfig({ mode: "turbo" });
+  const run = f.makeRuntime("restricted-queue");
+  const added = await run.direct(f.workerId, "queue-add", { text: "Original full access input" });
+  const item = (await run.queue(f.workerId)).data[0]!;
+  expect(added).toMatchObject({ accepted: true });
+  expect(
+    await run.direct(
+      f.workerId,
+      "queue-update",
+      {
+        text: "Replacement",
+        deviceId: "restricted-device",
+        queuedSubmissionId: item.id,
+      },
+      true,
+    ),
+  ).toMatchObject({ accepted: true });
+  const schedule = (await run.web.serialScheduleList())[0]!;
+  expect(schedule.next).toMatchObject({ deviceId, originDeviceId: "restricted-device" });
+  const target = {
+    sessionId: f.workerId,
+    expectedRevision: schedule.revision,
+    runtimeBootId: schedule.runtimeBootId,
+    itemId: schedule.next!.itemId,
+    requestId: schedule.next!.requestId,
+    deviceId: schedule.next!.deviceId,
+  };
+  const prepared = await run.web.serialSchedule({ ...target, operation: "schedule-prepare" });
+  expect(
+    await run.web.serialSchedule({
+      ...target,
+      operation: "schedule-dispatch",
+      permitId: prepared.permitId,
+      restrictNativePolicy: false,
+    }),
+  ).toMatchObject({
+    accepted: false,
+    reason: "permission_denied",
+    controlOutcome: "not-dispatched",
+  });
+  expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
+  expect(await run.queue(f.workerId)).toMatchObject({
+    paused: true,
+    data: [{ text: "Replacement" }],
+  });
 });
 
 describe("Antigravity A3 over isolated ACP", () => {
@@ -568,6 +680,7 @@ describe("Antigravity A3 over isolated ACP", () => {
         ...target,
         operation: "schedule-dispatch",
         permitId: prepared.permitId,
+        restrictNativePolicy: false,
       });
       expect(dispatched).toMatchObject({ accepted: true });
       const prompt = await lane.prompt(index + 1);

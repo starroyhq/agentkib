@@ -127,6 +127,11 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function requireInteractiveMode(runner: AntigravityManagedRunner): void {
+  if (antigravityPermissionRequiresFullAccess(runner.option("mode")))
+    throw new AcpUndispatchedError(REMOTE_ERROR_CODES.permissionDenied);
+}
+
 type AntigravityRunnerRecord = {
   runner: AntigravityManagedRunner;
   nativeId: string;
@@ -259,9 +264,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     return this.host.queue(request);
   }
 
-  control(value: Record<string, unknown>, beforeNativeDispatch?: () => void) {
+  control(
+    value: Record<string, unknown>,
+    beforeNativeDispatch?: () => void,
+    restrictNativePolicy = false,
+  ) {
     return this.host.admitControl(value, (request, fingerprint) =>
-      this.#executeControl(request, fingerprint, beforeNativeDispatch),
+      this.#executeControl(request, fingerprint, beforeNativeDispatch, restrictNativePolicy),
     );
   }
 
@@ -424,7 +433,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     if (!this.acpEnabled) return result("not-dispatched", { reason: ANTIGRAVITY_ACP_DISABLED });
     if (
       request.requireInteractivePermission &&
-      request.permissionMode &&
       antigravityPermissionRequiresFullAccess(request.permissionMode)
     )
       return result("not-dispatched", { reason: REMOTE_ERROR_CODES.permissionDenied });
@@ -493,16 +501,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           beforeConfigure: () => this.#checkWritable(true),
         },
       );
-      if (
-        request.requireInteractivePermission &&
-        antigravityPermissionRequiresFullAccess(runner.option("mode"))
-      )
-        throw new Error(REMOTE_ERROR_CODES.permissionDenied);
+      if (request.requireInteractivePermission) requireInteractiveMode(runner);
       const nativeId = runner.sessionId;
       const verify = await this.#promptAdmission(nativeId, true);
       this.#saveSettings(nativeId, config);
       await runner.send(request.prompt, Number(runner.snapshot().revision), () => {
         verify();
+        if (request.requireInteractivePermission) requireInteractiveMode(runner!);
         if (!this.acpEnabled) throw new AcpUndispatchedError("session-unavailable");
         dispatchManagedCommand(this.host.dataDir, request.requestId);
         dispatched = true;
@@ -1041,7 +1046,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   async #executeControl(
     request: AntigravityControl,
     fingerprint: string,
-    beforeNativeDispatch?: () => void,
+    beforeNativeDispatch: (() => void) | undefined,
+    restrictNativePolicy: boolean,
   ) {
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (request.effort === null || request.serviceTier === null)
@@ -1128,6 +1134,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     };
     try {
       if (request.operation === "send") {
+        if (restrictNativePolicy) requireInteractiveMode(record.runner);
         const prompt = request.input?.length
           ? await acpPromptInput(
               this.host.dataDir,
@@ -1144,6 +1151,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           revision,
           () => {
             verify();
+            if (restrictNativePolicy) requireInteractiveMode(record.runner);
             beforeDispatch();
           },
           {

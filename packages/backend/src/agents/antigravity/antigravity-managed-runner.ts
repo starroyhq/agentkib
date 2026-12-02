@@ -124,6 +124,7 @@ export class AntigravityManagedRunner {
   #cli = false;
   /** The session's own ACP options (model, thought level, mode), as Antigravity last told. */
   #configOptions: JsonRecord[] = [];
+  #confirmedMode?: string;
   /** Requests whose answers a caller awaits while the event pump reads them. */
   #pendingResponses = new Map<
     string,
@@ -252,13 +253,12 @@ export class AntigravityManagedRunner {
         attached = await runner.#waitForResponse(attach, method, deadline);
       }
       await options.beforeConfigure?.();
-      runner.#configOptions = configOptionsOf(attached) ?? [];
+      runner.#readConfig(attached);
       // The person's choices apply before the next message: Antigravity keeps a session's model
       // and mode, but a resumed session starts again at the default thought level.
-      let confirmedMode = runner.option("mode");
       for (const [id, value] of Object.entries(options.config ?? {})) {
         const verify = options.create && id === "mode";
-        if ((verify ? confirmedMode : runner.option(id)) === value) continue;
+        if (runner.option(id) === value) continue;
         if (
           verify &&
           !antigravityOptionChoices(runner.#configOptions, id).some(({ id }) => id === value)
@@ -276,11 +276,9 @@ export class AntigravityManagedRunner {
           if (verify) throw new Error("create-permission-unconfirmed", { cause: error });
           throw error;
         }
-        const config = configOptionsOf(changed);
-        runner.#configOptions = config ?? runner.#configOptions;
-        // An option change can reset other settings. Do not verify mode from the cached options.
-        confirmedMode = config ? runner.option("mode") : undefined;
-        if (verify && confirmedMode !== value) throw new Error("create-permission-unconfirmed");
+        runner.#readConfig(changed);
+        if (verify && runner.option("mode") !== value)
+          throw new Error("create-permission-unconfirmed");
       }
       // Attachment replays native history. It establishes the baseline, not a live turn.
       runner.#items.clear();
@@ -334,8 +332,17 @@ export class AntigravityManagedRunner {
   }
 
   option(id: string): string | undefined {
+    if (id === "mode") return this.#confirmedMode;
     const value = this.#configOptions.find((option) => option.id === id)?.currentValue;
     return typeof value === "string" ? value : undefined;
+  }
+
+  #readConfig(result: unknown): void {
+    const config = configOptionsOf(result);
+    this.#configOptions = config ?? this.#configOptions;
+    // A setting can reset other choices. An old catalog cannot confirm the effective mode.
+    const mode = config?.find(({ id }) => id === "mode")?.currentValue;
+    this.#confirmedMode = typeof mode === "string" ? mode : undefined;
   }
 
   /** Sets the session's own ACP options while no turn runs; the next turn uses them. */
@@ -352,11 +359,12 @@ export class AntigravityManagedRunner {
     beforeDispatch?.();
     try {
       for (const [id, value] of pending) {
+        this.#confirmedMode = undefined;
         const request = await this.client.setConfigOption(this.sessionId, id, value);
         const result = await new Promise<unknown>((resolve, reject) =>
           this.#pendingResponses.set(acpIdText(request), { resolve, reject }),
         );
-        this.#configOptions = configOptionsOf(result) ?? this.#configOptions;
+        this.#readConfig(result);
       }
     } finally {
       this.#revision += 1;
@@ -748,7 +756,11 @@ export class AntigravityManagedRunner {
       turn.nativeStart(turn.prompt.match());
     }
     if (update.sessionUpdate === "config_option_update") {
-      this.#configOptions = configOptionsOf(update) ?? this.#configOptions;
+      this.#readConfig(update);
+      return;
+    }
+    if (update.sessionUpdate === "current_mode_update") {
+      if (update.currentModeId !== this.#confirmedMode) this.#confirmedMode = undefined;
       return;
     }
     const wasCompacting = this.#liveCompactionIds.size > 0;

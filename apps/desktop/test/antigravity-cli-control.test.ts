@@ -404,8 +404,7 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
             controlOutcome: "not-dispatched",
             reason: "permission_denied",
           });
-          expect(methods).not.toContain("session/prompt");
-          expect(methods).not.toContain("session/set_config_option");
+          expect(methods).toEqual([]);
         } else if (confirmation === "confirmed" || implicit || nativeReview) {
           expect(result).toMatchObject({
             accepted: true,

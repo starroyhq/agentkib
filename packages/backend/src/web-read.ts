@@ -342,7 +342,8 @@ export class WebReadRequests {
       this.#bootId,
       (id) => this.#serialQueueTarget(id),
       (id) => this.#serialQueueLive(id),
-      (value, beforeDispatch) => this.#dispatchSerialQueue(value, beforeDispatch),
+      (value, beforeDispatch, restrictNativePolicy) =>
+        this.#dispatchSerialQueue(value, beforeDispatch, restrictNativePolicy),
       (id) =>
         this.publishConversationEvent?.(id, "invalidate", {
           domains: ["queue", "receipts", "capabilities"],
@@ -597,12 +598,17 @@ export class WebReadRequests {
     }
   }
 
-  #dispatchSerialQueue(value: Record<string, unknown>, beforeDispatch: () => void) {
+  #dispatchSerialQueue(
+    value: Record<string, unknown>,
+    beforeDispatch: () => void,
+    restrictNativePolicy: boolean,
+  ) {
     return this.#runOperation(() => {
       const target =
         typeof value.sessionId === "string" ? this.#serialQueueTarget(value.sessionId) : null;
       if (!target || value.operation !== "send") throw new Error("invalid-scheduled-operation");
-      if (target.agent === "antigravity") return this.#antigravity.control(value, beforeDispatch);
+      if (target.agent === "antigravity")
+        return this.#antigravity.control(value, beforeDispatch, restrictNativePolicy);
       return this.#devin.control(value, beforeDispatch);
     });
   }
@@ -730,7 +736,7 @@ export class WebReadRequests {
       if (value.operation === "settings" && "updateSettings" in provider)
         return provider.updateSettings(value);
       if (provider === this.#antigravity)
-        return this.#antigravity.control(value, beforeAcpDispatch);
+        return this.#antigravity.control(value, beforeAcpDispatch, restrictNativePolicy);
       return provider === this.#codex
         ? this.#codex.control(value, restrictNativePolicy)
         : provider.control(value);

@@ -469,7 +469,7 @@ export class ClaudeHostScheduler {
           expectedRevision: prepared.expectedRevision,
           runtimeBootId: prepared.runtimeBootId,
           permitId: prepared.permitId,
-          ...(session.agent === "codex" && {
+          ...((session.agent === "codex" || verified) && {
             restrictNativePolicy: verified?.restrictNativePolicy !== false,
           }),
         });

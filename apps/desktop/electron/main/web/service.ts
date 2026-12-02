@@ -8,6 +8,7 @@ import {
   REMOTE_CAPABILITIES,
   REMOTE_CONTROL_OUTCOMES,
   parseRemoteErrorCode,
+  queueEditIsCrossDevice,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
   REMOTE_FEATURE_VERSIONS,
@@ -1269,7 +1270,7 @@ export class WebAccessService {
       return {
         restrictNativePolicy:
           !this.isFullAccess(current) ||
-          (work.editedByDeviceId !== undefined && work.editedByDeviceId !== work.deviceId),
+          queueEditIsCrossDevice(work.editedByDeviceId, work.deviceId),
       };
   }
 

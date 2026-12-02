@@ -169,6 +169,7 @@ import {
   managedActionInputHash,
   projectMessageTextLimit,
   readConversationJson,
+  CATALOG_JSON_MAX_BYTES,
   writeConversationJson,
   type ConversationRequest,
   type ConversationResponse,
@@ -6376,7 +6377,11 @@ export class WebAccessService {
     res: ConversationResponse,
     status: number,
     data: unknown,
-    options?: { compress?: boolean; maxBytes?: number; capabilitiesOutsideScope?: boolean },
+    options?: {
+      compress?: boolean | "catalog";
+      maxBytes?: number;
+      capabilitiesOutsideScope?: boolean;
+    },
   ) {
     writeConversationJson(res, status, data, options?.compress ?? false, options?.maxBytes);
     this.options.scopeShadow?.complete(
@@ -9385,8 +9390,12 @@ export class WebAccessService {
       const options = { compress: gzip, maxBytes: TASK_CATALOG_MAX_BYTES };
       return this.json(res, 200, { taskSummary }, options);
     }
-    if (readCatalog) result = projectCatalogForClient(result, remoteCatalog);
-    return this.json(res, 200, result, { compress: gzip });
+    return readCatalog
+      ? this.json(res, 200, projectCatalogForClient(result, remoteCatalog), {
+          compress: gzip ? "catalog" : false,
+          maxBytes: CATALOG_JSON_MAX_BYTES,
+        })
+      : this.json(res, 200, result);
   }
   private async static(req: ConversationRequest, res: ConversationResponse) {
     if (req.method !== "GET" && req.method !== "HEAD")

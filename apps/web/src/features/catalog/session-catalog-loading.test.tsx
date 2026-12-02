@@ -155,6 +155,23 @@ afterEach(() => {
 });
 
 describe("catalog loading through the real Web application and session provider", () => {
+  it("shows a 413 with one Retry and leaves the directory usable after recovery", async () => {
+    const host = fixture("en-US");
+    await waitFor(() => expect(host.readCatalog).toHaveBeenCalledOnce());
+    await act(async () =>
+      host.first.resolve(Response.json({ error: "response_too_large" }, { status: 413 })),
+    );
+
+    const text = "Conversation list exceeds the read limit";
+    expect(await screen.findByText(text)).toBeVisible();
+    expect(screen.queryByText(dictionaries["en-US"].empty)).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Retry" })).toHaveLength(1);
+    host.readCatalog.mockResolvedValue(Response.json(catalog));
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: /First session/ })).toBeVisible();
+    expect(screen.queryByText(text)).not.toBeInTheDocument();
+  });
+
   it("does not present a partial first empty snapshot as a confirmed empty directory", async () => {
     const host = fixture();
     await waitFor(() => expect(host.readCatalog).toHaveBeenCalledOnce());

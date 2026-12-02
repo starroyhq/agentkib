@@ -17,7 +17,7 @@ import {
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { IncomingMessage, ServerResponse, type IncomingHttpHeaders } from "node:http";
-import { gzipSync } from "node:zlib";
+import { constants, gzipSync } from "node:zlib";
 import { RuntimeRequestError } from "../runtime-host";
 import { snapshotField } from "./catalog-stream";
 import type { ConversationDispatchControl } from "./managed-websocket";
@@ -25,6 +25,7 @@ import { HttpError } from "./http-error";
 
 const DEFAULT_JSON_BODY_BYTES = 64 * 1024;
 const COMPRESSED_REPLY_MIN_BYTES = 16 * 1024;
+export const CATALOG_JSON_MAX_BYTES = 12 * 1024 * 1024;
 
 /** Read only message-bearing routes above the ordinary HTTP JSON budget. */
 export function conversationMessagePermission(
@@ -178,7 +179,7 @@ export function writeConversationJson(
   res: ConversationResponse,
   status: number,
   data: unknown,
-  compress: boolean,
+  compress: boolean | "catalog",
   maxBytes = 4 * 1024 * 1024,
 ) {
   const body = JSON.stringify(data);
@@ -188,9 +189,19 @@ export function writeConversationJson(
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
   };
-  if (compress && res instanceof ServerResponse && body.length >= COMPRESSED_REPLY_MIN_BYTES) {
+  if (
+    compress &&
+    res instanceof ServerResponse &&
+    (compress === "catalog" || body.length >= COMPRESSED_REPLY_MIN_BYTES)
+  ) {
+    // Catalogs can be large. The fast level bounds the amount of work before
+    // the authorized response is written and still removes repeated field names.
+    const gzip = gzipSync(
+      body,
+      compress === "catalog" ? { level: constants.Z_BEST_SPEED } : undefined,
+    );
     res.writeHead(status, { ...headers, "Content-Encoding": "gzip", Vary: "Accept-Encoding" });
-    res.end(gzipSync(body));
+    res.end(gzip);
     return;
   }
   res.writeHead(status, headers);

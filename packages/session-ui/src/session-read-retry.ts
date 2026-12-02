@@ -1,4 +1,28 @@
-import { ApiError, REMOTE_ERROR_CODES, type Live } from "@agentkib/web-client";
+import {
+  ApiError,
+  REMOTE_ERROR_CODES,
+  retryStaleCatalogRead,
+  type Live,
+  type WebClient,
+} from "@agentkib/web-client";
+
+export class CatalogSizeError extends ApiError {}
+
+export async function readCatalogSnapshot(client: WebClient, tooLarge: () => void) {
+  try {
+    return await retryStaleCatalogRead(() => retryBusyRead(() => client.catalog()));
+  } catch (error) {
+    if (
+      error instanceof ApiError &&
+      error.status === 413 &&
+      error.code === REMOTE_ERROR_CODES.responseTooLarge
+    ) {
+      tooLarge();
+      throw new CatalogSizeError(error.status, error.code);
+    }
+    throw error;
+  }
+}
 
 export function checkLiveSession(live: Live, sessionId: string): void {
   if (live.sessionId !== sessionId) throw new ApiError(409, "session-state-unavailable");

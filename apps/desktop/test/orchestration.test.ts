@@ -4525,6 +4525,7 @@ describe("orchestration service", () => {
       100,
       undefined,
       "Final reply",
+      undefined,
       true,
     );
     await orchestration.laneTurnEnded(
@@ -4534,6 +4535,7 @@ describe("orchestration service", () => {
       100,
       undefined,
       "Final reply",
+      undefined,
       true,
     );
     expect(events).not.toHaveBeenCalled();

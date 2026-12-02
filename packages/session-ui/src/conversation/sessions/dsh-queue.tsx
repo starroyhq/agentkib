@@ -146,7 +146,13 @@ export function SessionSendQueue({
     copy.unavailableQueue,
   ]);
   if (!panel) return null;
-  const paused = queue?.paused === true || queue?.requiresResume === true;
+  const paused =
+    (queue?.paused === true || queue?.requiresResume === true) &&
+    (queue.data.some((item) => item.status !== "dispatched") ||
+      (live?.schedule?.reason === "scheduled-input-unconfirmed" &&
+        !live.schedule.requiresReconcile)) &&
+    live?.schedule?.reason !== "released" &&
+    live?.state?.lease.reason !== "takeover-unconfirmed";
   const pauseAction = paused ? "resume" : "pause";
   const reorderable = reorderableQueueItems(queue?.data, panel);
   const enabled = (action: QueueControl) =>

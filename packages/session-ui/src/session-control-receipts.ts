@@ -164,9 +164,50 @@ export type SettingsFeedback = {
   sessionId: string;
   requestId?: string;
   target: ReturnType<typeof settingsNoticeGroup>;
+  modelDraftWrite?: boolean;
   status: "writing" | "uncertain" | "notDispatched";
   reason?: string;
 };
+
+export function settleSettingsWriteAfterLeaving(
+  proof: SettingsWriteProof,
+  modelDraftWrite: boolean,
+) {
+  if (!modelDraftWrite || proof.status === "unknown") return;
+  if (proof.status === "not-dispatched") throw proof.error;
+  return proof.result;
+}
+
+export function describeSettingsWrite(
+  action: SessionAction,
+  fields: Partial<SessionActionBody>,
+  scope: string,
+  sessionId: string,
+  requestId: string,
+  modelDraftWrite: boolean,
+) {
+  return {
+    scope,
+    sessionId,
+    requestId,
+    modelDraftWrite,
+    target: action === "open-model-picker" ? ("model" as const) : settingsNoticeGroup(fields),
+  };
+}
+
+export function closeSettingsWriteFeedback(
+  previous: SettingsFeedback | undefined,
+  scope: string,
+  sessionId: string,
+  requestId: string,
+) {
+  return previous?.scope === scope &&
+    previous.sessionId === sessionId &&
+    previous.requestId === requestId &&
+    previous.status === "writing"
+    ? undefined
+    : previous;
+}
 
 export function receiptRefusalReason(
   result: Extract<ControlReceipt, { found: true }>,

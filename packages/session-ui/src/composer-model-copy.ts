@@ -2,6 +2,8 @@ export type ComposerModelLocale = "zh-CN" | "zh-Hant" | "en-US" | "ja-JP";
 
 export const composerModelCopy = {
   "zh-CN": {
+    writeRefused: { model: "模型不可用", effort: "强度不可用", settings: "设置未保存" },
+    retryWrite: "重试",
     serviceTier: "服务档位",
     efforts: {
       none: "无",
@@ -30,6 +32,8 @@ export const composerModelCopy = {
     effortLabel: "推理强度",
   },
   "zh-Hant": {
+    writeRefused: { model: "模型無法使用", effort: "強度無法使用", settings: "設定未儲存" },
+    retryWrite: "重試",
     serviceTier: "服務等級",
     efforts: {
       none: "無",
@@ -58,6 +62,12 @@ export const composerModelCopy = {
     effortLabel: "推理強度",
   },
   "en-US": {
+    writeRefused: {
+      model: "Model unavailable",
+      effort: "Effort unavailable",
+      settings: "Settings not saved",
+    },
+    retryWrite: "Retry",
     serviceTier: "Service tier",
     efforts: {
       none: "None",
@@ -86,6 +96,12 @@ export const composerModelCopy = {
     effortLabel: "Reasoning effort",
   },
   "ja-JP": {
+    writeRefused: {
+      model: "モデルを使用できません",
+      effort: "強度を使用できません",
+      settings: "設定未保存",
+    },
+    retryWrite: "再試行",
     serviceTier: "サービス階層",
     efforts: {
       none: "なし",

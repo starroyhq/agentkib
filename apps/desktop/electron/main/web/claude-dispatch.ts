@@ -2,6 +2,20 @@ import { REMOTE_ERROR_CODES, REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-pro
 import { RuntimeRequestError } from "../runtime-host";
 import type { HostSessionRequest } from "./service";
 
+export function carryClaudeSendAdmission(
+  params: Record<string, unknown>,
+  snapshot: { executionMode?: unknown; sendAdmission?: unknown },
+) {
+  // Legacy runtime snapshots omit sendAdmission and keep exact revision checks.
+  if (
+    params.operation === "send" &&
+    snapshot.executionMode === "claude-managed" &&
+    typeof snapshot.sendAdmission === "string" &&
+    /^[a-f0-9]{64}$/.test(snapshot.sendAdmission)
+  )
+    params.sendAdmission = snapshot.sendAdmission;
+}
+
 export function requestSessionWithTerminalDisplay(
   invoke: (params: HostSessionRequest) => Promise<unknown>,
   terminalDisplay: unknown,

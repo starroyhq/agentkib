@@ -5,6 +5,8 @@ import {
   CLAUDE_BRIDGE_PLUGIN_VERSION,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
+  CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
+  CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
 } from "@agentkib/runtime-protocol";
 import { describe, expect, it, vi } from "vitest";
 import { CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE } from "../../../packages/claude-bridge-plugin/hooks/lead-tools.js";
@@ -572,6 +574,7 @@ describe("Claude Code native session plugin as a Project Agent", () => {
       register?: boolean;
       rateLimitFeature?: boolean;
       workerSettingsFeature?: boolean;
+      reviewFeatures?: boolean;
       hostResourcesFeature?: boolean;
       resume?: {
         lead: Value;
@@ -613,6 +616,11 @@ describe("Claude Code native session plugin as a Project Agent", () => {
             if (options.resume) features.push("lead-report-acks");
             if (options.rateLimitFeature) features.push("lead-rate-limit-pause");
             if (options.workerSettingsFeature) features.push(CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE);
+            if (options.reviewFeatures)
+              features.push(
+                CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
+                CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
+              );
             if (options.hostResourcesFeature) features.push(CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE);
             return { ...response, text: JSON.stringify({ ...reply, features }) };
           }
@@ -1099,6 +1107,36 @@ describe("Claude Code native session plugin as a Project Agent", () => {
       input,
     });
   });
+
+  it.each([false, true])(
+    "registers and invokes new lead tools only when the host offers their features (%s)",
+    async (reviewFeatures) => {
+      const l = await leading({ reviewFeatures });
+      const names = ["worker_review", "worker_notice"];
+      l.setLead({ tools: [tool, ...names.map((name) => ({ ...tool, name }))], reports: [] });
+      await l.f.tick();
+      expect(l.registered.map(({ name }) => name)).toEqual(
+        reviewFeatures ? ["worker_list", ...names] : ["worker_list"],
+      );
+      for (const [index, name] of names.entries()) {
+        const flag = index === 0 ? "leadWorkerReview" : "leadWorkerNotice";
+        const call = l.call({ tool: `mcp__agentkib-bridge__${name}`, text: "Fixture" });
+        if (reviewFeatures) {
+          expect(l.polls().at(-1)).toHaveProperty(flag, true);
+          expect(await call).toEqual({ result: '{"workers":[]}' });
+        } else {
+          expect(l.polls().at(-1)).not.toHaveProperty(flag);
+          expect(JSON.parse((await call).deny!)).toMatchObject({
+            reason: "tool-not-offered",
+            controlOutcome: "not-dispatched",
+          });
+        }
+      }
+      expect(
+        l.f.calls.filter(({ url }) => url.endsWith("/lead-call")).map(({ body }) => body.name),
+      ).toEqual(reviewFeatures ? names : []);
+    },
+  );
 
   it("submits a queued report only after the Runtime accepts its acknowledgment", async () => {
     const l = await leading();

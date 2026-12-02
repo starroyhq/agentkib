@@ -199,25 +199,65 @@ describe("Worker review delivery", () => {
     expect(f.current().delivery.status).toBe("running");
   });
 
-  it("only reads the original receipt after a crash following the durable claim", async () => {
+  it("checks the original receipt when another pump runs while the claim is in flight", async () => {
     const initial = firstReview();
-    initial.delivery.status = "dispatching";
-    initial.delivery.dispatchedAt = now;
     const f = fixture(initial);
-    await f.start().run();
-    expect(f.options.readReceipt).toHaveBeenCalledExactlyOnceWith(initial, reviewer);
-    expect(f.options.dispatch).not.toHaveBeenCalled();
-    expect(f.current().delivery.status).toBe("unknown");
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<{ outcome: "unknown" }>();
+    f.options.dispatch.mockImplementationOnce(async () => {
+      entered.resolve();
+      return release.promise;
+    });
+    const dispatching = f.start().run();
+    await entered.promise;
+    const claim = f.current();
+    expect(claim.delivery.status).toBe("dispatching");
+    try {
+      await f.start().run();
+      expect(f.options.readReceipt).toHaveBeenCalledExactlyOnceWith(claim, reviewer);
+      expect(f.options.dispatch).toHaveBeenCalledTimes(1);
+      expect(f.current().delivery.status).toBe("unknown");
+    } finally {
+      release.resolve({ outcome: "unknown" });
+      await dispatching;
+    }
 
     f.options.readReceipt.mockResolvedValue({ status: "accepted" });
-    f.advance(20_000);
+    f.advance(29 * 60_000);
     await f.start().run();
-    expect(f.options.dispatch).not.toHaveBeenCalled();
+    expect(f.options.dispatch).toHaveBeenCalledTimes(1);
     expect(f.current().delivery).toMatchObject({
       requestId: initial.delivery.id,
       status: "queued",
     });
   });
+
+  it.each(["missing", "pending"] as const)(
+    "ends an unknown delivery with a %s receipt at the dispatch deadline",
+    async (status) => {
+      const f = fixture();
+      f.options.dispatch.mockResolvedValue({ outcome: "unknown" });
+      f.options.readReceipt.mockResolvedValue({ status });
+      const pump = f.start();
+      await pump.run();
+      f.advance(REVIEW_STALL_MS - 1);
+      await pump.run();
+      expect(f.current().delivery).toMatchObject({ status: "unknown", dispatchedAt: now });
+      expect(f.current().finishedAt).toBeUndefined();
+      expect(f.current().delivery.nextAt).toBeGreaterThan(now + REVIEW_STALL_MS);
+
+      f.advance(1);
+      await pump.run();
+      await pump.run();
+      expect(f.options.dispatch).toHaveBeenCalledTimes(1);
+      expect(f.options.readReceipt).toHaveBeenCalledTimes(2);
+      expect(f.options.report).toHaveBeenCalledTimes(1);
+      expect(f.current()).toMatchObject({
+        outcome: "delivery-unconfirmed",
+        terminalReport: { delivered: true },
+      });
+    },
+  );
 
   it("continues an unknown delivery upon observing the original native start without resending", async () => {
     const f = fixture();

@@ -53,6 +53,8 @@ import {
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
 import { REVIEW_STALL_MS } from "../../../packages/backend/src/worker-review/model";
+import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
+import { createWorkerReview } from "../../../packages/backend/src/worker-review/state";
 
 // A lead (a Claude Code session AgentKib runs) directing lanes (Codex sessions AgentKib runs)
 // through its private tool endpoint. The Codex side is a stand-in that records what the
@@ -158,6 +160,96 @@ function service(
 }
 
 const parse = (result: { text: string }) => JSON.parse(result.text);
+
+it.each(["missing", "legacy", "codex-managed", "devin-print", "antigravity-acp"] as const)(
+  "releases a Worker after restart without replaying the original review (%s)",
+  async (receipt) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const now = Date.now();
+    const root = directory();
+    const { lanes, calls } = host({ managed: async () => true });
+    const before = service(lanes, root, "before-restart");
+    await before.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    const [reviewer, author] = before.status(LEAD)!.lanes.map((lane) => ({
+      laneId: lane.id,
+      sessionId: lane.sessionId,
+      workspaceId: lane.workspaceId,
+    }));
+    await before.close();
+
+    const request = { leadId: LEAD, workspaceId: "w1", reviewer: reviewer!, author: author! };
+    const members = [reviewer!, author!];
+    const first = createWorkerReview(
+      { ...request, subject: "Interrupted review", text: "Do not replay this." },
+      members,
+      now,
+      "x-00000001",
+    );
+    const second = createWorkerReview(
+      { ...request, subject: "Next review", text: "Review this next." },
+      members,
+      now + 1,
+      "x-00000002",
+    );
+    const requestId = first.delivery.requestId;
+    const database = openManagedLedger(root, true)!;
+    try {
+      const ledger = new WorkerReviewLedger(database);
+      expect(
+        ledger.create({
+          ...first,
+          delivery: {
+            ...first.delivery,
+            status: "dispatching",
+            deviceId: DEVICE,
+            ...(receipt !== "legacy" && { dispatchedAt: now }),
+          },
+        }),
+      ).toBe(true);
+      expect(ledger.create(second)).toBe(true);
+    } finally {
+      database.close();
+    }
+    if (receipt !== "missing" && receipt !== "legacy") {
+      claimManagedCommand(root, requestId, WORKER, "fixture", DEVICE, {
+        operation: receipt === "antigravity-acp" ? "queue-add" : "send",
+        executionMode: receipt,
+        workspaceId: "w1",
+        runtimeBootId: "before-restart",
+      });
+    }
+    const originalReceipt = readControlReceipt(root, { requestId, deviceId: DEVICE });
+    expect(originalReceipt).toMatchObject(
+      receipt === "missing" || receipt === "legacy"
+        ? { found: false }
+        : { found: true, status: "unknown", ack: null },
+    );
+
+    const delivered = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const after = service(lanes, root, "after-restart", delivered);
+    const firstStatus = async () =>
+      parse(await after.call(LEAD, "worker_review", { exchange: first.exchange }));
+    if (receipt !== "legacy") {
+      vi.setSystemTime(now + REVIEW_STALL_MS - 1);
+      await after.catchUp();
+      expect((await firstStatus()).outcome).toBeUndefined();
+      expect(calls).toEqual([]);
+      expect(delivered).not.toHaveBeenCalled();
+    }
+
+    vi.setSystemTime(now + REVIEW_STALL_MS);
+    await after.catchUp();
+    await after.catchUp();
+    expect((await firstStatus()).outcome).toBe("delivery-unconfirmed");
+    expect(calls).toEqual([
+      expect.objectContaining({ kind: "control", requestId: second.delivery.requestId }),
+    ]);
+    expect(delivered).toHaveBeenCalledTimes(1);
+    expect(delivered.mock.calls[0]![2]).toContain("delivery-unconfirmed");
+    expect(readControlReceipt(root, { requestId, deviceId: DEVICE })).toEqual(originalReceipt);
+  },
+);
 
 it("registers a host-forwarded Worker review request before dispatch and binds it on native start", async () => {
   const root = directory();

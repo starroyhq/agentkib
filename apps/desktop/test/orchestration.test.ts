@@ -4990,11 +4990,12 @@ describe("orchestration service", () => {
   });
 
   describe("reports", () => {
-    async function leading(scope: Record<string, unknown> = {}) {
+    async function leading(scope: Record<string, unknown> = {}, worker = WORKER) {
       const delivered: Array<{ lead: string; device: string; text: string; reportId?: string }> =
         [];
       let merge = false;
       const { lanes, lives } = host({
+        managed: async (sessionId) => sessionId === worker,
         events: async () => [
           { kind: "agent-message", content: "earlier turn", turn_id: "t0" },
           {
@@ -5004,6 +5005,23 @@ describe("orchestration service", () => {
           },
           { kind: "user-message", content: "Another task", turn_id: "failed-turn" },
           codexTurnErrorEvent("failed-with-cli-error", "CLI error details", null),
+          {
+            kind: "agent-message",
+            content: "I will run the checks.",
+            turn_id: "stopped-after-summary",
+            claude_update_summary: true,
+          },
+          {
+            kind: "agent-message",
+            content: "I will inspect the output.",
+            turn_id: "completed-after-summary",
+            claude_update_summary: true,
+          },
+          {
+            kind: "agent-message",
+            content: "The checks passed.",
+            turn_id: "completed-after-summary",
+          },
           { kind: "agent-message", content: "a later turn", turn_id: "t2" },
         ],
       });
@@ -5017,7 +5035,7 @@ describe("orchestration service", () => {
         },
       );
       orchestration.designate({ sessionId: LEAD, deviceId: DEVICE, workspaceId: "w1", scope });
-      const session = await assignWorker(orchestration);
+      const session = await assignWorker(orchestration, worker);
       return {
         orchestration,
         delivered,
@@ -5060,6 +5078,27 @@ describe("orchestration service", () => {
         );
       },
     );
+
+    it("leaves a stopped Claude turn without a reply when only an update was recorded", async () => {
+      const { orchestration, delivered, session } = await leading({}, "claude-other");
+
+      await orchestration.laneTurnEnded(session, "stopped-after-summary", "cancelled");
+
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]!.text).toContain("turn ended: cancelled");
+      expect(delivered[0]!.text).toContain("(no reply was recorded)");
+      expect(delivered[0]!.text).not.toContain("I will run the checks.");
+    });
+
+    it("reports the final Claude reply when native history also contains an update", async () => {
+      const { orchestration, delivered, session } = await leading({}, "claude-other");
+
+      await orchestration.laneTurnEnded(session, "completed-after-summary", "completed");
+
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]!.text).toContain("The checks passed.");
+      expect(delivered[0]!.text).not.toContain("I will inspect the output.");
+    });
 
     it("counts a Codex lead's reports as they go: two at once pass its limit no further", async () => {
       const delivered: string[] = [];

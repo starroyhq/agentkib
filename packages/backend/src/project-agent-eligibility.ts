@@ -1,3 +1,6 @@
+import type { LaneHost } from "./orchestration-service";
+import type { LaneAgent } from "./orchestration-registry";
+import { WORKER_CAPABILITIES } from "./orchestration-report-content";
 import {
   REMOTE_ERROR_CODES as codes,
   sessionProviderDeclaration,
@@ -7,7 +10,7 @@ import {
   type ProjectAgentWorkerAction,
   type ProjectAgentWorkerEligibility,
 } from "@agentkib/runtime-protocol";
-import type { ProviderRoleFacts } from "./agents/project-agent-role-adapters";
+import type { ProviderRoleFacts, ProviderRolePurpose } from "./agents/project-agent-role-adapters";
 
 export function roleAvailability(reason?: ProjectAgentRoleReason): ProjectAgentRoleAvailability {
   return reason ? { available: false, reason } : { available: true };
@@ -54,4 +57,35 @@ export function boundRoleProbe(read: Promise<ProviderRoleFacts>): Promise<Provid
       timeout = setTimeout(() => resolve(failed), 3_000);
     }),
   ]).finally(() => clearTimeout(timeout));
+}
+
+export function externalWorker(live: Record<string, unknown> | null): boolean {
+  return (
+    live?.executionLocation === "external" ||
+    live?.executionLocation === "terminal" ||
+    live?.executionMode === "claude-follower" ||
+    live?.executionMode === "codex-follower"
+  );
+}
+
+export async function readWorkerEligibility(
+  lanes: Pick<LaneHost, "projectAgentRole" | "managed">,
+  id: string,
+  agent: LaneAgent | undefined,
+  purpose: ProviderRolePurpose,
+  live?: Record<string, unknown> | null,
+) {
+  const read = lanes.projectAgentRole?.(id, "worker", live, purpose);
+  const facts = read
+    ? await boundRoleProbe(read)
+    : await boundRoleProbe(
+        (WORKER_CAPABILITIES[agent ?? "codex"].requiresReachability
+          ? (lanes.managed?.(id) ?? Promise.resolve(false))
+          : Promise.resolve(true)
+        ).then((managed) => ({
+          executionSide: externalWorker(live ?? null) ? "external" : null,
+          reason: managed ? undefined : codes.workerNotControllable,
+        })),
+      );
+  return workerEligibility(agent, facts, live);
 }

@@ -106,7 +106,7 @@ export function prepareDevinLaunch(
 export function bindDevinLaunch(candidate: string, permit: ReadPermit = initialPermit) {
   const claim = identify(candidate, permit);
   return {
-    identity: JSON.stringify([claim.executable.path, claim.executable.version, claim.revision]),
+    identity: JSON.stringify([claim.executable.path, claim.executable.version]),
     assertCurrent: () => assertClaim(claim),
     ticket: () => issue(claim),
   };
@@ -118,7 +118,7 @@ export function probeDevinLaunch(
   environment: NodeJS.ProcessEnv,
 ) {
   const executable = consume(ticket);
-  return new Promise<{ ok: boolean; output: string }>((resolve) =>
+  return new Promise<{ ok: boolean; stdout: string; output: string }>((resolve) =>
     execFile(
       executable,
       args,
@@ -129,7 +129,7 @@ export function probeDevinLaunch(
         maxBuffer: 64 * 1024,
         windowsHide: true,
       },
-      (error, stdout, stderr) => resolve({ ok: !error, output: `${stdout}\n${stderr}` }),
+      (error, stdout, stderr) => resolve({ ok: !error, stdout, output: `${stdout}\n${stderr}` }),
     ),
   );
 }

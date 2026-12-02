@@ -12,7 +12,7 @@ import {
   type LocalRuntimeTraceEvent,
 } from "./local-runtime-trace";
 import { BACKEND_INITIALIZE } from "./migration";
-import { LOCAL_RUNTIME_SCOPE_SHADOW } from "./local-runtime-ipc";
+import { hrtimeMs, LOCAL_RUNTIME_POWER, LOCAL_RUNTIME_SCOPE_SHADOW } from "./local-runtime-ipc";
 import {
   localRuntimeRequestResult,
   type LocalRuntimeRequestObservation,
@@ -28,10 +28,15 @@ const MAX_HEARTBEAT_SAMPLES = TRACE_WINDOW_MS / HEARTBEAT_MS + 1;
 const STALL_THRESHOLD_MS = 2_000;
 const STALL_WINDOW_MS = 10 * 60_000;
 const MAX_TRACKED_REQUESTS = 128;
-/** A heartbeat gap this long with almost no CPU spent is the computer sleeping, not a block. */
+/**
+ * Without the system's sleep and wake events (no desktop, tests), a heartbeat gap this long with
+ * almost no CPU spent is taken for the computer sleeping, not a block.
+ */
 const SUSPEND_GAP_MS = 30_000;
 const SUSPEND_CPU_SHARE = 0.02;
 const MAX_SUSPENSIONS = 256;
+/** A heartbeat gap this long may be a sleep whose `suspend` never arrived. */
+const POWER_GAP_MS = 1_000;
 
 /** Clocks and the heartbeat, injectable so sleep can be simulated. */
 export interface LocalRuntimeActivityClock {
@@ -42,6 +47,39 @@ export interface LocalRuntimeActivityClock {
   cpuMs(): number;
   /** Starts the heartbeat; returns the function that stops it. */
   heartbeat(tick: () => void, intervalMs: number): () => void;
+  /** `process.hrtime` in milliseconds, the clock the main process stamps sleep and wake with. */
+  hrtimeMs?(): number;
+}
+
+export type LocalRuntimePowerEvent = { event: "suspend" | "resume"; monotonicMs: number };
+
+/** Only `{ event, monotonicMs }`; anything else is not a power event. */
+export function localRuntimePowerEvent(value: unknown): LocalRuntimePowerEvent | undefined {
+  const params = record(value);
+  if (
+    params &&
+    Object.keys(params).length === 2 &&
+    (params.event === "suspend" || params.event === "resume") &&
+    typeof params.monotonicMs === "number" &&
+    Number.isFinite(params.monotonicMs) &&
+    params.monotonicMs >= 0
+  )
+    return { event: params.event, monotonicMs: params.monotonicMs };
+}
+
+export function isLocalRuntimePower(value: unknown): boolean {
+  const frame = record(value);
+  return frame?.jsonrpc === "2.0" && frame.method === LOCAL_RUNTIME_POWER;
+}
+
+/** Takes a forwarded sleep or wake in ahead of the request queue; returns the reply frame. */
+export function localRuntimePowerReply(value: unknown, activity?: LocalRuntimeActivity) {
+  const frame = record(value);
+  const id = frame?.id ?? null;
+  const event = localRuntimePowerEvent(frame?.params);
+  if (!event) return { jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid parameters" } };
+  activity?.observePower(event);
+  return { jsonrpc: "2.0", id, result: null };
 }
 
 const systemClock: LocalRuntimeActivityClock = {
@@ -55,6 +93,7 @@ const systemClock: LocalRuntimeActivityClock = {
     const timer = setInterval(tick, intervalMs).unref();
     return () => clearInterval(timer);
   },
+  hrtimeMs,
 };
 
 interface StallSummary {
@@ -89,14 +128,22 @@ export class LocalRuntimeActivity {
   #lastCpu: number;
   /** Suspended stretches in wall time, oldest first. */
   #suspensions: { start: number; end: number }[] = [];
+  // With the system's events: when the announced sleep began, and the first sign of waking.
+  #powerEvents: boolean;
+  #asleepSince?: number;
+  #woke?: number;
+  // The last long heartbeat gap, where a wake whose `suspend` never arrived started.
+  #lastGap?: { start: number; end: number };
 
   constructor(
     private readonly trace: Pick<LocalRuntimeTrace, "record">,
     private readonly methodPolicy?: TraceMethodPolicy,
     private readonly onTraceWindow?: () => void,
     clock: LocalRuntimeActivityClock = systemClock,
+    options: { powerEvents?: boolean } = {},
   ) {
     this.#clock = clock;
+    this.#powerEvents = options.powerEvents === true;
     this.#nextHeartbeat = clock.monotonic() + HEARTBEAT_MS;
     this.#lastHeartbeat = this.#nextHeartbeat - HEARTBEAT_MS;
     this.#windowStart = this.#lastHeartbeat;
@@ -104,7 +151,7 @@ export class LocalRuntimeActivity {
     this.#lastCpu = clock.cpuMs();
     this.#stopHeartbeat = clock.heartbeat(() => {
       const now = this.#clock.monotonic();
-      if (!this.#resumedFromSuspension(now)) {
+      if (!this.#sleeping(now)) {
         this.#checkStall(now);
         this.#sampleHeartbeat(now);
       }
@@ -125,20 +172,91 @@ export class LocalRuntimeActivity {
     const gap = wall - this.#lastWall;
     if (gap < SUSPEND_GAP_MS || this.#clock.cpuMs() - this.#lastCpu >= gap * SUSPEND_CPU_SHARE)
       return false;
-    this.#suspensions.push({ start: this.#lastWall, end: wall });
+    this.#suspend(this.#lastWall, wall);
+    this.#restart(now, wall);
+    return true;
+  }
+
+  /**
+   * Whether the time since the last heartbeat was sleep. With the system's events, only a sleep
+   * a `suspend` announced counts here, however little CPU a block spends; a `resume` that does
+   * not arrive closes it at the first sign of waking once heartbeats have run on for a while.
+   */
+  #sleeping(now: number): boolean {
+    if (!this.#powerEvents) return this.#resumedFromSuspension(now);
+    const wall = this.#clock.wall();
+    const gap = wall - this.#lastWall;
+    if (gap >= POWER_GAP_MS) this.#lastGap = { start: this.#lastWall, end: wall };
+    if (this.#asleepSince === undefined) return false;
+    if (gap >= POWER_GAP_MS) {
+      this.#woke ??= wall;
+      this.#restart(now, wall);
+      return true;
+    }
+    if (wall - (this.#woke ?? this.#asleepSince) >= SUSPEND_GAP_MS) {
+      // Awake all along (the sleep was called off), or the `resume` was lost.
+      if (this.#woke !== undefined) this.#suspend(this.#asleepSince, this.#woke);
+      this.#asleepSince = this.#woke = undefined;
+    }
+    return false;
+  }
+
+  #suspend(start: number, end: number) {
+    if (end <= start) return;
+    this.#suspensions.push({ start, end });
     if (this.#suspensions.length > MAX_SUSPENSIONS) this.#suspensions.shift();
+  }
+
+  #restart(now: number, wall: number) {
     this.#lastWall = wall;
     this.#lastCpu = this.#clock.cpuMs();
     this.#nextHeartbeat = now + HEARTBEAT_MS;
     this.#lastHeartbeat = now;
-    return true;
   }
 
-  /** Wall-clock milliseconds since [since] that the computer spent suspended. */
-  suspendedMs(since: number): number {
+  /** The system is about to sleep or has woken; from then on only these events mark sleep. */
+  observePower({ event, monotonicMs }: LocalRuntimePowerEvent) {
+    if (this.#closed) return;
+    this.#powerEvents = true;
+    const wall = this.#clock.wall();
+    const at = wall - Math.max(0, (this.#clock.hrtimeMs?.() ?? monotonicMs) - monotonicMs);
+    if (event === "suspend") {
+      // Delivered late, after waking, it can stamp the wake; the last heartbeat came before sleep.
+      this.#asleepSince = Math.min(this.#asleepSince ?? at, at, this.#lastWall);
+      this.#woke = undefined;
+      return;
+    }
+    // No `suspend`: the sleep began at the last heartbeat before it, which a heartbeat that already
+    // ran after waking has left as the start of the gap it saw.
+    const gap = this.#lastGap;
+    const start =
+      this.#asleepSince ??
+      (gap && gap.start <= at && at - gap.end < SUSPEND_GAP_MS
+        ? Math.min(gap.start, this.#lastWall)
+        : Math.min(this.#lastWall, at));
+    this.#suspend(start, at);
+    this.#asleepSince = this.#woke = undefined;
+    this.#restart(this.#clock.monotonic(), wall);
+  }
+
+  /**
+   * Wall-clock milliseconds between [since] and [until] that the computer spent suspended. The
+   * evidence is brought up to date first, so a read right after waking, before the heartbeat or
+   * the `resume`, already leaves the sleep out.
+   */
+  suspendedMs(since: number, until = this.#clock.wall()): number {
+    if (!this.#closed) this.#sleeping(this.#clock.monotonic());
     let total = 0;
-    for (const { start, end } of this.#suspensions)
-      if (end > since) total += end - Math.max(start, since);
+    const add = (start: number, end: number) => {
+      const from = Math.max(start, since);
+      const to = Math.min(end, until);
+      if (to > from) total += to - from;
+    };
+    for (const { start, end } of this.#suspensions) add(start, end);
+    if (this.#asleepSince !== undefined) add(this.#asleepSince, this.#woke ?? until);
+    // Woken with neither event in yet: left out until a heartbeat or a `resume` says which it was.
+    else if (this.#powerEvents && until - this.#lastWall >= SUSPEND_GAP_MS)
+      add(this.#lastWall, until);
     return total;
   }
 
@@ -153,7 +271,7 @@ export class LocalRuntimeActivity {
     if (this.#closed || typeof method !== "string") return;
     const started = this.#clock.monotonic();
     // A request can arrive after waking before the overdue heartbeat runs.
-    if (!this.#resumedFromSuspension(started)) this.#checkStall(started);
+    if (!this.#sleeping(started)) this.#checkStall(started);
     const params = method === LOCAL_RUNTIME_SCOPE_SHADOW ? undefined : record(input);
     const request =
       method === RUNTIME_METHODS.sessionRequest && params && Object.hasOwn(params, "host")
@@ -193,7 +311,7 @@ export class LocalRuntimeActivity {
       finished = true;
       const now = this.#clock.monotonic();
       // A blocking request can complete before Node runs the overdue timer.
-      if (!this.#resumedFromSuspension(now)) this.#checkStall(now, context);
+      if (!this.#sleeping(now)) this.#checkStall(now, context);
       this.#active.delete(context);
       this.#activeCount--;
       this.trace.record({
@@ -276,7 +394,9 @@ export class LocalRuntimeActivity {
 
   close() {
     if (this.#closed) return;
-    this.#checkStall(this.#clock.monotonic());
+    const now = this.#clock.monotonic();
+    // Closing right after waking, before the heartbeat ran, is not a stall either.
+    if (!this.#sleeping(now)) this.#checkStall(now);
     this.#closed = true;
     this.#stopHeartbeat();
     this.#active.clear();
@@ -300,19 +420,30 @@ export function recordDelegationAuthorizationPause(
   runtimeActivity?.recordDelegationAuthorizationPause(deviceId, source);
 }
 
-/** Wall-clock time since [since] the computer slept; 0 before diagnostics start. */
-export function localRuntimeSuspendedMs(since: number): number {
-  return runtimeActivity?.suspendedMs(since) ?? 0;
+/** Wall-clock time between [since] and [until] the computer slept; 0 before diagnostics start. */
+export function localRuntimeSuspendedMs(since: number, until?: number): number {
+  return runtimeActivity?.suspendedMs(since, until) ?? 0;
+}
+
+export function observeLocalRuntimePower(event: LocalRuntimePowerEvent) {
+  runtimeActivity?.observePower(event);
 }
 
 export function recentLocalRuntimeStalls(): StallSummary {
   return runtimeActivity?.recentStalls() ?? { count: 0, longestMs: 0 };
 }
 
-export function startLocalRuntimeDiagnostics(dataDir: string, methodPolicy?: TraceMethodPolicy) {
+/** [powerEvents]: the desktop's main process forwards the system's sleep and wake. */
+export function startLocalRuntimeDiagnostics(
+  dataDir: string,
+  methodPolicy?: TraceMethodPolicy,
+  powerEvents = false,
+) {
   const trace = new LocalRuntimeTrace(dataDir);
   const catalogTrace = observeCatalogReadTrace((event) => trace.record(event));
-  const activity = new LocalRuntimeActivity(trace, methodPolicy, catalogTrace.flush);
+  const activity = new LocalRuntimeActivity(trace, methodPolicy, catalogTrace.flush, systemClock, {
+    powerEvents,
+  });
   runtimeActivity = activity;
   const stopSqliteTrace = observeSqliteLockAcquisition((event) => trace.record(event));
   trace.record({ kind: "runtime", state: "started" });
@@ -332,10 +463,11 @@ export function startLocalRuntimeDiagnostics(dataDir: string, methodPolicy?: Tra
 export function initializeLocalRuntimeDiagnostics(
   value: unknown,
   methodPolicy?: TraceMethodPolicy,
+  powerEvents = false,
 ) {
   const request = record(value);
   if (request?.jsonrpc !== "2.0" || request.method !== BACKEND_INITIALIZE) return;
   const dataDir = record(request.params)?.dataDir;
   if (typeof dataDir === "string" && isAbsolute(dataDir))
-    return startLocalRuntimeDiagnostics(dataDir, methodPolicy);
+    return startLocalRuntimeDiagnostics(dataDir, methodPolicy, powerEvents);
 }

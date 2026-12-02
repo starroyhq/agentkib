@@ -54,6 +54,7 @@ import { resolveDesktopRuntimeProfile } from "./application-data-dir";
 import { createLocalRuntimeTransport } from "./local-runtime-transport";
 import { createUtilityTransport } from "./utility-runtime-transport";
 import {
+  hrtimeMs,
   LOCAL_RUNTIME_PRESENCE,
   LOCAL_RUNTIME_PRESENCE_CHANGED,
   type LocalRuntimePresence,
@@ -665,6 +666,7 @@ async function startApplication(): Promise<void> {
     if (!paused) void lanWebAccess?.checkLanAddress();
   };
   powerMonitor.on("suspend", () => {
+    typescriptHost.notifyPower("suspend", hrtimeMs());
     systemSuspended = true;
     void webAccess?.suspendRelay();
     updatePowerActivity();
@@ -674,6 +676,7 @@ async function startApplication(): Promise<void> {
     updatePowerActivity();
   });
   powerMonitor.on("resume", () => {
+    typescriptHost.notifyPower("resume", hrtimeMs());
     systemSuspended = false;
     sharedControl.claudeScheduler?.wake();
     void webAccess?.resumeRelay();

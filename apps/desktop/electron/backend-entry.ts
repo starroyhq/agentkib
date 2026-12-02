@@ -2,7 +2,11 @@ import { createInterface } from "node:readline";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { TypeScriptBackend, quitWorkDecisionSchema } from "@agentkib/backend";
-import { initializeLocalRuntimeDiagnostics } from "@agentkib/backend/local-runtime-activity";
+import {
+  initializeLocalRuntimeDiagnostics,
+  isLocalRuntimePower,
+  localRuntimePowerReply,
+} from "@agentkib/backend/local-runtime-activity";
 import {
   isLocalRuntimeScopeShadow,
   LocalRuntimeScopeShadow,
@@ -115,6 +119,10 @@ function startAttachedBackend() {
     );
   }
   function dispatch(request: unknown, send: (response: unknown) => Promise<void>): void {
+    if (isLocalRuntimePower(request)) {
+      void send(localRuntimePowerReply(request, diagnostics?.activity)).catch(() => undefined);
+      return;
+    }
     if (isLocalRuntimeScopeShadow(request)) {
       const finish = diagnostics?.activity.beginRequest(request);
       // Utility-process messages have no writableLength. Use active foreground
@@ -151,8 +159,11 @@ function startAttachedBackend() {
     const stopping = shutdown(request);
     const drain = stopping ? [...pending, scopeShadow.drain()] : [];
     if (stopping) closing = true;
-    diagnostics ??= initializeLocalRuntimeDiagnostics(request, (method) =>
-      backend.runtimeMethodPolicy(method),
+    // Forked by the desktop's main process, which forwards the system's sleep and wake.
+    diagnostics ??= initializeLocalRuntimeDiagnostics(
+      request,
+      (method) => backend.runtimeMethodPolicy(method),
+      Boolean(process.parentPort),
     );
     const finish = diagnostics?.activity.beginRequest(request);
     const task = (async () => {

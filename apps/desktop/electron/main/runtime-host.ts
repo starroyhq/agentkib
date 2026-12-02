@@ -4,7 +4,10 @@ import {
   type QuitWorkDecision,
 } from "@agentkib/runtime-protocol";
 import { EventEmitter } from "node:events";
-import { LOCAL_RUNTIME_SCOPE_SHADOW } from "@agentkib/backend/local-runtime-ipc";
+import {
+  LOCAL_RUNTIME_POWER,
+  LOCAL_RUNTIME_SCOPE_SHADOW,
+} from "@agentkib/backend/local-runtime-ipc";
 import {
   createStdioTransport,
   type RuntimeProcessFactory,
@@ -198,6 +201,15 @@ export class DesktopRuntimeHost extends EventEmitter {
   async requestScopeShadow(params: unknown): Promise<unknown> {
     if (this.#state !== "ready" || this.#pending.size > 0) return null;
     return this.#requestNow(LOCAL_RUNTIME_SCOPE_SHADOW, params, true);
+  }
+
+  /**
+   * Forwards the system's sleep or wake, stamped with `process.hrtime` when it fired, so the
+   * runtime's timings can leave the sleep out. Ahead of other requests; lost while restarting.
+   */
+  notifyPower(event: "suspend" | "resume", monotonicMs: number): void {
+    if (this.#state !== "ready") return;
+    void this.#requestNow(LOCAL_RUNTIME_POWER, { event, monotonicMs }, true).catch(() => undefined);
   }
 
   async stop(disposition?: RuntimeStop): Promise<void> {

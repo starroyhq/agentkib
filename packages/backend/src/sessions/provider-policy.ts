@@ -1,0 +1,119 @@
+import { REMOTE_ERROR_CODES, type LiveSessionAgent } from "@agentkib/runtime-protocol";
+import type { DatabaseSync } from "node:sqlite";
+import {
+  beginManagedLedgerWrite,
+  openManagedLedger,
+  withManagedLedgerReader,
+} from "../managed-ledger";
+
+const switchableProviders = ["antigravity", "devin"] as const satisfies LiveSessionAgent[];
+type SwitchableProvider = (typeof switchableProviders)[number];
+
+type ProviderSetting = { enabled: boolean; revision: number };
+type InactiveProviders = Partial<Record<LiveSessionAgent, string>>;
+const ENVIRONMENT_KEY = "AGENTKIB_DISABLED_SESSION_PROVIDERS";
+const TABLE = "provider_policy_v1";
+const unavailable = REMOTE_ERROR_CODES.sessionUnavailable;
+
+function isSwitchableProvider(value: unknown): value is SwitchableProvider {
+  return switchableProviders.some((provider) => provider === value);
+}
+
+function readSettings(database: DatabaseSync) {
+  const present = database
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(TABLE);
+  const settings = new Map<SwitchableProvider, ProviderSetting>();
+  if (!present) return settings;
+  for (const row of database.prepare(`SELECT provider_id, enabled, revision FROM ${TABLE}`).all()) {
+    if (!isSwitchableProvider(row.provider_id)) continue;
+    if (
+      (row.enabled !== 0 && row.enabled !== 1) ||
+      typeof row.revision !== "number" ||
+      !Number.isSafeInteger(row.revision) ||
+      row.revision < 1
+    )
+      throw new Error("invalid-provider-policy");
+    settings.set(row.provider_id, { enabled: row.enabled === 1, revision: row.revision });
+  }
+  return settings;
+}
+
+/** Runtime policy snapshot. Only the owner that also manages work suspension may change it. */
+export class ProviderPolicy {
+  readonly #forced: ReadonlySet<string>;
+  #settings: ReadonlyMap<SwitchableProvider, ProviderSetting> | null = null;
+
+  constructor(
+    private readonly dataDir: string,
+    environment: NodeJS.ProcessEnv,
+  ) {
+    this.#forced = new Set(environment[ENVIRONMENT_KEY]?.split(",").map((id) => id.trim()));
+    this.refresh();
+  }
+
+  refresh(): void {
+    try {
+      this.#settings = withManagedLedgerReader(this.dataDir, readSettings) ?? new Map();
+    } catch {
+      this.#settings = null;
+    }
+  }
+
+  isEnabled(agent: LiveSessionAgent): boolean {
+    if (!isSwitchableProvider(agent)) return true;
+    return (
+      this.#settings !== null &&
+      !this.#forced.has(agent) &&
+      (this.#settings.get(agent)?.enabled ?? true)
+    );
+  }
+
+  disabledSessionProviders(): InactiveProviders {
+    return Object.fromEntries(
+      switchableProviders.filter((id) => !this.isEnabled(id)).map((id) => [id, unavailable]),
+    );
+  }
+
+  /**
+   * The lifecycle callback runs inside the same transaction as a policy change. It must park
+   * affected work without emitting events or consulting native state. The owner publishes
+   * invalidation only after this returns.
+   */
+  change(
+    agent: LiveSessionAgent,
+    enabled: boolean,
+    park: (database: DatabaseSync, revision: number) => void,
+  ): void {
+    if (!isSwitchableProvider(agent) || this.#forced.has(agent)) throw new Error(unavailable);
+    const database = openManagedLedger(this.dataDir, true)!;
+    try {
+      beginManagedLedgerWrite(database);
+      const settings = readSettings(database);
+      const previous = settings.get(agent);
+      if ((previous?.enabled ?? true) === enabled) {
+        database.exec("COMMIT");
+        this.#settings = settings;
+        return;
+      }
+      const revision = (previous?.revision ?? 0) + 1;
+      if (!Number.isSafeInteger(revision)) throw new Error("invalid-provider-policy");
+      database.exec(`CREATE TABLE IF NOT EXISTS ${TABLE} (
+        provider_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL, revision INTEGER NOT NULL
+      )`);
+      database
+        .prepare(
+          `INSERT INTO ${TABLE} (provider_id, enabled, revision) VALUES (?, ?, ?)
+        ON CONFLICT(provider_id) DO UPDATE SET enabled=excluded.enabled, revision=excluded.revision`,
+        )
+        .run(agent, enabled ? 1 : 0, revision);
+      park(database, revision);
+      database.exec("COMMIT");
+      settings.set(agent, { enabled, revision });
+      this.#settings = settings;
+    } finally {
+      // Closing also rolls back a transaction if a persistence or lifecycle write failed.
+      database.close();
+    }
+  }
+}

@@ -33,14 +33,18 @@ type LegacyProviders = {
 export function createSessionProviders(
   owner: LegacyProviders,
   dsh: SessionProviders["deepseek-harness"],
+  enabled?: (agent: LiveSessionAgent) => boolean,
 ) {
-  return new SessionProviderRegistry({
-    codex: owner.codexSessionProvider(),
-    "claude-code": owner.claudeSessionProvider(),
-    "deepseek-harness": dsh,
-    devin: owner.devinSessionProvider(),
-    antigravity: owner.antigravitySessionProvider(),
-  });
+  return new SessionProviderRegistry(
+    {
+      codex: owner.codexSessionProvider(),
+      "claude-code": owner.claudeSessionProvider(),
+      "deepseek-harness": dsh,
+      devin: owner.devinSessionProvider(),
+      antigravity: owner.antigravitySessionProvider(),
+    },
+    enabled,
+  );
 }
 
 type CatalogProviders = {

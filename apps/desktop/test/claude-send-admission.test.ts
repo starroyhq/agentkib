@@ -92,14 +92,11 @@ it.each(scenarios)("checks host send admission for $id", async (scenario) => {
   let reason: string | null = null;
   try {
     const initial = project();
-    if (scenario.hostSendAdmissionVersion)
-      await history.admit(
-        "s",
-        { expectedRevision: scenario.shown.revision, deviceId: scenario.action.actor },
-        initial,
-        async () => project(),
-      );
-    else {
+    if (scenario.hostSendAdmissionVersion) {
+      const input = { expectedRevision: scenario.shown.revision, deviceId: scenario.action.actor };
+      await history.waitForTurn("s", input, project);
+      history.assertReady("s", input, project());
+    } else {
       if (initial.revision !== scenario.shown.revision) throw new Error("stale_state");
       if (!initial.sendEnabled) throw new Error("control_unavailable");
     }
@@ -142,7 +139,7 @@ it("shares one deadline with the reconciliation ahead of the send", async () => 
     status: "idle",
     reconciliation: { phase: "reconciling" },
   };
-  await expect(history.admit("s", input, live, async () => live)).rejects.toThrow(
+  await expect(history.waitForTurn("s", input, () => live)).rejects.toThrow(
     "send-admission-unsettled",
   );
   expect(now).toBe(4_000);

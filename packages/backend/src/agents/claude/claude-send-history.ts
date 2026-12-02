@@ -28,6 +28,10 @@ type Sample = {
 type HistorySpan = Sample & { firstRevision: number };
 type Timeline = { samples: HistorySpan[]; nextTurn?: { id: string; actor: string } };
 
+function interactionPending(live: Live): boolean {
+  return [live.approvals, live.questions].some((items) => Array.isArray(items) && items.length > 0);
+}
+
 export function claudeSendFacts(live: Live, record: ClaudeRecord | null, host: ClaudeHostState) {
   return {
     revision: Number(live.revision),
@@ -268,13 +272,15 @@ export class ClaudeSendHistory {
   }
 
   async waitForClaims(id: string, input: Live, claims: ClaudeSendClaims): Promise<void> {
-    while (claims.pending(id, input)) {
-      const deadline = this.#deadlines.get(input) ?? this.clock.now() + CLAUDE_SEND_SETTLE_MS;
-      this.#deadlines.set(input, deadline);
-      const remaining = deadline - this.clock.now();
-      if (remaining <= 0) throw new ClaudeUndispatchedError("send-admission-unsettled");
-      await this.clock.sleep(Math.min(100, remaining));
-    }
+    while (claims.pending(id, input)) await this.#wait(input);
+  }
+
+  #wait(input: Live) {
+    const deadline = this.#deadlines.get(input) ?? this.clock.now() + CLAUDE_SEND_SETTLE_MS;
+    this.#deadlines.set(input, deadline);
+    const remaining = deadline - this.clock.now();
+    if (remaining <= 0) throw new ClaudeUndispatchedError("send-admission-unsettled");
+    return this.clock.sleep(Math.min(100, remaining));
   }
 
   async waitForReconciliation(input: Live, queue: Promise<void> | undefined): Promise<boolean> {
@@ -302,42 +308,31 @@ export class ClaudeSendHistory {
     );
   }
 
-  async admit(
-    id: string,
-    input: Live,
-    live: Live,
-    read: () => Promise<Live>,
-    claims?: ClaudeSendClaims,
-  ) {
-    if (claims) await this.waitForClaims(id, input, claims);
-    const revision = Number(input.expectedRevision);
+  /** Wait only on resident observations, outside the session's control queue. */
+  async waitForTurn(id: string, input: Live, observe: () => Live | undefined) {
     const actor = String(input.deviceId);
-    const previousDeadline = this.#deadlines.get(input);
-    const deadline = previousDeadline ?? this.clock.now() + CLAUDE_SEND_SETTLE_MS;
-    let waited = previousDeadline !== undefined;
     while (true) {
-      const reason = this.reason(id, revision, Number(live.revision), actor);
-      if (reason) throw new ClaudeUndispatchedError(reason);
-      const remaining = deadline - this.clock.now();
-      if (waited && remaining <= 0) throw new ClaudeUndispatchedError("send-admission-unsettled");
-      const interactionPending = [live.approvals, live.questions].some(
-        (items) => Array.isArray(items) && items.length > 0,
-      );
-      if (interactionPending) throw new ClaudeUndispatchedError("session-busy");
-      if (
-        live.status === "idle" &&
-        live.sendEnabled === true &&
-        (live.reconciliation as { phase?: unknown } | undefined)?.phase !== "reconciling"
-      )
-        return live;
-      if (!this.settling(id, live, actor))
-        throw new ClaudeUndispatchedError(
-          String(live.ownershipReason ?? live.reason ?? "session-busy"),
-        );
-      await this.clock.sleep(Math.min(100, remaining));
-      waited = true;
-      live = await this.clock.read(read, deadline - this.clock.now());
+      const live = observe();
+      if (!live || interactionPending(live) || !this.settling(id, live, actor)) return;
+      const latest = this.#sessions.get(id)?.samples.at(-1);
+      if (latest && this.reason(id, Number(input.expectedRevision), latest.revision, actor)) return;
+      await this.#wait(input);
     }
+  }
+
+  /** Final admission under serialization. In-flight work never holds this slot open. */
+  assertReady(id: string, input: Live, live: Live, claims?: ClaudeSendClaims) {
+    const actor = String(input.deviceId);
+    const reason = this.reason(id, Number(input.expectedRevision), Number(live.revision), actor);
+    if (reason) throw new ClaudeUndispatchedError(reason);
+    if (interactionPending(live)) throw new ClaudeUndispatchedError("session-busy");
+    if (claims?.pending(id, input)) throw new ClaudeUndispatchedError("send-admission-unsettled");
+    if (this.settling(id, live, actor))
+      throw new ClaudeUndispatchedError("send-admission-unsettled");
+    if (live.status !== "idle" || live.sendEnabled !== true)
+      throw new ClaudeUndispatchedError(
+        String(live.ownershipReason ?? live.reason ?? "session-busy"),
+      );
   }
 }
 

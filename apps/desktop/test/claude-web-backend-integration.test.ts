@@ -54,6 +54,7 @@ import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/clau
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeUndispatchedError } from "../../../packages/backend/src/agents/claude/claude-runner-errors";
+import { ClaudeSendHistory } from "../../../packages/backend/src/agents/claude/claude-send-history";
 import * as claudeRunnerSpawn from "../../../packages/backend/src/agents/claude/claude-runner-spawn";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import { CatalogCheckoutWork } from "../../../packages/backend/src/catalog-checkout-work";
@@ -4747,6 +4748,133 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           });
         }
         expect(await status()).toMatchObject({ paused: false, reason: null });
+      },
+    );
+
+    it.each(["desktop", "paired HTTP", "revoked at runtime"])(
+      "leaves the Claude control queue free during send admission via %s",
+      async (channel) => {
+        const owner = deviceId;
+        const revoked = channel === "revoked at runtime";
+        writeFileSync(modeFile, "hold");
+        const sessionId = await create();
+        const first = await live(sessionId);
+        const access = await service.localRequest("/access");
+        const request = async (operation: string, fields: Record<string, unknown>) => {
+          const body = { sessionId, requestId: randomUUID(), ...fields };
+          if (revoked) {
+            const result = await rpc("claude.managed", {
+              ...body,
+              operation,
+              deviceId: owner,
+              runtimeBootId: first.runtimeBootId,
+              experimentalEnabled: true,
+            });
+            return { status: result.accepted ? 200 : 409, body: result };
+          }
+          return channel === "desktop"
+            ? service.localRequest(`/${operation}`, {
+                ...body,
+                bootId: (access.body as { bootId: string }).bootId,
+              })
+            : http(`/${operation}`, { ...body, bootId });
+        };
+        const old = randomUUID();
+        expect(
+          await request("send", {
+            requestId: old,
+            expectedRevision: first.revision,
+            text: "Original turn",
+          }),
+        ).toMatchObject({ status: 200 });
+        const running = await live(sessionId);
+        expect(running).toMatchObject({ status: "running", turnId: old, stopEnabled: true });
+        const stopNative = ClaudeManagedRunnerProcess.prototype.stop;
+        const stoppedTurns: string[] = [];
+        const stopSpy = vi
+          .spyOn(ClaudeManagedRunnerProcess.prototype, "stop")
+          .mockImplementation(
+            function (this: ClaudeManagedRunnerProcess, turnId, revision, beforeDispatch) {
+              return stopNative.call(this, turnId, revision, () => {
+                beforeDispatch?.();
+                stoppedTurns.push(turnId);
+              });
+            },
+          );
+        const next = randomUUID();
+        const waiting = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const wait = ClaudeSendHistory.prototype.waitForTurn;
+        const gate = vi
+          .spyOn(ClaudeSendHistory.prototype, "waitForTurn")
+          .mockImplementation(async function (this: ClaudeSendHistory, id, input, observe) {
+            if (input.requestId === next) {
+              expect(observe()).toMatchObject({ status: "running", turnId: old });
+              waiting.resolve();
+              await release.promise;
+            }
+            if (!revoked) await wait.call(this, id, input, observe);
+          });
+        const pending = request("send", {
+          requestId: next,
+          expectedRevision: running.revision,
+          text: "Send after waiting",
+        });
+        const marker = await Promise.race([
+          waiting.promise.then(() => "waiting"),
+          pending.then(() => "returned"),
+        ]);
+        try {
+          expect(marker).toBe("waiting");
+          if (revoked)
+            await rpc("claude.managed", { operation: "schedule-invalidate", deviceId: owner });
+          else {
+            const stopped = await request("stop", {
+              expectedRevision: running.revision,
+              turnId: old,
+            });
+            expect(stopped, JSON.stringify(stopped.body)).toMatchObject({
+              status: 200,
+              body: { accepted: true },
+            });
+            expect(
+              await rpc("claude.managed", {
+                operation: "live",
+                sessionId,
+                experimentalEnabled: true,
+              }),
+            ).toMatchObject({
+              status: "idle",
+              turnId: old,
+              lastOutcome: "cancelled",
+            });
+            expect(stoppedTurns).toEqual([old]);
+          }
+          expect(frames().filter(({ type, uuid }) => type === "user" && uuid === next)).toEqual([]);
+          if (revoked) {
+            release.resolve();
+            expect(await pending).toMatchObject({
+              status: 409,
+              body: { error: "authorization-changed", controlOutcome: "not-dispatched" },
+            });
+          } else {
+            writeFileSync(modeFile, "ordinary");
+            await awaitTurnResult(sessionId, async () => {
+              release.resolve();
+              expect(await pending).toMatchObject({ status: 200, body: { accepted: true } });
+            });
+            expect(
+              frames()
+                .filter(({ type }) => type === "user")
+                .map(({ uuid }) => uuid),
+            ).toEqual([old, next]);
+          }
+        } finally {
+          release.resolve();
+          gate.mockRestore();
+          stopSpy.mockRestore();
+          await pending.catch(() => undefined);
+        }
       },
     );
 

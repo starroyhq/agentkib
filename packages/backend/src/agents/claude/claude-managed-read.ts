@@ -449,6 +449,7 @@ export class ClaudeManagedReadOwner {
   #continuationNoticeIds = new Map<string, string>();
   #sendHistory = new ClaudeSendHistory();
   #sendClaims: ClaudeSendClaims;
+  #sendGrants = new WeakMap<Record<string, unknown>, string>();
   // The device whose message each session's runner last took: a limit it meets is held for it.
   #senders = new Map<string, string>();
   #maintenanceTimer: ReturnType<typeof setInterval>;
@@ -866,30 +867,30 @@ export class ClaudeManagedReadOwner {
             throw error;
           });
     if (!id) return run();
-    if (name === "send" && this.#sendClaims.changed(id, value)) {
-      const replay = await this.#sendClaims.preflight(
-        id,
-        this.bootId,
-        value,
-        this.#sendHistory,
-        this.#sessionQueues.get(id),
-      );
+    if (name === "send") {
+      this.#sendGrants.set(value, this.#scheduleGeneration(undefined, String(value.deviceId)));
+      const replay = await this.#sendClaims.preflight(id, this.bootId, value, this.#sendHistory, {
+        pending: this.#sessionQueues.get(id),
+        reconciling: this.#reconciliation.checking(id),
+        observe:
+          value.sendAdmission === undefined &&
+          !value.schedulePermitId &&
+          !isClaudeWorkerControl(value)
+            ? () => this.#runners.get(id)?.snapshot()
+            : undefined,
+      });
       if (replay) return replay;
+      if (this.#shuttingDown) {
+        const refusal = this.#recordPreflightRefusal(id, value, "session-unavailable");
+        if (refusal) return refusal;
+        throw new Error("session-unavailable");
+      }
     }
     if (name === "reconcile")
       return this.#reconciliation.run(id, stableJson(value), () => this.#serializeSession(id, run));
     if (this.#reconciliation.checking(id)) {
       if (name === "live" || name === "capabilities") return operation(value, id);
       if (name === "fork") throw new Error("session-busy");
-      if (
-        name === "send" &&
-        !(await this.#sendHistory.waitForReconciliation(value, this.#sessionQueues.get(id)))
-      ) {
-        const reason = REMOTE_ERROR_CODES.sendAdmissionUnsettled;
-        const refusal = this.#recordPreflightRefusal(id, value, reason);
-        if (refusal) return refusal;
-        throw new ClaudeUndispatchedError(reason);
-      }
     }
     return this.#serializeSession(id, run);
   }
@@ -1024,7 +1025,10 @@ export class ClaudeManagedReadOwner {
       );
 
     let record = this.#load(id);
-    const grantAtAdmission = this.#scheduleGeneration(undefined, value.deviceId);
+    const currentGrant = this.#scheduleGeneration(undefined, value.deviceId);
+    const grantAtAdmission = this.#sendGrants.get(value) ?? currentGrant;
+    if (currentGrant !== grantAtAdmission)
+      throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.authorizationChanged);
     const personalSend = operation === "send" && !value.schedulePermitId && !quit;
     const person = personalSend && !isClaudeWorkerControl(value);
     const semanticSend = person && record && !record.released && value.sendAdmission === undefined;
@@ -1062,14 +1066,7 @@ export class ClaudeManagedReadOwner {
 
     if (operation === "send" && live.activity === "compacting")
       return compactingClaudeSend(id, requestId, this.bootId);
-    if (semanticSend)
-      live = await this.#sendHistory.admit(
-        id,
-        value,
-        live,
-        () => this.#live(id, true),
-        this.#sendClaims,
-      );
+    if (semanticSend) this.#sendHistory.assertReady(id, value, live, this.#sendClaims);
     else assertClaudeControlRevision(value, live, scheduled);
     if (!terminalAdoption && !existingRunner?.hasWorker && this.automaticReconciliationNeeded(id)) {
       await this.#requestLocked(operation, () => undefined, id);

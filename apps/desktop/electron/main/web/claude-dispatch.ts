@@ -60,6 +60,38 @@ export function carryClaudeSendAdmission(
     params.sendAdmission = snapshot.sendAdmission;
 }
 
+// The same reservation set is shared by local and remote routes. Only a stop
+// for this session may bypass an admitted semantic send's host reservation.
+const waitingClaudeSends = new WeakMap<Set<string>, Map<string, symbol>>();
+
+export function stopDuringClaudeSend(active: Set<string>, operation: string, sessionId?: string) {
+  return (
+    operation === "stop" && !!sessionId && waitingClaudeSends.get(active)?.has(sessionId) === true
+  );
+}
+
+export function trackWaitingClaudeSend(
+  active: Set<string>,
+  params: Record<string, unknown>,
+  release?: () => void,
+): () => void {
+  if (
+    params.operation !== "send" ||
+    typeof params.sessionId !== "string" ||
+    typeof params.sendClaimSequence !== "number"
+  )
+    return release ?? (() => undefined);
+  const sessionId = params.sessionId;
+  const waiting = waitingClaudeSends.get(active) ?? new Map<string, symbol>();
+  const marker = Symbol();
+  waiting.set(sessionId, marker);
+  waitingClaudeSends.set(active, waiting);
+  return () => {
+    if (waiting.get(sessionId) === marker) waiting.delete(sessionId);
+    release?.();
+  };
+}
+
 export function requestSessionWithTerminalDisplay(
   invoke: (params: HostSessionRequest) => Promise<unknown>,
   terminalDisplay: unknown,

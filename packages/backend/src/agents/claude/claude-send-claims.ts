@@ -8,6 +8,11 @@ import { ClaudeUndispatchedError } from "./claude-runner-errors";
 
 type Claim = { sequence: number; requestId: string; deviceId: string; personal: boolean };
 type ClaimTimeline = { sequence: number; claims: Claim[] };
+type SendWait = {
+  pending?: Promise<void>;
+  reconciling?: boolean;
+  observe?: () => Record<string, unknown> | undefined;
+};
 
 /** Process-local admission cursors expire with the authenticated runtime boot. */
 export class ClaudeSendClaims {
@@ -44,8 +49,17 @@ export class ClaudeSendClaims {
     bootId: string,
     input: Record<string, unknown>,
     history: ClaudeSendHistory,
-    priorWork?: Promise<void>,
+    wait: SendWait = {},
   ) {
+    if (input.runtimeBootId !== bootId) return;
+    const changed = this.changed(sessionId, input);
+    const observed = wait.observe?.();
+    if (
+      !changed &&
+      !wait.reconciling &&
+      !(observed && history.settling(sessionId, observed, String(input.deviceId)))
+    )
+      return;
     try {
       if (typeof input.requestId === "string") {
         const replay = admit(
@@ -55,9 +69,13 @@ export class ClaudeSendClaims {
         ).previous;
         if (replay) return replay;
       }
-      await history.waitForClaims(sessionId, input, this);
-      if (!(await history.waitForReconciliation(input, priorWork)))
+      if (changed) await history.waitForClaims(sessionId, input, this);
+      if (
+        (changed || wait.reconciling) &&
+        !(await history.waitForReconciliation(input, wait.pending))
+      )
         throw new ClaudeUndispatchedError("send-admission-unsettled");
+      if (wait.observe) await history.waitForTurn(sessionId, input, wait.observe);
     } catch (error) {
       if (!(error instanceof ClaudeUndispatchedError)) throw error;
       const refusal = recordClaudeControlPreflightRefusal(

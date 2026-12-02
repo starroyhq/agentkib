@@ -28,6 +28,7 @@ async function fixture(actor = "this-device", personal = true) {
   const input = {
     requestId: randomUUID(),
     deviceId: "this-device",
+    runtimeBootId: "boot",
     sendClaimSequence: claims.snapshot(id),
   };
   const original = { ...input, requestId, deviceId: actor };

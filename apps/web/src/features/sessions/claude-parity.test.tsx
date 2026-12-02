@@ -1432,139 +1432,181 @@ describe("Claude Remote parity", () => {
     },
   );
 
-  it.each(["idle", "running", "same-revision-fence", "snapshot", "timeout"] as const)(
-    "waits for a control invalidation during send admission (%s)",
-    async (status) => {
-      let releaseSettings!: (value: "accepted") => void;
-      const host = createHost({
-        holdSettings: new Promise((resolve) => {
-          releaseSettings = resolve;
-        }),
-      });
-      await openSession();
-      const stream = [...ClaudeConnection.instances].reverse().find((item) => !item.closed)!;
-      stream.snapshot(host.state.live);
+  it.each([
+    "idle",
+    "running",
+    "same-revision-fence",
+    "snapshot",
+    "timeout",
+    "replaced",
+    "left",
+  ] as const)("waits for a control invalidation during send admission (%s)", async (status) => {
+    let releaseSettings!: (value: "accepted") => void;
+    const host = createHost({
+      holdSettings: new Promise((resolve) => {
+        releaseSettings = resolve;
+      }),
+    });
+    await openSession();
+    const stream = [...ClaudeConnection.instances].reverse().find((item) => !item.closed)!;
+    stream.snapshot(host.state.live);
 
-      let started!: () => void;
-      const reading = new Promise<void>((resolve) => {
-        started = resolve;
-      });
-      let releaseLive!: (value: Response) => void;
-      const pending = new Promise<Response>((resolve) => {
-        releaseLive = resolve;
-      });
-      const fetcher = host.fetcher.getMockImplementation()!;
-      let liveReads = 0;
-      host.fetcher.mockImplementation(async (input, init) => {
-        if (String(input).includes("/live?") && liveReads++ === 0) {
-          started();
-          return pending;
-        }
-        return fetcher(input, init);
-      });
-      fireEvent.change(screen.getByRole("textbox", { name: "发送消息" }), {
-        target: { value: "Send after settings and a control change" },
-      });
-      await chooseModel("Second Claude");
-      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-      const deadline = status === "timeout" ? captureSendDeadline() : undefined;
-      await act(async () => fireEvent.click(screen.getByRole("button", { name: "发送" })));
-      await waitFor(() => expect(host.state.mutations).toHaveLength(1));
+    let started!: () => void;
+    const reading = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let releaseLive!: (value: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      releaseLive = resolve;
+    });
+    const fetcher = host.fetcher.getMockImplementation()!;
+    let liveReads = 0;
+    host.fetcher.mockImplementation(async (input, init) => {
+      if (String(input).includes("/live?") && liveReads++ === 0) {
+        started();
+        return pending;
+      }
+      return fetcher(input, init);
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "发送消息" }), {
+      target: { value: "Send after settings and a control change" },
+    });
+    await chooseModel("Second Claude");
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    const deadline = status === "timeout" ? captureSendDeadline() : undefined;
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "发送" })));
+    await waitFor(() => expect(host.state.mutations).toHaveLength(1));
 
-      await act(async () => {
-        releaseSettings("accepted");
-        await reading;
+    await act(async () => {
+      releaseSettings("accepted");
+      await reading;
+    });
+    let reconciling!: () => void;
+    const reconciliationStarted = new Promise<void>((resolve) => {
+      reconciling = resolve;
+    });
+    let finishReconciliation!: (value: Response) => void;
+    const reconciliation = new Promise<Response>((resolve) => {
+      finishReconciliation = resolve;
+    });
+    host.fetcher.mockImplementation(async (input, init) => {
+      if (String(input).includes("/live?")) {
+        reconciling();
+        return reconciliation;
+      }
+      return fetcher(input, init);
+    });
+    await act(async () => {
+      stream.emit("control-changed", { sessionId: "session" });
+      await reconciliationStarted;
+      releaseLive(Response.json(host.state.live));
+    });
+    expect(host.state.mutations).toHaveLength(1);
+    if (status === "running")
+      host.state.live = { ...host.state.live, revision: 3, status, turnId: "another-turn" };
+    if (status === "same-revision-fence")
+      host.state.live = { ...host.state.live, sendEnabled: false };
+    if (status === "timeout") {
+      await act(async () => deadline?.expire());
+      expect(await screen.findByText("未发送")).toBeVisible();
+      expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
+      expect(screen.getByRole("textbox", { name: "发送消息" })).toHaveValue(
+        "Send after settings and a control change",
+      );
+      const retries: AbortController[] = [];
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      vi.spyOn(AbortSignal, "timeout").mockImplementation((milliseconds) => {
+        if (milliseconds !== 4000) return timeout(milliseconds);
+        const deadline = new AbortController();
+        retries.push(deadline);
+        return deadline.signal;
       });
-      let reconciling!: () => void;
-      const reconciliationStarted = new Promise<void>((resolve) => {
-        reconciling = resolve;
+      const readsBefore = host.fetcher.mock.calls.filter(([url]) =>
+        String(url).includes("/live?"),
+      ).length;
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "重试" })));
+      await waitFor(() =>
+        expect(
+          host.fetcher.mock.calls.filter(([url]) => String(url).includes("/live?")).length,
+        ).toBeGreaterThan(readsBefore),
+      );
+      expect(retries).toHaveLength(1);
+      await act(async () => retries[0]!.abort());
+      expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
+      expect(screen.getByRole("textbox", { name: "发送消息" })).toHaveValue(
+        "Send after settings and a control change",
+      );
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "重试" })));
+      expect(retries).toHaveLength(2);
+      await act(async () => retries[1]!.abort());
+      expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
+      await act(async () => finishReconciliation(Response.json(host.state.live)));
+      expect(host.state.mutations).toHaveLength(1);
+      return;
+    }
+    if (status === "replaced") {
+      let finishReplacement!: (value: Response) => void;
+      const replacement = new Promise<Response>((resolve) => {
+        finishReplacement = resolve;
       });
-      let finishReconciliation!: (value: Response) => void;
-      const reconciliation = new Promise<Response>((resolve) => {
-        finishReconciliation = resolve;
-      });
-      host.fetcher.mockImplementation(async (input, init) => {
-        if (String(input).includes("/live?")) {
-          reconciling();
-          return reconciliation;
-        }
-        return fetcher(input, init);
-      });
+      host.fetcher.mockImplementationOnce(() => replacement);
       await act(async () => {
         stream.emit("control-changed", { sessionId: "session" });
-        await reconciliationStarted;
-        releaseLive(Response.json(host.state.live));
+        finishReconciliation(Response.json(host.state.live));
       });
       expect(host.state.mutations).toHaveLength(1);
-      if (status === "running")
-        host.state.live = { ...host.state.live, revision: 3, status, turnId: "another-turn" };
-      if (status === "same-revision-fence")
-        host.state.live = { ...host.state.live, sendEnabled: false };
-      if (status === "timeout") {
-        await act(async () => deadline?.expire());
-        expect(await screen.findByText("未发送")).toBeVisible();
-        expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
-        expect(screen.getByRole("textbox", { name: "发送消息" })).toHaveValue(
-          "Send after settings and a control change",
-        );
-        const retries: AbortController[] = [];
-        const timeout = AbortSignal.timeout.bind(AbortSignal);
-        vi.spyOn(AbortSignal, "timeout").mockImplementation((milliseconds) => {
-          if (milliseconds !== 4000) return timeout(milliseconds);
-          const deadline = new AbortController();
-          retries.push(deadline);
-          return deadline.signal;
-        });
-        const readsBefore = host.fetcher.mock.calls.filter(([url]) =>
-          String(url).includes("/live?"),
-        ).length;
-        await act(async () => fireEvent.click(screen.getByRole("button", { name: "重试" })));
-        await waitFor(() =>
-          expect(
-            host.fetcher.mock.calls.filter(([url]) => String(url).includes("/live?")).length,
-          ).toBeGreaterThan(readsBefore),
-        );
-        expect(retries).toHaveLength(1);
-        await act(async () => retries[0]!.abort());
-        expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
-        expect(screen.getByRole("textbox", { name: "发送消息" })).toHaveValue(
-          "Send after settings and a control change",
-        );
-        await act(async () => fireEvent.click(screen.getByRole("button", { name: "重试" })));
-        expect(retries).toHaveLength(2);
-        await act(async () => retries[1]!.abort());
-        expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
-        await act(async () => finishReconciliation(Response.json(host.state.live)));
-        expect(host.state.mutations).toHaveLength(1);
-        return;
-      }
+      host.fetcher.mockImplementation(fetcher);
+      await act(async () => finishReplacement(Response.json(host.state.live)));
+      await waitFor(() => expect(host.state.mutations).toHaveLength(2));
+      expect(host.state.mutations[1]).toMatchObject({
+        path: "send",
+        sessionId: "session",
+        expectedRevision: 2,
+        text: "Send after settings and a control change",
+      });
+      return;
+    }
+    if (status === "left") {
+      host.fetcher.mockImplementation(fetcher);
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "返回会话" })));
+      await waitFor(() => expect(host.state.mutations).toHaveLength(2));
+      expect(host.state.mutations[1]).toMatchObject({
+        path: "send",
+        sessionId: "session",
+        expectedRevision: 2,
+        text: "Send after settings and a control change",
+      });
+      expect(screen.queryByRole("textbox", { name: "发送消息" })).toBeNull();
+      await act(async () => finishReconciliation(Response.json(host.state.live)));
+      expect(host.state.mutations).toHaveLength(2);
+      return;
+    }
+    if (status === "snapshot") {
+      host.state.live = { ...host.state.live, revision: 3 };
+      // A new authoritative snapshot settles the fence even if the older HTTP read is lost.
+      await act(async () => stream.snapshot(host.state.live));
+    } else {
+      await act(async () => finishReconciliation(Response.json(host.state.live)));
+    }
+    if (status === "running" || status === "same-revision-fence") {
+      expect(await screen.findByText("未发送")).toBeVisible();
+      expect(host.state.mutations).toHaveLength(1);
+      expect(screen.getByRole("textbox", { name: "发送消息" })).toHaveValue(
+        "Send after settings and a control change",
+      );
+    } else {
+      await waitFor(() => expect(host.state.mutations).toHaveLength(2));
+      expect(host.state.mutations[1]).toMatchObject({
+        path: "send",
+        expectedRevision: status === "snapshot" ? 3 : 2,
+        text: "Send after settings and a control change",
+      });
       if (status === "snapshot") {
-        host.state.live = { ...host.state.live, revision: 3 };
-        // A new authoritative snapshot settles the fence even if the older HTTP read is lost.
-        await act(async () => stream.snapshot(host.state.live));
-      } else {
         await act(async () => finishReconciliation(Response.json(host.state.live)));
+        expect(host.state.mutations).toHaveLength(2);
       }
-      if (status === "running" || status === "same-revision-fence") {
-        expect(await screen.findByText("未发送")).toBeVisible();
-        expect(host.state.mutations).toHaveLength(1);
-        expect(screen.getByRole("textbox", { name: "发送消息" })).toHaveValue(
-          "Send after settings and a control change",
-        );
-      } else {
-        await waitFor(() => expect(host.state.mutations).toHaveLength(2));
-        expect(host.state.mutations[1]).toMatchObject({
-          path: "send",
-          expectedRevision: status === "snapshot" ? 3 : 2,
-          text: "Send after settings and a control change",
-        });
-        if (status === "snapshot") {
-          await act(async () => finishReconciliation(Response.json(host.state.live)));
-          expect(host.state.mutations).toHaveLength(2);
-        }
-      }
-    },
-  );
+    }
+  });
 
   it("clears submitted fields before the next settings edit", async () => {
     const host = createHost();

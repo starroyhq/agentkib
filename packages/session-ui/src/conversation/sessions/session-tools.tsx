@@ -349,16 +349,15 @@ export function SessionTools({
       </div>
     );
   };
-  const canUnarchive = sessionManagementCapabilities(current.agent).includes("unarchive");
-  const archiveAction: SessionAction | null = removesMissingHistory
-    ? !current.archived && capabilities?.features.archive?.available === true && enabled("archive")
-      ? "archive"
-      : null
-    : canUnarchive && (capabilities?.features.archive || capabilities?.features.unarchive)
-      ? current.archived
-        ? "unarchive"
-        : "archive"
-      : null;
+  const archiveAction = current.archived ? "unarchive" : "archive";
+  const showArchive =
+    sessionManagementCapabilities(
+      current.agent,
+      capabilities?.sessionId === selected ? capabilities : undefined,
+    ).includes(archiveAction) &&
+    (removesMissingHistory
+      ? enabled(archiveAction)
+      : !!(capabilities?.features.archive || capabilities?.features.unarchive));
   const reorderable = operationsQueue ? reorderableQueueItems(queue?.data, operationsQueue) : [];
   const offeredQueueAction = (action: SessionQueueAction) =>
     operationsQueue?.actions.includes(action) === true;
@@ -454,7 +453,7 @@ export function SessionTools({
             </OperationRow>
             <OperationRow className="block space-y-2">
               <div className="flex flex-wrap items-start gap-2">
-                {archiveAction &&
+                {showArchive &&
                   actionButton(
                     archiveAction,
                     archiveAction === "unarchive" ? copy.unarchive : archiveLabel,

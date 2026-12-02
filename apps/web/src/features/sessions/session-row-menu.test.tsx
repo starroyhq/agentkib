@@ -148,22 +148,6 @@ describe("a session row's menu in the browser", () => {
     );
   });
 
-  it.each([
-    ["claude-transcript-missing", false],
-    [undefined, true],
-  ])("hides list removal for current capabilities %s / %s", async (reason, available) => {
-    client.sessionCapabilities.mockResolvedValue({
-      sessionId: "session",
-      reason,
-      features: { archive: { available }, delete: { available: false } },
-    });
-    render(<SessionRowMenu session={missingHistory} />);
-    await act(async () => openMenu());
-    expect(screen.queryByRole("menuitem", { name: "Remove from list" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: copy.archive })).not.toBeInTheDocument();
-    expect(client.sessionAction).not.toHaveBeenCalled();
-  });
-
   it("keeps the session selected if the host refuses to hide it", async () => {
     const onRemovedFromList = vi.fn();
     client.sessionCapabilities.mockResolvedValue({
@@ -235,7 +219,7 @@ describe("a session row's menu in the browser", () => {
         reason,
         features: { archive: { available } },
       });
-      render(<SessionRowMenu session={summary("claude-code")} />);
+      render(<SessionRowMenu session={offered ? summary("claude-code") : missingHistory} />);
       await act(async () => openMenu());
       const name = /^(Archive|Remove from list)$/;
       if (offered)

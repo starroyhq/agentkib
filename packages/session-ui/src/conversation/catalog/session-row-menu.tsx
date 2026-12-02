@@ -530,7 +530,6 @@ export function SessionManagementRowMenu({
 
   const close = () => setDialog(null);
   const archiveAction = archived ? "unarchive" : "archive";
-  const canUnarchive = registered.includes("unarchive");
   const removesMissingHistory =
     !archived && features?.sessionReason === CLAUDE_MISSING_HISTORY_REASON;
   const archiveLabel = removesMissingHistory
@@ -541,10 +540,6 @@ export function SessionManagementRowMenu({
   const offers = (action: SessionManagementAction) => canManage && registered.includes(action);
   const unavailable = (action: SessionManagementAction) =>
     busy || !managementAllowed || features?.[action]?.available !== true;
-  const showArchive =
-    offers(archiveAction) &&
-    (canUnarchive ||
-      (removesMissingHistory && managementAllowed && features?.archive?.available === true));
   const shortcut = (key: string) => (
     <span aria-hidden="true" className="ms-auto ps-4 text-xs text-muted-foreground">
       {key.toUpperCase()}
@@ -730,10 +725,10 @@ export function SessionManagementRowMenu({
                   {sidebar.isMacOS ? rowCopy.workspace : rowCopy.workspaceOther}
                 </DropdownMenuItem>
               )}
-              {(showArchive || offers("delete")) && <DropdownMenuSeparator />}
+              {(offers(archiveAction) || offers("delete")) && <DropdownMenuSeparator />}
             </>
           )}
-          {showArchive && (
+          {offers(archiveAction) && (
             <DropdownMenuItem
               disabled={unavailable(archiveAction)}
               data-shortcut="a"
@@ -747,7 +742,7 @@ export function SessionManagementRowMenu({
           )}
           {offers("delete") && (
             <>
-              {(!sidebar || showArchive) && <DropdownMenuSeparator />}
+              {(!sidebar || offers(archiveAction)) && <DropdownMenuSeparator />}
               <DropdownMenuItem
                 disabled={unavailable("delete")}
                 variant="destructive"

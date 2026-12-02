@@ -863,13 +863,9 @@ export function useSessionController<Words extends ControllerWords>(
         }
       for (const record of readableEvidence) sessionImages.restoreSessionImages(client, record.id);
       catalogRecords.current = usable ? records : undefined;
-      const visibility = { execution: showExecutionValue.current, selectedId: selection.current };
-      const { excluded, visible } = catalogVisibility(
-        records,
-        isSessionListed,
-        visibility,
-        previous,
-      );
+      const selectedId = selection.current;
+      const visibility = { execution: showExecutionValue.current, selectedId, previous };
+      const { excluded, visible } = catalogVisibility(records, isSessionListed, visibility);
       // Update the dispatch guard before publishing React state. A callback from
       // the previous render must not reopen a record the new catalog excludes.
       excludedIds.current = excluded;

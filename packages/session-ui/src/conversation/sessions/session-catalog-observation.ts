@@ -73,8 +73,15 @@ export function catalogVisibility(
     record: ConversationSessionSummary,
     visibility: { execution: boolean },
   ) => boolean,
-  { execution, selectedId }: { execution: boolean; selectedId: string },
-  previous: readonly ConversationSessionSummary[] | undefined,
+  {
+    execution,
+    selectedId,
+    previous,
+  }: {
+    execution: boolean;
+    selectedId: string;
+    previous: readonly ConversationSessionSummary[] | undefined;
+  },
 ) {
   // Turning off the list filter keeps a known execution open. An authoritative
   // change of origin is a different event and can exclude the record.

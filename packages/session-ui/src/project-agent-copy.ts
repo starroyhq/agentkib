@@ -283,7 +283,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     pausedBadge: "一時停止中",
     reviewsTitle: "レビューループ",
     reviewStatus: { reviewing: "レビュー中", fixing: "修正中", "waiting-limit": "上限待ち" },
-    reviewParticipantBadge: "レビュー中",
+    reviewParticipantBadge: "レビューループ",
     noticeTitle: "現在の連絡",
     noticeHoursMinutes: (hours, minutes) => `残り ${hours}時間${minutes}分`,
     noticeHours: (hours) => `残り ${hours}時間`,

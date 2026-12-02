@@ -6,7 +6,7 @@
 
 - Verify the previous model when taking over or reopening a Claude Code session. When takeover evidence is missing or still being checked, the previous model remains unknown. Worker reports that arrive during **Restore defaults** are kept.
 - Keep Claude Code conversations in the default session list as terminal sessions after handback. Separate queue pauses from handback and show the first send’s status sooner after takeover.
-- Send immediately after changing the model in a managed Claude Code conversation. The selected model and reasoning effort take effect together on the next message. If the host confirms a stale-state rejection happened before dispatch, the desktop and paired Web can check the current state and retry the send once.
+- Send immediately after returning to a managed Claude Code conversation or changing its model. The selected model and reasoning effort take effect together on the next message. If the host confirms a stale-state rejection happened before dispatch, the desktop and paired Web can check the current state and retry the send once. The checks before a retry have a four-second deadline. If they time out, the original draft stays available to retry.
 - Assign an eligible Claude Code conversation as a Worker after its terminal exits. AgentKib can take over at the first task once it verifies the conversation can accept it. For a conversation with no terminal bridge binding, the first task uses the stricter verified permission mode and preserves any model and effort already selected in AgentKib.
 - Stopping the Project Agent’s turn pauses future delegation. Tasks already queued in a Worker stay queued and can still run. Pending reports are retained and delivered in order on resume. A Worker queue waiting for automatic recovery can still accept eligible tasks. A queue that needs you to resume remains paused.
 - After you remove the last item from a paused Claude Code queue, the Project Agent can queue new tasks again if nothing else is held. If a quota continuation is still waiting, the pause keeps it from starting until you choose **Resume**.
@@ -35,7 +35,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0374) before switching Cod
 
 - 接管或重新打开 Claude Code 会话时核实接管前的模型。缺少接管证据或仍在核实时，原模型保持未知。「恢复默认设置」期间收到的 Worker 汇报会保留。
 - 交还终端的 Claude Code 会话留在默认目录，并继续归为终端会话。交还与队列暂停分开显示，接管后更快看到首条发送的状态。
-- 托管 Claude Code 切换模型后可立即发送。选好的模型和推理强度在下一条消息上一起生效。宿主明确因状态版本过期而未派发时，桌面和配对网页可核对最新状态后自动重试一次。
+- 切回托管 Claude Code 会话或切换模型后可立即发送。选好的模型和推理强度在下一条消息上一起生效。宿主明确因状态版本过期而未派发时，桌面和配对网页可核对最新状态后自动重试一次。重试前的核对最多等待 4 秒，超时仍保留原稿，可以再次重试。
 - 终端退出后，可以直接指派符合条件的 Claude Code 会话。AgentKib 核实它能接任务后，在首次派工时接管。没有终端桥接绑定的会话采用核实到的较严格权限，保留在 AgentKib 选好的模型和推理强度。
 - 停止项目 Agent 当前一轮会暂停之后的委派。已排进 Worker 队列的任务仍可能启动。待发汇报保留并在恢复后按顺序送达。等待自动恢复的 Worker 队列仍可接收符合条件的任务。需要用户恢复的队列继续暂停。
 - 删除 Claude Code 暂停队列中的最后一项后，如果没有其他待办，项目 Agent 可以继续排任务。若仍有额度续跑在等，暂停会继续生效，直到你点击「恢复」。

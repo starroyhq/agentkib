@@ -1257,6 +1257,11 @@ export class WebAccessService {
     }
     if (!(await this.workspaceAllowed(session.workspaceId, device, true)))
       throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
+    const editor =
+      antigravity && work.originDeviceId !== work.deviceId ? work.originDeviceId : undefined;
+    const editorDevice = editor && this.fullAccessScheduledEditor(editor, session.sessionId);
+    const editorInScope =
+      editorDevice && (await this.workspaceAllowed(session.workspaceId, editorDevice, true));
     this.checkCredentialExpiry();
     if (!this.ownsScheduledDevice(work.deviceId)) throw new Error("scheduled-control-unavailable");
     const current = this.grant(hash, REMOTE_CAPABILITIES.device.send);
@@ -1265,7 +1270,29 @@ export class WebAccessService {
     if (work.requiresAttachments) this.grant(hash, REMOTE_CAPABILITIES.device.attachments);
     if (!this.controlsEnabled(session.sessionId, current))
       throw new Error(REMOTE_ERROR_CODES.controlUnavailable);
-    if (antigravity) return { restrictNativePolicy: !this.isFullAccess(current) };
+    if (antigravity) {
+      const editorHasFullAccess =
+        editor && editorInScope && this.fullAccessScheduledEditor(editor, session.sessionId);
+      return {
+        restrictNativePolicy: !this.isFullAccess(current) || (!!editor && !editorHasFullAccess),
+        ...(editorHasFullAccess && { nativePolicyEditorId: editor }),
+      };
+    }
+  }
+
+  private fullAccessScheduledEditor(id: string, sessionId: string) {
+    if (!this.ownsScheduledDevice(id)) return;
+    const hash = [this.localDevice.id, CLAUDE_LOCAL_OWNER].includes(id)
+      ? "desktop-local"
+      : this.credentials.find((c) => c.device.id === id)?.hash;
+    if (!hash) return;
+    try {
+      const device = this.grant(hash, REMOTE_CAPABILITIES.device.send, true);
+      this.grant(hash, REMOTE_CAPABILITIES.device.advancedControl, true);
+      if (this.isFullAccess(device) && this.controlsEnabled(sessionId, device)) return device;
+    } catch (error) {
+      if (!(error instanceof HttpError)) throw error;
+    }
   }
 
   private invalidateScheduledDevice(deviceId: string, source: ScheduleInvalidationSource) {

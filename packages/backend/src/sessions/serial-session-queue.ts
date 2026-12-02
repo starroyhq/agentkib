@@ -93,6 +93,7 @@ const scheduleRequest = z.discriminatedUnion("operation", [
     operation: z.literal("schedule-dispatch"),
     permitId: z.uuid(),
     restrictNativePolicy: z.boolean().optional(),
+    nativePolicyEditorId: z.string().refine(validClaudeDeviceId).optional(),
   }),
   z.strictObject({
     ...identifiers,
@@ -388,7 +389,10 @@ export class SerialSessionQueue {
 
   #releasePermits(scope: QueueScope, deviceId?: string): void {
     for (const [id, permit] of this.#permits)
-      if (permit.scope.key === scope.key && (!deviceId || permit.item.deviceId === deviceId))
+      if (
+        permit.scope.key === scope.key &&
+        (!deviceId || permit.item.deviceId === deviceId || permit.item.originDeviceId === deviceId)
+      )
         this.#releasePermit(id, permit);
   }
 
@@ -522,7 +526,8 @@ export class SerialSessionQueue {
         // An edit by a different device cannot inherit the queue owner's full access.
         request.restrictNativePolicy !== false ||
           (permit.item.originDeviceId !== undefined &&
-            permit.item.originDeviceId !== request.deviceId),
+            permit.item.originDeviceId !== request.deviceId &&
+            permit.item.originDeviceId !== request.nativePolicyEditorId),
       );
       result = response && typeof response === "object" ? (response as State) : {};
     } catch {

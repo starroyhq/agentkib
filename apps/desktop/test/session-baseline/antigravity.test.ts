@@ -31,11 +31,15 @@ type Frame = {
   result?: object;
 };
 
-function fakeAcp() {
+function fakeAcp(nativeMode = "default") {
   let notify: (frame: Omit<Frame, "jsonrpc">) => void;
   let promptCapabilities: Record<string, boolean> | undefined;
   const frames: Frame[] = [];
-  const config: Record<string, string> = { model: "flash", thought_level: "high", mode: "default" };
+  const config: Record<string, string> = {
+    model: "flash",
+    thought_level: "high",
+    mode: nativeMode,
+  };
   const choices: Record<string, string[]> = {
     model: ["flash", "sonnet"],
     thought_level: ["low", "high"],
@@ -406,30 +410,27 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       if (permissionMode === "plan") {
         await host.dispose();
         await backend.close();
-        acp = fakeAcp();
+        acp = fakeAcp("auto");
         backend = await openBackend(true);
         host = await startHost({ root, workspace, rpc: backend.rpc, enableClaudeScheduler: true });
         settings = await host.http(settingsPath);
         expect(settings).toMatchObject({
           status: 200,
           body: {
-            current: { permissionMode: "plan" },
-            selected: { permissionMode: "plan" },
+            current: { permissionMode: "auto" },
+            selected: { permissionMode: "auto" },
             writable: { permissionMode: allowed },
           },
         });
         expect(await host.desktop(settingsPath)).toMatchObject({
           status: 200,
           body: {
-            current: { permissionMode: "plan" },
+            current: { permissionMode: "auto" },
             writable: { permissionMode: allowed },
           },
         });
-        expect(acp.frames).toContainEqual(
-          expect.objectContaining({
-            method: "session/set_config_option",
-            params: { sessionId: nativeId, configId: "mode", value: "plan" },
-          }),
+        expect(acp.frames.some((frame) => frame.method === "session/set_config_option")).toBe(
+          false,
         );
       }
     }

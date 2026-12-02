@@ -52,6 +52,7 @@ import {
   workerReport,
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
+import { REVIEW_STALL_MS } from "../../../packages/backend/src/worker-review/model";
 
 // A lead (a Claude Code session AgentKib runs) directing lanes (Codex sessions AgentKib runs)
 // through its private tool endpoint. The Codex side is a stand-in that records what the
@@ -139,6 +140,7 @@ function service(
   sendReport: OrchestrationService["sendReport"] = () => false,
   isLeadCapable = (id: string) => id === LEAD,
   queuedReports?: OrchestrationService["queuedReports"],
+  isUpgradeInterruption?: OrchestrationService["isUpgradeInterruption"],
 ) {
   const created = new OrchestrationService(
     root,
@@ -147,6 +149,9 @@ function service(
     isLeadCapable,
     sendReport,
     queuedReports,
+    undefined,
+    undefined,
+    isUpgradeInterruption,
   );
   cleanups.push(() => created.close());
   return created;
@@ -481,6 +486,168 @@ it.each([false, true])(
     expect(calls).toHaveLength(1);
   },
 );
+
+describe("Running Worker review without a verdict", () => {
+  async function beginReview() {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const root = directory();
+    const { lanes, lives, calls } = host({ managed: async () => true });
+    const report = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const interrupted = new Set<string>();
+    const open = (bootId: string) =>
+      service(
+        lanes,
+        root,
+        bootId,
+        report,
+        undefined,
+        undefined,
+        (id, turn) => id === WORKER && interrupted.has(turn),
+      );
+    const before = open("before-upgrade");
+    await before.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    const [reviewer, author] = before.status(LEAD)!.lanes;
+    const openReview = async (service: OrchestrationService, subject: string) => {
+      const result = parse(
+        await service.call(LEAD, "worker_review", {
+          reviewer: reviewer!.name,
+          author: author!.name,
+          subject,
+          text: "Review this.",
+        }),
+      );
+      expect(result).toMatchObject({ accepted: true });
+      await service.catchUp();
+      return result.exchange as string;
+    };
+    const exchange = await openReview(before, "First review");
+    expect(calls).toHaveLength(1);
+    const turnId = randomUUID();
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    before.workerTaskStarted(WORKER, String(calls[0]!.requestId), turnId);
+    const startedAt = Date.now();
+    const read = async (service = before, id = exchange) =>
+      parse(await service.call(LEAD, "worker_review", { exchange: id }));
+    expect(await read()).toMatchObject({ status: "running" });
+    const at = (elapsed: number, service = before) => {
+      vi.setSystemTime(startedAt + elapsed);
+      return service.catchUp();
+    };
+    return {
+      before,
+      open,
+      openReview,
+      read,
+      at,
+      report,
+      calls,
+      lives,
+      interrupted,
+      turnId,
+      startedAt,
+    };
+  }
+
+  it("releases the next review 30 minutes after an unobserved upgrade interruption", async () => {
+    const f = await beginReview();
+    const next = await f.openReview(f.before, "Next review");
+    expect(f.calls).toHaveLength(1);
+    f.interrupted.add(f.turnId);
+    await f.before.laneTurnEnded(WORKER, f.turnId, "cancelled", 500, undefined, null);
+    expect(f.report).not.toHaveBeenCalled();
+    await f.before.close();
+
+    const after = f.open("after-upgrade");
+    await f.at(REVIEW_STALL_MS - 1, after);
+    expect(await f.read(after)).toMatchObject({ status: "running" });
+    expect(await f.read(after, next)).toMatchObject({ status: "pending" });
+    expect(f.calls).toHaveLength(1);
+    await f.at(REVIEW_STALL_MS, after);
+    await after.catchUp();
+    expect(await f.read(after)).toMatchObject({ outcome: "no-verdict" });
+    expect(await f.read(after, next)).toMatchObject({ status: "queued" });
+    expect(f.calls).toHaveLength(2);
+    expect(f.calls[1]?.requestId).not.toBe(f.calls[0]?.requestId);
+    expect(f.report).toHaveBeenCalledOnce();
+    expect(f.report.mock.calls[0]?.[2]).toContain("no-verdict after 1 round");
+  });
+
+  it("restarts the clock after a quota hold and reports a continuation with no verdict normally", async () => {
+    const f = await beginReview();
+    f.lives.set(WORKER, {
+      status: "idle",
+      turnId: f.turnId,
+      sendEnabled: true,
+      usageLimit: {
+        kind: "weekly",
+        resetsAt: f.startedAt + 60_000,
+        continueAt: f.startedAt + 90_000,
+      },
+    });
+    await f.before.laneTurnEnded(WORKER, f.turnId, "failed", 500, undefined, null);
+    await f.at(REVIEW_STALL_MS + 1);
+    expect(await f.read()).toMatchObject({ status: "participant-usage-limit" });
+    expect(f.calls).toHaveLength(1);
+
+    f.lives.delete(WORKER);
+    await f.before.laneTurnEnded(
+      WORKER,
+      randomUUID(),
+      "completed",
+      500,
+      undefined,
+      "Resumed reply.",
+    );
+    const resumedAt = REVIEW_STALL_MS + 2;
+    await f.at(resumedAt);
+    expect(await f.read()).toMatchObject({ status: "running" });
+    await f.at(resumedAt + 61_000);
+    expect(f.report.mock.calls.some(([, , text]) => text.includes("Resumed reply."))).toBe(true);
+    await f.at(resumedAt + REVIEW_STALL_MS - 1);
+    expect(await f.read()).toMatchObject({ status: "running" });
+    await f.at(resumedAt + REVIEW_STALL_MS);
+    await f.before.catchUp();
+    expect(await f.read()).toMatchObject({ outcome: "no-verdict" });
+    expect(
+      f.report.mock.calls.filter(([, , text]) => text.includes("no-verdict after 1 round")),
+    ).toHaveLength(1);
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it.each(["running", "waiting-approval", "waiting-input", "starting"])(
+    "does not finish a review while its Worker is %s",
+    async (status) => {
+      const f = await beginReview();
+      f.lives.set(WORKER, { status, turnId: f.turnId, sendEnabled: false });
+      await f.at(REVIEW_STALL_MS + 60_000);
+      expect(await f.read()).toMatchObject({ status: "running" });
+      expect(f.report.mock.calls.some(([, , text]) => text.includes("no-verdict"))).toBe(false);
+      expect(f.calls).toHaveLength(1);
+
+      f.lives.delete(WORKER);
+      await f.before.catchUp();
+      expect(await f.read()).toMatchObject({ outcome: "no-verdict" });
+    },
+  );
+
+  it("holds for a new lead pause reason and restarts the deadline after resuming", async () => {
+    const f = await beginReview();
+    f.before.registry.update(LEAD, (lead) => {
+      lead.paused = true;
+      lead.reason = "fixture-future-pause-reason";
+    });
+    await f.at(REVIEW_STALL_MS);
+    expect(await f.read()).toMatchObject({ status: "lead-paused" });
+    expect(f.report).not.toHaveBeenCalled();
+
+    f.before.resume(LEAD, DEVICE);
+    await f.before.catchUp();
+    expect(await f.read()).toMatchObject({ status: "running" });
+    await f.at(2 * REVIEW_STALL_MS);
+    expect(await f.read()).toMatchObject({ outcome: "no-verdict" });
+  });
+});
 
 describe("Project Agent notification projection", () => {
   it("keeps assignments and held reports visible when optional provider reads fail", async () => {
@@ -5386,14 +5553,14 @@ describe("orchestration service", () => {
     const ended = [];
     for (let index = 0; index < 4; index++) ended.push(await connect());
     // The second one is still in use; the first has been quiet longest.
-    await ended[1].listTools();
+    const tools = (await ended[1].listTools()).tools;
     for (let index = 0; index < 2; index++) {
       const next = await connect();
-      expect((await next.listTools()).tools).toHaveLength(6);
+      expect((await next.listTools()).tools).toEqual(tools);
     }
     await expect(ended[0].listTools()).rejects.toThrow();
     await expect(ended[2].listTools()).rejects.toThrow();
-    expect((await ended[1].listTools()).tools).toHaveLength(6);
+    expect((await ended[1].listTools()).tools).toEqual(tools);
   });
 
   describe("deciding for workers", () => {

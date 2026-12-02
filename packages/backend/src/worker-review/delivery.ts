@@ -16,6 +16,7 @@ export type ReviewPreflight =
   | {
       state: "ready";
       busy: boolean;
+      idle?: true;
       deviceId?: string;
       pause?: ReviewStopReason | "lead-usage-limit";
     }
@@ -130,20 +131,26 @@ export class WorkerReviewDeliveryPump {
     if (gate.state === "waiting-limit") return this.#hold(review, "participant-usage-limit");
     if (gate.state === "ready" && gate.pause !== undefined && gate.pause !== "lead-usage-limit")
       return this.#hold(review, gate.pause);
-    const resumed = this.#replaceHold(review, undefined);
-    if (!resumed) return;
-    review = resumed;
     if (gate.state === "refused") {
       if (delivery.status === "pending") this.#refuse(review, gate.reason, false);
       return;
     }
     if (gate.state !== "ready") return;
+    const resumed = this.#replaceHold(review, undefined);
+    if (!resumed) return;
+    review = resumed;
     if (
       delivery.status === "queued" &&
       !gate.busy &&
       now - (delivery.queuedAt ?? now) >= REVIEW_STALL_MS
     )
       return this.#finish(review, "not-started");
+    if (delivery.status === "running") {
+      // The start transition also stamped updatedAt before runningAt was recorded.
+      const runningAt = review.delivery.runningAt ?? review.updatedAt;
+      if (gate.idle && now - runningAt >= REVIEW_STALL_MS) this.#finish(review, "no-verdict");
+      return;
+    }
     if (delivery.status !== "pending") return;
     if (delivery.refusedAt !== undefined && now - delivery.refusedAt >= REVIEW_STALL_MS)
       return this.#finish(review, "delivery-failed", delivery.refusalReason);
@@ -241,7 +248,11 @@ export class WorkerReviewDeliveryPump {
 
   #replaceHold(review: WorkerReview, hold: WorkerReview["hold"]) {
     if (hold === review.hold) return review;
-    const next = { ...review, hold, revision: review.revision + 1 };
+    const delivery =
+      hold === undefined && review.delivery.status === "running"
+        ? { ...review.delivery, runningAt: this.#now() }
+        : review.delivery;
+    const next = { ...review, delivery, hold, revision: review.revision + 1 };
     return this.store.replace(review, next) ? next : undefined;
   }
 

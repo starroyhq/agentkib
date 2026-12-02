@@ -62,6 +62,7 @@ const view = (review: WorkerReview) => ({
 });
 
 function reviewLeadPause(lead: Lead): ReviewStopReason | undefined {
+  if (!lead.paused || lead.reason === "usage-limit") return;
   const { reason } = lead;
   if (
     reason === "user-paused" ||
@@ -69,6 +70,7 @@ function reviewLeadPause(lead: Lead): ReviewStopReason | undefined {
     reason === "auto-turn-limit"
   )
     return reason;
+  return "lead-paused";
 }
 
 type WorkerReviewAccess = {
@@ -166,14 +168,16 @@ export class WorkerReviewRuntime {
   ): Promise<ReviewPreflight> {
     const lead = this.registry.get(review.leadId);
     if (!lead || !this.validAssignment(lead, review)) return { state: "removed" };
-    const pause = lead.reason === "usage-limit" ? "lead-usage-limit" : reviewLeadPause(lead);
-    const ready = (busy: boolean): ReviewPreflight => ({
+    const pause =
+      lead.paused && lead.reason === "usage-limit" ? "lead-usage-limit" : reviewLeadPause(lead);
+    const ready = (status: string): ReviewPreflight => ({
       state: "ready",
-      busy,
+      busy: workerIsRunning(status),
+      ...(status === "idle" && { idle: true }),
       pause,
       deviceId: lead.deviceId,
     });
-    if (pause && pause !== "lead-usage-limit") return ready(false);
+    if (pause && pause !== "lead-usage-limit") return ready("paused");
     const { live, reason } = await this.options.readState(worker.sessionId);
     if (!live)
       return { state: "refused", reason: reason ?? REMOTE_ERROR_CODES.workerNotControllable };
@@ -182,7 +186,7 @@ export class WorkerReviewRuntime {
       return {
         state: limit.continueAt != null && limit.manual == null ? "waiting-limit" : "limited",
       };
-    return ready(workerIsRunning(workerStatus(live)));
+    return ready(workerStatus(live));
   }
 
   async #dispatchReview(review: WorkerReview, worker: ReviewParticipant): Promise<ReviewDispatch> {

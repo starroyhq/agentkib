@@ -153,7 +153,11 @@ export function parkProviderWork(
         }),
     );
     if (owner) assigned.add(lead.sessionId);
-    if (owner && lead.reason !== "authorization-changed") {
+    const needsPause =
+      owner &&
+      lead.reason !== "authorization-changed" &&
+      (!lead.paused || lead.reason !== "user-paused" || lead.resumeOnMessage === true);
+    if (needsPause) {
       lead.paused = true;
       lead.reason = "user-paused";
       delete lead.resumeOnMessage;
@@ -161,7 +165,7 @@ export function parkProviderWork(
     const deliveryBelongs = (report: ReportDelivery) => belongsToProvider(report, lanes, agent);
     const pending = takeHeldReports(lead);
     const parked = [...(lead.reportDeliveries ?? []), ...pending].filter(deliveryBelongs);
-    if (!owner && !parked.length) continue;
+    if (!needsPause && !parked.length) continue;
     if (parked.length) (lead.providerParkedReports ??= []).push(...parked);
     lead.reportDeliveries = (lead.reportDeliveries ?? []).filter(
       (report) => !deliveryBelongs(report),
@@ -190,7 +194,9 @@ export function parkProviderWork(
       if (!matches(id)) continue;
       const queue = JSON.parse(record) as ClaudeHostState;
       if (!queue.work.some(active)) continue;
-      if (!queue.paused || queue.reason === "usage-limit") {
+      const needsPause = !queue.paused || queue.reason === "usage-limit";
+      if (!needsPause && !queue.work.some(({ status }) => status === "claimed")) continue;
+      if (needsPause) {
         queue.paused = true;
         queue.reason = "user-paused";
       }

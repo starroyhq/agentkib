@@ -1,5 +1,65 @@
 # Changelog
 
+## 0.37.4
+
+### Claude Code and Project Agents
+
+- Verify the previous model when taking over or reopening a Claude Code session. When takeover evidence is missing or still being checked, the previous model remains unknown. Worker reports that arrive during **Restore defaults** are kept.
+- Keep Claude Code conversations in the default session list as terminal sessions after handback. Separate queue pauses from handback and show the first send’s status sooner after takeover.
+- Send immediately after returning to a managed Claude Code conversation or changing its model. The selected model and reasoning effort take effect together on the next message. If the host confirms a stale-state rejection happened before dispatch, the desktop and paired Web can check the current state and retry the send once. The checks before a retry have a four-second deadline. If they time out, the original draft stays available to retry.
+- Assign an eligible Claude Code conversation as a Worker after its terminal exits. AgentKib can take over at the first task once it verifies the conversation can accept it. For a conversation with no terminal bridge binding, the first task uses the stricter verified permission mode and preserves any model and effort already selected in AgentKib.
+- Stopping the Project Agent’s turn pauses future delegation. Tasks already queued in a Worker stay queued and can still run. Pending reports are retained and delivered in order on resume. A Worker queue waiting for automatic recovery can still accept eligible tasks. A queue that needs you to resume remains paused.
+- After you remove the last item from a paused Claude Code queue, the Project Agent can queue new tasks again if nothing else is held. If a quota continuation is still waiting, the pause keeps it from starting until you choose **Resume**.
+- When a Worker is idle and its task has no recorded ending, AgentKib checks again before reporting **Turn ended: unknown**. A result confirmed later can still reach the Project Agent.
+- Eligible managed Claude Code and Codex work can keep its scheduled quota continuation across an AgentKib restart. Sleep time no longer counts toward Worker time without progress. If a running Worker’s current reasoning effort is unavailable, AgentKib shows the effort selected for that model, when available.
+
+### Desktop, Web, and notifications
+
+- Home labels **Add workspace** and shows a retry when the workspace list fails to load. A backend startup failure shows one notice on Home. Page shortcuts follow the sidebar order using ⌘1–⌘6 on macOS and Ctrl+1–Ctrl+6 on Windows and Linux. Narrow windows keep the new-session button and settings icons available.
+- Workspace sources and conversation counts agree, and missing agent installations are no longer flagged as problems. The desktop assignment dialog and supported panels only flag tools that are known to be unavailable.
+- The conversation page shows **Delegation paused**, with a way to resume for devices that can manage delegation. After an established connection drops for about two seconds, it shows **Connection lost** until it reconnects. Retrying and signed-out states use short labels.
+- Sending clears the composer so you can keep typing. You can recover the original draft when the host confirms it was not sent, and text entered afterward is kept. The message preview stays visible until the matching message appears in the agent’s conversation history.
+- Web Home shows a read failure when the catalog cannot load and there is no saved list. Read-only conversations say **View only**. The Web pairing page fits the authorization code and buttons at phone width.
+- Opening desktop notification settings rereads the system permission. On iPhone, enabled Live Activities include running Workers under their Project Agent. After dismissal, the activity stays dismissed until that project’s work ends. If the relay is temporarily unreachable, AgentKib retries ending the previous Live Activity after reconnecting.
+- During a normal quit, AgentKib waits for pending remote access changes to be saved.
+
+### Responsiveness
+
+- Reduce background refresh work with many conversations, skills or workspaces. Read-status updates avoid repeated reads and publish actual changes. Large lists in the sidebar, workspace and search scroll more smoothly.
+
+- Browse Antigravity App and IDE conversations using local files only. A conversation with no readable body can still show its title.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0374) before switching Codex accounts or downgrading with pending Worker reports.
+
+### Claude Code 和项目 Agent
+
+- 接管或重新打开 Claude Code 会话时核实接管前的模型。缺少接管证据或仍在核实时，原模型保持未知。「恢复默认设置」期间收到的 Worker 汇报会保留。
+- 交还终端的 Claude Code 会话留在默认目录，并继续归为终端会话。交还与队列暂停分开显示，接管后更快看到首条发送的状态。
+- 切回托管 Claude Code 会话或切换模型后可立即发送。选好的模型和推理强度在下一条消息上一起生效。宿主明确因状态版本过期而未派发时，桌面和配对网页可核对最新状态后自动重试一次。重试前的核对最多等待 4 秒，超时仍保留原稿，可以再次重试。
+- 终端退出后，可以直接指派符合条件的 Claude Code 会话。AgentKib 核实它能接任务后，在首次派工时接管。没有终端桥接绑定的会话采用核实到的较严格权限，保留在 AgentKib 选好的模型和推理强度。
+- 停止项目 Agent 当前一轮会暂停之后的委派。已排进 Worker 队列的任务仍可能启动。待发汇报保留并在恢复后按顺序送达。等待自动恢复的 Worker 队列仍可接收符合条件的任务。需要用户恢复的队列继续暂停。
+- 删除 Claude Code 暂停队列中的最后一项后，如果没有其他待办，项目 Agent 可以继续排任务。若仍有额度续跑在等，暂停会继续生效，直到你点击「恢复」。
+- Worker 已空闲而任务缺少结束记录时，AgentKib 再次核对后汇报「结束，结果未知」。之后核实到的结果仍可送达项目 Agent。
+- 符合条件的托管 Claude Code 和 Codex 任务重启后仍可等额度重置再继续。睡眠时间不再计入 Worker 的无进展时长。运行中的 Worker 缺少当前推理强度读数时，显示该模型已选的强度，未选择时留空。
+
+### 桌面、Web 和通知
+
+- 首页的「添加工作区」主按钮带文字，工作区读失败时提供重试。后台启动失败时，首页只显示一处提示。页面快捷键按侧栏顺序排列，macOS 使用 ⌘1–⌘6，Windows 和 Linux 使用 Ctrl+1–Ctrl+6。窄窗口保留新建会话按钮和设置侧栏图标。
+- 工作区来源与会话数显示一致，未安装的来源不再标为问题。桌面指派对话框和支持该提示的面板只标出明确的「工具未就绪」。
+- 会话页显示「委派已暂停」，具备管理权限的设备可恢复委派。曾连接到电脑后断开约两秒会显示「连接中断」，重连后收起。重试中、未登录改用简短的状态词。
+- 发送时立即腾空输入框，可以继续输入。确认未派发时可恢复原草稿，随后输入的内容会保留。发送预览会保留到 Agent 的会话记录中出现对应消息。
+- Web 首页读不到目录且没有可用列表时显示读取失败。只读会话标为「仅可查看」。网页配对页在手机宽度下可看到授权码和操作按钮。
+- 打开桌面通知设置时重读系统授权。iPhone 开启实时活动时，运行中的 Worker 会计入所属项目 Agent。划掉后，同一组尚未结束的工作不会让它重新弹出。中继暂时连不上时，恢复连接后会重试结束旧的实时活动。
+- 正常退出 AgentKib 时，会等待正在保存的远程访问授权变更。
+
+### 性能
+
+- 大量会话、技能和工作区的后台刷新更轻。已读更新减少重复读取，只发布实际变化。侧栏、工作区和搜索结果在会话多时滚动更顺。
+
+- Antigravity App 和 IDE 的会话浏览只读本地文件。没有可读正文时仍可显示标题。
+
+切换 Codex 账号或带着待发 Worker 汇报降级前，请查看[升级指南](docs/UPGRADING.md#更新至-0374)。
+
 ## 0.37.3
 
 ### Conversations, Workers, and recovery

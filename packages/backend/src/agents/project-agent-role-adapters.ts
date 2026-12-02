@@ -17,6 +17,8 @@ import type { ClaudeSessionProvider } from "./claude/session-provider";
 import type { DevinSessionProvider } from "./devin/session-provider";
 import type { DshBridge } from "./dsh/dsh-bridge";
 
+export type ProviderRolePurpose = "assign" | "dispatch";
+
 export interface ProviderRoleFacts {
   executionSide: ProjectAgentExecutionSide;
   reason?: ProjectAgentRoleReason;
@@ -65,6 +67,7 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
     id: string,
     role: "lead" | "worker",
     live?: Record<string, unknown> | null,
+    purpose: ProviderRolePurpose = "assign",
   ): Promise<ProviderRoleFacts> => {
     const lead = role === "lead";
     const agent = sources.session(id)?.agent;
@@ -157,7 +160,7 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
       }
       case "devin": {
         const reason = await sources.web((owner) =>
-          (owner.devinSessionProvider() as DevinSessionProvider).projectAgentRefusal(id),
+          (owner.devinSessionProvider() as DevinSessionProvider).projectAgentRefusal(id, purpose),
         );
         return {
           executionSide: reason === codes.sessionOpenElsewhere ? "external" : "agentkib",

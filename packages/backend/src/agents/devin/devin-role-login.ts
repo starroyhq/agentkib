@@ -16,19 +16,21 @@ export function devinChildEnvironment(environment: NodeJS.ProcessEnv): NodeJS.Pr
 
 async function acpArguments(binding: Binding, environment: NodeJS.ProcessEnv) {
   const version = await probeDevinLaunch(binding.ticket(), ["--version"], environment);
-  const match =
-    version.ok && /^devin\s+(3000)\.(\d+)\.\d+(?: \([a-f\d]+\))?\s*$/i.exec(version.output.trim());
-  if (!match) return { reason: codes.devinAuthProbeFailed } as const;
+  const firstLine = version.stdout.split(/\r?\n/, 1)[0]?.trim() ?? "";
+  const match = version.ok && /^devin\s+v?(\d+)\.(\d+)\.\d+(?: \([a-f\d]+\))?$/i.exec(firstLine);
+  if (!match) return { reason: codes.devinCliUnavailable } as const;
+  const major = Number(match[1]);
   const minor = Number(match[2]);
-  if (minor < 14) return { reason: codes.devinCliUpdateRequired } as const;
+  if (major < 3000 || (major === 3000 && minor < 14))
+    return { reason: codes.devinCliUpdateRequired } as const;
   // Legacy builds before the shared ACP daemon accepted plain `devin acp`.
-  if (minor < 16) return { args: ["acp"] };
+  if (major === 3000 && minor < 16) return { args: ["acp"] };
   // Recent builds may attach to a shared daemon by default. Keep each owned runner in its
   // own process so stopping, lock ownership and native write receipts still refer to it.
   const help = await probeDevinLaunch(binding.ticket(), ["acp", "--help"], environment);
   return help.ok && help.output.includes("--process-model") && help.output.includes("in-process")
     ? { args: ["acp", "--process-model", "in-process"] }
-    : ({ reason: codes.devinAuthProbeFailed } as const);
+    : ({ reason: codes.devinCliUnavailable } as const);
 }
 
 async function loginRefusal(binding: Binding, environment: NodeJS.ProcessEnv) {
@@ -58,9 +60,12 @@ export class DevinRoleLogin {
       if (this.#build?.key !== key)
         this.#build = { key, answer: acpArguments(binding, environment) };
       const build = this.#build;
-      const version = await build.answer;
+      const version = await build.answer.catch((error: unknown) => {
+        if (this.#build === build) this.#build = undefined;
+        throw error;
+      });
       if (!version.args) {
-        if (version.reason === codes.devinAuthProbeFailed && this.#build === build)
+        if (version.reason === codes.devinCliUnavailable && this.#build === build)
           this.#build = undefined;
         return { reason: version.reason };
       }

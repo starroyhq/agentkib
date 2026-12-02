@@ -5,6 +5,11 @@ import {
   type WorkerRoleInput,
 } from "@agentkib/runtime-protocol";
 import type { Lane, Lead } from "./orchestration-registry";
+import {
+  MAX_WORKER_NOTICE_PREFIX,
+  workerNoticePrefix,
+  type WorkerNotice,
+} from "./orchestration/worker-notice";
 
 const { input } = REMOTE_WORKER_ROLE_CONTRACT;
 
@@ -64,8 +69,23 @@ export function applyWorkerRole(
   return lane.role ?? null;
 }
 
-export function workerTaskWithRole(body: string, role: WorkerRole | undefined): string {
-  return role
-    ? `Worker role: ${JSON.stringify(role.label)}\n${role.description}\n\nTask from your Project Agent:\n${body}`
-    : body;
+const ROLE_HEADER = "Worker role: ";
+const TASK_HEADER = "Task from your Project Agent:\n";
+
+// Role labels are JSON-quoted; a quote or backslash can double a label character.
+export const MAX_WORKER_TASK_CONTEXT_LENGTH =
+  MAX_WORKER_NOTICE_PREFIX +
+  input.properties.label.maxLength * 2 +
+  input.properties.description.maxLength +
+  `${ROLE_HEADER}""\n\n\n${TASK_HEADER}`.length;
+
+export function workerTaskWithRole(
+  body: string,
+  role: WorkerRole | undefined,
+  notice?: WorkerNotice,
+): string {
+  const prefix = workerNoticePrefix(notice);
+  if (role)
+    return `${prefix}${ROLE_HEADER}${JSON.stringify(role.label)}\n${role.description}\n\n${TASK_HEADER}${body}`;
+  return prefix ? prefix + TASK_HEADER + body : body;
 }

@@ -595,6 +595,156 @@ describe("Worker roles", () => {
   });
 });
 
+describe("Project Agent worker notice", () => {
+  const notice = { text: "Use targeted tests only.", expiresAt: Date.UTC(2026, 11, 2, 19) };
+  const worker = { worker: "worker-1" };
+
+  function clock(now = notice.expiresAt - 60_000) {
+    const time = vi.spyOn(Date, "now").mockReturnValue(now);
+    cleanups.push(() => {
+      time.mockRestore();
+    });
+    return time;
+  }
+
+  it("keeps one notice per lead across restart, expires it at the deadline and removes it with the lead", async () => {
+    const time = clock();
+    const { lanes, calls } = host();
+    const root = directory();
+    const sendReport = vi.fn(() => true);
+    const before = service(lanes, root, "notice-before", sendReport);
+    await assignWorker(before);
+    expect(parse(await before.call(LEAD, "worker_notice", notice))).toEqual({
+      accepted: true,
+      notice,
+    });
+    const latest = { ...notice, text: "Run only the relevant suite." };
+    expect(parse(await before.call(LEAD, "worker_notice", latest))).toMatchObject({
+      notice: latest,
+    });
+    await before.close();
+
+    const after = service(lanes, root, "notice-after", sendReport);
+    const list = () => after.call(LEAD, "worker_list", {}).then(parse);
+    expect(await list()).toMatchObject({ notice: latest });
+    time.mockReturnValue(notice.expiresAt);
+    expect(await list()).not.toHaveProperty("notice");
+    expect(parse(await after.call(LEAD, "worker_notice", { text: null }))).toEqual({
+      accepted: true,
+      notice: null,
+    });
+    expect(after.registry.get(LEAD)).not.toHaveProperty("notice");
+    await after.call(LEAD, "worker_notice", { ...notice, expiresAt: Date.now() + 1 });
+    expect(await after.release(LEAD)).toBe(true);
+    await assignWorker(after);
+    expect(await list()).not.toHaveProperty("notice");
+    expect(calls).toEqual([]);
+    expect(sendReport).not.toHaveBeenCalled();
+  });
+
+  it("adds only the current notice to real send, queue and steer inputs within the native budget", async () => {
+    const time = clock();
+    const { lanes, calls, lives } = host();
+    const orchestration = service(lanes);
+    await assignWorker(orchestration);
+    await orchestration.call(LEAD, "worker_notice", notice);
+    expect(calls).toEqual([]);
+    const send = (text: string, mode?: "steer") =>
+      orchestration
+        .call(LEAD, "worker_send", { ...worker, text, ...(mode && { mode }) })
+        .then(parse);
+    const prefix = `Project Agent notice:\n${notice.text}\n\nTask from your Project Agent:\n`;
+    const max = 16_000 - prefix.length;
+    expect(await send("x".repeat(max + 1))).toMatchObject({
+      reason: "invalid-text",
+      maxLength: max,
+      controlOutcome: "not-dispatched",
+    });
+    expect(await send("x".repeat(max))).toMatchObject({ accepted: true });
+
+    lives.set(WORKER, { status: "running", revision: 4, runtimeBootId: "boot", turnId: "t1" });
+    orchestration.setWorkerRole(LEAD, WORKER, { label: "Review", description: "Check the diff." });
+    await send("Next");
+    await send("Add details", "steer");
+    time.mockReturnValue(notice.expiresAt);
+    await send("Keep going", "steer");
+    expect(calls).toMatchObject([
+      { operation: "send", text: prefix + "x".repeat(max) },
+      {
+        operation: "queue-add",
+        text: `Project Agent notice:\n${notice.text}\n\nWorker role: "Review"\nCheck the diff.\n\nTask from your Project Agent:\nNext`,
+      },
+      {
+        operation: "steer",
+        text: `Project Agent notice:\n${notice.text}\n\nWorker role: "Review"\nCheck the diff.\n\nTask from your Project Agent:\nAdd details`,
+      },
+      {
+        operation: "steer",
+        text: 'Worker role: "Review"\nCheck the diff.\n\nTask from your Project Agent:\nKeep going',
+      },
+    ]);
+  });
+
+  it("checks announcement limits and lead authorization before changing the record", async () => {
+    clock();
+    const { lanes, calls } = host();
+    const orchestration = service(lanes);
+    await assignWorker(orchestration);
+    for (const input of [
+      {},
+      { text: "" },
+      { ...notice, text: "x".repeat(301) },
+      { ...notice, expiresAt: Date.now() },
+      { ...notice, expiresAt: Date.now() + 86_400_001 },
+      { ...notice, expiresAt: "tomorrow" },
+      { ...notice, worker: "worker-1" },
+      { text: null, expiresAt: notice.expiresAt },
+    ])
+      expect(parse(await orchestration.call(LEAD, "worker_notice", input))).toMatchObject({
+        reason: codes.invalidInput,
+        controlOutcome: "not-dispatched",
+      });
+    expect(parse(await orchestration.call(WORKER, "worker_notice", notice))).toMatchObject({
+      reason: "not-a-project-agent",
+      controlOutcome: "not-dispatched",
+    });
+    const maximum = { text: "x".repeat(300), expiresAt: Date.now() + 86_400_000 };
+    expect(parse(await orchestration.call(LEAD, "worker_notice", maximum))).toEqual({
+      accepted: true,
+      notice: maximum,
+    });
+    orchestration.pause(LEAD, "authorization-changed");
+    expect(parse(await orchestration.call(LEAD, "worker_notice", { text: null }))).toMatchObject({
+      reason: "delegation-paused",
+      controlOutcome: "not-dispatched",
+    });
+    expect(parse(await orchestration.call(LEAD, "worker_list", {}))).not.toHaveProperty("notice");
+    expect(orchestration.registry.get(LEAD)?.notice).toEqual(maximum);
+    expect(calls).toEqual([]);
+  });
+
+  it("offers the host tool to a managed lead without changing the terminal plugin offer", async () => {
+    const { lanes } = host();
+    const orchestration = service(lanes);
+    await assignWorker(orchestration);
+    expect(orchestration.leadToolSpecs(LEAD)?.map(({ name }) => name)).not.toContain(
+      "worker_notice",
+    );
+
+    const endpoint = (await orchestration.leadEndpoint(LEAD))!;
+    const client = new Client({ name: "notice-client", version: "1.0.0" });
+    cleanups.push(() => client.close());
+    await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url)));
+    const tool = (await client.listTools()).tools.find(
+      ({ name }: { name: string }) => name === "worker_notice",
+    );
+    expect(tool?.annotations?.readOnlyHint).toBe(false);
+    const result = await client.callTool({ name: "worker_notice", arguments: { text: null } });
+    expect(result.isError).toBeFalsy();
+    expect(JSON.parse(result.content[0].text)).toEqual({ accepted: true, notice: null });
+  });
+});
+
 describe("Project Agent worker settings", () => {
   const worker = { worker: "worker-1" };
   const fast = { id: "priority", name: "Fast from the provider" };
@@ -4724,6 +4874,7 @@ describe("orchestration service", () => {
       "worker_read",
       "worker_stop",
       "worker_restart",
+      "worker_notice",
     ]);
     expect(await orchestration.leadEndpoint(LEAD)).toMatchObject({
       url,
@@ -4778,11 +4929,11 @@ describe("orchestration service", () => {
     await ended[1].listTools();
     for (let index = 0; index < 2; index++) {
       const next = await connect();
-      expect((await next.listTools()).tools).toHaveLength(6);
+      expect((await next.listTools()).tools).toHaveLength(7);
     }
     await expect(ended[0].listTools()).rejects.toThrow();
     await expect(ended[2].listTools()).rejects.toThrow();
-    expect((await ended[1].listTools()).tools).toHaveLength(6);
+    expect((await ended[1].listTools()).tools).toHaveLength(7);
   });
 
   describe("deciding for workers", () => {

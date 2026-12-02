@@ -270,6 +270,165 @@ it.each([false, true])(
   },
 );
 
+it("accepts the waiting worker's review verdict from a later native turn without a receipt", async () => {
+  const { lanes, calls } = host({ managed: async () => true });
+  const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+  cleanups.push(() => {
+    trace.mockRestore();
+  });
+  const delivered = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+  const orchestration = service(lanes, directory(), "boot-1", delivered);
+  const author = "codex-branch";
+  await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, author] });
+  const [reviewer, writer] = orchestration.status(LEAD)!.lanes;
+  const tool = async (name: string, input: Record<string, unknown>) =>
+    parse(await orchestration.call(LEAD, name, input));
+  const { exchange } = await tool("worker_review", {
+    reviewer: reviewer!.name,
+    author: writer!.name,
+    subject: "Review private work",
+    text: "Review this.",
+  });
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(1);
+  const finish = (id: string, round: number, result: string) =>
+    orchestration.laneTurnEnded(
+      id,
+      randomUUID(),
+      "completed",
+      500,
+      undefined,
+      `Private worker text\n\n\`\`\`agentkib\n${JSON.stringify({ exchange, round, result, count: 1, head: "native-head" })}\n\`\`\``,
+    );
+  await finish(author, 1, "approve");
+  await orchestration.catchUp();
+  expect((await tool("worker_review", { exchange })).waitingFor).toEqual(reviewer!.name);
+  expect(calls).toHaveLength(1);
+
+  // A continuation from the waiting reviewer has neither the original request nor its native ID.
+  await finish(WORKER, 1, "changes");
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(2);
+  expect(calls[1]).toMatchObject({ sessionId: author });
+  await finish(WORKER, 1, "changes");
+  await orchestration.catchUp();
+  expect((await tool("worker_review", { exchange })).waitingFor).toEqual(writer!.name);
+  expect(trace).toHaveBeenCalledWith({ kind: "worker-review", observation: "duplicate", count: 1 });
+
+  await finish(author, 1, "fixed");
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(3);
+  await finish(WORKER, 1, "approve");
+  await orchestration.catchUp();
+  expect((await tool("worker_review", { exchange })).round).toBe(2);
+  expect(trace).toHaveBeenCalledWith({ kind: "worker-review", observation: "late", count: 1 });
+  await finish(WORKER, 2, "approve");
+  await orchestration.catchUp();
+  expect((await tool("worker_review", { exchange })).outcome).toBe("approved");
+  expect(trace).toHaveBeenCalledWith({ kind: "worker-review", observation: "finished", count: 1 });
+  expect(
+    delivered.mock.calls.filter(([, , text]) => text.includes("approved after 2 rounds")),
+  ).toHaveLength(1);
+});
+
+it("uses the missing terminal task scan to close a bound review and report once", async () => {
+  const { lanes, lives, calls } = host({ managed: async () => true, endedTurns: async () => [] });
+  const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+  const orchestration = service(lanes, directory(), "boot-1", send);
+  await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  const [reviewer, author] = orchestration.status(LEAD)!.lanes;
+  const tool = async (name: string, input: Record<string, unknown>) =>
+    parse(await orchestration.call(LEAD, name, input));
+  const { exchange } = await tool("worker_review", {
+    reviewer: reviewer!.name,
+    author: author!.name,
+    subject: "Missing terminal",
+    text: "Review this.",
+  });
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(1);
+  orchestration.workerTaskStarted(WORKER, String(calls[0]!.requestId), randomUUID());
+  lives.set(WORKER, {
+    status: "idle",
+    runtimeBootId: "boot",
+    executionMode: "codex-managed",
+    turnId: null,
+  });
+  vi.useFakeTimers({ toFake: ["Date"] });
+  cleanups.push(() => vi.useRealTimers());
+  const now = Date.now();
+  await orchestration.catchUp();
+  expect(send).not.toHaveBeenCalled();
+  vi.setSystemTime(now + 16_000);
+  await orchestration.catchUp();
+  expect((await tool("worker_review", { exchange })).outcome).toBe("turn-failed");
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0]?.[2]).toContain(`Review ${exchange}: turn-failed`);
+  vi.setSystemTime(now + 32_000);
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(1);
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it.each([false, true])(
+  "settles the actual quota-ending review turn (auto-continue: %s)",
+  async (automatic) => {
+    const { lanes, lives, calls } = host({ managed: async () => true });
+    const delivered = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const orchestration = service(lanes, directory(), "boot-1", delivered);
+    await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    const [reviewer, author] = orchestration.status(LEAD)!.lanes;
+    const tool = async (name: string, input: Record<string, unknown>) =>
+      parse(await orchestration.call(LEAD, name, input));
+    const { exchange } = await tool("worker_review", {
+      reviewer: reviewer!.name,
+      author: author!.name,
+      subject: "Review under quota",
+      text: "Review this.",
+    });
+    await orchestration.catchUp();
+    expect(calls).toHaveLength(1);
+    const turnId = randomUUID();
+    orchestration.workerTaskStarted(WORKER, String(calls[0]!.requestId), turnId);
+    const now = Date.now();
+    lives.set(WORKER, {
+      status: "idle",
+      turnId,
+      sendEnabled: true,
+      usageLimit: {
+        kind: "weekly",
+        resetsAt: now + 60_000,
+        continueAt: automatic ? now + 90_000 : null,
+        manual: automatic ? null : "off",
+      },
+    });
+    await orchestration.laneTurnEnded(WORKER, turnId, "failed", 500, undefined, null);
+    await orchestration.catchUp();
+    expect(delivered).toHaveBeenCalledOnce();
+    expect(delivered.mock.calls[0]?.[2]).toContain("usage limit (weekly)");
+    if (!automatic) {
+      expect(delivered.mock.calls[0]?.[2]).toContain(`Review ${exchange}: participant-limited`);
+      expect((await tool("worker_review", { exchange })).outcome).toBe("participant-limited");
+      return;
+    }
+    expect((await tool("worker_review", { exchange })).status).toBe("participant-usage-limit");
+    expect(calls).toHaveLength(1);
+    lives.delete(WORKER);
+    await orchestration.laneTurnEnded(
+      WORKER,
+      randomUUID(),
+      "completed",
+      500,
+      undefined,
+      `Done\n\n\`\`\`agentkib\n${JSON.stringify({ exchange, round: 1, result: "approve" })}\n\`\`\``,
+    );
+    await orchestration.catchUp();
+    expect((await tool("worker_review", { exchange })).outcome).toBe("approved");
+    expect(delivered).toHaveBeenCalledTimes(2);
+    expect(calls).toHaveLength(1);
+  },
+);
+
 describe("Project Agent notification projection", () => {
   it("keeps assignments and held reports visible when optional provider reads fail", async () => {
     const { lanes } = host({

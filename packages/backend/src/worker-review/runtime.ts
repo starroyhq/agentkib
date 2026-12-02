@@ -1,15 +1,15 @@
-import { REMOTE_ERROR_CODES, type RemoteErrorCode } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  type RemoteErrorCode,
+  type WorkerReportPart,
+} from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import { readControlReceipt } from "../control-receipt";
+import { recordLocalRuntimeTrace } from "../local-runtime-activity";
 import { openManagedLedger, withManagedLedgerReader } from "../managed-ledger";
 import type { EndpointResult } from "../orchestration-endpoint";
-import {
-  addLeadRecord,
-  isLaneAgent,
-  type Lane,
-  type Lead,
-  type LeadRegistry,
-} from "../orchestration-registry";
+import { isReviewTurnLimited, type LaneReport } from "../orchestration-report-content";
+import { addLeadRecord, type Lane, type Lead, type LeadRegistry } from "../orchestration-registry";
 import { workerCallRefusal, workerRefusal, workerToolReason } from "../orchestration-tool-results";
 import {
   isObject,
@@ -90,46 +90,38 @@ export class WorkerReviewRuntime {
         report: async (review, report) => {
           if (!this.registry.get(review.leadId)) return;
           this.registry.updateReports(review.leadId, (lead, keys) => {
-            const assigned = lead.lanes.find(
-              ({ id }) => id === review.participants.reviewer.laneId,
-            );
             const reviewer = review.participants.reviewer;
-            const lane: Lane = assigned ?? {
-              id: reviewer.laneId,
-              name: reviewer.label ?? reviewer.laneId,
-              sessionId: reviewer.sessionId,
-              workspaceId: reviewer.workspaceId,
-              policyId: null,
-              title: null,
-              lastReport: null,
-              createdAt: lead.createdAt,
-              reportedTurns: [],
-              agent: isLaneAgent(reviewer.agent) ? reviewer.agent : undefined,
-            };
+            const lane = lead.lanes.find(({ id }) => id === reviewer.laneId);
             const key = `review:${report.id}`;
-            if (!keys.rememberDurable(lane, key)) return;
+            if (!keys.rememberDurable({ id: "worker-review" }, key)) return;
             const occurredAt = review.finishedAt ?? Date.now();
+            const removed = review.outcome === "participant-removed";
             recordReports(
               lead,
               report.id,
               [
                 {
-                  text: report.text,
+                  text: removed ? `Review ${review.exchange}: participant-removed` : report.text,
                   occurredAt,
                   urgent: report.urgent,
-                  meta: workerReportPart(lane, occurredAt, {
-                    kind: "turn-ended",
-                    outcome: "completed",
-                    meta: {
-                      reviewExchange: review.exchange,
-                      reviewOutcome: review.outcome ?? "closed",
-                    },
+                  ...(!removed && {
+                    sourceLaneIds: [review.participants.author.laneId, reviewer.laneId],
+                    meta:
+                      lane &&
+                      workerReportPart(lane, occurredAt, {
+                        kind: "turn-ended",
+                        outcome: "completed",
+                        meta: {
+                          reviewExchange: review.exchange,
+                          reviewOutcome: review.outcome ?? "closed",
+                        },
+                      }),
                   }),
                 },
               ],
               lead.paused,
             );
-            addLeadRecord(lead, "report", lane.id, report.id, key);
+            addLeadRecord(lead, "report", lane?.id ?? null, report.id, key);
           });
           kickReports(review.leadId);
         },
@@ -266,10 +258,11 @@ export class WorkerReviewRuntime {
   needsImmediateReport(
     database: DatabaseSync,
     sources: () => readonly WorkerTaskSource[],
+    parsed?: WorkerReviewReply,
   ): boolean {
     return (
       WorkerReviewLedger.exists(database) &&
-      sources().some(({ source }) => source === "host-forwarded")
+      (parsed !== undefined || sources().some(({ source }) => source === "host-forwarded"))
     );
   }
 
@@ -333,7 +326,49 @@ export class WorkerReviewRuntime {
     if (next !== review) this.#write((ledger) => ledger.replace(review, next));
   }
 
-  /** Consume only a turn attributed to the currently outstanding forwarded request. */
+  async withFailureEvidence(leadId: string, lane: Lane, report: LaneReport | null) {
+    if (
+      report?.meta?.outcome !== "failed" ||
+      !report.turnKeys ||
+      !this.#read((ledger) =>
+        ledger
+          .active(leadId)
+          .some((review) => review.participants[review.waitingFor].laneId === lane.id),
+      )
+    )
+      return report;
+    const evidence = await this.options.readState(lane.sessionId).catch(() => undefined);
+    return isReviewTurnLimited(evidence?.live ?? null, report.turnKeys)
+      ? { ...report, reviewLimit: true as const }
+      : report;
+  }
+
+  observeLimit(
+    database: DatabaseSync,
+    leadId: string,
+    lane: Lane,
+    meta: WorkerReportPart | undefined,
+  ): { annotation: string; changed: true; suppress?: never } | undefined {
+    if (meta?.kind !== "usage-limit" || meta.autoContinueAt || !WorkerReviewLedger.exists(database))
+      return;
+    const ledger = new WorkerReviewLedger(database);
+    const reviews = ledger
+      .active(leadId)
+      .filter((review) => review.participants[review.waitingFor].laneId === lane.id);
+    const closed = reviews.filter((review) =>
+      ledger.replace(
+        review,
+        finishWorkerReview(review, "participant-limited", Date.now(), { ordinaryReport: true }),
+      ),
+    );
+    if (closed.length)
+      return {
+        annotation: `Review ${closed.map(({ exchange }) => exchange).join(", ")}: participant-limited`,
+        changed: true,
+      };
+  }
+
+  /** A forwarded request or a valid verdict from the pinned Worker can bind a turn. */
   observeEnd(
     database: DatabaseSync,
     leadId: string,
@@ -342,16 +377,29 @@ export class WorkerReviewRuntime {
     sources: readonly WorkerTaskSource[],
     outcome: string,
     parsed: WorkerReviewReply | undefined,
+    limited: boolean | undefined,
   ): { suppress?: true; annotation?: string; changed?: true } | undefined {
     const forwarded = sources
       .filter(({ source }) => source === "host-forwarded")
       .map(({ requestId }) => requestId);
-    if (!forwarded.length || !WorkerReviewLedger.exists(database)) return;
+    if ((!forwarded.length && !parsed) || !WorkerReviewLedger.exists(database)) return;
     const ledger = new WorkerReviewLedger(database);
-    const review = ledger
-      .active(leadId)
-      .find((item) => forwarded.includes(item.delivery.requestId));
-    if (!review) return;
+    const attributed = forwarded.length
+      ? ledger.active(leadId).find((item) => forwarded.includes(item.delivery.requestId))
+      : undefined;
+    const review = attributed ?? (parsed && ledger.get(leadId, parsed.verdict.exchange));
+    if (!review || review.finishedAt !== undefined) return;
+    if (attributed && limited && review.participants[review.waitingFor].laneId === lane.id) {
+      if (review.hold !== "participant-usage-limit")
+        ledger.replace(review, {
+          ...review,
+          hold: "participant-usage-limit",
+          revision: review.revision + 1,
+        });
+      return sources.some(({ source }) => source === "worker-send")
+        ? undefined
+        : { suppress: true };
+    }
     const status =
       outcome === "completed" || outcome === "ended"
         ? "completed"
@@ -372,6 +420,17 @@ export class WorkerReviewRuntime {
       Date.now(),
     );
     const changed = observed.review !== review && ledger.replace(review, observed.review);
+    const { observation } = observed;
+    if (
+      observation !== "unrelated" &&
+      (changed || observation === "duplicate" || observation === "late")
+    ) {
+      recordLocalRuntimeTrace({
+        kind: "worker-review",
+        observation: observed.review.outcome === "no-verdict" ? "no-verdict" : observation,
+        count: 1,
+      });
+    }
     return {
       ...(changed && { changed: true }),
       ...(observed.report === "suppress" && { suppress: true }),

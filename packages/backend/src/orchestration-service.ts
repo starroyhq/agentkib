@@ -1053,6 +1053,8 @@ export class OrchestrationService {
           historyTurnId,
           replyText,
           endedAt,
+        ).then((report) =>
+          this.#reviews.withFailureEvidence(owner.lead.sessionId, owner.lane, report),
         ),
       (report) => {
         if (report && !this.isUpgradeInterruption(sessionId, turnId))
@@ -1579,8 +1581,10 @@ export class OrchestrationService {
             lanes.size > 1 &&
             !(
               turnKeys &&
-              this.#reviews.needsImmediateReport(database, () =>
-                keys.taskSources(lane, report.taskTurnId ?? turnKeys[0]!),
+              this.#reviews.needsImmediateReport(
+                database,
+                () => keys.taskSources(lane, report.taskTurnId ?? turnKeys[0]!),
+                report.reviewReply,
               )
             )
           ) {
@@ -1659,8 +1663,9 @@ export class OrchestrationService {
                   sources,
                   meta.outcome ?? "",
                   report.reviewReply,
+                  report.reviewLimit,
                 )
-              : undefined;
+              : this.#reviews.observeLimit(database, leadId, lane, meta);
           reviewChanged ||= review?.changed === true;
           if (text === null || review?.suppress) continue;
           const content =

@@ -3,7 +3,7 @@ import { REMOTE_ERROR_CODES, type WorkerReportPart } from "@agentkib/runtime-pro
 import type { Lane, LaneAgent } from "./orchestration-registry";
 import type { LaneEndedTurn, LaneHost } from "./orchestration-service";
 import { traceWorkerFailure, workerToolReason } from "./orchestration-tool-results";
-import { elapsed } from "./orchestration-worker-state";
+import { elapsed, workerLimit } from "./orchestration-worker-state";
 import { projectReportReply, workerReportPart } from "./worker-report-parts";
 import { readWorkerReviewReply, type WorkerReviewReply } from "./worker-review/messages";
 
@@ -34,6 +34,7 @@ export type LaneReport = {
   text: string | null;
   reply: string | null;
   reviewReply?: WorkerReviewReply;
+  reviewLimit?: true;
   meta?: WorkerReportPart;
   coalesceUntil?: number;
 };
@@ -80,6 +81,20 @@ export function workerReport(
     "",
     "Use worker_read for more.",
   ].join("\n");
+}
+
+export function isReviewTurnLimited(
+  live: Record<string, unknown> | null,
+  turnIds: readonly string[],
+): boolean {
+  return (
+    !!live &&
+    live.status === "idle" &&
+    [live.turnId, live.completedTurnId].some(
+      (id) => typeof id === "string" && turnIds.includes(id),
+    ) &&
+    workerLimit(live) !== null
+  );
 }
 
 export async function turnReport(

@@ -24,7 +24,8 @@ export function reportKeyWriter(database: DatabaseSync, leadId: string) {
   );
   const has = (lane: Lane, key: string | null) =>
     key !== null && (lane.reportedTurns.includes(key) || !!exists.get(leadId, lane.id, key));
-  const rememberDurable = (lane: Lane, key: string) => insert.run(leadId, lane.id, key).changes;
+  const rememberDurable = (lane: Pick<Lane, "id">, key: string) =>
+    insert.run(leadId, lane.id, key).changes;
   const remember = (lane: Lane, key: string) => {
     if (lane.reportedTurns.includes(key) || !rememberDurable(lane, key)) return false;
     lane.reportedTurns.push(key);

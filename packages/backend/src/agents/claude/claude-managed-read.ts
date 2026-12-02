@@ -21,6 +21,7 @@ import type {
 import { ClaudeStartupDiscovery } from "./claude-startup-discovery";
 import {
   claudeStartupWriterUnconfirmed,
+  recordClaudeStartupCleanup,
   startupFailureCodes,
   supportedStartupCleanupKind,
 } from "./claude-startup-ownership";
@@ -60,6 +61,11 @@ import {
   claudePendingReceiptSessions,
   hasUnconfirmedClaudeSnapshot,
 } from "./claude-pending-receipt-sessions";
+import {
+  canObserveClaudeWriterCleanup,
+  recordClaudeWriterCleanup,
+  recoverClaudeWriterCleanup,
+} from "./claude-writer-cleanup";
 import {
   CLAUDE_LOCKED_READS,
   CLAUDE_RECONCILIATION_TRIGGERS,
@@ -108,6 +114,7 @@ import {
   type ClaudeRecoveryObservation,
 } from "./claude-reconcile";
 import {
+  claudeOwnedWriterUnconfirmed,
   ClaudeReconciliationState,
   projectClaudeRecoveryFeatures,
   restrictClaudeLiveControls,
@@ -281,11 +288,9 @@ import {
   type ClaudeObservedPermissionMode,
   type ClaudeRunnerOptionsSnapshot,
   type ClaudeRunnerSnapshot,
-  type ClaudeStartupCleanupProof,
   validateClaudeContent,
 } from "./claude-managed-runner";
 import {
-  beginManagedLedgerWrite,
   finishManagedCommand,
   readUnknownManagedCommands,
   readPendingManagedCommands,
@@ -496,7 +501,8 @@ export class ClaudeManagedReadOwner {
     this.#automaticReconciliation.start(
       async (id, finalize) => {
         if (this.#sessionQueues.has(id)) return false;
-        if (this.#runners.get(id)?.hasWorker) return true;
+        if (this.#runners.get(id)?.hasWorker && !this.automaticReconciliationNeeded(id))
+          return true;
         return this.#serializeSession(id, async () => {
           await this.#requestLocked("live", () => undefined, id, finalize);
           return !this.automaticReconciliationNeeded(id);
@@ -885,8 +891,10 @@ export class ClaudeManagedReadOwner {
     try {
       if (recover) {
         this.#automaticReconciliation.begin(id);
-        await this.#recoverOwnershipReceipts(id, write || finalize === true).catch(() => false);
-        if (this.#hasColdRecovery(id))
+        const cleanup = claudeOwnedWriterUnconfirmed(this.#load(id));
+        if (!cleanup)
+          await this.#recoverOwnershipReceipts(id, write || finalize === true).catch(() => false);
+        if (cleanup || this.#hasColdRecovery(id))
           await this.#reconciliation
             .automatic(
               id,
@@ -1417,81 +1425,6 @@ export class ClaudeManagedReadOwner {
       return result;
     }
   }
-  #recordStartupCleanup(record: ClaudeRecord, proof: ClaudeStartupCleanupProof): void {
-    if (!supportedStartupCleanupKind(proof.cleanupKind))
-      throw new Error("Claude startup cleanup method unconfirmed");
-    const current = this.#load(record.id);
-    if (
-      !current ||
-      current.released ||
-      current.nativeId !== record.nativeId ||
-      current.createdAt !== record.createdAt ||
-      current.workspace !== record.workspace ||
-      current.home !== record.home ||
-      current.snapshot.status !== "outcome-unknown" ||
-      current.snapshot.revision !== proof.failedRevision ||
-      current.snapshot.turnId !== proof.requestId
-    )
-      throw new Error("Claude startup cleanup identity unconfirmed");
-    this.#validate(current);
-    const database = openManagedLedger(this.dataDir);
-    if (!database) throw new Error("session-unavailable");
-    try {
-      beginManagedLedgerWrite(database);
-      const other = database
-        .prepare(
-          "SELECT EXISTS(SELECT 1 FROM managed_commands WHERE session_id=? AND request_id<>? AND phase<>'resolved') AS found",
-        )
-        .get(record.id, proof.requestId) as { found: number };
-      const row = database
-        .prepare(
-          "SELECT evidence FROM managed_commands WHERE request_id=? AND session_id=? AND phase='prepared' AND result IS NULL",
-        )
-        .get(proof.requestId, record.id) as { evidence: string | null } | undefined;
-      const evidence: unknown = row?.evidence ? JSON.parse(row.evidence) : null;
-      if (
-        other.found ||
-        !isObject(evidence) ||
-        evidence.operation !== "send" ||
-        evidence.executionMode !== "claude-managed" ||
-        evidence.runtimeBootId !== this.bootId ||
-        evidence.workspaceId !== record.workspaceId
-      )
-        throw new Error("Claude startup dispatch state unconfirmed");
-      database
-        .prepare("UPDATE managed_commands SET evidence=? WHERE request_id=? AND phase='prepared'")
-        .run(
-          JSON.stringify({
-            ...evidence,
-            startupCleanup: {
-              version: 2,
-              nativeId: record.nativeId,
-              recordCreatedAt: record.createdAt,
-              workspace: record.workspace,
-              home: record.home,
-              userDispatched: false,
-              cleanupConfirmed: true,
-              cleanupKind: proof.cleanupKind,
-              code: proof.code,
-              failedRevision: proof.failedRevision,
-              checkpoint: proof.checkpoint,
-            },
-          }),
-          proof.requestId,
-        );
-      database.exec("COMMIT");
-    } catch (error) {
-      try {
-        database.exec("ROLLBACK");
-      } catch {
-        // Preserve the original proof write failure.
-      }
-      throw error;
-    } finally {
-      database.close();
-    }
-  }
-
   /** Only a durable, identity-bound receipt may settle an interrupted startup. Old reasons
    * and an absent runner cannot prove that a detached MCP child has stopped. */
   #recoverStartupCleanup(record: ClaudeRecord, ownerLeaseHeld = false): ClaudeRecord {
@@ -1706,6 +1639,7 @@ export class ClaudeManagedReadOwner {
           completed = true;
         }
         current.snapshot = snapshot as unknown as Record<string, unknown>;
+        recordClaudeWriterCleanup(current, runner);
         const unresolvedTurn = unresolvedClaudeRunnerTurn(snapshot);
         if (unresolvedTurn)
           this.#hostState.complete(id, unresolvedTurn, {
@@ -1766,7 +1700,15 @@ export class ClaudeManagedReadOwner {
         ...options,
         ...(mcpConfig ? { mcpConfig } : {}),
         ...(leadTools ? { allowedTools: [...LEAD_ALLOWED_TOOLS] } : {}),
-        onUndispatchedStartup: (proof) => this.#recordStartupCleanup(record, proof),
+        onUndispatchedStartup: (proof) =>
+          recordClaudeStartupCleanup(
+            record,
+            proof,
+            this.dataDir,
+            this.bootId,
+            (id) => this.#load(id),
+            (current) => this.#validate(current),
+          ),
         onTaskStarted: (requestId, turnId) =>
           this.#hostState.observeTaskStart(id, requestId, (sessionId, origin) =>
             this.#workerObserver?.taskStarted?.(sessionId, origin, turnId),
@@ -4569,7 +4511,7 @@ export class ClaudeManagedReadOwner {
   async projectAgentControlRefusal(id: string) {
     if (this.#starting.has(id)) return "session-busy";
     // A changing or inaccessible source leaves the original fence in place.
-    if (this.automaticReconciliationNeeded(id) && !this.#runners.get(id)?.hasWorker)
+    if (this.automaticReconciliationNeeded(id))
       await this.#serializeSession(id, () =>
         this.#requestLocked("live", () => undefined, id),
       ).catch(() => undefined);
@@ -4623,7 +4565,11 @@ export class ClaudeManagedReadOwner {
     observed?: ClaudeRecoveryObservation,
   ): boolean {
     // A live writer settles its own input. Its non-idle record is not abandoned evidence.
-    if (this.#starting.has(id) || this.#runners.get(id)?.hasWorker) return false;
+    const runner = this.#runners.get(id);
+    if (this.#starting.has(id)) return false;
+    if (record && claudeOwnedWriterUnconfirmed(record))
+      return canObserveClaudeWriterCleanup(record, runner);
+    if (runner?.hasWorker) return false;
     return (
       this.#hasColdRecovery(id, record, observed) ||
       (supportsClaudeManagedRunner() &&
@@ -4693,6 +4639,7 @@ export class ClaudeManagedReadOwner {
     if (!record || !supportsClaudeReconcile(record)) return false;
     record = this.#recoverStartupCleanup(record);
     if (claudeStartupWriterUnconfirmed(this.dataDir, record)) return false;
+    if (claudeOwnedWriterUnconfirmed(record)) return this.#recoverWriterCleanup(record);
     const runner = this.#runners.get(id);
     const pendingLease = !steeringOnly && hasClaudeLeaseReceipts(this.dataDir, id);
     const pendingSchedule = () => this.#hostState.peek(id);
@@ -4771,6 +4718,50 @@ export class ClaudeManagedReadOwner {
     this.#catalogChanged?.();
     this.#publishConversationEvent?.(id, "invalidate", { domains: ["receipts", "ownership"] });
     return reconcileId !== undefined || !this.automaticReconciliationNeeded(id);
+  }
+
+  async #recoverWriterCleanup(record: ClaudeRecord): Promise<boolean> {
+    const { id, nativeId } = record;
+    const runner = this.#runners.get(id);
+    const lease = this.#ownerLocks.get(id);
+    const blocked = (current: ClaudeRecord) =>
+      this.#shuttingDown ||
+      !lease ||
+      this.#ownerLocks.get(id) !== lease ||
+      this.#runners.get(id) !== runner ||
+      this.#starting.has(id) ||
+      this.#activeHostClaims.has(id) ||
+      this.#isSessionBridged(current, true) ||
+      this.#hostState.unknownScheduleRequestIds(id).size > 0 ||
+      this.#hostState
+        .peek(id)
+        ?.work.some(({ status }) => status === "claimed" || status === "dispatched") ||
+      readPendingManagedCommands(this.dataDir, id).length > 0 ||
+      (Array.isArray(current.snapshot.pendingSteeringIds) &&
+        current.snapshot.pendingSteeringIds.length > 0);
+    this.#validate(record);
+    const settled = await recoverClaudeWriterCleanup(record, runner, {
+      read: () => this.#load(id),
+      save: (current) => this.#save(current),
+      stillAllowed: (current) => !blocked(current),
+      verifyNoOwner: async () => {
+        this.#assertNativeAliasesConfirmed(id, nativeId, record.workspace);
+        await this.#ensureNoExternalOwner(nativeId);
+        this.#assertNativeAliasesConfirmed(id, nativeId, record.workspace);
+      },
+    });
+    if (!settled) return false;
+    this.#goalRunners.delete(id);
+    this.#runners.delete(id);
+    runner?.dropExitedWorker();
+    if (runner && lease) {
+      this.#ownerLocks.delete(id);
+      lease();
+    }
+    this.#ownershipCache.forget(id);
+    this.#catalogChanged?.();
+    this.#publishConversationEvent?.(id, "invalidate", { domains: ["receipts", "ownership"] });
+    return true;
   }
 
   hasManagedSession(id: string): boolean {
@@ -4903,13 +4894,19 @@ export class ClaudeManagedReadOwner {
 
   #save(record: ClaudeRecord, attributionChanged = false): void {
     if (record.released) delete record.reconcileFailure;
+    if (!claudeOwnedWriterUnconfirmed(record)) delete record.writerCleanup;
     this.#privateDirectory(true);
     writeClaudeRecord(
       this.#path(record.id),
       record,
       attributionChanged ? this.#attributionChanged : undefined,
     );
-    if (hasUnconfirmedClaudeSnapshot(record)) this.#automaticReconciliation.remember(record.id);
+    if (
+      hasUnconfirmedClaudeSnapshot(record) &&
+      (!claudeOwnedWriterUnconfirmed(record) ||
+        canObserveClaudeWriterCleanup(record, this.#runners.get(record.id)))
+    )
+      this.#automaticReconciliation.remember(record.id);
     if (attributionChanged) this.#ownershipCache.invalidateQueue(record.id);
   }
 

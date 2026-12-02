@@ -1,3 +1,11 @@
+import {
+  OrchestrationService,
+  type LaneHost,
+} from "../../../packages/backend/src/orchestration-service";
+import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
+import { recordClaudeWriterCleanup } from "../../../packages/backend/src/agents/claude/claude-writer-cleanup";
+import { readClaudeManagedCompletion } from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
+import * as macOwnedProcesses from "../../../packages/backend/src/mac-owned-process-tree";
 import { createHash, randomUUID } from "node:crypto";
 import { withPersonStop } from "../../../packages/backend/src/sessions/person-stop";
 import {
@@ -246,6 +254,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    const watching = fs.watch(require('node:path').dirname(gate),{persistent:false},release);
    release();
   } else if(['steer','stage-next-settings'].includes(mode)) { const timer=setInterval(()=>{if(fs.existsSync(process.env.PARITY_RESULT_GATE)){clearInterval(timer);finish();}},10).unref(); } else finish();
+  if (mode === 'fenced-cleanup') afterInputGate(frame.uuid, () => process.stdout.end());
  }
 });
 `}`,
@@ -650,6 +659,319 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       });
       return { ...f, id, source, terminal, bridge, take, registerForeground, remoteRequest };
     }
+
+    it.each([
+      "legacy",
+      "no-fence",
+      "exited",
+      "descendant-live",
+      "unknown-proof",
+      "pending",
+      "pending-during-probe",
+      "external",
+      "changed-record",
+    ] as const)(
+      "recovers an adopted Worker only with fenced writer exit evidence (%s)",
+      async (scenario) => {
+        const locked = !["no-fence", "exited"].includes(scenario);
+        const f = handoverFixture();
+        const { id } = f;
+        await expect(
+          f.owner.adoptExitedTerminal(
+            id,
+            f.bridge,
+            () => "lead-owner",
+            () => true,
+          ),
+        ).resolves.toBe(true);
+        const completedId = randomUUID();
+        await expect(
+          control(f.owner, id, "send", { requestId: completedId, text: "A prior native input" }),
+        ).resolves.toMatchObject({ accepted: true });
+        await expect
+          .poll(() => f.owner.live(id, true))
+          .toMatchObject({
+            status: "idle",
+            terminalResult: { turnId: completedId, success: true },
+            lastOutcome: "succeeded",
+          });
+        await f.owner.shutdown();
+        const file = f.transcript(id);
+        const nativeRows = readFileSync(file, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line));
+        for (const row of nativeRows)
+          if (row.uuid === completedId || row.parentUuid === completedId)
+            row.entrypoint = "sdk-cli";
+        writeFileSync(file, nativeRows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+        await expect(readClaudeManagedCompletion(file, id, completedId)).resolves.toBeTruthy();
+        const recordFile = path.join(f.root, "claude-managed", id + ".json");
+        const record = JSON.parse(readFileSync(recordFile, "utf8"));
+        expect(record).toMatchObject({
+          adopted: true,
+          released: false,
+          snapshot: { terminalResult: { turnId: completedId, success: true } },
+        });
+        const cleanSnapshot = record.snapshot;
+        const reopened = f.makeOwner(undefined, undefined, 60_000);
+        const frames = f.frames().filter(({ type }) => type === "user");
+        expect(frames.map(({ uuid }) => uuid)).toEqual([completedId]);
+        const lead = randomUUID();
+        const session: LaneHost["session"] = (sessionId) =>
+          [lead, id].includes(sessionId)
+            ? { agent: "claude-code", workspaceId: "workspace", title: null }
+            : null;
+        const role = projectAgentRoleAdapters({
+          session,
+          claude: reopened,
+          web: async () => {
+            throw new Error("wrong provider");
+          },
+          antigravityEnabled: false,
+        });
+        const nativeControl = vi.fn<LaneHost["control"]>((value) => reopened.request(value));
+        const authority = new OrchestrationService(
+          f.root,
+          reopened.bootId,
+          {
+            control: nativeControl,
+            live: (sid) =>
+              reopened.request({
+                operation: "live",
+                sessionId: sid,
+                experimentalEnabled: true,
+              }) as Promise<Record<string, unknown>>,
+            events: async () => [],
+            session,
+            projectAgentRole: (sid, kind, live) =>
+              sid === lead
+                ? Promise.resolve({ executionSide: "agentkib", toolsReady: true })
+                : role(sid, kind, live),
+            workspaces: () => [{ id: "workspace", name: "Fixture" }],
+          },
+          (sid) => sid === lead,
+        );
+        cleanups.push(() => authority.close());
+        await authority.assignWorkers({
+          sessionId: lead,
+          deviceId: "desktop-local",
+          workspaceId: "workspace",
+          workers: [id],
+        });
+        const worker = authority.status(lead)!.lanes[0]!.name;
+        record.snapshot = {
+          ...cleanSnapshot,
+          status: "outcome-unknown",
+          sendEnabled: false,
+          stopEnabled: false,
+          revision: 25345,
+          reason:
+            scenario === "no-fence" ? null : "Claude process cleanup unconfirmed: synthetic reaper",
+        };
+        const evidence: macOwnedProcesses.MacOwnedExitEvidence = [
+          [23, "1", "12"],
+          [24, "2", "24"],
+        ];
+        if (scenario !== "legacy" && scenario !== "no-fence")
+          recordClaudeWriterCleanup(record, {
+            cleanupEvidence: evidence,
+            cleanupExitObservation: null,
+            isRetiring: false,
+          });
+        if (scenario === "unknown-proof") record.writerCleanup.version = 2;
+        const observeExit = vi
+          .spyOn(macOwnedProcesses, "macOwnedExitConfirmed")
+          .mockImplementation((value) => value !== undefined && scenario !== "descendant-live");
+        writeFileSync(recordFile, JSON.stringify(record));
+        if (scenario === "external") f.setExternalOwner(id);
+        const addPending = () =>
+          claimManagedCommand(f.root, randomUUID(), id, "inflight", "desktop-local", {
+            operation: "send",
+            workspaceId: "workspace",
+            executionMode: "claude-managed",
+            runtimeBootId: reopened.bootId,
+          });
+        if (scenario === "pending") addPending();
+        if (scenario === "changed-record" || scenario === "pending-during-probe") {
+          const existingCheck = ClaudeSessionOwnerProbe.prototype.check;
+          let changed = false;
+          vi.spyOn(ClaudeSessionOwnerProbe.prototype, "check").mockImplementation(async function (
+            this: ClaudeSessionOwnerProbe,
+            ...args
+          ) {
+            const result = await existingCheck.apply(this, args);
+            if (!changed && observeExit.mock.calls.some(([value]) => value !== undefined)) {
+              changed = true;
+              if (scenario === "pending-during-probe") addPending();
+              else {
+                const different = JSON.parse(readFileSync(recordFile, "utf8"));
+                different.terminalHandoverInstanceId = randomUUID();
+                writeFileSync(recordFile, JSON.stringify(different));
+              }
+            }
+            return result;
+          });
+        }
+        const live = await reopened.request({
+          operation: "live",
+          sessionId: id,
+          experimentalEnabled: true,
+        });
+        expect(live).not.toHaveProperty("writerCleanup");
+        if (locked) {
+          expect(live).toMatchObject({
+            status: "outcome-unknown",
+            sendEnabled: false,
+            stopEnabled: false,
+            terminalResult: { turnId: completedId, success: true },
+            lastOutcome: "succeeded",
+            reconciliation: { phase: "unconfirmed" },
+          });
+          const denied = await authority.call(lead, "worker_send", {
+            worker,
+            text: "Do not dispatch B",
+          });
+          expect(JSON.parse(denied.text)).toEqual({
+            accepted: false,
+            reason: "control-outcome-unconfirmed",
+            controlOutcome: "not-dispatched",
+          });
+          expect(nativeControl).not.toHaveBeenCalled();
+          const list = await authority.call(lead, "worker_list", {});
+          expect(JSON.parse(list.text).workers[0]).toMatchObject({ status: "outcome-unknown" });
+          expect(await reopened.capabilities(id, true)).toMatchObject({
+            features: { settings: { available: false }, "recovery-fork": { available: true } },
+          });
+          const requestId = randomUUID();
+          const deviceId = "browser-device-a";
+          expect(
+            await control(reopened, id, "send", { requestId, text: "Do not dispatch C" }),
+          ).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            error: "control-outcome-unconfirmed",
+          });
+          expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+            status: "not-dispatched",
+          });
+          expect(await reopened.projectAgentControlRefusal(id)).toBe("control-outcome-unconfirmed");
+
+          expect(JSON.parse(readFileSync(recordFile, "utf8")).snapshot).toMatchObject({
+            revision: 25345,
+            status: "outcome-unknown",
+            turnId: completedId,
+          });
+          expect(f.frames().filter(({ type }) => type === "user")).toEqual(frames);
+        } else {
+          expect(live).toMatchObject({
+            status: "idle",
+            sendEnabled: true,
+            terminalResult: { turnId: completedId, success: true },
+            lastOutcome: "succeeded",
+          });
+          expect(JSON.parse(readFileSync(recordFile, "utf8")).snapshot).toMatchObject({
+            status: "idle",
+            turnId: completedId,
+          });
+          expect(await reopened.projectAgentControlRefusal(id)).toBeUndefined();
+          expect((await reopened.capabilities(id, true)).features).toMatchObject({
+            settings: { available: true },
+            release: { available: true },
+          });
+          expect(f.frames().filter(({ type }) => type === "user")).toEqual(frames);
+          expect(
+            JSON.parse(
+              (await authority.call(lead, "worker_send", { worker, text: "Next input" })).text,
+            ),
+          ).toMatchObject({ controlOutcome: "accepted" });
+          expect(f.frames().filter(({ type }) => type === "user")).toHaveLength(2);
+          if (scenario === "exited") {
+            await expect.poll(async () => (await reopened.live(id, true)).status).toBe("idle");
+            await expect(
+              reopened.request({
+                operation: "release",
+                sessionId: id,
+                deviceId: "desktop-local",
+                requestId: randomUUID(),
+                runtimeBootId: reopened.bootId,
+                expectedRevision: (await reopened.live(id, true)).revision,
+              }),
+            ).resolves.toMatchObject({ accepted: true, controlOutcome: "accepted" });
+            expect(JSON.parse(readFileSync(recordFile, "utf8"))).toMatchObject({ released: true });
+          }
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin")(
+      "automatically settles a resident Claude writer after a captured native tree exits",
+      async () => {
+        const turnId = randomUUID();
+        const persistedFence = deferred<void>();
+        const publishedStates: Record<string, unknown>[] = [];
+        const f = handoverFixture("fenced-cleanup", "default", undefined, (live) => {
+          publishedStates.push(live);
+          if (
+            live.status === "outcome-unknown" &&
+            String(live.reason).includes("fixture late reap")
+          )
+            persistedFence.resolve();
+        });
+        await expect(
+          f.owner.adoptExitedTerminal(
+            f.id,
+            f.bridge,
+            () => "lead-owner",
+            () => true,
+          ),
+        ).resolves.toBe(true);
+        const terminate = macOwnedProcesses.MacOwnedProcessTree.prototype.terminate;
+        vi.spyOn(
+          macOwnedProcesses.MacOwnedProcessTree.prototype,
+          "terminate",
+        ).mockImplementationOnce(
+          async function (this: macOwnedProcesses.MacOwnedProcessTree, child) {
+            await terminate.call(this, child);
+            throw new Error("fixture late reap");
+          },
+        );
+        await expect(
+          control(f.owner, f.id, "send", { requestId: turnId, text: "Native completed input" }),
+        ).resolves.toMatchObject({ accepted: true });
+        await f.waitForResultGate(turnId);
+        await expect
+          .poll(() => f.owner.live(f.id, true))
+          .toMatchObject({ status: "idle", terminalResult: { success: true } });
+        f.releaseResult(turnId);
+        await persistedFence.promise;
+        const recordFile = path.join(f.root, "claude-managed", f.id + ".json");
+        expect(JSON.parse(readFileSync(recordFile, "utf8"))).toMatchObject({
+          writerCleanup: { version: 1, identities: [expect.any(Array)] },
+          snapshot: { status: "outcome-unknown", terminalResult: { turnId, success: true } },
+        });
+        // Let the host's scheduled check run without a live request or a second user input.
+        await expect
+          .poll(() => publishedStates.at(-1), { timeout: 12_000 })
+          .toMatchObject({ status: "idle", sendEnabled: true, lastOutcome: "succeeded" });
+        await expect(
+          f.owner.request({ operation: "live", sessionId: f.id, experimentalEnabled: true }),
+        ).resolves.toMatchObject({
+          status: "idle",
+          sendEnabled: true,
+          terminalResult: { turnId, success: true },
+          lastOutcome: "succeeded",
+        });
+        expect(JSON.parse(readFileSync(recordFile, "utf8"))).not.toHaveProperty("writerCleanup");
+        expect(
+          f
+            .frames()
+            .filter(({ type }) => type === "user")
+            .map(({ uuid }) => uuid),
+        ).toEqual([turnId]);
+      },
+      20_000,
+    );
 
     it.each(["send", "queue-add"] as const)(
       "publishes the automatic takeover before admitting %s at the new revision",

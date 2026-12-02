@@ -1,4 +1,9 @@
-import { withManagedLedgerReader } from "../../managed-ledger";
+import {
+  beginManagedLedgerWrite,
+  openManagedLedger,
+  withManagedLedgerReader,
+} from "../../managed-ledger";
+import type { ClaudeStartupCleanupProof } from "./claude-managed-runner";
 import type { ClaudeRecord } from "./claude-managed-record";
 
 export const startupFailureCodes = new Set([
@@ -45,4 +50,88 @@ export function claudeStartupWriterUnconfirmed(dataDir: string, record: ClaudeRe
           .get(turnId, record.id, record.workspaceId, Number(closedDuringStartup)),
     ) ?? false
   );
+}
+
+export function recordClaudeStartupCleanup(
+  record: ClaudeRecord,
+  proof: ClaudeStartupCleanupProof,
+  dataDir: string,
+  bootId: string,
+  load: (id: string) => ClaudeRecord | null,
+  validate: (record: ClaudeRecord) => void,
+): void {
+  if (!supportedStartupCleanupKind(proof.cleanupKind))
+    throw new Error("Claude startup cleanup method unconfirmed");
+  const current = load(record.id);
+  if (
+    !current ||
+    current.released ||
+    current.nativeId !== record.nativeId ||
+    current.createdAt !== record.createdAt ||
+    current.workspace !== record.workspace ||
+    current.home !== record.home ||
+    current.snapshot.status !== "outcome-unknown" ||
+    current.snapshot.revision !== proof.failedRevision ||
+    current.snapshot.turnId !== proof.requestId
+  )
+    throw new Error("Claude startup cleanup identity unconfirmed");
+  validate(current);
+  const database = openManagedLedger(dataDir);
+  if (!database) throw new Error("session-unavailable");
+  try {
+    beginManagedLedgerWrite(database);
+    const other = database
+      .prepare(
+        "SELECT EXISTS(SELECT 1 FROM managed_commands WHERE session_id=? AND request_id<>? AND phase<>'resolved') AS found",
+      )
+      .get(record.id, proof.requestId) as { found: number };
+    const row = database
+      .prepare(
+        "SELECT evidence FROM managed_commands WHERE request_id=? AND session_id=? AND phase='prepared' AND result IS NULL",
+      )
+      .get(proof.requestId, record.id) as { evidence: string | null } | undefined;
+    const evidence = row?.evidence ? (JSON.parse(row.evidence) as Record<string, unknown>) : null;
+    if (
+      other.found ||
+      !evidence ||
+      typeof evidence !== "object" ||
+      Array.isArray(evidence) ||
+      evidence.operation !== "send" ||
+      evidence.executionMode !== "claude-managed" ||
+      evidence.runtimeBootId !== bootId ||
+      evidence.workspaceId !== record.workspaceId
+    )
+      throw new Error("Claude startup dispatch state unconfirmed");
+    database
+      .prepare("UPDATE managed_commands SET evidence=? WHERE request_id=? AND phase='prepared'")
+      .run(
+        JSON.stringify({
+          ...evidence,
+          startupCleanup: {
+            version: 2,
+            nativeId: record.nativeId,
+            recordCreatedAt: record.createdAt,
+            workspace: record.workspace,
+            home: record.home,
+            userDispatched: false,
+            cleanupConfirmed: true,
+            cleanupKind: proof.cleanupKind,
+            code: proof.code,
+            failedRevision: proof.failedRevision,
+            checkpoint: proof.checkpoint,
+          },
+        }),
+        proof.requestId,
+      );
+    database.exec("COMMIT");
+  } catch (error) {
+    try {
+      database.exec("ROLLBACK");
+    } catch {
+      // Preserve the original proof write failure.
+    }
+    throw error;
+  } finally {
+    database.close();
+  }
 }

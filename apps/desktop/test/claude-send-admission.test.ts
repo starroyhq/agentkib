@@ -115,7 +115,9 @@ it.each(scenarios)("checks host send admission for $id", async (scenario) => {
     reason: scenario.expected.reason,
   });
   expect(reason !== null).toBe(scenario.expected.keepDraft);
-  expect(retry === "after-refresh" ? 1 : 0).toBe(scenario.expected.automaticRetries);
+  const refreshed = project();
+  const retryAfterRefresh = retry === "after-refresh" && refreshed.status === "idle";
+  expect(retryAfterRefresh ? 1 : 0).toBe(scenario.expected.automaticRetries);
   expect(now).toBeLessThanOrEqual(scenario.expected.maxClientHoldMs);
 });
 

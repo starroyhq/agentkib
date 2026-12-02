@@ -1138,7 +1138,7 @@
         "reason": "send-admission-unsettled",
         "keepDraft": true,
         "canBlockBeforeHost": false,
-        "automaticRetries": 1,
+        "automaticRetries": 0,
         "maxClientHoldMs": 4000
       }
     },

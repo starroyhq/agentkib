@@ -271,7 +271,7 @@ export function useSessionController<Words extends ControllerWords>(
   const readSettingsControls = useRef<
     ((sessionId: string, accept?: (live: Live) => boolean) => Promise<void>) | undefined
   >(undefined);
-  const controlReconciliationPending = useRef<Promise<void>>(undefined);
+  const controlReconciliationPending = useRef<AbortController>(undefined);
   const nativeCoverage = useRef<NativeCoverage>({
     items: [],
     authoritativeTurnIds: [],

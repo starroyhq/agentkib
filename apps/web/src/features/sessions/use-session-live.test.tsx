@@ -109,7 +109,7 @@ function setup(
       ((sessionId: string, accept?: (live: Live) => boolean) => Promise<void>) | undefined
     >(undefined);
     const streamReady = useRef(false);
-    const controlReconciliationPending = useRef<Promise<void>>(undefined);
+    const controlReconciliationPending = useRef<AbortController>(undefined);
     const nativeCoverage = useRef<NativeCoverage>({
       items: [] as ConversationEventPage["events"],
       authoritativeTurnIds: [] as string[],

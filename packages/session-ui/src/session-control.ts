@@ -499,7 +499,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   accessRef: RefObject<Access | undefined>;
   liveValue: RefObject<Live | undefined>;
   controlReadyRef: RefObject<boolean>;
-  controlReconciliationPending: RefObject<Promise<void> | undefined>;
+  controlReconciliationPending: RefObject<AbortController | undefined>;
   historyReferencesValue: RefObject<ResolvedHistoryReference[]>;
   generation: RefObject<number>;
   selection: RefObject<string>;
@@ -861,6 +861,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const sendingPreview = previewForRequest(true);
     if (scope && sendingPreview && canRetainPreview) sendPreviews.put(scope, id, sendingPreview);
     if (preview) setPendingSend({ sessionId: id, ...(sendingPreview ?? preview) });
+    let enteredTransport = false;
     try {
       if (extra?.attachmentIds?.length || extra?.resourceIds?.length || extra?.requiresGoal) {
         const checked = await verifyCapabilities();
@@ -901,7 +902,12 @@ export function createSessionControl<Pending extends SessionControlPending>({
               while (g === generation.current && selection.current === id && !signal.aborted) {
                 const pending = controlReconciliationPending.current;
                 if (!pending) break;
-                await pending;
+                // A newer snapshot can prove readiness before the obsolete read responds.
+                const settled = AbortSignal.any([pending.signal, signal]);
+                if (!settled.aborted)
+                  await new Promise<void>((resolve) =>
+                    settled.addEventListener("abort", () => resolve(), { once: true }),
+                  );
               }
               return state;
             })
@@ -920,7 +926,10 @@ export function createSessionControl<Pending extends SessionControlPending>({
         const observed = latest ?? streamed;
         const { canSend } = sessionControlAvailability({
           ready: sameVisit
-            ? controlReadyRef.current && streamReady.current && !refreshRequired.current
+            ? controlReadyRef.current &&
+              !controlReconciliationPending.current &&
+              streamReady.current &&
+              !refreshRequired.current
             : controlReady,
           access: accessRef.current,
           live: observed ?? live,
@@ -970,6 +979,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
             throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
           }
         }
+        enteredTransport = true;
         return client.request<{
           status?: string;
           reason?: string;
@@ -1170,7 +1180,9 @@ export function createSessionControl<Pending extends SessionControlPending>({
               ),
               kind,
             );
-            await refresh();
+            // A local refusal has already settled. A recovery read may itself be blocked.
+            if (enteredTransport) await refresh();
+            else void refresh().catch((error) => fail(error, g));
           } else {
             if (!card || !scope) setNotice("uncertain", undefined, kind);
             if (scope && kind === "send" && command === undefined && !detachInput)

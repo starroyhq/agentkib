@@ -57,6 +57,24 @@ class ClaudeConnection extends TestSseConnection {
   }
 }
 
+function captureSendDeadline() {
+  const realTimeout = globalThis.setTimeout;
+  let deadline: (() => void) | undefined;
+  const timers = vi
+    .spyOn(globalThis, "setTimeout")
+    .mockImplementation((callback, delay, ...args) => {
+      if (delay === 4000 && !deadline) deadline = () => callback(...args);
+      return realTimeout(callback, delay, ...args);
+    });
+  return {
+    expire() {
+      timers.mockRestore();
+      if (!deadline) throw new Error("The send did not start its admission deadline");
+      deadline();
+    },
+  };
+}
+
 const available = { available: true };
 const unavailable = { available: false };
 const copy = sessionCopyForSurface("zh-CN", "web");
@@ -1414,7 +1432,7 @@ describe("Claude Remote parity", () => {
     },
   );
 
-  it.each(["idle", "running"] as const)(
+  it.each(["idle", "running", "snapshot", "timeout"] as const)(
     "waits for a control invalidation during send admission (%s)",
     async (status) => {
       let releaseSettings!: (value: "accepted") => void;
@@ -1449,6 +1467,7 @@ describe("Claude Remote parity", () => {
       });
       await chooseModel("Second Claude");
       fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+      const deadline = status === "timeout" ? captureSendDeadline() : undefined;
       await act(async () => fireEvent.click(screen.getByRole("button", { name: "发送" })));
       await waitFor(() => expect(host.state.mutations).toHaveLength(1));
 
@@ -1479,7 +1498,24 @@ describe("Claude Remote parity", () => {
       expect(host.state.mutations).toHaveLength(1);
       if (status === "running")
         host.state.live = { ...host.state.live, revision: 3, status, turnId: "another-turn" };
-      await act(async () => finishReconciliation(Response.json(host.state.live)));
+      if (status === "timeout") {
+        await act(async () => deadline?.expire());
+        expect(await screen.findByText("未发送")).toBeVisible();
+        expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
+        expect(screen.getByRole("textbox", { name: "发送消息" })).toHaveValue(
+          "Send after settings and a control change",
+        );
+        await act(async () => finishReconciliation(Response.json(host.state.live)));
+        expect(host.state.mutations).toHaveLength(1);
+        return;
+      }
+      if (status === "snapshot") {
+        host.state.live = { ...host.state.live, revision: 3 };
+        // A new authoritative snapshot settles the fence even if the older HTTP read is lost.
+        await act(async () => stream.snapshot(host.state.live));
+      } else {
+        await act(async () => finishReconciliation(Response.json(host.state.live)));
+      }
       if (status === "running") {
         expect(await screen.findByText("未发送")).toBeVisible();
         expect(host.state.mutations).toHaveLength(1);
@@ -1490,9 +1526,13 @@ describe("Claude Remote parity", () => {
         await waitFor(() => expect(host.state.mutations).toHaveLength(2));
         expect(host.state.mutations[1]).toMatchObject({
           path: "send",
-          expectedRevision: 2,
+          expectedRevision: status === "snapshot" ? 3 : 2,
           text: "Send after settings and a control change",
         });
+        if (status === "snapshot") {
+          await act(async () => finishReconciliation(Response.json(host.state.live)));
+          expect(host.state.mutations).toHaveLength(2);
+        }
       }
     },
   );

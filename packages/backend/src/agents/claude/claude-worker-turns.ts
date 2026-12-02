@@ -1,7 +1,7 @@
 import type { LaneEndedTurn } from "../../orchestration-service";
 import { verifiedNativeJsonlTail } from "../../native-jsonl-tail";
 import { historyReadResult } from "../../read-state-history";
-import type { ReadCheckpoint } from "../../read-state-ledger";
+import { conversationReadKey, ReadStateLedger, type ReadCheckpoint } from "../../read-state-ledger";
 import { jsonTimestamp } from "../../session-history";
 
 const MAX_TURNS = 50;
@@ -122,4 +122,34 @@ export function claudeWorkerUnobservedTurns(
         );
       }),
   );
+}
+
+export function readClaudeWorkerEndedTurns(
+  dataDir: string,
+  home: string,
+  nativeId: string,
+  transcript?: string | null,
+): LaneEndedTurn[] {
+  const observed = new ReadStateLedger(dataDir)
+    .recentTerminalResults(conversationReadKey("claude-code", home, nativeId))
+    .flatMap(({ result, startedAt }): LaneEndedTurn[] =>
+      result.turnId && result.completedAt
+        ? [
+            {
+              turnId: result.turnId,
+              outcome: result.outcome === "ended" ? "completed" : result.outcome,
+              startedAt,
+              endedAt: result.completedAt,
+              ...(result.itemId ? { historyTurnId: result.itemId } : {}),
+            },
+          ]
+        : [],
+    );
+  const history = transcript ? claudeWorkerHistoryTurns(transcript, nativeId) : [];
+  return [
+    ...observed.filter((turn) => turn.startedAt !== null),
+    ...claudeWorkerUnobservedTurns(history, observed),
+  ]
+    .sort((a, b) => Date.parse(a.endedAt!) - Date.parse(b.endedAt!))
+    .slice(-50);
 }

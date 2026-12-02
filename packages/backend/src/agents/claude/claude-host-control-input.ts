@@ -1,5 +1,7 @@
+import { claudeInputCommandRefusal, type ClaudeCommandEntry } from "@agentkib/runtime-protocol";
 import { validHistoryControl } from "../../history-control-schema";
 import { validClaudeDeviceId, type ClaudeHostState } from "./claude-host-state";
+import { claudeManagedSessionIdPattern } from "./claude-managed-record";
 import { uuidPattern } from "./claude-quit-evidence";
 import { claudeWorkerQueueAdmission, type ClaudeSchedulePermit } from "./claude-schedule-recovery";
 
@@ -98,4 +100,71 @@ export function assertClaudeScheduleDispatchPermit(
     permit.revision !== value.expectedRevision
   )
     throw new Error("schedule-permit-unavailable");
+}
+
+export function readClaudeRemovalRequest(value: Record<string, unknown>, id: string) {
+  const allowed = new Set([
+    "operation",
+    "sessionId",
+    "requestId",
+    "deviceId",
+    "runtimeBootId",
+    "expectedRevision",
+    "experimentalEnabled",
+    "publicInputHash",
+  ]);
+  const { requestId } = value;
+  if (
+    !claudeManagedSessionIdPattern.test(id) ||
+    !validClaudeDeviceId(value.deviceId) ||
+    typeof requestId !== "string" ||
+    !uuidPattern.test(requestId) ||
+    value.experimentalEnabled !== true ||
+    !Number.isSafeInteger(value.expectedRevision) ||
+    Number(value.expectedRevision) < 0 ||
+    (value.publicInputHash !== undefined &&
+      (typeof value.publicInputHash !== "string" ||
+        !/^[a-f0-9]{64}$/.test(value.publicInputHash))) ||
+    Object.keys(value).some((key) => !allowed.has(key))
+  )
+    throw new Error("invalid-managed-control");
+  return requestId;
+}
+
+/**
+ * Devices that act for the person at this computer, as the terminal does: the desktop app,
+ * through its own Web view or the local bridge. Paired browsers are remote devices.
+ */
+export const CLAUDE_OWNER_DEVICES: ReadonlySet<string> = new Set([
+  "desktop-local",
+  "agentkib-local-owner",
+]);
+
+/** Throws why AgentKib does not send this input for the device (see claude-commands). */
+export function assertClaudeCommandAllowed(
+  input: unknown,
+  deviceId: string,
+  commands: readonly ClaudeCommandEntry[],
+): void {
+  const refusal = claudeInputCommandRefusal(input, {
+    owner: CLAUDE_OWNER_DEVICES.has(deviceId),
+    commands,
+  });
+  if (refusal) throw new Error(refusal);
+}
+
+/** The requested mutation is durably rejected before any external effect. */
+export class ClaudeHostControlPreflightError extends Error {
+  constructor(
+    message: string,
+    readonly result: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = "ClaudeHostControlPreflightError";
+  }
+}
+
+/** What every goal step sends: the objective, then how to report the step. */
+export function goalStepInput(objective: string, stepId: string): string {
+  return `${objective}\n\nContinue the authorized goal. Before finishing this step, call the AgentKib report_goal_step MCP tool for step ${stepId}. Report continue, complete, or blocked with evidence and remaining work. A normal text reply does not complete the goal.`;
 }

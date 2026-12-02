@@ -463,7 +463,7 @@ export function isSessionProviderAgent(agent: unknown): agent is SessionProvider
 
 const MANAGEMENT_CAPABILITIES = {
   codex: ["rename", "archive", "unarchive", "delete", "fork"],
-  "claude-code": ["rename", "delete", "fork"],
+  "claude-code": ["rename", "archive", "delete", "fork"],
   "deepseek-harness": ["rename", "archive", "unarchive", "fork"],
   devin: [],
   antigravity: [],

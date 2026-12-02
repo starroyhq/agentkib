@@ -27,7 +27,17 @@ import {
 import { claudeEffortNeedsModel } from "./claude-runner-options";
 import { claudeScheduleNeedsUser, claudeScheduleView } from "./claude-schedule-recovery";
 
-/** The current or last observed permission, with the CLI default only as a hint. */
+/**
+ * Which permission mode this session runs in, for display only. The CLI's own report wins;
+ * a retired worker keeps showing its last report (marked `previous`); only a session whose
+ * mode was never observed and that has no selection can carry the "possibly auto" hint.
+ * Nothing here is inferred: an unknown mode stays `mode: null`. Every observation passing
+ * through also becomes the session's last report.
+ *
+ * Total on purpose. The runner reports a failing snapshot callback as a session failure and
+ * kills the process, and #streamLive runs inside that callback for every CLI frame, so this
+ * returns undefined (no `permission` field) instead of ever throwing.
+ */
 export function projectClaudePermissionView(
   id: string,
   runner: ClaudeManagedRunnerProcess | undefined,

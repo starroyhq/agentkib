@@ -542,7 +542,11 @@ export class LeadRegistry {
       const receipt = prompt ? receipts?.get(prompt) : undefined;
       if (!proven) {
         const aliases = [receipt, prompt].filter((id): id is string => !!id);
-        return { ...turn, ...(aliases.length && { reportTurnIds: aliases }) };
+        return {
+          ...turn,
+          provisionalNativeTurn: pairedNativeTurn,
+          ...(aliases.length && { reportTurnIds: aliases }),
+        };
       }
       return {
         ...turn,

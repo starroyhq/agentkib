@@ -149,6 +149,7 @@ export async function scanWorkers(
             turnKeys,
             taskTurnId: turn.taskTurnId,
             pairedNativeTurnId: turn.pairedNativeTurn?.turnId,
+            provisionalNativeTurn: turn.provisionalNativeTurn,
           };
           if (turnKeys.some((id) => reported.has(id))) {
             reports.push({

@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Lane, Lead } from "./orchestration-registry";
+import type { LaneReport } from "./orchestration-report-content";
 import {
   linkWorkerTurn,
   readWorkerTurnSources,
@@ -59,6 +60,18 @@ export function reportKeyWriter(database: DatabaseSync, leadId: string) {
           );
       }
       return linkWorkerTurn(database, leadId, lane.id, key, aliases, (id) => has(lane, id));
+    },
+    provisionalHistorySeen(
+      lane: Lane,
+      bridgeTurnId: string | undefined,
+      pair: LaneReport["provisionalNativeTurn"],
+    ) {
+      if (!pair || !has(lane, pair.turnId)) return false;
+      if (!pair.taskTurnId) return true;
+      // Recheck the dispatch receipt here in case it changed after the history read.
+      const nativeReceipt = workerTurnsByNativeReceipt(database, leadId, lane, [pair.taskTurnId]);
+      const confirmed = nativeReceipt.get(pair.taskTurnId);
+      return confirmed === undefined || confirmed === bridgeTurnId;
     },
     rememberTurn(lane: Lane, keys: readonly string[], taskKeys: readonly string[] = []) {
       const seen = keys.some((key) => has(lane, key)) || taskKeys.some((key) => has(lane, key));

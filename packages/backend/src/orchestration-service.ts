@@ -170,6 +170,8 @@ export type LaneTurnEnd = {
 export type LaneEndedTurn = LaneTurnEnd & {
   /** Provisional time pairing. The assignment's native receipt can override this. */
   pairedNativeTurn?: LaneTurnEnd;
+  /** An unverified history match for this scan, usable only to check for repeat delivery. */
+  provisionalNativeTurn?: Pick<LaneTurnEnd, "turnId" | "taskTurnId">;
   /** Other verified IDs for this completion, scoped to the same Worker assignment. */
   reportTurnIds?: readonly string[];
   replyText?: string | null;
@@ -1047,6 +1049,7 @@ export class OrchestrationService {
                 turnKeys: [turnId, history.turnId, ...(history.reportTurnIds ?? [])],
                 taskTurnId: history.taskTurnId,
                 pairedNativeTurnId: history.pairedNativeTurn?.turnId,
+                provisionalNativeTurn: history.provisionalNativeTurn,
               }),
             },
           ]);
@@ -1584,6 +1587,8 @@ export class OrchestrationService {
           const lane = lanes.get(laneId);
           if (!lane) continue;
           const turnId = turnKeys?.[0];
+          if (keys.provisionalHistorySeen(lane, key ?? undefined, report.provisionalNativeTurn))
+            continue;
           const attributedTurn = taskTurnId ?? turnId;
           const taskRequests = attributedTurn
             ? keys.taskSources(lane, attributedTurn).map(({ requestId }) => requestId)

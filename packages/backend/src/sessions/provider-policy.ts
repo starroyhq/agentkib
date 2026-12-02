@@ -23,7 +23,6 @@ export type SwitchableProvider = (typeof switchableProviders)[number];
 type ProviderSetting = { enabled: boolean; revision: number };
 type InactiveProviders = Partial<Record<LiveSessionAgent, string>>;
 const ENVIRONMENT_KEY = "AGENTKIB_DISABLED_SESSION_PROVIDERS";
-const TABLE = "provider_policy_v1";
 const unavailable = REMOTE_ERROR_CODES.sessionUnavailable;
 
 export function isSwitchableProvider(value: unknown): value is SwitchableProvider {
@@ -33,10 +32,12 @@ export function isSwitchableProvider(value: unknown): value is SwitchableProvide
 function readSettings(database: DatabaseSync) {
   const present = database
     .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
-    .get(TABLE);
+    .get("provider_policy_v1");
   const settings = new Map<SwitchableProvider, ProviderSetting>();
   if (!present) return settings;
-  for (const row of database.prepare(`SELECT provider_id, enabled, revision FROM ${TABLE}`).all()) {
+  for (const row of database
+    .prepare("SELECT provider_id, enabled, revision FROM provider_policy_v1")
+    .all()) {
     if (!isSwitchableProvider(row.provider_id)) continue;
     if (
       (row.enabled !== 0 && row.enabled !== 1) ||
@@ -159,12 +160,12 @@ export class ProviderPolicy {
       }
       const revision = previous.revision + 1;
       if (!Number.isSafeInteger(revision)) throw new Error("invalid-provider-policy");
-      database.exec(`CREATE TABLE IF NOT EXISTS ${TABLE} (
+      database.exec(`CREATE TABLE IF NOT EXISTS provider_policy_v1 (
         provider_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL, revision INTEGER NOT NULL
       )`);
       database
         .prepare(
-          `INSERT INTO ${TABLE} (provider_id, enabled, revision) VALUES (?, ?, ?)
+          `INSERT INTO provider_policy_v1 (provider_id, enabled, revision) VALUES (?, ?, ?)
         ON CONFLICT(provider_id) DO UPDATE SET enabled=excluded.enabled, revision=excluded.revision`,
         )
         .run(agent, enabled ? 1 : 0, revision);

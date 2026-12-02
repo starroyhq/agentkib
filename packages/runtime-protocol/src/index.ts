@@ -9,6 +9,7 @@ export * from "./generated/remote-contract";
 export * from "./remote-error";
 export * from "./agents";
 export * from "./session-providers";
+export * from "./provider-policy";
 export * from "./session-catalog";
 export * from "./session-state-negotiation";
 export * from "./session-message";
@@ -92,6 +93,7 @@ export const RUNTIME_METHODS = {
   listWorkspaces: "workspaces.list",
   listAgentInstallations: "agents.listInstallations",
   agentToolsStatus: "agents.toolsStatus",
+  agentProviderPolicy: "agents.providerPolicy",
   agentToolExecute: "agents.toolExecute",
   searchCatalogAssets: "catalog.searchAssets",
   listSkillCatalog: "skills.listCatalog",

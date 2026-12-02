@@ -61,7 +61,7 @@ AgentKib 运行的 Devin 会话可以设为项目 Agent。每一轮新建或加�
 
 ## 作为项目 Agent 的 Worker
 
-在桌面「指派 Worker」中选择已有的 Devin 会话。项目 Agent 可以发文字任务、读状态和回复、停止当前轮次。运行中排队的任务等当前轮次结束后再发，仍使用该会话已保存的模型和权限设置。AgentKib 每次只发送一个待处理的提示，当前轮次不支持插话。
+在桌面「指派 Worker」中选择已有的 Devin 会话。Devin Desktop 或终端仍占用会话时，选项显示「占用中」。进程退出后，重新读取候选时会恢复可选。项目 Agent 可以发文字任务、读状态和回复、停止当前轮次。运行中排队的任务等当前轮次结束后再发，仍使用该会话已保存的模型和权限设置。AgentKib 每次只发送一个待处理的提示，当前轮次不支持插话。
 
 AgentKib 记录自己运行的每轮结果并向项目 Agent 汇报。你在 AgentKib 里直接给 Worker 发消息或停止当前轮次，也会通知项目 Agent。成为 Worker 后开始的轮次，如果 AgentKib 已记录终态但还没汇报，重启后可以补报。Devin 的审批进入“等待你”时会汇报给项目 Agent；Devin 不提自由回答的问题。代批沿用项目 Agent 的设定。Devin Desktop 或终端直接运行的轮次仍可从历史读取，但会话库没有可靠的轮次终态，AgentKib 无法据此补报它们的结果。见[项目 Agent](project-agent.md)。
 

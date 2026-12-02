@@ -869,6 +869,15 @@ describe("Web NewSessionComposer", () => {
     expect(takeNewSessionDraft("antigravity-created")).toBeUndefined();
   });
 
+  it("drops a saved selection of an Agent disabled by the host policy", async () => {
+    localStorage.setItem("agentkib.newSession.target", JSON.stringify({ agent: "devin" }));
+    const { client } = setup({ disabledSessionProviders: { devin: "session-unavailable" } });
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Agent: Codex" }));
+    expect(await screen.findByRole("menuitem", { name: "Codex" })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: "Devin" })).toBeNull();
+    expect(client.managedOptions.mock.calls.map(([id]) => id)).not.toContain("devin");
+  });
+
   it("skips an unavailable saved Agent and never requests its creation options", async () => {
     localStorage.setItem("agentkib.newSession.target", JSON.stringify({ agent: "antigravity" }));
     const { client } = setup({

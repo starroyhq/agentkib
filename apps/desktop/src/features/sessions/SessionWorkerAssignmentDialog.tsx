@@ -1,3 +1,4 @@
+import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provider-policy";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check } from "lucide-react";
 import {
@@ -210,6 +211,7 @@ function WorkerAssignmentDialog({
   const copy = workerAssignmentCopy[locale];
   const management = projectAgentCopy(locale);
   const dialogs = useAppDialogs();
+  const disabled = useDisabledLocalSessionProviders();
   const [bridge] = useState(desktopApi);
   const [previous, setPrevious] = useState(() => assignmentCache.get(bridge)?.get(scope));
   const [response, setResponse] = useState<{
@@ -240,7 +242,7 @@ function WorkerAssignmentDialog({
     const usedIds = new Set([...leadIds, ...sessions.map((row) => row.id)]);
     const rows: { row: ConversationSessionSummary; aliases: string[] }[] = [];
     for (const row of sessions) {
-      if (row.remote || row.sidechain || leadIds.has(row.id)) continue;
+      if (row.remote || row.sidechain || leadIds.has(row.id) || disabled.has(row.agent)) continue;
       const assigned =
         row.orchestration?.role === "worker" && leadIds.has(row.orchestration.leadId);
       if (
@@ -258,7 +260,7 @@ function WorkerAssignmentDialog({
       rows.push({ row, aliases });
     }
     return rows;
-  }, [session.id, session.indexedSessionIds, sessions]);
+  }, [disabled, session.id, session.indexedSessionIds, sessions]);
   // The same set of IDs can be republished with updated titles or in a different order.
   const candidateKey = JSON.stringify(
     candidateRows.flatMap(({ row, aliases }) => [row.id, ...aliases]).sort(),

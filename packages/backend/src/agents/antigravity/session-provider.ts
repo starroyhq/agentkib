@@ -1,3 +1,4 @@
+import { prepareAntigravityLaunch } from "../acp/native-launch";
 import { withPersonStop } from "../../sessions/person-stop";
 import { createHash } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -68,6 +69,7 @@ type AntigravitySessionHost = {
     payload: Record<string, unknown>,
     live: Record<string, unknown>,
   ) => void;
+  launchRevision?(): number | undefined;
   observeTurn(
     sessionId: string,
   ): NonNullable<Parameters<typeof AntigravityManagedRunner.connect>[7]>;
@@ -164,7 +166,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   readonly validateControl: typeof validateAntigravityControl = (request, context) =>
     this.acpEnabled ? validateAntigravityControl(request, context) : { available: false };
   readonly typed = this;
-  readonly acpEnabled: boolean;
+  readonly #acpEnabled: boolean;
+  get acpEnabled(): boolean {
+    return (
+      this.#acpEnabled && (!this.host.launchRevision || this.host.launchRevision() !== undefined)
+    );
+  }
   #runners = new Map<string, AntigravityRunnerRecord>();
   #retiredRevisions = new Map<string, number>();
   #runnerFlights = new Map<string, Promise<AntigravityRunnerRecord>>();
@@ -172,7 +179,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   #attachmentProbe?: {
     executable: string;
     at: number;
-    client: AntigravityAcp;
+    client?: AntigravityAcp;
     support: Promise<AcpPromptAttachmentSupport | undefined>;
   };
   /** Sessions whose ACP control was confirmed (not App or IDE history read from disk). */
@@ -242,19 +249,22 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   }
 
   constructor(private readonly host: AntigravitySessionHost) {
-    this.acpEnabled = antigravityAcpEnabled(host.environment);
+    this.#acpEnabled = antigravityAcpEnabled(host.environment);
   }
 
   close(): void {
-    this.#attachmentProbe?.client.shutdown();
+    this.#attachmentProbe?.client?.shutdown();
     this.#attachmentProbe = undefined;
     for (const record of this.#runners.values()) record.runner.close();
     this.#runners.clear();
     this.#retiredRevisions.clear();
   }
 
-  *runningSessionIds(): Iterable<string> {
-    for (const [id, { runner }] of this.#runners) if (runner.running) yield id;
+  *runningSessionIds(inspect?: (id: string, turnId: string) => void): Iterable<string> {
+    for (const [id, { runner }] of this.#runners) {
+      if (inspect && runner.policyActiveTurn) inspect(id, runner.policyActiveTurn);
+      if (runner.running) yield id;
+    }
   }
 
   async contextUsage(sessionId: string) {
@@ -367,7 +377,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           undefined,
           0,
           undefined,
-          { create: true },
+          { create: true, launchRevision: this.host.launchRevision },
         );
         try {
           return {
@@ -475,11 +485,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         undefined,
         0,
         undefined,
-        { create: true, config },
+        { create: true, config, launchRevision: this.host.launchRevision },
       );
       const nativeId = runner.sessionId;
       this.#saveSettings(nativeId, config);
       await runner.send(request.prompt, Number(runner.snapshot().revision), () => {
+        if (!this.acpEnabled) throw new AcpUndispatchedError("session-unavailable");
         dispatchManagedCommand(this.host.dataDir, request.requestId);
         dispatched = true;
       });
@@ -741,28 +752,30 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const cached = this.#attachmentProbe;
     if (cached?.executable === executable && Date.now() - cached.at < ATTACHMENT_PROBE_CACHE_MS)
       return cached.support;
-    cached?.client.shutdown();
-    try {
-      const client = AntigravityAcp.spawn(
-        executable,
-        antigravityAcpArgs(executable),
-        canonicalize(this.host.dataDir),
-        { ...process.env, ...this.host.environment },
-        { timeout: ATTACHMENT_PROBE_TIMEOUT_MS, version: "0.15.1" },
-      );
-      // Only a composer capability query probes an inactive process. It never attaches a session.
-      const support = initializeAcpProbe(client, ATTACHMENT_PROBE_TIMEOUT_MS)
-        .then((initialized) => {
+    cached?.client?.shutdown();
+    const support = prepareAntigravityLaunch(executable, this.host.launchRevision)
+      .then(async (ticket) => {
+        const probe = this.#attachmentProbe;
+        if (probe?.support !== support) return undefined;
+        const client = AntigravityAcp.spawn(
+          ticket,
+          antigravityAcpArgs(executable),
+          canonicalize(this.host.dataDir),
+          this.host.environment,
+          { timeout: ATTACHMENT_PROBE_TIMEOUT_MS, version: "0.15.1" },
+        );
+        probe.client = client;
+        try {
+          const initialized = await initializeAcpProbe(client, ATTACHMENT_PROBE_TIMEOUT_MS);
           verifyAcpControlIdentity(initialized);
           return client.compatibility?.promptAttachments;
-        })
-        .catch(() => undefined)
-        .finally(() => client.shutdown());
-      this.#attachmentProbe = { executable, at: Date.now(), client, support };
-      return support;
-    } catch {
-      return Promise.resolve(undefined);
-    }
+        } finally {
+          client.shutdown();
+        }
+      })
+      .catch(() => undefined);
+    this.#attachmentProbe = { executable, at: Date.now(), support };
+    return support;
   }
 
   async #target(sessionId: string) {
@@ -901,6 +914,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       initialRevision,
       this.host.observeTurn(sessionId),
       {
+        launchRevision: this.host.launchRevision,
         leadTools: leadTools ?? undefined,
         config: this.#savedSettings(nativeId),
       },
@@ -993,6 +1007,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const beforeDispatch = () => {
       assertActivityAllows(record.runner.snapshot(), request.operation);
       try {
+        if (!this.acpEnabled) throw new Error("session-unavailable");
         beforeNativeDispatch?.();
       } catch (error) {
         throw new AcpUndispatchedError(

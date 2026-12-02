@@ -1,3 +1,4 @@
+import { sessionProviderPolicyDisabled } from "@agentkib/session-ui";
 import { sessionProviderDeclaration } from "@agentkib/web-client";
 import {
   homeSessionCopy,
@@ -77,6 +78,7 @@ function WorkspaceShell() {
   const creating = pathname === "/sessions/new";
   const reading = !creating && pathname.startsWith("/sessions/") && pathname !== "/sessions/";
   const inDetail = creating || reading;
+  const disabledSelection = sessionProviderPolicyDisabled(access, session.current?.agent);
   const [filesOpen, setFilesOpen] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
   const requestedActions = useRef<string | undefined>(undefined);
@@ -129,6 +131,12 @@ function WorkspaceShell() {
     setPhoneView("home");
     void navigate({ to: "/sessions" });
   }
+  useEffect(() => {
+    if (!disabledSelection) return;
+    leaveSession();
+    setPhoneView("home");
+    void navigate({ to: "/sessions", replace: true });
+  }, [disabledSelection, leaveSession, navigate]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -508,7 +516,7 @@ function WorkspaceShell() {
           >
             <HomeViewContext value={homeView}>
               <NewSessionEntryContext value={newTarget}>
-                <Outlet />
+                {!disabledSelection && <Outlet />}
               </NewSessionEntryContext>
             </HomeViewContext>
           </main>

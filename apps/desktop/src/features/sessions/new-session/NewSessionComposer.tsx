@@ -1,3 +1,4 @@
+import { sessionProviderPolicyDisabled } from "@agentkib/session-ui";
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { Popover } from "@base-ui/react/popover";
 import {
@@ -487,25 +488,27 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
             <ChevronDown className="size-3.5 shrink-0" aria-hidden />
           </DropdownMenuTrigger>
           <DropdownMenuContent className="w-60">
-            {NEW_SESSION_AGENTS.map((item) => (
-              <DropdownMenuItem
-                key={item}
-                disabled={notInstalled?.has(item) || !!session.disabledSessionProviders?.[item]}
-                onClick={() => {
-                  if (item === agent) return;
-                  store.selectTarget({ agent: item, workspaceId: workspace?.id ?? "" });
-                  sessionModel.reset();
-                  permission.reset();
-                  setStartupPlanning(false);
-                  setAgentPreset(undefined);
-                  setAddMenuOpen(false);
-                }}
-              >
-                <AgentIcon agent={item} compact />
-                <span className="min-w-0 flex-1 truncate">{AGENT_LABELS[item]}</span>
-                {item === agent && <Check className="size-4" aria-hidden />}
-              </DropdownMenuItem>
-            ))}
+            {NEW_SESSION_AGENTS.filter((item) => !sessionProviderPolicyDisabled(session, item)).map(
+              (item) => (
+                <DropdownMenuItem
+                  key={item}
+                  disabled={notInstalled?.has(item) || !!session.disabledSessionProviders?.[item]}
+                  onClick={() => {
+                    if (item === agent) return;
+                    store.selectTarget({ agent: item, workspaceId: workspace?.id ?? "" });
+                    sessionModel.reset();
+                    permission.reset();
+                    setStartupPlanning(false);
+                    setAgentPreset(undefined);
+                    setAddMenuOpen(false);
+                  }}
+                >
+                  <AgentIcon agent={item} compact />
+                  <span className="min-w-0 flex-1 truncate">{AGENT_LABELS[item]}</span>
+                  {item === agent && <Check className="size-4" aria-hidden />}
+                </DropdownMenuItem>
+              ),
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
         {showPresets && presets.length > 0 && (

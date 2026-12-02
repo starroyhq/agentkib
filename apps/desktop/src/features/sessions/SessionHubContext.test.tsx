@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConversationSessionSummary, RuntimeInfo } from "@/core/types";
 import { SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
@@ -159,6 +160,38 @@ describe("desktop authoritative session directory", () => {
     assertHiddenRow();
     act(() => store.setExecution(true));
     expect(screen.getByRole("button", { name: "unmanaged" })).toBeTruthy();
+  });
+
+  it("removes a stopped local Agent from cached rows and the current detail", async () => {
+    const devin = { ...session("devin-session"), agent: "devin" as const };
+    mocks.indexed = [devin];
+    mocks.controlled = [devin, session("codex-session")];
+    mocks.search = { sessionId: devin.id };
+    const result = { providers: [{ agent: "devin", enabled: false, forcedOff: false }] };
+    vi.stubGlobal("agentkibDesktop", {
+      home: { providerPolicy: vi.fn().mockResolvedValue(result) },
+    });
+    const cache = new QueryClient();
+    let snapshot: ReturnType<typeof useSessionHub> | undefined;
+    function Probe() {
+      snapshot = useSessionHub();
+      return null;
+    }
+    try {
+      render(
+        <QueryClientProvider client={cache}>
+          <SessionHubProvider>
+            <Probe />
+          </SessionHubProvider>
+        </QueryClientProvider>,
+      );
+      await waitFor(() => {
+        expect(snapshot?.sessions.map(({ id }) => id)).toEqual(["codex-session"]);
+        expect(snapshot?.selected).toBeUndefined();
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("keeps the selected reader when unread filtering is active and its result becomes read", () => {

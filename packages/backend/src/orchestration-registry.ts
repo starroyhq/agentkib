@@ -183,6 +183,8 @@ export type Lead = {
   /** A recovery batch may have reached the provider if the host stopped before its reply. */
   deliveringReports?: string[];
   reportDeliveries?: ReportDelivery[];
+  /** Existing reports parked by a Provider switch, released by explicit delegation resume. */
+  providerParkedReports?: ReportDelivery[];
   /** Unconfirmed pre-ID deliveries, retained without replaying unkeyed native sends. */
   legacyUnconfirmedReports?: string[];
   /** Quit status survives a restart and has its own delivery rules. */

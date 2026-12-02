@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
+import { disabledSessionProviderReader } from "./disabled-session-providers";
 import {
   CONVERSATION_PROTOCOL_VERSION,
   CLAUDE_PERMISSION_MODES,
@@ -681,6 +682,7 @@ export class WebAccessService {
   private readonly codexSessionRequest?: SessionDispatch;
   private readonly claudeSessionRequest?: SessionDispatch;
   private readonly requestTraces: WebRequestTraces;
+  private readonly readDisabledSessionProviders: ReturnType<typeof disabledSessionProviderReader>;
   constructor(
     private readonly options: {
       catalogRegistry?: () => ReadCatalogRegistry | undefined;
@@ -749,6 +751,7 @@ export class WebAccessService {
     },
   ) {
     this.requestTraces = new WebRequestTraces(options.traceRequest);
+    this.readDisabledSessionProviders = disabledSessionProviderReader(options);
     if (options.sessionRequest || options.managedRequest)
       this.codexSessionRequest = (params) => this.requestSession(params, "codex");
     if (options.sessionRequest || options.claudeManagedRequest)
@@ -6996,13 +6999,13 @@ export class WebAccessService {
           : undefined;
       const directConnection =
         external && device && !browser.ended ? this.relay?.directConnection : undefined;
-      // Only an approved device learns the name: it can say who owns the computer.
-      const computerName =
+      const [computerName, disabledSessionProviders] =
         device && !browser.ended
-          ? await (this.options.computerName?.() ?? Promise.resolve(undefined)).catch(
-              () => undefined,
-            )
-          : undefined;
+          ? await Promise.all([
+              this.options.computerName?.().catch(() => undefined),
+              this.readDisabledSessionProviders(),
+            ])
+          : [];
       return this.json(res, 200, {
         status: browser.ended
           ? "ended"
@@ -7085,11 +7088,8 @@ export class WebAccessService {
         pending: browser.pending,
         pairingMode: lan ? "confirmation" : "code",
         experimentalEnabled: this.controlsEnabled(undefined, device),
-        ...(device && !browser.ended && this.options.disabledSessionProviders
-          ? {
-              [REMOTE_CAPABILITIES.access.disabledSessionProviders]:
-                this.options.disabledSessionProviders,
-            }
+        ...(device && !browser.ended && disabledSessionProviders
+          ? { [REMOTE_CAPABILITIES.access.disabledSessionProviders]: disabledSessionProviders }
           : {}),
         ...(computerName ? { computerName } : {}),
         ...(historyAccess

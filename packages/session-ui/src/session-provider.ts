@@ -1,10 +1,22 @@
 import {
   managedAgentOf,
+  REMOTE_ERROR_CODES,
   sessionProviderDeclaration,
   type Access,
   type SessionCapabilities,
   type SessionProviderDeclaration,
 } from "@agentkib/web-client";
+
+export function sessionProviderPolicyDisabled(
+  access: Pick<Access, "disabledSessionProviders"> | null | undefined,
+  agent: string | undefined,
+): boolean {
+  const managed = managedAgentOf(agent);
+  return (
+    !!managed &&
+    access?.disabledSessionProviders?.[managed] === REMOTE_ERROR_CODES.sessionUnavailable
+  );
+}
 
 export function sessionProviderControlsDisabled(
   access: Pick<Access, "disabledSessionProviders"> | null | undefined,

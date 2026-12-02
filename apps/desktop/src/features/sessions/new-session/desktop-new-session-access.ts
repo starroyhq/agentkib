@@ -1,7 +1,9 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { createDesktopConversationClient } from "@/core/conversation-bridge";
-import { queryDefaults, useOptionalQueryClient } from "@/features/home/home-query";
+import { queryDefaults, useOptionalQueryClient } from "@/core/query-client";
+
+export const desktopNewSessionAccessKey = ["desktop-new-session-access"] as const;
 
 export function useDesktopNewSessionAccess(enabled = true) {
   const [localClient] = useState(createDesktopConversationClient);
@@ -9,7 +11,7 @@ export function useDesktopNewSessionAccess(enabled = true) {
   const query = useQuery(
     {
       ...queryDefaults,
-      queryKey: ["desktop-new-session-access"],
+      queryKey: desktopNewSessionAccessKey,
       enabled,
       queryFn: async ({ signal }) => ({
         client: localClient,

@@ -125,7 +125,7 @@ export function SessionCatalog({
   const t = dictionaries[locale],
     c = catalogCopyForSurface(locale, "web");
   const [query, setQuery] = useState("");
-  const [agent, setAgent] = useState("all");
+  const [agentChoice, setAgent] = useState("all");
   const [filter, setFilter] = useState<"current" | "archived" | "metadata" | "all">("current");
   const [optionsOpen, setOptionsOpen] = useState(false);
   const optionsId = useId();
@@ -141,6 +141,10 @@ export function SessionCatalog({
     });
   const w = worktreeCopy[locale];
   const visibleSessions = sessions.filter((s) => isSessionListed(s, { execution }));
+  const agents = [...new Set(visibleSessions.map((s) => s.agent))];
+  const agent =
+    agents.length >= 2 && agents.some((item) => item === agentChoice) ? agentChoice : "all";
+  if (agentChoice !== agent && status === "ready" && complete !== false) setAgent(agent);
   const filtered = filterSessions(
     sessions,
     workspaces ?? [],
@@ -163,9 +167,6 @@ export function SessionCatalog({
       position.current = sessionScrollPosition(element, positionScope);
     });
   }, [positionScope]);
-  const agents = [
-    ...new Set([...visibleSessions.map((s) => s.agent), ...(agent === "all" ? [] : [agent])]),
-  ];
   const catalogIssueItems = (() => {
     const items: Array<{ key: string; phrase: string; action: ReasonCodeActionKind }> = [];
     const seen = new Set<string>();
@@ -237,23 +238,25 @@ export function SessionCatalog({
         hidden={!optionsOpen}
         className="mx-4 mb-3 space-y-2 border-b pb-3 text-xs text-muted-foreground [&>label]:flex [&>label]:items-center [&>label]:justify-between [&>label]:gap-2 [&_select]:max-w-40 [&_select]:text-xs"
       >
-        <label>
-          {c.agent}
-          <NativeSelect
-            value={agent}
-            onChange={(event) => {
-              setAgent(event.target.value);
-              onAgentFilterChange?.(event.target.value);
-            }}
-          >
-            <option value="all">{c.allAgents}</option>
-            {agents.map((a) => (
-              <option key={a} value={a}>
-                {agentName(a)}
-              </option>
-            ))}
-          </NativeSelect>
-        </label>
+        {agents.length >= 2 && (
+          <label>
+            {c.agent}
+            <NativeSelect
+              value={agent}
+              onChange={(event) => {
+                setAgent(event.target.value);
+                onAgentFilterChange?.(event.target.value);
+              }}
+            >
+              <option value="all">{c.allAgents}</option>
+              {agents.map((a) => (
+                <option key={a} value={a}>
+                  {agentName(a)}
+                </option>
+              ))}
+            </NativeSelect>
+          </label>
+        )}
         <label>
           {c.records}
           <NativeSelect value={filter} onChange={(e) => setFilter(e.target.value as typeof filter)}>

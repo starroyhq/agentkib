@@ -391,6 +391,22 @@ describe("NewSessionComposer", () => {
     },
   );
 
+  it("omits a policy-disabled Agent from the new-session menu", async () => {
+    doubles.client.access.mockResolvedValue({
+      status: "approved",
+      bootId: "boot",
+      protocolVersion: 2,
+      experimentalEnabled: true,
+      disabledSessionProviders: { devin: "session-unavailable" },
+      device: { id: "desktop", accessMode: "full", send: true, manage: true },
+    });
+    renderComposer();
+    await write("Start a session");
+    await userEvent.setup().click(screen.getByRole("button", { name: "Agent: Codex" }));
+    expect(await screen.findByRole("menuitem", { name: "Codex" })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: "Devin" })).toBeNull();
+  });
+
   it("shows no selectable permissions or model when this device cannot create sessions", async () => {
     doubles.client.access.mockResolvedValue({
       status: "approved",

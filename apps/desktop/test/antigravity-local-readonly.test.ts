@@ -126,6 +126,29 @@ describe("local Antigravity sessions remain browse-only", () => {
     },
   );
 
+  it("blocks Antigravity master switch requests before resolving the session or CLI", async () => {
+    const f = fixture("synthetic-acp-session");
+    expect(
+      f.web.providerSettings.request({
+        action: "change",
+        agent: "antigravity",
+        expectedRevision: 0,
+        enabled: false,
+      }).status,
+    ).toBe("ok");
+    for (const operation of ["send", "stop", "approve", "settings"]) {
+      await expect(f.web.managedControl({ operation, sessionId: f.id })).rejects.toThrow(
+        "unsupported-session-provider",
+      );
+    }
+    await expect(f.web.sessionProviderOptions("antigravity")).rejects.toThrow(
+      "unsupported-session-provider",
+    );
+    await expect(f.web.serialScheduleList()).resolves.toEqual([]);
+    expect(f.executable).not.toHaveBeenCalled();
+    expect(f.connect).not.toHaveBeenCalled();
+  });
+
   it("reads ACP state and usage without connecting, then prepares execution only for send", async () => {
     const f = fixture("synthetic-acp-session");
     const capabilities = (await f.web.managedQuery({

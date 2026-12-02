@@ -1,3 +1,4 @@
+import { sessionProviderPolicyDisabled } from "@agentkib/session-ui";
 import { useRef, useState } from "react";
 import { ChevronDown, Loader2, Plus } from "lucide-react";
 import { AgentMark, agentName } from "@agentkib/agent-identity";
@@ -259,7 +260,9 @@ export function MenuBarNewSession({
                   store.selectTarget({ agent: value as ManagedAgent, workspaceId: workspace.id });
                 }}
               >
-                {NEW_SESSION_AGENTS.map((item) => (
+                {NEW_SESSION_AGENTS.filter(
+                  (item) => !sessionProviderPolicyDisabled(session, item),
+                ).map((item) => (
                   <DropdownMenuRadioItem
                     key={item}
                     value={item}

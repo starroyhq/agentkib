@@ -29,6 +29,7 @@ export type LaneReport = {
   /** Verified native task identity, when history uses a completion record's ID as its key. */
   taskTurnId?: string;
   pairedNativeTurnId?: string;
+  provisionalNativeTurn?: LaneEndedTurn["provisionalNativeTurn"];
   missingTerminalTask?: string;
   text: string | null;
   reply: string | null;

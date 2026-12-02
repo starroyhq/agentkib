@@ -105,7 +105,7 @@ describe("GlobalHome", () => {
     const props = homeProps();
     props.sessions.sessions = [sampleSession];
     props.sessions.replies = {
-      client: new WebClient({ type: "same-origin" }),
+      client: new WebClient(undefined, { type: "same-origin" }),
       access: {
         status: "approved",
         protocolVersion: 2,

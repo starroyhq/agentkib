@@ -595,6 +595,14 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     expect(acp.frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(1);
     expect(await queue("queue-resume")).toMatchObject({ status: 200 });
     await host.tickClaudeQueue();
+    expect(acp.frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(1);
+    expect(await host.http(queuePath)).toMatchObject({
+      status: 200,
+      body: { paused: true, data: [{ id: queuedSubmissionId, text: "Edited by the user" }] },
+    });
+    expect(await queue("settings", { permissionMode: "plan" })).toMatchObject({ status: 200 });
+    expect(await queue("queue-resume")).toMatchObject({ status: 200 });
+    await host.tickClaudeQueue();
     expect(acp.frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(2);
     const next = acp.frames.filter((frame) => frame.method === "session/prompt").at(-1)!;
     expect(next.params).toEqual({

@@ -2492,11 +2492,11 @@ export class ClaudeManagedReadOwner {
               value.resourceRefs,
             );
             validateClaudeContent(input);
-            // The item is still sent as the device that queued it, so the edit must suit both.
-            assertClaudeCommandAllowed(input, value.deviceId, commands);
-            assertClaudeCommandAllowed(input, item.deviceId, commands);
+            for (const device of [value.deviceId, item.deviceId])
+              assertClaudeCommandAllowed(input, device, commands);
             item.input = input;
             item.originRequestId = value.requestId;
+            item.editedByDeviceId = value.deviceId;
             if (Buffer.byteLength(JSON.stringify(host.work)) > 64 * 1024 * 1024)
               throw new Error("queue-storage-limit");
             return {

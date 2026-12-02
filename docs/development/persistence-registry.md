@@ -77,7 +77,7 @@
 | 表                                                                                     | 主要读写模块                                                   | 旧版处理未知值和失败范围                                                             |
 | -------------------------------------------------------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | `managed_commands`                                                                     | `managed-ledger.ts`                                            | 可补列。未知阶段可能让旧版持续认为回执未结清。                                       |
-| `claude_host_states`                                                                   | `claude-host-state.ts`                                         | 行版本、队列基本结构和版本号有约束，新增字段保留。未知队列种类或阶段可能永远不派发。 |
+| `claude_host_states` | `claude-host-state.ts` | 行版本、队列结构和修订号有约束。v1 队列项的可选 `editedByDeviceId` 记录最后编辑者，`deviceId` 与 `originDeviceId` 保留原归属。旧版照常读写 v1，忽略多出的字段。未知队列种类或阶段可能永远不派发。 |
 | `orchestration_leads`                                                                  | `orchestration-registry.ts`                                    | 行版本严格，一个坏版本可能影响全部委派。未知 Agent 条目可保留。                      |
 | `orchestration_report_keys`                                                            | `orchestration-report-keys.ts`                                 | 以原报告与轮次标识做去重。改变键格式会令旧版找不到早期记录。                         |
 | `claude_terminal_report_queues`、`claude_report_admissions`、`claude_report_handbacks` | `claude-report-delivery-ledger.ts`、`claude-bridge-reports.ts` | 新增表。0.37.2 只读每绑定的旧 JSON；再次升级要接收旧版写下的报表并按标识去重。       |

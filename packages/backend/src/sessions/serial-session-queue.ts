@@ -93,7 +93,6 @@ const scheduleRequest = z.discriminatedUnion("operation", [
     operation: z.literal("schedule-dispatch"),
     permitId: z.uuid(),
     restrictNativePolicy: z.boolean().optional(),
-    nativePolicyEditorId: z.string().refine(validClaudeDeviceId).optional(),
   }),
   z.strictObject({
     ...identifiers,
@@ -364,7 +363,7 @@ export class SerialSessionQueue {
         }
         item.input = textOf(request.text);
         item.originRequestId = request.requestId;
-        item.originDeviceId = request.deviceId;
+        item.editedByDeviceId = request.deviceId;
         recordActivationQueueItem(database, scope, item);
         return { completed: false, queuedSubmission: submission(item) };
       },
@@ -391,7 +390,9 @@ export class SerialSessionQueue {
     for (const [id, permit] of this.#permits)
       if (
         permit.scope.key === scope.key &&
-        (!deviceId || permit.item.deviceId === deviceId || permit.item.originDeviceId === deviceId)
+        (!deviceId ||
+          permit.item.deviceId === deviceId ||
+          permit.item.editedByDeviceId === deviceId)
       )
         this.#releasePermit(id, permit);
   }
@@ -435,6 +436,7 @@ export class SerialSessionQueue {
                 requestId: next.requestId,
                 deviceId: next.deviceId,
                 originDeviceId: next.originDeviceId,
+                editedByDeviceId: next.editedByDeviceId,
                 kind: "queue" as const,
                 requiresAttachments: false,
               }
@@ -525,9 +527,8 @@ export class SerialSessionQueue {
         beforeNativeDispatch,
         // An edit by a different device cannot inherit the queue owner's full access.
         request.restrictNativePolicy !== false ||
-          (permit.item.originDeviceId !== undefined &&
-            permit.item.originDeviceId !== request.deviceId &&
-            permit.item.originDeviceId !== request.nativePolicyEditorId),
+          (permit.item.editedByDeviceId !== undefined &&
+            permit.item.editedByDeviceId !== request.deviceId),
       );
       result = response && typeof response === "object" ? (response as State) : {};
     } catch {

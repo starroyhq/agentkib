@@ -50,6 +50,7 @@ export interface ClaudeScheduledSession {
     requestId: string;
     deviceId: string;
     originDeviceId?: string;
+    editedByDeviceId?: string;
     kind: "queue" | "goal" | "report" | "continue";
     requiresAttachments?: boolean;
   };
@@ -85,9 +86,7 @@ function scheduleRetryKey(session: ClaudeScheduledSession): string {
 
 export interface ClaudeScheduleAuthority {
   owns(deviceId: string, agent?: ClaudeScheduledSession["agent"]): boolean;
-  authorize(
-    session: ClaudeScheduledSession,
-  ): Promise<void | { restrictNativePolicy: boolean; nativePolicyEditorId?: string }>;
+  authorize(session: ClaudeScheduledSession): Promise<void | { restrictNativePolicy: boolean }>;
   reserve(sessionId: string): boolean;
   release(sessionId: string): void;
   /** True once no attachment receipts still need verification. */
@@ -473,9 +472,6 @@ export class ClaudeHostScheduler {
           permitId: prepared.permitId,
           ...((session.agent === "codex" || verified) && {
             restrictNativePolicy: verified?.restrictNativePolicy !== false,
-            ...(verified?.nativePolicyEditorId && {
-              nativePolicyEditorId: verified.nativePolicyEditorId,
-            }),
           }),
         });
         const outcome = (await (recovery ? this.waitForClaudeSchedule(dispatch) : dispatch)) as

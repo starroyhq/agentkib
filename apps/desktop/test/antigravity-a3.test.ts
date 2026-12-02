@@ -467,7 +467,11 @@ it("does not lend a queue owner's full access to another device's replacement in
     ),
   ).toMatchObject({ accepted: true });
   const schedule = (await run.web.serialScheduleList())[0]!;
-  expect(schedule.next).toMatchObject({ deviceId, originDeviceId: "restricted-device" });
+  expect(schedule.next).toMatchObject({
+    deviceId,
+    originDeviceId: deviceId,
+    editedByDeviceId: "restricted-device",
+  });
   const target = {
     sessionId: f.workerId,
     expectedRevision: schedule.revision,
@@ -476,6 +480,15 @@ it("does not lend a queue owner's full access to another device's replacement in
     requestId: schedule.next!.requestId,
     deviceId: schedule.next!.deviceId,
   };
+  const previous = await run.web.serialSchedule({ ...target, operation: "schedule-prepare" });
+  run.web.invalidateSerialSchedule("restricted-device", false);
+  await expect(
+    run.web.serialSchedule({
+      ...target,
+      operation: "schedule-dispatch",
+      permitId: previous.permitId,
+    }),
+  ).rejects.toThrow("schedule-permit-unavailable");
   const prepared = await run.web.serialSchedule({ ...target, operation: "schedule-prepare" });
   expect(
     await run.web.serialSchedule({

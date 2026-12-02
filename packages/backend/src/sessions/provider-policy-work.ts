@@ -10,8 +10,8 @@ import {
   scheduleReceipt,
 } from "../agents/claude/claude-schedule-recovery";
 import { beginManagedLedgerWrite, openManagedLedger } from "../managed-ledger";
-import type { Lead } from "../orchestration-registry";
-import { takeHeldReports, type ReportDelivery } from "../report-delivery";
+import { addLeadRecord, type Lead } from "../orchestration-registry";
+import { awaitsProviderResume, takeHeldReports, type ReportDelivery } from "../report-delivery";
 import type { UsageLimit } from "../usage-limit";
 import {
   activationQueueKey,
@@ -124,7 +124,7 @@ export function restoreParkedProviderReports(
   const ready: ReportDelivery[] = [];
   for (const report of lead.providerParkedReports) {
     const target =
-      report.failure?.code === "legacy-outcome-unknown" ||
+      !awaitsProviderResume(report) ||
       disabled.some(({ agent, lanes }) => belongsToProvider(report, lanes, agent))
         ? parked
         : ready;
@@ -179,23 +179,9 @@ export function initializeProviderWork(
   }
 }
 
-function knownReportSource(report: ReportDelivery, lead: Lead): boolean {
-  const assigned = new Set(lead.lanes.map(({ id }) => id));
-  const sources = report.sourceLaneIds ?? (report.quitLaneId ? [report.quitLaneId] : []);
-  if (!report.parts?.length) return sources.length > 0 && sources.every((id) => assigned.has(id));
-  return report.parts.every(
-    ({ meta, sourceLaneIds }) =>
-      !!meta?.agent || (!!sourceLaneIds?.length && sourceLaneIds.every((id) => assigned.has(id))),
-  );
-}
-
 function settleActivationReport(db: DatabaseSync, lead: Lead, report: ReportDelivery) {
   const row = scheduleReceipt(db, report.reportId);
-  if (!row && !report.attempted) {
-    if (!knownReportSource(report, lead))
-      report.failure = { phase: "confirmation", code: "legacy-outcome-unknown" };
-    return true;
-  }
+  if (!row && !report.attempted) return true;
   const evidence = receiptObject(row?.evidence ?? null);
   const result = receiptObject(row?.result ?? null);
   if (
@@ -278,15 +264,9 @@ export function parkProviderWork(
     if (owner) assigned.add(lead.sessionId);
     const parkLead =
       owner && (!activation || !knowsActivationWork(db, "lead", lead.sessionId, lead.createdAt));
-    if (parkLead && lead.reason !== "authorization-changed") {
-      lead.paused = true;
-      lead.reason = "user-paused";
-      delete lead.resumeOnMessage;
-    }
     if (parkLead && activation) recordActivationWork(db, "lead", lead.sessionId, lead.createdAt);
     const deliveryBelongs = (report: ReportDelivery) =>
-      (belongsToProvider(report, lanes, agent) ||
-        (activation && (owner || !knownReportSource(report, lead)))) &&
+      (belongsToProvider(report, lanes, agent) || (activation && owner)) &&
       (!activation ||
         !knowsActivationWork(db, "report", lead.sessionId, activationReportKey(report)));
     let retiredQuitReport = false;
@@ -308,27 +288,55 @@ export function parkProviderWork(
           report.failure = { phase: "confirmation", code: "legacy-outcome-unknown" };
     const parked = [...(lead.reportDeliveries ?? []), ...pending].filter(deliveryBelongs);
     let settledParked = false;
+    let needsReportResume = false;
+    const settle = (report: ReportDelivery) => {
+      const keep = settleActivationReport(db, lead, report);
+      needsReportResume ||= keep && awaitsProviderResume(report);
+      return keep;
+    };
     if (activation && lead.providerParkedReports?.length) {
       lead.providerParkedReports = lead.providerParkedReports.filter((report) => {
         if (!deliveryBelongs(report)) return true;
         const before = report.failure?.code;
-        const keep = settleActivationReport(db, lead, report);
+        const keep = settle(report);
         settledParked ||= !keep || before !== report.failure?.code;
         return keep;
       });
     }
-    if (!parkLead && !parked.length && !retiredQuitReport && !settledParked) continue;
-    const keep = activation
-      ? parked.filter((report) => settleActivationReport(db, lead, report))
-      : parked;
+    const keep = activation ? parked.filter(settle) : parked;
+    const pauseChanged =
+      (parkLead || needsReportResume) &&
+      lead.reason !== "authorization-changed" &&
+      (!lead.paused || lead.reason !== "user-paused" || lead.resumeOnMessage === true);
+    if (!parkLead && !parked.length && !retiredQuitReport && !settledParked && !pauseChanged)
+      continue;
+    if (pauseChanged) {
+      lead.paused = true;
+      lead.reason = "user-paused";
+      delete lead.resumeOnMessage;
+    }
     if (keep.length) (lead.providerParkedReports ??= []).push(...keep);
     lead.reportDeliveries = (lead.reportDeliveries ?? []).filter(
       (report) => !deliveryBelongs(report),
     );
+    let retainedPending = false;
     for (const report of pending) {
       if (deliveryBelongs(report)) continue;
+      // Changing an old pause reason must not bypass the registry's unconfirmed-report migration.
+      if (unconfirmedPending && pauseChanged) {
+        (lead.legacyUnconfirmedReports ??= []).push(report.text);
+        retainedPending = true;
+        continue;
+      }
       lead.pendingReports.push(report.text);
       (lead.pendingReportParts ??= []).push(report.parts ?? null);
+    }
+    if (retainedPending) {
+      lead.records ??= [];
+      addLeadRecord(lead, "report-delivery", null, null, "retained", {
+        phase: "confirmation",
+        code: "legacy-outcome-unknown",
+      });
     }
     lead.revision++;
     db.prepare("UPDATE orchestration_leads SET record=? WHERE session_id=?").run(

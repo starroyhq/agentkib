@@ -353,7 +353,24 @@ function deliveryOf(part: ReportPart, reportId: string = randomUUID()): ReportDe
   };
 }
 
-export function scopedPendingReportCount(lead: Lead, laneIds: ReadonlySet<string>): number {
+export function awaitsProviderResume(report: ReportDelivery): boolean {
+  return report.failure?.code !== "legacy-outcome-unknown";
+}
+
+export function leadStatusReportTexts(lead: Lead): string[] {
+  if (!lead.paused) return lead.pendingReports;
+  return [
+    ...(lead.reportDeliveries ?? []).filter((report) => !report.quitLaneId).map(({ text }) => text),
+    ...lead.pendingReports,
+  ];
+}
+
+export function pendingReportCount(lead: Lead, laneIds?: ReadonlySet<string>): number {
+  const parked = lead.providerParkedReports?.filter(awaitsProviderResume);
+  if (!laneIds)
+    return (
+      lead.pendingReports.length + (lead.reportDeliveries?.length ?? 0) + (parked?.length ?? 0)
+    );
   // Count only batches with proven sources. Older records may have no attribution.
   const visibleParts = (parts?: readonly ReportPart[] | null) =>
     !!parts?.length &&
@@ -364,10 +381,14 @@ export function scopedPendingReportCount(lead: Lead, laneIds: ReadonlySet<string
   const held = lead.pendingReports.filter((_, index) =>
     visibleParts(lead.pendingReportParts?.[index]),
   ).length;
-  const queued = (lead.reportDeliveries ?? []).filter(({ quitLaneId, sourceLaneIds, parts }) => {
+  const visibleDelivery = ({ quitLaneId, sourceLaneIds, parts }: ReportDelivery) => {
     const sources = [...(sourceLaneIds ?? []), ...(quitLaneId ? [quitLaneId] : [])];
     if (!sources.every((id) => laneIds.has(id))) return false;
     return parts?.length ? visibleParts(parts) : sources.length > 0;
-  }).length;
-  return held + queued;
+  };
+  return (
+    held +
+    (lead.reportDeliveries?.filter(visibleDelivery).length ?? 0) +
+    (parked?.filter(visibleDelivery).length ?? 0)
+  );
 }

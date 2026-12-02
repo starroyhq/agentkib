@@ -42,7 +42,9 @@ import { withClaudeReadSources } from "./sessions/claude-read-scope";
 import type { HostResourceSummary } from "./host-resource-summary";
 import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
 import {
+  leadStatusReportTexts,
   orderUsageBacklog,
+  pendingReportCount,
   queueHeldReports,
   recordReports,
   reportFailure,
@@ -50,7 +52,6 @@ import {
   type ReportDelivery,
   type ReportFailure,
   type ReportPart,
-  scopedPendingReportCount,
 } from "./report-delivery";
 import { rememberWorkerReport } from "./worker-report-ledger";
 import {
@@ -2034,14 +2035,7 @@ export class OrchestrationService {
       ? {
           ...lead,
           scope: this.#effectiveScope(lead),
-          pendingReports: lead.paused
-            ? [
-                ...(lead.reportDeliveries ?? [])
-                  .filter((report) => !report.quitLaneId)
-                  .map(({ text }) => text),
-                ...lead.pendingReports,
-              ]
-            : lead.pendingReports,
+          pendingReports: leadStatusReportTexts(lead),
         }
       : null;
   }
@@ -2127,9 +2121,7 @@ export class OrchestrationService {
           )
         : this.#effectiveScope(current, workspaceId),
       autoTurns: current.autoTurns,
-      pendingReports: authorized
-        ? scopedPendingReportCount(current, visibleIds)
-        : current.pendingReports.length + (current.reportDeliveries?.length ?? 0),
+      pendingReports: pendingReportCount(current, authorized ? visibleIds : undefined),
       workers: visible.map(({ view }) => view),
       roleChanges: current.records.flatMap(({ laneId, roleChange }) =>
         roleChange && (!authorized || (laneId && visibleIds.has(laneId))) ? [roleChange] : [],

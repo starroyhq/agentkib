@@ -72,6 +72,8 @@ ACP v1 的 `session/new` 没有导入外部历史的参数。Antigravity CLI 1.2
 
 测试使用合成 ACP 服务覆盖指派、派发、停止、受限审批和轮次汇报。现有指派和队列记录保留。当前版本不运行这些派工、审批或队列发送。
 
+升级后首次启用 ACP 时，等待恢复的 Antigravity 汇报计入项目 Agent 面板。即使主控使用 Codex 或其他 Agent，也在该面板恢复委派后，才会投递已核实未派发的汇报。无 Antigravity 归属证据的旧汇报沿用原有投递流程。
+
 ## 源码与验收
 
 [Antigravity 会话 Provider](../../packages/backend/src/agents/antigravity/session-provider.ts)发布控制能力和可用状态。[历史读取](../../packages/backend/src/agents/antigravity/history-reader.ts)处理本机 App／IDE 与 ACP 记录。已有待发消息仍保存在 AgentKib 的[串行会话队列](../../packages/backend/src/sessions/serial-session-queue.ts)。

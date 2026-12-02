@@ -1172,8 +1172,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         // The standalone writer recovery PR still uses exact revision checks. Once the
         // semantic admission contract is available, the same host replay consumes its table.
         const semanticAdmission = shown.sendAdmissionVersion === 1;
-        if (!semanticAdmission && scenario === "writer-cleanup-restart") {
-          await expect(send()).rejects.toThrow("invalid-managed-control");
+        const response = await send().catch((error: unknown) => {
+          if (semanticAdmission || scenario !== "writer-cleanup-restart") throw error;
+          // Before #682 the runtime refused an old boot before it could save a receipt.
+          expect(error).toMatchObject({ message: "invalid-managed-control" });
+          return null;
+        });
+        if (response === null) {
           expect(receipt()).toMatchObject({ found: false });
           expect(nativeInputs()).toEqual([priorId]);
         } else {
@@ -1185,9 +1190,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
                 reason:
                   scenario === "writer-cleanup-fork"
                     ? "control-outcome-unconfirmed"
-                    : "stale-Claude-revision",
+                    : scenario === "writer-cleanup-restart"
+                      ? "stale-runtime-boot"
+                      : "stale-Claude-revision",
               };
-          const response = await send();
           expect(response).toMatchObject({
             accepted: expected.outcome === "accepted",
             controlOutcome: expected.outcome,

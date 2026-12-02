@@ -219,6 +219,8 @@ const shellEnvironmentFailures = [
 ] as const;
 export type RuntimeShellEnvironmentFailure = (typeof shellEnvironmentFailures)[number];
 
+const reviewObservations = ["advanced", "finished", "no-verdict", "duplicate", "late"] as const;
+
 export type LocalRuntimeTraceEvent =
   | ({ kind: "request"; durationMs: number; budgetExceeded?: true } & LocalRuntimeTraceContext &
       (LocalRuntimeTraceResult | { stage?: never; outcome?: never; reason?: never }))
@@ -241,6 +243,7 @@ export type LocalRuntimeTraceEvent =
       source: DelegationAuthorizationSource;
       device: string;
     }
+  | { kind: "worker-review"; observation: (typeof reviewObservations)[number]; count: number }
   | { kind: "runtime"; state: "started" }
   | { kind: "runtime-shell-environment"; reason: RuntimeShellEnvironmentFailure }
   | { kind: "event-loop-delay"; samples: number; p50Ms: number; p99Ms: number }
@@ -526,6 +529,12 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
     case "runtime":
       if (value.state === "started") return { kind: "runtime", state: "started" };
       break;
+    case "worker-review": {
+      const observation = reviewObservations.find((entry) => entry === value.observation);
+      if (observation && counter(value.count) && value.count > 0)
+        return { kind: "worker-review", observation, count: value.count };
+      break;
+    }
     case "runtime-shell-environment": {
       const reason = shellEnvironmentFailures.find((entry) => entry === value.reason);
       if (reason) return { kind: "runtime-shell-environment", reason };

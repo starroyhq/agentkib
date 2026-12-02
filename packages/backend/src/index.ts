@@ -3420,7 +3420,7 @@ export class TypeScriptBackend {
           REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
           "TypeScript backend has not been initialized",
         );
-      const { WebReadRequests } = await import("./web-read");
+      const { assembleRuntimeProviders } = await import("./sessions/runtime-providers");
       currentTask()?.checkpoint();
       if (this.#stopping) throw new BackendTaskError("backend-closing");
       // Initialization or shutdown can run during import. Attach only to the same open store.
@@ -3430,43 +3430,44 @@ export class TypeScriptBackend {
           "Backend initialization changed while loading web services",
         );
       const checkoutWork = this.#catalogCheckoutWork;
-      this.#webRead ??= new WebReadRequests(
-        store,
-        sessions,
-        dataDir,
-        () => this.#sessionIndex?.generation() ?? -1n,
-        { ...process.env, ...this.environment },
-        (sessionId, type, payload, live, item) =>
-          this.#publishSession(sessionId, type, payload, live, item),
-        (sessionId) => this.#sessionStream?.hasSubscribers(sessionId) ?? false,
-        this.#sessionIndex,
-        () => this.#catalogChanged("session-publish", false),
-        this.#claudeSessionProvider,
-        this.#dshSessionProvider,
-        this.#workerObserver.controlled,
-        async (request) => this.#requestWebSession(request),
+      this.#webRead ??= assembleRuntimeProviders(
+        [
+          store,
+          sessions,
+          dataDir,
+          () => this.#sessionIndex?.generation() ?? -1n,
+          { ...process.env, ...this.environment },
+          (sessionId, type, payload, live, item) =>
+            this.#publishSession(sessionId, type, payload, live, item),
+          (sessionId) => this.#sessionStream?.hasSubscribers(sessionId) ?? false,
+          this.#sessionIndex,
+          () => this.#catalogChanged("session-publish", false),
+          this.#claudeSessionProvider,
+          this.#dshSessionProvider,
+          this.#workerObserver.controlled,
+          async (request) => this.#requestWebSession(request),
+          {
+            userDelegationPaused: (id) => this.#orchestration?.userDelegationPaused(id) === true,
+            checkDeferredCodexSend: (owner) =>
+              this.#orchestration?.checkDeferredCodexSend(owner) ?? "revoked",
+            deferredCodexSendResult: (owner, requestId, result) =>
+              this.#orchestration?.deferredCodexSendResult(owner, requestId, result),
+          },
+          checkoutWork && ((input, deadlineAt) => checkoutWork.read(input, deadlineAt)),
+        ],
         {
-          userDelegationPaused: (id) => this.#orchestration?.userDelegationPaused(id) === true,
-          checkDeferredCodexSend: (owner) =>
-            this.#orchestration?.checkDeferredCodexSend(owner) ?? "revoked",
-          deferredCodexSendResult: (owner, requestId, result) =>
-            this.#orchestration?.deferredCodexSendResult(owner, requestId, result),
+          lanes: {
+            taskStarted: this.#workerObserver.taskStarted,
+            turnEnded: this.#workerObserver.turnEnded,
+            waiting: this.#workerObserver.waiting,
+            ownTurn: (sessionId, turnId) => void this.#leadOwnTurn(sessionId, turnId),
+            limitEnded: (sessionId) => this.#orchestration?.limitEnded(sessionId),
+          },
+          results: (target, result, timing) =>
+            this.#readStates?.recordTerminal(target, result, timing),
+          leadEndpoint: (sessionId) =>
+            this.#orchestration?.leadEndpoint(sessionId) ?? Promise.resolve(null),
         },
-        checkoutWork && ((input, deadlineAt) => checkoutWork.read(input, deadlineAt)),
-      );
-      this.#webRead.observeLanes({
-        taskStarted: this.#workerObserver.taskStarted,
-        turnEnded: this.#workerObserver.turnEnded,
-        waiting: this.#workerObserver.waiting,
-        ownTurn: (sessionId, turnId) => void this.#leadOwnTurn(sessionId, turnId),
-        limitEnded: (sessionId) => this.#orchestration?.limitEnded(sessionId),
-      });
-      // Devin's history marks no turn's end: the turns AgentKib ran record their own results.
-      this.#webRead.observeResults((target, result, timing) =>
-        this.#readStates?.recordTerminal(target, result, timing),
-      );
-      this.#webRead.leadEndpoints(
-        (sessionId) => this.#orchestration?.leadEndpoint(sessionId) ?? Promise.resolve(null),
       );
     }
     return await operation(this.#webRead);

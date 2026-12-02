@@ -101,6 +101,7 @@ function fixture(
     } satisfies Access as Access,
   };
   const readCatalog = vi.fn<() => Promise<Response>>();
+  const readHistory = vi.fn((_id: string) => history);
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
     const path = String(input);
     if (path.endsWith("/access")) return Response.json(state.access);
@@ -110,7 +111,10 @@ function fixture(
       if (CatalogConnection.instances.length === 1) await firstStreamHandshake;
       return connection.response;
     }
-    if (path.includes("/events?")) return Response.json(history);
+    if (path.includes("/events?"))
+      return Response.json(
+        readHistory(new URL(path, "http://localhost").searchParams.get("sessionId")!),
+      );
     if (path.includes("/live?"))
       return Response.json({
         sessionId: new URL(path, "http://localhost").searchParams.get("sessionId")!,
@@ -131,7 +135,7 @@ function fixture(
     router.history.replace(pathname);
     render(<RouterProvider router={router} />);
   }
-  return { state, readCatalog, fetcher, first, router };
+  return { state, readCatalog, readHistory, fetcher, first, router };
 }
 
 function directoryStream() {
@@ -355,6 +359,56 @@ describe("catalog loading through the real Web application and session provider"
     );
     expect(host.router.state.location.pathname).toBe("/sessions/first");
     expect(host.fetcher.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+  });
+
+  it("opens the Worker report target in the Web route and renders its history", async () => {
+    const host = fixture("en-US", "/sessions/first");
+    host.readHistory.mockImplementation((id) =>
+      id === "other"
+        ? {
+            ...history,
+            events: [
+              { ...history.events[0], id: "worker-history", content: "Worker native history" },
+            ],
+          }
+        : {
+            ...history,
+            events: [
+              ...history.events,
+              {
+                id: "worker-report",
+                kind: "user-message",
+                content: "A Worker finished the task",
+                attachment_count: 0,
+                truncated: false,
+                worker_reports: {
+                  reportId: "report",
+                  parts: [
+                    {
+                      kind: "turn-ended",
+                      workerSessionId: "other",
+                      workerName: "worker-1",
+                      agent: "codex",
+                      occurredAt: "2026-12-02T12:00:00Z",
+                      requiresUser: false,
+                      outcome: "completed",
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+    );
+    await act(async () => host.first.resolve(Response.json(catalog)));
+    const open = await screen.findByRole("button", { name: "View session" });
+    fireEvent.click(open);
+
+    await waitFor(() => expect(host.router.state.location.pathname).toBe("/sessions/other"));
+    expect(await screen.findByText("Worker native history")).toBeVisible();
+    expect(screen.getByRole("button", { name: /Other session/ })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
   });
 
   it("keeps an initial failure distinct from empty or legacy data and retries through the existing action", async () => {

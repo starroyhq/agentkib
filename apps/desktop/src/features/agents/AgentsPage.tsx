@@ -47,6 +47,12 @@ const agentKinds: AgentKind[] = [
   "devin",
 ];
 
+const readOnlyAgentSwitches: AgentSwitchSettings = {
+  codex: { enabled: true },
+  "claude-code": { enabled: true },
+  "deepseek-harness": { enabled: true },
+};
+
 function moveRowFocus(event: KeyboardEvent<HTMLElement>) {
   if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
   if (!(event.target instanceof HTMLElement)) return;
@@ -98,7 +104,16 @@ export function AgentsPage({
   agentTools?: readonly AgentToolStatus[];
 }) {
   const { tr } = useI18n();
-  const agentSwitches = useAgentSwitchSettings(agentSwitchSettings);
+  const eligibleSwitches = useMemo(() => {
+    const supported = { ...readOnlyAgentSwitches, ...agentSwitchSettings };
+    const eligible: AgentSwitchSettings = {};
+    for (const { agent, installed, configured } of installations) {
+      if ((installed || configured) && supported[agent]) eligible[agent] = supported[agent];
+    }
+    return eligible;
+  }, [agentSwitchSettings, installations]);
+  const agentSwitches = useAgentSwitchSettings(eligibleSwitches);
+  const hasPolicySnapshot = agentSwitchSettings !== undefined;
   const showWorkspaceCountsLoading = useDelayedBusy(
     Boolean(loading.workspaces || loading.gateways),
   );
@@ -190,12 +205,13 @@ export function AgentsPage({
             : 0;
           return (
             rightInstalled - leftInstalled ||
-            (leftInstalled
+            // A policy change can remove related data without moving the Agent row.
+            (leftInstalled && !hasPolicySnapshot
               ? Number(agentsWithData.has(right)) - Number(agentsWithData.has(left))
               : 0)
           );
         }),
-    [agentQuery, agentsWithData, filter, installations],
+    [agentQuery, agentsWithData, filter, hasPolicySnapshot, installations],
   );
 
   useEffect(() => {
@@ -290,7 +306,7 @@ export function AgentsPage({
                       ).length;
                       const count = workspaceCount + remoteCount;
                       const isSelected = selected === agent;
-                      const disabled = agentSwitchSettings?.[agent]?.enabled === false;
+                      const disabled = eligibleSwitches[agent]?.enabled === false;
                       const tool = agentTools.find((entry) => entry.agent === agent);
                       const version = item?.version ?? tool?.current_version;
                       return (
@@ -382,7 +398,7 @@ export function AgentsPage({
                               )}
                             </span>
                           </Button>
-                          {agentSwitchSettings?.[agent] && (
+                          {eligibleSwitches[agent] && (
                             <div className="shrink-0 py-2 pr-2.5 pl-1.5">
                               {agentSwitches.control(agent, true)}
                             </div>
@@ -415,7 +431,7 @@ export function AgentsPage({
               {tr("common.clear")}
             </Button>
           </Card>
-        ) : agentSwitchSettings?.[selected]?.enabled === false ? (
+        ) : eligibleSwitches[selected]?.enabled === false ? (
           <DisabledAgentDetails agent={selected} control={agentSwitches.control(selected)} />
         ) : (
           <Card className="min-h-[420px] overflow-hidden rounded-2xl border-border shadow-sm">
@@ -445,7 +461,7 @@ export function AgentsPage({
               {selected === "deepseek-harness" && (
                 <Badge variant="outline">{tr("common.beta")}</Badge>
               )}
-              {agentSwitchSettings?.[selected] && (
+              {eligibleSwitches[selected] && (
                 <div className="ml-auto shrink-0 self-start">{agentSwitches.control(selected)}</div>
               )}
               <Tabs

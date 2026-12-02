@@ -52,7 +52,7 @@ describe("AgentsPage", () => {
     await changeLocale("en-US");
   });
 
-  it("draws switches for announced policies only and reflects a change without switching detail", async () => {
+  it("keeps supported switches in place and limits them to Agents installed or with local data", async () => {
     const user = userEvent.setup();
     const base = props();
     const agent = {
@@ -68,7 +68,13 @@ describe("AgentsPage", () => {
       return (
         <AgentsPage
           {...base}
-          installations={[...base.installations, { ...agent, warnings: [] }]}
+          installations={[
+            ...base.installations,
+            { ...agent, warnings: [] },
+            { agent: "devin", installed: false, configured: true, warnings: [] },
+            { agent: "deepseek-harness", installed: false, configured: true, warnings: [] },
+          ]}
+          workspaces={enabled ? [workspace("antigravity")] : []}
           selectedAgent="codex"
           agentSwitchSettings={{
             antigravity: {
@@ -86,12 +92,19 @@ describe("AgentsPage", () => {
     render(<Example />);
     const sidebar = within(screen.getByRole("complementary", { name: tr("nav.agents") }));
     const toggle = sidebar.getByRole("switch", { name: "Enable Antigravity" });
-    expect(sidebar.queryByRole("switch", { name: "Enable Codex" })).toBeNull();
+    for (const name of ["Codex", "Claude Code", "DeepSeek Harness"]) {
+      const readOnly = sidebar.getByRole("switch", { name: `Enable ${name}` });
+      expect(readOnly.matches(":disabled")).toBe(true);
+      expect(readOnly.getAttribute("aria-checked")).toBe("true");
+      expect(readOnly.getAttribute("title")).toBeNull();
+    }
     expect(sidebar.getByRole("switch", { name: "Enable Devin" }).matches(":disabled")).toBe(true);
+    const rows = sidebar.getAllByRole("listitem");
     expect(toggle.getAttribute("aria-checked")).toBe("true");
     await user.click(toggle);
     expect(changes).toHaveBeenCalledExactlyOnceWith(false);
     expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(sidebar.getAllByRole("listitem")).toEqual(rows);
     expect(base.onSelectedAgentChange).not.toHaveBeenCalled();
     expect(screen.getByRole("heading", { name: /^Codex / })).toBeTruthy();
     expect(screen.queryByRole("alertdialog")).toBeNull();
@@ -119,13 +132,23 @@ describe("AgentsPage", () => {
         { id: "running", title: "Read fixtures", kind: "running" },
       ],
     });
+    const base = props();
     render(
       <AgentsPage
-        {...props()}
+        {...base}
         selectedAgent="codex"
-        agentSwitchSettings={{ devin: { enabled: true, change } }}
+        installations={[
+          ...base.installations,
+          { agent: "devin", installed: false, configured: true, warnings: [] },
+          { agent: "antigravity", installed: false, configured: false, warnings: [] },
+        ]}
+        agentSwitchSettings={{
+          devin: { enabled: true, change },
+          antigravity: { enabled: true, change },
+        }}
       />,
     );
+    expect(screen.queryByRole("switch", { name: "Enable Antigravity" })).toBeNull();
     const toggle = screen.getByRole("switch", { name: "Enable Devin" });
     await user.click(toggle);
     const dialog = within(await screen.findByRole("alertdialog", { name: "Disable Devin?" }));

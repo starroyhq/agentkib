@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
+import { MAX_TEXT } from "../../../packages/backend/src/orchestration-tools";
 import { workerTaskWithRole } from "../../../packages/backend/src/orchestration-worker-role";
 import {
   formatWorkerReviewMessage,
@@ -118,31 +119,66 @@ describe("Worker review messages", () => {
     );
   });
 
-  it("reserves the full brief even when quoted metadata expands", () => {
+  const maxRole = {
+    label: "\ud800".repeat(48),
+    description: "r".repeat(1_200),
+    updatedAt: "2026-12-02T00:00:00Z",
+    updatedBy: "user",
+  } as const;
+  const maxNotice = { text: "n".repeat(300), expiresAt: Date.now() + 60_000 };
+
+  it("marks a shortened brief when quoted metadata leaves less than 12,000 characters", () => {
     const brief = "x".repeat(11_999) + "!";
+    const head = "\ud800".repeat(64);
     const { text, previousShortened } = formatWorkerReviewMessage({
       exchange,
       round: 1,
       role: "reviewer",
       subject: '"'.repeat(200),
-      head: "\ud800".repeat(64),
+      head,
       text: brief,
       previous: {
         verdict: { ...changes, result: "ready", ref: "\u0001".repeat(512) },
         reply: "y".repeat(4_000),
       },
     });
-    const dispatch = workerTaskWithRole(text, {
-      label: "\ud800".repeat(48),
-      description: "r".repeat(1_200),
-      updatedAt: "2026-12-02T00:00:00Z",
-      updatedBy: "user",
-    });
-    expect(text.includes(brief)).toBe(true);
+    const dispatch = workerTaskWithRole(text, maxRole, maxNotice);
+    expect(text.includes(brief)).toBe(false);
+    const displayed = text
+      .split("\n\nTask from the Project Agent:\n")[1]
+      ?.split("\n[Review brief shortened]");
+    expect(displayed).toHaveLength(2);
+    expect(displayed?.[0]).toMatch(/^x+…$/);
+    expect(displayed?.[0]?.length ?? 0).toBeGreaterThan(11_800);
     expect(previousShortened).toBe(true);
     expect(text).toContain("[Previous worker result shortened]");
-    expect(text.endsWith("\n```")).toBe(true);
-    expect(dispatch.length).toBeLessThanOrEqual(16_000);
+    expect(text.endsWith(fence({ exchange, round: 1, result: "approve", head }))).toBe(true);
+    expect(dispatch).toContain(maxNotice.text);
+    expect(dispatch.length).toBeLessThanOrEqual(MAX_TEXT);
+  });
+
+  it("keeps a 12,000-character brief with a typical subject and commit hash", () => {
+    const brief = "Review the admission boundary. ".padEnd(11_999, "x") + "!";
+    const head = "a170070c7617ff5a49e8fa6c8787469776f2d08a";
+    const { text, previousShortened } = formatWorkerReviewMessage({
+      exchange,
+      round: 1,
+      role: "reviewer",
+      subject: "Review the worker dispatch changes in #706",
+      head,
+      text: brief,
+      previous: {
+        verdict: { ...changes, result: "ready", head, ref: "review-evidence.md" },
+        reply: "The focused tests passed. ".padEnd(4_000, "y"),
+      },
+    });
+    const dispatch = workerTaskWithRole(text, maxRole, maxNotice);
+    expect(dispatch.includes(brief)).toBe(true);
+    expect(text).not.toContain("[Review brief shortened]");
+    expect(previousShortened).toBe(true);
+    expect(text).toContain("The focused tests passed.");
+    expect(text.endsWith(fence({ exchange, round: 1, result: "approve", head }))).toBe(true);
+    expect(dispatch.length).toBeLessThanOrEqual(MAX_TEXT);
   });
 
   it("reports each round and both heads without including unredacted Worker output", () => {

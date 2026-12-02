@@ -41,7 +41,7 @@ function messageFor(
   now: number,
   text?: string,
   previous?: { verdict: WorkerReviewVerdict; reply: string },
-): Pick<WorkerReview, "delivery" | "previousShortened"> {
+): Pick<WorkerReview, "delivery" | "briefShortened" | "previousShortened"> {
   const id = reviewRequestId(review, role, round);
   const message = formatWorkerReviewMessage({
     exchange: review.exchange,
@@ -60,7 +60,11 @@ function messageFor(
     status: "pending",
     nextAt: now,
   };
-  return { delivery, ...(message.previousShortened && { previousShortened: true }) };
+  return {
+    delivery,
+    ...(message.briefShortened && { briefShortened: true }),
+    ...(message.previousShortened && { previousShortened: true }),
+  };
 }
 
 export function isReviewParticipant(expected: ReviewParticipant, actual: ReviewParticipant) {
@@ -163,6 +167,7 @@ export function finishWorkerReview(
             verdicts: review.conclusions,
             reply: options.reply,
             reason: options.reason,
+            briefShortened: review.briefShortened,
             previousShortened: review.previousShortened,
           }),
         };

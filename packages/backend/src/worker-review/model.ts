@@ -90,6 +90,7 @@ export type WorkerReview = {
   createdAt: number;
   updatedAt: number;
   conclusions: readonly ReviewConclusion[];
+  briefShortened?: true;
   previousShortened?: true;
   delivery: ReviewDelivery;
   hold?: ReviewStopReason | "participant-usage-limit";

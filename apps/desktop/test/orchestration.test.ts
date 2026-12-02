@@ -56,6 +56,7 @@ import {
   workerReport,
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
+import { MAX_TEXT } from "../../../packages/backend/src/orchestration-tools";
 import { REVIEW_STALL_MS } from "../../../packages/backend/src/worker-review/model";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
 import { createWorkerReview } from "../../../packages/backend/src/worker-review/state";
@@ -370,6 +371,60 @@ it.each([false, true])(
     expect((await tool("worker_list", {})).reviews).toBeUndefined();
   },
 );
+
+it("dispatches an oversized review brief with the full notice and role", async () => {
+  const { lanes, calls } = host({ managed: async () => true });
+  const delivered = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+  const orchestration = service(lanes, directory(), "boot-1", delivered);
+  const author = "codex-branch";
+  await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, author] });
+  const [reviewer, writer] = orchestration.status(LEAD)!.lanes;
+  const tool = async (name: string, input: Record<string, unknown>) =>
+    parse(await orchestration.call(LEAD, name, input));
+  const notice = { text: "n".repeat(300), expiresAt: Date.now() + 60_000 };
+  expect(await tool("worker_notice", notice)).toMatchObject({ accepted: true });
+  const role = { label: "\ud800".repeat(48), description: "r".repeat(1_200) };
+  orchestration.setWorkerRole(LEAD, WORKER, role);
+  const { exchange } = await tool("worker_review", {
+    reviewer: reviewer!.name,
+    author: writer!.name,
+    first: "author",
+    subject: '"'.repeat(200),
+    text: "Prepare the change for review.",
+    reviewText: "x".repeat(11_999) + "!",
+  });
+  expect(exchange).toMatch(/^x-[a-f0-9]{8}$/);
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(1);
+  const head = "\ud800".repeat(64);
+  const complete = async (index: number, sessionId: string, round: number, result: string) => {
+    const turnId = randomUUID();
+    expect(calls[index]).toMatchObject({ sessionId, operation: "send" });
+    orchestration.workerTaskStarted(sessionId, String(calls[index]!.requestId), turnId);
+    const block = JSON.stringify({ exchange, round, result, head });
+    await orchestration.laneTurnEnded(
+      sessionId,
+      turnId,
+      "completed",
+      1_000,
+      undefined,
+      `${"y".repeat(4_000)}\n\n\`\`\`agentkib\n${block}\n\`\`\``,
+    );
+    await orchestration.catchUp();
+  };
+  await complete(0, author, 0, "ready");
+  expect(calls).toHaveLength(2);
+  const dispatch = String(calls[1]!.text);
+  expect(dispatch).toContain(notice.text);
+  expect(dispatch).toContain(role.description);
+  expect(dispatch).toContain("[Review brief shortened]");
+  expect(dispatch.length).toBeLessThanOrEqual(MAX_TEXT);
+  await complete(1, WORKER, 1, "approve");
+  expect(delivered).toHaveBeenCalledOnce();
+  expect(delivered.mock.calls[0]?.[2]).toContain(
+    "The Project Agent's review brief was shortened to fit.",
+  );
+});
 
 it("accepts the waiting worker's review verdict from a later native turn without a receipt", async () => {
   const { lanes, calls } = host({ managed: async () => true });

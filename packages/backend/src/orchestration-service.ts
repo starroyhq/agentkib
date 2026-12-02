@@ -139,6 +139,7 @@ import {
   leadInstructions,
   MAX_TEXT,
   MAX_TITLE,
+  terminalWorkerToolSpecs,
   workerToolReadOnly,
   workerTools,
 } from "./orchestration-tools";
@@ -2081,12 +2082,7 @@ export class OrchestrationService {
     if (!this.#enabledLead(sessionId)) return null;
     const lead = this.registry.get(sessionId);
     if (!lead) return null;
-    return this.tools(lead.scope).map(({ name, description, inputSchema }) => ({
-      name,
-      description:
-        name === "worker_list" ? `${leadInstructions(lead.scope)}\n\n${description}` : description,
-      inputSchema,
-    }));
+    return terminalWorkerToolSpecs(this.tools(lead.scope), lead.scope);
   }
 
   /**

@@ -1,5 +1,5 @@
-import { REMOTE_WORKER_ROLE_CONTRACT } from "@agentkib/runtime-protocol";
 import { MAX_TEXT } from "../orchestration-tools";
+import { MAX_WORKER_TASK_CONTEXT_LENGTH } from "../orchestration-worker-role";
 import { sanitizeSessionText } from "../session-handoff";
 import type { ReviewConclusion, ReviewFinish, ReviewRole } from "./model";
 
@@ -8,13 +8,9 @@ export const MAX_REVIEW_REPLY = 4_000;
 const MAX_PROTOCOL_BLOCK = MAX_TEXT;
 const MAX_REF = 512;
 const MAX_NOTE = 400;
-const roleFields = REMOTE_WORKER_ROLE_CONTRACT.input.properties;
-// JSON quoting can expand a lone surrogate in a role label to six characters.
-const MAX_MESSAGE =
-  MAX_TEXT -
-  roleFields.label.maxLength * 6 -
-  roleFields.description.maxLength -
-  'Worker role: ""\n\n\nTask from your Project Agent:\n'.length;
+// The current role and notice are resolved when the stored message is dispatched.
+const MAX_MESSAGE = MAX_TEXT - MAX_WORKER_TASK_CONTEXT_LENGTH;
+const SHORTENED_BRIEF = "\n[Review brief shortened]";
 const SHORTENED_PREVIOUS = "\n[Previous worker result shortened]";
 
 const reviewerResults = ["approve", "changes", "escalate", "head-changed", "closed"] as const;
@@ -207,7 +203,7 @@ export function formatWorkerReviewMessage({
   head?: string;
   text?: string;
   previous?: Pick<WorkerReviewReply, "verdict" | "reply">;
-}): { text: string; previousShortened: boolean } {
+}): { text: string; briefShortened: boolean; previousShortened: boolean } {
   const task =
     role === "reviewer"
       ? round === 1
@@ -254,13 +250,17 @@ export function formatWorkerReviewMessage({
   const bodyBudget = MAX_MESSAGE - header.length - footer.length - taskText.length;
   // Keep the Project Agent's scope ahead of the optional excerpt from the previous worker.
   const scopeBudget = bodyBudget - (previous ? SHORTENED_PREVIOUS.length : 0);
-  const scope = taskText && text ? shown(text, Math.min(MAX_REVIEW_TASK, scopeBudget)) : "";
+  const brief = taskText && text ? shown(text, MAX_REVIEW_TASK) : "";
+  const briefShortened = brief.length > scopeBudget;
+  const scope = briefShortened
+    ? clip(brief, scopeBudget - SHORTENED_BRIEF.length) + SHORTENED_BRIEF
+    : brief;
   const remaining = bodyBudget - scope.length;
   const previousShortened = forwarded.length > remaining;
   const excerpt = previousShortened
     ? clip(forwarded, remaining - SHORTENED_PREVIOUS.length) + SHORTENED_PREVIOUS
     : forwarded;
-  return { text: header + taskText + scope + excerpt + footer, previousShortened };
+  return { text: header + taskText + scope + excerpt + footer, briefShortened, previousShortened };
 }
 
 export function formatWorkerReviewReport({
@@ -275,6 +275,7 @@ export function formatWorkerReviewReport({
   verdicts,
   reply,
   reason,
+  briefShortened,
   previousShortened,
 }: {
   reviewer: string;
@@ -288,6 +289,7 @@ export function formatWorkerReviewReport({
   verdicts: readonly Omit<ReviewConclusion, "turnKey">[];
   reply?: string;
   reason?: string;
+  briefShortened?: true;
   previousShortened?: true;
 }): string {
   const identity = label(reviewer, 48) + (agent ? ` (${shown(agent, 64)})` : "");
@@ -296,6 +298,7 @@ export function formatWorkerReviewReport({
   const metadata = [
     ...(receivedHead ? [`Reported head: ${label(receivedHead, 64)}`] : []),
     ...(reason ? [`Reason: ${shown(reason, 128)}`] : []),
+    ...(briefShortened ? ["The Project Agent's review brief was shortened to fit."] : []),
     ...(previousShortened
       ? ["A previous worker result was shortened to fit. The full reply is in its session."]
       : []),

@@ -14,6 +14,18 @@ export function workerToolReadOnly(name: string, input: Record<string, unknown>)
         (name === "worker_review" && typeof input.exchange === "string" && input.cancel !== true);
 }
 
+export function terminalWorkerToolSpecs(
+  tools: readonly EndpointTool[],
+  scope: Pick<LeadScope, "approvals" | "answers">,
+): Array<Pick<EndpointTool, "name" | "description" | "inputSchema">> {
+  return tools.map(({ name, description, inputSchema }) => ({
+    name,
+    description:
+      name === "worker_list" ? `${leadInstructions(scope)}\n\n${description}` : description,
+    inputSchema,
+  }));
+}
+
 export function workerTools(scope: Pick<LeadScope, "approvals" | "answers">): EndpointTool[] {
   const worker = {
     type: "string",

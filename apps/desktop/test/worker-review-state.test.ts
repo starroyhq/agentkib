@@ -179,6 +179,33 @@ describe("Worker review state", () => {
     );
   });
 
+  it("reports a shortened brief after subsequent rounds without clipping", () => {
+    const head = "\ud800".repeat(64);
+    const preparing = started(
+      open({ first: "author", subject: '"'.repeat(200), reviewText: "x".repeat(12_000) }),
+    );
+    const checking = closeTurn(preparing, verdict(preparing, { result: "ready", head })).review;
+    expect(checking.delivery.text).toContain("[Review brief shortened]");
+
+    const fixing = closeTurn(
+      started(checking),
+      verdict(checking, { result: "changes", head, count: 1 }),
+    ).review;
+    const verifying = closeTurn(
+      started(fixing),
+      verdict(fixing, { result: "fixed", head: "new-head" }),
+    ).review;
+    expect(verifying.delivery.text).toContain('Expected head: "new-head"');
+    expect(verifying.delivery.text).not.toContain("[Review brief shortened]");
+    const approved = closeTurn(
+      started(verifying),
+      verdict(verifying, { result: "approve", head: "new-head" }),
+    );
+    expect(approved.review.terminalReport?.text).toContain(
+      "The Project Agent's review brief was shortened to fit.",
+    );
+  });
+
   it("handles duplicate live and backfill turns, repeated conclusions and late replies", () => {
     const checking = started(open());
     const changes = verdict(checking, { result: "changes", count: 1, head: "head-one" });

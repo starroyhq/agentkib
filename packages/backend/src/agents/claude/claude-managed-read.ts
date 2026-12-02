@@ -258,7 +258,6 @@ import {
   armClaudeScheduleUsageLimit,
   canResumeClaudeScheduleQueue,
   claudeScheduleBlocksWork,
-  claudeScheduleHasUnsettledDispatch,
   claudeScheduleListEntry,
   claudeScheduleQuotaReaders,
   claudeScheduleReady,
@@ -268,6 +267,7 @@ import {
   expireClaudeSchedulePermits,
   fenceClaudeSchedulePermit,
   resumeClaudeScheduleQueue,
+  resumeClaudeScheduleControl,
   type ClaudeSchedulePermit,
 } from "./claude-schedule-recovery";
 import { createClaudeUsageLimitAccountReader } from "./claude-usage-limit-account";
@@ -2544,22 +2544,8 @@ export class ClaudeManagedReadOwner {
           case "usage-limit-continue":
             return armClaudeScheduleUsageLimit(host, this.bootId);
           case "queue-resume":
-          case "goal-resume": {
-            if (claudeScheduleHasUnsettledDispatch(host))
-              throw new Error("control-outcome-unconfirmed");
-            resumeClaudeScheduleQueue(host, operation === "queue-resume");
-            if (operation === "goal-resume") {
-              if (!host.goal || host.goal.status === "completed")
-                throw new Error("goal-unavailable");
-              if (host.goal.tokenBudget !== null && host.goal.usageIncomplete)
-                throw new Error("usage-unavailable");
-              if (host.goal.tokenBudget !== null && host.goal.tokensUsed >= host.goal.tokenBudget)
-                throw new Error("token-budget-exhausted");
-              host.goal.status = "active";
-              host.goal.reason = null;
-            }
-            return {};
-          }
+          case "goal-resume":
+            return resumeClaudeScheduleControl(host, operation);
           case "goal-set": {
             if (
               !isObject(value.goal) ||

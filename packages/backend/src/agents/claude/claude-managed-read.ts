@@ -186,8 +186,14 @@ import {
   assertClaudeControlRevision,
   claudeNativeControlFingerprint,
   claudeSendAdmission,
+  validClaudeControlFields,
 } from "./claude-send-admission";
-import { ClaudeSendHistory, compactingClaudeSend } from "./claude-send-history";
+import { ClaudeSendClaims } from "./claude-send-claims";
+import {
+  CLAUDE_SEND_HISTORY_LIMIT,
+  ClaudeSendHistory,
+  compactingClaudeSend,
+} from "./claude-send-history";
 import {
   CLAUDE_BACKGROUND_TASKS_MINIMUM,
   readClaudeInstallation,
@@ -441,6 +447,7 @@ export class ClaudeManagedReadOwner {
   #continuationNotices = new Map<string, string>();
   #continuationNoticeIds = new Map<string, string>();
   #sendHistory = new ClaudeSendHistory();
+  #sendClaims: ClaudeSendClaims;
   // The device whose message each session's runner last took: a limit it meets is held for it.
   #senders = new Map<string, string>();
   #maintenanceTimer: ReturnType<typeof setInterval>;
@@ -466,6 +473,7 @@ export class ClaudeManagedReadOwner {
     },
     readonly continuation: ClaudeContinuationOptions = {},
   ) {
+    this.#sendClaims = new ClaudeSendClaims(dataDir, CLAUDE_SEND_HISTORY_LIMIT);
     this.#hostState = new ClaudeHostStateStore(dataDir, bootId, {
       turnMayHitLimit: (id) => {
         const status = this.#runners.get(id)?.status;
@@ -857,6 +865,10 @@ export class ClaudeManagedReadOwner {
             throw error;
           });
     if (!id) return run();
+    if (name === "send" && this.#sendClaims.changed(id, value)) {
+      const replay = await this.#sendClaims.preflight(id, this.bootId, value, this.#sendHistory);
+      if (replay) return replay;
+    }
     if (name === "reconcile")
       return this.#reconciliation.run(id, stableJson(value), () => this.#serializeSession(id, run));
     if (this.#reconciliation.checking(id)) {
@@ -966,37 +978,13 @@ export class ClaudeManagedReadOwner {
   ): Promise<Record<string, unknown>> {
     const operation = value.operation as string;
     const scheduled = this.#permits.get(value.schedulePermitId);
-    const report = scheduled?.item.kind === "report";
-    const allowed = new Set([
-      "operation",
-      "sessionId",
-      "requestId",
-      "deviceId",
-      "runtimeBootId",
-      "expectedRevision",
-      "experimentalEnabled",
-      "text",
-      "input",
-      "resourceRefs",
-      "historyReferences",
-      "historyInputHash",
-      "turnId",
-      "approvalId",
-      "questionId",
-      "answers",
-      "answerNotes",
-      "decision",
-      "schedulePermitId",
-      "sendAdmission",
-      "publicInputHash",
-    ]);
     const requestId = value.requestId;
     if (!supportsClaudeManagedRunner()) throw new Error("platform-unsupported");
     if (
       !validClaudeDeviceId(value.deviceId) ||
       typeof requestId !== "string" ||
       !uuidPattern.test(requestId) ||
-      Object.keys(value).some((key) => !allowed.has(key)) ||
+      !validClaudeControlFields(value) ||
       !Number.isSafeInteger(value.expectedRevision) ||
       Number(value.expectedRevision) < 0 ||
       value.experimentalEnabled !== true ||
@@ -1032,7 +1020,11 @@ export class ClaudeManagedReadOwner {
     const grantAtAdmission = this.#scheduleGeneration(undefined, value.deviceId);
     const personalSend = operation === "send" && !value.schedulePermitId && !quit;
     const semanticSend =
-      personalSend && record && !record.released && !isClaudeWorkerControl(value);
+      personalSend &&
+      record &&
+      !record.released &&
+      !isClaudeWorkerControl(value) &&
+      value.sendAdmission === undefined;
     let terminalAdoption: StagedTerminalAdoption | undefined;
     if (operation === "send" && (!record || record.released)) {
       if (value.sendAdmission !== undefined)
@@ -1068,7 +1060,13 @@ export class ClaudeManagedReadOwner {
     if (operation === "send" && live.activity === "compacting")
       return compactingClaudeSend(id, requestId, this.bootId);
     if (semanticSend)
-      live = await this.#sendHistory.admit(id, value, live, () => this.#live(id, true));
+      live = await this.#sendHistory.admit(
+        id,
+        value,
+        live,
+        () => this.#live(id, true),
+        this.#sendClaims,
+      );
     else assertClaudeControlRevision(value, live, scheduled);
     if (!terminalAdoption && !existingRunner?.hasWorker && this.automaticReconciliationNeeded(id)) {
       await this.#requestLocked(operation, () => undefined, id);
@@ -1181,7 +1179,7 @@ export class ClaudeManagedReadOwner {
       content === undefined ? null : createHash("sha256").update(stableJson(content)).digest("hex");
     const evidence = {
       operation,
-      ...(report ? { workKind: "report" } : {}),
+      ...(scheduled?.item.kind === "report" ? { workKind: "report" } : {}),
       workspaceId: record.workspaceId,
       runtimeBootId: this.bootId,
       expectedRevision: value.expectedRevision,
@@ -1204,6 +1202,7 @@ export class ClaudeManagedReadOwner {
       }
       return claimed;
     }
+    if (operation === "send") this.#sendClaims.claimed(id, requestId, value.deviceId);
     if (prepareAdoption) {
       prepareAdoption();
       this.#catalogChanged?.();
@@ -1211,7 +1210,11 @@ export class ClaudeManagedReadOwner {
     }
 
     const previousSnapshot = structuredClone(record.snapshot);
-    const { sendAdmission: _sendAdmission, ...snapshotBeforeWrite } = live;
+    const {
+      sendAdmission: _sendAdmission,
+      sendClaimSequence: _claimSequence,
+      ...snapshotBeforeWrite
+    } = live;
     record.snapshot = { ...snapshotBeforeWrite, status: "outcome-unknown" };
     this.#save(record);
     let dispatched = false;
@@ -1269,6 +1272,8 @@ export class ClaudeManagedReadOwner {
                     if (this.#scheduleGeneration(undefined, value.deviceId) !== grantAtAdmission)
                       throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.authorizationChanged);
                     this.#validate(record);
+                    if (this.#sendClaims.pending(id, value))
+                      throw new ClaudeUndispatchedError("send-admission-unsettled");
                   },
                 );
               dispatchInput();
@@ -5221,7 +5226,10 @@ export class ClaudeManagedReadOwner {
     live.usageLimit = usageLimitView(host.usageLimit, this.bootId);
     live.queueAppendScope = this.#ownershipCache.queueScope(id, record, live);
     this.#sendHistory.capture(id, live, record, host);
-    if (controls && !unconfirmed) live.sendAdmission = claudeSendAdmission(live, record, host);
+    if (controls && !unconfirmed) {
+      live.sendClaimSequence = this.#sendClaims.snapshot(id);
+      live.sendAdmission = claudeSendAdmission(live, record, host);
+    }
     if (record.released) this.#lastPermission.delete(id);
     const settingsUnknown =
       record.terminalHandover &&

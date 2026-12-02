@@ -38,11 +38,20 @@ export function usesClaudeSendAdmission(
 
 export function carryClaudeSendAdmission(
   params: Record<string, unknown>,
-  snapshot: { executionMode?: unknown; sendAdmission?: unknown; sendAdmissionVersion?: unknown },
+  snapshot: {
+    executionMode?: unknown;
+    sendAdmission?: unknown;
+    sendAdmissionVersion?: unknown;
+    sendClaimSequence?: unknown;
+  },
 ) {
+  if (usesClaudeSendAdmission(params.operation, snapshot)) {
+    if (typeof snapshot.sendClaimSequence === "number")
+      params.sendClaimSequence = snapshot.sendClaimSequence;
+    return;
+  }
   // Legacy runtime snapshots omit sendAdmission and keep exact revision checks.
   if (
-    !usesClaudeSendAdmission(params.operation, snapshot) &&
     params.operation === "send" &&
     snapshot.executionMode === "claude-managed" &&
     typeof snapshot.sendAdmission === "string" &&

@@ -53,6 +53,7 @@ import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/cla
 import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/claude/session-provider";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { ClaudeUndispatchedError } from "../../../packages/backend/src/agents/claude/claude-runner-errors";
 import * as claudeRunnerSpawn from "../../../packages/backend/src/agents/claude/claude-runner-spawn";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import { CatalogCheckoutWork } from "../../../packages/backend/src/catalog-checkout-work";
@@ -781,7 +782,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       }
     });
 
-    it.each(["model observation", "runner retirement", "other send", "other settings"] as const)(
+    it.each([
+      "model observation",
+      "runner retirement",
+      "other send",
+      "same-device send",
+      "same-device refusal",
+      "other settings",
+    ] as const)(
       "rechecks Claude sends after host admission when %s advances live",
       async (change) => {
         let worker: ClaudeManagedRunnerProcess | undefined;
@@ -809,13 +817,29 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           const request = await admitted.promise;
           const states = new ClaudeHostStateStore(data, String(request.runtimeBootId));
           const before = (await live(sessionId)).revision;
-          if (change === "other send") {
+          if (change === "same-device refusal") {
+            const refusedId = randomUUID();
+            vi.mocked(ClaudeManagedRunnerProcess.prototype.send).mockRejectedValueOnce(
+              new ClaudeUndispatchedError("send-admission-unsettled"),
+            );
+            expect(
+              await rpc("claude.managed", {
+                ...request,
+                expectedRevision: (await live(sessionId)).revision,
+                requestId: refusedId,
+                text: "Refused before writing to the runner",
+              }),
+            ).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+            expect(frames().filter((row) => row.type === "user" && row.uuid === refusedId)).toEqual(
+              [],
+            );
+          } else if (change === "other send" || change === "same-device send") {
             await awaitTurnResult(sessionId, async () => {
               expect(
                 await rpc("claude.managed", {
                   ...request,
                   sendAdmission: undefined,
-                  deviceId: "other-device",
+                  deviceId: change === "other send" ? "other-device" : request.deviceId,
                   expectedRevision: (await live(sessionId)).revision,
                   requestId: randomUUID(),
                   text: "Already sent from another device",
@@ -839,19 +863,23 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             });
           }
           const after = await live(sessionId);
-          expect(after.revision).not.toBe(before);
+          if (change !== "same-device refusal") expect(after.revision).not.toBe(before);
           expect(after.status).toBe("idle");
         } finally {
           sendAdmissionGate = undefined;
           release.resolve();
         }
         const result = await sending;
-        if (change === "other send" || change === "other settings") {
+        if (
+          change === "other send" ||
+          change === "same-device send" ||
+          change === "other settings"
+        ) {
           expect(result).toMatchObject({
             status: 409,
             body: {
               error: "stale_state",
-              reason: change === "other send" ? "turn-interleaved" : "settings-changed",
+              reason: change === "other settings" ? "settings-changed" : "turn-interleaved",
               controlOutcome: "not-dispatched",
             },
           });

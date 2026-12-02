@@ -7689,6 +7689,7 @@ export class WebAccessService {
           sendEnabled?: boolean;
           sendAdmission?: string;
           sendAdmissionVersion?: number;
+          sendClaimSequence?: number;
           stopEnabled?: boolean;
           questions?: {
             requestId: unknown;

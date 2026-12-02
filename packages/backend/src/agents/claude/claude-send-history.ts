@@ -3,6 +3,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { stableJson } from "../../sessions/control-admission";
 import type { ClaudeHostState } from "./claude-host-state";
 import type { ClaudeRecord } from "./claude-managed-record";
+import type { ClaudeSendClaims } from "./claude-send-claims";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
 
 export const CLAUDE_SEND_HISTORY_LIMIT = 64;
@@ -259,12 +260,22 @@ export class ClaudeSendHistory {
     }
   }
 
+  async waitForClaims(id: string, input: Live, claims: ClaudeSendClaims): Promise<void> {
+    while (claims.pending(id, input)) {
+      const deadline = this.#deadlines.get(input) ?? this.clock.now() + CLAUDE_SEND_SETTLE_MS;
+      this.#deadlines.set(input, deadline);
+      const remaining = deadline - this.clock.now();
+      if (remaining <= 0) throw new ClaudeUndispatchedError("send-admission-unsettled");
+      await this.clock.sleep(Math.min(100, remaining));
+    }
+  }
+
   async waitForReconciliation(input: Live, queue: Promise<void> | undefined): Promise<boolean> {
     if (!queue) return true;
-    const deadline = this.clock.now() + CLAUDE_SEND_SETTLE_MS;
+    const deadline = this.#deadlines.get(input) ?? this.clock.now() + CLAUDE_SEND_SETTLE_MS;
     this.#deadlines.set(input, deadline);
     try {
-      await this.clock.read(() => queue.then(() => ({})), CLAUDE_SEND_SETTLE_MS);
+      await this.clock.read(() => queue.then(() => ({})), deadline - this.clock.now());
       return this.clock.now() < deadline;
     } catch (error) {
       if (error instanceof ClaudeUndispatchedError && error.message === "send-admission-unsettled")
@@ -284,7 +295,14 @@ export class ClaudeSendHistory {
     );
   }
 
-  async admit(id: string, input: Record<string, unknown>, live: Live, read: () => Promise<Live>) {
+  async admit(
+    id: string,
+    input: Live,
+    live: Live,
+    read: () => Promise<Live>,
+    claims?: ClaudeSendClaims,
+  ) {
+    if (claims) await this.waitForClaims(id, input, claims);
     const revision = Number(input.expectedRevision);
     const actor = String(input.deviceId);
     const previousDeadline = this.#deadlines.get(input);

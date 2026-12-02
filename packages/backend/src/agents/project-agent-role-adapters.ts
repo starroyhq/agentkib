@@ -174,6 +174,8 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
             };
           }
           const managed = owner.codexLeadCapable(id);
+          const resumeRefusal =
+            managed || live ? undefined : await owner.codexWorkspaceResumeRefusal(id);
           return {
             executionSide:
               live?.executionLocation === "external"
@@ -182,7 +184,9 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
                   ? "agentkib"
                   : "external",
             reason:
-              live?.status === "outcome-unknown" ? codes.controlOutcomeUnconfirmed : undefined,
+              live?.status === "outcome-unknown"
+                ? codes.controlOutcomeUnconfirmed
+                : projectAgentRoleReason(resumeRefusal),
             toolsReady: managed ? owner.runnerHasLeadTools(id) : false,
           };
         });

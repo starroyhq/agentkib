@@ -1,3 +1,4 @@
+import { workspaceResumeIntent } from "./codex-workspace-resume";
 import { RuntimeRequestError } from "../runtime-host";
 import { carryClaudeSendAdmission, dispatchClaude } from "./claude-dispatch";
 import { continuationPreflightReason } from "./continuation-reason";
@@ -148,6 +149,24 @@ async function localClaudeRequestInner(
       candidateIds: assignmentCandidateIds(input.candidateIds),
       deviceId: OWNER,
     });
+  if (operation === "codex-workspace-resume-preview") {
+    const intent = record(input.intent);
+    const sessionId = field(input.sessionId);
+    if (
+      intent.sessionId !== sessionId &&
+      !(
+        intent.operation === "lead-assign-workers" &&
+        assignmentWorkers(intent.workers).includes(sessionId)
+      )
+    )
+      throw new Error("invalid_request");
+    return deps.managed({
+      operation,
+      sessionId,
+      deviceId: OWNER,
+      intent: workspaceResumeIntent(intent),
+    });
+  }
   if (operation === "lead-assign-workers") return assignLocalWorkers(deps, input);
   if (operation === "options") return deps.managed({ operation });
   // The DeepSeek Harness connection status is per computer.

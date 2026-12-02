@@ -16,6 +16,60 @@ export function carryClaudeSendAdmission(
     params.sendAdmission = snapshot.sendAdmission;
 }
 
+export function requestSessionThroughHost(
+  invoke: (params: HostSessionRequest) => Promise<unknown>,
+  params: unknown,
+  {
+    target,
+    restrictCodexNativePolicy,
+    approvalAudit,
+    workspaceResume,
+  }: Omit<HostSessionRequest["host"], "request" | "restrictCodexNativePolicy"> & {
+    restrictCodexNativePolicy: boolean;
+  },
+) {
+  const { terminalDisplay, catalogDisplay, catalogProof, ...request } = params as Record<
+    string,
+    unknown
+  >;
+  return requestSessionWithTerminalDisplay(invoke, terminalDisplay, {
+    host: {
+      request,
+      ...(catalogDisplay === true && { catalogDisplay: true }),
+      ...(catalogProof === true && { catalogProof: true }),
+      ...(target ? { target } : {}),
+      ...(restrictCodexNativePolicy ? { restrictCodexNativePolicy: true } : {}),
+      ...(approvalAudit ? { approvalAudit } : {}),
+      ...(workspaceResume ? { workspaceResume } : {}),
+    },
+  });
+}
+
+export function requestSessionWithoutHost(
+  options: {
+    managedRequest?: (params: unknown) => Promise<unknown>;
+    claudeManagedRequest?: (params: unknown) => Promise<unknown>;
+    sessionProviderRequest?: (params: unknown) => Promise<unknown>;
+    runtimeRequest?: (params: unknown) => Promise<unknown>;
+  },
+  params: unknown,
+  target: HostSessionRequest["host"]["target"],
+): Promise<unknown> {
+  const {
+    terminalDisplay: _display,
+    catalogDisplay: _catalogDisplay,
+    catalogProof: _catalogProof,
+    ...request
+  } = params as Record<string, unknown>;
+  const native = { codex: options.managedRequest, "claude-code": options.claudeManagedRequest };
+  const dispatch = target
+    ? native[target]
+    : request.operation === "provider-options" || request.operation === "provider-create"
+      ? (options.sessionProviderRequest ?? options.runtimeRequest)
+      : options.runtimeRequest;
+  return dispatch?.(request) ?? Promise.reject(new Error(REMOTE_ERROR_CODES.runtimeUnavailable));
+}
+
 export function requestSessionWithTerminalDisplay(
   invoke: (params: HostSessionRequest) => Promise<unknown>,
   terminalDisplay: unknown,

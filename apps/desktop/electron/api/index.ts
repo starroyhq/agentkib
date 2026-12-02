@@ -4,6 +4,8 @@ import type {
   NativeMemoryQuery,
   NativeMemorySnapshot,
   NativeMemoryDetail,
+  ProviderPolicyRequest,
+  ProviderPolicyReply,
   InterruptedQuitWork,
   QuitWorkDecision,
   QuitWorkEntry,
@@ -491,6 +493,7 @@ export interface DesktopApi {
     resumeInterruptedQuitWork(id: string): Promise<QuitWorkResult>;
     workspaces(): Promise<WorkspaceSummary[]>;
     agentInstallations(): Promise<AgentInstallation[]>;
+    providerPolicy(request: ProviderPolicyRequest): Promise<ProviderPolicyReply>;
     agentTools(force?: boolean): Promise<AgentToolSnapshot>;
     executeAgentTool(agent: AgentKind, actionId: string): Promise<AgentToolExecutionResult>;
     catalogAssets(input: {

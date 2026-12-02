@@ -16,7 +16,7 @@ import {
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import type { WorkerRestartRequest, WorkerRestartResult } from "../../orchestration-service";
 import type { WorkerRestartLease } from "../../orchestration-worker-restart-recovery";
-import { canonicalize, lexicalPathIdentity, pathIdentity } from "../../paths";
+import { canonicalize, lexicalPathIdentity } from "../../paths";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import type { SerialQueueTarget } from "../../sessions/serial-session-queue";
 import {
@@ -49,6 +49,7 @@ import {
   type UsageLimitHit,
 } from "../../usage-limit";
 import { DevinRoleReadiness } from "./devin-role-readiness";
+import { devinWorkspaceResources } from "./devin-workspace-resources";
 import { devinExecutable } from "./devin-executable";
 import { devinCreateSchema } from "./devin-session-create";
 import { devinSessionHome } from "./devin-sessions";
@@ -387,13 +388,19 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     this.#runners.clear();
   }
 
-  *runningSessionIds(): Iterable<string> {
-    for (const [id, { runner }] of this.#runners) if (runner.running) yield id;
+  *runningSessionIds(inspect?: (id: string, turnId: string) => void): Iterable<string> {
+    for (const [id, { runner }] of this.#runners) {
+      if (inspect && runner.policyActiveTurn) inspect(id, runner.policyActiveTurn);
+      if (runner.running) yield id;
+    }
   }
 
-  invalidateUsageLimitDevice(deviceId: string): void {
+  parkUsageLimits(deviceId?: string): void {
     for (const [sessionId, held] of this.#limits)
-      if (held.limit.deviceId === deviceId && (held.limit.continueAt !== null || held.continuing))
+      if (
+        (!deviceId || held.limit.deviceId === deviceId) &&
+        (held.limit.continueAt !== null || held.continuing)
+      )
         this.#armUsageLimit(sessionId, { ...held.limit, continueAt: null, manual: "cancelled" });
   }
 
@@ -701,11 +708,14 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       bootId: this.host.runtimeBootId,
       // Only a turn AgentKib's continue started counts toward the three in a row.
       previous: held?.continuing ? held.limit : null,
-      autoContinue: usageLimitAutoContinue(this.host.dataDir),
+      autoContinue: !this.#providerClosed() && usageLimitAutoContinue(this.host.dataDir),
     };
     const first = holdUsageLimit("devin", hit, context);
     this.#armUsageLimit(sessionId, first);
+    if (this.#providerClosed()) return;
+    const revision = this.host.launchRevision?.();
     const windows = await this.#usageWindows(workspace);
+    if (this.host.launchRevision?.() !== revision) return;
     const reset = windows ? devinLimitReset(windows, hit) : null;
     // A turn that started meanwhile decides instead.
     if (!reset || this.host.isShuttingDown() || this.#limits.get(sessionId)?.limit !== first)
@@ -1478,28 +1488,12 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     return this.#models.catalog;
   }
 
-  async resources(sessionId: string, workspaceId: string) {
-    const source = await this.host.sessions.resolve(sessionId);
-    const workspace = canonicalize(this.host.store.workspacePath(workspaceId));
-    const latest = this.host.store.sessions.get(sessionId);
-    if (
-      source.native.agent !== "devin" ||
-      source.native.sidechain ||
-      !latest ||
-      latest.agent !== "devin" ||
-      latest.workspace_id !== workspaceId ||
-      source.summary.workspace_id !== workspaceId ||
-      pathIdentity(canonicalize(source.workspace)) !== pathIdentity(workspace)
-    )
-      throw new Error("session-workspace-mismatch");
-    return {
-      available: true,
-      executionMode: DEVIN_EXECUTION_MODE,
-      revision: this.#runners.get(sessionId)?.runner.snapshot().revision ?? 0,
-      skills: [],
-      plugins: [],
-      apps: [],
-      contextReferences: { supportedTypes: [] },
-    };
+  resources(sessionId: string, workspaceId: string) {
+    return devinWorkspaceResources(
+      this.host,
+      sessionId,
+      workspaceId,
+      () => this.#runners.get(sessionId)?.runner.snapshot().revision ?? 0,
+    );
   }
 }

@@ -16,9 +16,10 @@ type Frame = {
   settings?: string;
   settingsActor?: string;
   takeoverActor?: string;
-  turn?: string;
+  turn?: string | null;
   turnActor?: string;
   status?: string;
+  reason?: string;
 };
 
 const { scenarios } = JSON.parse(
@@ -70,7 +71,7 @@ it.each(scenarios)("checks host send admission for $id", async (scenario) => {
   let live: Record<string, unknown>;
   const project = () => {
     while (pending[0] && pending[0].atMs <= now) {
-      const { status = "idle", atMs: _at, ...frame } = pending.shift()!;
+      const { status = "idle", reason, atMs: _at, ...frame } = pending.shift()!;
       facts = { ...facts, ...frame };
       // Attribution applies to a transition, not later incidental projections.
       history.observe("s", { ...facts });
@@ -83,6 +84,7 @@ it.each(scenarios)("checks host send admission for $id", async (scenario) => {
         turnId: facts.turn,
         status: status === "reconciling" ? "idle" : status,
         sendEnabled: status === "idle",
+        ...(reason !== undefined && { reason }),
         ...(status === "reconciling" && { reconciliation: { phase: status } }),
       };
     }

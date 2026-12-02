@@ -4,11 +4,13 @@ import {
   NEW_SESSION_AGENTS,
 } from "@agentkib/session-ui";
 import { sessionCollection } from "@agentkib/runtime-protocol";
+import type { Access } from "@agentkib/web-client";
 import { hasDesktopConversation } from "@/core/conversation-bridge";
 import type { WorkspaceSummary } from "@/core/types";
 import { useHomeInstallations } from "@/features/home/home-query";
 import type { useSessionHub } from "../SessionHubContext";
 import { useSessionViewStore } from "../session-view-store";
+import { useDesktopNewSessionAccess } from "./desktop-new-session-access";
 
 type Hub = ReturnType<typeof useSessionHub>;
 
@@ -20,6 +22,8 @@ export function useDesktopNewSessionEntry(hub: Hub) {
   const desktop = hasDesktopConversation();
   const checkInstallations = desktop && hub.localEnabled && hub.enabled;
   const installations = useHomeInstallations(checkInstallations);
+  const { access } = useDesktopNewSessionAccess(checkInstallations);
+  const disabled = access?.disabledSessionProviders;
   const notInstalled = new Set(
     installations.data?.filter(({ installed }) => !installed).map(({ agent }) => agent),
   );
@@ -32,12 +36,13 @@ export function useDesktopNewSessionEntry(hub: Hub) {
           ? "remote-only"
           : hub.workspacesError && !hub.workspaces.some(isNewSessionWorkspace)
             ? "workspaces-unavailable"
-            : !desktop || NEW_SESSION_AGENTS.every((agent) => notInstalled.has(agent))
+            : !desktop ||
+                NEW_SESSION_AGENTS.every((agent) => notInstalled.has(agent) || disabled?.[agent])
               ? "no-agent"
               : checkInstallations && installations.isLoading
                 ? "loading"
                 : "ready";
-  return { state, notInstalled };
+  return { state, notInstalled, disabled };
 }
 
 export function startDesktopNewSession({ selected, select }: Pick<Hub, "selected" | "select">) {
@@ -55,18 +60,23 @@ export function startDesktopNewSession({ selected, select }: Pick<Hub, "selected
 export function availableNewSessionAgent(
   candidates: readonly unknown[],
   notInstalled?: ReadonlySet<string>,
+  disabled?: Access["disabledSessionProviders"],
 ) {
-  return candidates.map(newSessionAgentOf).find((agent) => agent && !notInstalled?.has(agent));
+  return candidates
+    .map(newSessionAgentOf)
+    .find((agent) => agent && !notInstalled?.has(agent) && !disabled?.[agent]);
 }
 
 export function defaultDesktopNewSessionAgent(
   candidates: readonly unknown[],
   notInstalled?: ReadonlySet<string>,
+  disabled?: Access["disabledSessionProviders"],
 ) {
   return (
     availableNewSessionAgent(
       [...candidates, DEFAULT_NEW_SESSION_AGENT, ...NEW_SESSION_AGENTS],
       notInstalled,
+      disabled,
     ) ??
     candidates.map(newSessionAgentOf).find(Boolean) ??
     DEFAULT_NEW_SESSION_AGENT
@@ -78,11 +88,13 @@ export function initialDesktopNewSessionTarget({
   filter,
   workspaces,
   notInstalled,
+  disabled,
 }: {
   from: ReturnType<typeof useSessionViewStore.getState>["creatingFrom"];
   filter: Pick<ReturnType<typeof useSessionViewStore.getState>, "host" | "agent">;
   workspaces: WorkspaceSummary[];
   notInstalled: ReadonlySet<string>;
+  disabled?: Access["disabledSessionProviders"];
 }) {
   if (from?.remote) return {};
   const workspaceId = workspaces.some(({ id }) => id === from?.workspaceId)
@@ -90,6 +102,6 @@ export function initialDesktopNewSessionTarget({
     : undefined;
   const localFilter = filter.host === "all" || filter.host === "local";
   const candidates = localFilter ? [filter.agent, from?.agent] : [];
-  const agent = availableNewSessionAgent(candidates, notInstalled);
+  const agent = availableNewSessionAgent(candidates, notInstalled, disabled);
   return { ...(workspaceId ? { workspaceId } : {}), ...(agent ? { agent } : {}) };
 }

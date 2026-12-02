@@ -75,6 +75,7 @@ import { readDesktopClipboardFiles } from "../conversation/session-platform";
 import { sessionMessageFits, sessionMessageLimit } from "@agentkib/runtime-protocol";
 import { desktopNewSessionDraft } from "./desktop-new-session-draft";
 import { defaultDesktopNewSessionAgent } from "./desktop-new-session-entry";
+import { useDesktopNewSessionAccess } from "./desktop-new-session-access";
 import { failureOf, useNewSession } from "./use-new-session";
 
 const MAX_FILES = 10;
@@ -115,9 +116,11 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
   const [savedTarget] = useState(readNewSessionTarget);
   const [initial] = useState(props.initial);
   const target = snapshot.draft.target;
+  const connection = useDesktopNewSessionAccess();
   const agent = defaultDesktopNewSessionAgent(
     [target?.agent, initial?.agent, savedTarget?.agent],
     notInstalled,
+    connection.access?.disabledSessionProviders,
   );
   const agentNotInstalled = notInstalled?.has(agent) === true;
   const missingAgentReason = NEW_SESSION_AGENTS.every((item) => notInstalled?.has(item))
@@ -129,10 +132,16 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
       .find(Boolean) ?? recentContinuationWorkspaces(workspaces as WorkspaceSummary[], 1)[0];
   const { text, files, additions, planning = false } = snapshot.draft;
   useLayoutEffect(() => {
-    if (target || !workspace || (!text && !files.length && !additions && !planning)) return;
+    if (
+      connection.access === undefined ||
+      target ||
+      !workspace ||
+      (!text && !files.length && !additions && !planning)
+    )
+      return;
     const defaultTarget = { agent, workspaceId: workspace.id };
     store.update(({ target }) => (target ? {} : { target: defaultTarget }));
-  }, [store, target, workspace, agent, text, files.length, additions, planning]);
+  }, [connection.access, store, target, workspace, agent, text, files.length, additions, planning]);
   const [terminalNote, setTerminalNote] = useState<{ detail: string; text: string }>();
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [agentPreset, setAgentPreset] = useState<string>();
@@ -167,6 +176,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     }
   };
   const session = useNewSession({
+    connection,
     agent,
     workspaceId: workspace?.id,
     locale,

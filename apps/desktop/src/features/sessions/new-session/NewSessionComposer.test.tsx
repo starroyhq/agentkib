@@ -19,6 +19,7 @@ import {
   NEW_SESSION_AGENTS,
   newSessionCopy,
   planModeCopy,
+  rememberNewSessionTarget,
   takeNewSessionDraft,
 } from "@agentkib/session-ui";
 import { initializeI18n } from "@/core/i18n";
@@ -363,41 +364,32 @@ describe("NewSessionComposer", () => {
     expect(doubles.client.managedAction).not.toHaveBeenCalled();
   });
 
-  it("keeps default-disabled Antigravity visible without probing it or starting a session", async () => {
-    doubles.client.access.mockResolvedValue({
-      status: "approved",
-      bootId: "boot",
-      protocolVersion: 2,
-      experimentalEnabled: true,
-      disabledSessionProviders: { antigravity: "antigravity-acp-disabled" },
-      device: {
-        id: "desktop",
-        accessMode: "full",
-        send: true,
-        manage: true,
-        advancedControl: true,
-      },
-    });
-    renderComposer({ initial: { agent: "antigravity" } });
-
-    await waitFor(() => expect(message()).toBeDisabled());
-    expect(send()).toBeDisabled();
-    expect(screen.getByRole("button", { name: copy.model })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
-    expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.queryByText(copy.optionsUnavailable)).toBeNull();
-    fireEvent.submit(message().closest("form")!);
-    fireEvent.click(screen.getByRole("button", { name: "Agent: Antigravity" }));
-    expect(screen.getByRole("menuitem", { name: "Antigravity" })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
-    expect(screen.getByRole("menuitem", { name: "Codex" })).not.toHaveAttribute("aria-disabled");
-    expect(doubles.client.managedOptions).not.toHaveBeenCalled();
-    expect(doubles.client.managedAction).not.toHaveBeenCalled();
-  });
+  it.each(["saved", "directory"] as const)(
+    "skips a disabled Devin from the %s target",
+    async (source) => {
+      doubles.client.access.mockResolvedValue({
+        status: "approved",
+        bootId: "boot",
+        protocolVersion: 2,
+        experimentalEnabled: true,
+        disabledSessionProviders: { devin: "session-unavailable" },
+        device: {
+          id: "desktop",
+          accessMode: "full",
+          send: true,
+          manage: true,
+          advancedControl: true,
+        },
+      });
+      if (source === "saved") rememberNewSessionTarget({ agent: "devin", workspaceId: "north" });
+      renderComposer(source === "directory" ? { initial: { agent: "devin" } } : {});
+      await screen.findByRole("button", { name: "Agent: Codex" });
+      await write("Start with an enabled Agent");
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(doubles.client.managedOptions).not.toHaveBeenCalledWith("devin", expect.anything());
+      expect(doubles.client.managedAction).not.toHaveBeenCalled();
+    },
+  );
 
   it("shows no selectable permissions or model when this device cannot create sessions", async () => {
     doubles.client.access.mockResolvedValue({

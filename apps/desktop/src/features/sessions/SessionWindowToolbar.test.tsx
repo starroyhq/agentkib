@@ -8,10 +8,14 @@ import { useSessionHub } from "./SessionHubContext";
 import { SessionWindowToolbar } from "./SessionWindowToolbar";
 import { useSessionViewStore } from "./session-view-store";
 
-vi.mock("@/core/conversation-bridge", () => ({
+vi.mock("@/core/conversation-bridge", async (original) => ({
+  ...(await original<typeof import("@/core/conversation-bridge")>()),
   hasDesktopConversation: () => true,
 }));
-vi.mock("@/features/home/home-query", () => ({ useHomeInstallations: () => ({ data: [] }) }));
+vi.mock("@/features/home/home-query", async (original) => ({
+  ...(await original<typeof import("@/features/home/home-query")>()),
+  useHomeInstallations: () => ({ data: [] }),
+}));
 vi.mock("./SessionHubContext", () => ({
   useSessionHub: vi.fn(),
 }));

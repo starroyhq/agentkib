@@ -131,7 +131,7 @@ export function SessionHubPage() {
       {continuationDialog}
       {hub.hiddenSessionNotice && !creating && <Notice>{tr("sessions.hiddenRecord")}</Notice>}
       {showNewSession ? (
-        <NewSessionPane notInstalled={entry.notInstalled} />
+        <NewSessionPane notInstalled={entry.notInstalled} disabled={entry.disabled} />
       ) : interactive ? (
         <DesktopConversationPane sessionId={selected?.id} />
       ) : selected ? (

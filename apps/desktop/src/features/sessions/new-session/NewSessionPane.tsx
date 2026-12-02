@@ -3,11 +3,18 @@ import { useNavigate } from "@tanstack/react-router";
 import { useSessionHub } from "../SessionHubContext";
 import { useSessionViewStore } from "../session-view-store";
 import { NewSessionComposer } from "./NewSessionComposer";
-import { initialDesktopNewSessionTarget, isNewSessionWorkspace } from "./desktop-new-session-entry";
+import {
+  initialDesktopNewSessionTarget,
+  isNewSessionWorkspace,
+  type useDesktopNewSessionEntry,
+} from "./desktop-new-session-entry";
 import { useAddWorkspace } from "./use-add-workspace";
 import { useOpenWhenListed } from "./use-open-when-listed";
 
-export function NewSessionPane({ notInstalled }: { notInstalled: ReadonlySet<string> }) {
+export function NewSessionPane({
+  notInstalled,
+  disabled,
+}: Pick<ReturnType<typeof useDesktopNewSessionEntry>, "notInstalled" | "disabled">) {
   const hub = useSessionHub();
   const navigate = useNavigate();
   const addWorkspace = useAddWorkspace();
@@ -18,6 +25,7 @@ export function NewSessionPane({ notInstalled }: { notInstalled: ReadonlySet<str
       filter: useSessionViewStore.getState(),
       workspaces,
       notInstalled,
+      disabled,
     }),
   );
   const focus = useSessionViewStore((view) => view.newSessionFocus);

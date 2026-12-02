@@ -12,7 +12,6 @@ import {
   ApiError,
   isLegacyPreparedReceipt,
   sessionProviderCapabilities,
-  type Access,
   type ControlReceipt,
   type ManagedAgent,
   type ManagedOptions,
@@ -35,7 +34,7 @@ import {
   subscribeSessionForegroundRefresh,
   type PendingControl,
 } from "@agentkib/session-ui";
-import { createDesktopConversationClient } from "@/core/conversation-bridge";
+import type { useDesktopNewSessionAccess } from "./desktop-new-session-access";
 import type { SupportedLocale } from "@/core/types";
 import { sessionReason } from "../conversation/session-copy";
 import { managedErrorCopy } from "@agentkib/session-ui";
@@ -75,11 +74,13 @@ export function failureOf(error: unknown, locale: SupportedLocale): NewSessionFa
  * saved identity before another create for the same Agent and workspace.
  */
 export function useNewSession({
+  connection,
   agent,
   workspaceId,
   locale,
   readOptions = true,
 }: {
+  connection: ReturnType<typeof useDesktopNewSessionAccess>;
   agent: ManagedAgent;
   workspaceId?: string;
   locale: SupportedLocale;
@@ -89,23 +90,7 @@ export function useNewSession({
    */
   readOptions?: boolean;
 }) {
-  const [client] = useState(createDesktopConversationClient);
-  const [access, setAccess] = useState<Omit<Access, "bearerToken"> | null>();
-  useEffect(() => {
-    let cancelled = false;
-    // Without access nothing can start here; the send button stays off.
-    client.access().then(
-      (value) => {
-        if (!cancelled) setAccess(value);
-      },
-      () => {
-        if (!cancelled) setAccess(null);
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [client]);
+  const { client, access } = connection;
   const controls =
     access?.status === "approved" && !!access.device?.manage && !!access.experimentalEnabled;
   const disabledSessionProviders = access?.disabledSessionProviders;

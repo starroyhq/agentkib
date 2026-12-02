@@ -33,6 +33,7 @@ import { recentContinuationWorkspaces } from "@/features/home/home-continuations
 import { sessionReason } from "@/features/sessions/conversation/session-copy";
 import { desktopNewSessionDraft } from "@/features/sessions/new-session/desktop-new-session-draft";
 import { defaultDesktopNewSessionAgent } from "@/features/sessions/new-session/desktop-new-session-entry";
+import { useDesktopNewSessionAccess } from "@/features/sessions/new-session/desktop-new-session-access";
 import { failureOf, useNewSession } from "@/features/sessions/new-session/use-new-session";
 
 /** Workspaces the target menu lists, most recently active first. */
@@ -63,7 +64,12 @@ export function MenuBarNewSession({
   const { text, files, additions, planning } = snapshot.draft;
   const needsComposer =
     files.length > 0 || !!additions?.items.length || !!additions?.goal || !!planning;
-  const agent = defaultDesktopNewSessionAgent([target?.agent, saved.agent], notInstalled);
+  const connection = useDesktopNewSessionAccess();
+  const agent = defaultDesktopNewSessionAgent(
+    [target?.agent, saved.agent],
+    notInstalled,
+    connection.access?.disabledSessionProviders,
+  );
   const workspace =
     workspaces.find((item) => item.id === target?.workspaceId) ??
     workspaces.find((item) => item.id === saved.workspaceId) ??
@@ -73,6 +79,7 @@ export function MenuBarNewSession({
   const [engaged, setEngaged] = useState(false);
   const composing = useRef(false);
   const session = useNewSession({
+    connection,
     agent,
     workspaceId: workspace?.id,
     locale,

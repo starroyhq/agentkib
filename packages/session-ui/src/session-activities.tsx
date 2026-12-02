@@ -209,7 +209,12 @@ function activityRows({ sessionId, live, capabilities }: ActivitySource) {
   for (const row of rows) {
     if (kinds.includes(row.kind) && !unique.has(row.id)) unique.set(row.id, row);
   }
-  return [...unique.values()];
+  const hostOrder = [...unique.values()];
+  // The protocol fixture preserves host order within each of the two presentation groups.
+  return [
+    ...hostOrder.filter(({ kind }) => kind === "subagent"),
+    ...hostOrder.filter(({ kind }) => kind !== "subagent"),
+  ];
 }
 
 type SidebarEntry =
@@ -498,10 +503,7 @@ function ActivityRows({
         <section aria-label={copy.kinds.subagent}>
           <h3 className={groupLabel}>{copy.kinds.subagent}</h3>
           <ul>
-            {[
-              ...activities.filter(({ kind }) => kind === "subagent"),
-              ...activities.filter(({ kind }) => kind !== "subagent"),
-            ].map((activity) => {
+            {activities.map((activity) => {
               const { childId } = activity;
               const title =
                 activity.event === "terminal-auto-adopted"

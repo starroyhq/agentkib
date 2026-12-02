@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import activitySamples from "../../../../../packages/runtime-protocol/test/fixtures/session-activities.json";
 import {
   SessionActivitiesProvider,
   SessionActivityButton,
@@ -140,6 +141,19 @@ describe("session activities", () => {
     expect(button).toHaveAttribute("aria-expanded", "false");
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: label })).not.toBeInTheDocument(),
+    );
+  });
+
+  it("follows the shared panel order for an interleaved host snapshot", () => {
+    const { live, panelOrder } = activitySamples["claude-code"];
+    const activitiesLive = { ...live, activities: live.activities as SessionActivity[] };
+    render(activities({ sessionId: live.sessionId, live: activitiesLive }));
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    const panel = within(screen.getByRole("dialog", { name: label }));
+    const list = within(panel.getByRole("list"));
+    const titlesById = new Map(live.activities.map(({ id, title }) => [id, title || "Subagent"]));
+    expect(list.getAllByRole("listitem")).toEqual(
+      panelOrder.map((id) => list.getByText(titlesById.get(id)!, { exact: true }).closest("li")),
     );
   });
 

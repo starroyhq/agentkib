@@ -1,9 +1,21 @@
+import type { LaneReport } from "./orchestration-report-content";
 import type { UsageLimitView } from "./usage-limit";
 
 export const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
 export type WorkerLimit = Pick<UsageLimitView, "kind" | "resetsAt" | "continueAt" | "manual">;
+
+export type WorkerOutage = { since: number; reason: string; userOnly: boolean; reported: boolean };
+export type WorkerProgress = { turnId: string; signal: string; since: number; notice?: LaneReport };
+export type WorkerWatch = {
+  terminal: boolean;
+  offline?: WorkerOutage;
+  limit?: { value: WorkerLimit; key: string };
+  progress?: WorkerProgress;
+  commands?: { turnId: string; started: Map<string, number> };
+  longCommands?: Array<LaneReport & { key: string }>;
+};
 
 export function workerIsRunning(status: unknown): boolean {
   return (

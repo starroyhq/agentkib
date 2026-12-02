@@ -158,7 +158,9 @@ import {
   workerMessageOperation,
   workerReason,
   workerStatus,
-  type WorkerLimit,
+  type WorkerOutage,
+  type WorkerProgress,
+  type WorkerWatch,
 } from "./orchestration-worker-state";
 
 export type LaneTurnEnd = {
@@ -334,16 +336,6 @@ const text = (value: unknown) => ({ text: JSON.stringify(value) });
 const toolSetOf = (scope: Pick<LeadScope, "approvals" | "answers">) =>
   JSON.stringify([[...(scope.approvals ?? [])].sort(), scope.answers === true]);
 
-type Offline = { since: number; reason: string; userOnly: boolean; reported: boolean };
-type Progress = { turnId: string; signal: string; since: number; notice?: LaneReport };
-export type WorkerWatch = {
-  terminal: boolean;
-  offline?: Offline;
-  limit?: { value: WorkerLimit; key: string };
-  progress?: Progress;
-  commands?: { turnId: string; started: Map<string, number> };
-  longCommands?: Array<LaneReport & { key: string }>;
-};
 export class OrchestrationService {
   readonly registry: LeadRegistry;
   #reviews: WorkerReviewRuntime;
@@ -1404,7 +1396,7 @@ export class OrchestrationService {
       previousProgress?.turnId === turnId && previousProgress.signal === signal
         ? previousProgress.since
         : now;
-    const progress: Progress = { turnId, signal, since };
+    const progress: WorkerProgress = { turnId, signal, since };
     watch.progress = progress;
     // Time the computer slept is not time without progress.
     const duration = now - since - localRuntimeSuspendedMs(since);
@@ -1425,7 +1417,7 @@ export class OrchestrationService {
     return { watch, reports };
   }
 
-  #recordedOutage(lane: Lane): Offline | undefined {
+  #recordedOutage(lane: Lane): WorkerOutage | undefined {
     const key = [...lane.reportedTurns].reverse().find((item) => /^offline:\d+$/.test(item));
     if (!key) return undefined;
     const since = Number(key.slice("offline:".length));

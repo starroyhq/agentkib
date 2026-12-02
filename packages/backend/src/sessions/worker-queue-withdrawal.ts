@@ -1,0 +1,121 @@
+import type { DatabaseSync } from "node:sqlite";
+import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
+
+export const serialQueuePrefix = "serial-session-queue:";
+
+type WithdrawnTask = { origin: string; attempt: string | undefined };
+
+/** Change only queue entries whose original, device-bound admission belongs to this lane. */
+export function withdrawWorkerQueue(
+  database: DatabaseSync,
+  leadId: string,
+  lane: { id: string; sessionId: string },
+): WithdrawnTask[] {
+  if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='claude_host_states'").get())
+    return [];
+  const session = lane.sessionId;
+  const origins = database
+    .prepare(`SELECT task.request_id AS requestId, command.device_id AS deviceId,
+      json_extract(command.result,'$.queuedSubmission.id') AS itemId,
+      json_extract(command.evidence,'$.executionMode')='claude-managed' AS managed
+    FROM orchestration_worker_tasks task JOIN managed_commands command ON command.request_id=task.request_id
+    WHERE task.lead_id=? AND task.lane_id=? AND task.source='worker-send' AND task.turn_id IS NULL
+      AND command.session_id=? AND command.phase='resolved'
+      AND CASE WHEN json_valid(command.evidence) AND json_valid(command.result)
+        THEN json_extract(command.evidence,'$.operation')='queue-add'
+          AND json_extract(command.evidence,'$.executionMode') IN ('claude-managed','devin-print','antigravity-acp-managed')
+          AND json_type(command.result,'$.accepted')='true'
+          AND COALESCE(json_extract(command.result,'$.controlOutcome'),'accepted')='accepted' END`)
+    .all(leadId, lane.id, session) as {
+    requestId: string;
+    deviceId: string;
+    itemId: string | null;
+    managed: 0 | 1;
+  }[];
+  const byItem = new Map(origins.map((origin) => [origin.itemId, origin]));
+  if (!byItem.size) return [];
+  const prefix = `${serialQueuePrefix}${session}:`;
+  const states = database
+    .prepare(`SELECT session_id,record FROM claude_host_states
+    WHERE session_id=? OR (session_id>=? AND session_id<? AND length(session_id)=length(?)+64)`)
+    .all(session, prefix, `${prefix}\uffff`, prefix) as { session_id: string; record: string }[];
+  const attemptEvidence = database.prepare(`SELECT session_id,device_id,phase,result,
+    CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.operation') END AS operation,
+    CASE WHEN json_valid(result) THEN json_extract(result,'$.controlOutcome') END AS outcome
+    FROM managed_commands WHERE request_id=?`);
+  const settle =
+    database.prepare(`UPDATE managed_commands SET phase='resolved',result=json_patch(COALESCE(result,'{}'),?)
+    WHERE request_id=?`);
+  const save = database.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?");
+  const withdrawn: WithdrawnTask[] = [];
+  for (const row of states) {
+    const state = JSON.parse(row.record) as ClaudeHostState;
+    if (state.version !== 1 || !Array.isArray(state.work) || !Number.isSafeInteger(state.revision))
+      throw new Error("invalid-Claude-host-state");
+    const before = withdrawn.length;
+    for (const item of state.work) {
+      const origin = byItem.get(item.id);
+      if (
+        !origin ||
+        Boolean(origin.managed) !== (row.session_id === session) ||
+        origin.deviceId !== item.originDeviceId ||
+        !canWithdraw(item)
+      )
+        continue;
+      const attempt = attemptEvidence.get(item.requestId);
+      const prepared = attempt?.phase === "prepared" && attempt.result === null;
+      const refused =
+        attempt?.phase === "resolved" && attempt.outcome === REMOTE_CONTROL_OUTCOMES.notDispatched;
+      if (
+        attempt &&
+        (attempt.session_id !== session ||
+          attempt.device_id !== item.deviceId ||
+          attempt.operation !== "send" ||
+          (!prepared && !refused))
+      )
+        continue;
+      item.status = "cancelled";
+      item.input = "";
+      item.withdrawnBy = REMOTE_ERROR_CODES.workerRemoved;
+      state.settledRequests ??= [];
+      for (const id of new Set([origin.requestId, item.originRequestId]))
+        if (id && !state.settledRequests.includes(id)) state.settledRequests.push(id);
+      const refusal = {
+        accepted: false,
+        completed: false,
+        controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+        reason: REMOTE_ERROR_CODES.workerRemoved,
+      };
+      settle.run(
+        JSON.stringify({ ...refusal, requestId: origin.requestId, queuedSubmission: null }),
+        origin.requestId,
+      );
+      if (prepared)
+        settle.run(
+          JSON.stringify({
+            ...refusal,
+            requestId: item.requestId,
+            sessionId: session,
+            runtimeBootId: state.bootId,
+          }),
+          item.requestId,
+        );
+      withdrawn.push({ origin: origin.requestId, attempt: prepared ? item.requestId : undefined });
+    }
+    if (withdrawn.length !== before) {
+      state.settledRequests = state.settledRequests.slice(-200);
+      state.revision++;
+      save.run(JSON.stringify(state), row.session_id);
+    }
+  }
+  return withdrawn;
+}
+
+function canWithdraw(item: ClaudeHostWork): boolean {
+  return (
+    item.kind === "queue" &&
+    (item.status === "pending" || item.status === "claimed") &&
+    item.dispatchedAt === undefined
+  );
+}

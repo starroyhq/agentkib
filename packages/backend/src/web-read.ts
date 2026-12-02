@@ -678,7 +678,7 @@ export class WebReadRequests {
     this.#devin.invalidateUsageLimitDevice(deviceId);
   }
 
-  managedControl(value: unknown, restrictNativePolicy = false) {
+  managedControl(value: unknown, restrictNativePolicy = false, delegated = false) {
     return this.#runOperation(() => {
       if (!isObject(value) || typeof value.sessionId !== "string")
         throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
@@ -697,7 +697,7 @@ export class WebReadRequests {
           "queue-resume",
         ].includes(String(value.operation))
       )
-        return this.#serialQueue.control(value);
+        return this.#serialQueue.control(value, delegated);
       if (value.operation === "settings" && "updateSettings" in provider)
         return provider.updateSettings(value);
       return provider === this.#codex

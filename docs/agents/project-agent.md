@@ -62,6 +62,8 @@ Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体
 
 主控的委派停止时，AgentKib 保留它派给托管 Claude Worker 的宿主排队项。用户自己排的输入可继续，主控恢复委派后，它派的任务按队列中的次序继续。AgentKib 在接受新派工和交给原生端之前复核委派，已经交给 CLI 或终端插件的输入照常结算。
 
+移除 Worker 会撤回该主控在 AgentKib 宿主队列中尚未派发的任务，原请求回执结算为 `not-dispatched`，原因为 `worker-removed`。用户自己排的消息、已经派发的输入和原生队列照原来的规则处理。
+
 排队确认后，`worker_list` 和 `worker_read` 仍显示当前任务的标题。AgentKib 核实新请求已在原生会话开始执行后才切换标题。
 
 工具的回执和拒绝原因都是固定的代码，例如 `delegation-paused`、`approval-not-delegated` 和 `codex-owner-busy`（Worker 正被 Codex 应用占用）。项目 Agent 只能操作用户指派给自己的 Worker。旧会话若仍调用 `worker_open` 或 `worker_close`，主机会返回 `tool-not-offered`。

@@ -8,6 +8,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import {
   beginManagedLedgerWrite,
+  notifyManagedCommandResolution,
   openManagedLedger,
   withManagedLedgerReader,
 } from "./managed-ledger";
@@ -29,6 +30,7 @@ import {
   type WorkerTaskSource,
 } from "./orchestration-turn-sources";
 import { readUnreportedStartedTasks } from "./orchestration-worker-task-recovery";
+import { withdrawWorkerQueue } from "./sessions/worker-queue-withdrawal";
 import {
   compactHeldReports,
   reportRetryDelay,
@@ -257,14 +259,14 @@ export class LeadRegistry {
         .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
         .get(sessionId) as { record: string } | undefined;
       const stored = row ? this.#readRecord(row.record) : null;
-      const laneIds = stored?.lead.lanes.map(({ id }) => id) ?? [];
+      const previousLanes = stored?.lead.lanes.slice() ?? [];
+      const settled: string[] = [];
       if (stored) importReportKeys(database, stored.lead);
       const { lead, value } = fn(stored?.lead ?? null, database, stored?.unsupportedLanes ?? []);
       if (lead === null) {
         if (row)
           database.prepare("DELETE FROM orchestration_leads WHERE session_id=?").run(sessionId);
       } else {
-        lead.records = lead.records.slice(-MAX_RECORDS);
         lead.pendingReports ??= [];
         if (lead.reason !== "usage-limit" && !lead.reportRetryable && !lead.deliveringReports)
           compactHeldReports(lead, MAX_PENDING_REPORTS);
@@ -273,9 +275,18 @@ export class LeadRegistry {
         const now = Date.now();
         for (const lane of lead.lanes)
           lane.reportedTurns = retainReportedTurns(lane.reportedTurns, now);
-        const removedLanes = laneIds.filter((id) => !lead.lanes.some((lane) => lane.id === id));
+        const removedLanes = previousLanes.filter(
+          ({ id }) => !lead.lanes.some((lane) => lane.id === id),
+        );
         if (removedLanes.length) {
-          const removed = JSON.stringify(removedLanes);
+          for (const lane of removedLanes) {
+            for (const task of withdrawWorkerQueue(database, sessionId, lane)) {
+              addLeadRecord(lead, "send", lane.id, task.origin, "not-dispatched");
+              settled.push(task.origin);
+              if (task.attempt) settled.push(task.attempt);
+            }
+          }
+          const removed = JSON.stringify(removedLanes.map(({ id }) => id));
           database
             .prepare(
               "DELETE FROM orchestration_report_keys WHERE lead_id=? AND lane_id IN (SELECT value FROM json_each(?))",
@@ -283,6 +294,7 @@ export class LeadRegistry {
             .run(sessionId, removed);
           removeWorkerTurnSources(database, sessionId, removed);
         }
+        lead.records = lead.records.slice(-MAX_RECORDS);
         database
           .prepare(
             "INSERT INTO orchestration_leads(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
@@ -296,6 +308,7 @@ export class LeadRegistry {
           );
       }
       database.exec("COMMIT");
+      for (const id of settled) notifyManagedCommandResolution(this.dataDir, id);
       return value;
     } catch (error) {
       try {

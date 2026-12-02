@@ -16,6 +16,8 @@ import {
   activeWorkStatuses,
 } from "../agents/claude/claude-schedule-recovery";
 import { withManagedLedgerReader } from "../managed-ledger";
+import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-delegation";
+import { serialQueuePrefix as KEY_PREFIX } from "./worker-queue-withdrawal";
 
 export type SerialQueueTarget = {
   agent: "devin" | "antigravity";
@@ -33,7 +35,6 @@ type Permit = {
   sending?: boolean;
 };
 
-const KEY_PREFIX = "serial-session-queue:";
 const executionModes: Record<SerialQueueTarget["agent"], string> = {
   devin: "devin-print",
   antigravity: "antigravity-acp-managed",
@@ -267,7 +268,7 @@ export class SerialSessionQueue {
     };
   }
 
-  async control(value: unknown): Promise<Record<string, unknown>> {
+  async control(value: unknown, delegated = false): Promise<Record<string, unknown>> {
     const request = controlRequest.parse(value);
     if (request.runtimeBootId !== this.bootId) throw new Error("stale-or-disabled-control");
     const scope = this.#requireScope(request.sessionId);
@@ -279,9 +280,20 @@ export class SerialSessionQueue {
       scope.key,
       { ...request, serialQueueTarget: scope.key },
       scope.workspaceId,
-      (state) => {
+      (state, database) => {
         this.#assertLive(scope, live, request.expectedRevision);
         if (live.status === "unsupported") throw new Error("queue-unavailable");
+        if (
+          request.operation === "queue-add" &&
+          delegated &&
+          !registeredClaudeTaskAllowed(
+            database,
+            scope.sessionId,
+            request.requestId,
+            request.deviceId,
+          )
+        )
+          return refusal(REMOTE_ERROR_CODES.delegationPaused);
         mutated = true;
         if (request.operation === "queue-add") {
           if (state.work.filter(isPendingWork).length >= 100)
@@ -521,6 +533,16 @@ export class SerialSessionQueue {
         reason: "schedule-permit-unavailable",
       };
     this.#permits.delete(request.permitId);
+    if (
+      !dispatched &&
+      this.#store
+        .peek(scope.key)
+        ?.work.some(
+          ({ requestId, withdrawnBy }) =>
+            requestId === permit.item.requestId && withdrawnBy === REMOTE_ERROR_CODES.workerRemoved,
+        )
+    )
+      return refusal(REMOTE_ERROR_CODES.workerRemoved);
     if (!dispatched || result.controlOutcome === "not-dispatched") {
       const unknown = result.accepted === true || result.controlOutcome === "unknown";
       this.#store.update(scope.key, (state) => {

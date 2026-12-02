@@ -225,6 +225,7 @@ export type DeferredCodexSendResult =
  */
 export type LaneHost = {
   resumeDueUsageLimit?(sessionId: string): void;
+  workerQueueChanged?(sessionId: string): void;
   antigravityAcpEnabled?: boolean;
   hostResources?(): Promise<HostResourceSummary>;
   /** `send`, `steer`, `queue-add`, `stop`, `approve` and `answer` on a lane's session. */
@@ -713,6 +714,7 @@ export class OrchestrationService {
     });
     this.#interventions.delete(worker);
     this.#notifications.remove(sessionId, laneId);
+    this.lanes.workerQueueChanged?.(worker);
   }
 
   /**

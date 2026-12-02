@@ -4016,6 +4016,13 @@
         "kind": "none"
       }
     },
+    "workerRemoved": {
+      "code": "worker-removed",
+      "retry": "never",
+      "ipc": {
+        "kind": "none"
+      }
+    },
     "workerCommandUnsupported": {
       "code": "worker-command-unsupported",
       "retry": "never",

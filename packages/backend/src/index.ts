@@ -2652,6 +2652,8 @@ export class TypeScriptBackend {
         this.#claudeBridge?.leadChanged(id);
         this.#publishSession(id, "invalidate", { domains: ["queue"] });
       },
+      workerQueueChanged: (id) =>
+        this.#publishSession(id, "invalidate", { domains: ["queue", "receipts"] }),
       antigravityAcpEnabled: antigravityAcpEnabled(this.environment),
       assignmentProjectKey: assignmentProjectLookup(
         store,
@@ -2753,7 +2755,7 @@ export class TypeScriptBackend {
             if (bridge) return bridge.request(value);
             if (session(sessionId)?.agent === "claude-code")
               return this.#claudeSessionProvider!.native(claudeWorkerControlInput(value));
-            return this.#withWebRead((owner) => owner.managedControl(value));
+            return this.#withWebRead((owner) => owner.managedControl(value, false, true));
           },
           interaction,
         );

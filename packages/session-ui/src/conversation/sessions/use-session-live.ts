@@ -410,6 +410,7 @@ export function useSessionLive({
       const active = () => current() && connection === connectionEpoch;
       let snapshotSeen = !!checkpoint;
       let readyReconciled = false;
+      let controlsReadFailed = false;
       const reconcileControls = (
         quiet = false,
         accept?: (live: Live) => boolean,
@@ -450,6 +451,7 @@ export function useSessionLive({
               setControlReady(false);
               return;
             }
+            controlsReadFailed = false;
             const projected: Live & Record<string, unknown> = { ...live };
             // Preserve only native progress observed at/after this response's
             // revision. Never turn a null/unknown host projection into a usable
@@ -486,7 +488,10 @@ export function useSessionLive({
               releaseControlReconciliation();
               readBusy(wake, g);
             } else {
+              // Readiness confirms delivery, not the out-of-band controls that failed to load.
+              controlsReadFailed = true;
               releaseControlReconciliation();
+              setControlReady(false);
               fail(error, g);
             }
           });
@@ -584,7 +589,7 @@ export function useSessionLive({
                   // Out-of-band control fences are not part of replay. Reconcile
                   // once after a replay-only reconnect, without reloading history.
                   reconcileControls();
-                } else if (snapshotSeen)
+                } else if (snapshotSeen && !controlsReadFailed)
                   setControlReady(
                     !controlReconciliationPending.current && !refreshRequired.current,
                   );
@@ -699,6 +704,7 @@ export function useSessionLive({
             )
               setLiveContentVersion?.((version) => version + 1);
             if (event.type === "snapshot") {
+              controlsReadFailed = false;
               controlGeneration++;
               controlRequest++;
               progressPatch = undefined;
@@ -751,11 +757,12 @@ export function useSessionLive({
               }
               setOnline(true);
               if (!nativeCoverage.current.historyRecoveryFailed) setError(false);
-              setControlReady(
-                streamReady.current &&
-                  !controlReconciliationPending.current &&
-                  !refreshRequired.current,
-              );
+              if (!controlsReadFailed)
+                setControlReady(
+                  streamReady.current &&
+                    !controlReconciliationPending.current &&
+                    !refreshRequired.current,
+                );
             }
             if (next.items !== previous.items && !foreignSource) {
               if (event.type !== "snapshot" || next.cursor !== previous.cursor) itemGeneration++;

@@ -1432,7 +1432,7 @@ describe("Claude Remote parity", () => {
     },
   );
 
-  it.each(["idle", "running", "snapshot", "timeout"] as const)(
+  it.each(["idle", "running", "same-revision-fence", "snapshot", "timeout"] as const)(
     "waits for a control invalidation during send admission (%s)",
     async (status) => {
       let releaseSettings!: (value: "accepted") => void;
@@ -1498,6 +1498,8 @@ describe("Claude Remote parity", () => {
       expect(host.state.mutations).toHaveLength(1);
       if (status === "running")
         host.state.live = { ...host.state.live, revision: 3, status, turnId: "another-turn" };
+      if (status === "same-revision-fence")
+        host.state.live = { ...host.state.live, sendEnabled: false };
       if (status === "timeout") {
         await act(async () => deadline?.expire());
         expect(await screen.findByText("未发送")).toBeVisible();
@@ -1516,7 +1518,7 @@ describe("Claude Remote parity", () => {
       } else {
         await act(async () => finishReconciliation(Response.json(host.state.live)));
       }
-      if (status === "running") {
+      if (status === "running" || status === "same-revision-fence") {
         expect(await screen.findByText("未发送")).toBeVisible();
         expect(host.state.mutations).toHaveLength(1);
         expect(screen.getByRole("textbox", { name: "发送消息" })).toHaveValue(

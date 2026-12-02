@@ -894,6 +894,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
           new ApiError(409, "session-state-unavailable", "not-dispatched");
         // A transcript may show the completed reply before its host control frame arrives.
         const requiresRead = live.executionMode === "claude-managed";
+        let joinedReconciliation = false;
         const host = requiresRead
           ? await readBeforeSend(async (signal) => {
               const state = await retryBusyRead(() => client.live(id, signal), signal);
@@ -901,13 +902,14 @@ export function createSessionControl<Pending extends SessionControlPending>({
               // Join its read for this visit before treating the temporary fence as a refusal.
               while (g === generation.current && selection.current === id && !signal.aborted) {
                 const pending = controlReconciliationPending.current;
-                if (!pending) break;
+                // A released fence left in the ref must not spin or enable sending.
+                if (!pending || pending.signal.aborted) break;
+                joinedReconciliation = true;
                 // A newer snapshot can prove readiness before the obsolete read responds.
                 const settled = AbortSignal.any([pending.signal, signal]);
-                if (!settled.aborted)
-                  await new Promise<void>((resolve) =>
-                    settled.addEventListener("abort", () => resolve(), { once: true }),
-                  );
+                await new Promise<void>((resolve) =>
+                  settled.addEventListener("abort", () => resolve(), { once: true }),
+                );
               }
               return state;
             })
@@ -922,7 +924,14 @@ export function createSessionControl<Pending extends SessionControlPending>({
           accessRef.current?.historySearchScope !== access.historySearchScope
         )
           throw admissionRefused();
-        const latest = streamed && host && streamed.revision > host.revision ? streamed : host;
+        // A control fence can change sendability without advancing the revision.
+        const latest =
+          streamed &&
+          host &&
+          (streamed.revision > host.revision ||
+            (joinedReconciliation && streamed.revision === host.revision))
+            ? streamed
+            : host;
         const observed = latest ?? streamed;
         const { canSend } = sessionControlAvailability({
           ready: sameVisit

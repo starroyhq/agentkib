@@ -437,11 +437,11 @@ export function WorkspaceGitPage({ workspace, subview, onSubviewChange }: Worksp
     });
   };
 
+  // 翻页是列表动作，只换页和滚动位置，不改选中的提交（U167）。
   const showPreviousPage = () => {
     if (historyPageIndex === 0 || loadingPage) return;
     const previousPageIndex = historyPageIndex - 1;
     setHistoryPageIndex(previousPageIndex);
-    setSelectedOid(historyPages[previousPageIndex]?.commits[0]?.oid);
     historyListRef.current?.scrollTo({ top: 0 });
   };
 
@@ -450,7 +450,6 @@ export function WorkspaceGitPage({ workspace, subview, onSubviewChange }: Worksp
     const cachedPage = historyPages[historyPageIndex + 1];
     if (cachedPage) {
       setHistoryPageIndex(historyPageIndex + 1);
-      setSelectedOid(cachedPage.commits[0]?.oid);
       historyListRef.current?.scrollTo({ top: 0 });
       return;
     }
@@ -463,7 +462,6 @@ export function WorkspaceGitPage({ workspace, subview, onSubviewChange }: Worksp
     const page = result.data?.pages[historyPageIndex + 1];
     if (!page) return;
     setHistoryPageIndex(historyPageIndex + 1);
-    setSelectedOid(page.commits[0]?.oid);
     historyListRef.current?.scrollTo({ top: 0 });
   };
 

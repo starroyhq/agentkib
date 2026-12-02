@@ -270,6 +270,36 @@ describe("WorkspaceGitPage data loading", () => {
     );
   });
 
+  it("keeps the chosen commit when paging: the new page highlights nothing, the old one restores it (U167)", async () => {
+    vi.mocked(api.workspaceGitSummary).mockResolvedValue(summary);
+    vi.mocked(api.workspaceGitHistory).mockImplementation(async (_id, query) =>
+      query?.cursor === "page-2"
+        ? page([commit("c".repeat(40), "Second page commit")])
+        : page(
+            [commit("a".repeat(40), "First commit"), commit("b".repeat(40), "Chosen commit")],
+            "page-2",
+          ),
+    );
+    vi.mocked(api.gitCommitFiles).mockResolvedValue([]);
+    renderPage();
+    const selected = (name: RegExp) =>
+      screen.getByRole("option", { name }).getAttribute("aria-selected");
+    fireEvent.click(await screen.findByRole("option", { name: /Chosen commit/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Back to Git/ }));
+    await screen.findByRole("option", { name: /Chosen commit/ });
+    expect(selected(/Chosen commit/)).toBe("true");
+    // Fetched, then cached: neither turn of the page picks its first commit.
+    for (let turn = 0; turn < 2; turn++) {
+      fireEvent.click(screen.getByRole("button", { name: tr("git.nextPage") }));
+      await screen.findByRole("option", { name: /Second page commit/ });
+      expect(selected(/Second page commit/)).toBe("false");
+      fireEvent.click(screen.getByRole("button", { name: tr("git.previousPage") }));
+      await screen.findByRole("option", { name: /Chosen commit/ });
+      expect(selected(/Chosen commit/)).toBe("true");
+      expect(selected(/First commit/)).toBe("false");
+    }
+  });
+
   it("loads commit files and the commit diff for a commit subview", async () => {
     const oid = "c".repeat(40);
     vi.mocked(api.workspaceGitSummary).mockResolvedValue(summary);

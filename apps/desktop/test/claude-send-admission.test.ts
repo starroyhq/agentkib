@@ -195,3 +195,25 @@ it("checks binding and settings without treating a rollback before stdin as a tu
     ),
   ).toThrow("settings-changed");
 });
+
+it("counts changes in send facts instead of consuming the history on display updates", () => {
+  const history = new ClaudeSendHistory();
+  const facts = {
+    boot: "boot",
+    binding: "managed",
+    managed: true,
+    source: "native",
+    workspace: "workspace",
+    settings: "original",
+    turn: null,
+  };
+  history.observe("s", { ...facts, revision: 10 });
+  for (let revision = 11; revision <= 100; revision++) history.observe("s", { ...facts, revision });
+  expect(history.reason("s", 10, 100, "this-device")).toBeUndefined();
+  history.observe("s", { ...facts, revision: 104, settings: "changed" });
+  expect(history.reason("s", 10, 104, "this-device")).toBe("settings-changed");
+  expect(history.reason("s", 103, 104, "this-device")).toBe("settings-changed");
+  for (let revision = 105; revision <= 170; revision++)
+    history.observe("s", { ...facts, revision, settings: String(revision) });
+  expect(history.reason("s", 100, 170, "this-device")).toBe("send-admission-revision-unavailable");
+});

@@ -6858,7 +6858,7 @@ export class ClaudeManagedReadOwner {
       this.#load(id),
       this.#hostState.read(id),
       state.revision,
-      String(value.deviceId),
+      isClaudeWorkerControl(value) ? undefined : String(value.deviceId),
     );
     this.#runners.delete(id);
     this.#goalRunners.delete(id);

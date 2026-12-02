@@ -890,14 +890,24 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it.each(["send", "settings"] as const)(
+    it.each(["send", "settings", "cold settings"] as const)(
       "treats Project Agent %s as a different actor from the person on its device",
       async (operation) => {
         const lead = await create();
         const worker = await create();
+        let runner: ClaudeManagedRunnerProcess | undefined;
+        const nativeSend = ClaudeManagedRunnerProcess.prototype.send;
+        const capture = vi
+          .spyOn(ClaudeManagedRunnerProcess.prototype, "send")
+          .mockImplementation(function (this: ClaudeManagedRunnerProcess, ...args) {
+            runner = this;
+            return nativeSend.apply(this, args);
+          });
         await awaitTurnResult(worker, async () => {
           expect((await send(worker, "Initialize Worker settings")).status).toBe(200);
         });
+        capture.mockRestore();
+        if (operation === "cold settings") expect(await runner?.retireIfInactive()).toBe(true);
         expect(
           await rpc("claude.managed", {
             operation: "lead-assign-workers",

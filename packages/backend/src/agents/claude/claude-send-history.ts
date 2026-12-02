@@ -25,7 +25,8 @@ type Sample = {
   takeoverActor?: string;
 };
 
-type Timeline = { samples: Sample[]; nextTurn?: { id: string; actor: string } };
+type HistorySpan = Sample & { firstRevision: number };
+type Timeline = { samples: HistorySpan[]; nextTurn?: { id: string; actor: string } };
 
 export function claudeSendFacts(live: Live, record: ClaudeRecord | null, host: ClaudeHostState) {
   return {
@@ -210,26 +211,29 @@ export class ClaudeSendHistory {
       // A stale projection cannot overwrite an already witnessed boundary.
       return;
     }
-    if (previous?.revision === sample.revision) {
-      if (
-        previous.boot === sample.boot &&
-        previous.binding === sample.binding &&
-        previous.owner === sample.owner &&
-        previous.settings === sample.settings &&
-        previous.turn === sample.turn
-      )
-        return;
-      // A reused revision can still name the earlier observation. Keep both facts.
+    if (
+      previous &&
+      previous.boot === sample.boot &&
+      previous.binding === sample.binding &&
+      previous.owner === sample.owner &&
+      previous.settings === sample.settings &&
+      previous.turn === sample.turn
+    ) {
+      previous.revision = sample.revision;
+      return;
     }
-    timeline.samples.push(sample);
+    // A reused revision can still name the earlier observation. Keep both facts.
+    timeline.samples.push({ ...sample, firstRevision: sample.revision });
     if (timeline.samples.length > CLAUDE_SEND_HISTORY_LIMIT) timeline.samples.shift();
   }
 
   reason(id: string, expected: number, latest: number, actor: string) {
     const samples = this.#sessions.get(id)?.samples ?? [];
-    const first = samples.findIndex((sample) => sample.revision === expected);
     if (samples.length && samples.at(-1)?.revision !== latest)
       return "send-admission-revision-unavailable";
+    const boundary = samples.findIndex((sample) => sample.revision >= expected);
+    const first =
+      boundary >= 0 && samples[boundary]!.firstRevision > expected ? boundary - 1 : boundary;
     if (first < 0) return expected === latest ? undefined : "send-admission-revision-unavailable";
     const seenTurns = new Set(samples.slice(0, first + 1).map(({ turn }) => turn));
     for (let index = first + 1; index < samples.length; index++) {
@@ -238,7 +242,7 @@ export class ClaudeSendHistory {
       if (sample.boot !== previous.boot) return "runtime-restarted";
       // An occupancy probe alone does not advance the public revision. An exact
       // match still relies on the fresh native writer check before dispatch.
-      if (sample.revision !== expected && sample.owner !== previous.owner && sample.managed)
+      if (sample.firstRevision !== expected && sample.owner !== previous.owner && sample.managed)
         return "binding-changed";
       if (
         sample.binding !== previous.binding &&

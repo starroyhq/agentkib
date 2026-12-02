@@ -104,6 +104,7 @@ export function claudeWorkerUnobservedTurns(
   history: readonly LaneEndedTurn[],
   observed: readonly LaneEndedTurn[],
 ): LaneEndedTurn[] {
+  // Compatibility: Terminal completions without a shared native ID are paired provisionally.
   const paired = pairNativeReportTurns(history, observed);
   return history.flatMap((turn, index) => {
     const live = paired.get(index);

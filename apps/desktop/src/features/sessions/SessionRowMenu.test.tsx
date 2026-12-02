@@ -1241,6 +1241,82 @@ describe("a session row's menu on the desktop", () => {
     expect(onOpenLeadPanel).toHaveBeenCalledExactlyOnceWith("cand-1");
   });
 
+  it("updates a candidate's row while the dialog stays open, without clearing other choices", async () => {
+    const lead = { ...summary("claude-code"), id: "lead", title: "Lead Session" };
+    const worker = { ...summary("codex"), id: "w-1", title: "Busy Worker" };
+    const other = { ...summary("codex"), id: "w-2", title: "Free Worker" };
+    const reply = (reason: string | null) => ({
+      capable: true,
+      remaining: 4,
+      eligibility: {
+        executionSide: "agentkib",
+        availability: { available: true },
+        toolsReady: null,
+      },
+      candidates: [
+        { sessionId: "w-1", reason },
+        { sessionId: "w-2", reason: null },
+      ],
+    });
+    claudeRequest.mockResolvedValue(reply("session-in-use"));
+    const view = render(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={lead}
+          sessions={[lead, worker, other]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+    const dialog = await screen.findByRole("dialog");
+    const busy = await within(dialog).findByRole("button", { name: /Busy Worker/ });
+    await waitFor(() => expect(busy).toBeDisabled());
+    fireEvent.click(within(dialog).getByRole("button", { name: /Free Worker/ }));
+    // The terminal exits: the catalog reports the session idle and the read says it can be chosen.
+    claudeRequest.mockResolvedValue(reply(null));
+    const exited = { ...worker, continuation: { status: "idle" as const } };
+    view.rerender(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={lead}
+          sessions={[lead, exited, other]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+    await waitFor(() =>
+      expect(within(dialog).getByRole("button", { name: /Busy Worker/ })).toBeEnabled(),
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: /Busy Worker/ }));
+    expect(within(dialog).getByRole("button", { name: /Free Worker/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    // Taken again: its row goes back to disabled and is unchosen; the other choice stays.
+    claudeRequest.mockResolvedValue(reply("session-in-use"));
+    const taken = { ...worker, continuation: { status: "running" as const } };
+    view.rerender(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={lead}
+          sessions={[lead, taken, other]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+    await waitFor(() =>
+      expect(within(dialog).getByRole("button", { name: /Busy Worker/ })).toBeDisabled(),
+    );
+    expect(within(dialog).getByRole("button", { name: /Busy Worker/ })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(within(dialog).getByRole("button", { name: /Free Worker/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+  });
+
   it.each([null, false, true] as const)(
     "shows a tools label in the assignment dialog only when toolsReady=%s is false",
     async (toolsReady) => {

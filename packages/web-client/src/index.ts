@@ -535,6 +535,7 @@ export interface Live extends SessionStateLiveFields {
     | "background-ended"
     | "background-limit"
     | "lead-turn-limit"
+    | "lead-user-paused"
     | typeof REMOTE_ERROR_CODES.ownerOpenedElsewhere
     | null;
   /** Ephemeral retirement event identity; a newly opened client must not replay an old notice. */
@@ -665,6 +666,8 @@ export type ControlReceipt =
         sessionId?: string;
         reconciled?: boolean;
         recovery?: "orphaned-claude-command";
+        /** Verified replacement row, or null when the preview must stop waiting for one. */
+        nativeMessageId?: string | null;
         status?: string;
         reason?: string;
         error?: string;
@@ -1095,19 +1098,7 @@ export interface SessionActionResult {
   context?: unknown;
 }
 
-export function matchesSettingsAck(
-  result: SessionActionResult | null | undefined,
-  requestId: string,
-  sessionId: string,
-  runtimeBootId?: string,
-): result is SessionActionResult & { accepted: true; requestId: string; sessionId: string } {
-  return (
-    result?.accepted === true &&
-    result.requestId === requestId &&
-    result.sessionId === sessionId &&
-    (!runtimeBootId || result.runtimeBootId === runtimeBootId)
-  );
-}
+export { matchesSettingsAck } from "./settings-receipt";
 
 /** Trusted desktop transport. It implements the same public request projections. */
 export interface ConversationClientBridge {
@@ -1211,6 +1202,11 @@ export class WebClient {
       credentials: this.connection.type === "lan-http" ? "omit" : "same-origin",
       redirect: "error",
       cache: "no-store",
+      ...(operation === REMOTE_REQUEST_PATH.managedAction &&
+        typeof body === "object" &&
+        body !== null &&
+        "operation" in body &&
+        body.operation === "settings" && { keepalive: true }),
       signal: signal ?? AbortSignal.timeout(this.connection.type === "lan-http" ? 15000 : 25000),
       headers: this.headers(body),
       body: body === undefined ? undefined : JSON.stringify(body),

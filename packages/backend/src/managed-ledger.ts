@@ -13,6 +13,7 @@ import { restrictRemotePath } from "./remote-tls";
 import { codexAttributionChanged } from "./scope-versions";
 import { beginSqliteWrite } from "./sqlite-lock-timing";
 import { projectCodexControlAck } from "./agents/codex/control-reasons";
+import { capturePersonStop } from "./sessions/person-stop";
 
 const resolutionListeners = new Map<string, Set<(requestId: string) => void>>();
 
@@ -687,6 +688,7 @@ export function dispatchManagedCommand(dataDir: string, requestId: string): void
   } finally {
     database.close();
   }
+  capturePersonStop(requestId)?.();
 }
 
 export function annotateManagedCommand(

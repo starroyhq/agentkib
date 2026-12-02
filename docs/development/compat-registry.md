@@ -10,6 +10,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/backend/src/agents/claude/claude-goal-usage.ts` | `Legacy terminal usage was already included in tokensUsed. Unknown outcomes were not.` | 保留旧宿主状态里已计入预算的轮次，升级时不重复计数。 | 旧数据迁移至 0.38.0（含） | 所有支持的升级起点均写入 `usageAccounted` 且存量数据完成迁移后移除。 |
 | `packages/backend/src/agents/claude/claude-bridge-reports.ts` | `Compatibility: Older hosts acknowledged a report when taking it over.` | 0.37.2 接管时给待发汇报写过终端回执。交还先保存原批次，再删这些回执，恢复终端可领取。 | 0.37.2 与更新宿主轮流读取同一目录。 | 按 U45 保留至 0.38.0（含），并确认受支持的回退目标和保留记录均不会留下接管回执。 |
 | `packages/backend/src/agents/claude/claude-terminal-return-evidence.ts` | `Compatibility: Released records predating terminalReturn need durable evidence.` | 旧托管记录没有终端接回标记。读取同一会话的持久回执判断交还途径或交还后的终端派发，证据不足时保留已交还。 | v0.37.2 及以前写出的托管记录。 | 按 U45 保留至 0.38.0（含），确认仍支持的升级起点不会留下无标记的交还记录后移除。 |
 | `apps/desktop/src/features/sessions/session-view-store.ts` | `Scrub legacy sidebar preferences containing remote record IDs.` | 启动时从会话目录顺序和 Lead 折叠状态中擦除已落盘的远程 ID，保留本机偏好。 | 桌面旧数据升级至 0.38.0（含） | 0.38.0 之后，确认受支持的升级起点不会再留下远程记录，才移除启动时的清理写回。保留持久化时的远程 ID 过滤。 |
@@ -35,6 +36,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/web-client/src/message-text.ts` | `REMOTE_LEGACY_CODEX` | 在使用旧 Codex 写路由时仍按已确认的主机预算校验请求。 | 使用旧 Codex 写入口的客户端 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `apps/desktop/electron/main/web/conversation-transport.ts` | `legacyOperation` | 旧 Codex 写路由用路径中的操作决定消息 JSON 预算，避免依据请求体中的别名放宽其他操作。 | 仍支持旧 Codex POST 的托管 Web 构建 | 删除旧 Codex POST 后，消息预算只核对通用入口的操作字段。 |
 | `apps/desktop/electron/main/web/service.test.ts` | `approveLegacyBrowser` | 已授权的旧配对夹具用来验证消息路由的普通控制仍沿用原 JSON 预算。 | 支持旧逐项授权配对的主机 | 移除逐项授权配对后，用当前配对流程验证相同边界。 |
+| `apps/desktop/test/claude-web-backend-integration.test.ts` | `approveLegacyBrowser` | 使用发送但无会话管理权限的配对夹具，验证终端退出后可随首发接管。 | 支持逐项授权的旧配对凭据 | 移除逐项授权配对后，改用当时的受限权限夹具。 |
 | `apps/desktop/electron/main/web/service.test.ts` | `legacyBytes` | 验证宿主尊重会话声明的旧字节预算。 | 支持较小消息预算的原生通道 | 原生通道全部支持扩展预算后，删除旧预算验证。 |
 | `apps/desktop/electron/main/web/service.test.ts` | `legacyCharacters` | 验证较小会话预算仍执行旧字符约束。 | 支持较小消息预算的原生通道 | 原生通道全部支持扩展预算后，删除旧预算验证。 |
 | `apps/desktop/electron/main/web/local-claude.test.ts` | `legacyBytes` | 核对桌面原生会话在派发前遵守旧字节预算。 | 支持旧原生消息预算的连接 | 连接切换到扩展预算后移除相应用例。 |
@@ -62,6 +64,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/backend/src/agents/claude/claude-bridge-refusal.ts` | `claudeBridgeCompatibility` | 在已安装但版本不同的终端插件上，继续校验并报告 Claude Code 版本和原生能力。 | 协议 1，最低支持的 Claude Code 2.1.301 | 不再为旧原生 API 提供检测后，核对失败码和兼容范围再移除。 |
 | `packages/claude-bridge-plugin/hooks/register.js` | `Host compatibility` | 宿主未声明从原生记录读取历史时，快照仍带消息和工具预览。 | 0.5.13 及以上插件连接仍受支持的旧宿主 | 所有受支持宿主均声明 `terminal-transcript-history` 后删除快照预览读取。 |
 | `apps/desktop/electron/main/web/claude-dispatch.ts` | `Same-version legacy runtimes` | 同版本的旧后台拒绝终端显示字段时，使用原请求取得会话状态。 | 同版本连接至 0.36.2 的早期后台构建 | 所有可共享的后台构建均接受终端显示字段后移除。 |
+| `apps/desktop/electron/main/web/claude-dispatch.ts` | `Legacy runtime snapshots omit sendAdmission` | 主机只转发当前 runtime 在准入快照里生成的发送证明。没有证明的旧组合继续要求修订号相等。 | 尚未输出发送证明的共享 runtime 和未转发证明的旧主机 | 所有受支持的共享 runtime 和主机均转发该证明，并通过新旧组合和跨进程竞态测试后移除旧路径。 |
 | `apps/desktop/electron/main/web/scope-runtime.ts` | `Legacy fallback for backends without a runtime boot ID or registry RPCs.` | 旧后台握手省略 `boot` 时，沿用实时工作区查询进行授权核验。已协商登记副本的连接断开时清空副本，重连后重新读取登记。 | 仍可共享本机 IPC 协议 17、版本标识相同且握手省略 `boot` 的旧后台构建。正式版 0.37.0 起提供登记接口。 | 确认所有仍可共享的后台构建在握手中返回 `boot` 并提供 `scope.registry` 和 `scope.version`，核对旧后台退出后接手和断线重连，再移除回退。 |
 | `apps/desktop/electron/main/web/scope-registry-routes.test.ts` | `legacyRuntime` | 模拟握手省略 `boot`，验证文件回包使用实时工作区查询，并在末次设备核验后同步返回。 | 与 `scope-runtime.ts` 的无 `boot` 回退范围一致。 | 随无 `boot` 回退删除旧后台用例，保留工作区展示路由的出口核验用例。 |
 | `apps/desktop/electron/main/web/catalog-stream.ts` | `Legacy catalog patch v1` | `catalogPatch=1` 仍接收能表示的字段补丁，新增、移除、改名和归档等 v2 更新降级为整目录失效，供旧客户端重读。 | 仍受支持的 `catalogPatch=1` 客户端，包括已载入的旧 Web 页面 | 确认受支持的 Web、桌面和手机客户端均已停止请求 v1 补丁。核对 v2 仍收到行更新，未请求补丁的客户端仍收到整目录失效，再移除此 v1 专用降级。 |
@@ -78,6 +81,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/backend/src/agents/claude/claude-question-history.ts` | `nativeAnswerFallback` | 结构化答案缺失时，用完整的 Claude 原生结果文本和同 ID 的原始题目恢复问答。 | AgentKib 支持读取的 Claude Code 会话记录 | 确认所有受支持的原生记录及导入来源都保存结构化答案后移除。 |
 | `packages/backend/src/control-receipt.ts` | `legacyPrepared` | 旧控制日志的 prepared 记录缺少设备或操作元数据时，仍提供未派发的凭据，供客户端核对请求。 | 桌面至 0.38.0（含） | 0.38.0 之后，确认升级后的日志已处理旧记录，并核对远端消费者再移除回执形状。 |
 | `packages/session-ui/src/session-control-receipts.ts` | `isLegacyPreparedReceipt` | 旧宿主的 prepared 回执可在缺少运行代或修订值时结算设置请求，已接受的设置回执仍须与原请求和会话匹配。 | 仍支持会返回上述旧控制回执的宿主 | 宿主移除旧回执形状并核对远端消费者后，删除设置核对中的例外。 |
+| `apps/web/src/features/sessions/claude-parity.test.tsx` | `legacySettingsReceipt` | 真实 Web 客户端用简单的 accepted 回执检验设置读回，随后按最新且同一控制范围的实时版本发送。 | 仍支持设置回执缺少 next-turn 修订的宿主 | 旧设置回执结束支持后移除这一夹具和对应测试分支。 |
 | `packages/session-ui/src/conversation/sessions/pending-controls.ts` | `Compatibility with pending attempts recorded without a card identity.` | 浏览器待核对记录可选存入原生请求 ID 和轮次，旧记录缺少这两项时照常核对传输 UUID。旧客户端可继续读相同存储，忽略新增字段。 | 现有 Web 标签页和使用 v1 待核对记录的桌面 | 待所有客户端均支持逐卡绑定，且旧记录不再留存后，重新核对读回和重载路径。 |
 | `packages/backend/src/local-runtime-trace.ts` | `legacy timing-only request rows` | 旧诊断行只有耗时，仍可读取并计为 `unclassified`。 | 尚可从 0.36.2 及以前版本升级的桌面 | 确认支持的升级起点均已写入结果字段，且旧诊断文件不再需要导出。 |
 | `packages/backend/src/local-runtime-request-result.ts` | `rpcIncompatibleProtocol` | 将版本不匹配的既有握手错误记录为固定原因。其他方法报告同一 RPC 数值时不推断版本不匹配。 | 仍使用此握手错误的本机后台 | 停止用此 RPC 数值报告握手版本不匹配后移除对应诊断分支。 |
@@ -130,6 +134,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/ui/src/button.tsx` | `legacyClasses` | 从桌面基础按钮迁入共用组件包时保留既有 className 语义标记映射（`ghost`/`reject`/`icon-button` 等）。 | 仍通过 className 传递旧按钮标记的桌面页面 | 核对所有桌面调用方全部改用显式 `variant` 与 `size` prop 后，连同 `button.test.tsx` 中的旧标记用例一并移除。 |
 | `packages/ui/src/button.tsx` | `legacyVariant` | 同上，按既有优先级将旧按钮 className 标记映射到按钮 `variant`。 | 仍通过 className 传递旧按钮标记的桌面页面 | 所有桌面调用方迁至显式 `variant` prop 后移除。 |
 | `packages/ui/src/button.tsx` | `legacySize` | 同上，将 `icon-button`/`icon-danger` 旧 className 标记映射到按钮 `size="icon"`。 | 仍通过 className 传递旧按钮标记的桌面页面 | 所有桌面调用方迁至显式 `size` prop 后移除。 |
+| `packages/web-client/src/conversation-event.ts` | `Compatibility: Older hosts omit input correlation.` | 历史 `clientUserMessageId` 和回执 `nativeMessageId` 均可选。旧客户端忽略；字段缺失时没有跨 UUID 的证据，旧插件也可省略原生消息 ID。显式空值结束预览等待并保留原回执的派发结果。 | 0.37.3 及较早宿主，未声明 `input-message-ids` 的桥接插件，及读取既有事件与回执形状的受支持客户端 | 所有受支持的宿主和桥接插件都能表达原生消息对应关系，并且混合版本验收通过后，才可删除旧端对字段缺失的处理。 |
+
 
 ## 已停发的错误码
 

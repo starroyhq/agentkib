@@ -5,6 +5,7 @@ import { readManagedUsageLimit } from "../../managed-ledger";
 import {
   parseUsageLimit,
   usageLimitView,
+  usageLimitContinue,
   type UsageLimitHit,
   type UsageLimitKind,
 } from "../../usage-limit";
@@ -39,6 +40,19 @@ const SETTLE_MS = 300;
 const EXIT_GRACE_MS = 2_000;
 const DAY_MS = 24 * 60 * 60_000;
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+export function restoreDevinUsageLimit(dataDir: string, sessionId: string, bootId: string) {
+  try {
+    const kept = readManagedUsageLimit(dataDir, sessionId);
+    if (!kept || Date.now() - kept.savedAt >= 7 * DAY_MS) return null;
+    const limit = parseUsageLimit(kept.limit, "devin");
+    return limit && usageLimitContinue(limit, bootId) === "never" && limit.continueAt !== null
+      ? { ...limit, continueAt: null, manual: "restarted" as const }
+      : limit;
+  } catch {
+    return null;
+  }
+}
 
 /** An unattended check reads the recorded quota without allocating an ACP runner. */
 export function observeDevinWorkerUsage(dataDir: string, sessionId: string, startedAt: number) {

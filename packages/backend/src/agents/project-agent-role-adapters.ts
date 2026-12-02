@@ -11,7 +11,7 @@ import type { LaneHost } from "../orchestration-service";
 import { parameters } from "../rpc";
 import type { WebReadRequests } from "../web-read";
 import type { ClaudeBridge } from "./claude/claude-bridge";
-import { claudeExecutionSource } from "./claude/claude-execution";
+import { claudeExecutionSource, projectClaudeWorkerTerminalLive } from "./claude/claude-execution";
 import type { ClaudeManagedReadOwner } from "./claude/claude-managed-read";
 import type { ClaudeSessionProvider } from "./claude/session-provider";
 import type { DevinSessionProvider } from "./devin/session-provider";
@@ -51,6 +51,7 @@ type RoleProviders = {
     | "hasRunningNativeTerminal"
     | "projectAgentToolsReady"
     | "projectAgentControlRefusal"
+    | "idleSendRefusal"
     | "externalTurn"
   >;
   bridge?: () => ClaudeBridge | undefined;
@@ -81,7 +82,11 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
         const managed = sources.claude;
         const executionSide = claudeExecutionSource(id, managed, bridge);
         if (bridge && executionSide === "terminal") {
-          const snapshot = live?.executionMode === "claude-follower" ? live : bridge.live(id, true);
+          const bridgeLive =
+            live?.executionMode === "claude-follower" ? live : bridge.live(id, true);
+          const snapshot = lead
+            ? bridgeLive
+            : projectClaudeWorkerTerminalLive(bridge, id, bridgeLive);
           const reason =
             snapshot.status === "outcome-unknown"
               ? codes.controlOutcomeUnconfirmed
@@ -119,22 +124,22 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
             toolsReady: managed.projectAgentToolsReady(id),
           };
         }
-        if (bridge?.handles(id)) {
-          const observedRefusal =
-            !lead && live?.workerTerminalDisconnected === true
-              ? projectAgentRoleReason(live.reason)
-              : undefined;
-          return refused(
-            (await managed?.projectAgentControlRefusal(id)) ??
-              observedRefusal ??
-              (lead ? codes.leadClaudeTerminalDisconnected : codes.workerTerminalDisconnected),
-          );
+        if (!lead && managed) {
+          const reason = live
+            ? live.sendEnabled === true
+              ? null
+              : (live.reason ?? codes.workerNotControllable)
+            : await managed.idleSendRefusal(id);
+          return reason === null
+            ? { executionSide: null }
+            : refused(projectAgentRoleReason(reason) ?? codes.workerNotControllable);
         }
-        if (await managed?.hasRunningNativeTerminal(id, !lead))
-          return {
-            executionSide: "terminal",
-            reason: lead ? codes.leadClaudeTerminalDisconnected : codes.workerTerminalDisconnected,
-          };
+        if (bridge?.handles(id))
+          return refused(
+            (await managed?.projectAgentControlRefusal(id)) ?? codes.leadClaudeTerminalDisconnected,
+          );
+        if (await managed?.hasRunningNativeTerminal(id))
+          return { executionSide: "terminal", reason: codes.leadClaudeTerminalDisconnected };
         return refused(lead ? codes.leadNotControllable : codes.workerNotControllable);
       }
       case "deepseek-harness": {

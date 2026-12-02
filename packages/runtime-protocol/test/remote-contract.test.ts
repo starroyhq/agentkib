@@ -8,6 +8,7 @@ import {
   REMOTE_CONTRACT_VERSION,
   REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT,
   REMOTE_CONVERSATION_EVENTS,
+  REMOTE_CONVERSATION_INPUT_CORRELATION,
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
@@ -45,7 +46,11 @@ import type {
   ProjectAgentAssignWorkersInput,
 } from "../src/project-agent-eligibility.ts";
 import type { SessionInteractionQuestion } from "../src/session-interactions.ts";
-import type { ConversationEventPage } from "../../web-client/src/conversation-event.ts";
+import type {
+  ConversationEvent,
+  ConversationEventPage,
+} from "../../web-client/src/conversation-event.ts";
+import type { ControlReceipt } from "../../web-client/src/index.ts";
 
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
@@ -718,4 +723,29 @@ test("the compaction boundary examples use the generated timeline contract", () 
     }
   }
   assert.deepEqual(boundaries, triggers);
+});
+
+test("native input correlation distinguishes a matching row, retirement and missing evidence", () => {
+  type FoundReceipt = Extract<ControlReceipt, { found: true; sessionId: string }>;
+  const { managedInsertion, terminalReceipt, exitedWriterReceipt, pendingReceipt } = JSON.parse(
+    readFileSync(
+      new URL("./fixtures/conversation-input-correlation.json", import.meta.url),
+      "utf8",
+    ),
+  ) as {
+    managedInsertion: ConversationEvent;
+    terminalReceipt: FoundReceipt;
+    exitedWriterReceipt: FoundReceipt;
+    pendingReceipt: FoundReceipt;
+  };
+  const { eventField, receiptField, optional, receiptNull } = REMOTE_CONVERSATION_INPUT_CORRELATION;
+  assert.ok(optional);
+  assert.ok(managedInsertion[eventField]);
+  assert.notEqual(managedInsertion[eventField], managedInsertion.id);
+  assert.ok(terminalReceipt.ack?.[receiptField]);
+  assert.notEqual(terminalReceipt.ack?.[receiptField], terminalReceipt.requestId);
+  assert.equal(receiptNull, "stop-waiting-for-native-row");
+  assert.equal(exitedWriterReceipt.ack?.[receiptField], null);
+  assert.equal(exitedWriterReceipt.status, "unknown");
+  assert.equal(pendingReceipt.ack?.[receiptField], undefined);
 });

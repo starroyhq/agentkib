@@ -42,6 +42,7 @@ type CodexUsageLimitDependencies = {
   dataDir: string;
   runtimeBootId: string;
   isShuttingDown(): boolean;
+  userDelegationPaused?(sessionId: string): boolean;
   readLive(sessionId: string): Promise<Record<string, unknown>>;
   controlSession(value: Record<string, unknown>, restrictNativePolicy: boolean): Promise<unknown>;
   publishLimit(sessionId: string, view: UsageLimitView | null): void;
@@ -142,6 +143,17 @@ export class CodexUsageLimits {
 
   stopTimers(): void {
     for (const entry of this.#limits.values()) clearTimeout(entry.timer);
+  }
+
+  resumeDueUsageLimit(sessionId: string): void {
+    const held = this.#limits.get(sessionId);
+    if (held && !held.continuing && held.limit.continueAt !== null)
+      this.#arm(sessionId, held.limit, {
+        savedAt: held.savedAt,
+        probe: held.probe,
+        persist: false,
+        publish: false,
+      });
   }
 
   forget(sessionId: string): void {
@@ -299,8 +311,10 @@ export class CodexUsageLimits {
 
   assertAutomaticContinueDispatch(sessionId: string, requestId: string): void {
     const hold = this.#limits.get(sessionId);
+    if (hold?.continuing !== requestId) return;
+    if (this.dependencies.userDelegationPaused?.(sessionId))
+      throw new Error(REMOTE_ERROR_CODES.delegationPaused);
     if (
-      hold?.continuing === requestId &&
       hold.restoredCredentialVersion !== undefined &&
       hold.restoredCredentialVersion !== this.#credentials()
     )
@@ -622,6 +636,7 @@ export class CodexUsageLimits {
     const held = this.#limits.get(sessionId);
     if (!held || this.dependencies.isShuttingDown()) return;
     if (this.#targetGone(sessionId)) return this.#arm(sessionId, null);
+    if (this.dependencies.userDelegationPaused?.(sessionId)) return;
     const next = this.#resumeSpacing.plan(held.limit, this.dependencies);
     if (next === "never") return;
     if (next !== "due")
@@ -686,6 +701,7 @@ export class CodexUsageLimits {
       if (used === undefined) return this.#retryRestoredHold(sessionId, held);
       if (version !== this.#credentials()) return this.#retryRestoredHold(sessionId, held);
     }
+    if (this.dependencies.userDelegationPaused?.(sessionId)) return;
     if (!usageLimitAutoContinue(this.dependencies.dataDir))
       return this.#arm(sessionId, { ...held.limit, continueAt: null, manual: "off" });
     if (!live || live.status !== "idle") {
@@ -728,22 +744,43 @@ export class CodexUsageLimits {
       .catch(() => null)) as Record<string, unknown> | null;
     const current = this.#limits.get(sessionId);
     if (result?.accepted === true || current?.continuing !== requestId) return;
-    if (
+    const refusal =
+      result?.controlOutcome === "not-dispatched" ? (result.reason ?? result.error) : null;
+    const paused = refusal === REMOTE_ERROR_CODES.delegationPaused;
+    const credentialsChanged =
       current.restoredCredentialVersion !== undefined &&
-      result?.controlOutcome === "not-dispatched" &&
-      (result.reason ?? result.error) === REMOTE_ERROR_CODES.accountUnavailable
-    ) {
-      // Put the original reservation back on disk before making any new attempt.
-      this.#arm(sessionId, held.limit, {
-        savedAt: held.savedAt,
-        probe: held.probe,
-        publish: false,
-      });
-      this.#retryRestoredHold(sessionId, this.#limits.get(sessionId)!);
+      refusal === REMOTE_ERROR_CODES.accountUnavailable;
+    if (paused || credentialsChanged) {
+      // A refusal at the dispatch boundary leaves the previous reservation eligible.
+      this.#restoreRefusedContinue(sessionId, current, held, credentialsChanged);
       return;
     }
     // Without proof that our dispatch guard refused the attempt, leave the hold retired.
     this.#arm(sessionId, { ...current.limit, manual: "stale" }, { persist: false });
+  }
+
+  #restoreRefusedContinue(
+    sessionId: string,
+    current: CodexUsageHold,
+    held: CodexUsageHold,
+    credentialsChanged: boolean,
+  ): void {
+    if (this.#limits.get(sessionId) !== current || this.dependencies.isShuttingDown()) return;
+    try {
+      this.#arm(sessionId, held.limit, {
+        savedAt: held.savedAt,
+        probe: held.probe,
+        ...(credentialsChanged ? { timerAt: Date.now() + FIRST_RETRY_MS } : {}),
+      });
+    } catch {
+      // A busy ledger must not strand a proven pre-dispatch refusal. Retry only the save.
+      if (this.#limits.get(sessionId) !== current) return;
+      current.timer = setTimeout(
+        () => this.#restoreRefusedContinue(sessionId, current, held, credentialsChanged),
+        FIRST_RETRY_MS,
+      );
+      current.timer.unref?.();
+    }
   }
 
   /** The person's choice about the continue: off this time (`usage-limit-cancel`), or on. */

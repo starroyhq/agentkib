@@ -54,9 +54,13 @@ When upgrading from 0.37.3, AgentKib clears the previous stop marker on a Claude
 
 Eligible managed Claude Code and Codex sessions retain their scheduled quota continuation after restart. Codex checks the current account before it continues. Restored holds are cleared if the Codex session was archived, deleted, or had a new turn that ended after the hold was saved. A Claude Code quota hold saved before account binding keeps the earlier version’s manual recovery behavior across a restart.
 
-Before going back to 0.37.2 or 0.37.3, resume delegation and let pending Worker reports finish delivering. An older version can trim earlier batches when it writes the delegation record. If you go back to 0.37.3, it reads the ledger with its older rules and ignores Codex quota holds. A stop-induced delegation pause that is still saved may need a manual **Resume** there.
-
 **Known issue.** If the assignment dialog is open when the terminal exits, the conversation may still appear busy. Close and reopen the dialog to select the conversation if it is eligible.
+
+#### Downgrading to 0.37.3
+
+- **Delegation paused by Stop.** The Project Agent stays paused. To resume delegation, select **Resume** in the Project Agent panel. Sending it a new message leaves the pause in place. Worker reports, continuations, and goal steps already in the host queue remain eligible for dispatch to that Project Agent while delegation is paused.
+- **Usage-limit continuations.** After restarting in 0.37.3, scheduled Claude Code continuations all require manual resumption. 0.37.3 ignores saved Codex continuation schedules.
+- **Pending Worker reports.** When 0.37.3 saves the delegation record, it trims any report backlog beyond 32 batches. Before downgrading to 0.37.2 or 0.37.3, resume delegation and wait for all pending reports to be delivered.
 
 ### macOS signing and historical packages
 
@@ -133,9 +137,13 @@ Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍�
 
 符合条件的托管 Claude Code 和 Codex 会话重启后保留额度续跑排期。Codex 续跑前会核对当前账号。Codex 会话已归档、删除，或额度保持落盘后已有新轮次结束时，旧保持会清除。旧版留下且没有账号绑定的 Claude Code 额度保持，重启后仍按旧版规则手动恢复。
 
-回退到 0.37.2 或 0.37.3 前，请先恢复委派并送完待发的 Worker 汇报。旧版写入委派记录时可能截掉较早的批次。0.37.3 按旧规则读取账本，会忽略 Codex 的额度保持。由停止产生且仍保留的委派暂停，在旧版可能需要手动「恢复」。
-
 **已知问题。** 终端退出时，如果指派弹窗已经打开，候选会话有时仍显示「使用中」。关闭并重新打开指派弹窗即可选择符合条件的会话。
+
+#### 降级至 0.37.3
+
+- **因「停止」而暂停的委派。** 项目 Agent 仍处于暂停状态。要恢复委派，请在项目 Agent 面板点击「恢复」。给主控发新消息仍会保留暂停。宿主队列里已有的 Worker 汇报、续跑和目标步骤，在委派暂停期间仍按原规则派发给主控。
+- **额度续跑。** 在 0.37.3 重启后，Claude Code 已排期的额度续跑全部改为手动恢复。0.37.3 会忽略 Codex 已保存的续跑排期。
+- **待发的 Worker 汇报。** 0.37.3 保存委派记录时会截掉超过 32 批的积压汇报。回退到 0.37.2 或 0.37.3 前，请先恢复委派并等所有待发汇报送完。
 
 ### macOS 签名与历史包
 

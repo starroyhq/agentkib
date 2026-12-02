@@ -40,10 +40,8 @@ function issue(claim: NativeLaunchClaim): AcpLaunchTicket {
   return ticket;
 }
 
-function consume(ticket: AcpLaunchTicket): string {
-  const claim = claims.get(ticket);
-  claims.delete(ticket);
-  if (!claim || claim.permit() !== claim.revision) throw new Error("session-unavailable");
+function assertClaim(claim: NativeLaunchClaim): string {
+  if (claim.permit() !== claim.revision) throw new Error("session-unavailable");
   const actual = executableIdentity(claim.executable.path);
   if (actual.path !== claim.executable.path || actual.version !== claim.executable.version)
     throw new Error("session-unavailable");
@@ -65,6 +63,13 @@ function verifyAntigravitySignature(file: string): Promise<void> {
       (error) => (error ? reject(new Error("antigravity-cli-unavailable")) : resolve()),
     );
   });
+}
+
+function consume(ticket: AcpLaunchTicket): string {
+  const claim = claims.get(ticket);
+  claims.delete(ticket);
+  if (!claim) throw new Error("session-unavailable");
+  return assertClaim(claim);
 }
 
 const initialPermit = () => 0;
@@ -95,6 +100,49 @@ export function prepareDevinLaunch(
   permit: ReadPermit = initialPermit,
 ): AcpLaunchTicket {
   return issue(identify(candidate, permit));
+}
+
+/** Bind probes and the final ACP spawn to the same selected executable and policy revision. */
+export function bindDevinLaunch(candidate: string, permit: ReadPermit = initialPermit) {
+  const claim = identify(candidate, permit);
+  return {
+    identity: JSON.stringify([claim.executable.path, claim.executable.version, claim.revision]),
+    assertCurrent: () => assertClaim(claim),
+    ticket: () => issue(claim),
+  };
+}
+
+export function probeDevinLaunch(
+  ticket: AcpLaunchTicket,
+  args: ["--version"] | ["auth", "status"] | ["acp", "--help"],
+  environment: NodeJS.ProcessEnv,
+) {
+  const executable = consume(ticket);
+  return new Promise<{ ok: boolean; output: string }>((resolve) =>
+    execFile(
+      executable,
+      args,
+      {
+        env: environment,
+        timeout: args[0] === "auth" ? 15_000 : 2_000,
+        killSignal: "SIGKILL",
+        maxBuffer: 64 * 1024,
+        windowsHide: true,
+      },
+      (error, stdout, stderr) => resolve({ ok: !error, output: `${stdout}\n${stderr}` }),
+    ),
+  );
+}
+
+export function readAcpProcessStart(pid: number): Promise<string | null> {
+  return new Promise((resolve) =>
+    execFile(
+      "/bin/ps",
+      ["-p", String(pid), "-o", "lstart=", "-o", "comm="],
+      { env: { ...process.env, LC_ALL: "C" }, timeout: 2_000, maxBuffer: 16 * 1024 },
+      (error, stdout) => resolve(error ? null : stdout.trim()),
+    ),
+  );
 }
 
 export function spawnVerifiedAcp(

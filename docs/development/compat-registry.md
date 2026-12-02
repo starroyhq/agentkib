@@ -10,6 +10,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/backend/src/agents/devin/devin-role-login.ts` | `Legacy builds before the shared ACP daemon accepted plain` | 旧 Devin 沿用 `devin acp`，新版明确使用独立进程。 | Devin 3000.14 和 3000.15 | 最低受支持的 Devin 提供显式独立进程模式时移除。 |
 | `packages/backend/src/sessions/provider-policy-work.ts` | `Matches structured attribution, with the old generated envelope as a conservative fallback.` | 停用 Provider 时保留早期汇报的原批次。缺少结构化来源时按生成标题辨认对应 Provider。 | 旧桌面汇报记录至 0.38.0（含） | 确认保留的待发汇报都带结构化来源后移除。 |
 | `packages/backend/src/agents/claude/claude-goal-usage.ts` | `Legacy terminal usage was already included in tokensUsed. Unknown outcomes were not.` | 保留旧宿主状态里已计入预算的轮次，升级时不重复计数。 | 旧数据迁移至 0.38.0（含） | 所有支持的升级起点均写入 `usageAccounted` 且存量数据完成迁移后移除。 |
 | `packages/backend/src/agents/claude/claude-bridge-reports.ts` | `Compatibility: Older hosts acknowledged a report when taking it over.` | 0.37.2 接管时给待发汇报写过终端回执。交还先保存原批次，再删这些回执，恢复终端可领取。 | 0.37.2 与更新宿主轮流读取同一目录。 | 按 U45 保留至 0.38.0（含），并确认受支持的回退目标和保留记录均不会留下接管回执。 |

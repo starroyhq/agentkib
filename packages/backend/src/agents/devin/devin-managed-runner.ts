@@ -1,8 +1,5 @@
-import { prepareDevinLaunch } from "../acp/native-launch";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { readdir, readFile } from "node:fs/promises";
-import path from "node:path";
 import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
 import { acpObject } from "../../acp-json";
 import { acpPlanUpdate } from "../../acp-plan-progress";
@@ -13,7 +10,6 @@ import {
 import type { AcpPromptAttachmentSupport, AcpPromptBlock } from "../../acp-prompt-attachments";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import { sanitizeHandoffExport } from "../../session-handoff";
-import { devinSessionHome } from "./devin-sessions";
 import {
   AcpUndispatchedError,
   AntigravityAcp,
@@ -25,6 +21,11 @@ import {
 } from "../antigravity/antigravity-acp";
 import { devinUsageLimitHit, type UsageLimitHit, type UsageLimitView } from "../../usage-limit";
 import { anchorWorkerReportMessage } from "../../worker-report-ledger";
+import { DevinRoleLogin } from "./devin-role-login";
+import { DEVIN_NATIVE_ID, devinSessionLock } from "./devin-session-lock";
+import type { DevinWorkspaceTrust } from "./devin-workspace-trust";
+
+export { devinChildEnvironment } from "./devin-role-login";
 
 export function devinWorkerPromptObserver(
   host: {
@@ -73,8 +74,6 @@ const DEVIN_ACP_MODES: Record<DevinPermissionMode, string> = {
   dangerous: "bypass",
 };
 const MAX_APPROVAL_FIELD_BYTES = 16 * 1024;
-const OUTPUT_LIMIT = 64 * 1024;
-const NATIVE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 export interface DevinTurnSettings {
   model?: string;
@@ -104,6 +103,8 @@ export interface DevinTurnEnd {
 
 export interface DevinRunnerHost {
   launchRevision?(): number | undefined;
+  readiness?: DevinRoleLogin;
+  trust?: DevinWorkspaceTrust;
   executable(): string | null;
   environment: NodeJS.ProcessEnv;
   /** Associates old CLI model variants with families for ACP settings selection. */
@@ -130,17 +131,6 @@ export interface DevinRunnerHost {
   ): void;
 }
 
-/**
- * The environment for a Devin CLI that AgentKib starts. Devin marks processes under an ACP host,
- * such as Devin Desktop, with `ACP_BACKEND`, and a CLI that inherits it refuses its own login so
- * that usage goes to the host's account. AgentKib's `devin acp` runs with the login the CLI
- * stored instead, so the marker inherited from wherever AgentKib started is dropped.
- */
-export function devinChildEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const { ACP_BACKEND: _host, ...rest } = environment;
-  return rest;
-}
-
 /** Maps what Devin said about a failed turn to a reason the UI explains; it is not kept. */
 export function devinRunFailure(output: string, code: number | null): string {
   if (/not logged in|devin auth login/i.test(output)) return "devin-login-required";
@@ -148,53 +138,6 @@ export function devinRunFailure(output: string, code: number | null): string {
   if (/session[^\n]{0,40}(locked|in use|already (open|running))/i.test(output))
     return "session-open-elsewhere";
   return code === null ? "devin-run-stopped" : "devin-run-failed";
-}
-
-function devinSessionLockDirectory(environment: NodeJS.ProcessEnv): string {
-  return path.join(devinSessionHome(environment), "session_locks");
-}
-
-export async function devinSessionLockIds(environment: NodeJS.ProcessEnv): Promise<string[]> {
-  const names = await readdir(devinSessionLockDirectory(environment)).catch((error: unknown) => {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  });
-  return names
-    .filter((name) => name.endsWith(".lock"))
-    .map((name) => name.slice(0, -".lock".length))
-    .filter((id) => NATIVE_ID.test(id));
-}
-
-/**
- * Whether another live Devin process holds the session. Devin keeps one lock file per session
- * with its holder's PID and leaves it behind, so the PID must still be a running Devin.
- */
-export async function devinSessionLockedElsewhere(
-  environment: NodeJS.ProcessEnv,
-  nativeId: string,
-  ownPid?: number,
-): Promise<boolean> {
-  if (!NATIVE_ID.test(nativeId)) return false;
-  const file = path.join(devinSessionLockDirectory(environment), `${nativeId}.lock`);
-  const text = await readFile(file, "utf8").then(
-    (value) => value.trim(),
-    () => "",
-  );
-  if (!/^\d{1,10}$/.test(text)) return false;
-  const pid = Number(text);
-  if (pid === ownPid) return false;
-  try {
-    process.kill(pid, 0);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EPERM") return false;
-  }
-  if (process.platform === "win32") return true;
-  const command = await new Promise<string>((resolve) =>
-    execFile("ps", ["-p", String(pid), "-o", "comm="], { timeout: 5_000 }, (error, stdout) =>
-      resolve(error ? "" : String(stdout)),
-    ),
-  );
-  return /devin/i.test(command);
 }
 
 export const DEVIN_MODEL_EFFORTS = [
@@ -362,25 +305,6 @@ export function devinModelCatalog(
       },
     ),
   );
-}
-
-/** Asks the CLI itself whether it has a login; nothing about the login is read or kept. */
-export function devinLoginStatus(executable: string, environment: NodeJS.ProcessEnv) {
-  return new Promise<"logged-in" | "logged-out" | "unverified">((resolve) =>
-    execFile(
-      executable,
-      ["auth", "status"],
-      { env: environment, timeout: 15_000, maxBuffer: OUTPUT_LIMIT, windowsHide: true },
-      (error, stdout, stderr) => {
-        if (/not logged in/i.test(`${String(stdout)}\n${String(stderr)}`)) resolve("logged-out");
-        else resolve(error ? "unverified" : "logged-in");
-      },
-    ),
-  );
-}
-
-export async function devinLoggedIn(executable: string, environment: NodeJS.ProcessEnv) {
-  return (await devinLoginStatus(executable, environment)) === "logged-in";
 }
 
 export function devinItemInTurn(timestamp: unknown, startedAt: number, endedAt: number) {
@@ -624,6 +548,8 @@ function devinToolCall(source: Record<string, unknown>, rule: string): Record<st
 export class DevinManagedRunner {
   #nativeId: string | null;
   #status: "idle" | "running" | "stopping" | "failed" = "idle";
+  #trustResult?: (success: boolean) => Promise<void>;
+  #readiness: DevinRoleLogin;
   #revision = 0;
   #turnId: string | null = null;
   #completedTurnId: string | null = null;
@@ -655,6 +581,7 @@ export class DevinManagedRunner {
     nativeId: string | null,
     readonly host: DevinRunnerHost,
   ) {
+    this.#readiness = host.readiness ?? new DevinRoleLogin();
     this.#nativeId = nativeId;
   }
 
@@ -678,20 +605,30 @@ export class DevinManagedRunner {
     return this.#modelControls;
   }
 
+  #currentPromptProbe(): Promise<AcpPromptAttachmentSupport | undefined> | undefined {
+    return this.#promptProbe?.result;
+  }
+
   /** Devin does not run an idle ACP process. Probe initialize without opening a native session. */
   async promptAttachmentSupport(): Promise<AcpPromptAttachmentSupport | undefined> {
     if (this.#closed) return undefined;
     const previous = this.#promptAttachments;
     if (previous && Date.now() < previous.expiresAt) return previous.support;
     if (this.#promptProbe) return this.#promptProbe.result;
-    const executable = this.host.executable();
-    if (!executable) return undefined;
+    const ready = await this.#readiness.readiness(
+      this.host.executable(),
+      this.host.environment,
+      this.host.launchRevision,
+    );
+    if (ready.reason || this.#closed) return undefined;
+    const pending = this.#currentPromptProbe();
+    if (pending) return pending;
 
     let client: AntigravityAcp;
     try {
       client = AntigravityAcp.spawn(
-        prepareDevinLaunch(executable, this.host.launchRevision),
-        ["acp"],
+        ready.launch.binding.ticket(),
+        ready.launch.args,
         this.workspace,
         this.host.environment,
         {
@@ -793,15 +730,24 @@ export class DevinManagedRunner {
     if (this.#status === "running" || this.#status === "stopping") throw new Error("session-busy");
     if ((!text.trim() && !prepareInput) || Buffer.byteLength(text, "utf8") > DEVIN_MAX_PROMPT_BYTES)
       throw new Error("invalid-text");
-    const executable = this.host.executable();
-    if (!executable) throw new Error("devin-cli-unavailable");
-    if (
-      this.#nativeId &&
-      (await devinSessionLockedElsewhere(this.host.environment, this.#nativeId))
-    )
-      throw new Error("session-open-elsewhere");
-    if (!(await devinLoggedIn(executable, this.host.environment)))
-      throw new Error("devin-login-required");
+    if (this.#nativeId) {
+      const lock = await devinSessionLock(this.host.environment, this.#nativeId);
+      if (lock === "external") throw new Error("session-open-elsewhere");
+      if (lock === "unverified") throw new Error("session-unavailable");
+    }
+    const ready = await this.#readiness.readiness(
+      this.host.executable(),
+      this.host.environment,
+      this.host.launchRevision,
+      true,
+    );
+    if (ready.reason) throw new Error(ready.reason);
+    const { binding, args } = ready.launch;
+    const trustResult = await this.host.trust?.observe(
+      this.workspace,
+      binding.identity,
+      this.host.environment,
+    );
     const lead = await this.host.leadTools?.().catch(() => null);
     const mcpServers: AcpMcpServer[] = [];
     const leadToolRules = new Set<string>();
@@ -811,15 +757,9 @@ export class DevinManagedRunner {
     }
     let acp: AntigravityAcp;
     try {
-      acp = AntigravityAcp.spawn(
-        prepareDevinLaunch(executable, this.host.launchRevision),
-        ["acp"],
-        this.workspace,
-        this.host.environment,
-        {
-          timeout: ACP_STEP_MS,
-        },
-      );
+      acp = AntigravityAcp.spawn(binding.ticket(), args, this.workspace, this.host.environment, {
+        timeout: ACP_STEP_MS,
+      });
     } catch {
       throw new Error("devin-cli-unavailable");
     }
@@ -843,7 +783,7 @@ export class DevinManagedRunner {
         ? await this.#step(acp, acp.loadSession(this.#nativeId, this.workspace, mcpServers))
         : await this.#step(acp, acp.newSession(this.workspace, mcpServers));
       session = this.#nativeId ?? String(attached.sessionId ?? "");
-      if (!NATIVE_ID.test(session)) throw new Error("devin-session-not-found");
+      if (!DEVIN_NATIVE_ID.test(session)) throw new Error("devin-session-not-found");
       applied = await this.#applySettings(
         acp,
         session,
@@ -854,6 +794,7 @@ export class DevinManagedRunner {
       if (this.#closed || expectedRevision !== this.#revision)
         throw new Error("stale-or-disabled-control");
       promptId = await acp.prompt(session, prompt, () => {
+        binding.assertCurrent();
         beforeDispatch();
         startedAt = Date.now();
       });
@@ -861,9 +802,12 @@ export class DevinManagedRunner {
       acp.shutdown();
       // Once the prompt went out, what happened to it is not known.
       if (startedAt || inputRejected || error instanceof AcpUndispatchedError) throw error;
-      throw new Error(devinAcpFailure(error), { cause: error });
+      const reason = devinAcpFailure(error);
+      if (reason === "devin-workspace-untrusted") await trustResult?.(false);
+      throw new Error(reason, { cause: error });
     }
     this.#acp = acp;
+    this.#trustResult = trustResult;
     this.#acpSession = session;
     if (!this.#nativeId) {
       this.#nativeId = session;
@@ -1207,6 +1151,11 @@ export class DevinManagedRunner {
         ? null
         : (devinUsageLimitHit(error) ?? (code ? devinUsageLimitHit(`${code}${error}`) : null));
     const refused = "stopReason" in outcome && outcome.stopReason === "refusal";
+    const trustResult = this.#trustResult;
+    this.#trustResult = undefined;
+    if (trustResult && error !== null && devinAcpFailure(error) === "devin-workspace-untrusted")
+      await trustResult(false);
+    else if (trustResult && !stopped && !refused && error === null) await trustResult(true);
     const failed = !stopped && !limit && (error !== null || refused);
     this.#acp = null;
     this.#acpSession = null;

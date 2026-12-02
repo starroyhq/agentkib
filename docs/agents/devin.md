@@ -31,11 +31,11 @@ Devin 在 `subagent_heads` 里记下每个子代理的链头，子代理的消�
 
 每一轮由 AgentKib 启动一次 Devin CLI 的 ACP 服务（`devin acp`，3000.14 起用 CLI 自己的登录）：新建时 `session/new` 后发出第一条消息，继续时 `session/load` 这个会话；这一轮要用的模型和权限模式用 `session/set_config_option` 设置，然后 `session/prompt`。这一轮结束后进程退出，Devin Desktop 或终端在两轮之间可以打开这个会话。加载时 Devin 回放的历史不推给界面，进度和历史仍从 Devin 的会话库读回。停止发 `session/cancel`，5 秒内没有结束就结束进程。客户端及已有回执继续使用执行模式标识 `devin-print`。
 
-- **登录**：`devin acp` 用 `devin auth login` 保存的登录；AgentKib 不读取也不保存凭据。3000.12 及更早的 CLI 在 ACP 模式下拒绝自己的登录，AgentKib 说明需要更新 Devin（`devin-cli-update-required`）。CLI 未登录时同样说明并提供终端登录按钮。
+- **版本和登录**：AgentKib 核对实际选中的 CLI 版本与 `auth status`，使用 `devin auth login` 保存的登录。低于 3000.14 的 CLI 会提示更新，CLI 未登录时提供终端登录按钮。3000.16 起必须支持 `acp --process-model in-process`，托管会话由 AgentKib 跟踪自己的进程。AgentKib 不读取或保存凭据。
 - **权限和模型**：四档对应 Devin 的 ACP 模式，整轮生效：`accept-edits`（默认，Devin 的 Code 模式：自动批准工作区内的文件修改，其他操作先问你）、`auto`（显示为“只读”，Devin 的 Ask 模式：只回答和阅读，不修改代码）、`smart`（快速模型判断安全的操作自动执行，其余先问你）、`dangerous`（Bypass，自动批准所有工具）。Devin 发来的审批进入“等待你”，只提供“允许一次”和“拒绝”，不提供会写入 Devin 配置的“始终允许”。`smart` 和 `dangerous` 只接受完全访问的设备。
   用 3000.14.30833 和 swe-2 在临时工作区实测，`auto` 下没有写入文件，`accept-edits` 下运行 shell 命令会请求一次性审批。
-- **工作区信任**：沿用 Devin 自己的工作区信任。Devin 还没信任的工作区会拒绝运行，AgentKib 说明需要先在那个目录里运行一次 `devin` 并选择信任。读取重置时间时启动的交互式 `devin` 也不替用户回答信任提问（见“重置时间”）。
-- **会话锁**：Devin 在 `session_locks/<会话 ID>.lock` 里记下持有者的 PID，退出后文件仍留着。持有者仍是运行中的 Devin 进程（例如会话正在 Devin Desktop 或终端里打开）时，AgentKib 不发送，并提示到那边关掉后再发。
+- **工作区信任**：沿用 Devin 自己的工作区信任。未信任时，用户在该目录里运行一次 `devin` 并选择信任。指派前需要当前 AgentKib 进程在该工作区有一轮通过原生信任校验并完成的记录。该记录在重启或信任文件变化后需要重新取得，直接发送仍由 Devin 校验。读取重置时间时的交互式 `devin` 也由用户自行决定信任（见“重置时间”）。
+- **会话锁**：Devin 在 `session_locks/<会话 ID>.lock` 里记下持有者的 PID，退出后文件仍可能留着。指派和发送都会核对这个会话的锁。macOS 和 Linux 用进程启动时间识别明显的 PID 复用。锁仍被持有或证据无法核实时，发送保持不可用，原生加载会话时还会复核。
 - **模型**：桌面首页和已有会话使用 `devin models list --format json` 提供的家族、名称和规格。每轮以 ACP `configOptions` 核对实际模型和档位。只选家族时沿用该家族的 ACP 默认配置（例如 SWE-2 的 `swe-2-high`），推理强度用独立的 `thought_level`，速度用 ACP 的 `speed`。旧保存项里的组合值按目录识别并拆成 ACP 实际提供的模型和档位。已有会话的改动从下一轮生效。没有登录时列表为空，沿用 Devin 的默认配置。列表缓存 10 分钟。
 - **环境**：Devin 给 ACP 宿主（例如 Devin Desktop）下的进程设置 `ACP_BACKEND`，继承了它的 CLI 会不用自己的登录。AgentKib 启动 `devin` 时去掉这个变量。
 - **上下文用量**：已有会话复用上下文圆环。详情中的模型上限取自目录的 `max_context_tokens`。如果当前会话主链保存了同一模型变体的最近一次请求用量，可以显示该次请求的输入 token 和比例，并标明是历史记录。未找到匹配记录时，详情只显示已知的模型上限。日／周账户额度独立计算。

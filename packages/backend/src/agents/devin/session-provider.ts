@@ -562,6 +562,8 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       this.host.sessions.eventsForNative("devin", nativeId, workspace, null, limit);
     return {
       launchRevision: this.host.launchRevision,
+      readiness: this.#roleReadiness.login,
+      trust: this.#roleReadiness.trust,
       executable: () => devinExecutable(environment),
       modelCatalog: () => this.#readCatalog(),
       environment,

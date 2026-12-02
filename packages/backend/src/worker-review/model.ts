@@ -37,6 +37,8 @@ export type ReviewDelivery = {
   queuedAt?: number;
   /** Uncertainty begins when the claim is durably recorded, before any native input. */
   dispatchedAt?: number;
+  /** Device scoped by the host when this attempt was claimed. */
+  deviceId?: string;
 };
 
 export type ReviewConclusion = {

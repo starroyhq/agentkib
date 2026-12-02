@@ -545,11 +545,11 @@ export class LeadRegistry {
   /** Reserve the event keys in the same write as holding or enqueuing their reports. */
   updateReports<T>(
     sessionId: string,
-    fn: (lead: Lead, keys: ReturnType<typeof reportKeyWriter>) => T,
+    fn: (lead: Lead, keys: ReturnType<typeof reportKeyWriter>, database: DatabaseSync) => T,
   ): T {
     return this.#transaction(sessionId, (lead, database) => {
       if (!lead) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
-      const value = fn(lead, reportKeyWriter(database, sessionId));
+      const value = fn(lead, reportKeyWriter(database, sessionId), database);
       lead.revision++;
       return { lead, value };
     });

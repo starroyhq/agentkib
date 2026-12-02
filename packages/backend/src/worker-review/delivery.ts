@@ -16,6 +16,7 @@ export type ReviewPreflight =
   | {
       state: "ready";
       busy: boolean;
+      deviceId?: string;
       pause?: ReviewStopReason | "lead-usage-limit";
     }
   | { state: "removed" | "limited" | "waiting-limit" }
@@ -151,7 +152,7 @@ export class WorkerReviewDeliveryPump {
       ...review,
       revision: review.revision + 1,
       updatedAt: delivery.refusedAt === undefined ? dispatchedAt : review.updatedAt,
-      delivery: { ...delivery, status: "dispatching", dispatchedAt },
+      delivery: { ...delivery, status: "dispatching", dispatchedAt, deviceId: gate.deviceId },
     };
     if (!this.store.replace(review, claim)) return;
     let result: ReviewDispatch;

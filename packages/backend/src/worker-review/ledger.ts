@@ -38,14 +38,15 @@ function readReview(row: Row): WorkerReview {
 /** The caller owns the managed ledger connection and initializes the lead registry. */
 export class WorkerReviewLedger {
   constructor(private readonly database: DatabaseSync) {
-    if (
-      !database
-        .prepare(
-          "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='orchestration_worker_reviews'",
-        )
-        .get()
-    )
-      this.#write(() => database.exec(SCHEMA));
+    if (!WorkerReviewLedger.exists(database)) this.#write(() => database.exec(SCHEMA));
+  }
+
+  static exists(database: DatabaseSync): boolean {
+    return !!database
+      .prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='orchestration_worker_reviews'",
+      )
+      .get();
   }
 
   create(review: WorkerReview): boolean {
@@ -168,6 +169,8 @@ export class WorkerReviewLedger {
   }
 
   #write<T>(write: () => T): T {
+    // A completion and the ordinary report's durable turn keys share one transaction.
+    if (this.database.isTransaction) return write();
     beginManagedLedgerWrite(this.database);
     try {
       const result = write();

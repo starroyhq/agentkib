@@ -53,6 +53,7 @@ Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体
 | `worker_settings` | 只传 `worker` 可读取设置及 Provider 提供的选项。附带 `modelId`、`reasoningEffort` 或 `serviceTierId` 可修改空闲 Worker 的设置，会话模型按钮会显示同一份设置。单独传 `role: { label, description }` 可编辑职责，`role: null` 清除 |
 | `worker_stop` | 停止 Worker 当前这一轮 |
 | `worker_restart` | 恢复 AgentKib 自己运行的 Worker，可能中断当前轮次。各家的恢复能力见下文 |
+| `worker_review` | 在两名已指派 Worker 之间开启审查闭环。传入 `reviewer`、`author`、`subject` 和 `text`。可以用返回的 `exchange` 查看进度或加 `cancel: true` 停止后续派发 |
 | `worker_approve` | 只在允许代批时提供：对允许的审批“接受一次”或“拒绝” |
 | `worker_answer` | 只在允许代答时提供：回答 Worker 的提问卡片 |
 
@@ -81,6 +82,12 @@ Worker 写操作回执的 `controlOutcome` 区分 `accepted`、`not-dispatched` 
 **终端里的项目 Agent**：AgentKib 的连接插件用 Claude Code 的 `$.tool.register` 注册这些工具，名称是 `mcp__agentkib-bridge__worker_*`，调用经插件的本地连接交给 AgentKib 执行（2.1.301、2.1.323 实测）。插件没有 MCP 说明可用，守则放在 `worker_list` 的描述开头。设为项目 Agent 本身就是授权：会话当项目 Agent 期间，插件把这些工具默认的“询问”改为允许，和由 AgentKib 运行时一样不逐次审批；用户自己的规则、钩子、设置或组织策略要求询问或拒绝的，照它们办，插件不改这些规则。委派暂停或恢复时，终端里显示一行说明。连接协议见[终端连接](claude-code-terminal.md)。
 
 用户指派已有的 **DeepSeek Harness 会话**作为 Worker 时，会话保留原有权限预设。发送、排队、加入当前轮次、停止和回答提问都走 DSH 插件的会话控制，与用户在 AgentKib 里操作 DSH 会话相同。用户直接操作该 Worker 时，项目 Agent 同样会收到汇报。
+
+## Worker 审查闭环
+
+闭环默认最多三轮。项目 Agent 创建时可把 `maxRounds` 设为 2，或用 `first: "author"` 先让作者准备、再请审查方检查。两个 Worker 固定在本次闭环。同一 Worker 同时只收到一条闭环消息，其他闭环按创建顺序等候。
+
+`worker_list` 提供进行中的闭环。正常的审查、修改和复审直接转给对方，项目 Agent 收到一次终报。如果同一轮也完成了项目 Agent 直接派的任务，该任务仍有普通汇报。暂停委派、达到自动轮次上限或撤销授权会挡住后续转发。
 
 ## 代批和代答
 

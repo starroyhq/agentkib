@@ -154,6 +154,122 @@ function service(
 
 const parse = (result: { text: string }) => JSON.parse(result.text);
 
+it("registers a host-forwarded Worker review request before dispatch and binds it on native start", async () => {
+  const root = directory();
+  const author = "codex-branch";
+  const { lanes } = host({ managed: async () => true });
+  const deliveries: Array<{ requestId: string; pending: string[] }> = [];
+  const orchestration = service(lanes, root);
+  await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, author] });
+  const [reviewer, writer] = orchestration.status(LEAD)!.lanes;
+  const control = vi.fn<LaneHost["control"]>(async (input) => {
+    expect(input).toMatchObject({ operation: "send", sessionId: WORKER, deviceId: DEVICE });
+    const requestId = String(input.requestId);
+    const pending = new LeadRegistry(root, "boot-1").pendingWorkerTaskRequestIds(
+      LEAD,
+      reviewer!.id,
+    );
+    deliveries.push({ requestId, pending });
+    return { accepted: true, controlOutcome: "accepted" };
+  });
+  lanes.control = control;
+
+  const result = parse(
+    await orchestration.call(LEAD, "worker_review", {
+      reviewer: reviewer!.name,
+      author: writer!.name,
+      subject: "Review a fixture change",
+      text: "Check the fixture's serialization.",
+    }),
+  );
+  expect(result, JSON.stringify(result)).toMatchObject({
+    accepted: true,
+    exchange: expect.any(String),
+  });
+  await orchestration.catchUp();
+  expect(control).toHaveBeenCalledOnce();
+  const [{ requestId, pending }] = deliveries;
+  expect(pending).toContain(requestId);
+
+  const turnId = randomUUID();
+  expect(orchestration.registry.workerTurnTaskSources(LEAD, reviewer!.id, turnId)).toEqual([]);
+  expect(orchestration.registry.taskStarted(author, requestId, turnId)).toBe(false);
+  expect(orchestration.registry.taskStarted(WORKER, requestId, turnId)).toBe(true);
+
+  const reopened = new LeadRegistry(root, "after-restart");
+  expect(reopened.workerTurnTaskSources(LEAD, reviewer!.id, turnId)).toEqual([
+    { requestId, source: "host-forwarded" },
+  ]);
+  expect(reopened.pendingWorkerTaskRequestIds(LEAD, reviewer!.id)).not.toContain(requestId);
+});
+
+it.each([false, true])(
+  "turns three attributed Worker completions into one review report (mixed direct task: %s)",
+  async (mixed) => {
+    const root = directory();
+    const author = "codex-branch";
+    const { lanes, calls } = host({ managed: async () => true });
+    const delivered = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const orchestration = service(lanes, root, "boot-1", delivered);
+    await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, author] });
+    const [reviewer, writer] = orchestration.status(LEAD)!.lanes;
+    const tool = async (name: string, input: Record<string, unknown>) =>
+      parse(await orchestration.call(LEAD, name, input));
+    const { exchange } = await tool("worker_review", {
+      reviewer: reviewer!.name,
+      author: writer!.name,
+      subject: "Release review",
+      text: "Review the serialization.",
+      head: "original-head",
+    });
+    expect(exchange).toMatch(/^x-[a-f0-9]{8}$/);
+    await orchestration.catchUp();
+    expect((await tool("worker_list", {})).reviews).toMatchObject([{ exchange, round: 1 }]);
+    const settle = async (
+      index: number,
+      sessionId: string,
+      round: number,
+      fields: Record<string, unknown>,
+    ) => {
+      expect(calls).toHaveLength(index + 1);
+      expect(calls[index]).toMatchObject({ sessionId, operation: "send" });
+      const requestId = String(calls[index]!.requestId);
+      const turnId = randomUUID();
+      orchestration.workerTaskStarted(sessionId, requestId, turnId);
+      if (mixed && index === 0) {
+        orchestration.registry.rememberWorkerTask(LEAD, reviewer!.id, "ordinary-task");
+        orchestration.workerTaskStarted(sessionId, "ordinary-task", turnId);
+      }
+      const reply = [
+        "x".repeat(4_300),
+        "",
+        "```agentkib",
+        JSON.stringify({ exchange, round, ...fields }),
+        "```",
+      ].join("\n");
+      await orchestration.laneTurnEnded(sessionId, turnId, "completed", 1_000, undefined, reply);
+      await orchestration.laneTurnEnded(sessionId, turnId, "completed", 1_000, undefined, reply);
+      await orchestration.catchUp();
+    };
+    await settle(0, WORKER, 1, {
+      result: "changes",
+      count: 1,
+      head: "original-head",
+      ref: "review.md",
+    });
+    expect(delivered).toHaveBeenCalledTimes(mixed ? 1 : 0);
+    if (mixed) expect(delivered.mock.calls[0]?.[2]).toContain("ordinary-task");
+    await settle(1, author, 1, { result: "fixed", head: "new-head" });
+    expect(delivered).toHaveBeenCalledTimes(mixed ? 1 : 0);
+    await settle(2, WORKER, 2, { result: "approve", head: "new-head" });
+    expect(calls).toHaveLength(3);
+    expect(delivered).toHaveBeenCalledTimes(mixed ? 2 : 1);
+    expect(delivered.mock.calls.at(-1)?.[2]).toContain("approved after 2 rounds");
+    expect(await tool("worker_review", { exchange })).toMatchObject({ outcome: "approved" });
+    expect((await tool("worker_list", {})).reviews).toBeUndefined();
+  },
+);
+
 describe("Project Agent notification projection", () => {
   it("keeps assignments and held reports visible when optional provider reads fail", async () => {
     const { lanes } = host({
@@ -2707,20 +2823,18 @@ describe("Worker completion report identities", () => {
     const { lanes } = host({
       managed: async () => true,
       endedTurns: async () => {
-        const observed = ledger
-          .recentTerminalResults(key)
-          .flatMap(({ result, startedAt }) =>
-            result.turnId && result.completedAt
-              ? [
-                  {
-                    turnId: result.turnId,
-                    startedAt,
-                    endedAt: result.completedAt,
-                    outcome: "completed",
-                  },
-                ]
-              : [],
-          );
+        const observed = ledger.recentTerminalResults(key).flatMap(({ result, startedAt }) =>
+          result.turnId && result.completedAt
+            ? [
+                {
+                  turnId: result.turnId,
+                  startedAt,
+                  endedAt: result.completedAt,
+                  outcome: "completed",
+                },
+              ]
+            : [],
+        );
         return [
           ...observed.filter((turn) => turn.startedAt !== null),
           ...claudeWorkerUnobservedTurns(claudeWorkerHistoryTurns(file, nativeId), observed),
@@ -5003,6 +5117,7 @@ describe("orchestration service", () => {
       required: ["label", "description"],
     });
     expect(names.filter((name: string) => name !== "worker_settings")).toEqual([
+      "worker_review",
       "worker_list",
       "worker_send",
       "worker_read",

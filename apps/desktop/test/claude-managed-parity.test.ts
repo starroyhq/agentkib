@@ -2063,40 +2063,49 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it.each(["model", "pending selection", "permission", "clear effort", "defaults"] as const)(
-      "preserves the existing handover setting route for %s",
-      async (scenario) => {
-        const f = await effortHandover();
-        if (scenario === "pending selection")
-          f.host.update(f.sessionId, (state) => {
-            state.settings.permissionMode = "plan";
-          });
-        const fields = {
-          model: { model: "fixture-low-model" },
-          "pending selection": { effort: "high" },
-          permission: { permissionMode: "plan" },
-          "clear effort": { effort: null },
-          defaults: { resetDefaults: true },
-        }[scenario];
-        const result = await control(f.owner, f.sessionId, "settings", fields);
-        expect(result).toMatchObject({ accepted: true });
-        expect(f.controls()).toEqual([]);
-        if (scenario === "model" || scenario === "pending selection") {
-          expect(result).toMatchObject({ appliesTo: "next-turn" });
-          expect(f.launches()).toHaveLength(1);
-          await start(f.owner, f.sessionId);
-          expect(f.launches()).toHaveLength(2);
-        } else if (scenario === "permission") {
-          expect(
-            f.frames().filter((frame) => frame.request?.subtype === "set_permission_mode"),
-          ).toMatchObject([{ request: { mode: "plan" } }]);
-          expect(f.launches()).toHaveLength(1);
-        } else {
-          expect(f.host.read(f.sessionId).settings.effort).toBeUndefined();
-          if (scenario === "defaults") expect(f.host.read(f.sessionId).settings).toEqual({});
-        }
-      },
-    );
+    it.each([
+      "model",
+      "model and effort",
+      "pending selection",
+      "permission",
+      "clear effort",
+      "defaults",
+    ] as const)("preserves the existing handover setting route for %s", async (scenario) => {
+      const f = await effortHandover();
+      if (scenario === "pending selection")
+        f.host.update(f.sessionId, (state) => {
+          state.settings.permissionMode = "plan";
+        });
+      const fields = {
+        model: { model: "fixture-low-model" },
+        "model and effort": { model: "fixture-model", effort: "high" },
+        "pending selection": { effort: "high" },
+        permission: { permissionMode: "plan" },
+        "clear effort": { effort: null },
+        defaults: { resetDefaults: true },
+      }[scenario];
+      const result = await control(f.owner, f.sessionId, "settings", fields);
+      expect(result).toMatchObject({ accepted: true });
+      expect(f.controls()).toEqual([]);
+      if (
+        scenario === "model" ||
+        scenario === "model and effort" ||
+        scenario === "pending selection"
+      ) {
+        expect(result).toMatchObject({ appliesTo: "next-turn" });
+        expect(f.launches()).toHaveLength(1);
+        await start(f.owner, f.sessionId);
+        expect(f.launches()).toHaveLength(2);
+      } else if (scenario === "permission") {
+        expect(
+          f.frames().filter((frame) => frame.request?.subtype === "set_permission_mode"),
+        ).toMatchObject([{ request: { mode: "plan" } }]);
+        expect(f.launches()).toHaveLength(1);
+      } else {
+        expect(f.host.read(f.sessionId).settings.effort).toBeUndefined();
+        if (scenario === "defaults") expect(f.host.read(f.sessionId).settings).toEqual({});
+      }
+    });
 
     it.each([
       "running",
@@ -2162,9 +2171,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         { status: "unknown" },
       );
 
-      const restored = f.makeOwner();
-      await f.owner.shutdown();
-      await start(restored, f.sessionId);
+      await start(f.owner, f.sessionId);
       expect(f.launches()[1]!.args).toEqual(expect.arrayContaining(["--effort", "low"]));
       expect(f.controls()).toHaveLength(1);
     });

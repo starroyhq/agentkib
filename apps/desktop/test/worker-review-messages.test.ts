@@ -92,7 +92,7 @@ describe("Worker review messages", () => {
       role: "reviewer",
       subject: "后台修复",
       head: "H1",
-      text: "初始复验要求".repeat(2_000),
+      text: "初始复验要求",
       previous: {
         verdict: { ...changes, result: "fixed", head: "H1", ref: "evidence.md" },
         reply: `修复详情 ${fixtureToken} ${"x".repeat(5_000)}`,

@@ -271,7 +271,7 @@ export function useSessionController<Words extends ControllerWords>(
   const readSettingsControls = useRef<
     ((sessionId: string, accept?: (live: Live) => boolean) => Promise<void>) | undefined
   >(undefined);
-  const controlReconciliationPending = useRef(false);
+  const controlReconciliationPending = useRef<Promise<void>>(undefined);
   const nativeCoverage = useRef<NativeCoverage>({
     items: [],
     authoritativeTurnIds: [],
@@ -2634,6 +2634,7 @@ export function useSessionController<Words extends ControllerWords>(
     accessRef,
     liveValue,
     controlReadyRef,
+    controlReconciliationPending,
     generation,
     readinessEpoch,
     refreshRequired,

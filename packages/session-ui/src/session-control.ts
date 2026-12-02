@@ -499,6 +499,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   accessRef: RefObject<Access | undefined>;
   liveValue: RefObject<Live | undefined>;
   controlReadyRef: RefObject<boolean>;
+  controlReconciliationPending: RefObject<Promise<void> | undefined>;
   historyReferencesValue: RefObject<ResolvedHistoryReference[]>;
   generation: RefObject<number>;
   selection: RefObject<string>;
@@ -598,6 +599,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
   accessRef,
   liveValue,
   controlReadyRef,
+  controlReconciliationPending,
   historyReferencesValue,
   generation,
   selection,
@@ -892,7 +894,17 @@ export function createSessionControl<Pending extends SessionControlPending>({
         // A transcript may show the completed reply before its host control frame arrives.
         const requiresRead = live.executionMode === "claude-managed";
         const host = requiresRead
-          ? await readBeforeSend((signal) => retryBusyRead(() => client.live(id, signal), signal))
+          ? await readBeforeSend(async (signal) => {
+              const state = await retryBusyRead(() => client.live(id, signal), signal);
+              // A control-change notification can arrive just after the settings receipt.
+              // Join its read for this visit before treating the temporary fence as a refusal.
+              while (g === generation.current && selection.current === id && !signal.aborted) {
+                const pending = controlReconciliationPending.current;
+                if (!pending) break;
+                await pending;
+              }
+              return state;
+            })
           : liveValue.current;
         const sameVisit = g === generation.current && selection.current === id;
         const streamed = sameVisit ? liveValue.current : undefined;

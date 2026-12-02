@@ -1414,6 +1414,89 @@ describe("Claude Remote parity", () => {
     },
   );
 
+  it.each(["idle", "running"] as const)(
+    "waits for a control invalidation during send admission (%s)",
+    async (status) => {
+      let releaseSettings!: (value: "accepted") => void;
+      const host = createHost({
+        holdSettings: new Promise((resolve) => {
+          releaseSettings = resolve;
+        }),
+      });
+      await openSession();
+      const stream = [...ClaudeConnection.instances].reverse().find((item) => !item.closed)!;
+      stream.snapshot(host.state.live);
+
+      let started!: () => void;
+      const reading = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      let releaseLive!: (value: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        releaseLive = resolve;
+      });
+      const fetcher = host.fetcher.getMockImplementation()!;
+      let liveReads = 0;
+      host.fetcher.mockImplementation(async (input, init) => {
+        if (String(input).includes("/live?") && liveReads++ === 0) {
+          started();
+          return pending;
+        }
+        return fetcher(input, init);
+      });
+      fireEvent.change(screen.getByRole("textbox", { name: "发送消息" }), {
+        target: { value: "Send after settings and a control change" },
+      });
+      await chooseModel("Second Claude");
+      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "发送" })));
+      await waitFor(() => expect(host.state.mutations).toHaveLength(1));
+
+      await act(async () => {
+        releaseSettings("accepted");
+        await reading;
+      });
+      let reconciling!: () => void;
+      const reconciliationStarted = new Promise<void>((resolve) => {
+        reconciling = resolve;
+      });
+      let finishReconciliation!: (value: Response) => void;
+      const reconciliation = new Promise<Response>((resolve) => {
+        finishReconciliation = resolve;
+      });
+      host.fetcher.mockImplementation(async (input, init) => {
+        if (String(input).includes("/live?")) {
+          reconciling();
+          return reconciliation;
+        }
+        return fetcher(input, init);
+      });
+      await act(async () => {
+        stream.emit("control-changed", { sessionId: "session" });
+        await reconciliationStarted;
+        releaseLive(Response.json(host.state.live));
+      });
+      expect(host.state.mutations).toHaveLength(1);
+      if (status === "running")
+        host.state.live = { ...host.state.live, revision: 3, status, turnId: "another-turn" };
+      await act(async () => finishReconciliation(Response.json(host.state.live)));
+      if (status === "running") {
+        expect(await screen.findByText("未发送")).toBeVisible();
+        expect(host.state.mutations).toHaveLength(1);
+        expect(screen.getByRole("textbox", { name: "发送消息" })).toHaveValue(
+          "Send after settings and a control change",
+        );
+      } else {
+        await waitFor(() => expect(host.state.mutations).toHaveLength(2));
+        expect(host.state.mutations[1]).toMatchObject({
+          path: "send",
+          expectedRevision: 2,
+          text: "Send after settings and a control change",
+        });
+      }
+    },
+  );
+
   it("clears submitted fields before the next settings edit", async () => {
     const host = createHost();
     await openSession();

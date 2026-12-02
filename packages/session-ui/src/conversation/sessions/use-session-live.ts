@@ -76,7 +76,7 @@ interface LiveSyncOptions {
   selectionVisit?: number;
   liveValue: RefObject<Live | undefined>;
   streamReady: RefObject<boolean>;
-  controlReconciliationPending: RefObject<boolean>;
+  controlReconciliationPending: RefObject<Promise<void> | undefined>;
   nativeCoverage: RefObject<NativeCoverage>;
   history: Pick<ReturnType<typeof useSessionHistoryRead>, "complete" | "failed">;
   streamEpoch: number;
@@ -148,7 +148,7 @@ export function useSessionLive({
   useEffect(() => {
     if (!selected || access?.status !== "approved" || access.protocolVersion !== 2) return;
     streamReady.current = false;
-    controlReconciliationPending.current = false;
+    controlReconciliationPending.current = undefined;
     const id = selected;
     const g = generation.current;
     let store = createConversationStore<Live>(id);
@@ -409,10 +409,8 @@ export function useSessionLive({
         accept?: (live: Live) => boolean,
       ): Promise<void> => {
         const settingsRead = quiet || (!desktop && isSettingsWriteActive?.(id));
-        if (!settingsRead) {
-          controlReconciliationPending.current = true;
-          setControlReady(false);
-        }
+        const fencesControls = !settingsRead || !!controlReconciliationPending.current;
+        if (fencesControls) setControlReady(false);
         if (!quiet) publishSessionInvalidation(client, id, ["receipts"]);
         const request = ++controlRequest;
         const wake = refreshWake.current;
@@ -423,12 +421,12 @@ export function useSessionLive({
           if (!quiet || readiness === readinessEpoch.current) return true;
           // A newer refresh owns readiness. This quiet read may not replace its projection.
           progressPatch = undefined;
-          controlReconciliationPending.current = false;
+          controlReconciliationPending.current = undefined;
           return false;
         };
         const progress: ProgressPatch = new Map();
         progressPatch = progress;
-        return (settingsRead ? retryBusyRead(() => client.live(id)) : client.live(id))
+        const result = (settingsRead ? retryBusyRead(() => client.live(id)) : client.live(id))
           .then((live) => {
             if (!currentResponse()) return;
             if (boundary !== controlGeneration) {
@@ -437,7 +435,7 @@ export function useSessionLive({
               return reconcileControls(quiet, accept);
             }
             progressPatch = undefined;
-            controlReconciliationPending.current = false;
+            controlReconciliationPending.current = undefined;
             checkLiveSession(live, id);
             if (accept && !accept(live)) {
               setControlReady(false);
@@ -468,7 +466,7 @@ export function useSessionLive({
             if (!currentResponse()) return;
             if (settingsRead) {
               progressPatch = undefined;
-              controlReconciliationPending.current = false;
+              controlReconciliationPending.current = undefined;
               setControlReady(false);
               // The write has settled. A failed read cannot make its receipt unknown.
               if (error instanceof ApiError && [401, 403].includes(error.status)) fail(error, g);
@@ -476,10 +474,15 @@ export function useSessionLive({
             }
             if (error instanceof ApiError && error.code === "operation_busy") {
               progressPatch = undefined;
-              controlReconciliationPending.current = false;
+              controlReconciliationPending.current = undefined;
               readBusy(wake, g);
-            } else fail(error, g);
+            } else {
+              controlReconciliationPending.current = undefined;
+              fail(error, g);
+            }
           });
+        if (fencesControls) controlReconciliationPending.current = result;
+        return result;
       };
       if (readSettingsControls) {
         readSettingsControls.current = async (sessionId, accept) => {
@@ -497,6 +500,7 @@ export function useSessionLive({
         readyReconciled = false;
         controlRequest++;
         progressPatch = undefined;
+        controlReconciliationPending.current = undefined;
         streamReady.current = false;
         setOnline(false);
         setControlReady(false);
@@ -691,7 +695,7 @@ export function useSessionLive({
               controlGeneration++;
               controlRequest++;
               progressPatch = undefined;
-              controlReconciliationPending.current = false;
+              controlReconciliationPending.current = undefined;
             } else if (event.type === "state") {
               if (next.live) setSettingsObservation?.((observation) => observation + 1);
               const before = previous.live as (Live & Record<string, unknown>) | undefined;
@@ -870,6 +874,7 @@ export function useSessionLive({
       if (readSettingsControls) readSettingsControls.current = undefined;
       window.clearTimeout(historyRetry);
       window.clearTimeout(resetTimer);
+      controlReconciliationPending.current = undefined;
       streamReady.current = false;
       setControlReady(false);
       closeStream?.();

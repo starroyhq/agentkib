@@ -377,6 +377,23 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
           }
         }
       }
+      if (
+        source === "terminal" &&
+        typeof sessionId === "string" &&
+        value.operation === "send" &&
+        typeof value.sendAdmission === "string"
+      ) {
+        const reason = "stale-Claude-revision";
+        const refusal = recordClaudeControlPreflightRefusal(
+          this.managed.dataDir,
+          this.managed.bootId,
+          sessionId,
+          value,
+          reason,
+        );
+        if (refusal) return refusal;
+        throw new Error(reason);
+      }
       const liveOrResult = await (terminal && source === "terminal"
         ? terminal(value)
         : managed(value));

@@ -449,6 +449,7 @@ export function SessionReader({
             sourceTitle={session.sourceTitle}
             banner={inlineBanner}
             executionMode={selectedLive?.executionMode}
+            workspaceResumeRestriction={selectedLive?.workspaceResumeRestriction}
             delegationInStatusBar
           />
         }

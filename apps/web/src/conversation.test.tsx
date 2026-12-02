@@ -4183,6 +4183,46 @@ describe("shared embedded conversation", () => {
     },
   );
 
+  it("delivers the latest access response to a catalog invalidation after send recovery expires", async () => {
+    const { client, streams, sessions } = fixture();
+    const view = renderHook(() => useSessionController({ client, embedded: true }));
+    await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
+    await act(async () => {
+      await view.result.current.choose("first");
+    });
+    await waitFor(() => expect(view.result.current.controlReady).toBe(true));
+    const approved = view.result.current.access!;
+    const reads: ((value: typeof approved) => void)[] = [];
+    vi.spyOn(client, "access").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          reads.push(resolve);
+        }),
+    );
+    const catalog = vi.spyOn(client, "catalog");
+    const deadline = new AbortController();
+    let recovery!: Promise<void>;
+    act(() => {
+      streams.get("")!.event("catalog-invalidated", "{}");
+      recovery = view.result.current.refresh(false, false, false, deadline.signal);
+    });
+    expect(reads).toHaveLength(2);
+    await act(async () => reads[0]!({ ...approved }));
+    await act(async () => {
+      deadline.abort();
+      await recovery;
+    });
+    expect(view.result.current.controlReady).toBe(false);
+    expect(catalog).not.toHaveBeenCalled();
+
+    sessions[1] = { ...sessions[1], title: "Updated during send recovery" };
+    await act(async () => reads[1]!({ ...approved, csrfToken: "latest" }));
+    expect(view.result.current.access?.csrfToken).toBe("latest");
+    expect(catalog).toHaveBeenCalledOnce();
+    expect(view.result.current.sessions[1]?.title).toBe("Updated during send recovery");
+    expect(view.result.current.controlReady).toBe(false);
+  });
+
   it.each([
     ["access", false],
     ["catalog", false],

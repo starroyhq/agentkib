@@ -83,6 +83,31 @@ describe("Provider master switch policy", () => {
     });
   });
 
+  it("keeps the emergency gate closed when startup cannot park work", () => {
+    const root = dataDir();
+    new ProviderPolicy(root, {}).change("devin", false, () => {});
+    const policy = new ProviderPolicy(root, { AGENTKIB_DISABLED_SESSION_PROVIDERS: "devin" });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      expect(() =>
+        policy.parkForced((database) => {
+          database.exec("CREATE TABLE rolled_back(id INTEGER PRIMARY KEY)");
+          throw new Error("simulated startup parking failure");
+        }),
+      ).not.toThrow();
+      expect(warn).toHaveBeenCalledOnce();
+      expect(policy.launchRevision("devin")).toBeUndefined();
+      policy.parkForced((database) => {
+        expect(
+          database.prepare("SELECT 1 FROM sqlite_master WHERE name='rolled_back'").get(),
+        ).toBeUndefined();
+      });
+      expect(warn).toHaveBeenCalledOnce();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("does not treat a damaged policy as an enabled provider", () => {
     const root = dataDir();
     mkdirSync(path.join(root, "codex-managed"), { mode: 0o700 });
@@ -316,6 +341,8 @@ describe("local Provider policy settings", () => {
     const policy = new ProviderPolicy(root, {});
     policy.change("devin", false, (db) => parkProviderWork(db, "devin", session));
     new ProviderPolicy(root, {}).change("devin", true, () => {});
+    const forced = new ProviderPolicy(root, { AGENTKIB_DISABLED_SESSION_PROVIDERS: "devin" });
+    forced.parkForced((db) => parkProviderWork(db, "devin", session));
     const reopened = openManagedLedger(root)!;
     try {
       const read = (table: string, id: string) =>
@@ -343,6 +370,7 @@ describe("local Provider policy settings", () => {
       expect(read("claude_host_states", "serial-session-queue:worker:key")).toMatchObject({
         paused: true,
         reason: "user-paused",
+        revision: 2,
         work: [queue[0], { ...queue[1], status: "pending" }, queue[2]],
       });
       expect(read("claude_host_states", "serial-session-queue:other:key").work).toEqual(queue);

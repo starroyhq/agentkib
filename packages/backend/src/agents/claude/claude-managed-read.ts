@@ -167,6 +167,7 @@ import {
   ClaudeOwnershipCache,
   ClaudeSessionOwnerProbe,
   type ClaudeOwnerObservationShare,
+  type ClaudeOwnershipRead,
 } from "./claude-session-owner";
 import { assertNewClaudeForeground } from "./claude-terminal-handback";
 import type { ClaudeTerminalResumeClaim } from "./claude-bridge-refusal";
@@ -1039,6 +1040,7 @@ export class ClaudeManagedReadOwner {
 
     let record = this.#load(id);
     let terminalAdoption: StagedTerminalAdoption | undefined;
+    const ownershipRead = operation === "send" && { supplement: true };
     if (operation === "send" && (!record || record.released)) {
       if (value.sendAdmission !== undefined)
         throw new ClaudeUndispatchedError("stale-Claude-revision");
@@ -1047,6 +1049,7 @@ export class ClaudeManagedReadOwner {
         value.expectedRevision,
         !value.schedulePermitId && !quit ? this.continuation.terminalHandover : undefined,
         isClaudeWorkerControl(value),
+        ownershipRead,
       );
       record = prepared.record;
       terminalAdoption = prepared.terminalAdoption;
@@ -1058,7 +1061,7 @@ export class ClaudeManagedReadOwner {
     if (operation !== "send" && !existingRunner) throw new Error("session-runner-unavailable");
     if (claudeHasPendingOwnership(this.dataDir, id)) throw new Error("control-outcome-unconfirmed");
     this.#ownershipCache.forget(id);
-    let live = await this.#live(id, true);
+    let live = await this.#live(id, true, 0, ownershipRead);
     if (live.status === "outcome-unknown") throw new Error("control-outcome-unconfirmed");
     if (
       operation !== "stop" &&
@@ -3514,8 +3517,9 @@ export class ClaudeManagedReadOwner {
     expectedRevision: number,
     handover: ClaudeContinuationOptions["terminalHandover"],
     worker: boolean,
+    ownershipRead: ClaudeOwnershipRead,
   ): Promise<{ record: ClaudeRecord; terminalAdoption?: StagedTerminalAdoption }> {
-    const previous = await this.#live(id, true, 0, worker);
+    const previous = await this.#live(id, true, 0, ownershipRead);
     if (previous.activity === "compacting") throw new Error("session-compacting");
     if (previous.status === "outcome-unknown" || claudeHasPendingOwnership(this.dataDir, id, true))
       throw new Error("control-outcome-unconfirmed");
@@ -5039,7 +5043,7 @@ export class ClaudeManagedReadOwner {
     id: string,
     controls: boolean,
     ownershipReadAttempt = 0,
-    freshOwnership = false,
+    freshOwnership: ClaudeOwnershipRead = false,
     captureSettings?: (snapshot: ReturnType<typeof captureClaudeSettings>) => void,
   ): Promise<Record<string, unknown>> {
     if (

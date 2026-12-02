@@ -62,6 +62,23 @@ function rows(contents: string) {
     .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)));
 }
 
+it("projects ownership probe failures without native details", () => {
+  const row = {
+    v: 1,
+    at: 1,
+    kind: "claude-owner-probe",
+    reason: "registry-replaced",
+    temporary: true,
+    supplement: false,
+    durationMs: 20,
+  };
+  expect(
+    parseLocalRuntimeTraceRow({ ...row, pid: 12, path: "/private", error: "private" }),
+  ).toEqual(row);
+  expect(parseLocalRuntimeTraceRow({ ...row, reason: "private" })).toBeUndefined();
+  expect(parseLocalRuntimeTraceRow({ ...row, temporary: "true" })).toBeUndefined();
+});
+
 it("projects only the fixed Claude send timing fields", () => {
   const row = {
     v: 1,

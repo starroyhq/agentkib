@@ -243,6 +243,17 @@ export type ClaudeSendTimingTrace = {
   retireReason: ClaudeSendRetireReason | null;
 } & Record<(typeof claudeSendTimingStages)[number], number>;
 
+const claudeOwnerProbeFailures = [
+  "process-table-timeout",
+  "process-table-unavailable",
+  "process-table-invalid",
+  "registry-unreadable",
+  "registry-replaced",
+  "identity-unverified",
+  "supplement-timeout",
+] as const;
+export type ClaudeOwnerProbeFailure = (typeof claudeOwnerProbeFailures)[number];
+
 export type LocalRuntimeTraceEvent =
   | ({ kind: "request"; durationMs: number; budgetExceeded?: true } & LocalRuntimeTraceContext &
       (LocalRuntimeTraceResult | { stage?: never; outcome?: never; reason?: never }))
@@ -271,6 +282,13 @@ export type LocalRuntimeTraceEvent =
   | CatalogReadTraceEvent
   | RuntimeReadDeadlineTrace
   | ClaudeSendTimingTrace
+  | {
+      kind: "claude-owner-probe";
+      reason: ClaudeOwnerProbeFailure;
+      temporary: boolean;
+      supplement: boolean;
+      durationMs: number;
+    }
   | SessionScopeShadowTrace
   | LocalPushTraceEvent;
 
@@ -458,6 +476,18 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
       const { samples, p50Ms, p99Ms } = value;
       if (counter(samples) && samples > 0 && duration(p50Ms) && duration(p99Ms) && p99Ms >= p50Ms)
         return { kind: "event-loop-delay", samples, p50Ms, p99Ms };
+      break;
+    }
+    case "claude-owner-probe": {
+      const { durationMs, temporary, supplement } = value;
+      const reason = claudeOwnerProbeFailures.find((entry) => entry === value.reason);
+      if (
+        reason &&
+        duration(durationMs) &&
+        typeof temporary === "boolean" &&
+        typeof supplement === "boolean"
+      )
+        return { kind: "claude-owner-probe", reason, temporary, supplement, durationMs };
       break;
     }
     case "claude-send-timing": {

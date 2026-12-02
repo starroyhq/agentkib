@@ -269,10 +269,12 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     ...(autoHandover ? { PARITY_AUTO_HANDOVER: JSON.stringify(autoHandover) } : {}),
   };
   let externalOwner: string | null = null;
+  let observeProcessTable: ((signal?: AbortSignal) => void) | undefined;
   const commands = {
-    run: vi.fn(async (command: string, args: string[]) => {
+    run: vi.fn(async (command: string, args: string[], options?: { signal?: AbortSignal }) => {
       if (command === "/bin/ps") {
         expect(args).toEqual(["-axo", "pid=,pgid=,lstart=,command="]);
+        observeProcessTable?.(options?.signal);
         // Model only this fixture's owner; process-wide ps parsing has dedicated coverage.
         if (externalOwner) process.kill(process.pid, 0);
         return {
@@ -391,6 +393,9 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     makeOwner,
     owner: makeOwner(),
     frames,
+    observeProcessTable: (observe: typeof observeProcessTable) => {
+      observeProcessTable = observe;
+    },
     waitForResultGate: (turnId: string) => {
       const ready = deferred<void>();
       const mark = `${resultGate}.${turnId}.ready`;
@@ -678,6 +683,60 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           );
         await expect.poll(nativeInputs).toHaveLength(1);
         await expect.poll(async () => (await owner.live(sessionId, true)).status).toBe("idle");
+      },
+    );
+
+    it.each(["idle", "external", "unavailable"] as const)(
+      "supplements the pre-claim send owner check and admits only a proved idle writer (%s)",
+      async (outcome) => {
+        const f = fixture();
+        const { sessionId, sourceSessionId } = await create(f.owner);
+        await start(f.owner, sessionId);
+        const live = await f.owner.live(sessionId, true);
+        const requestId = randomUUID();
+        let failed = false;
+        let supplements = 0;
+        f.observeProcessTable((signal) => {
+          if (!failed) {
+            failed = true;
+            if (outcome === "external") f.setExternalOwner(sourceSessionId);
+            throw Object.assign(new Error("busy"), { code: "EAGAIN" });
+          }
+          if (signal) {
+            supplements++;
+            expect(receiptPhase(f.root, requestId)).toBeUndefined();
+            if (outcome === "unavailable")
+              throw Object.assign(new Error("busy"), { code: "EAGAIN" });
+          }
+        });
+        const input = {
+          operation: "send",
+          sessionId,
+          deviceId: "browser-device-a",
+          requestId,
+          runtimeBootId: f.owner.bootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          text: "Supplement fixtures",
+        };
+        const result = await f.owner.request(input);
+        expect(failed).toBe(true);
+        expect(supplements).toBe(1);
+        if (outcome === "idle") expect(result).toMatchObject({ accepted: true });
+        else
+          expect(result).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            error: outcome === "external" ? "claude-owner-busy" : "claude-owner-check-unavailable",
+          });
+        expect(receiptPhase(f.root, requestId)).toBe("resolved");
+        await expect(f.owner.request(input)).resolves.toEqual(result);
+        expect(supplements).toBe(1);
+        await expect
+          .poll(() =>
+            f.frames().filter((frame) => frame.type === "user" && frame.uuid === requestId),
+          )
+          .toHaveLength(outcome === "idle" ? 1 : 0);
       },
     );
 

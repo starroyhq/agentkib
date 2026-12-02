@@ -1,5 +1,6 @@
 import type { SessionReaders } from "../../session-readers";
 import type { ClaudeTerminalHandoverSource } from "./claude-bridge";
+import type { ClaudeOwnershipRead } from "./claude-session-owner";
 
 type ClaudeReadTarget = Pick<
   ReturnType<SessionReaders["verifiedClaudeReadSource"]>,
@@ -9,7 +10,7 @@ type ClaudeReadTarget = Pick<
 export type ClaudeIdleSendObservation = {
   target?: ClaudeReadTarget;
   version?: string | null;
-  freshOwnership?: boolean;
+  freshOwnership?: ClaudeOwnershipRead;
   worker?: false;
 };
 

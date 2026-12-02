@@ -260,8 +260,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     this.#retiredRevisions.clear();
   }
 
-  *runningSessionIds(): Iterable<string> {
-    for (const [id, { runner }] of this.#runners) if (runner.running) yield id;
+  *runningSessionIds(inspect?: (id: string, turnId: string) => void): Iterable<string> {
+    for (const [id, { runner }] of this.#runners) {
+      if (inspect && runner.policyActiveTurn) inspect(id, runner.policyActiveTurn);
+      if (runner.running) yield id;
+    }
   }
 
   async contextUsage(sessionId: string) {

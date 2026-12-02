@@ -3,6 +3,17 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
+import {
+  ProviderPolicyControl,
+  providerPolicyRequest,
+} from "../../../packages/backend/src/sessions/provider-policy-control";
+import {
+  captureProviderWork,
+  parkProviderWork,
+  restoreParkedProviderReports,
+} from "../../../packages/backend/src/sessions/provider-policy-work";
+import type { Lead } from "../../../packages/backend/src/orchestration-registry";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import {
   SessionProviderRegistry,
@@ -116,5 +127,233 @@ describe("Provider master switch policy", () => {
     expect(registry.typed("devin")).toBeUndefined();
     expect(registry.creatable("devin")).toBeUndefined();
     expect(registry.runningSessionIds()).toEqual(new Set(["resident"]));
+  });
+});
+
+describe("local Provider policy settings", () => {
+  it("returns five rows with two writable values and gives an environment override priority", () => {
+    const root = dataDir();
+    new ProviderPolicy(root, {}).change("devin", false, () => {});
+    const policy = new ProviderPolicy(root, {
+      AGENTKIB_DISABLED_SESSION_PROVIDERS: "antigravity,codex",
+    });
+    const control = new ProviderPolicyControl(root, policy, {
+      capture: vi.fn(),
+      park: vi.fn(),
+      committed: vi.fn(),
+    });
+    expect(control.request({ action: "status" })).toEqual({
+      status: "ok",
+      providers: [
+        {
+          agent: "codex",
+          savedEnabled: true,
+          enabled: true,
+          canChange: false,
+          forcedOff: false,
+          revision: 0,
+        },
+        {
+          agent: "claude-code",
+          savedEnabled: true,
+          enabled: true,
+          canChange: false,
+          forcedOff: false,
+          revision: 0,
+        },
+        {
+          agent: "deepseek-harness",
+          savedEnabled: true,
+          enabled: true,
+          canChange: false,
+          forcedOff: false,
+          revision: 0,
+        },
+        {
+          agent: "devin",
+          savedEnabled: false,
+          enabled: false,
+          canChange: true,
+          forcedOff: false,
+          revision: 1,
+        },
+        {
+          agent: "antigravity",
+          savedEnabled: true,
+          enabled: false,
+          canChange: false,
+          forcedOff: true,
+          revision: 0,
+        },
+      ],
+    });
+    expect(
+      control.request({ action: "change", agent: "codex", enabled: false, expectedRevision: 0 })
+        .status,
+    ).toBe("stale");
+    expect(
+      control.request({
+        action: "change",
+        agent: "antigravity",
+        enabled: true,
+        expectedRevision: 0,
+      }).status,
+    ).toBe("stale");
+    expect(() => providerPolicyRequest({ action: "status", confirmed: true })).toThrow();
+  });
+
+  it("binds confirmation to the runtime, version, and undisplayed identities", () => {
+    const root = dataDir();
+    const policy = new ProviderPolicy(root, {});
+    const active = new Map([
+      ["a", "a1"],
+      ["b", "b1"],
+      ["c", "c1"],
+      ["d", "d1"],
+    ]);
+    const work = {
+      capture: () => captureProviderWork(undefined, "devin", () => null, active),
+      park: vi.fn(),
+      committed: vi.fn(),
+    };
+    const control = new ProviderPolicyControl(root, policy, work);
+    const change = {
+      action: "change",
+      agent: "devin",
+      enabled: false,
+      expectedRevision: 0,
+    } as const;
+    const before = control.request(change);
+    expect(before).toMatchObject({
+      status: "confirmation-required",
+      impact: {
+        total: 4,
+        objects: [
+          { id: "a", kind: "running" },
+          { id: "b", kind: "running" },
+          { id: "c", kind: "running" },
+        ],
+      },
+    });
+    if (before.status !== "confirmation-required") throw new Error("missing confirmation");
+    const confirm = { ...change, confirmationToken: before.impact.confirmationToken };
+    expect(new ProviderPolicyControl(root, policy, work).request(confirm).status).toBe(
+      "confirmation-required",
+    );
+    active.set("d", "d2");
+    const after = control.request(confirm);
+    expect(after.status).toBe("confirmation-required");
+    expect(policy.isEnabled("devin")).toBe(true);
+    expect(work.park).not.toHaveBeenCalled();
+    if (after.status !== "confirmation-required") throw new Error("missing confirmation");
+    expect(
+      control.request({ ...confirm, confirmationToken: after.impact.confirmationToken }).status,
+    ).toBe("ok");
+    expect(work.park).toHaveBeenCalledTimes(1);
+    expect(work.committed).toHaveBeenCalledExactlyOnceWith("devin", false);
+    expect(control.request({ ...change, enabled: true }).status).toBe("stale");
+    expect(new ProviderPolicy(root, {}).isEnabled("devin")).toBe(false);
+  });
+
+  it("parks owner delegation, admitted queues, holds and old report IDs in the policy transaction", () => {
+    const root = dataDir();
+    const visited = new Map([
+      ["lead", { agent: "devin", title: "Lead", workspace_id: "ws" }],
+      ["worker", { agent: "devin", title: "Worker", workspace_id: "ws" }],
+      ["other", { agent: "antigravity", title: "Other", workspace_id: "ws" }],
+    ]);
+    const session = (id: string) => visited.get(id);
+    const database = openManagedLedger(root, true)!;
+    database.exec(
+      "CREATE TABLE orchestration_leads (session_id TEXT PRIMARY KEY, record TEXT); CREATE TABLE claude_host_states (session_id TEXT PRIMARY KEY, record TEXT); CREATE TABLE managed_usage_limits (session_id TEXT PRIMARY KEY, record TEXT);",
+    );
+    const queue = [
+      { id: "a", requestId: "req-a", status: "dispatched" },
+      { id: "b", requestId: "req-b", status: "claimed" },
+      { id: "c", requestId: "req-c", status: "pending" },
+    ];
+    try {
+      for (const id of ["worker", "other"]) {
+        database
+          .prepare("INSERT INTO claude_host_states VALUES (?,?)")
+          .run(
+            `serial-session-queue:${id}:key`,
+            JSON.stringify({ revision: 1, paused: false, work: queue }),
+          );
+        database
+          .prepare("INSERT INTO managed_usage_limits VALUES (?,?)")
+          .run(id, JSON.stringify({ continueAt: 5_000, resetsAt: 4_000 }));
+      }
+      for (const id of ["lead", "other"]) {
+        database.prepare("INSERT INTO orchestration_leads VALUES (?,?)").run(
+          id,
+          JSON.stringify({
+            sessionId: id,
+            revision: 4,
+            paused: true,
+            reason: "user-paused",
+            resumeOnMessage: true,
+            lanes: id === "other" ? [{ id: "lane", sessionId: "worker", agent: "devin" }] : [],
+            pendingReports: [],
+            reportDeliveries:
+              id === "other"
+                ? [
+                    {
+                      reportId: "original-receipt",
+                      sourceLaneIds: ["lane"],
+                      text: "old report",
+                      attempted: true,
+                    },
+                    { reportId: "unrelated", text: "other work" },
+                  ]
+                : [],
+          }),
+        );
+      }
+    } finally {
+      database.close();
+    }
+    const policy = new ProviderPolicy(root, {});
+    policy.change("devin", false, (db) => parkProviderWork(db, "devin", session));
+    new ProviderPolicy(root, {}).change("devin", true, () => {});
+    const reopened = openManagedLedger(root)!;
+    try {
+      const read = (table: string, id: string) =>
+        JSON.parse(
+          String(
+            reopened.prepare(`SELECT record FROM ${table} WHERE session_id=?`).get(id)?.record,
+          ),
+        );
+      const lead = read("orchestration_leads", "lead");
+      expect(lead).toMatchObject({ paused: true, reason: "user-paused", revision: 5 });
+      expect(lead).not.toHaveProperty("resumeOnMessage");
+      const other: Lead = read("orchestration_leads", "other");
+      expect(other.reportDeliveries?.map(({ reportId }) => reportId)).toEqual(["unrelated"]);
+      expect(other.providerParkedReports).toMatchObject([
+        { reportId: "original-receipt", attempted: true },
+      ]);
+      restoreParkedProviderReports(other, () => false);
+      expect(other.providerParkedReports).toHaveLength(1);
+      restoreParkedProviderReports(other, () => true);
+      expect(other.reportDeliveries?.map(({ reportId }) => reportId)).toEqual([
+        "original-receipt",
+        "unrelated",
+      ]);
+      expect(other.providerParkedReports).toBeUndefined();
+      expect(read("claude_host_states", "serial-session-queue:worker:key")).toMatchObject({
+        paused: true,
+        reason: "user-paused",
+        work: [queue[0], { ...queue[1], status: "pending" }, queue[2]],
+      });
+      expect(read("claude_host_states", "serial-session-queue:other:key").work).toEqual(queue);
+      expect(read("managed_usage_limits", "worker")).toEqual({
+        continueAt: null,
+        manual: "cancelled",
+        resetsAt: 4_000,
+      });
+      expect(read("managed_usage_limits", "other")).toEqual({ continueAt: 5_000, resetsAt: 4_000 });
+    } finally {
+      reopened.close();
+    }
   });
 });

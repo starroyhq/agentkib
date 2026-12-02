@@ -33,6 +33,7 @@ export type LaneReport = {
   reply: string | null;
   meta?: WorkerReportPart;
   coalesceUntil?: number;
+  residentTerminal?: true;
 };
 
 export function hasLaterTurn(

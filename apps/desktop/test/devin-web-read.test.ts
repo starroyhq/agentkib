@@ -442,6 +442,56 @@ it.runIf(process.platform !== "win32")(
 );
 
 describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", () => {
+  it("finishes the resident Devin turn after disabling and holds the queue after reopening", async () => {
+    const f = fixture();
+    const policy = f.web.providerSettings;
+    const ended = Promise.withResolvers<unknown[]>();
+    f.web.observeLanes({ waiting: () => {}, turnEnded: (...args) => ended.resolve(args) });
+    expect(policy.request({ action: "disable-impact", agent: "devin" })).toMatchObject({
+      status: "ok",
+      impact: { total: 0 },
+    });
+    expect(f.log("initialize.log")).toBe("");
+    f.turn({ hold: true });
+    expect(await f.send("Already running")).toMatchObject({ accepted: true });
+    expect(await f.control("queue-add", { text: "Keep pending" })).toMatchObject({
+      accepted: true,
+    });
+    const disable = {
+      action: "change",
+      agent: "devin",
+      enabled: false,
+      expectedRevision: 0,
+    } as const;
+    const blocked = policy.request(disable);
+    expect(blocked).toMatchObject({
+      status: "confirmation-required",
+      impact: { total: 1, objects: [{ id: f.id, kind: "running" }] },
+    });
+    if (blocked.status !== "confirmation-required") throw new Error("missing confirmation");
+    expect(
+      policy.request({ ...disable, confirmationToken: blocked.impact.confirmationToken }).status,
+    ).toBe("ok");
+    await expect(f.live()).rejects.toThrow("unsupported-session-provider");
+    await expect(f.web.serialScheduleList()).resolves.toEqual([]);
+    f.turn();
+    const [id, , outcome, , , , resident] = await ended.promise;
+    expect([id, outcome, resident]).toEqual([f.id, "completed", true]);
+    await f.restart();
+    await expect(f.live()).rejects.toThrow("unsupported-session-provider");
+    expect(
+      f.web.providerSettings.request({ ...disable, enabled: true, expectedRevision: 1 }).status,
+    ).toBe("ok");
+    expect(
+      await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+    ).toMatchObject({
+      paused: true,
+      data: [{ status: "pending", text: "Keep pending" }],
+    });
+    expect(f.log("prompts.log").trim().split("\n")).toEqual(["Already running"]);
+    expect(await f.control("queue-resume")).toMatchObject({ accepted: true });
+  }, 15_000);
+
   it("exposes the host's reorder operation while native queue steer remains unavailable", async () => {
     const f = fixture();
     const features = await f.features();

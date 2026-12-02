@@ -1,3 +1,7 @@
+import {
+  reportAllowedWithoutProviderControl,
+  restoreParkedProviderReports,
+} from "./sessions/provider-policy-work";
 import { localRuntimeSuspendedMs } from "./local-runtime-activity";
 import { LeadReportUsageLimit } from "./message-lead-reports";
 import { createHash, randomUUID } from "node:crypto";
@@ -180,6 +184,7 @@ export interface WorkerObserver {
     durationMs: number | null,
     historyTurnId?: string,
     replyText?: string | null,
+    residentTerminal?: true,
   ): void;
   waiting(sessionId: string, turnId: string | null, status: string): void;
   controlled(sessionId: string, operation: string, nativeDispatched?: boolean): void;
@@ -224,6 +229,7 @@ export type DeferredCodexSendResult =
 export type LaneHost = {
   resumeDueUsageLimit?(sessionId: string): void;
   antigravityAcpEnabled?: boolean;
+  providerEnabled?(agent: string | undefined): boolean;
   hostResources?(): Promise<HostResourceSummary>;
   /** `send`, `steer`, `queue-add`, `stop`, `approve` and `answer` on a lane's session. */
   control(
@@ -426,32 +432,41 @@ export class OrchestrationService {
     this.#catchUp.unref?.();
   }
 
-  // ---- leads -----------------------------------------------------------------------------
+  #providerBlock(agent: string | undefined) {
+    if (this.lanes.providerEnabled?.(agent) === false) return REMOTE_ERROR_CODES.sessionUnavailable;
+    if (agent === "antigravity" && this.lanes.antigravityAcpEnabled !== true)
+      return REMOTE_ERROR_CODES.antigravityAcpDisabled;
+  }
 
   #enabledProvider(agent: string | undefined): boolean {
-    return agent !== "antigravity" || this.lanes.antigravityAcpEnabled === true;
+    return !this.#providerBlock(agent);
   }
 
   #enabledLead(sessionId: string): boolean {
     return this.#enabledProvider(this.lanes.session(sessionId)?.agent);
   }
 
+  #requireProvider(agent: string | undefined) {
+    const reason = this.#providerBlock(agent);
+    if (reason) throw new Error(reason);
+  }
+
   async leadEligibility(
     sessionId: string,
     workspaceId?: string,
   ): Promise<ProjectAgentLeadEligibility> {
-    const read = this.lanes.projectAgentRole?.(sessionId, "lead");
+    const blocked = this.#providerBlock(this.lanes.session(sessionId)?.agent);
+    const read = blocked ? undefined : this.lanes.projectAgentRole?.(sessionId, "lead");
     const facts = read
       ? await boundRoleProbe(read)
       : ({
           executionSide: null,
-          reason: this.isLeadCapable(sessionId)
-            ? undefined
-            : REMOTE_ERROR_CODES.leadNotControllable,
+          reason:
+            blocked ??
+            (this.isLeadCapable(sessionId) ? undefined : REMOTE_ERROR_CODES.leadNotControllable),
         } satisfies ProviderRoleFacts);
+    facts.reason = this.#providerBlock(this.lanes.session(sessionId)?.agent) ?? facts.reason;
     if (this.registry.leadOfLane(sessionId)) facts.reason = REMOTE_ERROR_CODES.sessionIsAWorker;
-    else if (!this.#enabledLead(sessionId))
-      facts.reason = REMOTE_ERROR_CODES.antigravityAcpDisabled;
     else if (!workspaceId || !this.lanes.workspaces().some(({ id }) => id === workspaceId))
       facts.reason ??= REMOTE_ERROR_CODES.sessionWorkspaceUnavailable;
     return leadEligibility(facts);
@@ -483,8 +498,7 @@ export class OrchestrationService {
     scope?: Partial<LeadScope>;
     workspaceId: string;
   }): Lead {
-    if (!this.#enabledLead(input.sessionId))
-      throw new Error(REMOTE_ERROR_CODES.antigravityAcpDisabled);
+    this.#requireProvider(this.lanes.session(input.sessionId)?.agent);
     if (!this.isLeadCapable(input.sessionId))
       throw new Error(REMOTE_ERROR_CODES.leadNotControllable);
     if (!this.lanes.workspaces().some(({ id }) => id === input.workspaceId))
@@ -560,7 +574,7 @@ export class OrchestrationService {
     admission?.throwIfAborted();
     if (authorizedWorkspaceIds) requireScope(this.registry.get(sessionId));
     verifyProject();
-    if (!this.#enabledLead(sessionId)) throw new Error(REMOTE_ERROR_CODES.antigravityAcpDisabled);
+    this.#requireProvider(this.lanes.session(sessionId)?.agent);
     const candidates = await Promise.all(
       workers.map(async (id) => {
         access.require(id);
@@ -629,8 +643,7 @@ export class OrchestrationService {
     authorizedWorkspaceIds?: readonly string[];
     workspaceId?: string;
   }): Promise<boolean> {
-    if (!this.#enabledLead(input.sessionId))
-      throw new Error(REMOTE_ERROR_CODES.antigravityAcpDisabled);
+    this.#requireProvider(this.lanes.session(input.sessionId)?.agent);
     const toolsChanged = this.registry.update(input.sessionId, (lead) => {
       const current = this.#effectiveScope(lead, input.workspaceId);
       requireLeadWorkspaces(current, input.authorizedWorkspaceIds);
@@ -780,11 +793,12 @@ export class OrchestrationService {
     authorizedWorkspaceIds?: readonly string[],
     workspaceId?: string,
   ): Lead {
-    if (!this.#enabledLead(sessionId)) throw new Error(REMOTE_ERROR_CODES.antigravityAcpDisabled);
+    this.#requireProvider(this.lanes.session(sessionId)?.agent);
     this.registry.update(sessionId, (lead) => {
       const scope = this.#effectiveScope(lead, workspaceId);
       requireLeadWorkspaces(scope, authorizedWorkspaceIds);
       lead.scope = scope;
+      restoreParkedProviderReports(lead, (agent) => this.#enabledProvider(agent));
       queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry));
       if (lead.reason === "usage-limit") this.#sortUsageReports(lead);
       lead.paused = false;
@@ -1008,13 +1022,13 @@ export class OrchestrationService {
     durationMs: number | null = null,
     historyTurnId?: string,
     replyText?: string | null,
+    residentTerminal?: true,
   ): Promise<void> {
     if (this.#closed) return;
     const owner = this.registry.leadOfLane(sessionId);
     if (
       !owner ||
-      !this.#enabledLead(owner.lead.sessionId) ||
-      !this.#enabledProvider(owner.lane.agent) ||
+      (!residentTerminal && !this.#enabledProvider(owner.lane.agent)) ||
       this.isUpgradeInterruption(sessionId, turnId) ||
       this.registry.reportedKeys(owner.lead, owner.lane, [turnId]).has(turnId)
     )
@@ -1033,12 +1047,14 @@ export class OrchestrationService {
           outcome,
           durationMs,
           historyTurnId,
-          replyText,
+          residentTerminal && !this.#enabledProvider(owner.lane.agent)
+            ? (replyText ?? null)
+            : replyText,
           endedAt,
         ),
       (report) => {
         if (report && !this.isUpgradeInterruption(sessionId, turnId))
-          this.#reportBatch(owner.lead.sessionId, [report]);
+          this.#reportBatch(owner.lead.sessionId, [{ ...report, residentTerminal: true }]);
       },
     );
   }
@@ -1608,7 +1624,7 @@ export class OrchestrationService {
     const waiting = this.#completions.get(leadId);
     if (
       this.#closed ||
-      !this.#enabledLead(leadId) ||
+      (!this.#enabledLead(leadId) && !reports.some(({ residentTerminal }) => residentTerminal)) ||
       (!reports.length && (!waiting || (!hold && now < waiting.until)))
     )
       return;
@@ -1618,7 +1634,7 @@ export class OrchestrationService {
       const batch = this.registry.updateReports(leadId, (lead, keys) => {
         const lanes = new Map(
           lead.lanes
-            .filter((lane) => this.#inAssignedWorkspace(lane))
+            .filter((lane) => this.#matchesAssignedWorkspace(lane))
             .map((lane) => [lane.id, lane]),
         );
         const pending: LaneReport[] = [];
@@ -1626,7 +1642,7 @@ export class OrchestrationService {
         let until = waiting?.until ?? Infinity;
         for (const report of [...(waiting?.reports ?? []), ...reports]) {
           const lane = lanes.get(report.laneId);
-          if (!lane) continue;
+          if (!lane || (!report.residentTerminal && !this.#enabledProvider(lane.agent))) continue;
           const turnKeys =
             report.turnKeys && keys.turnKeys(lane, report.turnKeys[0]!, report.turnKeys.slice(1));
           if (turnKeys?.some((key) => keys.has(lane, key))) {
@@ -1662,6 +1678,7 @@ export class OrchestrationService {
         if (ready.some(({ text }) => text !== null)) {
           for (const lane of lanes.values()) {
             const watch = this.#workerWatch.get(lane.id);
+            if (!this.#enabledProvider(lane.agent)) continue;
             if (watch?.longCommands) ready.push(...watch.longCommands);
             if (!hold && watch?.progress?.notice) ready.push(watch.progress.notice);
           }
@@ -1762,7 +1779,7 @@ export class OrchestrationService {
   #assignedReport(lead: Lead, { sourceLaneIds }: ReportDelivery): boolean {
     return (
       sourceLaneIds?.every((id) =>
-        lead.lanes.some((lane) => lane.id === id && this.#inAssignedWorkspace(lane)),
+        lead.lanes.some((lane) => lane.id === id && this.#matchesAssignedWorkspace(lane)),
       ) ?? true
     );
   }
@@ -1785,24 +1802,12 @@ export class OrchestrationService {
 
   #enabledReport(
     lead: Lead,
-    {
-      text,
-      quitLaneId,
-      sourceLaneIds,
-    }: Pick<ReportDelivery, "text" | "quitLaneId" | "sourceLaneIds">,
+    report: Pick<ReportDelivery, "text" | "quitLaneId" | "sourceLaneIds">,
   ): boolean {
-    if (this.lanes.antigravityAcpEnabled === true) return true;
-    if (
-      lead.lanes.some(
-        (lane) =>
-          !this.#enabledProvider(lane.agent) &&
-          (quitLaneId === lane.id || sourceLaneIds?.includes(lane.id)),
-      )
-    )
-      return false;
-    // Older held reports kept only their text. The generated envelope names the provider
-    // even when the worker has been removed or the report was combined with others.
-    return !/^\[AgentKib report\] Worker ".*" \(Antigravity\) ·/m.test(text);
+    return (
+      this.lanes.antigravityAcpEnabled === true ||
+      reportAllowedWithoutProviderControl(lead, report, "antigravity")
+    );
   }
 
   #kickReports(
@@ -1891,6 +1896,7 @@ export class OrchestrationService {
             current.deviceId !== lead.deviceId ||
             current.reason === "authorization-changed" ||
             !allowed(current) ||
+            !current.reportDeliveries?.some(({ reportId }) => reportId === report.reportId) ||
             !this.#enabledReport(current, report)
           )
             return false;
@@ -2438,7 +2444,7 @@ export class OrchestrationService {
     const summary = this.lanes.session(sessionId);
     const agent = summary?.agent;
     if (!summary || !isLaneAgent(agent)) throw new Error(REMOTE_ERROR_CODES.workerAgentUnsupported);
-    if (!this.#enabledProvider(agent)) throw new Error(REMOTE_ERROR_CODES.antigravityAcpDisabled);
+    this.#requireProvider(agent);
     return { agent, workspaceId: summary.workspaceId };
   }
 

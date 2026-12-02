@@ -299,6 +299,10 @@ export class AntigravityManagedRunner {
     return !this.#closed && this.client.compatibility !== null;
   }
 
+  get policyActiveTurn(): string | null {
+    return this.#reportableTurn?.requestId ?? this.#turnId;
+  }
+
   get running(): boolean {
     return (
       this.connected &&

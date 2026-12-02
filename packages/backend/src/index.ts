@@ -145,6 +145,9 @@ import { InstructionImports } from "./instruction-adoption";
 import { z } from "zod";
 import os from "node:os";
 import { devinExecutable } from "./agents/devin/devin-executable";
+import { ProviderPolicy } from "./sessions/provider-policy";
+import { providerPolicyRequest } from "./sessions/provider-policy-control";
+import { parkProviderWork } from "./sessions/provider-policy-work";
 import { antigravityAcpEnabled } from "./agents/antigravity/acp-enabled";
 import type { AntigravitySessionProvider } from "./agents/antigravity/session-provider";
 import { DEVIN_EXECUTION_MODE, devinChildEnvironment } from "./agents/devin/devin-managed-runner";
@@ -318,6 +321,7 @@ export class TypeScriptBackend {
     this.#sessionStream?.invalidateCatalog(reason === "read-state" ? reason : full);
   }
   #webRead?: WebReadRequests;
+  #providerPolicy?: ProviderPolicy;
   #readStates?: ConversationReadStates;
   #sessionPins?: SessionPins;
   #sessionIndex?: SessionIndex;
@@ -441,6 +445,7 @@ export class TypeScriptBackend {
     this.#cursorBridge?.close();
     this.#cursorBridge = undefined;
     this.#webRead = undefined;
+    this.#providerPolicy = undefined;
     void this.#readStates?.close().catch(() => undefined);
     this.#readStates = undefined;
     this.#sessionPins = undefined;
@@ -686,6 +691,10 @@ export class TypeScriptBackend {
           this.#catalogCheckoutWork = new CatalogCheckoutWork(this.catalogCheckoutWorkerFilename);
         this.#store = store;
         this.#dataDir = dataDir;
+        this.#providerPolicy = new ProviderPolicy(dataDir, { ...process.env, ...this.environment });
+        this.#providerPolicy.parkForced((database, agent) =>
+          parkProviderWork(database, agent, (id) => store.sessions.get(id)),
+        );
         const sentAttachments = (this.#sentAttachments = new SessionSentAttachments(dataDir, {
           ...process.env,
           ...this.environment,
@@ -1504,6 +1513,12 @@ export class TypeScriptBackend {
       const value = parameters(z.object({ active: z.boolean() }).strict(), params);
       this.#nativeMemory!.observe("desktop", value.active);
       return null;
+    }
+    if (method === RUNTIME_METHODS.agentProviderPolicy) {
+      const request = providerPolicyRequest(params);
+      if (request.action === "status")
+        return { status: "ok", providers: this.#providerPolicy!.rows() };
+      return this.#withWebRead((owner) => owner.providerSettings.request(request));
     }
     if (method === RUNTIME_METHODS.sessionsSubscribe) {
       const request = parameters(
@@ -2653,6 +2668,7 @@ export class TypeScriptBackend {
         this.#publishSession(id, "invalidate", { domains: ["queue"] });
       },
       antigravityAcpEnabled: antigravityAcpEnabled(this.environment),
+      providerEnabled: (agent) => this.#providerPolicy?.isEnabled(agent) ?? true,
       assignmentProjectKey: assignmentProjectLookup(
         store,
         dataDir,
@@ -3454,6 +3470,7 @@ export class TypeScriptBackend {
               this.#orchestration?.deferredCodexSendResult(owner, requestId, result),
           },
           checkoutWork && ((input, deadlineAt) => checkoutWork.read(input, deadlineAt)),
+          this.#providerPolicy,
         ],
         {
           lanes: {

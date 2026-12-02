@@ -55,6 +55,9 @@ export function registerRuntimeIpc({
 }: RuntimeIpcOptions): void {
   const { handle, forward } = createIpcRegistrar({ assertTrustedRenderer, runtime });
   registerDiagnosticsIpc(handle, dataDir);
+  forward("agentkib:home:provider-policy", RUNTIME_METHODS.agentProviderPolicy, (request) =>
+    requireObject(request, "request"),
+  );
 
   function registerWorkspaceIpc(): void {
     const bridgeBundle = () =>

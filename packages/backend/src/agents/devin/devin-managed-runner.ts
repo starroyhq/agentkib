@@ -731,6 +731,10 @@ export class DevinManagedRunner {
     };
   }
 
+  get policyActiveTurn(): string | null {
+    return this.#turnId;
+  }
+
   get running(): boolean {
     return !this.#closed && this.#status === "running" && this.#approvals.size === 0;
   }

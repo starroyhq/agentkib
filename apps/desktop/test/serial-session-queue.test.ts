@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
+import { parkProviderWork } from "../../../packages/backend/src/sessions/provider-policy-work";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
   SerialSessionQueue,
@@ -103,6 +105,53 @@ describe("host-scheduled text for Devin and Antigravity", () => {
     expect(skipped).toHaveBeenCalledOnce();
     f.live({ workspaceId: "workspace" });
     expect(await f.queue.scheduleList()).toMatchObject([{ next: { kind: "queue" } }]);
+  });
+
+  it("withdraws a prepared permit at Provider disable and keeps the same submission pending", async () => {
+    const f = await fixture();
+    const request = await f.control()("queue-add", { text: "Keep waiting" });
+    expect(request).toMatchObject({ accepted: true });
+    const permit = await f.prepare();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    f.send.mockImplementationOnce(async (_request, beforeDispatch) => {
+      entered.resolve();
+      await release.promise;
+      beforeDispatch();
+      throw new Error("retired permit reached native dispatch");
+    });
+    const dispatched = f.queue.schedule(permit);
+    await entered.promise;
+    try {
+      const policy = new ProviderPolicy(f.directory, {});
+      policy.change("devin", false, (db) =>
+        parkProviderWork(db, "devin", () => ({
+          agent: "devin",
+          title: null,
+          workspace_id: "workspace",
+        })),
+      );
+      f.queue.withdrawProviderPermits("devin");
+      policy.change("devin", true, () => {});
+    } finally {
+      release.resolve();
+    }
+    expect(await dispatched).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "schedule-permit-unavailable",
+    });
+    expect(f.queue.list(f.sessionId)).toMatchObject({
+      paused: true,
+      reason: "user-paused",
+      data: [
+        { id: permit.itemId, requestId: permit.requestId, text: "Keep waiting", status: "pending" },
+      ],
+    });
+    expect(f.requests).toEqual([]);
+    await f.control()("queue-resume");
+    expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
+    expect(f.requests).toHaveLength(1);
   });
 
   it("filters 100 settled queues before projecting any sessions", async () => {

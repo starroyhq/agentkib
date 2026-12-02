@@ -1015,6 +1015,7 @@ export class OrchestrationService {
     )
       return;
     const now = Date.now();
+    // Compatibility: Use receipt time when a bridge completion has no native timestamp.
     const endedAt =
       occurredAt !== undefined && occurredAt > 0 && occurredAt <= now ? occurredAt : now;
     const history =

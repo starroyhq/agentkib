@@ -1,6 +1,6 @@
 import type { ProjectAgentReviewSummary, ProjectAgentState } from "@agentkib/web-client";
 import type { ProjectAgentCopy } from "../../project-agent-copy";
-import { useSessionPlatform } from "../../session-platform";
+import { useSessionPlatform, type SessionPlatform } from "../../session-platform";
 import { OperationRow } from "./operation-layout";
 
 type Participant = { name: string; sessionId?: string; active: boolean };
@@ -44,17 +44,31 @@ export function projectReviewLoops({ reviews, workers }: ProjectAgentState) {
   return { loops, workerBadges };
 }
 
-const reviewTone = {
-  reviewing: "border-primary/25 bg-primary/10 text-primary-text",
-  fixing: "border-primary/25 bg-primary/10 text-primary-text",
-  "waiting-limit": "border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-300",
-  paused: "border-border/70 bg-muted/50 text-muted-foreground",
+const progressTone = {
+  desktop: {
+    badge: "border-primary/25 bg-primary/10 text-primary-text",
+    dot: "bg-primary",
+    ring: "border-primary",
+  },
+  web: {
+    badge: "border-accent-foreground/25 bg-accent text-accent-foreground",
+    dot: "bg-accent-foreground",
+    ring: "border-accent-foreground",
+  },
 };
 
+function reviewTone(status: Review["status"], platform: SessionPlatform["kind"]) {
+  if (status === "paused") return "border-border/70 bg-muted/50 text-muted-foreground";
+  if (status === "waiting-limit")
+    return "border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-300";
+  return progressTone[platform].badge;
+}
+
 export function WorkerReviewBadge({ badge, copy }: { badge: WorkerBadge; copy: ProjectAgentCopy }) {
+  const { kind } = useSessionPlatform();
   return (
     <span
-      className={`inline-flex rounded-md border px-1.5 py-0.5 text-[11px] leading-4 ${reviewTone[badge === "participating" ? "paused" : badge]}`}
+      className={`inline-flex rounded-md border px-1.5 py-0.5 text-[11px] leading-4 ${reviewTone(badge === "participating" ? "paused" : badge, kind)}`}
     >
       {badge === "participating" ? copy.reviewParticipantBadge : copy.reviewStatus[badge]}
     </span>
@@ -75,7 +89,7 @@ function ReviewParticipant({
   const dot = active && (
     <span
       aria-hidden="true"
-      className={`size-1.5 shrink-0 rounded-full ${status === "waiting-limit" ? "bg-amber-500" : "bg-primary"}`}
+      className={`size-1.5 shrink-0 rounded-full ${status === "waiting-limit" ? "bg-amber-500" : progressTone[kind].dot}`}
     />
   );
   if (!sessionId)
@@ -89,7 +103,7 @@ function ReviewParticipant({
     <button
       type="button"
       onClick={() => void choose(sessionId)}
-      className={`inline-flex h-6 min-w-0 items-center gap-1 rounded-md border px-2 hover:brightness-95 focus-visible:outline-2 focus-visible:outline-ring dark:hover:brightness-125 ${kind === "web" ? "pointer-coarse:min-h-9" : ""} ${reviewTone[active ? status : "paused"]}`}
+      className={`inline-flex h-6 min-w-0 items-center gap-1 rounded-md border px-2 hover:brightness-95 focus-visible:outline-2 focus-visible:outline-ring dark:hover:brightness-125 ${kind === "web" ? "pointer-coarse:min-h-9" : ""} ${reviewTone(active ? status : "paused", kind)}`}
     >
       {dot}
       <span className="truncate">{name}</span>
@@ -106,6 +120,7 @@ export function ProjectAgentReviewLoops({
   copy: ProjectAgentCopy;
   choose(sessionId: string): void | Promise<void>;
 }) {
+  const { kind } = useSessionPlatform();
   if (!loops.length) return null;
   return (
     <OperationRow className="block min-h-0" role="region" aria-label={copy.reviewsTitle}>
@@ -129,7 +144,7 @@ export function ProjectAgentReviewLoops({
                     ? "bg-amber-500"
                     : status === "paused"
                       ? "bg-muted-foreground"
-                      : "border border-primary border-t-transparent motion-safe:animate-spin"
+                      : `border border-t-transparent motion-safe:animate-spin ${progressTone[kind].ring}`
                 }`}
               />
               <span title={subject} className="flex-1 truncate text-sm font-medium">
@@ -141,7 +156,7 @@ export function ProjectAgentReviewLoops({
                 </span>
               )}
               <span
-                className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[11px] leading-4 ${reviewTone[status]}`}
+                className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[11px] leading-4 ${reviewTone(status, kind)}`}
               >
                 {status === "paused" ? copy.pausedBadge : copy.reviewStatus[status]}
               </span>

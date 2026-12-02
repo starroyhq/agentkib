@@ -12,7 +12,11 @@ import {
   type SessionSettings,
 } from "@agentkib/web-client";
 import { composerGoalCopy, composerModelCopy, newSessionCopy } from "@agentkib/session-ui";
-import { SessionComposerControls, type ComposerControlsHandle } from "@agentkib/session-ui";
+import {
+  flushComposerModelDrafts,
+  SessionComposerControls,
+  type ComposerControlsHandle,
+} from "@agentkib/session-ui";
 import { useSession } from "../conversation/web-session-context";
 import { SessionComposer } from "@/features/conversation/web-session-composer";
 import { sessionAgentCopy } from "@agentkib/session-ui";
@@ -45,10 +49,10 @@ function settings(id = "session"): SessionSettings {
     },
   };
 }
-function deferred() {
-  let resolve!: (value: SessionSettings) => void;
+function deferred<T = SessionSettings>() {
+  let resolve!: (value: T) => void;
   let reject!: (error: Error) => void;
-  const promise = new Promise<SessionSettings>((yes, no) => {
+  const promise = new Promise<T>((yes, no) => {
     resolve = yes;
     reject = no;
   });
@@ -93,6 +97,435 @@ async function openModelList(model = "Claude session", refresh = false) {
     fireEvent.click(within(dialog).getByRole("button", { name: `Select model: ${model}` }));
   return screen.findByRole("button", { name: model });
 }
+
+it("shows the latest model immediately and flushes just the final choice before sending", async () => {
+  state.controlReady = true;
+  state.access = {
+    ...state.access!,
+    status: "approved",
+    device: { ...state.access!.device!, advancedControl: true },
+  };
+  state.current = { ...state.current!, availability: "readable" };
+  state.live = {
+    ...state.live!,
+    executionMode: "claude-managed",
+    executionLocation: "agentkib",
+    runtimeBootId: "backend",
+  };
+  const values = settings();
+  values.options.models.push(
+    { id: "second", name: "Second model", efforts: ["high"], serviceTierIds: [] },
+    { id: "third", name: "Third model", efforts: ["medium"], serviceTierIds: [] },
+  );
+  vi.mocked(state.client.sessionSettings).mockResolvedValue(values);
+  vi.mocked(state.client.prepareSessionSettings).mockResolvedValue(values);
+  const controlsRef = createRef<ComposerControlsHandle>();
+  type Result = Awaited<ReturnType<typeof state.runSessionAction>>;
+  const delayed = deferred<Result>();
+  vi.mocked(state.runSessionAction).mockReturnValueOnce(delayed.promise);
+  render(<SessionComposerControls session={state} {...props} controlsRef={controlsRef} />);
+  await openModelList();
+  fireEvent.click(screen.getByRole("button", { name: "Second model" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("button", { name: "Select model: Second model" })).toBeEnabled();
+  fireEvent.click(dialog.getByRole("button", { name: "Select model: Second model" }));
+  fireEvent.click(dialog.getByRole("button", { name: "Third model" }));
+  expect(dialog.getByRole("button", { name: "Select model: Third model" })).toBeEnabled();
+  expect(state.runSessionAction).not.toHaveBeenCalled();
+
+  const reads = vi.mocked(state.client.sessionSettings).mock.calls.length;
+  const flushed = controlsRef.current!.flushModelDraft!();
+  expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", {
+    model: "third",
+    effort: "medium",
+  });
+  await act(async () => {
+    delayed.resolve({
+      accepted: true,
+      appliesTo: "next-turn",
+      revision: 2,
+      settings: { model: "third", effort: "medium" },
+    } as Result);
+    expect(await flushed).toBe(true);
+  });
+  expect(state.client.sessionSettings).toHaveBeenCalledTimes(reads);
+  expect(dialog.getByRole("button", { name: "Select model: Third model" })).toBeEnabled();
+});
+
+it("keeps newer model selections visible while an older change is acknowledged", async () => {
+  state.controlReady = true;
+  state.access = {
+    ...state.access!,
+    status: "approved",
+    device: { ...state.access!.device!, advancedControl: true },
+  };
+  state.current = { ...state.current!, availability: "readable" };
+  state.live = {
+    ...state.live!,
+    executionMode: "claude-managed",
+    executionLocation: "agentkib",
+    runtimeBootId: "backend",
+  };
+  const values = settings();
+  values.options.models.push(
+    { id: "second", name: "Second model", efforts: ["low"], serviceTierIds: [] },
+    { id: "third", name: "Third model", efforts: ["low"], serviceTierIds: [] },
+  );
+  vi.mocked(state.client.sessionSettings).mockResolvedValue(values);
+  vi.mocked(state.client.prepareSessionSettings).mockResolvedValue(values);
+  type Result = Awaited<ReturnType<typeof state.runSessionAction>>;
+  const older = deferred<Result>();
+  const newer = deferred<Result>();
+  vi.mocked(state.runSessionAction)
+    .mockReturnValueOnce(older.promise)
+    .mockReturnValueOnce(newer.promise);
+  const controlsRef = createRef<ComposerControlsHandle>();
+  render(<SessionComposerControls session={state} {...props} controlsRef={controlsRef} />);
+  await openModelList();
+  fireEvent.click(screen.getByRole("button", { name: "Second model" }));
+  const settled = controlsRef.current!.flushModelDraft!();
+  const dialog = within(screen.getByRole("dialog"));
+  fireEvent.click(dialog.getByRole("button", { name: "Select model: Second model" }));
+  fireEvent.click(dialog.getByRole("button", { name: "Third model" }));
+  await act(async () => {
+    older.resolve({
+      accepted: true,
+      appliesTo: "next-turn",
+      revision: 2,
+      settings: { model: "second", effort: "low" },
+    } as Result);
+  });
+  expect(dialog.getByRole("button", { name: "Select model: Third model" })).toBeEnabled();
+  expect(state.runSessionAction).toHaveBeenNthCalledWith(2, "settings", { model: "third" });
+  await act(async () => {
+    newer.resolve({
+      accepted: true,
+      appliesTo: "next-turn",
+      revision: 3,
+      settings: { model: "third", effort: "low" },
+    } as Result);
+    expect(await settled).toBe(true);
+  });
+  expect(dialog.getByRole("button", { name: "Select model: Third model" })).toBeEnabled();
+});
+
+it.each(["selection", "unmount", "in-flight", "shutdown"] as const)(
+  "saves the original session's last choice on %s",
+  async (leave) => {
+    state.controlReady = true;
+    state.access = {
+      ...state.access!,
+      status: "approved",
+      device: { ...state.access!.device!, advancedControl: true },
+    };
+    state.current = { ...state.current!, availability: "readable" };
+    state.live = { ...state.live!, executionMode: "claude-managed", executionLocation: "agentkib" };
+    const values = settings();
+    values.options.models.push(
+      { id: "second", name: "Second model", efforts: ["low"], serviceTierIds: [] },
+      { id: "third", name: "Third model", efforts: ["low"], serviceTierIds: [] },
+    );
+    vi.mocked(state.client.sessionSettings).mockResolvedValue(values);
+    vi.mocked(state.client.prepareSessionSettings).mockResolvedValue(values);
+    type Result = Awaited<ReturnType<typeof state.runSessionAction>>;
+    const older = deferred<Result>();
+    const original = vi.fn().mockResolvedValue({ accepted: true });
+    const next = vi.fn();
+    const controlsRef = createRef<ComposerControlsHandle>();
+    const view = render(
+      <SessionComposerControls
+        session={{ ...state, runSessionAction: original }}
+        {...props}
+        controlsRef={controlsRef}
+      />,
+    );
+    await openModelList();
+    if (leave === "in-flight") original.mockReturnValueOnce(older.promise);
+    fireEvent.click(screen.getByRole("button", { name: "Second model" }));
+    if (leave === "in-flight") {
+      void controlsRef.current!.flushModelDraft!();
+      const dialog = within(screen.getByRole("dialog"));
+      fireEvent.click(dialog.getByRole("button", { name: "Select model: Second model" }));
+      fireEvent.click(dialog.getByRole("button", { name: "Third model" }));
+    }
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      if (leave === "shutdown") await flushComposerModelDrafts();
+      else if (leave === "unmount") view.unmount();
+      else
+        view.rerender(
+          <SessionComposerControls
+            session={{
+              ...state,
+              selected: "different",
+              runSessionAction: next,
+            }}
+            {...props}
+            controlsRef={controlsRef}
+          />,
+        );
+    });
+    expect(next).not.toHaveBeenCalled();
+    if (leave === "in-flight") {
+      expect(original).toHaveBeenCalledTimes(1);
+      await act(async () =>
+        older.resolve({
+          accepted: true,
+          appliesTo: "next-turn",
+          revision: 2,
+          settings: { model: "second" },
+        } as Result),
+      );
+      expect(original.mock.calls).toEqual([
+        ["settings", { model: "second" }],
+        ["settings", { model: "third" }],
+      ]);
+    } else {
+      expect(original.mock.calls).toEqual([["settings", { model: "second" }]]);
+    }
+  },
+);
+
+it.each(["unknown", "legacy", "revisioned", "retry", "retry refused", "switched"] as const)(
+  "sends the original click-time draft after model settings (%s)",
+  async (scenario) => {
+    state.controlReady = true;
+    state.canSend = true;
+    state.access = {
+      ...state.access!,
+      status: "approved",
+      experimentalEnabled: true,
+      device: { ...state.access!.device!, send: true, advancedControl: true },
+    };
+    state.current = { ...state.current!, availability: "readable" };
+    state.live = {
+      ...state.live!,
+      executionMode: "claude-managed",
+      executionLocation: "agentkib",
+      sendEnabled: true,
+      approvals: [],
+    };
+    state.capabilities = {
+      ...state.capabilities!,
+      features: { ...state.capabilities!.features, send: { available: true } },
+    };
+    state.t = { message: "Message", send: "Send", stop: "Stop" } as typeof state.t;
+    state.message = "Draft when Send was pressed";
+    state.setMessage = vi.fn();
+    state.registerSendDraft = vi.fn(() => () => {});
+    const values = settings();
+    values.options.models.push({
+      id: "final",
+      name: "Final model",
+      efforts: ["low"],
+      serviceTierIds: [],
+    });
+    vi.mocked(state.client.sessionSettings).mockResolvedValue(values);
+    vi.mocked(state.client.prepareSessionSettings).mockResolvedValue(values);
+    const response = deferred<unknown>();
+    const retry = deferred<unknown>();
+    const write = vi.fn().mockReturnValueOnce(response.promise).mockReturnValueOnce(retry.promise);
+    state.writeModelSettings = write;
+    vi.mocked(state.control).mockResolvedValue(true);
+    const keep = vi.fn();
+    Object.assign(state, { keepRefusedSend: keep });
+    const view = render(<SessionComposer />);
+    await openModelList();
+    fireEvent.click(screen.getByRole("button", { name: "Final model" }));
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    const send = screen.getByRole("button", { name: "Send" });
+    fireEvent.click(send);
+    expect(write).toHaveBeenCalledOnce();
+    expect(send).toHaveAttribute("aria-busy", "true");
+    expect(state.control).not.toHaveBeenCalled();
+
+    if (scenario === "switched") {
+      state.selected = "next";
+      state.message = "Other conversation";
+      view.rerender(<SessionComposer />);
+      await act(async () =>
+        response.resolve({
+          accepted: true,
+          appliesTo: "next-turn",
+          revision: 2,
+          settings: { model: "final" },
+        }),
+      );
+      expect(state.control).not.toHaveBeenCalled();
+      expect(keep).toHaveBeenCalledWith(
+        "session",
+        expect.objectContaining({ text: "Draft when Send was pressed" }),
+        [],
+        expect.any(Object),
+      );
+      return;
+    }
+    const editor = screen.getByRole("textbox", { name: "Message" });
+    expect(editor).toBeEnabled();
+    fireEvent.change(editor, { target: { value: "New draft while waiting" } });
+    state.message = "New draft while waiting";
+    view.rerender(<SessionComposer />);
+    expect(editor).toHaveValue("New draft while waiting");
+
+    if (scenario === "retry" || scenario === "retry refused") {
+      await act(async () =>
+        response.reject(new ApiError(409, "session-state-unavailable", "not-dispatched")),
+      );
+      expect(write).toHaveBeenCalledTimes(2);
+      expect(state.control).not.toHaveBeenCalled();
+      if (scenario === "retry refused") {
+        await act(async () =>
+          retry.reject(new ApiError(409, "unsupported-model", "not-dispatched")),
+        );
+        expect(screen.getByText("Model unavailable")).toBeVisible();
+        expect(state.control).toHaveBeenCalledExactlyOnceWith(
+          "send",
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          expect.objectContaining({
+            draft: expect.objectContaining({
+              message: "Draft when Send was pressed",
+              preserveText: true,
+              settingsRefused: true,
+            }),
+          }),
+        );
+        expect(write).toHaveBeenCalledTimes(2);
+        expect(editor).toHaveValue("New draft while waiting");
+        expect(send).not.toHaveAttribute("aria-busy");
+        return;
+      }
+      await act(async () =>
+        retry.resolve({
+          accepted: true,
+          appliesTo: "next-turn",
+          revision: 2,
+          settings: { model: "final" },
+        }),
+      );
+    } else {
+      const reads = vi.mocked(state.client.sessionSettings).mock.calls.length;
+      await act(async () =>
+        response.resolve(
+          scenario === "unknown"
+            ? undefined
+            : scenario === "legacy"
+              ? { accepted: true }
+              : {
+                  accepted: true,
+                  appliesTo: "next-turn",
+                  revision: 2,
+                  settings: { model: "final" },
+                },
+        ),
+      );
+      if (scenario === "legacy")
+        expect(state.client.sessionSettings).toHaveBeenCalledTimes(reads + 1);
+      expect(write).toHaveBeenCalledOnce();
+    }
+    expect(state.control).toHaveBeenCalledExactlyOnceWith(
+      "send",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      expect.objectContaining({
+        draft: expect.objectContaining({
+          message: "Draft when Send was pressed",
+          preserveText: true,
+        }),
+      }),
+    );
+    expect(editor).toHaveValue("New draft while waiting");
+    expect(send).not.toHaveAttribute("aria-busy");
+  },
+);
+
+it.each(["accepted", "not-dispatched"] as const)(
+  "settles an unknown model write by its original receipt (%s)",
+  async (status) => {
+    state.controlReady = true;
+    state.access = {
+      ...state.access!,
+      status: "approved",
+      device: { ...state.access!.device!, advancedControl: true },
+    };
+    state.current = { ...state.current!, availability: "readable" };
+    state.live = { ...state.live!, executionMode: "claude-managed", executionLocation: "agentkib" };
+    const values = settings();
+    values.options.models.push({
+      id: "final",
+      name: "Final model",
+      efforts: ["low"],
+      serviceTierIds: [],
+    });
+    vi.mocked(state.client.sessionSettings).mockResolvedValue(values);
+    vi.mocked(state.client.prepareSessionSettings).mockResolvedValue(values);
+    const write = vi
+      .fn<NonNullable<typeof state.writeModelSettings>>()
+      .mockResolvedValue(undefined);
+    state.writeModelSettings = write;
+    const controls = createRef<ComposerControlsHandle>();
+    render(<SessionComposerControls {...props} controlsRef={controls} session={state} />);
+    await openModelList();
+    fireEvent.click(screen.getByRole("button", { name: "Final model" }));
+    await act(async () => {
+      expect(await controls.current?.flushModelDraft?.()).toBe(true);
+    });
+    expect(write).toHaveBeenCalledOnce();
+    expect(controls.current?.flushModelDraft?.()).toBeUndefined();
+    await act(async () => write.mock.calls[0]?.[1]?.settled?.({ status }));
+    expect(write).toHaveBeenCalledOnce();
+    if (status === "not-dispatched") {
+      expect(screen.getByRole("alert")).toBeVisible();
+      write.mockResolvedValueOnce({ accepted: true });
+      await act(async () => {
+        expect(await controls.current?.flushModelDraft?.()).toBe(true);
+      });
+      expect(write).toHaveBeenCalledTimes(2);
+    } else {
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    }
+  },
+);
+
+it("keeps a refused closing write with its own session", async () => {
+  state.controlReady = true;
+  state.access = {
+    ...state.access!,
+    status: "approved",
+    device: { ...state.access!.device!, advancedControl: true },
+  };
+  state.current = { ...state.current!, availability: "readable" };
+  state.live = { ...state.live!, executionMode: "claude-managed", executionLocation: "agentkib" };
+  const values = settings();
+  values.options.models.push({
+    id: "refused",
+    name: "Refused model",
+    efforts: ["low"],
+    serviceTierIds: [],
+  });
+  vi.mocked(state.client.sessionSettings).mockResolvedValue(values);
+  vi.mocked(state.client.prepareSessionSettings).mockResolvedValue(values);
+  const write = vi.fn(async () => {
+    throw new ApiError(409, "unsupported-model", "not-dispatched");
+  });
+  const original = { ...state, runSessionAction: write };
+  const view = render(<SessionComposerControls session={original} {...props} />);
+  await openModelList();
+  fireEvent.click(screen.getByRole("button", { name: "Refused model" }));
+  await act(async () =>
+    view.rerender(
+      <SessionComposerControls session={{ ...state, selected: "different" }} {...props} />,
+    ),
+  );
+  expect(screen.queryByText("Model unavailable")).not.toBeInTheDocument();
+  expect(write).toHaveBeenCalledOnce();
+  view.rerender(<SessionComposerControls session={original} {...props} />);
+  expect(await screen.findByText("Model unavailable")).toBeVisible();
+});
 
 describe("Claude settings preparation", () => {
   it("keeps an imported goal draft local and disables saving if the advertised feature disappears", async () => {

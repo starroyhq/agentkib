@@ -464,6 +464,10 @@ export class ClaudeManagedReadOwner {
     readonly continuation: ClaudeContinuationOptions = {},
   ) {
     this.#hostState = new ClaudeHostStateStore(dataDir, bootId, {
+      turnMayHitLimit: (id) => {
+        const status = this.#runners.get(id)?.status;
+        return status !== undefined && status !== "idle";
+      },
       quitContinuationPending: continuation.quitContinuationPending,
       userDelegationPaused: continuation.userDelegationPaused,
       scheduleChanged: (id) => publishers?.publish(id, "invalidate", { domains: ["queue"] }),

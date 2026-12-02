@@ -68,6 +68,7 @@ import {
   verifyProjectAgentAssignment,
   type ManageProjectAgentInput,
   type ProjectAgentAssignWorkersResult,
+  type ProjectAgentDateObserver,
   type ProjectAgentStatus,
   type SessionOrchestration,
 } from "./project-agent";
@@ -1168,7 +1169,12 @@ export class WebClient {
     }
     return headers;
   }
-  async request<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  async request<T>(
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+    onDate?: (date: string | null) => void,
+  ): Promise<T> {
     const operation = path.split("?")[0];
     if (
       body !== undefined &&
@@ -1230,6 +1236,7 @@ export class WebClient {
             : undefined,
       });
     }
+    onDate?.(response.headers.get("Date"));
     return response.status === 204 ? (undefined as T) : (response.json() as Promise<T>);
   }
   async access(signal?: AbortSignal, options?: AccessOptions) {
@@ -1409,11 +1416,12 @@ export class WebClient {
     return this.request<SessionSettings>(REMOTE_REQUEST_PATH.managedSettingsPrepare, body, signal);
   }
   /** Whether the session can coordinate workers, and any current Project Agent state. */
-  projectAgent(sessionId: string, signal?: AbortSignal) {
+  projectAgent(sessionId: string, signal?: AbortSignal, onDate?: ProjectAgentDateObserver) {
     return this.request<ProjectAgentStatus>(
       `${REMOTE_REQUEST_PATH.managedProjectAgent}?${new URLSearchParams({ sessionId })}`,
       undefined,
       signal,
+      onDate,
     );
   }
   projectAgentAssignmentOptions(sessionId: string, signal?: AbortSignal) {

@@ -1,7 +1,8 @@
 import type { ProjectAgentNotice } from "@agentkib/web-client";
 import { ChevronDown, Megaphone } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import type { ProjectAgentCopy } from "../../project-agent-copy";
+import { useSessionPlatform } from "../../session-platform";
 import { OperationRow } from "./operation-layout";
 
 function noticeTimeLeft(copy: ProjectAgentCopy, remainingMs: number) {
@@ -65,37 +66,54 @@ function NoticeText({ text }: { text: string }) {
   );
 }
 
+export type ProjectAgentNoticeClock = { hostTime: number; receivedAt: number };
+
+function noticeNow(clock: ProjectAgentNoticeClock | undefined, desktop: boolean) {
+  if (clock) return clock.hostTime + (performance.now() - clock.receivedAt);
+  return desktop ? Date.now() : undefined;
+}
+
 export function ProjectAgentNoticeRow({
   notice,
   copy,
+  clock,
 }: {
   notice: ProjectAgentNotice;
   copy: ProjectAgentCopy;
+  clock?: ProjectAgentNoticeClock;
 }) {
-  const [updatedAt, setUpdatedAt] = useState(Date.now);
-  const remaining = notice.expiresAt - Math.max(updatedAt, Date.now());
+  const desktop = useSessionPlatform().kind === "desktop";
+  const [, refresh] = useReducer((tick: number) => tick + 1, 0);
+  const now = noticeNow(clock, desktop);
+  const remaining = now === undefined ? undefined : notice.expiresAt - now;
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const tick = () => {
-      const now = Date.now();
-      setUpdatedAt(now);
+    const schedule = () => {
+      const now = noticeNow(clock, desktop);
+      if (now === undefined) return;
       const delay = Math.min(30_000, notice.expiresAt - now);
-      if (delay > 0) timer = setTimeout(tick, delay);
+      if (delay > 0)
+        timer = setTimeout(() => {
+          refresh();
+          schedule();
+        }, delay);
     };
-    tick();
+    schedule();
     return () => clearTimeout(timer);
-  }, [notice.expiresAt]);
+  }, [notice.expiresAt, clock, desktop]);
 
-  if (remaining <= 0) return null;
+  if (remaining !== undefined && remaining <= 0) return null;
   return (
     <OperationRow className="items-start gap-2.5 bg-muted/35">
       <Megaphone aria-hidden="true" className="mt-0.5 size-[15px] shrink-0 text-muted-foreground" />
       <div className="grid min-w-0 flex-1 gap-1">
         <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
           <h4 className="text-xs font-medium">{copy.noticeTitle}</h4>
-          <span className="text-[11.5px] text-muted-foreground tabular-nums">
-            {noticeTimeLeft(copy, remaining)}
-          </span>
+          {remaining !== undefined && (
+            <span className="text-[11.5px] text-muted-foreground tabular-nums">
+              {noticeTimeLeft(copy, remaining)}
+            </span>
+          )}
         </div>
         <NoticeText key={notice.text} text={notice.text} />
       </div>

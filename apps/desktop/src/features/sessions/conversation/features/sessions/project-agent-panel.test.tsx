@@ -4,9 +4,15 @@ import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import {
   ProjectAgentPanel,
   SessionPlatformProvider,
+  type ProjectAgentPanelClient,
   type SessionPlatform,
 } from "@agentkib/session-ui";
-import { ApiError, type Access, type ProjectAgentReviewSummary } from "@agentkib/web-client";
+import {
+  ApiError,
+  WebClient,
+  type Access,
+  type ProjectAgentReviewSummary,
+} from "@agentkib/web-client";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { cn } from "cn";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -39,7 +45,13 @@ function DesktopPanel({ locale = "en-US" }: { locale?: string }) {
   );
 }
 
-function WebPanel({ device }: { device: DeviceGrants }) {
+function WebPanel({
+  device,
+  panelClient = client,
+}: {
+  device: DeviceGrants;
+  panelClient?: ProjectAgentPanelClient;
+}) {
   return (
     <SessionPlatformProvider platform={{ kind: "web", components } as SessionPlatform}>
       <ProjectAgentPanel
@@ -47,7 +59,7 @@ function WebPanel({ device }: { device: DeviceGrants }) {
         selected="lead-1"
         choose={choose}
         formatCatalogTime={() => "3 min ago"}
-        client={client}
+        client={panelClient}
         device={{ id: "test", name: "Test", send: false, approve: false, ...device }}
       />
     </SessionPlatformProvider>
@@ -209,6 +221,44 @@ it("omits optional sections for an older host, and hides the read-only notice at
     cleanup();
     vi.useRealTimers();
   }
+});
+
+it.each([-300_000, 300_000])(
+  "uses the host clock when the paired browser is skewed by %d ms",
+  async (offset) => {
+    vi.useFakeTimers();
+    try {
+      const hostStart = Date.parse("2026-12-02T08:00:00Z");
+      vi.setSystemTime(hostStart + offset);
+      const panelClient = new WebClient(async () =>
+        Response.json(
+          agent({
+            notice: { text: "Host announcement.", expiresAt: hostStart + 90_000 },
+          }),
+          { headers: { Date: new Date(hostStart + performance.now()).toUTCString() } },
+        ),
+      );
+      render(<WebPanel device={full} panelClient={panelClient} />);
+      await act(async () => {});
+      expect(screen.getByText("1m left")).toBeVisible();
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(screen.getByText("Ending soon")).toBeVisible();
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(screen.queryByText("Current notice")).not.toBeInTheDocument();
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("keeps the host notice visible without a countdown when the response has no Date", async () => {
+  const panelClient = new WebClient(async () =>
+    Response.json(agent({ notice: { text: "Host announcement.", expiresAt: 1 } })),
+  );
+  render(<WebPanel device={full} panelClient={panelClient} />);
+  expect(await screen.findByText("Host announcement.")).toBeVisible();
+  expect(screen.getByText("Current notice").parentElement).toHaveTextContent(/^Current notice$/);
 });
 
 it.each([

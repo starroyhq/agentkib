@@ -1,6 +1,7 @@
 import {
   REMOTE_WORKER_ROLE_CONTRACT,
   type Access,
+  type ProjectAgentDateObserver,
   type ProjectAgentLeadEligibility,
   type ProjectAgentState as ProjectAgent,
   type WebClient,
@@ -25,7 +26,7 @@ import {
 } from "../../project-agent-reasons";
 import { useSessionPlatform } from "../../session-platform";
 import { OperationCopy, OperationGroup, OperationRow, TOUCH_TARGET } from "./operation-layout";
-import { ProjectAgentNoticeRow } from "./project-agent-notice";
+import { ProjectAgentNoticeRow, type ProjectAgentNoticeClock } from "./project-agent-notice";
 import {
   ProjectAgentReviewLoops,
   projectReviewLoops,
@@ -36,7 +37,11 @@ import { WorkerRoleEditor } from "./worker-role-editor";
 type ProjectAgentCommand = Parameters<WebClient["manageProjectAgent"]>[0];
 
 export type ProjectAgentPanelClient = {
-  projectAgent(sessionId: string): Promise<unknown>;
+  projectAgent(
+    sessionId: string,
+    signal?: AbortSignal,
+    onDate?: ProjectAgentDateObserver,
+  ): Promise<unknown>;
   manageProjectAgent(command: ProjectAgentCommand): Promise<unknown>;
 };
 
@@ -305,6 +310,7 @@ export function ProjectAgentPanel({
     : `${TOUCH_TARGET} text-muted-foreground`;
   const text = projectAgentCopy(locale);
   const [agent, setAgent] = useState<ProjectAgent | null>();
+  const [noticeClock, setNoticeClock] = useState<ProjectAgentNoticeClock>();
   const [leadEligibility, setLeadEligibility] = useState<ProjectAgentLeadEligibility>();
   // Whether the host lets this session lead; older hosts do not say, and it is offered.
   const [capable, setCapable] = useState(true);
@@ -341,10 +347,27 @@ export function ProjectAgentPanel({
     }
   }, []);
 
-  const refreshStatus = useCallback(() => {
-    if (!selected) return;
-    void client.projectAgent(selected).then(applyStatus, () => undefined);
-  }, [selected, client, applyStatus]);
+  const refreshStatus = useCallback(
+    (isCurrent: () => boolean = () => true) => {
+      if (!selected) return;
+      let clock: ProjectAgentNoticeClock | undefined;
+      const read = desktop
+        ? client.projectAgent(selected)
+        : client.projectAgent(selected, undefined, (date) => {
+            const hostTime = Date.parse(date ?? "");
+            if (Number.isFinite(hostTime)) clock = { hostTime, receivedAt: performance.now() };
+          });
+      void read.then(
+        (value) => {
+          if (!isCurrent()) return;
+          if (clock) setNoticeClock(clock);
+          applyStatus(value);
+        },
+        () => undefined,
+      );
+    },
+    [selected, client, desktop, applyStatus],
+  );
 
   /** Resolves to whether the host did it; a refusal stays on screen with its reason. */
   const run = useCallback(
@@ -374,14 +397,7 @@ export function ProjectAgentPanel({
   useEffect(() => {
     if (!selected) return;
     let live = true;
-    const read = () =>
-      void client.projectAgent(selected).then(
-        (value) => {
-          if (!live) return;
-          applyStatus(value);
-        },
-        () => undefined,
-      );
+    const read = () => refreshStatus(() => live);
     read();
     // Workers change on their own; the panel is open only for a while.
     const timer = setInterval(read, 5_000);
@@ -389,7 +405,7 @@ export function ProjectAgentPanel({
       live = false;
       clearInterval(timer);
     };
-  }, [selected, client, applyStatus]);
+  }, [selected, refreshStatus]);
 
   // Desktop only mounts this panel for a user with local manage access.
   const full = device?.accessMode === "full";
@@ -655,7 +671,9 @@ export function ProjectAgentPanel({
           {!recovering && !agent.workers.length && <p>{text.none}</p>}
         </OperationCopy>
       </OperationRow>
-      {agent.notice && <ProjectAgentNoticeRow notice={agent.notice} copy={text} />}
+      {agent.notice && (
+        <ProjectAgentNoticeRow notice={agent.notice} copy={text} clock={noticeClock} />
+      )}
       <ProjectAgentReviewLoops loops={loops} copy={text} choose={choose} />
       {!mayTakeOver && (
         <StallThreshold

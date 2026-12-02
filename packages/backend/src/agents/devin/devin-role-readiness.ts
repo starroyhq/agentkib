@@ -1,6 +1,7 @@
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { canonicalize } from "../../paths";
 import type { SessionStore } from "../../session-store";
+import type { ProviderRolePurpose } from "../project-agent-role-adapters";
 import type { DevinManagedRunner } from "./devin-managed-runner";
 import { devinExecutable } from "./devin-executable";
 import { devinChildEnvironment, DevinRoleLogin } from "./devin-role-login";
@@ -24,6 +25,7 @@ export class DevinRoleReadiness {
   async refusal(
     { environment: inherited, launchRevision, store }: RoleHost,
     sessionId: string,
+    purpose: ProviderRolePurpose,
     runner?: Pick<DevinManagedRunner, "nativeId" | "writerPid" | "workspace">,
   ) {
     const { sessions } = store;
@@ -56,7 +58,10 @@ export class DevinRoleReadiness {
       launchRevision,
     );
     if (ready.reason) return ready.reason;
-    if (!(await this.trust.confirmed(workspace, ready.launch.binding.identity, environment)))
+    if (
+      purpose === "assign" &&
+      !(await this.trust.confirmed(workspace, ready.launch.binding.identity, environment))
+    )
       return codes.workerNotControllable;
     const current = sessions.get(sessionId);
     if (!current || current.archived || current.availability !== "readable")

@@ -161,14 +161,22 @@ export function useSessionHistoryRead({
     if (!coverage.historyRecoveryFailed) setNotice(undefined);
   }, []);
   const read = useCallback(
-    async (id: string, g: number, historyCacheEpoch: string | undefined, cursor?: string) => {
-      if (excludedIds.current.has(id)) return undefined;
+    async (
+      id: string,
+      g: number,
+      historyCacheEpoch: string | undefined,
+      cursor?: string,
+      signal?: AbortSignal,
+    ) => {
+      if (signal?.aborted || excludedIds.current.has(id)) return undefined;
       const attempt = beginHistoryRead(nativeCoverage.current);
       const sourceAtDispatch = nativeCoverage.current.historyPagination?.blockSourceScope;
       try {
-        return { type: "page" as const, page: await client.events(id, cursor), attempt };
+        const page = await (signal ? client.events(id, cursor, signal) : client.events(id, cursor));
+        return { type: "page" as const, page, attempt };
       } catch (error) {
         if (
+          !signal?.aborted &&
           g === generation.current &&
           selection.current === id &&
           historyCacheEpoch === nativeCoverage.current.historyCacheEpoch &&

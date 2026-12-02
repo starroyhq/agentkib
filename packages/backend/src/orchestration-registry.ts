@@ -33,6 +33,7 @@ import {
 import { readUnreportedStartedTasks } from "./orchestration-worker-task-recovery";
 import { preferNativeReceiptPairs } from "./orchestration/native-report-pairing";
 import type { LaneEndedTurn } from "./orchestration-service";
+import type { WorkerNotice } from "./orchestration/worker-notice";
 import {
   compactHeldReports,
   reportRetryDelay,
@@ -175,6 +176,7 @@ export type Lead = {
   /** A person's next message resumes the pause created by Stop. */
   resumeOnMessage?: true;
   scope: LeadScope;
+  notice?: WorkerNotice;
   autoTurns: number;
   lanes: Lane[];
   records: LeadRecord[];
@@ -195,7 +197,14 @@ export type Lead = {
 
 type NewLead = Omit<
   Lead,
-  "version" | "bootId" | "revision" | "records" | "lanes" | "autoTurns" | "pendingReports"
+  | "version"
+  | "bootId"
+  | "revision"
+  | "records"
+  | "lanes"
+  | "notice"
+  | "autoTurns"
+  | "pendingReports"
 >;
 
 const TABLE =

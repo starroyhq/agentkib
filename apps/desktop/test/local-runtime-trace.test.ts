@@ -81,6 +81,30 @@ it.each(["schedule-list", "schedule-prepare", "schedule-dispatch", "schedule-rec
   },
 );
 
+it("exports only fixed review observations and counts", async () => {
+  const { files, trace } = await fixture();
+  trace.record({
+    kind: "worker-review",
+    observation: "duplicate",
+    count: 1,
+    exchange: "private-exchange",
+    subject: "private-subject",
+    text: "private-reply",
+  } as LocalRuntimeTraceEvent);
+  trace.record({
+    kind: "worker-review",
+    observation: "private-observation",
+    count: 1,
+  } as unknown as LocalRuntimeTraceEvent);
+  trace.record({ kind: "worker-review", observation: "late", count: -1 });
+  await trace.close();
+  const output = await readFile(files[0]!, "utf8");
+  expect(output).not.toContain("private-");
+  expect(rows(output)).toEqual([
+    { v: 1, at: expect.any(Number), kind: "worker-review", observation: "duplicate", count: 1 },
+  ]);
+});
+
 it("does not read the clock for catalog observation when diagnostics are inactive", () => {
   const now = vi.spyOn(performance, "now");
   try {

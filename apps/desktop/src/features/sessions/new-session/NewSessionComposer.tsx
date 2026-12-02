@@ -1,3 +1,5 @@
+import { sessionProviderPolicyDisabled } from "@agentkib/session-ui";
+import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provider-policy";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Popover } from "@base-ui/react/popover";
 import {
@@ -104,11 +106,13 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
   const copy = newSessionCopy(locale);
   const [target] = useState(() => ({ ...readNewSessionTarget(), ...props.initial }));
   const [selectedAgent, setSelectedAgent] = useState<ManagedAgent>();
-  const preferredAgent = target.agent ?? DEFAULT_NEW_SESSION_AGENT;
-  const installedAlternative = notInstalled?.has(preferredAgent)
-    ? NEW_SESSION_AGENTS.find((item) => !notInstalled.has(item))
-    : undefined;
-  const agent = selectedAgent ?? installedAlternative ?? preferredAgent;
+  const disabled = useDisabledLocalSessionProviders();
+  const preferredAgent = selectedAgent ?? target.agent ?? DEFAULT_NEW_SESSION_AGENT;
+  const enabledAgents = NEW_SESSION_AGENTS.filter((item) => !disabled.has(item));
+  const agent =
+    [preferredAgent, ...enabledAgents].find(
+      (item) => !disabled.has(item) && !notInstalled?.has(item),
+    ) ?? preferredAgent;
   const agentNotInstalled = notInstalled?.has(agent) === true;
   const missingAgentReason = NEW_SESSION_AGENTS.every((item) => notInstalled?.has(item))
     ? copy.noInstalledAgent
@@ -453,25 +457,27 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
             <ChevronDown className="size-3.5 shrink-0" aria-hidden />
           </DropdownMenuTrigger>
           <DropdownMenuContent side={side} className="w-60">
-            {NEW_SESSION_AGENTS.map((item) => (
-              <DropdownMenuItem
-                key={item}
-                disabled={notInstalled?.has(item) || !!session.disabledSessionProviders?.[item]}
-                onClick={() => {
-                  setSelectedAgent(item);
-                  if (item === agent) return;
-                  sessionModel.reset();
-                  permission.reset();
-                  setStartupPlanning(false);
-                  setAgentPreset(undefined);
-                  setAddMenuOpen(false);
-                }}
-              >
-                <AgentIcon agent={item} compact />
-                <span className="min-w-0 flex-1 truncate">{AGENT_LABELS[item]}</span>
-                {item === agent && <Check className="size-4" aria-hidden />}
-              </DropdownMenuItem>
-            ))}
+            {enabledAgents
+              .filter((item) => !sessionProviderPolicyDisabled(session, item))
+              .map((item) => (
+                <DropdownMenuItem
+                  key={item}
+                  disabled={notInstalled?.has(item) || !!session.disabledSessionProviders?.[item]}
+                  onClick={() => {
+                    setSelectedAgent(item);
+                    if (item === agent) return;
+                    sessionModel.reset();
+                    permission.reset();
+                    setStartupPlanning(false);
+                    setAgentPreset(undefined);
+                    setAddMenuOpen(false);
+                  }}
+                >
+                  <AgentIcon agent={item} compact />
+                  <span className="min-w-0 flex-1 truncate">{AGENT_LABELS[item]}</span>
+                  {item === agent && <Check className="size-4" aria-hidden />}
+                </DropdownMenuItem>
+              ))}
           </DropdownMenuContent>
         </DropdownMenu>
         {showPresets && presets.length > 0 && (

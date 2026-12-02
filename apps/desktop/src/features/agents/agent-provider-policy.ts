@@ -1,11 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
+import { useMemo } from "react";
 import type {
   ProviderPolicyReply,
   ProviderPolicyRequest,
   ProviderPolicyRow,
 } from "@agentkib/runtime-protocol";
-import { desktopApi } from "@/core/desktop";
-import { queryDefaults, useOptionalQueryClient } from "@/features/home/home-query";
+import { queryDefaults, useOptionalQueryClient } from "@/core/query-client";
 import type { AgentSwitchSettings, DisableConfirmation } from "./agent-switch-settings";
 
 const policyKey = ["agents", "provider-policy"] as const;
@@ -53,20 +53,34 @@ export function bindAgentProviderPolicy(
   );
 }
 
-export function useAgentProviderPolicy() {
+function useAgentProviderPolicyQuery(enabled: boolean) {
   const cache = useOptionalQueryClient();
-  const api = desktopApi().home;
+  const api = globalThis.window?.agentkibDesktop?.home;
   const { data } = useQuery(
     {
       ...queryDefaults,
-      enabled: typeof api?.providerPolicy === "function",
+      enabled: enabled && typeof api?.providerPolicy === "function",
       queryKey: policyKey,
-      queryFn: async () => (await api.providerPolicy({ action: "status" })).providers,
+      queryFn: async () => (await api!.providerPolicy({ action: "status" })).providers,
       staleTime: 0,
     },
     cache,
   );
-  if (!data) return;
+  return { api, cache, data };
+}
+
+export function useDisabledLocalSessionProviders(enabled = true) {
+  const { data } = useAgentProviderPolicyQuery(enabled);
+  return useMemo(
+    () =>
+      new Set<string>(data?.filter((row) => !row.enabled || row.forcedOff).map((row) => row.agent)),
+    [data],
+  );
+}
+
+export function useAgentProviderPolicy() {
+  const { api, cache, data } = useAgentProviderPolicyQuery(true);
+  if (!data || !api) return;
   return bindAgentProviderPolicy(data, async (request) => {
     const response = await api.providerPolicy(request);
     // An earlier status or another Agent's in-flight write can return an older row.

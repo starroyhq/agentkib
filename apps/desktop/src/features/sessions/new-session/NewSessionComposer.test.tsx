@@ -356,6 +356,22 @@ describe("NewSessionComposer", () => {
     expect(doubles.client.managedAction).not.toHaveBeenCalled();
   });
 
+  it("omits a policy-disabled Agent from the new-session menu", async () => {
+    doubles.client.access.mockResolvedValue({
+      status: "approved",
+      bootId: "boot",
+      protocolVersion: 2,
+      experimentalEnabled: true,
+      disabledSessionProviders: { devin: "session-unavailable" },
+      device: { id: "desktop", accessMode: "full", send: true, manage: true },
+    });
+    renderComposer();
+    await write("Start a session");
+    await userEvent.setup().click(screen.getByRole("button", { name: "Agent: Codex" }));
+    expect(await screen.findByRole("menuitem", { name: "Codex" })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: "Devin" })).toBeNull();
+  });
+
   it("keeps default-disabled Antigravity visible without probing it or starting a session", async () => {
     doubles.client.access.mockResolvedValue({
       status: "approved",

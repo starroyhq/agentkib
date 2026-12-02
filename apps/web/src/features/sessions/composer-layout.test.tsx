@@ -212,9 +212,11 @@ describe("responsive composer behavior", () => {
     const secondModel = await screen.findByRole("button", { name: "Second model" });
     expect(secondModel).toBeEnabled();
     fireEvent.click(secondModel);
-    expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", {
-      model: "second-model",
-    });
+    await waitFor(() =>
+      expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", {
+        model: "second-model",
+      }),
+    );
   });
 
   it.each([true, false])(

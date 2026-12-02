@@ -1,9 +1,12 @@
 import { z } from "zod";
-import { SESSION_MESSAGE_LIMITS, sessionMessageFits } from "@agentkib/runtime-protocol";
+import {
+  isAntigravityPermissionMode,
+  SESSION_MESSAGE_LIMITS,
+  sessionMessageFits,
+} from "@agentkib/runtime-protocol";
 import { DEVIN_PERMISSION_MODES } from "../agents/devin/devin-managed-runner";
 import { historyReferenceSchema, validHistoryControl } from "../history-control-schema";
 import { admitControlReceipt } from "./control-receipts";
-import { ANTIGRAVITY_PERMISSION_MODES } from "./validate/antigravity";
 
 const managedControlFields = z
   .object({
@@ -87,9 +90,9 @@ const managedControlFields = z
   })
   .strict();
 
-function controlSchemaFor<Mode extends string>(modes: readonly [Mode, ...Mode[]]) {
+function controlSchemaFor<Mode extends string>(permissionMode: z.ZodType<Mode>) {
   return managedControlFields
-    .extend({ permissionMode: z.enum(modes).optional() })
+    .extend({ permissionMode: permissionMode.optional() })
     .refine(validHistoryControl)
     .refine((request) => !request.ownerWaitOnly || request.operation === "queue-delete")
     .refine((request) => !request.allowOwnerWait || request.operation === "send")
@@ -103,8 +106,10 @@ function controlSchemaFor<Mode extends string>(modes: readonly [Mode, ...Mode[]]
     );
 }
 
-export const managedControlSchema = controlSchemaFor(DEVIN_PERMISSION_MODES);
-export const antigravityManagedControlSchema = controlSchemaFor(ANTIGRAVITY_PERMISSION_MODES);
+export const managedControlSchema = controlSchemaFor(z.enum(DEVIN_PERMISSION_MODES));
+export const antigravityManagedControlSchema = controlSchemaFor(
+  z.string().refine(isAntigravityPermissionMode),
+);
 
 export type ManagedControlRequest = z.infer<typeof managedControlFields>;
 

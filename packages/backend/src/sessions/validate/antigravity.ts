@@ -1,9 +1,7 @@
+import { antigravityPermissionRequiresFullAccess } from "@agentkib/runtime-protocol";
 import { serialQueueAdmission } from "./serial-queue";
 import { validateProviderSettings } from "./settings";
 import type { ProviderControlValidator } from "./types";
-
-/** Antigravity's own session modes; `auto` also runs commands it judges safe. */
-export const ANTIGRAVITY_PERMISSION_MODES = ["default", "accept-edits", "auto", "plan"] as const;
 
 export const validateAntigravityControl: ProviderControlValidator = (request, context) => {
   const { operation, legacyCodex, settings } = request;
@@ -20,8 +18,8 @@ export const validateAntigravityControl: ProviderControlValidator = (request, co
               {
                 clearEffort: false,
                 clearServiceTier: true,
-                permissionModes: ANTIGRAVITY_PERMISSION_MODES,
-                fullAccessPermissionModes: ["auto"],
+                permissionModes: "native",
+                permissionRequiresFullAccess: antigravityPermissionRequiresFullAccess,
               },
               context.requireFullAccess,
             ),

@@ -1,3 +1,4 @@
+import { antigravityOptionChoices } from "./antigravity-config-options";
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
@@ -258,6 +259,12 @@ export class AntigravityManagedRunner {
       for (const [id, value] of Object.entries(options.config ?? {})) {
         const verify = options.create && id === "mode";
         if ((verify ? confirmedMode : runner.option(id)) === value) continue;
+        if (
+          verify &&
+          !antigravityOptionChoices(runner.#configOptions, id).some(({ id }) => id === value)
+        )
+          throw new Error("create-permission-unconfirmed");
+
         let changed: unknown;
         try {
           changed = await runner.#waitForResponse(

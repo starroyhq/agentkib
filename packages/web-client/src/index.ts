@@ -1,3 +1,4 @@
+import type { SessionPermissionOption } from "./session-permission-option";
 import type { SessionCapabilities } from "./session-capabilities";
 import type { SessionQueue, SessionQueueItem } from "./session-queue";
 export type { CodexQueue, CodexQueueItem, SessionQueue, SessionQueueItem } from "./session-queue";
@@ -48,7 +49,10 @@ export {
 } from "./session-stream";
 import { accessRequestPath, readAccessWithStartupRetry, type AccessOptions } from "./access";
 export type { AccessOptions } from "./access";
-export { SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
+export {
+  antigravityPermissionRequiresFullAccess,
+  SESSION_MESSAGE_LIMITS,
+} from "@agentkib/runtime-protocol";
 export { sessionMessageFits, sessionMessageLimit };
 export { mergeCatalogSessions, isStaleCatalogRead, retryStaleCatalogRead } from "./catalog";
 export type { IncompleteSessionSource } from "./catalog";
@@ -773,15 +777,16 @@ export interface ManagedOptions {
     variants?: DevinModelVariantOption[];
   }[];
   /** The model and effort the Agent reports for a new session. */
-  defaults?: { model?: string | null; effort?: string | null; serviceTierId?: string | null };
+  defaults?: {
+    model?: string | null;
+    effort?: string | null;
+    serviceTierId?: string | null;
+    permissionMode?: string | null;
+  };
   serviceTiers?: { id: string; name: string; description?: string }[];
   /** Codex: the execution policies a session can start with. */
   policies?: { id: string; name: string; description?: string }[];
-  permissionModes?: {
-    id: ClaudePermissionMode | DevinPermissionMode;
-    name: string;
-    description?: string;
-  }[];
+  permissionModes?: SessionPermissionOption[];
   /**
    * DeepSeek Harness's Agent presets, chosen only when a session starts. A preset DSH ships has
    * a null `name`; `dshAgentPresetText` in `@agentkib/session-ui` names it.
@@ -858,8 +863,8 @@ export interface ManagedActionBody {
   serviceTierId?: string;
   /** Claude Code: confirm this startup choice against the native catalog for the workspace. */
   verifyStartupModel?: true;
-  /** Claude Code's permission mode, or Devin's, which applies to each whole turn. */
-  permissionMode?: ClaudePermissionMode | DevinPermissionMode;
+  /** The provider's advertised permission mode. */
+  permissionMode?: string;
   /** Codex: the execution policy a new session starts with. */
   policyId?: string;
   /** Codex: run the first turn using the native Plan preset. */
@@ -930,7 +935,7 @@ export interface CodexSettingValues {
   serviceTierId?: string;
   /** Model window limit, independent of this conversation's token consumption. */
   maxContextTokens?: number;
-  permissionMode?: ClaudeObservedPermissionMode | DevinPermissionMode;
+  permissionMode?: string;
 }
 export type SessionSettingValues = CodexSettingValues;
 /** @deprecated Use SessionSettings. */
@@ -953,7 +958,7 @@ export interface CodexSessionSettings {
     modelId?: string;
     effort?: string;
     serviceTierId?: string;
-    permissionMode?: ClaudePermissionMode | DevinPermissionMode;
+    permissionMode?: string;
   };
   writable: {
     model: SessionFeatureAvailability;
@@ -980,13 +985,7 @@ export interface CodexSessionSettings {
     }[];
     policies: { id: string; name: string; description?: string }[];
     serviceTiers: { id: string; name: string; description?: string }[];
-    permissionModes?: {
-      id: ClaudePermissionMode | DevinPermissionMode;
-      name: string;
-      description?: string;
-      /** The host can disable a mode for this model or policy. */
-      available?: boolean;
-    }[];
+    permissionModes?: SessionPermissionOption[];
   };
   usage?: ContextUsage;
 }
@@ -1073,7 +1072,7 @@ export interface CodexActionBody {
 export interface SessionActionBody extends Omit<CodexActionBody, "effort"> {
   effort?: string | null;
   expectedSettingsScope?: string;
-  permissionMode?: ClaudePermissionMode | DevinPermissionMode;
+  permissionMode?: string;
   handoffConfirmed?: true;
   expectedQueueAppendScope?: string;
 }

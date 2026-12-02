@@ -49,7 +49,21 @@ function matching<T>(items: T[], events: EventEmitter, predicate: (item: T) => b
   });
 }
 
-function acpPeer(options: ConstructorParameters<typeof AntigravityAcp>[2]) {
+function acpPeer(
+  options: ConstructorParameters<typeof AntigravityAcp>[2],
+  nativeConfig: Record<string, string>,
+) {
+  const config = { ...nativeConfig };
+  const configOptions = () =>
+    Object.entries(config).map(([id, currentValue]) => ({
+      id,
+      type: "select",
+      currentValue,
+      options:
+        id === "mode"
+          ? ["request-review", "plan", "turbo"].map((value) => ({ value, name: value }))
+          : [],
+    }));
   const incoming = new PassThrough();
   const outgoing = new PassThrough().setEncoding("utf8");
   const client = new AntigravityAcp(incoming, outgoing, options);
@@ -76,7 +90,14 @@ function acpPeer(options: ConstructorParameters<typeof AntigravityAcp>[2]) {
           },
         });
       if (frame.method === "session/resume")
-        send({ id: frame.id, result: { sessionId: frame.params?.sessionId } });
+        send({
+          id: frame.id,
+          result: { sessionId: frame.params?.sessionId, configOptions: configOptions() },
+        });
+      if (frame.method === "session/set_config_option") {
+        config[String(frame.params?.configId)] = String(frame.params?.value);
+        send({ id: frame.id, result: { configOptions: configOptions() } });
+      }
     }
   });
   const prompts = () => frames.filter(({ method }) => method === "session/prompt");
@@ -189,8 +210,9 @@ async function fixture() {
     return { summary, native, workspace };
   });
   const peers: Peer[] = [];
+  let nativeConfig: Record<string, string> = {};
   vi.spyOn(AntigravityAcp, "spawn").mockImplementation((_ticket, _args, _cwd, _env, options) => {
-    const peer = acpPeer(options);
+    const peer = acpPeer(options, nativeConfig);
     peers.push(peer);
     return peer.client;
   });
@@ -308,6 +330,9 @@ async function fixture() {
     };
   };
   return {
+    setNativeConfig: (config: Record<string, string>) => {
+      nativeConfig = config;
+    },
     root,
     leadId,
     workerId,
@@ -327,6 +352,37 @@ function receipt(root: string, requestId: unknown) {
   expect(typeof requestId).toBe("string");
   return readControlReceipt(root, { requestId: String(requestId), deviceId });
 }
+
+it("restores only thought level after native model and mode change outside AgentKib", async () => {
+  const f = await fixture();
+  f.setNativeConfig({ model: "original", mode: "request-review", thought_level: "high" });
+  const before = f.makeRuntime("before");
+  expect(
+    await before.direct(f.workerId, "settings", {
+      model: "first",
+      permissionMode: "plan",
+      effort: "low",
+    }),
+  ).toMatchObject({ accepted: true });
+  await before.close();
+
+  f.setNativeConfig({ model: "native", mode: "turbo", thought_level: "high" });
+  const reopened = f.makeRuntime("after");
+  const settings = await reopened.web.sessionProviderSettingsState({
+    operation: "settings-state",
+    sessionId: f.workerId,
+  });
+  expect(settings).toMatchObject({
+    current: { model: "native", permissionMode: "turbo", effort: "low" },
+  });
+  expect(
+    f.peers
+      .at(-1)
+      ?.frames.filter(({ method }) => method === "session/set_config_option")
+      .map(({ params }) => [params?.configId, params?.value]),
+  ).toEqual([["thought_level", "low"]]);
+  expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
+});
 
 describe("Antigravity A3 over isolated ACP", () => {
   it("uses only the designated lead tools after switching an ordinary connection, without writing on assignment", async () => {

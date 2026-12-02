@@ -1,8 +1,21 @@
 import {
+  committedSettingsReceipt,
+  rememberModelSettingsRead,
+  settingsRevisionForSend,
+  type CommittedSettings,
+  settleModelDraftReceipt,
+  trackModelDraftReceipt,
+  verifySettingsReadback,
+  writeDetachedModelDraft,
+  type DraftWrite,
+} from "../../composer-model-draft";
+import {
   clearNoticeOnHealthyRefresh,
   createSessionControl,
+  useSendDraftRegistration,
+  useSendPreviews,
+  useRefusedSends,
   type OutcomeDraftItems,
-  type PendingSend,
   isWaitingForOwnerAcknowledgement,
   sessionControlRefusalReason,
   type ControlKind,
@@ -22,6 +35,9 @@ import {
   completedForkReceipt,
   canRecoverByFork as canFork,
   dispatchSessionAction,
+  describeSettingsWrite,
+  closeSettingsWriteFeedback,
+  settleSettingsWriteAfterLeaving,
   isDismissibleOwnerWait,
   matchesPendingSettingsReceipt,
   matchesQueueAppendState,
@@ -39,12 +55,7 @@ import {
 import { dshNativeStatusDisplay } from "../../session-continuation";
 import { type ContinuationComposerDraft, type ContinuationDraft } from "./continuation-draft";
 import { isDraftBoundControl, useRetryableSessionAction } from "./use-retryable-session-action";
-import { claudeConnectionReason } from "../../agents/claude-code/connection-copy";
-import {
-  historyMessageText,
-  historyReferenceKey,
-  referencesWithinBudget,
-} from "../history/history-reference-model";
+import { historyMessageText, historyReferenceDraft } from "../history/history-reference-model";
 import {
   abandonPending,
   forgetPending,
@@ -59,13 +70,11 @@ import { usePendingSessionOutcomes } from "./use-pending-session-outcomes";
 import { SESSION_OUTCOME_GRACE_MS, useSessionOutcomeRetry } from "./use-session-outcome-retry";
 import { useSessionForegroundRefresh } from "./use-session-foreground-refresh";
 import { blockedWhileCompacting } from "./session-activity";
-import { contextUsageCopyForSurface } from "../../context-usage-copy";
 import { settingsTurnLocked } from "../../session-settings-access";
 import { checkLiveSession, readHistoryAndLive, retryBusyRead } from "../../session-read-retry";
 import { capabilityAccessBinding, useSessionCapabilities } from "../../use-session-capabilities";
-import { interactionCopy } from "../interactions/interaction-copy";
 import { catalogCopy } from "../../catalog-copy";
-import { unavailableReasonText } from "../live-status";
+import { sessionLiveText, type unavailableReasonText } from "../live-status";
 import { useAppearance } from "../preferences/use-appearance";
 import { useOutcomeDrafts } from "./outcome-drafts";
 import { useSessionResourceDraft } from "./session-resource-draft";
@@ -120,6 +129,7 @@ import {
   isStaleCatalogRead,
   retryStaleCatalogRead,
   sessionProviderDeclaration,
+  managedAgentOf,
   type ConversationCatalog,
   type ConversationCatalogPatch,
   type Access,
@@ -134,10 +144,7 @@ import {
   type UserQuestionRequest,
 } from "@agentkib/web-client";
 import { sessionContinuationRegistration } from "../../agents/session-continuation";
-import {
-  sessionSendStatusAllows,
-  sessionStopCapabilityAllows,
-} from "../../agents/session-turn-controls";
+import { sessionControlAvailability } from "../../agents/session-turn-controls";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 import {
   useInteractionOutcomes,
@@ -352,6 +359,7 @@ export function useSessionController<Words extends ControllerWords>(
   const entryNotice = useRef<{ sessionId: string; ignoredId?: string } | undefined>(undefined);
   const liveValue = useRef<Live | undefined>(undefined);
   const controlProjection = useRef<Live | undefined>(undefined);
+  const committedModel = useRef<CommittedSettings>(undefined);
   const setLive = useCallback(
     (value: SetStateAction<Live | undefined>, display?: Live, observationOnly = false) => {
       let next = typeof value === "function" ? value(liveValue.current) : value;
@@ -499,7 +507,6 @@ export function useSessionController<Words extends ControllerWords>(
     { sessionId: string; requestId: string; turnId?: string; observedActive: boolean } | undefined
   >(undefined);
   const [pendingSessions, setPendingSessions] = useState<Record<string, boolean>>({});
-  const [pendingSend, setPendingSend] = useState<PendingSend & { sessionId: string }>();
   const continuationDraft = useRef<
     | {
         sessionId: string;
@@ -578,6 +585,8 @@ export function useSessionController<Words extends ControllerWords>(
     access?.status === "approved" && access.device?.id
       ? pendingScope(origin, access.device.id)
       : undefined;
+  const sendPreviews = useSendPreviews(selected, pendingScopeKey, page?.events);
+  const { pendingSend, setPendingSend } = sendPreviews;
   const messageValue = useRef(message);
   messageValue.current = message;
   const current = sessions.find((s) => s.id === selected);
@@ -587,7 +596,6 @@ export function useSessionController<Words extends ControllerWords>(
     detachedOutcomeDraft,
     drafts: outcomeDrafts,
     latestInput,
-    previews: inputPreviews,
     detach: detachOutcomeDraft,
     keep: keepOutcomeDraft,
     keepAction: keepActionOutcomeDraft,
@@ -602,10 +610,24 @@ export function useSessionController<Words extends ControllerWords>(
   );
   const { durableScope, durablePending, outcomeReads, pendingOutcomes, setPendingOutcomes } =
     usePendingSessionOutcomes(pendingScopeKey, pruneOutcomeDrafts, recordInteractionOutcome);
+  const { sendDraftVersion, registerSendDraft } = useSendDraftRegistration();
+  const sendDraftContext = {
+    selection,
+    excludedIds,
+    durableScope,
+    messageValue,
+    historyReferencesValue,
+    sendDraftVersion,
+    setMessage,
+    setHistoryReferences,
+    setNotice,
+  };
+  const refusedSends = useRefusedSends(client, selected, pendingScopeKey, sendDraftContext);
+  const resetRefusedSends = refusedSends.reset;
   const interactionOutcome = (kind: InteractionOperation, item: InteractionIdentity) =>
     readInteractionOutcome(durablePending.current, selected, kind, item);
   // U118: Unknown outcomes never lock inputs or controls; pending receipts stay tracked
-  // for automatic host reconciliation and never auto-replay.
+  // U118: Unknown outcomes stay tracked for reconciliation and never auto-replay.
   const blocksOutcome = useCallback(
     (_id: string, _action: PendingControl["kind"]): boolean => false,
     [],
@@ -737,6 +759,7 @@ export function useSessionController<Words extends ControllerWords>(
     restoredDrafts.current.clear();
     setPendingOutcomes([]);
     resetOutcomeDrafts();
+    resetRefusedSends();
     resetInteractionOutcomes();
   }, [
     setLive,
@@ -753,6 +776,7 @@ export function useSessionController<Words extends ControllerWords>(
     desktop,
     setControlReady,
     resetOutcomeDrafts,
+    resetRefusedSends,
     resetInteractionOutcomes,
   ]);
   const clearEndedImageAccess = useCallback(() => {
@@ -1065,6 +1089,7 @@ export function useSessionController<Words extends ControllerWords>(
             const orphaned = result.status === "unknown";
             const settings = isSessionSettingsAction(entry.kind);
             if (settings && !matchesPendingSettingsReceipt(result, entry)) return;
+            if (settings) settleModelDraftReceipt(client, entry.requestId, result);
             const intent = forkNavigation.current;
             if (entry.kind === "fork" && result.status === "accepted") {
               const childId = completedForkReceipt(
@@ -1084,7 +1109,9 @@ export function useSessionController<Words extends ControllerWords>(
               ? (latestInput.current.get(entry.sessionId) ?? newestInputs.get(entry.sessionId))
               : undefined;
             outcomeDrafts.current.delete(entry.requestId);
+            sendPreviews.settleReceipt(scope, entry, result);
             if (result.status === "accepted") settleResources(draft?.resourceSelections);
+            if (result.status === REMOTE_CONTROL_OUTCOMES.notDispatched) draft?.onRefused?.();
             if (!entry.interaction) forgetPending(scope, entry.requestId);
             durablePending.current = readPending(scope);
             if (entry.sessionId === selection.current) {
@@ -1120,6 +1147,7 @@ export function useSessionController<Words extends ControllerWords>(
               if (
                 result.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
                 draft &&
+                !draft.onRefused &&
                 draft.text &&
                 !messageValue.current
               )
@@ -2251,7 +2279,9 @@ export function useSessionController<Words extends ControllerWords>(
       "requestId" | "bootId" | "sessionId" | "expectedRevision"
     > = {},
     draftItems?: OutcomeDraftItems,
+    modelDraftMode?: DraftWrite,
   ) {
+    const modelDraftWrite = !!modelDraftMode;
     const settingsAction = isSessionSettingsAction(action);
     const settingsLocked = (state: Live | undefined, grants = capabilities) =>
       settingsAction && settingsTurnLocked(action, fields, state, grants, selectedAgent);
@@ -2261,7 +2291,9 @@ export function useSessionController<Words extends ControllerWords>(
       accessRef.current?.device?.advancedControl === true &&
       isDismissibleOwnerWait(state, selected, fields.queuedSubmissionId);
     const dismissingOwnerWait = canDismissOwnerWait(live);
+    const scope = durableScope.current;
     if (
+      !scope ||
       mutating.current ||
       excludedIds.current.has(selected) ||
       selection.current !== selected ||
@@ -2275,10 +2307,10 @@ export function useSessionController<Words extends ControllerWords>(
       !capabilities?.features[action]?.available ||
       (live.activity === "compacting" && blockedWhileCompacting(action)) ||
       blocksOutcome(selected, action)
-    )
+    ) {
+      if (modelDraftWrite) throw new ApiError(409, "session-state-unavailable", "not-dispatched");
       return;
-    const scope = durableScope.current;
-    if (!scope) return;
+    }
     mutating.current = true;
     let requestId = crypto.randomUUID();
     const id = selected;
@@ -2302,30 +2334,19 @@ export function useSessionController<Words extends ControllerWords>(
       matchesQueueAppendState(live, liveValue.current) &&
       sameQueueAppendSession(session, catalogSessions.current);
     const finishPending = () => {
+      settleModelDraftReceipt(client, requestId);
       forgetPending(scope, requestId);
       if (durableScope.current === scope) durablePending.current = readPending(scope);
     };
     const settingsContext = settingsAction
-      ? {
-          sessionId: id,
-          scope,
-          requestId,
-          target: action === "open-model-picker" ? ("model" as const) : settingsNoticeGroup(fields),
-        }
+      ? describeSettingsWrite(action, fields, scope, id, requestId, modelDraftWrite)
       : undefined;
     const reportSettings = (status: SettingsNotice["status"], reason?: string) => {
       if (settingsContext) setSettingsFeedback({ ...settingsContext, status, reason });
     };
     const closeSettingsWrite = () => {
       if (desktop) setSavingSettingsFor(undefined);
-      setSettingsFeedback((previous) =>
-        previous?.scope === scope &&
-        previous.sessionId === id &&
-        previous.requestId === requestId &&
-        previous.status === "writing"
-          ? undefined
-          : previous,
-      );
+      setSettingsFeedback((previous) => closeSettingsWriteFeedback(previous, scope, id, requestId));
     };
     if (settingsContext) {
       // A desktop window can revisit this session before its settings readback settles.
@@ -2347,7 +2368,6 @@ export function useSessionController<Words extends ControllerWords>(
         ? occupancyRead.promise
         : refresh(false, true));
     }
-    // The host rechecks append capability against the current turn.
     const checked = queueAppend ? capabilities : await verifyCapabilities();
     if (
       g !== generation.current ||
@@ -2391,6 +2411,7 @@ export function useSessionController<Words extends ControllerWords>(
       mutating.current = false;
       if (settingsContext) closeSettingsWrite();
       else setBusy(false);
+      if (modelDraftWrite) throw new ApiError(409, "session-state-unavailable", "not-dispatched");
       return;
     }
     if (action === "settings" && Object.keys(fields).length)
@@ -2399,21 +2420,12 @@ export function useSessionController<Words extends ControllerWords>(
     const perform = (body: SessionActionBody) =>
       dispatchSessionAction(client, sessionAgent, action, body);
     if (settingsContext) {
-      const expectedRevision = live.revision ?? 0;
+      const expectedRevision =
+        (modelDraftWrite ? modelRevision() : undefined) ?? live.revision ?? 0;
       const entry = { requestId, sessionId: id, kind: action, expectedRevision, runtimeBootId };
+      const matches = verifySettingsReadback(desktop, runtimeBootId, expectedRevision, liveValue);
       const readBack = () =>
-        readSettingsControls.current?.(
-          id,
-          (state) =>
-            stillCurrent() &&
-            (runtimeBootId === undefined || state.runtimeBootId === runtimeBootId) &&
-            (state.status === "outcome-unknown" ||
-              (typeof state.revision === "number" &&
-                state.revision >=
-                  (desktop
-                    ? (liveValue.current?.revision ?? 0)
-                    : Math.max(expectedRevision, liveValue.current?.revision ?? 0)))),
-        );
+        readSettingsControls.current?.(id, (state) => stillCurrent() && matches(state));
       const reconcileAfterEarlyChange = async () => {
         if (!settingsInFlight.current?.controlChanged || !stillCurrent()) return;
         activeReceipts.current.delete(requestId);
@@ -2424,9 +2436,11 @@ export function useSessionController<Words extends ControllerWords>(
       try {
         try {
           rememberPending(scope, entry);
+          trackModelDraftReceipt(client, requestId, modelDraftMode);
           durablePending.current = readPending(scope);
         } catch {
-          if (desktop) throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
+          if (desktop || modelDraftWrite)
+            throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
           if (stillCurrent()) reportSettings("notDispatched");
           return;
         }
@@ -2448,14 +2462,26 @@ export function useSessionController<Words extends ControllerWords>(
           return;
         }
         finishPending();
-        if (!stillCurrent()) return;
+        if (!stillCurrent()) return settleSettingsWriteAfterLeaving(outcome, modelDraftWrite);
         if (outcome.status === "not-dispatched")
           reportSettings(
             "notDispatched",
             sessionControlRefusalReason(sessionAgent, ...outcome.reasons),
           );
+        if (modelDraftWrite && outcome.status === "not-dispatched") throw outcome.error;
+        const written =
+          modelDraftWrite && outcome.status === "accepted"
+            ? { live, revision: expectedRevision, generation: g, fields }
+            : undefined;
+        if (
+          written &&
+          outcome.status === "accepted" &&
+          committedSettingsReceipt(committedModel, outcome.result, written)
+        )
+          return outcome.result;
         await readBack();
         if (!stillCurrent()) return;
+        rememberModelSettingsRead(committedModel, written, liveValue.current);
         if (!desktop) setCapabilitiesEpoch((value) => value + 1);
         return outcome.status === "accepted" ? outcome.result : undefined;
       } catch (error) {
@@ -2468,7 +2494,10 @@ export function useSessionController<Words extends ControllerWords>(
             ? error
             : undefined;
         if (refusal) finishPending();
-        if (!stillCurrent()) return;
+        if (!stillCurrent()) {
+          if (modelDraftWrite && refusal) throw refusal;
+          return;
+        }
         const reason =
           refusal &&
           sessionControlRefusalReason(
@@ -2476,6 +2505,7 @@ export function useSessionController<Words extends ControllerWords>(
             refusal.code,
           );
         reportSettings(refusal ? "notDispatched" : "uncertain", reason ?? refusal?.code);
+        if (modelDraftWrite && refusal) throw refusal;
         await readBack();
         if (!refusal) await reconcileAfterEarlyChange();
         return;
@@ -2584,7 +2614,11 @@ export function useSessionController<Words extends ControllerWords>(
       setBusy(false);
     }
   }
+  const modelRevision = () =>
+    settingsRevisionForSend(committedModel.current, liveValue.current, generation.current);
   const control = createSessionControl({
+    ...sendDraftContext,
+    committedModel,
     client,
     access,
     live,
@@ -2593,37 +2627,32 @@ export function useSessionController<Words extends ControllerWords>(
     selected,
     capabilities,
     message,
+    sendPreviews,
+    keepRefusedSend: refusedSends.keep,
     sessions,
     page,
     accessRef,
     liveValue,
-    historyReferencesValue,
+    controlReadyRef,
     generation,
-    selection,
     readinessEpoch,
     refreshRequired,
     streamReady,
     catalogSessions,
-    excludedIds,
     mutating,
     activeReceipts,
-    durableScope,
     durablePending,
     receipt,
     verifyCapabilities,
     blocksOutcome,
     interactionOutcome,
     recordInteractionOutcome,
-    inputPreviews,
     keepOutcomeDraft,
     detachOutcomeDraft,
     settleResources,
     setBusy,
-    setNotice,
     setControlReady,
     setPendingSend,
-    setMessage,
-    setHistoryReferences,
     setModal,
     refresh,
     fail,
@@ -2769,73 +2798,26 @@ export function useSessionController<Words extends ControllerWords>(
   const settingsWriteActive = desktop
     ? savingSettingsFor === selected
     : selectedSettingsNotice?.status === "writing";
-  const canSend =
-    controlReady &&
-    !blocksOutcome(selected, "send") &&
-    online &&
-    !busy &&
-    !settingsWriteActive &&
-    access?.protocolVersion === 2 &&
-    !!access?.experimentalEnabled &&
-    !!access.device?.send &&
-    !!live?.sendEnabled &&
-    live.sessionId === selected &&
-    sessionSendStatusAllows(turnProvider, live, capabilities, selected) &&
-    live.activity !== "compacting";
-  const canStop =
-    controlReady &&
-    !blocksOutcome(selected, "stop") &&
-    online &&
-    !busy &&
-    !settingsWriteActive &&
-    access?.protocolVersion === 2 &&
-    !!access?.experimentalEnabled &&
-    !!access.device?.send &&
-    live?.stopEnabled === true &&
-    sessionStopCapabilityAllows(live, capabilities, selected, turnProvider) &&
-    !!live.turnId;
-  const terminalReasonText =
-    live?.executionMode === "claude-follower"
-      ? claudeConnectionReason(locale, live.reason, surface)
-      : undefined;
-  const liveText = dshStatus
-    ? dshStatus.label
-    : live?.reason === "control-outcome-unconfirmed"
-      ? t.controlUnconfirmed
-      : (terminalReasonText ??
-        (live?.activity === "compacting"
-          ? contextUsageCopyForSurface(locale, surface).compacting
-          : live?.status === "idle" && (desktop || live.reason !== "handoff-required")
-            ? t.idle
-            : live?.questions?.length
-              ? interactionCopy[locale].title
-              : live?.status === "running"
-                ? t.running
-                : live?.status === "awaiting-approval" || live?.status === "waiting-approval"
-                  ? t.approval
-                  : live?.reason
-                    ? unavailableReasonText(live.reason, t)
-                    : t.unknown));
-  function addHistoryReference(reference: ResolvedHistoryReference, targetId: string) {
-    if (
-      mutating.current ||
-      targetId !== selection.current ||
-      !targetId ||
-      !accessRef.current?.device?.send ||
-      !accessRef.current?.historySearch
-    )
-      throw new Error("history_reference_unavailable");
-    const prior = historyReferencesValue.current;
-    if (
-      prior.some(
-        (item) => historyReferenceKey(item.reference) === historyReferenceKey(reference.reference),
-      )
-    )
-      return;
-    const next = [...prior, { ...reference }];
-    if (!referencesWithinBudget(next)) throw new Error("history_reference_limit");
-    setHistoryReferences(next);
-  }
+  const modelWriting = selectedSettingsFeedback?.modelDraftWrite === true;
+  const { canSend, canStop } = sessionControlAvailability({
+    ready: controlReady && online && !busy,
+    access,
+    live,
+    capabilities,
+    selected,
+    provider: turnProvider,
+    canWriteSend: (!settingsWriteActive || modelWriting) && !blocksOutcome(selected, "send"),
+    canWriteStop: !settingsWriteActive && !blocksOutcome(selected, "stop"),
+  });
+  const liveText = sessionLiveText(live, dshStatus?.label, t, locale, surface);
+  const addHistoryReference = historyReferenceDraft({
+    mutating,
+    selection,
+    accessRef,
+    historyReferencesValue,
+    setHistoryReferences,
+  });
+  const refusedSend = refusedSends.previews.at(0);
   return {
     historySearchOpen,
     setHistorySearchOpen,
@@ -2864,6 +2846,7 @@ export function useSessionController<Words extends ControllerWords>(
     settingsNotice: selectedSettingsNotice,
     settingsOnlyBlocked: !!(
       settingsWriteActive &&
+      !modelWriting &&
       online &&
       streamReady.current &&
       !refreshRequired.current
@@ -2876,6 +2859,22 @@ export function useSessionController<Words extends ControllerWords>(
     blocksOutcome: (action: PendingControl["kind"]) => blocksOutcome(selected, action),
     actionUnavailableReason,
     runSessionAction,
+    writeModelSettings: (fields: Partial<SessionActionBody>, mode?: DraftWrite) =>
+      !mode?.detached
+        ? runSessionAction("settings", fields, undefined, mode)
+        : writeDetachedModelDraft({
+            client,
+            scope: pendingScopeKey,
+            access,
+            live,
+            agent: managedAgentOf(selectedAgent),
+            fields,
+            ...mode,
+            desktop,
+            stillAuthorized: () =>
+              pendingScopeKey === durableScope.current &&
+              capabilityAccessBinding(access) === capabilityAccessBinding(accessRef.current),
+          }),
     canRetryNotDispatchedAction,
     retryNotDispatchedAction: () =>
       retryAction.runCurrent(selection.current, generation.current, runSessionAction),
@@ -2885,8 +2884,11 @@ export function useSessionController<Words extends ControllerWords>(
     checkContinuation,
     forkContinuation,
     takeContinuationDraft,
-    pendingSend,
-    pendingMessagePreviews: inputPreviews(selectedOutcomes, pendingScopeKey),
+    pendingSend: pendingSend ?? (refusedSend && { ...refusedSend, sessionId: selected }),
+    ...sendPreviews.projection,
+    pendingMessagePreviews: refusedSends.previews.length
+      ? [...(sendPreviews.projection.pendingMessagePreviews ?? []), ...refusedSends.previews]
+      : sendPreviews.projection.pendingMessagePreviews,
     origin,
     connection: client.connection,
     disconnect: disconnect ? disconnectImages : undefined,
@@ -2942,6 +2944,8 @@ export function useSessionController<Words extends ControllerWords>(
     historyDetailTurnId,
     loadingEarlier,
     control,
+    registerSendDraft,
+    keepRefusedSend: refusedSends.keep,
     current,
     currentWorkspace,
     currentTitle,

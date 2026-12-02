@@ -1,3 +1,5 @@
+import type { RefObject } from "react";
+import type { Access } from "@agentkib/web-client";
 import {
   formatHistoryReferences,
   HISTORY_REFERENCE_BYTES,
@@ -30,4 +32,39 @@ export function validHistoryMessage(
     referencesWithinBudget(references) &&
     isValidMessage(historyMessageText(message, references), attachments, limitBytes)
   );
+}
+
+export function historyReferenceDraft({
+  mutating,
+  selection,
+  accessRef,
+  historyReferencesValue,
+  setHistoryReferences,
+}: {
+  mutating: RefObject<boolean>;
+  selection: RefObject<string>;
+  accessRef: RefObject<Access | undefined>;
+  historyReferencesValue: RefObject<ResolvedHistoryReference[]>;
+  setHistoryReferences: (references: ResolvedHistoryReference[]) => void;
+}) {
+  return (reference: ResolvedHistoryReference, targetId: string) => {
+    if (
+      mutating.current ||
+      targetId !== selection.current ||
+      !targetId ||
+      !accessRef.current?.device?.send ||
+      !accessRef.current?.historySearch
+    )
+      throw new Error("history_reference_unavailable");
+    const prior = historyReferencesValue.current;
+    if (
+      prior.some(
+        (item) => historyReferenceKey(item.reference) === historyReferenceKey(reference.reference),
+      )
+    )
+      return;
+    const next = [...prior, { ...reference }];
+    if (!referencesWithinBudget(next)) throw new Error("history_reference_limit");
+    setHistoryReferences(next);
+  };
 }

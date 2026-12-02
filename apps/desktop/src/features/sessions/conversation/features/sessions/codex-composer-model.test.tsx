@@ -57,6 +57,7 @@ beforeEach(() => {
     current: { id: "session", agent: "codex" },
     locale: "en-US",
     online: true,
+    controlReady: true,
     busy: false,
     usageEpoch: "epoch",
     access: {
@@ -161,10 +162,12 @@ describe("Codex composer quick model settings", () => {
       () => new Promise((resolve) => (finishWrite = () => resolve({ accepted: true }))),
     );
     fireEvent.click(terra);
-    expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", {
-      model: "terra",
-      expectedSettingsScope: "owner-two",
-    });
+    await waitFor(() =>
+      expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", {
+        model: "terra",
+        expectedSettingsScope: "owner-two",
+      }),
+    );
     expect(trigger).toHaveTextContent("Terra");
 
     vi.mocked(state.client.sessionSettings).mockImplementation(() => new Promise(() => {}));

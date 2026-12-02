@@ -115,5 +115,7 @@ export function sendAdmissionRefusal(snapshot: unknown) {
 
 export function continuationRuntimeRefusal(result: unknown) {
   const reason = snapshotField(result, "reason") ?? snapshotField(result, "error");
+  if (reason === "stale-Claude-revision")
+    return [REMOTE_ERROR_CODES.staleState, undefined, undefined] as const;
   return [continuationPreflightReason(reason), undefined, codexDesktopIpcRefusal(reason)] as const;
 }

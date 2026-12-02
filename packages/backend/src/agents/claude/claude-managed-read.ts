@@ -182,6 +182,11 @@ import {
 } from "../../orchestration-service";
 import { userHome } from "../../mcp-config-read";
 import {
+  assertClaudeControlRevision,
+  claudeNativeControlFingerprint,
+  claudeSendAdmission,
+} from "./claude-send-admission";
+import {
   CLAUDE_BACKGROUND_TASKS_MINIMUM,
   readClaudeInstallation,
   supportsClaudeVersion,
@@ -1000,6 +1005,7 @@ export class ClaudeManagedReadOwner {
       "answerNotes",
       "decision",
       "schedulePermitId",
+      "sendAdmission",
       "publicInputHash",
     ]);
     const requestId = value.requestId;
@@ -1021,10 +1027,11 @@ export class ClaudeManagedReadOwner {
     )
       throw new Error("invalid-public-input-hash");
     if (!validHistoryControl({ ...value, operation })) throw new Error("invalid-history-reference");
-    const logical = { ...value };
-    delete logical.runtimeBootId;
-    delete logical.schedulePermitId;
-    const receipt = admitControlReceipt(this.dataDir, requestId, stableJson(logical));
+    const receipt = admitControlReceipt(
+      this.dataDir,
+      requestId,
+      claudeNativeControlFingerprint(value),
+    );
     if (receipt.previous) return receipt.previous;
     if (
       operation === "steer" &&
@@ -1042,6 +1049,8 @@ export class ClaudeManagedReadOwner {
     let record = this.#load(id);
     let terminalAdoption: StagedTerminalAdoption | undefined;
     if (operation === "send" && (!record || record.released)) {
+      if (value.sendAdmission !== undefined)
+        throw new ClaudeUndispatchedError("stale-Claude-revision");
       const prepared = await this.#sessionForSend(
         id,
         value.expectedRevision,
@@ -1072,17 +1081,7 @@ export class ClaudeManagedReadOwner {
 
     if (operation === "send" && live.activity === "compacting")
       return this.#compactingResult(id, requestId);
-    // A schedule permit binds its idle turn. Native status frames can advance the display revision.
-    const staleRevision =
-      operation === "send" && scheduled
-        ? scheduled.revision !== value.expectedRevision || scheduled.turnId !== live.turnId
-        : value.expectedRevision !== live.revision;
-    if (
-      operation === "stop" || operation === "steer"
-        ? value.turnId !== live.turnId || !(value.expectedRevision <= Number(live.revision))
-        : staleRevision
-    )
-      throw new Error("stale-Claude-revision");
+    assertClaudeControlRevision(value, live, scheduled);
     if (!terminalAdoption && !existingRunner?.hasWorker && this.automaticReconciliationNeeded(id)) {
       await this.#requestLocked(operation, () => undefined, id);
       record = this.#load(id);
@@ -1221,7 +1220,8 @@ export class ClaudeManagedReadOwner {
     }
 
     const previousSnapshot = structuredClone(record.snapshot);
-    record.snapshot = { ...live, status: "outcome-unknown" };
+    const { sendAdmission: _sendAdmission, ...snapshotBeforeWrite } = live;
+    record.snapshot = { ...snapshotBeforeWrite, status: "outcome-unknown" };
     this.#save(record);
     let dispatched = false;
     let nativeAccepted = false;
@@ -5231,6 +5231,7 @@ export class ClaudeManagedReadOwner {
     live.schedule = claudeScheduleView(host, record.released);
     live.usageLimit = usageLimitView(host.usageLimit, this.bootId);
     live.queueAppendScope = this.#ownershipCache.queueScope(id, record, live);
+    if (controls && !unconfirmed) live.sendAdmission = claudeSendAdmission(live, record, host);
     if (record.released) this.#lastPermission.delete(id);
     const settingsUnknown =
       record.terminalHandover &&

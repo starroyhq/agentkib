@@ -57,6 +57,7 @@ export interface SessionDetailProps {
     liveContentVersion?: number;
     pending?: SessionTranscriptProps["pendingMessage"];
     pendingMessagePreviews?: SessionTranscriptProps["pendingMessagePreviews"];
+    sendPreviewCorrelation?: SessionTranscriptProps["sendPreviewCorrelation"];
     messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
     detailTurnId?: string;
     loadingEarlier?: boolean;
@@ -317,6 +318,7 @@ export function SessionDetail({
               events={page.events}
               pendingMessage={pending}
               pendingMessagePreviews={history.pendingMessagePreviews}
+              sendPreviewCorrelation={history.sendPreviewCorrelation}
               messageReceiptPhases={history.messageReceiptPhases}
               streamText={liveStreamText}
               streamTextTruncated={live?.streamTextTruncated}

@@ -1,3 +1,8 @@
+import type { Live } from "@agentkib/web-client";
+import { contextUsageCopyForSurface } from "../context-usage-copy";
+import { claudeConnectionReason } from "../agents/claude-code/connection-copy";
+import { interactionCopy } from "./interactions/interaction-copy";
+
 type UnavailableReasonCopy = {
   openOriginalClient: string;
   unverifiedInstallation: string;
@@ -26,4 +31,36 @@ export function unavailableReasonText(reason: string, words: UnavailableReasonCo
     default:
       return words.unavailable;
   }
+}
+
+export function sessionLiveText(
+  live: Live | undefined,
+  dshLabel: string | undefined,
+  t: UnavailableReasonCopy & Readonly<Record<string, string>>,
+  locale: Parameters<typeof claudeConnectionReason>[0],
+  surface: Parameters<typeof claudeConnectionReason>[2],
+) {
+  const desktop = surface === "desktop";
+  const terminalReasonText =
+    live?.executionMode === "claude-follower"
+      ? claudeConnectionReason(locale, live.reason, surface)
+      : undefined;
+  return dshLabel
+    ? dshLabel
+    : live?.reason === "control-outcome-unconfirmed"
+      ? t.controlUnconfirmed
+      : (terminalReasonText ??
+        (live?.activity === "compacting"
+          ? contextUsageCopyForSurface(locale, surface).compacting
+          : live?.status === "idle" && (desktop || live.reason !== "handoff-required")
+            ? t.idle
+            : live?.questions?.length
+              ? interactionCopy[locale].title
+              : live?.status === "running"
+                ? t.running
+                : live?.status === "awaiting-approval" || live?.status === "waiting-approval"
+                  ? t.approval
+                  : live?.reason
+                    ? unavailableReasonText(live.reason, t)
+                    : t.unknown));
 }

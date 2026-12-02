@@ -1,6 +1,6 @@
 import { useDelayedBusy } from "@agentkib/session-ui";
 import { useI18n } from "@/core/useI18n";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Input } from "@agentkib/ui/input";
 import { Button } from "@agentkib/ui/button";
 import { Badge } from "@agentkib/ui/badge";
@@ -11,6 +11,7 @@ import { cn } from "cn";
 import type {
   AgentInstallation,
   AgentKind,
+  AgentToolStatus,
   CatalogAsset,
   InsightsStatus,
   RemoteGatewaySummary,
@@ -27,6 +28,11 @@ import { AgentOverviewPanel } from "./AgentOverviewPanel";
 import { AgentAssetsPanel } from "./AgentAssetsPanel";
 import { AgentWorkspacesPanel } from "./AgentWorkspacesPanel";
 import { AgentUsagePanel } from "./AgentUsagePanel";
+import {
+  DisabledAgentDetails,
+  useAgentSwitchSettings,
+  type AgentSwitchSettings,
+} from "./agent-switch-settings";
 
 const agentKinds: AgentKind[] = [
   "codex",
@@ -40,6 +46,22 @@ const agentKinds: AgentKind[] = [
   "deepseek-harness",
   "devin",
 ];
+
+function moveRowFocus(event: KeyboardEvent<HTMLElement>) {
+  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+  if (!(event.target instanceof HTMLElement)) return;
+  const control = event.target.closest("[data-agent-row-select], [data-agent-row-switch]");
+  const row = control?.closest('[role="listitem"]');
+  if (!row) return;
+  const rows = Array.from(event.currentTarget.querySelectorAll('[role="listitem"]'));
+  const next = rows[rows.indexOf(row) + (event.key === "ArrowUp" ? -1 : 1)];
+  if (!next) return;
+  event.preventDefault();
+  const nextSwitch = control?.hasAttribute("data-agent-row-switch")
+    ? next.querySelector<HTMLElement>("[data-agent-row-switch]:not(:disabled)")
+    : undefined;
+  (nextSwitch ?? next.querySelector<HTMLElement>("[data-agent-row-select]"))?.focus();
+}
 
 export function AgentsPage({
   installations,
@@ -55,6 +77,8 @@ export function AgentsPage({
   loading = {},
   errors = {},
   onRetry = {},
+  agentSwitchSettings,
+  agentTools = [],
 }: {
   installations: AgentInstallation[];
   assets: CatalogAsset[];
@@ -70,8 +94,11 @@ export function AgentsPage({
   loading?: Partial<Record<"assets" | "workspaces" | "gateways" | "insights", boolean>>;
   errors?: Partial<Record<"assets" | "workspaces" | "gateways" | "insights", boolean>>;
   onRetry?: Partial<Record<"assets" | "workspaces" | "gateways" | "insights", () => void>>;
+  agentSwitchSettings?: AgentSwitchSettings;
+  agentTools?: readonly AgentToolStatus[];
 }) {
   const { tr } = useI18n();
+  const agentSwitches = useAgentSwitchSettings(agentSwitchSettings);
   const showWorkspaceCountsLoading = useDelayedBusy(
     Boolean(loading.workspaces || loading.gateways),
   );
@@ -220,10 +247,11 @@ export function AgentsPage({
     : ["overview", "assets", "workspaces"];
 
   return (
-    <div className="grid min-w-0 items-start gap-5 min-[880px]:grid-cols-[230px_minmax(0,1fr)]">
+    <div className="grid min-w-0 items-start gap-4 @[740px]/agents:grid-cols-[280px_minmax(0,1fr)] @[740px]/agents:gap-5">
       <aside
         className="min-w-0 rounded-2xl border border-border bg-card p-3"
         aria-label={tr("nav.agents")}
+        onKeyDown={moveRowFocus}
       >
         <section className="agent-sidebar-tools mb-3">
           <label className="flex h-9 min-w-0 items-center gap-2 rounded-lg border border-border bg-background px-3">
@@ -251,70 +279,118 @@ export function AgentsPage({
                   <h3 className="px-2 pb-1 pt-2 text-xs font-medium text-muted-foreground">
                     {tr(installed ? "agents.group.installed" : "agents.group.uninstalled")}
                   </h3>
-                  {group.map((agent) => {
-                    const item = installations.find((value) => value.agent === agent);
-                    const remoteCount = remoteGateways
-                      .filter((gateway) => gateway.kind === agent)
-                      .reduce((total, gateway) => total + gateway.workspaces.length, 0);
-                    const workspaceCount = workspaces.filter((workspace) =>
-                      workspace.sources.some((source) => source.agent === agent),
-                    ).length;
-                    const count = workspaceCount + remoteCount;
-                    const isSelected = selected === agent;
-                    return (
-                      <Button
-                        variant="bare"
-                        size="content"
-                        key={agent}
-                        data-sidebar-navigate
-                        aria-pressed={isSelected}
-                        className={cn(
-                          "grid min-h-[64px] w-full grid-cols-[auto_minmax(0,1fr)] items-center gap-2 rounded-lg border px-2 py-2 text-left transition-colors",
-                          isSelected
-                            ? "border-foreground/25 bg-muted/40 text-foreground shadow-sm"
-                            : "border-transparent text-muted-foreground hover:border-border hover:bg-muted/30 hover:text-foreground",
-                        )}
-                        onClick={() => {
-                          initialSelectionDone.current = true;
-                          setSelected(agent);
-                          saveSection(agent, "overview");
-                          onSelectedAgentChange(agent);
-                        }}
-                      >
-                        <span className={cn(!item?.installed && "opacity-50")}>
-                          <AgentIcon agent={agent} />
-                        </span>
-                        <span className="min-w-0">
-                          <strong className="flex items-center gap-1 truncate text-sm text-foreground">
-                            {agentLabels[agent]}
-                            {agent === "deepseek-harness" && (
-                              <Badge variant="outline">{tr("common.beta")}</Badge>
-                            )}
-                          </strong>{" "}
-                          <small className="mt-1 block text-xs text-muted-foreground">
-                            {item?.installed
-                              ? loading.workspaces || loading.gateways
-                                ? showWorkspaceCountsLoading && (
-                                    <span
-                                      className="block h-3 w-12 animate-pulse rounded bg-muted motion-reduce:animate-none"
-                                      role="status"
-                                      aria-label={tr("common.loading")}
-                                    />
-                                  )
-                                : errors.workspaces || errors.gateways
-                                  ? tr("errors.generic")
-                                  : count > 0
-                                    ? tr("agents.workspaceCount", { count })
-                                    : tr("agents.noWorkspacesYet")
-                              : tr("common.notInstalled")}
-                            {!item?.installed && item?.configured && (
-                              <> · {tr("agents.localDataFound")}</>
-                            )}
-                          </small>
-                        </span>
-                      </Button>
-                    );
-                  })}
+                  <div role="list" className="grid gap-1">
+                    {group.map((agent) => {
+                      const item = installations.find((value) => value.agent === agent);
+                      const remoteCount = remoteGateways
+                        .filter((gateway) => gateway.kind === agent)
+                        .reduce((total, gateway) => total + gateway.workspaces.length, 0);
+                      const workspaceCount = workspaces.filter((workspace) =>
+                        workspace.sources.some((source) => source.agent === agent),
+                      ).length;
+                      const count = workspaceCount + remoteCount;
+                      const isSelected = selected === agent;
+                      const disabled = agentSwitchSettings?.[agent]?.enabled === false;
+                      const tool = agentTools.find((entry) => entry.agent === agent);
+                      const version = item?.version ?? tool?.current_version;
+                      return (
+                        <div
+                          key={agent}
+                          role="listitem"
+                          className={cn(
+                            "flex min-h-14 min-w-0 items-center rounded-[10px] border transition-colors",
+                            isSelected
+                              ? "border-foreground/20 bg-muted/55 dark:bg-muted/45"
+                              : "border-transparent hover:border-border hover:bg-muted/35",
+                          )}
+                        >
+                          <Button
+                            variant="bare"
+                            size="content"
+                            data-sidebar-navigate
+                            data-agent-row-select
+                            aria-pressed={isSelected}
+                            className="flex min-w-0 flex-1 items-center justify-start gap-2.5 rounded-[10px] py-2 pr-1.5 pl-2.5 text-left focus-visible:ring-2 focus-visible:ring-inset"
+                            onClick={() => {
+                              initialSelectionDone.current = true;
+                              setSelected(agent);
+                              saveSection(agent, "overview");
+                              onSelectedAgentChange(agent);
+                            }}
+                          >
+                            <span
+                              className={cn(
+                                "[&>div]:size-7 [&_svg]:size-7",
+                                (disabled || !item?.installed) && "opacity-45 grayscale",
+                              )}
+                            >
+                              <AgentIcon agent={agent} />
+                            </span>
+                            <span className="min-w-0">
+                              <strong
+                                className={cn(
+                                  "flex items-center gap-1 text-[13.5px]",
+                                  isSelected ? "font-semibold" : "font-medium",
+                                  disabled || !item?.installed
+                                    ? "text-muted-foreground"
+                                    : "text-foreground",
+                                )}
+                              >
+                                <span className="truncate">{agentLabels[agent]}</span>
+                                {agent === "deepseek-harness" && (
+                                  <Badge variant="outline" className="shrink-0 text-[10.5px]">
+                                    {tr("common.beta")}
+                                  </Badge>
+                                )}
+                              </strong>{" "}
+                              <small className="mt-0.5 block truncate text-[11.5px] text-muted-foreground tabular-nums">
+                                {disabled
+                                  ? tr("common.disabled")
+                                  : item?.installed
+                                    ? (version ??
+                                      (loading.workspaces || loading.gateways
+                                        ? showWorkspaceCountsLoading && (
+                                            <span
+                                              className="block h-3 w-12 animate-pulse rounded bg-muted motion-reduce:animate-none"
+                                              role="status"
+                                              aria-label={tr("common.loading")}
+                                            />
+                                          )
+                                        : errors.workspaces || errors.gateways
+                                          ? tr("errors.generic")
+                                          : count > 0
+                                            ? tr("agents.workspaceCount", { count })
+                                            : tr("agents.noWorkspacesYet")))
+                                    : tr("common.notInstalled")}
+                                {!disabled &&
+                                  item?.installed &&
+                                  version &&
+                                  tool?.state === "update-available" && (
+                                    <span className="text-primary-text">
+                                      {" "}
+                                      · {tr("agents.updateAvailable")}
+                                    </span>
+                                  )}
+                                {!disabled && !item?.installed && item?.configured && (
+                                  <> · {tr("agents.localDataFound")}</>
+                                )}
+                              </small>
+                              {agentSwitches.failed.includes(agent) && (
+                                <small role="alert" className="block truncate text-destructive">
+                                  {tr("errors.generic")}
+                                </small>
+                              )}
+                            </span>
+                          </Button>
+                          {agentSwitchSettings?.[agent] && (
+                            <div className="shrink-0 py-2 pr-2.5 pl-1.5">
+                              {agentSwitches.control(agent, true)}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
                 </section>
               );
             })}
@@ -339,6 +415,8 @@ export function AgentsPage({
               {tr("common.clear")}
             </Button>
           </Card>
+        ) : agentSwitchSettings?.[selected]?.enabled === false ? (
+          <DisabledAgentDetails agent={selected} control={agentSwitches.control(selected)} />
         ) : (
           <Card className="min-h-[420px] overflow-hidden rounded-2xl border-border shadow-sm">
             <CardHeader className="flex min-h-[78px] flex-row flex-wrap items-center gap-3 border-b border-border px-5 py-4">
@@ -367,10 +445,13 @@ export function AgentsPage({
               {selected === "deepseek-harness" && (
                 <Badge variant="outline">{tr("common.beta")}</Badge>
               )}
+              {agentSwitchSettings?.[selected] && (
+                <div className="ml-auto shrink-0 self-start">{agentSwitches.control(selected)}</div>
+              )}
               <Tabs
                 value={section}
                 onValueChange={(value) => setSection(value as AgentDetailSection)}
-                className="max-w-full shrink-0"
+                className="order-4 w-full min-w-0"
               >
                 <TabsList
                   className="segmented-control !h-auto w-fit max-w-full justify-start overflow-x-auto"
@@ -456,6 +537,7 @@ export function AgentsPage({
           </Card>
         )}
       </div>
+      {agentSwitches.dialog}
     </div>
   );
 }

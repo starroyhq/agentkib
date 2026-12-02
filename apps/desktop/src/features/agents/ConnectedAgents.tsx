@@ -1,4 +1,5 @@
 import { lazy, Suspense, useMemo } from "react";
+import { useAgentTools } from "@/features/settings/agent-tools-query";
 import { AgentsSkeleton } from "@/features/agents/AgentsSkeleton";
 import { Button } from "@agentkib/ui/button";
 import { useI18n } from "@/core/useI18n";
@@ -32,6 +33,8 @@ export function ConnectedAgents({
 }) {
   const { tr } = useI18n();
   const installationsQuery = useHomeInstallations();
+  // The Agent settings list only consumes existing version data. It does not start probes.
+  const cachedTools = useAgentTools({ enabled: false });
   const catalogQuery = useHomeCatalog();
   const assets = useMemo(
     () => (catalogQuery.data ?? []).filter((asset) => asset.scope === "agent-home"),
@@ -59,38 +62,41 @@ export function ConnectedAgents({
   }
 
   return (
-    <Suspense fallback={<AgentsSkeleton />}>
-      <AgentsPageLazy
-        installations={installations}
-        assets={assets}
-        workspaces={workspaces}
-        remoteGateways={remoteGateways}
-        insightsStatus={insightsQuery.data}
-        loading={{
-          assets: catalogQuery.isPending,
-          workspaces: workspacesQuery.isPending,
-          gateways: gatewaysQuery.isPending,
-          insights: insightsQuery.isPending,
-        }}
-        errors={{
-          assets: catalogQuery.isError && catalogQuery.data === undefined,
-          workspaces: workspacesQuery.isError && workspacesQuery.data === undefined,
-          gateways: gatewaysQuery.isError && gatewaysQuery.data === undefined,
-          insights: insightsQuery.isError && insightsQuery.data === undefined,
-        }}
-        onRetry={{
-          assets: () => void catalogQuery.refetch(),
-          workspaces: () => void workspacesQuery.refetch(),
-          gateways: () => void gatewaysQuery.refetch(),
-          insights: () => void insightsQuery.refetch(),
-        }}
-        onOpen={onOpen}
-        filter={filter}
-        selectedAgent={selectedAgent}
-        onSelectedAgentChange={onSelectedAgentChange}
-        onFilterChange={onFilterChange}
-        onClearFilters={() => onFilterChange("all")}
-      />
-    </Suspense>
+    <div className="@container/agents">
+      <Suspense fallback={<AgentsSkeleton />}>
+        <AgentsPageLazy
+          installations={installations}
+          agentTools={cachedTools.data?.tools}
+          assets={assets}
+          workspaces={workspaces}
+          remoteGateways={remoteGateways}
+          insightsStatus={insightsQuery.data}
+          loading={{
+            assets: catalogQuery.isPending,
+            workspaces: workspacesQuery.isPending,
+            gateways: gatewaysQuery.isPending,
+            insights: insightsQuery.isPending,
+          }}
+          errors={{
+            assets: catalogQuery.isError && catalogQuery.data === undefined,
+            workspaces: workspacesQuery.isError && workspacesQuery.data === undefined,
+            gateways: gatewaysQuery.isError && gatewaysQuery.data === undefined,
+            insights: insightsQuery.isError && insightsQuery.data === undefined,
+          }}
+          onRetry={{
+            assets: () => void catalogQuery.refetch(),
+            workspaces: () => void workspacesQuery.refetch(),
+            gateways: () => void gatewaysQuery.refetch(),
+            insights: () => void insightsQuery.refetch(),
+          }}
+          onOpen={onOpen}
+          filter={filter}
+          selectedAgent={selectedAgent}
+          onSelectedAgentChange={onSelectedAgentChange}
+          onFilterChange={onFilterChange}
+          onClearFilters={() => onFilterChange("all")}
+        />
+      </Suspense>
+    </div>
   );
 }

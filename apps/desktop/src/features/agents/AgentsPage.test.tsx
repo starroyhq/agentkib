@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { changeLocale, initializeI18n, tr } from "@/core/i18n";
 import { AgentsPage } from "./AgentsPage";
@@ -48,6 +50,102 @@ describe("AgentsPage", () => {
   afterEach(async () => {
     cleanup();
     await changeLocale("en-US");
+  });
+
+  it("draws switches for announced policies only and reflects a change without switching detail", async () => {
+    const user = userEvent.setup();
+    const base = props();
+    const agent = {
+      agent: "antigravity",
+      installed: true,
+      configured: true,
+      version: "1.8.2",
+      warnings: [],
+    } as const;
+    const changes = vi.fn();
+    function Example() {
+      const [enabled, setEnabled] = useState(true);
+      return (
+        <AgentsPage
+          {...base}
+          installations={[...base.installations, { ...agent, warnings: [] }]}
+          selectedAgent="codex"
+          agentSwitchSettings={{
+            antigravity: {
+              enabled,
+              change: async (next) => {
+                changes(next);
+                setEnabled(next);
+              },
+            },
+            devin: { enabled: false },
+          }}
+        />
+      );
+    }
+    render(<Example />);
+    const sidebar = within(screen.getByRole("complementary", { name: tr("nav.agents") }));
+    const toggle = sidebar.getByRole("switch", { name: "Enable Antigravity" });
+    expect(sidebar.queryByRole("switch", { name: "Enable Codex" })).toBeNull();
+    expect(sidebar.getByRole("switch", { name: "Enable Devin" }).matches(":disabled")).toBe(true);
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    await user.click(toggle);
+    expect(changes).toHaveBeenCalledExactlyOnceWith(false);
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(base.onSelectedAgentChange).not.toHaveBeenCalled();
+    expect(screen.getByRole("heading", { name: /^Codex / })).toBeTruthy();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    const row = sidebar.getByRole("button", { name: /Antigravity Disabled/ });
+    await user.click(row);
+    expect(changes).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Local data kept")).toBeTruthy();
+    expect(screen.queryByRole("tab")).toBeNull();
+    expect(screen.queryByText("1.8.2")).toBeNull();
+    await user.click(screen.getAllByRole("switch", { name: "Enable Antigravity" })[1]!);
+    expect(changes.mock.calls).toEqual([[false], [true]]);
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("asks only about the supplied active objects before disabling, capped at three", async () => {
+    const user = userEvent.setup();
+    const confirm = vi.fn().mockResolvedValue(undefined);
+    const change = vi.fn().mockResolvedValue({
+      confirm,
+      objects: [
+        { id: "worker", title: "Review notes", kind: "worker" },
+        { id: "lead", title: "Ship update", kind: "lead" },
+        { id: "worker2", title: "Check build", kind: "worker" },
+        { id: "running", title: "Read fixtures", kind: "running" },
+      ],
+    });
+    render(
+      <AgentsPage
+        {...props()}
+        selectedAgent="codex"
+        agentSwitchSettings={{ devin: { enabled: true, change } }}
+      />,
+    );
+    const toggle = screen.getByRole("switch", { name: "Enable Devin" });
+    await user.click(toggle);
+    const dialog = within(await screen.findByRole("alertdialog", { name: "Disable Devin?" }));
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(dialog.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "Ship updateProject Agent",
+      "Read fixturesRunning",
+      "Review notesWorker",
+      "1 more",
+    ]);
+    expect(confirm).not.toHaveBeenCalled();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(confirm).not.toHaveBeenCalled();
+    await waitFor(() => expect(document.activeElement).toBe(toggle));
+    await user.click(toggle);
+    await user.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Disable" }),
+    );
+    expect(confirm).toHaveBeenCalledTimes(1);
   });
 
   it("renders OpenCode without unsupported usage UI", () => {

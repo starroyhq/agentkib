@@ -9,6 +9,7 @@
 - Send immediately after changing the model in a managed Claude Code conversation. The selected model and reasoning effort take effect together on the next message. If the host confirms a stale-state rejection happened before dispatch, the desktop and paired Web can check the current state and retry the send once.
 - Assign an eligible Claude Code conversation as a Worker after its terminal exits. AgentKib can take over at the first task once it verifies the conversation can accept it. For a conversation with no terminal bridge binding, the first task uses the stricter verified permission mode and preserves any model and effort already selected in AgentKib.
 - Stopping the Project Agent’s turn pauses future delegation. Tasks already queued in a Worker stay queued and can still run. Pending reports are retained and delivered in order on resume. A Worker queue waiting for automatic recovery can still accept eligible tasks. A queue that needs you to resume remains paused.
+- After you remove the last item from a paused Claude Code queue, the Project Agent can queue new tasks again if nothing else is held. If a quota continuation is still waiting, the pause keeps it from starting until you choose **Resume**.
 - When a Worker is idle and its task has no recorded ending, AgentKib checks again before reporting **Turn ended: unknown**. A result confirmed later can still reach the Project Agent.
 - Eligible managed Claude Code and Codex work can keep its scheduled quota continuation across an AgentKib restart. Sleep time no longer counts toward Worker time without progress. If a running Worker’s current reasoning effort is unavailable, AgentKib shows the effort selected for that model, when available.
 
@@ -37,6 +38,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0374) before switching Cod
 - 托管 Claude Code 切换模型后可立即发送。选好的模型和推理强度在下一条消息上一起生效。宿主明确因状态版本过期而未派发时，桌面和配对网页可核对最新状态后自动重试一次。
 - 终端退出后，可以直接指派符合条件的 Claude Code 会话。AgentKib 核实它能接任务后，在首次派工时接管。没有终端桥接绑定的会话采用核实到的较严格权限，保留在 AgentKib 选好的模型和推理强度。
 - 停止项目 Agent 当前一轮会暂停之后的委派。已排进 Worker 队列的任务仍可能启动。待发汇报保留并在恢复后按顺序送达。等待自动恢复的 Worker 队列仍可接收符合条件的任务。需要用户恢复的队列继续暂停。
+- 删除 Claude Code 暂停队列中的最后一项后，如果没有其他待办，项目 Agent 可以继续排任务。若仍有额度续跑在等，暂停会继续生效，直到你点击「恢复」。
 - Worker 已空闲而任务缺少结束记录时，AgentKib 再次核对后汇报「结束，结果未知」。之后核实到的结果仍可送达项目 Agent。
 - 符合条件的托管 Claude Code 和 Codex 任务重启后仍可等额度重置再继续。睡眠时间不再计入 Worker 的无进展时长。运行中的 Worker 缺少当前推理强度读数时，显示该模型已选的强度，未选择时留空。
 

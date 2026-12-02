@@ -1317,6 +1317,73 @@ describe("a session row's menu on the desktop", () => {
     );
   });
 
+  it("re-reads candidates only when their state changes, and drops a session deleted while open", async () => {
+    const lead = { ...summary("claude-code"), id: "lead", title: "Lead Session" };
+    const first = { ...summary("codex"), id: "w-1", title: "First Worker" };
+    const second = { ...summary("codex"), id: "w-2", title: "Second Worker" };
+    const third = { ...summary("codex"), id: "w-3", title: "Third Worker" };
+    claudeRequest.mockImplementation(async (params: { candidateIds?: string[] }) => ({
+      capable: true,
+      remaining: 4,
+      eligibility: {
+        executionSide: "agentkib",
+        availability: { available: true },
+        toolsReady: null,
+      },
+      candidates: (params.candidateIds ?? []).map((sessionId) => ({ sessionId, reason: null })),
+    }));
+    const reads = () =>
+      claudeRequest.mock.calls.filter(
+        ([params]) => (params as { operation?: string }).operation === "lead-assignment-options",
+      ).length;
+    const dialogWith = (sessions: ConversationSessionSummary[]) => (
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog session={lead} sessions={sessions} onClose={() => {}} />
+      </AppDialogProvider>
+    );
+    const view = render(dialogWith([lead, first, second, third]));
+    const dialog = await screen.findByRole("dialog");
+    const row = (name: RegExp) => within(dialog).getByRole("button", { name });
+    await waitFor(() => expect(row(/Third Worker/)).toBeEnabled());
+    expect(reads()).toBe(1);
+    fireEvent.click(row(/Second Worker/));
+    fireEvent.click(row(/Third Worker/));
+    const list = row(/First Worker/).closest<HTMLElement>(".overflow-y-auto")!;
+    list.scrollTop = 48;
+
+    // A title change does not affect eligibility: no new read.
+    view.rerender(dialogWith([lead, { ...first, title: "First Worker renamed" }, second, third]));
+    await act(async () => {});
+    expect(reads()).toBe(1);
+
+    // A candidate's live state changes: exactly one new read.
+    const running = {
+      ...first,
+      title: "First Worker renamed",
+      continuation: { status: "running" as const },
+    };
+    view.rerender(dialogWith([lead, running, second, third]));
+    await waitFor(() => expect(reads()).toBe(2));
+    await act(async () => {});
+    expect(reads()).toBe(2);
+
+    // The third session is deleted while the dialog is open.
+    view.rerender(dialogWith([lead, running, second]));
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("button", { name: /Third Worker/ })).toBeNull(),
+    );
+    await act(async () => {});
+    expect(reads()).toBe(3);
+    expect(claudeRequest).toHaveBeenLastCalledWith(
+      expect.objectContaining({ candidateIds: ["w-1", "w-2"] }),
+    );
+    expect(row(/Second Worker/)).toHaveAttribute("aria-pressed", "true");
+    expect(row(/First Worker renamed/)).toHaveAttribute("aria-pressed", "false");
+    expect(row(/First Worker renamed/).closest(".overflow-y-auto")).toBe(list);
+    expect(list.scrollTop).toBe(48);
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+  });
+
   it.each([null, false, true] as const)(
     "shows a tools label in the assignment dialog only when toolsReady=%s is false",
     async (toolsReady) => {

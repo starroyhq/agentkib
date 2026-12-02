@@ -638,8 +638,8 @@ describe("Web NewSessionComposer", () => {
     });
   });
 
-  it("turns on Plan with the composer shortcut and waits for a first message before starting the goal", async () => {
-    const { client, onCreated } = setup({
+  it("keeps Plan and its goal after reopening and waits for a first message", async () => {
+    const { client, onCreated, view } = setup({
       codexOptions: { ...options.codex, provider: sessionProviderCapabilities("codex") },
     });
     const user = userEvent.setup();
@@ -657,6 +657,9 @@ describe("Web NewSessionComposer", () => {
     fireEvent.change(message(), { target: { value: "/plan" } });
     expect(screen.getByRole("listbox").parentElement).toHaveClass("top-full", "mt-2");
     expect(fireEvent.keyDown(message(), { key: "Enter" })).toBe(false);
+    view.rerender(<></>);
+    view.rerender(<NewSessionComposer onCreated={onCreated} />);
+    expect(screen.getByRole("button", { name: "Exit Plan mode" })).toBeInTheDocument();
     expect(message()).toHaveValue("");
     const startGoal = screen.getByRole("button", { name: "Start goal" });
     expect(startGoal).toBeDisabled();
@@ -866,29 +869,19 @@ describe("Web NewSessionComposer", () => {
     expect(takeNewSessionDraft("antigravity-created")).toBeUndefined();
   });
 
-  it("keeps default-disabled Antigravity visible without probing it or starting a session", async () => {
+  it("skips an unavailable saved Agent and never requests its creation options", async () => {
     localStorage.setItem("agentkib.newSession.target", JSON.stringify({ agent: "antigravity" }));
     const { client } = setup({
       disabledSessionProviders: { antigravity: "antigravity-acp-disabled" },
     });
-    const copy = newSessionCopy("en-US");
-
-    expect(message()).toBeDisabled();
+    expect(message()).toBeEnabled();
     expect(send()).toBeDisabled();
-    expect(screen.getByRole("button", { name: copy.model })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.queryByText(copy.optionsUnavailable)).toBeNull();
     fireEvent.submit(message().closest("form")!);
-    await userEvent.setup().click(screen.getByRole("button", { name: "Agent: Antigravity" }));
-    expect(await screen.findByRole("menuitem", { name: "Antigravity" })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
-    expect(screen.getByRole("menuitem", { name: "Codex" })).not.toHaveAttribute("aria-disabled");
-    expect(client.managedOptions).not.toHaveBeenCalled();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Agent: Codex" }));
+    expect(await screen.findByRole("menuitem", { name: "Codex" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Antigravity" })).not.toBeInTheDocument();
+    expect(client.managedOptions.mock.calls.every(([agent]) => agent === "codex")).toBe(true);
     expect(client.managedAction).not.toHaveBeenCalled();
   });
 

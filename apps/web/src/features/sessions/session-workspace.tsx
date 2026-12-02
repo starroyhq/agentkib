@@ -2,7 +2,9 @@ import { sessionProviderDeclaration } from "@agentkib/web-client";
 import {
   homeSessionCopy,
   IconAction,
+  newSessionAgentOf,
   newSessionCopy,
+  type NewSessionTarget,
   PendingCenter,
   requestReadStateRefresh,
   SessionActivityButton,
@@ -18,6 +20,7 @@ import {
   House,
   MoreHorizontal,
   Plus,
+  SquarePen,
   Settings2,
   LogOut,
   Monitor,
@@ -36,8 +39,7 @@ import { sessionAccessCopy } from "./session-access-copy";
 import { HomeAttentionProvider, useHomeAttention } from "./home/home-attention";
 import { canStartSessions, HomeViewContext } from "./home/session-home";
 import { useMediaQuery } from "./home/use-media-query";
-import { NewSessionComposer } from "./new-session/new-session-composer";
-import { useOpenWhenListed } from "./new-session/use-open-when-listed";
+import { NewSessionEntryContext, newSessionEntryStatus } from "./new-session/new-session-pane";
 
 // Preserve the full toolbar hit area while centering the icon on wider screens.
 const sessionActionButtonClass =
@@ -71,10 +73,10 @@ function WorkspaceShell() {
     setModal,
   } = session;
   const navigate = useNavigate();
-  const reading = useLocation({
-    select: (location) =>
-      location.pathname.startsWith("/sessions/") && location.pathname !== "/sessions/",
-  });
+  const pathname = useLocation({ select: (location) => location.pathname });
+  const creating = pathname === "/sessions/new";
+  const reading = !creating && pathname.startsWith("/sessions/") && pathname !== "/sessions/";
+  const inDetail = creating || reading;
   const [filesOpen, setFilesOpen] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
   const requestedActions = useRef<string | undefined>(undefined);
@@ -93,12 +95,16 @@ function WorkspaceShell() {
   const homeLabel = needsYou ? `${home.home} · ${home.needsYou} ${needsYou}` : home.home;
   // At phone width the home and the directory take turns; wider screens show both.
   const [phoneView, setPhoneView] = useState<"home" | "all">("home");
-  const [newOpen, setNewOpen] = useState(false);
+  const [newTarget, setNewTarget] = useState<Partial<NewSessionTarget>>();
+  const [agentFilter, setAgentFilter] = useState("all");
   const canCreate = canStartSessions(access);
+  const newEntryStatus = newSessionEntryStatus(session);
+  const newEntryDisabled = !!newEntryStatus || !!session.error;
   const homeView = useMemo(() => ({ showAll: () => setPhoneView("all") }), []);
   // On a wide screen the home beside the directory already lists the unread results.
   const wide = useMediaQuery("(min-width: 768px)", true);
-  const homeBeside = wide && !reading;
+  const homeBeside = wide && !inDetail;
+  const newLabel = newSessionCopy(locale).newSession;
   // A decision whose outcome is unknown marks its session in the directory as well.
   const pendingMarks = useMemo(
     () => ({
@@ -107,6 +113,17 @@ function WorkspaceShell() {
     }),
     [pendingSessions, attention?.replies.unconfirmed],
   );
+  function goNew() {
+    if (creating || newEntryDisabled) return;
+    const current = reading ? session.current : undefined;
+    const remote = current && "remote" in current && current.remote;
+    const agent = [agentFilter, current?.agent]
+      .map(newSessionAgentOf)
+      .find((value) => value && !access?.disabledSessionProviders?.[value]);
+    setNewTarget(remote ? undefined : { workspaceId: current?.workspace_id, agent });
+    leaveSession();
+    void navigate({ to: "/sessions/new" });
+  }
   function goHome() {
     leaveSession();
     setPhoneView("home");
@@ -181,7 +198,7 @@ function WorkspaceShell() {
           <div
             className={cn(
               "items-center gap-3 px-4 md:flex md:w-[280px] md:shrink-0 md:border-r",
-              reading ? "hidden" : "flex flex-1 md:flex-none",
+              inDetail ? "hidden" : "flex flex-1 md:flex-none",
             )}
           >
             <Button
@@ -209,7 +226,20 @@ function WorkspaceShell() {
               <Settings2 />
             </Button>
           </div>
-          {!reading && <h1 className="hidden px-5 text-sm font-medium md:block">{home.home}</h1>}
+          {!inDetail && <h1 className="hidden px-5 text-sm font-medium md:block">{home.home}</h1>}
+          {creating && (
+            <div className="flex min-w-0 flex-1 items-center gap-1 px-2 md:px-5">
+              <Button
+                variant="ghost"
+                className="size-11 p-0 md:hidden"
+                aria-label={t.back}
+                onClick={goHome}
+              >
+                <ArrowLeft />
+              </Button>
+              <h1 className="truncate text-sm font-semibold">{newLabel}</h1>
+            </div>
+          )}
           {reading && (
             <div className="flex min-w-0 flex-1 items-center gap-1 px-2 md:px-5">
               <Button
@@ -309,7 +339,7 @@ function WorkspaceShell() {
             )}
           </div>
         </header>
-        {!reading && (
+        {!inDetail && (
           <div className="flex items-center gap-3 border-b px-4 py-2 md:hidden">
             <div role="group" className="inline-flex rounded-xl bg-muted p-0.5">
               {(["home", "all"] as const).map((view) => (
@@ -330,13 +360,12 @@ function WorkspaceShell() {
                 </Button>
               ))}
             </div>
-            {canCreate && (
+            {!wide && canCreate && (
               <Button
                 className="ml-auto size-11 rounded-full p-0"
-                aria-label={newSessionCopy(locale).newSession}
-                title={newSessionCopy(locale).newSession}
-                disabled={!!session.error}
-                onClick={() => setNewOpen(true)}
+                aria-label={newLabel}
+                disabled={newEntryDisabled}
+                onClick={goNew}
               >
                 <Plus className="size-5" />
               </Button>
@@ -352,17 +381,17 @@ function WorkspaceShell() {
           <aside
             className={cn(
               "flex min-h-0 w-full shrink-0 flex-col border-r bg-sidebar md:w-[280px]",
-              (reading || phoneView === "home") && "hidden md:flex",
+              (inDetail || phoneView === "home") && "hidden md:flex",
             )}
           >
             <div className="hidden px-3 pt-4 md:block">
               <Button
                 variant="ghost"
                 aria-label={homeLabel}
-                aria-current={!reading ? "page" : undefined}
+                aria-current={!inDetail ? "page" : undefined}
                 className={cn(
                   "relative h-11 w-full justify-start gap-2 rounded-lg px-3",
-                  !reading && "bg-background text-foreground shadow-xs ring-1 ring-border",
+                  !inDetail && "bg-background text-foreground shadow-xs ring-1 ring-border",
                 )}
                 onClick={goHome}
               >
@@ -377,6 +406,23 @@ function WorkspaceShell() {
                   </span>
                 )}
               </Button>
+              {wide && (
+                <button
+                  type="button"
+                  aria-current={creating && !newEntryStatus ? "page" : undefined}
+                  disabled={newEntryDisabled}
+                  className={cn(
+                    "mt-1.5 flex h-9 min-h-9 w-full items-center gap-2 rounded-[0.625rem] px-3 text-left text-[0.8125rem] font-[520] hover:bg-sidebar-accent/70 active:bg-sidebar-accent focus-visible:outline-sidebar-ring disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent",
+                    creating &&
+                      !newEntryStatus &&
+                      "bg-sidebar-accent font-semibold text-sidebar-accent-foreground",
+                  )}
+                  onClick={goNew}
+                >
+                  <SquarePen size={16} strokeWidth={1.8} className="shrink-0" aria-hidden />
+                  <span className="min-w-0 truncate">{newLabel}</span>
+                </button>
+              )}
             </div>
             <SessionCatalog
               historySearch={<WebHistorySearchTrigger />}
@@ -389,6 +435,7 @@ function WorkspaceShell() {
               sessions={sessions}
               workspaces={workspaces}
               selected={selected}
+              onAgentFilterChange={setAgentFilter}
               onSelect={(id) => {
                 void choose(id);
                 void navigate({
@@ -456,34 +503,17 @@ function WorkspaceShell() {
           <main
             className={cn(
               "min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background",
-              reading || phoneView === "home" ? "flex" : "hidden md:flex",
+              inDetail || phoneView === "home" ? "flex" : "hidden md:flex",
             )}
           >
             <HomeViewContext value={homeView}>
-              <Outlet />
+              <NewSessionEntryContext value={newTarget}>
+                <Outlet />
+              </NewSessionEntryContext>
             </HomeViewContext>
           </main>
         </div>
       </div>
-      <Dialog
-        open={newOpen && !session.modal}
-        onOpenChange={(open) => {
-          if (!open) setNewOpen(false);
-        }}
-      >
-        <DialogContent
-          closeLabel={sessionCopyForSurface(locale, "web").close}
-          // At phone width the panel stays at the top, so the keyboard does not cover it.
-          className="top-4 translate-y-0 sm:top-1/2 sm:-translate-y-1/2"
-        >
-          <DialogHeader>
-            <DialogTitle>{newSessionCopy(locale).newSession}</DialogTitle>
-          </DialogHeader>
-          {newOpen && !session.modal && (
-            <NewSessionDialogComposer disabled={!!session.error} close={() => setNewOpen(false)} />
-          )}
-        </DialogContent>
-      </Dialog>
       <Dialog open={logoutOpen && !session.modal} onOpenChange={(open) => !open && closeLogout()}>
         <DialogContent
           showCloseButton={false}
@@ -523,20 +553,5 @@ function WorkspaceShell() {
         </DialogContent>
       </Dialog>
     </SessionPanelsContext>
-  );
-}
-
-function NewSessionDialogComposer({ disabled, close }: { disabled: boolean; close: () => void }) {
-  const openWhenListed = useOpenWhenListed();
-  return (
-    <NewSessionComposer
-      autoFocus
-      disabled={disabled}
-      onCreated={async (sessionId) => {
-        const result = await openWhenListed(sessionId);
-        if (result === "opened") close();
-        return result;
-      }}
-    />
   );
 }

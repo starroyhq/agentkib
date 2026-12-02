@@ -7,6 +7,10 @@ export function webNewSessionDraft(client: WebClient, deviceId: string): NewSess
   let devices = stores.get(client);
   if (!devices) stores.set(client, (devices = new Map()));
   let draft = devices.get(deviceId);
-  if (!draft) devices.set(deviceId, (draft = createNewSessionDraftStore()));
+  if (!draft)
+    devices.set(
+      deviceId,
+      (draft = createNewSessionDraftStore(undefined, { releaseTargetOnSuccess: true })),
+    );
   return draft;
 }

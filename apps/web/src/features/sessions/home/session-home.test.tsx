@@ -164,9 +164,9 @@ describe("Web home", () => {
   });
   afterEach(cleanup);
 
-  it("starts with the composer and the three groups on a wide screen, without recent sessions", () => {
+  it("shows the three groups on a wide home, with no inline composer or recent sessions", () => {
     setup();
-    expect(screen.getByRole("region", { name: "composer" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "composer" })).not.toBeInTheDocument();
     expect(screen.getByRole("region", { name: home.needsYou })).toBeInTheDocument();
     expect(
       screen.getByRole("region", { name: readStateCopy("en-US").pending }),
@@ -274,7 +274,7 @@ describe("Web home", () => {
 
   it("keeps the lists readable while disconnected, without answering or starting sessions", async () => {
     const { fake } = setup({ error: "Connection lost" });
-    expect(screen.getByRole("region", { name: "composer" })).toHaveAttribute("data-disabled");
+    expect(screen.queryByRole("region", { name: "composer" })).not.toBeInTheDocument();
     fireEvent.click(row(/Fix the login timeout/));
     const region = await screen.findByRole("region", { name: card.waitingApproval });
     expect(screen.getByText(home.disconnected)).toBeInTheDocument();

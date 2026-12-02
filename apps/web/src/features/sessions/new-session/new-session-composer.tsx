@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button as ButtonPrimitive } from "@base-ui/react/button";
 import { Popover } from "@base-ui/react/popover";
 import {
@@ -33,6 +33,7 @@ import {
   NEW_SESSION_AGENTS,
   NewSessionAddDraftChips,
   newSessionCopy,
+  type NewSessionTarget,
   newSessionCreateFields,
   useLocalComposerAttachments,
   useNewSessionModel,
@@ -103,11 +104,13 @@ function recentWorkspaces(
 export function NewSessionComposer({
   onCreated,
   autoFocus = false,
+  initial,
   disabled = false,
 }: {
   /** Opens the new session, or reports why the wait ended. */
   onCreated: (sessionId: string) => Promise<NewSessionOpenResult | void> | void;
   autoFocus?: boolean;
+  initial?: Partial<NewSessionTarget>;
   /** The connection is lost: the draft can be written but not sent. */
   disabled?: boolean;
 }) {
@@ -120,16 +123,25 @@ export function NewSessionComposer({
   const copy = newSessionCopy(locale);
   const conversationCopy = sessionCopyForSurface(locale, "web");
   const store = webNewSessionDraft(client, access?.device?.id ?? "");
-  const { snapshot, setText, setFiles } = useNewSessionComposerDraft(store);
-  const target = snapshot.draft.target ?? readNewSessionTarget();
-  const [agent, setAgent] = useState<ManagedAgent>(target.agent ?? DEFAULT_NEW_SESSION_AGENT);
-  const [workspaceId, setWorkspaceId] = useState(target.workspaceId ?? "");
+  const { snapshot, setText, setFiles, setPlanning } = useNewSessionComposerDraft(store);
+  const [saved, setSaved] = useState(readNewSessionTarget);
+  const { target, text, files, additions, planning = false } = snapshot.draft;
+  const targets = [target, initial, saved];
+  const enabled = NEW_SESSION_AGENTS.filter((item) => !access?.disabledSessionProviders?.[item]);
+  const agent: ManagedAgent =
+    targets.map((item) => item?.agent).find((item) => item && enabled.includes(item)) ??
+    enabled[0] ??
+    DEFAULT_NEW_SESSION_AGENT;
   const workspace =
-    workspaces.find((item) => item.id === workspaceId) ??
+    targets
+      .map((target) => workspaces.find((item) => item.id === target?.workspaceId))
+      .find(Boolean) ??
     recentWorkspaces(workspaces, sessions, 1)[0] ??
     workspaces[0];
-  const { text, files } = snapshot.draft;
-  const [planning, setPlanning] = useState(false);
+  useLayoutEffect(() => {
+    if (target || !workspace || (!text && !files.length && !additions && !planning)) return;
+    store.update(({ target }) => (target ? {} : { target: { agent, workspaceId: workspace.id } }));
+  }, [store, target, workspace, agent, text, files.length, additions, planning]);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [agentPreset, setAgentPreset] = useState<string>();
   const [sending, setSending] = useState(false);
@@ -140,9 +152,12 @@ export function NewSessionComposer({
     draft: NewSessionDraft;
     promptAtCreate: boolean;
     manualScope: string;
+    target: NewSessionTarget;
   };
   // The composer stays busy until the new session opens.
   const handOff = async (sessionId: string, submission: Submission, active: boolean) => {
+    rememberNewSessionTarget(submission.target);
+    if (active) setSaved(submission.target);
     const reclaimDraft = submission.promptAtCreate
       ? undefined
       : offerNewSessionDraft(
@@ -308,12 +323,12 @@ export function NewSessionComposer({
       options,
       provider?.create,
     );
-    rememberNewSessionTarget({ workspaceId: workspace.id, agent });
     const submission: Submission = {
       store,
       snapshot,
       promptAtCreate,
       manualScope: pendingScope(client.origin, access.device.id),
+      target: { workspaceId: workspace.id, agent },
       draft: {
         text,
         files,
@@ -385,7 +400,6 @@ export function NewSessionComposer({
               setAgentPreset(undefined);
             }
             store.selectTarget({ agent, workspaceId: id });
-            setWorkspaceId(id);
           }}
         />
         <DropdownMenu>
@@ -401,13 +415,11 @@ export function NewSessionComposer({
             <ChevronDown className="size-3.5 shrink-0" aria-hidden />
           </DropdownMenuTrigger>
           <DropdownMenuContent className="w-60">
-            {NEW_SESSION_AGENTS.map((item) => (
+            {enabled.map((item) => (
               <DropdownMenuItem
                 key={item}
-                disabled={!!access?.disabledSessionProviders?.[item]}
                 onClick={() => {
                   if (item === agent) return;
-                  setAgent(item);
                   if (workspace) store.selectTarget({ agent: item, workspaceId: workspace.id });
                   sessionModel.reset();
                   permission.reset();

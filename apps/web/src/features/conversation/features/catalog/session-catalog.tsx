@@ -97,6 +97,7 @@ export function SessionCatalog({
   onExecutionChange,
   readContext,
   reviewLane = true,
+  onAgentFilterChange,
 }: {
   readContext?: object;
   /** The unread results above the directory; off where the page beside it already lists them. */
@@ -105,6 +106,7 @@ export function SessionCatalog({
   workspaces?: ConversationWorkspaceSummary[];
   selected: string;
   onSelect: (id: string) => void;
+  onAgentFilterChange?: (agent: string) => void;
   historySearch?: ReactNode;
   onRetry?: () => void;
   locale?: Locale;
@@ -237,7 +239,13 @@ export function SessionCatalog({
       >
         <label>
           {c.agent}
-          <NativeSelect value={agent} onChange={(e) => setAgent(e.target.value)}>
+          <NativeSelect
+            value={agent}
+            onChange={(event) => {
+              setAgent(event.target.value);
+              onAgentFilterChange?.(event.target.value);
+            }}
+          >
             <option value="all">{c.allAgents}</option>
             {agents.map((a) => (
               <option key={a} value={a}>

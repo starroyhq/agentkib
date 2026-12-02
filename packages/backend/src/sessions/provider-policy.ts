@@ -43,30 +43,36 @@ function readSettings(database: DatabaseSync) {
 export class ProviderPolicy {
   readonly #forced: ReadonlySet<string>;
   #settings: ReadonlyMap<SwitchableProvider, ProviderSetting> | null = null;
+  #retryReadAt = 0;
 
   constructor(
     private readonly dataDir: string,
     environment: NodeJS.ProcessEnv,
   ) {
     this.#forced = new Set(environment[ENVIRONMENT_KEY]?.split(",").map((id) => id.trim()));
-    this.refresh();
+    this.#refresh();
   }
 
-  refresh(): void {
+  #refresh(): void {
     try {
       this.#settings = withManagedLedgerReader(this.dataDir, readSettings) ?? new Map();
     } catch {
       this.#settings = null;
+      this.#retryReadAt = Date.now() + 5_000;
     }
   }
 
-  isEnabled(agent: LiveSessionAgent): boolean {
+  isEnabled(agent: unknown): boolean {
     if (!isSwitchableProvider(agent)) return true;
-    return (
-      this.#settings !== null &&
-      !this.#forced.has(agent) &&
-      (this.#settings.get(agent)?.enabled ?? true)
-    );
+    return this.launchRevision(agent) !== undefined;
+  }
+
+  launchRevision(agent: SwitchableProvider): number | undefined {
+    if (this.#settings === null && Date.now() >= this.#retryReadAt) this.#refresh();
+    const entry = this.#settings?.get(agent);
+    if (this.#settings === null || this.#forced.has(agent) || entry?.enabled === false)
+      return undefined;
+    return entry?.revision ?? 0;
   }
 
   disabledSessionProviders(): InactiveProviders {

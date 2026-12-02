@@ -103,6 +103,7 @@ export interface DevinTurnEnd {
 }
 
 export interface DevinRunnerHost {
+  launchRevision?(): number | undefined;
   executable(): string | null;
   environment: NodeJS.ProcessEnv;
   /** Associates old CLI model variants with families for ACP settings selection. */
@@ -689,7 +690,7 @@ export class DevinManagedRunner {
     let client: AntigravityAcp;
     try {
       client = AntigravityAcp.spawn(
-        prepareDevinLaunch(executable),
+        prepareDevinLaunch(executable, this.host.launchRevision),
         ["acp"],
         this.workspace,
         this.host.environment,
@@ -807,7 +808,7 @@ export class DevinManagedRunner {
     let acp: AntigravityAcp;
     try {
       acp = AntigravityAcp.spawn(
-        prepareDevinLaunch(executable),
+        prepareDevinLaunch(executable, this.host.launchRevision),
         ["acp"],
         this.workspace,
         this.host.environment,

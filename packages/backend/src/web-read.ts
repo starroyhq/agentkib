@@ -52,6 +52,7 @@ import {
   type ManagedControlRequest,
 } from "./sessions/control-admission";
 import type { LaneObserver } from "./sessions/lane-observer";
+import { ProviderPolicy } from "./sessions/provider-policy";
 import {
   createSessionProviders,
   getSessionProviderReader,
@@ -219,6 +220,7 @@ export class WebReadRequests {
     > &
       Partial<Pick<OrchestrationService, "userDelegationPaused">>,
     private readonly readCatalogCheckouts: CatalogCheckoutRead = readCatalogCheckoutFacts,
+    private readonly providerPolicy = new ProviderPolicy(dataDir, environment),
   ) {
     this.#codex = new CodexSessionProvider({
       store,
@@ -268,6 +270,7 @@ export class WebReadRequests {
             observer.turnEnded(sessionId, turnId, outcome, durationMs, undefined, replyText),
           ),
       }),
+      launchRevision: () => providerPolicy.launchRevision("antigravity"),
       admitControl: (request, execute) =>
         this.#managedControlAdmission(request, antigravityManagedControlSchema, execute),
       queue: (request) => this.managedQueueList(request),
@@ -295,7 +298,8 @@ export class WebReadRequests {
       turnEnded: (...args) => this.#observeLane((observer) => observer.turnEnded(...args)),
       laneWaiting: (sessionId, turnId) =>
         this.#observeLane((observer) => observer.waiting(sessionId, turnId, "waiting-approval")),
-      isShuttingDown: () => this.#shuttingDown,
+      isShuttingDown: () => this.#shuttingDown || !providerPolicy.isEnabled("devin"),
+      launchRevision: () => providerPolicy.launchRevision("devin"),
       serialQueueTarget: (sessionId) => this.#serialQueueTarget(sessionId),
       userDelegationPaused: deferredCodex?.userDelegationPaused,
       admitControl: (request, execute) =>
@@ -309,7 +313,9 @@ export class WebReadRequests {
       personControlled,
       normalizeContextUsage,
     });
-    this.sessionProviders = createSessionProviders(this, dshProvider);
+    this.sessionProviders = createSessionProviders(this, dshProvider, (id) =>
+      providerPolicy.isEnabled(id),
+    );
     this.#serialQueue = new SerialSessionQueue(
       dataDir,
       this.#bootId,
@@ -546,6 +552,7 @@ export class WebReadRequests {
       !summary ||
       summary.archived ||
       summary.sidechain ||
+      !this.providerPolicy.isEnabled(summary.agent) ||
       (summary.agent !== "devin" && summary.agent !== "antigravity")
     )
       return;

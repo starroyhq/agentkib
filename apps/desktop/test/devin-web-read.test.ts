@@ -410,6 +410,23 @@ process.on("SIGHUP", () => process.exit(0));
   return f;
 }
 
+it("blocks disabled Devin at registered runtime and scheduler entry points", async () => {
+  const f = fixture();
+  f.environment.AGENTKIB_DISABLED_SESSION_PROVIDERS = "devin";
+  await f.restart();
+  await expect(f.live()).rejects.toThrow("unsupported-session-provider");
+  await expect(f.web.managedControl({ operation: "send", sessionId: f.id })).rejects.toThrow(
+    "unsupported-session-provider",
+  );
+  await expect(f.web.serialScheduleList()).resolves.toEqual([]);
+  await expect(
+    Promise.resolve(f.web.devinSessionProvider().projectAgentRefusal(f.id)),
+  ).resolves.toBe("session-unavailable");
+  expect(f.log("auth.log")).toBe("");
+  expect(f.log("initialize.log")).toBe("");
+  expect(f.log("prompts.log")).toBe("");
+});
+
 it.runIf(process.platform !== "win32")(
   "reports an indexed but logged-out Devin session without spawning ACP",
   async () => {

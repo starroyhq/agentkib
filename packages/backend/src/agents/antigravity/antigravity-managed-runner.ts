@@ -1,4 +1,4 @@
-import { prepareAntigravityLaunch } from "../acp/native-launch";
+import { prepareAntigravityControlLaunch } from "../acp/native-launch";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
 import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
@@ -90,6 +90,7 @@ function isRecord(value: unknown): value is JsonRecord {
 
 /** Owns one verified native Antigravity ACP session and publishes bounded live projections. */
 export type AntigravityAttachOptions = {
+  launchRevision?(): number | undefined;
   /** The Project Agent MCP tools registered for this session, if any. */
   leadTools?: LeadToolRegistration;
   /** Start a new session with `session/new` instead of resuming one. */
@@ -195,7 +196,7 @@ export class AntigravityManagedRunner {
       throw new Error("invalid Antigravity session target");
     const deadline = performance.now() + ATTACH_TIMEOUT_MS;
     const client = AcpClient.spawn(
-      await prepareAntigravityLaunch(executable),
+      await prepareAntigravityControlLaunch(executable, options.launchRevision),
       antigravityAcpArgs(executable),
       workspace,
       env,

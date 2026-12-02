@@ -1200,6 +1200,7 @@ vi.mock(
   import("../../../packages/backend/src/agents/acp/native-launch"),
   async (importOriginal) => ({
     ...(await importOriginal()),
+    prepareAntigravityControlLaunch: vi.fn(async () => ({})),
     prepareAntigravityLaunch: vi.fn(async () => ({})),
   }),
 );

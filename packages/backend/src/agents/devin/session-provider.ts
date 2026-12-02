@@ -297,6 +297,7 @@ type DevinSessionHost = {
   taskStarted?(sessionId: string, requestId: string, turnId?: string): void;
   laneWaiting?(sessionId: string, turnId: string): void;
   isShuttingDown(): boolean;
+  launchRevision?(): number | undefined;
   userDelegationPaused?(sessionId: string): boolean;
   serialQueueTarget(sessionId: string): SerialQueueTarget | undefined;
   admitControl(value: Record<string, unknown>, execute: ApplyManagedControl): Promise<unknown>;
@@ -350,8 +351,11 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   }
   #roleReadiness = new DevinRoleReadiness();
 
+  #providerClosed = () => !!this.host.launchRevision && this.host.launchRevision() === undefined;
   projectAgentRefusal(sessionId: string) {
-    return this.#roleReadiness.refusal(this.host, sessionId, this.#runners.get(sessionId)?.runner);
+    return this.#providerClosed()
+      ? REMOTE_ERROR_CODES.sessionUnavailable
+      : this.#roleReadiness.refusal(this.host, sessionId, this.#runners.get(sessionId)?.runner);
   }
   #savedSettings: DevinSessionSettings | undefined;
   /**
@@ -364,7 +368,6 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     string,
     { limit: UsageLimit; timer?: ReturnType<typeof setTimeout>; continuing?: string }
   >();
-  /** The device whose message each Devin session last took. */
   #senders = new Map<string, string>();
   /** The last read of Devin's `/usage`, shared by sessions that meet a limit together. */
   #usageRead?: DevinUsageRead;
@@ -551,6 +554,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     const page = (nativeId: string, limit: number) =>
       this.host.sessions.eventsForNative("devin", nativeId, workspace, null, limit);
     return {
+      launchRevision: this.host.launchRevision,
       executable: () => devinExecutable(environment),
       modelCatalog: () => this.#readCatalog(),
       environment,
@@ -1096,12 +1100,11 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     if (claimed) return claimed;
     let dispatched = false;
     const beforeDispatch = () => {
+      if (this.#providerClosed()) throw new Error("session-unavailable");
       beforeNativeDispatch?.();
       dispatchManagedCommand(this.host.dataDir, request.requestId);
       dispatched = true;
       if (request.operation !== "send") return;
-      // The person's message takes over from a continue armed after a usage limit; the turn it
-      // starts clears what the live state shows.
       const held = this.#limits.get(request.sessionId);
       if (held && held.continuing !== request.requestId)
         this.#armUsageLimit(request.sessionId, null, undefined, false);

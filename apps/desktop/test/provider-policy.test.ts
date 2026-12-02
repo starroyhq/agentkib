@@ -17,6 +17,7 @@ function dataDir() {
 afterEach(() => {
   if (dir) rmSync(dir, { recursive: true, force: true });
   dir = undefined;
+  vi.useRealTimers();
 });
 
 describe("Provider master switch policy", () => {
@@ -81,6 +82,23 @@ describe("Provider master switch policy", () => {
       antigravity: "session-unavailable",
       devin: "session-unavailable",
     });
+  });
+
+  it("retries a failed settings read after backoff without accidentally enabling a disabled provider", () => {
+    vi.useFakeTimers();
+    const root = dataDir();
+    const directory = path.join(root, "codex-managed");
+    const file = path.join(directory, "executions.sqlite");
+    mkdirSync(directory, { mode: 0o700 });
+    writeFileSync(file, "invalid db", { mode: 0o600 });
+    const recovering = new ProviderPolicy(root, {});
+    expect(recovering.isEnabled("antigravity")).toBe(false);
+    rmSync(file);
+    new ProviderPolicy(root, {}).change("devin", false, () => {});
+    expect(recovering.isEnabled("antigravity")).toBe(false);
+    vi.advanceTimersByTime(5_000);
+    expect(recovering.isEnabled("antigravity")).toBe(true);
+    expect(recovering.isEnabled("devin")).toBe(false);
   });
 
   it("gates registered controls but preserves resident turns for shutdown", () => {

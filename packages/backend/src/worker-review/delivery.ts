@@ -111,13 +111,19 @@ export class WorkerReviewDeliveryPump {
     const participant = review.participants[review.waitingFor];
     const delivery = review.delivery;
     const now = this.#now();
-    const expired = now - review.updatedAt >= REVIEW_EXPIRY_MS;
+    const expiresAt = review.updatedAt + REVIEW_EXPIRY_MS;
     const uncertain = delivery.status === "dispatching" || delivery.status === "unknown";
     if (uncertain) {
-      if (delivery.nextAt <= now || expired) await this.#reconcile(review, participant, expired);
+      // Older dispatch claims may only have the timestamp of the last state transition.
+      const deadline = Math.min(
+        expiresAt,
+        (delivery.dispatchedAt ?? review.updatedAt) + REVIEW_STALL_MS,
+      );
+      if (Math.min(delivery.nextAt, deadline) <= now)
+        await this.#reconcile(review, participant, deadline);
       return;
     }
-    if (expired) return this.#finish(review, "expired");
+    if (expiresAt <= now) return this.#finish(review, "expired");
     if (delivery.status === "pending" && delivery.nextAt > now) return;
     let gate: ReviewPreflight;
     try {
@@ -187,11 +193,11 @@ export class WorkerReviewDeliveryPump {
     }
   }
 
-  async #reconcile(review: WorkerReview, participant: ReviewParticipant, expired: boolean) {
+  async #reconcile(review: WorkerReview, participant: ReviewParticipant, deadline: number) {
     const receipt = await this.#readReceipt(review, participant);
     if (receipt.status === "accepted") return this.#accept(review);
     if (receipt.status === "not-dispatched") return this.#refuse(review, receipt.reason, true);
-    if (receipt.status === "unconfirmed" || expired)
+    if (receipt.status === "unconfirmed" || this.#now() >= deadline)
       return this.#finish(review, "delivery-unconfirmed");
     this.#defer(review, { ...review.delivery, status: "unknown" });
   }

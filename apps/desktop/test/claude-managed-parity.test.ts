@@ -6292,7 +6292,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         });
         const resumed = host.read(sessionId);
         expect(resumed.queueResumeRequired).toBeUndefined();
-        expect(resumed.paused).toBe(status === "dispatched");
+        // Once the final dispatch is retired, an empty user pause has no work left to hold.
+        expect(resumed.paused).toBe(false);
+        expect(resumed.reason).toBeNull();
         expect(await next(f.owner, sessionId)).toMatchObject({
           next: nextInput ? { itemId: nextInput.queuedSubmission.id } : null,
         });

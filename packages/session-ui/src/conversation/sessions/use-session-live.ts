@@ -76,7 +76,7 @@ interface LiveSyncOptions {
   selectionVisit?: number;
   liveValue: RefObject<Live | undefined>;
   streamReady: RefObject<boolean>;
-  controlReconciliationPending: RefObject<boolean>;
+  controlReconciliationPending: RefObject<AbortController | undefined>;
   nativeCoverage: RefObject<NativeCoverage>;
   history: Pick<ReturnType<typeof useSessionHistoryRead>, "complete" | "failed">;
   streamEpoch: number;
@@ -147,8 +147,13 @@ export function useSessionLive({
   const [retryingSession, setRetryingSession] = useState<string>();
   useEffect(() => {
     if (!selected || access?.status !== "approved" || access.protocolVersion !== 2) return;
+    const releaseControlReconciliation = () => {
+      const pending = controlReconciliationPending.current;
+      controlReconciliationPending.current = undefined;
+      pending?.abort();
+    };
     streamReady.current = false;
-    controlReconciliationPending.current = false;
+    releaseControlReconciliation();
     const id = selected;
     const g = generation.current;
     let store = createConversationStore<Live>(id);
@@ -330,6 +335,7 @@ export function useSessionLive({
     };
     const resync = () => {
       if (!current() || resetPending) return;
+      releaseControlReconciliation();
       setControlReady(false);
       streamReady.current = false;
       needsDomainRecovery = true;
@@ -404,13 +410,15 @@ export function useSessionLive({
       const active = () => current() && connection === connectionEpoch;
       let snapshotSeen = !!checkpoint;
       let readyReconciled = false;
+      let controlsReadFailed = false;
       const reconcileControls = (
         quiet = false,
         accept?: (live: Live) => boolean,
       ): Promise<void> => {
         const settingsRead = quiet || (!desktop && isSettingsWriteActive?.(id));
-        if (!settingsRead) {
-          controlReconciliationPending.current = true;
+        if (!settingsRead || controlReconciliationPending.current) {
+          releaseControlReconciliation();
+          controlReconciliationPending.current = new AbortController();
           setControlReady(false);
         }
         if (!quiet) publishSessionInvalidation(client, id, ["receipts"]);
@@ -423,7 +431,7 @@ export function useSessionLive({
           if (!quiet || readiness === readinessEpoch.current) return true;
           // A newer refresh owns readiness. This quiet read may not replace its projection.
           progressPatch = undefined;
-          controlReconciliationPending.current = false;
+          releaseControlReconciliation();
           return false;
         };
         const progress: ProgressPatch = new Map();
@@ -437,12 +445,13 @@ export function useSessionLive({
               return reconcileControls(quiet, accept);
             }
             progressPatch = undefined;
-            controlReconciliationPending.current = false;
+            releaseControlReconciliation();
             checkLiveSession(live, id);
             if (accept && !accept(live)) {
               setControlReady(false);
               return;
             }
+            controlsReadFailed = false;
             const projected: Live & Record<string, unknown> = { ...live };
             // Preserve only native progress observed at/after this response's
             // revision. Never turn a null/unknown host projection into a usable
@@ -468,7 +477,7 @@ export function useSessionLive({
             if (!currentResponse()) return;
             if (settingsRead) {
               progressPatch = undefined;
-              controlReconciliationPending.current = false;
+              releaseControlReconciliation();
               setControlReady(false);
               // The write has settled. A failed read cannot make its receipt unknown.
               if (error instanceof ApiError && [401, 403].includes(error.status)) fail(error, g);
@@ -476,9 +485,15 @@ export function useSessionLive({
             }
             if (error instanceof ApiError && error.code === "operation_busy") {
               progressPatch = undefined;
-              controlReconciliationPending.current = false;
+              releaseControlReconciliation();
               readBusy(wake, g);
-            } else fail(error, g);
+            } else {
+              // Readiness confirms delivery, not the out-of-band controls that failed to load.
+              controlsReadFailed = true;
+              releaseControlReconciliation();
+              setControlReady(false);
+              fail(error, g);
+            }
           });
       };
       if (readSettingsControls) {
@@ -497,6 +512,7 @@ export function useSessionLive({
         readyReconciled = false;
         controlRequest++;
         progressPatch = undefined;
+        releaseControlReconciliation();
         streamReady.current = false;
         setOnline(false);
         setControlReady(false);
@@ -573,7 +589,7 @@ export function useSessionLive({
                   // Out-of-band control fences are not part of replay. Reconcile
                   // once after a replay-only reconnect, without reloading history.
                   reconcileControls();
-                } else if (snapshotSeen)
+                } else if (snapshotSeen && !controlsReadFailed)
                   setControlReady(
                     !controlReconciliationPending.current && !refreshRequired.current,
                   );
@@ -688,10 +704,11 @@ export function useSessionLive({
             )
               setLiveContentVersion?.((version) => version + 1);
             if (event.type === "snapshot") {
+              controlsReadFailed = false;
               controlGeneration++;
               controlRequest++;
               progressPatch = undefined;
-              controlReconciliationPending.current = false;
+              releaseControlReconciliation();
             } else if (event.type === "state") {
               if (next.live) setSettingsObservation?.((observation) => observation + 1);
               const before = previous.live as (Live & Record<string, unknown>) | undefined;
@@ -740,11 +757,12 @@ export function useSessionLive({
               }
               setOnline(true);
               if (!nativeCoverage.current.historyRecoveryFailed) setError(false);
-              setControlReady(
-                streamReady.current &&
-                  !controlReconciliationPending.current &&
-                  !refreshRequired.current,
-              );
+              if (!controlsReadFailed)
+                setControlReady(
+                  streamReady.current &&
+                    !controlReconciliationPending.current &&
+                    !refreshRequired.current,
+                );
             }
             if (next.items !== previous.items && !foreignSource) {
               if (event.type !== "snapshot" || next.cursor !== previous.cursor) itemGeneration++;
@@ -870,6 +888,7 @@ export function useSessionLive({
       if (readSettingsControls) readSettingsControls.current = undefined;
       window.clearTimeout(historyRetry);
       window.clearTimeout(resetTimer);
+      releaseControlReconciliation();
       streamReady.current = false;
       setControlReady(false);
       closeStream?.();

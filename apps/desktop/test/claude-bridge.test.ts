@@ -2607,7 +2607,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     "history-first",
     "lead-stopped",
   ] as const)(
-    "keeps one durable Claude Worker report across bridge completion and history recovery (%s)",
+    "delivers a time-paired Claude Worker result once across restart (%s)",
     async (variant) => {
       vi.useFakeTimers({ toFake: ["Date"] });
       cleanups.push(async () => {
@@ -2785,6 +2785,8 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
         expect(delivered).toHaveBeenCalledOnce();
         observe(after);
         await complete();
+        expect(delivered).toHaveBeenCalledOnce();
+        await after.catchUp(endedAt + 40_000);
       }
       if (variant === "lead-stopped") {
         expect(delivered).not.toHaveBeenCalled();
@@ -2796,8 +2798,16 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       expect(delivered.mock.calls[0]?.[2]).toContain(reply);
       const persisted = new LeadRegistry(f.options.dataDir, f.options.bootId);
       const savedLead = persisted.get(lead)!;
-      const keys = [bridgeTurn, historyTurn];
-      expect(persisted.reportedKeys(savedLead, savedLead.lanes[0]!, keys)).toEqual(new Set(keys));
+      const lane = savedLead.lanes[0]!;
+      const firstReported = variant === "history-first" ? historyTurn : bridgeTurn;
+      expect(persisted.reportedKeys(savedLead, lane, [bridgeTurn, historyTurn])).toEqual(
+        new Set([firstReported]),
+      );
+      expect(
+        persisted.workerHistoryTurnIds(lead, lane, [
+          { turnId: firstReported, outcome: "completed", startedAt: null, endedAt: null },
+        ]),
+      ).toEqual(new Set(variant === "history-first" ? [firstReported, prompt] : [firstReported]));
     },
   );
 

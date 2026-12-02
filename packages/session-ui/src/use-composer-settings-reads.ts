@@ -50,6 +50,8 @@ export function useComposerRevisionReads({
   desktopGoalDialog,
   desktopApplyingStartupGoal,
   changingSettings,
+  acknowledgedRevision,
+  modelWriteInFlight,
 }: {
   ready: boolean;
   live?: Live;
@@ -61,13 +63,22 @@ export function useComposerRevisionReads({
   desktopGoalDialog?: string;
   desktopApplyingStartupGoal: boolean;
   changingSettings: RefObject<boolean>;
+  acknowledgedRevision?: RefObject<number | undefined>;
+  modelWriteInFlight?: RefObject<boolean>;
 }) {
   const revision = live?.sessionId === selected ? live.revision : undefined;
   const idle = live?.status === "idle";
   useEffect(() => {
     // Idle revisions calibrate the CAS for settings and goals. Live updates
     // during a turn matter only when the host offers a writable preset.
-    if (!ready || revision == null || (!idle && !runningPolicy)) return;
+    if (
+      !ready ||
+      revision == null ||
+      (!idle && !runningPolicy) ||
+      revision === acknowledgedRevision?.current ||
+      modelWriteInFlight?.current
+    )
+      return;
     const readGoal =
       idle &&
       (desktop
@@ -84,6 +95,8 @@ export function useComposerRevisionReads({
     desktopGoalDialog,
     desktopApplyingStartupGoal,
     changingSettings,
+    acknowledgedRevision,
+    modelWriteInFlight,
   ]);
 
   useEffect(() => {

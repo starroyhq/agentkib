@@ -96,7 +96,7 @@ const baseCaps = (overrides: Partial<SessionCapabilities> = {}): SessionCapabili
 });
 
 describe("SessionUnavailableSlot (Slot B)", () => {
-  it("keeps a paused queue visible when unresolved input prevents resuming it", async () => {
+  it("keeps unresolved input and unavailable resume out of the composer slot", async () => {
     const managedAction = vi.fn(async () => ({ reconciled: true }));
     const refresh = vi.fn(async () => undefined);
     const runSessionAction = vi.fn(async () => ({ resumed: true }));
@@ -110,6 +110,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     const view = render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({ schedule })}
@@ -131,8 +132,8 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     );
 
     expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
-    expect(screen.getByText("排队已暂停")).toBeVisible();
-    expect(screen.getByRole("button", { name: "恢复" })).toBeDisabled();
+    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "刷新状态" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "继续" })).not.toBeInTheDocument();
@@ -140,6 +141,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({ schedule })}
@@ -159,16 +161,13 @@ describe("SessionUnavailableSlot (Slot B)", () => {
         runSessionAction={runSessionAction}
       />,
     );
-    const resume = screen.getByRole("button", { name: "恢复" });
-    expect(resume).toBeDisabled();
-    expect(resume).not.toHaveAttribute("title");
-    fireEvent.click(resume);
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
     expect(runSessionAction).not.toHaveBeenCalled();
     expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
   });
 
-  it("shows only paused queue recovery while the turn outcome is unknown", () => {
+  it("shows no queue action while automatic reconciliation is required", () => {
     const schedule = {
       paused: true,
       reason: "scheduled-outcome-unknown",
@@ -177,6 +176,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     };
     const { container } = render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({ status: "outcome-unknown", schedule })}
@@ -190,10 +190,41 @@ describe("SessionUnavailableSlot (Slot B)", () => {
       />,
     );
 
-    expect(container.querySelectorAll('[data-session-status-slot="B"]')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-session-status-slot="B"]')).toHaveLength(0);
     expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
-    expect(screen.getByText("排队已暂停")).toBeVisible();
+    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+  });
+
+  it("keeps a resume in progress visible and offers retry when it fails", async () => {
+    let finishRecovery!: (resumed: boolean) => void;
+    const recovery = new Promise<boolean>((resolve) => {
+      finishRecovery = resolve;
+    });
+    const runSessionAction = vi.fn(() => recovery);
+    const schedule = { paused: true, reason: "user-paused", revision: 3 };
+    const props = {
+      sessionId: "s-1",
+      access: baseAccess,
+      live: baseLive({ schedule }),
+      capabilities: baseCaps({ schedule }),
+      client: {} as unknown as WebClient,
+      online: true,
+      controlReady: true,
+      locale: "zh-CN" as const,
+      refresh: vi.fn(async () => undefined),
+      runSessionAction,
+    };
+    const view = render(<SessionUnavailableSlot {...props} busy={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "恢复" }));
+    view.rerender(<SessionUnavailableSlot {...props} busy />);
+    expect(screen.getByRole("button", { name: "恢复中" })).toBeDisabled();
+
+    await act(async () => finishRecovery(false));
+    view.rerender(<SessionUnavailableSlot {...props} busy={false} />);
+    expect(screen.getByText("恢复失败")).toBeVisible();
+    expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
+    expect(runSessionAction).toHaveBeenCalledOnce();
   });
 
   it("picks the fresher schedule revision across live and capabilities", () => {
@@ -204,12 +235,13 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     ).toEqual(newer);
   });
 
-  it("shows paused host queue with Resume action, enforces U16 dimming, and yields to scheduled usage limits", async () => {
+  it("keeps manual queue recovery visible alongside scheduled quota continuation", async () => {
     const runSessionAction = vi.fn(async () => ({ accepted: true }));
     const schedule = { paused: true, reason: "user-paused", revision: 4 };
 
     const view = render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({ schedule })}
@@ -231,9 +263,10 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     fireEvent.click(resume);
     await waitFor(() => expect(runSessionAction).toHaveBeenCalledWith("queue-resume"));
 
-    // U16: unavailable queue-resume stays visible and disabled without hover title.
+    // U140: a disabled resume action does not take up space above the composer.
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({ schedule })}
@@ -250,13 +283,13 @@ describe("SessionUnavailableSlot (Slot B)", () => {
         runSessionAction={runSessionAction}
       />,
     );
-    const disabledResume = screen.getByRole("button", { name: "恢复" });
-    expect(disabledResume).toBeDisabled();
-    expect(disabledResume).not.toHaveAttribute("title");
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
 
-    // Usage limit with scheduled auto-continue takes precedence over queue-paused bar.
+    // A quota continuation does not clear a user pause.
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({
@@ -283,7 +316,8 @@ describe("SessionUnavailableSlot (Slot B)", () => {
         runSessionAction={runSessionAction}
       />,
     );
-    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+    expect(screen.getByText("排队已暂停")).toBeVisible();
+    expect(screen.getByRole("button", { name: "恢复" })).toBeEnabled();
   });
 
   it("shows Follow unavailable in Slot B and disables send and stop on codex-desktop-ipc-unavailable", async () => {
@@ -342,6 +376,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     vi.useFakeTimers();
     render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={codexLive}
@@ -464,6 +499,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     const view = render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={undefined}
@@ -483,6 +519,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     // After refresh returns healthy idle + sendable live/capabilities, stale refusal notice must not keep the slot open.
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={healthyLive}
@@ -534,6 +571,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     // Ordinary outcome-unknown must stay buttonless even when host advertises end-process and recovery-fork.
     const view = render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({
@@ -567,6 +605,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     // must NOT be classified as physical background-process occupancy.
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({
@@ -611,6 +650,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     });
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={writerLive}
@@ -641,6 +681,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     // writer-unconfirmed with identified process enables both actions.
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={writerLive}
@@ -675,6 +716,32 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     expect(fork).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    [false, "user-paused"],
+    [true, "released"],
+  ] as const)(
+    "hides a pause without pending work or a released session (%s, %s)",
+    (hasPendingQueue, reason) => {
+      render(
+        <SessionUnavailableSlot
+          sessionId="s-1"
+          access={baseAccess}
+          live={baseLive({ schedule: { paused: true, reason, revision: 1 } })}
+          hasPendingQueue={hasPendingQueue}
+          capabilities={baseCaps({ features: { "queue-resume": { available: true } } })}
+          client={{} as WebClient}
+          online
+          controlReady
+          busy={false}
+          locale="zh-CN"
+          refresh={async () => undefined}
+        />,
+      );
+      expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+    },
+  );
+
   it("shows Queue paused + Resume when host queue paused with queue-resume available (U122)", async () => {
     const runSessionAction = vi.fn(async () => ({ resumed: true }));
     const schedule = {
@@ -685,6 +752,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({ schedule })}
@@ -711,22 +779,25 @@ describe("SessionUnavailableSlot (Slot B)", () => {
   });
 
   it.each([
-    { scheduled: true, requiresReconcile: false },
-    { scheduled: true, requiresReconcile: true },
-    { scheduled: false, requiresReconcile: false },
+    { reason: "usage-limit", scheduled: true, requiresReconcile: false },
+    { reason: "usage-limit", scheduled: true, requiresReconcile: true },
+    { reason: "scheduled-outcome-unknown", scheduled: true, requiresReconcile: true },
+    { reason: "scheduled-outcome-unknown", scheduled: true, requiresReconcile: false },
+    { reason: "usage-limit", scheduled: false, requiresReconcile: false },
   ])(
-    "shows queue recovery when needed during a quota pause ($scheduled, $requiresReconcile)",
-    async ({ scheduled, requiresReconcile }) => {
+    "shows queue recovery when needed during a quota wait ($reason, $scheduled, $requiresReconcile)",
+    async ({ reason, scheduled, requiresReconcile }) => {
       const runSessionAction = vi.fn(async () => ({ resumed: true }));
       render(
         <SessionUnavailableSlot
+          hasPendingQueue
           sessionId="s-1"
           access={baseAccess}
           live={baseLive({
             status: "idle",
             schedule: {
               paused: true,
-              reason: "usage-limit",
+              reason,
               revision: 3,
               ...(requiresReconcile ? { requiresReconcile: true } : {}),
             },
@@ -751,27 +822,24 @@ describe("SessionUnavailableSlot (Slot B)", () => {
           refresh={async () => undefined}
         />,
       );
-      if (scheduled && !requiresReconcile) {
+      if (requiresReconcile || (reason === "usage-limit" && scheduled)) {
         expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
         return;
       }
       expect(screen.getByText("排队已暂停")).toBeVisible();
       const resume = screen.getByRole("button", { name: "恢复" });
-      if (requiresReconcile) {
-        expect(resume).toBeDisabled();
-        return;
-      }
       expect(resume).toBeEnabled();
       fireEvent.click(resume);
       await waitFor(() => expect(runSessionAction).toHaveBeenCalledOnce());
     },
   );
 
-  it("keeps an unresolved paused queue and writer recovery in the same slot", async () => {
+  it("shows writer recovery independently of an unresolved paused queue", async () => {
     const runSessionAction = vi.fn(async () => ({ resumed: true }));
     const managedAction = vi.fn(async () => ({ reconciled: true }));
     const { container } = render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({
@@ -803,10 +871,8 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     );
     expect(container.querySelectorAll('[data-session-status-slot="B"]')).toHaveLength(1);
     expect(screen.getByText("占用中")).toBeVisible();
-    expect(screen.getByText("排队已暂停")).toBeVisible();
-    const resume = screen.getByRole("button", { name: "恢复" });
-    expect(resume).toBeDisabled();
-    fireEvent.click(resume);
+    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
     expect(runSessionAction).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "结束进程" }));
     await waitFor(() =>
@@ -823,6 +889,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     const refresh = vi.fn(async () => undefined);
     const view = render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive()}
@@ -850,6 +917,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive()}
@@ -872,6 +940,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive()}
@@ -913,6 +982,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
     const view = render(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({
@@ -946,6 +1016,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     // Contested lease (not writer-unconfirmed) also does not trigger owned-process recovery.
     view.rerender(
       <SessionUnavailableSlot
+        hasPendingQueue
         sessionId="s-1"
         access={baseAccess}
         live={baseLive({
@@ -981,6 +1052,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
       try {
         const view = render(
           <SessionUnavailableSlot
+            hasPendingQueue
             sessionId="s-1"
             access={baseAccess}
             live={baseLive({ reconciliation: { phase } })}

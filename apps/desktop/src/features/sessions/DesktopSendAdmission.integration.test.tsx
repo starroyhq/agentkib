@@ -218,6 +218,29 @@ it.each(desktopScenarios)("uses the expected client path for $id", async (scenar
 });
 
 const nextRevision = desktopScenarios.find(({ id }) => id === "W2-own-settings-v1-desktop")!;
+it("keeps the original draft if the send refresh still shows a running turn", async () => {
+  const host = await open(
+    {
+      ...nextRevision,
+      timeline: [
+        { revision: nextRevision.shown.revision, atMs: 0 },
+        { revision: nextRevision.shown.revision + 1, atMs: 4_000, status: "running" },
+      ],
+    },
+    async () => {
+      throw new ApiError(409, "stale_state", "not-dispatched", "send-admission-unsettled");
+    },
+  );
+
+  await act(async () => host.send());
+
+  expect(host.calls.slice(0, 3)).toEqual(["send", "access", "live"]);
+  expect(host.writes).toHaveLength(1);
+  expect(host.view.result.current.message).toBe(draft);
+  expect(host.view.result.current.notice).toBe("notDispatched");
+  expect(readPending(pendingScope("", device))).toEqual([]);
+});
+
 it.each([null, 1])(
   "leaves a pending control read out of v1 send admission (%s)",
   async (version) => {

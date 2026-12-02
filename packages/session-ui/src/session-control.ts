@@ -1104,10 +1104,11 @@ export function createSessionControl<Pending extends SessionControlPending>({
         if (!checked || !sameAccess(checked.currentAccess) || !stillCurrent()) throw error;
         const streamed = liveValue.current;
         if (hostAdmission) {
-          if (
-            !hostAdmitsManagedSend(checked.currentAccess, checked.next) ||
-            checked.next.sessionId !== id
-          )
+          const { next, currentAccess } = checked;
+          const readyToRetry =
+            next.status === "idle" ||
+            (next.status !== "running" && next.reconciliation?.phase === "reconciling");
+          if (!hostAdmitsManagedSend(currentAccess, next) || next.sessionId !== id || !readyToRetry)
             throw error;
         } else if (
           !sameState(checked.next) ||

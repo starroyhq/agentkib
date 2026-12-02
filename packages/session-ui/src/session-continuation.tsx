@@ -4,6 +4,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Check, Copy, LoaderCircle } from "lucide-react";
 import { useDelayedBusy } from "./delayed-busy";
 import { isDshNativeStatusUnknown } from "./agents/deepseek-harness/turn-controls";
+import { CLAUDE_MISSING_HISTORY_REASON, presentReasonCode } from "./reason-code-presentation";
 
 export { isDshNativeStatusUnknown };
 
@@ -291,16 +292,18 @@ const continuationCopy: Record<string, SessionContinuationCopy> = {
   },
 };
 
+function continuationLocale(locale: string) {
+  return locale === "zh-Hant"
+    ? "zh-Hant"
+    : locale.startsWith("zh")
+      ? "zh-CN"
+      : locale.startsWith("ja")
+        ? "ja-JP"
+        : "en-US";
+}
+
 export function sessionContinuationCopy(locale: string): SessionContinuationCopy {
-  const key =
-    locale === "zh-Hant"
-      ? "zh-Hant"
-      : locale.startsWith("zh")
-        ? "zh-CN"
-        : locale.startsWith("ja")
-          ? "ja-JP"
-          : "en-US";
-  return continuationCopy[key];
+  return continuationCopy[continuationLocale(locale)];
 }
 
 /** An open terminal picker temporarily blocks writes while keeping the existing connection. */
@@ -561,6 +564,7 @@ export type SessionListSession = {
 
 export type SessionListState = {
   label: string;
+  inlineLabel?: string;
   /** A turn runs now, in AgentKib, in a connected terminal or in another client. */
   active?: boolean;
   /** An approval or a question waits for the person. */
@@ -618,6 +622,14 @@ export function sessionContinuationListState(
   if (!(NEW_SESSION_AGENTS as readonly string[]).includes(session.agent))
     return unread ? { label: unreadText, dot: true, unread: true } : undefined;
   const state = session.continuation;
+  if (!session.archived && state?.reason === CLAUDE_MISSING_HISTORY_REASON) {
+    const phrase = presentReasonCode(state.reason, continuationLocale(locale)).phrase;
+    return {
+      label: phrase + unreadLabel,
+      inlineLabel: phrase,
+      ...(unread && { dot: true, unread }),
+    };
+  }
   if (state?.status === "outcome-unknown" || state?.reason === "control-outcome-unconfirmed")
     return unread ? { label: unreadText, dot: true, unread: true } : undefined;
   if (!session.archived && session.agent === "deepseek-harness") {

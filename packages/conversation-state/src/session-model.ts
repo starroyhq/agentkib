@@ -428,13 +428,16 @@ export function mergeOrderedPersistedHistory(
 export function isValidMessage(message: string, hasAttachments = false, limitBytes?: number) {
   return (!!message.trim() || hasAttachments) && sessionMessageFits(message, limitBytes);
 }
-/** A fresh latest page replaces transient availability warnings, but not diagnostics for retained rows. */
+export const CLAUDE_MISSING_HISTORY_WARNING = "CLAUDE_TRANSCRIPT_MISSING";
+
+/** A fresh latest page replaces source availability warnings, but not diagnostics for retained rows. */
 export function mergeLatestHistoryWarnings(
   previous: readonly string[] | undefined,
   latest: readonly string[],
 ): string[] {
   const retained = previous?.filter(
     (warning) =>
+      warning !== CLAUDE_MISSING_HISTORY_WARNING &&
       warning !== REMOTE_ERROR_CODES.dshHistoryTimeout &&
       warning !== REMOTE_ERROR_CODES.dshHistoryUnavailable,
   );

@@ -22,11 +22,13 @@ export function SessionRowMenu({
   pinOnly = false,
   sidebar = false,
   onOpenFork,
+  onRemovedFromList,
 }: {
   session: ConversationSessionSummary;
   pinOnly?: boolean;
   sidebar?: boolean;
   onOpenFork?: () => void;
+  onRemovedFromList?: (sessionId: string) => void;
 }) {
   const { client, locale, refresh, dropDeletedSession, applySessionReadState, access, error } =
     useSession();
@@ -68,6 +70,10 @@ export function SessionRowMenu({
       DeleteDialog={DeleteDialog}
       errorMessage={reason}
       onChanged={() => void refresh(true)}
+      onRemovedFromList={() => {
+        onRemovedFromList?.(session.id);
+        void refresh(true);
+      }}
       onDeleted={() => {
         dropDeletedSession(session.id);
         void refresh(true);

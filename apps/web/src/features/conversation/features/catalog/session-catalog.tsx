@@ -437,7 +437,7 @@ export function SessionCatalog({
                               <Button
                                 variant="ghost"
                                 className={`h-auto min-h-11 min-w-0 flex-1 justify-start gap-2.5 rounded-lg py-2.5 pr-3 text-left [&>strong]:min-w-0 [&>strong]:flex-1 [&>strong]:truncate [&>strong]:text-[13px] [&>strong]:font-normal ${nested ? "pl-2.5" : "pl-3"} ${s.id === selected ? "selected bg-[var(--selection-bg,var(--accent))] text-[var(--selection-fg,var(--accent-foreground))] shadow-xs ring-1 ring-border" : "text-muted-foreground"}`}
-                                aria-label={`${description}${runtime?.dot ? ` · ${runtime.label}` : ""}`}
+                                aria-label={`${description}${runtime?.dot || runtime?.inlineLabel ? ` · ${runtime.label}` : ""}`}
                                 title={description}
                                 aria-current={s.id === selected ? "page" : undefined}
                                 disabled={s.availability !== "readable"}
@@ -447,6 +447,11 @@ export function SessionCatalog({
                                 <AgentMark agent={s.agent} />
                                 <strong>{title}</strong>
                                 {s.pinned === true && <SessionPinnedMark locale={locale} />}
+                                {runtime?.inlineLabel && (
+                                  <span className="shrink-0 text-xs text-muted-foreground">
+                                    {runtime.inlineLabel}
+                                  </span>
+                                )}
                                 {runtime?.dot && (
                                   <SessionContinuationDot
                                     label={runtime.label}

@@ -49,6 +49,9 @@ export function SessionDirectoryEntry({
           {displaySessionTitle(session.title, tr)}
         </strong>
       </span>
+      {status?.inlineLabel && (
+        <span className="shrink-0 text-xs text-muted-foreground">{status.inlineLabel}</span>
+      )}
       {/* Whom a session works for is not a state. It stays next to the title, except when
           nested directly under its Lead's vertical tree line in the sidebar. */}
       {showOrchestrationMark && session.orchestration && (

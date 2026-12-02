@@ -27,6 +27,14 @@ const summary = (agent: string, archived = false) =>
     sidechain: false,
     availability: "readable",
   }) as ConversationSessionSummary;
+const missingHistory = {
+  ...summary("claude-code"),
+  continuation: {
+    status: "outcome-unknown",
+    executionLocation: null,
+    reason: "claude-transcript-missing",
+  },
+} satisfies ConversationSessionSummary;
 const features = (value: Record<string, { available: boolean; reason?: string }>) =>
   client.sessionCapabilities.mockResolvedValue({ sessionId: "session", features: value });
 beforeEach(() => {
@@ -115,6 +123,64 @@ describe("a session row's menu in the browser", () => {
     openMenu();
     await screen.findByRole("menuitem", { name: copy.delete });
     expect(screen.queryByRole("menuitem", { name: copy.archive })).not.toBeInTheDocument();
+  });
+
+  it("hides missing history from the catalog without deleting the session", async () => {
+    const onRemovedFromList = vi.fn();
+    client.sessionCapabilities.mockResolvedValue({
+      sessionId: "session",
+      reason: "claude-transcript-missing",
+      features: { archive: { available: true }, delete: { available: false } },
+    });
+    client.sessionAction.mockResolvedValue({ accepted: true, completed: true, archived: true });
+    render(<SessionRowMenu session={missingHistory} onRemovedFromList={onRemovedFromList} />);
+    openMenu();
+    const remove = await screen.findByRole("menuitem", { name: "Remove from list" });
+    expect(screen.queryByRole("menuitem", { name: copy.archive })).not.toBeInTheDocument();
+    fireEvent.click(remove);
+    await waitFor(() => expect(onRemovedFromList).toHaveBeenCalledExactlyOnceWith("session"));
+    expect(context.refresh).toHaveBeenCalledExactlyOnceWith(true);
+    expect(context.dropDeletedSession).not.toHaveBeenCalled();
+    expect(client.sessionAction).toHaveBeenCalledExactlyOnceWith(
+      "archive",
+      expect.objectContaining({ sessionId: "session", bootId: "boot", expectedRevision: 3 }),
+      "claude-code",
+    );
+  });
+
+  it.each([
+    ["claude-transcript-missing", false],
+    [undefined, true],
+  ])("hides list removal for current capabilities %s / %s", async (reason, available) => {
+    client.sessionCapabilities.mockResolvedValue({
+      sessionId: "session",
+      reason,
+      features: { archive: { available }, delete: { available: false } },
+    });
+    render(<SessionRowMenu session={missingHistory} />);
+    await act(async () => openMenu());
+    expect(screen.queryByRole("menuitem", { name: "Remove from list" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: copy.archive })).not.toBeInTheDocument();
+    expect(client.sessionAction).not.toHaveBeenCalled();
+  });
+
+  it("keeps the session selected if the host refuses to hide it", async () => {
+    const onRemovedFromList = vi.fn();
+    client.sessionCapabilities.mockResolvedValue({
+      sessionId: "session",
+      reason: "claude-transcript-missing",
+      features: { archive: { available: true } },
+    });
+    client.sessionAction.mockRejectedValue(
+      new ApiError(409, "operation-unavailable", "not-dispatched"),
+    );
+    render(<SessionRowMenu session={missingHistory} onRemovedFromList={onRemovedFromList} />);
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Remove from list" }));
+    expect(await screen.findByRole("alert")).toBeVisible();
+    expect(client.sessionAction).toHaveBeenCalledTimes(1);
+    expect(onRemovedFromList).not.toHaveBeenCalled();
+    expect(context.dropDeletedSession).not.toHaveBeenCalled();
   });
 
   it.each([

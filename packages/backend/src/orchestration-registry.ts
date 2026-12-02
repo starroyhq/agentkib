@@ -31,7 +31,10 @@ import {
   type WorkerTaskSource,
 } from "./orchestration-turn-sources";
 import { readUnreportedStartedTasks } from "./orchestration-worker-task-recovery";
-import { preferNativeReceiptPairs } from "./orchestration/native-report-pairing";
+import {
+  preferNativeReceiptPairs,
+  sameNativeReportTurn,
+} from "./orchestration/native-report-pairing";
 import type { LaneEndedTurn } from "./orchestration-service";
 import {
   compactHeldReports,
@@ -526,18 +529,27 @@ export class LeadRegistry {
       : undefined;
     const confirmed = receipts?.size ? preferNativeReceiptPairs(turns, receipts) : turns;
     return confirmed.map(({ pairedNativeTurn, ...turn }) => {
-      const prompt = pairedNativeTurn?.taskTurnId ?? turn.taskTurnId;
+      // A time match can keep two candidates together in this scan, but cannot
+      // reserve the other candidate's report keys, task origin or native reply.
+      const proven =
+        pairedNativeTurn &&
+        (sameNativeReportTurn(pairedNativeTurn, turn) ||
+          (!!pairedNativeTurn.taskTurnId &&
+            receipts?.get(pairedNativeTurn.taskTurnId) === turn.turnId))
+          ? pairedNativeTurn
+          : undefined;
+      const prompt = proven?.taskTurnId ?? turn.taskTurnId;
       const receipt = prompt ? receipts?.get(prompt) : undefined;
-      if (!pairedNativeTurn) {
+      if (!proven) {
         const aliases = [receipt, prompt].filter((id): id is string => !!id);
         return { ...turn, ...(aliases.length && { reportTurnIds: aliases }) };
       }
       return {
         ...turn,
-        pairedNativeTurn,
-        historyTurnId: turn.historyTurnId ?? pairedNativeTurn.historyTurnId,
+        pairedNativeTurn: proven,
+        historyTurnId: turn.historyTurnId ?? proven.historyTurnId,
         taskTurnId: prompt,
-        reportTurnIds: [pairedNativeTurn.turnId, ...(prompt ? [prompt] : [])],
+        reportTurnIds: [proven.turnId, ...(prompt ? [prompt] : [])],
       };
     });
   }

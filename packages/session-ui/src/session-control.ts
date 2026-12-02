@@ -36,7 +36,7 @@ import type {
   InteractionOutcome,
 } from "./interaction-outcomes";
 import { DEVIN_TURN_REASONS } from "./devin-terminal";
-import { retryBusyRead } from "./session-read-retry";
+import { refreshRefusedSend, retryBusyRead, type SessionRefresh } from "./session-read-retry";
 import {
   sameModelSendState,
   sessionControlAvailability,
@@ -499,6 +499,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   accessRef: RefObject<Access | undefined>;
   liveValue: RefObject<Live | undefined>;
   controlReadyRef: RefObject<boolean>;
+  controlReconciliationPending: RefObject<AbortController | undefined>;
   historyReferencesValue: RefObject<ResolvedHistoryReference[]>;
   generation: RefObject<number>;
   selection: RefObject<string>;
@@ -539,7 +540,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   setMessage: (message: string) => void;
   setHistoryReferences: (references: ResolvedHistoryReference[]) => void;
   setModal: (modal: undefined) => void;
-  refresh: () => Promise<void>;
+  refresh: SessionRefresh;
   fail: (error: unknown, generation?: number) => void;
   historyMessageText: (message: string, references: readonly ResolvedHistoryReference[]) => string;
   forgetPending: (scope: string, requestId: string) => void;
@@ -598,6 +599,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
   accessRef,
   liveValue,
   controlReadyRef,
+  controlReconciliationPending,
   historyReferencesValue,
   generation,
   selection,
@@ -859,6 +861,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const sendingPreview = previewForRequest(true);
     if (scope && sendingPreview && canRetainPreview) sendPreviews.put(scope, id, sendingPreview);
     if (preview) setPendingSend({ sessionId: id, ...(sendingPreview ?? preview) });
+    let enteredTransport = false;
     try {
       if (extra?.attachmentIds?.length || extra?.resourceIds?.length || extra?.requiresGoal) {
         const checked = await verifyCapabilities();
@@ -891,8 +894,25 @@ export function createSessionControl<Pending extends SessionControlPending>({
           new ApiError(409, "session-state-unavailable", "not-dispatched");
         // A transcript may show the completed reply before its host control frame arrives.
         const requiresRead = live.executionMode === "claude-managed";
+        let joinedReconciliation = false;
         const host = requiresRead
-          ? await readBeforeSend((signal) => retryBusyRead(() => client.live(id, signal), signal))
+          ? await readBeforeSend(async (signal) => {
+              const state = await retryBusyRead(() => client.live(id, signal), signal);
+              // A control-change notification can arrive just after the settings receipt.
+              // Join its read for this visit before treating the temporary fence as a refusal.
+              while (g === generation.current && selection.current === id && !signal.aborted) {
+                const pending = controlReconciliationPending.current;
+                // A released fence left in the ref must not spin or enable sending.
+                if (!pending || pending.signal.aborted) break;
+                joinedReconciliation = true;
+                // A newer snapshot can prove readiness before the obsolete read responds.
+                const settled = AbortSignal.any([pending.signal, signal]);
+                await new Promise<void>((resolve) =>
+                  settled.addEventListener("abort", () => resolve(), { once: true }),
+                );
+              }
+              return state;
+            })
           : liveValue.current;
         const sameVisit = g === generation.current && selection.current === id;
         const streamed = sameVisit ? liveValue.current : undefined;
@@ -904,11 +924,21 @@ export function createSessionControl<Pending extends SessionControlPending>({
           accessRef.current?.historySearchScope !== access.historySearchScope
         )
           throw admissionRefused();
-        const latest = streamed && host && streamed.revision > host.revision ? streamed : host;
+        // A control fence can change sendability without advancing the revision.
+        const latest =
+          streamed &&
+          host &&
+          (streamed.revision > host.revision ||
+            (joinedReconciliation && streamed.revision === host.revision))
+            ? streamed
+            : host;
         const observed = latest ?? streamed;
         const { canSend } = sessionControlAvailability({
           ready: sameVisit
-            ? controlReadyRef.current && streamReady.current && !refreshRequired.current
+            ? controlReadyRef.current &&
+              !controlReconciliationPending.current &&
+              streamReady.current &&
+              !refreshRequired.current
             : controlReady,
           access: accessRef.current,
           live: observed ?? live,
@@ -958,6 +988,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
             throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
           }
         }
+        enteredTransport = true;
         return client.request<{
           status?: string;
           reason?: string;
@@ -1158,7 +1189,10 @@ export function createSessionControl<Pending extends SessionControlPending>({
               ),
               kind,
             );
-            await refresh();
+            // A local refusal has already settled. A recovery read may itself be blocked.
+            const recover = kind === "send" ? () => refreshRefusedSend(refresh) : refresh;
+            if (enteredTransport) await recover();
+            else void recover().catch((error) => fail(error, g));
           } else {
             if (!card || !scope) setNotice("uncertain", undefined, kind);
             if (scope && kind === "send" && command === undefined && !detachInput)

@@ -1,3 +1,4 @@
+import { prepareAntigravityLaunch } from "../acp/native-launch";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -335,16 +336,12 @@ export class AntigravitySessions {
   ): Promise<AntigravityAcp> {
     const timeout = Math.min(10_000, deadline - performance.now());
     if (timeout <= 0) throw new Error("Antigravity ACP operation timed out before connection");
-    const client = AntigravityAcp.spawn(
-      command.executable,
-      command.args,
-      canonicalize(cwd),
-      this.env,
-      {
-        timeout,
-        deadline,
-      },
-    );
+    const ticket = await prepareAntigravityLaunch(command.executable);
+    if (this.#closed) throw new Error("Antigravity session provider is closed");
+    const client = AntigravityAcp.spawn(ticket, command.args, canonicalize(cwd), this.env, {
+      timeout,
+      deadline,
+    });
     this.#clients.add(client);
     try {
       const request = await client.initialize();

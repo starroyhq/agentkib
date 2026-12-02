@@ -334,3 +334,10 @@ describe("Antigravity optional ACP history", () => {
     );
   });
 });
+
+// Synthetic executables exercise the transport, not the platform signature verifier.
+vi.mock("../../../packages/backend/src/agents/acp/native-launch", async (importOriginal) => {
+  const launch =
+    await importOriginal<typeof import("../../../packages/backend/src/agents/acp/native-launch")>();
+  return { ...launch, prepareAntigravityLaunch: launch.prepareDevinLaunch };
+});

@@ -1,3 +1,4 @@
+import { prepareDevinLaunch } from "../acp/native-launch";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -676,9 +677,15 @@ export class DevinManagedRunner {
 
     let client: AntigravityAcp;
     try {
-      client = AntigravityAcp.spawn(executable, ["acp"], this.workspace, this.host.environment, {
-        timeout: ACP_PROMPT_PROBE_MS,
-      });
+      client = AntigravityAcp.spawn(
+        prepareDevinLaunch(executable),
+        ["acp"],
+        this.workspace,
+        this.host.environment,
+        {
+          timeout: ACP_PROMPT_PROBE_MS,
+        },
+      );
     } catch {
       return undefined;
     }
@@ -788,9 +795,15 @@ export class DevinManagedRunner {
     }
     let acp: AntigravityAcp;
     try {
-      acp = AntigravityAcp.spawn(executable, ["acp"], this.workspace, this.host.environment, {
-        timeout: ACP_STEP_MS,
-      });
+      acp = AntigravityAcp.spawn(
+        prepareDevinLaunch(executable),
+        ["acp"],
+        this.workspace,
+        this.host.environment,
+        {
+          timeout: ACP_STEP_MS,
+        },
+      );
     } catch {
       throw new Error("devin-cli-unavailable");
     }

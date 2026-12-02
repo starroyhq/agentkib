@@ -1194,3 +1194,12 @@ describe("ACP offline managed stream", () => {
     expect((f.runner.snapshot().usage as Record<string, unknown>).percent).toBeUndefined();
   });
 });
+
+// The fixture replaces startup with its in-process ACP peer.
+vi.mock(
+  import("../../../packages/backend/src/agents/acp/native-launch"),
+  async (importOriginal) => ({
+    ...(await importOriginal()),
+    prepareAntigravityLaunch: vi.fn(async () => ({})),
+  }),
+);

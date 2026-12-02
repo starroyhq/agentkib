@@ -1,3 +1,4 @@
+import { prepareAntigravityLaunch } from "../acp/native-launch";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
 import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
@@ -193,10 +194,16 @@ export class AntigravityManagedRunner {
     )
       throw new Error("invalid Antigravity session target");
     const deadline = performance.now() + ATTACH_TIMEOUT_MS;
-    const client = AcpClient.spawn(executable, antigravityAcpArgs(executable), workspace, env, {
-      timeout: ATTACH_TIMEOUT_MS,
-      version: "0.15.1",
-    });
+    const client = AcpClient.spawn(
+      await prepareAntigravityLaunch(executable),
+      antigravityAcpArgs(executable),
+      workspace,
+      env,
+      {
+        timeout: ATTACH_TIMEOUT_MS,
+        version: "0.15.1",
+      },
+    );
     const runner = new AntigravityManagedRunner(
       client,
       sessionId,

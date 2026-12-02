@@ -905,7 +905,7 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
     );
 
     it.skipIf(process.platform !== "darwin")(
-      "does not publish a recovery proof when the owned process tree cannot be confirmed gone",
+      "publishes steering cleanup proof only after a successful end-process retry",
       async () => {
         const f = fixture("steer-rollover-missing-start-stream");
         const opener = randomUUID();
@@ -937,13 +937,32 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
             pendingSteeringIds: [steer],
           });
           expect(f.runner.hasWorker).toBe(true);
+          expect(f.runner.canEndOwnedProcess).toBe(true);
+          expect(f.runner.cleanupError).toBe(
+            "Claude process cleanup unconfirmed: fixture owned process tree could not be verified",
+          );
           expect(f.runner.snapshot().steeringRecovery).toBeUndefined();
         } finally {
           firstCleanup.resolve();
           cleanup.mockRestore();
         }
+        const beforeRetry = f.runner.snapshot();
+        const frames = f.frames();
+        const results = [...f.results];
+        // The end-process control calls shutdown on the same owned runner.
         await f.runner.shutdown();
-        expect(f.runner.snapshot().steeringRecovery).toBeUndefined();
+        expect(f.runner.hasWorker).toBe(false);
+        expect(f.runner.cleanupError).toBeNull();
+        expect(f.runner.canEndOwnedProcess).toBe(false);
+        expect(f.runner.snapshot()).toMatchObject({
+          status: "outcome-unknown",
+          sendEnabled: false,
+          revision: beforeRetry.revision + 1,
+          pendingSteeringIds: [steer],
+          steeringRecovery: { version: 1, inputIds: [steer] },
+        });
+        expect(f.results).toEqual(results);
+        expect(f.frames()).toEqual(frames);
       },
     );
 

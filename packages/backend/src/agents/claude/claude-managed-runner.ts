@@ -3724,10 +3724,10 @@ export class ClaudeManagedRunnerProcess {
     this.#rejectInitialization?.(new Error("Claude worker stopped before initialization"));
     try {
       await tree.terminate(child);
-      // Only contained trees can prove that no detached descendant remains.
       const mac = tree instanceof MacOwnedProcessTree;
       this.#startupCleanupKind = mac ? "mac-owned-process-tree" : undefined;
       this.dropExitedWorker();
+      // Successful owned-tree termination supersedes the prior error. A process group is not proof.
       if (this.#steeringCleanupPending && !(tree instanceof UnixProcessGroup)) {
         this.state.confirmSteeringCleanup();
         this.#notify();

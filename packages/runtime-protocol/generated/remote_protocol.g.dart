@@ -520,6 +520,68 @@ abstract final class AgentKibRemoteContract {
     "assignSuccessOutcome": "accepted",
   };
 
+  static const remoteProjectAgentReviewsContract = {
+    "container": "lead",
+    "field": "reviews",
+    "optional": true,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "exchange",
+        "subject",
+        "author",
+        "reviewer",
+        "round",
+        "maxRounds",
+        "waitingFor",
+        "status",
+        "createdAt",
+      ],
+      "properties": {
+        "exchange": {
+          "type": "string",
+        },
+        "subject": {
+          "type": "string",
+        },
+        "author": {
+          "type": "string",
+        },
+        "reviewer": {
+          "type": "string",
+        },
+        "round": {
+          "type": "integer",
+          "description": "Review round. Zero before the initial submission.",
+        },
+        "maxRounds": {
+          "type": "integer",
+          "enum": [
+            2,
+            3,
+          ],
+        },
+        "waitingFor": {
+          "type": "string",
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "reviewing",
+            "fixing",
+            "waiting-limit",
+            "paused",
+          ],
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO 8601 creation time.",
+        },
+      },
+    },
+  };
+
   static const remoteSentAttachmentContract = {
     "field": "attachments",
     "eventKind": "user-message",

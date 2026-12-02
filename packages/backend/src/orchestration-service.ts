@@ -2085,6 +2085,7 @@ export class OrchestrationService {
         ? scopedPendingReportCount(current, visibleIds)
         : current.pendingReports.length + (current.reportDeliveries?.length ?? 0),
       workers: visible.map(({ view }) => view),
+      ...(enabled && this.#reviews.overview(current, visibleIds)),
       roleChanges: current.records.flatMap(({ laneId, roleChange }) =>
         roleChange && (!authorized || (laneId && visibleIds.has(laneId))) ? [roleChange] : [],
       ),

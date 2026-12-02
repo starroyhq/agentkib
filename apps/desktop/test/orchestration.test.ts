@@ -203,6 +203,52 @@ it("registers a host-forwarded Worker review request before dispatch and binds i
   expect(reopened.pendingWorkerTaskRequestIds(LEAD, reviewer!.id)).not.toContain(requestId);
 });
 
+it("scopes the lead's active review overview to both participants and reports waiting states", async () => {
+  const { lanes, lives, calls } = host({ managed: async () => true });
+  const orchestration = service(lanes);
+  await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  const [reviewer, author] = orchestration.status(LEAD)!.lanes;
+  const overview = (workspaces: readonly string[]) =>
+    orchestration.overview(LEAD, "w1", workspaces);
+  expect(await overview(["w1", "w2"])).not.toHaveProperty("reviews");
+  lives.set(WORKER, {
+    status: "idle",
+    sendEnabled: true,
+    usageLimit: { kind: "weekly", continueAt: Date.now() + 60_000 },
+  });
+  const { exchange } = parse(
+    await orchestration.call(LEAD, "worker_review", {
+      reviewer: reviewer!.name,
+      author: author!.name,
+      subject: "Review private branch",
+      text: "Private patch instructions",
+    }),
+  );
+  expect(exchange).toEqual(expect.any(String));
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(0);
+  expect((await overview(["w1", "w2"]))?.reviews).toEqual([
+    {
+      exchange,
+      subject: "Review private branch",
+      author: author!.name,
+      reviewer: reviewer!.name,
+      round: 1,
+      maxRounds: 3,
+      waitingFor: reviewer!.name,
+      status: "waiting-limit",
+      createdAt: expect.any(String),
+    },
+  ]);
+  expect(await overview(["w1"])).not.toHaveProperty("reviews");
+  expect(await overview(["w2"])).toBeNull();
+
+  orchestration.pause(LEAD, "auto-turn-limit");
+  expect((await overview(["w1", "w2"]))?.reviews).toMatchObject([{ exchange, status: "paused" }]);
+  parse(await orchestration.call(LEAD, "worker_review", { exchange, cancel: true }));
+  expect(await overview(["w1", "w2"])).not.toHaveProperty("reviews");
+});
+
 it.each([false, true])(
   "turns three attributed Worker completions into one review report (mixed direct task: %s)",
   async (mixed) => {
@@ -225,6 +271,9 @@ it.each([false, true])(
     expect(exchange).toMatch(/^x-[a-f0-9]{8}$/);
     await orchestration.catchUp();
     expect((await tool("worker_list", {})).reviews).toMatchObject([{ exchange, round: 1 }]);
+    expect((await orchestration.overview(LEAD))?.reviews).toMatchObject([
+      { exchange, waitingFor: reviewer!.name, status: "reviewing" },
+    ]);
     const settle = async (
       index: number,
       sessionId: string,
@@ -257,6 +306,9 @@ it.each([false, true])(
       head: "original-head",
       ref: "review.md",
     });
+    expect((await orchestration.overview(LEAD))?.reviews).toMatchObject([
+      { exchange, waitingFor: writer!.name, status: "fixing" },
+    ]);
     expect(delivered).toHaveBeenCalledTimes(mixed ? 1 : 0);
     if (mixed) expect(delivered.mock.calls[0]?.[2]).toContain("ordinary-task");
     await settle(1, author, 1, { result: "fixed", head: "new-head" });
@@ -267,6 +319,7 @@ it.each([false, true])(
     expect(delivered.mock.calls.at(-1)?.[2]).toContain("approved after 2 rounds");
     expect(await tool("worker_review", { exchange })).toMatchObject({ outcome: "approved" });
     expect((await tool("worker_list", {})).reviews).toBeUndefined();
+    expect(await orchestration.overview(LEAD)).not.toHaveProperty("reviews");
   },
 );
 

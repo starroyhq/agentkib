@@ -18,6 +18,7 @@ import {
   REMOTE_MANAGED_ACTION_OPERATIONS,
   REMOTE_NOTIFICATION_POLICY_CONTRACT,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
+  REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT,
   REMOTE_READ_STATE_UPDATE_CONTRACT,
   REMOTE_RECEIPT_ROUTE,
   REMOTE_REQUEST_PATH,
@@ -50,7 +51,7 @@ import type {
   ConversationEvent,
   ConversationEventPage,
 } from "../../web-client/src/conversation-event.ts";
-import type { ControlReceipt } from "../../web-client/src/index.ts";
+import type { ControlReceipt, ProjectAgentState } from "../../web-client/src/index.ts";
 
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
@@ -216,6 +217,27 @@ test("Worker role editing shares limits, authorship and activity fields across c
   assert.ok(!input.additionalProperties);
   assert.deepEqual(view.properties.updatedBy.enum, ["user", "project-agent"]);
   assert.deepEqual(change.properties.roleLabel.type, ["string", "null"]);
+});
+
+test("Project Agent review overview is optional and exposes only the four display states", () => {
+  const { container, field, optional, schema } = REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT;
+  const rows = JSON.parse(
+    readFileSync(new URL("./fixtures/project-agent-reviews.json", import.meta.url), "utf8"),
+  ) as { legacy: { lead: ProjectAgentState }; current: { lead: ProjectAgentState } };
+  assert.equal(optional, true);
+  assert.equal(Object.hasOwn(rows.legacy[container], field), false);
+  const reviews = rows.current[container][field];
+  assert.ok(reviews);
+  assert.deepEqual(
+    reviews.map(({ status }) => status),
+    schema.properties.status.enum,
+  );
+  for (const review of reviews) {
+    assert.deepEqual(Object.keys(review).sort(), [...schema.required].sort());
+    assert.ok([review.author, review.reviewer].includes(review.waitingFor));
+    assert.ok(schema.properties.maxRounds.enum.includes(review.maxRounds));
+    assert.ok(Number.isFinite(Date.parse(review.createdAt)));
+  }
 });
 
 test("Claude body identity examples keep fields optional and preserve the legacy wire data", () => {

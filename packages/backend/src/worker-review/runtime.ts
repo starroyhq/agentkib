@@ -1,4 +1,8 @@
-import { REMOTE_ERROR_CODES, type RemoteErrorCode } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  type ProjectAgentReviewSummary,
+  type RemoteErrorCode,
+} from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import { readControlReceipt } from "../control-receipt";
 import { openManagedLedger, withManagedLedgerReader } from "../managed-ledger";
@@ -28,7 +32,7 @@ import {
 } from "./delivery";
 import { WorkerReviewLedger } from "./ledger";
 import type { WorkerReviewReply } from "./messages";
-import type { ReviewParticipant, WorkerReview } from "./model";
+import type { ReviewParticipant, ReviewStopReason, WorkerReview } from "./model";
 import {
   createWorkerReview,
   finishWorkerReview,
@@ -44,17 +48,31 @@ const participant = (lane: Lane): ReviewParticipant => ({
   label: lane.name,
   agent: lane.agent,
 });
-const view = (review: WorkerReview) => ({
+const participantLabel = (worker: ReviewParticipant) => worker.label ?? worker.laneId;
+const reviewInfo = (review: WorkerReview) => ({
   exchange: review.exchange,
   subject: review.subject,
-  author: review.participants.author.label,
-  reviewer: review.participants.reviewer.label,
+  author: participantLabel(review.participants.author),
+  reviewer: participantLabel(review.participants.reviewer),
   round: review.round,
   maxRounds: review.maxRounds,
-  waitingFor: review.participants[review.waitingFor].label,
-  status: review.outcome ?? review.hold ?? review.delivery.status,
+  waitingFor: participantLabel(review.participants[review.waitingFor]),
   createdAt: new Date(review.createdAt).toISOString(),
 });
+const view = (review: WorkerReview) => ({
+  ...reviewInfo(review),
+  status: review.outcome ?? review.hold ?? review.delivery.status,
+});
+
+function reviewLeadPause(lead: Lead): ReviewStopReason | undefined {
+  const { reason } = lead;
+  if (
+    reason === "user-paused" ||
+    reason === "authorization-changed" ||
+    reason === "auto-turn-limit"
+  )
+    return reason;
+}
 
 type WorkerReviewAccess = {
   closed(): boolean;
@@ -159,14 +177,7 @@ export class WorkerReviewRuntime {
   ): Promise<ReviewPreflight> {
     const lead = this.registry.get(review.leadId);
     if (!lead || !this.validAssignment(lead, review)) return { state: "removed" };
-    const pause =
-      lead.reason === "usage-limit"
-        ? "lead-usage-limit"
-        : lead.reason === "user-paused" ||
-            lead.reason === "authorization-changed" ||
-            lead.reason === "auto-turn-limit"
-          ? lead.reason
-          : undefined;
+    const pause = lead.reason === "usage-limit" ? "lead-usage-limit" : reviewLeadPause(lead);
     const ready = (busy: boolean): ReviewPreflight => ({
       state: "ready",
       busy,
@@ -249,6 +260,31 @@ export class WorkerReviewRuntime {
 
   list(leadId: string) {
     return this.#read((ledger) => ledger.active(leadId).map(view)) ?? [];
+  }
+
+  overview(
+    lead: Lead,
+    visibleLanes: ReadonlySet<string>,
+  ): { reviews?: ProjectAgentReviewSummary[] } {
+    if (visibleLanes.size < 2) return {};
+    const pause = reviewLeadPause(lead);
+    const reviews = this.#read((ledger) =>
+      ledger.active(lead.sessionId).flatMap((review): ProjectAgentReviewSummary[] => {
+        const { author, reviewer } = review.participants;
+        if (!visibleLanes.has(author.laneId) || !visibleLanes.has(reviewer.laneId)) return [];
+        const hold = pause ?? review.hold;
+        const status =
+          hold === "participant-usage-limit"
+            ? "waiting-limit"
+            : hold
+              ? "paused"
+              : review.waitingFor === "author"
+                ? "fixing"
+                : "reviewing";
+        return [{ ...reviewInfo(review), status }];
+      }),
+    );
+    return reviews?.length ? { reviews } : {};
   }
 
   canDispatch(lead: Lead, claim: WorkerReview): boolean {

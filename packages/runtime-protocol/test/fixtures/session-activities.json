@@ -71,6 +71,13 @@
           "childId": "f0b610d90180430a083caaccfd30a633fdfd645a20d9a01e274569fe3a13b886"
         },
         {
+          "id": "80de5a54197204c204cabfae944a625822739ceac7ab3b970401c7c268f560a5d",
+          "kind": "background-task",
+          "title": "Build index",
+          "status": "completed",
+          "endedAt": "2026-01-01T12:02:30Z"
+        },
+        {
           "id": "601b7f83202324b61faaecbfd48a5292dcd71eddf5ad8535fc943468bd001b18",
           "kind": "subagent",
           "title": "Compare the two plans",
@@ -85,7 +92,15 @@
           "status": "unknown"
         }
       ]
-    }
+    },
+    "panelOrder": [
+      "b3d353097fae9f04bcb1376709d0fe44f9b104ed2b1ef0b51d05166b3f29a825",
+      "f0b610d90180430a083caaccfd30a633fdfd645a20d9a01e274569fe3a13b886",
+      "601b7f83202324b61faaecbfd48a5292dcd71eddf5ad8535fc943468bd001b18",
+      "e1798d763b6c8ef7f14b1f1b66a62afded900f6dc128b7b9174ec618e30e0105",
+      "74d92f5dc30bc7db52409246d2eb56c2877267e592a1503f4a0792b42a9c90b4",
+      "80de5a54197204c204cabfae944a625822739ceac7ab3b970401c7c268f560a5d"
+    ]
   },
   "codex": {
     "live": {

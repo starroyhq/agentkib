@@ -174,6 +174,7 @@ export interface WorkerObserver {
     durationMs: number | null,
     historyTurnId?: string,
     replyText?: string | null,
+    occurredAt?: number,
   ): void;
   waiting(sessionId: string, turnId: string | null, status: string): void;
   controlled(sessionId: string, operation: string, nativeDispatched?: boolean): void;
@@ -989,6 +990,7 @@ export class OrchestrationService {
     durationMs: number | null = null,
     historyTurnId?: string,
     replyText?: string | null,
+    occurredAt?: number,
   ): Promise<void> {
     if (this.#closed) return;
     const owner = this.registry.leadOfLane(sessionId);
@@ -1000,7 +1002,9 @@ export class OrchestrationService {
       this.registry.reportedKeys(owner.lead, owner.lane, [turnId]).has(turnId)
     )
       return;
-    const endedAt = Date.now();
+    const now = Date.now();
+    const endedAt =
+      occurredAt !== undefined && occurredAt > 0 && occurredAt <= now ? occurredAt : now;
     this.#clearStall(owner.lane.id, turnId, historyTurnId);
     await this.#notifications.prepareReport(
       owner.lead.sessionId,
@@ -1471,7 +1475,8 @@ export class OrchestrationService {
           const lane = lanes.get(report.laneId);
           if (!lane) continue;
           const turnKeys =
-            report.turnKeys && keys.turnKeys(lane, report.turnKeys[0]!, report.turnKeys.slice(1));
+            report.turnKeys &&
+            keys.turnKeys(lane, report.turnKeys[0]!, report.turnKeys.slice(1), report.taskTurnId);
           if (turnKeys?.some((key) => keys.has(lane, key))) {
             if (!report.missingTerminalTask) keys.rememberTurn(lane, turnKeys);
             continue;

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -17,12 +17,19 @@ import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import type { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { claudeWorkerHistoryTurns } from "../../../packages/backend/src/agents/claude/claude-worker-turns";
 import { codexTurnErrorEvent } from "../../../packages/backend/src/agents/codex/codex-turn-error";
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import * as runtimeActivity from "../../../packages/backend/src/local-runtime-activity";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
-import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
+import {
+  annotateManagedInputMessage,
+  claimManagedCommand,
+  dispatchManagedCommand,
+  finishManagedCommand,
+  openManagedLedger,
+} from "../../../packages/backend/src/managed-ledger";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { openLeadEndpoint } from "../../../packages/backend/src/orchestration-endpoint";
 import {
@@ -2520,6 +2527,161 @@ describe("Worker completion report identities", () => {
     expect(send).toHaveBeenCalledTimes(3);
     expect(send.mock.calls[2]?.[2]).toContain(proved);
     expect(send.mock.calls[2]?.[2]).toContain("turn ended: completed");
+  });
+
+  it.each(["live-first", "history-first"] as const)(
+    "reports a receipt-proven Claude terminal turn once across restart (%s)",
+    async (order) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      cleanups.push(() => vi.useRealTimers());
+      const now = Date.now();
+      const endedAt = now + 5_000;
+      const root = directory();
+      const transcript = path.join(root, "terminal.jsonl");
+      const worker = "claude-other";
+      const nativeId = randomUUID();
+      const pluginTurn = randomUUID();
+      const prompt = randomUUID();
+      const replyId = randomUUID();
+      const marker = randomUUID();
+      const requestId = randomUUID();
+      const reply = "Worker results from the native transcript.";
+      const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+      const { lanes, lives } = host({
+        managed: async () => true,
+        endedTurns: async (id) =>
+          id === worker ? claudeWorkerHistoryTurns(transcript, nativeId) : [],
+        events: async () => [{ id: replyId, kind: "agent-message", content: reply }],
+      });
+      const before = service(lanes, root, "before-restart", send);
+      await assignWorker(before, worker);
+      const lane = before.status(LEAD)!.lanes[0]!;
+      before.registry.rememberWorkerTask(LEAD, lane.id, requestId);
+      const identity = { commandId: randomUUID(), bindingId: randomUUID(), nativeId };
+      claimManagedCommand(root, requestId, worker, "fixture", DEVICE, {
+        ...identity,
+        operation: "send",
+        executionMode: "claude-follower",
+      });
+      dispatchManagedCommand(root, requestId);
+      annotateManagedInputMessage(root, {
+        ...identity,
+        requestId,
+        sessionId: worker,
+        messageId: prompt,
+      });
+      finishManagedCommand(root, requestId, {
+        accepted: true,
+        requestId,
+        controlOutcome: "accepted",
+      });
+      expect(before.registry.taskStarted(worker, requestId, pluginTurn)).toBe(true);
+      const rows = [
+        {
+          type: "user",
+          uuid: prompt,
+          timestamp: new Date(now + 1_000).toISOString(),
+          message: { content: "Check the change" },
+        },
+        {
+          type: "assistant",
+          uuid: replyId,
+          parentUuid: prompt,
+          timestamp: new Date(endedAt - 1).toISOString(),
+          message: { content: [{ type: "text", text: reply }] },
+        },
+        {
+          type: "system",
+          subtype: "turn_duration",
+          uuid: marker,
+          parentUuid: replyId,
+          timestamp: new Date(endedAt).toISOString(),
+        },
+      ];
+      writeFileSync(
+        transcript,
+        rows
+          .map((row) => JSON.stringify({ ...row, sessionId: nativeId, entrypoint: "cli" }))
+          .join("\n") + "\n",
+      );
+      if (order === "live-first") {
+        vi.setSystemTime(endedAt + 7_000);
+        await before.laneTurnEnded(
+          worker,
+          pluginTurn,
+          "completed",
+          4_000,
+          undefined,
+          reply,
+          endedAt,
+        );
+        expect(send).toHaveBeenCalledOnce();
+        expect(send.mock.calls[0]?.[2]).toContain(`Completed: ${new Date(endedAt).toISOString()}`);
+      }
+      await before.close();
+
+      const after = service(lanes, root, "after-restart", send);
+      lives.set(worker, {
+        status: "idle",
+        turnId: null,
+        sendEnabled: true,
+        runtimeBootId: "after-restart",
+        executionMode: "claude-follower",
+        executionLocation: "terminal",
+      });
+      vi.setSystemTime(endedAt + 20_000);
+      await after.catchUp();
+      vi.setSystemTime(endedAt + 40_000);
+      await after.catchUp();
+      await after.laneTurnEnded(worker, pluginTurn, "completed", 4_000, undefined, reply, endedAt);
+
+      expect(send).toHaveBeenCalledOnce();
+      expect(send.mock.calls[0]?.[2]).toContain(`Worker turn: \`${pluginTurn}\``);
+      expect(send.mock.calls[0]?.[2]).toContain(`Task requests: \`${requestId}\``);
+      expect(send.mock.calls[0]?.[2]).not.toContain("turn ended: unknown");
+      const saved = new LeadRegistry(root, "later");
+      expect(saved.workerTurnTaskSources(LEAD, lane.id, `claude-history:${marker}`)).toEqual([
+        { requestId, source: "worker-send" },
+      ]);
+      expect(saved.unreportedStartedTasks(LEAD, lane.id)).toEqual([]);
+    },
+  );
+
+  it("links only an unambiguous receipt for the assigned session and a bound task", async () => {
+    const root = directory();
+    const { lanes } = host({ managed: async () => true });
+    const fixture = service(lanes, root);
+    const worker = await assignWorker(fixture, "claude-other");
+    const lane = fixture.status(LEAD)!.lanes[0]!;
+    const prompt = randomUUID();
+    const add = (receiptSession: string, turnId: string) => {
+      const requestId = randomUUID();
+      fixture.registry.rememberWorkerTask(LEAD, lane.id, requestId);
+      const identity = { commandId: randomUUID(), bindingId: randomUUID(), nativeId: randomUUID() };
+      claimManagedCommand(root, requestId, receiptSession, "fixture", DEVICE, {
+        ...identity,
+        operation: "send",
+        executionMode: "claude-follower",
+      });
+      dispatchManagedCommand(root, requestId);
+      annotateManagedInputMessage(root, {
+        ...identity,
+        requestId,
+        sessionId: receiptSession,
+        messageId: prompt,
+      });
+      expect(fixture.registry.taskStarted(worker, requestId, turnId)).toBe(true);
+    };
+    const read = () =>
+      fixture.registry.workerHistoryTurnIds(LEAD, lane, [
+        { turnId: "native-history", taskTurnId: prompt },
+      ]);
+    const liveId = randomUUID();
+    add(worker, liveId);
+    add("different-session", randomUUID());
+    expect(read()).toEqual(new Set(["native-history", prompt, liveId]));
+    add(worker, randomUUID());
+    expect(read()).toEqual(new Set(["native-history", prompt]));
   });
 
   it("does not regenerate a delivered completion after retention, restart, and assigning another Worker", async () => {

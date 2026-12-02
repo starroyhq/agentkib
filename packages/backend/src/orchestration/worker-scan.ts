@@ -106,8 +106,11 @@ export async function scanWorkers(
             lane,
             turns.map(({ turnId }) => turnId),
           );
-          const missing = interruptedTaskReports(lane, tasks, turns, now);
-          if (missing.length) recoveries.push({ lane, reports: missing });
+          if (tasks.length) {
+            const seen = scan.registry.workerHistoryTurnIds(lead.sessionId, lane, turns);
+            const missing = interruptedTaskReports(lane, tasks, seen, now);
+            if (missing.length) recoveries.push({ lane, reports: missing });
+          }
         } catch (error) {
           traceWorkerFailure(
             "worker-turn-scan",

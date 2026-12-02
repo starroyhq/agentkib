@@ -881,7 +881,9 @@ describe("Web NewSessionComposer", () => {
     await userEvent.setup().click(screen.getByRole("button", { name: "Agent: Codex" }));
     expect(await screen.findByRole("menuitem", { name: "Codex" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Antigravity" })).not.toBeInTheDocument();
-    expect(client.managedOptions.mock.calls.every(([agent]) => agent === "codex")).toBe(true);
+    expect(new Set(client.managedOptions.mock.calls.map(([agent]) => agent))).toEqual(
+      new Set(["codex"]),
+    );
     expect(client.managedAction).not.toHaveBeenCalled();
   });
 

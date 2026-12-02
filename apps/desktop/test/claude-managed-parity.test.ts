@@ -48,6 +48,7 @@ import {
   withManagedLedgerReader,
 } from "../../../packages/backend/src/managed-ledger";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 import { AUTO_CONTINUE_TEXT } from "../../../packages/backend/src/usage-limit";
 import type { BackendStore } from "../../../packages/backend/src/store";
 import type { SessionReaders } from "../../../packages/backend/src/session-readers";
@@ -686,7 +687,27 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           experimentalEnabled: true,
           text: "Continue from the terminal",
         };
-        await expect(f.owner.request(input)).rejects.toThrow("stale-Claude-revision");
+        if (operation === "send") {
+          const refusal = {
+            accepted: false,
+            completed: false,
+            controlOutcome: "not-dispatched",
+            error: "stale-Claude-revision",
+            requestId: input.requestId,
+            sessionId: f.id,
+            runtimeBootId: f.owner.bootId,
+          };
+          await expect(f.owner.request(input)).resolves.toEqual(refusal);
+          await expect(f.owner.request(input)).resolves.toEqual(refusal);
+          expect(f.frames()).toEqual([]);
+          expect(await f.owner.live(f.id, true)).toMatchObject({
+            revision: updates[0]!.revision,
+            execution: { owner: "agentkib" },
+            sendEnabled: true,
+          });
+        } else {
+          await expect(f.owner.request(input)).rejects.toThrow("stale-Claude-revision");
+        }
         const current = {
           ...input,
           requestId: randomUUID(),
@@ -941,12 +962,23 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       };
       const host = new ClaudeHostStateStore(f.root, owner.bootId);
       const original = host.read(f.id);
-      await expect(
-        owner.request({ ...request, requestId: randomUUID(), text: undefined }),
-      ).rejects.toThrow("missing-input");
+      const missing = { ...request, requestId: randomUUID(), text: undefined };
+      const refusal = {
+        accepted: false,
+        completed: false,
+        controlOutcome: "not-dispatched",
+        error: "control_preflight_rejected",
+        requestId: missing.requestId,
+        sessionId: f.id,
+        runtimeBootId: owner.bootId,
+      };
+      await expect(owner.request(missing)).resolves.toEqual(refusal);
+      await expect(owner.request(missing)).resolves.toEqual(refusal);
       expect(owner.managedWorkspace(f.id)).toBeNull();
       expect(host.read(f.id)).toEqual(original);
       expect(f.bridge.finishTerminalHandover).not.toHaveBeenCalled();
+      expect(f.frames()).toEqual([]);
+      acquirePortableFileLease(path.join(f.root, "claude-managed", `${f.id}.lock`))();
 
       f.bridge.terminalHandoverSource
         .mockReturnValueOnce(f.source)
@@ -5147,8 +5179,67 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         else runner.state.status = "running";
         runner.state.revision++;
       }
-      await expect(dispatch(f.owner, permit)).rejects.toThrow(reason);
-      expect(f.frames().filter(({ type }) => type === "user")).toMatchObject([{ uuid: firstId }]);
+      const userInputs = () =>
+        f
+          .frames()
+          .filter(({ type }) => type === "user")
+          .map(({ uuid }) => uuid);
+      if (change === "revoked device") {
+        await expect(dispatch(f.owner, permit)).rejects.toThrow(reason);
+        expect(userInputs()).toEqual([firstId]);
+        return;
+      }
+      const refusal = {
+        accepted: false,
+        completed: false,
+        controlOutcome: "not-dispatched",
+        error: reason,
+        requestId: permit.requestId,
+        sessionId,
+        runtimeBootId: f.owner.bootId,
+      };
+      await expect(dispatch(f.owner, permit)).resolves.toEqual(refusal);
+      expect(userInputs()).toEqual([firstId]);
+      const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      expect(host.read(sessionId).work).toEqual([
+        expect.objectContaining({
+          id: permit.itemId,
+          requestId: permit.requestId,
+          status: "pending",
+        }),
+      ]);
+      expect(host.read(sessionId).work[0]).not.toHaveProperty("dispatchedAt");
+      await expect(dispatch(f.owner, permit)).rejects.toThrow("schedule-permit-unavailable");
+
+      await expect(
+        f.owner.request({
+          operation: "schedule-recover",
+          sessionId,
+          itemId: permit.itemId,
+          requestId: permit.requestId,
+          deviceId,
+          runtimeBootId: permit.runtimeBootId,
+          permitId: permit.permitId,
+        }),
+      ).resolves.toEqual({ status: "not-dispatched" });
+      const recovered = host.read(sessionId);
+      expect(recovered).toMatchObject({ paused: false, reason: null });
+      expect(recovered.automaticWorkFailures).toBeUndefined();
+      expect(recovered.work).toEqual([
+        expect.objectContaining({ id: permit.itemId, deviceId, status: "pending" }),
+      ]);
+      expect(recovered.work[0]!.requestId).not.toBe(permit.requestId);
+      expect(readControlReceipt(f.root, { requestId: permit.requestId, deviceId })).toMatchObject({
+        status: "not-dispatched",
+        ack: refusal,
+      });
+      expect(userInputs()).toEqual([firstId]);
+
+      runner.state.status = "idle";
+      const retry = await prepare(f.owner, sessionId);
+      expect(retry.requestId).toBe(recovered.work[0]!.requestId);
+      await expect(dispatch(f.owner, retry)).resolves.toMatchObject({ accepted: true });
+      await expect.poll(userInputs).toEqual([firstId, retry.requestId]);
     });
 
     it.each([

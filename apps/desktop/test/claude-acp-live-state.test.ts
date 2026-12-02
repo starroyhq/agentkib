@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ClaudeRunnerState } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import {
+  ClaudeManagedRunnerProcess,
+  ClaudeRunnerState,
+} from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import {
   ClaudeManagedReadOwner,
   supportsClaudeVersion,
@@ -14,6 +17,8 @@ import {
   dispatchManagedCommand,
   readPendingManagedCommands,
 } from "../../../packages/backend/src/managed-ledger";
+import { claudeNativeControlFingerprint } from "../../../packages/backend/src/agents/claude/claude-send-admission";
+import { controlReceiptFingerprint } from "../../../packages/backend/src/sessions/control-receipts";
 import type { Commands } from "../../../packages/backend/src/commands";
 import type { SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { BackendStore } from "../../../packages/backend/src/store";
@@ -623,7 +628,43 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     );
     it("still validates the revision for a fresh request after an unknown result", async () => {
       const f = claudeOwnerFixture("outcome-unknown");
-      await expect(f.owner.request(f.request("send"))).rejects.toThrow("stale-Claude-revision");
+      const prior = f.request("send");
+      const evidence = {
+        operation: "send",
+        executionMode: "claude-managed",
+        runtimeBootId: randomUUID(),
+      };
+      claimManagedCommand(
+        f.directory,
+        prior.requestId,
+        f.id,
+        controlReceiptFingerprint(claudeNativeControlFingerprint(prior)),
+        prior.deviceId,
+        evidence,
+      );
+      dispatchManagedCommand(f.directory, prior.requestId);
+      const send = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send");
+      const request = f.request("send");
+      await expect(f.owner.request(request)).resolves.toEqual({
+        accepted: false,
+        completed: false,
+        controlOutcome: "not-dispatched",
+        error: "stale-Claude-revision",
+        requestId: request.requestId,
+        sessionId: f.id,
+        runtimeBootId: f.boot,
+      });
+      await expect(f.owner.request(prior)).resolves.toMatchObject({
+        accepted: false,
+        completed: false,
+        controlOutcome: "unknown",
+        reason: "control-outcome-unconfirmed",
+        requestId: prior.requestId,
+      });
+      expect(readPendingManagedCommands(f.directory, f.id)).toEqual([
+        { requestId: prior.requestId, phase: "dispatched", evidence },
+      ]);
+      expect(send).not.toHaveBeenCalled();
     });
     it("keeps usage independent of control grants and marks a disconnected saved report stale", async () => {
       const f = claudeOwnerFixture();

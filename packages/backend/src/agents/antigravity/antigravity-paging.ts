@@ -4,10 +4,11 @@ import type { AntigravitySession } from "./antigravity-sessions";
 import type { ConversationEvent, ConversationEventPage } from "../../session-events";
 export interface AntigravityHistory {
   executable(): string;
-  resolve(nativeRef: string, deadline: number): Promise<AntigravitySession>;
+  resolve(nativeRef: string, deadline: number, workspace?: string): Promise<AntigravitySession>;
   replay(
     nativeRef: string,
     deadline: number,
+    workspace?: string,
   ): Promise<{ session: AntigravitySession; updates: Record<string, unknown>[] }>;
 }
 interface Snapshot {
@@ -96,6 +97,7 @@ export class AntigravityPaging {
     nativeRef: string,
     value: string | null,
     limit: number,
+    workspace?: string,
   ): Promise<ConversationEventPage> {
     const deadline = performance.now() + 15_000;
     if (!Number.isInteger(limit) || limit < 1 || limit > 500)
@@ -116,14 +118,15 @@ export class AntigravityPaging {
       );
       if (
         snapshot &&
-        (await this.history.resolve(nativeRef, deadline)).workspace === snapshot.workspace
+        (await this.history.resolve(nativeRef, deadline, workspace)).workspace ===
+          snapshot.workspace
       ) {
         const result = page(snapshot.events, snapshot.warnings, position.end, limit, snapshot.id);
         check();
         return result;
       }
     }
-    const { session, updates } = await this.history.replay(nativeRef, deadline),
+    const { session, updates } = await this.history.replay(nativeRef, deadline, workspace),
       parsed = parseAntigravityReplay(updates, deadline);
     check();
     const end = position.type === "latest" ? BigInt(parsed.events.length) : position.end;

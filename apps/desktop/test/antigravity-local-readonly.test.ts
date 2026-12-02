@@ -1,10 +1,11 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
+import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { Commands } from "../../../packages/backend/src/commands";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
@@ -72,7 +73,7 @@ function fixture(nativeRef: string) {
     .mockRejectedValue(new Error("synthetic-acp-connect"));
   const web = new WebReadRequests(store, readers, root, () => 0n, environment);
   cleanups.push(() => web.closeAsync());
-  return { web, root, id, executable, connect };
+  return { web, root, id, executable, connect, writer: readers.antigravityWriter };
 }
 
 describe("local Antigravity sessions remain browse-only", () => {
@@ -128,6 +129,8 @@ describe("local Antigravity sessions remain browse-only", () => {
 
   it("blocks Antigravity master switch requests before resolving the session or CLI", async () => {
     const f = fixture("synthetic-acp-session");
+    vi.spyOn(f.writer, "refusal").mockResolvedValue(null);
+    vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue("synthetic");
     expect(
       f.web.providerSettings.request({
         action: "change",
@@ -151,6 +154,8 @@ describe("local Antigravity sessions remain browse-only", () => {
 
   it("reads ACP state and usage without connecting, then prepares execution only for send", async () => {
     const f = fixture("synthetic-acp-session");
+    vi.spyOn(f.writer, "refusal").mockResolvedValue(null);
+    vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue("synthetic");
     const capabilities = (await f.web.managedQuery({
       operation: "capabilities",
       sessionId: f.id,
@@ -180,5 +185,57 @@ describe("local Antigravity sessions remain browse-only", () => {
     ).rejects.toThrow("synthetic-acp-connect");
     expect(f.connect).toHaveBeenCalledOnce();
     expect(readUnknownManagedCommands(f.root, f.id)).toEqual([]);
+  });
+
+  it("refuses a write when the App opens or the record changes during ACP attach", async () => {
+    const nativeId = "12345678-1234-1234-1234-123456789abc";
+    const f = fixture(nativeId);
+    const root = path.join(f.root, ".gemini", "antigravity", "conversations");
+    mkdirSync(root, { recursive: true });
+    const file = path.join(root, `${nativeId}.pb`);
+    const observed = vi.spyOn(f.writer, "refusal").mockResolvedValue(null);
+    await expect(
+      f.web.request({ operation: "live", sessionId: f.id, experimentalEnabled: true }),
+    ).resolves.toMatchObject({
+      status: "unsupported",
+      sendEnabled: false,
+      reason: "session-unavailable",
+    });
+    writeFileSync(file, Buffer.from([10, 1, 45]));
+    const live = (await f.web.request({
+      operation: "live",
+      sessionId: f.id,
+      experimentalEnabled: true,
+    })) as { runtimeBootId: string; revision: number };
+    const send = () =>
+      f.web.managedControl({
+        operation: "send",
+        sessionId: f.id,
+        requestId: randomUUID(),
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        text: "Must stay in AgentKib",
+      });
+    for (const kind of ["record", "process"]) {
+      observed.mockResolvedValue(null);
+      f.connect.mockImplementationOnce(async (...args) => {
+        if (kind === "record") writeFileSync(file, Buffer.from([10, 2, 45, 46]));
+        else observed.mockResolvedValue("session-open-elsewhere");
+        await args[8]!.beforeConfigure!();
+        throw new Error("ACP must not configure or prompt after ownership changed");
+      });
+      await expect(send()).rejects.toThrow("session-open-elsewhere");
+      expect(readUnknownManagedCommands(f.root, f.id)).toEqual([]);
+    }
+    await expect(
+      f.web.request({ operation: "live", sessionId: f.id, experimentalEnabled: true }),
+    ).resolves.toMatchObject({
+      status: "unsupported",
+      sendEnabled: false,
+      reason: "session-open-elsewhere",
+    });
+    await expect(send()).rejects.toThrow("session-open-elsewhere");
+    expect(f.connect).toHaveBeenCalledTimes(2);
   });
 });

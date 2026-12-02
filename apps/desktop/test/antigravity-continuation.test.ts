@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { homeSessionGroups, workStoppedByQuit, type HomeSession } from "@agentkib/session-catalog";
+import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { Commands } from "../../../packages/backend/src/commands";
 import {
@@ -63,6 +64,8 @@ function fixture() {
   cleanups.push(() => commands.close());
   const readers = new SessionReaders(store.sessions, commands, environment, { profiles: () => [] });
   cleanups.push(() => readers.close());
+  vi.spyOn(readers.antigravityWriter, "refusal").mockResolvedValue(null);
+  vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue("fixture");
   vi.spyOn(readers, "resolve").mockResolvedValue({
     summary: store.sessions.get(id)!,
     native,
@@ -157,6 +160,35 @@ describe("Antigravity sessions run by AgentKib", () => {
     await expect(send(inactive.revision)).resolves.toMatchObject({ accepted: true });
     expect(f.connect).toHaveBeenCalledTimes(2);
     expect((await f.live()).revision).toBeGreaterThan(inactive.revision);
+  });
+
+  it("keeps an accepted receipt and reloads the session when evidence changes after dispatch", async () => {
+    const f = fixture();
+    vi.mocked(AntigravityLocalStore.prototype.trajectoryVersion).mockImplementation(() =>
+      f.state.revision === 0 ? "before" : "after",
+    );
+    const send = (runtimeBootId: string, revision: number, requestId: string) =>
+      f.web.managedControl({
+        operation: "send",
+        sessionId: f.id,
+        requestId,
+        runtimeBootId,
+        expectedRevision: revision,
+        experimentalEnabled: true,
+        text: "Independent message",
+      });
+    const first = await f.live();
+    const requestId = randomUUID();
+    const response = await send(first.runtimeBootId, first.revision, requestId);
+    expect(response).toMatchObject({ accepted: true });
+    await expect(send(first.runtimeBootId, first.revision, requestId)).resolves.toEqual(response);
+    expect(f.connect).toHaveBeenCalledOnce();
+    const next = await f.live();
+    expect(next.revision).toBe(2);
+    await expect(send(next.runtimeBootId, next.revision, randomUUID())).resolves.toMatchObject({
+      accepted: true,
+    });
+    expect(f.connect).toHaveBeenCalledTimes(2);
   });
 
   it("blocks controls on cached and disconnected transports while an original receipt is unknown", async () => {

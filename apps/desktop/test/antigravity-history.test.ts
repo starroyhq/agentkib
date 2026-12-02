@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { AntigravityWriter } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AntigravityLocalRecord } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import type { ConversationEventPage } from "../../../packages/backend/src/session-events";
@@ -88,6 +89,7 @@ function localRecords(records: AntigravityLocalRecord[]) {
   }));
 }
 beforeEach(() => {
+  vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
   for (const group of Object.values(sources))
     for (const mock of Object.values(group)) mock.mockReset();
   sources.acp.list.mockResolvedValue({ sessions: [], incomplete: false });
@@ -343,7 +345,7 @@ describe("Antigravity read-only history aggregation", () => {
     expect(await history.readEvents("opaque-acp-session", null, 20, workspace)).toEqual(
       page("ACP body"),
     );
-    expect(sources.acp.readEvents).toHaveBeenCalledWith("opaque-acp-session", null, 20);
+    expect(sources.acp.readEvents).toHaveBeenCalledWith("opaque-acp-session", null, 20, workspace);
     expect(sources.runtime.events).not.toHaveBeenCalled();
     history.close();
     expect(sources.acp.close).toHaveBeenCalledOnce();

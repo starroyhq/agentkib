@@ -487,6 +487,16 @@ export const REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT = {
       reviewer: {
         type: "string",
       },
+      authorSessionId: {
+        type: "string",
+        description:
+          "Author's session ID for navigation. Only included when both participants are visible to the caller.",
+      },
+      reviewerSessionId: {
+        type: "string",
+        description:
+          "Reviewer's session ID for navigation. Only included when both participants are visible to the caller.",
+      },
       round: {
         type: "integer",
         description: "Review round. Zero before the initial submission.",
@@ -8355,6 +8365,10 @@ export type ProjectAgentReviewSummary = {
   subject: string;
   author: string;
   reviewer: string;
+  /** Author's session ID for navigation. Only included when both participants are visible to the caller. */
+  authorSessionId?: string;
+  /** Reviewer's session ID for navigation. Only included when both participants are visible to the caller. */
+  reviewerSessionId?: string;
   /** Review round. Zero before the initial submission. */
   round: number;
   maxRounds: 2 | 3;

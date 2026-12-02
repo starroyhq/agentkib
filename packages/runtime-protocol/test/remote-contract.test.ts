@@ -219,21 +219,35 @@ test("Worker role editing shares limits, authorship and activity fields across c
   assert.deepEqual(change.properties.roleLabel.type, ["string", "null"]);
 });
 
-test("Project Agent review overview is optional and exposes only the four display states", () => {
+test("Project Agent review overview keeps navigation IDs optional and exposes four display states", () => {
   const { container, field, optional, schema } = REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT;
   const rows = JSON.parse(
     readFileSync(new URL("./fixtures/project-agent-reviews.json", import.meta.url), "utf8"),
-  ) as { legacy: { lead: ProjectAgentState }; current: { lead: ProjectAgentState } };
+  ) as Record<"legacy" | "withoutParticipantIds" | "current", { lead: ProjectAgentState }>;
   assert.equal(optional, true);
   assert.equal(Object.hasOwn(rows.legacy[container], field), false);
-  const reviews = rows.current[container][field];
+  const olderReview = rows.withoutParticipantIds[container][field]?.[0];
+  assert.ok(olderReview);
+  assert.deepEqual(Object.keys(olderReview).sort(), [...schema.required].sort());
+  assert.equal(schema.properties.authorSessionId.type, "string");
+  assert.equal(schema.properties.reviewerSessionId.type, "string");
+  const current = rows.current[container];
+  const reviews = current[field];
   assert.ok(reviews);
   assert.deepEqual(
     reviews.map(({ status }) => status),
     schema.properties.status.enum,
   );
   for (const review of reviews) {
-    assert.deepEqual(Object.keys(review).sort(), [...schema.required].sort());
+    assert.deepEqual(Object.keys(review).sort(), Object.keys(schema.properties).sort());
+    assert.equal(
+      current.workers.find(({ sessionId }) => sessionId === review.authorSessionId)?.name,
+      review.author,
+    );
+    assert.equal(
+      current.workers.find(({ sessionId }) => sessionId === review.reviewerSessionId)?.name,
+      review.reviewer,
+    );
     assert.ok([review.author, review.reviewer].includes(review.waitingFor));
     assert.ok(schema.properties.maxRounds.enum.includes(review.maxRounds));
     assert.ok(Number.isFinite(Date.parse(review.createdAt)));

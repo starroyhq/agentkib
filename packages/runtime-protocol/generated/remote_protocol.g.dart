@@ -551,6 +551,14 @@ abstract final class AgentKibRemoteContract {
         "reviewer": {
           "type": "string",
         },
+        "authorSessionId": {
+          "type": "string",
+          "description": "Author's session ID for navigation. Only included when both participants are visible to the caller.",
+        },
+        "reviewerSessionId": {
+          "type": "string",
+          "description": "Reviewer's session ID for navigation. Only included when both participants are visible to the caller.",
+        },
         "round": {
           "type": "integer",
           "description": "Review round. Zero before the initial submission.",

@@ -274,7 +274,14 @@ export class WorkerReviewRuntime {
               : review.waitingFor === "author"
                 ? "fixing"
                 : "reviewing";
-        return [{ ...reviewInfo(review), status }];
+        return [
+          {
+            ...reviewInfo(review),
+            authorSessionId: author.sessionId,
+            reviewerSessionId: reviewer.sessionId,
+            status,
+          },
+        ];
       }),
     );
     return reviews?.length ? { reviews } : {};

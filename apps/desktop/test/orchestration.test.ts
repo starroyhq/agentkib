@@ -211,7 +211,10 @@ it("registers a host-forwarded Worker review request before dispatch and binds i
 it("scopes the lead's active review overview to both participants and reports waiting states", async () => {
   const { lanes, lives, calls } = host({ managed: async () => true });
   const orchestration = service(lanes);
-  await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  await orchestration.assignWorkers({
+    ...OWNER,
+    workers: [WORKER, "codex-branch", "codex-elsewhere"],
+  });
   const [reviewer, author] = orchestration.status(LEAD)!.lanes;
   const overview = (workspaces: readonly string[]) =>
     orchestration.overview(LEAD, "w1", workspaces);
@@ -238,6 +241,8 @@ it("scopes the lead's active review overview to both participants and reports wa
       subject: "Review private branch",
       author: author!.name,
       reviewer: reviewer!.name,
+      authorSessionId: author!.sessionId,
+      reviewerSessionId: reviewer!.sessionId,
       round: 1,
       maxRounds: 3,
       waitingFor: reviewer!.name,
@@ -245,7 +250,9 @@ it("scopes the lead's active review overview to both participants and reports wa
       createdAt: expect.any(String),
     },
   ]);
-  expect(await overview(["w1"])).not.toHaveProperty("reviews");
+  const limited = await overview(["w1", "w9"]);
+  expect(limited?.workers.map(({ sessionId }) => sessionId)).toEqual([WORKER, "codex-elsewhere"]);
+  expect(limited).not.toHaveProperty("reviews");
   expect(await overview(["w2"])).toBeNull();
 
   orchestration.pause(LEAD, "auto-turn-limit");

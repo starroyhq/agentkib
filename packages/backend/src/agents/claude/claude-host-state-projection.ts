@@ -1,27 +1,99 @@
-import { claudeModelOption, isClaudePermissionMode } from "@agentkib/runtime-protocol";
+import { supportsClaudeVersion } from "./claude-version";
+import {
+  CLAUDE_CREATION_PERMISSION_MODES,
+  claudeModelIdentity,
+  REMOTE_CAPABILITIES,
+  REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT,
+  REMOTE_ERROR_CODES,
+  claudeModelOption,
+  isClaudePermissionMode,
+} from "@agentkib/runtime-protocol";
 import { stableJson } from "../../sessions/control-admission";
+import { displayNativeHandoverModel } from "./claude-handover-model-state";
+import type { ClaudeRecord } from "./claude-managed-record";
 import type {
   ClaudeManagedRunnerProcess,
+  ClaudeObservedPermissionMode,
   ClaudeRunnerOptionsSnapshot,
 } from "./claude-managed-runner";
 import {
   canSteerClaudeQueueItem,
   validClaudeDeviceId,
   type ClaudeHostState,
+  type ClaudeHostStateStore,
   type ClaudeSettings,
 } from "./claude-host-state";
 
-export function projectClaudeQueue(state: ClaudeHostState): Record<string, unknown> {
+import { claudeEffortNeedsModel } from "./claude-runner-options";
+import { claudeScheduleNeedsUser, claudeScheduleView } from "./claude-schedule-recovery";
+
+/** The current or last observed permission, with the CLI default only as a hint. */
+export function projectClaudePermissionView(
+  id: string,
+  runner: ClaudeManagedRunnerProcess | undefined,
+  lastPermission: Map<string, ClaudeObservedPermissionMode>,
+  version: string | null,
+  host: ClaudeHostState,
+): { mode: ClaudeObservedPermissionMode | null; previous?: true; possiblyAuto?: true } | undefined {
+  try {
+    const mode = runner?.hasWorker ? runner.observedPermissionMode : null;
+    if (mode != null) {
+      lastPermission.set(id, mode);
+      return { mode };
+    }
+    const previous = lastPermission.get(id) ?? host.lastConfirmedOptions?.permissionMode;
+    if (previous != null) return { mode: previous, previous: true };
+    // Organization policy can change the CLI's default. This hint never reports a known mode.
+    return {
+      mode: null,
+      ...(host.settings.permissionMode === undefined &&
+        supportsClaudeVersion(version ?? "", "2.1.285") && { possiblyAuto: true as const }),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function projectClaudeManagedLiveSource(
+  record: Pick<ClaudeRecord, "nativeId" | "workspaceId" | "released"> | null | undefined,
+  bootId: string,
+  blockScope: unknown,
+) {
+  return {
+    sourceSessionId: record?.nativeId ?? null,
+    workspaceId: record?.workspaceId ?? null,
+    runtimeBootId: bootId,
+    executionMode: "claude-managed",
+    ...(record &&
+      !record.released &&
+      typeof blockScope === "function" && {
+        [REMOTE_CAPABILITIES.live.blockIdentityProjection]:
+          REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT.projection.value,
+      }),
+  };
+}
+
+export function projectClaudeQueue(
+  state: ClaudeHostState,
+  released = false,
+): Record<string, unknown> {
   const unconfirmedItemIds = state.work
     .filter((item) => item.kind === "queue" && item.outcomeUnconfirmed)
     .map((item) => item.id);
+  const schedule = claudeScheduleView(state, released);
+  const automationPaused =
+    !released &&
+    state.reason !== "released" &&
+    claudeScheduleNeedsUser(state) &&
+    state.work.some(
+      ({ kind, status }) => status === "pending" && (kind === "report" || kind === "continue"),
+    );
   return {
     available: true,
     ...(unconfirmedItemIds.length ? { unconfirmedItemIds } : {}),
-    revision: state.revision,
-    paused: state.paused,
-    requiresResume: state.paused,
-    reason: state.reason,
+    ...schedule,
+    reason: schedule.reason ?? (automationPaused ? "turn-failed" : null),
+    requiresResume: schedule.paused || automationPaused,
     data: state.work
       .filter(
         (item) =>
@@ -104,6 +176,28 @@ export function verifyClaudeCatalogSelection(
   return settings.model && option ? { ...settings, model: option.value } : settings;
 }
 
+function handoverEffortNeedsModel(host: ClaudeHostState) {
+  // Transcript and CLI observations omit selectors such as [1m], opusplan, and default.
+  // Even matching effective models cannot prove the selector for the next launch.
+  return claudeEffortNeedsModel(host.nativeHandoverModel !== undefined, host.settings.model);
+}
+
+export function readClaudeHostSettingsInput(value: Record<string, unknown>, host: ClaudeHostState) {
+  if (value.effort !== undefined && value.model === undefined && handoverEffortNeedsModel(host))
+    throw new Error(REMOTE_ERROR_CODES.nativeModelUnconfirmed);
+  return readClaudeSettingsInput(value, host.settings);
+}
+
+export function projectClaudeWritableEffort(
+  mutable: boolean,
+  models: ClaudeRunnerOptionsSnapshot["models"],
+  host: ClaudeHostState,
+) {
+  if (mutable && handoverEffortNeedsModel(host))
+    return { available: false, reason: REMOTE_ERROR_CODES.nativeModelUnconfirmed };
+  return { available: mutable && models.some((model) => model.supportedEffortLevels?.length) };
+}
+
 export function projectClaudeModelOptions(models: ClaudeRunnerOptionsSnapshot["models"]) {
   return models.map(({ value, displayName, resolvedModel, supportedEffortLevels }) => ({
     id: value,
@@ -113,21 +207,136 @@ export function projectClaudeModelOptions(models: ClaudeRunnerOptionsSnapshot["m
   }));
 }
 
+export function projectClaudeCatalogDefaults(
+  models: ClaudeRunnerOptionsSnapshot["models"],
+  settings?: ClaudeRunnerOptionsSnapshot["settings"],
+) {
+  const model = settings?.model ? claudeModelOption(models, settings.model) : undefined;
+  const effort = settings?.effort;
+  return {
+    model: model?.value ?? null,
+    effort: effort && model?.supportedEffortLevels?.includes(effort) ? effort : null,
+    permissionMode: null,
+  };
+}
+
+/** Native initialization can report a default before any resumed turn actually uses a model. */
+export function projectClaudeCurrentSettings(
+  host: ClaudeHostState,
+  observed?: ClaudeRunnerOptionsSnapshot["settings"],
+): ClaudeRunnerOptionsSnapshot["settings"] {
+  const current = observed ?? { model: null, effort: null, permissionMode: null };
+  const nativeModel = displayNativeHandoverModel(host);
+  if (nativeModel === undefined) return current;
+  const catalog = host.lastConfirmedOptions?.options.models ?? [];
+  const sameModel =
+    nativeModel &&
+    current.model &&
+    claudeModelIdentity(catalog, nativeModel) === claudeModelIdentity(catalog, current.model);
+  return { ...current, model: nativeModel, effort: sameModel ? current.effort : null };
+}
+
+export function rememberClaudeConfirmedOptions(
+  store: ClaudeHostStateStore,
+  id: string,
+  runner:
+    | Pick<ClaudeManagedRunnerProcess, "hasWorker" | "observedPermissionMode" | "optionsSnapshot">
+    | undefined,
+  selection?: ClaudeSettings,
+): void {
+  if (!runner?.hasWorker) return;
+  const native = runner.optionsSnapshot;
+  if (!native.settingsAcknowledged) return;
+  const host = store.read(id);
+  const { settingsAcknowledged: _acknowledged, ...options } = native;
+  let permissionMode: ClaudeObservedPermissionMode | null;
+  try {
+    permissionMode = runner.observedPermissionMode;
+  } catch {
+    // Permission is a display-only observation; a broken view cannot fail a turn.
+    permissionMode = host.lastConfirmedOptions?.permissionMode ?? null;
+  }
+  const confirmed = { options, selection: selection ?? host.settings, permissionMode };
+  // Repeated native frames must not turn a settings read into repeated host state changes.
+  if (stableJson(host.lastConfirmedOptions) === stableJson(confirmed)) return;
+  store.update(id, (state) => {
+    state.lastConfirmedOptions = structuredClone(confirmed);
+  });
+}
+
 export function projectManagedClaudeSettings(
   host: ClaudeHostState,
   status: unknown,
   runner: Pick<ClaudeManagedRunnerProcess, "hasWorker" | "optionsSnapshot"> | undefined,
-): Record<string, unknown> {
+) {
   const observed = runner?.optionsSnapshot;
   const options = observed?.settingsAcknowledged ? observed : host.lastConfirmedOptions?.options;
   const confirmed =
+    displayNativeHandoverModel(host) !== null &&
     status !== "outcome-unknown" &&
     (!runner?.hasWorker || observed?.settingsAcknowledged) &&
     options !== undefined &&
     stableJson(host.lastConfirmedOptions?.selection) === stableJson(host.settings);
   return {
-    current: options?.settings ?? { model: null, effort: null, permissionMode: null },
+    current: projectClaudeCurrentSettings(host, options?.settings),
     selected: host.settings,
     applicationStatus: confirmed ? "confirmed" : "pending",
+  };
+}
+
+export function captureClaudeSettings(
+  host: ClaudeHostState,
+  status: unknown,
+  record: ClaudeRecord | null,
+  runner: ClaudeManagedRunnerProcess | undefined,
+  blocked: boolean,
+) {
+  const options = runner?.optionsSnapshot;
+  return {
+    host,
+    record,
+    runner,
+    blocked,
+    hasWorker: runner?.hasWorker === true,
+    native: options?.settingsAcknowledged ? options : host.lastConfirmedOptions?.options,
+    settings: projectManagedClaudeSettings(host, status, runner),
+  };
+}
+
+export function projectClaudeSettingsMenu(
+  live: Record<string, unknown>,
+  snapshot: ReturnType<typeof captureClaudeSettings>,
+  models: ClaudeRunnerOptionsSnapshot["models"],
+  selected: ClaudeRunnerOptionsSnapshot["settings"],
+  defaults: ClaudeRunnerOptionsSnapshot["settings"] | undefined,
+  historicalModel: string | undefined,
+  writable: { mutable: boolean; auto: boolean; restoreDefaults: boolean },
+) {
+  return {
+    available: true,
+    executionMode: "claude-managed",
+    revision: live.revision,
+    tokenUsage: live.tokenUsage ?? null,
+    current: snapshot.settings.current,
+    selected,
+    ...(historicalModel ? { historicalSettings: { model: historicalModel } } : {}),
+    settings: selected,
+    defaults: projectClaudeCatalogDefaults(models, defaults),
+    applicationStatus: snapshot.settings.applicationStatus,
+    models: projectClaudeModelOptions(models),
+    permissionModes: [
+      ...CLAUDE_CREATION_PERMISSION_MODES.map((id) => ({ id, name: id })),
+      { id: "auto", name: "auto", available: writable.auto },
+    ],
+    writable: {
+      model: { available: writable.mutable && models.length > 0 },
+      effort: projectClaudeWritableEffort(writable.mutable, models, snapshot.host),
+      permissionMode: { available: writable.mutable },
+      restoreDefaults: { available: writable.restoreDefaults },
+    },
+    skills: [],
+    plugins: [],
+    apps: [],
+    contextReferences: { supportedTypes: ["file", "directory", "skill"] },
   };
 }

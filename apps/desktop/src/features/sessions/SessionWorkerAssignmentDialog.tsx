@@ -587,25 +587,8 @@ function WorkerAssignmentDialog({
     return null;
   };
 
-  const toolsBadge = leadEligibility
-    ? leadEligibility.toolsReady === true
-      ? {
-          attr: "ready",
-          label: management.toolsReady,
-          tone: "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-        }
-      : leadEligibility.toolsReady === false
-        ? {
-            attr: "not-ready",
-            label: management.toolsNotReady,
-            tone: "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300",
-          }
-        : {
-            attr: "unknown",
-            label: management.toolsUnknown,
-            tone: "border-border/70 bg-muted/60 text-muted-foreground",
-          }
-    : null;
+  // Ready or unconfirmed tools need nothing from the person (U68, U137): only a gap shows.
+  const toolsNotReady = leadEligibility?.toolsReady === false;
 
   return (
     <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
@@ -621,7 +604,7 @@ function WorkerAssignmentDialog({
           {(initialLoading || active) && session.orchestration?.role !== "lead" && (
             <DialogDescription>{copy.firstAssignment}</DialogDescription>
           )}
-          {(leadBlockingReason || toolsBadge) && (
+          {(leadBlockingReason || toolsNotReady) && (
             <div className="flex flex-wrap items-center gap-1.5 pt-1">
               {leadBlockingReason && (
                 <span
@@ -631,12 +614,12 @@ function WorkerAssignmentDialog({
                   {projectAgentReasonPhrase(locale, leadBlockingReason)}
                 </span>
               )}
-              {toolsBadge && (
+              {toolsNotReady && (
                 <span
-                  data-lead-tools-ready={toolsBadge.attr}
-                  className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium leading-4 ${toolsBadge.tone}`}
+                  data-lead-tools-ready="not-ready"
+                  className="inline-flex items-center rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium leading-4 text-amber-800 dark:text-amber-300"
                 >
-                  {toolsBadge.label}
+                  {management.toolsNotReady}
                 </span>
               )}
             </div>

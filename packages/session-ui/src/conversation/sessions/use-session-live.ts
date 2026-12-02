@@ -10,6 +10,7 @@ import {
 } from "@agentkib/web-client";
 import {
   createConversationStore,
+  conversationBlockSourceScope,
   mergeConversationItems,
   type SessionStreamEvent,
   publishSessionInvalidation,
@@ -23,6 +24,12 @@ import {
   type NativeCoverage,
   createHistoryPagination,
   recordLatestHistoryPage,
+  observeNativeHistorySource,
+  rememberNativeBlockScopes,
+  shouldRereadHistorySource,
+  removeSupersededHistoryRows,
+  retainHistoryForSource,
+  verifiedHistoryPrecedesOverlay,
 } from "@agentkib/conversation-state";
 import { checkLiveSession, retryBusyRead } from "../../session-read-retry";
 import type { useSessionHistoryRead } from "../../session-controller-history";
@@ -84,7 +91,7 @@ interface LiveSyncOptions {
   refreshWake: RefObject<number>;
   clear: () => void;
   accessRef: RefObject<Access | undefined>;
-  setLive: Setter<Live | undefined>;
+  setLive: (live: Live | undefined, display?: Live, observationOnly?: boolean) => void;
   setOnline: Setter<boolean>;
   setError: Setter<boolean>;
   hasDurablePending: (sessionId: string) => boolean;
@@ -95,6 +102,7 @@ interface LiveSyncOptions {
   setPage: Setter<ConversationEventPage | undefined>;
   setLiveContentVersion?: Setter<number>;
   setUsageEpoch?: Setter<string>;
+  setSettingsObservation?: Setter<number>;
 }
 export function useSessionLive({
   surface,
@@ -130,6 +138,7 @@ export function useSessionLive({
   liveDelivery,
   setLiveContentVersion,
   setUsageEpoch,
+  setSettingsObservation,
   settingsInFlight,
   readSettingsControls,
   isSettingsWriteActive,
@@ -227,12 +236,33 @@ export function useSessionLive({
           // Snapshot raw identities before registering this response. Rollback
           // can remove every displayed raw row without clearing the pager.
           const previousPersistedIds = new Set(pagination.persisted.keys());
+          const replacedSource = observeNativeHistorySource(nativeCoverage.current, page);
           const nextCursor = recordLatestHistoryPage(pagination, page, attempt.id);
+          const previousItems = store.getSnapshot().items;
+          const projected = store.reconcileNativeBlockScopes(
+            pagination.nativeBlockScopes,
+            pagination.blockSourceScope,
+            replacedSource,
+          );
+          store.rememberNativeBlocks(page.events);
+          const { items } = projected;
+          if (items !== previousItems) {
+            sourceItems = items;
+            nativeCoverage.current.items = items;
+          }
+          if (replacedSource && projected.live)
+            setLive({ ...projected.live, streamText: projected.streamText });
           completeHistoryRead(nativeCoverage.current, attempt);
           if (historyFailed && !nativeCoverage.current.historyRecoveryFailed) setError(false);
           setPage((old) => {
+            const previous = replacedSource
+              ? []
+              : retainHistoryForSource(
+                  removeSupersededHistoryRows(old?.events ?? [], page.events),
+                  pagination,
+                );
             const retained = removePersistedOverlays(
-              old?.events ?? [],
+              previous,
               page.events,
               nativeCoverage.current.preserveItemsOutsideCoverage,
             );
@@ -240,7 +270,7 @@ export function useSessionLive({
             // Surviving raw history keeps the existing latest-page ordering.
             const baseline = !retained.some((item) => previousPersistedIds.has(item.id));
             const ordered = mergeOrderedPersistedHistory(
-              old?.events ?? [],
+              previous,
               page.events,
               baseline ? "older" : "latest",
               nativeCoverage.current.preserveItemsOutsideCoverage,
@@ -572,21 +602,72 @@ export function useSessionLive({
           try {
             const event = JSON.parse(data) as SessionStreamEvent<Live>;
             if (event.sessionId !== id) return false;
-            const previous = store.getSnapshot();
-            const next = store.dispatch(event);
+            let previous = store.getSnapshot();
+            const pagination = nativeCoverage.current.historyPagination;
+            if (
+              pagination?.blockSourceScope &&
+              pagination.blockSourceScope !== previous.blockSourceScope &&
+              (previous.runtimeBootId === undefined ||
+                previous.runtimeBootId === event.runtimeBootId)
+            ) {
+              // Manual refresh and stale-cursor recovery can establish a new
+              // source while the stream remains open.
+              previous = store.reconcileNativeBlockScopes(
+                pagination.nativeBlockScopes,
+                pagination.blockSourceScope,
+              );
+              sourceItems = previous.items;
+              nativeCoverage.current.items = previous.items;
+            }
+            const next = store.dispatch(
+              event,
+              pagination?.nativeBlockScopes,
+              pagination?.blockSourceScope,
+            );
             if (next.resyncRequired) {
               resync();
               return false;
             }
             if (next === previous) return next.cursor ?? false;
-            const historyCacheEpoch =
+            const previousSource = pagination?.blockSourceScope ?? previous.blockSourceScope;
+            const runtimeChanged =
+              previous.runtimeBootId !== undefined && previous.runtimeBootId !== next.runtimeBootId;
+            // Opaque block scopes are issued by one runtime boot.
+            if (pagination && runtimeChanged) {
+              delete pagination.nativeBlockScopes;
+              delete pagination.blockSourceScope;
+              delete pagination.rawHistoryIds;
+              delete pagination.investigatedBlockSources;
+            }
+            const currentSource = next.blockSourceScope;
+            const advertisedSource =
+              event.type === "snapshot"
+                ? conversationBlockSourceScope(event.payload.blockSourceScope)
+                : undefined;
+            const foreignSource =
+              event.type === "snapshot" &&
+              !!currentSource &&
+              !!next.streamBlockSourceScope &&
+              currentSource !== next.streamBlockSourceScope;
+            const rereadSource =
+              foreignSource &&
+              shouldRereadHistorySource(
+                (nativeCoverage.current.historyPagination ??= createHistoryPagination()),
+                advertisedSource,
+                currentSource,
+              );
+            const advertisedHistoryEpoch =
               event.type === "snapshot" ? event.payload.historyCacheEpoch : undefined;
+            const historyCacheEpoch = advertisedHistoryEpoch && next.blockHistoryEpoch;
             const resetHistory =
-              historyCacheEpoch !== undefined &&
-              historyCacheEpoch !== nativeCoverage.current.historyCacheEpoch;
+              (runtimeChanged &&
+                !!previousSource &&
+                !!advertisedSource &&
+                previousSource !== advertisedSource) ||
+              (historyCacheEpoch !== undefined &&
+                historyCacheEpoch !== nativeCoverage.current.historyCacheEpoch);
             if (resetHistory) {
-              // Deletion records are bounded. A new cache epoch makes the old
-              // pages unsafe, including after missing the overflow notification.
+              // A new boot's explicit source or a cache epoch reset invalidates the old pages.
               nativeCoverage.current = {
                 items: [],
                 authoritativeTurnIds: [],
@@ -612,6 +693,7 @@ export function useSessionLive({
               progressPatch = undefined;
               controlReconciliationPending.current = false;
             } else if (event.type === "state") {
+              if (next.live) setSettingsObservation?.((observation) => observation + 1);
               const before = previous.live as (Live & Record<string, unknown>) | undefined;
               const revision = next.live?.revision;
               for (const [field, value] of Object.entries(event.payload)) {
@@ -628,12 +710,34 @@ export function useSessionLive({
                 controlGeneration++;
             }
             if (next.live) {
+              const accepted = liveValue.current;
+              const phaseOnly =
+                event.type === "state" &&
+                "reconciliation" in event.payload &&
+                Object.keys(event.payload).length === 1;
               if (event.type === "snapshot") {
                 setUsageEpoch?.(JSON.stringify([next.runtimeBootId, next.epoch]));
                 streamReady.current = true;
                 snapshotSeen = true;
               }
-              setLive({ ...next.live, streamText: next.streamText });
+              if (event.type === "snapshot" || (event.type === "state" && !phaseOnly)) {
+                setLive({ ...next.live, streamText: next.streamText });
+              } else if (
+                (phaseOnly || next.streamText !== previous.streamText) &&
+                accepted?.sessionId === id &&
+                accepted.runtimeBootId === next.live.runtimeBootId &&
+                accepted.executionMode === next.live.executionMode
+              ) {
+                // A detail read may be ahead of the stream. Keep its controls when a
+                // packet observes reconciliation or text without observing controls.
+                const projected = {
+                  ...accepted,
+                  ...(phaseOnly && { reconciliation: next.live.reconciliation }),
+                  streamText: next.streamText,
+                };
+                store.replaceLive(projected);
+                setLive(projected, undefined, true);
+              }
               setOnline(true);
               if (!nativeCoverage.current.historyRecoveryFailed) setError(false);
               setControlReady(
@@ -642,7 +746,7 @@ export function useSessionLive({
                   !refreshRequired.current,
               );
             }
-            if (next.items !== previous.items) {
+            if (next.items !== previous.items && !foreignSource) {
               if (event.type !== "snapshot" || next.cursor !== previous.cursor) itemGeneration++;
               if (historyRetry !== undefined) scheduleHistory();
               const replace = event.type === "snapshot" && event.payload.replaceItems === true;
@@ -651,11 +755,34 @@ export function useSessionLive({
               const removedTurns = new Set(
                 event.type === "snapshot" ? (event.payload.removedTurnIds ?? []) : [],
               );
-              // Match wire IDs here so the HTTP tool remains available for reconciliation.
-              const replacedIds = new Set(replace ? sourceItems.map(sessionStreamItemWireId) : []);
+              const replacedItems =
+                replace && !preserveOutsideCoverage
+                  ? new Map(sourceItems.map((item) => [sessionStreamItemWireId(item), item]))
+                  : undefined;
+              const replacedBySnapshot = (item: ConversationEvent) => {
+                if (!replacedItems) return false;
+                if (item.ephemeral) return true;
+                const overlay = replacedItems.get(item.id);
+                return (
+                  overlay !== undefined &&
+                  !verifiedHistoryPrecedesOverlay(
+                    item,
+                    overlay,
+                    nativeCoverage.current.historyPagination,
+                  )
+                );
+              };
               const removedIds =
                 event.type === "snapshot" ? (event.payload.removedItemIds ?? []) : [];
               const retiredPreviews = new Set(removedIds.map(nativeIdOfClaudeFollowerTool));
+              const withdrawn =
+                event.type === "item-upsert" &&
+                event.payload.ephemeral === true &&
+                event.payload.block_identity === null
+                  ? event.payload.id
+                  : event.type === "text-delta" && event.payload.block_identity === null
+                    ? event.payload.itemId
+                    : undefined;
               sourceItems = next.items;
               nativeCoverage.current = {
                 items: next.items,
@@ -663,6 +790,14 @@ export function useSessionLive({
                   event.type === "snapshot"
                     ? (event.payload.authoritativeTurnIds ?? [])
                     : nativeCoverage.current.authoritativeTurnIds,
+                authoritativeBlockScopes:
+                  event.type === "snapshot"
+                    ? rememberNativeBlockScopes(undefined, event.payload.items ?? [])
+                    : nativeCoverage.current.authoritativeBlockScopes,
+                snapshotBlockSourceScope:
+                  event.type === "snapshot"
+                    ? event.payload.blockSourceScope
+                    : nativeCoverage.current.snapshotBlockSourceScope,
                 removedTurnIds: [
                   ...new Set([...nativeCoverage.current.removedTurnIds, ...removedTurns]),
                 ],
@@ -678,18 +813,18 @@ export function useSessionLive({
                 historyReads: nativeCoverage.current.historyReads,
                 historyPagination: nativeCoverage.current.historyPagination,
               };
-              if (next.items.length || replace)
+              if (next.items.length || replace || withdrawn)
                 setPage((page) => ({
+                  ...page,
                   events: mergeNativeCoverage(
                     (page?.events ?? []).filter(
                       (item) =>
                         (!item.turn_id || !removedTurns.has(item.turn_id)) &&
+                        (!item.ephemeral || item.id !== withdrawn) &&
                         (!item.ephemeral ||
                           item.kind !== "tool-summary" ||
                           !retiredPreviews.has(item.id)) &&
-                        (!replace ||
-                          preserveOutsideCoverage ||
-                          (!item.ephemeral && !replacedIds.has(item.id))),
+                        !replacedBySnapshot(item),
                     ),
                     nativeCoverage.current,
                   ),
@@ -697,7 +832,14 @@ export function useSessionLive({
                   warnings: page?.warnings ?? [],
                 }));
             }
-            if (resetHistory) readHistory();
+            if (
+              resetHistory ||
+              rereadSource ||
+              (!foreignSource &&
+                advertisedHistoryEpoch &&
+                advertisedHistoryEpoch !== historyCacheEpoch)
+            )
+              readHistory();
             if (event.type === "invalidate") {
               publishSessionInvalidation(client, id, event.payload.domains);
               // History is fetched only when its authoritative index reports a
@@ -755,6 +897,7 @@ export function useSessionLive({
     setControlReady,
     setPage,
     setLiveContentVersion,
+    setSettingsObservation,
     selection,
     generation,
     streamEpoch,

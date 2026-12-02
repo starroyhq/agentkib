@@ -44,13 +44,16 @@ import {
 } from "@agentkib/conversation-state";
 import { RuntimeRequestError } from "../electron/main/runtime-host";
 import { projectAgentResponseError } from "../electron/main/web/project-agent-response-error";
+import { approveLegacyBrowser } from "../electron/main/web/legacy-pairing-fixture";
 import { AttachmentStore } from "../electron/main/web/attachments";
 import { WebAccessService, createWebControlState } from "../electron/main/web/service";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
+import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/claude/session-provider";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import * as claudeRunnerSpawn from "../../../packages/backend/src/agents/claude/claude-runner-spawn";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import { CatalogCheckoutWork } from "../../../packages/backend/src/catalog-checkout-work";
 import { Commands } from "../../../packages/backend/src/commands";
@@ -223,7 +226,7 @@ const append = row => {
   if (mode() !== 'no-history')
     fs.appendFileSync(transcript,JSON.stringify({sessionId:nativeId,cwd:process.cwd(),timestamp:new Date().toISOString(),...row})+'\n');
 };
-const emitCommentaryAndTools = async port => {
+const emitCommentaryAndTools = async (port, toolFirst) => {
   let parentUuid = first;
   const stream = event => send({type:'stream_event',session_id:nativeId,parent_tool_use_id:null,event});
   const assistant = (messageId, block, apiBlockIndex) => {
@@ -256,12 +259,17 @@ const emitCommentaryAndTools = async port => {
   const text = {type:'text',text:${JSON.stringify(conversationBlockReplay.native.text)}};
   stream({type:'content_block_start',index:1,content_block:{type:'text',text:''}});
   stream({type:'content_block_delta',index:1,delta:{type:'text_delta',text:text.text}});
-  assistant(messageId,text,1);
-  stream({type:'content_block_stop',index:1});
+  const confirmText = () => {
+    assistant(messageId,text,1);
+    stream({type:'content_block_stop',index:1});
+  };
+  if (!toolFirst) confirmText();
   const after = 'toolu_fixture_after_commentary';
   stream({type:'content_block_start',index:2,content_block:{...tool(after),input:{}}});
   assistant(messageId,tool(after),2);
   stream({type:'content_block_stop',index:2});
+  // The neighboring tool can confirm before the text's own singleton.
+  if (toolFirst) confirmText();
   stream({type:'message_stop'});
   result(after);
   fs.appendFileSync(transcript, JSON.stringify({
@@ -300,7 +308,7 @@ const finish = async () => {
     }
   }
   const uuid=crypto.randomUUID();
-  const commentaryParent = m.startsWith('commentary-tools:') ? await emitCommentaryAndTools(m.split(':')[1]) : undefined;
+  const commentaryParent = m.startsWith('commentary-tools:') ? await emitCommentaryAndTools(...m.split(':').slice(1)) : undefined;
   if (m === 'tool-details') {
     const call = {role:'assistant',content:[
       {type:'tool_use',id:'toolu_bash',name:'Bash',input:{command:'printf fixture-output'}},
@@ -352,6 +360,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       if (match) log({attachmentBytes:fs.readFileSync(new URL(match[1]),'utf8')});
     }
     append({type:'user',uuid:frame.uuid,...(mode().startsWith('commentary-tools:') && {entrypoint:'sdk-cli'}),message:{role:'user',content:frame.message.content}});
+    if(mode()==='hold-stream' && !frame.priority) {
+      for (let index=0;index<32;index++) send({type:'stream_event',event:{type:'content_block_delta',index:0,delta:{type:'text_delta',text:'delta '}}});
+      return;
+    }
     if(mode()==='hold' && !frame.priority) return;
     if(frame.priority === 'next') {
       steering=frame.uuid;
@@ -395,10 +407,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     let csrf: string;
     let bootId: string;
     let deviceId: string;
+    let fetchWorkspaceScope: () => Promise<Array<{ id: string; name: string; path: string }>>;
     let environment: NodeJS.ProcessEnv;
     let expectUnknownCleanup: boolean;
     let sessionNotifications: ((event: unknown) => void) | undefined;
     let scopeNotifications: ScopeStamp[];
+    let sendAdmissionGate: ((request: Record<string, unknown>) => Promise<void>) | undefined;
 
     async function rpc(method: string, params: unknown = {}): Promise<any> {
       const result = await backend.handleAsync({
@@ -475,7 +489,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         dataDir: join(directory, "host"),
         staticDir: directory,
         desktopOrigin: "app://bundle",
-        runtimeRequest: (params) => rpc("web.request", params),
+        runtimeRequest: async (params) => {
+          const request = params as Record<string, unknown>;
+          if (request.operation === "send") await sendAdmissionGate?.(request);
+          return rpc("web.request", params);
+        },
         sessionProviderRequest: (params) => rpc("web.request", params),
         claudeManagedRequest: (params) => rpc("claude.managed", params),
         managedRequest: (params) => rpc("codex.managed", params),
@@ -483,9 +501,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           sessionRequest: (params) => rpc(RUNTIME_METHODS.sessionRequest, params),
         }),
         receiptRequest: (params) => rpc("control.receipt", params),
-        workspaceRequest: async () => [
-          { id: "workspace", name: "Offline workspace", path: workspace },
-        ],
+        workspaceRequest: () => fetchWorkspaceScope(),
         verifiedClaudeManaged: true,
         enableClaudeScheduler: true,
         sharedControl: shared,
@@ -563,6 +579,44 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     async function idle(sessionId: string) {
       await expect.poll(async () => (await live(sessionId)).status).toBe("idle");
     }
+    async function awaitTurnResult(sessionId: string, dispatch: () => Promise<void>) {
+      const subscription = await rpc("sessions.subscribe", { sessionId });
+      const finished = Promise.withResolvers<void>();
+      sessionNotifications = (raw) => {
+        const event = raw as SessionStreamEvent;
+        if (
+          event.subscriptionId === subscription.subscriptionId &&
+          event.type === "state" &&
+          event.payload.status === "idle" &&
+          event.payload.lastOutcome === "succeeded"
+        )
+          finished.resolve();
+      };
+      try {
+        await dispatch();
+        await finished.promise;
+      } finally {
+        sessionNotifications = undefined;
+        await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });
+      }
+    }
+    function awaitScheduledResult(sessionId: string) {
+      return awaitTurnResult(sessionId, () => shared.claudeScheduler!.tick());
+    }
+    function nativeUserInputs() {
+      return frames()
+        .filter((frame) => frame.type === "user")
+        .map((frame) => frame.message.content);
+    }
+    async function createReportLead() {
+      const sessionId = await create();
+      await rpc("claude.managed", {
+        operation: "lead-designate",
+        sessionId,
+        deviceId: "desktop-local",
+      });
+      return sessionId;
+    }
     async function socket() {
       const ws = new WebSocket(`ws://127.0.0.1:${port}/api/web/v1/socket`, {
         headers: { Cookie: cookie, Origin: `http://127.0.0.1:${port}` },
@@ -612,6 +666,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       });
     }
     beforeEach(async () => {
+      sendAdmissionGate = undefined;
       expectUnknownCleanup = false;
       sessionNotifications = undefined;
       const commandRun = Commands.prototype.run;
@@ -692,6 +747,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       port = (listener.address() as { port: number }).port;
       await new Promise<void>((resolve) => listener.close(() => resolve()));
       scopeNotifications = [];
+      fetchWorkspaceScope = async () => [
+        { id: "workspace", name: "Offline workspace", path: workspace },
+      ];
       await startBackend();
       await startService();
       cookie = csrf = bootId = "";
@@ -722,6 +780,87 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         if (directory) rmSync(directory, { recursive: true, force: true });
       }
     });
+
+    it.each(["model observation", "runner retirement", "other send", "other settings"] as const)(
+      "rechecks Claude sends after host admission when %s advances live",
+      async (change) => {
+        let worker: ClaudeManagedRunnerProcess | undefined;
+        const run = ClaudeManagedRunnerProcess.prototype.send;
+        vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementation(function (
+          this: ClaudeManagedRunnerProcess,
+          ...args
+        ) {
+          worker = this;
+          return run.apply(this, args);
+        });
+        const sessionId = await create();
+        await awaitTurnResult(sessionId, async () => {
+          expect((await send(sessionId, "Warm runner")).status).toBe(200);
+        });
+        const admitted = Promise.withResolvers<Record<string, unknown>>();
+        const release = Promise.withResolvers<void>();
+        sendAdmissionGate = async (request) => {
+          admitted.resolve(request);
+          await release.promise;
+        };
+        const requestId = randomUUID();
+        const sending = send(sessionId, "Send after the host snapshot", { requestId });
+        try {
+          const request = await admitted.promise;
+          const states = new ClaudeHostStateStore(data, String(request.runtimeBootId));
+          const before = (await live(sessionId)).revision;
+          if (change === "other send") {
+            await awaitTurnResult(sessionId, async () => {
+              expect(
+                await rpc("claude.managed", {
+                  ...request,
+                  sendAdmission: undefined,
+                  deviceId: "other-device",
+                  expectedRevision: (await live(sessionId)).revision,
+                  requestId: randomUUID(),
+                  text: "Already sent from another device",
+                }),
+              ).toMatchObject({ accepted: true });
+            });
+          } else if (change === "other settings") {
+            states.update(sessionId, (state) => {
+              state.settings.effort = "high";
+            });
+          } else {
+            if (change === "runner retirement") {
+              expect(worker?.hasWorker).toBe(true);
+              expect(await worker?.retireIfInactive()).toBe(true);
+            }
+            states.update(sessionId, (state) => {
+              state.nativeHandoverModel = {
+                generation: 1,
+                evidence: { turnId: "observed", model: "fixture-model" },
+              };
+            });
+          }
+          const after = await live(sessionId);
+          expect(after.revision).not.toBe(before);
+          expect(after.status).toBe("idle");
+        } finally {
+          sendAdmissionGate = undefined;
+          release.resolve();
+        }
+        const result = await sending;
+        if (change === "other send" || change === "other settings") {
+          expect(result).toMatchObject({
+            status: 409,
+            body: { error: "stale_state", controlOutcome: "not-dispatched" },
+          });
+          expect(frames().some((row) => row.type === "user" && row.uuid === requestId)).toBe(false);
+        } else {
+          expect(result).toMatchObject({ status: 200, body: { accepted: true } });
+          await idle(sessionId);
+          expect(
+            frames().filter((row) => row.type === "user" && row.uuid === requestId),
+          ).toHaveLength(1);
+        }
+      },
+    );
 
     it("reads a child transcript through its authorized parent without listing auxiliary conversations", async () => {
       const sessionId = await create();
@@ -2037,21 +2176,143 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       await startBackend();
       service.runtimeUnavailable();
       bootId = (await http("/access")).body.bootId;
-      await shared.claudeScheduler!.tick();
       expect(frames().filter((row) => row.type === "user")).toHaveLength(0);
-      expect((await http(`/managed/queue?sessionId=${sessionId}`)).body.requiresResume).toBe(true);
-      const resume = await action(sessionId, "queue-resume");
-      expect(resume.status, JSON.stringify(resume.body)).toBe(200);
+      expect((await http(`/managed/queue?sessionId=${sessionId}`)).body).toMatchObject({
+        paused: false,
+        requiresResume: false,
+        data: [
+          { text: "second", status: "pending" },
+          { text: "first", status: "pending" },
+        ],
+      });
+      await awaitScheduledResult(sessionId);
+      expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
+      await awaitScheduledResult(sessionId);
       await shared.claudeScheduler!.tick();
-      await idle(sessionId);
-      await shared.claudeScheduler!.tick();
-      await idle(sessionId);
       expect(
         frames()
           .filter((row) => row.type === "user")
           .map((row) => row.message.content),
       ).toEqual(["second", "first"]);
     });
+
+    it("automatically delivers one Worker report when the lead is idle", async () => {
+      const sessionId = await createReportLead();
+      const state = await live(sessionId);
+      expect(state).toMatchObject({ status: "idle", sendEnabled: true });
+      const host = new ClaudeHostStateStore(data, state.runtimeBootId);
+      const reportId = randomUUID();
+      const reportText = "An idle lead receives a Worker report";
+      host.addReport(sessionId, "desktop-local", reportText, reportId);
+
+      await awaitScheduledResult(sessionId);
+      await shared.claudeScheduler!.tick();
+
+      expect(host.read(sessionId).work).toMatchObject([
+        { kind: "report", status: "succeeded", workerReportIds: [reportId] },
+      ]);
+      expect(nativeUserInputs()).toEqual([reportText]);
+    });
+
+    it("automatically delivers one Worker report after the active lead turn ends", async () => {
+      const sessionId = await createReportLead();
+      const reportId = randomUUID();
+      const reportText = "A Worker finished during the lead's turn";
+      const userText = "The person's current message";
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const gate = createServer((_, response) => {
+        entered.resolve();
+        void release.promise.then(() => response.writeHead(204, { Connection: "close" }).end());
+      });
+      const state = await live(sessionId);
+      const host = new ClaudeHostStateStore(data, state.runtimeBootId);
+      try {
+        await new Promise<void>((resolve) => gate.listen(0, "127.0.0.1", resolve));
+        writeFileSync(modeFile, `commentary-tools:${(gate.address() as { port: number }).port}`);
+        await awaitTurnResult(sessionId, async () => {
+          const sent = await send(sessionId, userText);
+          expect(sent.status, JSON.stringify(sent.body)).toBe(200);
+          await entered.promise;
+          expect(await live(sessionId)).toMatchObject({ status: "running" });
+          host.addReport(sessionId, "desktop-local", reportText, reportId);
+          await shared.claudeScheduler!.tick();
+          expect(host.read(sessionId).work).toMatchObject([
+            { kind: "report", status: "pending", workerReportIds: [reportId] },
+          ]);
+          expect(nativeUserInputs()).toEqual([userText]);
+          writeFileSync(modeFile, "ordinary");
+          release.resolve();
+        });
+      } finally {
+        release.resolve();
+        await new Promise<void>((resolve) => gate.close(() => resolve()));
+      }
+
+      await awaitScheduledResult(sessionId);
+      await shared.claudeScheduler!.tick();
+      expect(host.read(sessionId).work).toMatchObject([
+        { kind: "report", status: "succeeded", workerReportIds: [reportId] },
+      ]);
+      expect(nativeUserInputs()).toEqual([userText, reportText]);
+    });
+
+    it.each(["restart-confirmation-required", "host-stopped"])(
+      "automatically delivers one Worker report from a 0.37.2 %s queue",
+      async (reason) => {
+        const sessionId = await createReportLead();
+        const prior = await live(sessionId);
+        const reportId = randomUUID();
+        const reportText = "A Worker report waiting in the old host queue";
+        const queued = await action(sessionId, "queue-add", { text: "An old user message" });
+        expect(queued.status, JSON.stringify(queued.body)).toBe(200);
+        const host = new ClaudeHostStateStore(data, prior.runtimeBootId);
+        host.addReport(sessionId, "desktop-local", reportText, reportId);
+        const saved = host.read(sessionId);
+        await backend.close();
+
+        // Write the old schema with no migration markers and the prior runtime's boot ID.
+        const database = openManagedLedger(data)!;
+        try {
+          database.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?").run(
+            JSON.stringify({
+              version: 1,
+              bootId: prior.runtimeBootId,
+              revision: saved.revision,
+              title: saved.title,
+              settings: saved.settings,
+              paused: true,
+              reason,
+              goal: null,
+              work: saved.work.map((item) => ({
+                ...item,
+                createdAt: "2000-01-01T00:00:00.000Z",
+              })),
+              settledRequests: saved.settledRequests,
+            }),
+            sessionId,
+          );
+        } finally {
+          database.close();
+        }
+        await startBackend();
+        service.runtimeUnavailable();
+        bootId = (await http("/access")).body.bootId;
+        const restarted = await live(sessionId);
+        expect(restarted.runtimeBootId).not.toBe(prior.runtimeBootId);
+        expect(nativeUserInputs()).toEqual([]);
+
+        await awaitScheduledResult(sessionId);
+        await shared.claudeScheduler!.tick();
+
+        const current = new ClaudeHostStateStore(data, restarted.runtimeBootId);
+        expect(current.read(sessionId).work).toMatchObject([
+          { kind: "queue", status: "pending", requiresUpgradeResume: true },
+          { kind: "report", status: "succeeded", workerReportIds: [reportId] },
+        ]);
+        expect(nativeUserInputs()).toEqual([reportText]);
+      },
+    );
 
     it("automatically settles a cold prepared schedule through desktop and paired Web", async () => {
       const sessionId = await create();
@@ -2293,6 +2554,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     async function checkManagedCommentary(
       sessionId: string,
       openTurn: (id: string) => Promise<unknown>,
+      expectVerifiedPreview = false,
     ) {
       const finishTurn = Promise.withResolvers<void>();
       const gateServer = createServer((_, res) => {
@@ -2306,12 +2568,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       const toolsFinished = Promise.withResolvers<void>();
       const turnEnded = Promise.withResolvers<void>();
       let sawPreview = false;
+      let previewIdentity: unknown;
+      let previewAfterTool: ConversationItem | undefined;
       let subscriptionId: string | undefined;
       try {
         await new Promise<void>((resolve) => gateServer.listen(0, "127.0.0.1", resolve));
         writeFileSync(
           modeFile,
-          `commentary-tools:${(gateServer.address() as { port: number }).port}`,
+          `commentary-tools:${(gateServer.address() as { port: number }).port}${expectVerifiedPreview ? ":tool-first" : ""}`,
         );
         const subscription = await rpc("sessions.subscribe", { sessionId });
         subscriptionId = subscription.subscriptionId;
@@ -2320,9 +2584,22 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           const event = raw as SessionStreamEvent;
           if (event.subscriptionId !== subscriptionId) return;
           const snapshot = client.dispatch(event);
-          sawPreview ||= snapshot.items.some(
-            (item) => item.ephemeral === true && item.content === commentary,
-          );
+          if (
+            event.type === "text-delta" &&
+            event.payload.ephemeral === true &&
+            event.payload.text === commentary
+          ) {
+            // Old clients still receive the original preview. New clients do
+            // not insert it into history if its source was not yet verified.
+            sawPreview = true;
+            previewIdentity = event.payload.block_identity;
+          }
+          if (
+            event.type === "item-upsert" &&
+            event.payload.ephemeral === true &&
+            event.payload.content === commentary
+          )
+            previewAfterTool = snapshot.items.find((item) => item.id === event.payload.id);
           if (
             event.type === "item-upsert" &&
             event.payload.id === secondTool &&
@@ -2363,15 +2640,41 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         for (const event of reopened.events as SessionStreamEvent[]) reopenedClient.dispatch(event);
 
         expect(sawPreview).toBe(true);
+        expect(previewIdentity).not.toBeUndefined();
         expect(running.live).toMatchObject({
           status: "running",
           executionMode: "claude-managed",
           executionLocation: "agentkib",
+          blockIdentityProjection: true,
         });
         expect(
           nativeItems.map((item) => (item.kind === "agent-message" ? item.content : item.id)),
-        ).toEqual([firstTool, commentary, secondTool]);
-        expect(nativeItems[1]).toMatchObject({ content: commentary, message_phase: "commentary" });
+        ).toEqual(
+          expectVerifiedPreview
+            ? [firstTool, secondTool, commentary]
+            : [firstTool, commentary, secondTool],
+        );
+        const nativeText = nativeItems.find((item) => item.kind === "agent-message")!;
+        expect(nativeText).toMatchObject({
+          content: commentary,
+          message_phase: "commentary",
+          block_identity: {
+            kind: "text",
+            index: 1,
+            scope: expect.stringMatching(/^[A-Za-z0-9_-]{22}$/),
+            message: expect.stringMatching(/^[A-Za-z0-9_-]{22}$/),
+          },
+        });
+        expect(tail.body.block_source_scope).toBe(nativeText.block_identity?.scope);
+        expect(older.body.block_source_scope).toBe(nativeText.block_identity?.scope);
+        if (expectVerifiedPreview) {
+          expect(previewIdentity).toEqual(nativeText.block_identity);
+          expect(previewAfterTool).toMatchObject({
+            content: commentary,
+            ephemeral: true,
+            block_identity: previewIdentity,
+          });
+        }
         expect(nativeItems.every((item) => item.turn_id === turnId)).toBe(true);
         const commentaryIds = (items: ConversationItem[]) =>
           items.filter(({ content }) => content === commentary).map(({ id }) => id);
@@ -2381,8 +2684,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           reopened: commentaryIds(reopenedClient.getSnapshot().items),
         }).toEqual({
           running: nativeItems.map(({ id }) => id),
-          settled: [nativeItems[1]?.id],
-          reopened: [nativeItems[1]?.id],
+          settled: [nativeText.id],
+          reopened: [nativeText.id],
         });
         const completed = groupConversationEvents(reopenedClient.getSnapshot().items).find(
           (group) => group.turnId === turnId,
@@ -2452,19 +2755,23 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         };
         transcriptReads.active = reads;
         try {
-          await checkManagedCommentary(sessionId, async (requestId) => {
-            const state = await live(sessionId);
-            expect(state.sendEnabled).toBe(true);
-            expect(
-              await service.localRequest("/send", {
-                sessionId,
-                bootId,
-                expectedRevision: state.revision,
-                requestId,
-                text: "Read twice after terminal handover",
-              }),
-            ).toMatchObject({ status: 200, body: { accepted: true } });
-          });
+          await checkManagedCommentary(
+            sessionId,
+            async (requestId) => {
+              const state = await live(sessionId);
+              expect(state.sendEnabled).toBe(true);
+              expect(
+                await service.localRequest("/send", {
+                  sessionId,
+                  bootId,
+                  expectedRevision: state.revision,
+                  requestId,
+                  text: "Read twice after terminal handover",
+                }),
+              ).toMatchObject({ status: 200, body: { accepted: true } });
+            },
+            true,
+          );
         } finally {
           transcriptReads.active = undefined;
         }
@@ -2571,6 +2878,161 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       };
       return { local, post, snapshot, reconnect };
     }
+
+    async function exitedTerminalForSend(assigned = false, observeWhileConnected = false) {
+      const { nativeId, sessionId } = await terminalSession();
+      const { post, snapshot } = await connectTerminal(sessionId, nativeId);
+      if (assigned) {
+        const leadId = await createReportLead();
+        expect(
+          await rpc("claude.managed", {
+            sessionId: leadId,
+            operation: "lead-assign-workers",
+            deviceId: "agentkib-local-owner",
+            workers: [sessionId],
+          }),
+        ).toMatchObject({ lead: { workers: [expect.objectContaining({ sessionId })] } });
+      }
+      if (observeWhileConnected)
+        expect(
+          await rpc(RUNTIME_METHODS.sessionRequest, {
+            host: { request: { operation: "observe-worker", sessionId } },
+          }),
+        ).toBe(false);
+      await post("/v1/events", {
+        events: [
+          {
+            seq: 2,
+            event: {
+              type: "snapshot",
+              snapshot: {
+                ...snapshot,
+                revision: 1,
+                status: "disconnected",
+                terminalModelAtExit: true,
+                capabilities: { ...snapshot.capabilities, read: false },
+              },
+            },
+          },
+          { seq: 3, event: { type: "invalidated", revision: 1, reason: "native-session-ended" } },
+        ],
+      });
+      return sessionId;
+    }
+
+    async function sendOnceAfterTerminalExit(
+      sessionId: string,
+      state: { revision: number },
+      route: "desktop" | "send-only phone",
+    ) {
+      const requestId = randomUUID();
+      const text = "Send once after the terminal exits";
+      const desktop = route === "desktop";
+      const access = desktop ? await service.localRequest("/access") : await http("/access");
+      await awaitTurnResult(sessionId, async () => {
+        const input = {
+          sessionId,
+          requestId,
+          bootId: (access.body as { bootId: string }).bootId,
+          expectedRevision: state.revision,
+          text,
+        };
+        const result = desktop
+          ? await service.localRequest("/send", input)
+          : await http("/send", input);
+        expect(result).toMatchObject({ status: 200, body: { accepted: true } });
+      });
+      expect(frames().filter((frame) => frame.type === "user")).toEqual([
+        expect.objectContaining({
+          uuid: requestId,
+          message: expect.objectContaining({ content: text }),
+        }),
+      ]);
+      expect(await live(sessionId)).toMatchObject({ executionLocation: "agentkib" });
+    }
+
+    it
+      .skipIf(process.platform !== "darwin")
+      .each(["desktop", "send-only phone", "unopened Worker"] as const)(
+      "sends once after a terminal exit from %s without automatic adoption",
+      async (route) => {
+        const sessionId = await exitedTerminalForSend(route === "unopened Worker");
+        if (route === "send-only phone") {
+          const access = await http("/access", undefined, "");
+          cookie = access.cookies![0]!.split(";")[0]!;
+          csrf = access.body.csrfToken;
+          await approveLegacyBrowser(service, cookie, { send: true, manage: false });
+          expect((await http("/access")).body.device).toMatchObject({ send: true, manage: false });
+        }
+        const state = await live(sessionId);
+        expect(state).toMatchObject({ status: "idle", sendEnabled: true });
+        await sendOnceAfterTerminalExit(
+          sessionId,
+          state,
+          route === "send-only phone" ? route : "desktop",
+        );
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin")(
+      "keeps the composer enabled when a terminal exits after its Worker is opened",
+      async () => {
+        const sessionId = await exitedTerminalForSend(true, true);
+        const state = await live(sessionId);
+        expect(state).toMatchObject({ status: "idle", sendEnabled: true });
+        await sendOnceAfterTerminalExit(sessionId, state, "desktop");
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin")(
+      "reopens sending for the subscribed Worker when automatic adoption is refused",
+      async () => {
+        const sessionId = await exitedTerminalForSend(true);
+        const entered = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        const refuse = vi
+          .spyOn(ClaudeManagedReadOwner.prototype, "adoptTerminal")
+          .mockImplementationOnce(async () => {
+            entered.resolve();
+            await resume.promise;
+            throw new Error("session-managed-by-another-runtime");
+          });
+        const subscription = await rpc("sessions.subscribe", { sessionId });
+        const restored = Promise.withResolvers<SessionStreamEvent>();
+        sessionNotifications = (value) => {
+          const event = value as SessionStreamEvent;
+          if (
+            event.subscriptionId === subscription.subscriptionId &&
+            event.type === "state" &&
+            event.payload.sendEnabled === true
+          )
+            restored.resolve(event);
+        };
+        try {
+          const observing = rpc(RUNTIME_METHODS.sessionRequest, {
+            host: { request: { operation: "observe-worker", sessionId } },
+          });
+          try {
+            await entered.promise;
+            expect(await live(sessionId)).toMatchObject({ status: "starting", sendEnabled: false });
+          } finally {
+            resume.resolve();
+            expect(await observing).toBe(false);
+          }
+          const state = await live(sessionId);
+          expect(state).toMatchObject({ status: "idle", sendEnabled: true });
+          expect((await restored.promise).payload).toMatchObject({
+            status: "idle",
+            revision: state.revision,
+          });
+        } finally {
+          refuse.mockRestore();
+          sessionNotifications = undefined;
+          await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });
+        }
+        await sendOnceAfterTerminalExit(sessionId, await live(sessionId), "desktop");
+      },
+    );
 
     it.skipIf(process.platform !== "darwin")(
       "keeps a running terminal Claude's AgentKib title across reindex, restart and adoption",
@@ -3087,8 +3549,126 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(stop).toMatchObject({ requestId: expect.any(String), deviceId: localDeviceId });
       expect(
         await rpc("control.receipt", { requestId: stop.requestId, deviceId: localDeviceId }),
-      ).toMatchObject({ found: false });
+      ).toMatchObject({
+        found: true,
+        requestId: stop.requestId,
+        sessionId: worker,
+        status: "not-dispatched",
+        ack: { accepted: false, completed: false, controlOutcome: "not-dispatched" },
+      });
       expect(frames()).toEqual(before);
+    });
+
+    it.skipIf(process.platform !== "darwin")(
+      "worker_stop interrupts the observed turn after its revision advances",
+      async () => {
+        const { sessionId, nativeId } = await terminalSession();
+        const { local, post } = await connectTerminal(sessionId, nativeId);
+        const worker = await create();
+        await post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+        expect(
+          (await local("lead-assign-workers", { workers: [worker] })).lead.workers,
+        ).toHaveLength(1);
+        writeFileSync(modeFile, "hold-stream");
+        expect((await send(worker)).status).toBe(200);
+        const active = await live(worker);
+        expect(active).toMatchObject({ status: "running", stopEnabled: true });
+        const read = ClaudeSessionProvider.prototype.native;
+        const observed = vi
+          .spyOn(ClaudeSessionProvider.prototype, "native")
+          .mockImplementation(async function (this: ClaudeSessionProvider, fields) {
+            const result = await read.call(this, fields);
+            if (fields.operation === "live" && fields.sessionId === worker) {
+              return { ...(result as Record<string, unknown>), revision: active.revision - 1 };
+            }
+            return result;
+          });
+        const stop = () =>
+          post("/v1/lead-call", { name: "worker_stop", input: { worker: "worker-1" } });
+        expect(JSON.parse((await stop()).text)).toMatchObject({ accepted: true });
+        observed.mockRestore();
+        expect(await live(worker)).toMatchObject({ status: "idle", turnId: active.turnId });
+        expect(JSON.parse((await stop()).text)).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+        });
+        expect(frames().filter((frame) => frame.type === "user")).toHaveLength(1);
+      },
+    );
+
+    it("worker_send steers the observed turn after its revision advances", async () => {
+      const sessionId = await create();
+      const worker = await create();
+      const assigned = await rpc("claude.managed", {
+        operation: "lead-assign-workers",
+        sessionId,
+        deviceId: "agentkib-local-owner",
+        workers: [worker],
+      });
+      expect(assigned.lead.workers).toHaveLength(1);
+      writeFileSync(modeFile, "hold-stream");
+      expect((await send(sessionId)).status).toBe(200);
+      const args = frames().find((row) => row.args?.includes("--mcp-config"))!.args as string[];
+      const config = JSON.parse(readFileSync(args[args.indexOf("--mcp-config") + 1]!, "utf8"));
+      const headers = new Headers({
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      });
+      const post = (message: Record<string, unknown>) =>
+        fetch(config.mcpServers.agentkib_workers.url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ jsonrpc: "2.0", ...message }),
+        });
+      const initialized = await post({
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "offline-fixture", version: "1" },
+        },
+      });
+      const mcpSession = initialized.headers.get("mcp-session-id");
+      expect(mcpSession).toBeTruthy();
+      headers.set("mcp-session-id", mcpSession!);
+      await initialized.text();
+      await (await post({ method: "notifications/initialized" })).text();
+      expect((await send(worker)).status).toBe(200);
+      const active = await live(worker);
+      expect(active).toMatchObject({ status: "running", turnId: expect.any(String) });
+      const read = ClaudeSessionProvider.prototype.native;
+      const observed = vi
+        .spyOn(ClaudeSessionProvider.prototype, "native")
+        .mockImplementation(async function (this: ClaudeSessionProvider, fields) {
+          const result = await read.call(this, fields);
+          return fields.operation === "live" && fields.sessionId === worker
+            ? { ...(result as Record<string, unknown>), revision: active.revision - 1 }
+            : result;
+        });
+      try {
+        const response = await post({
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "worker_send",
+            arguments: { worker: "worker-1", mode: "steer", text: "Join this turn" },
+          },
+        });
+        expect(JSON.parse((await response.json()).result.content[0].text)).toMatchObject({
+          accepted: true,
+          controlOutcome: "accepted",
+        });
+      } finally {
+        observed.mockRestore();
+      }
+      const workerFrames = frames().filter(
+        (frame) => frame.type === "user" && frame.session_id === active.sourceSessionId,
+      );
+      expect(workerFrames).toMatchObject([
+        { uuid: active.turnId },
+        { priority: "next", message: { content: "Join this turn" } },
+      ]);
     });
 
     it("keeps goal completion pending until a bound MCP report and native success both exist", async () => {
@@ -3159,6 +3739,141 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           await shared.claudeScheduler!.tick();
           await idle(sessionId);
           expect(frames().filter((row) => row.type === "user")).toHaveLength(2);
+        }
+      },
+    );
+
+    it.each(["approve", "answer", "settings"])(
+      "keeps %s not dispatched when its native state changes inside the write queue",
+      async (operation) => {
+        const status =
+          operation === "settings"
+            ? "idle"
+            : operation === "approve"
+              ? "waiting-approval"
+              : "waiting-input";
+        writeFileSync(
+          modeFile,
+          operation === "settings" ? "ordinary" : operation === "approve" ? "approval" : "question",
+        );
+        const spawn = claudeRunnerSpawn.spawnClaudeRunner;
+        let child: ReturnType<typeof spawn> | undefined;
+        vi.spyOn(claudeRunnerSpawn, "spawnClaudeRunner").mockImplementation((...args) => {
+          child = spawn(...args);
+          return child;
+        });
+        const sendNative = ClaudeManagedRunnerProcess.prototype.send;
+        let runner: ClaudeManagedRunnerProcess | undefined;
+        vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementationOnce(function (
+          this: ClaudeManagedRunnerProcess,
+          ...args
+        ) {
+          runner = this;
+          return sendNative.apply(this, args);
+        });
+        const sessionId = await create();
+        const subscription = await rpc("sessions.subscribe", { sessionId });
+        const waiting = Promise.withResolvers<void>();
+        sessionNotifications = (event) => {
+          const frame = event as {
+            sessionId: string;
+            type: string;
+            payload: { status?: string; turnId?: string };
+          };
+          if (
+            frame.sessionId === sessionId &&
+            frame.type === "state" &&
+            frame.payload.status === status &&
+            frame.payload.turnId
+          )
+            waiting.resolve();
+        };
+        try {
+          expect((await send(sessionId)).status).toBe(200);
+          await waiting.promise;
+          const state = await live(sessionId);
+          const initialFrames = frames();
+          const worker = child!;
+          const ready = worker.ready;
+          const entered = Promise.withResolvers<void>();
+          const release = Promise.withResolvers<void>();
+          const gateWrite = () => {
+            Object.defineProperty(worker, "ready", {
+              configurable: true,
+              get() {
+                entered.resolve();
+                return release.promise;
+              },
+            });
+          };
+          if (operation === "settings") {
+            const configure = ClaudeManagedRunnerProcess.prototype.configure;
+            vi.spyOn(ClaudeManagedRunnerProcess.prototype, "configure").mockImplementationOnce(
+              function (this: ClaudeManagedRunnerProcess, ...args) {
+                gateWrite();
+                return configure.apply(this, args);
+              },
+            );
+          } else gateWrite();
+          const requestId = randomUUID();
+          const requestDevice = "desktop-local";
+          const pending = rpc("claude.managed", {
+            sessionId,
+            requestId,
+            operation,
+            deviceId: requestDevice,
+            runtimeBootId: state.runtimeBootId,
+            expectedRevision: state.revision,
+            experimentalEnabled: true,
+            ...(operation === "settings"
+              ? { model: "low-model" }
+              : {
+                  turnId: state.turnId,
+                  ...(operation === "approve"
+                    ? { approvalId: "approval-native", decision: "allow" }
+                    : {
+                        questionId: "question-native",
+                        answers: { "Choose fixture?": ["A"] },
+                      }),
+                }),
+          });
+          try {
+            await Promise.race([
+              entered.promise,
+              pending.then(() => {
+                throw new Error("Control completed before the write barrier");
+              }),
+            ]);
+            runner!.state.revision++;
+          } finally {
+            Object.defineProperty(worker, "ready", {
+              configurable: true,
+              writable: true,
+              value: ready,
+            });
+            release.resolve();
+          }
+          expect(await pending).toMatchObject({
+            accepted: false,
+            requestId,
+            controlOutcome: "not-dispatched",
+          });
+          expect(
+            await rpc("control.receipt", { requestId, deviceId: requestDevice }),
+          ).toMatchObject({
+            found: true,
+            status: "not-dispatched",
+            requestId,
+          });
+          expect(frames()).toEqual(initialFrames);
+          expect(await live(sessionId)).toMatchObject({
+            status,
+            approvals: state.approvals,
+            questions: state.questions,
+          });
+        } finally {
+          sessionNotifications = undefined;
+          await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });
         }
       },
     );
@@ -3438,26 +4153,537 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       ]);
     });
 
-    it("stops a running turn and pauses subsequent queued automation", async () => {
-      writeFileSync(modeFile, "hold");
-      const sessionId = await create();
-      expect((await send(sessionId)).status).toBe(200);
-      expect((await action(sessionId, "queue-add", { text: "wait for confirmation" })).status).toBe(
-        200,
-      );
-      const state = await live(sessionId);
-      const stopped = await http("/stop", {
-        bootId,
-        sessionId,
-        requestId: randomUUID(),
-        expectedRevision: state.revision,
-        turnId: state.turnId,
-      });
-      expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
-      await shared.claudeScheduler!.tick();
-      expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
-      expect((await http(`/managed/queue?sessionId=${sessionId}`)).body.paused).toBe(true);
-    });
+    it.each([false, true])(
+      "cancels the active turn and preserves the user queue and goal (explicit queue pause: %s)",
+      async (explicitPause) => {
+        writeFileSync(modeFile, "hold");
+        const sessionId = await create();
+        const objective = "Keep this goal available for the user";
+        const queuedText = "Keep this user message";
+        const reportText = "A Worker completed after the stop";
+        const reportId = randomUUID();
+        const goal = await action(sessionId, "goal-set", { objective });
+        expect(goal.status, JSON.stringify(goal.body)).toBe(200);
+        await shared.claudeScheduler!.tick();
+        expect(await live(sessionId)).toMatchObject({ status: "running" });
+        const queued = await action(sessionId, "queue-add", { text: queuedText });
+        expect(queued.status, JSON.stringify(queued.body)).toBe(200);
+        if (explicitPause) expect((await action(sessionId, "queue-pause")).status).toBe(200);
+
+        const state = await live(sessionId);
+        const stopped = await http("/stop", {
+          bootId,
+          sessionId,
+          requestId: randomUUID(),
+          expectedRevision: state.revision,
+          turnId: state.turnId,
+        });
+        expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
+        expect(await live(sessionId)).toMatchObject({ status: "idle", lastOutcome: "cancelled" });
+        expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
+
+        const host = new ClaudeHostStateStore(data, state.runtimeBootId);
+        host.addReport(sessionId, deviceId, reportText, reportId);
+        writeFileSync(modeFile, "ordinary");
+        if (explicitPause) await shared.claudeScheduler!.tick();
+        else await awaitScheduledResult(sessionId);
+        await shared.claudeScheduler!.tick();
+
+        const queue = (await http(`/managed/queue?sessionId=${sessionId}`)).body;
+        expect(queue).toMatchObject({
+          paused: true,
+          data: [{ text: queuedText, status: "pending" }],
+        });
+        expect((await http(`/managed/goals?sessionId=${sessionId}`)).body.goal).toMatchObject({
+          objective,
+          status: "paused",
+        });
+        expect(
+          host.read(sessionId).work.find((item) => item.workerReportIds?.includes(reportId)),
+        ).toMatchObject({ status: explicitPause ? "pending" : "succeeded" });
+        expect(
+          frames()
+            .filter((row) => row.type === "user")
+            .slice(1)
+            .map((row) => row.message.content),
+        ).toEqual(explicitPause ? [] : [reportText]);
+      },
+    );
+
+    it.each([
+      "user",
+      "empty-user-pause",
+      "worker-stop",
+      "system",
+      "usage-limit",
+      "expired-usage-limit",
+    ] as const)(
+      "admits queued Worker tasks according to the %s pause while allowing the person's queue edit",
+      async (pause) => {
+        const lead = await create();
+        const worker = await create();
+        const assignment = await rpc("claude.managed", {
+          operation: "lead-assign-workers",
+          sessionId: lead,
+          deviceId: "agentkib-local-owner",
+          workers: [worker],
+        });
+        expect(assignment.lead.workers).toMatchObject([{ sessionId: worker, name: "worker-1" }]);
+        expect((await action(lead, "queue-add", { text: "Start the Project Agent" })).status).toBe(
+          200,
+        );
+        await awaitScheduledResult(lead);
+        const args = frames().find((frame) => frame.args?.includes("--mcp-config"))!
+          .args as string[];
+        const config = JSON.parse(readFileSync(args[args.indexOf("--mcp-config") + 1]!, "utf8"));
+        const url = config.mcpServers.agentkib_workers.url as string;
+        const headers = {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        };
+        const call = (method: string, params?: object, id?: number) =>
+          fetch(url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ jsonrpc: "2.0", method, params, id }),
+          });
+        const initialized = await call(
+          "initialize",
+          {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "paused-worker-test", version: "1" },
+          },
+          1,
+        );
+        expect(initialized.ok).toBe(true);
+        const connection = initialized.headers.get("mcp-session-id");
+        expect(connection).toBeTruthy();
+        Object.assign(headers, { "mcp-session-id": connection });
+        await initialized.text();
+        await (await call("notifications/initialized")).text();
+
+        const userPaused = pause === "user";
+        const clearsEmptyPause = pause === "empty-user-pause";
+        const workerStopped = pause === "worker-stop";
+        const expired = pause === "expired-usage-limit";
+        if (userPaused || clearsEmptyPause || workerStopped) writeFileSync(modeFile, "hold");
+        const dispatchFirst = async () => {
+          const first = await send(worker, "The first Worker turn");
+          expect(first.status, JSON.stringify(first.body)).toBe(200);
+        };
+        if (userPaused || clearsEmptyPause || workerStopped) await dispatchFirst();
+        else await awaitTurnResult(worker, dispatchFirst);
+        const state = await live(worker);
+        expect(state.sourceSessionId).toEqual(expect.any(String));
+        const taskInputs = () =>
+          frames()
+            .filter((row) => row.type === "user" && row.session_id === state.sourceSessionId)
+            .map((row) => row.message.content);
+        const host = new ClaudeHostStateStore(data, state.runtimeBootId);
+        const resetsAt = Date.now() + (expired ? -1 : 60_000);
+        const workerSend = async (text: string, id: number) => {
+          const response = await call(
+            "tools/call",
+            { name: "worker_send", arguments: { worker: "worker-1", text } },
+            id,
+          );
+          expect(response.ok).toBe(true);
+          return JSON.parse((await response.json()).result.content[0].text);
+        };
+        if (clearsEmptyPause) {
+          expect((await action(worker, "queue-add", { text: "Cancel this item" })).status).toBe(
+            200,
+          );
+          expect((await action(worker, "queue-pause")).status).toBe(200);
+          const queue = (await http(`/managed/queue?sessionId=${worker}`)).body;
+          expect(queue).toMatchObject({ paused: true, data: [{ id: expect.any(String) }] });
+          expect(await workerSend("Blocked while paused", 11)).toMatchObject({
+            accepted: false,
+            reason: "worker-queue-paused",
+            controlOutcome: "not-dispatched",
+          });
+          expect(
+            await action(worker, "queue-delete", { queuedSubmissionId: queue.data[0].id }),
+          ).toMatchObject({ status: 200 });
+          expect((await http(`/managed/queue?sessionId=${worker}`)).body).toMatchObject({
+            paused: false,
+            data: [],
+          });
+          expect(await workerSend("Queue first task after deletion", 12)).toMatchObject({
+            accepted: true,
+            operation: "queue-add",
+            controlOutcome: "accepted",
+          });
+          expect(taskInputs()).toEqual(["The first Worker turn"]);
+          return;
+        }
+        if (userPaused) {
+          const queuedBeforeStop = await action(worker, "queue-add", {
+            text: "Keep the old queue",
+          });
+          expect(queuedBeforeStop.status).toBe(200);
+          const stopped = await http("/stop", {
+            bootId,
+            sessionId: worker,
+            requestId: randomUUID(),
+            expectedRevision: state.revision,
+            turnId: state.turnId,
+          });
+          expect(stopped.status, JSON.stringify(stopped.body)).toBe(200);
+          expect(await live(worker)).toMatchObject({
+            status: "idle",
+            lastOutcome: "cancelled",
+            schedule: { paused: true },
+          });
+          const readWhileIdle = await call(
+            "tools/call",
+            { name: "worker_read", arguments: { worker: "worker-1" } },
+            10,
+          );
+          expect(JSON.parse((await readWhileIdle.json()).result.content[0].text)).toMatchObject({
+            queue: { paused: true, reason: "user", requiresResume: true, canQueue: false },
+          });
+          expect(await workerSend("Keep the Worker busy", 11)).toMatchObject({
+            accepted: true,
+            operation: "send",
+            controlOutcome: "accepted",
+          });
+          expect(await live(worker)).toMatchObject({ status: "running" });
+        } else if (workerStopped) {
+          const stopped = await call(
+            "tools/call",
+            { name: "worker_stop", arguments: { worker: "worker-1" } },
+            11,
+          );
+          expect(JSON.parse((await stopped.json()).result.content[0].text)).toMatchObject({
+            accepted: true,
+          });
+          expect(await live(worker)).toMatchObject({ status: "idle", lastOutcome: "cancelled" });
+        } else if (pause === "system") {
+          host.pause(worker, "turn-failed");
+        } else {
+          host.update(worker, (snapshot) => {
+            snapshot.paused = true;
+            snapshot.reason = "usage-limit";
+            snapshot.usageLimit = {
+              agent: "claude-code",
+              resetsAt,
+              continueAt: expired ? null : resetsAt,
+              kind: "five-hour",
+              scope: null,
+              message: "Synthetic quota hold",
+              manual: expired ? "off" : null,
+              autoContinues: 0,
+              deviceId: "agentkib-local-owner",
+              bootId: state.runtimeBootId,
+            };
+          });
+        }
+        if (workerStopped || expired) {
+          writeFileSync(modeFile, "ordinary");
+          const task = "Dispatch once while the Worker is idle";
+          await awaitTurnResult(worker, async () => {
+            expect(await workerSend(task, 12)).toMatchObject({
+              accepted: true,
+              controlOutcome: "accepted",
+              operation: "send",
+            });
+          });
+          expect(
+            taskInputs().filter((input) => typeof input === "string" && input.includes(task)),
+          ).toHaveLength(1);
+          return;
+        }
+        expect(await live(worker)).toMatchObject({
+          status: userPaused ? "running" : "idle",
+          schedule: { paused: userPaused, workerQueueRequiresResume: userPaused },
+        });
+        const queuedTask = await call(
+          "tools/call",
+          { name: "worker_send", arguments: { worker: "worker-1", text: "Worker follow-up" } },
+          2,
+        );
+        expect(queuedTask.ok).toBe(true);
+        const { result } = await queuedTask.json();
+        const receipt = JSON.parse(result.content[0].text);
+        if (userPaused)
+          expect(receipt).toMatchObject({
+            accepted: false,
+            reason: "worker-queue-paused",
+            controlOutcome: "not-dispatched",
+          });
+        else
+          expect(receipt).toMatchObject({
+            accepted: true,
+            controlOutcome: "accepted",
+            operation: "queue-add",
+          });
+        const read = await call(
+          "tools/call",
+          { name: "worker_read", arguments: { worker: "worker-1" } },
+          3,
+        );
+        const summary = JSON.parse((await read.json()).result.content[0].text);
+        const queue = {
+          paused: true,
+          reason: pause,
+          requiresResume: userPaused,
+          canQueue: !userPaused,
+        };
+        expect(summary.queue).toEqual(queue);
+        const listed = await call("tools/call", { name: "worker_list", arguments: {} }, 4);
+        expect(JSON.parse((await listed.json()).result.content[0].text)).toMatchObject({
+          workers: [{ worker: "worker-1", queue }],
+        });
+        const accepted = await action(worker, "queue-add", { text: "Keep this queued draft" });
+        expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+        expect(await live(worker)).toMatchObject({ schedule: { paused: userPaused } });
+        expect((await http(`/managed/queue?sessionId=${worker}`)).body).toMatchObject({
+          paused: userPaused,
+          requiresResume: userPaused,
+          data: [
+            ...(userPaused
+              ? [{ text: "Keep the old queue", status: "pending" }]
+              : [{ text: expect.stringContaining("Worker follow-up"), status: "pending" }]),
+            { text: "Keep this queued draft", status: "pending" },
+          ],
+        });
+        const originalInputs = [
+          "The first Worker turn",
+          ...(userPaused ? [expect.stringContaining("Keep the Worker busy")] : []),
+        ];
+        expect(taskInputs()).toEqual(originalInputs);
+        if (userPaused) return;
+
+        if (pause === "usage-limit") {
+          await shared.claudeScheduler!.tick();
+          expect(taskInputs()).toEqual(originalInputs);
+          const clock = vi.spyOn(Date, "now").mockReturnValue(resetsAt);
+          try {
+            await shared.claudeScheduler!.tick();
+          } finally {
+            clock.mockRestore();
+          }
+        }
+        await awaitScheduledResult(worker);
+        await awaitScheduledResult(worker);
+        await shared.claudeScheduler!.tick();
+        expect(taskInputs()).toEqual([
+          ...originalInputs,
+          expect.stringContaining("Worker follow-up"),
+          "Keep this queued draft",
+        ]);
+      },
+    );
+
+    it.each([
+      "read-only device",
+      "revocation in flight",
+      "another workspace",
+      "invalid stop",
+      "receipt replay",
+    ])(
+      "does not pause delegation after a stop denied or replayed by the host: %s",
+      async (scenario) => {
+        writeFileSync(modeFile, "hold");
+        const sessionId = await createReportLead();
+        expect((await send(sessionId)).status).toBe(200);
+        const state = await live(sessionId);
+        expect(state).toMatchObject({ status: "running", stopEnabled: true });
+        const body = {
+          bootId,
+          sessionId,
+          expectedRevision: state.revision,
+          requestId: randomUUID(),
+          turnId: state.turnId,
+        };
+        const status = async () =>
+          (
+            await rpc("claude.managed", {
+              operation: "lead-status",
+              sessionId,
+              deviceId: "desktop-local",
+            })
+          ).lead;
+        if (scenario === "read-only device") {
+          await service.request({ operation: "set-access", id: deviceId, access: "read" });
+          expect(await http("/stop", body)).toMatchObject({ status: 403 });
+        } else if (scenario === "revocation in flight") {
+          const entered = Promise.withResolvers<void>();
+          const release = Promise.withResolvers<void>();
+          const currentScope = fetchWorkspaceScope;
+          fetchWorkspaceScope = async () => {
+            fetchWorkspaceScope = currentScope;
+            entered.resolve();
+            await release.promise;
+            return currentScope();
+          };
+          const denied = http("/stop", body);
+          await entered.promise;
+          try {
+            await service.request({ operation: "revoke", id: deviceId });
+          } finally {
+            release.resolve();
+          }
+          expect((await denied).status).toBeGreaterThanOrEqual(400);
+        } else if (scenario === "another workspace") {
+          fetchWorkspaceScope = async () => [
+            { id: "another-workspace", name: "Another", path: workspace },
+          ];
+          expect(await http("/stop", body)).toMatchObject({ status: 403 });
+        } else if (scenario === "invalid stop") {
+          // The HTTP body validation cannot stand in for the provider's native turn check.
+          expect((await http("/stop", { ...body, turnId: [] })).status).toBe(400);
+          expect(
+            await http("/stop", { ...body, requestId: randomUUID(), turnId: randomUUID() }),
+          ).toMatchObject({ status: 409, body: { controlOutcome: "not-dispatched" } });
+        } else {
+          expect(await http("/stop", body)).toMatchObject({
+            status: 200,
+            body: { accepted: true },
+          });
+          expect(await status()).toMatchObject({ paused: true, reason: "user-paused" });
+          await rpc("claude.managed", {
+            operation: "lead-resume",
+            sessionId,
+            deviceId: "desktop-local",
+          });
+          expect(await http("/stop", body)).toMatchObject({
+            status: 200,
+            body: { accepted: true },
+          });
+        }
+        expect(await status()).toMatchObject({ paused: false, reason: null });
+      },
+    );
+
+    it.each(["desktop", "paired HTTP"])(
+      "stops an advancing turn once via %s and pauses its queue",
+      async (channel) => {
+        writeFileSync(modeFile, "hold-stream");
+        const sessionId = await create();
+        const subscription = await rpc("sessions.subscribe", { sessionId });
+        const streamed = Promise.withResolvers<void>();
+        sessionNotifications = (event) => {
+          const frame = event as {
+            sessionId: string;
+            type: string;
+            payload: { streamText?: string };
+          };
+          if (
+            frame.sessionId === sessionId &&
+            frame.type === "state" &&
+            frame.payload.streamText === "delta ".repeat(32)
+          )
+            streamed.resolve();
+        };
+        const stop = ClaudeManagedRunnerProcess.prototype.stop;
+        let nativeStops = 0;
+        vi.spyOn(ClaudeManagedRunnerProcess.prototype, "stop").mockImplementation(
+          async function (this: ClaudeManagedRunnerProcess, turnId, revision, beforeDispatch) {
+            return stop.call(this, turnId, revision, () => {
+              beforeDispatch?.();
+              nativeStops++;
+            });
+          },
+        );
+        const request = (body: Record<string, unknown>) =>
+          channel === "desktop" ? service.localRequest("/stop", body) : http("/stop", body);
+        try {
+          const old = await live(sessionId);
+          expect((await send(sessionId)).status).toBe(200);
+          await streamed.promise;
+          expect(
+            (await action(sessionId, "queue-add", { text: "wait for confirmation" })).status,
+          ).toBe(200);
+          const state = await live(sessionId);
+          expect(state).toMatchObject({ status: "running", stopEnabled: true });
+          expect(state.revision).toBeGreaterThan(old.revision);
+          const body = { bootId, sessionId, expectedRevision: old.revision, turnId: state.turnId };
+          const stale = { ...body, requestId: randomUUID(), turnId: randomUUID() };
+          const refused = { status: 409, body: { controlOutcome: "not-dispatched" } };
+          expect(await request(stale)).toMatchObject(refused);
+          expect(await request(stale)).toMatchObject(refused);
+          expect(nativeStops).toBe(0);
+
+          const clicks = await Promise.all([
+            request({ ...body, requestId: randomUUID() }),
+            request({ ...body, requestId: randomUUID() }),
+          ]);
+          expect(clicks.filter(({ status }) => status === 200)).toHaveLength(1);
+          expect(clicks.find(({ status }) => status !== 200)).toMatchObject({
+            status: 409,
+            body: { controlOutcome: "not-dispatched" },
+          });
+          expect(nativeStops).toBe(1);
+          expect(await live(sessionId)).toMatchObject({ status: "idle", turnId: state.turnId });
+          await shared.claudeScheduler!.tick();
+          expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
+          expect((await http(`/managed/queue?sessionId=${sessionId}`)).body.paused).toBe(true);
+        } finally {
+          sessionNotifications = undefined;
+          await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });
+        }
+      },
+    );
+
+    it.each(["desktop", "paired HTTP"])(
+      "steers an advancing Claude turn exactly once via %s",
+      async (channel) => {
+        writeFileSync(modeFile, "hold-stream");
+        const sessionId = await create();
+        const before = await live(sessionId);
+        expect((await send(sessionId)).status).toBe(200);
+        const current = await live(sessionId);
+        expect(current).toMatchObject({ status: "running", turnId: expect.any(String) });
+        expect(current.revision).toBeGreaterThan(before.revision);
+        const request = (body: Record<string, unknown>) =>
+          channel === "desktop"
+            ? service.localRequest("/managed/action", body)
+            : http("/managed/action", body);
+        const resourcesRoute = `/managed/resources?sessionId=${sessionId}`;
+        const resources =
+          channel === "desktop"
+            ? await service.localRequest(resourcesRoute)
+            : await http(resourcesRoute);
+        expect(resources.status).toBe(200);
+        const file = (
+          resources.body as { resources: { id: string; name: string }[] }
+        ).resources.find((item: { name: string }) => item.name === "notes.txt");
+        expect(file).toBeDefined();
+        const body = {
+          operation: "steer",
+          agent: "claude-code",
+          sessionId,
+          bootId,
+          requestId: randomUUID(),
+          expectedRevision: before.revision,
+          turnId: current.turnId,
+          text: "Join the observed turn",
+          resourceIds: [file!.id],
+        };
+        const refused = { status: 409, body: { controlOutcome: "not-dispatched" } };
+        expect(await request({ ...body, turnId: randomUUID() })).toMatchObject(refused);
+        expect(await request({ ...body, expectedRevision: current.revision + 1000 })).toMatchObject(
+          refused,
+        );
+        const accepted = await request(body);
+        expect(accepted).toMatchObject({
+          status: 200,
+          body: { accepted: true, requestId: body.requestId },
+        });
+        expect(await request(body)).toMatchObject({
+          status: 200,
+          body: { accepted: true, requestId: body.requestId },
+        });
+        expect(
+          frames()
+            .filter((frame) => frame.type === "user")
+            .map((frame) => frame.uuid),
+        ).toEqual([current.turnId, body.requestId]);
+      },
+    );
 
     it("freezes attachments in a queue entry while another turn is running", async () => {
       writeFileSync(modeFile, "hold");
@@ -3873,16 +5099,15 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       csrf = access.body.csrfToken;
       bootId = access.body.bootId;
       expect(await store.pendingRequests(sessionId)).toHaveLength(1);
-      await shared.claudeScheduler!.tick();
       expect(frames().filter((row) => row.type === "user")).toHaveLength(0);
-      const resumed = await action(sessionId, "queue-resume");
-      expect(resumed.status, JSON.stringify(resumed.body)).toBe(200);
-      await shared.claudeScheduler!.tick();
-      await idle(sessionId);
+      await awaitScheduledResult(sessionId);
       await shared.claudeScheduler!.tick();
       expect((await http(`/requests/${requestId}`)).body.completionObserved).toBe(true);
       expect(await store.pendingRequests(sessionId)).toHaveLength(0);
-      expect(frames()).toContainEqual({ attachmentBytes: "persistent attachment" });
+      expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
+      expect(frames().filter((row) => row.attachmentBytes)).toEqual([
+        { attachmentBytes: "persistent attachment" },
+      ]);
     });
 
     it("stops queue consumption when the native terminal is lost after input dispatch", async () => {
@@ -3891,8 +5116,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expectUnknownCleanup = process.platform === "darwin";
       const sessionId = await create();
       writeFileSync(modeFile, "terminal-lost");
-      expect((await action(sessionId, "queue-add", { text: "uncertain" })).status).toBe(200);
-      expect((await action(sessionId, "queue-add", { text: "must wait" })).status).toBe(200);
+      const uncertain = await action(sessionId, "queue-add", { text: "uncertain" });
+      const waiting = await action(sessionId, "queue-add", { text: "must wait" });
+      expect(uncertain.status).toBe(200);
+      expect(waiting.status).toBe(200);
       const subscription = await rpc("sessions.subscribe", { sessionId });
       const { promise: outcomeUnknown, resolve } = Promise.withResolvers<void>();
       sessionNotifications = (event) => {
@@ -3907,14 +5134,25 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       try {
         await shared.claudeScheduler!.tick();
         await outcomeUnknown;
-        // The queue pauses independently of the input fence. Keep the fence only
-        // where the platform cannot yet establish that the process tree exited.
+        // Only platforms without process-exit proof retain the session write fence.
+        // The scheduler must still wait until the dispatched item is reconciled.
         expect((await live(sessionId)).status).toBe(
           expectUnknownCleanup ? "outcome-unknown" : "idle",
         );
         await shared.claudeScheduler!.tick();
-        expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
-        expect((await http(`/managed/queue?sessionId=${sessionId}`)).body.paused).toBe(true);
+        expect(
+          frames()
+            .filter((row) => row.type === "user")
+            .map((row) => row.message.content),
+        ).toEqual(["uncertain"]);
+        expect((await http(`/managed/queue?sessionId=${sessionId}`)).body).toMatchObject({
+          paused: true,
+          requiresResume: true,
+          data: [
+            { id: uncertain.body.queuedSubmission.id, status: "unknown" },
+            { id: waiting.body.queuedSubmission.id, status: "pending" },
+          ],
+        });
       } finally {
         sessionNotifications = undefined;
         await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });

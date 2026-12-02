@@ -73,7 +73,9 @@ function createHost({
   staleSettingsAfterMutation = false,
   unmanaged = false,
   follower = false,
+  legacySettingsReceipt = false,
   events = history,
+  holdSettings = undefined as Promise<"accepted" | "not-dispatched"> | undefined,
 } = {}) {
   const settings: SessionSettings = {
     sessionId: "session",
@@ -200,6 +202,19 @@ function createHost({
         state.features.send = available;
         state.features.adopt = unavailable;
       }
+      if (
+        body.operation === "settings" &&
+        holdSettings &&
+        (await holdSettings) === "not-dispatched"
+      )
+        return Response.json(
+          {
+            error: "request_failed",
+            reason: "unsupported-model",
+            controlOutcome: "not-dispatched",
+          },
+          { status: 409 },
+        );
       if (body.operation === "settings" && !staleSettingsAfterMutation) {
         const selected = { ...state.settings.selected };
         if (body.effort === null) delete selected.effort;
@@ -216,7 +231,7 @@ function createHost({
               : {}),
           },
         };
-        state.live.revision = state.settings.revision;
+        state.live.revision = Math.max(state.live.revision, state.settings.revision);
       }
       if (body.operation === "queue-resume") {
         state.queue.paused = false;
@@ -224,7 +239,21 @@ function createHost({
       }
       if (body.operation === "goal-resume") state.goal.goal.status = "active";
       if (body.operation === "queue-update") state.queue.data[0]!.text = String(body.text);
-      return Response.json({ accepted: true, sessionId: "session", requestId: body.requestId });
+      return Response.json({
+        accepted: true,
+        sessionId: "session",
+        requestId: body.requestId,
+        ...(body.operation === "settings" &&
+          holdSettings &&
+          !legacySettingsReceipt && {
+            appliesTo: "next-turn",
+            revision: state.settings.revision,
+            settings: {
+              model: state.settings.selected?.modelId,
+              effort: state.settings.selected?.effort,
+            },
+          }),
+      });
     }
     if (path === "access") return Response.json(access);
     if (path === "catalog")
@@ -1092,7 +1121,7 @@ describe("Claude Remote parity", () => {
       expect(host.state.mutations[0]).toMatchObject({
         operation: "settings",
         model: "second-model",
-        effort: defaultEffort ?? null,
+        effort: "low",
       });
       expect(host.state.mutations[0]).not.toHaveProperty("permissionMode");
     },
@@ -1178,7 +1207,7 @@ describe("Claude Remote parity", () => {
     expect(host.state.mutations[0]).not.toHaveProperty("permissionMode");
   });
 
-  it("surfaces an actual unknown native result without retrying the model change", async () => {
+  it("keeps an unknown native setting result quiet without retrying the model change", async () => {
     const host = createHost();
     host.state.settings.options.models[1]!.efforts = ["medium", "high"];
     await openSession();
@@ -1187,9 +1216,8 @@ describe("Claude Remote parity", () => {
     host.state.settings = { ...host.state.settings, applicationStatus: "unknown" };
     await reportNativeSettings(host.state);
     const picker = within(await screen.findByRole("dialog"));
-    const message = composerLayoutCopy["zh-CN"].settingsUnknown;
-    expect(await screen.findByText(message)).toBeVisible();
-    expect(picker.queryByText(message)).not.toBeInTheDocument();
+    expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
+    expect(picker.queryByText("结果未确认")).not.toBeInTheDocument();
     expect(host.state.mutations).toHaveLength(1);
   });
 
@@ -1255,6 +1283,137 @@ describe("Claude Remote parity", () => {
     expect(host.state.mutations[0]).not.toHaveProperty("model");
   });
 
+  it.each(["accepted", "not-dispatched"] as const)(
+    "keeps the draft editable and sends only after a revisioned settings receipt (%s)",
+    async (outcome) => {
+      let reply!: (value: typeof outcome) => void;
+      const host = createHost({
+        holdSettings: new Promise((resolve) => {
+          reply = resolve;
+        }),
+      });
+      await openSession();
+      const input = screen.getByRole("textbox", { name: "发送消息" });
+      fireEvent.change(input, { target: { value: "Use the selected model" } });
+      await chooseModel("Second Claude");
+      const panel = within(screen.getByRole("dialog"));
+      await chooseHighEffort(panel);
+      // The send click flushes the staged settings without waiting for the debounce.
+      fireEvent.keyDown(panel.getByRole("slider"), { key: "Escape" });
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "发送" })));
+      await waitFor(() => expect(host.state.mutations).toHaveLength(1));
+      expect(host.state.mutations[0]).toMatchObject({
+        operation: "settings",
+        model: "second-model",
+        effort: "high",
+        expectedRevision: 1,
+      });
+      const reads = host.fetcher.mock.calls.filter(([url]) =>
+        String(url).includes("/managed/settings?"),
+      ).length;
+      expect(input).toBeEnabled();
+      expect(screen.getByRole("button", { name: "发送" })).toHaveAttribute("aria-busy", "true");
+      await act(async () => reply(outcome));
+      if (outcome === "accepted") {
+        await waitFor(() => expect(host.state.mutations).toHaveLength(2));
+        expect(host.state.mutations[1]).toMatchObject({
+          text: "Use the selected model",
+          expectedRevision: 2,
+        });
+        expect(
+          host.fetcher.mock.calls.filter(([url]) => String(url).includes("/managed/settings?")),
+        ).toHaveLength(reads);
+      } else {
+        await waitFor(() => expect(host.state.mutations).toHaveLength(2));
+        expect(host.state.mutations[1]).toMatchObject({
+          operation: "settings",
+          model: "second-model",
+          effort: "high",
+        });
+        expect(host.state.mutations[1]?.requestId).not.toBe(host.state.mutations[0]?.requestId);
+        expect(input).toHaveValue("Use the selected model");
+        expect(screen.getByRole("alert")).toHaveTextContent("模型不可用");
+        expect(screen.getByRole("button", { name: /^选择推理强度: Host Claude/ })).toBeEnabled();
+      }
+    },
+  );
+
+  it("gets the host's current revision just before sending without a settings edit", async () => {
+    const host = createHost();
+    await openSession();
+    const input = screen.getByRole("textbox", { name: "发送消息" });
+    fireEvent.change(input, { target: { value: "Follow the completed reply" } });
+    // The host finished reading the preceding reply before its live frame reaches this view.
+    host.state.live = { ...host.state.live, revision: 3 };
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "发送" })));
+    await waitFor(() => expect(host.state.mutations).toHaveLength(1));
+    expect(host.state.mutations[0]).toMatchObject({
+      path: "send",
+      text: "Follow the completed reply",
+      expectedRevision: 3,
+    });
+  });
+
+  it.each(["same", "legacy", "owner", "turn", "settings", "cannot-send"] as const)(
+    "uses the newest compatible live after waiting for settings (%s)",
+    async (change) => {
+      let resolveSettings!: (value: "accepted") => void;
+      const held = new Promise<"accepted">((resolve) => {
+        resolveSettings = resolve;
+      });
+      const host = createHost({
+        holdSettings: held,
+        legacySettingsReceipt: change === "legacy",
+      });
+      await openSession();
+      const input = screen.getByRole("textbox", { name: "发送消息" });
+      fireEvent.change(input, { target: { value: "With these settings" } });
+      await chooseModel("Second Claude");
+      const panel = within(screen.getByRole("dialog"));
+      await chooseHighEffort(panel);
+      fireEvent.keyDown(panel.getByRole("slider"), { key: "Escape" });
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "发送" })));
+      await waitFor(() => expect(host.state.mutations).toHaveLength(1));
+
+      host.state.live = {
+        ...host.state.live,
+        revision: 3,
+        ...(change === "owner" && { connectionGeneration: "different-owner" }),
+        ...(change === "turn" && { turnId: "another-turn" }),
+        ...(change === "cannot-send" && { sendEnabled: false }),
+        ...(change === "settings" && {
+          settings: {
+            ...host.state.settings,
+            revision: 3,
+            selected: { modelId: "different-model", effort: "low" },
+          },
+        }),
+      };
+      if (change === "same") {
+        await act(async () =>
+          [...ClaudeConnection.instances]
+            .reverse()
+            .find((item) => !item.closed)
+            ?.snapshot(host.state.live),
+        );
+      }
+      await act(async () => resolveSettings("accepted"));
+
+      if (change === "same" || change === "legacy") {
+        await waitFor(() => expect(host.state.mutations).toHaveLength(2));
+        expect(host.state.mutations[1]).toMatchObject({
+          path: "send",
+          expectedRevision: 3,
+          text: "With these settings",
+        });
+      } else {
+        expect(await screen.findByText("未发送")).toBeVisible();
+        expect(input).toHaveValue("With these settings");
+        expect(host.state.mutations).toHaveLength(1);
+      }
+    },
+  );
+
   it("clears submitted fields before the next settings edit", async () => {
     const host = createHost();
     await openSession();
@@ -1290,22 +1449,21 @@ describe("Claude Remote parity", () => {
     const picker = within(await screen.findByRole("dialog"));
     expect(picker.queryByRole("button", { name: "Fast 模式" })).not.toBeInTheDocument();
     await chooseHighEffort(picker);
-    await waitFor(() => expect(host.state.mutations).toHaveLength(2));
+    await waitFor(() => expect(host.state.mutations).toHaveLength(1));
     fireEvent.keyDown(picker.getByRole("slider"), { key: "Escape" });
     await choosePermission("自动接受编辑");
-    await waitFor(() => expect(host.state.mutations).toHaveLength(3));
-    const [model, effort, permission] = host.state.mutations;
+    await waitFor(() => expect(host.state.mutations).toHaveLength(2));
+    const [model, permission] = host.state.mutations;
     expect(model).toMatchObject({
       path: "managed/action",
       operation: "settings",
       agent: "claude-code",
       model: "second-model",
+      effort: "high",
       expectedRevision: 1,
     });
-    expect(effort).toMatchObject({ effort: "high", expectedRevision: 2 });
-    expect(permission).toMatchObject({ permissionMode: "acceptEdits", expectedRevision: 3 });
+    expect(permission).toMatchObject({ permissionMode: "acceptEdits", expectedRevision: 2 });
     expect(model).not.toHaveProperty("permissionMode");
-    expect(effort).not.toHaveProperty("model");
     expect(permission).not.toHaveProperty("model");
     expect(permission).not.toHaveProperty("effort");
     expect(host.state.settings.current.modelId).toBe("host-model");

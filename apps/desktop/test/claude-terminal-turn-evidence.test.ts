@@ -13,15 +13,19 @@ import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { ClaudeTerminalDisplay } from "../../../packages/backend/src/agents/claude/claude-terminal-display";
 import * as transcriptProof from "../../../packages/backend/src/agents/claude/claude-transcript-proof";
+import * as sessionLog from "../../../packages/backend/src/session-log-reader";
 import type { ClaudeBridgeSnapshot } from "@agentkib/runtime-protocol";
 import {
   MAX_CLAUDE_TAIL_BYTES,
+  readClaudeManagedCompletion,
+  readClaudeManagedCompletionModel,
   readClaudeTerminalMainModel,
   readClaudeTerminalTurnEvidence,
 } from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
 
 const roots: string[] = [];
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
@@ -143,7 +147,10 @@ it("rechecks the main-thread model after equal-length writes within one filesyst
   // Model a filesystem reporting the same timestamps for successive writes to this inode.
   vi.spyOn(transcriptProof, "sameClaudeTranscript").mockImplementation(
     (left, right) =>
-      right.isFile() && left.dev === right.dev && left.ino === right.ino && left.size === right.size,
+      right.isFile() &&
+      left.dev === right.dev &&
+      left.ino === right.ino &&
+      left.size === right.size,
   );
   const { transcript, sessionId, prompt, answer, write } = fixture();
   const main = prompt();
@@ -208,7 +215,37 @@ it("reads the proved model in the main segment after a native compaction", async
   expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBe("claude-fable-5-2");
 });
 
-it("withholds the model when the earlier main chain is outside the read window", async () => {
+it.each(["chain root", "latest prompt"] as const)(
+  "proves the terminal model in a 10 MB transcript with the %s outside the tail",
+  async (outside) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const { transcript, sessionId, prompt, answer, end, write } = fixture();
+    const root = prompt();
+    const older = answer(root.uuid, { model: "claude-haiku-5-5" });
+    const latest = prompt(older.uuid);
+    const reply = answer(latest.uuid, { model: "claude-fable-5-2" });
+    const padding = Array.from({ length: 153 }, () => ({
+      sessionId,
+      type: "api-request-blob",
+      data: "x".repeat(64 * 1024),
+    }));
+    write(
+      root,
+      older,
+      ...(outside === "chain root" ? padding : []),
+      latest,
+      ...(outside === "latest prompt" ? padding : []),
+      reply,
+      end(reply.uuid),
+      { ...answer(latest.uuid, { model: "claude-haiku-5-5" }), isSidechain: true },
+    );
+    expect(statSync(transcript).size).toBeGreaterThan(10_000_000);
+    expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBe("claude-fable-5-2");
+  },
+);
+
+it("withholds the model when the earlier main chain is outside the bounded backread", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
   const { transcript, sessionId, prompt, answer, end, write } = fixture();
   const user = prompt();
   const reply = answer(user.uuid, { model: "claude-haiku-5-5" });
@@ -217,12 +254,257 @@ it("withholds the model when the earlier main chain is outside the read window",
   write(
     user,
     reply,
-    { type: "api-request-blob", data: "a".repeat(MAX_CLAUDE_TAIL_BYTES) },
+    ...Array.from({ length: 256 }, () => ({
+      type: "api-request-blob",
+      data: "a".repeat(64 * 1024),
+    })),
     marker,
     next,
     answer(next.uuid, { model: "claude-fable-5-2" }),
   );
+  const open = sessionLog.openSessionLog;
+  let totalBytes = 0;
+  let largestBlock = 0;
+  vi.spyOn(sessionLog, "openSessionLog").mockImplementation(async (path) => {
+    const log = await open(path);
+    return {
+      ...log,
+      readCurrent: async (...args) => {
+        largestBlock = Math.max(largestBlock, args[2]);
+        const result = await log.readCurrent(...args);
+        totalBytes += result.bytesRead;
+        return result;
+      },
+    };
+  });
   expect(await readClaudeTerminalMainModel(transcript, sessionId)).toBeUndefined();
+  expect(totalBytes).toBe(16 * 1024 * 1024);
+  expect(totalBytes).toBeLessThan(statSync(transcript).size);
+  expect(largestBlock).toBe(64 * 1024);
+});
+
+it.each([
+  ["terminal", 16_462_893],
+  ["managed", 3 * 1024 * 1024],
+] as const)(
+  "abandons a valid oversized %s model record before assembling it",
+  async (mode, size) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const { transcript, sessionId, prompt, answer, end, write } = fixture();
+    const user = { ...prompt(), entrypoint: "sdk-cli" };
+    const reply = {
+      ...answer(user.uuid, {
+        model: "claude-fable-5-2",
+        content: [{ type: "text", text: "x".repeat(size) }],
+      }),
+      entrypoint: "sdk-cli",
+    };
+    write(user, reply, end(reply.uuid));
+    if (mode === "managed") {
+      // The byte budget is specific to model evidence. The same record still proves completion.
+      await expect(readClaudeManagedCompletion(transcript, sessionId, user.uuid)).resolves.toEqual(
+        expect.objectContaining({ size: BigInt(statSync(transcript).size) }),
+      );
+    }
+    const open = sessionLog.openSessionLog;
+    let bytesRead = 0;
+    vi.spyOn(sessionLog, "openSessionLog").mockImplementation(async (path) => {
+      const log = await open(path);
+      return {
+        ...log,
+        readCurrent: async (...args) => {
+          const result = await log.readCurrent(...args);
+          bytesRead += result.bytesRead;
+          return result;
+        },
+      };
+    });
+    const model =
+      mode === "terminal"
+        ? readClaudeTerminalMainModel(transcript, sessionId)
+        : readClaudeManagedCompletionModel(transcript, sessionId, user.uuid);
+    await expect(model).resolves.toBeUndefined();
+    expect(bytesRead).toBeLessThanOrEqual((512 + 2 * 64) * 1024);
+  },
+);
+
+it("does not inherit a previous model past a valid oversized newer prompt", async () => {
+  const { transcript, sessionId, prompt, answer, end, write } = fixture();
+  const user = { ...prompt(), entrypoint: "sdk-cli" };
+  const reply = { ...answer(user.uuid, { model: "claude-fable-5-2" }), entrypoint: "sdk-cli" };
+  const later = {
+    ...prompt(reply.uuid),
+    entrypoint: "sdk-cli",
+    message: { role: "user", content: [{ type: "text", text: "x".repeat(640 * 1024) }] },
+  };
+  write(user, reply, end(reply.uuid));
+  await expect(readClaudeTerminalMainModel(transcript, sessionId)).resolves.toBe(
+    "claude-fable-5-2",
+  );
+  await expect(readClaudeManagedCompletionModel(transcript, sessionId, user.uuid)).resolves.toEqual(
+    expect.objectContaining({ model: "claude-fable-5-2" }),
+  );
+  write(user, reply, end(reply.uuid), later);
+  await expect(readClaudeTerminalMainModel(transcript, sessionId)).resolves.toBeUndefined();
+  await expect(
+    readClaudeManagedCompletionModel(transcript, sessionId, user.uuid),
+  ).resolves.toBeUndefined();
+});
+
+it.each(["terminal", "managed"] as const)(
+  "returns unknown on a stalled %s model read without starting another block after the deadline",
+  async (mode) => {
+    const { transcript, sessionId, prompt, answer, write } = fixture();
+    const user = { ...prompt(), entrypoint: "sdk-cli" };
+    write(
+      user,
+      { type: "api-request-blob", data: "x".repeat(128 * 1024) },
+      { ...answer(user.uuid, { model: "claude-fable-5-2" }), entrypoint: "sdk-cli" },
+    );
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    const open = sessionLog.openSessionLog;
+    let reads = 0;
+    vi.spyOn(sessionLog, "openSessionLog").mockImplementation(async (path) => {
+      const log = await open(path);
+      return {
+        ...log,
+        readCurrent: async (...args) => {
+          reads++;
+          started.resolve();
+          await resume.promise;
+          return log.readCurrent(...args);
+        },
+        close: async () => {
+          await log.close();
+          closed.resolve();
+        },
+      };
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const model =
+        mode === "terminal"
+          ? readClaudeTerminalMainModel(transcript, sessionId)
+          : readClaudeManagedCompletionModel(transcript, sessionId, user.uuid);
+      await started.promise;
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(model).resolves.toBeUndefined();
+      resume.resolve();
+      await closed.promise;
+      expect(reads).toBe(1);
+    } finally {
+      resume.resolve();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("verifies the SDK model from the exact latest input when the inherited root is outside the tail", async () => {
+  const { sessionId, transcript, prompt, answer, record, write, append } = fixture();
+  const root = prompt();
+  const padding = { type: "api-request-blob", data: "x".repeat(MAX_CLAUDE_TAIL_BYTES) };
+  const user = { ...prompt(root.uuid), entrypoint: "sdk-cli" };
+  const tool = {
+    ...answer(user.uuid, { model: "claude-haiku-5-5", stop_reason: "tool_use" }),
+    entrypoint: "sdk-cli",
+  };
+  const toolResult = record("user", tool.uuid, {
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tool" }] },
+  });
+  const reply = {
+    ...answer(toolResult.uuid, { model: "claude-fable-5-2" }),
+    entrypoint: "sdk-cli",
+  };
+  write(root, padding, user, tool, toolResult, reply, { ...tool, agentId: "subagent" });
+
+  const read = (id: string) => readClaudeManagedCompletionModel(transcript, sessionId, id);
+  await expect(read(user.uuid)).resolves.toEqual({
+    model: "claude-fable-5-2",
+    version: expect.objectContaining({ size: BigInt(statSync(transcript).size) }),
+  });
+  await expect(read(root.uuid)).resolves.toBeUndefined();
+  await expect(read(randomUUID())).resolves.toBeUndefined();
+  append({ ...prompt(reply.uuid), entrypoint: "sdk-cli" });
+  await expect(read(user.uuid)).resolves.toBeUndefined();
+
+  write(root, user, padding, tool, toolResult, reply);
+  await expect(read(user.uuid)).resolves.toBeUndefined();
+});
+
+it.each([
+  { name: "a sidechain reply", row: { isSidechain: true } },
+  { name: "a subagent reply", row: { agentId: "subagent" } },
+  { name: "a parent-tool reply", row: { parent_tool_use_id: "tool" } },
+  { name: "a camel-case parent-tool reply", row: { parentToolUseId: "tool" } },
+  { name: "a synthetic reply", row: { isSynthetic: true } },
+  { name: "an API error", row: { isApiErrorMessage: true } },
+  { name: "an SDK error", row: { error: "overloaded" } },
+  { name: "a non-SDK reply", row: { entrypoint: "cli" } },
+  { name: "an unrelated reply", row: { parentUuid: randomUUID() } },
+  { name: "a different session", row: { sessionId: randomUUID() } },
+  { name: "an unknown model", message: { model: undefined } },
+  { name: "a synthetic model", message: { model: "<synthetic>" } },
+  { name: "a model selector", message: { model: "default" } },
+  { name: "invalid model characters", message: { model: "claude\ninvalid" } },
+  { name: "an unfinished reply", message: { stop_reason: "tool_use" } },
+])("does not use $name to prove the SDK model", async ({ row, message }) => {
+  const { sessionId, transcript, prompt, answer, write } = fixture();
+  const user = { ...prompt(), entrypoint: "sdk-cli" };
+  write(user, {
+    ...answer(user.uuid, { model: "claude-fable-5-2", ...message }),
+    entrypoint: "sdk-cli",
+    ...row,
+  });
+  await expect(
+    readClaudeManagedCompletionModel(transcript, sessionId, user.uuid),
+  ).resolves.toBeUndefined();
+});
+
+it.each(["competing final", "newer unfinished branch"] as const)(
+  "leaves the SDK model unknown for a %s without changing completion evidence",
+  async (branch) => {
+    const { sessionId, transcript, prompt, answer, end, write } = fixture();
+    const user = { ...prompt(), entrypoint: "sdk-cli" };
+    const reply = { ...answer(user.uuid, { model: "claude-fable-5-2" }), entrypoint: "sdk-cli" };
+    const competing = {
+      ...answer(user.uuid, {
+        model: "claude-haiku-5-5",
+        stop_reason: branch === "competing final" ? "end_turn" : "tool_use",
+      }),
+      entrypoint: "sdk-cli",
+    };
+    write(user, reply, competing, end(reply.uuid));
+    await expect(readClaudeManagedCompletion(transcript, sessionId, user.uuid)).resolves.toEqual(
+      expect.objectContaining({ size: BigInt(statSync(transcript).size) }),
+    );
+    await expect(
+      readClaudeManagedCompletionModel(transcript, sessionId, user.uuid),
+    ).resolves.toBeUndefined();
+  },
+);
+
+it("rejects the SDK model when the transcript is replaced while the reply is being read", async () => {
+  const { sessionId, transcript, prompt, answer, write } = fixture();
+  const user = { ...prompt(), entrypoint: "sdk-cli" };
+  write(user, { ...answer(user.uuid, { model: "claude-fable-5-2" }), entrypoint: "sdk-cli" });
+  const open = sessionLog.openSessionLog;
+  vi.spyOn(sessionLog, "openSessionLog").mockImplementation(async (path) => {
+    const log = await open(path);
+    return {
+      ...log,
+      readCurrent: async (...args) => {
+        const result = await log.readCurrent(...args);
+        renameSync(transcript, transcript + ".previous");
+        write(user, { ...answer(user.uuid, { model: "claude-haiku-5-5" }), entrypoint: "sdk-cli" });
+        return result;
+      },
+    };
+  });
+  await expect(
+    readClaudeManagedCompletionModel(transcript, sessionId, user.uuid),
+  ).resolves.toBeUndefined();
 });
 
 it.each(["detached", "competing", "incomplete"] as const)(

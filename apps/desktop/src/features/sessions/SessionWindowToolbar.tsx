@@ -111,7 +111,6 @@ export function SessionWindowToolbar() {
           <Button
             variant="outline"
             size="icon"
-            className="max-[1050px]:hidden"
             aria-label={tr("sessions.newConversation")}
             title={tr("sessions.newConversation")}
             onClick={createConversation}

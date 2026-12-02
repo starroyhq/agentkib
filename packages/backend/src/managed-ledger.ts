@@ -1,10 +1,19 @@
 import { DatabaseSync } from "node:sqlite";
-import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync } from "node:fs";
+import {
+  accessSync,
+  closeSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+} from "node:fs";
 import path from "node:path";
 import { restrictRemotePath } from "./remote-tls";
 import { codexAttributionChanged } from "./scope-versions";
 import { beginSqliteWrite } from "./sqlite-lock-timing";
 import { projectCodexControlAck } from "./agents/codex/control-reasons";
+import { capturePersonStop } from "./sessions/person-stop";
 
 const resolutionListeners = new Map<string, Set<(requestId: string) => void>>();
 
@@ -181,15 +190,24 @@ function openManagedLedgerForRead(dataDir: string): DatabaseSync | null {
     const fileStat = lstatSync(file, { bigint: true });
     if (!directoryStat.isDirectory() || !fileStat.isFile())
       throw new Error("invalid-managed-ledger");
-    // An already-open SQLite handle must not bypass a later ACL change (not all
-    // platforms expose those changes through stat.mode).
-    const access = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
-    closeSync(access);
-    // Re-open on replacement or permission changes. WAL transactions remain visible through
-    // the same connection, so data timestamps are deliberately not part of this identity.
-    identity = [directoryStat, fileStat]
+    // Recheck access without closing a separate descriptor on POSIX, which would
+    // release SQLite's process-wide locks. Windows access() does not check ACLs.
+    if (process.platform === "win32") {
+      const access = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+      closeSync(access);
+    } else {
+      accessSync(file, constants.R_OK);
+    }
+    // WAL appends keep the connection. Recreated sidecars can strand a reader
+    // on old descriptors even if the main database still has the same identity.
+    const sidecars = reader
+      ? ["-wal", "-shm"].map((suffix) =>
+          lstatSync(file + suffix, { bigint: true, throwIfNoEntry: false }),
+        )
+      : [];
+    identity = [directoryStat, fileStat, ...sidecars]
       .map((stat) =>
-        [stat.dev, stat.ino, stat.birthtimeNs, stat.mode, stat.uid, stat.gid].join(":"),
+        stat ? [stat.dev, stat.ino, stat.birthtimeNs, stat.mode, stat.uid, stat.gid].join(":") : "",
       )
       .join("/");
   } catch (error) {
@@ -466,6 +484,21 @@ export function readManagedUsageLimit(
   }
 }
 
+export function listManagedUsageLimits(
+  dataDir: string,
+  agent: string,
+): Array<{ session_id: string; record: string; saved_at: number }> {
+  return (
+    withManagedLedgerReader(dataDir, (database) => {
+      if (!hasLedgerTable(database, "managed_usage_limits")) return [];
+      return database
+        .prepare(`SELECT session_id,record,saved_at FROM managed_usage_limits WHERE CASE WHEN json_valid(record)
+        THEN json_extract(record, '$.agent') = ? END`)
+        .all(agent) as Array<{ session_id: string; record: string; saved_at: number }>;
+    }) ?? []
+  );
+}
+
 // Read-only lookups also work before the evidence column has been added.
 const managedCommandReplaySql = "SELECT * FROM managed_commands WHERE request_id=?";
 
@@ -655,6 +688,7 @@ export function dispatchManagedCommand(dataDir: string, requestId: string): void
   } finally {
     database.close();
   }
+  capturePersonStop(requestId)?.();
 }
 
 export function annotateManagedCommand(

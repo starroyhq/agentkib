@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { isMainThread, Worker } from "node:worker_threads";
 import { BoundedTaskQueue, currentTask } from "../../task-executor";
+import { antigravityAcpEnabled } from "./acp-enabled";
 import { AntigravityLocalHistory } from "./antigravity-local-history";
 
 type Method = "records" | "readEvents" | "readDocument";
@@ -22,6 +23,8 @@ export class AntigravityHistoryWorker {
   });
   readonly #filename: string | undefined;
   readonly #home: string;
+  /** The internal ACP switch; off, browsing reads local files only (U150). */
+  readonly #native: boolean;
   #direct?: AntigravityLocalHistory;
   #worker?: Worker;
   #terminating?: Promise<number | undefined>;
@@ -29,6 +32,7 @@ export class AntigravityHistoryWorker {
 
   constructor(env: NodeJS.ProcessEnv, filename?: string) {
     this.#home = env.HOME ?? env.USERPROFILE ?? homedir();
+    this.#native = antigravityAcpEnabled(env);
     this.#filename =
       filename ??
       (isMainThread &&
@@ -37,7 +41,14 @@ export class AntigravityHistoryWorker {
         ? path.join(__dirname, "backend-antigravity-history.cjs")
         : undefined);
     // Unbundled tests and code already executing in a read worker need no nested worker.
-    if (!this.#filename) this.#direct = new AntigravityLocalHistory({ HOME: this.#home });
+    if (!this.#filename) this.#direct = new AntigravityLocalHistory(this.#historyEnvironment());
+  }
+
+  #historyEnvironment(): NodeJS.ProcessEnv {
+    return {
+      HOME: this.#home,
+      ...(this.#native && { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" }),
+    };
   }
 
   async read<K extends Method>(
@@ -57,7 +68,8 @@ export class AntigravityHistoryWorker {
       await this.#terminating;
       task.checkpoint();
       const worker =
-        this.#worker ?? (this.#worker = new Worker(this.#filename!, { workerData: this.#home }));
+        this.#worker ??
+        (this.#worker = new Worker(this.#filename!, { workerData: this.#historyEnvironment() }));
       worker.ref();
       try {
         return await new Promise<HistoryResult<K>>((resolve, reject) => {

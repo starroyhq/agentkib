@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -16,6 +17,7 @@ import {
   replayManagedCommand,
   retainManagedLedgerReaders,
   saveManagedRecord,
+  withManagedLedgerReader,
 } from "../../../packages/backend/src/managed-ledger";
 
 const cleanups: Array<() => void> = [];
@@ -99,6 +101,44 @@ describe("managed ledger reader lifetime", () => {
       writer.close();
     }
   });
+
+  it.skipIf(process.platform === "win32")(
+    "keeps SQLite's read lock when checking permissions of its retained connection",
+    () => {
+      const { dir, file } = fixture();
+      saveManagedRecord(dir, { id: "a" });
+      const setup = new DatabaseSync(file);
+      // Rollback journal mode lets a separate process test the main file's lock directly.
+      setup.exec("PRAGMA journal_mode=DELETE");
+      setup.close();
+      retain(dir);
+      withManagedLedgerReader(dir, (database) => {
+        database.exec("BEGIN");
+        try {
+          expect(database.prepare("SELECT id FROM managed_sessions").get()).toEqual({ id: "a" });
+          expect(readManagedRecord(dir, "a")).toEqual({ id: "a" });
+          const competingWriter = spawnSync(
+            process.execPath,
+            [
+              "-e",
+              `const { DatabaseSync } = require('node:sqlite');
+               const db = new DatabaseSync(process.argv[1]);
+               try { db.exec('BEGIN EXCLUSIVE; ROLLBACK'); process.stdout.write('acquired'); }
+               catch (error) { process.stdout.write(String(error.errcode)); }
+               finally { db.close(); }`,
+              file,
+            ],
+            { encoding: "utf8", timeout: 3000 },
+          );
+          expect(competingWriter.error).toBeUndefined();
+          expect(competingWriter.status).toBe(0);
+          expect(competingWriter.stdout).toBe("5"); // SQLITE_BUSY
+        } finally {
+          database.exec("ROLLBACK");
+        }
+      });
+    },
+  );
 
   it("keeps shared readers until the final owner releases and detects replacement", () => {
     const { dir, file } = fixture();

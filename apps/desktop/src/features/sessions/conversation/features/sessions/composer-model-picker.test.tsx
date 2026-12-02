@@ -305,6 +305,89 @@ describe("composer model picker", () => {
     expect(props.onChange).not.toHaveBeenCalled();
   });
 
+  it("greys out history-only effort while still allowing the displayed model to be selected", async () => {
+    let finish!: () => void;
+    const changed = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    props.onChange = vi.fn(async () => finish());
+    props.selection = { modelId: "sol" };
+    props.settings!.current = { modelId: "sol" };
+    props.settings!.selected = {};
+    props.settings!.writable.effort = { available: false, reason: "native-model-unconfirmed" };
+    props.effortDefault = true;
+    props.clearEffort = true;
+    render(<ComposerModelPicker {...props} />);
+    const models = await openModels();
+    const displayed = within(models).getByRole("button", { name: "GPT Sol" });
+    expect(displayed).toBeEnabled();
+    await act(async () => {
+      fireEvent.click(displayed);
+      await changed;
+    });
+    expect(props.onChange).toHaveBeenCalledExactlyOnceWith({ model: "sol" });
+    const picker = await screen.findByRole("dialog");
+    const slider = within(picker).getByRole("slider", { name: copy.chooseEffort });
+    expect(slider).toBeDisabled();
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    expect(props.onChange).toHaveBeenCalledOnce();
+  });
+
+  it("uses the host effort decision without writing back the displayed native model", async () => {
+    const native = settings();
+    native.current = { modelId: "opus", effort: "low" };
+    native.selected = {};
+    native.options.models = [
+      { id: "opus", name: "Opus", efforts: ["low", "high"], serviceTierIds: [] },
+      { id: "opus[1m]", name: "Opus 1M", efforts: ["low", "high"], serviceTierIds: [] },
+    ];
+    native.writable.effort = { available: false, reason: "native-model-unconfirmed" };
+    const { rerender } = render(
+      <ComposerModelPicker
+        {...props}
+        settings={native}
+        selection={native.current}
+        coalescedChanges
+      />,
+    );
+    const popup = await openPicker();
+    const slider = within(popup).getByRole("slider", { name: copy.chooseEffort });
+    expect(slider).toBeDisabled();
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(props.onChange).not.toHaveBeenCalled();
+
+    const selection = { modelId: "opus[1m]", effort: "low" };
+    rerender(
+      <ComposerModelPicker
+        {...props}
+        settings={native}
+        selection={selection}
+        coalescedChanges
+        showDraftSelection
+        explicitModelDraft
+      />,
+    );
+    expect(slider).toBeEnabled();
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(props.onChange).toHaveBeenCalledExactlyOnceWith({ effort: "high" });
+    vi.mocked(props.onChange).mockClear();
+
+    rerender(
+      <ComposerModelPicker
+        {...props}
+        settings={{
+          ...native,
+          selected: selection,
+          writable: { ...native.writable, effort: { available: true } },
+        }}
+        selection={selection}
+        coalescedChanges
+      />,
+    );
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(props.onChange).toHaveBeenCalledExactlyOnceWith({ effort: "high" });
+  });
+
   it("supports keyboard selection and Escape dismissal without an extra save", async () => {
     const user = userEvent.setup();
     render(<ComposerModelPicker {...props} />);

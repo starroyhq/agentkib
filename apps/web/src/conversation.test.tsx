@@ -32,6 +32,7 @@ import {
   pendingScope,
   readPending,
   rememberPending,
+  subscribePending,
   catalogCopy,
   webLayoutCopy,
 } from "@agentkib/session-ui";
@@ -688,6 +689,709 @@ describe("active control receipt ownership", () => {
       ],
     ]);
     expect(view.result.current.selectedOutcomes).toMatchObject([previous]);
+  });
+  it("keeps each interaction card unconfirmed after its own receipt is missing", async () => {
+    const nativeId = 7;
+    const turnId = "shared-turn";
+    const { client, bridge, streams } = fixture(false, {
+      executionMode: "claude-managed",
+      executionLocation: "agentkib",
+      status: "awaiting-approval",
+      turnId,
+      approvals: [
+        {
+          requestId: nativeId,
+          turnId,
+          method: "claude/can_use_tool",
+          toolName: "Bash",
+          input: { command: "echo fixture" },
+          supported: true,
+          availableDecisions: ["allow", "deny"],
+        },
+      ],
+      questions: [
+        {
+          requestId: nativeId,
+          turnId,
+          supported: true,
+          questions: [
+            {
+              id: "question",
+              question: "Which fixture?",
+              options: [{ label: "Fixture B" }],
+              multiSelect: false,
+              allowCustom: false,
+            },
+          ],
+        },
+      ],
+    });
+    const operation = () => ({
+      posted: deferred<string>(),
+      response: deferred<never>(),
+      receiptRequested: deferred<string>(),
+      receipt: deferred<{ found: false; requestId: string }>(),
+    });
+    const attempts = { approve: operation(), answer: operation() };
+    const byRequestId = new Map<string, ReturnType<typeof operation>>();
+    const writes: { operation: string; body: Record<string, unknown> }[] = [];
+    const reads: string[] = [];
+    const original = bridge.request.bind(bridge);
+    vi.spyOn(bridge, "request").mockImplementation(
+      async <T,>(path: string, body?: unknown, signal?: AbortSignal) => {
+        if (path === "approve" || path === "answer") {
+          const payload = body as { requestId: string };
+          writes.push({ operation: path, body: payload });
+          const attempt = attempts[path];
+          byRequestId.set(payload.requestId, attempt);
+          attempt.posted.resolve(payload.requestId);
+          return attempt.response.promise;
+        }
+        if (path.startsWith("requests/")) {
+          const requestId = path.slice("requests/".length);
+          const attempt = byRequestId.get(requestId);
+          reads.push(requestId);
+          if (attempt) {
+            attempt.receiptRequested.resolve(requestId);
+            return (await attempt.receipt.promise) as T;
+          }
+        }
+        return original<T>(path, body, signal);
+      },
+    );
+    await act(async () => {
+      render(
+        <EmbeddedConversation
+          client={client}
+          sessionId="first"
+          locale="en-US"
+          onSessionChange={vi.fn()}
+        />,
+      );
+    });
+    const approval = () => within(screen.getByRole("region", { name: "Approval required" }));
+    const question = () => within(screen.getByRole("region", { name: "Question waiting" }));
+    const settleMissing = async (kind: keyof typeof attempts, button: HTMLElement) => {
+      const attempt = attempts[kind];
+      expect(button).toBeEnabled();
+      await act(async () => {
+        fireEvent.click(button);
+        await attempt.posted.promise;
+      });
+      const requestId = await attempt.posted.promise;
+      await act(async () =>
+        attempt.response.reject(new ApiError(504, "outcome_unknown", "unknown")),
+      );
+      await act(async () => {
+        streams.get("first")!.event("control-changed", JSON.stringify({ sessionId: "first" }));
+        expect(await attempt.receiptRequested.promise).toBe(requestId);
+        attempt.receipt.resolve({ found: false, requestId });
+      });
+      return requestId;
+    };
+    const outcome = (card: ReturnType<typeof within>, action: string) => ({
+      status: card.queryByText("Outcome unconfirmed")?.textContent,
+      canSubmit: card
+        .queryAllByRole("button", { name: action })
+        .some((button: HTMLElement) => !button.hasAttribute("disabled")),
+    });
+
+    const firstId = await settleMissing(
+      "approve",
+      approval().getByRole("button", { name: "Allow" }),
+    );
+    const firstBefore = outcome(approval(), "Allow");
+    fireEvent.click(approval().getByRole("button", { name: "Next" }));
+
+    const secondId = await settleMissing(
+      "answer",
+      question().getByRole("button", { name: "Fixture B" }),
+    );
+    const second = outcome(question(), "Fixture B");
+    fireEvent.click(question().getByRole("button", { name: "Previous" }));
+    const firstAfter = outcome(approval(), "Allow");
+
+    expect(firstId).not.toBe(secondId);
+    expect(new Set(reads)).toEqual(new Set([firstId, secondId]));
+    expect(writes).toEqual([
+      {
+        operation: "approve",
+        body: expect.objectContaining({ requestId: firstId, approvalId: nativeId, turnId }),
+      },
+      {
+        operation: "answer",
+        body: expect.objectContaining({ requestId: secondId, questionId: nativeId, turnId }),
+      },
+    ]);
+    const unconfirmed = { status: "Outcome unconfirmed", canSubmit: false };
+    expect([firstBefore, second, firstAfter]).toEqual([unconfirmed, unconfirmed, unconfirmed]);
+  });
+});
+
+describe("direct send draft", () => {
+  async function openIdleSession() {
+    const { client, host } = fixture(false, {
+      executionMode: "claude-managed",
+      runtimeBootId: "runtime",
+      executionLocation: "agentkib",
+      model: "haiku",
+    });
+    const readAccess = client.access.bind(client);
+    vi.spyOn(client, "access").mockImplementation(async (...args) => {
+      const access = await readAccess(...args);
+      return access.device
+        ? { ...access, device: { ...access.device, attachments: true } }
+        : access;
+    });
+    vi.spyOn(client, "sessionCapabilities").mockImplementation(async (sessionId) => ({
+      sessionId,
+      executionMode: "claude-managed",
+      status: "idle",
+      features: { send: { available: true }, attachments: { available: true } },
+    }));
+    const request = client.request.bind(client);
+    const writes: { requestId: string; text: string; expectedRevision: number }[] = [];
+    const send = vi.fn(async () => ({ accepted: true }));
+    vi.spyOn(client, "request").mockImplementation(
+      async <T,>(path: string, body?: unknown, signal?: AbortSignal) => {
+        if (path !== "send") return request<T>(path, body, signal);
+        writes.push(body as (typeof writes)[number]);
+        return (await send()) as T;
+      },
+    );
+    const view = renderHook(() => useSessionController({ client, embedded: true }));
+    await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
+    await act(async () => view.result.current.choose("first"));
+    await waitFor(() => {
+      expect(view.result.current.controlReady).toBe(true);
+      expect(view.result.current.capabilities?.features.send?.available).toBe(true);
+    });
+    act(() => view.result.current.setMessage("First message after takeover"));
+    const perform = () =>
+      view.result.current.control("send", undefined, undefined, undefined, undefined, {
+        attachmentIds: ["staged-screenshot"],
+      });
+    return { client, host, view, writes, send, perform };
+  }
+
+  it("clears the submitted text while the send is in flight and preserves the next draft", async () => {
+    const { send, writes, perform, view } = await openIdleSession();
+    const response = deferred<{ accepted: boolean }>();
+    send.mockReturnValueOnce(response.promise);
+    let sending: ReturnType<typeof perform>;
+    act(() => {
+      sending = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(view.result.current.message).toBe("");
+    act(() => view.result.current.setMessage("Next draft"));
+    await act(async () => {
+      response.resolve({ accepted: true });
+      await sending;
+    });
+    expect(view.result.current.message).toBe("Next draft");
+  });
+
+  it("keeps an accepted send visible while native history is delayed and after a revisit", async () => {
+    const { writes, perform, view } = await openIdleSession();
+    await act(async () => expect(await perform()).toBe(true));
+    const requestId = writes[0]!.requestId;
+    expect(view.result.current.pendingMessagePreviews).toEqual([
+      expect.objectContaining({ requestId, text: "First message after takeover" }),
+    ]);
+    await act(async () => view.result.current.choose("second"));
+    expect(view.result.current.pendingMessagePreviews).toBeUndefined();
+    await act(async () => view.result.current.choose("first"));
+    expect(view.result.current.pendingMessagePreviews).toEqual([
+      expect.objectContaining({ requestId }),
+    ]);
+    expect(writes).toHaveLength(1);
+  });
+
+  it("ends only the acknowledged command preview before history refresh returns", async () => {
+    const { client, writes, perform, send, view } = await openIdleSession();
+    const response = deferred<{ accepted: boolean; nativeMessageId: null }>();
+    const history = deferred<Awaited<ReturnType<WebClient["events"]>>>();
+    send.mockReturnValueOnce(response.promise);
+    vi.spyOn(client, "events").mockReturnValue(history.promise);
+    let sending: ReturnType<typeof perform>;
+    act(() => {
+      sending = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(view.result.current.pendingMessagePreviews).toHaveLength(1);
+    await act(async () => response.resolve({ accepted: true, nativeMessageId: null }));
+    expect(view.result.current.pendingMessagePreviews).toBeUndefined();
+    expect(view.result.current.pendingSend).toBeUndefined();
+    await act(async () => {
+      history.resolve({ events: [], warnings: [] });
+      await sending;
+    });
+    expect(writes).toHaveLength(1);
+  });
+
+  it.each(["native-first", "receipt-first", "unknown"] as const)(
+    "separates the native projection from receipt completion (%s)",
+    async (order) => {
+      const { client, writes, perform, send, view } = await openIdleSession();
+      const response = deferred<{ accepted: boolean }>();
+      const native = deferred<Awaited<ReturnType<WebClient["events"]>>>();
+      send.mockReturnValueOnce(response.promise);
+      const reads = vi.spyOn(client, "events").mockReturnValue(native.promise);
+      let sending: ReturnType<typeof perform>;
+      act(() => {
+        sending = perform();
+      });
+      await waitFor(() => expect(writes).toHaveLength(1));
+      const user = {
+        id: writes[0]!.requestId,
+        kind: "user-message" as const,
+        content: writes[0]!.text,
+        turn_id: "ow",
+        attachment_count: 0,
+        truncated: false,
+      };
+      const history = {
+        warnings: [],
+        events: [
+          user,
+          {
+            ...user,
+            id: "response",
+            kind: "agent-message" as const,
+            content: "Reply",
+          },
+        ],
+      };
+      if (order === "native-first") {
+        await act(async () => {
+          native.resolve(history);
+          await view.result.current.refresh(true);
+        });
+        expect(view.result.current.page?.events).toContainEqual(user);
+      }
+      await act(async () => {
+        if (order === "unknown") response.reject(new ApiError(504, "outcome_unknown", "unknown"));
+        else response.resolve({ accepted: true });
+      });
+      if (order !== "native-first") {
+        await waitFor(() => expect(reads).toHaveBeenCalled());
+        expect(view.result.current.pendingMessagePreviews).toEqual([
+          expect.objectContaining({ requestId: user.id, sending: false }),
+        ]);
+      }
+      await act(async () => {
+        native.resolve(history);
+        await sending;
+      });
+      expect(view.result.current.page?.events.filter(({ id }) => id === user.id)).toEqual([user]);
+      expect(writes).toHaveLength(1);
+    },
+  );
+
+  it("keeps a refused message available without overwriting a newer draft", async () => {
+    const { send, writes, perform, view } = await openIdleSession();
+    const response = deferred<{ accepted: boolean }>();
+    send.mockReturnValueOnce(response.promise);
+    let sending: ReturnType<typeof perform>;
+    act(() => {
+      sending = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    act(() => view.result.current.setMessage("New draft"));
+    await act(async () => {
+      response.reject(new ApiError(409, "operation_unavailable", "not-dispatched"));
+      await sending;
+    });
+    expect(view.result.current.message).toBe("New draft");
+    expect(view.result.current.pendingSend).toMatchObject({ text: "First message after takeover" });
+    act(() => view.result.current.pendingSend?.recover?.());
+    expect(view.result.current.message).toBe("New draft");
+    act(() => view.result.current.setMessage(""));
+    act(() => view.result.current.pendingSend?.recover?.());
+    expect(view.result.current.message).toBe("First message after takeover");
+    expect(view.result.current.pendingSend).toBeUndefined();
+    expect(writes).toHaveLength(1);
+  });
+
+  it.each(["refused while away", "reconciled while away", "refused with a new draft"] as const)(
+    "keeps the original text, image and references (%s)",
+    async (mode) => {
+      const { client, send, writes, perform, view } = await openIdleSession();
+      const response = deferred<{ accepted: boolean }>();
+      const restore = vi.fn(() => false);
+      const reattach = vi.fn();
+      const focus = vi.fn();
+      const files = [new File(["fixture"], "capture.png", { type: "image/png" })];
+      const reference = {
+        reference: {
+          sessionId: "first",
+          recordId: "source",
+          chunkId: "chunk",
+          sourceRevision: "fixture",
+          start: 0,
+          end: 18,
+          contentHash: "a".repeat(64),
+        },
+        title: null,
+        agent: "claude-code",
+        kind: "user",
+        toolName: null,
+        content: "Selected reference",
+      } satisfies Parameters<typeof view.result.current.setHistoryReferences>[0][number];
+      const draft = {
+        attachmentFiles: files,
+        attachmentNames: ["capture.png"],
+        resources: [],
+        restore,
+      };
+      const receipt = vi
+        .spyOn(client, "receipt")
+        .mockImplementation(async (requestId) => ({ found: false, requestId }));
+      act(() => {
+        view.result.current.registerSendDraft({
+          hasContext: true,
+          take: () => draft,
+          restore: reattach,
+          focus,
+        });
+        view.result.current.setHistoryReferences([reference]);
+      });
+      send.mockReturnValueOnce(response.promise);
+      let sending: ReturnType<typeof perform>;
+      act(() => {
+        sending = perform();
+      });
+      await waitFor(() => expect(writes).toHaveLength(1));
+      if (mode === "refused with a new draft")
+        act(() => view.result.current.setMessage("New draft"));
+      else await act(async () => view.result.current.choose("second"));
+      await act(async () => {
+        response.reject(
+          mode === "reconciled while away"
+            ? new ApiError(504, "outcome_unknown", "unknown")
+            : new ApiError(409, "operation_unavailable", "not-dispatched"),
+        );
+        await sending;
+      });
+      if (mode === "reconciled while away") {
+        const { requestId } = writes[0];
+        receipt.mockResolvedValue({
+          found: true,
+          requestId,
+          operation: "send",
+          sessionId: "first",
+          status: "not-dispatched",
+          completionObserved: false,
+          ack: { accepted: false, requestId, sessionId: "first" },
+        });
+        await act(async () => publishSessionInvalidation(client, "first", ["receipts"]));
+        expect(receipt).toHaveBeenCalled();
+      }
+      if (mode === "refused with a new draft")
+        await act(async () => view.result.current.choose("second"));
+      expect(view.result.current.pendingSend).toBeUndefined();
+      await act(async () => view.result.current.choose("first"));
+      act(() => {
+        view.result.current.registerSendDraft({
+          hasContext: false,
+          take: () => draft,
+          restore: reattach,
+          focus,
+        });
+        view.result.current.setMessage("New draft in original session");
+      });
+      expect(view.result.current.pendingSend).toMatchObject({
+        text: "First message after takeover",
+        attachmentNames: ["capture.png"],
+      });
+      act(() => view.result.current.pendingSend?.recover?.());
+      expect(view.result.current.message).toBe("New draft in original session");
+      expect(focus).toHaveBeenCalledOnce();
+      act(() => view.result.current.setMessage(""));
+      act(() => view.result.current.pendingSend?.recover?.());
+      expect(reattach).toHaveBeenCalledExactlyOnceWith(draft);
+      expect(view.result.current.message).toBe("First message after takeover");
+      expect(view.result.current.historyReferences).toEqual([reference]);
+      expect(view.result.current.pendingMessagePreviews).toBeUndefined();
+      expect(writes).toHaveLength(1);
+    },
+  );
+
+  it.each([false, true])(
+    "keeps the new draft when continuing the original explicit send (%s)",
+    async (settingsRefused) => {
+      const { view, writes } = await openIdleSession();
+      act(() => view.result.current.setMessage("Typed after clicking Send"));
+      await act(async () =>
+        view.result.current.control("send", undefined, undefined, undefined, undefined, {
+          draft: {
+            message: "Original text",
+            references: [],
+            preserveText: true,
+            settingsRefused,
+          },
+        }),
+      );
+      expect(view.result.current.message).toBe("Typed after clicking Send");
+      if (settingsRefused) {
+        expect(writes).toHaveLength(0);
+        expect(view.result.current.pendingSend).toMatchObject({ text: "Original text" });
+        expect(view.result.current.pendingSend?.recover).toBeTypeOf("function");
+      } else {
+        expect(writes).toHaveLength(1);
+        expect(writes[0]?.text).toBe("Original text");
+      }
+    },
+  );
+
+  it("classifies model settings declined before dispatch while another write is busy", async () => {
+    const { client, view, send, writes, perform } = await openIdleSession();
+    const response = deferred<{ accepted: boolean }>();
+    send.mockReturnValueOnce(response.promise);
+    const settingsWrite = vi.spyOn(client, "sessionAction");
+    let pending: ReturnType<typeof perform>;
+    act(() => {
+      pending = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    await expect(
+      view.result.current.writeModelSettings({ model: "explicit" }, { detached: false }),
+    ).rejects.toMatchObject({ controlOutcome: "not-dispatched" });
+    expect(settingsWrite).not.toHaveBeenCalled();
+    await act(async () => {
+      response.resolve({ accepted: true });
+      await pending;
+    });
+  });
+
+  it("sends once to the original session after leaving during the live read", async () => {
+    const { client, view, writes } = await openIdleSession();
+    const original = view.result.current.live!;
+    const response = deferred<Live>();
+    vi.spyOn(client, "live").mockReturnValueOnce(response.promise);
+    let sending: ReturnType<typeof view.result.current.control>;
+    act(() => {
+      sending = view.result.current.control("send");
+    });
+    await act(async () => view.result.current.choose("second"));
+    expect(writes).toHaveLength(0);
+    await act(async () => {
+      response.resolve({ ...original, revision: original.revision + 1 });
+      await sending;
+    });
+    expect(view.result.current.selected).toBe("second");
+    expect(writes).toEqual([
+      expect.objectContaining({
+        sessionId: "first",
+        text: "First message after takeover",
+        expectedRevision: original.revision + 1,
+      }),
+    ]);
+  });
+
+  it("uses the click-time revision when the live transport ignores its deadline", async () => {
+    const { client, view, writes } = await openIdleSession();
+    const revision = view.result.current.live!.revision;
+    vi.spyOn(client, "live").mockReturnValueOnce(new Promise(() => {}));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let sending: ReturnType<typeof view.result.current.control>;
+      act(() => {
+        sending = view.result.current.control("send");
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(3999));
+      expect(writes).toHaveLength(0);
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(writes).toEqual([expect.objectContaining({ expectedRevision: revision })]);
+      await act(async () => sending);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["host restart", "boot-2", "local", true],
+    ["host restart and reconciliation", "boot-2", "local", true],
+    ["device replacement", "boot", "other-device", false],
+  ] as const)(
+    "keeps the pre-dispatch draft only for its device after %s",
+    async (scenario, boot, device, retained) => {
+      const { client, host, view, send, writes, perform } = await openIdleSession();
+      const response = deferred<{ accepted: boolean }>();
+      send.mockReturnValueOnce(response.promise);
+      let sending: ReturnType<typeof perform>;
+      act(() => {
+        sending = perform();
+      });
+      await waitFor(() => expect(writes).toHaveLength(1));
+      const reconciled = scenario === "host restart and reconciliation";
+      const receipts = vi.spyOn(client, "receipt").mockImplementation(async (requestId) => ({
+        requestId,
+        found: false,
+      }));
+      if (reconciled) {
+        await act(async () => {
+          response.reject(new ApiError(504, "outcome_unknown", "unknown"));
+          await sending;
+        });
+        const { requestId } = writes[0];
+        receipts.mockResolvedValue({
+          found: true,
+          requestId,
+          operation: "send",
+          sessionId: "first",
+          status: "not-dispatched",
+          completionObserved: false,
+          ack: { accepted: false, requestId, sessionId: "first" },
+        });
+      }
+      host.bootId = boot;
+      host.deviceId = device;
+      await act(async () => view.result.current.refresh());
+      expect(view.result.current.access?.bootId).toBe(boot);
+      expect(view.result.current.access?.device?.id).toBe(device);
+      if (!reconciled) {
+        await act(async () => {
+          response.reject(new ApiError(409, "operation_unavailable", "not-dispatched"));
+          await sending;
+        });
+      }
+      await act(async () => view.result.current.choose("first"));
+      if (reconciled)
+        await act(async () => publishSessionInvalidation(client, "first", ["receipts"]));
+      if (retained) {
+        const original = view.result.current.pendingSend?.text || view.result.current.message;
+        expect(original).toBe("First message after takeover");
+      } else {
+        expect(view.result.current.pendingSend).toBeUndefined();
+        expect(view.result.current.message).toBe("");
+      }
+      expect(writes).toHaveLength(1);
+    },
+  );
+
+  it.each([" later", ""] as const)(
+    "removes the already sent prefix when typing during settings (%j)",
+    async (suffix) => {
+      const { view, writes } = await openIdleSession();
+      const text = "First message after takeover";
+      act(() => view.result.current.setMessage(text + suffix));
+      await act(async () =>
+        view.result.current.control("send", undefined, undefined, undefined, undefined, {
+          draft: { message: text, references: [], preserveText: true },
+        }),
+      );
+      expect(writes).toEqual([expect.objectContaining({ text })]);
+      expect(view.result.current.message).toBe(suffix.trimStart());
+    },
+  );
+
+  it.each([
+    "accepted",
+    "refused",
+    "unknown",
+    "another turn",
+    "changed settings",
+    "changed device",
+  ] as const)("only repeats a safely refused managed send once (%s)", async (mode) => {
+    const { client, host, view, send, writes, perform } = await openIdleSession();
+    const original = view.result.current.live!;
+    const reread = deferred<Live>();
+    const readStarted = deferred<void>();
+    vi.spyOn(client, "live")
+      .mockResolvedValueOnce(original)
+      .mockImplementationOnce(() => {
+        readStarted.resolve();
+        return reread.promise;
+      });
+    const first = deferred<{ accepted: boolean }>();
+    const second = deferred<{ accepted: boolean }>();
+    send.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const scope = pendingScope("", "local");
+    const nativeWrites: string[] = [];
+    let sending: ReturnType<typeof perform>;
+    act(() => {
+      sending = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    const firstId = writes[0]!.requestId;
+    if (mode === "unknown") {
+      // The unknown path can refresh the UI, but must not dispatch again.
+      await act(async () => {
+        reread.resolve(original);
+        first.reject(new ApiError(409, "stale_state", "unknown"));
+        await sending;
+      });
+      expect(writes).toHaveLength(1);
+      expect(readPending(scope)).toMatchObject([{ requestId: firstId }]);
+      return;
+    }
+    if (mode === "changed device") host.deviceId = "different-device";
+    await act(async () => {
+      first.reject(new ApiError(409, "stale_state", "not-dispatched"));
+      await readStarted.promise;
+    });
+    expect(view.result.current.pendingMessagePreviews).toEqual([
+      expect.objectContaining({ requestId: firstId, sending: true }),
+    ]);
+    await act(async () =>
+      reread.resolve({
+        ...original,
+        revision: original.revision + 1,
+        ...(mode === "another turn" && { transcriptTurnId: "from-another-device" }),
+        ...(mode === "changed settings" && { model: "fable" }),
+      }),
+    );
+    if (mode !== "accepted" && mode !== "refused") {
+      await act(async () => sending);
+      expect(writes).toHaveLength(1);
+      if (mode === "changed device") {
+        expect(view.result.current.pendingMessagePreviews).toBeUndefined();
+        expect(view.result.current.message).toBe("");
+      } else expect(view.result.current.notice).toBe("notDispatched");
+      return;
+    }
+    await waitFor(() => expect(writes).toHaveLength(2));
+    const secondId = writes[1]!.requestId;
+    expect(secondId).not.toBe(firstId);
+    expect(writes[1]).toEqual({
+      ...writes[0],
+      requestId: secondId,
+      expectedRevision: original.revision + 1,
+      attachmentIds: ["staged-screenshot"],
+    });
+    expect(readPending(scope)).toMatchObject([{ requestId: secondId }]);
+    expect(view.result.current.pendingMessagePreviews).toEqual([
+      expect.objectContaining({ requestId: secondId, presentationId: firstId, sending: true }),
+    ]);
+    await act(async () => {
+      if (mode === "accepted") {
+        nativeWrites.push(secondId);
+        second.resolve({ accepted: true });
+      } else second.reject(new ApiError(409, "stale_state", "not-dispatched"));
+      await sending;
+    });
+    expect(writes).toHaveLength(2);
+    expect(readPending(scope)).toEqual([]);
+    if (mode === "accepted") {
+      expect(nativeWrites).toEqual([secondId]);
+      expect(view.result.current.message).toBe("");
+    } else {
+      expect(nativeWrites).toEqual([]);
+      expect(view.result.current.notice).toBe("notDispatched");
+      expect(view.result.current.message).toBe("First message after takeover");
+    }
+  });
+
+  it("restores an empty draft after a different refusal and waits for an explicit retry", async () => {
+    const { send, perform, view, writes } = await openIdleSession();
+    send.mockRejectedValueOnce(new ApiError(409, "operation_unavailable", "not-dispatched"));
+    await act(async () => perform());
+    expect(writes).toHaveLength(1);
+    expect(view.result.current.notice).toBe("notDispatched");
+    expect(view.result.current.message).toBe("First message after takeover");
+    expect(view.result.current.pendingSend).toBeUndefined();
   });
 });
 
@@ -1496,6 +2200,43 @@ describe("history pagination refresh compatibility", () => {
 });
 
 describe("busy full-refresh recovery", () => {
+  it("applies a valid running read alongside receipt-only stream activity", async () => {
+    const { client, streams } = fixture(false, { executionMode: "claude-managed" });
+    const view = renderHook(() => useSessionController({ client, embedded: true }));
+    await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
+    await act(async () => view.result.current.choose("first"));
+    const idle = view.result.current.live!;
+    expect(idle.status).toBe("idle");
+
+    const liveStarted = deferred<void>(),
+      reply = deferred<Live>();
+    vi.spyOn(client, "live").mockImplementationOnce(() => {
+      liveStarted.resolve();
+      return reply.promise;
+    });
+    let refresh!: Promise<void>;
+    await act(async () => {
+      refresh = view.result.current.refresh(true);
+      await liveStarted.promise;
+    });
+    const stream = streams.get("first")!;
+    emitSession(stream, 1, "invalidate", { domains: ["receipts"] });
+    emitSession(stream, 2, "state", { reconciliation: { phase: "unconfirmed" } });
+    await act(async () => {
+      reply.resolve({
+        ...idle,
+        status: "running",
+        revision: idle.revision + 1,
+        sendEnabled: false,
+        stopEnabled: true,
+        turnId: "external-turn",
+      });
+      await refresh;
+    });
+    expect(view.result.current.live).toMatchObject({ status: "running", turnId: "external-turn" });
+    expect(view.result.current.canStop).toBe(true);
+  });
+
   it("inserts empty-scan history before the native tail and restores the original cursor", async () => {
     const { client, streams } = fixture();
     const row = (id: string): ConversationEvent => ({
@@ -4157,6 +4898,269 @@ async function quoteHistoryResult(title = "Read-only history") {
   await screen.findByTitle("Reference added to the current draft");
 }
 describe("history references through the shared conversation provider", () => {
+  it.each([false, true])(
+    "preserves reselected draft items when an earlier send settles (reader remount: %s)",
+    async (remount) => {
+      const independent = {
+        ...historyReference,
+        title: "Independent history item",
+        reference: { ...historyReference.reference, recordId: "independent" },
+      };
+      const { client, request, sessions, bridge } = historyFixture({
+        references: [historyReference, independent],
+      });
+      sessions[0].agent = "codex";
+      const original = request.getMockImplementation()!;
+      const sends: Array<{ requestId: string }> = [];
+      const resource = { id: "resource", kind: "file", name: "workspace.md", available: true };
+      const sendRequested = deferred<void>();
+      const nextRequested = deferred<void>();
+      const sendResponse = deferred<never>();
+      const receiptReturned = deferred<void>();
+      let catalogReturned: ReturnType<typeof deferred<void>> | undefined;
+      let settled = false;
+      let uploads = 0;
+      vi.mocked(bridge.uploadAttachment).mockImplementation(async (_sessionId, file) => ({
+        id: `attachment-${++uploads}`,
+        name: file.name,
+        mime: file.type,
+        size: file.size,
+        version: "v1",
+      }));
+      request.mockImplementation(async <T,>(path: string, body?: unknown, signal?: AbortSignal) => {
+        const route = path.split("?")[0];
+        if (route === "access") {
+          const access = (await original(path, body, signal)) as Awaited<
+            ReturnType<WebClient["access"]>
+          >;
+          return {
+            ...access,
+            device: {
+              ...access.device,
+              accessMode: "full",
+              advancedControl: true,
+              attachments: true,
+            },
+          } as T;
+        }
+        if (route === "codex/capabilities" || route === "managed/capabilities")
+          return {
+            sessionId: "first",
+            executionMode: "codex-managed",
+            status: "idle",
+            features: { context: { available: true }, attachments: { available: true } },
+          } as T;
+        if (route === "codex/context-options")
+          return { sessionId: "first", revision: 1, resources: [resource], available: true } as T;
+        if (route === "send") {
+          sends.push(body as { requestId: string });
+          if (sends.length === 2) {
+            nextRequested.resolve();
+            return { accepted: true } as T;
+          }
+          sendRequested.resolve(undefined);
+          return sendResponse.promise;
+        }
+        if (route === `requests/${sends[0]?.requestId}`) {
+          if (settled) receiptReturned.resolve(undefined);
+          return {
+            found: settled,
+            requestId: sends[0].requestId,
+            ...(settled && {
+              sessionId: "first",
+              operation: "send",
+              status: "accepted",
+              completionObserved: true,
+            }),
+          } as T;
+        }
+        const response = await original(path, body, signal);
+        if (route === "catalog") catalogReturned?.resolve(undefined);
+        return response as T;
+      });
+      function whenRendered<T>(read: () => T | null): Promise<T> {
+        return new Promise((resolve) => {
+          const observer = new MutationObserver(check);
+          function check() {
+            const value = read();
+            if (value === null) return;
+            observer.disconnect();
+            resolve(value);
+          }
+          observer.observe(document.body, { childList: true, subtree: true, attributes: true });
+          check();
+        });
+      }
+      async function pickReference(title = historyReference.title!) {
+        fireEvent.click(screen.getAllByRole("button", { name: "Search conversation content" })[0]);
+        const query = screen.getByRole<HTMLInputElement>("textbox", {
+          name: "Search messages and tool records",
+        });
+        fireEvent.change(query, { target: { value: "private" } });
+        const form = query.form!;
+        await whenRendered(() => {
+          const submit = within(form).queryByRole<HTMLButtonElement>("button", { name: "Search" });
+          return submit && !submit.disabled ? submit : null;
+        });
+        fireEvent.submit(form);
+        const hit = await whenRendered(() =>
+          screen.queryByRole("button", { name: new RegExp(title) }),
+        );
+        fireEvent.click(hit);
+        await whenRendered(() => screen.queryByRole("region", { name: "Source" }));
+        fireEvent.click(screen.getByRole("button", { name: "Reference in current conversation" }));
+        await whenRendered(() => screen.queryByTitle("Reference added to the current draft"));
+        fireEvent.click(screen.getByRole("button", { name: /^Close$/ }));
+      }
+      async function pickResource() {
+        fireEvent.click(screen.getByRole("button", { name: "Add context" }));
+        const add = within(
+          await whenRendered(() => screen.queryByRole("dialog", { name: "Add context" })),
+        );
+        fireEvent.click(add.getByRole("button", { name: "Files and folders" }));
+        fireEvent.click(
+          await whenRendered(() => add.queryByRole("checkbox", { name: /workspace\.md/ })),
+        );
+        fireEvent.click(add.getByRole("button", { name: "Done" }));
+      }
+      const editorOptions = { name: "Send a message" };
+      const editor = () => screen.getByRole("textbox", editorOptions);
+      const references = () => screen.getByRole("region", { name: "History references" });
+      const removeResource = { name: /Remove.*workspace\.md/ };
+      const previewAttachment = { name: /Preview attachment.*same\.png/i };
+      async function pickAttachment() {
+        fireEvent.paste(editor(), {
+          clipboardData: { files: [new File(["same bytes"], "same.png", { type: "image/png" })] },
+        });
+        await whenRendered(() => screen.queryByRole("button", previewAttachment));
+      }
+      const onSessionChange = vi.fn();
+      const conversation = (refreshRevision: number) => (
+        <EmbeddedConversation
+          client={client}
+          sessionId="first"
+          locale="en-US"
+          onSessionChange={onSessionChange}
+          refreshRevision={refreshRevision}
+        />
+      );
+      const view = render(conversation(0));
+      async function refreshCatalog(availability: "readable" | "metadata-only", revision: number) {
+        const returned = deferred<void>();
+        const reader = whenRendered(() => {
+          const input = screen.queryByRole("textbox", editorOptions);
+          return !!input === (availability === "readable") ? true : null;
+        });
+        catalogReturned = returned;
+        sessions[0].availability = availability;
+        view.rerender(conversation(revision));
+        await act(async () => {
+          await returned.promise;
+        });
+        await reader;
+        catalogReturned = undefined;
+      }
+      await whenRendered(() => screen.queryByText("first history"));
+      await pickReference();
+      await pickResource();
+      if (remount) {
+        await refreshCatalog("metadata-only", 1);
+        await refreshCatalog("readable", 2);
+        expect(screen.getByRole("button", removeResource)).toBeVisible();
+        expect(sends).toHaveLength(0);
+      }
+      await pickAttachment();
+      fireEvent.change(editor(), { target: { value: "Draft A" } });
+      const send = await whenRendered(() => {
+        const button = screen.queryByRole<HTMLButtonElement>("button", { name: "Send" });
+        return button && !button.disabled ? button : null;
+      });
+      await act(async () => {
+        fireEvent.click(send);
+        await sendRequested.promise;
+      });
+      const scope = pendingScope("", "local");
+      expect(readPending(scope).map(({ requestId }) => requestId)).toEqual([sends[0]?.requestId]);
+      expect(sends).toEqual([
+        expect.objectContaining({
+          text: "Draft A",
+          historyReferences: [historyReference.reference],
+          resourceIds: [resource.id],
+          attachmentIds: ["attachment-1"],
+        }),
+      ]);
+      const detached = whenRendered(() => {
+        const input = screen.queryByRole<HTMLTextAreaElement>("textbox", editorOptions);
+        return input &&
+          !input.disabled &&
+          !screen.queryByRole("region", { name: "History references" }) &&
+          !screen.queryByRole("button", removeResource) &&
+          !screen.queryByRole("button", previewAttachment)
+          ? true
+          : null;
+      });
+      await act(async () => {
+        sendResponse.reject(new ApiError(504, "outcome_unknown", "unknown"));
+      });
+      await detached;
+      expect(screen.queryByRole("button", removeResource)).not.toBeInTheDocument();
+
+      fireEvent.change(editor(), { target: { value: "Draft B" } });
+      await pickReference();
+      await pickResource();
+      await pickAttachment();
+      expect(references()).toHaveTextContent("Read-only history");
+      expect(screen.getByRole("button", removeResource)).toBeVisible();
+
+      if (remount) {
+        await pickReference(independent.title);
+        // A transient metadata-only catalog entry removes the reader, but the same
+        // session and history-search scope remain selected in the controller.
+        await refreshCatalog("metadata-only", 3);
+        expect(readPending(scope)).toHaveLength(1);
+        await refreshCatalog("readable", 4);
+        expect(screen.getByRole("button", removeResource)).toBeVisible();
+        expect(screen.queryByRole("button", previewAttachment)).not.toBeInTheDocument();
+        await pickAttachment();
+      }
+      const receiptApplied = deferred<void>();
+      const unsubscribe = subscribePending(() => {
+        if (!readPending(scope).length) receiptApplied.resolve(undefined);
+      });
+      try {
+        settled = true;
+        await act(async () => {
+          publishSessionInvalidation(client, "first", ["receipts"]);
+          await receiptReturned.promise;
+          await receiptApplied.promise;
+        });
+      } finally {
+        unsubscribe();
+      }
+      expect(sends).toHaveLength(1);
+      expect(editor()).toHaveValue("Draft B");
+      if (remount) expect(references()).toHaveTextContent(independent.title);
+      expect(screen.getByRole("button", removeResource)).toBeVisible();
+      expect(screen.getByRole("button", previewAttachment)).toBeVisible();
+      expect(uploads).toBe(remount ? 3 : 2);
+      expect(references()).toHaveTextContent("Read-only history");
+      if (remount) {
+        const sendB = await whenRendered(() => {
+          const button = screen.queryByRole<HTMLButtonElement>("button", { name: "Send" });
+          return button && !button.disabled ? button : null;
+        });
+        await act(async () => {
+          fireEvent.click(sendB);
+          await nextRequested.promise;
+        });
+        expect(sends).toHaveLength(2);
+        expect(sends[1]).toMatchObject({ text: "Draft B", resourceIds: [resource.id] });
+        expect(sends[1]).not.toHaveProperty("resourceSelections");
+        expect(screen.queryByRole("button", removeResource)).not.toBeInTheDocument();
+      }
+    },
+  );
+
   it.each([
     {
       name: "CRLF before the selected line",

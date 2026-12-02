@@ -1,9 +1,13 @@
 // @vitest-environment node
+import {
+  claudeUsageLimitAccount,
+  type ClaudeUsageLimitAccountCache,
+} from "../../../packages/backend/src/agents/claude/claude-usage-limit-account";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ClaudeHostStateStore,
   type ClaudeHostWork,
@@ -103,8 +107,11 @@ describe("when AgentKib continues after a usage limit", () => {
       random: () => 0.5,
     });
 
-  it("arms 30–90 s after a reset at most a day away, as Claude Code does", () => {
-    expect(hold(now + 2 * HOUR)).toMatchObject({ continueAt: now + 2 * HOUR + 60_000, manual: null });
+  it("arms 30–90 s after a reset, including a weekly reset more than a day away", () => {
+    expect(hold(now + 2 * HOUR)).toMatchObject({
+      continueAt: now + 2 * HOUR + 60_000,
+      manual: null,
+    });
     const early = holdUsageLimit("claude-code", hit(now + HOUR), {
       deviceId: "d",
       bootId: "b",
@@ -119,14 +126,21 @@ describe("when AgentKib continues after a usage limit", () => {
     });
     expect(early.continueAt! - (now + HOUR)).toBe(30_000);
     expect(late.continueAt! - (now + HOUR)).toBeLessThan(90_000);
-    expect(hold(now + 25 * HOUR)).toMatchObject({ continueAt: null, manual: "reset-too-far" });
+    expect(hold(now + 25 * HOUR)).toMatchObject({
+      continueAt: now + 25 * HOUR + 60_000,
+      manual: null,
+    });
     expect(hold(null)).toMatchObject({ continueAt: null, manual: "reset-unknown" });
     // DeepSeek Harness has no reset time to wait for.
     expect(
-      holdUsageLimit("deepseek-harness", { ...hit(null), kind: "quota" }, {
-        deviceId: "d",
-        bootId: "b",
-      }),
+      holdUsageLimit(
+        "deepseek-harness",
+        { ...hit(null), kind: "quota" },
+        {
+          deviceId: "d",
+          bootId: "b",
+        },
+      ),
     ).toMatchObject({ continueAt: null, manual: "reset-unknown" });
   });
 
@@ -144,24 +158,39 @@ describe("when AgentKib continues after a usage limit", () => {
     });
   });
 
-  it("is due at its time, stale long after it, and never in a later run", () => {
+  it("keeps the original deadline and hides account identity in a later run", () => {
     const limit = hold(now + HOUR);
     expect(usageLimitContinue(limit, "boot-1", now)).toBe("wait");
     expect(usageLimitContinue(limit, "boot-1", limit.continueAt!)).toBe("due");
-    expect(usageLimitContinue(limit, "boot-1", limit.continueAt! + 31 * 60_000)).toBe("stale");
-    expect(usageLimitContinue(limit, "boot-2", limit.continueAt!)).toBe("never");
-    // Clients see no device or run, and a hold from an earlier run as one the person continues.
-    expect(usageLimitView(limit, "boot-2")).toEqual({
+    expect(usageLimitContinue(limit, "boot-1", limit.continueAt! + 31 * 60_000)).toBe("due");
+    expect(usageLimitContinue(limit, "boot-2", limit.continueAt!)).toBe("due");
+    expect(usageLimitView({ ...limit, accountKey: "fixture" }, "boot-2")).toEqual({
       resetsAt: now + HOUR,
       kind: "five-hour",
       scope: null,
       message: text,
       agent: "claude-code",
-      continueAt: null,
-      manual: "restarted",
+      continueAt: limit.continueAt,
+      manual: null,
       autoContinues: 0,
     });
     expect(usageLimitView(limit, "boot-1")).not.toHaveProperty("deviceId");
+  });
+
+  it.each(["credits", "quota"] as const)("does not automatically spend exhausted %s", (kind) => {
+    const period = hold(now + 25 * HOUR);
+    const balance = holdUsageLimit(
+      "claude-code",
+      { ...hit(period.resetsAt), kind },
+      {
+        deviceId: period.deviceId,
+        bootId: period.bootId,
+        now,
+      },
+    );
+    expect(balance).toMatchObject({ continueAt: null, manual: "off" });
+    expect(usageLimitContinue({ ...period, kind }, "boot-1", period.continueAt!)).toBe("never");
+    expect(usageLimitArmable({ ...balance, manual: "reset-too-far" }, "boot-1", now)).toBe(false);
   });
 
   it("reads Claude Code's limit names and reset times", () => {
@@ -253,7 +282,12 @@ describe("the host state of a session its usage limit holds", () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "agentkib-claude-limit-"));
     directories.push(directory);
     const bootId = randomUUID();
-    return { directory, bootId, sessionId: randomUUID(), store: new ClaudeHostStateStore(directory, bootId) };
+    return {
+      directory,
+      bootId,
+      sessionId: randomUUID(),
+      store: new ClaudeHostStateStore(directory, bootId),
+    };
   }
   const limit = (resetsAt: number): UsageLimitHit => ({
     resetsAt,
@@ -276,6 +310,78 @@ describe("the host state of a session its usage limit holds", () => {
     ...overrides,
   });
 
+  it.each(["cancelled", "global-off"] as const)(
+    "does not release Claude queued work on account change when %s",
+    async (setting) => {
+      const { store, sessionId, directory } = await fixture();
+      store.update(sessionId, (state) => state.work.push(queued()));
+      store.complete(sessionId, randomUUID(), {
+        success: false,
+        usage: null,
+        usageLimit: limit(Date.now() + HOUR),
+        accountKey: "a".repeat(64),
+      });
+      if (setting === "cancelled")
+        store.update(sessionId, (state) => {
+          state.usageLimit!.manual = "cancelled";
+          state.usageLimit!.continueAt = null;
+        });
+      else {
+        const { writePreference } = await import("../../../packages/backend/src/preferences");
+        writePreference(directory, "usage_limit_auto_continue", false);
+      }
+      const { claudeScheduleListEntry } =
+        await import("../../../packages/backend/src/agents/claude/claude-schedule-recovery");
+      const accountKey = () => "b".repeat(64);
+      const previous = store.read(sessionId);
+      expect(
+        claudeScheduleListEntry({ id: sessionId, workspaceId: "workspace" }, {}, previous, null, {
+          accountKey,
+          autoContinue: () => setting !== "global-off",
+        }).continueAt,
+      ).toBe(previous.usageLimit!.continueAt);
+      expect(store.continueAfterLimit(sessionId, "continue", Date.now(), accountKey())).not.toBe(
+        "continued",
+      );
+      expect(store.next(sessionId)).toBeNull();
+      expect(store.read(sessionId)).toMatchObject({ paused: true, work: [{ kind: "queue" }] });
+    },
+  );
+
+  it("does not resume a pre-upgrade hold lacking an account binding", async () => {
+    const { store, sessionId, directory } = await fixture();
+    store.update(sessionId, (state) => state.work.push(queued()));
+    store.complete(sessionId, randomUUID(), {
+      success: false,
+      usage: null,
+      usageLimit: limit(Date.now() + HOUR),
+    });
+    store.update(sessionId, (state) => {
+      delete state.usageLimit!.accountKey;
+    });
+    const later = new ClaudeHostStateStore(directory, randomUUID());
+    expect(later.continueAfterLimit(sessionId, "continue", Date.now() + 2 * HOUR)).toBe("never");
+    expect(later.next(sessionId)).toBeNull();
+  });
+
+  it("continues the interrupted turn without releasing a user-stopped queue", async () => {
+    const { store, sessionId } = await fixture();
+    store.update(sessionId, (state) => state.work.push(queued()));
+    store.stopUserSchedule(sessionId);
+    store.complete(sessionId, randomUUID(), {
+      success: false,
+      usage: null,
+      usageLimit: limit(Date.now() + HOUR),
+    });
+    const due = store.read(sessionId).usageLimit!.continueAt!;
+    expect(store.continueAfterLimit(sessionId, "continue", due)).toBe("continued");
+    expect(store.next(sessionId)).toMatchObject({ kind: "continue" });
+    expect(store.read(sessionId)).toMatchObject({
+      userScheduleStopped: true,
+      work: [{ kind: "queue", status: "pending" }, { kind: "continue" }],
+    });
+  });
+
   it("holds the queue after the person's message meets the limit, then continues in their name", async () => {
     const { store, sessionId } = await fixture();
     const resetsAt = Date.now() + HOUR;
@@ -292,9 +398,9 @@ describe("the host state of a session its usage limit holds", () => {
     const continueAt = state.usageLimit!.continueAt!;
     expect(continueAt).toBeGreaterThanOrEqual(resetsAt + 30_000);
     expect(store.next(sessionId)).toBeNull();
-    expect(store.continueAfterLimit(sessionId, AUTO_CONTINUE_TEXT["claude-code"], continueAt - 1)).toBe(
-      "wait",
-    );
+    expect(
+      store.continueAfterLimit(sessionId, AUTO_CONTINUE_TEXT["claude-code"], continueAt - 1),
+    ).toBe("wait");
     expect(store.continueAfterLimit(sessionId, AUTO_CONTINUE_TEXT["claude-code"], continueAt)).toBe(
       "continued",
     );
@@ -345,7 +451,7 @@ describe("the host state of a session its usage limit holds", () => {
     });
   });
 
-  it("gives way to the person, waits for them when the time passed long ago or AgentKib restarted", async () => {
+  it("gives way to the person and retains the deadline through sleep and restart", async () => {
     const { store, sessionId, directory } = await fixture();
     store.complete(sessionId, randomUUID(), {
       success: false,
@@ -363,11 +469,20 @@ describe("the host state of a session its usage limit holds", () => {
       deviceId: "device-a",
     });
     const due = store.read(sessionId).usageLimit!.continueAt!;
-    expect(store.continueAfterLimit(sessionId, "continue", due + 31 * 60_000)).toBe("stale");
+    const wake = due + 31 * 60_000;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(wake);
+      expect(store.continueAfterLimit(sessionId, "continue")).toBe("continued");
+      expect(store.continueAfterLimit(sessionId, "continue")).toBe("never");
+    } finally {
+      vi.useRealTimers();
+    }
     expect(store.read(sessionId)).toMatchObject({
-      paused: true,
-      usageLimit: { continueAt: null, manual: "stale" },
+      paused: false,
+      usageLimit: { continueAt: null, manual: null, autoContinues: 1 },
     });
+    expect(store.read(sessionId).work.filter(({ kind }) => kind === "continue")).toHaveLength(1);
 
     const other = randomUUID();
     store.complete(other, randomUUID(), {
@@ -378,8 +493,105 @@ describe("the host state of a session its usage limit holds", () => {
     });
     const later = new ClaudeHostStateStore(directory, randomUUID());
     const armed = later.read(other).usageLimit!;
+    expect(usageLimitView(armed, later.bootId)).toMatchObject({
+      continueAt: armed.continueAt,
+      manual: null,
+    });
+    expect(later.continueAfterLimit(other, "continue", armed.continueAt!)).toBe("continued");
     expect(later.continueAfterLimit(other, "continue", armed.continueAt!)).toBe("never");
-    expect(usageLimitView(armed, later.bootId)).toMatchObject({ continueAt: null, manual: "restarted" });
+  });
+
+  it("keeps queued work in order if a restart misses the reset or the account changes", async () => {
+    const { store, sessionId, directory } = await fixture();
+    const first = queued();
+    const second = queued();
+    store.update(sessionId, (state) => state.work.push(first, second));
+    store.complete(sessionId, randomUUID(), {
+      success: false,
+      usage: null,
+      usageLimit: limit(Date.now() + HOUR),
+      accountKey: "a".repeat(64),
+    });
+    const later = new ClaudeHostStateStore(directory, randomUUID());
+    const due = store.read(sessionId).usageLimit!.continueAt!;
+    expect(later.continueAfterLimit(sessionId, "continue", due - 100)).toBe("wait");
+    expect(later.continueAfterLimit(sessionId, "continue", due - 100, "b".repeat(64))).toBe(
+      "continued",
+    );
+    expect(later.read(sessionId).usageLimit).toBeNull();
+    expect(later.read(sessionId).work).toEqual([first, second]);
+    later.complete(sessionId, randomUUID(), {
+      success: false,
+      usage: null,
+      usageLimit: limit(Date.now() + HOUR),
+      accountKey: "b".repeat(64),
+    });
+    const restart = new ClaudeHostStateStore(directory, randomUUID());
+    const wake = restart.read(sessionId).usageLimit!.continueAt! + 31 * 60_000;
+    expect(restart.continueAfterLimit(sessionId, "continue", wake)).toBe("continued");
+    expect(restart.continueAfterLimit(sessionId, "continue", wake)).toBe("never");
+    expect(restart.read(sessionId).work).toEqual([first, second]);
+  });
+
+  it("does not lift a user pause when the running turn hits an otherwise resumable limit", async () => {
+    const { store, sessionId } = await fixture();
+    store.pause(sessionId, "user-paused");
+    store.complete(sessionId, randomUUID(), {
+      success: false,
+      usage: null,
+      usageLimit: limit(Date.now() + HOUR),
+    });
+    const due = store.read(sessionId).usageLimit!.continueAt!;
+    expect(store.continueAfterLimit(sessionId, "continue", due + HOUR)).toBe("never");
+    expect(store.read(sessionId)).toMatchObject({ paused: true, reason: "user-paused", work: [] });
+  });
+
+  it.each([true, false])(
+    "keeps an empty pause through reads before the live turn ends (limited: %s)",
+    async (limited) => {
+      const { directory, bootId, sessionId } = await fixture();
+      let running = true;
+      const store = new ClaudeHostStateStore(directory, bootId, {
+        turnMayHitLimit: () => running,
+      });
+      store.pause(sessionId, "user-paused");
+      for (const read of [store.peek(sessionId), store.read(sessionId)])
+        expect(read).toMatchObject({ paused: true, reason: "user-paused", work: [] });
+      running = false;
+      store.complete(sessionId, randomUUID(), {
+        success: !limited,
+        usage: null,
+        usageLimit: limited ? limit(Date.now() + HOUR) : null,
+      });
+      expect(store.read(sessionId)).toMatchObject({
+        paused: limited,
+        reason: limited ? "user-paused" : null,
+        work: [],
+      });
+      if (limited) {
+        const due = store.read(sessionId).usageLimit!.continueAt!;
+        expect(store.continueAfterLimit(sessionId, "continue", due + HOUR)).toBe("never");
+        expect(store.read(sessionId).work).toEqual([]);
+      }
+    },
+  );
+
+  it("does not resume an already armed hold if the global setting was switched off", async () => {
+    const { store, sessionId, directory } = await fixture();
+    store.complete(sessionId, randomUUID(), {
+      success: false,
+      usage: null,
+      usageLimit: limit(Date.now() + HOUR),
+    });
+    const due = store.read(sessionId).usageLimit!.continueAt!;
+    const { writePreference } = await import("../../../packages/backend/src/preferences");
+    writePreference(directory, "usage_limit_auto_continue", false);
+    expect(store.continueAfterLimit(sessionId, "continue", due + HOUR)).toBe("off");
+    expect(store.read(sessionId)).toMatchObject({
+      paused: true,
+      usageLimit: { continueAt: null, manual: "off" },
+      work: [],
+    });
   });
 });
 
@@ -426,7 +638,12 @@ describe("reading Codex's account limits for the reset time", () => {
     });
     expect(
       codexUsageLimitHit(
-        { rateLimits: { rateLimitReachedType: "workspace_member_credits_depleted" } },
+        {
+          rateLimits: {
+            primary: window(100, 300, 1_000),
+            rateLimitReachedType: "workspace_member_credits_depleted",
+          },
+        },
         "m",
       ).kind,
     ).toBe("credits");
@@ -436,7 +653,12 @@ describe("reading Codex's account limits for the reset time", () => {
 
 describe("the person's choice about continuing after a reset", () => {
   const now = Date.UTC(2026, 10, 16, 6, 0);
-  const hit: UsageLimitHit = { resetsAt: now + HOUR, kind: "five-hour", scope: null, message: text };
+  const hit: UsageLimitHit = {
+    resetsAt: now + HOUR,
+    kind: "five-hour",
+    scope: null,
+    message: text,
+  };
   const context = { deviceId: "d", bootId: "boot-1", now, random: () => 0.5 };
 
   it("is on unless turned off for this computer", async () => {
@@ -459,23 +681,61 @@ describe("the person's choice about continuing after a reset", () => {
   it("can be asked for this time after all, while the reset is still ahead", () => {
     const off = holdUsageLimit("claude-code", hit, { ...context, autoContinue: false });
     expect(usageLimitArmable(off, "boot-1", now)).toBe(true);
-    expect(armUsageLimit({ ...off, autoContinues: 3 }, { bootId: "boot-2", now, random: () => 0 })).toMatchObject({
+    expect(
+      armUsageLimit({ ...off, autoContinues: 3 }, { bootId: "boot-2", now, random: () => 0 }),
+    ).toMatchObject({
       continueAt: now + HOUR + 30_000,
       manual: null,
       autoContinues: 0,
       bootId: "boot-2",
     });
     const far = holdUsageLimit("claude-code", { ...hit, resetsAt: now + 30 * HOUR }, context);
-    expect(usageLimitArmable(far, "boot-1", now)).toBe(true);
+    expect(usageLimitArmable(far, "boot-1", now)).toBe(false);
+    const previouslyHeld = { ...far, continueAt: null, manual: "reset-too-far" } as const;
+    expect(usageLimitArmable(previouslyHeld, "boot-1", now)).toBe(true);
     // Armed already, reset passed, or no reset time: nothing to ask for.
     const armed = holdUsageLimit("claude-code", hit, context);
     expect(usageLimitArmable(armed, "boot-1", now)).toBe(false);
     expect(usageLimitArmable(off, "boot-1", now + 2 * HOUR)).toBe(false);
     expect(
-      usageLimitArmable(holdUsageLimit("codex", { ...hit, resetsAt: null }, context), "boot-1", now),
+      usageLimitArmable(
+        holdUsageLimit("codex", { ...hit, resetsAt: null }, context),
+        "boot-1",
+        now,
+      ),
     ).toBe(false);
-    // Armed by an earlier run of AgentKib, which no longer fires it.
-    expect(usageLimitArmable(armed, "boot-2", now)).toBe(true);
+    expect(usageLimitArmable(armed, "boot-2", now)).toBe(false);
     expect(armUsageLimit(armed, { bootId: "boot-1", now })).toBeNull();
   });
 });
+
+it.each([300 * 1024, 5 * 1024 * 1024])(
+  "reads and caches an account in a %i byte Claude configuration",
+  async (size) => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "agentkib-claude-account-"));
+    try {
+      const file = path.join(home, ".claude.json");
+      const replacement = path.join(home, ".replacement");
+      const config = (accountUuid: string) =>
+        JSON.stringify({
+          projects: "x".repeat(size),
+          oauthAccount: { accountUuid, organizationUuid: "fixture-org" },
+        });
+      const cache: ClaudeUsageLimitAccountCache = {};
+      const salt = vi.fn(() => "fixture-salt");
+      const account = () => claudeUsageLimitAccount({ HOME: home }, salt, cache);
+      await writeFile(file, config("first"));
+      const key = account();
+      expect(key).toMatch(/^[a-f0-9]{64}$/);
+      expect(account()).toBe(key);
+      expect(salt).toHaveBeenCalledTimes(1);
+      expect(Object.keys(cache.entry!)).toEqual(["identity", "accountKey"]);
+      await writeFile(replacement, config("other"));
+      await rename(replacement, file);
+      expect(account()).not.toBe(key);
+      expect(salt).toHaveBeenCalledTimes(2);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  },
+);

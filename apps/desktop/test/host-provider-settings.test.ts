@@ -47,6 +47,37 @@ describe("Provider settings preflight", () => {
     );
   });
 
+  it("requires an explicit model for effort when the current model is only historical evidence", () => {
+    const inherited = {
+      ...state,
+      writable: {
+        ...state.writable,
+        effort: { available: false, reason: "native-model-unconfirmed" },
+      },
+    };
+    const policy = { clearEffort: true, resolvedModel: true };
+    for (const effort of ["low", null]) {
+      expect(() =>
+        validateProviderSettings({ ...body, effort }, inherited, policy, () => {}),
+      ).toThrow("native-model-unconfirmed");
+    }
+    const paired = { model: "alias", effort: "low" };
+    expect(validateProviderSettings({ ...body, ...paired }, inherited, policy, () => {})).toEqual(
+      paired,
+    );
+    expect(() =>
+      validateProviderSettings({ ...body, ...paired, effort: "max" }, inherited, policy, () => {}),
+    ).toThrow("unsupported_effort");
+    expect(() =>
+      validateProviderSettings(
+        { ...body, ...paired },
+        { ...inherited, writable: { ...inherited.writable, model: false } },
+        policy,
+        () => {},
+      ),
+    ).toThrow("setting_unavailable");
+  });
+
   it("checks an elevated permission mode before projecting settings and rejects unwritable modes first", () => {
     const requireFullAccess = vi.fn(() => {
       throw new ControlValidationError(403, "permission_denied");

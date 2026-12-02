@@ -45,7 +45,10 @@ export class ClaudeTranscriptProofs {
   }
 
   /** Resuming needs a verified native identity. A large log's content is not a rename proof. */
-  resume(nativeId: string, workspace: string): { version: string; fingerprint: string | null } {
+  resume(
+    nativeId: string,
+    workspace: string,
+  ): { version: string; fingerprint: string | null; transcript: string } {
     const transcript = this.verifiedTarget(nativeId, workspace);
     const metadata = lstatSync(transcript, { bigint: true });
     if (!metadata.isFile() || metadata.isSymbolicLink())
@@ -65,7 +68,7 @@ export class ClaudeTranscriptProofs {
       metadata.mtimeNs,
       metadata.ctimeNs,
     ].join("\0");
-    return { version, fingerprint };
+    return { version, fingerprint, transcript };
   }
 
   read(nativeId: string, workspace: string): ClaudeTranscriptProof {

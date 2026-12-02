@@ -62,6 +62,25 @@ function rows(contents: string) {
     .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)));
 }
 
+it.each(["schedule-list", "schedule-prepare", "schedule-dispatch", "schedule-recover"])(
+  "records the scheduled operation %s without identifiers or content",
+  async (operation) => {
+    const { files, trace } = await fixture();
+    trace.record({
+      kind: "request",
+      method: RUNTIME_METHODS.sessionRequest,
+      operation,
+      durationMs: 1,
+      requestId: "private-request",
+      input: "private-report",
+    } as LocalRuntimeTraceEvent);
+    await trace.close();
+    const output = await readFile(files[0]!, "utf8");
+    expect(output).not.toContain("private-");
+    expect(rows(output)).toEqual([expect.objectContaining({ operation })]);
+  },
+);
+
 it("does not read the clock for catalog observation when diagnostics are inactive", () => {
   const now = vi.spyOn(performance, "now");
   try {

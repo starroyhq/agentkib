@@ -19,6 +19,7 @@ import { sessionCopy } from "../../session-copy";
 import type { SessionResource } from "@agentkib/web-client";
 import type { SessionPanels } from "@agentkib/session-ui";
 import type { SessionController } from "../../desktop-session-controller";
+import { useSessionResourceDraft } from "../../../../../../../../packages/session-ui/src/conversation/sessions/session-resource-draft";
 
 const doubles = vi.hoisted(() => ({
   session: {} as Partial<SessionController>,
@@ -33,7 +34,14 @@ vi.mock("../../desktop-session-navigation", () => ({ useSessionNavigate: () => d
 vi.mock("../../desktop-session-context", () => ({
   useSession: () => {
     const [message, setMessage] = useState("");
-    return { ...doubles.session, message, setMessage } as SessionController;
+    const { client, access, selected, current } = doubles.session;
+    const resourceDraft = useSessionResourceDraft(
+      client!,
+      access,
+      selected ?? "",
+      current?.workspace_id,
+    );
+    return { ...doubles.session, message, setMessage, resourceDraft } as SessionController;
   },
 }));
 vi.mock("@agentkib/session-ui", async (importOriginal) => ({
@@ -486,7 +494,7 @@ describe("composer sending shortcuts", () => {
         undefined,
         undefined,
         undefined,
-        { attachmentIds: [], resourceIds: ["file"] },
+        { attachmentIds: [], resourceIds: ["file"], resourceSelections: [expect.any(Symbol)] },
       ),
     );
   });
@@ -670,7 +678,13 @@ describe("composer sending shortcuts", () => {
     },
   );
   function grantWorkspaceReferences() {
-    Object.assign(doubles.session.access!.device!, { accessMode: "full", advancedControl: true });
+    doubles.session.access!.status = "approved";
+    doubles.session.current!.workspace_id = "workspace";
+    Object.assign(doubles.session.access!.device!, {
+      id: "device",
+      accessMode: "full",
+      advancedControl: true,
+    });
     doubles.session.capabilities!.features.context = { available: true };
   }
   function continuationFixture() {
@@ -1111,6 +1125,7 @@ describe("composer sending shortcuts", () => {
     expect(doubles.control.mock.lastCall?.[5]).toEqual({
       attachmentIds: ["attachment"],
       resourceIds: ["file"],
+      resourceSelections: [expect.any(Symbol)],
     });
   });
 
@@ -1151,6 +1166,7 @@ describe("composer sending shortcuts", () => {
     expect(doubles.control.mock.lastCall?.[5]).toEqual({
       attachmentIds: ["attachment"],
       resourceIds: ["file"],
+      resourceSelections: [expect.any(Symbol)],
     });
   });
 
@@ -1240,6 +1256,7 @@ describe("composer sending shortcuts", () => {
     },
   );
   it("retains transferred resource descriptors for reselection and never dispatches source context IDs", () => {
+    grantWorkspaceReferences();
     const take = vi.fn().mockReturnValueOnce({
       files: [],
       resources: [
@@ -1325,7 +1342,11 @@ describe("composer sending shortcuts", () => {
         undefined,
         undefined,
         undefined,
-        { attachmentIds: ["spec"], resourceIds: ["draft-resource"] },
+        {
+          attachmentIds: ["spec"],
+          resourceIds: ["draft-resource"],
+          resourceSelections: [expect.any(Symbol)],
+        },
       ),
     );
     rerender(<SessionComposer />);

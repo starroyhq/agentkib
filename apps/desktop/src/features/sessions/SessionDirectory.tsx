@@ -1,3 +1,10 @@
+import {
+  observeWindowedSessionRows,
+  resampleWindowedSessionRows,
+  restoreSessionScrollAnchor,
+  sessionScrollPosition,
+  WindowedSessionRows,
+} from "@agentkib/session-ui";
 import { useI18n } from "@/core/useI18n";
 import { api } from "@/core/api";
 import { sessionCollection } from "@agentkib/runtime-protocol";
@@ -49,19 +56,6 @@ import {
   useSessionDirectoryAgentMotion,
 } from "./session-directory-agent-motion";
 
-function directoryPosition(element: HTMLElement, scope: string) {
-  const viewport = element.getBoundingClientRect();
-  return {
-    scope,
-    scroll: element.scrollTop,
-    anchors: Array.from(element.querySelectorAll<HTMLElement>("[data-directory-anchor]"))
-      .map((node) => ({ node, box: node.getBoundingClientRect() }))
-      .filter(({ box }) => box.height > 0 && box.bottom > viewport.top && box.top < viewport.bottom)
-      .slice(0, 3)
-      .map(({ node, box }) => ({ id: node.dataset.directoryAnchor!, top: box.top - viewport.top })),
-  };
-}
-
 export function SessionDirectory({
   onMenuOpenChange,
 }: { onMenuOpenChange?: (open: boolean) => void } = {}) {
@@ -92,7 +86,7 @@ export function SessionDirectory({
     })),
   );
   const scrollRef = useRef<HTMLDivElement>(null);
-  const position = useRef<ReturnType<typeof directoryPosition> | undefined>(undefined);
+  const position = useRef<ReturnType<typeof sessionScrollPosition> | undefined>(undefined);
   const positionScope = JSON.stringify([view.agent, view.filter, view.host, view.unreadOnly]);
   // Review filtering is directory-only: an ACK must not close the reader it came from.
   const directorySessions = useMemo(
@@ -102,6 +96,7 @@ export function SessionDirectory({
         : hub.filtered,
     [hub.filtered, view.unreadOnly],
   );
+  const revealed = useSessionViewStore((state) => state.revealedSessionId);
   const setScrollTop = view.setScrollTop;
   const directoryReady = hub.usable ?? hub.ready;
   useLayoutEffect(() => {
@@ -109,6 +104,7 @@ export function SessionDirectory({
     const element = scrollRef.current;
     if (!element) return;
     element.scrollTop = useSessionViewStore.getState().scrollTop;
+    resampleWindowedSessionRows(element);
     useSessionViewStore.getState().setScrollTop(element.scrollTop);
   }, [directoryReady]);
   const {
@@ -139,34 +135,34 @@ export function SessionDirectory({
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (!element || !directoryReady) return;
-    if (agentMotion.active) {
+    if (agentMotion.active || revealed) {
       position.current = undefined;
       return;
     }
-    const previous = position.current;
-    if (previous?.scope === positionScope && previous.scroll > 0) {
-      const top = element.getBoundingClientRect().top;
-      const nodes = Array.from(element.querySelectorAll<HTMLElement>("[data-directory-anchor]"));
-      for (const anchor of previous.anchors) {
-        const node = nodes.find((item) => item.dataset.directoryAnchor === anchor.id);
-        const box = node?.getBoundingClientRect();
-        if (!box || box.height <= 0) continue;
-        element.scrollTop += box.top - top - anchor.top;
-        break;
-      }
-    }
-    position.current = directoryPosition(element, positionScope);
+    restoreSessionScrollAnchor(element, position.current, positionScope);
+    position.current = sessionScrollPosition(element, positionScope);
     setScrollTop(element.scrollTop);
   }, [
     agentMotion.active,
     directorySessions,
     hub.workspaces,
     directoryReady,
+    view.sessionOrder,
+    view.collapsed,
+    view.collapsedLeads,
     positionScope,
+    revealed,
     setScrollTop,
   ]);
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    if (!element || !directoryReady || agentMotion.active || revealed) return;
+    return observeWindowedSessionRows(element, () => {
+      position.current = sessionScrollPosition(element, positionScope);
+    });
+  }, [agentMotion.active, directoryReady, positionScope, revealed]);
   // A revealed session can sit in its repository's group rather than its own workspace's.
-  const revealed = useSessionViewStore((state) => state.revealedSessionId);
+  const windowed = directorySessions.length > 96;
   const revealedGroup = revealed
     ? groups.find((group) => group.sessions.some((session) => session.id === revealed))?.id
     : undefined;
@@ -190,12 +186,14 @@ export function SessionDirectory({
       </div>
       <div
         className="session-directory-tree min-h-0 flex-1 overflow-auto overscroll-contain pl-2 pr-2 pb-3"
+        data-windowed-session-viewport
+        style={{ overflowAnchor: "none" }}
         data-directory-agent-motion={agentMotion.active || undefined}
         ref={scrollRef}
         onScroll={(event) => {
           if (directoryReady && event.target === event.currentTarget) {
             if (!agentMotion.active)
-              position.current = directoryPosition(event.currentTarget, positionScope);
+              position.current = sessionScrollPosition(event.currentTarget, positionScope);
             view.setScrollTop(event.currentTarget.scrollTop);
           }
         }}
@@ -226,6 +224,14 @@ export function SessionDirectory({
             if (index !== -1)
               sessions[index] = sessionWithObservedActivity(sessions[index], selectedLive);
           }
+          const workerGroups = groupWorkersUnderLeads(sessions);
+          const revealRow = revealed;
+          const revealLead =
+            revealRow &&
+            workerGroups.find(
+              ({ session, workers }) =>
+                session.id === revealRow || workers.some(({ id }) => id === revealRow),
+            )?.session.id;
           const worktreeNames = group.worktrees.join("\n");
           const activity = sessionGroupActivity(sessions, locale);
           const groupDescription = [
@@ -347,283 +353,320 @@ export function SessionDirectory({
                   inert={!expanded}
                   aria-hidden={!expanded || undefined}
                 >
-                  {groupWorkersUnderLeads(sessions).map(({ session, workers }) => {
-                    const renderSessionRow = (
-                      rowSession: (typeof sessions)[number],
-                      nested: boolean,
-                      leadWorkersCount = 0,
-                      workersExpanded = true,
-                      hiddenWorkerActivity?: ReturnType<typeof sessionGroupActivity>,
-                    ) => {
-                      const sessionKey = `session:${rowSession.id}`;
-                      const sessionVisible = agentMotion.isVisible(sessionKey);
-                      const owner =
-                        hub.workspaces.find((item) => item.id === rowSession.workspace_id) ??
-                        workspace;
-                      const title = displaySessionTitle(rowSession.title, tr);
-                      const description = [
-                        title,
-                        `${sessionAgentNames[rowSession.agent]} · ${sessionRecordLabel(rowSession, tr)}`,
-                        rowSession.worktree ? worktreeLabel(rowSession.worktree, tr) : owner.path,
-                        rowSession.origin === "execution" ? tr("sessions.executionSession") : "",
-                        sessionSourceLabel(rowSession, hub.sessions, tr, formatDateTime),
-                      ]
-                        .filter(Boolean)
-                        .join("\n");
-                      const status = sessionContinuationListState(rowSession, locale);
-                      const toggleLabel = toggleLeadWorkersLabel(
-                        leadWorkersCount,
-                        workersExpanded,
-                        locale,
-                      );
-                      return (
-                        <DirectoryAgentFilterSlot
-                          key={rowSession.id}
-                          from={agentMotion.startSize(sessionKey)}
-                          visible={sessionVisible}
-                          sessionKey={sessionKey}
-                        >
-                          <div
-                            data-session-menu-row
-                            data-directory-anchor={sessionKey}
-                            data-nested-worker={nested ? "true" : undefined}
-                            className={cn(
-                              "session-directory-row group/session flex min-h-8 items-center gap-1 rounded-xl transition-colors hover:bg-sidebar-accent/70",
-                              hub.selected?.id === rowSession.id && "bg-sidebar-accent",
-                            )}
+                  <WindowedSessionRows
+                    items={expanded || agentMotion.active ? workerGroups : []}
+                    rowKey={({ session }) => session.id}
+                    listLabel={label ?? group.name}
+                    estimate={({ session, workers }) =>
+                      32 +
+                      (view.unreadOnly ||
+                      workers.some((worker) => worker.id === hub.selected?.id) ||
+                      !view.collapsedLeads[session.id]
+                        ? workers.length * 34
+                        : 0)
+                    }
+                    viewport={scrollRef}
+                    enabled={windowed}
+                    revealKey={revealLead || undefined}
+                    render={({ session, workers }) => {
+                      const renderSessionRow = (
+                        rowSession: (typeof sessions)[number],
+                        nested: boolean,
+                        leadWorkersCount = 0,
+                        workersExpanded = true,
+                        hiddenWorkerActivity?: ReturnType<typeof sessionGroupActivity>,
+                      ) => {
+                        const sessionKey = `session:${rowSession.id}`;
+                        const sessionVisible = agentMotion.isVisible(sessionKey);
+                        const owner =
+                          hub.workspaces.find((item) => item.id === rowSession.workspace_id) ??
+                          workspace;
+                        const title = displaySessionTitle(rowSession.title, tr);
+                        const description = [
+                          title,
+                          [sessionAgentNames[rowSession.agent], sessionRecordLabel(rowSession, tr)]
+                            .filter(Boolean)
+                            .join(" · "),
+                          rowSession.worktree ? worktreeLabel(rowSession.worktree, tr) : owner.path,
+                          rowSession.origin === "execution" ? tr("sessions.executionSession") : "",
+                          sessionSourceLabel(rowSession, hub.sessions, tr, formatDateTime),
+                        ]
+                          .filter(Boolean)
+                          .join("\n");
+                        const status = sessionContinuationListState(rowSession, locale);
+                        const toggleLabel = toggleLeadWorkersLabel(
+                          leadWorkersCount,
+                          workersExpanded,
+                          locale,
+                        );
+                        return (
+                          <DirectoryAgentFilterSlot
+                            key={rowSession.id}
+                            from={agentMotion.startSize(sessionKey)}
+                            visible={sessionVisible}
+                            sessionKey={sessionKey}
                           >
-                            <SessionDirectoryHoverCard
-                              title={title}
-                              details={[
-                                description.split("\n").slice(1).join("\n"),
-                                rowSession.orchestration
-                                  ? orchestrationLabel(rowSession.orchestration, hub.sessions, tr)
-                                  : "",
-                                status?.label,
-                              ]
-                                .filter(Boolean)
-                                .join("\n")}
-                              disabled={!!draggingId || !sessionVisible}
+                            <div
+                              data-session-menu-row
+                              data-directory-anchor={sessionKey}
+                              data-nested-worker={nested ? "true" : undefined}
+                              className={cn(
+                                "session-directory-row group/session flex min-h-8 items-center gap-1 rounded-xl transition-colors hover:bg-sidebar-accent/70",
+                                hub.selected?.id === rowSession.id && "bg-sidebar-accent",
+                              )}
                             >
-                              <Button
-                                variant="bare"
-                                size="content"
-                                data-session-entry
-                                draggable={!nested}
-                                className={cn(
-                                  "session-directory-item flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-xl border border-transparent py-1 pr-2 text-left transition-colors [&>div]:shrink-0 [&_strong]:truncate aria-[current=page]:font-medium",
-                                  nested
-                                    ? "pl-2.5"
-                                    : "session-directory-draggable pl-5 cursor-grab active:cursor-grabbing",
-                                  !nested &&
-                                    draggingId === `session:${rowSession.id}` &&
-                                    "session-directory-dragging opacity-[0.45]",
-                                  !nested &&
-                                    dropTargetId === rowSession.id &&
-                                    (dropAfter
-                                      ? "session-directory-drop-after bg-sidebar-accent shadow-[inset_0_-2px_0_var(--ring)]"
-                                      : "session-directory-drop-before bg-sidebar-accent shadow-[inset_0_2px_0_var(--ring)]"),
-                                )}
-                                onDragStart={
-                                  nested
-                                    ? undefined
-                                    : (event) =>
-                                        startDrag(
-                                          event,
-                                          {
+                              <SessionDirectoryHoverCard
+                                title={title}
+                                details={[
+                                  description.split("\n").slice(1).join("\n"),
+                                  rowSession.orchestration
+                                    ? orchestrationLabel(rowSession.orchestration, hub.sessions, tr)
+                                    : "",
+                                  status?.label,
+                                ]
+                                  .filter(Boolean)
+                                  .join("\n")}
+                                disabled={!!draggingId || !sessionVisible}
+                              >
+                                <Button
+                                  variant="bare"
+                                  size="content"
+                                  data-session-entry
+                                  draggable={!nested}
+                                  className={cn(
+                                    "session-directory-item flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-xl border border-transparent py-1 pr-2 text-left transition-colors [&>div]:shrink-0 [&_strong]:truncate aria-[current=page]:font-medium",
+                                    nested
+                                      ? "pl-2.5"
+                                      : "session-directory-draggable pl-5 cursor-grab active:cursor-grabbing",
+                                    !nested &&
+                                      draggingId === `session:${rowSession.id}` &&
+                                      "session-directory-dragging opacity-[0.45]",
+                                    !nested &&
+                                      dropTargetId === rowSession.id &&
+                                      (dropAfter
+                                        ? "session-directory-drop-after bg-sidebar-accent shadow-[inset_0_-2px_0_var(--ring)]"
+                                        : "session-directory-drop-before bg-sidebar-accent shadow-[inset_0_2px_0_var(--ring)]"),
+                                  )}
+                                  onDragStart={
+                                    nested
+                                      ? undefined
+                                      : (event) =>
+                                          startDrag(
+                                            event,
+                                            {
+                                              kind: "session",
+                                              workspaceId: group.id,
+                                              sessionId: rowSession.id,
+                                            },
+                                            `session:${rowSession.id}`,
+                                          )
+                                  }
+                                  onDragEnd={nested ? undefined : finishDrag}
+                                  onDragOver={
+                                    nested
+                                      ? undefined
+                                      : (event) =>
+                                          allowDrop(event, {
                                             kind: "session",
                                             workspaceId: group.id,
                                             sessionId: rowSession.id,
-                                          },
-                                          `session:${rowSession.id}`,
-                                        )
-                                }
-                                onDragEnd={nested ? undefined : finishDrag}
-                                onDragOver={
-                                  nested
-                                    ? undefined
-                                    : (event) =>
-                                        allowDrop(event, {
-                                          kind: "session",
-                                          workspaceId: group.id,
-                                          sessionId: rowSession.id,
-                                        })
-                                }
-                                onDrop={
-                                  nested
-                                    ? undefined
-                                    : (event) =>
-                                        dropBefore(event, {
-                                          kind: "session",
-                                          workspaceId: group.id,
-                                          sessionId: rowSession.id,
-                                        })
-                                }
-                                onKeyDown={
-                                  nested
-                                    ? undefined
-                                    : (event) =>
-                                        moveByKeyboard(event, {
-                                          kind: "session",
-                                          workspaceId: group.id,
-                                          sessionId: rowSession.id,
-                                        })
-                                }
-                                aria-describedby={
-                                  nested ? undefined : "session-directory-reorder-hint"
-                                }
-                                aria-keyshortcuts={
-                                  nested
-                                    ? "Shift+F10 ContextMenu"
-                                    : "Alt+ArrowUp Alt+ArrowDown Shift+F10 ContextMenu"
-                                }
-                                aria-current={
-                                  hub.selected?.id === rowSession.id ? "page" : undefined
-                                }
-                                onClick={() => {
-                                  if (view.unreadOnly && rowSession.readState?.status === "unread")
-                                    requestReadReview(
-                                      rowSession.id,
-                                      rowSession.readState,
-                                      rowSession.remote
-                                        ? `remote:${rowSession.remote.host_id}`
-                                        : "desktop-local",
-                                    );
-                                  hub.select(rowSession.id);
-                                }}
-                                aria-description={description}
-                              >
-                                <SessionDirectoryEntry
-                                  session={rowSession}
-                                  sessions={hub.sessions}
-                                  selected={hub.selected?.id === rowSession.id}
-                                  hideIndicators
-                                  nested={nested}
-                                />
-                                {rowSession.pinned === true && (
-                                  <SessionPinnedMark locale={locale} />
-                                )}
-                              </Button>
-                            </SessionDirectoryHoverCard>
-                            {leadWorkersCount > 0 && (
-                              <Button
-                                type="button"
-                                variant="bare"
-                                size="content"
-                                data-lead-workers-toggle={rowSession.id}
-                                aria-expanded={workersExpanded}
-                                aria-label={toggleLabel}
-                                title={toggleLabel}
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  view.toggleLead(rowSession.id);
-                                }}
-                                className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-md px-1 text-[11px] tabular-nums text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                              >
-                                {!workersExpanded && hiddenWorkerActivity?.label && (
-                                  <SessionContinuationDot
-                                    label={hiddenWorkerActivity.label}
-                                    active={
-                                      hiddenWorkerActivity.running > 0 &&
-                                      hiddenWorkerActivity.waiting === 0
-                                    }
-                                    waiting={hiddenWorkerActivity.waiting > 0}
+                                          })
+                                  }
+                                  onDrop={
+                                    nested
+                                      ? undefined
+                                      : (event) =>
+                                          dropBefore(event, {
+                                            kind: "session",
+                                            workspaceId: group.id,
+                                            sessionId: rowSession.id,
+                                          })
+                                  }
+                                  onKeyDown={
+                                    nested
+                                      ? undefined
+                                      : (event) =>
+                                          moveByKeyboard(event, {
+                                            kind: "session",
+                                            workspaceId: group.id,
+                                            sessionId: rowSession.id,
+                                          })
+                                  }
+                                  aria-describedby={
+                                    nested ? undefined : "session-directory-reorder-hint"
+                                  }
+                                  aria-keyshortcuts={
+                                    nested
+                                      ? "Shift+F10 ContextMenu"
+                                      : "Alt+ArrowUp Alt+ArrowDown Shift+F10 ContextMenu"
+                                  }
+                                  aria-current={
+                                    hub.selected?.id === rowSession.id ? "page" : undefined
+                                  }
+                                  onClick={() => {
+                                    if (
+                                      view.unreadOnly &&
+                                      rowSession.readState?.status === "unread"
+                                    )
+                                      requestReadReview(
+                                        rowSession.id,
+                                        rowSession.readState,
+                                        rowSession.remote
+                                          ? `remote:${rowSession.remote.host_id}`
+                                          : "desktop-local",
+                                      );
+                                    hub.select(rowSession.id);
+                                  }}
+                                  aria-description={description}
+                                >
+                                  <SessionDirectoryEntry
+                                    session={rowSession}
+                                    sessions={hub.sessions}
+                                    selected={hub.selected?.id === rowSession.id}
+                                    hideIndicators
+                                    nested={nested}
                                   />
-                                )}
-                                <span>{leadWorkersCount}</span>
-                                {workersExpanded ? (
-                                  <ChevronDown className="size-3" aria-hidden="true" />
-                                ) : (
-                                  <ChevronRight className="size-3" aria-hidden="true" />
-                                )}
-                              </Button>
-                            )}
-                            {/* A paired host's sessions are managed on that host. */}
-                            <SessionDirectoryTrailing
-                              session={rowSession}
-                              sessions={hub.sessions}
-                              workerSessions={workerSessions}
-                              local={!owner.remote && sessionVisible}
-                              remoteReadStateMarkSupported={
-                                rowSession.remote
-                                  ? hub.remoteReadStateMarkHosts?.[rowSession.remote.host_id] ===
-                                    true
-                                  : undefined
-                              }
-                              onChanged={() => void hub.refresh()}
-                              onOpenFork={() => {
-                                useSessionViewStore
-                                  .getState()
-                                  .requestPanel(rowSession.id, "actions");
-                                if (hub.selected?.id !== rowSession.id) hub.select(rowSession.id);
-                              }}
-                              onOpenWorkspace={
-                                !owner.remote && owner.path && owner.id === rowSession.workspace_id
-                                  ? async () => {
-                                      await api.openWorkspaceStoragePath(owner.id, "");
-                                    }
-                                  : undefined
-                              }
-                              onConnectTerminal={() => {
-                                useSessionViewStore
-                                  .getState()
-                                  .requestPanel(rowSession.id, "terminal");
-                                if (hub.selected?.id !== rowSession.id) hub.select(rowSession.id);
-                              }}
-                              onOpenIntegrations={
-                                appNav ? () => appNav.app.openSettings("integrations") : undefined
-                              }
-                              onOpenWorkspaces={
-                                appNav ? () => appNav.app.navigateGlobal("workspaces") : undefined
-                              }
-                              onOpenLeadPanel={(targetSessionId) => {
-                                const target = hub.sessions.find(
-                                  (item) =>
-                                    item.id === targetSessionId ||
-                                    item.indexedSessionIds?.includes(targetSessionId),
-                                );
-                                const resolvedId = target?.id ?? targetSessionId;
-                                if (target) useSessionViewStore.getState().revealSession(target);
-                                useSessionViewStore.getState().requestPanel(resolvedId, "actions");
-                                if (hub.selected?.id !== resolvedId) hub.select(resolvedId);
-                              }}
-                              onDeleted={() => {
-                                if (hub.selected?.id === rowSession.id) hub.select(undefined, true);
-                                void hub.refresh();
-                              }}
-                            />
-                          </div>
-                        </DirectoryAgentFilterSlot>
+                                  {rowSession.pinned === true && (
+                                    <SessionPinnedMark locale={locale} />
+                                  )}
+                                </Button>
+                              </SessionDirectoryHoverCard>
+                              {leadWorkersCount > 0 && (
+                                <Button
+                                  type="button"
+                                  variant="bare"
+                                  size="content"
+                                  data-lead-workers-toggle={rowSession.id}
+                                  aria-expanded={workersExpanded}
+                                  aria-label={toggleLabel}
+                                  title={toggleLabel}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    view.toggleLead(rowSession.id);
+                                  }}
+                                  className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-md px-1 text-[11px] tabular-nums text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                                >
+                                  {!workersExpanded && hiddenWorkerActivity?.label && (
+                                    <SessionContinuationDot
+                                      label={hiddenWorkerActivity.label}
+                                      active={
+                                        hiddenWorkerActivity.running > 0 &&
+                                        hiddenWorkerActivity.waiting === 0
+                                      }
+                                      waiting={hiddenWorkerActivity.waiting > 0}
+                                    />
+                                  )}
+                                  <span>{leadWorkersCount}</span>
+                                  {workersExpanded ? (
+                                    <ChevronDown className="size-3" aria-hidden="true" />
+                                  ) : (
+                                    <ChevronRight className="size-3" aria-hidden="true" />
+                                  )}
+                                </Button>
+                              )}
+                              {/* A paired host's sessions are managed on that host. */}
+                              <SessionDirectoryTrailing
+                                session={rowSession}
+                                sessions={hub.sessions}
+                                workerSessions={workerSessions}
+                                local={!owner.remote && sessionVisible}
+                                remoteReadStateMarkSupported={
+                                  rowSession.remote
+                                    ? hub.remoteReadStateMarkHosts?.[rowSession.remote.host_id] ===
+                                      true
+                                    : undefined
+                                }
+                                onChanged={() => void hub.refresh()}
+                                onOpenFork={() => {
+                                  useSessionViewStore
+                                    .getState()
+                                    .requestPanel(rowSession.id, "actions");
+                                  if (hub.selected?.id !== rowSession.id) hub.select(rowSession.id);
+                                }}
+                                onOpenWorkspace={
+                                  !owner.remote &&
+                                  owner.path &&
+                                  owner.id === rowSession.workspace_id
+                                    ? async () => {
+                                        await api.openWorkspaceStoragePath(owner.id, "");
+                                      }
+                                    : undefined
+                                }
+                                onConnectTerminal={() => {
+                                  useSessionViewStore
+                                    .getState()
+                                    .requestPanel(rowSession.id, "terminal");
+                                  if (hub.selected?.id !== rowSession.id) hub.select(rowSession.id);
+                                }}
+                                onOpenIntegrations={
+                                  appNav ? () => appNav.app.openSettings("integrations") : undefined
+                                }
+                                onOpenWorkspaces={
+                                  appNav ? () => appNav.app.navigateGlobal("workspaces") : undefined
+                                }
+                                onOpenLeadPanel={(targetSessionId) => {
+                                  const target = hub.sessions.find(
+                                    (item) =>
+                                      item.id === targetSessionId ||
+                                      item.indexedSessionIds?.includes(targetSessionId),
+                                  );
+                                  const resolvedId = target?.id ?? targetSessionId;
+                                  if (target) useSessionViewStore.getState().revealSession(target);
+                                  useSessionViewStore
+                                    .getState()
+                                    .requestPanel(resolvedId, "actions");
+                                  if (hub.selected?.id !== resolvedId) hub.select(resolvedId);
+                                }}
+                                onDeleted={() => {
+                                  if (hub.selected?.id === rowSession.id)
+                                    hub.select(undefined, true);
+                                  void hub.refresh();
+                                }}
+                              />
+                            </div>
+                          </DirectoryAgentFilterSlot>
+                        );
+                      };
+
+                      const workerSelected = workers.some(
+                        (worker) => worker.id === hub.selected?.id,
                       );
-                    };
+                      const workersExpanded =
+                        view.unreadOnly || workerSelected || !view.collapsedLeads[session.id];
+                      const workerActivity = workers.length
+                        ? sessionGroupActivity(workers, locale)
+                        : undefined;
 
-                    const workerSelected = workers.some((worker) => worker.id === hub.selected?.id);
-                    const workersExpanded =
-                      view.unreadOnly || workerSelected || !view.collapsedLeads[session.id];
-                    const workerActivity = workers.length
-                      ? sessionGroupActivity(workers, locale)
-                      : undefined;
-
-                    return (
-                      <Fragment key={session.id}>
-                        {renderSessionRow(
-                          session,
-                          false,
-                          workers.length,
-                          workersExpanded,
-                          workerActivity,
-                        )}
-                        {workers.length > 0 && workersExpanded && (
-                          <div
-                            data-lead-workers-group={session.id}
-                            className="ml-5 space-y-0.5 border-l border-border/70 pl-1.5"
-                          >
-                            {workers.map((worker) => renderSessionRow(worker, true))}
-                          </div>
-                        )}
-                      </Fragment>
-                    );
-                  })}
+                      return (
+                        <Fragment key={session.id}>
+                          {renderSessionRow(
+                            session,
+                            false,
+                            workers.length,
+                            workersExpanded,
+                            workerActivity,
+                          )}
+                          {workers.length > 0 && workersExpanded && (
+                            <div
+                              data-lead-workers-group={session.id}
+                              className="ml-5 space-y-0.5 border-l border-border/70 pl-1.5"
+                            >
+                              <WindowedSessionRows
+                                items={workers}
+                                rowKey={(worker) => worker.id}
+                                estimate={34}
+                                listLabel={toggleLeadWorkersLabel(workers.length, true, locale)}
+                                viewport={scrollRef}
+                                enabled={windowed && workers.length > 24}
+                                revealKey={revealRow}
+                                render={(worker) => renderSessionRow(worker, true)}
+                              />
+                            </div>
+                          )}
+                        </Fragment>
+                      );
+                    }}
+                  />
                 </CollapsibleContent>
                 <DirectoryAgentFilterSlot from={groupStart} visible={groupVisible}>
                   <div className="h-1" aria-hidden="true" />

@@ -1496,6 +1496,21 @@
         }
       }
     },
+    "claudeTerminalHandoverNotResumed": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "claude-terminal-handover-not-resumed"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "reason": "claude-terminal-handover-not-resumed"
+        }
+      }
+    },
     "claudeTerminalHandoverPermissionUnconfirmed": {
       "http": {
         "status": 409,
@@ -1508,6 +1523,21 @@
         "id": "example",
         "result": {
           "error": "claude-terminal-handover-permission-unconfirmed"
+        }
+      }
+    },
+    "claudeTerminalHandoverResumeUnconfirmed": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "claude-terminal-handover-resume-unconfirmed"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "reason": "claude-terminal-handover-resume-unconfirmed"
         }
       }
     },
@@ -2035,11 +2065,20 @@
         }
       }
     },
+    "workerQueuePaused": {},
     "workerCommandUnsupported": {
       "http": {
         "status": 409,
         "body": {
           "error": "worker-command-unsupported"
+        }
+      }
+    },
+    "workerTaskRegistrationFailed": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "worker-task-registration-failed"
         }
       }
     },

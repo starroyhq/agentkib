@@ -1,5 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Lane, Lead } from "./orchestration-registry";
+import {
+  linkWorkerTurn,
+  readWorkerTurnSources,
+  workerTurnsByNativeReceipt,
+} from "./orchestration-turn-sources";
 
 export const REPORT_KEYS_TABLE = `
   CREATE TABLE IF NOT EXISTS orchestration_report_keys (
@@ -19,13 +24,50 @@ export function reportKeyWriter(database: DatabaseSync, leadId: string) {
   );
   const has = (lane: Lane, key: string | null) =>
     key !== null && (lane.reportedTurns.includes(key) || !!exists.get(leadId, lane.id, key));
+  const rememberDurable = (lane: Lane, key: string) => insert.run(leadId, lane.id, key).changes;
+  const remember = (lane: Lane, key: string) => {
+    if (lane.reportedTurns.includes(key) || !rememberDurable(lane, key)) return false;
+    lane.reportedTurns.push(key);
+    return true;
+  };
   return {
     has,
-    remember(lane: Lane, key: string) {
-      if (lane.reportedTurns.includes(key) || !insert.run(leadId, lane.id, key).changes)
-        return false;
-      lane.reportedTurns.push(key);
-      return true;
+    remember,
+    rememberDurable,
+    turnKeys(
+      lane: Lane,
+      key: string,
+      aliases: readonly string[],
+      nativePrompt?: string,
+      pairedNativeTurnId?: string,
+    ) {
+      if (nativePrompt) {
+        const live = workerTurnsByNativeReceipt(database, leadId, lane, [nativePrompt]).get(
+          nativePrompt,
+        );
+        // A receipt can arrive while the report is reading history. Leave this candidate
+        // for the next scan, which will report it with the exact turn and the right reply.
+        if (live && pairedNativeTurnId && live !== key) return null;
+        if (live)
+          return linkWorkerTurn(
+            database,
+            leadId,
+            lane.id,
+            live,
+            [key, nativePrompt, ...aliases],
+            (id) => has(lane, id),
+          );
+      }
+      return linkWorkerTurn(database, leadId, lane.id, key, aliases, (id) => has(lane, id));
+    },
+    rememberTurn(lane: Lane, keys: readonly string[], taskKeys: readonly string[] = []) {
+      const seen = keys.some((key) => has(lane, key)) || taskKeys.some((key) => has(lane, key));
+      for (const key of keys) remember(lane, key);
+      for (const key of taskKeys) rememberDurable(lane, key);
+      return !seen;
+    },
+    taskSources(lane: Lane, turnId: string) {
+      return readWorkerTurnSources(database, leadId, lane.id, turnId);
     },
   };
 }

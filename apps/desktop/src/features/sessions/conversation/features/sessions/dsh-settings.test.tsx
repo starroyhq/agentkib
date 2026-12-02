@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
@@ -44,6 +44,7 @@ beforeEach(() => {
     current: { id: "session", agent: "deepseek-harness" },
     locale: "en-US",
     online: true,
+    controlReady: true,
     busy: false,
     usageEpoch: "observation-a",
     access: { bootId: "boot", device: { id: "device", accessMode: "full" } },
@@ -66,6 +67,75 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("DeepSeek Harness model settings in the composer", () => {
+  it("retries an initially failed settings read on another host observation at the same revision", async () => {
+    vi.mocked(state.client.sessionSettings).mockRejectedValueOnce(new Error("unavailable"));
+    const view = render(<SessionComposerControls session={state} {...props} />);
+    await act(async () => {});
+    expect(state.client.sessionSettings).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("button", { name: /DeepSeek Chat/ })).not.toBeInTheDocument();
+
+    view.rerender(
+      <SessionComposerControls session={{ ...state, settingsObservation: 1 }} {...props} />,
+    );
+    await act(async () => {});
+    expect(state.client.sessionSettings).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: /DeepSeek Chat/ })).toBeVisible();
+
+    view.rerender(
+      <SessionComposerControls session={{ ...state, settingsObservation: 2 }} {...props} />,
+    );
+    await act(async () => {});
+    expect(state.client.sessionSettings).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads a new running revision and lets the host-granted preset change alone", async () => {
+    state.live = {
+      ...state.live!,
+      executionMode: "dsh-follower",
+      status: "running",
+      turnId: "turn",
+    };
+    const busy = { available: false, reason: "session-busy" };
+    const presetSettings = {
+      ...settings,
+      current: { ...settings.current, policyId: "workspace-write" },
+      writable: { ...settings.writable, model: busy, effort: busy, policy: { available: true } },
+      options: {
+        ...settings.options,
+        policies: [
+          { id: "read-only", name: "Read Only" },
+          { id: "workspace-write", name: "Workspace Write" },
+        ],
+      },
+    };
+    vi.mocked(state.client.sessionSettings).mockResolvedValue(presetSettings);
+    const view = render(<SessionComposerControls session={state} {...props} />);
+    await act(async () => {});
+    expect(state.client.sessionSettings).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: /Execution policy: Workspace Write/ })).toBeEnabled();
+
+    vi.mocked(state.client.sessionSettings).mockResolvedValue({
+      ...presetSettings,
+      revision: 2,
+      current: { ...presetSettings.current, policyId: "read-only" },
+    });
+    state.live = { ...state.live, revision: 2 };
+    view.rerender(<SessionComposerControls session={state} {...props} />);
+    await act(async () => {});
+    expect(state.client.sessionSettings).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: /DeepSeek Chat/ })).toBeDisabled();
+    const permissions = screen.getByRole("button", { name: /Execution policy: Read Only/ });
+    expect(permissions).toBeEnabled();
+    await userEvent.click(permissions);
+    const preset = within(screen.getByRole("menu")).getByRole("menuitem", {
+      name: /^Workspace Write/,
+    });
+    await userEvent.click(preset);
+    expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", {
+      policyId: "workspace-write",
+    });
+  });
+
   it("reads DSH's own models and disables the registered picker when no policy is available", async () => {
     render(<SessionComposerControls session={state} {...props} />);
     await waitFor(() =>

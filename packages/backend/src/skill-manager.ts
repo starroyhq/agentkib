@@ -15,6 +15,7 @@ import { isReparseOrSymlink } from "./native-files";
 import { copySkillPackage, skillPackage, skillPreviewFile } from "./skill-package";
 import { commitTask, currentTask } from "./task-executor";
 import { SkillStateStore, SKILL_HASH_ALGORITHM, withSkillTargetLocks } from "./skill-state";
+import { scanSkillInventoryRoot } from "./skill-inventory-scan";
 import { readSkillSyncTargetJournals, safeSkillDirectoryName } from "./skill-sync-journal";
 
 type Agent =
@@ -156,8 +157,6 @@ const AGENTS: Agent[] = [
   "antigravity",
   "devin",
 ];
-const MAX_SKILL_SCAN_ENTRIES = 1_024;
-const MAX_SKILL_SCAN_DEPTH = 32;
 const PERSONAL_ROOTS: Record<Agent, string> = {
   codex: ".agents/skills",
   "claude-code": ".claude/skills",
@@ -1334,61 +1333,22 @@ export class SkillManager {
 
   async #inventory(targets: readonly Target[]) {
     const observations = new Map<string, Observation>();
-    const warnings: string[] = [];
+    const scanWarnings = new Set<string>();
+    let readRoot = false;
+    let unreadableRoot = false;
     for (const target of await this.#inventoryRoots(targets)) {
       const pathParts = path.resolve(target.root).split(path.sep);
       const compatibilityRoot =
         path.basename(target.root) === "skills" &&
         [".claude", ".agents"].includes(pathParts.at(-2) ?? "");
       const scanNested = compatibilityRoot && target.visible_to.includes("opencode");
-      const candidates: Array<{
-        name: string;
-        path: string;
-        resolvedPath: string | null;
-        symbolicLink: boolean;
-        nested: boolean;
-      }> = [];
-      let scannedEntries = 0;
-      let limitReached = false;
-      const visit = async (directory: string, depth: number, nested: boolean): Promise<void> => {
-        const entries = await fs
-          .readdir(directory, { withFileTypes: true })
-          .catch((error: NodeJS.ErrnoException) => {
-            if (error.code === "ENOENT") return [];
-            warnings.push(`${directory}: ${error.message}`);
-            return [];
-          });
-        for (const entry of entries) {
-          if (++scannedEntries > MAX_SKILL_SCAN_ENTRIES) {
-            limitReached = true;
-            return;
-          }
-          if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-          const entryPath = path.join(directory, entry.name);
-          const resolved = await fs.realpath(entryPath).catch(() => null);
-          const hasEntrypoint = resolved ? await exists(path.join(resolved, "SKILL.md")) : false;
-          if (scanNested && entry.isDirectory()) {
-            if (depth >= MAX_SKILL_SCAN_DEPTH) {
-              warnings.push(`${entryPath}: nested Skill scan depth limit reached`);
-            } else {
-              await visit(entryPath, depth + 1, true);
-              if (limitReached) return;
-            }
-          }
-          if (!hasEntrypoint && !entry.isSymbolicLink()) {
-            continue;
-          }
-          candidates.push({
-            name: entry.name,
-            path: entryPath,
-            resolvedPath: resolved,
-            symbolicLink: entry.isSymbolicLink(),
-            nested,
-          });
-        }
-      };
-      await visit(target.root, 0, false);
-      if (limitReached) warnings.push(`${target.root}: Skill scan limit reached`);
+      const { candidates, rootStatus } = await scanSkillInventoryRoot(
+        target.root,
+        scanNested,
+        scanWarnings,
+      );
+      readRoot ||= rootStatus === "read";
+      unreadableRoot ||= rootStatus === "unreadable";
       for (const candidate of candidates) {
         const { name, path: entryPath, resolvedPath: resolved, symbolicLink, nested } = candidate;
         const observationId = stableId(
@@ -1414,7 +1374,7 @@ export class SkillManager {
           workspace_id: target.workspace_id,
           agents: nested ? ["opencode"] : [...target.visible_to],
           kind: symbolicLink ? "symlink" : "directory",
-          status: !resolved ? "broken-link" : "observed",
+          status: "observed",
           owner: "external",
           library_id: null,
           diagnostics: symbolicLink
@@ -1423,6 +1383,9 @@ export class SkillManager {
         });
       }
     }
+    if (unreadableRoot && !readRoot)
+      throw new Error("Skill inventory could not be read", { cause: [...scanWarnings][0] });
+    const warnings = [...scanWarnings];
     const output = [...observations.values()].sort((left, right) =>
       left.path.localeCompare(right.path),
     );
@@ -1969,8 +1932,6 @@ export class SkillManager {
       inventory,
       deployments,
       resolveLocation: async (params: SyncLocationParams) => {
-        if (params.deployment_id && params.observation_id)
-          throw new Error("Choose exactly one deployment or observation ID");
         // Strict reads stay lazy: corrupt ownership must block the location,
         // without losing the inventory's existing warnings and readable rows.
         receipts ??= this.#allReceipts({}, targets);
@@ -2010,20 +1971,19 @@ export class SkillManager {
     const syncTargets = (await this.#syncRecoveryTargets(targets)).filter(
       (row) => row.operation_id !== ignoreSyncOperationId,
     );
+    const project = async (record: Deployment) => ({
+      ...record,
+      origin: record.origin ?? ("legacy-unknown" as const),
+      lifecycle_status: record.status === "inactive" ? ("inactive" as const) : ("active" as const),
+      display_name: await this.#deploymentDisplayName(record),
+      diagnostics: [...record.diagnostics],
+      visible_to: [] as Agent[],
+      source_is_current_library:
+        typeof record.library_root === "string" && samePath(record.library_root, this.#root),
+    });
     const known = await Promise.all(
       deployments.map(async (record) => {
-        const displayName = await this.#deploymentDisplayName(record);
-        const output = {
-          ...record,
-          origin: record.origin ?? "legacy-unknown",
-          lifecycle_status:
-            record.status === "inactive" ? ("inactive" as const) : ("active" as const),
-          display_name: displayName,
-          diagnostics: [...record.diagnostics],
-          visible_to: [] as Agent[],
-        };
-        const currentLibrary =
-          typeof record.library_root === "string" && samePath(record.library_root, this.#root);
+        const output = await project(record);
         const pending = journals.find((item) =>
           sameEntryPath(item.journal.destination, record.target),
         );
@@ -2053,7 +2013,7 @@ export class SkillManager {
           }
           output.visible_to = [...new Set(output.visible_to)];
         }
-        return { ...output, source_is_current_library: currentLibrary };
+        return output;
       }),
     );
     for (const journal of [
@@ -2065,20 +2025,11 @@ export class SkillManager {
       })),
     ]) {
       if (known.some((item) => sameEntryPath(item.target, journal.destination))) continue;
-      const displayName = await this.#deploymentDisplayName(journal.next_receipt);
       known.push({
-        ...journal.next_receipt,
-        origin: journal.next_receipt.origin ?? "legacy-unknown",
-        lifecycle_status:
-          journal.next_receipt.status === "inactive" ? ("inactive" as const) : ("active" as const),
-        display_name: displayName,
+        ...(await project(journal.next_receipt)),
         status: "recovery-required",
         operation_id: journal.operation_id,
         diagnostics: ["Interrupted Skill operation requires recovery"],
-        visible_to: [],
-        source_is_current_library:
-          typeof journal.next_receipt.library_root === "string" &&
-          samePath(journal.next_receipt.library_root, this.#root),
       });
     }
     return known;
@@ -2090,8 +2041,6 @@ export class SkillManager {
     mode: "package" | "ownership" = "package",
     operationId?: string,
   ): Promise<SkillSyncLocation> {
-    if (params.deployment_id && params.observation_id)
-      throw new Error("Choose exactly one deployment or observation ID");
     const targets = await this.targets();
     const receipts = await this.#allReceipts({}, targets);
     return this.#syncLocation(params, mode, operationId, { targets, receipts });
@@ -2103,6 +2052,8 @@ export class SkillManager {
     operationId: string | undefined,
     read: SyncLocationRead,
   ): Promise<SkillSyncLocation> {
+    if (params.deployment_id && params.observation_id)
+      throw new Error("Choose exactly one deployment or observation ID");
     const { targets, receipts } = read;
     let receipt: Deployment | null = null;
     let destination: string;
@@ -2514,6 +2465,18 @@ export class SkillManager {
     return this.#libraryDisplayName(record.library_id, record.library_root ?? this.#root).catch(
       () => record.package_name,
     );
+  }
+
+  async scheduledSyncDeployments(ids: ReadonlySet<string>) {
+    const files = [
+      this.#receiptFile("personal", this.#root),
+      ...this.#workspaceList().map(({ path }) => this.#receiptFile("workspace", path)),
+    ];
+    const rows = new Map<string, Deployment>();
+    for (const file of new Set(files))
+      for (const row of await this.#readReceipts(file).catch(() => []))
+        if (ids.has(row.id) && !rows.has(row.id)) rows.set(row.id, row);
+    return [...rows.values()];
   }
 
   async readPreviewFile(params: Record<string, unknown>) {

@@ -1,4 +1,4 @@
-import type { RefObject } from "react";
+import type { Dispatch, RefObject, SetStateAction } from "react";
 import type { Access, SessionSettings, WebClient } from "@agentkib/web-client";
 
 type PreparationAuthority = {
@@ -105,4 +105,31 @@ export function prepareComposerSettings({
       }
     });
   return true;
+}
+
+type SourceScope = { scope: string; client: WebClient; execution: string };
+type Source = SourceScope & { value: SessionSettings };
+
+export function applyPreparedComposerCatalog(
+  value: SessionSettings,
+  currentRead: boolean,
+  scope: SourceScope,
+  desktop: boolean,
+  execution: RefObject<string | undefined>,
+  apply: (value: SessionSettings) => void,
+  setSource: Dispatch<SetStateAction<Source | undefined>>,
+) {
+  execution.current = scope.execution;
+  if (currentRead) apply(value);
+  else
+    setSource((previous) => ({
+      ...scope,
+      value:
+        previous &&
+        (desktop
+          ? previous.scope === scope.scope && previous.client === scope.client
+          : previous.value.sessionId === value.sessionId)
+          ? mergePreparedCatalog(previous.value, value)
+          : value,
+    }));
 }

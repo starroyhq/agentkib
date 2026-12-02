@@ -237,7 +237,8 @@ describe("SkillHubPage", () => {
     await screen.findByText("Network Reviewer");
     await user.click(screen.getByRole("button", { name: tr("skills.checkUpdates") }));
     await screen.findByText(tr("skills.sync.checkFailed"));
-    expect(screen.getByRole("status").textContent).toContain("GitHub rate limit");
+    expect(screen.getByRole("status")).toHaveTextContent("Network Reviewer: Update check failed");
+    expect(screen.queryByText(/GitHub rate limit/)).toBeNull();
     expect(screen.queryByText(tr("skills.status.current"))).toBeNull();
   });
   beforeAll(() => initializeI18n("en-US"));
@@ -266,6 +267,70 @@ describe("SkillHubPage", () => {
     await initializeI18n("en-US");
   });
 
+  it("only displays zero after the library and usage reads succeed", async () => {
+    const failure = new Error(
+      "Error invoking remote method 'agentkib:skills:inventory': RuntimeRequestError: AgentKib command failed: /private/skills: ENOTDIR",
+    );
+    mocks.installedSkills.mockRejectedValueOnce(failure).mockResolvedValue([]);
+    mocks.removedSkills.mockResolvedValue([]);
+    mocks.skillInventory.mockRejectedValueOnce(failure).mockResolvedValue({
+      observations: [],
+      warnings: [],
+    });
+    const user = userEvent.setup();
+    renderWithClient(
+      <AppDialogProvider>
+        <SkillHubPage
+          section="workspace"
+          workspaces={[]}
+          onOpen={vi.fn()}
+          onReload={async () => {}}
+        />
+      </AppDialogProvider>,
+    );
+
+    expect(await screen.findByText("Could not read Skills")).toBeVisible();
+    expect(screen.queryByText(/RuntimeRequestError|\/private\/skills/)).toBeNull();
+    expect(screen.getByRole("tab", { name: "Skill library" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Usage locations" })).toBeVisible();
+    expect(screen.queryByText("No matching Skill locations.")).toBeNull();
+    expect(screen.getByRole("button", { name: "Import from local Agents" })).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: tr("skills.manager.refresh") }));
+    expect(await screen.findByText("No matching Skill locations.")).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Skill library 0" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Usage locations 0" })).toBeVisible();
+    expect(screen.queryByText("Could not read Skills")).toBeNull();
+  });
+
+  it("retains the last successful count when usage cannot be refreshed", async () => {
+    mocks.installedSkills.mockResolvedValue([librarySkill]);
+    mocks.removedSkills.mockResolvedValue([]);
+    mocks.skillDeployments
+      .mockResolvedValueOnce([libraryDeployment])
+      .mockRejectedValue(
+        new Error("Error invoking remote method 'agentkib:skills:deployments': unavailable"),
+      );
+    const user = userEvent.setup();
+    renderWithClient(
+      <AppDialogProvider>
+        <SkillHubPage
+          section="workspace"
+          workspaces={[]}
+          onOpen={vi.fn()}
+          onReload={async () => {}}
+        />
+      </AppDialogProvider>,
+    );
+
+    expect(await screen.findByRole("tab", { name: "Usage locations 1" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: tr("skills.manager.refresh") }));
+    expect(await screen.findByText("Could not read Skills")).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Skill library 1" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Usage locations 1" })).toBeVisible();
+    expect(screen.getByText(librarySkill.display_name)).toBeVisible();
+  });
+
   it("separates the AgentKib library from workspace usage", async () => {
     mocks.installedSkills.mockResolvedValue([
       {
@@ -289,7 +354,7 @@ describe("SkillHubPage", () => {
     expect(await screen.findByText("local-reviewer")).toBeTruthy();
     expect(screen.getByText("Local · not managed by AgentKib")).toBeTruthy();
     expect(screen.getByRole("tab", { name: /Usage locations/ })).toBeTruthy();
-    expect(screen.getByText(/not enabled for any Agent automatically/)).toBeTruthy();
+    expect(screen.queryByText(/not enabled for any Agent automatically/)).toBeNull();
   });
 
   it.each(["en-US", "zh-CN", "zh-Hant", "ja-JP"] as const)(
@@ -428,7 +493,8 @@ describe("SkillHubPage", () => {
         <SkillHubPage workspaces={[]} onOpen={vi.fn()} onReload={vi.fn()} />
       </AppDialogProvider>,
     );
-    expect(await screen.findByText("A scan root was unavailable")).toBeTruthy();
+    expect(await screen.findByText("Some Skills could not be read")).toBeVisible();
+    expect(screen.queryByText("A scan root was unavailable")).toBeNull();
     const user = userEvent.setup();
     await user.click(screen.getByRole("tab", { name: /Usage locations/ }));
     await user.click(await screen.findByRole("button", { name: "Add to library" }));
@@ -860,7 +926,7 @@ describe("SkillHubPage", () => {
     expect(screen.queryByText("skill-installer")).toBeNull();
     await user.click(screen.getByRole("button", { name: "Inspect" }));
 
-    expect(await screen.findByText(/inspection failed/)).toBeTruthy();
+    expect(await screen.findByText("Something went wrong")).toBeVisible();
     expect(screen.queryByText("skill-installer")).toBeNull();
     expect(screen.queryByRole("button", { name: "Add to Skill library" })).toBeNull();
   });
@@ -1046,7 +1112,9 @@ describe("SkillHubPage", () => {
     expect(await screen.findByText("Previous version")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Roll back" })).toBeNull();
     const failures = [refreshFailure, reloadFailure, catalogFailure];
-    const englishError = failures.map((failure) => localizeMessage(failure)).join(" · ");
+    const englishError = failures
+      .map((failure) => localizeMessage(failure, tr, "errors.generic"))
+      .join(" · ");
     const message = await screen.findByText(englishError);
     const resultMessage = screen.getByText(
       tr("skills.manager.libraryRolledBack", { name: current.display_name }),
@@ -1057,7 +1125,9 @@ describe("SkillHubPage", () => {
     try {
       await act(() => changeLocale("zh-CN"));
       expect(
-        screen.getByText(failures.map((failure) => localizeMessage(failure)).join(" · ")),
+        screen.getByText(
+          failures.map((failure) => localizeMessage(failure, tr, "errors.generic")).join(" · "),
+        ),
       ).toBe(message);
       expect(screen.queryByText(englishError)).toBeNull();
       expect(

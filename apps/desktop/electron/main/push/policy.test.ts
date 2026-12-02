@@ -89,8 +89,9 @@ describe("host notification policy", () => {
   });
 
   it("uses one set of categories and quiet hours with independent desktop and mobile switches", async () => {
-    expect(store.desktopEnabled()).toBe(false);
-    expect(store.desktopDelivery("approval", localTime(12))).toBe(false);
+    await store.initialize();
+    expect(store.desktopEnabled()).toBe(true);
+    expect(store.desktopDelivery("approval", localTime(12))).toBe(true);
     await Promise.all([
       store.setDesktopEnabled(true),
       store.update(
@@ -158,7 +159,7 @@ describe("host notification policy", () => {
     expect(await readdir(directory)).toEqual(["notification-desktop.json"]);
   });
 
-  it("defaults legacy policies to off and keeps the opt-in across restart and old patches", async () => {
+  it("preserves the legacy shared policy and the independent Worker setting across restart", async () => {
     const file = join(directory, "notification-policy.json");
     const workerFile = join(directory, "notification-worker-results.json");
     const previousPolicy = {
@@ -170,6 +171,7 @@ describe("host notification policy", () => {
     const saved = JSON.stringify({ version: 1, policy: previousPolicy });
     await writeFile(file, saved);
     await store.initialize();
+    expect(store.desktopEnabled()).toBe(true);
     expect(store.read()).toEqual({ ...previousPolicy, workerResults: false });
     expect(await readFile(file, "utf8")).toBe(saved);
 

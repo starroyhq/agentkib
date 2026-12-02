@@ -211,12 +211,13 @@ export class WebReadRequests {
     readonly catalogChanged?: () => void,
     private readonly claudeProvider = unavailableClaudeProvider(),
     dshProvider = new DshSessionProvider(),
-    personControlled?: (sessionId: string, operation: string) => void,
+    personControlled?: (sessionId: string, operation: string, nativeDispatched?: boolean) => void,
     requestCodexSession?: (request: Record<string, unknown>) => Promise<unknown>,
     deferredCodex?: Pick<
       OrchestrationService,
       "checkDeferredCodexSend" | "deferredCodexSendResult"
-    >,
+    > &
+      Partial<Pick<OrchestrationService, "userDelegationPaused">>,
     private readonly readCatalogCheckouts: CatalogCheckoutRead = readCatalogCheckoutFacts,
   ) {
     this.#codex = new CodexSessionProvider({
@@ -236,6 +237,7 @@ export class WebReadRequests {
       observeLane: (notify) => this.#observeLane(notify),
       isShuttingDown: () => this.#shuttingDown,
       isClosing: () => this.#closing !== undefined,
+      userDelegationPaused: deferredCodex?.userDelegationPaused,
       assertOpen: () => this.#assertOpen(),
       runOperation: (run) => this.#runOperation(run),
       admitControl: (request, execute) =>
@@ -257,7 +259,8 @@ export class WebReadRequests {
       runtimeBootId: this.#bootId,
       publishConversationEvent,
       observeTurn: (sessionId) => ({
-        started: (requestId) => this.#observeAcpTaskStart(sessionId, requestId),
+        // The completed turn is also keyed by this accepted request (ACP RPC IDs can repeat).
+        started: (requestId) => this.#observeAcpTaskStart(sessionId, requestId, requestId),
         waiting: (turnId) =>
           this.#observeLane((observer) => observer.waiting(sessionId, turnId, "awaiting-approval")),
         ended: (turnId, outcome, durationMs, replyText) =>
@@ -287,12 +290,14 @@ export class WebReadRequests {
       indexGeneration,
       indexEnabled: () => indexEnabled(dataDir),
       recordResult: (target, result, options) => this.#resultObserver?.(target, result, options),
-      taskStarted: (sessionId, requestId) => this.#observeAcpTaskStart(sessionId, requestId),
+      taskStarted: (sessionId, requestId, turnId) =>
+        this.#observeAcpTaskStart(sessionId, requestId, turnId),
       turnEnded: (...args) => this.#observeLane((observer) => observer.turnEnded(...args)),
       laneWaiting: (sessionId, turnId) =>
         this.#observeLane((observer) => observer.waiting(sessionId, turnId, "waiting-approval")),
       isShuttingDown: () => this.#shuttingDown,
       serialQueueTarget: (sessionId) => this.#serialQueueTarget(sessionId),
+      userDelegationPaused: deferredCodex?.userDelegationPaused,
       admitControl: (request, execute) =>
         this.#managedControlAdmission(request, managedControlSchema, execute),
       queue: (request) => this.managedQueueList(request),
@@ -455,6 +460,11 @@ export class WebReadRequests {
     return this.#codex.usageLimited(sessionId);
   }
 
+  resumeDueUsageLimit(sessionId: string): void {
+    this.#codex.resumeDueUsageLimit(sessionId);
+    this.#devin.resumeDueUsageLimit(sessionId);
+  }
+
   refreshWorkerUsageLimit(sessionId: string, agent: unknown) {
     return this.sessionProviders.get(agent)?.refreshWorkerUsageLimit?.(sessionId);
   }
@@ -568,14 +578,14 @@ export class WebReadRequests {
     });
   }
 
-  #observeAcpTaskStart(sessionId: string, requestId: string) {
+  #observeAcpTaskStart(sessionId: string, requestId: string, turnId?: string) {
     this.#serialQueue.observeTaskStart(sessionId, requestId, (origin) =>
-      this.#observeLane((observer) => observer.taskStarted?.(sessionId, origin)),
+      this.#observeLane((observer) => observer.taskStarted?.(sessionId, origin, turnId)),
     );
   }
 
-  serialScheduleList() {
-    return this.#runOperation(() => this.#serialQueue.scheduleList());
+  serialScheduleList(onSkipped?: () => void) {
+    return this.#runOperation(() => this.#serialQueue.scheduleList(onSkipped));
   }
 
   serialSchedule(request: Record<string, unknown>) {

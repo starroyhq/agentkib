@@ -1,4 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { LoaderCircle } from "lucide-react";
+import { useDelayedBusy } from "./delayed-busy";
+
+export type MessageReceiptPhase = "checking" | "unconfirmed" | "sending";
 
 const copy = {
   "zh-CN": {
@@ -6,24 +10,44 @@ const copy = {
     copied: "已复制",
     failed: "复制失败，请选中文字后复制",
     time: "发送时间",
+    checking: "核对中",
+    sending: "发送中",
+    notSent: "未发送",
+    retry: "重试",
+    unconfirmed: "结果未确认",
   },
   "zh-Hant": {
     copy: "複製正文",
     copied: "已複製",
     failed: "複製失敗，請選取文字後複製",
     time: "傳送時間",
+    checking: "核對中",
+    sending: "傳送中",
+    notSent: "未傳送",
+    retry: "重試",
+    unconfirmed: "結果未確認",
   },
   "en-US": {
     copy: "Copy message",
     copied: "Copied",
     failed: "Could not copy. Select the text to copy it.",
     time: "Message time",
+    checking: "Checking",
+    sending: "Sending",
+    notSent: "Not sent",
+    retry: "Retry",
+    unconfirmed: "Outcome unconfirmed",
   },
   "ja-JP": {
     copy: "本文をコピー",
     copied: "コピーしました",
     failed: "コピーできませんでした。本文を選択してコピーしてください。",
     time: "送信時刻",
+    checking: "確認中",
+    sending: "送信中",
+    notSent: "未送信",
+    retry: "再試行",
+    unconfirmed: "結果未確認",
   },
 };
 
@@ -112,6 +136,8 @@ export function MessageActions({
   timestampLabel,
   align = "start",
   role = "user",
+  receiptPhase,
+  recover,
 }: {
   locale: string;
   text?: string;
@@ -119,6 +145,8 @@ export function MessageActions({
   timestampLabel?: string;
   align?: "start" | "end";
   role?: "user" | "assistant";
+  receiptPhase?: MessageReceiptPhase;
+  recover?: () => void;
 }) {
   const words = copy[locale as keyof typeof copy] ?? copy["en-US"];
   const { feedback, copyText } = useClipboardFeedback();
@@ -132,7 +160,9 @@ export function MessageActions({
     };
   }, [timestamp, locale]);
   const hasText = !!text?.trim();
-  if (!time && !hasText) return null;
+  const showReceipt = useDelayedBusy(!!receiptPhase && receiptPhase !== "sending");
+  const visibleReceipt = showReceipt || receiptPhase === "sending" ? receiptPhase : undefined;
+  if (!time && !hasText && !visibleReceipt && !recover) return null;
 
   const label = feedback ? words[feedback] : words.copy;
   const isAssistant = role === "assistant";
@@ -142,7 +172,7 @@ export function MessageActions({
       title={time.full}
       aria-label={`${timestampLabel ?? words.time}: ${time.full}`}
       tabIndex={hasText ? undefined : 0}
-      className={`whitespace-nowrap focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-ring ${isAssistant ? revealOnInteraction : ""}`}
+      className={`whitespace-nowrap focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-ring ${isAssistant ? revealOnInteraction : visibleReceipt ? revealUserActions : ""}`}
     >
       {time.short}
     </time>
@@ -150,11 +180,32 @@ export function MessageActions({
   return (
     <footer
       data-message-actions
-      className={`mt-1 flex h-6 w-fit max-w-full items-center gap-1.5 text-xs text-muted-foreground ${isAssistant ? "" : revealUserActions} ${align === "end" ? "ml-auto" : ""}`}
+      className={`mt-1 flex h-6 w-fit max-w-full items-center gap-1.5 text-xs text-muted-foreground ${!isAssistant && !visibleReceipt && !recover ? revealUserActions : ""} ${align === "end" ? "ml-auto" : ""} ${!time && !hasText ? "absolute top-full right-0 mt-0" : ""}`}
     >
+      {visibleReceipt && (
+        <span
+          role="status"
+          data-message-receipt-status
+          className={`whitespace-nowrap ${visibleReceipt === "sending" && align === "end" ? "order-last" : ""}`}
+        >
+          {visibleReceipt === "sending" ? (
+            <LoaderCircle className="size-3 animate-spin" aria-label={words.sending} />
+          ) : (
+            words[visibleReceipt]
+          )}
+        </span>
+      )}
+      {recover && (
+        <>
+          <span>{words.notSent}</span>
+          <button type="button" className="underline" onClick={recover}>
+            {words.retry}
+          </button>
+        </>
+      )}
       {!isAssistant && clock}
       {hasText && (
-        <div className="relative flex">
+        <div className={`relative flex ${!isAssistant && visibleReceipt ? revealUserActions : ""}`}>
           <button
             type="button"
             aria-label={words.copy}

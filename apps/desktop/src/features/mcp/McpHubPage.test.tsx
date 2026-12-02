@@ -224,7 +224,8 @@ describe("McpHubPage management", () => {
       expect(
         screen.getByRole("heading", { name: tr("mcp.servicesTitle"), level: 1 }),
       ).toBeVisible();
-      expect(screen.getByText(tr("mcp.hubExplanation"))).toBeVisible();
+      // The heading is enough: no explanatory line under it (U68).
+      expect(screen.queryByText(tr("mcp.hubExplanation"))).toBeNull();
       const advanced = screen.getByRole("button", { name: tr("mcp.manage.advanced") });
       expect(advanced).toHaveTextContent(tr("mcp.manage.advancedSections"));
       expect(advanced).toHaveAttribute("aria-expanded", "false");
@@ -233,7 +234,7 @@ describe("McpHubPage management", () => {
       expect(screen.queryByRole("spinbutton", { name: tr("mcp.port") })).toBeNull();
       await userEvent.setup().click(advanced);
       expect(advanced).toHaveAttribute("aria-expanded", "true");
-      expect(screen.getAllByText(tr("mcp.hubExplanation"))).toHaveLength(1);
+      expect(screen.queryByText(tr("mcp.hubExplanation"))).toBeNull();
       await userEvent.setup().click(advanced);
       expect(advanced).toHaveAttribute("aria-expanded", "false");
       expect(screen.getByText(tr("mcp.manage.advancedSections"))).toBeVisible();
@@ -608,7 +609,7 @@ describe("McpHubPage management", () => {
       fireEvent.click(screen.getByRole("button", { name: tr("common.search") }));
       const alert = await screen.findByRole("alert");
       expect(alert).toHaveTextContent(tr("mcp.registrySearchFailed"));
-      expect(alert).toHaveTextContent("Registry unavailable");
+      expect(alert).not.toHaveTextContent("Registry unavailable");
       expect(screen.getAllByRole("alert")).toHaveLength(1);
       expect(screen.queryByText(tr("mcp.registryEmpty"))).not.toBeInTheDocument();
       expect(screen.queryByText(tr("mcp.registryNoResults"))).not.toBeInTheDocument();
@@ -680,17 +681,18 @@ describe("McpHubPage management", () => {
     ["zh-Hant", "MCP 服務中心", "向 Agent 提供已啟用的服務"],
     ["ja-JP", "MCP ハブ", "共通の接続を通じて"],
   ] as const)(
-    "preserves the MCP entry explanation above advanced settings in %s",
+    "keeps the MCP entry without an explanation line, with or without advanced settings, in %s",
     async (locale, label, explanation) => {
       await initializeI18n(locale);
       await renderHub();
-      expect(screen.getByRole("note")).toHaveTextContent(explanation);
+      expect(screen.queryByRole("note")).toBeNull();
+      expect(screen.queryByText(new RegExp(explanation))).toBeNull();
       expect(screen.queryByText("STREAMABLE HTTP MCP HUB")).toBeNull();
       await userEvent
         .setup()
         .click(screen.getByRole("button", { name: tr("mcp.manage.advanced") }));
       expect(screen.getByText(label)).toBeVisible();
-      expect(screen.getByRole("note")).toHaveTextContent(explanation);
+      expect(screen.queryByRole("note")).toBeNull();
     },
   );
   it("shows query failures while advanced controls are collapsed and only then offers Retry", async () => {
@@ -699,7 +701,8 @@ describe("McpHubPage management", () => {
       .mockResolvedValue([]);
     await renderHub();
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Package inventory unavailable");
+    expect(alert).toHaveTextContent(tr("errors.generic"));
+    expect(alert).not.toHaveTextContent("Package inventory unavailable");
     expect(screen.getByRole("button", { name: tr("mcp.manage.advanced") })).toHaveAttribute(
       "aria-expanded",
       "false",

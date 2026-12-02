@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { isReparseOrSymlink } from "./native-files";
@@ -100,13 +100,30 @@ export function readCheckout(root: string): Checkout | null {
   return { root, gitDir, commonDir, linked: pathIdentity(commonDir) !== pathIdentity(marker) };
 }
 
-/** The branch HEAD names, or a short commit when detached. */
+const MAX_CATALOG_HEADS = 1024;
+const catalogHeads = new Map<string, { version: string; branch: string | null }>();
+
+/** The branch HEAD names, or a short commit when detached. Only used in annotations. */
 function readBranch(gitDir: string): string | null {
+  const file = path.join(gitDir, "HEAD");
+  const version = metadataVersion([file]);
+  const cached = catalogHeads.get(file);
+  if (cached && cached.version === version) return cached.branch;
+  catalogHeads.delete(file);
   try {
-    const head = metadataText(path.join(gitDir, "HEAD")).trim();
+    const head = metadataText(file).trim();
     const reference = /^ref:\s*(\S+)$/.exec(head)?.[1];
-    if (reference) return reference.replace(/^refs\/heads\//, "") || null;
-    return /^[0-9a-f]{40,64}$/i.test(head) ? head.slice(0, 7) : null;
+    const branch = reference
+      ? reference.replace(/^refs\/heads\//, "") || null
+      : /^[0-9a-f]{40,64}$/i.test(head)
+        ? head.slice(0, 7)
+        : null;
+    if (version !== undefined && version === metadataVersion([file])) {
+      if (catalogHeads.size === MAX_CATALOG_HEADS)
+        catalogHeads.delete(catalogHeads.keys().next().value!);
+      catalogHeads.set(file, { version, branch });
+    }
+    return branch;
   } catch {
     return null;
   }
@@ -117,7 +134,7 @@ function primaryPath(commonDir: string): string | null {
 }
 
 /** `[remote "origin"] url`, which every worktree of the repository shares. */
-function originUrl(commonDir: string): string | null {
+function originUrl(commonDir: string): string | null | undefined {
   let section = "";
   try {
     for (const raw of metadataText(path.join(commonDir, "config")).split(/\r?\n/)) {
@@ -130,9 +147,99 @@ function originUrl(commonDir: string): string | null {
       const url = section === 'remote "origin"' ? /^url\s*=\s*(.+)$/i.exec(line)?.[1] : undefined;
       if (url) return normalizeOrigin(url);
     }
-  } catch {}
+  } catch (error) {
+    if (!absent(error)) return undefined;
+  }
   return null;
 }
+
+type RepositoryCheckoutFacts = { origin: string | null; worktrees: [string, string][] };
+const MAX_CATALOG_REPOSITORIES = 128;
+
+function metadataVersion(files: readonly string[]) {
+  try {
+    return files
+      .map((file) => {
+        try {
+          const stat = lstatSync(file, { bigint: true });
+          return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+        } catch (error) {
+          if (absent(error)) return "-";
+          throw error;
+        }
+      })
+      .join(",");
+  } catch {
+    return undefined;
+  }
+}
+
+/** Display annotations only. Workspace discovery and session authorization read their own inputs. */
+class CatalogRepositoryCache {
+  #entries = new Map<
+    string,
+    {
+      base: string;
+      markers: string[];
+      markerVersion: string;
+      facts: RepositoryCheckoutFacts;
+    }
+  >();
+
+  read(commonDir: string): RepositoryCheckoutFacts {
+    const directory = path.join(commonDir, "worktrees");
+    const baseFiles = [
+      ...["HEAD", "index", "config"].map((name) => path.join(commonDir, name)),
+      directory,
+    ];
+    const base = metadataVersion(baseFiles);
+    const cached = this.#entries.get(commonDir);
+    if (cached && base === cached.base && metadataVersion(cached.markers) === cached.markerVersion)
+      return cached.facts;
+    this.#entries.delete(commonDir);
+
+    const origin = originUrl(commonDir);
+    const facts: RepositoryCheckoutFacts = { origin: origin ?? null, worktrees: [] };
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(directory, { withFileTypes: true });
+    } catch (error) {
+      if (!absent(error)) return facts;
+      entries = [];
+    }
+    const markers = entries
+      .slice(0, WORKTREE_LIMIT)
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => path.join(directory, entry.name, "gitdir"));
+    // Moving a worktree can update just a gitdir pointer without changing worktrees/.
+    const markerVersion = metadataVersion(markers);
+    let complete = true;
+    for (const marker of markers) {
+      try {
+        const pointer = metadataText(marker).trim();
+        if (path.isAbsolute(pointer))
+          facts.worktrees.push([pathIdentity(path.dirname(pointer)), path.dirname(marker)]);
+      } catch (error) {
+        if (!absent(error)) complete = false;
+      }
+    }
+    if (
+      complete &&
+      origin !== undefined &&
+      base !== undefined &&
+      markerVersion !== undefined &&
+      base === metadataVersion(baseFiles) &&
+      markerVersion === metadataVersion(markers)
+    ) {
+      if (this.#entries.size === MAX_CATALOG_REPOSITORIES)
+        this.#entries.delete(this.#entries.keys().next().value!);
+      this.#entries.set(commonDir, { base, markers, markerVersion, facts });
+    }
+    return facts;
+  }
+}
+
+const catalogRepositories = new CatalogRepositoryCache();
 
 export function normalizeOrigin(url: string): string {
   return url
@@ -250,24 +357,10 @@ export class CheckoutSnapshot {
       });
     }
     for (const [group, commonDir] of commons) {
-      const origin = originUrl(commonDir);
+      const { origin, worktrees } = catalogRepositories.read(commonDir);
       // Two clones of one remote leave a deleted worktree's repository ambiguous.
       if (origin) this.#origins.set(origin, this.#origins.has(origin) ? null : group);
-      let entries;
-      try {
-        entries = readdirSync(path.join(commonDir, "worktrees"), { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const entry of entries.slice(0, WORKTREE_LIMIT)) {
-        if (!entry.isDirectory()) continue;
-        const adminDir = path.join(commonDir, "worktrees", entry.name);
-        try {
-          const marker = metadataText(path.join(adminDir, "gitdir")).trim();
-          if (path.isAbsolute(marker))
-            this.#worktrees.set(pathIdentity(path.dirname(marker)), { group, adminDir });
-        } catch {}
-      }
+      for (const [root, adminDir] of worktrees) this.#worktrees.set(root, { group, adminDir });
     }
   }
 
@@ -454,7 +547,7 @@ export interface CatalogCheckoutInput {
 }
 
 export function readCatalogCheckoutFacts(input: CatalogCheckoutInput) {
-  const snapshot = shared.snapshot(input.workspaces, input.codexHome, input.fresh);
+  const snapshot = new CheckoutSnapshot(input.workspaces, input.codexHome);
   // Many distinct session directories share a checkout. Walking to each root still
   // gives nested repositories and deleted worktrees precedence over the cached facts.
   const checkoutFacts = new Map<string, SessionWorktree | null>();

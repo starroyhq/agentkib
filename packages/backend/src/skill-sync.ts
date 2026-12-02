@@ -8,7 +8,6 @@ import type {
   SkillSyncReport,
   SkillSyncRun,
   SkillSyncState,
-  SkillSynchronizationState,
 } from "@agentkib/runtime-protocol";
 import { SkillManager, type SkillSyncLocation } from "./skill-manager";
 import { skillPackage, skillPreviewFile } from "./skill-package";
@@ -21,6 +20,12 @@ import {
 } from "./skill-state";
 import { currentTask } from "./task-executor";
 import { assertSkillSyncJournal } from "./skill-sync-journal";
+import { observeSkillIndex } from "./skill-sync-fingerprint";
+import {
+  SkillFollowObserver,
+  skillSynchronizationState,
+  type FollowSchedule,
+} from "./skill-sync-follow";
 
 export interface SyncLibrary {
   id: string;
@@ -36,6 +41,16 @@ export interface SyncLibrary {
   diagnostics?: string[];
 }
 export interface SkillSyncLibraryHooks {
+  scheduleEntries(): Promise<
+    Record<
+      string,
+      {
+        installed_at: string;
+        library_instance_id?: string;
+        source: unknown;
+      }
+    >
+  >;
   list(): Promise<SyncLibrary[]>;
   get(id: string): Promise<SyncLibrary | null>;
   accept(input: {
@@ -95,7 +110,7 @@ type SyncJournal = {
   started_at: string;
   trigger: SkillSyncRun["trigger"];
 };
-type RunStore = {
+type RunStore = FollowSchedule & {
   schema_version: 1;
   last_due_at: string | null;
   runs: SkillSyncRun[];
@@ -103,8 +118,6 @@ type RunStore = {
     string,
     { next_at: string; failures: number; owner_key?: string; source_key?: string }
   >;
-  blocked_targets?: Record<string, string>;
-  target_retry?: Record<string, { fingerprint: string; next_at: string; failures: number }>;
 };
 const operations: SkillSyncOperation[] = [
   "adopt",
@@ -118,7 +131,7 @@ const operations: SkillSyncOperation[] = [
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const identity = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
-const ownerKey = (root: string, library: SyncLibrary) =>
+const ownerKey = (root: string, library: Pick<SyncLibrary, "id" | "instance_id">) =>
   identity([path.resolve(root), library.id, library.instance_id ?? library.id]);
 const sourceKey = (source: unknown) => {
   if (!source || typeof source !== "object") return identity(null);
@@ -134,21 +147,10 @@ const sourceKey = (source: unknown) => {
 const canAutoUpdate = (source: unknown) => Boolean(source && typeof source === "object");
 class SyncReservationCleanupError extends Error {}
 
-export function skillSynchronizationState(
-  base: string | null,
-  library: string | null,
-  target: string | null,
-): SkillSynchronizationState {
-  if (!library || !target) return "missing";
-  if (!base) return "unverified";
-  if (library === target) return library === base ? "current" : "converged";
-  if (target === base) return "outgoing";
-  if (library === base) return "incoming";
-  return "conflict";
-}
-
 export class SkillSyncService {
   readonly #store: SkillStateStore;
+  readonly #scheduleIndex;
+  readonly #follow;
   readonly #previews = new Map<string, SyncPlan>();
   #running = false;
   constructor(
@@ -157,6 +159,14 @@ export class SkillSyncService {
     readonly hooks: SkillSyncLibraryHooks,
   ) {
     this.#store = new SkillStateStore(root);
+    this.#follow = new SkillFollowObserver(root, this.#store, manager, hooks);
+    this.#scheduleIndex = observeSkillIndex(path.join(root, "skills.lock.json"), async () =>
+      Object.entries(await hooks.scheduleEntries()).map(([id, row]) => ({
+        id,
+        owner_key: ownerKey(root, { id, instance_id: row.library_instance_id ?? row.installed_at }),
+        source_key: sourceKey(row.source),
+      })),
+    );
     manager.setSyncPolicyHooks({ beforeRollback: (id) => this.pinDeployment(id) });
   }
   async request(method: string, params: Record<string, unknown>): Promise<unknown> {
@@ -743,9 +753,13 @@ export class SkillSyncService {
               return;
             }
           }
-          const existing = (await this.manager.listDeployments(journal.operation_id)).find(
-            (row) => row.operation_id === journal.operation_id,
-          );
+          // Fresh automatic journals cannot have a previously committed deployment.
+          const existing =
+            createJournal && journal.trigger === "automatic"
+              ? undefined
+              : (await this.manager.listDeployments(journal.operation_id)).find(
+                  (row) => row.operation_id === journal.operation_id,
+                );
           if (existing) {
             if (existing.status === "recovery-required") {
               const recovered = await this.manager.recoverSyncOperation(
@@ -1258,17 +1272,31 @@ export class SkillSyncService {
         results: [],
         warnings: [],
       };
-      const libraries = (await this.hooks.list()).sort((a, b) =>
-        (stored.libraries?.[a.id]?.next_at ?? "").localeCompare(
-          stored.libraries?.[b.id]?.next_at ?? "",
-        ),
-      );
-      let checkedLibraries = 0;
-      for (const library of libraries) {
-        if (checkedLibraries >= 1 || policy.interval_hours === 0) break;
+      const libraries = policy.interval_hours === 0 ? [] : await this.#scheduleIndex();
+      const dueLibraries = libraries
+        .filter(({ id, owner_key, source_key }) => {
+          if ((policy.libraries[id]?.mode ?? policy.default_mode) === "manual") return false;
+          const previous = stored.libraries?.[id];
+          return (
+            !previous ||
+            previous.owner_key !== owner_key ||
+            previous.source_key !== source_key ||
+            !(Date.parse(previous.next_at) > Date.now())
+          );
+        })
+        .sort((a, b) =>
+          (stored.libraries?.[a.id]?.next_at ?? "").localeCompare(
+            stored.libraries?.[b.id]?.next_at ?? "",
+          ),
+        );
+      for (const { id } of dueLibraries) {
         currentTask()?.checkpoint();
+        const library = await this.hooks.get(id);
+        if (!library) continue;
+        const owner_key = ownerKey(this.root, library);
+        const source_key = sourceKey(library.source);
         const latest = await this.policy();
-        if (!latest.enabled) break;
+        if (!latest.enabled || latest.interval_hours === 0) break;
         const grant = latest.libraries[library.id];
         const mode = grant?.mode ?? latest.default_mode;
         if (mode === "manual") continue;
@@ -1280,8 +1308,8 @@ export class SkillSyncService {
           const previous = schedule.libraries?.[library.id];
           if (
             previous &&
-            previous.owner_key === ownerKey(this.root, library) &&
-            previous.source_key === sourceKey(library.source) &&
+            previous.owner_key === owner_key &&
+            previous.source_key === source_key &&
             Date.parse(previous.next_at) > Date.now()
           )
             return false;
@@ -1289,22 +1317,20 @@ export class SkillSyncService {
           schedule.libraries[library.id] = {
             next_at: new Date(Date.now() + 180_000).toISOString(),
             failures: previous?.failures ?? 0,
-            owner_key: ownerKey(this.root, library),
-            source_key: sourceKey(library.source),
+            owner_key,
+            source_key,
           };
           schedule.last_due_at = run.started_at;
           await writeSkillJson(path.join(this.root, "skill-sync-runs.json"), schedule);
           return true;
         });
         if (!due) continue;
-        checkedLibraries++;
         let checkFailed = false;
         let stage = "check";
         try {
           if (
             mode === "auto_update" &&
-            (grant?.owner_key !== ownerKey(this.root, library) ||
-              grant.source_key !== sourceKey(library.source))
+            (grant?.owner_key !== owner_key || grant.source_key !== source_key)
           )
             throw new Error("Automatic update grant no longer matches the Skill source");
           const checked = await this.hooks.check(library.id);
@@ -1367,44 +1393,40 @@ export class SkillSyncService {
             schedule.libraries[library.id] = {
               next_at: new Date(Date.now() + delay).toISOString(),
               failures,
-              owner_key: ownerKey(this.root, library),
-              source_key: sourceKey(library.source),
+              owner_key,
+              source_key,
             };
             await writeSkillJson(path.join(this.root, "skill-sync-runs.json"), schedule);
           });
         } catch {
           run.warnings.push("The Skill check completed, but saving its next check time failed");
         }
+        break;
       }
       let appliedTargets = 0;
-      for (const deployment of (await this.state()).deployments) {
+      const scan = this.#follow.scan(policy, stored);
+      for (const deployment of await scan.deployments) {
         if (appliedTargets >= 8) break;
         currentTask()?.checkpoint();
+        if (deployment.status === "inactive") continue;
+        const observed = await scan.observe(deployment);
+        if (!observed) continue;
+        const { state: syncState, fingerprint, authorized } = observed;
         const latest = await this.policy();
-        if (!latest.enabled) break;
-        const grant = latest.deployments[deployment.id];
-        if (!grant || grant.mode !== "follow" || deployment.status === "inactive") continue;
-        const fingerprint = identity([
-          deployment.sync_state,
-          deployment.library_hash,
-          deployment.target_hash,
-          deployment.base_hash,
-          grant,
-          latest.revision,
-        ]);
+        if (!latest.enabled || latest.revision !== policy.revision) break;
+        const grant = latest.deployments[deployment.id]!;
+        if (authorized && syncState === "current") continue;
         const previous = await this.#runs();
-        if (previous.blocked_targets?.[deployment.id] === fingerprint) continue;
         const retry = previous.target_retry?.[deployment.id];
-        if (retry?.fingerprint === fingerprint && Date.parse(retry.next_at) > Date.now()) continue;
+        if (
+          previous.blocked_targets?.[deployment.id] === fingerprint ||
+          (retry?.fingerprint === fingerprint && Date.parse(retry.next_at) > Date.now())
+        )
+          continue;
         try {
-          if (
-            grant.owner_key !== deployment.owner_key ||
-            grant.target_key !== deployment.target_key ||
-            (deployment.scope === "personal" && !grant.approve_home)
-          )
+          if (!authorized)
             throw new Error("Automatic distribution grant no longer matches the Skill location");
-          if (deployment.sync_state === "current") continue;
-          if (!["outgoing", "converged"].includes(deployment.sync_state)) {
+          if (!["outgoing", "converged"].includes(syncState)) {
             await withSkillLocks([this.root], async () => {
               const state = await this.#runs();
               state.blocked_targets ??= {};

@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Approval, ConversationSessionSummary, Live } from "@agentkib/web-client";
 import {
+  catalogCopy,
   homeSessionCopy,
   interactionCardCopy,
   readStateCopy,
@@ -107,12 +108,14 @@ function setup({
   error,
   list = sessions,
   answerNotesVersion,
+  catalogStatus = "ready",
 }: {
   wide?: boolean;
   device?: { send: boolean; manage: boolean };
   error?: string;
   list?: ConversationSessionSummary[];
   answerNotesVersion?: 1;
+  catalogStatus?: "ready" | "error";
 } = {}) {
   const fake = client();
   window.matchMedia = vi.fn(() => ({
@@ -137,7 +140,7 @@ function setup({
     origin: "http://127.0.0.1:1423",
     client: fake,
     indexEnabled: true,
-    catalogStatus: "ready",
+    catalogStatus,
     error,
     choose: vi.fn(),
     refresh: vi.fn(),
@@ -170,7 +173,7 @@ describe("Web home", () => {
     ).toBeInTheDocument();
     expect(screen.getByRole("region", { name: home.inProgress })).toBeInTheDocument();
     expect(row(/Fix the login timeout/)).toHaveTextContent("Codex · northstar-api · 2 minutes ago");
-    expect(row(/Fix the login timeout/)).toHaveTextContent(card.waitingApproval);
+    expect(row(/Fix the login timeout/)).toHaveTextContent("Needs you");
     expect(screen.queryByText(home.recentSessions)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Check button accessibility/ })).toBeNull();
   });
@@ -184,7 +187,7 @@ describe("Web home", () => {
     const { showAll } = setup({ wide: false });
     expect(screen.queryByRole("region", { name: "composer" })).not.toBeInTheDocument();
     expect(row(/Fix the login timeout/)).toHaveTextContent(
-      `Fix the login timeout${card.waitingApproval} · Codex · northstar-api`,
+      `Fix the login timeout${"Needs you"} · Codex · northstar-api`,
     );
     expect(row(/Check the nightly retries/)).toHaveTextContent(
       `${readStateCopy("en-US").completed} · Codex · 12 minutes ago`,
@@ -200,6 +203,12 @@ describe("Web home", () => {
     setup({ list: sessions.slice(3) });
     expect(screen.getByRole("heading", { name: home.allClear })).toBeInTheDocument();
     expect(screen.getByText(home.allClearHint)).toBeInTheDocument();
+  });
+
+  it("never says all caught up when the catalog could not be read", () => {
+    setup({ list: [], catalogStatus: "error", error: "request_failed" });
+    expect(screen.queryByRole("heading", { name: home.allClear })).not.toBeInTheDocument();
+    expect(screen.getByText(catalogCopy["en-US"].catalogNotUpdated)).toBeInTheDocument();
   });
 
   it("answers an approval in its row through the shared checks and drops the row", async () => {
@@ -259,9 +268,7 @@ describe("Web home", () => {
       completionObserved: false,
     } as never);
     await act(async () => publishSessionInvalidation(fake, "login", ["receipts"]));
-    await waitFor(() =>
-      expect(row(/Fix the login timeout/)).toHaveTextContent(card.waitingApproval),
-    );
+    await waitFor(() => expect(row(/Fix the login timeout/)).toHaveTextContent("Needs you"));
     expect(readPending(scope)).toEqual([]);
   });
 

@@ -287,6 +287,7 @@ export class ReadStateLedger {
   ): boolean {
     // A live completion precedes an initial history scan; keep it outside that baseline.
     const pendingKey = `${pathIdentity(this.dataDir)}\0${key}`;
+    const wasPending = pendingObservations.has(pendingKey);
     try {
       const prior = this.checkpoint(key);
       const changed = this.observe(
@@ -297,14 +298,14 @@ export class ReadStateLedger {
       );
       pendingObservations.get(pendingKey)?.delete(result.id);
       if (pendingObservations.get(pendingKey)?.size === 0) pendingObservations.delete(pendingKey);
-      return changed;
+      return changed || (wasPending && !pendingObservations.has(pendingKey));
     } catch {
       const pending = pendingObservations.get(pendingKey) ?? new Map<string, PendingObservation>();
       if (!pending.has(result.id))
         console.warn("Conversation read-state observation could not be persisted");
       pending.set(result.id, { result, turnStartedAt });
       pendingObservations.set(pendingKey, pending);
-      return false;
+      return !wasPending;
     }
   }
 
@@ -372,8 +373,9 @@ export class ReadStateLedger {
         .prepare(
           `SELECT result,turn_started_at FROM (
             SELECT result,turn_started_at,baseline,position,sequence FROM conversation_read_results
-            WHERE key=? ORDER BY sequence DESC LIMIT 50
-          ) WHERE baseline=0 AND position IS NULL ORDER BY sequence DESC`,
+            WHERE key=? ORDER BY sequence DESC LIMIT 100
+          ) WHERE baseline=0 AND (position IS NULL OR turn_started_at IS NOT NULL)
+          ORDER BY sequence DESC LIMIT 50`,
         )
         .all(key) as Array<Pick<ReadResultRecord, "result" | "turn_started_at">>;
       return rows.reverse().map((row) => ({

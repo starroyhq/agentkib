@@ -85,6 +85,9 @@ export const REMOTE_CAPABILITIES = {
     disabledSessionProviders: "disabledSessionProviders",
     directConnection: "directConnection",
   },
+  live: {
+    blockIdentityProjection: "blockIdentityProjection",
+  },
   device: {
     send: "send",
     approve: "approve",
@@ -153,6 +156,61 @@ export const REMOTE_CONVERSATION_EVENTS = {
     timestampField: "timestamp",
     triggerField: "compaction_trigger",
     triggers: ["auto", "manual", "unknown"],
+  },
+} as const;
+
+export const REMOTE_CONVERSATION_INPUT_CORRELATION = {
+  eventField: "clientUserMessageId",
+  receiptField: "nativeMessageId",
+  optional: true,
+  receiptNull: "stop-waiting-for-native-row",
+} as const;
+
+export const REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT = {
+  field: "block_identity",
+  optional: true,
+  locations: ["history.events", "snapshot.items", "item-upsert", "text-delta"],
+  nullMeaning: "Unverified preview. Identity-aware readers withdraw the matching preview.",
+  absentMeaning: "Use legacy reconciliation for this item or delta.",
+  sourceScope: {
+    field: "block_source_scope",
+    snapshotField: "blockSourceScope",
+    optional: true,
+    location: "history",
+    description:
+      "Verified primary transcript generation, even when no history event has a block identity. A snapshot's proof also scopes its native deletion marks.",
+  },
+  projection: {
+    value: true,
+    executionMode: "claude-managed",
+    description: "Render the individual blocks. Older readers can still display streamText.",
+  },
+  schema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["scope", "message", "index", "kind"],
+    properties: {
+      scope: {
+        type: "string",
+        pattern: "^[A-Za-z0-9_-]{22}$",
+        description: "Opaque transcript generation within this runtime.",
+      },
+      message: {
+        type: "string",
+        pattern: "^[A-Za-z0-9_-]{22}$",
+        description: "Opaque API message identity scoped to the transcript generation.",
+      },
+      index: {
+        type: "integer",
+        minimum: 0,
+        maximum: 9007199254740991,
+        description: "Zero-based position in the API message's content.",
+      },
+      kind: {
+        type: "string",
+        enum: ["text", "tool-use"],
+      },
+    },
   },
 } as const;
 
@@ -260,6 +318,23 @@ export const REMOTE_WORKER_REPORT_CONTRACT = {
           occurredAt: {
             type: "string",
             description: "ISO 8601 event time, independent of delivery time.",
+          },
+          eventId: {
+            type: "string",
+            description:
+              "Stable identity of a single report event, independent of the delivery batch.",
+          },
+          workerTurnId: {
+            type: "string",
+            description: "Verified Worker turn for this report, when known.",
+          },
+          taskRequestIds: {
+            type: "array",
+            items: {
+              type: "string",
+            },
+            minItems: 1,
+            description: "Dispatch requests verified to have started or joined this Worker turn.",
           },
           requiresUser: {
             type: "boolean",
@@ -2142,7 +2217,9 @@ export const REMOTE_ERROR_CODES = {
   claudeTerminalExitRefused: "claude-terminal-exit-refused",
   claudeTerminalForegroundUnconfirmed: "claude-terminal-foreground-unconfirmed",
   claudeTerminalHandoverModelUnconfirmed: "claude-terminal-handover-model-unconfirmed",
+  claudeTerminalHandoverNotResumed: "claude-terminal-handover-not-resumed",
   claudeTerminalHandoverPermissionUnconfirmed: "claude-terminal-handover-permission-unconfirmed",
+  claudeTerminalHandoverResumeUnconfirmed: "claude-terminal-handover-resume-unconfirmed",
   claudeTerminalHandoverUnavailable: "claude-terminal-handover-unavailable",
   claudeTerminalHandoverWorkspaceUnavailable: "claude-terminal-handover-workspace-unavailable",
   claudeTerminalReportOwnerUnavailable: "claude-terminal-report-owner-unavailable",
@@ -2195,7 +2272,9 @@ export const REMOTE_ERROR_CODES = {
   devinSourceUnsupported: "devin-source-unsupported",
   backendClosing: "backend-closing",
   workerBusy: "worker-busy",
+  workerQueuePaused: "worker-queue-paused",
   workerCommandUnsupported: "worker-command-unsupported",
+  workerTaskRegistrationFailed: "worker-task-registration-failed",
   workerControlRecordFailed: "worker-control-record-failed",
   workerFailed: "worker-failed",
   devinWorkspaceUntrusted: "devin-workspace-untrusted",
@@ -3797,6 +3876,18 @@ export const REMOTE_ERROR_CONTRACT = {
       reason: "claude-terminal-handover-model-unconfirmed",
     },
   },
+  claudeTerminalHandoverNotResumed: {
+    code: "claude-terminal-handover-not-resumed",
+    retry: "after-user-action",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "claude-terminal-handover-not-resumed",
+    },
+  },
   claudeTerminalHandoverPermissionUnconfirmed: {
     code: "claude-terminal-handover-permission-unconfirmed",
     retry: "after-user-action",
@@ -3807,6 +3898,18 @@ export const REMOTE_ERROR_CONTRACT = {
       kind: "result",
       field: "error",
       reason: "claude-terminal-handover-permission-unconfirmed",
+    },
+  },
+  claudeTerminalHandoverResumeUnconfirmed: {
+    code: "claude-terminal-handover-resume-unconfirmed",
+    retry: "after-user-action",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "claude-terminal-handover-resume-unconfirmed",
     },
   },
   claudeTerminalHandoverUnavailable: {
@@ -4346,9 +4449,26 @@ export const REMOTE_ERROR_CONTRACT = {
       kind: "none",
     },
   },
+  workerQueuePaused: {
+    code: "worker-queue-paused",
+    retry: "after-user-action",
+    ipc: {
+      kind: "none",
+    },
+  },
   workerCommandUnsupported: {
     code: "worker-command-unsupported",
     retry: "never",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "none",
+    },
+  },
+  workerTaskRegistrationFailed: {
+    code: "worker-task-registration-failed",
+    retry: "after-backoff",
     http: {
       status: 409,
     },
@@ -8124,6 +8244,12 @@ export type WorkerReportPart = {
   workerRoleLabel?: string;
   /** ISO 8601 event time, independent of delivery time. */
   occurredAt: string;
+  /** Stable identity of a single report event, independent of the delivery batch. */
+  eventId?: string;
+  /** Verified Worker turn for this report, when known. */
+  workerTurnId?: string;
+  /** Dispatch requests verified to have started or joined this Worker turn. */
+  taskRequestIds?: Array<string>;
   requiresUser: boolean;
   outcome?: string;
   durationMs?: number;
@@ -8198,6 +8324,16 @@ export type SessionQuestionReplyFields = {
 };
 
 export type ConversationReadStateMark = "read" | "unread";
+
+export type ConversationBlockIdentity = {
+  /** Opaque transcript generation within this runtime. */
+  scope: string;
+  /** Opaque API message identity scoped to the transcript generation. */
+  message: string;
+  /** Zero-based position in the API message's content. */
+  index: number;
+  kind: "text" | "tool-use";
+};
 
 export type SessionExecutionOwner = "agentkib" | "terminal" | "external" | "none" | "unknown";
 

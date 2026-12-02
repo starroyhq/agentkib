@@ -1,12 +1,25 @@
-import { isClaudePermissionMode, type ClaudeCommandEntry } from "@agentkib/runtime-protocol";
+import {
+  claudeModelIdentity,
+  isClaudePermissionMode,
+  REMOTE_ERROR_CODES,
+  type ClaudeCommandEntry,
+} from "@agentkib/runtime-protocol";
 import { object } from "./claude-managed-io";
 import type {
   ClaudeEffort,
+  ClaudeModelOption,
   ClaudeObservedPermissionMode,
   ClaudeRunnerEffectiveSettings,
 } from "./claude-managed-runner";
 
 export const effortLevels: ClaudeEffort[] = ["low", "medium", "high", "xhigh", "max"];
+export function claudeEffortNeedsModel(
+  requireExplicitModel: boolean,
+  selectedModel?: string | null,
+) {
+  return requireExplicitModel && !selectedModel;
+}
+
 export const shortString = (value: unknown, max: number): value is string =>
   typeof value === "string" &&
   value.length > 0 &&
@@ -14,6 +27,22 @@ export const shortString = (value: unknown, max: number): value is string =>
   !Array.from(value).some(
     (character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
   );
+
+export function confirmedClaudeAppliedSettings(
+  applied: unknown,
+  expectedModel: string | null,
+  models: ClaudeModelOption[],
+): (Pick<ClaudeRunnerEffectiveSettings, "model"> & { effort?: ClaudeEffort }) | undefined {
+  if (!object(applied) || !shortString(applied.model, 256)) return;
+  const { model, effort } = applied;
+  if (
+    expectedModel &&
+    model !== expectedModel &&
+    claudeModelIdentity(models, expectedModel) !== model.trim().toLowerCase()
+  )
+    return;
+  return { model, ...(effortLevels.includes(effort) && { effort }) };
+}
 
 /**
  * Maps a `permissionMode` the CLI reported to the closed set AgentKib can show. The CLI's
@@ -29,11 +58,17 @@ export function normalizeObservedPermissionMode(
   return null;
 }
 
-export function validateRunnerSettings(value: ClaudeRunnerEffectiveSettings): void {
+export function validateRunnerSettings(
+  value: ClaudeRunnerEffectiveSettings,
+  requireExplicitEffortModel = false,
+  changesEffort = value.effort !== null,
+): void {
   if (value.model !== null && !shortString(value.model, 256))
     throw new Error("invalid Claude model");
   if (value.effort !== null && !effortLevels.includes(value.effort))
     throw new Error("invalid Claude effort");
+  if (changesEffort && claudeEffortNeedsModel(requireExplicitEffortModel, value.model))
+    throw new Error(REMOTE_ERROR_CODES.nativeModelUnconfirmed);
   if (value.permissionMode !== null && !isClaudePermissionMode(value.permissionMode))
     throw new Error("unsupported Claude permission mode");
 }

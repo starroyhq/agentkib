@@ -129,7 +129,8 @@ describe("SkillVersionDialog", () => {
     );
     const user = userEvent.setup();
     await user.click(screen.getByRole("tab", { name: "Branch" }));
-    expect(await screen.findByText(/Version list unavailable/)).toBeTruthy();
+    expect(await screen.findByText("Could not read Skills")).toBeTruthy();
+    expect(screen.queryByText(/Version list unavailable/)).toBeNull();
     await act(async () => completeTags(list("tag")));
     expect(screen.queryByRole("button", { name: /v1.0/ })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Retry" }));

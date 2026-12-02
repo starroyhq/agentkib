@@ -4,6 +4,7 @@ import {
   notifyManagedCommandResolution,
   openManagedLedger,
   readPendingManagedCommands,
+  type UnknownManagedCommands,
 } from "../../managed-ledger";
 import type { ClaudeBridge, ClaudeTerminalHandoverSource } from "./claude-bridge";
 import { isClaudeTerminalInputReceipt } from "./claude-bridge-input-receipts";
@@ -63,10 +64,12 @@ export function isClaudeOwnershipRecoveryReceipt(evidence: Record<string, unknow
   return isClaudeLeaseReceipt(evidence) || isClaudeTerminalInputReceipt(evidence);
 }
 
-export function hasClaudeOwnershipRecoveryReceipts(dataDir: string, id: string) {
-  return readPendingManagedCommands(dataDir, id).some(({ evidence }) =>
-    isClaudeOwnershipRecoveryReceipt(evidence),
-  );
+export function hasClaudeOwnershipRecoveryReceipts(
+  dataDir: string,
+  id: string,
+  commands: UnknownManagedCommands = readPendingManagedCommands(dataDir, id),
+) {
+  return commands.some(({ evidence }) => isClaudeOwnershipRecoveryReceipt(evidence));
 }
 
 export type ClaudeLeaseTarget = {

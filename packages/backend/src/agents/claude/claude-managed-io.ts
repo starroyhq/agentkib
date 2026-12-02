@@ -1,5 +1,6 @@
 import { isUtf8 } from "node:buffer";
-import { SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
+import { SESSION_MESSAGE_LIMITS, type ConversationBlockIdentity } from "@agentkib/runtime-protocol";
+import { truncateUtf8 } from "../../session-event-values";
 
 export type JsonObject = Record<string, any>;
 
@@ -9,6 +10,13 @@ export const MAX_LINE = 6 * MAX_TEXT + 1024 * 1024;
 export const object = (value: unknown): value is JsonObject =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
+export function* todoWriteSteps(todos: unknown[]) {
+  for (const todo of todos) {
+    const record = todo && typeof todo === "object" ? (todo as Record<string, unknown>) : undefined;
+    yield { text: record?.content, status: record?.status };
+  }
+}
+
 export type FinalizedClaudeTextBlock = {
   index: number;
   temporaryId: string;
@@ -16,16 +24,56 @@ export type FinalizedClaudeTextBlock = {
   text: string;
 };
 
+export function claudeAssistantSnapshot(
+  blocks: readonly FinalizedClaudeTextBlock[],
+  tools: readonly { index: number; item: Record<string, unknown> }[],
+  turnId: string,
+  cliOutput: { cli_output?: true },
+  identityForText: (index: number) => ConversationBlockIdentity | undefined,
+): Record<string, unknown> {
+  const ordered = [
+    ...blocks.map((block) => {
+      const clipped = truncateUtf8(block.text);
+      const identity = identityForText(block.index);
+      return {
+        index: block.index,
+        previousId: block.temporaryId,
+        item: {
+          id: block.id,
+          kind: "agent-message",
+          turn_id: turnId,
+          content: clipped.content,
+          attachment_count: 0,
+          truncated: clipped.truncated,
+          ephemeral: false,
+          ...(identity && { block_identity: identity }),
+          ...cliOutput,
+        } satisfies Record<string, unknown>,
+      };
+    }),
+    ...tools.map(({ index, item }) => ({ index, previousId: "", item })),
+  ].sort((left, right) => left.index - right.index);
+  return {
+    items: ordered.map(({ item }) => item),
+    replaceItemIds: ordered.flatMap(({ previousId, item }) =>
+      previousId ? [previousId, String(item.id)] : [String(item.id)],
+    ),
+    completeItems: false,
+  };
+}
+
 export function finalizeClaudeTextBlocks(
-  blocks: readonly unknown[],
+  frame: JsonObject,
   nativeId: string,
-  messageId: unknown,
   stream: {
     messageId: string | undefined;
     activeIndex: number;
     blocks: Map<number, { id: string; text: string }>;
   },
+  verifiedIndex?: number,
 ): FinalizedClaudeTextBlock[] {
+  const messageId: unknown = frame.message?.id;
+  const blocks: readonly unknown[] = frame.message.content;
   const hasMessageIds = !!stream.messageId && typeof messageId === "string" && !!messageId;
   const sameMessage = hasMessageIds && stream.messageId === messageId;
   // Claude Code emits a singleton assistant frame before the streamed block's stop event.
@@ -35,9 +83,10 @@ export function finalizeClaudeTextBlocks(
     if (!object(block) || block.type !== "text") return [];
     if (typeof block.text !== "string") throw new Error("invalid Claude text");
 
-    const previewIndex = singleton ? stream.activeIndex : index;
+    const previewIndex = verifiedIndex ?? (singleton ? stream.activeIndex : index);
     const preview = !hasMessageIds || sameMessage ? stream.blocks.get(previewIndex) : undefined;
-    const matches = preview && (!singleton || block.text.startsWith(preview.text));
+    const matches =
+      preview && (verifiedIndex !== undefined || !singleton || block.text.startsWith(preview.text));
     if (matches) stream.blocks.delete(previewIndex);
     return [
       {

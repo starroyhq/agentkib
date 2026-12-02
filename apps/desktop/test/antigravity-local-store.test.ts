@@ -415,10 +415,12 @@ describe("offline Antigravity histories", () => {
     }
     for (const id of [ID, SECOND])
       writeFileSync(path.join(f.ide, `conversations/${id}.pb`), Buffer.from([1]));
-    expect(f.store.list(f.workspace).records).toMatchObject([
+    const records = f.store.list(f.workspace).records;
+    expect(records).toMatchObject([
       { surface: "app", id: ID, availability: "readable" },
-      { surface: "ide", id: ID, availability: "metadata-only" },
+      { surface: "ide", id: ID, availability: "metadata-only", evidenceSurface: "app" },
     ]);
+    expect(records[0]).not.toHaveProperty("evidenceSurface");
   });
   it("keeps absent optional sources silent", () => {
     const f = fixture();

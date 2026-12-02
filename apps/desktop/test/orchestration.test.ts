@@ -1,20 +1,45 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+// Time the computer slept, as the runtime's heartbeat would report it; zero unless a test sets it.
+const sleep = vi.hoisted(() => ({ suspendedMs: (_since: number) => 0 }));
+vi.mock("../../../packages/backend/src/local-runtime-activity", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("../../../packages/backend/src/local-runtime-activity")
+  >()),
+  localRuntimeSuspendedMs: (since: number) => sleep.suspendedMs(since),
+}));
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
+import type { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import {
+  claudeWorkerHistoryTurns,
+  claudeWorkerUnobservedTurns,
+} from "../../../packages/backend/src/agents/claude/claude-worker-turns";
 import { codexTurnErrorEvent } from "../../../packages/backend/src/agents/codex/codex-turn-error";
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import * as runtimeActivity from "../../../packages/backend/src/local-runtime-activity";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
-import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
+import {
+  annotateManagedInputMessage,
+  claimManagedCommand,
+  dispatchManagedCommand,
+  finishManagedCommand,
+  openManagedLedger,
+} from "../../../packages/backend/src/managed-ledger";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { openLeadEndpoint } from "../../../packages/backend/src/orchestration-endpoint";
+import { observeReadHistory } from "../../../packages/backend/src/read-state-history";
+import {
+  conversationReadKey,
+  ReadStateLedger,
+} from "../../../packages/backend/src/read-state-ledger";
 import {
   LeadReportNotDispatched,
   LeadReportUsageLimit,
@@ -820,6 +845,65 @@ describe("Project Agent worker settings", () => {
       reason: "worker-running",
     });
     expect(write).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows the idle Codex effort while running and never a catalog default", async () => {
+    const f = await fixture();
+    let selected: Record<string, unknown> = { model: "fixture-model-a", effort: "high" };
+    f.lanes.sessionSettings = async () => ({
+      available: true,
+      revision: 4,
+      runtimeBootId: "boot",
+      models: [
+        {
+          id: "fixture-model-a",
+          name: "Fixture A",
+          efforts: ["low", "high"],
+          defaultEffort: "low",
+        },
+      ],
+      settings: {
+        selected,
+        current: { model: "fixture-model-a", effort: null },
+        defaults: { model: "fixture-model-a", effort: "low" },
+        writable: { model: true, effort: true },
+      },
+    });
+    f.lives.set(WORKER, { status: "running", turnId: "turn", runtimeBootId: "boot", revision: 4 });
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: { reasoningEffort: "high", editable: false } }],
+    });
+    selected = { model: "fixture-model-a", effort: null };
+    f.lives.set(WORKER, { status: "running", turnId: "turn", runtimeBootId: "boot", revision: 5 });
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: { reasoningEffort: null } }],
+    });
+  });
+
+  it("shows the idle Claude effort while running and never the native default", async () => {
+    const f = await fixture("claude-code");
+    let selected: Record<string, unknown> = { model: "fable", effort: "max" };
+    f.lanes.sessionSettings = async () => ({
+      available: true,
+      revision: 4,
+      runtimeBootId: "boot",
+      selected,
+      current: { model: "claude-fable-5-2", effort: null },
+      defaults: { model: "fable", effort: "low", permissionMode: null },
+      models: [
+        { id: "fable", resolvedModel: "claude-fable-5-2", name: "Fable", efforts: ["low", "max"] },
+      ],
+      writable: { model: true, effort: true },
+    });
+    f.lives.set(WORKER, { status: "running", turnId: "turn", runtimeBootId: "boot", revision: 4 });
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: { reasoningEffort: "max", editable: false } }],
+    });
+    selected = { model: "fable" };
+    f.lives.set(WORKER, { status: "running", turnId: "turn", runtimeBootId: "boot", revision: 5 });
+    expect(await f.call("worker_list", {})).toMatchObject({
+      workers: [{ settings: { reasoningEffort: null } }],
+    });
   });
 
   it("shows the selected standard speed even when the previous turn used a faster tier", async () => {
@@ -1728,6 +1812,34 @@ describe("Project Agent supervision", () => {
     expect(delivered).toEqual([expect.stringContaining("may be stalled")]);
   });
 
+  it("does not count computer sleep as time without progress", async () => {
+    const { delivered, lives, tick } = await supervised({ scope: { stallMinutes: 3 } });
+    const active = { status: "running", turnId: "asleep", workerProgress: "1", commands: [] };
+    lives.set(WORKER, active);
+    try {
+      await tick(0);
+      // Awake for 170 seconds, then asleep for two hours.
+      await tick(170_000);
+      sleep.suspendedMs = (since) => (since <= now + 170_000 ? 7_200_000 : 0);
+      await tick(170_000 + 7_200_000);
+      expect(delivered).toEqual([]);
+      // Awake again, the time before sleeping still counts: 170 s + 190 s passes the
+      // 2 × 3-minute delivery point, while 190 s alone would not.
+      await tick(170_000 + 7_200_000 + 190_001);
+      expect(delivered).toEqual([expect.stringContaining("may be stalled")]);
+    } finally {
+      sleep.suspendedMs = () => 0;
+    }
+  });
+
+  it("still reports two hours awake without progress", async () => {
+    const { delivered, lives, tick } = await supervised({ scope: { stallMinutes: 3 } });
+    lives.set(WORKER, { status: "running", turnId: "awake", workerProgress: "1", commands: [] });
+    await tick(0);
+    await tick(7_200_000);
+    expect(delivered).toEqual([expect.stringContaining("may be stalled")]);
+  });
+
   it("hides an old silence timer as soon as output or a running command is observed", async () => {
     const { delivered, lives, tick, list, read } = await supervised({ scope: { stallMinutes: 3 } });
     const active = { status: "running", turnId: "busy", workerProgress: "1", commands: [] };
@@ -2219,6 +2331,481 @@ describe("Worker completion report identities", () => {
     };
   }
 
+  it("refuses a Worker task that cannot be registered before dispatch", async () => {
+    const { lanes, calls } = host();
+    const orchestration = service(lanes);
+    orchestration.designate(OWNER);
+    await assignWorker(orchestration);
+    const lane = orchestration.status(LEAD)!.lanes[0]!;
+    const register = vi
+      .spyOn(orchestration.registry, "rememberWorkerTask")
+      .mockImplementationOnce(() => {
+        throw new Error("fixture cannot register task");
+      });
+
+    const result = await orchestration.call(LEAD, "worker_send", {
+      worker: lane.name,
+      text: "Do not send this task",
+    });
+
+    expect(result.isError).toBe(true);
+    expect(parse(result)).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "worker-task-registration-failed",
+      requestId: register.mock.calls[0]![2],
+    });
+    expect(calls.filter(({ kind }) => kind === "control")).toEqual([]);
+  });
+
+  it.each(["external-turn", "idle-grace"] as const)(
+    "requires two settled Worker scans before reporting an unknown terminal (%s)",
+    async (variant) => {
+      const { lanes, lives } = host({ endedTurns: async () => [] });
+      const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+      const orchestration = service(lanes, directory(), "boot", send);
+      await assignWorker(orchestration);
+      const lane = orchestration.status(LEAD)!.lanes[0]!;
+      orchestration.registry.rememberWorkerTask(LEAD, lane.id, "started-task");
+      orchestration.registry.taskStarted(WORKER, "started-task", "native-turn");
+      vi.useFakeTimers({ toFake: ["Date"] });
+      cleanups.push(() => vi.useRealTimers());
+      const now = Date.now();
+      const idle = {
+        status: "idle",
+        runtimeBootId: "boot",
+        turnId: null,
+        executionMode: variant === "external-turn" ? "codex-follower" : "codex-managed",
+        ...(variant === "external-turn" && {
+          externalTurn: { status: "running", turnId: "native-turn" },
+        }),
+      };
+      lives.set(WORKER, idle);
+      await orchestration.catchUp();
+      expect(send).not.toHaveBeenCalled();
+      vi.setSystemTime(now + 14_999);
+      await orchestration.catchUp();
+      expect(send).not.toHaveBeenCalled();
+      vi.setSystemTime(now + 16_000);
+      if (variant === "external-turn") {
+        await orchestration.catchUp();
+        expect(send).not.toHaveBeenCalled();
+      } else {
+        lives.set(WORKER, { ...idle, status: "running", turnId: "next-turn" });
+        await orchestration.catchUp();
+        lives.set(WORKER, idle);
+        vi.setSystemTime(now + 17_000);
+        await orchestration.catchUp();
+        expect(send).not.toHaveBeenCalled();
+        vi.setSystemTime(now + 33_000);
+        await orchestration.catchUp();
+        expect(send).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
+  it("confirms a sparse Claude supervision sample against full live state before reporting once", async () => {
+    const { lanes, lives } = host({
+      managed: async () => true,
+      observe: async () => ({ status: "idle", usageLimit: null }),
+      endedTurns: async () => [],
+    });
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const orchestration = service(lanes, directory(), "boot", send);
+    const sessionId = await assignWorker(orchestration, "claude-other");
+    const lane = orchestration.status(LEAD)!.lanes[0]!;
+    orchestration.registry.rememberWorkerTask(LEAD, lane.id, "started-task");
+    expect(orchestration.registry.taskStarted(sessionId, "started-task", "native-turn")).toBe(true);
+    lives.set(sessionId, {
+      status: "idle",
+      runtimeBootId: "boot",
+      executionMode: "claude-managed",
+      turnId: null,
+    });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const now = Date.now();
+    await orchestration.catchUp();
+    expect(send).not.toHaveBeenCalled();
+    vi.setSystemTime(now + 16_000);
+    await orchestration.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[2]).toContain("turn ended: unknown");
+    vi.setSystemTime(now + 32_000);
+    await orchestration.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("reports a settled task as unknown once and still reports its late result after reboot", async () => {
+    const root = directory();
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    let ended: Array<ReturnType<typeof completion> & { taskTurnId?: string }> = [];
+    let historyUnavailable = false;
+    const { lanes, lives, calls } = host({
+      endedTurns: async (id) => {
+        if (id !== WORKER) return [];
+        if (historyUnavailable) throw new Error("fixture history unavailable");
+        return ended;
+      },
+    });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const now = Date.now();
+    const before = service(lanes, root, "before-restart", send);
+    await assignWorker(before);
+    const lane = before.status(LEAD)!.lanes[0]!;
+    const started = "original-started-request";
+    const queued = "original-queued-request";
+    const turnId = "worker-native-turn";
+    before.registry.rememberWorkerTask(LEAD, lane.id, started);
+    before.registry.rememberWorkerTask(LEAD, lane.id, queued);
+    expect(before.registry.taskStarted(WORKER, started, turnId)).toBe(true);
+
+    const idle = {
+      sessionId: WORKER,
+      executionMode: "codex-managed",
+      executionLocation: null,
+      ownershipReason: null,
+      runtimeBootId: "before-restart",
+      revision: 3,
+      status: "idle",
+      turnId: null,
+      approvals: [],
+      questions: [],
+    };
+    const running = { ...idle, executionLocation: "agentkib", status: "running", turnId };
+    const tick = (service: OrchestrationService, time: number) => {
+      vi.setSystemTime(now + time);
+      return service.catchUp();
+    };
+    lives.set(WORKER, running);
+    await tick(before, 20_000);
+    lives.set(WORKER, {
+      ...running,
+      revision: 4,
+      status: "awaiting-approval",
+      approvals: [{ id: "pending-approval" }],
+    });
+    await tick(before, 40_000);
+    lives.set(WORKER, { ...running, revision: 5, turnId: "replacement-turn" });
+    await tick(before, 60_000);
+    expect(send).not.toHaveBeenCalled();
+
+    lives.set(WORKER, { ...idle, revision: 6 });
+    historyUnavailable = true;
+    await tick(before, 70_000);
+    expect(send).not.toHaveBeenCalled();
+    historyUnavailable = false;
+    await tick(before, 80_000);
+    await tick(before, 100_000);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[2]).toContain("turn ended: unknown");
+    expect(send.mock.calls[0]?.[2]).toContain(started);
+    expect(send.mock.calls[0]?.[2]).not.toContain(queued);
+    await before.close();
+
+    const after = service(lanes, root, "after-restart", send);
+    lives.set(WORKER, { ...idle, runtimeBootId: "after-restart" });
+    const late = completion(turnId, now + 1_000);
+    await after.laneTurnEnded(WORKER, turnId, late.outcome, 1_000, undefined, late.replyText);
+    ended = [{ ...late, turnId: "distinct-history-marker", taskTurnId: turnId }];
+    await tick(after, 120_000);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]?.[2]).toContain("turn ended: completed");
+    expect(send.mock.calls[1]?.[2]).toContain(late.replyText);
+    expect(send.mock.calls[0]?.[2]).toContain("Recorded:");
+    expect(after.status(LEAD)!.lanes[0]!.reportedTurns).not.toContain(`task-unknown:${started}`);
+    expect(after.status(LEAD)!.lanes[0]!.reportedTurns).not.toContain(`task-terminal:${started}`);
+    expect(calls).toEqual([]);
+
+    const proved = "original-task-with-history";
+    after.registry.rememberWorkerTask(LEAD, lane.id, proved);
+    expect(after.registry.taskStarted(WORKER, proved, "proved-turn")).toBe(true);
+    ended = [
+      ...ended,
+      {
+        ...completion("proved-history-marker", now + 125_000),
+        taskTurnId: "proved-turn",
+      },
+    ];
+    // A just-written native end does not trigger recovery during the ordinary catch-up grace.
+    await tick(after, 126_000);
+    expect(send).toHaveBeenCalledTimes(2);
+    await tick(after, 150_000);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls[2]?.[2]).toContain(proved);
+    expect(send.mock.calls[2]?.[2]).toContain("turn ended: completed");
+  });
+
+  it.each(["live-first", "history-first"] as const)(
+    "reports a receipt-proven Claude terminal turn once across restart (%s)",
+    async (order) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      cleanups.push(() => vi.useRealTimers());
+      const now = Date.now();
+      const endedAt = now + 5_000;
+      const root = directory();
+      const transcript = path.join(root, "terminal.jsonl");
+      const worker = "claude-other";
+      const nativeId = randomUUID();
+      const pluginTurn = randomUUID();
+      const prompt = randomUUID();
+      const replyId = randomUUID();
+      const marker = randomUUID();
+      const requestId = randomUUID();
+      const reply = "Worker results from the native transcript.";
+      const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+      const { lanes, lives } = host({
+        managed: async () => true,
+        endedTurns: async (id) =>
+          id === worker ? claudeWorkerHistoryTurns(transcript, nativeId) : [],
+        events: async () => [{ id: replyId, kind: "agent-message", content: reply }],
+      });
+      const before = service(lanes, root, "before-restart", send);
+      await assignWorker(before, worker);
+      const lane = before.status(LEAD)!.lanes[0]!;
+      before.registry.rememberWorkerTask(LEAD, lane.id, requestId);
+      const identity = { commandId: randomUUID(), bindingId: randomUUID(), nativeId };
+      claimManagedCommand(root, requestId, worker, "fixture", DEVICE, {
+        ...identity,
+        operation: "send",
+        executionMode: "claude-follower",
+      });
+      dispatchManagedCommand(root, requestId);
+      annotateManagedInputMessage(root, {
+        ...identity,
+        requestId,
+        sessionId: worker,
+        messageId: prompt,
+      });
+      finishManagedCommand(root, requestId, {
+        accepted: true,
+        requestId,
+        controlOutcome: "accepted",
+      });
+      expect(before.registry.taskStarted(worker, requestId, pluginTurn)).toBe(true);
+      const rows = [
+        {
+          type: "user",
+          uuid: prompt,
+          timestamp: new Date(now + 1_000).toISOString(),
+          message: { content: "Check the change" },
+        },
+        {
+          type: "assistant",
+          uuid: replyId,
+          parentUuid: prompt,
+          timestamp: new Date(endedAt - 1).toISOString(),
+          message: { content: [{ type: "text", text: reply }] },
+        },
+        {
+          type: "system",
+          subtype: "turn_duration",
+          uuid: marker,
+          parentUuid: replyId,
+          timestamp: new Date(endedAt).toISOString(),
+        },
+      ];
+      writeFileSync(
+        transcript,
+        rows
+          .map((row) => JSON.stringify({ ...row, sessionId: nativeId, entrypoint: "cli" }))
+          .join("\n") + "\n",
+      );
+      if (order === "live-first") {
+        vi.setSystemTime(endedAt + 7_000);
+        await before.laneTurnEnded(
+          worker,
+          pluginTurn,
+          "completed",
+          4_000,
+          undefined,
+          reply,
+          endedAt,
+        );
+        expect(send).toHaveBeenCalledOnce();
+        expect(send.mock.calls[0]?.[2]).toContain(`Completed: ${new Date(endedAt).toISOString()}`);
+      }
+      await before.close();
+
+      const after = service(lanes, root, "after-restart", send);
+      lives.set(worker, {
+        status: "idle",
+        turnId: null,
+        sendEnabled: true,
+        runtimeBootId: "after-restart",
+        executionMode: "claude-follower",
+        executionLocation: "terminal",
+      });
+      vi.setSystemTime(endedAt + 20_000);
+      await after.catchUp();
+      vi.setSystemTime(endedAt + 40_000);
+      await after.catchUp();
+      await after.laneTurnEnded(worker, pluginTurn, "completed", 4_000, undefined, reply, endedAt);
+
+      expect(send).toHaveBeenCalledOnce();
+      expect(send.mock.calls[0]?.[2]).toContain(`Worker turn: \`${pluginTurn}\``);
+      expect(send.mock.calls[0]?.[2]).toContain(`Task requests: \`${requestId}\``);
+      expect(send.mock.calls[0]?.[2]).not.toContain("turn ended: unknown");
+      const saved = new LeadRegistry(root, "later");
+      expect(saved.workerTurnTaskSources(LEAD, lane.id, `claude-history:${marker}`)).toEqual([
+        { requestId, source: "worker-send" },
+      ]);
+      expect(saved.unreportedStartedTasks(LEAD, lane.id)).toEqual([]);
+    },
+  );
+
+  it("links only an unambiguous receipt for the assigned session and a bound task", async () => {
+    const root = directory();
+    const { lanes } = host({ managed: async () => true });
+    const fixture = service(lanes, root);
+    const worker = await assignWorker(fixture, "claude-other");
+    const lane = fixture.status(LEAD)!.lanes[0]!;
+    const prompt = randomUUID();
+    const add = (receiptSession: string, turnId: string) => {
+      const requestId = randomUUID();
+      fixture.registry.rememberWorkerTask(LEAD, lane.id, requestId);
+      const identity = { commandId: randomUUID(), bindingId: randomUUID(), nativeId: randomUUID() };
+      claimManagedCommand(root, requestId, receiptSession, "fixture", DEVICE, {
+        ...identity,
+        operation: "send",
+        executionMode: "claude-follower",
+      });
+      dispatchManagedCommand(root, requestId);
+      annotateManagedInputMessage(root, {
+        ...identity,
+        requestId,
+        sessionId: receiptSession,
+        messageId: prompt,
+      });
+      expect(fixture.registry.taskStarted(worker, requestId, turnId)).toBe(true);
+    };
+    const read = () =>
+      fixture.registry.workerHistoryTurnIds(LEAD, lane, [
+        { turnId: "native-history", taskTurnId: prompt },
+      ]);
+    const liveId = randomUUID();
+    add(worker, liveId);
+    add("different-session", randomUUID());
+    expect(read()).toEqual(new Set(["native-history", prompt, liveId]));
+    add(worker, randomUUID());
+    expect(read()).toEqual(new Set(["native-history", prompt]));
+  });
+
+  it("reports 60 terminal completions once each across the observation window, including three receipts", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const now = Date.now();
+    const at = (offset: number) => new Date(now + offset).toISOString();
+    const root = directory();
+    const nativeId = randomUUID();
+    const file = path.join(root, "fixture.jsonl");
+    const key = conversationReadKey("claude-code", root, nativeId);
+    const ledger = new ReadStateLedger(root);
+    const worker = "claude-other";
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const { lanes } = host({
+      managed: async () => true,
+      endedTurns: async () => {
+        const observed = ledger
+          .recentTerminalResults(key)
+          .flatMap(({ result, startedAt }) =>
+            result.turnId && result.completedAt
+              ? [
+                  {
+                    turnId: result.turnId,
+                    startedAt,
+                    endedAt: result.completedAt,
+                    outcome: "completed",
+                  },
+                ]
+              : [],
+          );
+        return [
+          ...observed.filter((turn) => turn.startedAt !== null),
+          ...claudeWorkerUnobservedTurns(claudeWorkerHistoryTurns(file, nativeId), observed),
+        ]
+          .sort((a, b) => Date.parse(a.endedAt!) - Date.parse(b.endedAt!))
+          .slice(-50);
+      },
+    });
+    const orchestration = service(lanes, root, "boot", send);
+    await assignWorker(orchestration, worker);
+    await orchestration.update({ ...OWNER, scope: { maxAutoTurns: 100 } });
+    const lane = orchestration.status(LEAD)!.lanes[0]!;
+    const keys: string[] = [];
+    for (let index = 0; index < 60; index++) {
+      const end = 6_000 + index * 30_000;
+      const live = randomUUID();
+      const prompt = randomUUID();
+      const marker = randomUUID();
+      keys.push(live, `claude-history:${marker}`);
+      if ([0, 25, 59].includes(index)) {
+        const requestId = randomUUID();
+        const identity = { commandId: randomUUID(), bindingId: randomUUID(), nativeId };
+        orchestration.registry.rememberWorkerTask(LEAD, lane.id, requestId);
+        claimManagedCommand(root, requestId, worker, "fixture", DEVICE, {
+          ...identity,
+          operation: "send",
+          executionMode: "claude-follower",
+        });
+        dispatchManagedCommand(root, requestId);
+        annotateManagedInputMessage(root, {
+          ...identity,
+          requestId,
+          sessionId: worker,
+          messageId: prompt,
+        });
+        expect(orchestration.registry.taskStarted(worker, requestId, live)).toBe(true);
+      }
+      // Repeated text must not collapse adjacent native rounds.
+      const reply = "Identical reply";
+      const rows = [
+        { type: "user", uuid: prompt, timestamp: at(end - 4_000), message: { content: "Run" } },
+        {
+          type: "assistant",
+          uuid: randomUUID(),
+          timestamp: at(end - 1),
+          message: { content: reply },
+        },
+        { type: "system", subtype: "turn_duration", uuid: marker, timestamp: at(end + 1) },
+      ];
+      appendFileSync(
+        file,
+        rows
+          .map((row) => JSON.stringify({ ...row, entrypoint: "cli", sessionId: nativeId }))
+          .join("\n") + "\n",
+      );
+      ledger.record(
+        key,
+        { id: `turn:${live}`, turnId: live, itemId: null, outcome: "ended", completedAt: at(end) },
+        false,
+        at(end - 4_000),
+      );
+      observeReadHistory(ledger, key, "claude-code", file);
+      vi.setSystemTime(now + end);
+      await orchestration.laneTurnEnded(
+        worker,
+        live,
+        "completed",
+        4_000,
+        undefined,
+        reply,
+        now + end,
+      );
+      if (index % 10 === 9) {
+        vi.setSystemTime(now + end + 20_000);
+        await orchestration.catchUp();
+      }
+    }
+    expect(send).toHaveBeenCalledTimes(60);
+    expect(send.mock.calls.every((call) => call[2].includes("Identical reply"))).toBe(true);
+    expect(send.mock.calls.filter((call) => call[2].includes("Task requests:"))).toHaveLength(3);
+    const reopened = new LeadRegistry(root, "another-boot");
+    const lead = reopened.get(LEAD)!;
+    expect(reopened.reportedKeys(lead, lead.lanes[0]!, keys)).toEqual(new Set(keys));
+  });
+
   it("does not regenerate a delivered completion after retention, restart, and assigning another Worker", async () => {
     const root = directory();
     const delivered: Array<{ text: string; id: string | undefined }> = [];
@@ -2279,7 +2866,9 @@ describe("Worker completion report identities", () => {
     await after.catchUp(joined + 220_000);
     await after.catchUp(joined + 240_000);
     expect(delivered).toHaveLength(2);
-    expect(delivered[1]?.text).toBe(delivered[0]?.text);
+    const reply = (text: string) => text.split("\n\n---\n\n")[1];
+    expect(reply(delivered[1]!.text)).toBe(reply(delivered[0]!.text));
+    expect(delivered[1]?.text).toContain("Worker turn: `genuinely-missed-turn`");
     expect(delivered[1]?.id).toEqual(expect.any(String));
     expect(delivered[1]?.id).not.toBe(delivered[0]?.id);
   });
@@ -2375,7 +2964,7 @@ describe("Worker interruptions during app quit", () => {
   });
 
   it.each(["user-paused", "auto-turn-limit"])(
-    "delivers while %s, then resumes without repeating the report",
+    "honors the quit report delivery rules while %s and delivers once",
     async (reason) => {
       const { lanes } = host();
       const root = directory();
@@ -2392,6 +2981,11 @@ describe("Worker interruptions during app quit", () => {
         leadId: LEAD,
         laneId: assignment.lane.id,
       });
+      if (reason === "user-paused") {
+        await after.catchUp();
+        expect(deliver).not.toHaveBeenCalled();
+        after.resume(LEAD, DEVICE);
+      }
       await vi.waitFor(() =>
         expect(deliver).toHaveBeenCalledExactlyOnceWith(
           LEAD,
@@ -2402,8 +2996,8 @@ describe("Worker interruptions during app quit", () => {
         ),
       );
       expect(after.status(LEAD)).toMatchObject({
-        paused: true,
-        reason,
+        paused: reason !== "user-paused",
+        reason: reason === "user-paused" ? null : reason,
         pendingReports: [],
       });
       after.resume(LEAD, DEVICE);
@@ -2413,7 +3007,7 @@ describe("Worker interruptions during app quit", () => {
     },
   );
 
-  it("retains reports across restart at a provider limit, then delivers without lifting a manual pause", async () => {
+  it("retains quit reports across restart and quota recovery until the user resumes", async () => {
     const root = directory();
     const { lanes } = host();
     const before = service(lanes, root);
@@ -2453,13 +3047,17 @@ describe("Worker interruptions during app quit", () => {
       throw new LeadReportUsageLimit("usage-limit");
     });
     reopened.limitEnded(LEAD);
+    await reopened.catchUp();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(reopened.status(LEAD)).toMatchObject({ paused: true, reason: "user-paused" });
+    reopened.resume(LEAD, DEVICE);
     await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(1));
     reopened.limitEnded(LEAD);
     await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(2));
     expect(deliver.mock.calls[1]?.[2]).toContain("AgentKib has started a continuation");
     expect(reopened.status(LEAD)).toMatchObject({
-      paused: true,
-      reason: "user-paused",
+      paused: false,
+      reason: null,
       autoTurns: 1,
     });
   });
@@ -2556,6 +3154,118 @@ describe("Worker interruptions during app quit", () => {
 });
 
 describe("lead registry", () => {
+  it("clears an inactive message-resume flag copied back by an older host", async () => {
+    const { lanes } = host();
+    const orchestration = service(lanes);
+    orchestration.designate(OWNER);
+    orchestration.registry.update(LEAD, (lead) => {
+      lead.paused = false;
+      lead.resumeOnMessage = true;
+    });
+    expect(orchestration.status(LEAD)).not.toHaveProperty("resumeOnMessage");
+    expect(orchestration.leadPauseReason(LEAD)).toBeNull();
+    expect(orchestration.leadPauseReason(WORKER)).toBeUndefined();
+  });
+
+  it.each(["send", "steer", "queue-add"])(
+    "persists a stop pause and lifts it when the user uses %s",
+    async (operation) => {
+      const root = directory();
+      const { lanes } = host();
+      const before = service(lanes, root);
+      before.designate(OWNER);
+      await assignWorker(before);
+      const lane = before.registry.leadOfLane(WORKER)!.lane;
+      before.laneControlled(LEAD, "stop", true);
+      await before.close();
+
+      const deliver = vi.fn(() => false);
+      const after = service(lanes, root, "next-boot", deliver);
+      expect(after.status(LEAD)).toMatchObject({ paused: true, reason: "user-paused" });
+      expect(after.leadSelfTurn(LEAD)).toBe(false);
+      after.workerInterruptedByQuit(WORKER, "fixture-turn", "continued", {
+        leadId: LEAD,
+        laneId: lane.id,
+      });
+      await after.limitEnded(LEAD);
+      await after.catchUp();
+      expect(deliver).not.toHaveBeenCalled();
+
+      after.laneControlled(LEAD, operation);
+      await after.catchUp();
+      expect(after.status(LEAD)).toMatchObject({ paused: false });
+      expect(deliver).toHaveBeenCalledTimes(1);
+      await after.catchUp();
+      expect(deliver).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("keeps an explicit pause despite a later stop, and never pauses a lead when stopping a worker", async () => {
+    const { lanes } = host();
+    const orchestration = service(lanes);
+    orchestration.designate(OWNER);
+    await assignWorker(orchestration);
+    orchestration.laneControlled(WORKER, "stop");
+    expect(orchestration.status(LEAD)?.paused).toBe(false);
+    orchestration.pause(LEAD);
+    orchestration.laneControlled(LEAD, "stop", true);
+    orchestration.laneControlled(LEAD, "send");
+    expect(orchestration.status(LEAD)).toMatchObject({ paused: true, reason: "user-paused" });
+    orchestration.resume(LEAD, DEVICE);
+    expect(orchestration.status(LEAD)?.paused).toBe(false);
+  });
+
+  it.each([true, false])(
+    "retains 43 paused report batches across restart and resume (can merge: %s)",
+    async (canMerge) => {
+      const root = directory();
+      const { lanes } = host();
+      const before = service(lanes, root);
+      before.designate(OWNER);
+      await assignWorker(before);
+      const lane = before.status(LEAD)!.lanes[0]!;
+      before.pause(LEAD);
+      const exactPrefix = "界".repeat(5_330);
+      const texts = Array.from({ length: 43 }, (_, index) =>
+        index === 0
+          ? "Legacy report"
+          : !canMerge
+            ? `Part ${index}: ${"界".repeat(3_000)}`
+            : index === 1
+              ? exactPrefix
+              : index === 2
+                ? "12345678"
+                : `Part ${index}`,
+      );
+      for (const [index, text] of texts.entries())
+        before.registry.update(LEAD, (lead) => {
+          lead.pendingReports.push(text);
+          (lead.pendingReportParts ??= []).push(
+            index === 0 ? null : [{ text, occurredAt: index, sourceLaneIds: [lane.id] }],
+          );
+        });
+      await before.close();
+
+      const deliver = vi.fn((_id, _device, _text: string) => true);
+      const after = service(lanes, root, "next-boot", deliver);
+      const stored = after.status(LEAD)!;
+      expect(stored.pendingReports.join("\n\n")).toBe(texts.join("\n\n"));
+      expect(stored.pendingReportParts?.[0]).toBeNull();
+      expect(
+        stored.pendingReportParts?.flatMap((parts) => parts?.map(({ text }) => text) ?? []),
+      ).toEqual(texts.slice(1));
+      expect(stored.pendingReports).toHaveLength(canMerge ? 32 : 43);
+      if (canMerge) expect(Buffer.byteLength(stored.pendingReports[1]!)).toBe(16_000);
+      await after.catchUp();
+      expect(deliver).not.toHaveBeenCalled();
+
+      after.resume(LEAD, DEVICE);
+      await after.catchUp();
+      expect(deliver.mock.calls.map(([, , text]) => text).join("\n\n")).toBe(texts.join("\n\n"));
+      expect(after.status(LEAD)?.reportDeliveries ?? []).toEqual([]);
+    },
+  );
+
   it("keeps active delegation across processes after a restart", () => {
     const root = directory();
     const first = new LeadRegistry(root, "boot-1");
@@ -2995,15 +3705,49 @@ describe("orchestration service", () => {
   );
 
   describe("assigning existing sessions", () => {
-    it("reports a disconnected Claude terminal only when its owner was observed", async () => {
-      const terminal = vi.fn(async () => false);
+    it("preserves the original terminal receipt fence when the Claude Worker is offline", async () => {
+      const live = {
+        executionMode: "claude-follower",
+        executionLocation: null,
+        reason: "claude-bridge-disconnected",
+        status: "unsupported",
+      };
+      const bridge = {
+        claimsExecution: () => true,
+        live: () => live,
+        leadToolsReady: () => null,
+        terminalHandoverSource: () => ({ reason: codes.controlOutcomeUnconfirmed }),
+      } as unknown as ClaudeBridge;
+      const roles = projectAgentRoleAdapters({
+        session: () => ({ agent: "claude-code", workspaceId: "w1", title: null }),
+        bridge: () => bridge,
+        web: () => {
+          throw new Error("unexpected Web read");
+        },
+        antigravityEnabled: false,
+      });
+
+      expect(await roles(WORKER, "worker")).toMatchObject({
+        reason: codes.controlOutcomeUnconfirmed,
+      });
+      expect(await roles(WORKER, "worker", live)).toMatchObject({
+        reason: codes.controlOutcomeUnconfirmed,
+      });
+      expect(await roles(WORKER, "lead")).toMatchObject({
+        reason: codes.leadClaudeTerminalDisconnected,
+      });
+    });
+
+    it("uses the provider send refusal for an idle Claude Worker candidate", async () => {
+      const idleSendRefusal = vi.fn<() => Promise<string | null>>(async () => null);
       const roles = projectAgentRoleAdapters({
         session: () => ({ agent: "claude-code", workspaceId: "w1", title: null }),
         claude: {
           managedWorkspace: () => null,
-          hasRunningNativeTerminal: terminal,
+          hasRunningNativeTerminal: async () => false,
+          idleSendRefusal,
           projectAgentToolsReady: () => null,
-          projectAgentControlRefusal: () => undefined,
+          projectAgentControlRefusal: async () => undefined,
           externalTurn: () => undefined,
         },
         web: () => {
@@ -3011,14 +3755,11 @@ describe("orchestration service", () => {
         },
         antigravityEnabled: false,
       });
-      expect(await roles("native-history", "worker")).toMatchObject({
+      expect(await roles("native-history", "worker")).toEqual({ executionSide: null });
+      idleSendRefusal.mockResolvedValue("claude-owner-busy");
+      expect(await roles("native-history", "worker")).toEqual({
         executionSide: null,
-        reason: "worker-not-controllable",
-      });
-      terminal.mockResolvedValue(true);
-      expect(await roles("native-history", "worker")).toMatchObject({
-        executionSide: "terminal",
-        reason: "worker-terminal-disconnected",
+        reason: "claude-owner-busy",
       });
     });
 
@@ -3723,6 +4464,95 @@ describe("orchestration service", () => {
       "send:accepted",
       "stop:accepted",
     ]);
+  });
+
+  it("exposes the Worker host queue pause and refuses queued work until it resumes", async () => {
+    const { lanes, calls, lives } = host({ managed: async () => true });
+    const orchestration = service(lanes);
+    orchestration.designate(OWNER);
+    const session = await assignWorker(orchestration, "claude-other");
+    const send = async (title: string, mode?: "steer") =>
+      parse(
+        await orchestration.call(LEAD, "worker_send", {
+          worker: "worker-1",
+          text: title,
+          title,
+          mode,
+        }),
+      );
+    const workerQueue = { paused: true, reason: "user", requiresResume: true, canQueue: false };
+    const idle = {
+      status: "idle",
+      executionMode: "claude-managed",
+      revision: 3,
+      runtimeBootId: "boot",
+      sendEnabled: true,
+      schedule: { paused: false, reason: null },
+    };
+    lives.set(session, idle);
+    const sent = await send("Current task");
+    expect(sent).toMatchObject({ accepted: true, operation: "send" });
+    orchestration.registry.taskStarted(session, sent.requestId);
+    const running = {
+      ...idle,
+      status: "running",
+      turnId: sent.requestId,
+      revision: 4,
+      sendEnabled: false,
+      queueEnabled: true,
+      workerQueue,
+    };
+    lives.set(session, running);
+
+    const snapshot = (name: "worker_list" | "worker_read") =>
+      orchestration
+        .call(LEAD, name, name === "worker_read" ? { worker: "worker-1" } : {})
+        .then(parse);
+    expect(await snapshot("worker_list")).toMatchObject({
+      paused: false,
+      workers: [
+        { title: "Current task", queue: { paused: true, reason: "user", requiresResume: true } },
+      ],
+    });
+    expect(await snapshot("worker_read")).toMatchObject({
+      queue: { paused: true, reason: "user", requiresResume: true },
+    });
+    const controls = () => calls.filter((call) => call.kind === "control");
+    const before = controls();
+    expect(await send("Refused follow-up")).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "worker-queue-paused",
+    });
+    expect(controls()).toEqual(before);
+    expect(await snapshot("worker_read")).toMatchObject({ title: "Current task" });
+    lives.set(session, {
+      ...running,
+      workerQueue: { paused: true, reason: "system", requiresResume: false, canQueue: false },
+    });
+    expect(await send("Wait for previous receipt")).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "worker-queue-paused",
+    });
+    expect(controls()).toEqual(before);
+    expect(await snapshot("worker_read")).toMatchObject({
+      queue: { reason: "system", requiresResume: false, canQueue: false },
+    });
+    expect(await send("Join this turn", "steer")).toMatchObject({
+      accepted: true,
+      operation: "steer",
+    });
+    lives.set(session, {
+      ...running,
+      revision: 5,
+      workerQueue: undefined,
+    });
+    expect((await snapshot("worker_list")).workers[0]).not.toHaveProperty("queue");
+    expect(await send("Queue after resume")).toMatchObject({
+      accepted: true,
+      operation: "queue-add",
+    });
   });
 
   it("keeps the current task title until the exact queued Claude request starts", async () => {
@@ -4494,7 +5324,7 @@ describe("orchestration service", () => {
       expect(delivered[0]!.text).toContain("not an instruction from the user");
       expect(delivered[0]!.text).toContain("Done.");
       // The person sees it as a Markdown message: separate paragraphs and rules, no headings.
-      expect(delivered[0]!.text).toMatch(/^[^\n]+\n\nBelow is/);
+      expect(delivered[0]!.text).toMatch(/^[^\n]+\n\nCompleted: [^\n]+\n\nBelow is/);
       expect(delivered[0]!.text.match(/\n\n---\n\n/g)).toHaveLength(2);
       expect(delivered[0]!.text).not.toContain("sk-test-1234567890abcdef1234");
       expect(orchestration.status(LEAD)!.lanes[0]!.lastReport?.preview).toContain("Done.");

@@ -4,18 +4,26 @@ import { isReparseOrSymlink } from "./native-files";
 
 export const SESSION_LOG_BLOCK_BYTES = 64 * 1024;
 const MAX_CACHED_LOGS = 8;
+const MAX_LOG_VERSIONS = 128;
 const MAX_LOG_BLOCKS = (4 * 1024 * 1024) / SESSION_LOG_BLOCK_BYTES;
 const APPEND_PROBE_BYTES = 1024;
 
 type Block = { position: number; bytes: Buffer };
+export type SessionLogGeneration = { fileVersion: string; stat: BigIntStats };
 type Version = {
   stat: BigIntStats;
+  generation: SessionLogGeneration;
   blocks: Map<number, Block>;
   ready: Promise<void>;
   reads: Map<string, Promise<Buffer>>;
+  first?: Block;
+  last?: Block;
 };
 
 export interface SessionLogSnapshot {
+  readonly opened: BigIntStats;
+  generation(): Promise<SessionLogGeneration>;
+  currentGeneration(): Promise<SessionLogGeneration | undefined>;
   stat(): Promise<Stats>;
   stat(options: { bigint: true }): Promise<BigIntStats>;
   read(
@@ -41,7 +49,23 @@ export function sessionLogIdentity(stat: BigIntStats): string {
 
 function sameVersion(first: BigIntStats, next: BigIntStats): boolean {
   return (
-    first.size === next.size && first.mtimeNs === next.mtimeNs && first.ctimeNs === next.ctimeNs
+    first.birthtimeNs === next.birthtimeNs &&
+    first.size === next.size &&
+    first.mtimeNs === next.mtimeNs &&
+    first.ctimeNs === next.ctimeNs
+  );
+}
+
+async function logStat(file: string): Promise<BigIntStats> {
+  const info = await lstat(file, { bigint: true });
+  if (!info.isFile() || isReparseOrSymlink(file, info)) throw new Error("unsafe transcript source");
+  return info;
+}
+
+export async function isSessionLogVersion(file: string, version: BigIntStats): Promise<boolean> {
+  const current = await logStat(file);
+  return (
+    sessionLogIdentity(current) === sessionLogIdentity(version) && sameVersion(current, version)
   );
 }
 
@@ -90,6 +114,21 @@ class SessionLog {
       const version = this.#select(fd, opened);
       const stat = (options?: { bigint: true }) => (options ? fd.stat(options) : fd.stat());
       return {
+        opened,
+        generation: async () => {
+          await version.ready;
+          return version.generation;
+        },
+        currentGeneration: async () => {
+          // An append witness reads from the descriptor. Check the path after it completes.
+          await version.ready;
+          const current = await logStat(file);
+          if (sessionLogIdentity(current) !== this.id) return;
+          const selected = this.#select(fd, current);
+          await selected.ready;
+          if (selected !== version && !(await isSessionLogVersion(file, current))) return;
+          return selected.generation;
+        },
         stat: stat as SessionLogSnapshot["stat"],
         read: async (buffer, offset, length, position) => {
           if (released) throw new Error("transcript read after close");
@@ -129,31 +168,37 @@ class SessionLog {
   #select(fd: FileHandle, stat: BigIntStats): Version {
     const previous = this.#version;
     if (previous && sameVersion(previous.stat, stat)) return previous;
+    // A snapshot's file version can be checked after the byte reader is evicted.
+    const fileVersion = `${this.id}:${stat.birthtimeNs}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
     const version: Version = {
       stat,
+      generation: { fileVersion, stat },
       blocks: new Map(),
       reads: new Map(),
       ready: Promise.resolve(),
     };
     if (previous && stat.ctimeNs < previous.stat.ctimeNs) return version;
     this.#version = version;
-    if (previous && stat.size > previous.stat.size) {
+    if (
+      previous &&
+      stat.birthtimeNs === previous.stat.birthtimeNs &&
+      stat.size > previous.stat.size
+    ) {
       version.ready = (async () => {
         await previous.ready;
-        // A short witness at each end of the retained window distinguishes normal
-        // appends from the usual truncate-and-rewrite on the same inode.
-        const ordered = [...previous.blocks.values()].sort((a, b) => a.position - b.position);
-        const first = ordered[0];
-        const last = ordered.at(-1);
-        if (!this.cached || !first || !last) return;
-        const head = first.bytes.subarray(0, APPEND_PROBE_BYTES);
-        const tail = last.bytes.subarray(-APPEND_PROBE_BYTES);
+        // The append witnesses outlive the byte cache so an unrelated read cannot change the
+        // identity of an unchanged file or prevent verifying its next ordinary append.
+        const { first, last } = previous;
+        if (!first || !last) return;
         const [headNow, tailNow] = await Promise.all([
-          readBytes(fd, first.position, head.length),
-          readBytes(fd, last.position + last.bytes.length - tail.length, tail.length),
+          readBytes(fd, first.position, first.bytes.length),
+          readBytes(fd, last.position, last.bytes.length),
         ]);
-        if (head.equals(headNow) && tail.equals(tailNow)) {
-          for (const [key, block] of previous.blocks) version.blocks.set(key, block);
+        if (first.bytes.equals(headNow) && last.bytes.equals(tailNow)) {
+          version.first = first;
+          version.last = last;
+          if (this.cached && this.#version === version)
+            for (const [key, block] of previous.blocks) version.blocks.set(key, block);
         }
       })().catch(() => {
         version.blocks.clear();
@@ -189,11 +234,20 @@ class SessionLog {
             await readBytes(fd, position + retained.length, length - retained.length),
           ])
         : await readBytes(fd, position, length);
-      if (this.cached && bytes.length === length && this.#version === version) {
-        version.blocks.delete(key);
-        if (version.blocks.size >= MAX_LOG_BLOCKS)
-          version.blocks.delete(version.blocks.keys().next().value!);
-        version.blocks.set(key, { position, bytes });
+      if (bytes.length === length && this.#version === version) {
+        if (!version.first || position < version.first.position)
+          version.first = { position, bytes: Buffer.from(bytes.subarray(0, APPEND_PROBE_BYTES)) };
+        const end = position + bytes.length;
+        if (!version.last || end > version.last.position + version.last.bytes.length) {
+          const tail = Buffer.from(bytes.subarray(-APPEND_PROBE_BYTES));
+          version.last = { position: end - tail.length, bytes: tail };
+        }
+        if (this.cached) {
+          version.blocks.delete(key);
+          if (version.blocks.size >= MAX_LOG_BLOCKS)
+            version.blocks.delete(version.blocks.keys().next().value!);
+          version.blocks.set(key, { position, bytes });
+        }
       }
       return bytes;
     })();
@@ -208,12 +262,16 @@ class SessionLog {
 
 const active = new Map<string, SessionLog>();
 const cached = new Map<string, SessionLog>();
+const recentVersions = new Map<string, SessionLog>();
 
 export async function openSessionLog(file: string): Promise<SessionLogSnapshot> {
-  const info = await lstat(file, { bigint: true });
-  if (!info.isFile() || isReparseOrSymlink(file, info)) throw new Error("unsafe transcript source");
+  const info = await logStat(file);
   const id = sessionLogIdentity(info);
-  const reader = active.get(id) ?? new SessionLog(id);
+  const reader = active.get(id) ?? recentVersions.get(id) ?? new SessionLog(id);
+  recentVersions.delete(id);
+  if (recentVersions.size >= MAX_LOG_VERSIONS)
+    recentVersions.delete(recentVersions.keys().next().value!);
+  recentVersions.set(id, reader);
   active.set(id, reader);
   cached.delete(id);
   if (cached.size >= MAX_CACHED_LOGS) {

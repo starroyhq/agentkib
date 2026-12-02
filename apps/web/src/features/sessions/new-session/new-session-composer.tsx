@@ -373,7 +373,7 @@ export function NewSessionComposer({
             aria-label={`${copy.agent}: ${agentName(agent)}`}
           >
             <AgentMark agent={agent} size={14} />
-            <span className="truncate @max-[28rem]:sr-only">{agentName(agent)}</span>
+            <span className="min-w-0 truncate">{agentName(agent)}</span>
             {unavailableReason && (
               <TriangleAlert className="size-3.5 shrink-0 text-amber-600" aria-hidden />
             )}

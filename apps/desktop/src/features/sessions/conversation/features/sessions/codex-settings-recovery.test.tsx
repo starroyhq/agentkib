@@ -454,13 +454,12 @@ describe("Codex settings recovery on desktop", () => {
     mounted.rerender(controls("pending"));
     const trigger = screen.getByRole("button", { name: /Listed model · Low/ });
     const message = "Outcome unconfirmed";
-    const feedback = screen.getByText(message);
-    expect(feedback.closest("[role=alert]")).toHaveClass("absolute", "bottom-full");
+    expect(screen.queryByText(message)).not.toBeInTheDocument();
     expect(trigger).toBeEnabled();
     fireEvent.click(trigger);
     const overview = await screen.findByRole("dialog", { name: /^Select reasoning effort/ });
     expect(within(overview).getByRole("button", { name: "Reset default model" })).toBeEnabled();
-    expect(screen.getAllByText(message)).toHaveLength(1);
+    expect(screen.queryByText(message)).not.toBeInTheDocument();
     expect(screen.queryByText("unconfirmed-model")).not.toBeInTheDocument();
     expect(state.runSessionAction).not.toHaveBeenCalled();
   });

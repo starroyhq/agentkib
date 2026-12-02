@@ -1,5 +1,5 @@
 import { RuntimeRequestError } from "../runtime-host";
-import { dispatchClaude } from "./claude-dispatch";
+import { carryClaudeSendAdmission, dispatchClaude } from "./claude-dispatch";
 import { continuationPreflightReason } from "./continuation-reason";
 import { AttachmentStore } from "./attachments";
 import { replayClaudeAttachments, settleClaudeAttachments } from "./claude-attachment-receipts";
@@ -222,6 +222,8 @@ async function localClaudeRequestInner(
       ...(operation === "lead-worker-remove" || operation === "lead-worker-stop"
         ? { worker: field(input.worker) }
         : {}),
+      ...(operation === "lead-pause" &&
+        input.resumeOnMessage === true && { resumeOnMessage: true }),
       deviceId: OWNER,
     });
   if (operation === "receipt")
@@ -355,7 +357,11 @@ async function localClaudeRequestInner(
     await deps.managed({ operation: "live", sessionId, experimentalEnabled: true }),
   );
   const replay = receipt.found === true && receipt.sessionId === sessionId;
-  if (!replay && live.revision !== input.expectedRevision) {
+  const olderManagedStop =
+    operation === "stop" &&
+    live.executionMode === "claude-managed" &&
+    Number(input.expectedRevision) < Number(live.revision);
+  if (!replay && !olderManagedStop && live.revision !== input.expectedRevision) {
     deps.expiredApproval?.(live, input);
     throw new Error("stale_state");
   }
@@ -433,6 +439,7 @@ async function localClaudeRequestInner(
   if (!replay && (operation === "approve" || operation === "answer"))
     await deps.approvalEvidence?.(live, params);
   await validateHistory?.();
+  carryClaudeSendAdmission(params, live);
   const result = record(await deps.managed(params));
   if (result.requestId === requestId && result.controlOutcome === "not-dispatched")
     await deps.attachments.settle(OWNER, sessionId, requestId);

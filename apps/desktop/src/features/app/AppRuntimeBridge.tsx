@@ -1,3 +1,4 @@
+import { flushComposerModelDrafts } from "@agentkib/session-ui";
 import { useI18n } from "@/core/useI18n";
 import { agentName } from "@agentkib/agent-identity";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
@@ -21,6 +22,7 @@ import { useAppStore } from "@/stores/app-store";
 import { synchronizeSidebarWidth, useSidebarWidthStore } from "./sidebar-width-store";
 import { useWorkspaceStore } from "@/features/workspace/workspace-store";
 import { useHomeQueryEvents } from "@/features/home/home-query";
+import { useOnboardingPending } from "@/features/home/onboarding-preference";
 import { useInsightsQueryEvents } from "@/features/insights/insights-query";
 import { useQuotaQueryEvents } from "@/features/quota/quota-query";
 import { useSkillSyncEvents } from "@/features/skills/skills-query";
@@ -47,13 +49,15 @@ function hasUnsavedWorkspaceDraft(workspace: ReturnType<typeof useWorkspaceStore
   return manifestChanged || Object.keys(workspace.workspaceDrafts).length > 0;
 }
 
-export function AppRuntimeBridge() {
+export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
   const { locale, localizeMessage, tr } = useI18n();
   const dialogs = useAppDialogs();
   const queryClient = useQueryClient();
   const appStore = useAppStore();
   const setMessage = useWorkspaceStore((state) => state.setMessage);
-  const { setRuntime, setNavigationRequest, setMenuCommand } = appStore;
+  const { runtime, setRuntime, setNavigationRequest, setMenuCommand } = appStore;
+  const onboardingPending = useOnboardingPending(runtime?.onboarding);
+  const startupReady = runtime !== undefined && (!atHome || !onboardingPending);
   const quitPromptOpen = useRef(false);
   const previousRuntimeState = useRef<DesktopRuntimeStatus["state"] | undefined>(undefined);
   const [runtimeStatus, setRuntimeStatus] = useState<DesktopRuntimeStatus>();
@@ -72,11 +76,18 @@ export function AppRuntimeBridge() {
   useSkillSyncEvents();
 
   useEffect(() => {
+    void window.agentkibDesktop?.notifications
+      ?.reportStartupReady?.(startupReady)
+      .catch(() => undefined);
+  }, [startupReady]);
+
+  useEffect(() => {
     let disposed = false;
     let initialSyncPending = true;
     const desktop = desktopApi();
     const reportRuntimeError = (error: unknown) => {
-      if (disposed) return;
+      // The failed-Runtime notice is the one place that says so.
+      if (disposed || previousRuntimeState.current === "failed") return;
       const message = localizeMessage(error);
       runtimeErrorMessage.current = message;
       setMessage(message);
@@ -116,6 +127,7 @@ export function AppRuntimeBridge() {
       const previous = previousRuntimeState.current;
       previousRuntimeState.current = status.state;
       setRuntimeStatus(status);
+      if (status.state === "failed") clearRuntimeError();
       if (status.state === "ready" && previous && previous !== "ready" && !initialSyncPending) {
         void synchronizeRuntime()
           .then(() => queryClient.invalidateQueries())
@@ -276,6 +288,7 @@ export function AppRuntimeBridge() {
           }))
         )
           return;
+        await flushComposerModelDrafts();
         if (ticket) await api.quitApp({ ticket, resume });
         else await api.quitApp();
         quitting = true;
@@ -298,12 +311,8 @@ export function AppRuntimeBridge() {
     >
       <AlertTriangle className="shrink-0 text-destructive-icon" size={18} aria-hidden="true" />
       <div className="min-w-0 flex-1">
+        {/* The Runtime's own error text stays in the diagnostics log. */}
         <p className="font-medium">{tr("runtime.startFailed")}</p>
-        {runtimeStatus.error && (
-          <p className="mt-0.5 truncate text-xs text-muted-foreground" title={runtimeStatus.error}>
-            {runtimeStatus.error}
-          </p>
-        )}
       </div>
       <Button
         disabled={retrying}

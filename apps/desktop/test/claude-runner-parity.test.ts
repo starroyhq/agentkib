@@ -143,6 +143,8 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       send({type:'system',subtype:'init',model:'fixture-actual-model',permissionMode:'plan'});
     if(frame.request.subtype === 'initialize' && process.env.PARITY_MODE === 'inherited-plan')
       send({type:'system',subtype:'init',model:'fixture-model',permissionMode:'plan'});
+    if(frame.request.subtype === 'initialize' && mode === 'handover-effort')
+      send({type:'system',subtype:'init',model:'fixture-model',permissionMode:'plan'});
     if(first && frame.request.subtype === 'set_model' && process.env.PARITY_MODE.startsWith('model-replay-')) {
       send({type:'user',isReplay:true,parent_tool_use_id:null,session_id:firstSession,uuid:first,
         message:{role:'user',content:process.env.PARITY_MODE === 'model-replay-output'
@@ -154,6 +156,9 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         ? [{value:'fixture-alias',resolvedModel:'fixture-actual-model',displayName:'Fixture',supportedEffortLevels:['low','high']}]
         : mode === 'fable-concrete-catalog'
           ? [{value:'claude-fable-5-2',displayName:'Fable 5.2',supportedEffortLevels:['low','max']}]
+          : mode === 'handover-effort'
+            ? [{value:'fixture-model',displayName:'Fixture',supportedEffortLevels:['low','high']},
+                {value:'claude-fable-5-2',displayName:'Fable 5.2',supportedEffortLevels:['low','max']}]
           : [{value:'fixture-model',displayName:'Fixture',supportedEffortLevels:mode === 'hold-startup-effort' ? ['low','high','max'] : ['low','high'],
               ...(process.env.PARITY_MODE === 'bad-resolved-model' ? {resolvedModel:[]} : {})}],
       commands: [{name:'fixture:check',description:'Synthetic command'}],
@@ -272,6 +277,10 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       if(!frame.priority) return;
       send({type:'system', subtype:'status', status:'requesting', user_message_uuids:[first,frame.uuid]});
     }
+    if(mode === 'self-block-identity') {
+      lifecycle(frame.uuid, 'started');
+      send({type:'system',subtype:'task_started',task_type:'local_bash',task_id:'fixture-task',is_backgrounded:true});
+    }
     send({type:'assistant',parent_tool_use_id:null,message:{
       id: first, model:'fixture-model', usage:{input_tokens:7},content:[],
     }});
@@ -290,6 +299,12 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       lifecycle(first, 'completed');
       lifecycle(frame.uuid, 'completed');
     }
+    if(mode === 'self-block-identity') {
+      const stream = event => send({type:'stream_event',parent_tool_use_id:null,event});
+      stream({type:'message_start',message:{id:'msg_fixture_self',role:'assistant',model:'fixture-model'}});
+      stream({type:'content_block_start',index:1,content_block:{type:'text',text:''}});
+      stream({type:'content_block_delta',index:1,delta:{type:'text_delta',text:'Synthetic self turn'}});
+    }
   }
 });
 `}`,
@@ -298,7 +313,8 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const results: ClaudeRunnerTerminalResult[] = [];
   const observations: Array<Parameters<NonNullable<ClaudeRunnerOptions["onResult"]>>[1]> = [];
-  const events: Array<{ type: string; turnId: string; text: unknown }> = [];
+  const events: Array<{ type: string; turnId: string; text: unknown; blockIdentity?: unknown }> =
+    [];
   const listeners = new Set<(snapshot: ClaudeRunnerSnapshot) => void>();
   const completions = new Map<string, () => void>();
   const waitForResult = (turnId: string) => {
@@ -327,7 +343,13 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       for (const listener of listeners) listener(snapshot);
     },
     true,
-    (type, payload, live) => events.push({ type, turnId: live.turnId, text: payload.text }),
+    (type, payload, live) =>
+      events.push({
+        type,
+        turnId: live.turnId,
+        text: payload.text,
+        ...(payload.block_identity !== undefined && { blockIdentity: payload.block_identity }),
+      }),
     {
       ...options,
       onResult: (result, observation) => {
@@ -380,6 +402,30 @@ readline.createInterface({input:process.stdin}).on('line', line => {
 describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
   "Claude remote runner protocol",
   () => {
+    it("uses the self turn opened by a message-start frame for its block identity", async () => {
+      const scope = "synthetic-file-scope";
+      const f = fixture("self-block-identity", {
+        blockScope: async () => ({ scope, isCurrent: () => true, revalidate: async () => true }),
+      });
+      await f.runner.prepare(f.executable);
+      // The child only emits synthetic lifecycle frames, so this tests the runner on every OS.
+      f.runner.state.backgroundTasksEnabled = true;
+      const opener = randomUUID();
+      const preview = f.waitForSnapshot(
+        (snapshot) => snapshot.streamText === "Synthetic self turn",
+      );
+      await f.runner.send(f.executable, "start", opener, f.runner.snapshot().revision);
+      const live = await preview;
+      expect(live.turnOrigin).toBe("self");
+      expect(live.turnId).not.toBe(opener);
+      expect(f.events.find(({ type }) => type === "text-delta")).toMatchObject({
+        type: "text-delta",
+        turnId: live.turnId,
+        text: "Synthetic self turn",
+        blockIdentity: { scope, index: 1, kind: "text" },
+      });
+    });
+
     it("prepares and discovers options without sending a model turn; settings require native acknowledgements", async () => {
       const f = fixture();
       const discovered = await f.runner.prepare(f.executable);
@@ -512,6 +558,39 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
         f.runner.configure({ model: "FABLE" }, f.runner.snapshot().revision),
       ).resolves.toMatchObject({ settings: { model: "claude-fable-5-2", effort: "max" } });
       expect(controls().at(-1)).toEqual({ subtype: "set_model", model: "claude-fable-5-2" });
+    });
+
+    it("requires an explicit effort model when native handover initialized with a different model", async () => {
+      const f = fixture(
+        "handover-effort",
+        { terminalHandover: true, requireExplicitEffortModel: true },
+        false,
+      );
+      const prepared = await f.runner.prepare(f.executable);
+      expect(prepared.settings.model).toBe("fixture-model");
+      expect(f.frames()[0].args).not.toContain("--model");
+      expect(f.frames()[0].args).not.toContain("--effort");
+
+      const claim = vi.fn();
+      const revision = f.runner.snapshot().revision;
+      for (const effort of ["high", "max", null] as const) {
+        await expect(f.runner.configure({ effort }, revision, claim)).rejects.toThrow(
+          "native-model-unconfirmed",
+        );
+      }
+      expect(claim).not.toHaveBeenCalled();
+      expect(f.frames().filter((frame) => frame.type === "control_request")).toHaveLength(1);
+
+      await expect(
+        f.runner.configure({ model: "fable", effort: "max" }, revision, claim),
+      ).resolves.toMatchObject({ settings: { model: "claude-fable-5-2", effort: "max" } });
+      expect(claim).toHaveBeenCalledOnce();
+      expect(f.frames().filter((frame) => frame.request?.subtype === "set_model")).toMatchObject([
+        { request: { model: "claude-fable-5-2" } },
+      ]);
+      await expect(
+        f.runner.configure({ effort: "low" }, f.runner.snapshot().revision),
+      ).resolves.toMatchObject({ settings: { effort: "low" } });
     });
 
     it("validates effort against the resolved inherited model without selecting the alias", async () => {

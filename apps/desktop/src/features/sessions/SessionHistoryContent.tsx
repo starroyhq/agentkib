@@ -89,10 +89,12 @@ export function SessionHistoryContent({
             </p>
           )}
           <div className="session-history-meta mb-4 flex flex-wrap gap-x-5 gap-y-3 text-muted-foreground [&>span]:flex [&>span]:items-center [&>span]:gap-1.5 [&>span]:[overflow-wrap:anywhere]">
-            <span>
-              <FileText size={15} />
-              {sessionRecordLabel(selected, tr)}
-            </span>
+            {sessionRecordLabel(selected, tr) && (
+              <span>
+                <FileText size={15} />
+                {sessionRecordLabel(selected, tr)}
+              </span>
+            )}
             {selected?.origin === "auxiliary" && !selectedSources.length && (
               <span>{tr("conversations.auxiliary")}</span>
             )}

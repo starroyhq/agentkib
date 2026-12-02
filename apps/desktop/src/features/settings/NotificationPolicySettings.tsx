@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { ExternalLink } from "lucide-react";
 import type {
   DesktopNotificationSettings,
@@ -184,6 +184,8 @@ function NotificationSettingsEditor({
   const [pendingCount, setPendingCount] = useState(0);
   const [requestingPermission, setRequestingPermission] = useState(false);
   const confirmedRef = useRef(initialSettings);
+  const permissionVersion = useRef({ requested: 0, confirmed: 0 });
+  const policyVersion = useRef(0);
   const pendingRef = useRef(0);
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   const mountedRef = useRef(true);
@@ -201,19 +203,48 @@ function NotificationSettingsEditor({
   const hasInvalidHoursRef = useRef(invalidHours);
   hasInvalidHoursRef.current = invalidHours;
 
+  const confirmSettings = useCallback((updated: DesktopNotificationSettings, version: number) => {
+    // A newer request can fail before observing permission. Only a reply can supersede evidence.
+    if (version < permissionVersion.current.confirmed) {
+      confirmedRef.current = { ...updated, permission: confirmedRef.current.permission };
+    } else {
+      permissionVersion.current.confirmed = version;
+      confirmedRef.current = updated;
+    }
+    return confirmedRef.current;
+  }, []);
+
   useEffect(() => {
     let active = true;
     let reading = false;
-    const stop = subscribeSessionForegroundRefresh(() => {
+    const refreshPermission = () => {
+      const version = ++permissionVersion.current.requested;
+      void bridge
+        .status()
+        .then(({ permission }) => {
+          if (!active) return;
+          const confirmed = confirmSettings({ ...confirmedRef.current, permission }, version);
+          setSettings((current) =>
+            current.permission === confirmed.permission
+              ? current
+              : { ...current, permission: confirmed.permission },
+          );
+        })
+        .catch(() => undefined);
+    };
+    const stopPermission = bridge.onPermissionChanged?.(refreshPermission);
+    const stopForeground = subscribeSessionForegroundRefresh(() => {
       if (reading || pendingRef.current > 0 || hasInvalidHoursRef.current) return;
       reading = true;
+      const version = ++permissionVersion.current.requested;
+      const policyReadVersion = policyVersion.current;
       void Promise.all([bridge.status().catch(() => undefined), readPhoneAvailable()])
         .then(([latest, latestPhoneAvailable]) => {
           if (!active || pendingRef.current > 0 || hasInvalidHoursRef.current) return;
-          if (latest) {
-            confirmedRef.current = latest;
-            setSettings(latest);
-            setHoursDraft(latest.policy.quietHours);
+          if (latest && policyReadVersion === policyVersion.current) {
+            const current = confirmSettings(latest, version);
+            setSettings(current);
+            setHoursDraft(current.policy.quietHours);
           }
           if (latestPhoneAvailable !== undefined) {
             setPhoneAvailable(latestPhoneAvailable);
@@ -223,13 +254,17 @@ function NotificationSettingsEditor({
           reading = false;
         });
     });
+    // Permission can change between the initial snapshot and either subscription.
+    refreshPermission();
     return () => {
       active = false;
-      stop();
+      stopForeground();
+      stopPermission?.();
     };
-  }, [bridge]);
+  }, [bridge, confirmSettings]);
 
   const enqueue = (task: () => Promise<void>) => {
+    policyVersion.current += 1;
     pendingRef.current += 1;
     setPendingCount(pendingRef.current);
     queueRef.current = queueRef.current
@@ -252,8 +287,8 @@ function NotificationSettingsEditor({
     }
     enqueue(async () => {
       try {
-        const updated = await bridge.update(patch);
-        confirmedRef.current = updated;
+        const version = ++permissionVersion.current.requested;
+        const updated = confirmSettings(await bridge.update(patch), version);
         if (!mountedRef.current) return;
         if (pendingRef.current === 1) {
           setSettings(updated);
@@ -283,10 +318,10 @@ function NotificationSettingsEditor({
       setRequestingPermission(true);
       enqueue(async () => {
         try {
-          const saved = await bridge.update({ desktopEnabled: true });
-          confirmedRef.current = saved;
-          const prompted = await bridge.requestPermission();
-          confirmedRef.current = prompted;
+          const saveVersion = ++permissionVersion.current.requested;
+          confirmSettings(await bridge.update({ desktopEnabled: true }), saveVersion);
+          const promptVersion = ++permissionVersion.current.requested;
+          const prompted = confirmSettings(await bridge.requestPermission(), promptVersion);
           if (!mountedRef.current) return;
           if (pendingRef.current === 1) {
             setSettings(prompted);
@@ -322,13 +357,15 @@ function NotificationSettingsEditor({
     failedRow === row ? tr("settings.notifications.saveFailed") : undefined;
 
   const { policy, permission } = settings;
+  const desktopBlocked =
+    permission === "denied" ||
+    permission === "unsupported" ||
+    (permission === "unknown" && window.agentkibDesktop?.platform === "darwin");
   const desktopChecked =
     permission === "not-determined"
       ? requestingPermission
-      : permission === "denied"
-        ? false
-        : settings.desktopEnabled;
-  const desktopDisabled = permission === "denied" || requestingPermission;
+      : !desktopBlocked && settings.desktopEnabled;
+  const desktopDisabled = desktopBlocked || requestingPermission;
   const phoneDisabled = !phoneAvailable;
   const onlyAwayDisabled = phoneDisabled || !policy.enabled;
 
@@ -338,29 +375,28 @@ function NotificationSettingsEditor({
         title={tr("settings.notifications.channels")}
         target="notifications-channels"
       >
-        {permission !== "unsupported" && (
-          <NotificationSwitch
-            label={tr("settings.notifications.desktop")}
-            checked={desktopChecked}
-            disabled={desktopDisabled}
-            error={rowError("desktop")}
-            action={
-              permission === "denied" ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-7 gap-1 px-2.5 text-xs"
-                  onClick={() => void bridge.openSettings().catch(() => undefined)}
-                >
-                  {tr("settings.notifications.openSystemSettings")}
-                  <ExternalLink size={12} aria-hidden />
-                </Button>
-              ) : undefined
-            }
-            onChange={toggleDesktop}
-          />
-        )}
+        <NotificationSwitch
+          label={tr("settings.notifications.desktop")}
+          checked={desktopChecked}
+          disabled={desktopDisabled}
+          muted={permission === "unsupported"}
+          error={rowError("desktop")}
+          action={
+            permission === "denied" ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 gap-1 px-2.5 text-xs"
+                onClick={() => void bridge.openSettings().catch(() => undefined)}
+              >
+                {tr("settings.notifications.openSystemSettings")}
+                <ExternalLink size={12} aria-hidden />
+              </Button>
+            ) : undefined
+          }
+          onChange={toggleDesktop}
+        />
         <NotificationSwitch
           label={tr("settings.notifications.phone")}
           checked={policy.enabled}
@@ -406,8 +442,10 @@ function NotificationSettingsEditor({
         title={tr("settings.notifications.quietHours")}
         target="notifications-quiet-hours"
       >
+        {/* The section already names it: the switch row only says on. */}
         <NotificationSwitch
-          label={tr("settings.notifications.quietHours")}
+          label={tr("settings.notifications.quietHoursOn")}
+          accessibleName={tr("settings.notifications.quietHours")}
           checked={hoursDraft !== null}
           disabled={false}
           error={rowError("quietHours")}
@@ -476,9 +514,12 @@ function NotificationSwitch({
   muted = false,
   error,
   action,
+  accessibleName,
   onChange,
 }: {
   label: string;
+  /** The switch's name where the visible label leans on its section title. */
+  accessibleName?: string;
   checked: boolean;
   disabled: boolean;
   muted?: boolean;
@@ -505,7 +546,8 @@ function NotificationSwitch({
         )}
         {action}
         <Switch
-          aria-labelledby={labelId}
+          aria-labelledby={accessibleName ? undefined : labelId}
+          aria-label={accessibleName}
           checked={checked}
           disabled={disabled}
           onCheckedChange={onChange}

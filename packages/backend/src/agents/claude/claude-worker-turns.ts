@@ -1,3 +1,4 @@
+import { pairNativeReportTurns } from "../../orchestration/native-report-pairing";
 import type { LaneEndedTurn } from "../../orchestration-service";
 import { verifiedNativeJsonlTail } from "../../native-jsonl-tail";
 import { historyReadResult } from "../../read-state-history";
@@ -85,6 +86,9 @@ export function claudeWorkerHistoryTurns(file: string, nativeId: string): LaneEn
         outcome: result.outcome === "ended" ? "completed" : result.outcome,
         startedAt: start,
         endedAt,
+        ...(result.turnId && nativeIdPattern.test(result.turnId)
+          ? { taskTurnId: result.turnId }
+          : {}),
         ...(result.itemId ? { historyTurnId: result.itemId } : {}),
       });
     }
@@ -95,28 +99,29 @@ export function claudeWorkerHistoryTurns(file: string, nativeId: string): LaneEn
   return turns.slice(-MAX_TURNS);
 }
 
-/** Consider uncertain aliases overlapping a recorded completion handled by the live observer. */
+/** Attach the native row to its observed completion and return rows the caller must still add. */
 export function claudeWorkerUnobservedTurns(
   history: readonly LaneEndedTurn[],
   observed: readonly LaneEndedTurn[],
 ): LaneEndedTurn[] {
-  return history.filter(
-    (turn) =>
-      !observed.some((live) => {
-        if (
-          turn.turnId === live.turnId ||
-          (turn.historyTurnId !== undefined && turn.historyTurnId === live.historyTurnId)
-        )
-          return true;
-        if (!turn.endedAt || !turn.startedAt || !live.endedAt) return false;
-        const liveEnd = Date.parse(live.endedAt);
-        const nativeEnd = Date.parse(turn.endedAt);
-        if (Math.abs(nativeEnd - liveEnd) <= 2_000) return true;
-        return (
-          live.startedAt !== null &&
-          Date.parse(live.startedAt) < nativeEnd &&
-          Date.parse(turn.startedAt) < liveEnd
-        );
-      }),
-  );
+  const paired = pairNativeReportTurns(history, observed);
+  return history.flatMap((turn, index) => {
+    const live = paired.get(index);
+    if (!live) return [turn];
+    // The caller already includes started observations in its bounded list, by reference.
+    // Attach the provisional evidence there so a pair occupies one slot in the list.
+    const evidence = {
+      turnId: turn.turnId,
+      taskTurnId: turn.taskTurnId,
+      historyTurnId: turn.historyTurnId,
+      startedAt: turn.startedAt,
+      endedAt: turn.endedAt,
+      outcome: turn.outcome,
+    };
+    if (live.startedAt !== null) {
+      live.pairedNativeTurn = evidence;
+      return [];
+    }
+    return [{ ...live, startedAt: turn.startedAt, pairedNativeTurn: evidence }];
+  });
 }

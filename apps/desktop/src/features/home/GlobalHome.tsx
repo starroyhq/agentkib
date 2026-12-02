@@ -13,7 +13,7 @@ import { cn } from "cn";
 import { GettingStartedCard } from "./GettingStartedCard";
 import { HomeSessions } from "./HomeSessions";
 import { HomeSide, hasHomeSide, type HomeSideProps } from "./HomeSide";
-import { useOnboardingDismissedLocally } from "./onboarding-preference";
+import { useOnboardingPending } from "./onboarding-preference";
 import { WorkspaceAddActions } from "./WorkspaceAddActions";
 
 export function GlobalHome({
@@ -74,11 +74,7 @@ export function GlobalHome({
   };
   const addWorkspace = () => runAdd(onAddWorkspace);
   const addRoot = () => runAdd(onAddRoot);
-  const onboarding = runtime?.onboarding;
-  const dismissedLocally = useOnboardingDismissedLocally(onboarding?.version);
-  const showOnboarding = Boolean(
-    onboarding && onboarding.acknowledged_version < onboarding.version && !dismissedLocally,
-  );
+  const showOnboarding = useOnboardingPending(runtime?.onboarding);
 
   return (
     <div className="grid gap-6">
@@ -118,7 +114,6 @@ export function GlobalHome({
             <FolderGit2 size={24} />
           </span>
           <h2 className="text-base font-semibold tracking-[-.02em]">{tr("home.emptyTitle")}</h2>
-          <p className="max-w-md text-sm leading-6 text-muted-foreground">{tr("home.emptyText")}</p>
           <WorkspaceAddActions busy={adding} onAddWorkspace={addWorkspace} onAddRoot={addRoot} />
         </Card>
       )}

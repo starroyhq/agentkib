@@ -90,6 +90,9 @@ abstract final class AgentKibRemoteContract {
       "disabledSessionProviders": "disabledSessionProviders",
       "directConnection": "directConnection",
     },
+    "live": {
+      "blockIdentityProjection": "blockIdentityProjection",
+    },
     "device": {
       "send": "send",
       "approve": "approve",
@@ -162,6 +165,73 @@ abstract final class AgentKibRemoteContract {
         "manual",
         "unknown",
       ],
+    },
+  };
+
+  static const remoteConversationInputCorrelation = {
+    "eventField": "clientUserMessageId",
+    "receiptField": "nativeMessageId",
+    "optional": true,
+    "receiptNull": "stop-waiting-for-native-row",
+  };
+
+  static const remoteConversationBlockIdentityContract = {
+    "field": "block_identity",
+    "optional": true,
+    "locations": [
+      "history.events",
+      "snapshot.items",
+      "item-upsert",
+      "text-delta",
+    ],
+    "nullMeaning": "Unverified preview. Identity-aware readers withdraw the matching preview.",
+    "absentMeaning": "Use legacy reconciliation for this item or delta.",
+    "sourceScope": {
+      "field": "block_source_scope",
+      "snapshotField": "blockSourceScope",
+      "optional": true,
+      "location": "history",
+      "description": "Verified primary transcript generation, even when no history event has a block identity. A snapshot's proof also scopes its native deletion marks.",
+    },
+    "projection": {
+      "value": true,
+      "executionMode": "claude-managed",
+      "description": "Render the individual blocks. Older readers can still display streamText.",
+    },
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "message",
+        "index",
+        "kind",
+      ],
+      "properties": {
+        "scope": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{22}\$",
+          "description": "Opaque transcript generation within this runtime.",
+        },
+        "message": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{22}\$",
+          "description": "Opaque API message identity scoped to the transcript generation.",
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "Zero-based position in the API message's content.",
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "text",
+            "tool-use",
+          ],
+        },
+      },
     },
   };
 
@@ -287,6 +357,22 @@ abstract final class AgentKibRemoteContract {
             "occurredAt": {
               "type": "string",
               "description": "ISO 8601 event time, independent of delivery time.",
+            },
+            "eventId": {
+              "type": "string",
+              "description": "Stable identity of a single report event, independent of the delivery batch.",
+            },
+            "workerTurnId": {
+              "type": "string",
+              "description": "Verified Worker turn for this report, when known.",
+            },
+            "taskRequestIds": {
+              "type": "array",
+              "items": {
+                "type": "string",
+              },
+              "minItems": 1,
+              "description": "Dispatch requests verified to have started or joined this Worker turn.",
             },
             "requiresUser": {
               "type": "boolean",
@@ -2330,7 +2416,9 @@ abstract final class AgentKibRemoteContract {
     "claudeTerminalExitRefused": "claude-terminal-exit-refused",
     "claudeTerminalForegroundUnconfirmed": "claude-terminal-foreground-unconfirmed",
     "claudeTerminalHandoverModelUnconfirmed": "claude-terminal-handover-model-unconfirmed",
+    "claudeTerminalHandoverNotResumed": "claude-terminal-handover-not-resumed",
     "claudeTerminalHandoverPermissionUnconfirmed": "claude-terminal-handover-permission-unconfirmed",
+    "claudeTerminalHandoverResumeUnconfirmed": "claude-terminal-handover-resume-unconfirmed",
     "claudeTerminalHandoverUnavailable": "claude-terminal-handover-unavailable",
     "claudeTerminalHandoverWorkspaceUnavailable": "claude-terminal-handover-workspace-unavailable",
     "claudeTerminalReportOwnerUnavailable": "claude-terminal-report-owner-unavailable",
@@ -2383,7 +2471,9 @@ abstract final class AgentKibRemoteContract {
     "devinSourceUnsupported": "devin-source-unsupported",
     "backendClosing": "backend-closing",
     "workerBusy": "worker-busy",
+    "workerQueuePaused": "worker-queue-paused",
     "workerCommandUnsupported": "worker-command-unsupported",
+    "workerTaskRegistrationFailed": "worker-task-registration-failed",
     "workerControlRecordFailed": "worker-control-record-failed",
     "workerFailed": "worker-failed",
     "devinWorkspaceUntrusted": "devin-workspace-untrusted",
@@ -3985,6 +4075,18 @@ abstract final class AgentKibRemoteContract {
         "reason": "claude-terminal-handover-model-unconfirmed",
       },
     },
+    "claudeTerminalHandoverNotResumed": {
+      "code": "claude-terminal-handover-not-resumed",
+      "retry": "after-user-action",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "claude-terminal-handover-not-resumed",
+      },
+    },
     "claudeTerminalHandoverPermissionUnconfirmed": {
       "code": "claude-terminal-handover-permission-unconfirmed",
       "retry": "after-user-action",
@@ -3995,6 +4097,18 @@ abstract final class AgentKibRemoteContract {
         "kind": "result",
         "field": "error",
         "reason": "claude-terminal-handover-permission-unconfirmed",
+      },
+    },
+    "claudeTerminalHandoverResumeUnconfirmed": {
+      "code": "claude-terminal-handover-resume-unconfirmed",
+      "retry": "after-user-action",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "claude-terminal-handover-resume-unconfirmed",
       },
     },
     "claudeTerminalHandoverUnavailable": {
@@ -4534,9 +4648,26 @@ abstract final class AgentKibRemoteContract {
         "kind": "none",
       },
     },
+    "workerQueuePaused": {
+      "code": "worker-queue-paused",
+      "retry": "after-user-action",
+      "ipc": {
+        "kind": "none",
+      },
+    },
     "workerCommandUnsupported": {
       "code": "worker-command-unsupported",
       "retry": "never",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "none",
+      },
+    },
+    "workerTaskRegistrationFailed": {
+      "code": "worker-task-registration-failed",
+      "retry": "after-backoff",
       "http": {
         "status": 409,
       },

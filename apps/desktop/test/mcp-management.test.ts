@@ -5,6 +5,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -156,6 +157,132 @@ function nativeProvenanceFixture() {
     );
   return { ...f, native, hub, definition, candidate, preview, collect, prepare, migrate };
 }
+
+describe("MCP management scope and invalid entries", () => {
+  it.each(["direct", "link"] as const)(
+    "reports a registered home reached by %s as the global scope",
+    (source) => {
+      const f = fixture();
+      const alias = path.join(f.root, "linked-home");
+      if (source === "link") symlinkSync(f.home, alias, "junction");
+      const project = source === "link" ? alias : f.home;
+      f.store.sql.run(
+        "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+        "home",
+        f.home,
+        "Home",
+        "healthy",
+        new Date().toISOString(),
+      );
+      write(path.join(f.home, ".agentkib", "mcp.json"), JSON.stringify({ servers: [f.config] }));
+
+      const aliased = f.management.state({ project });
+      expect(aliased).toMatchObject({ scopeAlias: "mcp-scope-is-global", servers: [] });
+      const expected = { config: { id: f.config.id }, scope: "global" };
+      expect(f.management.state()).toMatchObject({ servers: [{ ...expected, inherited: false }] });
+      expect(f.state()).toMatchObject({ servers: [{ ...expected, inherited: true }] });
+      expect(f.state()).not.toHaveProperty("scopeAlias");
+      expect(() =>
+        f.management.remove({ project, id: f.config.id, revision: aliased.revision }),
+      ).toThrow("Workspace MCP scope overlaps global configuration");
+      expect(f.management.state().servers).toHaveLength(1);
+    },
+  );
+
+  it("reports only a safe count and preserves healthy entries in direct and inherited reads", () => {
+    const f = fixture();
+    const config = path.join(f.home, ".agentkib", "mcp.json");
+    const privateMarker = "synthetic-private-bad-entry";
+    const original = JSON.stringify({
+      servers: [
+        { ...f.config, enabled: false },
+        { ...f.config, id: privateMarker, transport: "nonsense", command: privateMarker },
+      ],
+    });
+    write(config, original);
+    const global = f.management.state();
+    const workspace = f.state();
+    for (const view of [global, workspace]) {
+      expect(view).toMatchObject({
+        diagnostics: [{ reason: "mcp-invalid-server", count: 1 }],
+        servers: [{ config: { id: f.config.id, enabled: false } }],
+      });
+      expect(JSON.stringify(view)).not.toContain(privateMarker);
+      expect(JSON.stringify(view)).not.toContain(config);
+    }
+    expect(() => effectiveMcp(f.project, f.environment)).toThrow("Invalid MCP JSON config");
+    expect(() => f.management.remove({ revision: global.revision, id: f.config.id })).toThrow(
+      "Invalid MCP JSON config",
+    );
+    expect(readFileSync(config, "utf8")).toBe(original);
+  });
+
+  it("keeps inherited definitions when a duplicate workspace ID makes the override ambiguous", () => {
+    const f = fixture();
+    write(path.join(f.home, ".agentkib", "mcp.json"), JSON.stringify({ servers: [f.config] }));
+    write(
+      path.join(f.project, ".agentkib", "mcp.json"),
+      JSON.stringify({
+        servers: [
+          { ...f.config, command: "workspace-command" },
+          { ...f.config, transport: "nonsense" },
+        ],
+      }),
+    );
+    write(
+      path.join(f.project, ".agentkib", "mcp.local.json"),
+      JSON.stringify({
+        servers: [{ ...f.config, env: { PRIVATE_KEY: "fixture-value" }, local_values_only: true }],
+      }),
+    );
+
+    expect(f.state()).toMatchObject({
+      diagnostics: [{ reason: "mcp-invalid-server", count: 3 }],
+      servers: [
+        {
+          config: { id: f.config.id, command: f.config.command },
+          inherited: true,
+          configured_env: [],
+        },
+      ],
+    });
+    expect(f.management.state()).not.toHaveProperty("diagnostics");
+  });
+
+  it("isolates an entry that cannot be safely redacted", () => {
+    const f = fixture();
+    write(
+      path.join(f.project, ".agentkib", "mcp.local.json"),
+      JSON.stringify({
+        servers: [
+          f.config,
+          {
+            ...f.config,
+            id: "too-many-private-values",
+            env: Object.fromEntries(
+              Array.from({ length: 1025 }, (_, index) => [`KEY_${index}`, `synthetic-${index}`]),
+            ),
+          },
+        ],
+      }),
+    );
+
+    expect(f.state()).toMatchObject({
+      diagnostics: [{ reason: "mcp-invalid-server", count: 1 }],
+      servers: [{ config: { id: f.config.id } }],
+    });
+  });
+
+  it.each(["{", '{"servers":{}}', '{"schema_version":2}'])(
+    "rejects unreadable MCP documents: %s",
+    (document) => {
+      const f = fixture();
+      write(path.join(f.home, ".agentkib", "mcp.json"), document);
+
+      expect(() => f.state()).toThrow(/Invalid MCP JSON config|schema_version 1/);
+    },
+  );
+});
 
 describe("MCP parsing and collect-first management", () => {
   it.each([

@@ -1454,6 +1454,49 @@ it("retains the effort scale during an unresolved request and drops it on access
   expect(within(await screen.findByRole("dialog")).queryByRole("slider")).not.toBeInTheDocument();
 });
 
+it("clears a cached model once terminal handover reports no confirmed model", async () => {
+  state.access = {
+    ...state.access!,
+    status: "approved",
+    device: { ...state.access!.device!, advancedControl: true },
+  };
+  state.current = { ...state.current!, availability: "readable" };
+  state.live = {
+    ...state.live!,
+    executionMode: "claude-managed",
+    executionLocation: "agentkib",
+  };
+  const terminalModel = { modelId: "old-terminal-model", name: "Earlier terminal model" };
+  rememberSessionModelDisplay(state.client, state.access, "session", "claude-code", terminalModel);
+  try {
+    const pending = deferred();
+    const read = vi.mocked(state.client.sessionSettings).mockReturnValue(pending.promise);
+    await act(async () => render(<SessionComposerControls session={state} {...props} />));
+    expect(read).toHaveBeenCalledWith("session", "claude-code");
+    expect(screen.getByRole("button", { name: /Earlier terminal model/ })).toBeVisible();
+
+    await act(async () =>
+      pending.resolve({
+        ...settings(),
+        provider: sessionProviderCapabilities("claude-code"),
+        executionMode: "claude-managed",
+        applicationStatus: "pending",
+        current: {},
+        selected: { permissionMode: "default" },
+        defaults: {},
+      }),
+    );
+
+    expect(screen.queryByRole("button", { name: /Earlier terminal model/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: composerModelCopy["en-US"].modelSettings }));
+    const picker = within(await screen.findByRole("dialog"));
+    fireEvent.click(picker.getByRole("button", { name: composerModelCopy["en-US"].chooseModel }));
+    expect(await picker.findByRole("button", { name: "Claude session" })).toBeEnabled();
+  } finally {
+    forgetSessionModelDisplay(state.client, state.access, "session", "claude-code");
+  }
+});
+
 it.each(["history", "cache", "defaults", "explicit", "uncertain"] as const)(
   "displays the verified %s model without changing the editable selection",
   async (source) => {

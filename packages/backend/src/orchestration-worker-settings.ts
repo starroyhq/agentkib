@@ -1,4 +1,5 @@
 import {
+  REMOTE_ERROR_CODES,
   sessionModelCatalogPolicy,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
@@ -134,14 +135,22 @@ export function projectWorkerSettings(
     !running &&
     (state.applicationStatus ?? settings.applicationStatus ?? snapshot.applicationStatus) ===
       "pending";
-  const reasoningEffort =
-    string(effective.effort) ??
-    (currentMatches && !(pending && effective.effort === null)
-      ? string(current.effort)
-      : undefined) ??
-    matchingModel?.defaultEffort ??
-    (defaultsMatch ? string(defaults.effort) : undefined) ??
-    null;
+  const fields = record(state.writable ?? settings.writable);
+  const effortNeedsModel =
+    record(fields.effort).reason === REMOTE_ERROR_CODES.nativeModelUnconfirmed;
+  const selectedMatches = !modelOf(selected) || sameModel(modelOf(selected), modelId);
+  // A running turn may omit its effort. Show the value chosen while idle, never a catalog default.
+  const reasoningEffort = effortNeedsModel
+    ? null
+    : running
+      ? (string(current.effort) ?? (selectedMatches ? string(selected.effort) : undefined) ?? null)
+      : (string(effective.effort) ??
+        (currentMatches && !(pending && effective.effort === null)
+          ? string(current.effort)
+          : undefined) ??
+        matchingModel?.defaultEffort ??
+        (defaultsMatch ? string(defaults.effort) : undefined) ??
+        null);
   const clearingTier =
     !running &&
     effective !== current &&
@@ -160,7 +169,6 @@ export function projectWorkerSettings(
         ? (tiers.get(tierId) ?? { id: tierId })
         : { id: null }
       : null;
-  const fields = record(state.writable ?? settings.writable);
   const canEdit = {
     model: writable(fields.model) && models.length > 0,
     effort: writable(fields.effort) && models.some((model) => model.efforts.length > 0),
@@ -201,6 +209,7 @@ export function projectWorkerSettings(
       writeScope: string(state.writeScope),
     },
     canEdit,
+    effortNeedsModel,
     tiersSupported,
     independent: modelControls?.selection === "independent",
     effortDefault: modelControls?.effortDefault === true,
@@ -236,6 +245,8 @@ export function workerSettingsPatch(
   const selected = modelId ?? view.settings.model?.id;
   const model = view.findModel(selected, modelId !== undefined);
   if (modelId !== undefined && !model) throw new Error("unsupported-model");
+  if (effort !== undefined && modelId === undefined && view.effortNeedsModel)
+    throw new Error(REMOTE_ERROR_CODES.nativeModelUnconfirmed);
   if (
     effort === null ? !view.clearEffort : effort !== undefined && !model?.efforts.includes(effort)
   )
@@ -248,7 +259,9 @@ export function workerSettingsPatch(
     throw new Error("unsupported-service-tier");
   if (
     (modelId !== undefined && !view.canEdit.model) ||
-    (effort !== undefined && !view.canEdit.effort) ||
+    (effort !== undefined &&
+      !view.canEdit.effort &&
+      !(modelId !== undefined && view.effortNeedsModel)) ||
     (serviceTier !== undefined && !view.canEdit.serviceTier)
   )
     throw new Error("worker-settings-unavailable");

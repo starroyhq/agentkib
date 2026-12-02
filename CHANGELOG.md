@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.37.3
+
+### Conversations, Workers, and recovery
+
+- A Claude Code Worker can take tasks after its terminal closed before an AgentKib restart. A returning terminal can reconnect to the original session and project.
+- Keep live Claude Code text in order as history arrives or the backend restarts. Keep selected workspace files when the composer reopens. Approvals and answers settle independently even when the Home and conversation views receive updates in a different order.
+- Keep the running indicator visible during a turn. Show send results beside the relevant message, and settle **Stop** and **Add to current turn** against the actual turn. Known rejected sends are shown as **Not sent**.
+- When AgentKib quits from this version onward, it checks the interrupted turn and transcript before continuing a long Claude Code session. When it cannot confirm recovery, Home can take you to the interrupted session and the Project Agent can receive the result.
+- Worker reports follow their originating task. Pending Claude Code reports survive handover between AgentKib and the terminal. After a system interruption, the host resumes eligible reports and queued messages once it can safely send them.
+
+### Usage limits, notifications, and background activity
+
+- Usage limits and scheduled continuation appear beside the session title. Scheduled work can continue after a reset days away or when the computer wakes. A depleted balance remains visible and requires you to act.
+- AgentKib requests system notification permission on the first eligible launch if you have never set desktop notifications. Re-registering a phone subscription retries Live Activities.
+- Reduce repeated background reads when the conversation list is busy or conversation details take longer to load.
+
+### Skills, MCP, and local files
+
+- Skills and MCP keep readable entries visible when individual entries fail. A broken skill link leaves the rest of the list readable.
+- Preserve unreadable settings and pairing files to protect the original data. The rest of the app remains usable when a remote connection’s configuration cannot load.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0373) for the steps from 0.37.2, older queues, and known limitations.
+
+### 会话、Worker 和恢复
+
+- Claude Code Worker 先退出终端、再重启 AgentKib 后，可以继续接收任务。终端重新打开时可以连回原会话和项目。
+- Claude Code 在记录写入或后台重启时保持正文顺序，减少重复显示。输入框重新打开时保留已选的工作区文件。首页和会话页先后收到更新时，审批和提问各自结清。
+- 运行中的会话继续显示运行状态。发送结果显示在对应消息旁；停止和「加入本轮」按实际轮次确认。确认未派发的发送显示「未发送」。
+- 从本版开始，退出时先核对被中断的轮次和转录，再续跑长会话。无法核实续跑时，可从首页打开中断的会话，项目 Agent 也能收到结果。
+- Worker 汇报关联原派工。Claude Code 在终端和 AgentKib 之间交接时保留待发汇报；因系统中断的汇报和符合条件的排队消息会在可以安全发送时继续。
+
+### 额度、通知和后台读取
+
+- 额度状态和自动继续时间显示在会话标题旁。重置在几天后或电脑睡眠错过重置时，已安排的任务也能在条件允许时继续。余额耗尽会保留提示，等待用户处理。
+- 从未设置过电脑通知时，AgentKib 在首次符合条件的启动中请求系统授权。手机重新订阅后会重试实时活动。
+- 会话目录繁忙、详情读取较慢时，减少后台重复读取和 CPU 占用。
+
+### 技能、MCP 和本地文件
+
+- 技能和 MCP 页遇到个别条目读取失败时，仍保留可读条目。技能链接失效时，其他条目仍可读取。
+- 保护无法读取的设置和配对文件，避免覆盖原数据。远程连接配置无法加载时，应用其他功能仍可用。
+
+从 0.37.2 更新前，请先查看[升级指南](docs/UPGRADING.md#更新至-0373)中的退出顺序、旧队列和已知限制。
+
+## 0.37.2
+
+### Conversations and recovery
+
+- AgentKib checks send results automatically. The yellow banner and **Verify** button from earlier releases are gone. The composer shows **Checking**, **Outcome unconfirmed**, or **Not sent** with **Retry**. When an earlier outcome is unconfirmed, you can send a new message without resending the original input.
+- **Return to terminal** automatically checks the original receipt before returning a Claude Code session. If a send queue pauses because an outcome is unconfirmed, choose **Resume** to continue with the remaining messages.
+- Claude Code Workers can receive tasks again after switching between the terminal and AgentKib. AgentKib can take over long conversations without requiring context compaction first. If no model or reasoning effort is selected, new managed turns use Claude Code’s own settings. The model stays blank until AgentKib can confirm it from the conversation history.
+- When a supported Claude Code Worker reaches its usage limit, its availability shows when it can take work again.
+
+### Conversation list and history
+
+- The desktop keeps the last conversation list when a refresh fails. It retries automatically and shows **Catalog not updated** with **Retry** if the problem continues. In the sidebar, running indicators respond sooner when a session starts or stops.
+- Supported Codex and Claude Code sessions accept messages up to 640 KiB in UTF-8. Sending to Claude Code in a terminal requires an up-to-date bridge plugin for the higher limit.
+
+### Read-only connections between computers
+
+- New pairings use two exchanges. Both computers display the same six-digit verification number for you to compare before approval. Update both computers before pairing. Existing connections continue to work.
+- A shared catalog shows only conversations in workspaces the sharing computer makes available. Remote catalogs and history pages have size limits, and the desktop keeps recently read pages within a memory budget.
+
+### Fixes
+
+- Fix a case of duplicate text in live Claude Code replies.
+- Keep a history reference you add again to a new draft when a receipt for the earlier message arrives late.
+- Fix an error that could make a Claude Code session unreadable while AgentKib is running.
+
+### Known limitations
+
+- On Windows, recovery after restarting AgentKib is limited to messages added to a running Claude Code turn whose original input can be verified.
+- After taking over a Claude Code session, its settings can take longer to load while AgentKib checks the conversation history. If that check is interrupted, the model can stay blank until the history changes. **Restore defaults** can appear available while a pending task in Claude Code prevents the change.
+
 ## 0.37.1
 
 ### Managed sessions and Workers

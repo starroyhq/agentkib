@@ -366,7 +366,7 @@ export function leadStatusReportTexts(lead: Lead): string[] {
 }
 
 export function pendingReportCount(lead: Lead, laneIds?: ReadonlySet<string>): number {
-  const parked = lead.providerParkedReports?.filter(awaitsProviderResume);
+  const parked = lead.providerParkedReports;
   if (!laneIds)
     return (
       lead.pendingReports.length + (lead.reportDeliveries?.length ?? 0) + (parked?.length ?? 0)

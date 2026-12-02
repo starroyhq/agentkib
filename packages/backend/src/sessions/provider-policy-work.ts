@@ -289,9 +289,22 @@ export function parkProviderWork(
     const parked = [...(lead.reportDeliveries ?? []), ...pending].filter(deliveryBelongs);
     let settledParked = false;
     let needsReportResume = false;
+    let recordedRetained = false;
+    const retainedIds = new Set(
+      lead.records
+        ?.filter(({ kind, outcome }) => kind === "report-delivery" && outcome === "retained")
+        .map(({ requestId }) => requestId),
+    );
     const settle = (report: ReportDelivery) => {
       const keep = settleActivationReport(db, lead, report);
-      needsReportResume ||= keep && awaitsProviderResume(report);
+      if (!keep) return false;
+      if (awaitsProviderResume(report)) needsReportResume = true;
+      else if (!retainedIds.has(report.reportId)) {
+        lead.records ??= [];
+        addLeadRecord(lead, "report-delivery", null, report.reportId, "retained", report.failure);
+        retainedIds.add(report.reportId);
+        recordedRetained = true;
+      }
       return keep;
     };
     if (activation && lead.providerParkedReports?.length) {
@@ -308,7 +321,14 @@ export function parkProviderWork(
       (parkLead || needsReportResume) &&
       lead.reason !== "authorization-changed" &&
       (!lead.paused || lead.reason !== "user-paused" || lead.resumeOnMessage === true);
-    if (!parkLead && !parked.length && !retiredQuitReport && !settledParked && !pauseChanged)
+    if (
+      !parkLead &&
+      !parked.length &&
+      !retiredQuitReport &&
+      !settledParked &&
+      !pauseChanged &&
+      !recordedRetained
+    )
       continue;
     if (pauseChanged) {
       lead.paused = true;

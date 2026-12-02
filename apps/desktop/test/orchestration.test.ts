@@ -3462,6 +3462,57 @@ describe("orchestration service", () => {
     },
   );
 
+  it.each([false, true])(
+    "records and counts a parked Antigravity report with an unknown delivery (already parked: %s)",
+    async (alreadyParked) => {
+      const root = directory();
+      const { lanes } = host({
+        antigravityAcpEnabled: true,
+        session: (id) => ({
+          agent: id === LEAD ? "antigravity" : "codex",
+          workspaceId: "w1",
+          title: null,
+        }),
+      });
+      const before = service(lanes, root, "legacy-boot");
+      await assignWorker(before);
+      const report = {
+        reportId: "unconfirmed-batch",
+        text: "The lead may already have received this report",
+        attempted: true as const,
+        sourceLaneIds: [before.registry.get(LEAD)!.lanes[0]!.id],
+      };
+      const failure = { phase: "confirmation", code: "legacy-outcome-unknown" } as const;
+      before.registry.update(LEAD, (lead) => {
+        if (alreadyParked) lead.providerParkedReports = [{ ...report, failure }];
+        else lead.reportDeliveries = [report];
+      });
+      await before.close();
+      const session = (id: string) => ({
+        agent: lanes.session(id)!.agent,
+        workspace_id: "w1",
+        title: null,
+      });
+      const send = vi.fn<OrchestrationService["sendReport"]>(() => true);
+      const after = service(lanes, root, "next-boot", send);
+      for (let activation = 0; activation < 2; activation++) {
+        parkAntigravityActivationWork(root, session);
+        expect(await after.overview(LEAD)).toMatchObject({ paused: true, pendingReports: 1 });
+        expect(await after.overview(LEAD, "w1", ["w1"])).toMatchObject({ pendingReports: 1 });
+        expect(
+          after.registry
+            .get(LEAD)
+            ?.records.filter(({ requestId }) => requestId === report.reportId),
+        ).toMatchObject([{ kind: "report-delivery", outcome: "retained", reportFailure: failure }]);
+      }
+      after.resume(LEAD, DEVICE);
+      await after.catchUp();
+      expect(send).not.toHaveBeenCalled();
+      expect(await after.overview(LEAD)).toMatchObject({ paused: false, pendingReports: 1 });
+      expect(after.registry.get(LEAD)?.providerParkedReports).toEqual([{ ...report, failure }]);
+    },
+  );
+
   it("keeps legacy and new assignments, without exposing or losing a future Worker type", async () => {
     const root = directory();
     const agents = new Map([

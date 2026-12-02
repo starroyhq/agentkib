@@ -78,6 +78,8 @@ import {
   assertLegacySendPreflight,
   carryClaudeSendAdmission,
   claudeSendAccess,
+  stopDuringClaudeSend,
+  trackWaitingClaudeSend,
   usesClaudeSendAdmission,
   requestSessionWithTerminalDisplay,
   settingsWriteStateRequest,
@@ -916,7 +918,8 @@ export class WebAccessService {
         };
       }
     }
-    if (mutation && (this.admission || (sessionId && this.active.has(sessionId)))) {
+    const reserve = mutation && !stopDuringClaudeSend(this.active, operation, sessionId);
+    if (reserve && (this.admission || (sessionId && this.active.has(sessionId)))) {
       const control = { priorUncertain: true };
       if (requestId) {
         control.priorUncertain = this.requests.has(requestId);
@@ -938,10 +941,11 @@ export class WebAccessService {
           : REMOTE_ERROR_CODES.outcomeUnknown,
       };
     }
-    if (mutation) {
+    if (reserve) {
       this.admission = true;
       if (sessionId) this.active.add(sessionId);
     }
+    let releaseSend: (() => void) | undefined;
     let dispatched = false;
     let released = false;
     let approvalAudit: SessionApprovalAuditContext | undefined =
@@ -953,6 +957,7 @@ export class WebAccessService {
       const dispatching = mutation && value.operation === operation;
       if (dispatching) {
         dispatched = true;
+        releaseSend = trackWaitingClaudeSend(this.active, value);
         if (requestId) rememberRequest(this.requests, requestId);
         if (sessionId && requestId && operation !== "reconcile") {
           this.trackOutcome("desktop-local", codexPermission(operation), {
@@ -969,6 +974,7 @@ export class WebAccessService {
     try {
       const result = await localClaudeRequest(
         {
+          requireManagedStop: operation === "stop" && !reserve,
           managed: (params) => invoke("claude-code", params),
           runtime: (params) => invoke(undefined, params),
           approvalEvidence: async (snapshot, params) => {
@@ -1032,9 +1038,12 @@ export class WebAccessService {
       }
       return result;
     } finally {
-      if (mutation) {
+      releaseSend?.();
+      if (reserve) {
         if (sessionId) this.active.delete(sessionId);
         this.admission = false;
+      }
+      if (mutation) {
         this.notifyControlChanged(sessionId ?? "");
         if (released && sessionId) this.scheduler?.sessionReleased(sessionId);
       }
@@ -7520,8 +7529,9 @@ export class WebAccessService {
       };
       const prior = await this.controlReceipt(requestId, this.grant(hash, permission).id, control);
       const sessionId = this.field(body.sessionId);
+      const parallelStop = stopDuringClaudeSend(this.active, operation, sessionId);
       if (this.isFullAccess(this.grant(hash)))
-        await this.codexScope(sessionId, hash, path === REMOTE_ROUTE.stream, false);
+        await this.codexScope(sessionId, hash, parallelStop, false);
       if (body.historyReferences !== undefined || prior?.historyInputHash)
         await this.historyTargetScope(sessionId, hash);
       if (!this.controlsEnabled(sessionId, this.grant(hash)))
@@ -7588,7 +7598,7 @@ export class WebAccessService {
         control.priorUncertain = true;
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.duplicateRequest);
       }
-      if (this.active.has(sessionId))
+      if (this.active.has(sessionId) && !parallelStop)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
       if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidRevision);
@@ -7663,11 +7673,14 @@ export class WebAccessService {
           params.decision = typeof body.decision === "string" ? body.decision : "native";
         } else if (!interactionDecisionId) params.decision = this.field(body.decision);
       }
-      if (this.admission) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+      if (this.admission && !parallelStop)
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
       this.rate(`control:${hash}`, 30);
       if (!interactionDecisionId) rememberRequest(this.requests, requestId);
-      this.active.add(sessionId);
-      this.admission = true;
+      if (!parallelStop) {
+        this.active.add(sessionId);
+        this.admission = true;
+      }
       const boot = this.bootId;
       let dispatched = false;
       let newlyPinnedDevice: string | undefined;
@@ -7689,6 +7702,7 @@ export class WebAccessService {
           sendEnabled?: boolean;
           sendAdmission?: string;
           sendAdmissionVersion?: number;
+          sendClaimSequence?: number;
           stopEnabled?: boolean;
           questions?: {
             requestId: unknown;
@@ -7731,6 +7745,8 @@ export class WebAccessService {
               )
             : undefined;
         const managedStop = operation === "stop" && snapshot?.executionMode === "claude-managed";
+        if (parallelStop && !managedStop)
+          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
         const semanticSend = usesClaudeSendAdmission(operation, snapshot);
         if (
           !snapshot?.runtimeBootId ||
@@ -8074,7 +8090,10 @@ export class WebAccessService {
           deviceId: String(params.deviceId),
           workspaceId: this.optionalString(snapshotField(snapshot, "workspaceId")),
         });
-        const release = this.releaseDispatch(sessionId, true);
+        const freeReservation = parallelStop
+          ? () => this.notifyControlChanged(sessionId)
+          : this.releaseDispatch(sessionId, true);
+        const release = trackWaitingClaudeSend(this.active, params, freeReservation);
         const pending = (
           ["claude-managed", "claude-follower"].includes(
             String((snapshot as { executionMode?: string }).executionMode),
@@ -8159,7 +8178,7 @@ export class WebAccessService {
         });
         return this.json(res, 200, result);
       } finally {
-        if (!dispatched) {
+        if (!dispatched && !parallelStop) {
           if (newlyPinnedDevice)
             await this.attachmentStore.settle(newlyPinnedDevice, sessionId, requestId);
           this.active.delete(sessionId);

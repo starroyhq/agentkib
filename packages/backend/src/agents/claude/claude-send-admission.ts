@@ -31,6 +31,7 @@ export function claudeSendAdmission(
         live.turnId ?? null,
         record.completedRequests.at(-1) ?? null,
         host.settings,
+        live.sendClaimSequence ?? 0,
       ]),
     )
     .digest("hex");
@@ -58,7 +59,50 @@ export function claudeNativeControlFingerprint(value: Record<string, unknown>): 
     runtimeBootId: _boot,
     schedulePermitId: _permit,
     sendAdmission: _admission,
+    sendClaimSequence: _claimSequence,
     ...logical
   } = value;
   return stableJson(logical);
+}
+
+export function snapshotBeforeClaudeSend(live: Record<string, unknown>) {
+  const { sendAdmission: _admission, sendClaimSequence: _claim, ...snapshot } = live;
+  return { ...snapshot, status: "outcome-unknown" as const };
+}
+
+const allowedClaudeControlFields = new Set([
+  "operation",
+  "sessionId",
+  "requestId",
+  "deviceId",
+  "runtimeBootId",
+  "expectedRevision",
+  "experimentalEnabled",
+  "text",
+  "input",
+  "resourceRefs",
+  "historyReferences",
+  "historyInputHash",
+  "turnId",
+  "approvalId",
+  "questionId",
+  "answers",
+  "answerNotes",
+  "decision",
+  "schedulePermitId",
+  "sendAdmission",
+  "sendClaimSequence",
+  "publicInputHash",
+]);
+
+export function validClaudeControlFields(input: Record<string, unknown>): boolean {
+  const sequence = input.sendClaimSequence;
+  return (
+    Object.keys(input).every((key) => allowedClaudeControlFields.has(key)) &&
+    (sequence === undefined ||
+      (input.operation === "send" &&
+        typeof sequence === "number" &&
+        sequence >= 0 &&
+        Number.isSafeInteger(sequence)))
+  );
 }

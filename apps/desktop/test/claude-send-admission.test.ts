@@ -92,14 +92,11 @@ it.each(scenarios)("checks host send admission for $id", async (scenario) => {
   let reason: string | null = null;
   try {
     const initial = project();
-    if (scenario.hostSendAdmissionVersion)
-      await history.admit(
-        "s",
-        { expectedRevision: scenario.shown.revision, deviceId: scenario.action.actor },
-        initial,
-        async () => project(),
-      );
-    else {
+    if (scenario.hostSendAdmissionVersion) {
+      const input = { expectedRevision: scenario.shown.revision, deviceId: scenario.action.actor };
+      await history.waitForTurn("s", input, project);
+      history.assertReady("s", input, project());
+    } else {
       if (initial.revision !== scenario.shown.revision) throw new Error("stale_state");
       if (!initial.sendEnabled) throw new Error("control_unavailable");
     }
@@ -115,7 +112,9 @@ it.each(scenarios)("checks host send admission for $id", async (scenario) => {
     reason: scenario.expected.reason,
   });
   expect(reason !== null).toBe(scenario.expected.keepDraft);
-  expect(retry === "after-refresh" ? 1 : 0).toBe(scenario.expected.automaticRetries);
+  const refreshed = project();
+  const retryAfterRefresh = retry === "after-refresh" && refreshed.status === "idle";
+  expect(retryAfterRefresh ? 1 : 0).toBe(scenario.expected.automaticRetries);
   expect(now).toBeLessThanOrEqual(scenario.expected.maxClientHoldMs);
 });
 
@@ -140,7 +139,7 @@ it("shares one deadline with the reconciliation ahead of the send", async () => 
     status: "idle",
     reconciliation: { phase: "reconciling" },
   };
-  await expect(history.admit("s", input, live, async () => live)).rejects.toThrow(
+  await expect(history.waitForTurn("s", input, () => live)).rejects.toThrow(
     "send-admission-unsettled",
   );
   expect(now).toBe(4_000);
@@ -194,4 +193,26 @@ it("checks binding and settings without treating a rollback before stdin as a tu
       () => undefined,
     ),
   ).toThrow("settings-changed");
+});
+
+it("counts changes in send facts instead of consuming the history on display updates", () => {
+  const history = new ClaudeSendHistory();
+  const facts = {
+    boot: "boot",
+    binding: "managed",
+    managed: true,
+    source: "native",
+    workspace: "workspace",
+    settings: "original",
+    turn: null,
+  };
+  history.observe("s", { ...facts, revision: 10 });
+  for (let revision = 11; revision <= 100; revision++) history.observe("s", { ...facts, revision });
+  expect(history.reason("s", 10, 100, "this-device")).toBeUndefined();
+  history.observe("s", { ...facts, revision: 104, settings: "changed" });
+  expect(history.reason("s", 10, 104, "this-device")).toBe("settings-changed");
+  expect(history.reason("s", 103, 104, "this-device")).toBe("settings-changed");
+  for (let revision = 105; revision <= 170; revision++)
+    history.observe("s", { ...facts, revision, settings: String(revision) });
+  expect(history.reason("s", 100, 170, "this-device")).toBe("send-admission-revision-unavailable");
 });

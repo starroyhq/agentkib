@@ -24,6 +24,7 @@ const OWNER = CLAUDE_LOCAL_OWNER;
 export interface LocalClaudeDependencies {
   managed(params: unknown): Promise<unknown>;
   runtime(params: unknown): Promise<unknown>;
+  requireManagedStop?: boolean;
   receipt(params: { requestId: string; deviceId: string }): Promise<unknown>;
   sawDispatch?(requestId: string): boolean;
   approvalEvidence?(snapshot: unknown, params: Record<string, unknown>): Promise<void>;
@@ -360,6 +361,8 @@ async function localClaudeRequestInner(
   const live = record(
     await deps.managed({ operation: "live", sessionId, experimentalEnabled: true }),
   );
+  if (deps.requireManagedStop && live.executionMode !== "claude-managed")
+    throw new Error(REMOTE_ERROR_CODES.operationBusy);
   const replay = receipt.found === true && receipt.sessionId === sessionId;
   const olderManagedStop =
     operation === "stop" &&

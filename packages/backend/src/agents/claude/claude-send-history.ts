@@ -3,6 +3,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { stableJson } from "../../sessions/control-admission";
 import type { ClaudeHostState } from "./claude-host-state";
 import type { ClaudeRecord } from "./claude-managed-record";
+import type { ClaudeSendClaims } from "./claude-send-claims";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
 
 export const CLAUDE_SEND_HISTORY_LIMIT = 64;
@@ -24,7 +25,12 @@ type Sample = {
   takeoverActor?: string;
 };
 
-type Timeline = { samples: Sample[]; nextTurn?: { id: string; actor: string } };
+type HistorySpan = Sample & { firstRevision: number };
+type Timeline = { samples: HistorySpan[]; nextTurn?: { id: string; actor: string } };
+
+function interactionPending(live: Live): boolean {
+  return [live.approvals, live.questions].some((items) => Array.isArray(items) && items.length > 0);
+}
 
 export function claudeSendFacts(live: Live, record: ClaudeRecord | null, host: ClaudeHostState) {
   return {
@@ -87,7 +93,7 @@ export class ClaudeSendHistory {
     record: ClaudeRecord | null,
     host: ClaudeHostState,
     oldHostRevision: number,
-    actor: string,
+    actor: string | undefined,
     native?: Live,
   ) {
     if (host.revision === oldHostRevision) return;
@@ -203,39 +209,44 @@ export class ClaudeSendHistory {
     if (!sample.turnActor && sample.turn && origin === "host") {
       if (timeline.nextTurn?.id === sample.turn) sample.turnActor = timeline.nextTurn.actor;
       else if (previous?.turn === sample.turn) sample.turnActor = previous.turnActor;
+      else sample.turnActor = timeline.samples.find(({ turn }) => turn === sample.turn)?.turnActor;
     }
     if (previous && sample.revision < previous.revision) {
       // A stale projection cannot overwrite an already witnessed boundary.
       return;
     }
-    if (previous?.revision === sample.revision) {
-      if (
-        previous.boot === sample.boot &&
-        previous.binding === sample.binding &&
-        previous.owner === sample.owner &&
-        previous.settings === sample.settings &&
-        previous.turn === sample.turn
-      )
-        return;
-      // A reused revision can still name the earlier observation. Keep both facts.
+    if (
+      previous &&
+      previous.boot === sample.boot &&
+      previous.binding === sample.binding &&
+      previous.owner === sample.owner &&
+      previous.settings === sample.settings &&
+      previous.turn === sample.turn
+    ) {
+      previous.revision = sample.revision;
+      return;
     }
-    timeline.samples.push(sample);
+    // A reused revision can still name the earlier observation. Keep both facts.
+    timeline.samples.push({ ...sample, firstRevision: sample.revision });
     if (timeline.samples.length > CLAUDE_SEND_HISTORY_LIMIT) timeline.samples.shift();
   }
 
   reason(id: string, expected: number, latest: number, actor: string) {
     const samples = this.#sessions.get(id)?.samples ?? [];
-    const first = samples.findIndex((sample) => sample.revision === expected);
     if (samples.length && samples.at(-1)?.revision !== latest)
       return "send-admission-revision-unavailable";
+    const boundary = samples.findIndex((sample) => sample.revision >= expected);
+    const first =
+      boundary >= 0 && samples[boundary]!.firstRevision > expected ? boundary - 1 : boundary;
     if (first < 0) return expected === latest ? undefined : "send-admission-revision-unavailable";
+    const seenTurns = new Set(samples.slice(0, first + 1).map(({ turn }) => turn));
     for (let index = first + 1; index < samples.length; index++) {
       const previous = samples[index - 1]!;
       const sample = samples[index]!;
       if (sample.boot !== previous.boot) return "runtime-restarted";
       // An occupancy probe alone does not advance the public revision. An exact
       // match still relies on the fresh native writer check before dispatch.
-      if (sample.revision !== expected && sample.owner !== previous.owner && sample.managed)
+      if (sample.firstRevision !== expected && sample.owner !== previous.owner && sample.managed)
         return "binding-changed";
       if (
         sample.binding !== previous.binding &&
@@ -254,17 +265,30 @@ export class ClaudeSendHistory {
         sample.takeoverActor !== actor
       )
         return "settings-changed";
-      if (sample.turn && sample.turn !== previous.turn && sample.turnActor !== actor)
+      if (sample.turn && !seenTurns.has(sample.turn) && sample.turnActor !== actor)
         return "turn-interleaved";
+      seenTurns.add(sample.turn);
     }
+  }
+
+  async waitForClaims(id: string, input: Live, claims: ClaudeSendClaims): Promise<void> {
+    while (claims.pending(id, input)) await this.#wait(input);
+  }
+
+  #wait(input: Live) {
+    const deadline = this.#deadlines.get(input) ?? this.clock.now() + CLAUDE_SEND_SETTLE_MS;
+    this.#deadlines.set(input, deadline);
+    const remaining = deadline - this.clock.now();
+    if (remaining <= 0) throw new ClaudeUndispatchedError("send-admission-unsettled");
+    return this.clock.sleep(Math.min(100, remaining));
   }
 
   async waitForReconciliation(input: Live, queue: Promise<void> | undefined): Promise<boolean> {
     if (!queue) return true;
-    const deadline = this.clock.now() + CLAUDE_SEND_SETTLE_MS;
+    const deadline = this.#deadlines.get(input) ?? this.clock.now() + CLAUDE_SEND_SETTLE_MS;
     this.#deadlines.set(input, deadline);
     try {
-      await this.clock.read(() => queue.then(() => ({})), CLAUDE_SEND_SETTLE_MS);
+      await this.clock.read(() => queue.then(() => ({})), deadline - this.clock.now());
       return this.clock.now() < deadline;
     } catch (error) {
       if (error instanceof ClaudeUndispatchedError && error.message === "send-admission-unsettled")
@@ -284,35 +308,31 @@ export class ClaudeSendHistory {
     );
   }
 
-  async admit(id: string, input: Record<string, unknown>, live: Live, read: () => Promise<Live>) {
-    const revision = Number(input.expectedRevision);
+  /** Wait only on resident observations, outside the session's control queue. */
+  async waitForTurn(id: string, input: Live, observe: () => Live | undefined) {
     const actor = String(input.deviceId);
-    const previousDeadline = this.#deadlines.get(input);
-    const deadline = previousDeadline ?? this.clock.now() + CLAUDE_SEND_SETTLE_MS;
-    let waited = previousDeadline !== undefined;
     while (true) {
-      const reason = this.reason(id, revision, Number(live.revision), actor);
-      if (reason) throw new ClaudeUndispatchedError(reason);
-      const remaining = deadline - this.clock.now();
-      if (waited && remaining <= 0) throw new ClaudeUndispatchedError("send-admission-unsettled");
-      const interactionPending = [live.approvals, live.questions].some(
-        (items) => Array.isArray(items) && items.length > 0,
-      );
-      if (interactionPending) throw new ClaudeUndispatchedError("session-busy");
-      if (
-        live.status === "idle" &&
-        live.sendEnabled === true &&
-        (live.reconciliation as { phase?: unknown } | undefined)?.phase !== "reconciling"
-      )
-        return live;
-      if (!this.settling(id, live, actor))
-        throw new ClaudeUndispatchedError(
-          String(live.ownershipReason ?? live.reason ?? "session-busy"),
-        );
-      await this.clock.sleep(Math.min(100, remaining));
-      waited = true;
-      live = await this.clock.read(read, deadline - this.clock.now());
+      const live = observe();
+      if (!live || interactionPending(live) || !this.settling(id, live, actor)) return;
+      const latest = this.#sessions.get(id)?.samples.at(-1);
+      if (latest && this.reason(id, Number(input.expectedRevision), latest.revision, actor)) return;
+      await this.#wait(input);
     }
+  }
+
+  /** Final admission under serialization. In-flight work never holds this slot open. */
+  assertReady(id: string, input: Live, live: Live, claims?: ClaudeSendClaims) {
+    const actor = String(input.deviceId);
+    const reason = this.reason(id, Number(input.expectedRevision), Number(live.revision), actor);
+    if (reason) throw new ClaudeUndispatchedError(reason);
+    if (interactionPending(live)) throw new ClaudeUndispatchedError("session-busy");
+    if (claims?.pending(id, input)) throw new ClaudeUndispatchedError("send-admission-unsettled");
+    if (this.settling(id, live, actor))
+      throw new ClaudeUndispatchedError("send-admission-unsettled");
+    if (live.status !== "idle" || live.sendEnabled !== true)
+      throw new ClaudeUndispatchedError(
+        String(live.ownershipReason ?? live.reason ?? "session-busy"),
+      );
   }
 }
 

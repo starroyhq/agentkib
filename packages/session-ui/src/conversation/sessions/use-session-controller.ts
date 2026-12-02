@@ -1277,7 +1277,7 @@ export function useSessionController<Words extends ControllerWords>(
       let historyScope: { epoch?: string } | undefined;
       let catalogOrder: number | undefined;
       try {
-        const next = await wait(syncAccess(signal && (() => !signal.aborted)));
+        const next = await wait(syncAccess());
         if (
           !next &&
           g === generation.current &&
@@ -1301,11 +1301,9 @@ export function useSessionController<Words extends ControllerWords>(
         }
         if (g !== generation.current) return;
         catalogOrder = beginCatalogRead();
+        const readCatalog = () => (signal ? client.catalog(signal) : client.catalog());
         const catalog =
-          cached ??
-          (await wait(
-            retryStaleCatalogRead(() => retryBusyRead(() => client.catalog(signal), signal)),
-          ));
+          cached ?? (await wait(retryStaleCatalogRead(() => retryBusyRead(readCatalog, signal))));
         if (g !== generation.current) return;
         if (contention !== readContention.current.version)
           throw new ApiError(409, "operation_busy");
@@ -1399,9 +1397,8 @@ export function useSessionController<Words extends ControllerWords>(
             if (restoreAnchor) restoreAnchor();
             return historyRead;
           });
-          const [historyRead, state] = await wait(
-            readHistoryAndLive(historyPromise, client.live(id, signal)),
-          );
+          const readingLive = signal ? client.live(id, signal) : client.live(id);
+          const [historyRead, state] = await wait(readHistoryAndLive(historyPromise, readingLive));
           if (g !== generation.current || selection.current !== id) return;
           if (historyCacheEpoch !== nativeCoverage.current.historyCacheEpoch) {
             // A replaced cache needs a fresh read by the current fence owner.

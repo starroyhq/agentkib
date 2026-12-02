@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { turnReport } from "../../../packages/backend/src/orchestration-report-content";
 
 // Time the computer slept, as the runtime's heartbeat would report it; zero unless a test sets it.
 const sleep = vi.hoisted(() => ({ suspendedMs: (_since: number) => 0 }));
@@ -23,8 +24,7 @@ import { readControlReceipt } from "../../../packages/backend/src/control-receip
 import * as runtimeActivity from "../../../packages/backend/src/local-runtime-activity";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
-import { LeadRegistry, type Lane } from "../../../packages/backend/src/orchestration-registry";
-import { turnReport } from "../../../packages/backend/src/orchestration-report-content";
+import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { openLeadEndpoint } from "../../../packages/backend/src/orchestration-endpoint";
 import {
   LeadReportNotDispatched,
@@ -1915,7 +1915,7 @@ describe("Project Agent supervision", () => {
       createdAt: new Date(0).toISOString(),
       reportedTurns: [],
       lastReport: null,
-    } satisfies Lane;
+    } satisfies Parameters<typeof turnReport>[1];
     const report = await turnReport(
       {
         events: async () => [

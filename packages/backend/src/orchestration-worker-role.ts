@@ -72,10 +72,10 @@ export function applyWorkerRole(
 const ROLE_HEADER = "Worker role: ";
 const TASK_HEADER = "Task from your Project Agent:\n";
 
-// Role labels are JSON-quoted; a quote or backslash can double a label character.
+// JSON can escape an isolated UTF-16 surrogate in a role label as six characters.
 export const MAX_WORKER_TASK_CONTEXT_LENGTH =
   MAX_WORKER_NOTICE_PREFIX +
-  input.properties.label.maxLength * 2 +
+  input.properties.label.maxLength * 6 +
   input.properties.description.maxLength +
   `${ROLE_HEADER}""\n\n\n${TASK_HEADER}`.length;
 

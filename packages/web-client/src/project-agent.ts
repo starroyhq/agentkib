@@ -101,10 +101,9 @@ export interface WorkerModelSettings {
   reason?: string;
 }
 
-/** Receives the host HTTP Date when reading a Project Agent overview. */
-export type ProjectAgentDateObserver = (date: string | null) => void;
-
 export interface ProjectAgentStatus {
+  /** Host Unix time in milliseconds at the end of an overview read. */
+  hostNow?: number;
   lead: ProjectAgentState | null;
   capable?: boolean;
   eligibility?: ProjectAgentLeadEligibility;

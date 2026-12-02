@@ -1,7 +1,6 @@
 import {
   REMOTE_WORKER_ROLE_CONTRACT,
   type Access,
-  type ProjectAgentDateObserver,
   type ProjectAgentLeadEligibility,
   type ProjectAgentState as ProjectAgent,
   type WebClient,
@@ -37,11 +36,7 @@ import { WorkerRoleEditor } from "./worker-role-editor";
 type ProjectAgentCommand = Parameters<WebClient["manageProjectAgent"]>[0];
 
 export type ProjectAgentPanelClient = {
-  projectAgent(
-    sessionId: string,
-    signal?: AbortSignal,
-    onDate?: ProjectAgentDateObserver,
-  ): Promise<unknown>;
+  projectAgent(sessionId: string): Promise<unknown>;
   manageProjectAgent(command: ProjectAgentCommand): Promise<unknown>;
 };
 
@@ -350,23 +345,22 @@ export function ProjectAgentPanel({
   const refreshStatus = useCallback(
     (isCurrent: () => boolean = () => true) => {
       if (!selected) return;
-      let clock: ProjectAgentNoticeClock | undefined;
-      const read = desktop
-        ? client.projectAgent(selected)
-        : client.projectAgent(selected, undefined, (date) => {
-            const hostTime = Date.parse(date ?? "");
-            if (Number.isFinite(hostTime)) clock = { hostTime, receivedAt: performance.now() };
-          });
-      void read.then(
+      void client.projectAgent(selected).then(
         (value) => {
           if (!isCurrent()) return;
-          if (clock) setNoticeClock(clock);
+          const hostTime =
+            value && typeof value === "object" && "hostNow" in value ? value.hostNow : undefined;
+          setNoticeClock(
+            typeof hostTime === "number" && Number.isFinite(hostTime)
+              ? { hostTime, receivedAt: performance.now() }
+              : undefined,
+          );
           applyStatus(value);
         },
         () => undefined,
       );
     },
-    [selected, client, desktop, applyStatus],
+    [selected, client, applyStatus],
   );
 
   /** Resolves to whether the host did it; a refusal stays on screen with its reason. */

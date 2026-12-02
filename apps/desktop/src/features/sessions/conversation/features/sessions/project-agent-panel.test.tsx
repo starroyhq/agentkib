@@ -232,10 +232,15 @@ it.each([-300_000, 300_000])(
       vi.setSystemTime(hostStart + offset);
       const panelClient = new WebClient(async () =>
         Response.json(
-          agent({
-            notice: { text: "Host announcement.", expiresAt: hostStart + 90_000 },
-          }),
-          { headers: { Date: new Date(hostStart + performance.now()).toUTCString() } },
+          {
+            ...agent({
+              notice: { text: "Host announcement.", expiresAt: hostStart + 90_000 },
+            }),
+            hostNow: hostStart + performance.now(),
+          },
+          offset < 0
+            ? undefined
+            : { headers: { Date: new Date(hostStart + offset).toUTCString() } },
         ),
       );
       render(<WebPanel device={full} panelClient={panelClient} />);
@@ -252,7 +257,7 @@ it.each([-300_000, 300_000])(
   },
 );
 
-it("keeps the host notice visible without a countdown when the response has no Date", async () => {
+it("keeps the host notice visible without a countdown when the overview has no host time", async () => {
   const panelClient = new WebClient(async () =>
     Response.json(agent({ notice: { text: "Host announcement.", expiresAt: 1 } })),
   );

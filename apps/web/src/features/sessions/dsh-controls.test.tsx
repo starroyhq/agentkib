@@ -121,13 +121,7 @@ describe("DeepSeek Harness controls", () => {
     expect(
       screen.queryByRole("button", { name: dictionaries["en-US"].refresh }),
     ).not.toBeInTheDocument();
-    await waitFor(() =>
-      expect(projectAgentClient.projectAgent).toHaveBeenCalledWith(
-        "session",
-        undefined,
-        expect.any(Function),
-      ),
-    );
+    await waitFor(() => expect(projectAgentClient.projectAgent).toHaveBeenCalledWith("session"));
     expect(
       screen.queryByRole("switch", { name: /start deepseek harness/i }),
     ).not.toBeInTheDocument();

@@ -9,6 +9,7 @@ import {
   pendingScope,
   readPending,
   rememberPending,
+  sessionContinuationListState,
 } from "@agentkib/session-ui";
 import { dictionaries } from "@/features/conversation/i18n";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
@@ -205,22 +206,21 @@ describe("Web home", () => {
     expect(screen.getByText(home.allClearHint)).toBeInTheDocument();
   });
 
-  it("prioritizes controllable sessions over more recent view-only history without another host read", () => {
+  it("prioritizes controllable sessions over the same view-only history shown in the directory", () => {
+    const history = session("native", "Read a Claude transcript", {
+      agent: "claude-code",
+      updated_at: minutesAgo(1),
+      continuation: { status: "idle", reason: "claude-cli-unavailable" },
+    });
     const { fake } = setup({
       wide: false,
-      list: [
-        session("native", "Read a Claude transcript", {
-          agent: "claude-code",
-          updated_at: minutesAgo(1),
-          continuation: { status: "unsupported", reason: "platform-unsupported" },
-        }),
-        session("idle", "Continue from Codex", { updated_at: minutesAgo(50) }),
-      ],
+      list: [history, session("idle", "Continue from Codex", { updated_at: minutesAgo(50) })],
     });
     const recent = screen.getByRole("region", { name: home.recentSessions });
     const rows = within(recent).getAllByRole("listitem");
     expect(rows[0]).toHaveTextContent("Continue from Codex");
     expect(rows[1]).toHaveTextContent("Read a Claude transcript");
+    expect(sessionContinuationListState(history, "en-US")?.label).toBe("View only");
     expect(rows[1]).toHaveTextContent("View only");
     fireEvent.click(within(rows[1]).getByRole("button", { name: /Read a Claude transcript/ }));
     expect(fixture.navigate).toHaveBeenCalledWith({

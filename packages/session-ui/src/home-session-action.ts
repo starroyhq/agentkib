@@ -3,11 +3,12 @@ import {
   type Access,
   type ConversationSessionSummary,
 } from "@agentkib/web-client";
+import { sessionCatalogReadOnly } from "./session-continuation";
 import { sessionProviderControlsDisabled } from "./session-provider";
 
 /** A recommendation uses catalog evidence. Opening a session still asks the host for live grants. */
 export function homeSessionAction(
-  session: Pick<ConversationSessionSummary, "agent" | "continuation" | "externalTurn">,
+  session: Pick<ConversationSessionSummary, "agent" | "continuation" | "externalTurn" | "remote">,
   options: {
     access?: Omit<Access, "bearerToken">;
     platform?: string;
@@ -29,8 +30,7 @@ export function homeSessionAction(
         access.protocolVersion !== 2 ||
         !access.experimentalEnabled ||
         !access.device?.send)) ||
-    state?.status === "unsupported" ||
-    state?.reason === "platform-unsupported" ||
+    sessionCatalogReadOnly(session) ||
     (installed === false && !state?.executionLocation)
   )
     return "read-only";

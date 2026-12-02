@@ -112,11 +112,11 @@ export function GettingStartedCard({
     onResumeSession && recommended.find((session) => actionFor(session) === "continue");
   const canStart =
     !!onNewSession &&
-    !!access?.device?.manage &&
+    (!access || access.device?.manage === true) &&
     !!workspaces.length &&
     installations.some(
       ({ agent, installed }) =>
-        installed && homeSessionAction({ agent }, { access, platform }) === "continue",
+        installed && homeSessionAction({ agent }, { access, platform }) !== "read-only",
     );
   const workspaceNames = useMemo(
     () => new Map(workspaces.map((workspace) => [workspace.id, workspace.name])),

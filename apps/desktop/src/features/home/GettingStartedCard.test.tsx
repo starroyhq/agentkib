@@ -229,22 +229,26 @@ describe("GettingStartedCard", () => {
     expect(onResumeSession).toHaveBeenCalledExactlyOnceWith(session);
   });
 
-  it("offers a supported new session as primary when there is only read-only history", () => {
-    renderCard({
-      platform: "windows",
-      workspaces: [workspace],
-      sessions: [makeSession("claude-history", "Claude history", "2026-11-28T09:00:00Z")],
-      installations: [{ agent: "codex", installed: true }] as AgentInstallation[],
-      onResumeSession: vi.fn(),
-      onNewSession: vi.fn(),
-    });
-    expect(screen.getByRole("button", { name: tr("sessions.newConversation") })).toHaveClass(
-      "bg-primary",
-    );
-    expect(screen.getByRole("button", { name: tr("onboarding.addFolder") })).not.toHaveClass(
-      "bg-primary",
-    );
-  });
+  it.each([access, undefined])(
+    "offers a supported new session when only history is available (%j)",
+    (hostAccess) => {
+      renderCard({
+        access: hostAccess,
+        platform: "windows",
+        workspaces: [workspace],
+        sessions: [makeSession("claude-history", "Claude history", "2026-11-28T09:00:00Z")],
+        installations: [{ agent: "codex", installed: true }] as AgentInstallation[],
+        onResumeSession: vi.fn(),
+        onNewSession: vi.fn(),
+      });
+      expect(screen.getByRole("button", { name: tr("sessions.newConversation") })).toHaveClass(
+        "bg-primary",
+      );
+      expect(screen.getByRole("button", { name: tr("onboarding.addFolder") })).not.toHaveClass(
+        "bg-primary",
+      );
+    },
+  );
 
   it("wires connect phone and project agent entry cards", async () => {
     const onOpenRemote = vi.fn();

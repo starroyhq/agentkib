@@ -3,6 +3,7 @@ import {
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
+import { claudeWorkerControlInput } from "../../../packages/backend/src/agents/claude/claude-host-control-input";
 import { recordClaudeWriterCleanup } from "../../../packages/backend/src/agents/claude/claude-writer-cleanup";
 import { readClaudeManagedCompletion } from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
 import * as macOwnedProcesses from "../../../packages/backend/src/mac-owned-process-tree";
@@ -68,6 +69,31 @@ afterEach(async () => {
   vi.restoreAllMocks();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
+
+const { scenarios: sendAdmissionScenarios } = JSON.parse(
+  readFileSync(
+    new URL(
+      "../../../packages/runtime-protocol/test/fixtures/send-admission-scenarios.json",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+) as {
+  scenarios: {
+    id: string;
+    expected: { nativeInputs: number; outcome: string; reason: string | null };
+  }[];
+};
+const writerCleanupSendScenarios = sendAdmissionScenarios
+  .filter(({ id }) => id.startsWith("writer-cleanup-"))
+  .flatMap((scenario) =>
+    scenario.id === "writer-cleanup-other-turn"
+      ? [
+          { ...scenario, origin: "another-device" },
+          { ...scenario, origin: "project-agent" },
+        ]
+      : [{ ...scenario, origin: "same-device" }],
+  );
 
 type AutoHandoverObservations = {
   preflight: "auto" | "default" | null;
@@ -177,6 +203,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const file=process.env.CLAUDE_CONFIG_DIR+'/'+frame.session_id+'.jsonl';
   const previous=fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line)).filter(row=>row.type==='assistant').at(-1)?.uuid:undefined;
   fs.appendFileSync(file, JSON.stringify({type:'user',uuid:frame.uuid,parentUuid:previous,sessionId:frame.session_id,cwd:process.cwd(),timestamp:new Date().toISOString(),message:frame.message})+'\n');
+  if(mode==='writer-cleanup-admission' && frame.message.content==='Unfinished native turn') {
+   finishWithoutResult(frame.uuid);
+   return;
+  }
   if(mode==='foreground-queue-exit' && frame.message.content==='Run a queued foreground tool') {
    send({type:'assistant',parent_tool_use_id:null,message:{id:assistant,model:'fixture-model',
      content:[{type:'tool_use',id:'toolu_foreground',name:'Bash',input:{command:'echo fixture'}}]}});
@@ -969,6 +999,156 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             .filter(({ type }) => type === "user")
             .map(({ uuid }) => uuid),
         ).toEqual([turnId]);
+      },
+      20_000,
+    );
+
+    it.skipIf(process.platform !== "darwin").each(writerCleanupSendScenarios)(
+      "checks old send admission after writer cleanup ($id, $origin)",
+      async ({ id: scenario, origin, expected }) => {
+        const f = handoverFixture("writer-cleanup-admission", "default");
+        const { id } = f;
+        const deviceId = "browser-device-a";
+        const priorDevice = origin === "another-device" ? "browser-device-b" : deviceId;
+        await expect(
+          f.owner.adoptExitedTerminal(
+            id,
+            f.bridge,
+            () => "lead-owner",
+            () => true,
+          ),
+        ).resolves.toBe(true);
+        const shown = await f.owner.live(id, true);
+        expect(shown).toMatchObject({ status: "idle", sendEnabled: true });
+        const priorId = randomUUID();
+        const terminate = macOwnedProcesses.MacOwnedProcessTree.prototype.terminate;
+        vi.spyOn(
+          macOwnedProcesses.MacOwnedProcessTree.prototype,
+          "terminate",
+        ).mockImplementationOnce(
+          async function (this: macOwnedProcesses.MacOwnedProcessTree, child) {
+            await terminate.call(this, child);
+            throw new Error("fixture late reap of unfinished turn");
+          },
+        );
+        const exitProof = vi
+          .spyOn(macOwnedProcesses, "macOwnedExitConfirmed")
+          .mockReturnValue(false);
+        const previousSend = {
+          operation: "send",
+          sessionId: id,
+          deviceId: priorDevice,
+          requestId: priorId,
+          runtimeBootId: f.owner.bootId,
+          expectedRevision: shown.revision,
+          experimentalEnabled: true,
+          text: "Unfinished native turn",
+        };
+        await expect(
+          f.owner.request(
+            origin === "project-agent" ? claudeWorkerControlInput(previousSend) : previousSend,
+          ),
+        ).resolves.toMatchObject({ accepted: true });
+        await f.waitForResultGate(priorId);
+        const running = await f.owner.live(id, true);
+        expect(running).toMatchObject({ status: "running", turnId: priorId });
+        expect(Number(running.revision)).toBeGreaterThan(Number(shown.revision));
+        f.releaseResult(priorId);
+        const recordFile = path.join(f.root, "claude-managed", id + ".json");
+        const readRecord = () => JSON.parse(readFileSync(recordFile, "utf8"));
+        await expect.poll(readRecord).toMatchObject({
+          writerCleanup: { version: 1, identities: [expect.any(Array)] },
+          snapshot: { status: "outcome-unknown", turnId: priorId },
+        });
+        finishManagedCommand(f.root, priorId, {
+          accepted: false,
+          completed: false,
+          controlOutcome: "unknown",
+          requestId: priorId,
+          sessionId: id,
+        });
+        const priorReceipt = readControlReceipt(f.root, {
+          requestId: priorId,
+          deviceId: priorDevice,
+        });
+        expect(priorReceipt).toMatchObject({ found: true, status: "unknown" });
+        const nativeInputs = () =>
+          f
+            .frames()
+            .filter(({ type }) => type === "user")
+            .map(({ uuid }) => uuid);
+        expect(nativeInputs()).toEqual([priorId]);
+
+        const locked = readRecord();
+        let owner = f.owner;
+        if (scenario === "writer-cleanup-fork") {
+          const fork = await control(owner, id, "fork");
+          expect(fork).toMatchObject({ accepted: true, forkSourceSessionId: id });
+          expect(fork.sessionId).not.toBe(id);
+          expect(readRecord()).toMatchObject({
+            writerCleanup: locked.writerCleanup,
+            snapshot: { status: "outcome-unknown", turnId: priorId },
+          });
+        } else {
+          if (scenario === "writer-cleanup-restart") {
+            await owner.shutdown();
+            owner = f.makeOwner();
+            expect(owner.bootId).not.toBe(f.owner.bootId);
+          }
+          exitProof.mockRestore();
+          // Run the real host's reconciliation in the same boot, or from its saved proof.
+          const recoveredLive = await owner.request({
+            operation: "live",
+            sessionId: id,
+            experimentalEnabled: true,
+          });
+          expect(recoveredLive).toMatchObject({ status: "idle", sendEnabled: true, turnId: null });
+          expect(Number(recoveredLive.revision)).toBeGreaterThan(Number(shown.revision));
+          const recovered = readRecord();
+          expect(recovered).not.toHaveProperty("writerCleanup");
+          expect(recovered).toMatchObject({
+            nativeId: locked.nativeId,
+            workspaceId: locked.workspaceId,
+            createdAt: locked.createdAt,
+            terminalHandover: locked.terminalHandover,
+            snapshot: { status: "idle", turnId: null, terminalResult: null },
+          });
+          expect(recovered.completedRequests).not.toContain(priorId);
+        }
+        expect(nativeInputs()).toEqual([priorId]);
+
+        const requestId = randomUUID();
+        const response = await owner.request({
+          operation: "send",
+          sessionId: id,
+          requestId,
+          deviceId,
+          runtimeBootId: f.owner.bootId,
+          expectedRevision: shown.revision,
+          experimentalEnabled: true,
+          text: "A new request from the old view",
+        });
+        expect(response).toMatchObject({
+          accepted: expected.outcome === "accepted",
+          controlOutcome: expected.outcome,
+          ...(expected.reason && { error: expected.reason }),
+        });
+        expect(response.error).not.toBe("stale-Claude-revision");
+        expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+          found: true,
+          sessionId: id,
+          operation: "send",
+          status: expected.outcome,
+          ...(expected.reason && { ack: { error: expected.reason } }),
+        });
+        await expect
+          .poll(nativeInputs)
+          .toEqual([priorId, ...(expected.nativeInputs === 1 ? [requestId] : [])]);
+        if (scenario === "writer-cleanup-fork")
+          expect(readRecord().writerCleanup).toEqual(locked.writerCleanup);
+        expect(readControlReceipt(f.root, { requestId: priorId, deviceId: priorDevice })).toEqual(
+          priorReceipt,
+        );
       },
       20_000,
     );

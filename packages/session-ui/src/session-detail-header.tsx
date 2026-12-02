@@ -1,6 +1,6 @@
 import type { ConversationSessionSummary, Live } from "@agentkib/web-client";
 import type { ComposerModelLocale } from "./composer-model-copy";
-import { workspaceResumeCopy } from "./codex-workspace-resume";
+import { workspaceResumeCopy } from "./agents/codex/workspace-resume";
 import { catalogCopy } from "./catalog-copy";
 import { OrchestrationNote } from "./orchestration-note";
 import { projectAgentCopy } from "./project-agent-copy";

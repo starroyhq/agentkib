@@ -31,7 +31,7 @@ import {
   isWorkspaceResumeSend,
   type WorkspaceResumeIntent,
   type WorkspaceResumeTickets,
-} from "./codex-workspace-resume";
+} from "./agents/codex/workspace-resume";
 import { canSubmitGoalDraft } from "./session-composer-capabilities";
 import { capabilityAccessBinding } from "./use-session-capabilities";
 import { answerRequestBody } from "./interaction-model";

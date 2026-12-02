@@ -376,10 +376,12 @@ function WorkerAssignmentDialog({
     try {
       const command = { ...params, sessionId: session.id };
       const workspaceResumeTickets = resumeSessions.length
-        ? await createWorkspaceResumeConfirmation(
-            (input) => bridge.claude.request(input),
-            dialogs.confirm,
-          )({ ...command, operation: "lead-assign-workers" }, resumeSessions, locale, stillCurrent)
+        ? await createWorkspaceResumeConfirmation(dialogs.confirm)(
+            { ...command, operation: "lead-assign-workers" },
+            resumeSessions,
+            locale,
+            stillCurrent,
+          )
         : undefined;
       if (!stillCurrent() || (resumeSessions.length && !workspaceResumeTickets)) return;
       // Qualification shown while revalidating is advisory. Mutations still go through runtime checks.

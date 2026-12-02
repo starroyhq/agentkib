@@ -1,20 +1,16 @@
 import { workspaceResumeCopy, type ConfirmWorkspaceResume } from "@agentkib/session-ui";
 import { ApiError, REMOTE_ERROR_CODES } from "@agentkib/web-client";
+import { api } from "@/core/api";
 import type { useAppDialogs } from "@/components/AppDialogProvider";
 
 export function createWorkspaceResumeConfirmation(
-  request: (input: Record<string, unknown>) => Promise<unknown>,
   confirm: ReturnType<typeof useAppDialogs>["confirm"],
 ): ConfirmWorkspaceResume {
   return async (intent, sessions, locale, stillCurrent) => {
     const previews = [];
     for (const { id } of sessions) {
       if (!stillCurrent()) return;
-      const result = await request({
-        operation: "codex-workspace-resume-preview",
-        sessionId: id,
-        intent,
-      });
+      const result = await api.previewWorkspaceResume(id, intent);
       if (!stillCurrent()) return;
       if (
         !result ||

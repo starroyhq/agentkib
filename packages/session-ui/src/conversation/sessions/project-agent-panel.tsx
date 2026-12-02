@@ -12,7 +12,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import {
   isWorkspaceResumeRefusal,
   type WorkspaceResumeTickets,
-} from "../../codex-workspace-resume";
+} from "../../agents/codex/workspace-resume";
 import { useDelayedBusy } from "../../delayed-busy";
 import {
   projectAgentCopy,

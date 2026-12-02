@@ -36,7 +36,10 @@ import {
   sessionStopCapabilityAllows,
 } from "../../agents/session-turn-controls";
 import { sessionTurnNotice } from "../../agents/session-turn-notice";
-import { isWorkspaceResumeSend, type WorkspaceResumeIntent } from "../../codex-workspace-resume";
+import {
+  isWorkspaceResumeSend,
+  type WorkspaceResumeIntent,
+} from "../../agents/codex/workspace-resume";
 import { commandPrompt } from "../../command-prompts";
 import {
   ComposerAttachmentStrip,

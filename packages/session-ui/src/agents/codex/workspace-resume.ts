@@ -1,5 +1,5 @@
 import { REMOTE_ERROR_CODES, type Live } from "@agentkib/web-client";
-import type { InteractionLocale } from "./interaction-model";
+import type { InteractionLocale } from "../../interaction-model";
 
 const words = {
   "zh-CN": { confirm: "在工作区内续接", restricted: "临时目录受限" },

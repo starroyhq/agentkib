@@ -259,7 +259,7 @@ export function useDesktopSessionPlatform(client: WebClient): SessionPlatform {
             isMacOS,
             requestBridge: api.claudeRequest,
             confirmWorkspaceResume: dialogs
-              ? createWorkspaceResumeConfirmation(api.claudeRequest, dialogs.confirm)
+              ? createWorkspaceResumeConfirmation(dialogs.confirm)
               : undefined,
             readClipboardFiles: isMacOS ? readDesktopClipboardFiles : undefined,
             openExternal: api.openExternal,

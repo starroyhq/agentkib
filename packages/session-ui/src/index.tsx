@@ -457,7 +457,7 @@ export {
   workspaceResumeCopy,
   type ConfirmWorkspaceResume,
   type WorkspaceResumeIntent,
-} from "./codex-workspace-resume";
+} from "./agents/codex/workspace-resume";
 export {
   DelegationPausedSlot,
   isDelegationPaused,

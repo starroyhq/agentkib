@@ -18,7 +18,7 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
-import type { ConfirmWorkspaceResume } from "./codex-workspace-resume";
+import type { ConfirmWorkspaceResume } from "./agents/codex/workspace-resume";
 import type { ArtifactBrowser } from "./artifact-browser";
 import type { ArtifactPanelsUI } from "./artifact-panel";
 import type { InteractionLocale } from "./interaction-model";

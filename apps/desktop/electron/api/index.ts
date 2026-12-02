@@ -160,6 +160,7 @@ export interface DesktopConversationApi {
     sessionId: string,
     afterCursor?: string,
     requestId?: string,
+    claudeUpdates?: boolean,
   ): Promise<SessionSubscription>;
   cancelSubscribe(requestId: string): Promise<void>;
   acknowledge(subscriptionId: string, cursor: string): Promise<void>;

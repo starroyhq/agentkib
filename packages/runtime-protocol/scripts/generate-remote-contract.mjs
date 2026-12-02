@@ -83,6 +83,7 @@ const constants = {
   SESSION_MESSAGE_LIMITS: contract.sessionMessageLimits,
   REMOTE_CONVERSATION_EVENTS: conversationEvents,
   REMOTE_CONVERSATION_INPUT_CORRELATION: conversationInputCorrelation,
+  REMOTE_CONVERSATION_CLAUDE_UPDATES: contract.conversationClaudeUpdates,
   REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT: contract.conversationBlockIdentity,
   REMOTE_HEADERS: headers,
   REMOTE_CONTROL_OUTCOMES: controlOutcomes,

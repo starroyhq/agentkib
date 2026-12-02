@@ -1542,6 +1542,13 @@
       "quota-collection"
     ]
   },
+  "conversationClaudeUpdates": {
+    "eventField": "claude_update_summary",
+    "query": "claudeUpdates",
+    "queryValue": "1",
+    "desktopSubscriptionArgument": true,
+    "peerEventCapability": "claude-update-summary"
+  },
   "conversationInputCorrelation": {
     "eventField": "clientUserMessageId",
     "receiptField": "nativeMessageId",

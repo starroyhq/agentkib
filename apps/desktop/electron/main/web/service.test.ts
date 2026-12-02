@@ -173,6 +173,7 @@ describe("WebAccessService loopback security boundary", () => {
     afterCursor?: string,
     taskSummary = false,
     catalogPatch: boolean | 2 = false,
+    claudeUpdates = false,
   ) {
     const chunks: string[] = [];
     const events = new EventEmitter();
@@ -183,6 +184,7 @@ describe("WebAccessService loopback security boundary", () => {
     if (sessionId) query.set("sessionId", sessionId);
     if (afterCursor) query.set("afterCursor", afterCursor);
     if (taskSummary) query.set("taskSummary", "1");
+    if (claudeUpdates) query.set("claudeUpdates", "1");
     if (catalogPatch) query.set("catalogPatch", catalogPatch === 2 ? "2" : "1");
     const req = request(
       {
@@ -3969,6 +3971,67 @@ describe("WebAccessService loopback security boundary", () => {
     });
     expect(runtime).not.toHaveBeenCalled();
     expect((await http("/api/web/v1/events?sessionId=s")).status).toBe(200);
+  });
+
+  it("sends Claude updates only to clients that opt in to history and stream summaries", async () => {
+    await bootstrap();
+    await pair(true, true);
+    const summary = {
+      id: "visible-summary",
+      kind: "agent-message",
+      message_phase: "commentary",
+      claude_update_summary: true,
+      content: "A visible update",
+    };
+    const reply = { id: "reply", kind: "agent-message", content: "A reply" };
+    const page = { events: [summary, reply], next_cursor: "older", warnings: [] };
+    runtime.mockImplementation(async (params) => {
+      if ((params as { operation: string }).operation === "events") return page;
+      return { runtimeBootId: "runtime-one", revision: 4, sendEnabled: true };
+    });
+    const historyUrl = "/api/web/v1/events?sessionId=s";
+    const plainPage = await http(historyUrl);
+    const modernPage = await http(historyUrl + "&claudeUpdates=1");
+    expect(plainPage.status).toBe(200);
+    expect(modernPage.status).toBe(200);
+    expect(plainPage.json()).toEqual({ ...page, events: [reply] });
+    expect(modernPage.json()).toEqual(page);
+    const withoutCapability = openStream();
+    const modern = openStream(cookie, "s", undefined, false, false, true);
+    try {
+      await Promise.all([
+        withoutCapability.nextFrame("session-ready"),
+        modern.nextFrame("session-ready"),
+      ]);
+      const snapshots = [
+        withoutCapability.nextFrame("session-event"),
+        modern.nextFrame("session-event"),
+      ];
+      pushEvent("snapshot", { live: {}, items: page.events }, 1);
+      const [oldSnapshot, newSnapshot] = await Promise.all(snapshots);
+      expect(oldSnapshot).toMatchObject({ type: "snapshot", payload: { items: [reply] } });
+      expect(newSnapshot).toMatchObject({ type: "snapshot", payload: { items: page.events } });
+      const deltas = [
+        withoutCapability.nextFrame("session-event"),
+        modern.nextFrame("session-event"),
+      ];
+      pushEvent("item-upsert", summary, 2);
+      const [oldDelta, newDelta] = await Promise.all(deltas);
+      expect(oldDelta).toMatchObject({
+        cursor: "epoch-one:2",
+        seq: 2,
+        type: "invalidate",
+        payload: { domains: [] },
+      });
+      expect(newDelta).toMatchObject({
+        cursor: "epoch-one:2",
+        type: "item-upsert",
+        payload: summary,
+      });
+    } finally {
+      withoutCapability.close();
+      modern.close();
+    }
   });
 
   it("shares desktop commands and native state with Remote without refreshing history", async () => {

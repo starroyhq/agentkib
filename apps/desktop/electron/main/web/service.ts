@@ -24,6 +24,9 @@ import {
   sessionProviderCapabilities,
   sessionProviderDeclaration,
   sessionMessageFits,
+  claudeUpdateSummariesRequested,
+  withoutClaudeUpdateStreamSummary,
+  withoutClaudeUpdateSummaries,
   type ConversationReadStateUpdate,
   type HistoryReference,
   type ManagedAgent,
@@ -8718,8 +8721,15 @@ export class WebAccessService {
       if (this.grant(hash).id !== device.id)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
       if (boot !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-      return this.json(res, 200, result);
+      return this.json(
+        res,
+        200,
+        claudeUpdateSummariesRequested(url.searchParams)
+          ? result
+          : withoutClaudeUpdateSummaries(result),
+      );
     }
+    const claudeUpdates = claudeUpdateSummariesRequested(url.searchParams);
     const sessionId =
       path === REMOTE_ROUTE.catalog ||
       (path === REMOTE_ROUTE.stream && !url.searchParams.has("sessionId"))
@@ -9053,7 +9063,9 @@ export class WebAccessService {
           while (queue.length && !closed) {
             const event = queue.shift()!;
             queuedBytes -= Buffer.byteLength(JSON.stringify(event));
-            const value = await project(event);
+            const value = await project(
+              claudeUpdates ? event : withoutClaudeUpdateStreamSummary(event),
+            );
             await write(
               `id: ${value.cursor}\nevent: session-event\ndata: ${JSON.stringify(value)}\n\n`,
             );
@@ -9386,6 +9398,7 @@ export class WebAccessService {
       return this.json(res, 200, { taskSummary }, options);
     }
     if (readCatalog) result = projectCatalogForClient(result, remoteCatalog);
+    if (eventsRead && !claudeUpdates) result = withoutClaudeUpdateSummaries(result);
     return this.json(res, 200, result, { compress: gzip });
   }
   private async static(req: ConversationRequest, res: ConversationResponse) {

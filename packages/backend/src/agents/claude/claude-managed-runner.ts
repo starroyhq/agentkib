@@ -36,7 +36,6 @@ import {
   type ContextUsage,
 } from "../../context-usage";
 import {
-  CLAUDE_BRIDGE_MANAGED_ENV,
   claudeModelOption,
   isClaudePermissionMode,
   parseClaudeSlashCommand,
@@ -56,7 +55,11 @@ import {
   interruptedClaudeResult,
   unsuccessfulClaudeResult,
 } from "./claude-runner-result";
-import { spawnClaudeRunner, UnixProcessGroup } from "./claude-runner-spawn";
+import {
+  claudeManagedSpawnEnvironment,
+  spawnClaudeRunner,
+  UnixProcessGroup,
+} from "./claude-runner-spawn";
 import * as sendTrace from "./claude-send-trace";
 import { ClaudeUndispatchedError, errorMessage, inbound } from "./claude-runner-errors";
 import {
@@ -2701,20 +2704,11 @@ export class ClaudeManagedRunnerProcess {
           ),
         {
           cwd: this.workspace,
-          // Background work (Bash run_in_background, background sub-agents) outlives the turn
-          // AgentKib starts and makes the CLI start turns of its own. Where the runner cannot
-          // follow and end that work, it is turned off at the source, over whatever the user's
-          // environment says. (The Monitor tool is offered either way.)
-          env: {
-            ...this.environment,
-            [CLAUDE_BRIDGE_MANAGED_ENV]: "1",
-            ...(this.state.backgroundTasksEnabled
-              ? {}
-              : { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" }),
-            ...(this.options.catalogOnly === true
-              ? { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" }
-              : {}),
-          },
+          env: claudeManagedSpawnEnvironment(
+            this.environment,
+            this.state.backgroundTasksEnabled,
+            this.options.catalogOnly === true,
+          ),
           detached: true,
           stdio: ["pipe", "pipe", "ignore"],
           windowsHide: true,

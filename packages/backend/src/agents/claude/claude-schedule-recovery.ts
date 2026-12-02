@@ -77,9 +77,23 @@ function hasPendingUserQueue(state: ClaudeHostState): boolean {
   return state.work.some((item) => item.kind === "queue" && active(item));
 }
 
+function claudeScheduleNeedsPersonResume(state: ClaudeHostState): boolean {
+  return (
+    state.paused &&
+    (state.reason === "user-paused" || state.reason?.startsWith("authorization-") === true)
+  );
+}
+
+function hasUsageLimitContinuation(state: ClaudeHostState): boolean {
+  const limit = state.usageLimit;
+  // A consumed continue retains the limit record only for its retry counter.
+  return !!limit && (typeof limit.continueAt === "number" || limit.manual != null);
+}
+
 export function normalizeClaudeScheduleStop(
   state: ClaudeHostState,
   requireQueueConfirmation = false,
+  preservePersonPause = false,
 ): void {
   if (
     !requireQueueConfirmation &&
@@ -91,6 +105,20 @@ export function normalizeClaudeScheduleStop(
       state.reason = state.queueResumeRequired ? unconfirmedQueuePause : null;
       state.paused = state.reason !== null;
     }
+  }
+  if (
+    !requireQueueConfirmation &&
+    !preservePersonPause &&
+    claudeScheduleNeedsPersonResume(state) &&
+    !hasUsageLimitContinuation(state) &&
+    !state.work.some(active)
+  ) {
+    // Clearing the empty queue's pause must not start an objective that was held by it.
+    if (state.goal?.status === "active") {
+      state.goal.status = "paused";
+      state.goal.reason = state.reason;
+    }
+    restoreClaudeScheduleGuards(state);
   }
   if (!state.paused) {
     // Compatibility: An older host cleared the pause without knowing the new stop flags.
@@ -154,7 +182,7 @@ export function claudeWorkerQueueNeedsResume(state: ClaudeHostState): boolean {
   const reason = state.reason;
   return (
     claudeUserScheduleStopped(state) ||
-    (state.paused && (reason === "user-paused" || reason?.startsWith("authorization-") === true)) ||
+    claudeScheduleNeedsPersonResume(state) ||
     state.queueResumeRequired === true ||
     reason === unconfirmedQueuePause ||
     state.work.some(({ status }) => status === "unknown") ||
@@ -203,7 +231,10 @@ export function claudeScheduleView(state: ClaudeHostState, released = false): Se
     !released &&
     reason !== "released" &&
     (receiptNeedsAttention ||
-      (state.paused && state.work.some(active) && (requiresResume || !rechecksAutomatically)));
+      (state.paused &&
+        (state.work.some(active) ||
+          (claudeScheduleNeedsPersonResume(state) && hasUsageLimitContinuation(state))) &&
+        (requiresResume || !rechecksAutomatically)));
   return {
     paused,
     reason: paused ? reason : null,

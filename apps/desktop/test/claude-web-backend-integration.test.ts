@@ -412,6 +412,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     let expectUnknownCleanup: boolean;
     let sessionNotifications: ((event: unknown) => void) | undefined;
     let scopeNotifications: ScopeStamp[];
+    let sendAdmissionGate: ((request: Record<string, unknown>) => Promise<void>) | undefined;
 
     async function rpc(method: string, params: unknown = {}): Promise<any> {
       const result = await backend.handleAsync({
@@ -488,7 +489,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         dataDir: join(directory, "host"),
         staticDir: directory,
         desktopOrigin: "app://bundle",
-        runtimeRequest: (params) => rpc("web.request", params),
+        runtimeRequest: async (params) => {
+          const request = params as Record<string, unknown>;
+          if (request.operation === "send") await sendAdmissionGate?.(request);
+          return rpc("web.request", params);
+        },
         sessionProviderRequest: (params) => rpc("web.request", params),
         claudeManagedRequest: (params) => rpc("claude.managed", params),
         managedRequest: (params) => rpc("codex.managed", params),
@@ -661,6 +666,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       });
     }
     beforeEach(async () => {
+      sendAdmissionGate = undefined;
       expectUnknownCleanup = false;
       sessionNotifications = undefined;
       const commandRun = Commands.prototype.run;
@@ -774,6 +780,87 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         if (directory) rmSync(directory, { recursive: true, force: true });
       }
     });
+
+    it.each(["model observation", "runner retirement", "other send", "other settings"] as const)(
+      "rechecks Claude sends after host admission when %s advances live",
+      async (change) => {
+        let worker: ClaudeManagedRunnerProcess | undefined;
+        const run = ClaudeManagedRunnerProcess.prototype.send;
+        vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementation(function (
+          this: ClaudeManagedRunnerProcess,
+          ...args
+        ) {
+          worker = this;
+          return run.apply(this, args);
+        });
+        const sessionId = await create();
+        await awaitTurnResult(sessionId, async () => {
+          expect((await send(sessionId, "Warm runner")).status).toBe(200);
+        });
+        const admitted = Promise.withResolvers<Record<string, unknown>>();
+        const release = Promise.withResolvers<void>();
+        sendAdmissionGate = async (request) => {
+          admitted.resolve(request);
+          await release.promise;
+        };
+        const requestId = randomUUID();
+        const sending = send(sessionId, "Send after the host snapshot", { requestId });
+        try {
+          const request = await admitted.promise;
+          const states = new ClaudeHostStateStore(data, String(request.runtimeBootId));
+          const before = (await live(sessionId)).revision;
+          if (change === "other send") {
+            await awaitTurnResult(sessionId, async () => {
+              expect(
+                await rpc("claude.managed", {
+                  ...request,
+                  sendAdmission: undefined,
+                  deviceId: "other-device",
+                  expectedRevision: (await live(sessionId)).revision,
+                  requestId: randomUUID(),
+                  text: "Already sent from another device",
+                }),
+              ).toMatchObject({ accepted: true });
+            });
+          } else if (change === "other settings") {
+            states.update(sessionId, (state) => {
+              state.settings.effort = "high";
+            });
+          } else {
+            if (change === "runner retirement") {
+              expect(worker?.hasWorker).toBe(true);
+              expect(await worker?.retireIfInactive()).toBe(true);
+            }
+            states.update(sessionId, (state) => {
+              state.nativeHandoverModel = {
+                generation: 1,
+                evidence: { turnId: "observed", model: "fixture-model" },
+              };
+            });
+          }
+          const after = await live(sessionId);
+          expect(after.revision).not.toBe(before);
+          expect(after.status).toBe("idle");
+        } finally {
+          sendAdmissionGate = undefined;
+          release.resolve();
+        }
+        const result = await sending;
+        if (change === "other send" || change === "other settings") {
+          expect(result).toMatchObject({
+            status: 409,
+            body: { error: "stale_state", controlOutcome: "not-dispatched" },
+          });
+          expect(frames().some((row) => row.type === "user" && row.uuid === requestId)).toBe(false);
+        } else {
+          expect(result).toMatchObject({ status: 200, body: { accepted: true } });
+          await idle(sessionId);
+          expect(
+            frames().filter((row) => row.type === "user" && row.uuid === requestId),
+          ).toHaveLength(1);
+        }
+      },
+    );
 
     it("reads a child transcript through its authorized parent without listing auxiliary conversations", async () => {
       const sessionId = await create();
@@ -4123,7 +4210,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it.each(["user", "worker-stop", "system", "usage-limit", "expired-usage-limit"] as const)(
+    it.each([
+      "user",
+      "empty-user-pause",
+      "worker-stop",
+      "system",
+      "usage-limit",
+      "expired-usage-limit",
+    ] as const)(
       "admits queued Worker tasks according to the %s pause while allowing the person's queue edit",
       async (pause) => {
         const lead = await create();
@@ -4170,14 +4264,15 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         await (await call("notifications/initialized")).text();
 
         const userPaused = pause === "user";
+        const clearsEmptyPause = pause === "empty-user-pause";
         const workerStopped = pause === "worker-stop";
         const expired = pause === "expired-usage-limit";
-        if (userPaused || workerStopped) writeFileSync(modeFile, "hold");
+        if (userPaused || clearsEmptyPause || workerStopped) writeFileSync(modeFile, "hold");
         const dispatchFirst = async () => {
           const first = await send(worker, "The first Worker turn");
           expect(first.status, JSON.stringify(first.body)).toBe(200);
         };
-        if (userPaused || workerStopped) await dispatchFirst();
+        if (userPaused || clearsEmptyPause || workerStopped) await dispatchFirst();
         else await awaitTurnResult(worker, dispatchFirst);
         const state = await live(worker);
         expect(state.sourceSessionId).toEqual(expect.any(String));
@@ -4196,6 +4291,33 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect(response.ok).toBe(true);
           return JSON.parse((await response.json()).result.content[0].text);
         };
+        if (clearsEmptyPause) {
+          expect((await action(worker, "queue-add", { text: "Cancel this item" })).status).toBe(
+            200,
+          );
+          expect((await action(worker, "queue-pause")).status).toBe(200);
+          const queue = (await http(`/managed/queue?sessionId=${worker}`)).body;
+          expect(queue).toMatchObject({ paused: true, data: [{ id: expect.any(String) }] });
+          expect(await workerSend("Blocked while paused", 11)).toMatchObject({
+            accepted: false,
+            reason: "worker-queue-paused",
+            controlOutcome: "not-dispatched",
+          });
+          expect(
+            await action(worker, "queue-delete", { queuedSubmissionId: queue.data[0].id }),
+          ).toMatchObject({ status: 200 });
+          expect((await http(`/managed/queue?sessionId=${worker}`)).body).toMatchObject({
+            paused: false,
+            data: [],
+          });
+          expect(await workerSend("Queue first task after deletion", 12)).toMatchObject({
+            accepted: true,
+            operation: "queue-add",
+            controlOutcome: "accepted",
+          });
+          expect(taskInputs()).toEqual(["The first Worker turn"]);
+          return;
+        }
         if (userPaused) {
           const queuedBeforeStop = await action(worker, "queue-add", {
             text: "Keep the old queue",

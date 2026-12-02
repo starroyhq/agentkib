@@ -997,7 +997,7 @@ describe.each(["codex", "claude-code"] as const)(
     const occupied = (id: string) => baseOccupied(id, agent);
     const fixture = (initial = idle("original")) => baseFixture(initial, agent);
     const ownerReason = agent === "codex" ? "codex-owner-busy" : "claude-owner-busy";
-    it("shows the pending first message while the host starts and clears it only after acceptance", async () => {
+    it("shows the first message while the host starts and detaches the managed Claude draft", async () => {
       const host = fixture();
       const { result } = await open(host);
       await act(async () => result.current.setMessage("First continued message"));
@@ -1016,7 +1016,8 @@ describe.each(["codex", "claude-code"] as const)(
         sessionId: "original",
         text: "First continued message",
       });
-      expect(result.current.message).toBe("First continued message");
+      const detaches = host.liveById.get("original")?.executionMode === "claude-managed";
+      expect(result.current.message).toBe(detaches ? "" : "First continued message");
       expect(result.current.canSend).toBe(false);
       expect(readPending(host.scope)).toEqual([
         expect.objectContaining({ sessionId: "original", kind: "send" }),

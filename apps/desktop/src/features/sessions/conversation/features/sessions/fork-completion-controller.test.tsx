@@ -167,6 +167,33 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it("writes a detached model choice to the original authorized session revision", async () => {
+  const host = baseFixture(baseIdle("original"), "codex");
+  const { result } = await open(host);
+  const writeOriginal = result.current.writeModelSettings;
+  host.request.mockImplementationOnce(async (_path, body) => ({
+    accepted: true,
+    sessionId: "original",
+    runtimeBootId: "runtime",
+    requestId: (body as SessionActionBody).requestId,
+  }));
+  await act(async () => result.current.leaveSession());
+  await act(async () => {
+    await expect(
+      writeOriginal({ model: "sonnet" }, { detached: true, revision: 4 }),
+    ).resolves.toMatchObject({ accepted: true, sessionId: "original" });
+  });
+  expect(host.request).toHaveBeenCalledExactlyOnceWith(
+    "managed/action",
+    expect.objectContaining({
+      sessionId: "original",
+      model: "sonnet",
+      expectedRevision: 4,
+    }),
+  );
+  expect(result.current.settingsNotice).toBeUndefined();
+});
+
 describe("catalog refresh source authority", () => {
   it("does not retain the old workspace row when a global session moves during a partial refresh", async () => {
     const host = baseFixture(baseIdle("original"), "codex");

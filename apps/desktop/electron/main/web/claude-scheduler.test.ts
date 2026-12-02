@@ -3,7 +3,8 @@ import { createServer, Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { schedulesMayBeReady } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CONTRACT, schedulesMayBeReady } from "@agentkib/runtime-protocol";
+import { RuntimeRequestError } from "../runtime-host";
 import {
   ClaudeHostScheduler,
   type ClaudeScheduledSession,
@@ -1050,6 +1051,48 @@ describe("shared Claude host scheduler", () => {
     finishLookup({ status: "unknown" });
     await tick;
   });
+
+  it.each(["prepare", "dispatch"] as const)(
+    "sends the person's next serial item after Worker removal during %s",
+    async (stage) => {
+      useScheduleClock();
+      const f = fixture("devin");
+      const invoke = f.invoke.getMockImplementation()!;
+      const personal = { ...f.session.next!, itemId: "personal", requestId: "personal-request" };
+      f.invoke.mockImplementation(async (input) => {
+        const { operation, itemId } = input as { operation: string; itemId?: string };
+        if (operation !== `schedule-${stage}` || itemId !== "work") return invoke(input);
+        f.session.next = personal;
+        if (stage === "prepare")
+          throw new RuntimeRequestError({
+            code: REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
+            message: "AgentKib command failed",
+            data: { detail: "stale-schedule-item" },
+          });
+        return { accepted: false, controlOutcome: "not-dispatched", reason: "worker-removed" };
+      });
+
+      await f.scheduler.tick();
+      await f.scheduler.tick();
+
+      expect(f.operations()).toEqual([
+        "schedule-list",
+        "schedule-prepare",
+        ...(stage === "dispatch" ? ["schedule-dispatch"] : []),
+        "schedule-list",
+        "schedule-prepare",
+        "schedule-dispatch",
+      ]);
+      const sent = f.invoke.mock.calls
+        .map(([input]) => input as { operation: string; requestId?: string; deviceId?: string })
+        .filter(({ operation }) => operation === "schedule-dispatch")
+        .map(({ requestId, deviceId }) => ({ requestId, deviceId }));
+      expect(sent).toEqual([
+        ...(stage === "dispatch" ? [{ requestId: "request", deviceId: "phone" }] : []),
+        { requestId: "personal-request", deviceId: "phone" },
+      ]);
+    },
+  );
 
   it("retains the existing unknown dispatch pause for the other schedulers", async () => {
     const f = fixture("codex");

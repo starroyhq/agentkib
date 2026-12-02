@@ -117,6 +117,9 @@ jobs:
       - name: Test ordinary desktop shard
         shell: bash
         run: |
+          if [[ "${{ matrix.shard }}" == "1" ]]; then
+            pnpm() { node .github/scripts/desktop-shard-handles.cjs "$@"; }
+          fi
           check_startup_fixtures() {
             local shard_status=$?
             local fixture='/agentkib-claude-startup-[^/[:space:]]+/bin/claude([[:space:]]|$)'
@@ -196,7 +199,10 @@ jobs:
         uses: ./.github/actions/setup-quality
 
       - name: Test Web
-        run: pnpm test:web
+        shell: bash
+        run: |
+          pnpm() { node .github/scripts/desktop-shard-handles.cjs "$@"; }
+          pnpm test:web
 
   quality:
     # Preserve the existing required check; skipped or cancelled work must fail it.

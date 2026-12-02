@@ -102,6 +102,7 @@ export function SessionRowMenu({
   sidebar,
   onChanged,
   onDeleted,
+  onRemovedFromList,
   onConnectTerminal,
   onOpenIntegrations,
   onOpenWorkspaces,
@@ -115,6 +116,7 @@ export function SessionRowMenu({
   sidebar?: SessionManagementRowMenuProps["sidebar"];
   onChanged?: () => void;
   onDeleted?: () => void;
+  onRemovedFromList?: () => void;
   onConnectTerminal?: () => void;
   onOpenIntegrations?: () => void;
   onOpenWorkspaces?: () => void;
@@ -228,6 +230,7 @@ export function SessionRowMenu({
         onArchiveError={(description) => dialogs.notify({ description })}
         onChanged={onChanged}
         onDeleted={onDeleted}
+        onRemovedFromList={onRemovedFromList}
       />
       {assigningWorkers && (
         <SessionWorkerAssignmentDialog

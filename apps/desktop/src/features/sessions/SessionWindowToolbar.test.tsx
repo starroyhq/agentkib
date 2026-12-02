@@ -11,6 +11,7 @@ import { useSessionViewStore } from "./session-view-store";
 vi.mock("@/core/conversation-bridge", () => ({
   hasDesktopConversation: () => true,
 }));
+vi.mock("@/features/home/home-query", () => ({ useHomeInstallations: () => ({ data: [] }) }));
 vi.mock("./SessionHubContext", () => ({
   useSessionHub: vi.fn(),
 }));
@@ -42,6 +43,9 @@ describe("SessionWindowToolbar", () => {
     useSessionViewStore.getState().setCreatingConversation(false);
     vi.mocked(useSessionHub).mockReturnValue({
       localEnabled: true,
+      enabled: true,
+      runtimeReady: true,
+      workspaces: [workspace],
       selected: undefined,
       selectedWorkspace: undefined,
       historyRevision: 0,
@@ -54,23 +58,31 @@ describe("SessionWindowToolbar", () => {
     vi.restoreAllMocks();
   });
 
-  it("hides the redundant new-conversation button while already on the New Session page", () => {
-    const view = render(<SessionWindowToolbar />);
-    expect(
-      screen.getByRole("button", { name: tr("sessions.newConversation") }),
-    ).toBeInTheDocument();
+  it("offers the toolbar button only when reading and the sidebar is out of view", () => {
+    const label = tr("sessions.newConversation");
+    const view = render(<SessionWindowToolbar sidebarVisible={false} />);
+    expect(screen.getByText(label)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
 
-    useSessionViewStore.getState().setCreatingConversation(true);
-    view.rerender(<SessionWindowToolbar />);
-    expect(screen.getByText(tr("sessions.newConversation"))).toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: tr("sessions.newConversation") }),
-    ).not.toBeInTheDocument();
+    const hub = vi.mocked(useSessionHub)();
+    vi.mocked(useSessionHub).mockReturnValue({ ...hub, selected: session });
+    view.rerender(<SessionWindowToolbar sidebarVisible={false} />);
+    expect(screen.getByRole("button", { name: label })).toBeEnabled();
+
+    view.rerender(<SessionWindowToolbar sidebarVisible />);
+    expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
+
+    vi.mocked(useSessionHub).mockReturnValue({ ...hub, selected: session, localEnabled: false });
+    view.rerender(<SessionWindowToolbar sidebarVisible={false} />);
+    expect(screen.getByRole("button", { name: label })).toBeDisabled();
   });
 
   it("places the connection status slot directly beside the session title", () => {
     vi.mocked(useSessionHub).mockReturnValue({
       localEnabled: true,
+      enabled: true,
+      runtimeReady: true,
+      workspaces: [workspace],
       selected: session,
       selectedWorkspace: workspace,
       historyRevision: 0,

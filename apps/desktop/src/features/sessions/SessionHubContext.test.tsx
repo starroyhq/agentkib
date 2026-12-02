@@ -80,7 +80,7 @@ function Directory({ filtered = false }: { filtered?: boolean } = {}) {
       {hub.catalogError && <p role="alert">{hub.catalogError}</p>}
       {hub.hiddenSessionNotice && <p>Hidden record notice</p>}
       <button onClick={() => void hub.refresh()}>Refresh</button>
-      <output>{hub.selected?.id ?? "none"}</output>
+      <output data-workspace={hub.selectedWorkspace?.id}>{hub.selected?.id ?? "none"}</output>
       {(filtered ? hub.filtered : hub.sessions).map((session) => (
         <button
           key={session.id}
@@ -495,6 +495,25 @@ describe("desktop authoritative session directory", () => {
       </SessionHubProvider>,
     );
     expect(screen.getByRole("button", { name: "rootless" })).toBeTruthy();
+  });
+
+  it("keeps an open collection session when its directory filter is switched off", () => {
+    const record = { ...session("rootless"), workspace_id: SESSION_COLLECTIONS.unclassified };
+    mocks.indexed = [record];
+    mocks.controlled = [];
+    mocks.search = { sessionId: record.id };
+    useSessionViewStore.getState().setCollections(true);
+    render(
+      <SessionHubProvider>
+        <Directory filtered />
+      </SessionHubProvider>,
+    );
+    expect(screen.getByRole("button", { name: record.id })).toBeTruthy();
+    act(() => useSessionViewStore.getState().setCollections(false));
+    expect(screen.queryByRole("button", { name: record.id })).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe(record.id);
+    expect(screen.getByRole("status").getAttribute("data-workspace")).toBe(record.workspace_id);
+    expect(mocks.navigate).not.toHaveBeenCalled();
   });
 
   it("prefers the controlled catalog on a duplicate collection identity", () => {

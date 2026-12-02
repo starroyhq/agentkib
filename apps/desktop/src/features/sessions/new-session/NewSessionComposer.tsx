@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { Popover } from "@base-ui/react/popover";
 import {
   Check,
@@ -25,7 +25,6 @@ import {
   ComposerGoalFields,
   ComposerPrimaryAction,
   SessionComposerToolbar,
-  DEFAULT_NEW_SESSION_AGENT,
   fillCopy,
   NEW_SESSION_AGENTS,
   NewSessionAddDraftChips,
@@ -75,6 +74,7 @@ import { Dialog } from "../conversation/components/dialog";
 import { readDesktopClipboardFiles } from "../conversation/session-platform";
 import { sessionMessageFits, sessionMessageLimit } from "@agentkib/runtime-protocol";
 import { desktopNewSessionDraft } from "./desktop-new-session-draft";
+import { defaultDesktopNewSessionAgent } from "./desktop-new-session-entry";
 import { failureOf, useNewSession } from "./use-new-session";
 
 const MAX_FILES = 10;
@@ -88,8 +88,7 @@ export interface NewSessionComposerProps {
   notInstalled?: ReadonlySet<string>;
   /** The workspace and Agent to start from; otherwise the ones the last new session used. */
   initial?: Partial<NewSessionTarget>;
-  /** Where menus open: below the composer at the top of the home, above it on the sessions page. */
-  placement: "home" | "page";
+  editorRef?: Ref<HTMLTextAreaElement>;
   /** Opens the new session, or reports why the wait ended. */
   onCreated: (sessionId: string) => Promise<NewSessionOpenResult | void> | void;
   /** Adds a workspace without leaving this page; resolves to its id, or nothing when cancelled. */
@@ -103,31 +102,32 @@ export interface NewSessionComposerProps {
  * so a message that cannot go out stays there as the draft.
  */
 export function NewSessionComposer(props: NewSessionComposerProps) {
-  const { workspaces, notInstalled, placement, onCreated, onAddWorkspace, onOpenSettings } = props;
+  const { workspaces, notInstalled, onCreated, onAddWorkspace, onOpenSettings } = props;
   const { locale, localizeMessage, tr } = useI18n();
   const copy = newSessionCopy(locale);
   const store = desktopNewSessionDraft;
   const { snapshot, setText, setFiles } = useNewSessionComposerDraft(store);
-  const [target] = useState(() => ({
-    ...readNewSessionTarget(),
-    ...snapshot.draft.target,
-    ...props.initial,
-  }));
-  const [selectedAgent, setSelectedAgent] = useState<ManagedAgent>();
-  const preferredAgent = target.agent ?? DEFAULT_NEW_SESSION_AGENT;
-  const installedAlternative = notInstalled?.has(preferredAgent)
-    ? NEW_SESSION_AGENTS.find((item) => !notInstalled.has(item))
-    : undefined;
-  const agent = selectedAgent ?? installedAlternative ?? preferredAgent;
+  const [savedTarget] = useState(readNewSessionTarget);
+  const [initial] = useState(props.initial);
+  const target = snapshot.draft.target;
+  const agent = defaultDesktopNewSessionAgent(
+    [target?.agent, initial?.agent, savedTarget?.agent],
+    notInstalled,
+  );
   const agentNotInstalled = notInstalled?.has(agent) === true;
   const missingAgentReason = NEW_SESSION_AGENTS.every((item) => notInstalled?.has(item))
     ? copy.noInstalledAgent
     : `${AGENT_LABELS[agent]} · ${copy.notInstalled}`;
-  const [workspaceId, setWorkspaceId] = useState(target.workspaceId ?? "");
   const workspace =
-    workspaces.find((item) => item.id === workspaceId) ??
-    recentContinuationWorkspaces(workspaces as WorkspaceSummary[], 1)[0];
-  const { text, files } = snapshot.draft;
+    [target?.workspaceId, initial?.workspaceId, savedTarget?.workspaceId]
+      .map((candidate) => workspaces.find((item) => item.id === candidate))
+      .find(Boolean) ?? recentContinuationWorkspaces(workspaces as WorkspaceSummary[], 1)[0];
+  const { text, files, additions } = snapshot.draft;
+  useLayoutEffect(() => {
+    if (target || !workspace || (!text && !files.length && !additions)) return;
+    const defaultTarget = { agent, workspaceId: workspace.id };
+    store.update(({ target }) => (target ? {} : { target: defaultTarget }));
+  }, [store, target, workspace, agent, text, files.length, additions]);
   const [terminalNote, setTerminalNote] = useState<{ detail: string; text: string }>();
   const [startupPlanning, setStartupPlanning] = useState(false);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
@@ -139,9 +139,11 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     snapshot: typeof snapshot;
     draft: NewSessionDraft;
     promptAtCreate: boolean;
+    target: NewSessionTarget;
   };
   // The composer stays busy until the new session opens.
   const handOff = async (sessionId: string, submission: Submission, active: boolean) => {
+    rememberNewSessionTarget(submission.target);
     const reclaimDraft = submission.promptAtCreate
       ? undefined
       : offerNewSessionDraft(sessionId, submission.draft);
@@ -208,7 +210,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
   const fileInput = useRef<HTMLInputElement>(null);
   const [fileLimit, setFileLimit] = useState(false);
   const localAttachments = useLocalComposerAttachments(files);
-  const side = placement === "home" ? "bottom" : "top";
+  const side = "bottom";
 
   const selectWorkspace = (id: string) => {
     if (id !== workspace?.id) {
@@ -219,7 +221,6 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
       }
     }
     if (id !== workspace?.id) store.selectTarget({ agent, workspaceId: id });
-    setWorkspaceId(id);
   };
 
   const [addError, setAddError] = useState("");
@@ -328,11 +329,11 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
       options,
       provider?.create,
     );
-    rememberNewSessionTarget({ workspaceId: workspace.id, agent });
     const submission: Submission = {
       store,
       snapshot,
       promptAtCreate,
+      target: { workspaceId: workspace.id, agent },
       draft: {
         text,
         files,
@@ -455,8 +456,8 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
         <WorkspacePicker
           workspaces={workspaces}
           selected={workspace?.id}
-          disabled={locked}
           side={side}
+          disabled={locked}
           onSelect={selectWorkspace}
           onAdd={() => void addWorkspace()}
         />
@@ -472,15 +473,14 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
             )}
             <ChevronDown className="size-3.5 shrink-0" aria-hidden />
           </DropdownMenuTrigger>
-          <DropdownMenuContent side={side} className="w-60">
+          <DropdownMenuContent className="w-60">
             {NEW_SESSION_AGENTS.map((item) => (
               <DropdownMenuItem
                 key={item}
                 disabled={notInstalled?.has(item) || !!session.disabledSessionProviders?.[item]}
                 onClick={() => {
-                  setSelectedAgent(item);
                   if (item === agent) return;
-                  if (workspace) store.selectTarget({ agent: item, workspaceId: workspace.id });
+                  store.selectTarget({ agent: item, workspaceId: workspace?.id ?? "" });
                   sessionModel.reset();
                   permission.reset();
                   setStartupPlanning(false);
@@ -505,7 +505,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
               <span className="truncate text-foreground">{preset?.name ?? ""}</span>
               <ChevronDown className="size-3.5 shrink-0" aria-hidden />
             </DropdownMenuTrigger>
-            <DropdownMenuContent side={side} className="w-64">
+            <DropdownMenuContent className="w-64">
               {presets.map((item) => (
                 <DropdownMenuItem
                   key={item.id}
@@ -536,6 +536,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
       <SessionComposerInput
         editor={{
           "aria-label": copy.message,
+          ref: props.editorRef,
           value: text,
           placeholder: planning ? sessionCopy[locale].planPlaceholder : copy.placeholder,
           disabled: locked || session.providerDisabled,
@@ -876,7 +877,7 @@ function WorkspacePicker({
         <ChevronDown className="size-3.5 shrink-0" aria-hidden />
       </Popover.Trigger>
       <Popover.Portal>
-        <Popover.Positioner side={side} align="start" sideOffset={6} className="z-50">
+        <Popover.Positioner align="start" sideOffset={6} className="z-50">
           <Popover.Popup className="grid w-64 gap-1 rounded-lg bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10 outline-none">
             <label className="flex items-center gap-2 rounded-md border border-border px-2">
               <Search className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />

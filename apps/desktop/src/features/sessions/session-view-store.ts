@@ -164,6 +164,7 @@ export const useSessionViewStore = create<{
   sessionOrder: Record<string, string[]>;
   scrollTop: number;
   creatingConversation: boolean;
+  newSessionFocus: number;
   /** The session a new one was started from; the new one defaults to its workspace and Agent. */
   creatingFrom?: { workspaceId: string; agent: string };
   requestedPanel?: RequestedConversationPanel;
@@ -207,6 +208,7 @@ export const useSessionViewStore = create<{
   ...initialDirectoryOrder,
   scrollTop: 0,
   creatingConversation: false,
+  newSessionFocus: 0,
   requestHistoryContinuation: (historyContinuation) => set({ historyContinuation }),
   closeHistoryContinuation: (request) =>
     set((state) =>

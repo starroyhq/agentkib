@@ -39,22 +39,39 @@ function useHub(active: boolean) {
   const runtime = useAppStore((state) => state.runtime);
   const localEnabled = runtime?.session_index_enabled === true;
   const collections = useSessionViewStore((state) => state.collections);
+  const navigate = useNavigate();
+  const { sessionId } = useSearch({ strict: false }) as { sessionId?: string };
+  const [selectionSource, setSelectionSource] = useState<{
+    id: string;
+    workspaceId: string;
+    agent: string;
+    archived: boolean;
+  }>();
+  // Keep observing the open collection after its directory switch is turned off.
+  const selectedWorkspaceId =
+    selectionSource?.id === sessionId ? selectionSource?.workspaceId : undefined;
+  const retainedCollection =
+    !collections && selectedWorkspaceId && sessionCollection(selectedWorkspaceId)
+      ? selectedWorkspaceId
+      : undefined;
   const localWorkspaces = useMemo(
     (): WorkspaceSummary[] => [
       ...(workspaceQuery.data ?? []),
-      ...(active && localEnabled && collections
-        ? Object.entries(SESSION_COLLECTIONS).map(([kind, id]) => ({
-            id,
-            name: tr(kind === "projectless" ? "sessions.projectless" : "sessions.unclassified"),
-            path: "",
-            status: "healthy" as const,
-            asset_count: 0,
-            warning_count: 0,
-            sources: [],
-          }))
+      ...(active && localEnabled
+        ? Object.entries(SESSION_COLLECTIONS)
+            .filter(([, id]) => collections || id === retainedCollection)
+            .map(([kind, id]) => ({
+              id,
+              name: tr(kind === "projectless" ? "sessions.projectless" : "sessions.unclassified"),
+              path: "",
+              status: "healthy" as const,
+              asset_count: 0,
+              warning_count: 0,
+              sources: [],
+            }))
         : []),
     ],
-    [workspaceQuery.data, active, localEnabled, collections, tr],
+    [workspaceQuery.data, active, localEnabled, collections, retainedCollection, tr],
   );
   const remote = useRemoteCatalogEntries();
   const enabled = active && (localEnabled || remote.hosts.length > 0);
@@ -190,28 +207,21 @@ function useHub(active: boolean) {
       ),
     [sessions, workspaces, agent, filter, host, execution],
   );
-  const navigate = useNavigate();
-  const { sessionId } = useSearch({ strict: false }) as { sessionId?: string };
   const canonicalId =
     allSessions.find(
       (session) => !session.remote && session.indexedSessionIds?.includes(sessionId ?? ""),
     )?.id ?? sessionId;
-  const [selectionSource, setSelectionSource] = useState<{
-    id: string;
-    workspaceId: string;
-    agent: string;
-    archived: boolean;
-  }>();
   const target = allSessions.find((session) => session.id === canonicalId);
   const selectedSource = selectionSource?.id === canonicalId ? selectionSource : undefined;
-  const retainedExecution =
-    !!selectedSource &&
-    target?.origin === "execution" &&
-    (collections || !sessionCollection(target.workspace_id));
+  const retainedByListFilter =
+    !!target &&
+    selectedSource?.workspaceId === target.workspace_id &&
+    selectedSource.agent === target.agent &&
+    isSessionListed(target, { execution: true });
   const archivedOutOfCurrent =
     filter === "current" && target?.archived && selectedSource?.archived === false;
   const selected =
-    enabled && target && (listed(target) || retainedExecution) && !archivedOutOfCurrent
+    enabled && target && (listed(target) || retainedByListFilter) && !archivedOutOfCurrent
       ? target
       : undefined;
   const selectedWorkspace = selected
@@ -278,7 +288,7 @@ function useHub(active: boolean) {
   useEffect(() => {
     if (!sessionId || !enabled) return;
     if (!target) return;
-    if (listed(target) || retainedExecution) {
+    if (listed(target) || retainedByListFilter) {
       setHiddenSessionNotice(false);
       return;
     }
@@ -289,9 +299,9 @@ function useHub(active: boolean) {
       replace: true,
       search: (current) => ({ ...current, sessionId: undefined }),
     });
-  }, [sessionId, target, enabled, navigate, listed, retainedExecution]);
+  }, [sessionId, target, enabled, navigate, listed, retainedByListFilter]);
   useEffect(() => {
-    if (target && !listed(target) && !retainedExecution) return;
+    if (target && !listed(target) && !retainedByListFilter) return;
     // A partial snapshot can prove absence only in sources that completed.
     // Remember the selected source, not its display/control data, so failure of
     // an unrelated provider does not block a confirmed deletion forever.
@@ -334,7 +344,7 @@ function useHub(active: boolean) {
   }, [
     sessionId,
     target,
-    retainedExecution,
+    retainedByListFilter,
     catalog.ready,
     controlledCatalog.ready,
     controlledCatalog.complete,

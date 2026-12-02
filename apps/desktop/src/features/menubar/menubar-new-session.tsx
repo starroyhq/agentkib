@@ -32,6 +32,7 @@ import { useI18n } from "@/core/useI18n";
 import { recentContinuationWorkspaces } from "@/features/home/home-continuations";
 import { sessionReason } from "@/features/sessions/conversation/session-copy";
 import { desktopNewSessionDraft } from "@/features/sessions/new-session/desktop-new-session-draft";
+import { defaultDesktopNewSessionAgent } from "@/features/sessions/new-session/desktop-new-session-entry";
 import { failureOf, useNewSession } from "@/features/sessions/new-session/use-new-session";
 
 /** Workspaces the target menu lists, most recently active first. */
@@ -56,14 +57,15 @@ export function MenuBarNewSession({
   const { locale, tr } = useI18n();
   const copy = newSessionCopy(locale);
   const store = desktopNewSessionDraft;
-  const { snapshot, setText } = useNewSessionComposerDraft(store);
-  const target = snapshot.draft.target ?? readNewSessionTarget();
+  const { snapshot } = useNewSessionComposerDraft(store);
+  const saved = readNewSessionTarget();
+  const target = snapshot.draft.target;
   const { text, files, additions } = snapshot.draft;
   const needsComposer = files.length > 0 || !!additions?.items.length || !!additions?.goal;
-  const agent: ManagedAgent =
-    target.agent && !notInstalled.has(target.agent) ? target.agent : "codex";
+  const agent = defaultDesktopNewSessionAgent([target?.agent, saved.agent], notInstalled);
   const workspace =
-    workspaces.find((item) => item.id === target.workspaceId) ??
+    workspaces.find((item) => item.id === target?.workspaceId) ??
+    workspaces.find((item) => item.id === saved.workspaceId) ??
     recentContinuationWorkspaces(workspaces, 1)[0];
   // The Agent's options are read once the person starts here: the first Codex read starts an
   // app-server, which merely opening the menu bar should not do.
@@ -125,10 +127,10 @@ export function MenuBarNewSession({
     )
       return;
     const draft = promptAtCreate ? undefined : value;
-    rememberNewSessionTarget({ workspaceId: workspace.id, agent });
     await session.create(
       promptAtCreate ? { ...fields, prompt: value } : fields,
       (sessionId, active) => {
+        rememberNewSessionTarget({ workspaceId: workspace.id, agent });
         if (!active && !promptAtCreate) return;
         store.consume(snapshot);
         if (active) onCreated(sessionId, draft);
@@ -169,7 +171,13 @@ export function MenuBarNewSession({
           onFocus={() => setEngaged(true)}
           onChange={(event) => {
             setEngaged(true);
-            setText(event.target.value);
+            const text = event.target.value;
+            store.update(({ target }) => ({
+              text,
+              ...(!target && text && workspace
+                ? { target: { agent, workspaceId: workspace.id } }
+                : {}),
+            }));
           }}
           onCompositionStart={() => {
             composing.current = true;

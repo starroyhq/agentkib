@@ -1,9 +1,11 @@
 import { useI18n } from "@/core/useI18n";
 import { isLiveSessionAgent } from "@agentkib/web-client";
-import { useLayoutEffect, useRef, useState } from "react";
-import { Database } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Bot, CircleAlert, Database, Monitor } from "lucide-react";
 import { DelayedSpinner, EmbeddedSessionLoading } from "@agentkib/session-ui";
 import { Button } from "@agentkib/ui/button";
+import { useNavigate } from "@tanstack/react-router";
+import { getShortcutDefinition, matchesShortcut } from "@/core/keyboard-shortcuts";
 import { api } from "@/core/api";
 import { useAppStore } from "@/stores/app-store";
 import { useSessionHub } from "./SessionHubContext";
@@ -14,7 +16,10 @@ import { hasDesktopConversation } from "@/core/conversation-bridge";
 import { DesktopConversationPane } from "./DesktopConversationPane";
 import { NewSessionPane } from "./new-session/NewSessionPane";
 import { SessionNotice as Notice } from "./SessionNotice";
-import { SessionOverview } from "./SessionOverview";
+import {
+  startDesktopNewSession,
+  useDesktopNewSessionEntry,
+} from "./new-session/desktop-new-session-entry";
 import { SessionHistoryContent } from "./SessionHistoryContent";
 import { SessionHistoryContinuationDialog } from "./SessionHistoryContinuationDialog";
 import { useSessionHistoryScroll } from "./useSessionHistoryScroll";
@@ -22,17 +27,43 @@ import { useSessionHistoryScroll } from "./useSessionHistoryScroll";
 export function SessionHubPage() {
   const { localizeMessage, tr } = useI18n();
   const hub = useSessionHub();
+  const navigate = useNavigate();
+  const entry = useDesktopNewSessionEntry(hub);
+  const creating = useSessionViewStore((state) => state.creatingConversation);
+  const selected = hub.selected;
+  const showNewSession = entry.state === "ready" && (!selected || creating);
+  useEffect(() => {
+    const key = getShortcutDefinition("new-session");
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.repeat ||
+        entry.state !== "ready" ||
+        !matchesShortcut(event, key) ||
+        document.querySelector('[aria-modal="true"]')
+      )
+        return;
+      event.preventDefault();
+      startDesktopNewSession({ selected, select: hub.select });
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [entry.state, selected, hub.select]);
   const continuation = useSessionViewStore((state) => state.historyContinuation);
   const continuationDialog = continuation ? (
     <SessionHistoryContinuationDialog request={continuation} />
   ) : null;
-  const creating = useSessionViewStore((state) => state.creatingConversation);
   const interactive =
     hasDesktopConversation() &&
     !hub.selected?.remote &&
-    (creating ||
-      (hub.selected?.availability === "readable" && isLiveSessionAgent(hub.selected.agent)));
-  const history = useSessionHistory(hub.selected, hub.enabled && !interactive, hub.historyRevision);
+    hub.selected?.availability === "readable" &&
+    isLiveSessionAgent(hub.selected.agent);
+  const history = useSessionHistory(
+    hub.selected,
+    hub.enabled && !interactive && !showNewSession,
+    hub.historyRevision,
+  );
   const [enabling, setEnabling] = useState(false);
   const [enableError, setEnableError] = useState("");
   const enableLock = useRef(false);
@@ -75,42 +106,39 @@ export function SessionHubPage() {
 
   if (!hub.runtimeReady || hub.workspacesLoading)
     return <EmbeddedSessionLoading label={tr("sessions.loading")} />;
-  if (!hub.enabled)
+  if (entry.state === "index-disabled" || (!selected && entry.state === "remote-only")) {
+    const remoteOnly = entry.state === "remote-only";
     return (
-      <div className="session-state flex min-w-0 flex-1 flex-col items-center justify-center gap-4 p-8 text-center">
-        <Database size={32} />
-        <h1 className="text-xl font-semibold">{tr("conversations.indexDisabled")}</h1>
-        <p className="max-w-[520px] leading-[1.7] text-muted-foreground">
-          {tr("sessions.enableDescription")}
-        </p>
+      <SessionEntryState
+        icon={remoteOnly ? Monitor : Database}
+        title={tr(remoteOnly ? "sessions.remoteReadOnly" : "conversations.indexDisabled")}
+      >
         {enableError && <Notice error>{enableError}</Notice>}
-        <Button disabled={enabling} aria-busy={enabling} onClick={() => void enable()}>
-          <span className="grid size-3.5 place-items-center" aria-hidden>
-            <DelayedSpinner active={enabling} />
-          </span>
-          {tr("conversations.enable")}
-        </Button>
-      </div>
+        {(!remoteOnly || hasDesktopConversation()) && (
+          <Button disabled={enabling} aria-busy={enabling} onClick={() => void enable()}>
+            <span className="grid size-3.5 place-items-center" aria-hidden>
+              <DelayedSpinner active={enabling} />
+            </span>
+            {tr(remoteOnly ? "sessions.enableLocalIndex" : "conversations.enable")}
+          </Button>
+        )}
+      </SessionEntryState>
     );
-  const selected = hub.selected;
-
-  if (interactive)
-    return (
-      <div className="session-hub-page flex min-w-0 min-h-0 flex-1 flex-col text-sm">
-        {continuationDialog}
-        {creating ? <NewSessionPane /> : <DesktopConversationPane sessionId={selected?.id} />}
-      </div>
-    );
+  }
 
   return (
     <div className="session-hub-page flex min-w-0 min-h-0 flex-1 flex-col text-sm">
       {continuationDialog}
-      <div
-        className="session-hub-body min-h-0 flex-1 overflow-auto overscroll-contain p-6 px-7 pb-8 [overflow-anchor:none] max-[600px]:p-4"
-        ref={historyRef}
-      >
-        {hub.hiddenSessionNotice && <Notice>{tr("sessions.hiddenRecord")}</Notice>}
-        {selected ? (
+      {hub.hiddenSessionNotice && !creating && <Notice>{tr("sessions.hiddenRecord")}</Notice>}
+      {showNewSession ? (
+        <NewSessionPane notInstalled={entry.notInstalled} />
+      ) : interactive ? (
+        <DesktopConversationPane sessionId={selected?.id} />
+      ) : selected ? (
+        <div
+          className="session-hub-body min-h-0 flex-1 overflow-auto overscroll-contain p-6 px-7 pb-8 [overflow-anchor:none] max-[600px]:p-4"
+          ref={historyRef}
+        >
           <SessionHistoryContent
             selected={selected}
             history={history}
@@ -118,10 +146,44 @@ export function SessionHubPage() {
             loadEarlier={loadEarlier}
             viewportRef={historyRef}
           />
-        ) : (
-          <SessionOverview />
-        )}
-      </div>
+        </div>
+      ) : entry.state === "workspaces-unavailable" ? (
+        <SessionEntryState icon={CircleAlert} title={tr("sessions.directoryNotUpdated")}>
+          <Button onClick={hub.retryWorkspaces}>{tr("sessions.retry")}</Button>
+        </SessionEntryState>
+      ) : entry.state === "no-agent" ? (
+        <SessionEntryState icon={Bot} title={tr("sessions.noAvailableAgent")}>
+          {hasDesktopConversation() && (
+            <Button
+              onClick={() =>
+                void navigate({ to: "/settings", search: { settingsSection: "tools" } })
+              }
+            >
+              {tr("nav.settings")}
+            </Button>
+          )}
+        </SessionEntryState>
+      ) : (
+        <EmbeddedSessionLoading label={tr("sessions.loading")} />
+      )}
+    </div>
+  );
+}
+
+function SessionEntryState({
+  icon: Icon,
+  title,
+  children,
+}: {
+  icon: typeof Database;
+  title: string;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="session-state flex min-w-0 flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+      <Icon size={28} aria-hidden />
+      <h1 className="text-lg font-semibold">{title}</h1>
+      {children}
     </div>
   );
 }

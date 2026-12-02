@@ -143,7 +143,6 @@ function renderComposer(
 ) {
   const props: NewSessionComposerProps = {
     workspaces,
-    placement: "home",
     onCreated: vi.fn(),
     onAddWorkspace: vi.fn(),
     onOpenSettings: vi.fn(),
@@ -250,7 +249,6 @@ describe("NewSessionComposer", () => {
   it("uses an installed Agent when detection rules out the default, keeping the draft", () => {
     const props: NewSessionComposerProps = {
       workspaces,
-      placement: "home",
       onCreated: vi.fn(),
       onAddWorkspace: vi.fn(),
       onOpenSettings: vi.fn(),
@@ -499,7 +497,7 @@ describe("NewSessionComposer", () => {
     expect(screen.getByText("Guide.md")).toBeVisible();
 
     cleanup();
-    renderComposer({ placement: "page" });
+    renderComposer();
     expect(message()).toHaveValue("Continue on the sessions page");
     expect(screen.getByRole("button", { name: "Remove screen.png" })).toBeVisible();
     expect(screen.getByText("Guide.md")).toBeVisible();
@@ -507,6 +505,19 @@ describe("NewSessionComposer", () => {
       "title",
       "Improve docs",
     );
+  });
+
+  it("keeps the draft target when the next entry point offers a different default", async () => {
+    renderComposer({ initial: { agent: "claude-code", workspaceId: "north" } });
+    await write("Continue in the original workspace");
+    cleanup();
+    renderComposer({ initial: { agent: "codex", workspaceId: "south" } });
+    expect(message()).toHaveValue("Continue in the original workspace");
+    expect(screen.getByRole("button", { name: "Agent: Claude Code" })).toBeVisible();
+    expect(desktopNewSessionDraft.read().draft.target).toEqual({
+      agent: "claude-code",
+      workspaceId: "north",
+    });
   });
 
   it("shares a live draft with a later window and preserves edits when an older submission completes", async () => {
@@ -1103,7 +1114,6 @@ describe("NewSessionComposer", () => {
             <NewSessionComposer
               initial={{ agent: "claude-code" }}
               workspaces={workspaces}
-              placement="home"
               onCreated={onCreated}
               onAddWorkspace={vi.fn()}
               onOpenSettings={vi.fn()}

@@ -22,7 +22,10 @@ type Snapshot = {
 };
 type Message = { type: "read" } | { type: "change"; snapshot: Snapshot };
 
-export function createNewSessionDraftStore(channel?: BroadcastChannel) {
+export function createNewSessionDraftStore(
+  channel?: BroadcastChannel,
+  { releaseTargetOnSuccess = false } = {},
+) {
   let current: Snapshot = { draft: { text: "", files: [] }, stamps: {} };
   const listeners = new Set<() => void>();
   const author = channel ? crypto.randomUUID() : "";
@@ -94,16 +97,22 @@ export function createNewSessionDraftStore(channel?: BroadcastChannel) {
     },
     consume(submitted: Snapshot, payload?: NewSessionDraft) {
       if (current.stamps.target !== submitted.stamps.target) return;
-      update(() => ({
-        ...(current.stamps.text === submitted.stamps.text ? { text: "" } : {}),
-        ...(current.stamps.files === submitted.stamps.files && current.draft.files.length
-          ? { files: [] }
-          : {}),
-        ...(current.stamps.additions === submitted.stamps.additions &&
-        (payload?.goal || payload?.resources?.length)
-          ? { additions: undefined }
-          : {}),
-      }));
+      update((draft) => {
+        const patch: Partial<NewSessionComposerDraft> = {};
+        if (current.stamps.text === submitted.stamps.text) patch.text = "";
+        if (current.stamps.files === submitted.stamps.files && draft.files.length) patch.files = [];
+        if (
+          current.stamps.additions === submitted.stamps.additions &&
+          (payload?.goal || payload?.resources?.length)
+        )
+          patch.additions = undefined;
+        if (releaseTargetOnSuccess) {
+          const remaining = { ...draft, ...patch };
+          if (!remaining.text && !remaining.files.length && !remaining.additions)
+            patch.target = undefined;
+        }
+        return patch;
+      });
     },
   };
 }

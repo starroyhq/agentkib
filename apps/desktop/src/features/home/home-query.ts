@@ -115,12 +115,13 @@ export function useHomeDoctorSummaries(workspaceIds: string[]) {
   );
 }
 
-export function useHomeInstallations() {
+export function useHomeInstallations(enabled = true) {
   const queryClient = useOptionalQueryClient();
   return useQuery(
     {
       ...queryDefaults,
       queryKey: homeKeys.installations(),
+      enabled,
       queryFn: () => api.agentInstallations(),
     },
     queryClient,

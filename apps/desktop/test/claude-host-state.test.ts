@@ -208,9 +208,9 @@ describe("Claude empty queue pause", () => {
     expect(reopened.next(sessionId)).toBeNull();
   });
 
-  it.each([false, true])(
-    "restores the remaining quota or receipt guard (receipt: %s)",
-    async (receipt) => {
+  it.each([null, "off", "restarted"] as const)(
+    "keeps the pause over an empty queue with a quota continuation (%s)",
+    async (manual) => {
       const { store, sessionId } = await fixture();
       const resetsAt = Date.now() + 60_000;
       store.update(sessionId, (state) => {
@@ -221,8 +221,8 @@ describe("Claude empty queue pause", () => {
           scope: null,
           message: null,
           resetsAt,
-          continueAt: resetsAt,
-          manual: null,
+          continueAt: manual === null ? resetsAt : null,
+          manual,
           autoContinues: 0,
           deviceId: "device-a",
           bootId: store.bootId,
@@ -231,13 +231,15 @@ describe("Claude empty queue pause", () => {
       store.pause(sessionId, "user-paused");
       store.update(sessionId, (state) => {
         state.work[0]!.status = "cancelled";
-        if (receipt) state.queueResumeRequired = true;
       });
-      expect(store.read(sessionId)).toMatchObject({
+      const state = store.read(sessionId);
+      expect(state).toMatchObject({
         paused: true,
-        reason: receipt ? "scheduled-input-unconfirmed" : "usage-limit",
-        usageLimit: { continueAt: resetsAt },
+        reason: "user-paused",
+        usageLimit: { continueAt: manual === null ? resetsAt : null, manual },
       });
+      expect(claudeScheduleView(state)).toMatchObject({ paused: true, reason: "user-paused" });
+      expect(store.continueAfterLimit(sessionId, "continue", resetsAt + 1)).toBe("never");
       expect(store.next(sessionId)).toBeNull();
     },
   );

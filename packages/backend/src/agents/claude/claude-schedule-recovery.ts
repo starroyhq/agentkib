@@ -84,9 +84,16 @@ function claudeScheduleNeedsPersonResume(state: ClaudeHostState): boolean {
   );
 }
 
+function hasUsageLimitContinuation(state: ClaudeHostState): boolean {
+  const limit = state.usageLimit;
+  // A consumed continue retains the limit record only for its retry counter.
+  return !!limit && (typeof limit.continueAt === "number" || limit.manual != null);
+}
+
 export function normalizeClaudeScheduleStop(
   state: ClaudeHostState,
   requireQueueConfirmation = false,
+  preservePersonPause = false,
 ): void {
   if (
     !requireQueueConfirmation &&
@@ -101,7 +108,9 @@ export function normalizeClaudeScheduleStop(
   }
   if (
     !requireQueueConfirmation &&
+    !preservePersonPause &&
     claudeScheduleNeedsPersonResume(state) &&
+    !hasUsageLimitContinuation(state) &&
     !state.work.some(active)
   ) {
     // Clearing the empty queue's pause must not start an objective that was held by it.
@@ -222,7 +231,10 @@ export function claudeScheduleView(state: ClaudeHostState, released = false): Se
     !released &&
     reason !== "released" &&
     (receiptNeedsAttention ||
-      (state.paused && state.work.some(active) && (requiresResume || !rechecksAutomatically)));
+      (state.paused &&
+        (state.work.some(active) ||
+          (claudeScheduleNeedsPersonResume(state) && hasUsageLimitContinuation(state))) &&
+        (requiresResume || !rechecksAutomatically)));
   return {
     paused,
     reason: paused ? reason : null,

@@ -78,7 +78,7 @@ test("uses each file's own comparison limit", () => {
   const changes = violations(
     scan({
       [app]: source + '\nagent === "devin";',
-      "packages/backend/src/control.ts": source,
+      "packages/backend/src/sessions/control.ts": source,
     }),
     baseline,
     new Map(),
@@ -89,14 +89,14 @@ test("uses each file's own comparison limit", () => {
 });
 
 test("counts physical lines, enforces caps for old and new product files, and skips tests", () => {
-  const old = "packages/backend/src/old.ts";
+  const old = "packages/backend/src/sessions/old.ts";
   const baseline = captureBaseline(scan({ [old]: lines(1502) }));
   const changes = violations(
     scan({
       [old]: lines(1503).trimEnd(),
-      "packages/backend/src/new.ts": lines(1501),
-      "packages/backend/src/exact.ts": lines(1500),
-      "packages/backend/src/new.test.ts": lines(1501),
+      "packages/backend/src/sessions/new.ts": lines(1501),
+      "packages/backend/src/sessions/exact.ts": lines(1500),
+      "packages/backend/src/sessions/new.test.ts": lines(1501),
       "apps/desktop/test/fixture.ts": lines(1501),
       "apps/desktop/src/styles.css": "\r".repeat(1501),
       "docs/guide.md": lines(1501),
@@ -124,7 +124,7 @@ test("exempts generated contracts from Agent comparisons and line caps only", ()
 });
 
 test("counts parsed identifiers and comments, including private names and multiline comments", () => {
-  const file = "packages/backend/src/native.js";
+  const file = "packages/backend/src/sessions/native.js";
   const source = [
     "const legacyMode = 1; const item = {legacyMode};",
     "class Reader { #compatPath() {} }",
@@ -143,13 +143,13 @@ test("counts parsed identifiers and comments, including private names and multil
 test("requires registration for new occurrences, tied to the path and exact marker", () => {
   const baseline = captureBaseline(scan({ [app]: "const legacyMode = 1;" }));
   const source = "const legacyMode = 1; use(legacyMode);\n// Fallback to old settings.";
-  const files = scan({ [app]: source, "packages/backend/src/new.ts": source });
+  const files = scan({ [app]: source, "packages/backend/src/sessions/new.ts": source });
   const registry = registryEntries(
     table(record(app, "legacyMode") + record(app, "Fallback to old settings")),
   );
   const changes = violations(files, baseline, registry);
   assert.equal(changes.length, 2);
-  assert.ok(changes.every((error) => error.startsWith("packages/backend/src/new.ts:")));
+  assert.ok(changes.every((error) => error.startsWith("packages/backend/src/sessions/new.ts:")));
   const bad = registryEntries(table(record(app, "legacy")));
   assert.equal(violations(scan({ [app]: source }), baseline, bad).length, 2);
 });
@@ -257,4 +257,126 @@ test("forbids duplicate UI primitives across packages/ui, desktop, and web while
   assert.ok(dupErrors.some((e) => e.includes("apps/desktop/src/components/ui/button.tsx") && e.includes("packages/ui/src/button.tsx")));
   assert.ok(dupErrors.some((e) => e.includes("apps/web/src/features/conversation/components/ui/button.tsx") && e.includes("packages/ui/src/button.tsx")));
   assert.ok(dupErrors.some((e) => e.includes("apps/web/src/components/ui/switch.tsx") && e.includes("apps/desktop/src/components/ui/switch.tsx")));
+});
+
+const none = (sources, baseline = empty) => violations(scan(sources), baseline, new Map());
+
+test("keeps package dependencies pointing down and allows only the recorded reverse imports", () => {
+  const protocol = "packages/runtime-protocol/src/bridge.ts";
+  const reverse = 'import { frame } from "../../claude-bridge-plugin/src/frame.js";\n';
+  const sources = { [protocol]: reverse, "packages/claude-bridge-plugin/src/frame.ts": "" };
+  const baseline = captureBaseline(scan(sources));
+  assert.deepEqual(baseline.packageDirection, {
+    [`${protocol} -> packages/claude-bridge-plugin`]: 1,
+  });
+  assert.deepEqual(none(sources, baseline), []);
+  const added = none({ ...sources, [protocol]: reverse + reverse }, baseline);
+  assert.equal(added.length, 1);
+  assert.match(added[0], /bridge\.ts:2: packages\/runtime-protocol must not depend on packages\/claude-bridge-plugin/);
+  assert.match(added[0], /--tighten/);
+
+  // Allowed directions, by package name or relative path.
+  assert.deepEqual(
+    none({
+      "packages/web-client/src/client.ts": 'import { codes } from "@agentkib/runtime-protocol";',
+      "packages/session-ui/src/view.tsx": 'import { client } from "@agentkib/web-client";',
+      "packages/backend/src/sessions/read.ts": 'import type { X } from "@agentkib/runtime-protocol";',
+      "packages/backend/src/sessions/read.test.ts": 'import { App } from "@agentkib/desktop";',
+    }),
+    [],
+  );
+  const wrong = none({
+    "packages/session-catalog/src/rows.ts": 'import { card } from "@agentkib/ui";',
+    "packages/session-ui/src/view.tsx": 'import { backend } from "@agentkib/backend/claude-sessions";',
+    "packages/backend/src/sessions/read.ts": 'import type { Row } from "@agentkib/session-ui";',
+    "packages/ui/src/button.tsx": 'import { codes } from "@agentkib/runtime-protocol";',
+  });
+  assert.equal(wrong.length, 4);
+});
+
+test("counts runtime imports between the desktop renderer and main process, not type imports", () => {
+  const renderer = "apps/desktop/src/features/remote/status.ts";
+  const main = "apps/desktop/electron/main/web/admin-errors.ts";
+  const sources = {
+    [main]: "export const codes = [];",
+    [renderer]: 'import type { Code } from "../../../electron/main/web/admin-errors";',
+  };
+  assert.deepEqual(none(sources), []);
+  const runtime = 'import { codes } from "../../../electron/main/web/admin-errors";\n';
+  const baseline = captureBaseline(scan({ ...sources, [renderer]: runtime }));
+  assert.deepEqual(baseline.desktopRuntime, { [renderer]: 1 });
+  assert.deepEqual(none({ ...sources, [renderer]: runtime }, baseline), []);
+  const more = none(
+    {
+      ...sources,
+      [renderer]: runtime,
+      "apps/desktop/electron/main/menu.ts": 'import en from "../../src/locales/en.json";',
+    },
+    baseline,
+  );
+  assert.equal(more.length, 1);
+  assert.match(more[0], /electron\/main\/menu\.ts:1: runtime import across apps\/desktop\/src/);
+});
+
+test("allows the recorded backend runtime cycles and reports any other", () => {
+  const a = "packages/backend/src/mcp.ts";
+  const b = "packages/backend/src/mcp-oauth.ts";
+  const c = "packages/backend/src/sessions/c.ts";
+  const sources = {
+    [a]: 'import { b } from "./mcp-oauth";',
+    [b]: 'import { a } from "./mcp.js";',
+    [c]: 'import type { A } from "../mcp"; const later = () => import("../mcp");',
+  };
+  const baseline = captureBaseline(scan(sources));
+  assert.deepEqual(baseline.backendCycles, [[b, a]]);
+  assert.deepEqual(none(sources, baseline), []);
+  const grown = none({ ...sources, [c]: 'import { a } from "../mcp";', [a]: 'import "./mcp-oauth"; import "./sessions/c";' }, baseline);
+  assert.equal(grown.filter((error) => /new runtime import cycle/.test(error)).length, 1);
+  assert.match(grown.find((error) => /cycle/.test(error)), /mcp-oauth\.ts <-> packages\/backend\/src\/mcp\.ts <-> packages\/backend\/src\/sessions\/c\.ts/);
+  // A cycle that splits keeps only the remaining part.
+  assert.deepEqual(
+    tightenedBaseline({ ...empty, backendCycles: [[a, b, c]] }, { ...empty, backendCycles: [[b, a]] })
+      .backendCycles,
+    [[b, a]],
+  );
+});
+
+test("limits one Agent reaching into another and shared code reaching into an Agent", () => {
+  const devin = "packages/backend/src/agents/devin/devin-executable.ts";
+  const codex = "packages/backend/src/agents/codex/executable.ts";
+  const shared = "packages/backend/src/sessions/web-read.ts";
+  const sources = {
+    [codex]: "export const find = 1;",
+    [devin]: 'import { find } from "../codex/executable";',
+    "packages/backend/src/agents/codex/other.ts": 'import { find } from "./executable";',
+    "packages/backend/src/index.ts": 'import { find } from "./agents/codex/executable";',
+    "packages/backend/src/sessions/providers.ts": 'import { find } from "../agents/codex/executable";',
+    [shared]: 'import type { Find } from "../agents/codex/executable";',
+  };
+  const baseline = captureBaseline(scan(sources));
+  assert.deepEqual(baseline.agentCoupling, { [`${devin} -> agents/codex`]: 1 });
+  assert.deepEqual(none(sources, baseline), []);
+  const reached = none(
+    { ...sources, [shared]: 'import { find } from "../agents/codex/executable";' },
+    baseline,
+  );
+  assert.equal(reached.length, 1);
+  assert.match(reached[0], /web-read\.ts:1: .* -> agents\/codex reaches into another Agent's implementation/);
+});
+
+test("caps the number of top-level backend files", () => {
+  const sources = {
+    "packages/backend/src/one.ts": "",
+    "packages/backend/src/sessions/two.ts": "",
+    "packages/backend/src/one.test.ts": "",
+  };
+  const baseline = captureBaseline(scan(sources));
+  assert.equal(baseline.backendTopLevel, 1);
+  assert.deepEqual(none(sources, baseline), []);
+  const grown = none({ ...sources, "packages/backend/src/three.ts": "" }, baseline);
+  assert.equal(grown.length, 1);
+  assert.match(grown[0], /2 top-level files exceed the 1-file budget\. Put new files in a directory/);
+  assert.equal(tightenedBaseline(baseline, { ...baseline, backendTopLevel: 0 }).backendTopLevel, 0);
+  assert.throws(() => validateBaseline({ ...baseline, backendTopLevel: -1 }), /Invalid/);
+  assert.throws(() => validateBaseline({ ...baseline, extra: {} }), /unknown or missing/);
 });

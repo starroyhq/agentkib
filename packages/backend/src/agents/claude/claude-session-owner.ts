@@ -629,6 +629,7 @@ export class ClaudeSessionOwnerProbe {
       const pid = Number(name.slice(0, -5));
       if (!processes.has(pid)) continue;
       let fd: number | undefined;
+      let closeFailure: OwnershipUnavailable | undefined;
       try {
         const file = path.join(directory, name);
         const stat = lstatSync(file);
@@ -662,10 +663,11 @@ export class ClaudeSessionOwnerProbe {
           try {
             closeSync(fd);
           } catch (error) {
-            throw unreadable(error);
+            closeFailure = unreadable(error);
           }
         }
       }
+      if (closeFailure) throw closeFailure;
     }
     return { entries };
   }

@@ -75,6 +75,7 @@ import {
 import { isReadStateUpdateBody } from "./read-state-request";
 import {
   dispatchClaude,
+  carryClaudeSendAdmission,
   requestSessionWithTerminalDisplay,
   settingsWriteStateRequest,
   terminalHandoverRefusal,
@@ -7686,6 +7687,7 @@ export class WebAccessService {
           executionMode?: string;
           turnId?: string;
           sendEnabled?: boolean;
+          sendAdmission?: string;
           stopEnabled?: boolean;
           questions?: {
             requestId: unknown;
@@ -8063,6 +8065,7 @@ export class WebAccessService {
         )
           this.grant(hash, REMOTE_CAPABILITIES.device.extendedApproval);
         params.runtimeBootId = snapshot.runtimeBootId;
+        carryClaudeSendAdmission(params, snapshot);
         rememberRequest(this.requests, requestId);
         dispatched = true;
         control.dispatched = true;

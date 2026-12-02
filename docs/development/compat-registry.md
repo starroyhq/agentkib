@@ -65,6 +65,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/backend/src/agents/claude/claude-bridge-refusal.ts` | `claudeBridgeCompatibility` | 在已安装但版本不同的终端插件上，继续校验并报告 Claude Code 版本和原生能力。 | 协议 1，最低支持的 Claude Code 2.1.301 | 不再为旧原生 API 提供检测后，核对失败码和兼容范围再移除。 |
 | `packages/claude-bridge-plugin/hooks/register.js` | `Host compatibility` | 宿主未声明从原生记录读取历史时，快照仍带消息和工具预览。 | 0.5.13 及以上插件连接仍受支持的旧宿主 | 所有受支持宿主均声明 `terminal-transcript-history` 后删除快照预览读取。 |
 | `apps/desktop/electron/main/web/claude-dispatch.ts` | `Same-version legacy runtimes` | 同版本的旧后台拒绝终端显示字段时，使用原请求取得会话状态。 | 同版本连接至 0.36.2 的早期后台构建 | 所有可共享的后台构建均接受终端显示字段后移除。 |
+| `apps/desktop/electron/main/web/claude-dispatch.ts` | `Legacy runtime snapshots omit sendAdmission` | 主机只转发当前 runtime 在准入快照里生成的发送证明。没有证明的旧组合继续要求修订号相等。 | 尚未输出发送证明的共享 runtime 和未转发证明的旧主机 | 所有受支持的共享 runtime 和主机均转发该证明，并通过新旧组合和跨进程竞态测试后移除旧路径。 |
 | `apps/desktop/electron/main/web/scope-runtime.ts` | `Legacy fallback for backends without a runtime boot ID or registry RPCs.` | 旧后台握手省略 `boot` 时，沿用实时工作区查询进行授权核验。已协商登记副本的连接断开时清空副本，重连后重新读取登记。 | 仍可共享本机 IPC 协议 17、版本标识相同且握手省略 `boot` 的旧后台构建。正式版 0.37.0 起提供登记接口。 | 确认所有仍可共享的后台构建在握手中返回 `boot` 并提供 `scope.registry` 和 `scope.version`，核对旧后台退出后接手和断线重连，再移除回退。 |
 | `apps/desktop/electron/main/web/scope-registry-routes.test.ts` | `legacyRuntime` | 模拟握手省略 `boot`，验证文件回包使用实时工作区查询，并在末次设备核验后同步返回。 | 与 `scope-runtime.ts` 的无 `boot` 回退范围一致。 | 随无 `boot` 回退删除旧后台用例，保留工作区展示路由的出口核验用例。 |
 | `apps/desktop/electron/main/web/catalog-stream.ts` | `Legacy catalog patch v1` | `catalogPatch=1` 仍接收能表示的字段补丁，新增、移除、改名和归档等 v2 更新降级为整目录失效，供旧客户端重读。 | 仍受支持的 `catalogPatch=1` 客户端，包括已载入的旧 Web 页面 | 确认受支持的 Web、桌面和手机客户端均已停止请求 v1 补丁。核对 v2 仍收到行更新，未请求补丁的客户端仍收到整目录失效，再移除此 v1 专用降级。 |
@@ -81,6 +82,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/backend/src/agents/claude/claude-question-history.ts` | `nativeAnswerFallback` | 结构化答案缺失时，用完整的 Claude 原生结果文本和同 ID 的原始题目恢复问答。 | AgentKib 支持读取的 Claude Code 会话记录 | 确认所有受支持的原生记录及导入来源都保存结构化答案后移除。 |
 | `packages/backend/src/control-receipt.ts` | `legacyPrepared` | 旧控制日志的 prepared 记录缺少设备或操作元数据时，仍提供未派发的凭据，供客户端核对请求。 | 桌面至 0.38.0（含） | 0.38.0 之后，确认升级后的日志已处理旧记录，并核对远端消费者再移除回执形状。 |
 | `packages/session-ui/src/session-control-receipts.ts` | `isLegacyPreparedReceipt` | 旧宿主的 prepared 回执可在缺少运行代或修订值时结算设置请求，已接受的设置回执仍须与原请求和会话匹配。 | 仍支持会返回上述旧控制回执的宿主 | 宿主移除旧回执形状并核对远端消费者后，删除设置核对中的例外。 |
+| `apps/web/src/features/sessions/claude-parity.test.tsx` | `legacySettingsReceipt` | 真实 Web 客户端用简单的 accepted 回执检验设置读回，随后按最新且同一控制范围的实时版本发送。 | 仍支持设置回执缺少 next-turn 修订的宿主 | 旧设置回执结束支持后移除这一夹具和对应测试分支。 |
 | `packages/session-ui/src/conversation/sessions/pending-controls.ts` | `Compatibility with pending attempts recorded without a card identity.` | 浏览器待核对记录可选存入原生请求 ID 和轮次，旧记录缺少这两项时照常核对传输 UUID。旧客户端可继续读相同存储，忽略新增字段。 | 现有 Web 标签页和使用 v1 待核对记录的桌面 | 待所有客户端均支持逐卡绑定，且旧记录不再留存后，重新核对读回和重载路径。 |
 | `packages/backend/src/local-runtime-trace.ts` | `legacy timing-only request rows` | 旧诊断行只有耗时，仍可读取并计为 `unclassified`。 | 尚可从 0.36.2 及以前版本升级的桌面 | 确认支持的升级起点均已写入结果字段，且旧诊断文件不再需要导出。 |
 | `packages/backend/src/local-runtime-request-result.ts` | `rpcIncompatibleProtocol` | 将版本不匹配的既有握手错误记录为固定原因。其他方法报告同一 RPC 数值时不推断版本不匹配。 | 仍使用此握手错误的本机后台 | 停止用此 RPC 数值报告握手版本不匹配后移除对应诊断分支。 |

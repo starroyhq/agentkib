@@ -828,6 +828,573 @@ describe("active control receipt ownership", () => {
   });
 });
 
+describe("direct send draft", () => {
+  async function openIdleSession() {
+    const { client, host } = fixture(false, {
+      executionMode: "claude-managed",
+      runtimeBootId: "runtime",
+      executionLocation: "agentkib",
+      model: "haiku",
+    });
+    const readAccess = client.access.bind(client);
+    vi.spyOn(client, "access").mockImplementation(async (...args) => {
+      const access = await readAccess(...args);
+      return access.device
+        ? { ...access, device: { ...access.device, attachments: true } }
+        : access;
+    });
+    vi.spyOn(client, "sessionCapabilities").mockImplementation(async (sessionId) => ({
+      sessionId,
+      executionMode: "claude-managed",
+      status: "idle",
+      features: { send: { available: true }, attachments: { available: true } },
+    }));
+    const request = client.request.bind(client);
+    const writes: { requestId: string; text: string; expectedRevision: number }[] = [];
+    const send = vi.fn(async () => ({ accepted: true }));
+    vi.spyOn(client, "request").mockImplementation(
+      async <T,>(path: string, body?: unknown, signal?: AbortSignal) => {
+        if (path !== "send") return request<T>(path, body, signal);
+        writes.push(body as (typeof writes)[number]);
+        return (await send()) as T;
+      },
+    );
+    const view = renderHook(() => useSessionController({ client, embedded: true }));
+    await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
+    await act(async () => view.result.current.choose("first"));
+    await waitFor(() => {
+      expect(view.result.current.controlReady).toBe(true);
+      expect(view.result.current.capabilities?.features.send?.available).toBe(true);
+    });
+    act(() => view.result.current.setMessage("First message after takeover"));
+    const perform = () =>
+      view.result.current.control("send", undefined, undefined, undefined, undefined, {
+        attachmentIds: ["staged-screenshot"],
+      });
+    return { client, host, view, writes, send, perform };
+  }
+
+  it("clears the submitted text while the send is in flight and preserves the next draft", async () => {
+    const { send, writes, perform, view } = await openIdleSession();
+    const response = deferred<{ accepted: boolean }>();
+    send.mockReturnValueOnce(response.promise);
+    let sending: ReturnType<typeof perform>;
+    act(() => {
+      sending = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(view.result.current.message).toBe("");
+    act(() => view.result.current.setMessage("Next draft"));
+    await act(async () => {
+      response.resolve({ accepted: true });
+      await sending;
+    });
+    expect(view.result.current.message).toBe("Next draft");
+  });
+
+  it("keeps an accepted send visible while native history is delayed and after a revisit", async () => {
+    const { writes, perform, view } = await openIdleSession();
+    await act(async () => expect(await perform()).toBe(true));
+    const requestId = writes[0]!.requestId;
+    expect(view.result.current.pendingMessagePreviews).toEqual([
+      expect.objectContaining({ requestId, text: "First message after takeover" }),
+    ]);
+    await act(async () => view.result.current.choose("second"));
+    expect(view.result.current.pendingMessagePreviews).toBeUndefined();
+    await act(async () => view.result.current.choose("first"));
+    expect(view.result.current.pendingMessagePreviews).toEqual([
+      expect.objectContaining({ requestId }),
+    ]);
+    expect(writes).toHaveLength(1);
+  });
+
+  it("ends only the acknowledged command preview before history refresh returns", async () => {
+    const { client, writes, perform, send, view } = await openIdleSession();
+    const response = deferred<{ accepted: boolean; nativeMessageId: null }>();
+    const history = deferred<Awaited<ReturnType<WebClient["events"]>>>();
+    send.mockReturnValueOnce(response.promise);
+    vi.spyOn(client, "events").mockReturnValue(history.promise);
+    let sending: ReturnType<typeof perform>;
+    act(() => {
+      sending = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(view.result.current.pendingMessagePreviews).toHaveLength(1);
+    await act(async () => response.resolve({ accepted: true, nativeMessageId: null }));
+    expect(view.result.current.pendingMessagePreviews).toBeUndefined();
+    expect(view.result.current.pendingSend).toBeUndefined();
+    await act(async () => {
+      history.resolve({ events: [], warnings: [] });
+      await sending;
+    });
+    expect(writes).toHaveLength(1);
+  });
+
+  it.each(["native-first", "receipt-first", "unknown"] as const)(
+    "separates the native projection from receipt completion (%s)",
+    async (order) => {
+      const { client, writes, perform, send, view } = await openIdleSession();
+      const response = deferred<{ accepted: boolean }>();
+      const native = deferred<Awaited<ReturnType<WebClient["events"]>>>();
+      send.mockReturnValueOnce(response.promise);
+      const reads = vi.spyOn(client, "events").mockReturnValue(native.promise);
+      let sending: ReturnType<typeof perform>;
+      act(() => {
+        sending = perform();
+      });
+      await waitFor(() => expect(writes).toHaveLength(1));
+      const user = {
+        id: writes[0]!.requestId,
+        kind: "user-message" as const,
+        content: writes[0]!.text,
+        turn_id: "ow",
+        attachment_count: 0,
+        truncated: false,
+      };
+      const history = {
+        warnings: [],
+        events: [
+          user,
+          {
+            ...user,
+            id: "response",
+            kind: "agent-message" as const,
+            content: "Reply",
+          },
+        ],
+      };
+      if (order === "native-first") {
+        await act(async () => {
+          native.resolve(history);
+          await view.result.current.refresh(true);
+        });
+        expect(view.result.current.page?.events).toContainEqual(user);
+      }
+      await act(async () => {
+        if (order === "unknown") response.reject(new ApiError(504, "outcome_unknown", "unknown"));
+        else response.resolve({ accepted: true });
+      });
+      if (order !== "native-first") {
+        await waitFor(() => expect(reads).toHaveBeenCalled());
+        expect(view.result.current.pendingMessagePreviews).toEqual([
+          expect.objectContaining({ requestId: user.id, sending: false }),
+        ]);
+      }
+      await act(async () => {
+        native.resolve(history);
+        await sending;
+      });
+      expect(view.result.current.page?.events.filter(({ id }) => id === user.id)).toEqual([user]);
+      expect(writes).toHaveLength(1);
+    },
+  );
+
+  it("keeps a refused message available without overwriting a newer draft", async () => {
+    const { send, writes, perform, view } = await openIdleSession();
+    const response = deferred<{ accepted: boolean }>();
+    send.mockReturnValueOnce(response.promise);
+    let sending: ReturnType<typeof perform>;
+    act(() => {
+      sending = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    act(() => view.result.current.setMessage("New draft"));
+    await act(async () => {
+      response.reject(new ApiError(409, "operation_unavailable", "not-dispatched"));
+      await sending;
+    });
+    expect(view.result.current.message).toBe("New draft");
+    expect(view.result.current.pendingSend).toMatchObject({ text: "First message after takeover" });
+    act(() => view.result.current.pendingSend?.recover?.());
+    expect(view.result.current.message).toBe("New draft");
+    act(() => view.result.current.setMessage(""));
+    act(() => view.result.current.pendingSend?.recover?.());
+    expect(view.result.current.message).toBe("First message after takeover");
+    expect(view.result.current.pendingSend).toBeUndefined();
+    expect(writes).toHaveLength(1);
+  });
+
+  it.each(["refused while away", "reconciled while away", "refused with a new draft"] as const)(
+    "keeps the original text, image and references (%s)",
+    async (mode) => {
+      const { client, send, writes, perform, view } = await openIdleSession();
+      const response = deferred<{ accepted: boolean }>();
+      const restore = vi.fn(() => false);
+      const reattach = vi.fn();
+      const focus = vi.fn();
+      const files = [new File(["fixture"], "capture.png", { type: "image/png" })];
+      const reference = {
+        reference: {
+          sessionId: "first",
+          recordId: "source",
+          chunkId: "chunk",
+          sourceRevision: "fixture",
+          start: 0,
+          end: 18,
+          contentHash: "a".repeat(64),
+        },
+        title: null,
+        agent: "claude-code",
+        kind: "user",
+        toolName: null,
+        content: "Selected reference",
+      } satisfies Parameters<typeof view.result.current.setHistoryReferences>[0][number];
+      const draft = {
+        attachmentFiles: files,
+        attachmentNames: ["capture.png"],
+        resources: [],
+        restore,
+      };
+      const receipt = vi
+        .spyOn(client, "receipt")
+        .mockImplementation(async (requestId) => ({ found: false, requestId }));
+      act(() => {
+        view.result.current.registerSendDraft({
+          hasContext: true,
+          take: () => draft,
+          restore: reattach,
+          focus,
+        });
+        view.result.current.setHistoryReferences([reference]);
+      });
+      send.mockReturnValueOnce(response.promise);
+      let sending: ReturnType<typeof perform>;
+      act(() => {
+        sending = perform();
+      });
+      await waitFor(() => expect(writes).toHaveLength(1));
+      if (mode === "refused with a new draft")
+        act(() => view.result.current.setMessage("New draft"));
+      else await act(async () => view.result.current.choose("second"));
+      await act(async () => {
+        response.reject(
+          mode === "reconciled while away"
+            ? new ApiError(504, "outcome_unknown", "unknown")
+            : new ApiError(409, "operation_unavailable", "not-dispatched"),
+        );
+        await sending;
+      });
+      if (mode === "reconciled while away") {
+        const { requestId } = writes[0];
+        receipt.mockResolvedValue({
+          found: true,
+          requestId,
+          operation: "send",
+          sessionId: "first",
+          status: "not-dispatched",
+          completionObserved: false,
+          ack: { accepted: false, requestId, sessionId: "first" },
+        });
+        await act(async () => publishSessionInvalidation(client, "first", ["receipts"]));
+        expect(receipt).toHaveBeenCalled();
+      }
+      if (mode === "refused with a new draft")
+        await act(async () => view.result.current.choose("second"));
+      expect(view.result.current.pendingSend).toBeUndefined();
+      await act(async () => view.result.current.choose("first"));
+      act(() => {
+        view.result.current.registerSendDraft({
+          hasContext: false,
+          take: () => draft,
+          restore: reattach,
+          focus,
+        });
+        view.result.current.setMessage("New draft in original session");
+      });
+      expect(view.result.current.pendingSend).toMatchObject({
+        text: "First message after takeover",
+        attachmentNames: ["capture.png"],
+      });
+      act(() => view.result.current.pendingSend?.recover?.());
+      expect(view.result.current.message).toBe("New draft in original session");
+      expect(focus).toHaveBeenCalledOnce();
+      act(() => view.result.current.setMessage(""));
+      act(() => view.result.current.pendingSend?.recover?.());
+      expect(reattach).toHaveBeenCalledExactlyOnceWith(draft);
+      expect(view.result.current.message).toBe("First message after takeover");
+      expect(view.result.current.historyReferences).toEqual([reference]);
+      expect(view.result.current.pendingMessagePreviews).toBeUndefined();
+      expect(writes).toHaveLength(1);
+    },
+  );
+
+  it.each([false, true])(
+    "keeps the new draft when continuing the original explicit send (%s)",
+    async (settingsRefused) => {
+      const { view, writes } = await openIdleSession();
+      act(() => view.result.current.setMessage("Typed after clicking Send"));
+      await act(async () =>
+        view.result.current.control("send", undefined, undefined, undefined, undefined, {
+          draft: {
+            message: "Original text",
+            references: [],
+            preserveText: true,
+            settingsRefused,
+          },
+        }),
+      );
+      expect(view.result.current.message).toBe("Typed after clicking Send");
+      if (settingsRefused) {
+        expect(writes).toHaveLength(0);
+        expect(view.result.current.pendingSend).toMatchObject({ text: "Original text" });
+        expect(view.result.current.pendingSend?.recover).toBeTypeOf("function");
+      } else {
+        expect(writes).toHaveLength(1);
+        expect(writes[0]?.text).toBe("Original text");
+      }
+    },
+  );
+
+  it("classifies model settings declined before dispatch while another write is busy", async () => {
+    const { client, view, send, writes, perform } = await openIdleSession();
+    const response = deferred<{ accepted: boolean }>();
+    send.mockReturnValueOnce(response.promise);
+    const settingsWrite = vi.spyOn(client, "sessionAction");
+    let pending: ReturnType<typeof perform>;
+    act(() => {
+      pending = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    await expect(
+      view.result.current.writeModelSettings({ model: "explicit" }, { detached: false }),
+    ).rejects.toMatchObject({ controlOutcome: "not-dispatched" });
+    expect(settingsWrite).not.toHaveBeenCalled();
+    await act(async () => {
+      response.resolve({ accepted: true });
+      await pending;
+    });
+  });
+
+  it("sends once to the original session after leaving during the live read", async () => {
+    const { client, view, writes } = await openIdleSession();
+    const original = view.result.current.live!;
+    const response = deferred<Live>();
+    vi.spyOn(client, "live").mockReturnValueOnce(response.promise);
+    let sending: ReturnType<typeof view.result.current.control>;
+    act(() => {
+      sending = view.result.current.control("send");
+    });
+    await act(async () => view.result.current.choose("second"));
+    expect(writes).toHaveLength(0);
+    await act(async () => {
+      response.resolve({ ...original, revision: original.revision + 1 });
+      await sending;
+    });
+    expect(view.result.current.selected).toBe("second");
+    expect(writes).toEqual([
+      expect.objectContaining({
+        sessionId: "first",
+        text: "First message after takeover",
+        expectedRevision: original.revision + 1,
+      }),
+    ]);
+  });
+
+  it("uses the click-time revision when the live transport ignores its deadline", async () => {
+    const { client, view, writes } = await openIdleSession();
+    const revision = view.result.current.live!.revision;
+    vi.spyOn(client, "live").mockReturnValueOnce(new Promise(() => {}));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let sending: ReturnType<typeof view.result.current.control>;
+      act(() => {
+        sending = view.result.current.control("send");
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(3999));
+      expect(writes).toHaveLength(0);
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(writes).toEqual([expect.objectContaining({ expectedRevision: revision })]);
+      await act(async () => sending);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["host restart", "boot-2", "local", true],
+    ["host restart and reconciliation", "boot-2", "local", true],
+    ["device replacement", "boot", "other-device", false],
+  ] as const)(
+    "keeps the pre-dispatch draft only for its device after %s",
+    async (scenario, boot, device, retained) => {
+      const { client, host, view, send, writes, perform } = await openIdleSession();
+      const response = deferred<{ accepted: boolean }>();
+      send.mockReturnValueOnce(response.promise);
+      let sending: ReturnType<typeof perform>;
+      act(() => {
+        sending = perform();
+      });
+      await waitFor(() => expect(writes).toHaveLength(1));
+      const reconciled = scenario === "host restart and reconciliation";
+      const receipts = vi.spyOn(client, "receipt").mockImplementation(async (requestId) => ({
+        requestId,
+        found: false,
+      }));
+      if (reconciled) {
+        await act(async () => {
+          response.reject(new ApiError(504, "outcome_unknown", "unknown"));
+          await sending;
+        });
+        const { requestId } = writes[0];
+        receipts.mockResolvedValue({
+          found: true,
+          requestId,
+          operation: "send",
+          sessionId: "first",
+          status: "not-dispatched",
+          completionObserved: false,
+          ack: { accepted: false, requestId, sessionId: "first" },
+        });
+      }
+      host.bootId = boot;
+      host.deviceId = device;
+      await act(async () => view.result.current.refresh());
+      expect(view.result.current.access?.bootId).toBe(boot);
+      expect(view.result.current.access?.device?.id).toBe(device);
+      if (!reconciled) {
+        await act(async () => {
+          response.reject(new ApiError(409, "operation_unavailable", "not-dispatched"));
+          await sending;
+        });
+      }
+      await act(async () => view.result.current.choose("first"));
+      if (reconciled)
+        await act(async () => publishSessionInvalidation(client, "first", ["receipts"]));
+      if (retained) {
+        const original = view.result.current.pendingSend?.text || view.result.current.message;
+        expect(original).toBe("First message after takeover");
+      } else {
+        expect(view.result.current.pendingSend).toBeUndefined();
+        expect(view.result.current.message).toBe("");
+      }
+      expect(writes).toHaveLength(1);
+    },
+  );
+
+  it.each([" later", ""] as const)(
+    "removes the already sent prefix when typing during settings (%j)",
+    async (suffix) => {
+      const { view, writes } = await openIdleSession();
+      const text = "First message after takeover";
+      act(() => view.result.current.setMessage(text + suffix));
+      await act(async () =>
+        view.result.current.control("send", undefined, undefined, undefined, undefined, {
+          draft: { message: text, references: [], preserveText: true },
+        }),
+      );
+      expect(writes).toEqual([expect.objectContaining({ text })]);
+      expect(view.result.current.message).toBe(suffix.trimStart());
+    },
+  );
+
+  it.each([
+    "accepted",
+    "refused",
+    "unknown",
+    "another turn",
+    "changed settings",
+    "changed device",
+  ] as const)("only repeats a safely refused managed send once (%s)", async (mode) => {
+    const { client, host, view, send, writes, perform } = await openIdleSession();
+    const original = view.result.current.live!;
+    const reread = deferred<Live>();
+    const readStarted = deferred<void>();
+    vi.spyOn(client, "live")
+      .mockResolvedValueOnce(original)
+      .mockImplementationOnce(() => {
+        readStarted.resolve();
+        return reread.promise;
+      });
+    const first = deferred<{ accepted: boolean }>();
+    const second = deferred<{ accepted: boolean }>();
+    send.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const scope = pendingScope("", "local");
+    const nativeWrites: string[] = [];
+    let sending: ReturnType<typeof perform>;
+    act(() => {
+      sending = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    const firstId = writes[0]!.requestId;
+    if (mode === "unknown") {
+      // The unknown path can refresh the UI, but must not dispatch again.
+      await act(async () => {
+        reread.resolve(original);
+        first.reject(new ApiError(409, "stale_state", "unknown"));
+        await sending;
+      });
+      expect(writes).toHaveLength(1);
+      expect(readPending(scope)).toMatchObject([{ requestId: firstId }]);
+      return;
+    }
+    if (mode === "changed device") host.deviceId = "different-device";
+    await act(async () => {
+      first.reject(new ApiError(409, "stale_state", "not-dispatched"));
+      await readStarted.promise;
+    });
+    expect(view.result.current.pendingMessagePreviews).toEqual([
+      expect.objectContaining({ requestId: firstId, sending: true }),
+    ]);
+    await act(async () =>
+      reread.resolve({
+        ...original,
+        revision: original.revision + 1,
+        ...(mode === "another turn" && { transcriptTurnId: "from-another-device" }),
+        ...(mode === "changed settings" && { model: "fable" }),
+      }),
+    );
+    if (mode !== "accepted" && mode !== "refused") {
+      await act(async () => sending);
+      expect(writes).toHaveLength(1);
+      if (mode === "changed device") {
+        expect(view.result.current.pendingMessagePreviews).toBeUndefined();
+        expect(view.result.current.message).toBe("");
+      } else expect(view.result.current.notice).toBe("notDispatched");
+      return;
+    }
+    await waitFor(() => expect(writes).toHaveLength(2));
+    const secondId = writes[1]!.requestId;
+    expect(secondId).not.toBe(firstId);
+    expect(writes[1]).toEqual({
+      ...writes[0],
+      requestId: secondId,
+      expectedRevision: original.revision + 1,
+      attachmentIds: ["staged-screenshot"],
+    });
+    expect(readPending(scope)).toMatchObject([{ requestId: secondId }]);
+    expect(view.result.current.pendingMessagePreviews).toEqual([
+      expect.objectContaining({ requestId: secondId, presentationId: firstId, sending: true }),
+    ]);
+    await act(async () => {
+      if (mode === "accepted") {
+        nativeWrites.push(secondId);
+        second.resolve({ accepted: true });
+      } else second.reject(new ApiError(409, "stale_state", "not-dispatched"));
+      await sending;
+    });
+    expect(writes).toHaveLength(2);
+    expect(readPending(scope)).toEqual([]);
+    if (mode === "accepted") {
+      expect(nativeWrites).toEqual([secondId]);
+      expect(view.result.current.message).toBe("");
+    } else {
+      expect(nativeWrites).toEqual([]);
+      expect(view.result.current.notice).toBe("notDispatched");
+      expect(view.result.current.message).toBe("First message after takeover");
+    }
+  });
+
+  it("restores an empty draft after a different refusal and waits for an explicit retry", async () => {
+    const { send, perform, view, writes } = await openIdleSession();
+    send.mockRejectedValueOnce(new ApiError(409, "operation_unavailable", "not-dispatched"));
+    await act(async () => perform());
+    expect(writes).toHaveLength(1);
+    expect(view.result.current.notice).toBe("notDispatched");
+    expect(view.result.current.message).toBe("First message after takeover");
+    expect(view.result.current.pendingSend).toBeUndefined();
+  });
+});
+
 describe("stale queue append", () => {
   async function openRunningSession(queueAppendScope: string | null = "a".repeat(64)) {
     const { client, host } = fixture(false, {
@@ -3590,6 +4157,46 @@ describe("shared embedded conversation", () => {
       }
     },
   );
+
+  it("delivers the latest access response to a catalog invalidation after send recovery expires", async () => {
+    const { client, streams, sessions } = fixture();
+    const view = renderHook(() => useSessionController({ client, embedded: true }));
+    await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
+    await act(async () => {
+      await view.result.current.choose("first");
+    });
+    await waitFor(() => expect(view.result.current.controlReady).toBe(true));
+    const approved = view.result.current.access!;
+    const reads: ((value: typeof approved) => void)[] = [];
+    vi.spyOn(client, "access").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          reads.push(resolve);
+        }),
+    );
+    const catalog = vi.spyOn(client, "catalog");
+    const deadline = new AbortController();
+    let recovery!: Promise<void>;
+    act(() => {
+      streams.get("")!.event("catalog-invalidated", "{}");
+      recovery = view.result.current.refresh(false, false, false, deadline.signal);
+    });
+    expect(reads).toHaveLength(2);
+    await act(async () => reads[0]!({ ...approved }));
+    await act(async () => {
+      deadline.abort();
+      await recovery;
+    });
+    expect(view.result.current.controlReady).toBe(false);
+    expect(catalog).not.toHaveBeenCalled();
+
+    sessions[1] = { ...sessions[1], title: "Updated during send recovery" };
+    await act(async () => reads[1]!({ ...approved, csrfToken: "latest" }));
+    expect(view.result.current.access?.csrfToken).toBe("latest");
+    expect(catalog).toHaveBeenCalledOnce();
+    expect(view.result.current.sessions[1]?.title).toBe("Updated during send recovery");
+    expect(view.result.current.controlReady).toBe(false);
+  });
 
   it.each([
     ["access", false],

@@ -192,6 +192,15 @@ export function useComposerAttachments({
   }
 
   const preview = uploads.find((item) => item.key === previewKey && item.previewUrl);
+  function restoreSubmitted() {
+    const restored = uploads.map((item) => {
+      const previewUrl = item.file && item.previewUrl ? URL.createObjectURL(item.file) : undefined;
+      if (previewUrl) previewUrls.current.set(item.key, previewUrl);
+      return { ...item, previewUrl };
+    });
+    count.current = restored.length;
+    setUploads(restored);
+  }
   return {
     uploads,
     add,
@@ -200,6 +209,7 @@ export function useComposerAttachments({
     retry,
     keepUnavailable,
     clear,
+    restoreSubmitted,
     preview,
     setPreviewKey,
     unavailablePreview,

@@ -150,7 +150,10 @@ import {
   type UserQuestionRequest,
 } from "@agentkib/web-client";
 import { sessionContinuationRegistration } from "../../agents/session-continuation";
-import { sessionControlAvailability } from "../../agents/session-turn-controls";
+import {
+  hostAdmitsManagedSend,
+  sessionControlAvailability,
+} from "../../agents/session-turn-controls";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 import {
   useInteractionOutcomes,
@@ -2799,6 +2802,7 @@ export function useSessionController<Words extends ControllerWords>(
   const modelWriting = selectedSettingsFeedback?.modelDraftWrite === true;
   const { canSend, canStop } = sessionControlAvailability({
     ready: controlReady && online && !busy,
+    sendReady: (controlReady || hostAdmitsManagedSend(access, live)) && online && !busy,
     access,
     live,
     capabilities,

@@ -698,9 +698,7 @@ it("opens a review participant in the real desktop window route", async () => {
 
   const user = userEvent.setup();
   const toolbar = document.querySelector<HTMLElement>("[data-session-window-session]")!;
-  await user.click(
-    within(toolbar).getByRole("button", { name: tr("common.moreActions"), exact: true }),
-  );
+  await user.click(within(toolbar).getByRole("button", { name: tr("common.moreActions") }));
   await user.click(await screen.findByRole("menuitem", { name: "Session actions…" }));
   const participant = await screen.findByRole("button", { name: "Worker reviewing the export" });
   await user.click(participant);

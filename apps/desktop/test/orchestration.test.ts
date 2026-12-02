@@ -5008,19 +5008,22 @@ describe("orchestration service", () => {
           {
             kind: "agent-message",
             content: "I will run the checks.",
-            turn_id: "stopped-after-summary",
-            claude_update_summary: true,
+            turn_id: "stopped-after-update",
+            message_phase: "commentary",
+            ...(worker === "claude-other" && { claude_update_summary: true }),
           },
           {
             kind: "agent-message",
             content: "I will inspect the output.",
-            turn_id: "completed-after-summary",
-            claude_update_summary: true,
+            turn_id: "completed-after-update",
+            message_phase: "commentary",
+            ...(worker === "claude-other" && { claude_update_summary: true }),
           },
           {
             kind: "agent-message",
             content: "The checks passed.",
-            turn_id: "completed-after-summary",
+            turn_id: "completed-after-update",
+            message_phase: "final_answer",
           },
           { kind: "agent-message", content: "a later turn", turn_id: "t2" },
         ],
@@ -5079,26 +5082,37 @@ describe("orchestration service", () => {
       },
     );
 
-    it("leaves a stopped Claude turn without a reply when only an update was recorded", async () => {
-      const { orchestration, delivered, session } = await leading({}, "claude-other");
+    const reportingWorkers = [
+      ["Claude Code", "claude-other"],
+      ["Codex", WORKER],
+    ] as const;
 
-      await orchestration.laneTurnEnded(session, "stopped-after-summary", "cancelled");
+    it.each(reportingWorkers)(
+      "leaves a stopped %s turn without a reply when only commentary was recorded",
+      async (agent, worker) => {
+        const { orchestration, delivered, session } = await leading({}, worker);
 
-      expect(delivered).toHaveLength(1);
-      expect(delivered[0]!.text).toContain("turn ended: cancelled");
-      expect(delivered[0]!.text).toContain("(no reply was recorded)");
-      expect(delivered[0]!.text).not.toContain("I will run the checks.");
-    });
+        await orchestration.laneTurnEnded(session, "stopped-after-update", "cancelled");
 
-    it("reports the final Claude reply when native history also contains an update", async () => {
-      const { orchestration, delivered, session } = await leading({}, "claude-other");
+        expect(delivered).toHaveLength(1);
+        expect(delivered[0]!.text).toContain(`(${agent}) · turn ended: cancelled`);
+        expect(delivered[0]!.text).toContain("(no reply was recorded)");
+        expect(delivered[0]!.text).not.toContain("I will run the checks.");
+      },
+    );
 
-      await orchestration.laneTurnEnded(session, "completed-after-summary", "completed");
+    it.each(reportingWorkers)(
+      "reports the final %s reply when native history also contains commentary",
+      async (_agent, worker) => {
+        const { orchestration, delivered, session } = await leading({}, worker);
 
-      expect(delivered).toHaveLength(1);
-      expect(delivered[0]!.text).toContain("The checks passed.");
-      expect(delivered[0]!.text).not.toContain("I will inspect the output.");
-    });
+        await orchestration.laneTurnEnded(session, "completed-after-update", "completed");
+
+        expect(delivered).toHaveLength(1);
+        expect(delivered[0]!.text).toContain("The checks passed.");
+        expect(delivered[0]!.text).not.toContain("I will inspect the output.");
+      },
+    );
 
     it("counts a Codex lead's reports as they go: two at once pass its limit no further", async () => {
       const delivered: string[] = [];

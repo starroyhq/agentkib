@@ -209,6 +209,7 @@ capabilities 附带 CLI 在 initialize 时报告的命令目录（含 `builtin`�
 - 公网 Relay 转发的两仓库同步另见 [Relay 离线验收](../../qa/claude-relay-sync-2026-10-09.md)，包括真实 frp、桌面 TLS、WebAccessService、Backend 与合成 CLI。跨仓测试显式启用，默认测试中的跳过不计为真实隧道通过。
 - 真实测试每例单轮，保留 attempt 记录；超时或结果未知后不自动重试、切换模型或复制凭据。
 - 不调用模型也能核对 CLI 的实际帧：本地 Anthropic API 桩加 `ANTHROPIC_BASE_URL`、假 key、隔离的 `HOME` 与 `CLAUDE_CONFIG_DIR`，再用只放行 localhost 的 `sandbox-exec` 配置运行 CLI。做法和结果见 [2026-10-27 QA](../../qa/claude-code-followups-2026-10-27.md)；斜杠命令的探测与验收见 [斜杠命令 QA](../../qa/claude-code-slash-commands-2026-10-27.md)。
+- 升级 Claude Code 时，用隔离会话核对终端中带 `summary` 的中途摘要仍能在 AgentKib 历史中显示，隐藏思考仍不可见。这项识别依赖在 Claude Code `2.1.334` 核对过的内部 protobuf 布局。对标记为 `thinkingDisplay: "updates"` 的主线程助手记录，AgentKib 解码 `thinking` 块的 base64 `signature`，读取字段 2（签名数据）→ 字段 1（元数据）→ 字段 8（类型），只接受字节值 `narration`。布局未公开，字段缺失、格式不符或类型不同都会省略这段。核对时同时跑[中途摘要回归用例](../../apps/desktop/test/claude-visible-updates.test.ts)。
 - 公开分发前仍需另行确认第三方接入边界。本机 CLI 验证不表示已获得订阅额度接入许可。
 
 参考：[Claude 官方 SDK 控制协议](https://github.com/anthropics/claude-agent-sdk-python/blob/main/src/claude_agent_sdk/_internal/query.py)。未引入 SDK 或新生产依赖。

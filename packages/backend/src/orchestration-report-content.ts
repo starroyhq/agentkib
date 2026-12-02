@@ -1,9 +1,5 @@
 import { workerTurnReportId } from "./orchestration-turn-sources";
-import {
-  REMOTE_CONVERSATION_CLAUDE_UPDATES,
-  REMOTE_ERROR_CODES,
-  type WorkerReportPart,
-} from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, type WorkerReportPart } from "@agentkib/runtime-protocol";
 import type { Lane, LaneAgent } from "./orchestration-registry";
 import type { LaneEndedTurn, LaneHost } from "./orchestration-service";
 import { traceWorkerFailure, workerToolReason } from "./orchestration-tool-results";
@@ -108,7 +104,7 @@ export async function turnReport(
               (event) =>
                 (event.turn_id === replyTurnId || (historyTurnId && event.id === historyTurnId)) &&
                 event.kind === "agent-message" &&
-                event[REMOTE_CONVERSATION_CLAUDE_UPDATES.eventField] !== true &&
+                event.message_phase !== "commentary" &&
                 event.cli_output !== true &&
                 typeof event.content === "string" &&
                 event.content.trim() !== "",

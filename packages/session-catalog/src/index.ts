@@ -433,6 +433,7 @@ export function sessionGroupId<S extends CatalogSession, W extends CatalogWorksp
 
 export {
   homeSessionGroups,
+  recommendHomeSessions,
   homeTaskGroups,
   workStoppedByQuit,
   type HomeNeed,

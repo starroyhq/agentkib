@@ -205,6 +205,32 @@ describe("Web home", () => {
     expect(screen.getByText(home.allClearHint)).toBeInTheDocument();
   });
 
+  it("prioritizes controllable sessions over more recent view-only history without another host read", () => {
+    const { fake } = setup({
+      wide: false,
+      list: [
+        session("native", "Read a Claude transcript", {
+          agent: "claude-code",
+          updated_at: minutesAgo(1),
+          continuation: { status: "unsupported", reason: "platform-unsupported" },
+        }),
+        session("idle", "Continue from Codex", { updated_at: minutesAgo(50) }),
+      ],
+    });
+    const recent = screen.getByRole("region", { name: home.recentSessions });
+    const rows = within(recent).getAllByRole("listitem");
+    expect(rows[0]).toHaveTextContent("Continue from Codex");
+    expect(rows[1]).toHaveTextContent("Read a Claude transcript");
+    expect(rows[1]).toHaveTextContent("View only");
+    fireEvent.click(within(rows[1]).getByRole("button", { name: /Read a Claude transcript/ }));
+    expect(fixture.navigate).toHaveBeenCalledWith({
+      to: "/sessions/$sessionId",
+      params: { sessionId: "native" },
+    });
+    expect(fake.live).not.toHaveBeenCalled();
+    expect(fake.request).not.toHaveBeenCalled();
+  });
+
   it("never says all caught up when the catalog could not be read", () => {
     setup({ list: [], catalogStatus: "error", error: "request_failed" });
     expect(screen.queryByRole("heading", { name: home.allClear })).not.toBeInTheDocument();

@@ -6,6 +6,7 @@ import {
   catalogCopy,
   formatSessionTime,
   hasSessionPinning,
+  homeSessionAction,
   HomeSessionList,
   useDelayedBusy,
 } from "@agentkib/session-ui";
@@ -63,6 +64,7 @@ export function SessionHome() {
       labels.get(session.id) ??
       workspaces?.find((workspace) => workspace.id === session.workspace_id)?.name,
     time: session.updated_at ? formatSessionTime(session.updated_at, locale) : undefined,
+    viewOnly: homeSessionAction(session, { access: offline ? undefined : access }) === "read-only",
   });
   const workspacePath = (session: ConversationSessionSummary) =>
     workspaces?.find((workspace) => workspace.id === session.workspace_id)?.path;

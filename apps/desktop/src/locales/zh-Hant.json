@@ -2659,7 +2659,7 @@
   "onboarding.detectedAgents": "已偵測到本機 Agent：",
   "onboarding.foundSessions": "已找到這台電腦上的 {{count}} 則對話",
   "onboarding.workspaceCount": "{{count}} 個工作區",
-  "onboarding.resumeRecent": "繼續最近的對話",
+  "onboarding.recommendedSessions": "推薦對話",
   "onboarding.resumeSession": "繼續對話",
   "onboarding.addFolder": "新增資料夾",
   "onboarding.addFirstWorkspace": "尚無已發現的對話",

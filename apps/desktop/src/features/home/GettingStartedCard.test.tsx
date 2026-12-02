@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/core/api";
@@ -31,6 +31,14 @@ const baseOnboarding: OnboardingState = {
 };
 const workspace = { id: "workspace-1", name: "northstar-api" } as WorkspaceSummary;
 const otherWorkspace = { id: "workspace-2", name: "design-system" } as WorkspaceSummary;
+const access = {
+  status: "approved",
+  protocolVersion: 2,
+  experimentalEnabled: true,
+  bootId: "boot",
+  csrfToken: "",
+  device: { id: "local", name: "Desktop", send: true, approve: true, manage: true },
+} as const;
 
 function makeSession(
   id: string,
@@ -56,6 +64,8 @@ function renderCard(props: Partial<React.ComponentProps<typeof GettingStartedCar
     <GettingStartedCard
       onboarding={baseOnboarding}
       workspaces={[]}
+      access={access}
+      platform="macos"
       onRuntimeChanged={vi.fn()}
       onAddWorkspace={vi.fn().mockResolvedValue(undefined)}
       onAddRoot={vi.fn().mockResolvedValue(undefined)}
@@ -158,6 +168,82 @@ describe("GettingStartedCard", () => {
     expect(screen.getByRole("button", { name: tr("onboarding.addWorkspace") })).toBeVisible();
     expect(screen.getByRole("button", { name: tr("home.addScanRoot") })).toBeVisible();
     expect(screen.queryByText(tr("onboarding.readScope"))).not.toBeInTheDocument();
+  });
+
+  it("prioritizes waiting, running and continuable sessions over newer history", () => {
+    const latest = "2026-11-28T12:00:00Z";
+    const earlier = "2026-11-26T09:00:00Z";
+    renderCard({
+      platform: "windows",
+      sessions: [
+        makeSession("read", "Newest Claude history", latest),
+        makeSession("idle", "Continue the migration", earlier, "codex"),
+        {
+          ...makeSession("running", "Running task", latest, "codex"),
+          continuation: { status: "running", executionLocation: "agentkib" },
+        },
+        {
+          ...makeSession("waiting", "Waiting for approval", earlier, "codex"),
+          continuation: { status: "awaiting-approval", executionLocation: "agentkib" },
+        },
+      ],
+      onResumeSession: vi.fn(),
+    });
+    const rows = screen.getAllByRole("listitem");
+    expect(rows[0]).toHaveTextContent("Waiting for approval");
+    expect(rows[1]).toHaveTextContent("Running task");
+    expect(rows[2]).toHaveTextContent("Continue the migration");
+    expect(
+      within(rows[2]).getByRole("button", {
+        name: `${tr("onboarding.resumeSession")}: Continue the migration`,
+      }),
+    ).toHaveClass("bg-primary");
+    expect(screen.queryByText("Newest Claude history")).not.toBeInTheDocument();
+  });
+
+  it("lets Windows users browse Claude history and gives the primary action to adding a folder", async () => {
+    const onResumeSession = vi.fn();
+    const onAddRoot = vi.fn().mockResolvedValue(undefined);
+    const session = makeSession("claude-history", "Claude history", "2026-11-28T09:00:00Z");
+    renderCard({
+      platform: "windows",
+      workspaces: [workspace],
+      sessions: [session],
+      installations: [{ agent: "claude-code", installed: true }] as AgentInstallation[],
+      onResumeSession,
+      onNewSession: vi.fn(),
+      onAddRoot,
+    });
+    expect(
+      screen.queryByRole("button", { name: `${tr("onboarding.resumeSession")}: Claude history` }),
+    ).not.toBeInTheDocument();
+    const row = screen.getByRole("listitem");
+    expect(row).toHaveTextContent("View only");
+    const open = within(row).getByRole("button", { name: "Open session: Claude history" });
+    expect(open).not.toHaveClass("bg-primary");
+    const addFolder = screen.getByRole("button", { name: tr("onboarding.addFolder") });
+    expect(addFolder).toHaveClass("bg-primary");
+    await userEvent.click(addFolder);
+    expect(onAddRoot).toHaveBeenCalledOnce();
+    await userEvent.click(open);
+    expect(onResumeSession).toHaveBeenCalledExactlyOnceWith(session);
+  });
+
+  it("offers a supported new session as primary when there is only read-only history", () => {
+    renderCard({
+      platform: "windows",
+      workspaces: [workspace],
+      sessions: [makeSession("claude-history", "Claude history", "2026-11-28T09:00:00Z")],
+      installations: [{ agent: "codex", installed: true }] as AgentInstallation[],
+      onResumeSession: vi.fn(),
+      onNewSession: vi.fn(),
+    });
+    expect(screen.getByRole("button", { name: tr("sessions.newConversation") })).toHaveClass(
+      "bg-primary",
+    );
+    expect(screen.getByRole("button", { name: tr("onboarding.addFolder") })).not.toHaveClass(
+      "bg-primary",
+    );
   });
 
   it("wires connect phone and project agent entry cards", async () => {

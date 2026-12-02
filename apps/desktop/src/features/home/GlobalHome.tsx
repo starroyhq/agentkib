@@ -87,6 +87,8 @@ export function GlobalHome({
           memories={memories}
           installations={installations}
           installationsPending={installationsPending}
+          access={sessions.replies?.access}
+          answered={sessions.replies?.answered}
           remoteConnected={Boolean(side?.remote && side.remote.devices > 0)}
           onRuntimeChanged={onRuntimeChanged}
           additionsBusy={adding}

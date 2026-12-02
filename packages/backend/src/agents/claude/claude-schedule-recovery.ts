@@ -77,6 +77,13 @@ function hasPendingUserQueue(state: ClaudeHostState): boolean {
   return state.work.some((item) => item.kind === "queue" && active(item));
 }
 
+function claudeScheduleNeedsPersonResume(state: ClaudeHostState): boolean {
+  return (
+    state.paused &&
+    (state.reason === "user-paused" || state.reason?.startsWith("authorization-") === true)
+  );
+}
+
 export function normalizeClaudeScheduleStop(
   state: ClaudeHostState,
   requireQueueConfirmation = false,
@@ -91,6 +98,18 @@ export function normalizeClaudeScheduleStop(
       state.reason = state.queueResumeRequired ? unconfirmedQueuePause : null;
       state.paused = state.reason !== null;
     }
+  }
+  if (
+    !requireQueueConfirmation &&
+    claudeScheduleNeedsPersonResume(state) &&
+    !state.work.some(active)
+  ) {
+    // Clearing the empty queue's pause must not start an objective that was held by it.
+    if (state.goal?.status === "active") {
+      state.goal.status = "paused";
+      state.goal.reason = state.reason;
+    }
+    restoreClaudeScheduleGuards(state);
   }
   if (!state.paused) {
     // Compatibility: An older host cleared the pause without knowing the new stop flags.
@@ -154,7 +173,7 @@ export function claudeWorkerQueueNeedsResume(state: ClaudeHostState): boolean {
   const reason = state.reason;
   return (
     claudeUserScheduleStopped(state) ||
-    (state.paused && (reason === "user-paused" || reason?.startsWith("authorization-") === true)) ||
+    claudeScheduleNeedsPersonResume(state) ||
     state.queueResumeRequired === true ||
     reason === unconfirmedQueuePause ||
     state.work.some(({ status }) => status === "unknown") ||

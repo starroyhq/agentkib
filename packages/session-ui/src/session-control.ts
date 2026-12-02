@@ -36,7 +36,7 @@ import type {
   InteractionOutcome,
 } from "./interaction-outcomes";
 import { DEVIN_TURN_REASONS } from "./devin-terminal";
-import { retryBusyRead } from "./session-read-retry";
+import { refreshRefusedSend, retryBusyRead, type SessionRefresh } from "./session-read-retry";
 import {
   sameModelSendState,
   sessionControlAvailability,
@@ -540,7 +540,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   setMessage: (message: string) => void;
   setHistoryReferences: (references: ResolvedHistoryReference[]) => void;
   setModal: (modal: undefined) => void;
-  refresh: () => Promise<void>;
+  refresh: SessionRefresh;
   fail: (error: unknown, generation?: number) => void;
   historyMessageText: (message: string, references: readonly ResolvedHistoryReference[]) => string;
   forgetPending: (scope: string, requestId: string) => void;
@@ -1190,8 +1190,9 @@ export function createSessionControl<Pending extends SessionControlPending>({
               kind,
             );
             // A local refusal has already settled. A recovery read may itself be blocked.
-            if (enteredTransport) await refresh();
-            else void refresh().catch((error) => fail(error, g));
+            const recover = kind === "send" ? () => refreshRefusedSend(refresh) : refresh;
+            if (enteredTransport) await recover();
+            else void recover().catch((error) => fail(error, g));
           } else {
             if (!card || !scope) setNotice("uncertain", undefined, kind);
             if (scope && kind === "send" && command === undefined && !detachInput)

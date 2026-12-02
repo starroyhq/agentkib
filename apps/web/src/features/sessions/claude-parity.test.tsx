@@ -1507,6 +1507,33 @@ describe("Claude Remote parity", () => {
         expect(screen.getByRole("textbox", { name: "发送消息" })).toHaveValue(
           "Send after settings and a control change",
         );
+        const retries: AbortController[] = [];
+        const timeout = AbortSignal.timeout.bind(AbortSignal);
+        vi.spyOn(AbortSignal, "timeout").mockImplementation((milliseconds) => {
+          if (milliseconds !== 4000) return timeout(milliseconds);
+          const deadline = new AbortController();
+          retries.push(deadline);
+          return deadline.signal;
+        });
+        const readsBefore = host.fetcher.mock.calls.filter(([url]) =>
+          String(url).includes("/live?"),
+        ).length;
+        await act(async () => fireEvent.click(screen.getByRole("button", { name: "重试" })));
+        await waitFor(() =>
+          expect(
+            host.fetcher.mock.calls.filter(([url]) => String(url).includes("/live?")).length,
+          ).toBeGreaterThan(readsBefore),
+        );
+        expect(retries).toHaveLength(1);
+        await act(async () => retries[0]!.abort());
+        expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
+        expect(screen.getByRole("textbox", { name: "发送消息" })).toHaveValue(
+          "Send after settings and a control change",
+        );
+        await act(async () => fireEvent.click(screen.getByRole("button", { name: "重试" })));
+        expect(retries).toHaveLength(2);
+        await act(async () => retries[1]!.abort());
+        expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
         await act(async () => finishReconciliation(Response.json(host.state.live)));
         expect(host.state.mutations).toHaveLength(1);
         return;

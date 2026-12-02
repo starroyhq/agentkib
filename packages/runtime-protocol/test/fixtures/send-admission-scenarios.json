@@ -1143,6 +1143,51 @@
       }
     },
     {
+      "id": "settle-timeout-refresh-idle-retry-mobile",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "mobile",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "status": "running",
+          "turn": "mine",
+          "turnActor": "this-device"
+        },
+        {
+          "revision": 11,
+          "atMs": 4001,
+          "status": "idle",
+          "turn": null
+        }
+      ],
+      "refreshAtMs": 4001,
+      "expected": {
+        "firstAttempt": {
+          "nativeInputs": 0,
+          "outcome": "not-dispatched",
+          "reason": "send-admission-unsettled"
+        },
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 1,
+        "maxClientHoldMs": 4001
+      }
+    },
+    {
       "id": "same-owner-started-another-turn",
       "agent": "claude-code",
       "executionMode": "claude-managed",

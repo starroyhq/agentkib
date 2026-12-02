@@ -22,6 +22,12 @@ type Frame = {
   reason?: string;
 };
 
+type AttemptResult = {
+  nativeInputs: number;
+  outcome: string;
+  reason: string | null;
+};
+
 const { scenarios } = JSON.parse(
   readFileSync(
     new URL(
@@ -37,10 +43,9 @@ const { scenarios } = JSON.parse(
     shown: { revision: number };
     action: { actor: string };
     timeline: Frame[];
-    expected: {
-      nativeInputs: number;
-      outcome: string;
-      reason: string | null;
+    refreshAtMs?: number;
+    expected: AttemptResult & {
+      firstAttempt?: AttemptResult;
       keepDraft: boolean;
       automaticRetries: number;
       maxClientHoldMs: number;
@@ -91,32 +96,46 @@ it.each(scenarios)("checks host send admission for $id", async (scenario) => {
     return live!;
   };
   let nativeInputs = 0;
-  let reason: string | null = null;
-  try {
-    const initial = project();
-    if (scenario.hostSendAdmissionVersion) {
-      const input = { expectedRevision: scenario.shown.revision, deviceId: scenario.action.actor };
-      await history.waitForTurn("s", input, project);
-      history.assertReady("s", input, project());
-    } else {
-      if (initial.revision !== scenario.shown.revision) throw new Error("stale_state");
-      if (!initial.sendEnabled) throw new Error("control_unavailable");
+  const attempt = async (requestId: string): Promise<AttemptResult> => {
+    try {
+      const initial = project();
+      if (scenario.hostSendAdmissionVersion) {
+        const input = {
+          requestId,
+          expectedRevision: scenario.shown.revision,
+          deviceId: scenario.action.actor,
+        };
+        await history.waitForTurn("s", input, project);
+        history.assertReady("s", input, project());
+      } else {
+        if (initial.revision !== scenario.shown.revision) throw new Error("stale_state");
+        if (!initial.sendEnabled) throw new Error("control_unavailable");
+      }
+      nativeInputs++;
+      return { nativeInputs, outcome: "accepted", reason: null };
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      return { nativeInputs, outcome: "not-dispatched", reason: error.message };
     }
-    nativeInputs++;
-  } catch (error) {
-    if (!(error instanceof Error)) throw error;
-    reason = error.message;
+  };
+  const first = await attempt("first-request");
+  const retry = Object.values(REMOTE_ERROR_CONTRACT).find(
+    (entry) => entry.code === first.reason,
+  )?.retry;
+  if (scenario.expected.firstAttempt) {
+    expect(first).toEqual(scenario.expected.firstAttempt);
+    expect(now).toBe(4_000);
   }
-  const retry = Object.values(REMOTE_ERROR_CONTRACT).find((entry) => entry.code === reason)?.retry;
-  expect({ nativeInputs, outcome: reason ? "not-dispatched" : "accepted", reason }).toEqual({
+  if (scenario.refreshAtMs !== undefined) now = Math.max(now, scenario.refreshAtMs);
+  const retryAfterRefresh = retry === "after-refresh" && project().status === "idle";
+  expect(retryAfterRefresh ? 1 : 0).toBe(scenario.expected.automaticRetries);
+  const result = retryAfterRefresh ? await attempt("retry-request") : first;
+  expect(result).toEqual({
     nativeInputs: scenario.expected.nativeInputs,
     outcome: scenario.expected.outcome,
     reason: scenario.expected.reason,
   });
-  expect(reason !== null).toBe(scenario.expected.keepDraft);
-  const refreshed = project();
-  const retryAfterRefresh = retry === "after-refresh" && refreshed.status === "idle";
-  expect(retryAfterRefresh ? 1 : 0).toBe(scenario.expected.automaticRetries);
+  expect(result.reason !== null).toBe(scenario.expected.keepDraft);
   expect(now).toBeLessThanOrEqual(scenario.expected.maxClientHoldMs);
 });
 

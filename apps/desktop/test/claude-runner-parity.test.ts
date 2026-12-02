@@ -99,7 +99,7 @@ const fs = require('node:fs');
 const readline = require('node:readline');
 const log = (value) => fs.appendFileSync(process.env.PARITY_LOG, JSON.stringify(value) + '\n');
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\n');
-log({args: process.argv.slice(2)});
+log({args: process.argv.slice(2), managedBridge: process.env.AGENTKIB_CLAUDE_MANAGED});
 const mode = process.env.PARITY_MODE;
 const closeForegroundStream = code => {
   process.stdout.write('', () => {
@@ -333,6 +333,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       PATH: root,
       XDG_DATA_HOME: path.join(home, "data"),
       CLAUDE_CONFIG_DIR: config,
+      AGENTKIB_CLAUDE_MANAGED: "0",
       PARITY_LOG: log,
       PARITY_MODE: mode,
       PARITY_REPLY_IDS: JSON.stringify(nativeReplyIds),
@@ -429,6 +430,7 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
     it("prepares and discovers options without sending a model turn; settings require native acknowledgements", async () => {
       const f = fixture();
       const discovered = await f.runner.prepare(f.executable);
+      expect(f.frames()[0]).toMatchObject({ managedBridge: "1" });
       expect(discovered).toMatchObject({
         models: [{ value: "fixture-model" }],
         commands: [{ name: "fixture:check" }],

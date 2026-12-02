@@ -41,24 +41,26 @@ function messageFor(
   now: number,
   text?: string,
   previous?: { verdict: WorkerReviewVerdict; reply: string },
-): ReviewDelivery {
+): Pick<WorkerReview, "delivery" | "previousShortened"> {
   const id = reviewRequestId(review, role, round);
-  return {
+  const message = formatWorkerReviewMessage({
+    exchange: review.exchange,
+    subject: review.subject,
+    head: review.head,
+    role,
+    round,
+    text,
+    previous,
+  });
+  const delivery: ReviewDelivery = {
     id,
     requestId: id,
-    text: formatWorkerReviewMessage({
-      exchange: review.exchange,
-      subject: review.subject,
-      head: review.head,
-      role,
-      round,
-      text,
-      previous,
-    }),
+    text: message.text,
     attempt: 0,
     status: "pending",
     nextAt: now,
   };
+  return { delivery, ...(message.previousShortened && { previousShortened: true }) };
 }
 
 export function isReviewParticipant(expected: ReviewParticipant, actual: ReviewParticipant) {
@@ -95,6 +97,10 @@ export function createWorkerReview(
     !/^x-[a-f0-9]{8}$/.test(exchange)
   )
     throw new Error("invalid-worker-review");
+  const sanitizedReviewText =
+    first === "author" && reviewText ? sanitizeSessionText(reviewText, { value: 0 }) : undefined;
+  if (sanitizedReviewText && sanitizedReviewText.length > MAX_REVIEW_TASK)
+    throw new Error("invalid-worker-review");
   const currentReviewer = members.find((member) => isReviewParticipant(reviewer, member));
   const currentAuthor = members.find((member) => isReviewParticipant(author, member));
   if (
@@ -111,9 +117,7 @@ export function createWorkerReview(
     ...identity,
     workspaceId,
     participants: { reviewer: { ...currentReviewer }, author: { ...currentAuthor } },
-    ...(first === "author" && reviewText
-      ? { reviewText: sanitizeSessionText(reviewText, { value: 0 }) }
-      : {}),
+    ...(sanitizedReviewText ? { reviewText: sanitizedReviewText } : {}),
     maxRounds,
     waitingFor: first,
     round,
@@ -121,7 +125,7 @@ export function createWorkerReview(
     createdAt: now,
     updatedAt: now,
     conclusions: [],
-    delivery: messageFor(identity, first, round, now, text),
+    ...messageFor(identity, first, round, now, text),
   };
 }
 
@@ -159,6 +163,7 @@ export function finishWorkerReview(
             verdicts: review.conclusions,
             reply: options.reply,
             reason: options.reason,
+            previousShortened: review.previousShortened,
           }),
         };
   return {
@@ -303,7 +308,7 @@ export function observeWorkerReviewEnd(
       waitingFor,
       round: nextRound,
       reviewText: undefined,
-      delivery: messageFor(
+      ...messageFor(
         withHead,
         waitingFor,
         nextRound,

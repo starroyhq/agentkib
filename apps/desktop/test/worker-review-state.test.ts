@@ -1,5 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
+import { MAX_TEXT } from "../../../packages/backend/src/orchestration-tools";
+import { workerTaskWithRole } from "../../../packages/backend/src/orchestration-worker-role";
 import type {
   ReviewRequest,
   WorkerReview,
@@ -92,6 +94,9 @@ describe("Worker review state", () => {
     });
     expect(approved.review.terminalReport?.text).toContain("approved after 2 rounds");
     expect(approved.review.terminalReport?.text).toContain("review.md");
+    expect(approved.review.terminalReport?.text).not.toContain(
+      "A previous worker result was shortened",
+    );
     expect(
       new Set([
         first.delivery.id,
@@ -131,6 +136,47 @@ describe("Worker review state", () => {
         ).review;
       }
     }
+  });
+
+  it("delivers the entire review brief before quoting a long author reply", () => {
+    const reviewText = "审".repeat(11_976) + "Verify the boundary too.";
+    const preparing = started(open({ first: "author", reviewText }));
+    const checking = closeTurn(
+      preparing,
+      "Prepared this change. ".padEnd(4_000, "a") +
+        verdict(preparing, { result: "ready", head: "ready-head", ref: "review-evidence.md" }),
+    ).review;
+    const message = checking.delivery.text;
+    const dispatch = workerTaskWithRole(message, {
+      label: '"'.repeat(48),
+      description: "r".repeat(1_200),
+      updatedAt: "2026-12-02T00:00:00Z",
+      updatedBy: "user",
+    });
+
+    expect(reviewText).toHaveLength(12_000);
+    expect(message.includes(reviewText)).toBe(true);
+    expect(message).toContain('ready · head ready-head · evidence "review-evidence.md"');
+    expect(message).toContain("Prepared this change.");
+    expect(message).toContain("[Previous worker result shortened]");
+    expect(dispatch.length).toBeLessThanOrEqual(MAX_TEXT);
+    expect(message).toMatch(/"result":"approve","head":"ready-head"\}\n```$/);
+
+    const reviewing = started(checking);
+    const changes = closeTurn(
+      reviewing,
+      verdict(reviewing, { result: "changes", head: "ready-head", count: 1 }),
+    );
+    const fixing = started(changes.review);
+    const fixed = closeTurn(fixing, verdict(fixing, { result: "fixed", head: "new-head" }));
+    const verifying = started(fixed.review);
+    const approved = closeTurn(
+      verifying,
+      verdict(verifying, { result: "approve", head: "new-head" }),
+    );
+    expect(approved.review.terminalReport?.text).toContain(
+      "A previous worker result was shortened",
+    );
   });
 
   it("handles duplicate live and backfill turns, repeated conclusions and late replies", () => {

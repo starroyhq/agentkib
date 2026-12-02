@@ -10,6 +10,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/backend/src/sessions/managed-receipt-retention.ts` | `Legacy acknowledgements can omit the outcome field and carry only the accepted boolean.` | 旧回执未带 `controlOutcome` 时，按明确的 `accepted` 或 `reconciled` 字段判断是否已结清，使旧回执也能裁剪载荷并保留重放结论。 | 桌面旧数据迁移至 0.38.0（含） | 受支持的升级起点均写入 `controlOutcome`，且已检查旧存量的保留期和裁剪结果。 |
+| `packages/backend/src/sessions/managed-receipt-retention.ts` | `Compatibility: triggers assign receipt deadlines for older writers.` | 回退后的旧版可照常结清回执，由 SQLite 触发器补写 `prune_after`；迁移前缺少可靠结清时间的存量从清理器首次检查起计时。 | 桌面升级及回退至 0.38.0（含） | 所有受支持的写入方自行保存期限，且回退往返和存量夹具确认不再依赖触发器或首次检查补期限。 |
 | `packages/backend/src/agents/claude/claude-goal-usage.ts` | `Legacy terminal usage was already included in tokensUsed. Unknown outcomes were not.` | 保留旧宿主状态里已计入预算的轮次，升级时不重复计数。 | 旧数据迁移至 0.38.0（含） | 所有支持的升级起点均写入 `usageAccounted` 且存量数据完成迁移后移除。 |
 | `packages/backend/src/agents/claude/claude-bridge-reports.ts` | `Compatibility: Older hosts acknowledged a report when taking it over.` | 0.37.2 接管时给待发汇报写过终端回执。交还先保存原批次，再删这些回执，恢复终端可领取。 | 0.37.2 与更新宿主轮流读取同一目录。 | 按 U45 保留至 0.38.0（含），并确认受支持的回退目标和保留记录均不会留下接管回执。 |
 | `packages/backend/src/agents/claude/claude-terminal-return-evidence.ts` | `Compatibility: Released records predating terminalReturn need durable evidence.` | 旧托管记录没有终端接回标记。读取同一会话的持久回执判断交还途径或交还后的终端派发，证据不足时保留已交还。 | v0.37.2 及以前写出的托管记录。 | 按 U45 保留至 0.38.0（含），确认仍支持的升级起点不会留下无标记的交还记录后移除。 |

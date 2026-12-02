@@ -5,7 +5,7 @@ const retentionMs = 7 * 24 * 60 * 60 * 1_000;
 const batchSize = 32;
 const batchBytes = 2 * 1_024 * 1_024;
 const largeFieldBytes = 4 * 1_024;
-// Historical acknowledgements can use the accepted boolean without an outcome field.
+// Legacy acknowledgements can omit the outcome field and carry only the accepted boolean.
 // Leave malformed, pending and inconclusive evidence available to reconciliation.
 const settled = (row: string) => `CASE WHEN ${row}phase='resolved' AND json_valid(${row}result)
   THEN json_extract(${row}result,'$.reason') IS NOT 'control-outcome-unconfirmed' AND
@@ -16,6 +16,7 @@ const settled = (row: string) => `CASE WHEN ${row}phase='resolved' AND json_vali
      )))
   ELSE 0 END`;
 
+// Compatibility: triggers assign receipt deadlines for older writers.
 export function addManagedReceiptRetention(database: DatabaseSync): void {
   const deadline = `CAST(unixepoch('subsec') * 1000 AS INTEGER) + ${retentionMs}`;
   database.exec(`
@@ -69,8 +70,8 @@ export function ageManagedReceipts(database: DatabaseSync, now: number): number 
 
   beginSqliteWrite(database, "managed-ledger");
   try {
-    // Older builds keep writing through the triggers. Rows that predate the migration
-    // have no trustworthy age, so give each one the full period from first observation.
+    // Rows that predate the migration have no trustworthy age. Start a full retention
+    // period when the cleanup first observes each of them.
     database
       .prepare(`UPDATE managed_commands SET prune_after=? WHERE rowid IN (
       SELECT rowid FROM managed_commands WHERE ${unaged} LIMIT ?

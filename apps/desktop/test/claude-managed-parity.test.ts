@@ -2,6 +2,7 @@ import {
   OrchestrationService,
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
+import { LEAD_DEFAULTS, LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { claudeWorkerControlInput } from "../../../packages/backend/src/agents/claude/claude-host-control-input";
 import { recordClaudeWriterCleanup } from "../../../packages/backend/src/agents/claude/claude-writer-cleanup";
@@ -70,30 +71,33 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-const { scenarios: sendAdmissionScenarios } = JSON.parse(
-  readFileSync(
-    new URL(
-      "../../../packages/runtime-protocol/test/fixtures/send-admission-scenarios.json",
-      import.meta.url,
+const writerCleanupSendScenarios = [
+  { id: "writer-cleanup-same-device", origin: "same-device" },
+  { id: "writer-cleanup-other-turn", origin: "another-device" },
+  { id: "writer-cleanup-other-turn", origin: "project-agent" },
+  { id: "writer-cleanup-restart", origin: "same-device" },
+  { id: "writer-cleanup-fork", origin: "same-device" },
+];
+
+function writerCleanupSendExpectation(scenario: string) {
+  const { scenarios } = JSON.parse(
+    readFileSync(
+      new URL(
+        "../../../packages/runtime-protocol/test/fixtures/send-admission-scenarios.json",
+        import.meta.url,
+      ),
+      "utf8",
     ),
-    "utf8",
-  ),
-) as {
-  scenarios: {
-    id: string;
-    expected: { nativeInputs: number; outcome: string; reason: string | null };
-  }[];
-};
-const writerCleanupSendScenarios = sendAdmissionScenarios
-  .filter(({ id }) => id.startsWith("writer-cleanup-"))
-  .flatMap((scenario) =>
-    scenario.id === "writer-cleanup-other-turn"
-      ? [
-          { ...scenario, origin: "another-device" },
-          { ...scenario, origin: "project-agent" },
-        ]
-      : [{ ...scenario, origin: "same-device" }],
-  );
+  ) as {
+    scenarios: Array<{
+      id: string;
+      expected: { nativeInputs: number; outcome: string; reason: string | null };
+    }>;
+  };
+  const expected = scenarios.find(({ id }) => id === scenario)?.expected;
+  if (!expected) throw new Error(`Missing shared send scenario: ${scenario}`);
+  return expected;
+}
 
 type AutoHandoverObservations = {
   preflight: "auto" | "default" | null;
@@ -1007,7 +1011,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 
     it.skipIf(process.platform !== "darwin").each(writerCleanupSendScenarios)(
       "checks old send admission after writer cleanup ($id, $origin)",
-      async ({ id: scenario, origin, expected }) => {
+      async ({ id: scenario, origin }) => {
         const f = handoverFixture("writer-cleanup-admission", "default");
         const { id } = f;
         const deviceId = "browser-device-a";
@@ -1023,6 +1027,39 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         const shown = await f.owner.live(id, true);
         expect(shown).toMatchObject({ status: "idle", sendEnabled: true });
         const priorId = randomUUID();
+        if (origin === "project-agent") {
+          const registry = new LeadRegistry(f.root, f.owner.bootId);
+          const leadId = randomUUID();
+          const laneId = randomUUID();
+          const createdAt = new Date().toISOString();
+          registry.registerWorkers(
+            leadId,
+            () => [
+              {
+                id: laneId,
+                name: "worker-1",
+                sessionId: id,
+                workspaceId: "workspace",
+                agent: "claude-code",
+                policyId: null,
+                title: null,
+                createdAt,
+                reportedTurns: [],
+                lastReport: null,
+              },
+            ],
+            null,
+            () => ({
+              sessionId: leadId,
+              deviceId: priorDevice,
+              createdAt,
+              paused: false,
+              reason: null,
+              scope: { ...LEAD_DEFAULTS, workspaceIds: ["workspace"], policies: [] },
+            }),
+          );
+          registry.rememberWorkerTask(leadId, laneId, priorId);
+        }
         const terminate = macOwnedProcesses.MacOwnedProcessTree.prototype.terminate;
         vi.spyOn(
           macOwnedProcesses.MacOwnedProcessTree.prototype,
@@ -1120,32 +1157,53 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         expect(nativeInputs()).toEqual([priorId]);
 
         const requestId = randomUUID();
-        const response = await owner.request({
-          operation: "send",
-          sessionId: id,
-          requestId,
-          deviceId,
-          runtimeBootId: f.owner.bootId,
-          expectedRevision: shown.revision,
-          experimentalEnabled: true,
-          text: "A new request from the old view",
-        });
-        expect(response).toMatchObject({
-          accepted: expected.outcome === "accepted",
-          controlOutcome: expected.outcome,
-          ...(expected.reason && { error: expected.reason }),
-        });
-        expect(response.error).not.toBe("stale-Claude-revision");
-        expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
-          found: true,
-          sessionId: id,
-          operation: "send",
-          status: expected.outcome,
-          ...(expected.reason && { ack: { error: expected.reason } }),
-        });
-        await expect
-          .poll(nativeInputs)
-          .toEqual([priorId, ...(expected.nativeInputs === 1 ? [requestId] : [])]);
+        const send = () =>
+          owner.request({
+            operation: "send",
+            sessionId: id,
+            requestId,
+            deviceId,
+            runtimeBootId: f.owner.bootId,
+            expectedRevision: shown.revision,
+            experimentalEnabled: true,
+            text: "A new request from the old view",
+          });
+        const receipt = () => readControlReceipt(f.root, { requestId, deviceId });
+        // The standalone writer recovery PR still uses exact revision checks. Once the
+        // semantic admission contract is available, the same host replay consumes its table.
+        const semanticAdmission = shown.sendAdmissionVersion === 1;
+        if (!semanticAdmission && scenario === "writer-cleanup-restart") {
+          await expect(send()).rejects.toThrow("invalid-managed-control");
+          expect(receipt()).toMatchObject({ found: false });
+          expect(nativeInputs()).toEqual([priorId]);
+        } else {
+          const expected = semanticAdmission
+            ? writerCleanupSendExpectation(scenario)
+            : {
+                nativeInputs: 0,
+                outcome: "not-dispatched",
+                reason:
+                  scenario === "writer-cleanup-fork"
+                    ? "control-outcome-unconfirmed"
+                    : "stale-Claude-revision",
+              };
+          const response = await send();
+          expect(response).toMatchObject({
+            accepted: expected.outcome === "accepted",
+            controlOutcome: expected.outcome,
+            ...(expected.reason && { error: expected.reason }),
+          });
+          expect(receipt()).toMatchObject({
+            found: true,
+            sessionId: id,
+            operation: "send",
+            status: expected.outcome,
+            ...(expected.reason && { ack: { error: expected.reason } }),
+          });
+          await expect
+            .poll(nativeInputs)
+            .toEqual([priorId, ...(expected.nativeInputs === 1 ? [requestId] : [])]);
+        }
         if (scenario === "writer-cleanup-fork")
           expect(readRecord().writerCleanup).toEqual(locked.writerCleanup);
         expect(readControlReceipt(f.root, { requestId: priorId, deviceId: priorDevice })).toEqual(

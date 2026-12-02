@@ -4210,7 +4210,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it.each(["user", "worker-stop", "system", "usage-limit", "expired-usage-limit"] as const)(
+    it.each([
+      "user",
+      "empty-user-pause",
+      "worker-stop",
+      "system",
+      "usage-limit",
+      "expired-usage-limit",
+    ] as const)(
       "admits queued Worker tasks according to the %s pause while allowing the person's queue edit",
       async (pause) => {
         const lead = await create();
@@ -4257,14 +4264,15 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         await (await call("notifications/initialized")).text();
 
         const userPaused = pause === "user";
+        const clearsEmptyPause = pause === "empty-user-pause";
         const workerStopped = pause === "worker-stop";
         const expired = pause === "expired-usage-limit";
-        if (userPaused || workerStopped) writeFileSync(modeFile, "hold");
+        if (userPaused || clearsEmptyPause || workerStopped) writeFileSync(modeFile, "hold");
         const dispatchFirst = async () => {
           const first = await send(worker, "The first Worker turn");
           expect(first.status, JSON.stringify(first.body)).toBe(200);
         };
-        if (userPaused || workerStopped) await dispatchFirst();
+        if (userPaused || clearsEmptyPause || workerStopped) await dispatchFirst();
         else await awaitTurnResult(worker, dispatchFirst);
         const state = await live(worker);
         expect(state.sourceSessionId).toEqual(expect.any(String));
@@ -4283,6 +4291,33 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect(response.ok).toBe(true);
           return JSON.parse((await response.json()).result.content[0].text);
         };
+        if (clearsEmptyPause) {
+          expect((await action(worker, "queue-add", { text: "Cancel this item" })).status).toBe(
+            200,
+          );
+          expect((await action(worker, "queue-pause")).status).toBe(200);
+          const queue = (await http(`/managed/queue?sessionId=${worker}`)).body;
+          expect(queue).toMatchObject({ paused: true, data: [{ id: expect.any(String) }] });
+          expect(await workerSend("Blocked while paused", 11)).toMatchObject({
+            accepted: false,
+            reason: "worker-queue-paused",
+            controlOutcome: "not-dispatched",
+          });
+          expect(
+            await action(worker, "queue-delete", { queuedSubmissionId: queue.data[0].id }),
+          ).toMatchObject({ status: 200 });
+          expect((await http(`/managed/queue?sessionId=${worker}`)).body).toMatchObject({
+            paused: false,
+            data: [],
+          });
+          expect(await workerSend("Queue first task after deletion", 12)).toMatchObject({
+            accepted: true,
+            operation: "queue-add",
+            controlOutcome: "accepted",
+          });
+          expect(taskInputs()).toEqual(["The first Worker turn"]);
+          return;
+        }
         if (userPaused) {
           const queuedBeforeStop = await action(worker, "queue-add", {
             text: "Keep the old queue",

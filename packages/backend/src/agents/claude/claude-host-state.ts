@@ -430,6 +430,7 @@ export class ClaudeHostStateStore {
     readonly bootId: string,
     private readonly scheduling: {
       requireQueueConfirmation?: true;
+      turnMayHitLimit?: (sessionId: string) => boolean;
       quitContinuationPending?: (sessionId: string) => boolean;
       userDelegationPaused?: (sessionId: string) => boolean;
       scheduleChanged?: (sessionId: string) => void;
@@ -495,6 +496,7 @@ export class ClaudeHostStateStore {
     sessionId: string,
     fn: (state: ClaudeHostState, database: DatabaseSync) => T,
     writeState?: (result: T) => boolean,
+    completingTurn = false,
   ): T {
     const database = openManagedLedger(this.dataDir, true)!;
     let scheduleChanged = false;
@@ -517,7 +519,12 @@ export class ClaudeHostStateStore {
       const before = this.scheduling.scheduleChanged && claudeScheduleSignature(state);
       if (retireLegacyArchive(state)) state.revision++;
       if (state.reason === unconfirmedQueuePause) state.queueResumeRequired = true;
-      normalizeClaudeScheduleStop(state, this.scheduling.requireQueueConfirmation);
+      const turnMayHitLimit = this.scheduling.turnMayHitLimit?.(sessionId) === true;
+      normalizeClaudeScheduleStop(
+        state,
+        this.scheduling.requireQueueConfirmation,
+        completingTurn || turnMayHitLimit,
+      );
       if (!this.scheduling.requireQueueConfirmation) checkClaudeQueueUpgrade(state);
       recoverClaudeScheduleBoot(
         state,
@@ -527,8 +534,16 @@ export class ClaudeHostStateStore {
       );
       state.settledRequests ??= [];
       recoverGoalUsage(state);
+      const previousPause = state.paused ? state.reason : null;
+      const hadWork = turnMayHitLimit && state.paused && state.work.some(active);
       result = fn(state, database);
-      normalizeClaudeScheduleStop(state, this.scheduling.requireQueueConfirmation);
+      // A new pause can precede the turn's quota result. Removing the final scheduled
+      // item retires the queue pause, unless a quota continuation already needs it.
+      normalizeClaudeScheduleStop(
+        state,
+        this.scheduling.requireQueueConfirmation,
+        (state.paused && state.reason !== previousPause) || (turnMayHitLimit && !hadWork),
+      );
       if (!writeState || writeState(result)) {
         const record = JSON.stringify(state);
         if (record !== row?.record)
@@ -589,7 +604,11 @@ export class ClaudeHostStateStore {
       const state = peekClaudeHostState(database, sessionId);
       if (state) {
         retireLegacyArchive(state);
-        normalizeClaudeScheduleStop(state, this.scheduling.requireQueueConfirmation);
+        normalizeClaudeScheduleStop(
+          state,
+          this.scheduling.requireQueueConfirmation,
+          this.scheduling.turnMayHitLimit?.(sessionId),
+        );
       }
       return state;
     });
@@ -1267,7 +1286,7 @@ export class ClaudeHostStateStore {
       autoContinue?: boolean;
     },
   ): void {
-    this.#transaction(sessionId, (state) => {
+    const completeTurn = (state: ClaudeHostState) => {
       const item = state.work.find((work) => work.requestId === requestId);
       const closing =
         item?.status === "dispatched" || (item?.status === "unknown" && !result.unknown);
@@ -1428,6 +1447,7 @@ export class ClaudeHostStateStore {
               .filter((work) => !active(work) && !goal.missingUsageStepIds?.includes(work.id))
               .slice(-100),
           );
-    });
+    };
+    this.#transaction(sessionId, completeTurn, undefined, true);
   }
 }

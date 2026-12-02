@@ -546,6 +546,36 @@ describe("the host state of a session its usage limit holds", () => {
     expect(store.read(sessionId)).toMatchObject({ paused: true, reason: "user-paused", work: [] });
   });
 
+  it.each([true, false])(
+    "keeps an empty pause through reads before the live turn ends (limited: %s)",
+    async (limited) => {
+      const { directory, bootId, sessionId } = await fixture();
+      let running = true;
+      const store = new ClaudeHostStateStore(directory, bootId, {
+        turnMayHitLimit: () => running,
+      });
+      store.pause(sessionId, "user-paused");
+      for (const read of [store.peek(sessionId), store.read(sessionId)])
+        expect(read).toMatchObject({ paused: true, reason: "user-paused", work: [] });
+      running = false;
+      store.complete(sessionId, randomUUID(), {
+        success: !limited,
+        usage: null,
+        usageLimit: limited ? limit(Date.now() + HOUR) : null,
+      });
+      expect(store.read(sessionId)).toMatchObject({
+        paused: limited,
+        reason: limited ? "user-paused" : null,
+        work: [],
+      });
+      if (limited) {
+        const due = store.read(sessionId).usageLimit!.continueAt!;
+        expect(store.continueAfterLimit(sessionId, "continue", due + HOUR)).toBe("never");
+        expect(store.read(sessionId).work).toEqual([]);
+      }
+    },
+  );
+
   it("does not resume an already armed hold if the global setting was switched off", async () => {
     const { store, sessionId, directory } = await fixture();
     store.complete(sessionId, randomUUID(), {

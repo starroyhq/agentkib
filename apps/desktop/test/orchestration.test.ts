@@ -1923,7 +1923,7 @@ describe("Project Agent supervision", () => {
             turn_id: "turn",
             kind: "agent-message",
             content: "Only the interim summary",
-            message_phase: "commentary",
+            claude_update_summary: true,
           },
         ],
       },
@@ -1937,6 +1937,7 @@ describe("Project Agent supervision", () => {
     );
     expect(report?.text).toContain("turn ended: cancelled");
     expect(report?.text).not.toContain("Only the interim summary");
+    expect(report?.text).toContain("(no reply was recorded)");
     expect(report?.reply).toBeNull();
   });
 
@@ -5045,6 +5046,13 @@ describe("orchestration service", () => {
           codexTurnErrorEvent("failed-with-cli-error", "CLI error details", null),
           {
             kind: "agent-message",
+            content: "First I will inspect the project.",
+            turn_id: "stopped-after-update",
+            message_phase: "commentary",
+            ...(worker === "claude-other" && { claude_update_summary: true }),
+          },
+          {
+            kind: "agent-message",
             content: "I will run the checks.",
             turn_id: "stopped-after-update",
             message_phase: "commentary",
@@ -5125,19 +5133,43 @@ describe("orchestration service", () => {
       ["Codex", WORKER],
     ] as const;
 
-    it.each(reportingWorkers)(
-      "leaves a stopped %s turn without a reply when only commentary was recorded",
-      async (agent, worker) => {
-        const { orchestration, delivered, session } = await leading({}, worker);
+    it("reports the last Codex commentary as unfinished work after a stop", async () => {
+      const { orchestration, delivered, session } = await leading();
 
-        await orchestration.laneTurnEnded(session, "stopped-after-update", "cancelled");
+      await orchestration.laneTurnEnded(session, "stopped-after-update", "cancelled");
+
+      expect(delivered).toHaveLength(1);
+      const { text } = delivered[0]!;
+      expect(text).toContain("(Codex) · turn ended: cancelled");
+      expect(text).toContain("This turn did not complete.");
+      expect(text).toContain("unfinished work");
+      expect(text).toContain("I will run the checks.");
+      expect(text).not.toContain("First I will inspect the project.");
+    });
+
+    it.each(["completed", "ended"])(
+      "reports no reply when a %s Codex turn only has commentary",
+      async (outcome) => {
+        const { orchestration, delivered, session } = await leading();
+
+        await orchestration.laneTurnEnded(session, "stopped-after-update", outcome);
 
         expect(delivered).toHaveLength(1);
-        expect(delivered[0]!.text).toContain(`(${agent}) · turn ended: cancelled`);
         expect(delivered[0]!.text).toContain("(no reply was recorded)");
         expect(delivered[0]!.text).not.toContain("I will run the checks.");
       },
     );
+
+    it("reports no reply when a stopped Claude turn only has generated summaries", async () => {
+      const { orchestration, delivered, session } = await leading({}, "claude-other");
+
+      await orchestration.laneTurnEnded(session, "stopped-after-update", "cancelled");
+
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]!.text).toContain("(Claude Code) · turn ended: cancelled");
+      expect(delivered[0]!.text).toContain("(no reply was recorded)");
+      expect(delivered[0]!.text).not.toContain("I will run the checks.");
+    });
 
     it.each(reportingWorkers)(
       "reports the final %s reply when native history also contains commentary",

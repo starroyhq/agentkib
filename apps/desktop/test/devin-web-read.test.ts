@@ -1607,6 +1607,37 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
     expect(waiting).not.toHaveBeenCalled();
   }, 15_000);
 
+  it("reports the current Devin commentary as unfinished work after a stop", async () => {
+    const f = fixture();
+    const { orchestration, reports, assign, call } = project(f);
+    const reported = Promise.withResolvers<void>();
+    f.web.observeLanes({
+      turnEnded: (id, turnId, outcome, durationMs, historyTurnId, replyText) => {
+        void orchestration
+          .laneTurnEnded(id, turnId, outcome, durationMs, historyTurnId, replyText)
+          .then(reported.resolve, reported.reject);
+      },
+    });
+    await assign();
+    f.turn({ hold: true });
+    expect(
+      await call("worker_send", { worker: "worker-1", text: "Run the fixture" }),
+    ).toMatchObject({
+      accepted: true,
+    });
+    recordAnswer(f, "Run the fixture", "I started the checks.");
+    f.history.at(-1)!.message_phase = "commentary";
+    expect(await call("worker_stop", { worker: "worker-1" })).toMatchObject({ accepted: true });
+
+    await reported.promise;
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toContain("(Devin) · turn ended: cancelled");
+    expect(reports[0]).toContain("This turn did not complete.");
+    expect(reports[0]).toContain("unfinished work");
+    expect(reports[0]).toContain("I started the checks.");
+    expect(reports[0]).not.toContain("(no reply was recorded)");
+  }, 15_000);
+
   it("recovers only stored post-assignment terminal results, once after restart", async () => {
     const f = fixture();
     const readStates = new ConversationReadStates(

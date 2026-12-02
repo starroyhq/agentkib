@@ -760,7 +760,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           },
           antigravityEnabled: false,
         });
-        const nativeControl = vi.fn<LaneHost["control"]>((value) => reopened.request(value));
+        const nativeControl = vi.fn<LaneHost["control"]>((value) =>
+          reopened.request(claudeWorkerControlInput(value)),
+        );
         const authority = new OrchestrationService(
           f.root,
           reopened.bootId,

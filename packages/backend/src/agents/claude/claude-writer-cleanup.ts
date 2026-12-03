@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
+import { macBootIdentity, type MacBootIdentity } from "../../mac-boot-identity";
 import { macOwnedExitConfirmed } from "../../mac-owned-process-tree";
 import { settledClaudeSnapshot } from "./claude-execution";
 import type { ClaudeRecord } from "./claude-managed-record";
 import type { ClaudeManagedRunnerProcess } from "./claude-managed-runner";
-import { claudeOwnedWriterUnconfirmed } from "./claude-reconciliation-state";
 
 export type ClaudeCleanupRunner = Pick<
   ClaudeManagedRunnerProcess,
@@ -41,9 +41,63 @@ function cleanupScope(record: ClaudeRecord): string {
     .digest("hex");
 }
 
-/** Called only for snapshots emitted by the resident runner. The evidence stays on disk, not in live. */
+export function claudeOwnedWriterUnconfirmed(record: ClaudeRecord | null): boolean {
+  const reason = record?.snapshot.reason;
+  return typeof reason === "string" && reason.startsWith("Claude process cleanup unconfirmed");
+}
+
+type CleanupProof = {
+  version: 1;
+  scope: string;
+  identities?: unknown;
+  system?: MacBootIdentity;
+};
+
+function capturedCleanup(record: ClaudeRecord): CleanupProof | undefined {
+  const proof = record.writerCleanup;
+  if (
+    !proof ||
+    typeof proof !== "object" ||
+    !("version" in proof) ||
+    proof.version !== 1 ||
+    !("scope" in proof) ||
+    proof.scope !== cleanupScope(record)
+  )
+    return;
+  return proof as CleanupProof;
+}
+
+function systemRestarted(previous: MacBootIdentity | undefined, system: MacBootIdentity) {
+  return (
+    previous?.machine === system.machine &&
+    typeof previous.boot === "string" &&
+    /^[a-f0-9]{64}$/.test(previous.boot) &&
+    previous.boot !== system.boot
+  );
+}
+
+function previousTreeExited(proof: CleanupProof | undefined, system: MacBootIdentity | undefined) {
+  if (!proof || (proof.system && proof.system.machine !== system?.machine)) return false;
+  return (
+    macOwnedExitConfirmed(proof.identities) ||
+    (system !== undefined && systemRestarted(proof.system, system))
+  );
+}
+
+export function claudeWriterCleanupNeedsMachineRestart(record: ClaudeRecord | null): boolean {
+  if (!record || record.released || !claudeOwnedWriterUnconfirmed(record)) return false;
+  const proof = capturedCleanup(record);
+  const system = macBootIdentity();
+  return Boolean(
+    system &&
+    proof?.identities === undefined &&
+    proof?.system?.machine === system.machine &&
+    proof.system.boot === system.boot,
+  );
+}
+
+/** Called only for snapshots emitted by the resident runner. The proof is never projected. */
 export function recordClaudeWriterCleanup(record: ClaudeRecord, runner: ClaudeCleanupRunner): void {
-  const identities = runner.cleanupEvidence;
   if (!claudeOwnedWriterUnconfirmed(record)) {
     runnerCleanupScopes.delete(runner);
     delete record.writerCleanup;
@@ -51,33 +105,25 @@ export function recordClaudeWriterCleanup(record: ClaudeRecord, runner: ClaudeCl
   }
   const scope = cleanupScope(record);
   runnerCleanupScopes.set(runner, scope);
-  if (identities) record.writerCleanup = { version: 1, scope, identities };
+  const identities = runner.cleanupEvidence;
+  const system = capturedCleanup(record)?.system ?? macBootIdentity();
+  if (identities || system) record.writerCleanup = { version: 1, scope, identities, system };
   else delete record.writerCleanup;
-}
-
-function capturedCleanup(record: ClaudeRecord): unknown {
-  const proof = record.writerCleanup;
-  // Compatibility: Older records have no proof. An unfamiliar version cannot lift a writer fence.
-  if (
-    proof &&
-    typeof proof === "object" &&
-    "version" in proof &&
-    proof.version === 1 &&
-    "scope" in proof &&
-    proof.scope === cleanupScope(record) &&
-    "identities" in proof
-  )
-    return proof.identities;
 }
 
 export function canObserveClaudeWriterCleanup(
   record: ClaudeRecord,
   runner?: ClaudeCleanupRunner,
 ): boolean {
-  return runner
-    ? runnerCleanupScopes.get(runner) === cleanupScope(record) &&
-        (runner.cleanupExitObservation !== null || runner.cleanupEvidence !== undefined)
-    : capturedCleanup(record) !== undefined;
+  if (runner)
+    return (
+      runnerCleanupScopes.get(runner) === cleanupScope(record) &&
+      (runner.cleanupExitObservation !== null || runner.cleanupEvidence !== undefined)
+    );
+  const proof = capturedCleanup(record);
+  if (proof?.identities !== undefined) return true;
+  const system = macBootIdentity();
+  return Boolean(system && (!record.writerCleanup || systemRestarted(proof?.system, system)));
 }
 
 export async function recoverClaudeWriterCleanup(
@@ -87,24 +133,32 @@ export async function recoverClaudeWriterCleanup(
     read: () => ClaudeRecord | null;
     save: (record: ClaudeRecord) => void;
     stillAllowed: (record: ClaudeRecord) => boolean;
-    verifyNoOwner: () => Promise<void>;
+    verifyOwnership: () => Promise<void>;
   },
 ): Promise<boolean> {
+  if (
+    original.released ||
+    original.snapshot.status !== "outcome-unknown" ||
+    !options.stillAllowed(original)
+  )
+    return false;
+  const system = runner ? undefined : macBootIdentity();
+  if (system && !original.writerCleanup) {
+    // Compatibility: Older records have no proof. Observe this device's current boot under
+    // the writer lease so only a subsequent restart of this machine can prove exit.
+    original.writerCleanup = { version: 1, scope: cleanupScope(original), system };
+    options.save(original);
+    return false;
+  }
   const exited = (record: ClaudeRecord) =>
     runner
       ? !runner.isRetiring &&
         runnerCleanupScopes.get(runner) === cleanupScope(record) &&
         (runner.cleanupExitObservation === "exited" ||
           macOwnedExitConfirmed(runner.cleanupEvidence))
-      : macOwnedExitConfirmed(capturedCleanup(record));
-  if (
-    original.released ||
-    original.snapshot.status !== "outcome-unknown" ||
-    !options.stillAllowed(original) ||
-    !exited(original)
-  )
-    return false;
-  await options.verifyNoOwner();
+      : previousTreeExited(capturedCleanup(record), system);
+  if (!exited(original)) return false;
+  await options.verifyOwnership();
   const current = options.read();
   if (
     !current ||

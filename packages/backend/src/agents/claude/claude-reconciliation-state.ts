@@ -1,6 +1,10 @@
 import type { SessionReconciliation } from "@agentkib/runtime-protocol";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { ClaudeRecord } from "./claude-managed-record";
+import {
+  claudeOwnedWriterUnconfirmed,
+  claudeWriterCleanupNeedsMachineRestart,
+} from "./claude-writer-cleanup";
 
 type Live = Record<string, unknown>;
 export type ClaudeConversationPublisher = (
@@ -59,11 +63,6 @@ export function validClaudeReconcileFailure(value: unknown): value is ClaudeReco
 
 function turnId(live: Live): string | null {
   return typeof live.turnId === "string" ? live.turnId : null;
-}
-
-export function claudeOwnedWriterUnconfirmed(record: ClaudeRecord | null): boolean {
-  const reason = record?.snapshot.reason;
-  return typeof reason === "string" && reason.startsWith("Claude process cleanup unconfirmed");
 }
 
 function claudeReconcileFailure(
@@ -209,16 +208,15 @@ export class ClaudeReconciliationState {
 export function projectClaudeRecoveryFeatures(
   features: Record<string, { available: boolean; reason?: unknown }>,
   live: Live,
-  canEndProcess: boolean,
-  canFork: boolean,
+  options: false | { canEndProcess: boolean; canFork: boolean; record: ClaudeRecord | null },
 ): void {
+  if (!options) return;
   const stage = live.reconciliation as SessionReconciliation | null;
   if (stage?.phase === "reconciling")
     features.reconcile = { available: false, reason: "reconciling" };
-  for (const [key, allowed] of [
-    ["end-process", canEndProcess],
-    ["recovery-fork", canFork],
-  ] as const) {
-    if (allowed) features[key] = { available: true };
-  }
+  if (stage?.phase === "reconciling" || live.status !== "outcome-unknown") return;
+  if (options.canEndProcess) features["end-process"] = { available: true };
+  if (options.canFork) features["recovery-fork"] = { available: true };
+  if (!options.canEndProcess && claudeWriterCleanupNeedsMachineRestart(options.record))
+    features["writer-cleanup-restart"] = { available: true };
 }

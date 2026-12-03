@@ -96,6 +96,15 @@ Claude 的原生用户行可带 `clientUserMessageId`（原请求 UUID），历�
 
 失败响应的 `error` 和可选 `reason` 均使用已登记的代码。新指派 POST 按现有控制请求发送 `X-AgentKib-Protocol`，并可加 `?operation=lead-assign-workers` 以便早期拒绝也返回结果阶段。`controlOutcome: "not-dispatched"` 表示确认未登记。若是 `"unknown"` 或没有收到可信回执，只重新读项目 Agent 状态核对这批 Worker 的归属，勿自动重发。原来的 `GET /api/web/v1/managed/project-agent?sessionId=…` 继续返回项目 Agent 状态。 [共享样例](../../packages/runtime-protocol/test/fixtures/remote-contract.json)
 
+## 继续 Worker 的上一件任务
+
+项目 Agent 概览里的 `lead.workers[].continuation` 是可选能力。字段缺失时隐藏入口，`null` 时置灰。有值时把 `turnId`、`runtimeBootId`、Worker 会话 ID 和新的 UUID 一起提交给既有的 `POST /api/web/v1/managed/project-agent`，操作名为 `continue-worker`。可选 `locale` 决定这条「继续」的语言。桌面使用对应的 `lead-worker-continue` 主机操作。
+
+回包带同一个 `requestId` 和 `controlOutcome`。结果未知时，通过 Worker 会话的发送回执核对这个请求号。宿主会复核用户权限、指派、运行代及上一轮，并在正常发送路径派发。旧宿主的概览不带该能力，旧客户端可忽略它。
+
+`lead.autoTurnWarning` 可选，包含 `reason: "auto-turn-milestone"`、`turns` 和提醒 `id`。客户端按 `id` 去重。默认里程碑不进入暂停状态。实际自动轮次过快时使用暂停原因 `auto-turn-runaway`。旧客户端仍可按现有的 `paused` 渲染暂停。
+
+
 Claude 托管 Worker 的实时 `schedule.workerQueueRequiresResume` 说明宿主是否需要用户处理才能接收新的排队派工。字段缺失时客户端沿用旧宿主的暂停显示。可自动恢复的暂停仍可接收派工，等待原有调度条件成立后发送。需要用户处理时，宿主在入队事务里返回 `controlOutcome: "not-dispatched"` 与 `reason: "worker-queue-paused"`。人可以保留和编辑自己的排队内容。原生已收到或仍在核对的请求沿用原回执。
 
 ## Worker 汇报事件

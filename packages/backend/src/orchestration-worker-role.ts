@@ -50,6 +50,7 @@ export function applyWorkerRole(
   if (input === null && !lane.role) return null;
   if (input && input.label === lane.role?.label && input.description === lane.role.description)
     return lane.role;
+  delete lane.roleDelivery;
   const updatedAt = new Date().toISOString();
   if (input) lane.role = { ...input, updatedBy, updatedAt };
   else delete lane.role;
@@ -83,9 +84,10 @@ export function workerTaskWithRole(
   body: string,
   role: WorkerRole | undefined,
   notice?: WorkerNotice,
+  includeDescription = true,
 ): string {
   const prefix = workerNoticePrefix(notice);
   if (role)
-    return `${prefix}${ROLE_HEADER}${JSON.stringify(role.label)}\n${role.description}\n\n${TASK_HEADER}${body}`;
+    return `${prefix}${ROLE_HEADER}${JSON.stringify(role.label)}\n${includeDescription ? role.description + "\n" : ""}\n${TASK_HEADER}${body}`;
   return prefix ? prefix + TASK_HEADER + body : body;
 }

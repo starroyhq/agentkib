@@ -230,6 +230,17 @@ async function localClaudeRequestInner(
       role: input.role,
       deviceId: OWNER,
     });
+  if (operation === "lead-worker-continue")
+    return deps.managed({
+      operation,
+      sessionId: field(input.sessionId),
+      worker: field(input.worker),
+      requestId: field(input.requestId),
+      turnId: field(input.turnId),
+      runtimeBootId: field(input.runtimeBootId),
+      locale: typeof input.locale === "string" ? field(input.locale, 24) : undefined,
+      deviceId: OWNER,
+    });
   // Whether a session directs lanes, and making it do so, on behalf of this computer's owner.
   if (
     [

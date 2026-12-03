@@ -839,7 +839,7 @@ describe("a session row's menu on the desktop", () => {
       within(within(dialog).getByRole("button", { name: "Busy Codex" })).getByText("In use"),
     ).toBeVisible();
     expect(
-      within(within(dialog).getByRole("button", { name: "Disabled AG" })).getByText("Disabled"),
+      within(within(dialog).getByRole("button", { name: "Disabled AG" })).getByText("View only"),
     ).toBeVisible();
 
     await user.click(within(dialog).getByRole("button", { name: "Ready Codex" }));

@@ -370,7 +370,7 @@ it("waits for an idle Claude terminal recipient without placing a review in its 
   await orchestration.assignWorkers({ ...OWNER, workers: ["claude-other", "codex-branch"] });
   const [reviewer, author] = orchestration.status(LEAD)!.lanes;
   const terminal = {
-    executionMode: "claude-follower",
+    workerReviewSendOnly: true,
     queueEnabled: true,
     revision: 3,
     runtimeBootId: "boot",

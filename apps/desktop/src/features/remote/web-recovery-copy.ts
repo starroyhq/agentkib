@@ -20,9 +20,9 @@ export const webRecoveryCopy = {
       savedConfigurationInvalid: "已保存的 Web 配置无效",
       serverInterrupted: "本机 Web 服务意外中断。请重启 Web 服务后重试。",
       loginRequired: "远程访问需要登录这台电脑所属的账号。请登录后重试。",
-      claimPending: "电脑绑定结果待核对。请重新登录原账号，核对绑定后重试。",
-      registrationPending: "电脑登记结果待核对。请登录发起登记的账号后重试。",
-      registrationInvalid: "无法确认这台电脑的登记。请在账号管理中核对设备登记后重试。",
+      claimPending: "电脑绑定结果未确认。请重新登录原账号后重试。",
+      registrationPending: "电脑登记结果未确认。请登录发起登记的账号后重试。",
+      registrationInvalid: "无法确认这台电脑的登记。请在账号管理中检查设备登记后重试。",
       wrongAccount: "这台电脑与当前账号不匹配。请登录这台电脑原来所属的账号。",
       secureStorageUnavailable: "系统安全存储不可用。请恢复系统钥匙串或凭据存储后重新登录。",
       accountForbidden: "账号服务拒绝了操作。请在账号管理中检查账号状态。",
@@ -59,9 +59,9 @@ export const webRecoveryCopy = {
       savedConfigurationInvalid: "已儲存的 Web 設定無效",
       serverInterrupted: "本機 Web 服務意外中斷。請重新啟動 Web 服務後再試一次。",
       loginRequired: "遠端存取需要登入這台電腦所屬的帳號。請在帳號設定中登入後再試一次。",
-      claimPending: "電腦綁定結果待核對。請重新登入原帳號，核對綁定後再試一次。",
-      registrationPending: "電腦登記結果待核對。請登入開始登記時使用的帳號後再試一次。",
-      registrationInvalid: "無法確認這台電腦的登記。請在帳號管理中核對裝置登記後再試一次。",
+      claimPending: "電腦綁定結果未確認。請重新登入原帳號後再試一次。",
+      registrationPending: "電腦登記結果未確認。請登入開始登記時使用的帳號後再試一次。",
+      registrationInvalid: "無法確認這台電腦的登記。請在帳號管理中檢查裝置登記後再試一次。",
       wrongAccount: "這台電腦與目前帳號不符。請登入這台電腦原本所屬的帳號。",
       secureStorageUnavailable: "系統安全儲存無法使用。請恢復系統鑰匙圈或認證儲存後重新登入。",
       accountForbidden: "帳號服務拒絕了操作。請在帳號管理中檢查帳號狀態。",
@@ -112,9 +112,9 @@ export const webRecoveryCopy = {
       loginRequired:
         "Remote access requires the account that owns this computer. Sign in and retry.",
       claimPending:
-        "Computer linking needs verification. Sign in to the original account again to verify it.",
+        "Computer link outcome unconfirmed. Sign in to the original account again and retry.",
       registrationPending:
-        "Computer registration needs verification. Sign in to the account that started registration and retry.",
+        "Computer registration outcome unconfirmed. Sign in to the account that started registration and retry.",
       registrationInvalid:
         "This computer's registration could not be verified. Check the registration in account management and retry.",
       wrongAccount:
@@ -174,9 +174,9 @@ export const webRecoveryCopy = {
       loginRequired:
         "リモート接続にはこのパソコンが属するアカウントが必要です。アカウント設定でログインして再試行してください。",
       claimPending:
-        "パソコンの関連付け結果を確認する必要があります。元のアカウントに再ログインして確認してください。",
+        "パソコンの関連付け結果が未確認です。元のアカウントに再ログインして再試行してください。",
       registrationPending:
-        "パソコンの登録結果を確認する必要があります。登録を開始したアカウントにログインして再試行してください。",
+        "パソコンの登録結果が未確認です。登録を開始したアカウントにログインして再試行してください。",
       registrationInvalid:
         "このパソコンの登録を確認できません。アカウント管理で端末の登録を確認して再試行してください。",
       wrongAccount:

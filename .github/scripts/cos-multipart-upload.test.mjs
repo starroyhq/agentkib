@@ -31,6 +31,8 @@ async function fixture(t, override = () => false) {
       res.setHeader('ETag', `"${hash(call.body)}"`);
       res.end();
     } else if (call.method === 'POST') {
+      // COS keeps the connection open with spaces while merging the parts.
+      res.write(' \n');
       res.end('<CompleteMultipartUploadResult><ETag>completed</ETag></CompleteMultipartUploadResult>');
     } else { res.statusCode = 204; res.end(); }
   });
@@ -80,8 +82,10 @@ test('multipart preserves bytes, signed metadata, escaped XML and ordered comple
     assert.equal(call.url.searchParams.get('uploadId'), rawId);
     assert.equal(call.headers['content-md5'], createHash('md5').update(call.body).digest('base64'));
   }
-  const complete = f.calls.at(-1).body.toString();
-  assert.equal(f.calls.at(-1).headers['x-cos-forbid-overwrite'], 'true');
+  const completion = f.calls.at(-1);
+  const complete = completion.body.toString();
+  assert.equal(completion.headers['x-cos-forbid-overwrite'], 'true');
+  assert.equal(completion.headers['content-md5'], createHash('md5').update(completion.body).digest('base64'));
   assert.match(complete, /<PartNumber>1<\/PartNumber>.*<PartNumber>2<\/PartNumber>.*<PartNumber>3<\/PartNumber>/);
   assert.match(complete, /<ETag>&quot;[a-f0-9]{32}&quot;<\/ETag>/);
   for (const signed of f.signatures) {

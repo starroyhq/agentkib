@@ -244,6 +244,7 @@ describe("Codex composer", () => {
         action === "queue-delete" || typeof body?.text !== "string"
           ? []
           : [{ id: "queued", text: body.text }];
+      publishSessionInvalidation(state.client, "s", ["queue"]);
       return { accepted: true };
     });
 
@@ -252,7 +253,6 @@ describe("Codex composer", () => {
       const editor = screen.getByRole("textbox", { name: state.t.message });
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(state.runSessionAction).toHaveBeenCalledWith("queue-add", { text: "next" });
-      act(() => publishSessionInvalidation(state.client, "s", ["queue"]));
       const queue = await screen.findByRole("list", { name: copy.queue });
       expect(within(queue).getByText("next")).toBeVisible();
       expect(screen.queryByText(copy.queue)).not.toBeInTheDocument();
@@ -268,13 +268,11 @@ describe("Codex composer", () => {
         queuedSubmissionId: "queued",
         text: "revised",
       });
-      act(() => publishSessionInvalidation(state.client, "s", ["queue"]));
       expect(await within(queue).findByText("revised")).toBeVisible();
       fireEvent.click(within(queue).getByRole("button", { name: copy.queueDelete }));
       expect(state.runSessionAction).toHaveBeenCalledWith("queue-delete", {
         queuedSubmissionId: "queued",
       });
-      act(() => publishSessionInvalidation(state.client, "s", ["queue"]));
       await waitFor(() => expect(queue).not.toBeInTheDocument());
     } finally {
       if (previousPreference === null) localStorage.removeItem(preference);

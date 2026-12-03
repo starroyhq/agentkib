@@ -41,6 +41,8 @@ import {
 } from "../../../packages/backend/src/agents/dsh/dsh-lanes";
 import type { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { routeDshHostQueue } from "../../../packages/backend/src/agents/dsh/dsh-host-queue";
+import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import type { ContextUsage } from "../../../packages/backend/src/context-usage";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import {
@@ -67,6 +69,10 @@ import {
 import { post } from "../../../packages/dsh-bridge-plugin/client.js";
 import { readDshVersion } from "../../../packages/dsh-bridge-plugin/launcher-version.js";
 import * as dshClient from "../../../packages/dsh-bridge-plugin/client.js";
+import {
+  createIdlePromptPermits,
+  startIdlePrompt,
+} from "../../../packages/dsh-bridge-plugin/idle-prompt.js";
 import { projectAgentFixture } from "./fixtures/project-agent";
 import {
   dshBridgeCompatibility,
@@ -820,6 +826,7 @@ async function fixture({
   waitForWatch = true,
   onSessionsChanged,
   cachedSessionIds = [],
+  setupDsh,
 }: {
   supportsCreateModelSelection?: boolean;
   supportsPins?: boolean;
@@ -831,6 +838,7 @@ async function fixture({
   waitForWatch?: boolean;
   onSessionsChanged?: DshBridgeOptions["sessionsChanged"];
   cachedSessionIds?: string[];
+  setupDsh?: (dsh: ReturnType<typeof fakeDsh>) => void;
 } = {}) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-dsh-test-")));
   const workspace = path.join(root, "workspace");
@@ -896,6 +904,7 @@ async function fixture({
     };
   }
   dsh.create("session-a", "First DSH session");
+  setupDsh?.(dsh);
   if (initiallyPinned) dsh.pinInDsh("session-a", true);
   const plugin = createBridge(dsh.ctx, {
     roots: [agentkibHome],
@@ -945,6 +954,334 @@ async function fixture({
     lastBody: () => lastBody,
   };
 }
+
+describe("DeepSeek Harness host queue dispatch", () => {
+  function fixtureIdlePrompt() {
+    const permit = { id: randomUUID(), generation: "connection-a", expiresAt: 200 };
+    let generation = permit.generation;
+    const permits = createIdlePromptPermits(
+      () => generation,
+      () => 100,
+    );
+    const command = {
+      permit,
+      sessionId: "session-a",
+      requestId: randomUUID(),
+      content: [{ type: "text", text: "queue input" }],
+    };
+    const events: Record<string, unknown>[] = [];
+    const inbox = { nextTurn: [] as unknown[], nextStep: [] as unknown[] };
+    const agent = {
+      id: command.sessionId,
+      session: {
+        header: { id: command.sessionId },
+        get seq() {
+          return events.length;
+        },
+        eventAt: (offset: number) => events[offset],
+      },
+      inbox,
+      model: { current: () => ({ provider: "deepseek", model: "fixture" }) },
+      runMaintenance: vi.fn(async (run: (signal: AbortSignal) => unknown) =>
+        run(new AbortController().signal),
+      ),
+      followup: vi.fn((message: { source: { rpcId: string } }) => {
+        events.push({ seq: events.length, type: "user/message", data: message });
+      }),
+    };
+    const image = { type: "image", attachment: { attachmentId: "durable" } };
+    const file = { type: "file", attachment: { attachmentId: "native-file" } };
+    const binding = { commit: vi.fn(), [Symbol.dispose]: vi.fn() };
+    const attachments = {
+      admitPromptContent: vi.fn(async (content: unknown[]) =>
+        content.map((part) => ((part as { type: string }).type === "image" ? image : part)),
+      ),
+    };
+    const agents = { get: vi.fn(() => agent) };
+    const services = {
+      agents,
+      attachments,
+      fileUploads: { resolve: vi.fn(() => file), bindPrompt: vi.fn(() => binding) },
+      llm: { resolveModelInfo: vi.fn(async () => ({ inputModalities: ["text", "image"] })) },
+      workspaceRegistry: { archivedSessionIds: [] },
+    };
+    const authorize = vi.fn(async () => true);
+    const resolveAgent = vi.fn(async () => agent);
+    const start = (overrides: Record<string, unknown> = {}) =>
+      startIdlePrompt(
+        { ...command, ...overrides },
+        {
+          permits,
+          service: (name: keyof typeof services) => services[name],
+          resolveAgent,
+          readContent: async (parts: unknown[]) => parts,
+          authorize,
+        },
+      );
+    return {
+      permit,
+      permits,
+      command,
+      inbox,
+      agent,
+      services,
+      attachments,
+      authorize,
+      resolveAgent,
+      start,
+      image,
+      file,
+      binding,
+      reconnect: () => {
+        generation = "connection-b";
+      },
+    };
+  }
+
+  it("checks revocation and the connection again after attachment work", async () => {
+    for (const invalidate of ["revoke", "reconnect"] as const) {
+      const f = fixtureIdlePrompt();
+      const allowed = Promise.withResolvers<boolean>();
+      const entered = Promise.withResolvers<void>();
+      f.authorize.mockImplementationOnce(() => {
+        entered.resolve();
+        return allowed.promise;
+      });
+      const started = f.start();
+      await entered.promise;
+      if (invalidate === "revoke")
+        expect(f.permits.revoke(f.permit)).toEqual({ status: "revoked" });
+      else f.reconnect();
+      allowed.resolve(true);
+      await expect(started).resolves.toMatchObject({ status: "revoked" });
+      expect(f.agent.followup).not.toHaveBeenCalled();
+    }
+  });
+
+  it("cannot start ahead of native input that arrives during preflight", async () => {
+    for (const placement of ["nextTurn", "nextStep"] as const) {
+      const f = fixtureIdlePrompt();
+      f.authorize.mockImplementationOnce(async () => {
+        f.inbox[placement].push({ source: { kind: "user", rpcId: "native" } });
+        return true;
+      });
+      await expect(f.start()).resolves.toEqual({ status: "busy" });
+      expect(f.agent.followup).not.toHaveBeenCalled();
+      expect(f.inbox[placement]).toHaveLength(1);
+    }
+  });
+
+  it("replays the original request using the native index inside maintenance", async () => {
+    const f = fixtureIdlePrompt();
+    await expect(f.start()).resolves.toEqual({ status: "accepted" });
+    const nextPermit = { ...f.permit, id: randomUUID() };
+    f.inbox.nextTurn.push({ source: { kind: "user", rpcId: "other-input" } });
+    await expect(f.start({ permit: nextPermit })).resolves.toEqual({ status: "accepted" });
+    expect(f.agent.runMaintenance).toHaveBeenCalledTimes(2);
+    expect(f.agent.followup).toHaveBeenCalledExactlyOnceWith({
+      id: f.command.requestId,
+      role: "user",
+      content: f.command.content,
+      source: { kind: "user", rpcId: f.command.requestId },
+    });
+  });
+
+  it("retains unknown when a native listener throws after accepting input", async () => {
+    const f = fixtureIdlePrompt();
+    f.agent.followup.mockImplementationOnce(() => {
+      throw new Error("listener");
+    });
+    await expect(f.start()).resolves.toEqual({ status: "unknown" });
+    await expect(f.start()).resolves.toEqual({ status: "unknown" });
+    await expect(f.start({ permit: { ...f.permit, id: randomUUID() } })).resolves.toEqual({
+      status: "unknown",
+    });
+    expect(f.permits.revoke(f.permit)).toEqual({ status: "unknown" });
+    expect(f.agent.followup).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes only admitted durable attachments to followup and retires native file receipts", async () => {
+    const f = fixtureIdlePrompt();
+    const uploaded = { type: "image", mediaType: "image/png", data: PNG.toString("base64") };
+    const content = [f.command.content[0], uploaded, { type: "file", receiptId: "upload" }];
+    await expect(f.start({ content })).resolves.toEqual({ status: "accepted" });
+    expect(f.services.llm.resolveModelInfo).toHaveBeenCalledWith("deepseek", "fixture");
+    expect(f.attachments.admitPromptContent).toHaveBeenCalledExactlyOnceWith([
+      f.command.content[0],
+      uploaded,
+      f.file,
+    ]);
+    expect(f.services.fileUploads.bindPrompt).toHaveBeenCalledExactlyOnceWith(
+      f.agent,
+      ["upload"],
+      f.command.requestId,
+    );
+    expect(f.agent.followup.mock.calls[0]?.[0]).toMatchObject({
+      content: [f.command.content[0], f.image, f.file],
+    });
+    expect(f.binding.commit).toHaveBeenCalledTimes(1);
+    expect(f.binding[Symbol.dispose]).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects unsupported images before native followup", async () => {
+    const f = fixtureIdlePrompt();
+    f.services.llm.resolveModelInfo.mockResolvedValueOnce({ inputModalities: ["text"] });
+    await expect(f.start({ content: [{ type: "image" }] })).resolves.toEqual({
+      status: "not-dispatched",
+      reason: "model-images-unsupported",
+    });
+    expect(f.agent.followup).not.toHaveBeenCalled();
+  });
+
+  it("gets final permission from the host before writing to the native inbox", async () => {
+    const followup = vi.fn();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const f = await fixture({
+      setupDsh(dsh) {
+        const agent = dsh.ctx.agents.get("session-a");
+        agent.session.header = { id: "session-a" };
+        agent.session.eventAt = () => undefined;
+        agent.runMaintenance = async (run: (signal: AbortSignal) => unknown) =>
+          run(new AbortController().signal);
+        agent.followup = followup;
+        dsh.ctx.attachments = {
+          admitPromptContent: vi.fn(async (parts: unknown[]) => {
+            entered.resolve();
+            await release.promise;
+            return parts;
+          }),
+        };
+      },
+    });
+    const scope = () => f.bridge.live("ak-session-a", true);
+    const dispatch = (beforeDispatch: () => void) =>
+      f.bridge.dispatchIdlePrompt(
+        {
+          operation: "send",
+          sessionId: "ak-session-a",
+          requestId: randomUUID(),
+          deviceId: "device-1",
+          runtimeBootId: scope().runtimeBootId,
+          expectedRevision: scope().revision,
+          experimentalEnabled: true,
+          text: "queue input",
+        },
+        beforeDispatch,
+      );
+    const admit = vi.fn();
+    const pending = dispatch(admit);
+    try {
+      await entered.promise;
+      expect(admit).not.toHaveBeenCalled();
+      f.bridge.invalidate("device-1", "ak-session-a");
+    } finally {
+      release.resolve();
+    }
+    await expect(pending).resolves.toMatchObject({ controlOutcome: "not-dispatched" });
+    expect(followup).not.toHaveBeenCalled();
+    expect(admit).not.toHaveBeenCalled();
+
+    const queue = new SerialSessionQueue(
+      path.join(f.root, "data"),
+      "serial-runtime",
+      () => ({
+        agent: "deepseek-harness",
+        nativeId: "session-a",
+        workspaceId: "workspace",
+        runtimeBootId: String(scope().runtimeBootId),
+      }),
+      async () => scope(),
+      (request, admitted) =>
+        f.bridge.dispatchIdlePrompt(request, () => {
+          expect(followup).not.toHaveBeenCalled();
+          admitted();
+        }),
+    );
+    const sessionId = "ak-session-a";
+    const deviceId = "device-1";
+    const native = vi.fn(async () => ({}));
+    await expect(
+      routeDshHostQueue(
+        queue,
+        {
+          sessionId,
+          deviceId,
+          operation: "queue-add",
+          text: "queued safely",
+          requestId: randomUUID(),
+          runtimeBootId: scope().runtimeBootId,
+          expectedRevision: scope().revision,
+          experimentalEnabled: true,
+        },
+        async () => ({ data: [] }),
+        native,
+        false,
+      ),
+    ).resolves.toMatchObject({ accepted: true, runtimeBootId: scope().runtimeBootId });
+    expect(followup).not.toHaveBeenCalled();
+    expect(native).not.toHaveBeenCalled();
+    const [scheduled] = await queue.scheduleList();
+    const claim = {
+      sessionId,
+      deviceId,
+      requestId: scheduled?.next?.requestId,
+      itemId: scheduled?.next?.itemId,
+      runtimeBootId: scheduled?.runtimeBootId,
+      expectedRevision: scheduled?.revision,
+    };
+    const { permitId } = await queue.schedule({ ...claim, operation: "schedule-prepare" });
+    await expect(
+      queue.schedule({ ...claim, operation: "schedule-dispatch", permitId }),
+    ).resolves.toMatchObject({ controlOutcome: "accepted" });
+    expect(followup).toHaveBeenCalledTimes(1);
+    expect(queue.list(sessionId).data).toEqual([]);
+  });
+
+  it("keeps a lost idle-prompt receipt unknown when the native record has no matching input", async () => {
+    const followup = vi.fn(() => {
+      throw new Error("native listener did not acknowledge");
+    });
+    const f = await fixture({
+      reconcileGiveUpMs: 0,
+      setupDsh(dsh) {
+        const agent = dsh.ctx.agents.get("session-a");
+        agent.session.header = { id: "session-a" };
+        agent.session.eventAt = () => undefined;
+        agent.runMaintenance = async (run: (signal: AbortSignal) => unknown) =>
+          run(new AbortController().signal);
+        agent.followup = followup;
+        dsh.ctx.attachments = { admitPromptContent: async (parts: unknown[]) => parts };
+      },
+    });
+    const sessionId = "ak-session-a";
+    const live = f.bridge.live(sessionId, true);
+    const requestId = randomUUID();
+    const request = {
+      operation: "send",
+      sessionId,
+      requestId,
+      deviceId: "device-1",
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text: "result may be unknown",
+    };
+    const admit = vi.fn();
+    await expect(f.bridge.dispatchIdlePrompt(request, admit)).resolves.toMatchObject({
+      controlOutcome: "unknown",
+    });
+    await f.bridge.request({ operation: "reconcile", sessionId, experimentalEnabled: true });
+    expect(
+      readControlReceipt(path.join(f.root, "data"), { requestId, deviceId: "device-1" }),
+    ).toMatchObject({ status: "unknown", ack: { recovery: "orphaned-dsh-idle-prompt" } });
+    await expect(f.bridge.dispatchIdlePrompt(request, admit)).resolves.toMatchObject({
+      controlOutcome: "unknown",
+    });
+    expect(admit).toHaveBeenCalledTimes(1);
+    expect(followup).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("DeepSeek Harness bridge", () => {
   it("keeps other commands in a poll when a native import fails its final admission", async () => {

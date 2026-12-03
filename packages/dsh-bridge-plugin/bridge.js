@@ -2,14 +2,19 @@
 // pending interactions to every AgentKib Runtime it can discover, and runs their commands
 // through DSH's own session services. It never rewrites the log or starts another executor.
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { open } from "node:fs/promises";
 import path from "node:path";
 import { DSH_BRIDGE_COMPATIBILITY } from "./compatibility.js";
 import { readDshVersion } from "./launcher-version.js";
 import { BridgeHttpError, callLeadTool, discover, discoveryRoots, post } from "./client.js";
 import { DSH_COMMAND_LINE, DSH_HIDDEN_COMMANDS, dshCommandRefusal } from "./commands.js";
 import { quitQueueSnapshot } from "./quit-queue.js";
+import { attachmentRefusal, IMAGE_TYPES, promptContent } from "./prompt-content.js";
+import {
+  createIdlePromptPermits,
+  idlePromptRecorded,
+  startIdlePrompt,
+  supportsIdlePrompt,
+} from "./idle-prompt.js";
 import {
   historyImportServices,
   historyImportWorkspace,
@@ -42,6 +47,7 @@ export const DSH_BRIDGE_PATHS = Object.freeze({
   register: "/v1/register",
   report: "/v1/report",
   poll: "/v1/poll",
+  idleAdmission: "/v1/idle-admission",
   result: "/v1/result",
   /** A Project Agent's worker tool call (service `leadTools`). */
   leadCall: "/v1/lead-call",
@@ -60,11 +66,8 @@ const HISTORY_PAGE_BYTES = 1536 * 1024;
 const DOCUMENT_PAGE_BYTES = 3 * 1024 * 1024;
 const MAX_PRESETS = 32;
 const APPROVAL_OUTCOMES = new Set(["allowed-once", "rejected"]);
-// AgentKib's upload limit. DSH applies its own image limits when it takes the prompt.
-const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 // A bridge message carries at most 8 MiB; DSH stores images at about 4 MiB.
 const MAX_IMAGE_READ_CHARS = 7 * 1024 * 1024;
-const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 // A slash command answers within this time or keeps running (a compaction calls the model); its
 // outcome is in the session's history either way. AgentKib's Host answers no reads while it
 // waits for a control, so the wait stays short; DSH's own commands answer in milliseconds.
@@ -81,70 +84,6 @@ const SETTINGS_EVENTS = new Set([
   "plan/mode",
   "command/done",
 ]);
-
-/**
- * One image for a prompt, read from the AgentKib attachment file. The file must still hold the
- * exact bytes AgentKib checked; otherwise the prompt fails before DSH sees it.
- */
-async function attachedImage(part) {
-  if (
-    typeof part?.path !== "string" ||
-    !path.isAbsolute(part.path) ||
-    typeof part.sha256 !== "string" ||
-    !/^[a-f0-9]{64}$/.test(part.sha256) ||
-    !Number.isSafeInteger(part.size) ||
-    part.size < 1 ||
-    part.size > MAX_ATTACHMENT_BYTES ||
-    !IMAGE_TYPES.has(part.mediaType)
-  )
-    throw new Error("invalid-prompt");
-  let handle;
-  let data;
-  try {
-    handle = await open(part.path, constants.O_RDONLY | constants.O_NOFOLLOW);
-    const info = await handle.stat();
-    if (!info.isFile() || info.size !== part.size) throw new Error("attachment-changed");
-    data = await handle.readFile();
-  } catch (error) {
-    throw new Error(
-      error?.message === "attachment-changed" ? "attachment-changed" : "attachment-unavailable",
-    );
-  } finally {
-    await handle?.close();
-  }
-  if (data.length !== part.size || createHash("sha256").update(data).digest("hex") !== part.sha256)
-    throw new Error("attachment-changed");
-  return {
-    type: "image",
-    mediaType: part.mediaType,
-    data: data.toString("base64"),
-    ...(typeof part.name === "string" && part.name ? { name: part.name } : {}),
-  };
-}
-
-/** DSH's prompt content, with each image's bytes in place of AgentKib's file reference. */
-async function promptContent(content) {
-  if (!Array.isArray(content) || !content.length || content.length > 32)
-    throw new Error("invalid-prompt");
-  const parts = [];
-  for (const part of content) {
-    if (part?.type === "text" && typeof part.text === "string")
-      parts.push({ type: "text", text: part.text });
-    else if (part?.type === "image") parts.push(await attachedImage(part));
-    else throw new Error("invalid-prompt");
-  }
-  return parts;
-}
-
-/** DSH refuses an image it cannot take: a model without image input, or one over its limits. */
-function attachmentRefusal(error) {
-  if (error?.code !== "session/attachment-invalid") return error;
-  return new Error(
-    error.details?.reason === "MODEL_DOES_NOT_SUPPORT_IMAGES"
-      ? "model-images-unsupported"
-      : "attachment-invalid",
-  );
-}
 
 const sleep = (ms, signal) =>
   new Promise((resolve) => {
@@ -1311,7 +1250,7 @@ export function createBridge(ctx, options = {}) {
     if (refusal) throw new Error(refusal);
     return { command: name, ...(await runCommand(agent, String(command.requestId), line)) };
   }
-  async function present({ sessionId, requestId }) {
+  async function present({ sessionId, requestId, idlePrompt }) {
     const command = commandRequests.get(String(requestId));
     if (command) return { present: true, live: true, inFlight: !command.done };
     const inFlight = promptsInFlight.has(String(requestId));
@@ -1323,8 +1262,10 @@ export function createBridge(ctx, options = {}) {
     const observation = await query.observeSession(String(sessionId), { projectionMode: "none" });
     try {
       return {
-        present: observation.events.some(
-          (event) => event?.type === "user/message" && matches(event.data),
+        present: observation.events.some((event) =>
+          idlePrompt === true
+            ? idlePromptRecorded(event, requestId)
+            : event?.type === "user/message" && matches(event.data),
         ),
         live: !!agent,
         inFlight,
@@ -1402,6 +1343,33 @@ export function createBridge(ctx, options = {}) {
         return canQuitWork() ? interruptForQuit(command) : null;
       case "quit-continue":
         return canQuitWork() ? continueAfterQuit(command) : { outcome: "skipped" };
+      case "idle-prompt-revoke":
+        return host.idlePermits?.revoke(command.permit) ?? { status: "revoked" };
+      case "idle-prompt": {
+        if (!host.idlePermits || !supportsIdlePrompt(service))
+          return { status: "not-dispatched", reason: "dsh-idle-prompt-unavailable" };
+        const token = host.token;
+        return startIdlePrompt(command, {
+          service,
+          permits: host.idlePermits,
+          resolveAgent: agentFor,
+          readContent: (parts) => promptContent(parts, true),
+          authorize: async () => {
+            if (host.token !== token || host.closed || lifetime.signal.aborted) return false;
+            const result = await post(
+              host.socketPath,
+              DSH_BRIDGE_PATHS.idleAdmission,
+              {
+                token,
+                commandId: command.commandId,
+                permit: command.permit,
+              },
+              { timeoutMs: 2_000, signal: lifetime.signal },
+            ).catch(() => null);
+            return result?.authorized === true;
+          },
+        });
+      }
       case "prompt": {
         const requestId = String(command.requestId);
         const controller = needController();
@@ -1837,6 +1805,7 @@ export function createBridge(ctx, options = {}) {
       sessionQuery: typeof query?.observeSession === "function",
       turnScopedCancel: canCancelTurn(),
       quitWork: canQuitWork(),
+      idlePrompt: supportsIdlePrompt(service),
       contextUsage: projects && typeof service("tokenMeter")?.contextPressure === "function",
       approvals: true,
       questions: typeof service("userQuestions")?.ask === "function",
@@ -1943,6 +1912,7 @@ export function createBridge(ctx, options = {}) {
       { signal: lifetime.signal },
     );
     host.token = String(reply.token);
+    host.generation = typeof reply.generation === "string" ? reply.generation : null;
     host.acked = 0;
     host.error = null;
     lastContact = Date.now();
@@ -1968,12 +1938,14 @@ export function createBridge(ctx, options = {}) {
           backoff = 500;
           void send(host);
         }
+        const token = host.token;
         const reply = await post(
           host.socketPath,
           DSH_BRIDGE_PATHS.poll,
-          { token: host.token },
+          { token },
           { timeoutMs: 35_000, signal: lifetime.signal },
         );
+        if (host.closed || host.token !== token || lifetime.signal.aborted) continue;
         host.failures = 0;
         lastContact = Date.now();
         if (Date.now() - host.lastReport > HEARTBEAT_MS) void send(host);
@@ -1999,7 +1971,7 @@ export function createBridge(ctx, options = {}) {
               await post(
                 host.socketPath,
                 DSH_BRIDGE_PATHS.result,
-                { token: host.token, ...result },
+                { token, ...result },
                 { signal: lifetime.signal },
               );
             } catch {
@@ -2043,11 +2015,17 @@ export function createBridge(ctx, options = {}) {
           const host = {
             ...found,
             token: null,
+            generation: null,
             acked: 0,
             lastReport: 0,
             watch: new Set(),
             closed: false,
           };
+          host.idlePermits = createIdlePromptPermits(() =>
+            host.token && !host.closed && !exiting && !lifetime.signal.aborted
+              ? host.generation
+              : null,
+          );
           hosts.set(found.socketPath, host);
           void hostLoop(host);
         }

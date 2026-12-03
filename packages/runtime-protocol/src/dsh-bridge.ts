@@ -15,6 +15,7 @@ export const DSH_BRIDGE_PATHS = {
   register: "/v1/register",
   report: "/v1/report",
   poll: "/v1/poll",
+  idleAdmission: "/v1/idle-admission",
   result: "/v1/result",
   /** A Project Agent's worker tool call (service `leadTools`). */
   leadCall: "/v1/lead-call",
@@ -38,6 +39,8 @@ export interface DshBridgeServices {
   turnScopedCancel?: boolean;
   /** Managed rc.5 runtimes can record a quit interruption for recovery on reopen. */
   quitWork?: boolean;
+  /** Starts a host-queued entry without entering the native queue behind other work. */
+  idlePrompt?: boolean;
   /** Reads the native context-pressure projection without resuming the session. */
   contextUsage?: boolean;
   approvals: boolean;
@@ -204,6 +207,12 @@ export type DshBridgePromptPart =
       name: string;
     };
 
+export type DshIdlePromptPermit = {
+  id: string;
+  generation: string;
+  expiresAt: number;
+};
+
 export interface DshBridgeSessionState {
   sessionId: string;
   live: boolean;
@@ -305,7 +314,7 @@ export type DshBridgeCommand = { commandId: string } & (
   | { type: "context-usage"; sessionId: string }
   /** One page of the session's conversation after `after`, read up to `through` when given. */
   | { type: "document"; sessionId: string; after?: number; through?: number }
-  | { type: "verify"; sessionId: string; requestId: string }
+  | { type: "verify"; sessionId: string; requestId: string; idlePrompt?: true }
   /**
    * A message. One that names a command of the session's agent runs as that command, as in DSH's
    * own window; the reply then carries `command` and the command's outcome. `fullAccess` says
@@ -319,6 +328,14 @@ export type DshBridgeCommand = { commandId: string } & (
       content: DshBridgePromptPart[];
       fullAccess?: boolean;
     }
+  | {
+      type: "idle-prompt";
+      sessionId: string;
+      requestId: string;
+      permit: DshIdlePromptPermit;
+      content: DshBridgePromptPart[];
+    }
+  | { type: "idle-prompt-revoke"; permit: DshIdlePromptPermit }
   /** One image the session's log references, as `{ mediaType, data }` with base64 data. */
   | { type: "image"; sessionId: string; attachmentId: string }
   | {

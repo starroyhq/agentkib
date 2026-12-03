@@ -73,6 +73,7 @@
   "apps/desktop/test/claude-version.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/claude-web-backend-integration.test.ts": {"jobs": ["desktop", "macos"], "manual": ["!claudeRelayEnabled"]},
   "apps/desktop/test/claude-windows-recovery-owner.test.ts": {"jobs": ["windows-claude"]},
+  "apps/desktop/test/claude-writer-cleanup-startup.test.ts": {"jobs": ["desktop", "macos"]},
   "apps/desktop/test/codex-auto-continue.test.ts": {"jobs": ["macos"]},
   "apps/desktop/test/codex-compressed-rollouts.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/codex-follower-stream.test.ts": {"jobs": ["desktop"]},

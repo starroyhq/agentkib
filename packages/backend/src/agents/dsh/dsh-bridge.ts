@@ -86,6 +86,20 @@ import type { DocumentOptions, SessionDocument } from "../../session-model";
 import type { NativeSession } from "../../session-store";
 import { dshTurnOrigin, type LeadTurnOrigin } from "../../lead-turn-origin";
 import { projectContextUsage, type ContextUsage } from "../../context-usage";
+import type { QuitWorkNativeQueue } from "../../sessions/quit-work";
+import { confirmedDshQuitQueue, readDshQuitQueue } from "./dsh-quit-queue";
+import {
+  createSelectionSchema,
+  matchesSelection,
+  modelChoices,
+  modelId,
+  modelsSchema,
+  parseModelId,
+  selectionSchema,
+  type DshCreateSelection,
+  type DshModelSelection,
+  type DshModels,
+} from "./dsh-models";
 
 const MAX_BODY = 8 * 1024 * 1024;
 const OFFLINE_MS = 45_000;
@@ -177,96 +191,6 @@ const summarySchema = z
     pinned: z.boolean().optional(),
   })
   .strip();
-const modelPartSchema = z.string().min(1).max(128);
-const selectionSchema = z
-  .object({
-    provider: modelPartSchema,
-    model: modelPartSchema,
-    reasoningEffort: modelPartSchema.nullable(),
-  })
-  .strip();
-const createSelectionSchema = selectionSchema.extend({
-  reasoningEffort: z.string().min(1).max(32).optional(),
-});
-const modelsSchema = z
-  .object({
-    models: z
-      .array(
-        z
-          .object({
-            provider: modelPartSchema,
-            providerName: z.string().max(128),
-            model: modelPartSchema,
-            name: z.string().max(256),
-            efforts: z
-              .array(z.object({ id: modelPartSchema, name: z.string().max(128) }).strip())
-              .max(16),
-            defaultEffort: modelPartSchema.nullable(),
-          })
-          .strip(),
-      )
-      .max(64),
-    default: selectionSchema.nullable(),
-    selected: selectionSchema.nullable(),
-  })
-  .strip();
-type DshModels = z.infer<typeof modelsSchema>;
-type DshModelSelection = NonNullable<DshModels["selected"]>;
-type DshCreateSelection = NonNullable<
-  Extract<DshBridgeCommand, { type: "create" }>["modelSelection"]
->;
-/**
- * One DSH model as a single picker ID. Both parts are URI-encoded, so a "/" inside a provider or
- * model name cannot be mistaken for the separator.
- */
-const modelId = (provider: string, model: string) =>
-  `${encodeURIComponent(provider)}/${encodeURIComponent(model)}`;
-function parseModelId(value: unknown): { provider: string; model: string } | null {
-  if (typeof value !== "string") return null;
-  const index = value.indexOf("/");
-  if (index <= 0 || index === value.length - 1) return null;
-  try {
-    return {
-      provider: decodeURIComponent(value.slice(0, index)),
-      model: decodeURIComponent(value.slice(index + 1)),
-    };
-  } catch {
-    return null;
-  }
-}
-function modelChoices(catalog: DshModels, forCreate = false) {
-  const names = new Map<string, number>();
-  for (const model of catalog.models) names.set(model.name, (names.get(model.name) ?? 0) + 1);
-  return catalog.models.flatMap((model) => {
-    const id = modelId(model.provider, model.model);
-    if (forCreate && id.length > 128) return [];
-    const efforts = model.efforts
-      .map((effort) => effort.id)
-      .filter((effort) => !forCreate || effort.length <= 32);
-    return [
-      {
-        id,
-        name:
-          (names.get(model.name) ?? 0) > 1 ? `${model.name} · ${model.providerName}` : model.name,
-        group: model.providerName,
-        efforts,
-        ...(model.defaultEffort && (!forCreate || efforts.includes(model.defaultEffort))
-          ? { defaultEffort: model.defaultEffort }
-          : {}),
-      },
-    ];
-  });
-}
-function matchesSelection(
-  recorded: DshModels["selected"],
-  expected: DshCreateSelection | DshModelSelection,
-) {
-  return (
-    recorded?.provider === expected.provider &&
-    recorded.model === expected.model &&
-    recorded.reasoningEffort === (expected.reasoningEffort ?? null)
-  );
-}
 const createAckSchema = z.object({
   sessionId: nativeIdSchema,
   selected: selectionSchema.optional(),
@@ -1082,6 +1006,7 @@ export class DshBridge {
   #reconciling = new Set<string>();
   /** A background DSH starting for a control, history read or new session; later ones join it. */
   #managedStart?: Promise<Runtime>;
+  #quitReserved = false;
   /** Since when the background DSH has had nothing to do. */
   #idleSince: number | null = null;
   /** When a command last went to the background DSH. */
@@ -1371,7 +1296,7 @@ export class DshBridge {
    */
   #startable(): boolean {
     const managed = this.options.managed;
-    if (!managed || this.#closed || !this.supported) return false;
+    if (!managed || this.#closed || this.#quitReserved || !this.supported) return false;
     if (this.#online().some((runtime) => runtime.services.sessionController)) return false;
     return this.#managedAvailability().available;
   }
@@ -1404,6 +1329,7 @@ export class DshBridge {
     );
   }
   #ensureManaged(): Promise<Runtime> {
+    if (this.#quitReserved) return Promise.reject(new Error("control-unavailable"));
     const running = this.#managedRuntime();
     if (this.#managedReady(running)) return Promise.resolve(running);
     const managed = this.options.managed;
@@ -1443,7 +1369,7 @@ export class DshBridge {
   /** Something still runs or waits in the background DSH, so it keeps running. */
   #managedBusy(runtime: Runtime): boolean {
     const settle = this.options.managed?.settleMs ?? MANAGED_SETTLE_MS;
-    if (Date.now() - this.#managedTouched < settle) return true;
+    if (this.#quitReserved || Date.now() - this.#managedTouched < settle) return true;
     if (runtime.interactions.size || runtime.commands.size) return true;
     if ([...this.#inflight.values()].some((item) => item.runtime === runtime.token)) return true;
     for (const state of runtime.states.values())
@@ -1478,7 +1404,13 @@ export class DshBridge {
         : (await managed.runtime.desktopRunning())
           ? (managed.desktopIdleMs ?? MANAGED_DESKTOP_IDLE_MS)
           : (managed.idleMs ?? MANAGED_IDLE_MS);
-      if (now - this.#idleSince >= limit && !this.#managedBusy(runtime)) {
+      if (
+        now - this.#idleSince >= limit &&
+        !this.#managedBusy(runtime) &&
+        (await this.admitQuit([], true))
+      ) {
+        this.cancelQuitAdmission();
+        if (this.#managedRuntime() !== runtime || this.#managedBusy(runtime)) return;
         this.#idleSince = null;
         // Nothing new goes to it from here on, and it may not come back while it exits.
         this.#managedStopping = runtime.pid;
@@ -2213,7 +2145,11 @@ export class DshBridge {
     timeoutMs = this.options.commandTimeoutMs ?? 12_000,
     onDelivered?: () => void,
   ): Promise<{ ok: boolean; value?: unknown; error?: string; outcome?: "timeout" }> {
-    if (runtime.managed) this.#managedTouched = Date.now();
+    if (runtime.managed && command.type !== "quit-queues") {
+      if (this.#quitReserved && !["quit-candidate", "quit-interrupt"].includes(command.type))
+        return Promise.resolve({ ok: false, error: "not-dispatched" });
+      this.#managedTouched = Date.now();
+    }
     return new Promise((resolve) => {
       const waiter: CommandWaiter = {
         command,
@@ -2255,6 +2191,46 @@ export class DshBridge {
     )
       return null;
     return { nativeId, cwd: row.cwd };
+  }
+
+  async quitQueue(): Promise<QuitWorkNativeQueue | null> {
+    if (this.#managedStart) return null;
+    const pid = this.options.managed?.runtime.pid;
+    if (pid == null) return [];
+    const runtime = this.#managedRuntime();
+    if (runtime?.pid !== pid) return null;
+    const result = await this.#command(
+      runtime,
+      { commandId: randomUUID(), type: "quit-queues" },
+      ACTIVITY_READ_TIMEOUT_MS,
+    );
+    if (
+      !result.ok ||
+      this.#managedRuntime() !== runtime ||
+      this.options.managed?.runtime.pid !== pid
+    )
+      return null;
+    return readDshQuitQueue(result.value, runtime.token, (id) => ({
+      sessionId: this.options.sessionId(id),
+      title: this.#catalog.get(id)?.title ?? "",
+    }));
+  }
+
+  async admitQuit(confirmed: QuitWorkNativeQueue, reserve = false): Promise<boolean> {
+    if (this.#quitReserved) return false;
+    // Fence new host commands before sampling. Earlier commands stay ahead of the
+    // probe in the plugin's poll, and its probe refuses to guess while they run.
+    this.#quitReserved = reserve;
+    let allowed = false;
+    try {
+      return (allowed = confirmedDshQuitQueue(await this.quitQueue(), confirmed));
+    } finally {
+      if (reserve && !allowed) this.cancelQuitAdmission();
+    }
+  }
+
+  cancelQuitAdmission(): void {
+    this.#quitReserved = false;
   }
 
   #quitWorkRuntime(nativeId: string) {

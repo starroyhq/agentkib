@@ -74,7 +74,7 @@ import {
   isScopedSessionRead,
   isWebSessionViewRead,
 } from "./sessions/routing";
-import { QuitWork, quitWorkDecisionSchema } from "./sessions/quit-work";
+import { QuitWork, quitWorkDecisionSchema, quitWorkPrepareSchema } from "./sessions/quit-work";
 import { quitWorkSessions, resolveQuitWorkReceipt } from "./sessions/quit-work-sources";
 import { SessionApprovalAuditStore } from "./sessions/approval-audit";
 import {
@@ -398,6 +398,16 @@ export class TypeScriptBackend {
       console.error("AgentKib could not prepare interrupted work before an upgrade");
       return undefined;
     }
+  }
+  admitQuit(ticket?: string, reserve = false): Promise<boolean> {
+    return (
+      this.#dshBridge?.admitQuit(this.#quitWork?.confirmedQueue(ticket) ?? [], reserve) ??
+      Promise.resolve(true)
+    );
+  }
+  cancelQuitAdmission(): null {
+    this.#dshBridge?.cancelQuitAdmission();
+    return null;
   }
   close(): Promise<void> {
     return this.closeAsync();
@@ -1298,6 +1308,7 @@ export class TypeScriptBackend {
           observeReceipts: (listener) => observeManagedCommandResolutions(dataDir, listener),
           resultsChanged: () => this.notify(QUIT_WORK_RESULTS_CHANGED, {}),
           sessions: () => this.#quitWorkSessions(),
+          nativeQueue: () => dshBridge.quitQueue(),
           manualCandidates: () => claudeOwner.manualQuitCandidates(),
           resumeByDefault: () => readPreferences(dataDir).resume_after_quit !== false,
           candidate: ({ sessionId, agent }, note) =>
@@ -1501,7 +1512,10 @@ export class TypeScriptBackend {
         ? this.#methodScheduler.run(method, registration, params)
         : registration.handler(params, directMethodSignal);
     if (method === RUNTIME_METHODS.quitWorkPrepare) {
-      parameters(z.object({}).strict(), params);
+      const { admission, cancelAdmission } = parameters(quitWorkPrepareSchema, params);
+      if (cancelAdmission) return this.cancelQuitAdmission();
+      if (admission)
+        return this.admitQuit(admission.ticket, admission.reserve).then((allowed) => ({ allowed }));
       return this.#quitWork!.prepare();
     }
     if (method === RUNTIME_METHODS.quitWorkList) {

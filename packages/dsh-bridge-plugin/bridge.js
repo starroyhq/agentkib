@@ -9,6 +9,7 @@ import { DSH_BRIDGE_COMPATIBILITY } from "./compatibility.js";
 import { readDshVersion } from "./launcher-version.js";
 import { BridgeHttpError, callLeadTool, discover, discoveryRoots, post } from "./client.js";
 import { DSH_COMMAND_LINE, DSH_HIDDEN_COMMANDS, dshCommandRefusal } from "./commands.js";
+import { quitQueueSnapshot } from "./quit-queue.js";
 import {
   historyImportServices,
   historyImportWorkspace,
@@ -1946,6 +1947,18 @@ export function createBridge(ctx, options = {}) {
     host.error = null;
     lastContact = Date.now();
   }
+  let activeHostCommands = 0;
+  async function runHostCommand(host, command) {
+    if (command?.type === "quit-queues")
+      return managed && activeHostCommands === 0 ? quitQueueSnapshot(service("agents")) : null;
+    activeHostCommands++;
+    try {
+      return await run(host, command);
+    } finally {
+      activeHostCommands--;
+    }
+  }
+
   async function hostLoop(host) {
     let backoff = 500;
     while (!lifetime.signal.aborted && !host.closed) {
@@ -1973,7 +1986,7 @@ export function createBridge(ctx, options = {}) {
               result = {
                 commandId: command.commandId,
                 ok: true,
-                value: (await run(host, command)) ?? null,
+                value: (await runHostCommand(host, command)) ?? null,
               };
             } catch (error) {
               result = {

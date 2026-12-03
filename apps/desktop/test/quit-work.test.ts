@@ -69,6 +69,30 @@ function blockJournalWrite(file: string) {
 }
 
 describe("explicit desktop quit work", () => {
+  it("does not replace an interrupted-work journal with a queue-only warning", async () => {
+    const { boot, deps, file } = fixture();
+    const first = boot();
+    await first.stop({ ticket: (await first.prepare()).ticket, resume: false });
+    const journal = readFileSync(file, "utf8");
+    const second = boot({
+      sessions: async () => [],
+      nativeQueue: async () => [
+        {
+          sessionId: "idle-dsh",
+          title: "Native queue",
+          agent: "deepseek-harness",
+          count: 2,
+          signature: "writer:queued-items",
+        },
+      ],
+    });
+    const preview = await second.prepare();
+    expect(preview.work).toHaveLength(1);
+    await second.stop({ ticket: preview.ticket, resume: true });
+    expect(readFileSync(file, "utf8")).toBe(journal);
+    expect(deps.interrupt).toHaveBeenCalledOnce();
+  });
+
   it("distinguishes a failed candidate read and a broken plan from no active candidates", async () => {
     const { boot, deps } = fixture();
     const runtime = boot();

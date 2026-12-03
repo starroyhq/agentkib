@@ -51,6 +51,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { DevinSessionProvider } from "../../../packages/backend/src/agents/devin/session-provider";
+import { DshBridge } from "../../../packages/backend/src/agents/dsh/dsh-bridge";
 import { Git } from "../../../packages/backend/src/git";
 import { LocalCosts } from "../../../packages/backend/src/local-costs";
 import { localRuntimeTracePaths } from "../../../packages/backend/src/local-runtime-trace";
@@ -189,6 +190,77 @@ async function fixture() {
   const setup = await prepare();
   return { ...setup, daemon: await setup.serve() };
 }
+
+it("rechecks a deferred update before shutting down the last desktop's runtime", async () => {
+  const runtime = await prepare();
+  let queue: Awaited<ReturnType<DshBridge["quitQueue"]>> = [
+    {
+      sessionId: "native-queue",
+      title: "Pending DSH work",
+      agent: "deepseek-harness",
+      signature: "same-writer:pending",
+      count: 1,
+    },
+  ];
+  let observe = () => {};
+  vi.spyOn(DshBridge.prototype, "quitQueue").mockImplementation(async () => {
+    observe();
+    return queue;
+  });
+  const stop = vi.spyOn(DshBridge.prototype, "close");
+  const daemon = await runtime.serve();
+  const quitting = await runtime.attach("quitting");
+  const nextRead = () =>
+    new Promise<void>((resolve) => {
+      observe = resolve;
+    });
+  const first = nextRead();
+  await quitting.request(RUNTIME_METHODS.shutdown, { reason: "application-update" });
+  await first;
+  expect(stop).not.toHaveBeenCalled();
+  queue = null;
+  await nextRead();
+  expect(stop).not.toHaveBeenCalled();
+  queue = [];
+  await daemon.closed;
+  expect(stop).toHaveBeenCalledOnce();
+});
+
+it("preserves a changed native queue if it changed after the desktop approved quit", async () => {
+  const runtime = await prepare();
+  const pending = {
+    sessionId: "native-queue",
+    title: "Pending DSH work",
+    agent: "deepseek-harness",
+    signature: "same-writer:first",
+    count: 1,
+  };
+  const readQueue = vi.spyOn(DshBridge.prototype, "quitQueue").mockResolvedValue([pending]);
+  const stop = vi.spyOn(DshBridge.prototype, "close");
+  const daemon = await runtime.serve();
+  const quitting = await runtime.attach("quitting");
+  const preview = await quitting.request<QuitWorkPreview>(RUNTIME_METHODS.quitWorkPrepare);
+  expect(preview.work).toEqual([
+    expect.objectContaining({ title: pending.title, resumable: false }),
+  ]);
+  const admission = { ticket: preview.ticket, reserve: false };
+  await expect(quitting.request(RUNTIME_METHODS.quitWorkPrepare, { admission })).resolves.toEqual({
+    allowed: true,
+  });
+  const rechecked = Promise.withResolvers<void>();
+  readQueue.mockImplementationOnce(async () => {
+    rechecked.resolve();
+    return [{ ...pending, signature: "same-writer:replacement" }];
+  });
+  await quitting.request(RUNTIME_METHODS.shutdown, {
+    quitWork: { ticket: preview.ticket, resume: false },
+  });
+  await rechecked.promise;
+  expect(stop).not.toHaveBeenCalled();
+  readQueue.mockResolvedValue([]);
+  await daemon.closed;
+  expect(stop).toHaveBeenCalledOnce();
+});
 
 it.each([
   ["devices.json", "{"],

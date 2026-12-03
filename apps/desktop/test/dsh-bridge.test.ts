@@ -43,6 +43,7 @@ import type { LeadRegistry } from "../../../packages/backend/src/orchestration-r
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import type { ContextUsage } from "../../../packages/backend/src/context-usage";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
+import { QuitWork } from "../../../packages/backend/src/sessions/quit-work";
 import { withSessionActivities } from "../../../packages/backend/src/session-activities";
 import { SessionApprovalAuditStore } from "../../../packages/backend/src/sessions/approval-audit";
 import {
@@ -4547,9 +4548,8 @@ async function managedFixture(
         plugin: createBridge(dsh.ctx, {
           ...pluginOptions,
           pid,
-          ...(options.quitWork
-            ? { managed: { home: agentkibHome }, stdin: new PassThrough() }
-            : {}),
+          managed: { home: agentkibHome },
+          stdin: new PassThrough(),
         }),
       };
       return pid;
@@ -5007,6 +5007,88 @@ describe("DeepSeek Harness started in the background", () => {
 });
 
 describe("DeepSeek Harness quit work", () => {
+  it("does not review or stop DSH started by the user", async () => {
+    const f = await managedFixture();
+    const external = f.userDsh();
+    cleanups.push(() => external.close());
+    const agent = f.dsh.sessions.get("session-a")!.agent;
+    agent.inbox.nextStep = [{ id: "external-pending" }];
+    await until(() => f.bridge.live("ak-session-a", true).cliVersion !== undefined);
+    await expect(f.bridge.quitQueue()).resolves.toEqual([]);
+    await expect(f.bridge.admitQuit([], true)).resolves.toBe(true);
+    await f.bridge.close();
+    expect(f.stops).toHaveLength(0);
+    expect(agent.inbox.nextStep).toEqual([{ id: "external-pending" }]);
+  });
+
+  it("warns about idle native work and requires fresh confirmation if its identity changes", async () => {
+    const f = await managedFixture();
+    expect(await f.send("start background DSH")).toMatchObject({ controlOutcome: "accepted" });
+    const agent = f.dsh.sessions.get("session-a")!.agent;
+    agent.inbox.nextTurn = [{ id: "queued-first" }];
+    f.dsh.finishTurn("session-a", "done");
+    const interrupt = vi.fn();
+    const work = new QuitWork(f.root, {
+      sessions: async () => [],
+      nativeQueue: () => f.bridge.quitQueue(),
+      resumeByDefault: () => true,
+      candidate: vi.fn(),
+      assignment: vi.fn(),
+      interrupt,
+      check: vi.fn(),
+      dispatch: vi.fn(),
+      receipt: vi.fn(),
+      report: vi.fn(),
+    });
+    const first = await work.prepare();
+    expect(first.work).toEqual([
+      expect.objectContaining({
+        agent: "deepseek-harness",
+        resumable: false,
+        reason: "quit-work-queue-unconfirmed",
+      }),
+    ]);
+    await expect(f.bridge.admitQuit(work.confirmedQueue())).resolves.toBe(false);
+    agent.inbox.nextTurn = [{ id: "queued-replacement" }];
+    await expect(f.bridge.admitQuit(work.confirmedQueue(first.ticket))).resolves.toBe(false);
+    expect(f.stops).toHaveLength(0);
+    const second = await work.prepare();
+    expect(work.confirmedQueue(second.ticket)).toEqual([
+      expect.objectContaining({ sessionId: "ak-session-a", count: 1 }),
+    ]);
+    expect(work.confirmedQueue(second.ticket)).not.toEqual(work.confirmedQueue(first.ticket));
+    await expect(f.bridge.admitQuit(work.confirmedQueue(second.ticket), true)).resolves.toBe(true);
+    await expect(f.send("too late to dispatch")).resolves.toMatchObject({
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.dsh.prompts).toHaveLength(1);
+    await work.stop({ ticket: second.ticket, resume: true });
+    expect(interrupt).not.toHaveBeenCalled();
+    await f.bridge.close();
+    expect(f.stops).toHaveLength(1);
+  });
+
+  it("defers idle reaping and upgrade while the owned native queue is occupied or unreadable", async () => {
+    const f = await managedFixture({ idleMs: 0 });
+    expect(await f.send("start background DSH")).toMatchObject({ controlOutcome: "accepted" });
+    const agent = f.dsh.sessions.get("session-a")!.agent;
+    const readInbox = vi.fn(() => ({ nextTurn: [{ id: "pending" }], nextStep: [] }));
+    Object.defineProperty(agent, "inbox", { configurable: true, get: readInbox });
+    f.dsh.finishTurn("session-a", "done");
+    await expect(f.bridge.admitQuit([])).resolves.toBe(false);
+    const first = readInbox.mock.calls.length;
+    await until(() => readInbox.mock.calls.length > first);
+    expect(f.stops).toHaveLength(0);
+    const list = f.dsh.ctx.agents.list;
+    f.dsh.ctx.agents.list = () => undefined;
+    await expect(f.bridge.quitQueue()).resolves.toBeNull();
+    await expect(f.bridge.admitQuit([])).resolves.toBe(false);
+    expect(f.stops).toHaveLength(0);
+    f.dsh.ctx.agents.list = list;
+    readInbox.mockReturnValue({ nextTurn: [], nextStep: [] });
+    await until(() => f.stops.length === 1, 3000);
+  });
+
   const scenarios = [
     "same settings",
     "settings changed during restore",

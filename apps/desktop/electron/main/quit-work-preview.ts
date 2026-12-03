@@ -6,7 +6,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import type { LocalRuntimeTraceEvent } from "@agentkib/backend/local-runtime-trace";
 import type { QuitRequest } from "../api";
-import { RuntimeRequestError } from "./runtime-host";
+import { RuntimeRequestError, type RuntimeHost } from "./runtime-host";
 import type { IpcRegistrar } from "./ipc/registrar";
 import { requireBoolean, requireString } from "./ipc/validation";
 
@@ -31,6 +31,19 @@ type QuitWorkReads = {
   catalog: () => Promise<readonly HomeSession[] | undefined> | undefined;
   record?: (event: LocalRuntimeTraceEvent) => void;
 };
+
+export async function admitRuntimeQuit(
+  runtime: Pick<RuntimeHost, "request">,
+  reserve: boolean,
+  ticket?: string,
+): Promise<(() => Promise<void>) | undefined> {
+  const method = RUNTIME_METHODS.quitWorkPrepare;
+  const reply = await runtime.request<{ allowed: boolean }>(method, {
+    admission: { ticket, reserve },
+  });
+  if (reply.allowed !== true) throw new Error(codes.quitWorkQueueUnconfirmed);
+  if (reserve) return async () => void (await runtime.request(method, { cancelAdmission: true }));
+}
 
 /** The catalog fallback can warn about work. Only a verified runtime preview carries a ticket. */
 export async function readDesktopQuitWork(

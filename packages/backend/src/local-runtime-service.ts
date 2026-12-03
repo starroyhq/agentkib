@@ -384,6 +384,12 @@ export async function serveLocalRuntime(
     }
     if (method === LOCAL_RUNTIME_PRESENCE)
       return respond({ jsonrpc: "2.0", id, result: presence(client) });
+    if (
+      method === RUNTIME_METHODS.quitWorkPrepare &&
+      compatibleClients.size > 1 &&
+      record(params?.admission)
+    )
+      return respond({ jsonrpc: "2.0", id, result: { allowed: true } });
     if (method === BACKEND_INITIALIZE) {
       // RuntimeRouter sends this on every window connection and transport reconnect.
       const exactDirectory =
@@ -558,19 +564,36 @@ export async function serveLocalRuntime(
     }
   }
 
+  const noActiveDesktops = () => !closing && compatibleClients.size === 0;
+
   function scheduleIdleCheck() {
-    if (closing || compatibleClients.size) return;
+    if (!noActiveDesktops()) return;
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
-      if (compatibleClients.size) return;
-      const upgrade =
-        !lastQuitDecision &&
-        lastQuitReason !== "user-quit" &&
-        (lastQuitReason === "application-update" || performance.now() < replacementExpiresAt);
-      void close(lastQuitDecision, upgrade).catch(() => {
+      void closeWhenIdle().catch(() => {
         process.exitCode = 1;
       });
     }, idleTimeoutMs);
+  }
+
+  async function closeWhenIdle() {
+    if (!noActiveDesktops()) return;
+    const decision = lastQuitDecision;
+    const allowed = await backend.admitQuit(decision?.ticket, true);
+    if (!noActiveDesktops() || decision !== lastQuitDecision) {
+      if (allowed) backend.cancelQuitAdmission();
+      scheduleIdleCheck();
+      return;
+    }
+    if (!allowed) {
+      scheduleIdleCheck();
+      return;
+    }
+    const upgrade =
+      !decision &&
+      lastQuitReason !== "user-quit" &&
+      (lastQuitReason === "application-update" || performance.now() < replacementExpiresAt);
+    await close(decision, upgrade);
   }
 
   try {

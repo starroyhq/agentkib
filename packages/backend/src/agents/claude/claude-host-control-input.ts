@@ -1,4 +1,3 @@
-import { claudeInputCommandRefusal, type ClaudeCommandEntry } from "@agentkib/runtime-protocol";
 import { validHistoryControl } from "../../history-control-schema";
 import {
   REMOTE_ERROR_CODES,
@@ -225,39 +224,6 @@ export function readClaudeRemovalRequest(value: Record<string, unknown>, id: str
   )
     throw new Error("invalid-managed-control");
   return requestId;
-}
-
-/**
- * Devices that act for the person at this computer, as the terminal does: the desktop app,
- * through its own Web view or the local bridge. Paired browsers are remote devices.
- */
-export const CLAUDE_OWNER_DEVICES: ReadonlySet<string> = new Set([
-  "desktop-local",
-  "agentkib-local-owner",
-]);
-
-/** Throws why AgentKib does not send this input for the device (see claude-commands). */
-export function assertClaudeCommandAllowed(
-  input: unknown,
-  deviceId: string,
-  commands: readonly ClaudeCommandEntry[],
-): void {
-  const refusal = claudeInputCommandRefusal(input, {
-    owner: CLAUDE_OWNER_DEVICES.has(deviceId),
-    commands,
-  });
-  if (refusal) throw new Error(refusal);
-}
-
-/** The requested mutation is durably rejected before any external effect. */
-export class ClaudeHostControlPreflightError extends Error {
-  constructor(
-    message: string,
-    readonly result: Record<string, unknown>,
-  ) {
-    super(message);
-    this.name = "ClaudeHostControlPreflightError";
-  }
 }
 
 /** What every goal step sends: the objective, then how to report the step. */

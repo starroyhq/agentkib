@@ -7,6 +7,7 @@ import {
   WebClient,
   type Access,
   type ConversationClientBridge,
+  type ConversationEvent,
   type Live,
   type ResolvedHistoryReference,
 } from "@agentkib/web-client";
@@ -107,6 +108,8 @@ async function open(
   let holdCapabilities: (() => Promise<void>) | undefined;
   let notifyControl: (() => void) | undefined;
   let emitLive: ((patch: Partial<Live>) => void) | undefined;
+  let emitItem: ((item: ConversationEvent) => void) | undefined;
+  const events: ConversationEvent[] = [];
   const calls: string[] = [];
   const writes: {
     requestId: string;
@@ -170,7 +173,7 @@ async function open(
             },
           ],
         });
-      if (operation === "events") return respond({ events: [], warnings: [] });
+      if (operation === "events") return respond({ events: [...events], warnings: [] });
       if (operation === "managed/capabilities") {
         const hold = holdCapabilities;
         holdCapabilities = undefined;
@@ -196,8 +199,7 @@ async function open(
       if (id) {
         let seq = 0;
         notifyControl = () => handlers.event("control-changed", JSON.stringify({ sessionId: id }));
-        emitLive = (patch) => {
-          observedLive = { ...observedLive, ...patch };
+        const emit = (type: "state" | "item-upsert", payload: Partial<Live> | ConversationEvent) =>
           handlers.event(
             "session-event",
             JSON.stringify({
@@ -208,10 +210,17 @@ async function open(
               epoch: "epoch",
               seq: ++seq,
               cursor: `cursor-${seq}`,
-              type: "state",
-              payload: patch,
+              type,
+              payload,
             }),
           );
+        emitLive = (patch) => {
+          observedLive = { ...observedLive, ...patch };
+          emit("state", patch);
+        };
+        emitItem = (item) => {
+          events.push(item);
+          emit("item-upsert", item);
         };
       }
       queueMicrotask(() => {
@@ -256,6 +265,10 @@ async function open(
     });
   };
   return {
+    setHostLive(patch: Partial<Live>) {
+      observedLive = { ...observedLive, ...patch };
+    },
+    publishItem: (item: ConversationEvent) => emitItem!(item),
     calls,
     writes,
     stops,
@@ -356,8 +369,9 @@ it.each([
       undefined,
       async () => {
         if (refusal) {
-          host.publishLive({ status: "idle", revision: revision + 1, sendEnabled: true });
-          throw new ApiError(409, "turn_unavailable", "not-dispatched");
+          // The next read sees the end of the turn before any new stream frame arrives.
+          host.setHostLive({ status: "idle", revision: revision + 1, sendEnabled: true });
+          throw new ApiError(409, "stale_state", "not-dispatched");
         }
         return { status: "accepted" };
       },
@@ -403,7 +417,7 @@ it.each([
         text: draft,
         turnId: "turn-shown",
       });
-    if (!supported) {
+    if (!supported || (refusal && steers)) {
       expect(host.view.result.current.actionUnavailableReason).toBe("steer-turn-ended");
       expect(host.view.result.current.canRetryNotDispatchedAction).toBe(false);
     }
@@ -412,6 +426,57 @@ it.each([
       refusal || !supported ? [quote] : [],
     );
     expect(readPending(pendingScope("", device))).toEqual([]);
+  },
+);
+
+it.each(["accepted", "refused"] as const)(
+  "anchors the %s converted send after the reply published during preflight",
+  async (outcome) => {
+    const revision = nextRevision.shown.revision;
+    const response = deferred<Accepted>();
+    const host = await open(nextRevision, () => response.promise);
+    const reply = (id: string, content: string): ConversationEvent => ({
+      id,
+      content,
+      kind: "agent-message",
+      attachment_count: 0,
+      truncated: false,
+    });
+    await act(async () => {
+      host.publishItem(reply("earlier-reply", "Working on it"));
+      host.publishLive({ status: "running", turnId: "turn-shown", sendEnabled: false });
+    });
+    await waitFor(() =>
+      expect(host.view.result.current.capabilities?.features.steer?.available).toBe(true),
+    );
+    const check = host.holdSteerCheck();
+    let submission!: ReturnType<typeof host.steer>;
+    await act(async () => {
+      submission = host.steer();
+      await check.entered;
+    });
+    await act(async () => {
+      host.publishItem(reply("final-reply", "The last turn is complete"));
+      host.publishLive({ status: "idle", revision: revision + 1, sendEnabled: true });
+    });
+    expect(host.view.result.current.page?.events.at(-1)?.id).toBe("final-reply");
+    await act(async () => check.release());
+    expect(host.writes).toMatchObject([{ expectedRevision: revision }]);
+    expect(host.steers).toHaveLength(0);
+    expect(host.view.result.current.pendingMessagePreviews).toMatchObject([
+      { text: draft, afterEventId: "final-reply", sending: true },
+    ]);
+    if (outcome === "refused") {
+      act(() => host.view.result.current.setMessage("A separate draft"));
+      response.reject(new ApiError(409, "stale_state", "not-dispatched", "turn-interleaved"));
+    } else response.resolve({ status: "accepted" });
+    await act(async () => submission);
+    if (outcome === "refused") {
+      expect(host.view.result.current.message).toBe("A separate draft");
+      expect(host.view.result.current.pendingMessagePreviews).toMatchObject([
+        { text: draft, afterEventId: "final-reply", recover: expect.any(Function) },
+      ]);
+    }
   },
 );
 

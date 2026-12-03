@@ -591,13 +591,13 @@ async function readBeforeSend<T>(read: (signal: AbortSignal) => Promise<T>) {
   }
 }
 
-/** Use the control from the click's render, including its observed revision and send ledger. */
+/** Keep the observed revision from the click and anchor the preview at handoff. */
 export async function sendAfterSteerTurn(
   control: ReturnType<typeof createSessionControl>,
   fields: Partial<SessionActionBody>,
   draftItems: OutcomeDraftItems | undefined,
   message: string,
-  take: ComposerSendDraft["take"] | undefined,
+  presentation: { take?: ComposerSendDraft["take"]; afterEventId?: string },
 ): Promise<(SessionActionResult & { sentAfterSteer: true }) | undefined> {
   const sent = await control("send", undefined, undefined, undefined, undefined, {
     attachmentIds: fields.attachmentIds,
@@ -606,7 +606,8 @@ export async function sendAfterSteerTurn(
     draft: {
       message: message.trim() === fields.text ? message : (fields.text ?? ""),
       references: [...(draftItems?.historyReferences ?? [])],
-      take,
+      take: presentation.take,
+      previewAnchor: { afterEventId: presentation.afterEventId },
       preserveText: false,
     },
   });
@@ -699,6 +700,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
         references: ResolvedHistoryReference[];
         take?: () => SendDraftContext;
         preserveText: boolean;
+        previewAnchor?: { afterEventId?: string };
         settingsRefused?: boolean;
       };
     },
@@ -879,7 +881,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const preview =
       kind === "send" &&
       managedAgentOf(catalogSessions.current.find((item) => item.id === id)?.agent ?? "")
-        ? { text, afterEventId: page?.events.at(-1)?.id }
+        ? { text, ...(extra?.draft?.previewAnchor ?? { afterEventId: page?.events.at(-1)?.id }) }
         : undefined;
     // Managed Claude assigns the direct send request ID to the original user message.
     // A host that doesn't prove this binding only gets the existing short-lived preview.

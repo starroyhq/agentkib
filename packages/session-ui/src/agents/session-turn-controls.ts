@@ -2,7 +2,9 @@ import type { SessionMutation } from "../session-control";
 import {
   REMOTE_ERROR_CODES,
   type Access,
+  type ApiError,
   type Live,
+  type SessionAction,
   type SessionCapabilities,
   type SessionProviderDeclaration,
 } from "@agentkib/web-client";
@@ -155,6 +157,27 @@ export function steerTurnEnded(previous: Live, next: Live | undefined, turnId?: 
     next.executionMode === previous.executionMode &&
     next.runtimeBootId === previous.runtimeBootId &&
     next.revision >= previous.revision
+  );
+}
+
+/** Older hosts reject stale steer requests without the specific end-of-turn reason. */
+export function steerRefusalEndsTurn(
+  action: SessionAction,
+  error: Pick<ApiError, "code" | "reason"> | undefined,
+  previous: Live,
+  next: Live | undefined,
+  turnId?: string,
+) {
+  if (action !== "steer" || !error) return false;
+  if (error.code === REMOTE_ERROR_CODES.turnEnded || error.reason === REMOTE_ERROR_CODES.turnEnded)
+    return true;
+  return (
+    !error.reason &&
+    (error.code === REMOTE_ERROR_CODES.staleState ||
+      error.code === REMOTE_ERROR_CODES.turnUnavailable ||
+      error.code === REMOTE_ERROR_CODES.controlPreflightRejected ||
+      error.code === REMOTE_ERROR_CODES.capabilityUnavailable) &&
+    steerTurnEnded(previous, next, turnId)
   );
 }
 

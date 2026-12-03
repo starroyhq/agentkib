@@ -2355,7 +2355,10 @@ export function useSessionController<Words extends ControllerWords>(
     ) {
       mutating.current = false;
       try {
-        return await sendAfterSteerTurn(control, fields, draftItems, message, draftAtClick?.take);
+        return await sendAfterSteerTurn(control, fields, draftItems, message, {
+          take: draftAtClick?.take,
+          afterEventId: pageValue.current?.events.at(-1)?.id,
+        });
       } finally {
         if (!mutating.current) setBusy(false);
       }
@@ -2593,6 +2596,17 @@ export function useSessionController<Words extends ControllerWords>(
           detachOutcomeDraft(id, requestId);
         if (action === "fork") void refresh(false, true);
         else await refresh(false, true);
+        const ended = turnControls.steerRefusalEndsTurn(
+          action,
+          refusal,
+          live,
+          liveValue.current,
+          fields.turnId,
+        );
+        if (ended && stillCurrent()) {
+          retryAction.clear();
+          setActionUnavailable({ binding: settingsBinding, reason: "steer-turn-ended" });
+        }
       }
       return undefined;
     } finally {

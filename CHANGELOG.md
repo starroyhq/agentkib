@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.37.6
+
+- Paired phone and Web clients can keep reading the session list, history, and settings while AgentKib dispatches queued work. These reads previously could fail while a write was in progress.
+- Claude Code terminal conversations keep replies in transcript order when live updates overlap loaded history, including replies to Worker reports.
+- Worker roles have three more presets: Code Reviewer, Product Manager, and UI/UX Designer. Paired clients can identify the agent in assignment candidates, and sessions from disabled agents are excluded. Antigravity remains listed when only ACP is disabled.
+- Codex shows a lightning menu with the available service tier names when it offers more than two tiers. Two tiers still use the lightning toggle. The desktop sidebar now keeps the new-session shortcut within the available width.
+- The Claude Code terminal guide clarifies when **Stop** is available and that it stops the current turn while keeping the terminal session open.
+
 ## 0.37.5
 
 ### Sending and session history

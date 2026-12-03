@@ -30,16 +30,14 @@ After an update, AgentKib switches to the new version when you reopen it. When u
 
 The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
 
-## What’s new in 0.37.5
+## What’s new in 0.37.6
 
-- Managed Claude Code sends can wait briefly for the previous turn to finish. If **Add to this turn** reaches a finished turn during preflight, the draft can go out as a new message.
-- Project Agents can run reviews between two assigned Workers and post notices that travel with new tasks. Desktop and paired Web show the review and open Worker conversations from their reports.
-- Confirm an eligible Codex default Auto continuation inside its existing workspace from the desktop. Writes to external temporary directories remain restricted.
-- Enable or disable Antigravity and Devin in desktop settings. New session picks an installed, enabled agent, and keeps the draft.
-- Desktop and paired Web show native visible Claude Code progress summaries. Missing native history is marked when an unresolved receipt keeps the conversation in the list.
-- MCP shows unreadable services individually, so you can still view and edit the others.
+- Paired phone and Web clients can read sessions while queued work is being dispatched.
+- Claude Code terminal replies stay in transcript order, including replies to Worker reports.
+- Choose Code Reviewer, Product Manager, or UI/UX Designer as a Worker role preset. Paired assignment lists filter out disabled agents.
+- Codex shows the available service tier names when there are more than two options. The new-session shortcut fits in a narrow sidebar.
 
-If you need to go back to 0.37.4, review the [upgrade guide](docs/UPGRADING.md#updating-to-0375). See the [changelog](CHANGELOG.md) for details and known limitations.
+See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0376).
 
 ## Get started
 

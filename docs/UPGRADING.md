@@ -41,6 +41,12 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0376"></a>
+
+### Updating to 0.37.6
+
+Use the normal update path from 0.37.5. If you need to go back to 0.37.5, let active turns and pending Worker reports settle, quit AgentKib, and back up its application data before installing the verified older package. The previous version can put a terminal Claude Code reply after a newer reply when loaded history overlaps live updates.
+
 <a id="updating-to-0375"></a>
 
 ### Updating to 0.37.5
@@ -139,6 +145,12 @@ AgentKib v0.3.1 是首个包含应用内更新器的版本。从 v0.3.0 或更�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0376"></a>
+
+### 更新至 0.37.6
+
+从 0.37.5 按常规方式更新。如需回退到 0.37.5，请先等当前轮次和待发的 Worker 汇报结清，退出 AgentKib，备份应用数据后再安装已核验的旧版。旧版在已加载历史与实时更新重叠时，可能把较早的 Claude Code 终端回复显示在较新的回复之后。
 
 <a id="更新至-0375"></a>
 

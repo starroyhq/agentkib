@@ -1,3 +1,4 @@
+import { workspaceResumeConsentSchema } from "../agents/codex/workspace-resume";
 import {
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
@@ -48,7 +49,8 @@ export function requireHostSessionMethod(method: SessionMethod, operation: unkno
     (operation === "approval-audit-list" ||
       operation === "approval-audit-expired" ||
       operation === "notification-worker-status" ||
-      operation === "observe-worker")
+      operation === "observe-worker" ||
+      operation === "codex-workspace-resume-preview")
   )
     throw new RpcFault(REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode, "Method not found");
 }
@@ -65,12 +67,42 @@ const hostSessionEnvelope = z.strictObject({
     catalogProof: z.literal(true).optional(),
     // Host-derived device authorization stays outside the user's request and receipt fingerprint.
     restrictCodexNativePolicy: z.literal(true).optional(),
+    workspaceResume: workspaceResumeConsentSchema.optional(),
     approvalAudit: approvalAuditContextSchema.optional(),
     scope: sessionScopeClaimSchema.optional(),
   }),
 });
 
 export type HostSessionRequest = z.infer<typeof hostSessionEnvelope>["host"];
+
+export function isDesktopWorkspaceResumePreview({ target, request, scope }: HostSessionRequest) {
+  return (
+    !scope &&
+    target !== undefined &&
+    request.deviceId === "agentkib-local-owner" &&
+    request.operation === "codex-workspace-resume-preview"
+  );
+}
+
+function validateWorkspaceResume(host: HostSessionRequest) {
+  const { request, target, scope, workspaceResume, restrictCodexNativePolicy } = host;
+  if (
+    workspaceResume &&
+    (scope ||
+      restrictCodexNativePolicy ||
+      !(
+        (request.operation === "send" &&
+          request.deviceId === "desktop-local" &&
+          !target &&
+          workspaceResume.requestId === request.requestId) ||
+        (target !== undefined &&
+          request.deviceId === "agentkib-local-owner" &&
+          (request.operation === "lead-designate" || request.operation === "lead-assign-workers"))
+      ))
+  )
+    throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
+  return host;
+}
 
 /** Host calls keep raw results for admission. The HTTP live view can opt into display state. */
 export function readHostSessionRequest(
@@ -81,7 +113,7 @@ export function readHostSessionRequest(
     case RUNTIME_METHODS.sessionRequest:
       // The marker reserves the envelope even if its value is malformed.
       return Object.hasOwn(params, "host")
-        ? parameters(hostSessionEnvelope, params).host
+        ? validateWorkspaceResume(parameters(hostSessionEnvelope, params).host)
         : undefined;
     case RUNTIME_METHODS.codexManaged:
       return { target: "codex", request: params };

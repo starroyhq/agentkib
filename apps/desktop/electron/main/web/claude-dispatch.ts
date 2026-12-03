@@ -5,6 +5,7 @@ import {
   type ClaudeSendPhase,
 } from "@agentkib/runtime-protocol";
 import { RuntimeRequestError } from "../runtime-host";
+import { canSendWithWorkspaceResume } from "./codex-workspace-resume";
 import { sendAdmissionRefusal } from "./continuation-reason";
 import { HttpError } from "./http-error";
 import type { HostSessionRequest } from "./service";
@@ -83,11 +84,16 @@ export function claudeSendAccess(scopeRuntime?: () => { capabilities: string[] }
     : {};
 }
 
-export function assertLegacySendPreflight(snapshot: { sendEnabled?: unknown }, semantic: boolean) {
-  if (semantic) return;
+export function assertLegacySendPreflight(
+  snapshot: Parameters<typeof canSendWithWorkspaceResume>[0],
+  semantic: boolean,
+  workspaceResume?: HostSessionRequest["host"]["workspaceResume"],
+) {
+  if (semantic && !workspaceResume) return;
   if ((snapshot as { activity?: unknown }).activity === "compacting")
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionCompacting);
-  if (snapshot.sendEnabled !== true) throw new HttpError(409, ...sendAdmissionRefusal(snapshot));
+  if (!canSendWithWorkspaceResume(snapshot, workspaceResume))
+    throw new HttpError(409, ...sendAdmissionRefusal(snapshot));
 }
 
 export function usesClaudeSendAdmission(
@@ -148,6 +154,62 @@ export function trackWaitingClaudeSend(active: Set<string>, sessionId?: string):
   return () => {
     if (waiting.get(sessionId) === marker) waiting.delete(sessionId);
   };
+}
+
+export function requestSessionThroughHost(
+  invoke: (params: HostSessionRequest) => Promise<unknown>,
+  params: unknown,
+  {
+    target,
+    restrictCodexNativePolicy,
+    approvalAudit,
+    workspaceResume,
+    claudeSendPhase,
+  }: Omit<HostSessionRequest["host"], "request" | "restrictCodexNativePolicy"> & {
+    restrictCodexNativePolicy: boolean;
+  },
+) {
+  const { terminalDisplay, catalogDisplay, catalogProof, ...request } = params as Record<
+    string,
+    unknown
+  >;
+  return requestSessionWithTerminalDisplay(invoke, terminalDisplay, {
+    host: {
+      request,
+      ...(catalogDisplay === true && { catalogDisplay: true }),
+      ...(catalogProof === true && { catalogProof: true }),
+      ...(target ? { target } : {}),
+      ...(restrictCodexNativePolicy ? { restrictCodexNativePolicy: true } : {}),
+      ...(approvalAudit ? { approvalAudit } : {}),
+      ...(workspaceResume ? { workspaceResume } : {}),
+      ...(claudeSendPhase ? { claudeSendPhase } : {}),
+    },
+  });
+}
+
+export function requestSessionWithoutHost(
+  options: {
+    managedRequest?: (params: unknown) => Promise<unknown>;
+    claudeManagedRequest?: (params: unknown) => Promise<unknown>;
+    sessionProviderRequest?: (params: unknown) => Promise<unknown>;
+    runtimeRequest?: (params: unknown) => Promise<unknown>;
+  },
+  params: unknown,
+  target: HostSessionRequest["host"]["target"],
+): Promise<unknown> {
+  const {
+    terminalDisplay: _display,
+    catalogDisplay: _catalogDisplay,
+    catalogProof: _catalogProof,
+    ...request
+  } = params as Record<string, unknown>;
+  const native = { codex: options.managedRequest, "claude-code": options.claudeManagedRequest };
+  const dispatch = target
+    ? native[target]
+    : request.operation === "provider-options" || request.operation === "provider-create"
+      ? (options.sessionProviderRequest ?? options.runtimeRequest)
+      : options.runtimeRequest;
+  return dispatch?.(request) ?? Promise.reject(new Error(REMOTE_ERROR_CODES.runtimeUnavailable));
 }
 
 export function requestSessionWithTerminalDisplay(

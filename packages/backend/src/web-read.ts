@@ -1,3 +1,7 @@
+import {
+  prepareCodexWorkspaceResume,
+  confirmCodexWorkspaceRoles,
+} from "./agents/codex/workspace-role-resume";
 import type { OrchestrationService } from "./orchestration-service";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -488,6 +492,18 @@ export class WebReadRequests {
 
   adoptCodexLead<T>(sessionId: string, workspaceId: string, remote: boolean, confirm: () => T) {
     return this.#codex.adoptCodexLead(sessionId, workspaceId, remote, confirm);
+  }
+
+  codexWorkspaceResumeRefusal(sessionId: string) {
+    return this.#codex.workspaceResumeRefusal(sessionId);
+  }
+
+  prepareCodexWorkspaceResume(params: Record<string, unknown>) {
+    return prepareCodexWorkspaceResume(this.#codex, params);
+  }
+
+  confirmCodexWorkspaceRoles(params: Record<string, unknown>, register: () => Promise<unknown>) {
+    return confirmCodexWorkspaceRoles(this.#codex, params, register);
   }
 
   runnerHasLeadTools(sessionId: string): boolean | null {

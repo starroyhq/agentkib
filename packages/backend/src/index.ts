@@ -1,3 +1,4 @@
+import { codexWorkspaceResume, withCodexWorkspaceResume } from "./agents/codex/workspace-resume";
 import { withPersonStop } from "./sessions/person-stop";
 import { Context } from "./context";
 import { SessionReaders } from "./session-readers";
@@ -63,6 +64,7 @@ import { DshSessionProvider } from "./agents/dsh/session-provider";
 import {
   isSessionMethod,
   legacySessionFields,
+  isDesktopWorkspaceResumePreview,
   readHostSessionRequest,
   readSessionRequest,
   requireHostSessionMethod,
@@ -2371,9 +2373,15 @@ export class TypeScriptBackend {
     params: Record<string, unknown>,
     orchestration: OrchestrationService,
     scope: ProjectAgentRequestScope,
-  ) {
+  ): Promise<unknown> {
     const { sessionId, deviceId, assignmentWorkspaces } = scope;
     const { operation } = params;
+    if (codexWorkspaceResume() && deviceId === PROJECT_AGENT_LOCAL_OWNER)
+      return this.#withWebRead((owner) =>
+        owner.confirmCodexWorkspaceRoles(params, () =>
+          this.#executeLeadRequest(params, orchestration, scope),
+        ),
+      );
     const agent = this.#store?.sessions.get(sessionId)?.agent;
     if (agent === undefined || agent === "codex" || agent === "devin" || agent === "antigravity")
       await this.#withWebRead(() => undefined);
@@ -2863,11 +2871,12 @@ export class TypeScriptBackend {
         this.#orchestration?.registry,
         this.#claudeSessionProvider,
       );
-    const invoke = () => {
-      if (host && (hostOperation === "events" || hostOperation === "desktop-events"))
-        return readSessionHistory(() => this.#requestHostSession(host));
-      return host ? this.#requestHostSession(host) : this.#requestTypedSession(params);
-    };
+    const invoke = () =>
+      withCodexWorkspaceResume(host?.workspaceResume, () => {
+        if (host && (hostOperation === "events" || hostOperation === "desktop-events"))
+          return readSessionHistory(() => this.#requestHostSession(host));
+        return host ? this.#requestHostSession(host) : this.#requestTypedSession(params);
+      });
     const dispatch = (check?: ScopeDispatchCheck) => {
       const run = withScopeDispatch(invoke, check);
       const result = this.#auditApprovalDecision(host?.request ?? params, host?.approvalAudit, run);
@@ -2924,6 +2933,8 @@ export class TypeScriptBackend {
     const { restrictCodexNativePolicy, approvalAudit, terminalDisplay } = options;
     if (target === "claude-code" && options.claudeSendPhase && request.operation === "send")
       return this.#claudeSessionProvider!.hostSend(request, options.claudeSendPhase);
+    if (isDesktopWorkspaceResumePreview({ target, request, ...options }))
+      return this.#withWebRead((owner) => owner.prepareCodexWorkspaceResume(request));
     const params =
       terminalDisplay && request.operation === "live" ? { ...request, terminalDisplay } : request;
     const image = this.#sentAttachments?.image(params);

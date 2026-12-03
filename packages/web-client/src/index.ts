@@ -507,6 +507,8 @@ export interface UsageLimitNotice {
 export interface Live extends SessionStateLiveFields {
   /** Managed runtime support for semantic send admission. */
   sendAdmissionVersion?: number;
+  /** A native command could not write to a temporary directory outside the confirmed workspace. */
+  workspaceResumeRestriction?: "temporary-directory";
   /** A narrower transport ceiling for this session. */
   messageTextLimitBytes?: number;
   sessionId: string;

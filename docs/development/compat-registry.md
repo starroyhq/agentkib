@@ -43,6 +43,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/test/claude-bridge-runtime.test.ts` | `legacyBytes` | 验证未协商的桥接租约仍限制输入。 | 旧 Claude 桥接插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/backend/src/agents/claude/claude-bridge.ts` | `legacyBytes` | 旧桥接租约只接受原来的字符和字节预算。 | 未协商长消息的 Claude 插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/backend/src/agents/codex/session-provider.ts` | `legacyBytes` | 跟随 Codex App 的原生 IPC 保留原有文本和帧预算。 | 使用 Codex App IPC 的会话 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `packages/backend/src/agents/codex/codex-native-policy.ts` | `Compatibility: Keep the original refusal for older clients.` | 只为可核实的原生 Auto 策略提供桌面单次确认。证据不足时保留原来的拒绝码。 | 无权限细节的 Codex 转录、旧端和配对端 | 当受支持的 Codex 能稳定证明原写入根和原生互斥，再评估简化。 |
 | `packages/backend/src/agents/dsh/session-provider.ts` | `legacyBytes` | 新会话首条消息沿用 DSH 插件提供的较小预算。 | 使用现有 DSH 桥接插件的会话 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/web-client/src/message-text.ts` | `REMOTE_LEGACY_CODEX` | 在使用旧 Codex 写路由时仍按已确认的主机预算校验请求。 | 使用旧 Codex 写入口的客户端 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `apps/desktop/electron/main/web/conversation-transport.ts` | `legacyOperation` | 旧 Codex 写路由用路径中的操作决定消息 JSON 预算，避免依据请求体中的别名放宽其他操作。 | 仍支持旧 Codex POST 的托管 Web 构建 | 删除旧 Codex POST 后，消息预算只核对通用入口的操作字段。 |

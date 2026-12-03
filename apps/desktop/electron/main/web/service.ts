@@ -89,7 +89,8 @@ import {
   stopDuringClaudeSend,
   trackWaitingClaudeSend,
   usesClaudeSendAdmission,
-  requestSessionWithTerminalDisplay,
+  requestSessionThroughHost,
+  requestSessionWithoutHost,
   settingsWriteStateRequest,
   terminalHandoverRefusal,
   WEB_ADMISSION_RELEASED,
@@ -129,6 +130,7 @@ import {
   type RemoteRateCategory,
 } from "./rate-diagnostics";
 import { CLAUDE_LOCAL_OWNER, localClaudeRequest } from "./local-claude";
+import { workspaceResumeConfirmation } from "./codex-workspace-resume";
 import { requestProjectAgent } from "./project-agent-request";
 import { HttpError, rejectAccessRead } from "./http-error";
 import {
@@ -577,6 +579,7 @@ export type HostSessionRequest = {
     terminalDisplay?: true;
     claudeSendPhase?: ClaudeSendPhase;
     restrictCodexNativePolicy?: true;
+    workspaceResume?: ReturnType<typeof workspaceResumeConfirmation>;
     approvalAudit?: SessionApprovalAuditContext;
     scope?: SessionScopeClaim;
   };
@@ -782,33 +785,18 @@ export class WebAccessService {
     target?: SessionTarget,
     restrictCodexNativePolicy = false,
     approvalAudit?: SessionApprovalAuditContext,
-    claudeSendPhase?: HostSessionRequest["host"]["claudeSendPhase"],
+    controls: Pick<HostSessionRequest["host"], "claudeSendPhase" | "workspaceResume"> = {},
   ): Promise<unknown> => {
-    const { terminalDisplay, catalogDisplay, catalogProof, ...request } = params as Record<
-      string,
-      unknown
-    >;
     if (this.options.sessionRequest)
-      return requestSessionWithTerminalDisplay(this.options.sessionRequest, terminalDisplay, {
-        host: {
-          request,
-          ...(catalogDisplay === true && { catalogDisplay: true }),
-          ...(catalogProof === true && { catalogProof: true }),
-          ...(target ? { target } : {}),
-          ...(restrictCodexNativePolicy ? { restrictCodexNativePolicy: true } : {}),
-          ...(approvalAudit ? { approvalAudit } : {}),
-          ...(claudeSendPhase ? { claudeSendPhase } : {}),
-        },
+      return requestSessionThroughHost(this.options.sessionRequest, params, {
+        target,
+        restrictCodexNativePolicy,
+        approvalAudit,
+        ...controls,
       });
-    const dispatch =
-      target === "codex"
-        ? this.options.managedRequest
-        : target === "claude-code"
-          ? this.options.claudeManagedRequest
-          : request.operation === "provider-options" || request.operation === "provider-create"
-            ? (this.options.sessionProviderRequest ?? this.options.runtimeRequest)
-            : this.options.runtimeRequest;
-    return dispatch?.(request) ?? Promise.reject(new Error(REMOTE_ERROR_CODES.runtimeUnavailable));
+    if (controls.workspaceResume)
+      return Promise.reject(HttpError.fromContract(REMOTE_ERROR_CONTRACT.runtimeUnavailable));
+    return requestSessionWithoutHost(this.options, params, target);
   };
   private get admission() {
     return this.options.sharedControl?.admission ?? this.controlAdmission;
@@ -945,6 +933,10 @@ export class WebAccessService {
       const value = params as Record<string, unknown>;
       const dispatching = mutation && value.operation === operation;
       const dispatch = (phase?: Exclude<ClaudeSendPhase, "wait">) => {
+        const workspaceResume =
+          value.operation === operation
+            ? workspaceResumeConfirmation(body, operation, true)
+            : undefined;
         if (dispatching) {
           dispatched = true;
           if (requestId) rememberRequest(this.requests, requestId);
@@ -958,13 +950,10 @@ export class WebAccessService {
           }
         } else if (!mutation && this.admission)
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
-        return this.requestSession(
-          params,
-          target,
-          false,
-          dispatching ? approvalAudit : undefined,
-          phase,
-        );
+        return this.requestSession(params, target, false, dispatching ? approvalAudit : undefined, {
+          claudeSendPhase: phase,
+          workspaceResume,
+        });
       };
       return semanticSend
         ? this.sendThroughAdmission(value, slot!, dispatch, () =>
@@ -1763,7 +1752,9 @@ export class WebAccessService {
         ? () =>
             this.runtime(
               params,
-              this.requestSession(params, "claude-code", false, undefined, "wait"),
+              this.requestSession(params, "claude-code", false, undefined, {
+                claudeSendPhase: "wait",
+              }),
             )
         : undefined,
     }).finally(finishWaiting);
@@ -7724,8 +7715,12 @@ export class WebAccessService {
             interactionDecisionId ? REMOTE_ERROR_CODES.interactionStateChanged : undefined,
           );
         }
+        const workspaceResume =
+          operation === "send"
+            ? workspaceResumeConfirmation(body, operation, trustedLocal)
+            : undefined;
         if (!claudeReplay && operation === "send")
-          assertLegacySendPreflight(snapshot, semanticSend);
+          assertLegacySendPreflight(snapshot, semanticSend, workspaceResume);
         if (
           !claudeReplay &&
           operation === "stop" &&
@@ -8048,7 +8043,7 @@ export class WebAccessService {
               phase ? "claude-code" : undefined,
               !claude && restrictCodexNativePolicy,
               approvalAudit,
-              phase,
+              { claudeSendPhase: phase, workspaceResume },
             );
           return claude && this.options.receiptRequest
             ? dispatchClaude(invoke, this.options.receiptRequest, params)

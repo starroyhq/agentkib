@@ -8,8 +8,9 @@ export type CodexNativePolicy =
         | "workspace-write-on-request"
         | "workspace-write-auto-review"
         | "full-access-on-request";
+      nativeWorkspaceProfile?: true;
     }
-  | { policyId: null; reason: string };
+  | { policyId: null; reason: string; workspaceResumeCandidate?: true };
 
 export const unconfirmedCodexNativePolicy = {
   policyId: null,
@@ -101,17 +102,166 @@ export function readCodexNativeTurnPolicy(
     return { policyId: null, reason: "native-policy-sandbox-network-mismatch" };
   if (!managedWritableRootsMatch(indexedCwd, cwd, writableRoots))
     return { policyId: null, reason: "native-policy-sandbox-writable-roots-mismatch" };
-  // Codex defaults both exclusions to false, so omission can add writable roots outside cwd.
-  if (sandbox.exclude_tmpdir_env_var !== true)
-    return { policyId: null, reason: "native-policy-sandbox-tmpdir-mismatch" };
-  if (sandbox.exclude_slash_tmp !== true)
-    return { policyId: null, reason: "native-policy-sandbox-slash-tmp-mismatch" };
-  if (sandbox.read_only_access !== undefined) {
-    const readAccess = record(sandbox.read_only_access);
-    if (readAccess?.type !== "full-access" || Object.keys(readAccess).length !== 1)
-      return { policyId: null, reason: "native-policy-sandbox-read-access-mismatch" };
-  }
+  const readAccess = record(sandbox.read_only_access);
+  const standardRead =
+    sandbox.read_only_access === undefined ||
+    (readAccess?.type === "full-access" && Object.keys(readAccess).length === 1);
+  // Compatibility: Keep the original refusal for older clients.
+  // The confirmation depends on independent native evidence.
+  const tempReason =
+    sandbox.exclude_tmpdir_env_var !== true
+      ? "native-policy-sandbox-tmpdir-mismatch"
+      : sandbox.exclude_slash_tmp !== true
+        ? "native-policy-sandbox-slash-tmp-mismatch"
+        : undefined;
+  if (tempReason)
+    return {
+      policyId: null,
+      reason: tempReason,
+      ...(standardRead &&
+        reviewer === "user" &&
+        payload.cwd === cwd &&
+        sandbox.network_access === false &&
+        typeof sandbox.exclude_tmpdir_env_var === "boolean" &&
+        typeof sandbox.exclude_slash_tmp === "boolean" &&
+        standardWorkspaceProfile(payload, indexedCwd, sandbox) && {
+          workspaceResumeCandidate: true,
+        }),
+    };
+  if (!standardRead)
+    return { policyId: null, reason: "native-policy-sandbox-read-access-mismatch" };
   return {
     policyId: reviewer === "user" ? "workspace-write-on-request" : "workspace-write-auto-review",
+    ...(reviewer === "user" &&
+      payload.cwd === cwd &&
+      sandbox.network_access === false &&
+      standardWorkspaceProfile(payload, indexedCwd, sandbox) && { nativeWorkspaceProfile: true }),
   };
+}
+
+/** Require both effective native projections as well as the sandbox flags for M383. */
+function standardWorkspaceProfile(
+  payload: Record<string, unknown>,
+  cwd: string,
+  sandbox: Record<string, unknown>,
+): boolean {
+  const profile = record(payload.permission_profile);
+  const fileSystem = record(profile?.file_system);
+  const recorded = record(payload.file_system_sandbox_policy);
+  if (
+    profile?.type !== "managed" ||
+    profile.network !== "restricted" ||
+    Object.keys(profile).length !== 3 ||
+    fileSystem?.type !== "restricted" ||
+    recorded?.kind !== "restricted" ||
+    Object.keys(fileSystem).length !== 2 ||
+    Object.keys(recorded).length !== 2
+  )
+    return false;
+
+  const entries = new Set([
+    "read:root",
+    "write:workspace",
+    ...[".git", ".agents", ".codex", ".aws"].map((name) => `read:${name}`),
+    ...(sandbox.exclude_tmpdir_env_var === false ? ["write:tmpdir"] : []),
+    ...(sandbox.exclude_slash_tmp === false ? ["write:slash_tmp"] : []),
+  ]);
+  return [fileSystem.entries, recorded.entries].every((value) => {
+    if (!Array.isArray(value) || value.length < entries.size || value.length > 32) return false;
+    const seen = new Set<string>();
+    return (
+      value.every((entry: unknown) => {
+        const key = workspaceProfileRule(entry, cwd);
+        if (!key || !entries.has(key)) return false;
+        seen.add(key);
+        return true;
+      }) && seen.size === entries.size
+    );
+  });
+}
+
+function workspaceProfileRule(entry: unknown, cwd: string): string | undefined {
+  const rule = record(entry);
+  const location = record(rule?.path);
+  if (!rule || typeof rule.access !== "string" || !location || Object.keys(location).length !== 2)
+    return;
+  if (location.type === "special") {
+    const special = record(location.value);
+    if (
+      Object.keys(rule).length === 2 &&
+      special &&
+      Object.keys(special).length === 1 &&
+      typeof special.kind === "string"
+    )
+      return `${rule.access}:${special.kind}`;
+    return;
+  }
+  if (location.type !== "path" || typeof location.path !== "string") return;
+  if (Object.keys(rule).length === 2 && managedWritableRootsMatch(cwd, location.path, []))
+    return `${rule.access}:workspace`;
+  const name = path.basename(location.path);
+  if (
+    Object.keys(rule).length === 3 &&
+    rule.missing_path_behavior === "skip" &&
+    pathIdentity(location.path) === pathIdentity(path.join(cwd, name))
+  )
+    return `${rule.access}:${name}`;
+}
+
+/** A settings event can supersede the permission evidence from a completed turn. */
+export function verifyWorkspaceResumeSettings(
+  value: unknown,
+  cwd: string,
+): CodexNativePolicy | undefined {
+  const settings = record(value);
+  if (
+    !settings ||
+    settings.approval_policy !== "on-request" ||
+    settings.approvals_reviewer !== "user" ||
+    !runtimeWorkspaceMatches(cwd, settings.cwd, settings.runtime_workspace_roots)
+  )
+    return;
+  const fileSystem = record(record(settings.permission_profile)?.file_system);
+  const evidence = {
+    ...settings,
+    file_system_sandbox_policy: { kind: fileSystem?.type, entries: fileSystem?.entries },
+  };
+  for (const [tmp, slash] of [
+    [true, true],
+    [false, false],
+    [true, false],
+    [false, true],
+  ]) {
+    if (
+      standardWorkspaceProfile(evidence, cwd, {
+        exclude_tmpdir_env_var: tmp,
+        exclude_slash_tmp: slash,
+      })
+    )
+      return tmp && slash
+        ? { policyId: "workspace-write-on-request" }
+        : {
+            policyId: null,
+            reason: tmp
+              ? "native-policy-sandbox-slash-tmp-mismatch"
+              : "native-policy-sandbox-tmpdir-mismatch",
+            workspaceResumeCandidate: true,
+          };
+  }
+}
+
+export function runtimeWorkspaceMatches(
+  cwd: string,
+  returnedCwd: unknown,
+  roots: unknown,
+): boolean {
+  return (
+    Array.isArray(roots) && roots.length === 1 && managedWritableRootsMatch(cwd, returnedCwd, roots)
+  );
+}
+
+export function isVerifiedWorkspaceProfile(policy: CodexNativePolicy | undefined): boolean {
+  return policy?.policyId === null
+    ? policy.workspaceResumeCandidate === true
+    : policy?.nativeWorkspaceProfile === true;
 }

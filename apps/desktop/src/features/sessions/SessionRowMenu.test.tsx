@@ -634,6 +634,36 @@ describe("a session row's menu on the desktop", () => {
     await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
   });
 
+  it.each(["devin-workspace-untrusted", "devin-workspace-trust-unverified"] as const)(
+    "shows a blocked Devin Worker as not controllable for %s",
+    async (reason) => {
+      const user = userEvent.setup();
+      const lead = { ...summary("claude-code"), id: "lead" };
+      const worker = { ...summary("devin"), id: "worker", title: "Devin Worker" };
+      claudeRequest.mockResolvedValueOnce({
+        capable: true,
+        remaining: 1,
+        candidates: [
+          {
+            sessionId: worker.id,
+            reason,
+            eligibility: {
+              executionSide: "agentkib",
+              actions: { send: false },
+              availability: { available: false, reason },
+            },
+          },
+        ],
+      });
+      features({});
+      open(lead, { sessions: [lead, worker] });
+      await user.click(await screen.findByRole("menuitem", { name: "Assign Workers" }));
+      const candidate = await screen.findByRole("button", { name: worker.title });
+      expect(candidate).toBeDisabled();
+      expect(within(candidate).getByText("Not controllable")).toBeVisible();
+    },
+  );
+
   it.each([
     ["lead-claude-terminal-disconnected", "Disconnected"],
     ["delegation-paused", "Paused"],

@@ -52,6 +52,7 @@ export type ClaudeRecord = {
   fingerprint: string | null;
   snapshot: Record<string, unknown>;
   reconcileFailure?: ClaudeReconcileFailure;
+  writerCleanup?: unknown;
   completedRequests: string[];
   forkSourceNativeId?: string;
   forkCutoff?: string;
@@ -80,6 +81,7 @@ export function claudeAdoptedRecord(
   const preserved = { ...existing };
   delete preserved.terminalReturn;
   delete preserved.reconcileFailure;
+  delete preserved.writerCleanup;
   delete preserved.nativeTitle;
   return {
     ...preserved,

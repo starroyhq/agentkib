@@ -885,7 +885,8 @@ export function SessionComposer({
     !settingsOnlyBlocked
   );
   // A provider without steering has just one follow-up action. A temporarily
-  // unavailable action keeps its meaning rather than silently sending another way.
+  // unavailable action keeps its meaning. A steer can hand off to send if its turn ends
+  // during preflight and the host supports semantic send admission.
   const followUp = running || compacting;
   const runningAction = runningSendAction(steerOffered ? followUpPreference : "queue");
   // The shortcut also replaces the old menu for explicitly adding to an idle serial queue.

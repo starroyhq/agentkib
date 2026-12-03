@@ -2785,6 +2785,83 @@ describe("Worker completion report identities", () => {
     },
   );
 
+  it.each([-1_000, 1_000])(
+    "reports a history and late bridge pair once in the same batch (bridge offset %i ms)",
+    async (bridgeOffset) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      cleanups.push(() => vi.useRealTimers());
+      const worker = "claude-other";
+      const reply = "Review completed.";
+      const endedAt = Date.now() + 5_000;
+      const native = {
+        turnId: `claude-history:${randomUUID()}`,
+        taskTurnId: randomUUID(),
+        startedAt: new Date(endedAt - 4_000).toISOString(),
+        endedAt: new Date(endedAt).toISOString(),
+        outcome: "completed",
+        replyText: reply,
+      };
+      const bridge = {
+        turnId: randomUUID(),
+        startedAt: native.startedAt,
+        endedAt: new Date(endedAt + bridgeOffset).toISOString(),
+        outcome: "completed",
+      };
+      let bridgeArrived = false;
+      const { lanes } = host({
+        managed: async () => true,
+        endedTurns: async (id) => {
+          if (id !== worker) return [];
+          const observed = bridgeArrived ? [{ ...bridge }] : [];
+          return [...observed, ...claudeWorkerUnobservedTurns([native], observed)];
+        },
+      });
+      const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+      const orchestration = service(lanes, directory(), "boot", send);
+      await orchestration.assignWorkers({ ...OWNER, workers: [worker, WORKER] });
+
+      vi.setSystemTime(endedAt + 20_000);
+      await orchestration.catchUp();
+      expect(orchestration.roles().get(LEAD)).toMatchObject({ reports: 1 });
+      expect(send).not.toHaveBeenCalled();
+
+      vi.setSystemTime(endedAt + 30_000);
+      bridgeArrived = true;
+      await orchestration.laneTurnEnded(
+        worker,
+        bridge.turnId,
+        "completed",
+        4_000,
+        undefined,
+        reply,
+        endedAt + bridgeOffset,
+      );
+      await orchestration.laneTurnEnded(
+        WORKER,
+        "other-worker-turn",
+        "completed",
+        4_000,
+        undefined,
+        reply,
+        endedAt + 2_000,
+      );
+      expect(orchestration.roles().get(LEAD)).toMatchObject({ reports: 3 });
+      expect(send).not.toHaveBeenCalled();
+
+      vi.setSystemTime(endedAt + 60_000);
+      await orchestration.catchUp();
+      expect(send).toHaveBeenCalledOnce();
+      const text = send.mock.calls[0]![2];
+      expect(text.match(/Review completed\./g)).toHaveLength(2);
+      expect(text.match(/Worker "worker-1"/g)).toHaveLength(1);
+      expect(text.match(/Worker "worker-2"/g)).toHaveLength(1);
+      const lead = orchestration.status(LEAD)!;
+      expect(
+        orchestration.registry.reportedKeys(lead, lead.lanes[0]!, [native.turnId, bridge.turnId]),
+      ).toEqual(new Set([native.turnId]));
+    },
+  );
+
   it("reports 60 terminal completions once each across the observation window, including three receipts", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     cleanups.push(() => vi.useRealTimers());

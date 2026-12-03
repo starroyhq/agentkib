@@ -61,17 +61,14 @@ export function reportKeyWriter(database: DatabaseSync, leadId: string) {
       }
       return linkWorkerTurn(database, leadId, lane.id, key, aliases, (id) => has(lane, id));
     },
-    provisionalHistorySeen(
-      lane: Lane,
-      bridgeTurnId: string | undefined,
-      pair: LaneReport["provisionalNativeTurn"],
-    ) {
-      if (!pair || !has(lane, pair.turnId)) return false;
+    coveredByHistory(lane: Lane, report: LaneReport, readyKeys?: ReadonlySet<string>) {
+      const pair = report.provisionalNativeTurn;
+      if (!pair || (!has(lane, pair.turnId) && !readyKeys?.has(pair.turnId))) return false;
       if (!pair.taskTurnId) return true;
       // Recheck the dispatch receipt here in case it changed after the history read.
       const nativeReceipt = workerTurnsByNativeReceipt(database, leadId, lane, [pair.taskTurnId]);
       const confirmed = nativeReceipt.get(pair.taskTurnId);
-      return confirmed === undefined || confirmed === bridgeTurnId;
+      return confirmed === undefined || confirmed === report.key;
     },
     rememberTurn(lane: Lane, keys: readonly string[], taskKeys: readonly string[] = []) {
       const seen = keys.some((key) => has(lane, key)) || taskKeys.some((key) => has(lane, key));
@@ -83,6 +80,18 @@ export function reportKeyWriter(database: DatabaseSync, leadId: string) {
       return readWorkerTurnSources(database, leadId, lane.id, turnId);
     },
   };
+}
+
+/** Index independent history candidates that can report in this flush. */
+export function readyReportKeysByLane(reports: readonly LaneReport[]): Map<string, Set<string>> {
+  const byLane = new Map<string, Set<string>>();
+  for (const { laneId, key, text, missingTerminalTask, provisionalNativeTurn } of reports) {
+    if (key === null || text === null || missingTerminalTask || provisionalNativeTurn) continue;
+    const keys = byLane.get(laneId) ?? new Set<string>();
+    keys.add(key);
+    byLane.set(laneId, keys);
+  }
+  return byLane;
 }
 
 export function readReportKeys(

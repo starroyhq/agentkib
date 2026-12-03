@@ -54,6 +54,7 @@ import {
   type WorkerObservation,
 } from "./orchestration/worker-scan";
 import { rememberWorkerReport } from "./worker-report-ledger";
+import { readyReportKeysByLane } from "./orchestration-report-keys";
 import {
   attributeTurnReport,
   MAX_REPLY,
@@ -1563,6 +1564,7 @@ export class OrchestrationService {
         const held = hold || lead.paused;
         const usageHeld = lead.reason === "usage-limit";
         const primary = new Set(ready);
+        const readyKeys = readyReportKeysByLane(ready);
         const previews = new Set<string>();
         if (ready.some(({ text }) => text !== null)) {
           for (const lane of lanes.values()) {
@@ -1587,8 +1589,7 @@ export class OrchestrationService {
           const lane = lanes.get(laneId);
           if (!lane) continue;
           const turnId = turnKeys?.[0];
-          if (keys.provisionalHistorySeen(lane, key ?? undefined, report.provisionalNativeTurn))
-            continue;
+          if (keys.coveredByHistory(lane, report, readyKeys.get(laneId))) continue;
           const attributedTurn = taskTurnId ?? turnId;
           const taskRequests = attributedTurn
             ? keys.taskSources(lane, attributedTurn).map(({ requestId }) => requestId)

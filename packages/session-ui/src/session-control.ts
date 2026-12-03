@@ -591,6 +591,22 @@ async function readBeforeSend<T>(read: (signal: AbortSignal) => Promise<T>) {
   }
 }
 
+function matchesManagedClaudeApproval(previous: Live, next: Live, approval: Approval) {
+  return (
+    next.sessionId === previous.sessionId &&
+    next.executionMode === "claude-managed" &&
+    next.executionLocation === "agentkib" &&
+    next.runtimeBootId === previous.runtimeBootId &&
+    next.turnId === approval.turnId &&
+    (next.status === "waiting-approval" || next.status === "waiting-input") &&
+    (next.execution == null || next.execution.owner === "agentkib") &&
+    !next.ownershipReason &&
+    !next.reconciliation &&
+    !next.cancelling &&
+    next.approvals?.some((item) => JSON.stringify(item) === JSON.stringify(approval))
+  );
+}
+
 /** Keep the observed revision from the click and anchor the preview at handoff. */
 export async function sendAfterSteerTurn(
   control: ReturnType<typeof createSessionControl>,
@@ -1154,10 +1170,18 @@ export function createSessionControl<Pending extends SessionControlPending>({
         sameModelSendState(sentState, next) &&
         sentState.transcriptTurnId === next.transcriptTurnId &&
         sameRetrySendSettings(sentState, next);
+      const approvalToRetry =
+        kind === "approve" &&
+        approval?.supported &&
+        (decision === "allow" || decision === "deny") &&
+        approval.availableDecisions.includes(decision) &&
+        extra?.nativeDecision === undefined
+          ? approval
+          : undefined;
       const result = await attempt().catch(async (error: unknown) => {
         const previous = requestId;
         if (
-          kind !== "send" ||
+          (kind !== "send" && !approvalToRetry) ||
           !scope ||
           sentState.executionMode !== "claude-managed" ||
           (!hostAdmission && !sentState.runtimeBootId) ||
@@ -1173,8 +1197,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
           error.controlOutcome !== REMOTE_CONTROL_OUTCOMES.notDispatched
         )
           throw error;
-        // A refresh checks access. V1 sends the same observed revision so the host can
-        // still detect changes that the user did not see during the retry.
+        // Refresh the grants and current interaction before any second write. V1 sends
+        // retain the observed revision so the host can detect unseen semantic changes.
         const checked = await readBeforeSend(async (signal) => {
           const [currentAccess, next] = await Promise.all([
             client.access(signal),
@@ -1190,7 +1214,22 @@ export function createSessionControl<Pending extends SessionControlPending>({
         )
           throw error;
         const streamed = liveValue.current;
-        if (hostAdmission) {
+        if (approvalToRetry) {
+          const { next, currentAccess } = checked;
+          if (
+            currentAccess.device?.approve !== true ||
+            sentState.sessionId !== id ||
+            !Number.isSafeInteger(next.revision) ||
+            next.revision <= expectedRevision ||
+            !matchesManagedClaudeApproval(sentState, sentState, approvalToRetry) ||
+            !matchesManagedClaudeApproval(sentState, next, approvalToRetry) ||
+            (streamed &&
+              (streamed.runtimeBootId !== sentState.runtimeBootId ||
+                (streamed.revision >= next.revision &&
+                  !matchesManagedClaudeApproval(sentState, streamed, approvalToRetry))))
+          )
+            throw error;
+        } else if (hostAdmission) {
           const { next, currentAccess } = checked;
           const readyToRetry =
             next.status === "idle" ||

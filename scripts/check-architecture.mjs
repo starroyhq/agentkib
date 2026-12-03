@@ -296,7 +296,7 @@ export function duplicateUiPrimitiveViolations(filePaths) {
   return errors.sort();
 }
 
-export function violations(files, baseline, registry) {
+export function violations(files, baseline, registry, movedMarkers = new Set()) {
   const errors = duplicateUiPrimitiveViolations(files.keys());
   for (const [file, { source, size, agentJudgments, markers, processImports = [] }] of files) {
     for (const position of processImports)
@@ -313,7 +313,8 @@ export function violations(files, baseline, registry) {
       errors.push(`${file}: ${size} lines exceeds its ${lineLimit}-line budget.`);
     const registered = registry.get(file);
     for (const [key, positions] of markers) {
-      const limit = baseline.compatibility[file]?.[key] ?? 0;
+      // A budget transferred to a new path cannot grandfather its registry entries.
+      const limit = movedMarkers.has(file) ? 0 : (baseline.compatibility[file]?.[key] ?? 0);
       if (positions.length <= limit) continue;
       const isComment = key.startsWith("comment: ");
       const text = key.slice(key.indexOf(": ") + 2);
@@ -361,37 +362,119 @@ function workingSources(root) {
   return files;
 }
 
-export function revisionBaseline(root, ref) {
+function revisionTree(root, ref) {
   const commit = git(root, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]).trim();
-  const tree = git(root, ["ls-tree", "-r", "-z", commit])
-    .split("\0")
-    .flatMap((entry) => {
-      const separator = entry.indexOf("\t");
-      if (separator === -1 || !entry.startsWith("100")) return [];
-      return [[entry.slice(0, separator).split(" ").at(-1), entry.slice(separator + 1)]];
-    });
-  const existing = tree.find(([, file]) => file === baselinePath);
-  if (existing) return JSON.parse(git(root, ["cat-file", "blob", existing[0]]));
+  return new Map(
+    git(root, ["ls-tree", "-r", "-z", commit])
+      .split("\0")
+      .flatMap((entry) => {
+        const separator = entry.indexOf("\t");
+        if (separator === -1) return [];
+        return [
+          [
+            entry.slice(separator + 1),
+            {
+              blob: entry.slice(0, separator).split(" ").at(-1),
+              regular: entry.startsWith("100"),
+            },
+          ],
+        ];
+      }),
+  );
+}
+
+function revisionBaseline(root, tree) {
+  const existing = tree.get(baselinePath);
+  const recorded = existing?.regular && JSON.parse(git(root, ["cat-file", "blob", existing.blob]));
+  if (recorded) return recorded;
 
   // At adoption compare against the actual base tree, so the bootstrap cannot
   // bless product changes introduced by the same PR.
-  const sources = tree.filter(([, file]) => jsFamilyFile.test(file) || productFile(file));
+  const sources = [...tree].filter(
+    ([file, entry]) => entry.regular && (jsFamilyFile.test(file) || productFile(file)),
+  );
   const contents = git(root, ["cat-file", "--batch"], {
-    input: Buffer.from(sources.map(([hash]) => hash).join("\n") + "\n"),
+    input: Buffer.from(sources.map(([, { blob }]) => blob).join("\n") + "\n"),
     encoding: "buffer",
   });
   let offset = 0;
   const files = new Map();
-  for (const [hash, file] of sources) {
+  for (const [file, { blob }] of sources) {
     const head = contents.indexOf(10, offset);
     const [found, type, bytes] = contents.toString("utf8", offset, head).split(" ");
     const size = Number(bytes);
-    if (found !== hash || type !== "blob" || !Number.isSafeInteger(size))
+    if (found !== blob || type !== "blob" || !Number.isSafeInteger(size))
       throw new Error(`Could not read base source: ${file}`);
     files.set(file, contents.toString("utf8", head + 1, head + 1 + size));
     offset = head + size + 2;
   }
   return captureBaseline(scanFiles(files));
+}
+
+function checkBaselineGrowth(root, tree, baseline, files) {
+  const previous = revisionBaseline(root, tree);
+  validateBaseline(previous);
+  const current = { ...baseline };
+  const sourceCounts = new Map();
+  function baseCounts(file) {
+    if (!sourceCounts.has(file)) {
+      const entry = tree.get(file);
+      sourceCounts.set(
+        file,
+        entry?.regular ? scanSource(file, git(root, ["cat-file", "blob", entry.blob])) : undefined,
+      );
+    }
+    return sourceCounts.get(file);
+  }
+  const movedMarkers = new Set();
+  for (const [section, budgetCount, sourceCount] of [
+    ["agent", (count) => count ?? 0, (file) => file?.agentJudgments.length ?? 0],
+    [
+      "compatibility",
+      (markers) => Object.values(markers ?? {}).reduce((sum, count) => sum + count, 0),
+      (file) => [...(file?.markers.values() ?? [])].reduce((sum, hits) => sum + hits.length, 0),
+    ],
+  ]) {
+    const remaining = { ...baseline[section] };
+    let added = 0;
+    for (const [file, budget] of Object.entries(baseline[section])) {
+      if (tree.has(file)) continue;
+      const count = budgetCount(budget);
+      const actual = files.get(file);
+      const matches =
+        section === "agent"
+          ? count === sourceCount(actual)
+          : isDeepStrictEqual(
+              budget,
+              Object.fromEntries(
+                [...(actual?.markers ?? [])].map(([key, markers]) => [key, markers.length]),
+              ),
+            );
+      if (!actual || !matches)
+        throw new Error(`Architecture baseline grew with unearned ${section} budget in ${file}.`);
+      added += count;
+      delete remaining[file];
+      if (section === "compatibility") movedMarkers.add(file);
+    }
+    current[section] = remaining;
+    if (added === 0) continue;
+
+    // Baseline reductions and the actual removal must come from the same original files.
+    let removed = 0;
+    for (const [file, budget] of Object.entries(previous[section])) {
+      const reduction = budgetCount(budget) - budgetCount(remaining[file]);
+      if (reduction <= 0) continue;
+      const actualReduction = sourceCount(baseCounts(file)) - sourceCount(files.get(file));
+      removed += Math.min(reduction, Math.max(0, actualReduction));
+    }
+    if (added > removed)
+      throw new Error(
+        `Architecture baseline grew: new files claim ${added} ${section} counts, but originals released only ${removed}.`,
+      );
+  }
+  if (!isDeepStrictEqual(tightenedBaseline(current, previous), current))
+    throw new Error("Architecture baseline grew compared with the base commit.");
+  return movedMarkers;
 }
 
 export function validateBaseline(baseline) {
@@ -433,17 +516,16 @@ function main() {
   const path = join(root, baselinePath);
   const baseline = JSON.parse(readFileSync(path, "utf8"));
   validateBaseline(baseline);
-  if (values.base !== undefined) {
-    const trusted = revisionBaseline(root, values.base);
-    validateBaseline(trusted);
-    if (!isDeepStrictEqual(tightenedBaseline(baseline, trusted), baseline))
-      throw new Error("Architecture baseline grew compared with the base commit.");
-  }
   const files = scanFiles(workingSources(root));
+  const movedMarkers =
+    values.base === undefined
+      ? undefined
+      : checkBaselineGrowth(root, revisionTree(root, values.base), baseline, files);
   const errors = violations(
     files,
     baseline,
     registryEntries(readFileSync(join(root, registryPath), "utf8")),
+    movedMarkers,
   );
   if (errors.length) throw new Error(errors.join("\n"));
   const next = values.tighten ? tightenedBaseline(baseline, captureBaseline(files)) : baseline;

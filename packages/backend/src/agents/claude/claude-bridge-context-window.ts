@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { ClaudeBridgeSnapshot } from "@agentkib/runtime-protocol";
 import { stableTerminalValue as stable } from "./claude-bridge-input-receipts";
-import { privateJson } from "./claude-bridge-files";
+import { privateJson, type ClaudeBridgeTarget } from "./claude-bridge-files";
 import { z } from "zod";
 import type { ContextUsage } from "../../context-usage";
 import type { ClaudeTranscriptObservation } from "./claude-context-usage";
@@ -145,4 +145,36 @@ export function retainedContextWindow(
     stable(anchor) === stable(previous.anchor)
     ? previous
     : undefined;
+}
+
+export function retainedManagedWindowUsage(
+  target: Pick<ClaudeBridgeTarget, "nativeId" | "workspace" | "workspaceId">,
+  source: Pick<ClaudeBridgeTarget, "nativeId" | "workspace" | "workspaceId">,
+  cached: ContextWindowEntry | undefined,
+  observation: ClaudeTranscriptObservation,
+  readable: () => boolean,
+  retainedWindow: (value?: ClaudeTranscriptObservation) => ContextWindowEntry | undefined,
+  readEarlier?: () => ClaudeTranscriptObservation,
+): ContextUsage | undefined {
+  if (
+    !cached ||
+    observation.usage.contextWindow !== undefined ||
+    source.nativeId !== target.nativeId ||
+    source.workspace !== target.workspace ||
+    source.workspaceId !== target.workspaceId ||
+    !readable()
+  )
+    return undefined;
+  const window = retainedWindow(observation);
+  if (window) return withContextWindow(observation.usage, window);
+  // A saved window can refer to a compaction older than the usual history tail.
+  if (
+    observation.usage.available &&
+    (observation.usage.updatedAt !== cached.anchor.updatedAt ||
+      observation.usage.usedTokens !== cached.anchor.usedTokens)
+  )
+    return undefined;
+  const earlier = readEarlier?.();
+  const retained = retainedWindow(earlier);
+  return earlier && retained ? withContextWindow(earlier.usage, retained) : undefined;
 }

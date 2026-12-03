@@ -130,6 +130,7 @@ import {
   observedContextWindow,
   windowFromSnapshot,
   retainedContextWindow,
+  retainedManagedWindowUsage,
   withContextWindow,
   type ContextWindowEntry,
 } from "./claude-bridge-context-window";
@@ -1089,29 +1090,16 @@ export class ClaudeBridge {
     readEarlier?: () => ClaudeTranscriptObservation,
   ): ContextUsage | undefined {
     const row = this.#bindings.get(sessionId);
-    const cached = row && this.#contextWindows.get(row.bindingId);
-    if (
-      !row ||
-      !cached ||
-      observation.usage.contextWindow !== undefined ||
-      source.nativeId !== row.target.nativeId ||
-      source.workspace !== row.target.workspace ||
-      source.workspaceId !== row.target.workspaceId ||
-      !this.#sourceReadable(row)
-    )
-      return undefined;
-    const window = this.#retainedWindow(row, observation, null);
-    if (window) return withContextWindow(observation.usage, window);
-    // A saved window can refer to a compaction older than the usual history tail.
-    if (
-      observation.usage.available &&
-      (observation.usage.updatedAt !== cached.anchor.updatedAt ||
-        observation.usage.usedTokens !== cached.anchor.usedTokens)
-    )
-      return undefined;
-    const earlier = readEarlier?.();
-    const retained = this.#retainedWindow(row, earlier, null);
-    return earlier && retained ? withContextWindow(earlier.usage, retained) : undefined;
+    if (!row) return;
+    return retainedManagedWindowUsage(
+      row.target,
+      source,
+      this.#contextWindows.get(row.bindingId),
+      observation,
+      () => this.#sourceReadable(row),
+      (value) => this.#retainedWindow(row, value, null),
+      readEarlier,
+    );
   }
 
   #observation(

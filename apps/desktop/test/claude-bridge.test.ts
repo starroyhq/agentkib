@@ -32,7 +32,9 @@ import {
   CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
   CLAUDE_BRIDGE_PATHS,
+  CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
+  CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
   CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
 } from "@agentkib/runtime-protocol";
@@ -82,6 +84,90 @@ afterEach(async () => {
 const fixture = createClaudeBridgeFixture(cleanups);
 
 describe.skipIf(process.platform === "win32")("native Claude borrowed-host broker", () => {
+  it("offers one idle reload on the original lease and confirms on a newer registered instance", async () => {
+    const lead = projectAgentFixture("indexed-session", "workspace");
+    cleanups.push(lead.close);
+    const f = await fixture(
+      1000,
+      {
+        tools: (id) => lead.service.leadToolSpecs(id),
+        call: (id, name, input) => lead.service.call(id, name, input),
+      },
+      undefined,
+      undefined,
+      "0.5.23",
+    );
+    let installed = "0.5.25";
+    Object.assign(f.options, {
+      pluginUpdate: {
+        close() {},
+        status: () => ({
+          status: "updated",
+          installations: [{ scope: "user", version: installed }],
+        }),
+      },
+    });
+    const read = () => f.manage("bridge-status");
+    const reload = () => f.manage("bridge-plugin-reload");
+    expect(f.connection.features).not.toContain(CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE);
+    await expect(read()).resolves.toMatchObject({
+      pluginReload: { state: "pending", action: "copy-command" },
+    });
+    await expect(reload()).rejects.toThrow("claude-bridge-plugin-reload-unavailable");
+
+    Object.assign(f.hello, {
+      instanceId: randomUUID(),
+      pluginVersion: "0.5.24",
+      clientFeatures: [CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE],
+    });
+    Object.assign(f.snapshot, f.hello);
+    expect((await f.reconnect()).body.features).toContain(CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE);
+    await f.events({
+      type: "snapshot",
+      snapshot: { ...f.snapshot, status: "running", currentTurnId: randomUUID() },
+    });
+    await expect(read()).resolves.toMatchObject({
+      pluginReload: { action: "reload", enabled: false },
+    });
+    await expect(reload()).rejects.toThrow("claude-bridge-plugin-reload-unavailable");
+    await f.events({ type: "snapshot", snapshot: { ...f.snapshot, revision: 1 } });
+    await expect(reload()).resolves.toMatchObject({ state: "reloading" });
+    installed = "0.5.24";
+    expect((await f.poll()).body).not.toHaveProperty("reloadPlugins");
+    expect(await read()).not.toHaveProperty("pluginReload");
+    installed = "0.5.25";
+    await expect(reload()).resolves.toMatchObject({ state: "reloading" });
+    await expect(reload()).rejects.toThrow("claude-bridge-plugin-reload-unavailable");
+    expect((await f.poll()).body).toMatchObject({
+      commands: [],
+      reloadPlugins: {
+        commandId: expect.any(String),
+        expectedRevision: 1,
+      },
+    });
+    expect((await f.poll()).body).not.toHaveProperty("reloadPlugins");
+    await f.reconnect();
+    await f.events({ type: "snapshot", snapshot: f.snapshot });
+    await expect(read()).resolves.toMatchObject({ pluginReload: { state: "reloading" } });
+    expect((await f.poll()).body).not.toHaveProperty("reloadPlugins");
+
+    Object.assign(f.hello, { instanceId: randomUUID(), pluginVersion: "0.5.25" });
+    await f.reconnect();
+    await f.events({ type: "snapshot", snapshot: { ...f.snapshot, ...f.hello } });
+    const register = (id: string | null) =>
+      f.post("/v1/commands", {
+        afterCommandId: null,
+        waitMs: 0,
+        leadTools: true,
+        leadToolsRegistration: id,
+      });
+    const offered = (await register(null)).body.lead;
+    expect(offered.toolsRegistrationId).toBeTypeOf("string");
+    await expect(read()).resolves.toMatchObject({ pluginReload: { state: "reloading" } });
+    await register(offered.toolsRegistrationId);
+    expect(await read()).not.toHaveProperty("pluginReload");
+  });
+
   it.each([false, true])(
     "reconciles a terminal input from scoped native evidence (UUID capability: %s)",
     async (withNativeId) => {
@@ -3919,6 +4005,17 @@ describe.skipIf(process.platform === "win32")(
       expect(
         (await f.post("/v1/lead-call", { name: "worker_review", input: {} })).body,
       ).toMatchObject({ error: "bridge-request-rejected" });
+      expect(f.connection.features).toContain(CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE);
+      const notice = (await leadPoll(f, { leadWorkerNotice: true, leadToolsRegistration: null }))
+        .body.lead;
+      expect(notice.tools.map(({ name }: { name: string }) => name)).toContain("worker_notice");
+      await leadPoll(f, {
+        leadWorkerNotice: true,
+        leadToolsRegistration: notice.toolsRegistrationId,
+      });
+      expect(f.bridge.leadToolsReady(f.target.sessionId)).toBe(true);
+      const call = await f.post("/v1/lead-call", { name: "worker_notice", input: { text: null } });
+      expect(JSON.parse(call.body.text)).toEqual({ accepted: true, notice: null });
     });
 
     it("names the feature and gives a lead its tools, its reports and its calls", async () => {
@@ -3941,6 +4038,7 @@ describe.skipIf(process.platform === "win32")(
         "lead-rate-limit-pause",
         CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
         CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
+        CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
         CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
       ]);
       expect(f.bridge.leadCapable(f.target.sessionId)).toBe(false);

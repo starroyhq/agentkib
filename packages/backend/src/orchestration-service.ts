@@ -2076,7 +2076,10 @@ export class OrchestrationService {
     if (!this.#enabledLead(sessionId)) return null;
     const lead = this.registry.get(sessionId);
     if (!lead) return null;
-    return terminalWorkerToolSpecs(this.tools(lead.scope), lead.scope);
+    return terminalWorkerToolSpecs(
+      [...this.tools(lead.scope), workerNotices.workerNoticeTool],
+      lead.scope,
+    );
   }
 
   /**

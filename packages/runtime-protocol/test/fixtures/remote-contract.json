@@ -281,6 +281,8 @@
     "platformUnsupported": "never",
     "claudeTerminalExitRefused": "after-refresh",
     "claudeTerminalForegroundUnconfirmed": "after-refresh",
+    "claudeHandoverInitializeUnconfirmed": "after-refresh",
+    "claudeHandoverSettingsUnconfirmed": "after-refresh",
     "claudeTerminalHandoverModelUnconfirmed": "after-refresh",
     "claudeTerminalHandoverPermissionUnconfirmed": "after-user-action",
     "claudeOwnerBusy": "after-user-action",
@@ -1525,6 +1527,36 @@
           "data": {
             "detail": "claude-terminal-foreground-unconfirmed"
           }
+        }
+      }
+    },
+    "claudeHandoverInitializeUnconfirmed": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "claude-handover-initialize-unconfirmed"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "claude-handover-initialize-unconfirmed"
+        }
+      }
+    },
+    "claudeHandoverSettingsUnconfirmed": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "claude-handover-settings-unconfirmed"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "claude-handover-settings-unconfirmed"
         }
       }
     },

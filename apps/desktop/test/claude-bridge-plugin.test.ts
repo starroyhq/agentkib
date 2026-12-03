@@ -91,6 +91,39 @@ function measureUtf8Work() {
 }
 
 const STREAM_BUDGET = 96 * 1024;
+
+it.each([
+  { negotiated: true, idle: true, builtin: true, calls: 1 },
+  { negotiated: false, idle: true, builtin: true, calls: 0 },
+  { negotiated: true, idle: false, builtin: true, calls: 0 },
+  { negotiated: true, idle: true, builtin: false, calls: 0 },
+])("reloads only an idle negotiated native command: %j", async (plan) => {
+  const native = vi.fn(async () => ({}));
+  const f = await fixture({
+    features: plan.negotiated ? ["reload-plugins"] : [],
+    activeAtStart: !plan.idle,
+    configure(api) {
+      Object.assign(api.command, {
+        list: async () => [{ name: "reload-plugins", source: plan.builtin ? "builtin" : "plugin" }],
+        run: native,
+      });
+    },
+  });
+  const reloadPlugins = {
+    commandId: randomUUID(),
+    expectedRevision: f.snapshots().at(-1).revision,
+  };
+  for (let repeat = 0; repeat < 2; repeat++) {
+    f.nextHttpResponse("/v1/commands", {
+      ok: true,
+      status: 200,
+      body: { commands: [], reloadPlugins },
+    });
+    await f.tick();
+  }
+  expect(native.mock.calls).toEqual(plan.calls ? [[{ command: "reload-plugins" }]] : []);
+  expect(f.dispatches).toBe(0);
+});
 const PREVIEW_END = "\n[AgentKib preview truncated; read the original history for full content]";
 
 function expectedUtf8Preview(value: string, budget: number) {
@@ -211,7 +244,11 @@ async function fixture(
         const forced = nextResponses.get(url);
         if (forced) {
           nextResponses.delete(url);
-          return { ok: false, status: forced.status, text: JSON.stringify(forced.body) };
+          return {
+            ok: forced.ok === true,
+            status: forced.status,
+            text: JSON.stringify(forced.body),
+          };
         }
         let result: Value = {};
         if (url.endsWith("/pair") || url.endsWith("/reconnect")) result = connection;

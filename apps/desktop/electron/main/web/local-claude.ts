@@ -327,9 +327,13 @@ async function localClaudeRequestInner(
   )
     throw new Error("claude_session_unavailable");
   if (
-    ["bridge-status", "bridge-challenge", "bridge-disconnect", "bridge-plugin-retry"].includes(
-      operation,
-    )
+    [
+      "bridge-status",
+      "bridge-challenge",
+      "bridge-disconnect",
+      "bridge-plugin-retry",
+      "bridge-plugin-reload",
+    ].includes(operation)
   )
     return deps.managed({ operation, sessionId, deviceId: OWNER });
   if (operation === "bridge-auto-connect") {

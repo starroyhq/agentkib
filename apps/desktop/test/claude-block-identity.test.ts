@@ -22,6 +22,9 @@ import {
   applyHistoryPagination,
   beginHistoryPagination,
   createHistoryPagination,
+  groupConversationEvents,
+  mergeNativeCoverage,
+  observeHistorySource,
   recordLatestHistoryPage,
   type NativeCoverage,
 } from "@agentkib/conversation-state";
@@ -99,6 +102,123 @@ function setup(rows: unknown[]) {
     paging.readTranscript(path, cursor, limit, "claude-code", {}, true, scope, undefined, nativeId);
   return { dir, file, paging, read };
 }
+
+it.each([false, true])(
+  "keeps a terminal report reply before the latest history (visible updates: %s)",
+  async (visibleUpdate) => {
+    const user = (id: number, content: string) => ({
+      type: "user",
+      uuid: uuid(id),
+      message: { role: "user", content },
+    });
+    const reply = (id: number, parent: number) => ({
+      ...assistant(uuid(id), text, undefined),
+      entrypoint: "cli",
+      parentUuid: uuid(parent),
+    });
+    const padding = (kib: number) => ({ type: "api-request", pad: "x".repeat(kib * 1024) });
+    const tail = Array.from({ length: 18 }, (_, index) => {
+      const id = 10 + 3 * index;
+      return [user(id, "Later input"), padding(216), reply(id + 1, id), reply(id + 2, id + 1)];
+    }).flat();
+    const oldPrompt = {
+      ...user(2, "Worker report"),
+      origin: { kind: "plugin", name: "agentkib-bridge" },
+    };
+    const update = {
+      ...assistant(
+        uuid(3),
+        { type: "thinking", thinking: "Visible test summary", signature: "Eg0KC0IJbmFycmF0aW9u" },
+        undefined,
+      ),
+      entrypoint: "cli",
+      parentUuid: oldPrompt.uuid,
+      thinkingDisplay: "updates",
+    };
+    // Like the long terminal transcript, the byte window reaches the reply
+    // without reaching its opener. The item limit cuts the detail page further.
+    const rows = [
+      oldPrompt,
+      padding(384),
+      ...(visibleUpdate ? [update] : []),
+      reply(4, visibleUpdate ? 3 : 2),
+      ...tail,
+    ];
+    const { read, file, paging } = setup(rows);
+    const history = await read("fixture", file, 50);
+    const snapshot = await paging.readTranscript(
+      file,
+      null,
+      100,
+      "claude-code",
+      {},
+      false,
+      "fixture",
+      undefined,
+      nativeId,
+    );
+    const ids = (events: readonly { id: string }[]) => events.map(({ id }) => id);
+    const expected = [
+      ...(visibleUpdate ? [`${uuid(3)}:update:0`] : []),
+      uuid(4),
+      ...tail.flatMap((row) => ("uuid" in row ? [row.uuid] : [])),
+    ];
+    expect(ids(snapshot.events)).toEqual(expected);
+    expect(ids(history.events)).toEqual(expected.slice(-50));
+    expect(snapshot.block_source_scope).toEqual(expect.any(String));
+    expect(snapshot.block_source_scope).toBe(history.block_source_scope);
+    expect(snapshot.events.every(({ block_identity }) => block_identity === undefined)).toBe(true);
+
+    const pagination = createHistoryPagination();
+    observeHistorySource(pagination, history);
+    recordLatestHistoryPage(pagination, history, 1);
+    const merged = mergeNativeCoverage(history.events, {
+      items: snapshot.events.map((item) =>
+        pagination.rawHistoryIds?.has(item.id) ? { ...item, content: "Short snapshot copy" } : item,
+      ),
+      authoritativeTurnIds: [],
+      removedTurnIds: [],
+      preserveItemsOutsideCoverage: true,
+      snapshotBlockSourceScope: snapshot.block_source_scope,
+      historyPagination: pagination,
+    });
+    expect(ids(merged)).toEqual(expected);
+    expect(merged.slice(-50)).toEqual(history.events);
+    const displayed = groupConversationEvents(merged).flatMap(({ events }) => events);
+    expect(ids(displayed).filter((id) => id === uuid(4))).toHaveLength(1);
+    expect(ids(displayed).indexOf(uuid(4))).toBeLessThan(ids(displayed).indexOf(uuid(63)));
+  },
+);
+
+it.each(["different source", "missing proof", "preview"] as const)(
+  "does not use overlapping terminal rows to reorder history (%s)",
+  async (variant) => {
+    const { read } = setup(
+      [2, 3].map((id) => ({ ...assistant(uuid(id), text, undefined), entrypoint: "cli" })),
+    );
+    const history = await read();
+    const pagination = createHistoryPagination();
+    observeHistorySource(pagination, history);
+    recordLatestHistoryPage(pagination, history, 1);
+    const scope = {
+      "different source": "z".repeat(22),
+      "missing proof": undefined,
+      preview: history.block_source_scope,
+    }[variant];
+    const merged = mergeNativeCoverage(history.events, {
+      items: history.events.toReversed().map((item) => ({
+        ...item,
+        ephemeral: variant === "preview",
+        content: "Unverified copy",
+      })),
+      authoritativeTurnIds: [],
+      removedTurnIds: [],
+      snapshotBlockSourceScope: scope,
+      historyPagination: pagination,
+    });
+    expect(merged).toEqual(history.events);
+  },
+);
 
 it("uses the original SDK block index and retains the native row order and legacy IDs", async () => {
   const { paging, read } = setup([

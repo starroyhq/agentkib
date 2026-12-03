@@ -203,6 +203,7 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
   const scope = pagination?.nativeBlockScopes;
   const source = pagination?.blockSourceScope;
   const snapshotSource = conversationBlockSourceScope(coverage.snapshotBlockSourceScope);
+  const sameNativeSnapshot = source !== undefined && snapshotSource === source;
   history = retainHistoryForSource(history, pagination);
   // A later item upsert cannot add proof to an earlier complete-turn assertion.
   const authoritative = coverage.authoritativeTurnIds.filter((turn) => {
@@ -230,7 +231,16 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
     const atWireId = source || scope?.size ? loaded.byId.get(item.id) : undefined;
     if (atWireId && verifiedHistoryPrecedesOverlay(atWireId, item, pagination)) {
       visibleIds ??= new Set(visible.map(({ id }) => id));
-      if (visibleIds.has(item.id)) return [];
+      if (visibleIds.has(item.id)) {
+        // Keep verified overlaps in snapshot order without using their payload.
+        // Dropping them would append the snapshot's older rows at the tail.
+        return sameNativeSnapshot &&
+          !item.ephemeral &&
+          item.kind === atWireId.kind &&
+          pagination?.rawHistoryIds?.has(item.id)
+          ? [atWireId]
+          : [];
+      }
     }
     const existing = loaded.match(item);
     const block = conversationBlockKey(item);

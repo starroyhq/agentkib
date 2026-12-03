@@ -4,7 +4,7 @@ export const composerModelCopy = {
   "zh-CN": {
     writeRefused: { model: "模型不可用", effort: "强度不可用", settings: "设置未保存" },
     retryWrite: "重试",
-    serviceTier: "服务档位",
+    speed: "速度",
     efforts: {
       none: "无",
       off: "关闭",
@@ -34,7 +34,7 @@ export const composerModelCopy = {
   "zh-Hant": {
     writeRefused: { model: "模型無法使用", effort: "強度無法使用", settings: "設定未儲存" },
     retryWrite: "重試",
-    serviceTier: "服務等級",
+    speed: "速度",
     efforts: {
       none: "無",
       off: "關閉",
@@ -68,7 +68,7 @@ export const composerModelCopy = {
       settings: "Settings not saved",
     },
     retryWrite: "Retry",
-    serviceTier: "Service tier",
+    speed: "Speed",
     efforts: {
       none: "None",
       off: "Off",
@@ -102,7 +102,7 @@ export const composerModelCopy = {
       settings: "設定未保存",
     },
     retryWrite: "再試行",
-    serviceTier: "サービス階層",
+    speed: "速度",
     efforts: {
       none: "なし",
       off: "オフ",

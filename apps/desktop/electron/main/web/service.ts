@@ -3578,7 +3578,8 @@ export class WebAccessService {
       ...(Array.isArray(data.models)
         ? data.models.flatMap((model) => {
             if (!model || typeof model !== "object") return [];
-            const values = (model as Record<string, unknown>).serviceTiers;
+            const { serviceTierOptions, serviceTiers } = model as Record<string, unknown>;
+            const values = serviceTierOptions ?? serviceTiers;
             return Array.isArray(values) ? values : [];
           })
         : []),

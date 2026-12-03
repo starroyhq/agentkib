@@ -37,7 +37,7 @@ export const HomeViewContext = createContext<{ showAll: () => void }>({ showAll:
  * last lists stay readable, and answering and starting sessions wait.
  */
 export function SessionHome() {
-  const { t, locale, sessions, workspaces, indexEnabled, catalogStatus, choose, error } =
+  const { t, locale, sessions, workspaces, indexEnabled, catalogStatus, choose, error, access } =
     useSession();
   const attention = useHomeAttention();
   const { showAll } = use(HomeViewContext);

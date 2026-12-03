@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { createWebControlState, WebAccessService } from "./service";
-import { projectManagedModels } from "../../../../../packages/backend/src/agents/codex/codex-managed-models";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 
 describe("Codex conversation controls", () => {
@@ -260,9 +259,14 @@ describe("Codex conversation controls", () => {
         return {
           ...(result as object),
           serviceTiers: [],
-          models: projectManagedModels({
-            data: [{ model: "model-a", displayName: "Native Model A", serviceTiers: [tier] }],
-          }),
+          models: [
+            {
+              id: "model-a",
+              name: "Native Model A",
+              serviceTiers: ["priority"],
+              serviceTierOptions: [tier],
+            },
+          ],
         };
       },
       async () => {

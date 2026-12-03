@@ -16,6 +16,8 @@ export type ReviewPreflight =
   | {
       state: "ready";
       busy: boolean;
+      idle?: true;
+      deviceId?: string;
       pause?: ReviewStopReason | "lead-usage-limit";
     }
   | { state: "removed" | "limited" | "waiting-limit" }
@@ -109,13 +111,19 @@ export class WorkerReviewDeliveryPump {
     const participant = review.participants[review.waitingFor];
     const delivery = review.delivery;
     const now = this.#now();
-    const expired = now - review.updatedAt >= REVIEW_EXPIRY_MS;
+    const expiresAt = review.updatedAt + REVIEW_EXPIRY_MS;
     const uncertain = delivery.status === "dispatching" || delivery.status === "unknown";
     if (uncertain) {
-      if (delivery.nextAt <= now || expired) await this.#reconcile(review, participant, expired);
+      // Older dispatch claims may only have the timestamp of the last state transition.
+      const deadline = Math.min(
+        expiresAt,
+        (delivery.dispatchedAt ?? review.updatedAt) + REVIEW_STALL_MS,
+      );
+      if (Math.min(delivery.nextAt, deadline) <= now)
+        await this.#reconcile(review, participant, deadline);
       return;
     }
-    if (expired) return this.#finish(review, "expired");
+    if (expiresAt <= now) return this.#finish(review, "expired");
     if (delivery.status === "pending" && delivery.nextAt > now) return;
     let gate: ReviewPreflight;
     try {
@@ -129,20 +137,26 @@ export class WorkerReviewDeliveryPump {
     if (gate.state === "waiting-limit") return this.#hold(review, "participant-usage-limit");
     if (gate.state === "ready" && gate.pause !== undefined && gate.pause !== "lead-usage-limit")
       return this.#hold(review, gate.pause);
-    const resumed = this.#replaceHold(review, undefined);
-    if (!resumed) return;
-    review = resumed;
     if (gate.state === "refused") {
       if (delivery.status === "pending") this.#refuse(review, gate.reason, false);
       return;
     }
     if (gate.state !== "ready") return;
+    const resumed = this.#replaceHold(review, undefined);
+    if (!resumed) return;
+    review = resumed;
     if (
       delivery.status === "queued" &&
       !gate.busy &&
       now - (delivery.queuedAt ?? now) >= REVIEW_STALL_MS
     )
       return this.#finish(review, "not-started");
+    if (delivery.status === "running") {
+      // The start transition also stamped updatedAt before runningAt was recorded.
+      const runningAt = review.delivery.runningAt ?? review.updatedAt;
+      if (gate.idle && now - runningAt >= REVIEW_STALL_MS) this.#finish(review, "no-verdict");
+      return;
+    }
     if (delivery.status !== "pending") return;
     if (delivery.refusedAt !== undefined && now - delivery.refusedAt >= REVIEW_STALL_MS)
       return this.#finish(review, "delivery-failed", delivery.refusalReason);
@@ -151,7 +165,7 @@ export class WorkerReviewDeliveryPump {
       ...review,
       revision: review.revision + 1,
       updatedAt: delivery.refusedAt === undefined ? dispatchedAt : review.updatedAt,
-      delivery: { ...delivery, status: "dispatching", dispatchedAt },
+      delivery: { ...delivery, status: "dispatching", dispatchedAt, deviceId: gate.deviceId },
     };
     if (!this.store.replace(review, claim)) return;
     let result: ReviewDispatch;
@@ -179,11 +193,11 @@ export class WorkerReviewDeliveryPump {
     }
   }
 
-  async #reconcile(review: WorkerReview, participant: ReviewParticipant, expired: boolean) {
+  async #reconcile(review: WorkerReview, participant: ReviewParticipant, deadline: number) {
     const receipt = await this.#readReceipt(review, participant);
     if (receipt.status === "accepted") return this.#accept(review);
     if (receipt.status === "not-dispatched") return this.#refuse(review, receipt.reason, true);
-    if (receipt.status === "unconfirmed" || expired)
+    if (receipt.status === "unconfirmed" || this.#now() >= deadline)
       return this.#finish(review, "delivery-unconfirmed");
     this.#defer(review, { ...review.delivery, status: "unknown" });
   }
@@ -240,7 +254,11 @@ export class WorkerReviewDeliveryPump {
 
   #replaceHold(review: WorkerReview, hold: WorkerReview["hold"]) {
     if (hold === review.hold) return review;
-    const next = { ...review, hold, revision: review.revision + 1 };
+    const delivery =
+      hold === undefined && review.delivery.status === "running"
+        ? { ...review.delivery, runningAt: this.#now() }
+        : review.delivery;
+    const next = { ...review, delivery, hold, revision: review.revision + 1 };
     return this.store.replace(review, next) ? next : undefined;
   }
 

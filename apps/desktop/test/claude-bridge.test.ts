@@ -3915,6 +3915,9 @@ describe.skipIf(process.platform === "win32")(
           reason: "tool-not-offered",
         });
       }
+      expect(
+        (await f.post("/v1/lead-call", { name: "worker_review", input: {} })).body,
+      ).toMatchObject({ error: "bridge-request-rejected" });
     });
 
     it("names the feature and gives a lead its tools, its reports and its calls", async () => {

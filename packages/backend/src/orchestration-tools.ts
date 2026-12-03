@@ -9,7 +9,9 @@ export const MAX_TITLE = 200;
 export function workerToolReadOnly(name: string, input: Record<string, unknown>): boolean {
   return name === "worker_settings"
     ? !workerSettingsChanging(input) && !Object.hasOwn(input, "role")
-    : name === "worker_list" || name === "worker_read";
+    : name === "worker_list" ||
+        name === "worker_read" ||
+        (name === "worker_review" && typeof input.exchange === "string" && input.cancel !== true);
 }
 
 export function workerTools(scope: Pick<LeadScope, "approvals" | "answers">): EndpointTool[] {
@@ -20,6 +22,28 @@ export function workerTools(scope: Pick<LeadScope, "approvals" | "answers">): En
     description: "The worker's name.",
   };
   return [
+    {
+      name: "worker_review",
+      readOnly: false,
+      description:
+        "Open a bounded review between two assigned workers. Pass exchange by itself to inspect it, or exchange and cancel to stop future delivery.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          reviewer: worker,
+          author: worker,
+          subject: { type: "string", minLength: 1, maxLength: 200 },
+          text: { type: "string", minLength: 1, maxLength: 12_000 },
+          reviewText: { type: "string", maxLength: 12_000 },
+          first: { type: "string", enum: ["author", "reviewer"] },
+          maxRounds: { type: "integer", enum: [2, 3] },
+          head: { type: "string", minLength: 1, maxLength: 64 },
+          exchange: { type: "string", pattern: "^x-[a-f0-9]{8}$" },
+          cancel: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+    },
     {
       name: "worker_list",
       readOnly: true,

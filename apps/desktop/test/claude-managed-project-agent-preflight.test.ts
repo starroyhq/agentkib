@@ -151,6 +151,7 @@ it.skipIf(!["darwin", "linux"].includes(process.platform))(
       await client.connect(new StreamableHTTPClientTransport(url));
       const { tools } = await client.listTools();
       expect(tools.map(({ name }: { name: string }) => name)).toEqual([
+        "worker_review",
         "worker_list",
         "worker_send",
         "worker_read",

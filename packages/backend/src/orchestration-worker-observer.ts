@@ -9,8 +9,7 @@ export function workerObserver(
     taskStarted: (sessionId, requestId, turnId, updateTitle) => {
       preserveWorkerOutcome(() => {
         const current = orchestration();
-        if (current?.registry.taskStarted(sessionId, requestId, turnId, updateTitle))
-          current.delegationChanged();
+        current?.workerTaskStarted(sessionId, requestId, turnId, updateTitle);
       });
     },
     turnEnded: (sessionId, turnId, outcome, durationMs, historyTurnId, replyText, ...evidence) => {

@@ -2504,6 +2504,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(first.slice(-2)).toEqual(["--allowedTools", "mcp__agentkib_workers"]);
       expect(frames().find((row) => row.workers)).toMatchObject({
         workerTools: [
+          "worker_review",
           "worker_list",
           "worker_send",
           "worker_read",

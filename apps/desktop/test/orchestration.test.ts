@@ -56,6 +56,9 @@ import {
   workerReport,
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
+import { REVIEW_STALL_MS } from "../../../packages/backend/src/worker-review/model";
+import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
+import { createWorkerReview } from "../../../packages/backend/src/worker-review/state";
 
 // A lead (a Claude Code session AgentKib runs) directing lanes (Codex sessions AgentKib runs)
 // through its private tool endpoint. The Codex side is a stand-in that records what the
@@ -143,6 +146,7 @@ function service(
   sendReport: OrchestrationService["sendReport"] = () => false,
   isLeadCapable = (id: string) => id === LEAD,
   queuedReports?: OrchestrationService["queuedReports"],
+  isUpgradeInterruption?: OrchestrationService["isUpgradeInterruption"],
 ) {
   const created = new OrchestrationService(
     root,
@@ -151,12 +155,542 @@ function service(
     isLeadCapable,
     sendReport,
     queuedReports,
+    undefined,
+    undefined,
+    isUpgradeInterruption,
   );
   cleanups.push(() => created.close());
   return created;
 }
 
 const parse = (result: { text: string }) => JSON.parse(result.text);
+
+it.each(["missing", "legacy", "codex-managed", "devin-print", "antigravity-acp"] as const)(
+  "releases a Worker after restart without replaying the original review (%s)",
+  async (receipt) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const now = Date.now();
+    const root = directory();
+    const { lanes, calls } = host({ managed: async () => true });
+    const before = service(lanes, root, "before-restart");
+    await before.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    const [reviewer, author] = before.status(LEAD)!.lanes.map((lane) => ({
+      laneId: lane.id,
+      sessionId: lane.sessionId,
+      workspaceId: lane.workspaceId,
+    }));
+    await before.close();
+
+    const request = { leadId: LEAD, workspaceId: "w1", reviewer: reviewer!, author: author! };
+    const members = [reviewer!, author!];
+    const first = createWorkerReview(
+      { ...request, subject: "Interrupted review", text: "Do not replay this." },
+      members,
+      now,
+      "x-00000001",
+    );
+    const second = createWorkerReview(
+      { ...request, subject: "Next review", text: "Review this next." },
+      members,
+      now + 1,
+      "x-00000002",
+    );
+    const requestId = first.delivery.requestId;
+    const database = openManagedLedger(root, true)!;
+    try {
+      const ledger = new WorkerReviewLedger(database);
+      expect(
+        ledger.create({
+          ...first,
+          delivery: {
+            ...first.delivery,
+            status: "dispatching",
+            deviceId: DEVICE,
+            ...(receipt !== "legacy" && { dispatchedAt: now }),
+          },
+        }),
+      ).toBe(true);
+      expect(ledger.create(second)).toBe(true);
+    } finally {
+      database.close();
+    }
+    if (receipt !== "missing" && receipt !== "legacy") {
+      claimManagedCommand(root, requestId, WORKER, "fixture", DEVICE, {
+        operation: receipt === "antigravity-acp" ? "queue-add" : "send",
+        executionMode: receipt,
+        workspaceId: "w1",
+        runtimeBootId: "before-restart",
+      });
+    }
+    const originalReceipt = readControlReceipt(root, { requestId, deviceId: DEVICE });
+    expect(originalReceipt).toMatchObject(
+      receipt === "missing" || receipt === "legacy"
+        ? { found: false }
+        : { found: true, status: "unknown", ack: null },
+    );
+
+    const delivered = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const after = service(lanes, root, "after-restart", delivered);
+    const firstStatus = async () =>
+      parse(await after.call(LEAD, "worker_review", { exchange: first.exchange }));
+    if (receipt !== "legacy") {
+      vi.setSystemTime(now + REVIEW_STALL_MS - 1);
+      await after.catchUp();
+      expect((await firstStatus()).outcome).toBeUndefined();
+      expect(calls).toEqual([]);
+      expect(delivered).not.toHaveBeenCalled();
+    }
+
+    vi.setSystemTime(now + REVIEW_STALL_MS);
+    await after.catchUp();
+    await after.catchUp();
+    expect((await firstStatus()).outcome).toBe("delivery-unconfirmed");
+    expect(calls).toEqual([
+      expect.objectContaining({ kind: "control", requestId: second.delivery.requestId }),
+    ]);
+    expect(delivered).toHaveBeenCalledTimes(1);
+    expect(delivered.mock.calls[0]![2]).toContain("delivery-unconfirmed");
+    expect(readControlReceipt(root, { requestId, deviceId: DEVICE })).toEqual(originalReceipt);
+  },
+);
+
+it("registers a host-forwarded Worker review request before dispatch and binds it on native start", async () => {
+  const root = directory();
+  const author = "codex-branch";
+  const { lanes } = host({ managed: async () => true });
+  const deliveries: Array<{ requestId: string; pending: string[] }> = [];
+  const orchestration = service(lanes, root);
+  await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, author] });
+  const [reviewer, writer] = orchestration.status(LEAD)!.lanes;
+  const control = vi.fn<LaneHost["control"]>(async (input) => {
+    expect(input).toMatchObject({ operation: "send", sessionId: WORKER, deviceId: DEVICE });
+    const requestId = String(input.requestId);
+    const pending = new LeadRegistry(root, "boot-1").pendingWorkerTaskRequestIds(
+      LEAD,
+      reviewer!.id,
+    );
+    deliveries.push({ requestId, pending });
+    return { accepted: true, controlOutcome: "accepted" };
+  });
+  lanes.control = control;
+
+  const result = parse(
+    await orchestration.call(LEAD, "worker_review", {
+      reviewer: reviewer!.name,
+      author: writer!.name,
+      subject: "Review a fixture change",
+      text: "Check the fixture's serialization.",
+    }),
+  );
+  expect(result, JSON.stringify(result)).toMatchObject({
+    accepted: true,
+    exchange: expect.any(String),
+  });
+  await orchestration.catchUp();
+  expect(control).toHaveBeenCalledOnce();
+  const [{ requestId, pending }] = deliveries;
+  expect(pending).toContain(requestId);
+
+  const turnId = randomUUID();
+  expect(orchestration.registry.workerTurnTaskSources(LEAD, reviewer!.id, turnId)).toEqual([]);
+  expect(orchestration.registry.taskStarted(author, requestId, turnId)).toBe(false);
+  expect(orchestration.registry.taskStarted(WORKER, requestId, turnId)).toBe(true);
+
+  const reopened = new LeadRegistry(root, "after-restart");
+  expect(reopened.workerTurnTaskSources(LEAD, reviewer!.id, turnId)).toEqual([
+    { requestId, source: "host-forwarded" },
+  ]);
+  expect(reopened.pendingWorkerTaskRequestIds(LEAD, reviewer!.id)).not.toContain(requestId);
+});
+
+it.each([false, true])(
+  "turns three attributed Worker completions into one review report (mixed direct task: %s)",
+  async (mixed) => {
+    const root = directory();
+    const author = "codex-branch";
+    const { lanes, calls } = host({ managed: async () => true });
+    const delivered = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const orchestration = service(lanes, root, "boot-1", delivered);
+    await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, author] });
+    const [reviewer, writer] = orchestration.status(LEAD)!.lanes;
+    const tool = async (name: string, input: Record<string, unknown>) =>
+      parse(await orchestration.call(LEAD, name, input));
+    const { exchange } = await tool("worker_review", {
+      reviewer: reviewer!.name,
+      author: writer!.name,
+      subject: "Release review",
+      text: "Review the serialization.",
+      head: "original-head",
+    });
+    expect(exchange).toMatch(/^x-[a-f0-9]{8}$/);
+    await orchestration.catchUp();
+    expect((await tool("worker_list", {})).reviews).toMatchObject([{ exchange, round: 1 }]);
+    const settle = async (
+      index: number,
+      sessionId: string,
+      round: number,
+      fields: Record<string, unknown>,
+    ) => {
+      expect(calls).toHaveLength(index + 1);
+      expect(calls[index]).toMatchObject({ sessionId, operation: "send" });
+      const requestId = String(calls[index]!.requestId);
+      const turnId = randomUUID();
+      orchestration.workerTaskStarted(sessionId, requestId, turnId);
+      if (mixed && index === 0) {
+        orchestration.registry.rememberWorkerTask(LEAD, reviewer!.id, "ordinary-task");
+        orchestration.workerTaskStarted(sessionId, "ordinary-task", turnId);
+      }
+      const reply = [
+        "x".repeat(4_300),
+        "",
+        "```agentkib",
+        JSON.stringify({ exchange, round, ...fields }),
+        "```",
+      ].join("\n");
+      await orchestration.laneTurnEnded(sessionId, turnId, "completed", 1_000, undefined, reply);
+      await orchestration.laneTurnEnded(sessionId, turnId, "completed", 1_000, undefined, reply);
+      await orchestration.catchUp();
+    };
+    await settle(0, WORKER, 1, {
+      result: "changes",
+      count: 1,
+      head: "original-head",
+      ref: "review.md",
+    });
+    expect(delivered).toHaveBeenCalledTimes(mixed ? 1 : 0);
+    if (mixed) expect(delivered.mock.calls[0]?.[2]).toContain("ordinary-task");
+    await settle(1, author, 1, { result: "fixed", head: "new-head" });
+    expect(delivered).toHaveBeenCalledTimes(mixed ? 1 : 0);
+    await settle(2, WORKER, 2, { result: "approve", head: "new-head" });
+    expect(calls).toHaveLength(3);
+    expect(delivered).toHaveBeenCalledTimes(mixed ? 2 : 1);
+    expect(delivered.mock.calls.at(-1)?.[2]).toContain("approved after 2 rounds");
+    expect(await tool("worker_review", { exchange })).toMatchObject({ outcome: "approved" });
+    expect((await tool("worker_list", {})).reviews).toBeUndefined();
+  },
+);
+
+it("accepts the waiting worker's review verdict from a later native turn without a receipt", async () => {
+  const { lanes, calls } = host({ managed: async () => true });
+  const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+  cleanups.push(() => {
+    trace.mockRestore();
+  });
+  const delivered = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+  const orchestration = service(lanes, directory(), "boot-1", delivered);
+  const author = "codex-branch";
+  await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, author] });
+  const [reviewer, writer] = orchestration.status(LEAD)!.lanes;
+  const tool = async (name: string, input: Record<string, unknown>) =>
+    parse(await orchestration.call(LEAD, name, input));
+  const { exchange } = await tool("worker_review", {
+    reviewer: reviewer!.name,
+    author: writer!.name,
+    subject: "Review private work",
+    text: "Review this.",
+  });
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(1);
+  const finish = (id: string, round: number, result: string) =>
+    orchestration.laneTurnEnded(
+      id,
+      randomUUID(),
+      "completed",
+      500,
+      undefined,
+      `Private worker text\n\n\`\`\`agentkib\n${JSON.stringify({ exchange, round, result, count: 1, head: "native-head" })}\n\`\`\``,
+    );
+  await finish(author, 1, "approve");
+  await orchestration.catchUp();
+  expect((await tool("worker_review", { exchange })).waitingFor).toEqual(reviewer!.name);
+  expect(calls).toHaveLength(1);
+
+  // A continuation from the waiting reviewer has neither the original request nor its native ID.
+  await finish(WORKER, 1, "changes");
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(2);
+  expect(calls[1]).toMatchObject({ sessionId: author });
+  await finish(WORKER, 1, "changes");
+  await orchestration.catchUp();
+  expect((await tool("worker_review", { exchange })).waitingFor).toEqual(writer!.name);
+  expect(trace).toHaveBeenCalledWith({ kind: "worker-review", observation: "duplicate", count: 1 });
+
+  await finish(author, 1, "fixed");
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(3);
+  await finish(WORKER, 1, "approve");
+  await orchestration.catchUp();
+  expect((await tool("worker_review", { exchange })).round).toBe(2);
+  expect(trace).toHaveBeenCalledWith({ kind: "worker-review", observation: "late", count: 1 });
+  await finish(WORKER, 2, "approve");
+  await orchestration.catchUp();
+  expect((await tool("worker_review", { exchange })).outcome).toBe("approved");
+  expect(trace).toHaveBeenCalledWith({ kind: "worker-review", observation: "finished", count: 1 });
+  expect(
+    delivered.mock.calls.filter(([, , text]) => text.includes("approved after 2 rounds")),
+  ).toHaveLength(1);
+});
+
+it("uses the missing terminal task scan to close a bound review and report once", async () => {
+  const { lanes, lives, calls } = host({ managed: async () => true, endedTurns: async () => [] });
+  const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+  const orchestration = service(lanes, directory(), "boot-1", send);
+  await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  const [reviewer, author] = orchestration.status(LEAD)!.lanes;
+  const tool = async (name: string, input: Record<string, unknown>) =>
+    parse(await orchestration.call(LEAD, name, input));
+  const { exchange } = await tool("worker_review", {
+    reviewer: reviewer!.name,
+    author: author!.name,
+    subject: "Missing terminal",
+    text: "Review this.",
+  });
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(1);
+  orchestration.workerTaskStarted(WORKER, String(calls[0]!.requestId), randomUUID());
+  lives.set(WORKER, {
+    status: "idle",
+    runtimeBootId: "boot",
+    executionMode: "codex-managed",
+    turnId: null,
+  });
+  vi.useFakeTimers({ toFake: ["Date"] });
+  cleanups.push(() => vi.useRealTimers());
+  const now = Date.now();
+  await orchestration.catchUp();
+  expect(send).not.toHaveBeenCalled();
+  vi.setSystemTime(now + 16_000);
+  await orchestration.catchUp();
+  expect((await tool("worker_review", { exchange })).outcome).toBe("turn-failed");
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0]?.[2]).toContain(`Review ${exchange}: turn-failed`);
+  vi.setSystemTime(now + 32_000);
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(1);
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it.each([false, true])(
+  "settles the actual quota-ending review turn (auto-continue: %s)",
+  async (automatic) => {
+    const { lanes, lives, calls } = host({ managed: async () => true });
+    const delivered = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const orchestration = service(lanes, directory(), "boot-1", delivered);
+    await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    const [reviewer, author] = orchestration.status(LEAD)!.lanes;
+    const tool = async (name: string, input: Record<string, unknown>) =>
+      parse(await orchestration.call(LEAD, name, input));
+    const { exchange } = await tool("worker_review", {
+      reviewer: reviewer!.name,
+      author: author!.name,
+      subject: "Review under quota",
+      text: "Review this.",
+    });
+    await orchestration.catchUp();
+    expect(calls).toHaveLength(1);
+    const turnId = randomUUID();
+    orchestration.workerTaskStarted(WORKER, String(calls[0]!.requestId), turnId);
+    const now = Date.now();
+    lives.set(WORKER, {
+      status: "idle",
+      turnId,
+      sendEnabled: true,
+      usageLimit: {
+        kind: "weekly",
+        resetsAt: now + 60_000,
+        continueAt: automatic ? now + 90_000 : null,
+        manual: automatic ? null : "off",
+      },
+    });
+    await orchestration.laneTurnEnded(WORKER, turnId, "failed", 500, undefined, null);
+    await orchestration.catchUp();
+    expect(delivered).toHaveBeenCalledOnce();
+    expect(delivered.mock.calls[0]?.[2]).toContain("usage limit (weekly)");
+    if (!automatic) {
+      expect(delivered.mock.calls[0]?.[2]).toContain(`Review ${exchange}: participant-limited`);
+      expect((await tool("worker_review", { exchange })).outcome).toBe("participant-limited");
+      return;
+    }
+    expect((await tool("worker_review", { exchange })).status).toBe("participant-usage-limit");
+    expect(calls).toHaveLength(1);
+    lives.delete(WORKER);
+    await orchestration.laneTurnEnded(
+      WORKER,
+      randomUUID(),
+      "completed",
+      500,
+      undefined,
+      `Done\n\n\`\`\`agentkib\n${JSON.stringify({ exchange, round: 1, result: "approve" })}\n\`\`\``,
+    );
+    await orchestration.catchUp();
+    expect((await tool("worker_review", { exchange })).outcome).toBe("approved");
+    expect(delivered).toHaveBeenCalledTimes(2);
+    expect(calls).toHaveLength(1);
+  },
+);
+
+describe("Running Worker review without a verdict", () => {
+  async function beginReview() {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const root = directory();
+    const { lanes, lives, calls } = host({ managed: async () => true });
+    const report = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const interrupted = new Set<string>();
+    const open = (bootId: string) =>
+      service(
+        lanes,
+        root,
+        bootId,
+        report,
+        undefined,
+        undefined,
+        (id, turn) => id === WORKER && interrupted.has(turn),
+      );
+    const before = open("before-upgrade");
+    await before.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    const [reviewer, author] = before.status(LEAD)!.lanes;
+    const openReview = async (service: OrchestrationService, subject: string) => {
+      const result = parse(
+        await service.call(LEAD, "worker_review", {
+          reviewer: reviewer!.name,
+          author: author!.name,
+          subject,
+          text: "Review this.",
+        }),
+      );
+      expect(result).toMatchObject({ accepted: true });
+      await service.catchUp();
+      return result.exchange as string;
+    };
+    const exchange = await openReview(before, "First review");
+    expect(calls).toHaveLength(1);
+    const turnId = randomUUID();
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    before.workerTaskStarted(WORKER, String(calls[0]!.requestId), turnId);
+    const startedAt = Date.now();
+    const read = async (service = before, id = exchange) =>
+      parse(await service.call(LEAD, "worker_review", { exchange: id }));
+    expect(await read()).toMatchObject({ status: "running" });
+    const at = (elapsed: number, service = before) => {
+      vi.setSystemTime(startedAt + elapsed);
+      return service.catchUp();
+    };
+    return {
+      before,
+      open,
+      openReview,
+      read,
+      at,
+      report,
+      calls,
+      lives,
+      interrupted,
+      turnId,
+      startedAt,
+    };
+  }
+
+  it("releases the next review 30 minutes after an unobserved upgrade interruption", async () => {
+    const f = await beginReview();
+    const next = await f.openReview(f.before, "Next review");
+    expect(f.calls).toHaveLength(1);
+    f.interrupted.add(f.turnId);
+    await f.before.laneTurnEnded(WORKER, f.turnId, "cancelled", 500, undefined, null);
+    expect(f.report).not.toHaveBeenCalled();
+    await f.before.close();
+
+    const after = f.open("after-upgrade");
+    await f.at(REVIEW_STALL_MS - 1, after);
+    expect(await f.read(after)).toMatchObject({ status: "running" });
+    expect(await f.read(after, next)).toMatchObject({ status: "pending" });
+    expect(f.calls).toHaveLength(1);
+    await f.at(REVIEW_STALL_MS, after);
+    await after.catchUp();
+    expect(await f.read(after)).toMatchObject({ outcome: "no-verdict" });
+    expect(await f.read(after, next)).toMatchObject({ status: "queued" });
+    expect(f.calls).toHaveLength(2);
+    expect(f.calls[1]?.requestId).not.toBe(f.calls[0]?.requestId);
+    expect(f.report).toHaveBeenCalledOnce();
+    expect(f.report.mock.calls[0]?.[2]).toContain("no-verdict after 1 round");
+  });
+
+  it("restarts the clock after a quota hold and reports a continuation with no verdict normally", async () => {
+    const f = await beginReview();
+    f.lives.set(WORKER, {
+      status: "idle",
+      turnId: f.turnId,
+      sendEnabled: true,
+      usageLimit: {
+        kind: "weekly",
+        resetsAt: f.startedAt + 60_000,
+        continueAt: f.startedAt + 90_000,
+      },
+    });
+    await f.before.laneTurnEnded(WORKER, f.turnId, "failed", 500, undefined, null);
+    await f.at(REVIEW_STALL_MS + 1);
+    expect(await f.read()).toMatchObject({ status: "participant-usage-limit" });
+    expect(f.calls).toHaveLength(1);
+
+    f.lives.delete(WORKER);
+    await f.before.laneTurnEnded(
+      WORKER,
+      randomUUID(),
+      "completed",
+      500,
+      undefined,
+      "Resumed reply.",
+    );
+    const resumedAt = REVIEW_STALL_MS + 2;
+    await f.at(resumedAt);
+    expect(await f.read()).toMatchObject({ status: "running" });
+    await f.at(resumedAt + 61_000);
+    expect(f.report.mock.calls.some(([, , text]) => text.includes("Resumed reply."))).toBe(true);
+    await f.at(resumedAt + REVIEW_STALL_MS - 1);
+    expect(await f.read()).toMatchObject({ status: "running" });
+    await f.at(resumedAt + REVIEW_STALL_MS);
+    await f.before.catchUp();
+    expect(await f.read()).toMatchObject({ outcome: "no-verdict" });
+    expect(
+      f.report.mock.calls.filter(([, , text]) => text.includes("no-verdict after 1 round")),
+    ).toHaveLength(1);
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it.each(["running", "waiting-approval", "waiting-input", "starting"])(
+    "does not finish a review while its Worker is %s",
+    async (status) => {
+      const f = await beginReview();
+      f.lives.set(WORKER, { status, turnId: f.turnId, sendEnabled: false });
+      await f.at(REVIEW_STALL_MS + 60_000);
+      expect(await f.read()).toMatchObject({ status: "running" });
+      expect(f.report.mock.calls.some(([, , text]) => text.includes("no-verdict"))).toBe(false);
+      expect(f.calls).toHaveLength(1);
+
+      f.lives.delete(WORKER);
+      await f.before.catchUp();
+      expect(await f.read()).toMatchObject({ outcome: "no-verdict" });
+    },
+  );
+
+  it("holds for a new lead pause reason and restarts the deadline after resuming", async () => {
+    const f = await beginReview();
+    f.before.registry.update(LEAD, (lead) => {
+      lead.paused = true;
+      lead.reason = "fixture-future-pause-reason";
+    });
+    await f.at(REVIEW_STALL_MS);
+    expect(await f.read()).toMatchObject({ status: "lead-paused" });
+    expect(f.report).not.toHaveBeenCalled();
+
+    f.before.resume(LEAD, DEVICE);
+    await f.before.catchUp();
+    expect(await f.read()).toMatchObject({ status: "running" });
+    await f.at(2 * REVIEW_STALL_MS);
+    expect(await f.read()).toMatchObject({ outcome: "no-verdict" });
+  });
+});
 
 describe("Project Agent notification projection", () => {
   it("keeps assignments and held reports visible when optional provider reads fail", async () => {
@@ -5944,6 +6478,7 @@ describe("orchestration service", () => {
       required: ["label", "description"],
     });
     expect(names.filter((name: string) => name !== "worker_settings")).toEqual([
+      "worker_review",
       "worker_list",
       "worker_send",
       "worker_read",
@@ -6001,14 +6536,14 @@ describe("orchestration service", () => {
     const ended = [];
     for (let index = 0; index < 4; index++) ended.push(await connect());
     // The second one is still in use; the first has been quiet longest.
-    await ended[1].listTools();
+    const tools = (await ended[1].listTools()).tools;
     for (let index = 0; index < 2; index++) {
       const next = await connect();
-      expect((await next.listTools()).tools).toHaveLength(7);
+      expect((await next.listTools()).tools).toEqual(tools);
     }
     await expect(ended[0].listTools()).rejects.toThrow();
     await expect(ended[2].listTools()).rejects.toThrow();
-    expect((await ended[1].listTools()).tools).toHaveLength(7);
+    expect((await ended[1].listTools()).tools).toEqual(tools);
   });
 
   describe("deciding for workers", () => {

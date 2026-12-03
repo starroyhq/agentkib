@@ -21,7 +21,11 @@ export type ReviewRequest = {
   maxRounds?: 2 | 3;
 };
 
-export type ReviewStopReason = "user-paused" | "authorization-changed" | "auto-turn-limit";
+export type ReviewStopReason =
+  | "user-paused"
+  | "authorization-changed"
+  | "auto-turn-limit"
+  | "lead-paused";
 
 export type ReviewDelivery = {
   /** Stable for the step. Attempts change only after a verified not-dispatched receipt. */
@@ -35,8 +39,12 @@ export type ReviewDelivery = {
   nextAt: number;
   refusedAt?: number;
   queuedAt?: number;
+  /** Start of the stall window, restarted when an execution hold clears. */
+  runningAt?: number;
   /** Uncertainty begins when the claim is durably recorded, before any native input. */
   dispatchedAt?: number;
+  /** Device scoped by the host when this attempt was claimed. */
+  deviceId?: string;
 };
 
 export type ReviewConclusion = {

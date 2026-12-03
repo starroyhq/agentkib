@@ -10,7 +10,7 @@ export function offeredLeadTools(
     return (
       lead
         ?.tools(sessionId)
-        ?.filter(({ name }) => workerSettings || name !== "worker_settings")
+        ?.filter(({ name }) => ClaudeLeadToolsRegistration.allows(name, workerSettings))
         .sort(
           (a, b) => Number(a.name === "worker_restart") - Number(b.name === "worker_restart"),
         ) ?? null
@@ -23,6 +23,10 @@ export function offeredLeadTools(
 
 /** A lease can acknowledge only the complete tool list this host offered to it. */
 export class ClaudeLeadToolsRegistration {
+  static allows(name: string, workerSettings?: boolean): boolean {
+    return name !== "worker_review" && (name !== "worker_settings" || workerSettings === true);
+  }
+
   #offer?: { key: string; id: string };
   #acknowledged?: string;
 

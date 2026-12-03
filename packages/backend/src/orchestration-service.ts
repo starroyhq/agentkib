@@ -22,6 +22,8 @@ import {
   leadEligibility,
   readWorkerEligibility,
 } from "./project-agent-eligibility";
+import { WorkerReviewRuntime } from "./worker-review/runtime";
+import type { WorkerReview } from "./worker-review/model";
 import {
   ActiveAssignmentAdmissions,
   assignmentWorkspaceAccess,
@@ -355,6 +357,7 @@ export type WorkerWatch = {
 };
 export class OrchestrationService {
   readonly registry: LeadRegistry;
+  #reviews: WorkerReviewRuntime;
   readonly assignmentAdmissions = new ActiveAssignmentAdmissions();
   #endpoints = new Map<string, Promise<LeadEndpoint>>();
   /** Endpoints of leads whose tools changed, still used by the CLI that runs (`update`). */
@@ -413,6 +416,18 @@ export class OrchestrationService {
     ) => boolean = () => false,
   ) {
     this.registry = new LeadRegistry(dataDir, bootId, lanes.antigravityAcpEnabled === true);
+    this.#reviews = new WorkerReviewRuntime(
+      this.registry,
+      {
+        closed: () => this.#closed,
+        enabledLead: (id) => this.#enabledLead(id),
+        inAssignedWorkspace: (lane) => this.#inAssignedWorkspace(lane),
+        readState: (id) => this.#readState(id, "send"),
+        send: (lead, worker, review) =>
+          this.#send(lead, { worker, mode: "queue", text: review.delivery.text }, review),
+      },
+      (id) => this.#kickReports(id),
+    );
     this.#notifications = new OrchestrationNotifications({
       leads: () => this.registry.list(),
       leadEnabled: (id) => this.#enabledLead(id),
@@ -803,6 +818,7 @@ export class OrchestrationService {
     this.#endedUsageHolds.delete(sessionId);
     this.lanes.resumeDueUsageLimit?.(sessionId);
     this.#kickReports(sessionId, Date.now(), true, true);
+    this.#kickReviews();
     return this.registry.get(sessionId)!;
   }
 
@@ -1048,6 +1064,8 @@ export class OrchestrationService {
             ? (replyText ?? null)
             : replyText,
           endedAt,
+        ).then((report) =>
+          this.#reviews.withFailureEvidence(owner.lead.sessionId, owner.lane, report),
         ),
       (report) => {
         if (report && !this.isUpgradeInterruption(sessionId, turnId))
@@ -1120,9 +1138,29 @@ export class OrchestrationService {
    */
   async catchUp(now = Date.now()): Promise<void> {
     if (this.#closed) return;
-    return (this.#catchingUp ??= this.#scanWorkers(now).finally(() => {
-      this.#catchingUp = undefined;
-    }));
+    return (this.#catchingUp ??= this.#scanWorkers(now)
+      .then(() => {
+        if (!this.#closed) return this.#reviews.pump.run();
+      })
+      .finally(() => {
+        this.#catchingUp = undefined;
+      }));
+  }
+
+  #kickReviews(): void {
+    if (!this.#closed) void this.#reviews.pump.run().catch(() => undefined);
+  }
+
+  workerTaskStarted(
+    sessionId: string,
+    requestId: string,
+    turnId?: string,
+    updateTitle?: boolean,
+  ): void {
+    if (!this.registry.taskStarted(sessionId, requestId, turnId, updateTitle)) return;
+    const owner = this.registry.leadOfLane(sessionId);
+    if (turnId && owner) this.#reviews.start(owner.lead.sessionId, owner.lane, requestId);
+    this.delegationChanged();
   }
 
   #scanWorkers(now: number): Promise<void> {
@@ -1494,8 +1532,9 @@ export class OrchestrationService {
       return;
     let fresh: number;
     let pendingCount: number;
+    let reviewChanged = false;
     try {
-      const batch = this.registry.updateReports(leadId, (lead, keys) => {
+      const batch = this.registry.updateReports(leadId, (lead, keys, database) => {
         const lanes = new Map(
           lead.lanes
             .filter((lane) => this.#matchesAssignedWorkspace(lane))
@@ -1522,7 +1561,19 @@ export class OrchestrationService {
             continue;
           }
           if (keys.has(lane, report.key)) continue;
-          if (report.coalesceUntil !== undefined && !lead.paused && lanes.size > 1) {
+          if (
+            report.coalesceUntil !== undefined &&
+            !lead.paused &&
+            lanes.size > 1 &&
+            !(
+              turnKeys &&
+              this.#reviews.needsImmediateReport(
+                database,
+                () => keys.taskSources(lane, report.taskTurnId ?? turnKeys[0]!),
+                report.reviewReply,
+              )
+            )
+          ) {
             const index = pending.findIndex(
               (item) =>
                 item.laneId === report.laneId &&
@@ -1574,9 +1625,8 @@ export class OrchestrationService {
           const turnId = turnKeys?.[0];
           if (keys.coveredByHistory(lane, report, readyKeys.get(laneId))) continue;
           const attributedTurn = taskTurnId ?? turnId;
-          const taskRequests = attributedTurn
-            ? keys.taskSources(lane, attributedTurn).map(({ requestId }) => requestId)
-            : [];
+          const sources = attributedTurn ? keys.taskSources(lane, attributedTurn) : [];
+          const taskRequests = sources.map(({ requestId }) => requestId);
           const terminalKeys = taskRequests.map(workerTaskTerminalKey);
           if (missingTerminalTask) {
             if (
@@ -1592,7 +1642,21 @@ export class OrchestrationService {
               : key !== null && !keys.remember(lane, key)
           )
             continue;
-          if (text === null) continue;
+          const review =
+            turnId && meta?.kind === "turn-ended"
+              ? this.#reviews.observeEnd(
+                  database,
+                  leadId,
+                  lane,
+                  turnId,
+                  sources,
+                  meta.outcome ?? "",
+                  report.reviewReply,
+                  report.reviewLimit,
+                )
+              : this.#reviews.observeLimit(database, leadId, lane, meta);
+          reviewChanged ||= review?.changed === true;
+          if (text === null || review?.suppress) continue;
           const content =
             turnId && meta
               ? attributeTurnReport(lane, text, meta, turnId, taskRequests)
@@ -1608,6 +1672,7 @@ export class OrchestrationService {
           addLeadRecord(lead, "report", laneId, held ? null : reportId, recordKey ?? "notice");
           parts.push({
             ...content,
+            ...(review?.annotation && { text: `${review.annotation}\n\n${content.text}` }),
             occurredAt,
             sourceLaneIds: [laneId],
             urgent: report.coalesceUntil === undefined,
@@ -1627,6 +1692,7 @@ export class OrchestrationService {
       if (error instanceof Error && error.message === REMOTE_ERROR_CODES.leadUnavailable) return;
       throw error;
     }
+    if (reviewChanged) this.#kickReviews();
     if (fresh || pendingCount !== (waiting?.reports.length ?? 0)) this.delegationChanged();
     if (fresh && !hold) this.#kickReports(leadId, now);
   }
@@ -2113,10 +2179,23 @@ export class OrchestrationService {
       const lead = this.registry.get(leadId);
       if (!lead) return refuse("not-a-project-agent");
       const mutating = !workerToolReadOnly(name, input);
-      if (mutating && lead.paused) return refuse("delegation-paused", { why: lead.reason });
+      const cancelReview =
+        name === "worker_review" &&
+        input.cancel === true &&
+        lead.reason !== "authorization-changed";
+      if (mutating && lead.paused && !cancelReview)
+        return refuse("delegation-paused", { why: lead.reason });
       switch (name) {
         case "worker_notice":
           return workerNotices.applyWorkerNotice(this, lead, input);
+        case "worker_review": {
+          const call = async () =>
+            this.#reviews.tool(lead, input, (worker) => this.#lane(lead, { worker }));
+          if (!mutating) return this.#authorizedWorkerRead(lead, name, call);
+          const result = await call();
+          if (!result.isError) this.#kickReviews();
+          return result;
+        }
         case "worker_list":
           return await this.#authorizedWorkerRead(lead, name, () =>
             withClaudeReadSources(() => this.#list(lead, options.hostResources !== false)),
@@ -2160,7 +2239,7 @@ export class OrchestrationService {
 
   async #authorizedWorkerRead(
     lead: Lead,
-    name: "worker_list" | "worker_read" | "worker_settings",
+    name: "worker_list" | "worker_read" | "worker_settings" | "worker_review",
     read: () => Promise<EndpointResult>,
   ): Promise<EndpointResult> {
     const revoked = () =>
@@ -2192,14 +2271,18 @@ export class OrchestrationService {
   }
 
   /** A user may remove a worker while its native state is being read. */
-  #currentAssignment(lead: Lead, lane: Lane, delegated: boolean): Lead {
+  #currentAssignment(lead: Lead, lane: Lane, delegated: boolean, review = false): Lead {
     const current = this.registry.get(lead.sessionId);
     if (!current?.lanes.some((worker) => worker.id === lane.id))
       throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
     if (!this.#enabledLead(lead.sessionId) || !this.#enabledProvider(lane.agent))
       throw new Error("worker-agent-unsupported");
     this.#checkAssignedWorkspace(lane);
-    if (delegated && (current.paused || current.deviceId !== lead.deviceId))
+    if (
+      delegated &&
+      ((current.paused && (!review || current.reason !== "usage-limit")) ||
+        current.deviceId !== lead.deviceId)
+    )
       throw new Error(REMOTE_ERROR_CODES.delegationPaused);
     return current;
   }
@@ -2300,9 +2383,11 @@ export class OrchestrationService {
     const current = this.registry.get(lead.sessionId);
     if (!current) return refuse("not-a-project-agent");
     const assigned = new Map(current.lanes.map((lane) => [lane.id, lane]));
+    const reviews = this.#reviews.list(lead.sessionId);
     return text({
       paused: current.paused,
       ...workerNotices.workerNoticeView(current.notice),
+      ...(reviews.length && { reviews }),
       ...(current.reason ? { reason: current.reason } : {}),
       workers: lanes.flatMap(({ id, view }) => {
         const lane = assigned.get(id);
@@ -2337,8 +2422,18 @@ export class OrchestrationService {
     };
   }
 
-  async #send(lead: Lead, input: Record<string, unknown>): Promise<EndpointResult> {
+  async #send(
+    lead: Lead,
+    input: Record<string, unknown>,
+    review?: WorkerReview,
+  ): Promise<EndpointResult> {
     const lane = this.#lane(lead, input);
+    const revalidate = () => {
+      const current = this.#currentAssignment(lead, lane, true, !!review);
+      if (review && !this.#reviews.canDispatch(current, review))
+        throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
+      return current;
+    };
     const body = stringField(input, "text", MAX_TEXT);
     if (!body) return refuse("missing-text");
     const title = stringField(input, "title", MAX_TITLE);
@@ -2363,14 +2458,14 @@ export class OrchestrationService {
     const quotaBlocksTask = () =>
       mode !== "queue" || !(queue?.canQueue && queue.reason === "usage-limit");
     if (limit && quotaBlocksTask()) {
-      this.#currentAssignment(lead, lane, true);
+      revalidate();
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       const refreshed = await this.lanes
         .refreshWorkerUsageLimit?.(lane.sessionId)
         .catch(() => false);
       if (refreshed)
         ({ live, reason: stateReason } = await this.#readState(lane.sessionId, "send"));
-      this.#currentAssignment(lead, lane, true);
+      revalidate();
       if (!live) return workerControlUnavailable(stateReason);
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       limit = workerLimit(live);
@@ -2394,7 +2489,7 @@ export class OrchestrationService {
       mode === "queue" &&
       this.lanes.deferCodexSend !== undefined;
     if (existingWait && !resumeWait) {
-      this.#currentAssignment(lead, lane, true);
+      revalidate();
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       return refuse(CODEX_OWNER_WAIT_REASON, {
         status: existingWait.status,
@@ -2419,7 +2514,7 @@ export class OrchestrationService {
       (codexExternalTurn(live) || (running && live.executionMode === "codex-follower")) &&
       (!running || (mode === "queue" ? live.queueEnabled !== true : live.steerEnabled !== true))
     ) {
-      this.#currentAssignment(lead, lane, true);
+      revalidate();
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       return refuse(
         workerReason(live) ??
@@ -2429,14 +2524,14 @@ export class OrchestrationService {
     if (lane.agent === "claude-code" && parseClaudeSlashCommand(body))
       return refuse("worker-command-unsupported");
     if (running && mode === "queue" && queue?.canQueue === false) {
-      this.#currentAssignment(lead, lane, true);
+      revalidate();
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       return refuse(REMOTE_ERROR_CODES.workerQueuePaused);
     }
     const operation = workerMessageOperation(live, mode, running, canWait, queue);
     if (operation === "send" && live.sendEnabled !== true && !canWait)
       return refuse(workerReason(live) ?? "worker-busy");
-    const current = this.#currentAssignment(lead, lane, true);
+    const current = revalidate();
     const role = current.lanes.find(({ id }) => id === lane.id)?.role;
     const task = workerTaskWithRole(body, role, current.notice);
     if (task.length > MAX_TEXT)
@@ -2448,7 +2543,7 @@ export class OrchestrationService {
     const request = {
       operation,
       sessionId: lane.sessionId,
-      requestId: randomUUID(),
+      requestId: review?.delivery.requestId ?? randomUUID(),
       deviceId: lead.deviceId,
       runtimeBootId: live.runtimeBootId,
       expectedRevision: live.revision,
@@ -2465,7 +2560,14 @@ export class OrchestrationService {
         : undefined;
     const reply = await workerControl(this.registry.dataDir, request, async () => {
       try {
-        this.registry.rememberWorkerTask(lead.sessionId, lane.id, request.requestId, title);
+        if (review) revalidate();
+        this.registry.rememberWorkerTask(
+          lead.sessionId,
+          lane.id,
+          request.requestId,
+          title,
+          review ? "host-forwarded" : "worker-send",
+        );
       } catch {
         return {
           accepted: false,
@@ -2500,6 +2602,7 @@ export class OrchestrationService {
       ...(waiting && { status: "waiting-for-owner", reason: CODEX_OWNER_WAIT_REASON }),
     });
   }
+
   #deferredCodexOwner(lead: Lead, lane: Lane, deviceId = lead.deviceId): DeferredCodexSendOwner {
     return {
       leadId: lead.sessionId,

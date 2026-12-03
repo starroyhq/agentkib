@@ -2767,7 +2767,7 @@ export class ClaudeBridge {
         if (
           !connection.leadTools ||
           !this.options.lead ||
-          (input.name === "worker_settings" && !connection.leadWorkerSettings)
+          !ClaudeLeadToolsRegistration.allows(input.name, connection.leadWorkerSettings)
         )
           throw new Error("bridge-feature-unavailable");
         // The binding must still be one AgentKib lets control this session.

@@ -1,5 +1,10 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import { hasLaterTurn, turnReport, type LaneReport } from "../orchestration-report-content";
+import {
+  hasLaterTurn,
+  isReviewTurnLimited,
+  turnReport,
+  type LaneReport,
+} from "../orchestration-report-content";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
 import type { LaneEndedTurn, LaneHost, WorkerWatch } from "../orchestration-service";
 import { traceWorkerFailure, workerToolReason } from "../orchestration-tool-results";
@@ -201,7 +206,12 @@ export async function scanWorkers(
             skipEmpty,
           );
           if (report && !scan.isUpgradeInterruption(lane.sessionId, turn.turnId))
-            reports.push({ ...report, ...identity });
+            reports.push({
+              ...report,
+              ...identity,
+              ...(turn.outcome === "failed" &&
+                isReviewTurnLimited(live, turnKeys) && { reviewLimit: true }),
+            });
         }
       }
       if (scan.closed()) return;

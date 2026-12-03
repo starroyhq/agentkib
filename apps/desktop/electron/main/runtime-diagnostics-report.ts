@@ -167,6 +167,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     "catalog-read-stage": 0,
     "catalog-invalidation": 0,
     "catalog-read": 0,
+    "worker-review": 0,
     "event-loop-delay": 0,
     "claude-owner-probe": 0,
     "claude-send-timing": 0,

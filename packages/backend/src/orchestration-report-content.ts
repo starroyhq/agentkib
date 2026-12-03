@@ -3,8 +3,9 @@ import { REMOTE_ERROR_CODES, type WorkerReportPart } from "@agentkib/runtime-pro
 import type { Lane, LaneAgent } from "./orchestration-registry";
 import type { LaneEndedTurn, LaneHost } from "./orchestration-service";
 import { traceWorkerFailure, workerToolReason } from "./orchestration-tool-results";
-import { elapsed } from "./orchestration-worker-state";
+import { elapsed, workerLimit } from "./orchestration-worker-state";
 import { projectReportReply, workerReportPart } from "./worker-report-parts";
+import { readWorkerReviewReply, type WorkerReviewReply } from "./worker-review/messages";
 
 export const MAX_REPLY = 4_000;
 /** One fixed window per Project Agent, starting with the first completion. */
@@ -33,6 +34,8 @@ export type LaneReport = {
   missingTerminalTask?: string;
   text: string | null;
   reply: string | null;
+  reviewReply?: WorkerReviewReply;
+  reviewLimit?: true;
   meta?: WorkerReportPart;
   coalesceUntil?: number;
   residentTerminal?: true;
@@ -82,6 +85,20 @@ export function workerReport(
   ].join("\n");
 }
 
+export function isReviewTurnLimited(
+  live: Record<string, unknown> | null,
+  turnIds: readonly string[],
+): boolean {
+  return (
+    !!live &&
+    live.status === "idle" &&
+    [live.turnId, live.completedTurnId].some(
+      (id) => typeof id === "string" && turnIds.includes(id),
+    ) &&
+    workerLimit(live) !== null
+  );
+}
+
 export async function turnReport(
   lanes: Pick<LaneHost, "events">,
   lane: Lane,
@@ -98,6 +115,7 @@ export async function turnReport(
     typeof replyText === "string" && replyText.trim()
       ? projectReportReply(replyText, MAX_REPLY)
       : null;
+  let fullReply = replyText;
   const started = performance.now();
   try {
     const last =
@@ -113,7 +131,10 @@ export async function turnReport(
             )
             .at(-1)
         : undefined;
-    if (last) body = projectReportReply(String(last.content), MAX_REPLY);
+    if (last) {
+      fullReply = String(last.content);
+      body = projectReportReply(fullReply, MAX_REPLY);
+    }
   } catch (error) {
     traceWorkerFailure(
       "worker-history-read",
@@ -124,6 +145,9 @@ export async function turnReport(
     if (skipEmpty) return null;
   }
   const reply = body?.model ?? null;
+  const reviewReply = fullReply?.includes("agentkib")
+    ? readWorkerReviewReply(fullReply)
+    : undefined;
   // Record a verified empty backfill as seen without spending a Project Agent turn.
   const turnKeys = [turnId];
   if (skipEmpty && reply === null)
@@ -139,6 +163,7 @@ export async function turnReport(
       reply,
     ),
     reply,
+    ...(reviewReply && { reviewReply }),
     meta: workerReportPart(lane, endedAt, {
       kind: "turn-ended",
       outcome,

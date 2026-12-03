@@ -6,6 +6,7 @@ import {
   formatWorkerReviewReport,
   MAX_REVIEW_TASK,
   readWorkerReviewReply,
+  type WorkerReviewReply,
   type WorkerReviewVerdict,
 } from "./messages";
 import type {
@@ -196,7 +197,7 @@ export function observeWorkerReviewStart(
     ...review,
     revision: review.revision + 1,
     updatedAt: now,
-    delivery: { ...review.delivery, status: "running", text: "" },
+    delivery: { ...review.delivery, status: "running", runningAt: now, text: "" },
   };
 }
 
@@ -206,6 +207,7 @@ export type ReviewTurnEnd = {
   requestIds: readonly string[];
   status: "completed" | "failed" | "stopped";
   reply: string;
+  parsed?: WorkerReviewReply;
   alsoDirectTask?: boolean;
 };
 
@@ -239,7 +241,8 @@ export function observeWorkerReviewEnd(
   const fromAuthor = review.participants.author.laneId === turn.laneId;
   if (!fromAuthor && review.participants.reviewer.laneId !== turn.laneId)
     return unchanged("unrelated");
-  const replyBlock = turn.status === "completed" ? readWorkerReviewReply(turn.reply) : undefined;
+  const replyBlock =
+    turn.status === "completed" ? (turn.parsed ?? readWorkerReviewReply(turn.reply)) : undefined;
   const block = replyBlock?.verdict;
   if (block?.exchange === exchange) {
     if (block.round < round) return unchanged("late");

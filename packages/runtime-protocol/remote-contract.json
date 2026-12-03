@@ -4155,6 +4155,18 @@
         "reason": "devin-workspace-untrusted"
       }
     },
+    "devinWorkspaceTrustUnverified": {
+      "code": "devin-workspace-trust-unverified",
+      "retry": "after-user-action",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "devin-workspace-trust-unverified"
+      }
+    },
     "dshAttachmentsUnavailable": {
       "code": "dsh-attachments-unavailable",
       "retry": "after-user-action",

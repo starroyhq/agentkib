@@ -29,7 +29,7 @@ import {
 } from "./delivery";
 import { WorkerReviewLedger } from "./ledger";
 import type { WorkerReviewReply } from "./messages";
-import type { ReviewParticipant, ReviewStopReason, WorkerReview } from "./model";
+import { reviewLeadPause, type ReviewParticipant, type WorkerReview } from "./model";
 import {
   createWorkerReview,
   finishWorkerReview,
@@ -46,11 +46,15 @@ const participant = (lane: Lane): ReviewParticipant => ({
   agent: lane.agent,
 });
 const participantLabel = (worker: ReviewParticipant) => worker.label ?? worker.laneId;
-const refusalReason = (review: WorkerReview) =>
-  (review.delivery.status === "pending" && !review.hold && !review.outcome) ||
-  review.outcome === "delivery-failed"
-    ? workerToolReason(review.delivery.refusalReason)
-    : undefined;
+function refusalReason(review: WorkerReview) {
+  const reason = review.delivery.refusalReason;
+  if (reason === REMOTE_ERROR_CODES.workerRunning) return;
+  if (
+    (review.delivery.status === "pending" && !review.hold && !review.outcome) ||
+    review.outcome === "delivery-failed"
+  )
+    return workerToolReason(reason);
+}
 const reviewInfo = (review: WorkerReview) => ({
   exchange: review.exchange,
   subject: review.subject,
@@ -68,18 +72,6 @@ function view(review: WorkerReview) {
     status: review.outcome ?? review.hold ?? review.delivery.status,
     ...(deliveryRefusalReason && { deliveryRefusalReason }),
   };
-}
-
-function reviewLeadPause(lead: Lead): ReviewStopReason | undefined {
-  if (!lead.paused || lead.reason === "usage-limit") return;
-  const { reason } = lead;
-  if (
-    reason === "user-paused" ||
-    reason === "authorization-changed" ||
-    reason === "auto-turn-limit"
-  )
-    return reason;
-  return "lead-paused";
 }
 
 type WorkerReviewAccess = {

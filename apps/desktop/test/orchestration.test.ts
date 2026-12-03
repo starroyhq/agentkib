@@ -385,10 +385,12 @@ it("waits for an idle Claude terminal recipient without placing a review in its 
     }),
   );
   await orchestration.catchUp();
-  expect(parse(await orchestration.call(LEAD, "worker_review", { exchange }))).toMatchObject({
-    status: "pending",
-    deliveryRefusalReason: "worker-running",
-  });
+  const waiting = parse(await orchestration.call(LEAD, "worker_review", { exchange }));
+  expect(waiting).toMatchObject({ status: "pending" });
+  expect(waiting).not.toHaveProperty("deliveryRefusalReason");
+  const overview = await orchestration.overview(LEAD, "w1", ["w1", "w2"]);
+  expect(overview?.reviews).toMatchObject([{ exchange, status: "reviewing" }]);
+  expect((overview?.reviews as object[])[0]).not.toHaveProperty("deliveryRefusalReason");
   expect(calls).toEqual([]);
   lives.set("claude-other", { ...terminal, status: "idle", sendEnabled: true });
   now += 20_000;

@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { Lead } from "../../orchestration-registry";
 import { hasWorkerTasksTable } from "../../orchestration-turn-sources";
 import { WorkerReviewLedger } from "../../worker-review/ledger";
-import { REVIEW_EXPIRY_MS, type WorkerReview } from "../../worker-review/model";
+import { REVIEW_EXPIRY_MS, reviewLeadPause, type WorkerReview } from "../../worker-review/model";
 
 export type ClaudeReviewClaim = { leadId: string; exchange: string; requestId: string };
 
@@ -43,7 +43,7 @@ export function registeredClaudeReviewTask(
       recipient.laneId !== row.laneId ||
       lead.deviceId !== deviceId ||
       delivery.deviceId !== deviceId ||
-      (lead.paused && lead.reason !== "usage-limit") ||
+      reviewLeadPause(lead) !== undefined ||
       review.finishedAt !== undefined ||
       review.hold ||
       Date.now() >= review.updatedAt + REVIEW_EXPIRY_MS ||

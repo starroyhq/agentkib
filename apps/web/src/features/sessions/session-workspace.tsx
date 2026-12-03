@@ -13,7 +13,7 @@ import {
   subscribeSessionForegroundRefresh,
 } from "@agentkib/session-ui";
 import { WebHistorySearchTrigger } from "@/features/conversation/features/history/web-history-search";
-import { Outlet, useLocation, useNavigate } from "@tanstack/react-router";
+import { Outlet, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
@@ -74,6 +74,7 @@ function WorkspaceShell() {
     setModal,
   } = session;
   const navigate = useNavigate();
+  const router = useRouter();
   const pathname = useLocation({ select: (location) => location.pathname });
   const creating = pathname === "/sessions/new";
   const reading = !creating && pathname.startsWith("/sessions/") && pathname !== "/sessions/";
@@ -461,6 +462,10 @@ function WorkspaceShell() {
                 <SessionRowMenu
                   session={row}
                   sidebar
+                  onRemovedFromList={(id) => {
+                    if (router.state.location.pathname === `/sessions/${encodeURIComponent(id)}`)
+                      goHome();
+                  }}
                   onOpenFork={() => {
                     if (selected === row.id) {
                       setActionsOpen(true);

@@ -1,5 +1,8 @@
 import { ApiError, type ConversationHistoryFailure } from "@agentkib/web-client";
+import { CLAUDE_MISSING_HISTORY_WARNING } from "@agentkib/conversation-state";
 import type { InteractionLocale as Locale } from "./interaction-model";
+
+export const CLAUDE_MISSING_HISTORY_REASON = "claude-transcript-missing";
 
 export type ReasonCodeActionKind =
   | "refresh"
@@ -93,7 +96,19 @@ const CATALOG_UNAVAILABLE_PHRASE: LocalizedText = {
   "ja-JP": "会話一覧を一時的に読み取れません",
 };
 
+const CLAUDE_MISSING_HISTORY_ENTRY: ReasonCodeEntry = {
+  action: "none",
+  phrase: {
+    "zh-CN": "原生历史已移除",
+    "zh-Hant": "原生歷史已移除",
+    "en-US": "Native history removed",
+    "ja-JP": "元の履歴が削除されました",
+  },
+};
+
 const REASON_ENTRIES: Readonly<Record<string, ReasonCodeEntry>> = {
+  [CLAUDE_MISSING_HISTORY_REASON]: CLAUDE_MISSING_HISTORY_ENTRY,
+  [CLAUDE_MISSING_HISTORY_WARNING]: CLAUDE_MISSING_HISTORY_ENTRY,
   // after-refresh
   stale_cursor: {
     action: "refresh",
@@ -739,6 +754,7 @@ export function presentHistoryPageWarnings(
   let suppressEmptyState = false;
   for (const warning of warnings) {
     let presented: ReasonCodePresentation;
+    if (warning === CLAUDE_MISSING_HISTORY_WARNING && !hasEvents) suppressEmptyState = true;
     if (DSH_HISTORY_WARNINGS.has(warning)) {
       if (hasEvents) {
         presented = buildPresentation(DSH_CACHED_HISTORY_PHRASE[locale], "retry", locale);

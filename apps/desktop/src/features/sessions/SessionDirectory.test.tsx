@@ -210,6 +210,27 @@ describe("SessionDirectory", () => {
     });
   });
 
+  it.each([false, true])(
+    "leaves the removed reader only if it is still selected (%s)",
+    (switched) => {
+      hub.sessions = [first, second];
+      hub.selected = second;
+      const view = render(<SessionDirectory />);
+      const remove = vi
+        .mocked(SessionRowMenu)
+        .mock.calls.find(([props]) => props.session === second)?.[0].onRemovedFromList;
+      expect(remove).toBeDefined();
+      if (switched) {
+        hub.selected = first;
+        view.rerender(<SessionDirectory />);
+      }
+      act(() => remove?.());
+      expect(hub.refresh).toHaveBeenCalledOnce();
+      if (switched) expect(hub.select).not.toHaveBeenCalled();
+      else expect(hub.select).toHaveBeenCalledExactlyOnceWith(undefined, true);
+    },
+  );
+
   it("opens the target Project Agent lead's actions panel rather than the caller's own session", () => {
     const caller = { ...first, agent: "claude-code" as const, id: "second-lead" };
     const actualOwner = { ...second, agent: "claude-code" as const, id: "actual-owner-lead" };

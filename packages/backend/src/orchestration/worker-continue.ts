@@ -94,7 +94,7 @@ export async function workerContinuation(
     !turnId ||
     (start && start.turnId !== turnId) ||
     (typeof live.lastTurnId === "string" && live.lastTurnId !== turnId) ||
-    !registry.canClaimWorkerContinuation(lead.sessionId, lane, turnId)
+    !registry.workerTurnTaskSources(lead.sessionId, lane.id, turnId).length
   )
     return null;
   return { turnId, runtimeBootId: live.runtimeBootId };

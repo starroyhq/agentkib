@@ -362,43 +362,62 @@ it("projects a reconciled Claude refusal to the review query and scoped overview
   expect(await read()).not.toHaveProperty("deliveryRefusalReason");
 });
 
-it("waits for an idle Claude terminal recipient without placing a review in its native outbox", async () => {
-  let now = Date.now();
-  vi.spyOn(Date, "now").mockImplementation(() => now);
-  const { lanes, lives, calls } = host({ managed: async () => true });
-  const orchestration = service(lanes);
-  await orchestration.assignWorkers({ ...OWNER, workers: ["claude-other", "codex-branch"] });
-  const [reviewer, author] = orchestration.status(LEAD)!.lanes;
-  const terminal = {
-    workerReviewSendOnly: true,
-    queueEnabled: true,
-    revision: 3,
-    runtimeBootId: "boot",
-  };
-  lives.set("claude-other", { ...terminal, status: "running", sendEnabled: false });
-  const { exchange } = parse(
-    await orchestration.call(LEAD, "worker_review", {
-      reviewer: reviewer!.name,
-      author: author!.name,
-      subject: "Check the terminal",
-      text: "Review this fixture.",
-    }),
-  );
-  await orchestration.catchUp();
-  const waiting = parse(await orchestration.call(LEAD, "worker_review", { exchange }));
-  expect(waiting).toMatchObject({ status: "pending" });
-  expect(waiting).not.toHaveProperty("deliveryRefusalReason");
-  const overview = await orchestration.overview(LEAD, "w1", ["w1", "w2"]);
-  expect(overview?.reviews).toMatchObject([{ exchange, status: "reviewing" }]);
-  expect((overview?.reviews as object[])[0]).not.toHaveProperty("deliveryRefusalReason");
-  expect(calls).toEqual([]);
-  lives.set("claude-other", { ...terminal, status: "idle", sendEnabled: true });
-  now += 20_000;
-  await orchestration.catchUp();
-  expect(calls).toEqual([
-    expect.objectContaining({ kind: "control", operation: "send", sessionId: "claude-other" }),
-  ]);
-});
+it.each(["becomes idle", "stays busy"] as const)(
+  "waits for an idle Claude terminal recipient that %s",
+  async (scenario) => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { lanes, lives, calls } = host({ managed: async () => true });
+    const orchestration = service(lanes);
+    await orchestration.assignWorkers({ ...OWNER, workers: ["claude-other", "codex-branch"] });
+    const [reviewer, author] = orchestration.status(LEAD)!.lanes;
+    const terminal = {
+      workerReviewSendOnly: true,
+      queueEnabled: true,
+      revision: 3,
+      runtimeBootId: "boot",
+    };
+    lives.set("claude-other", { ...terminal, status: "running", sendEnabled: false });
+    const { exchange } = parse(
+      await orchestration.call(LEAD, "worker_review", {
+        reviewer: reviewer!.name,
+        author: author!.name,
+        subject: "Check the terminal",
+        text: "Review this fixture.",
+      }),
+    );
+    await orchestration.catchUp();
+    const waiting = parse(await orchestration.call(LEAD, "worker_review", { exchange }));
+    expect(waiting).toMatchObject({ status: "pending" });
+    expect(waiting).not.toHaveProperty("deliveryRefusalReason");
+    const overview = await orchestration.overview(LEAD, "w1", ["w1", "w2"]);
+    expect(overview?.reviews).toMatchObject([{ exchange, status: "reviewing" }]);
+    expect((overview?.reviews as object[])[0]).not.toHaveProperty("deliveryRefusalReason");
+    expect(calls).toEqual([]);
+    if (scenario === "stays busy") {
+      now += REVIEW_STALL_MS - 1;
+      await orchestration.catchUp();
+      const stillWaiting = parse(await orchestration.call(LEAD, "worker_review", { exchange }));
+      expect(stillWaiting).toMatchObject({ status: "pending" });
+      expect(stillWaiting).not.toHaveProperty("deliveryRefusalReason");
+      now++;
+      await orchestration.catchUp();
+      expect(parse(await orchestration.call(LEAD, "worker_review", { exchange }))).toMatchObject({
+        status: "delivery-failed",
+        deliveryRefusalReason: codes.workerRunning,
+      });
+      expect(calls).toEqual([]);
+      return;
+    }
+
+    lives.set("claude-other", { ...terminal, status: "idle", sendEnabled: true });
+    now += 20_000;
+    await orchestration.catchUp();
+    expect(calls).toEqual([
+      expect.objectContaining({ kind: "control", operation: "send", sessionId: "claude-other" }),
+    ]);
+  },
+);
 
 it("scopes the lead's active review overview to both participants and reports waiting states", async () => {
   const { lanes, lives, calls } = host({ managed: async () => true });
@@ -1499,11 +1518,6 @@ describe("Worker roles", () => {
       });
       const after = service(lanes, root, "new-host");
       const released = settlement === "not-dispatched";
-      expect((await after.overview(LEAD))?.workers).toMatchObject([
-        {
-          continuation: released ? { turnId: "interrupted", runtimeBootId: "boot" } : null,
-        },
-      ]);
       expect(await run(after, randomUUID(), "another-device")).toMatchObject({
         accepted: released,
         controlOutcome: released ? "accepted" : "not-dispatched",

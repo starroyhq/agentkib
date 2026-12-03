@@ -532,18 +532,6 @@ export class LeadRegistry {
     });
   }
 
-  canClaimWorkerContinuation(leadId: string, lane: Lane, turnId: string): boolean {
-    return (
-      withManagedLedgerReader(this.dataDir, (database) => {
-        const previous = readWorkerTurnSources(database, leadId, lane.id, turnId).at(-1);
-        return (
-          !!previous &&
-          !hasUnsettledWorkerContinuationClaim(database, leadId, lane, previous.requestId)
-        );
-      }) === true
-    );
-  }
-
   discardUnstartedWorkerTask(leadId: string, laneId: string, requestId: string): void {
     this.#transaction(leadId, (lead, database) => {
       discardUnstartedWorkerTask(database, leadId, laneId, requestId);

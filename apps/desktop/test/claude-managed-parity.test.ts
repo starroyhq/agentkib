@@ -40,6 +40,7 @@ import {
   type ClaudeContinuationOptions,
 } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { ClaudeBridgeReportStore } from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeStartupDiscovery } from "../../../packages/backend/src/agents/claude/claude-startup-discovery";
 import * as claudeRunnerSpawn from "../../../packages/backend/src/agents/claude/claude-runner-spawn";
@@ -1507,6 +1508,169 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(accept).toHaveBeenCalledTimes(1);
       expect(readFileSync(f.transcript(id))).toEqual(before);
     });
+
+    it.each(["delivered", "not-dispatched"] as const)(
+      "retries the tools-only handback without replaying the unresolved managed report (%s)",
+      async (outcome) => {
+        const f = handoverFixture();
+        const { id, source } = f;
+        const report = source.reports[0]!;
+        const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+        await expect(
+          f.owner.adoptExitedTerminal(
+            id,
+            f.bridge,
+            () => "lead-owner",
+            () => true,
+          ),
+        ).resolves.toBe(true);
+        const work = host.read(id).work[0]!;
+        expect(work).toMatchObject({
+          kind: "report",
+          status: "pending",
+          workerReportIds: [report.id],
+        });
+        host.claim(id, work.id, work.deviceId);
+        claimManagedCommand(
+          f.root,
+          work.requestId,
+          id,
+          "controlled report dispatch",
+          work.deviceId,
+          {
+            operation: "send",
+            executionMode: "claude-managed",
+            workKind: "report",
+            workspaceId: source.target.workspaceId,
+            runtimeBootId: f.owner.bootId,
+            transcriptMark: captureClaudeTranscriptMark(f.transcript(id), id),
+          },
+        );
+        host.dispatched(id, work.id);
+        dispatchManagedCommand(f.root, work.requestId);
+        await f.owner.shutdown();
+
+        const recordPath = path.join(f.root, "claude-managed", id + ".json");
+        const record = JSON.parse(readFileSync(recordPath, "utf8"));
+        record.snapshot = {
+          ...record.snapshot,
+          status: "outcome-unknown",
+          reason: "Claude process cleanup unconfirmed: owned root exited before frozen capture",
+          sendEnabled: false,
+          stopEnabled: false,
+        };
+        const system = { machine: "a".repeat(64), boot: "b".repeat(64) };
+        vi.spyOn(macSystem, "macBootIdentity").mockReturnValue(system);
+        const exit = vi.spyOn(macOwnedProcesses, "macOwnedExitConfirmed").mockReturnValue(false);
+        recordClaudeWriterCleanup(record, {
+          cleanupEvidence: [[23, "1", "12"]],
+          cleanupExitObservation: null,
+          isRetiring: false,
+        });
+        writeFileSync(recordPath, JSON.stringify(record));
+        f.registerForeground();
+        vi.spyOn(ClaudeSessionOwnerProbe.prototype, "foregroundProcess").mockResolvedValue({
+          pid: process.pid,
+          start: "Fri Nov 30 05:00:00 2099",
+        });
+        const owner = f.makeOwner(undefined, undefined, 60_000);
+        const restartedHost = new ClaudeHostStateStore(f.root, owner.bootId);
+        const accept =
+          vi.fn<
+            (
+              returned?: boolean,
+              verify?: (current: () => void, upgrade: boolean) => Promise<boolean>,
+            ) => void
+          >();
+        const claim = {
+          source: "reconnect" as const,
+          bindingId: source.bindingId,
+          instanceId: randomUUID(),
+          assertAuthorized: vi.fn(),
+          allowLeadOnly: () => true,
+        };
+        const lookup = () =>
+          readControlReceipt(f.root, {
+            requestId: work.requestId,
+            deviceId: work.deviceId,
+          });
+        await owner.acquireNativeTerminal(source.target, claim, accept);
+        const [returned, verify] = accept.mock.calls[0]!;
+        expect(returned).toBeUndefined();
+        expect(verify).toBeTypeOf("function");
+        expect(restartedHost.read(id).work).toMatchObject([{ id: work.id, status: "unknown" }]);
+        const saved = readFileSync(recordPath, "utf8");
+        const transcript = f.transcript(id);
+        const before = readFileSync(transcript, "utf8");
+        const held = restartedHost.peek(id);
+        const queue = new ClaudeBridgeReportStore(path.join(f.root, "return-bridge"));
+        const drain = (toolsOnly = false) =>
+          owner.drainReturnedReports(
+            id,
+            (reports) => queue.importReturned(source.bindingId, reports, true),
+            toolsOnly,
+          );
+
+        expect(drain(true)).toBe(false);
+        expect(queue.queue(source.bindingId)).toEqual([]);
+        await expect(verify!(claim.assertAuthorized, true)).resolves.toBe(false);
+        await expect(verify!(claim.assertAuthorized, true)).resolves.toBe(false);
+        expect(readFileSync(recordPath, "utf8")).toBe(saved);
+        expect(readFileSync(transcript, "utf8")).toBe(before);
+        expect(restartedHost.peek(id)).toEqual(held);
+        expect(lookup()).toMatchObject({ status: "unknown", ack: null });
+        expect(accept).toHaveBeenCalledTimes(1);
+        expect(f.frames()).toEqual([]);
+
+        if (outcome === "delivered") {
+          appendFileSync(
+            transcript,
+            JSON.stringify({
+              type: "user",
+              uuid: work.requestId,
+              sessionId: id,
+              cwd: f.workspace,
+              entrypoint: "sdk-cli",
+              message: { role: "user", content: report.text },
+            }) + "\n",
+          );
+          await expect(owner.receipt(lookup(), work.deviceId)).resolves.toMatchObject({
+            status: "accepted",
+            ack: { reconciled: true, requestId: work.requestId },
+          });
+        } else {
+          finishManagedCommand(f.root, work.requestId, {
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            requestId: work.requestId,
+            sessionId: id,
+          });
+        }
+
+        exit.mockReturnValue(true);
+        await expect(verify!(claim.assertAuthorized, true)).resolves.toBe(true);
+        expect(accept).toHaveBeenCalledTimes(1);
+        const released = JSON.parse(readFileSync(recordPath, "utf8"));
+        expect(released).toMatchObject({ released: true, terminalReturn: "terminal" });
+        expect(released).not.toHaveProperty("writerCleanup");
+        const handback = restartedHost.peek(id)?.work[0];
+        expect(handback).toMatchObject({
+          id: work.id,
+          status: outcome === "delivered" ? "succeeded" : "pending",
+          workerReportIds: [report.id],
+        });
+        if (outcome === "not-dispatched") expect(handback?.requestId).not.toBe(work.requestId);
+        expect(drain()).toBe(false);
+        expect(drain()).toBe(false);
+        const returnedReports = queue.queue(source.bindingId);
+        expect(returnedReports).toEqual(outcome === "delivered" ? [] : [report]);
+        queue.acknowledge(source.bindingId, returnedReports);
+        expect(queue.queue(source.bindingId)).toEqual([]);
+        expect(owner.queuedReports(id)).toBe(0);
+        expect(lookup()).toMatchObject({ status: outcome === "delivered" ? "accepted" : outcome });
+        expect(f.frames()).toEqual([]);
+      },
+    );
 
     it.skipIf(process.platform !== "darwin")(
       "automatically settles a resident Claude writer after a captured native tree exits",

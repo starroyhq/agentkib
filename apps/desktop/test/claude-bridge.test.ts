@@ -4005,11 +4005,20 @@ describe.skipIf(process.platform === "win32")(
         expect(f.bridge.terminalHandoverSource(id)?.reports).toMatchObject([
           { id: offered, offered: true, nativeReceipt: true },
         ]);
+        expect(f.bridge.queuedReports(id)).toBe(1);
         expect(f.bridge.reportReceipt(id, offered)).toBeUndefined();
         await f.reconnect();
-        await leadPoll(f, { reportAckIds: [offered] });
+        const reconnected = await leadPoll(f, { reportAckIds: [offered] });
+        expect(reconnected.body.lead.reports).toEqual([
+          { id: waiting, text: "Never offered\n\nAlso never offered" },
+        ]);
         expect(f.bridge.reportReceipt(id, offered)).toBe(false);
         expect(host.ownedTerminalReportIds(id)).not.toContain(offered);
+        const settled = await leadPoll(f, { reportAckIds: [waiting] });
+        expect(settled.body.lead.reports).toEqual([]);
+        expect(f.bridge.reportReceipt(id, merged)).toBe(true);
+        expect(f.bridge.queuedReports(id)).toBe(0);
+        expect(host.peek(id)?.work).toEqual([]);
       },
     );
 

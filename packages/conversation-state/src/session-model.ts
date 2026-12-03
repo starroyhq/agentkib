@@ -287,39 +287,39 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
   );
   const nativeIds = pagination?.rawHistoryIds;
   return source && nativeIds && (snapshotSource === undefined || sameNativeSnapshot)
-    ? orderClaudeTurnOpeners(merged, nativeIds, source, sameNativeSnapshot)
+    ? orderTurnOpeners(merged, nativeIds, source, sameNativeSnapshot)
     : merged;
 }
 
-function orderClaudeTurnOpeners(
+function orderTurnOpeners(
   items: ConversationEvent[],
   nativeIds: ReadonlySet<string>,
   source: string,
   sameNativeSnapshot: boolean,
 ): ConversationEvent[] {
-  const firstReply = new Map<string, number>();
+  const firstResponseItem = new Map<string, number>();
   const openers = new Map<number, ConversationEvent>();
   const moved = new Set<number>();
   for (const [index, item] of items.entries()) {
     const turn = item.turn_id;
     if (!turn) continue;
     if (
-      item.kind === "agent-message" &&
+      (item.kind === "agent-message" || item.kind === "tool-summary") &&
       (sameNativeSnapshot || conversationBlockIdentity(item.block_identity)?.scope === source) &&
-      !firstReply.has(turn)
+      !firstResponseItem.has(turn)
     ) {
-      firstReply.set(turn, index);
+      firstResponseItem.set(turn, index);
     } else if (
       item.kind === "user-message" &&
       !item.ephemeral &&
       item.id === turn &&
       nativeIds.has(item.id)
     ) {
-      const reply = firstReply.get(turn);
-      if (reply === undefined) continue;
-      // The raw turn starts here. The stream can see the reply before its
+      const first = firstResponseItem.get(turn);
+      if (first === undefined) continue;
+      // The raw turn starts here. The stream can see output before its
       // bounded native snapshot has caught up to the input.
-      openers.set(reply, item);
+      openers.set(first, item);
       moved.add(index);
     }
   }

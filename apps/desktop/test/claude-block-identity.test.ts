@@ -349,6 +349,38 @@ it("puts a persisted Claude turn opener before its streamed reply", async () => 
   ).toEqual([uuid(2), uuid(3), uuid(5), uuid(4)]);
 });
 
+it.each([false, true])(
+  "orders a verified turn opener before its first tool (reply received: %s)",
+  async (withReply) => {
+    const earlier = [sdkUser(2), sdkReply(3, 0), sdkUser(4)];
+    const { read } = setup([
+      ...earlier,
+      assistant(uuid(5), tool, 0),
+      ...(withReply ? [sdkReply(6, 1)] : []),
+    ]);
+    const native = await read();
+    const history = { ...native, events: native.events.slice(0, 3) };
+    const pagination = createHistoryPagination();
+    observeHistorySource(pagination, history);
+    recordLatestHistoryPage(pagination, history, 1);
+    const [input, reply, , ...newItems] = native.events;
+    expect(newItems[0]).toMatchObject({
+      id: tool.id,
+      kind: "tool-summary",
+      turn_id: uuid(4),
+      block_identity: { scope: native.block_source_scope },
+    });
+    const merged = mergeNativeCoverage(history.events, {
+      items: [input, reply, ...newItems],
+      authoritativeTurnIds: [],
+      removedTurnIds: [],
+      preserveItemsOutsideCoverage: true,
+      historyPagination: pagination,
+    });
+    expect(merged.map(({ id }) => id)).toEqual(native.events.map(({ id }) => id));
+  },
+);
+
 it("uses the original SDK block index and retains the native row order and legacy IDs", async () => {
   const { paging, read } = setup([
     assistant(uuid(2), tool, 2),

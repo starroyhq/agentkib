@@ -813,6 +813,7 @@ async function fixture({
   reconcileGiveUpMs = 300,
   waitForWatch = true,
   onSessionsChanged,
+  cachedSessionIds = [],
 }: {
   supportsCreateModelSelection?: boolean;
   supportsPins?: boolean;
@@ -823,11 +824,30 @@ async function fixture({
   reconcileGiveUpMs?: number;
   waitForWatch?: boolean;
   onSessionsChanged?: DshBridgeOptions["sessionsChanged"];
+  cachedSessionIds?: string[];
 } = {}) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-dsh-test-")));
   const workspace = path.join(root, "workspace");
   const agentkibHome = path.join(root, "agentkib-home");
   mkdirSync(workspace);
+  if (cachedSessionIds.length) {
+    const directory = path.join(root, "data", "dsh-bridge");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(
+      path.join(directory, "sessions-v1.json"),
+      JSON.stringify({
+        version: 1,
+        sessions: cachedSessionIds.map((id) => ({
+          id,
+          cwd: workspace,
+          title: null,
+          updatedAt: 1,
+          parentSessionId: null,
+          origin: null,
+        })),
+      }),
+    );
+  }
   const publish = vi.fn();
   const changed: string[][] = [];
   const listed = Promise.withResolvers<void>();
@@ -1343,6 +1363,72 @@ describe("DeepSeek Harness bridge", () => {
       expect(f.dsh.prompts).toEqual([]);
     },
   );
+
+  it("removes only a positively identified side conversation from the old DSH cache", async () => {
+    const catalog = new EventEmitter();
+    const f = await fixture({
+      dshVersion: "0.2.3-alpha.3",
+      cachedSessionIds: ["session-side", "session-offline"],
+      onSessionsChanged: (ids) => catalog.emit("changed", ids),
+    });
+    expect(f.bridge.handles("ak-session-side")).toBe(true);
+
+    const changed = once(catalog, "changed", { signal: AbortSignal.timeout(3_000) });
+    f.dsh.create("session-side", "Native side conversation", "session-a", "side");
+    await expect(changed).resolves.toEqual([["workspace"]]);
+    expect(f.bridge.handles("ak-session-side")).toBe(false);
+    expect(
+      f.bridge
+        .list(f.workspace)
+        .sessions.map((row) => row.native_ref)
+        .sort(),
+    ).toEqual(["session-a", "session-offline"]);
+    expect(f.dsh.sessions.get("session-side")?.origin).toBe("side");
+    expect(f.dsh.prompts).toEqual([]);
+
+    // Another DSH runtime may still be reporting through an older plugin.
+    const discovery = JSON.parse(
+      readFileSync(path.join(f.agentkibHome, "dsh-bridge", "discovery-v1.json"), "utf8"),
+    );
+    const { token } = await post(discovery.socketPath, DSH_BRIDGE_PATHS.register, {
+      key: discovery.key,
+      protocol: 1,
+      pluginVersion: "0.8.8",
+      dshVersion: "0.2.3-alpha.3",
+      runtimeId: randomUUID(),
+      pid: process.pid,
+      services: { sessionController: true, sessionQuery: true, approvals: false, questions: false },
+    });
+    const notifications = f.changed.length;
+    await expect(
+      post(discovery.socketPath, DSH_BRIDGE_PATHS.report, {
+        token,
+        sessions: [
+          {
+            sessionId: "session-side",
+            cwd: f.workspace,
+            title: "Formerly misclassified",
+            updatedAt: 1,
+            running: false,
+            live: false,
+            blank: false,
+            parentSessionId: "session-a",
+            origin: null,
+          },
+        ],
+      }),
+    ).resolves.toEqual({ watch: [] });
+    expect(f.bridge.handles("ak-session-side")).toBe(false);
+    expect(f.changed).toHaveLength(notifications);
+
+    f.plugin.close();
+    await f.bridge.close();
+    const cache = JSON.parse(readFileSync(path.join(f.bridge.root, "sessions-v1.json"), "utf8"));
+    expect(cache.sessions.map((row: { id: string }) => row.id).sort()).toEqual([
+      "session-a",
+      "session-offline",
+    ]);
+  });
 
   it("projects native DSH catalog changes and waiting state without a session index refresh", async () => {
     const completed = new EventEmitter();

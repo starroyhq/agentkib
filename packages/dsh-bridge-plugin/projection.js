@@ -475,6 +475,30 @@ export function sessionSummary(item, archived, pinned) {
   };
 }
 
+export function sessionListing(items, archived, pinned) {
+  const sessions = [];
+  const sideSessions = [];
+  for (const item of items) {
+    if (item?.origin === "side") {
+      const { sessionId, cwd } = item;
+      if (
+        typeof sessionId === "string" &&
+        sessionId.length > 0 &&
+        sessionId.length <= 256 &&
+        typeof cwd === "string" &&
+        cwd.length > 0 &&
+        cwd.length <= 4096 &&
+        sideSessions.length < 4096
+      )
+        sideSessions.push({ sessionId, cwd });
+      continue;
+    }
+    const summary = sessionSummary(item, archived, pinned);
+    if (summary) sessions.push(summary);
+  }
+  return { sessions, sideSessions };
+}
+
 const ID_LIMIT = 128;
 const shortId = (value) =>
   typeof value === "string" && value.length > 0 && value.length <= ID_LIMIT ? value : null;

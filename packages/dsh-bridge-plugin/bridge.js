@@ -33,7 +33,7 @@ import {
   queueItems,
   questionItems,
   quitInterruptionId,
-  sessionSummary,
+  sessionListing,
   subagentEntry,
 } from "./projection.js";
 
@@ -192,7 +192,7 @@ export function createBridge(ctx, options = {}) {
   /** The list goes out once even when empty, so AgentKib knows DSH has listed its sessions. */
   let listedOnce = false;
   let interactionsVersion = 0;
-  let summaries = [];
+  let sessionList = { sessions: [], sideSessions: [] };
   let listing = null;
   let listQueued = false;
   let lastList = 0;
@@ -655,31 +655,25 @@ export function createBridge(ctx, options = {}) {
     if (typeof controller?.list === "function") {
       try {
         const value = await controller.list({}, lifetime.signal);
-        return (value?.items ?? [])
-          .map((item) => sessionSummary(item, archived, pinned))
-          .filter(Boolean);
+        return sessionListing(value?.items ?? [], archived, pinned);
       } catch {
         // Fall back to the persistence corpus below.
       }
     }
     const query = service("sessionQuery");
     const records = (await query?.listSessions?.(lifetime.signal)) ?? [];
-    return records
-      .map((record) =>
-        sessionSummary(
-          {
-            sessionId: record?.header?.id,
-            cwd: record?.header?.cwd,
-            updatedAt: record?.header?.createdAt,
-            agentAvailable: record?.live === true,
-            parentSessionId: record?.header?.parentSession,
-            origin: record?.header?.origin,
-          },
-          archived,
-          pinned,
-        ),
-      )
-      .filter(Boolean);
+    return sessionListing(
+      records.map((record) => ({
+        sessionId: record?.header?.id,
+        cwd: record?.header?.cwd,
+        updatedAt: record?.header?.createdAt,
+        agentAvailable: record?.live === true,
+        parentSessionId: record?.header?.parentSession,
+        origin: record?.header?.origin,
+      })),
+      archived,
+      pinned,
+    );
   }
   /**
    * The session's chosen model, read as DSH's own model picker reads it: the next selection of
@@ -840,9 +834,9 @@ export function createBridge(ctx, options = {}) {
       listing = readList();
       try {
         const next = await listing;
-        if (!listedOnce || JSON.stringify(next) !== JSON.stringify(summaries)) {
+        if (!listedOnce || JSON.stringify(next) !== JSON.stringify(sessionList)) {
           listedOnce = true;
-          summaries = next;
+          sessionList = next;
           listVersion = bump();
           schedule();
         }
@@ -1705,7 +1699,7 @@ export function createBridge(ctx, options = {}) {
           .slice(-MAX_SUBAGENTS)
           .map(subagentEntry)
           .filter(Boolean);
-        const rows = new Map(summaries.map((row) => [row.sessionId, row]));
+        const rows = new Map(sessionList.sessions.map((row) => [row.sessionId, row]));
         return {
           agents: await Promise.all(
             entries.map(async (entry) => {
@@ -1872,7 +1866,10 @@ export function createBridge(ctx, options = {}) {
     const at = version;
     // Services can finish starting after registration, so every report restates them.
     const body = { token: host.token, services: services() };
-    if (listVersion > since) body.sessions = summaries;
+    if (listVersion > since) {
+      body.sessions = sessionList.sessions;
+      if (sessionList.sideSessions.length) body.sideSessions = sessionList.sideSessions;
+    }
     if (commandsVersion > since) body.commands = commandCatalog;
     const sessionCommands = [...agentCommands]
       .filter(([, known]) => known.version > since)
@@ -2108,7 +2105,7 @@ export function createBridge(ctx, options = {}) {
     hosts,
     states,
     interactions,
-    summaries: () => summaries,
+    summaries: () => sessionList.sessions,
     run: (command) => run({ acked: 0 }, command),
     close() {
       lifetime.abort();

@@ -5,13 +5,10 @@ import {
   chmodSync,
   existsSync,
   lstatSync,
-  mkdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   rmdirSync,
-  writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -73,6 +70,7 @@ import {
   historyImageSchema,
   type DshDocumentImage,
 } from "./dsh-document";
+import { privateJson, privatePath } from "./dsh-private-files";
 import type { DshManagedRuntime } from "./dsh-managed-runtime";
 import type { DshLocalTurnCheckpoint } from "./dsh-local-history";
 import type { DshWriterStatus } from "./dsh-writer";
@@ -480,6 +478,10 @@ const reportSchema = z
     token: z.string().regex(/^[a-f0-9]{64}$/),
     services: servicesSchema.optional(),
     sessions: z.array(summarySchema).max(CATALOG_LIMIT).optional(),
+    sideSessions: z
+      .array(summarySchema.pick({ sessionId: true, cwd: true }))
+      .max(CATALOG_LIMIT)
+      .optional(),
     states: z.array(stateSchema).max(512).optional(),
     interactions: z.array(interactionSchema).max(64).optional(),
     historyChanged: z.array(nativeIdSchema).max(512).optional(),
@@ -778,33 +780,6 @@ export interface DshBridgeOptions {
 const dshRefusal = (error: string | undefined) =>
   error === "session/writer-held" ? "dsh-session-in-use" : error;
 
-function privatePath(value: string, directory = false): void {
-  if (!path.isAbsolute(value) || path.normalize(value) !== value)
-    throw new Error("unsafe-dsh-bridge-path");
-  for (let current = value; ; current = path.dirname(current)) {
-    if (existsSync(current) && lstatSync(current).isSymbolicLink())
-      throw new Error("unsafe-dsh-bridge-path");
-    if (path.dirname(current) === current) break;
-  }
-  if (directory) {
-    mkdirSync(value, { recursive: true, mode: 0o700 });
-    const stat = lstatSync(value);
-    if (!stat.isDirectory() || (process.getuid && stat.uid !== process.getuid()))
-      throw new Error("unsafe-dsh-bridge-owner");
-    chmodSync(value, 0o700);
-  }
-}
-function privateJson(file: string, value: unknown): void {
-  privatePath(path.dirname(file), true);
-  privatePath(file);
-  const temporary = `${file}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(temporary, JSON.stringify(value), { flag: "wx", mode: 0o600 });
-    renameSync(temporary, file);
-  } finally {
-    rmSync(temporary, { force: true });
-  }
-}
 function stable(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
   if (value && typeof value === "object")
@@ -1061,6 +1036,7 @@ export class DshBridge {
   readonly root: string;
   #runtimes = new Map<string, Runtime>();
   #catalog = new Map<string, CatalogRow>();
+  #sideSessions = new Set<string>();
   #localTurns = new Map<
     string,
     { cwd: string; snapshot: DshLocalTurnCheckpoint; running: boolean; checkedAt: number }
@@ -2071,6 +2047,7 @@ export class DshBridge {
     const revised = new Set<string>();
     const historyChanged = new Set(report.historyChanged ?? []);
     const refreshContext = new Set(historyChanged);
+    const removedWorkspaces = new Set<string>();
     let listChanged = false;
     if (report.services) {
       if (report.services.contextUsage !== runtime.services.contextUsage)
@@ -2112,7 +2089,28 @@ export class DshBridge {
       changed.add(entry.sessionId);
     }
     if (report.sessions) {
-      const next = new Map(report.sessions.map((row) => [row.sessionId, row]));
+      // Legacy plugin releases cached side conversations as roots. An absent row may just be offline.
+      for (const { sessionId, cwd } of report.sideSessions ?? []) {
+        this.#sideSessions.add(JSON.stringify([sessionId, cwd]));
+        if (this.#sideSessions.size > CATALOG_LIMIT)
+          this.#sideSessions.delete(this.#sideSessions.values().next().value!);
+        if (this.#catalog.get(sessionId)?.cwd !== cwd) continue;
+        const workspace = this.options.workspaceFor(cwd);
+        if (workspace) removedWorkspaces.add(workspace.id);
+        this.#catalog.delete(sessionId);
+        this.#cwds.delete(sessionId);
+        this.#ids.delete(this.options.sessionId(sessionId));
+        listChanged = true;
+      }
+      const next = new Map(
+        report.sessions
+          .filter(
+            (row) =>
+              this.#sideSessions.size === 0 ||
+              !this.#sideSessions.has(JSON.stringify([row.sessionId, row.cwd])),
+          )
+          .map((row) => [row.sessionId, row]),
+      );
       for (const id of new Set([...runtime.summaries.keys(), ...next.keys()])) {
         const before = runtime.summaries.get(id);
         const after = next.get(id);
@@ -2122,7 +2120,7 @@ export class DshBridge {
       }
       runtime.summaries = next;
       runtime.listedAt = Date.now();
-      for (const row of report.sessions) {
+      for (const row of next.values()) {
         const previous = this.#catalog.get(row.sessionId);
         const pinned = row.pinned ?? previous?.pinned;
         const cached: CatalogRow = {
@@ -2199,10 +2197,10 @@ export class DshBridge {
       if (this.#contextObserved.has(id)) this.#readContextUsage(id, true);
     // Every report, heartbeats included, is a chance to settle what is still unconfirmed.
     for (const nativeId of this.#unknownSessions) this.#autoReconcile(nativeId);
-    if (listChanged)
-      this.options.sessionsChanged(
-        this.#workspaceIds(changed.size ? changed : runtime.summaries.keys()),
-      );
+    if (listChanged) {
+      const workspaces = this.#workspaceIds(changed.size ? changed : runtime.summaries.keys());
+      this.options.sessionsChanged([...new Set([...workspaces, ...removedWorkspaces])]);
+    }
     return [...runtime.summaries.keys()].filter((id) => {
       const row = this.#catalog.get(id);
       return !!row && row.origin !== "subagent" && !!this.options.workspaceFor(row.cwd);

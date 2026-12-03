@@ -62,8 +62,8 @@ export function SessionDirectory({
   const { formatDateTime, locale, tr } = useI18n();
   const appNav = useOptionalAppNavigationContext();
   const hub = useSessionHub();
-  const selectedId = useRef(hub.selected?.id);
-  selectedId.current = hub.selected?.id;
+  const currentSessionId = useRef(hub.selected?.id);
+  currentSessionId.current = hub.selected?.id;
   const scanning = useDelayedBusy(hub.loading);
   const slowScan = useDelayedBusy(hub.loading, 3000);
   const hasCatalogReadError =
@@ -580,7 +580,7 @@ export function SessionDirectory({
                                 }
                                 onChanged={() => void hub.refresh()}
                                 onRemovedFromList={() => {
-                                  if (selectedId.current === rowSession.id)
+                                  if (currentSessionId.current === rowSession.id)
                                     hub.select(undefined, true);
                                   void hub.refresh();
                                 }}

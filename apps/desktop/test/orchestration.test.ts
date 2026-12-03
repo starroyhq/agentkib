@@ -447,7 +447,12 @@ it("scopes the lead's active review overview to both participants and reports wa
   expect(limited).not.toHaveProperty("reviews");
   expect(await overview(["w2"])).toBeNull();
 
+  await orchestration.update({ ...OWNER, scope: { maxAutoTurns: 5 } });
   orchestration.pause(LEAD, "auto-turn-limit");
+  expect((await overview(["w1", "w2"]))?.reviews).toMatchObject([
+    { exchange, status: "waiting-limit" },
+  ]);
+  orchestration.pause(LEAD, "auto-turn-runaway");
   expect((await overview(["w1", "w2"]))?.reviews).toMatchObject([{ exchange, status: "paused" }]);
   parse(await orchestration.call(LEAD, "worker_review", { exchange, cancel: true }));
   expect(await overview(["w1", "w2"])).not.toHaveProperty("reviews");
@@ -1327,6 +1332,167 @@ describe("Worker roles", () => {
     expect(() => orchestration.setWorkerRole(LEAD, WORKER, null, ["w1", "w2"], "w1")).toThrow(
       "workspace_not_authorized",
     );
+  });
+
+  it("continues an interrupted work turn with a new user send and does not replay an unknown receipt", async () => {
+    const personSend = vi.fn(async () => ({ accepted: false, controlOutcome: "unknown" }));
+    const { lanes, calls, lives } = host({
+      personSend,
+      continuationResult: async () => ({
+        source: "agentkib",
+        freshness: "current",
+        status: "unread",
+        version: "native",
+        latestResult: {
+          id: "result",
+          turnId: "old-turn",
+          itemId: null,
+          outcome: "failed",
+          completedAt: null,
+        },
+        firstUnread: null,
+      }),
+    });
+    const orchestration = service(lanes);
+    await assignWorker(orchestration);
+    await orchestration.call(LEAD, "worker_send", { ...worker, text: "Previous instructions" });
+    orchestration.workerTaskStarted(WORKER, String(calls.at(-1)!.requestId), "old-turn");
+    const allowed = vi.fn();
+    const run = (options = {}) =>
+      orchestration.continueWorker(
+        LEAD,
+        WORKER,
+        "person-device",
+        {
+          requestId: "b617e326-3733-4646-8081-fee66e83e13c",
+          turnId: "old-turn",
+          runtimeBootId: "boot",
+          locale: "zh-CN",
+          ...options,
+        },
+        allowed,
+      );
+    expect((await orchestration.overview(LEAD))?.workers).toMatchObject([
+      { continuation: { turnId: "old-turn", runtimeBootId: "boot" } },
+    ]);
+    expect(await run({ turnId: "another-turn" })).toMatchObject({
+      controlOutcome: "not-dispatched",
+    });
+    expect(await run({ runtimeBootId: "previous-boot" })).toMatchObject({
+      controlOutcome: "not-dispatched",
+    });
+    orchestration.pause(LEAD, "user-paused");
+    expect(await run()).toMatchObject({ controlOutcome: "not-dispatched" });
+    orchestration.resume(LEAD, DEVICE);
+    const live = await lanes.live(WORKER);
+    lives.set(WORKER, {
+      ...live,
+      workerQueue: { paused: true, requiresResume: true, reason: "usage-limit", canQueue: false },
+    });
+    expect(await run()).toMatchObject({ controlOutcome: "not-dispatched" });
+    lives.set(WORKER, live);
+    expect(personSend).not.toHaveBeenCalled();
+    expect(await run()).toMatchObject({ controlOutcome: "unknown" });
+    expect(await run()).toMatchObject({ controlOutcome: "unknown" });
+    expect(personSend).toHaveBeenCalledExactlyOnceWith({
+      operation: "send",
+      sessionId: WORKER,
+      deviceId: "person-device",
+      requestId: "b617e326-3733-4646-8081-fee66e83e13c",
+      text: "继续",
+      expectedRevision: 3,
+      runtimeBootId: "boot",
+      experimentalEnabled: true,
+    });
+    expect(allowed).toHaveBeenCalledWith("w1");
+    orchestration.workerTaskStarted(
+      WORKER,
+      "b617e326-3733-4646-8081-fee66e83e13c",
+      "continued-turn",
+    );
+    expect(
+      orchestration.registry.workerTurnTaskSources(
+        LEAD,
+        orchestration.registry.leadOfLane(WORKER)!.lane.id,
+        "continued-turn",
+      ),
+    ).toEqual([{ requestId: "b617e326-3733-4646-8081-fee66e83e13c", source: "user-continue" }]);
+  });
+
+  it("offers continuation across a host restart only for the most recent proven native input", async () => {
+    let nativeTurn = "old-start";
+    const { lanes, calls, lives } = host({
+      personSend: async () => ({ accepted: true, controlOutcome: "accepted" }),
+      events: async () => [{ kind: "user-message", turn_id: nativeTurn }],
+      continuationResult: async () => ({
+        source: "agentkib",
+        freshness: "current",
+        status: "read",
+        version: "native",
+        latestResult: {
+          id: "last-result",
+          turnId: "older-completed",
+          itemId: null,
+          outcome: "completed",
+          completedAt: "2026-01-01T00:00:00Z",
+        },
+        firstUnread: null,
+      }),
+    });
+    const root = directory();
+    const before = service(lanes, root, "earlier-boot");
+    await assignWorker(before);
+    await before.call(LEAD, "worker_send", { ...worker, text: "Prior task" });
+    before.workerTaskStarted(WORKER, String(calls.at(-1)!.requestId), "old-start");
+    expect((await before.overview(LEAD))?.workers).toMatchObject([{ continuation: null }]);
+    await before.close();
+    lives.set(WORKER, { ...(await lanes.live(WORKER)), runtimeBootId: "new-boot" });
+    const after = service(lanes, root, "new-boot");
+    expect((await after.overview(LEAD))?.workers).toMatchObject([
+      { continuation: { turnId: "old-start", runtimeBootId: "new-boot" } },
+    ]);
+    nativeTurn = "newer-input";
+    expect((await after.overview(LEAD))?.workers).toMatchObject([{ continuation: null }]);
+  });
+
+  it("only omits responsibilities after a native start in the same verified context", async () => {
+    const events = [{ id: "anchor", kind: "agent-message" }];
+    const { lanes, calls, lives } = host({ events: async () => events });
+    const orchestration = service(lanes);
+    await assignWorker(orchestration);
+    const live = {
+      status: "idle",
+      runtimeBootId: "boot",
+      revision: 3,
+      turnId: null,
+      executionLocation: "agentkib",
+      executionMode: "codex-managed",
+      connectionGeneration: "runner-1",
+      sendEnabled: true,
+    };
+    lives.set(WORKER, live);
+    orchestration.setWorkerRole(LEAD, WORKER, role);
+    const send = async () => {
+      await orchestration.call(LEAD, "worker_send", { ...worker, text: "Next task" });
+      const { text, requestId } = calls.at(-1)!;
+      return { text, requestId: String(requestId) };
+    };
+    expect((await send()).text).toContain(role.description);
+    const full = await send();
+    expect(full.text).toContain(role.description);
+    orchestration.workerTaskStarted(WORKER, full.requestId, "native-full");
+    expect((await send()).text).toBe(
+      'Worker role: "Release"\n\nTask from your Project Agent:\nNext task',
+    );
+    const unconfirmed = await send();
+    expect(unconfirmed.text).toContain(role.description);
+    orchestration.workerTaskStarted(WORKER, unconfirmed.requestId, "native-next");
+    events.push({ id: "compaction", kind: "compaction-boundary" });
+    const compacted = await send();
+    expect(compacted.text).toContain(role.description);
+    orchestration.workerTaskStarted(WORKER, compacted.requestId, "native-compacted");
+    lives.set(WORKER, { ...live, connectionGeneration: "runner-2" });
+    expect((await send()).text).toContain(role.description);
   });
 
   it("adds current role details to each send, queued task and steer while staying inside the native budget", async () => {
@@ -4132,6 +4298,8 @@ describe("Worker interruptions during app quit", () => {
       before.designate(OWNER);
       await assignWorker(before);
       const assignment = before.registry.leadOfLane(WORKER)!;
+      if (reason === "auto-turn-limit")
+        await before.update({ ...OWNER, scope: { maxAutoTurns: 5 } });
       before.pause(LEAD, reason);
       const deliver = vi.fn((_lead: string, _device: string, _report: string) => false);
       const after = service(lanes, root, "after-quit", deliver);
@@ -7343,6 +7511,61 @@ describe("orchestration service", () => {
       } finally {
         database.close();
       }
+    });
+
+    it("warns at the default milestones while continuing automatic turns", async () => {
+      const { orchestration, delivered, session } = await leading();
+      let now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        const warnings = new Set<string>();
+        for (let turn = 1; turn <= 60; turn++) {
+          now += 60_000;
+          if (turn % 5 === 0 && turn <= 50) {
+            await orchestration.laneTurnEnded(session, `u205-${turn}`, "completed");
+          } else {
+            expect(orchestration.leadSelfTurn(LEAD)).toBe(true);
+          }
+          const lead = orchestration.status(LEAD);
+          expect(lead).toMatchObject({ paused: false, autoTurns: turn });
+          if (lead?.autoTurnWarning) warnings.add(lead.autoTurnWarning.id);
+        }
+        expect(delivered).toHaveLength(10);
+        expect(warnings.size).toBe(2);
+        expect(
+          orchestration.status(LEAD)?.records.filter(({ kind }) => kind === "warning"),
+        ).toHaveLength(2);
+        orchestration.userSpoke(LEAD);
+        expect(orchestration.status(LEAD)?.autoTurnWarning).toBeUndefined();
+        expect(orchestration.status(LEAD)?.autoTurns).toBe(0);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it("releases a persisted default-limit pause on upgrade and keeps an explicit limit paused", async () => {
+      for (const maxAutoTurns of [25, 5]) {
+        const { lanes } = host();
+        const root = directory();
+        const before = service(lanes, root);
+        before.designate({ ...OWNER, scope: { maxAutoTurns } });
+        before.pause(LEAD, "auto-turn-limit");
+        await before.close();
+        const after = service(lanes, root, "upgrade-boot");
+        expect(after.leadPauseReason(LEAD)).toBe(maxAutoTurns === 25 ? null : "auto-turn-limit");
+        expect(after.status(LEAD)).toMatchObject({ paused: maxAutoTurns !== 25 });
+      }
+    });
+
+    it("holds an actual runaway at the default setting", async () => {
+      const { orchestration } = await leading();
+      for (let turn = 0; turn < 30; turn++) expect(orchestration.leadSelfTurn(LEAD)).toBe(true);
+      expect(orchestration.leadSelfTurn(LEAD)).toBe(false);
+      expect(orchestration.status(LEAD)).toMatchObject({
+        paused: true,
+        reason: "auto-turn-runaway",
+        autoTurns: 30,
+      });
     });
 
     it("stops starting the lead at its turn limit until the user speaks; merged reports start no turn", async () => {

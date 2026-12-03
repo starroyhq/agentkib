@@ -222,7 +222,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
         return { ...live, status: "idle", sendEnabled: true };
     }
     return source === "agentkib"
-      ? { ...live, workerQueue: this.managed.workerQueueAdmission(sessionId) }
+      ? { ...live, ...this.managed.workerLiveControls(sessionId) }
       : live;
   }
 

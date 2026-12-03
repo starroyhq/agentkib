@@ -26,7 +26,7 @@ export const WORKER_TURN_SOURCES_TABLES = `
 
 export type WorkerTaskSource = {
   requestId: string;
-  source: "worker-send" | "host-forwarded";
+  source: "worker-send" | "host-forwarded" | "user-continue";
 };
 
 export function rememberWorkerTask(

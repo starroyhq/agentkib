@@ -208,6 +208,17 @@ export function claudeWorkerQueueNeedsResume(state: ClaudeHostState): boolean {
 }
 
 /** Worker admission comes from the host queue even when there is no pause to display. */
+export function claudeWorkerLiveControls(
+  state: ClaudeHostState | null,
+  runner?: { hasWorker: boolean; isRetiring: boolean; subagentEpoch: string },
+) {
+  return {
+    workerQueue: claudeWorkerQueueAdmission(state),
+    connectionGeneration:
+      runner?.hasWorker && !runner.isRetiring ? runner.subagentEpoch : undefined,
+  };
+}
+
 export function claudeWorkerQueueAdmission(state: ClaudeHostState | null) {
   if (!state || state.reason === "released") return;
   const requiresResume = claudeWorkerQueueNeedsResume(state);

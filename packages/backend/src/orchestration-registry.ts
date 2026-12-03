@@ -1,3 +1,5 @@
+import type { ProjectAgentAutoTurnWarning } from "@agentkib/runtime-protocol";
+import type { WorkerRoleDelivery } from "./orchestration/worker-role-delivery";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { activationReportKeys, recordActivationReports } from "./sessions/provider-activation-work";
@@ -129,6 +131,8 @@ export type Lane = {
   title: string | null;
   pendingTaskTitles?: Array<{ requestId: string; title: string }>;
   role?: WorkerRole;
+  roleDelivery?: WorkerRoleDelivery;
+  latestTaskStart?: { requestId: string; turnId: string; bootId: string; startedAt: number };
   createdAt: string;
   /** Bounded recent event keys for supervision. Durable report identity is stored separately. */
   reportedTurns: string[];
@@ -148,6 +152,7 @@ export type LeadRecord = {
     | "report-delivery"
     | "worker-role"
     | "pause"
+    | "warning"
     | "resume"
     /** A worker removed by the user or when its session is deleted. */
     | "close"
@@ -157,6 +162,7 @@ export type LeadRecord = {
   requestId: string | null;
   outcome: string;
   reportFailure?: ReportFailure;
+  previousTaskRequestId?: string;
   roleChange?: WorkerRoleChange;
 };
 
@@ -184,6 +190,8 @@ export type Lead = {
   scope: LeadScope;
   notice?: WorkerNotice;
   autoTurns: number;
+  recentAutoTurns?: number[];
+  autoTurnWarning?: ProjectAgentAutoTurnWarning;
   lanes: Lane[];
   records: LeadRecord[];
   reportKeysImported?: true;
@@ -378,6 +386,17 @@ export class LeadRegistry {
     }
     this.#restarted(lead);
     if (!lead.paused) delete lead.resumeOnMessage;
+    // Compatibility: An old host applied its default limit as a hard pause.
+    if (
+      lead.paused &&
+      lead.reason === "auto-turn-limit" &&
+      lead.scope.maxAutoTurns === LEAD_DEFAULTS.maxAutoTurns
+    ) {
+      lead.paused = false;
+      lead.reason = null;
+      addLeadRecord(lead, "resume", null, null, "default-auto-turn-limit-removed");
+      lead.revision++;
+    }
     migrateReportDelivery(lead);
     return { lead, unsupportedLanes };
   }
@@ -410,6 +429,8 @@ export class LeadRegistry {
       const row = db
         .prepare(`
         SELECT CASE WHEN json_extract(record, '$.paused')
+          AND NOT (json_extract(record, '$.reason') IS 'auto-turn-limit'
+            AND json_extract(record, '$.scope.maxAutoTurns') IS ${LEAD_DEFAULTS.maxAutoTurns})
           THEN coalesce(json_extract(record, '$.reason'), 'paused') END AS reason
         FROM orchestration_leads WHERE session_id=?
       `)
@@ -458,11 +479,22 @@ export class LeadRegistry {
     requestId: string,
     title?: string,
     source: WorkerTaskSource["source"] = "worker-send",
+    roleDelivery?: WorkerRoleDelivery,
+    previousTaskRequestId?: string,
   ): void {
     this.#transaction(leadId, (lead, database) => {
       const lane = lead?.lanes.find(({ id }) => id === laneId);
       if (!lead || !lane) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
       rememberWorkerTask(database, leadId, laneId, requestId, source);
+      if (source === "user-continue" && previousTaskRequestId) {
+        addLeadRecord(lead, "send", laneId, requestId, source);
+        lead.records.at(-1)!.previousTaskRequestId = previousTaskRequestId;
+        lead.revision++;
+      }
+      if (source === "worker-send") {
+        if (roleDelivery) lane.roleDelivery = roleDelivery;
+        else delete lane.roleDelivery;
+      }
       if (title) {
         lane.pendingTaskTitles = [...(lane.pendingTaskTitles ?? []), { requestId, title }].slice(
           -MAX_PENDING_TASK_TITLES,
@@ -497,12 +529,32 @@ export class LeadRegistry {
       const bound = turnId
         ? bindWorkerTaskStart(database, lead.sessionId, lane.id, requestId, turnId)
         : false;
+      if (bound && turnId) {
+        if (updateTitle)
+          lane.latestTaskStart = { requestId, turnId, bootId: this.bootId, startedAt: Date.now() };
+        if (lane.roleDelivery?.requestId === requestId) lane.roleDelivery.confirmed = true;
+      }
       if (!task) return { lead, value: bound };
       if (updateTitle) lane.title = task.title;
       discardWorkerTaskTitle(lead, lane.id, requestId);
       lead.revision++;
       return { lead, value: true };
     });
+  }
+
+  hasWorkerContinuation(leadId: string, laneId: string, requestId: string): boolean {
+    return (
+      withManagedLedgerReader(
+        this.dataDir,
+        (database) =>
+          hasWorkerTasksTable(database) &&
+          database
+            .prepare(
+              "SELECT 1 FROM orchestration_worker_tasks WHERE lead_id=? AND lane_id=? AND request_id=? AND source='user-continue'",
+            )
+            .get(leadId, laneId, requestId) !== undefined,
+      ) === true
+    );
   }
 
   pendingWorkerTaskRequestIds(leadId: string, laneId: string): string[] {

@@ -473,6 +473,24 @@ test("Project Agent notice is an optional field on the existing lead overview", 
   );
 });
 
+test("Worker continuation is optional, and carries the exact turn and runtime boot", () => {
+  const { continuation } = REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT;
+  const { request, worker, disabled, oldHost, receipt } =
+    fixture.projectAgentOverview.withContinuation;
+  assert.equal(continuation.optional, true);
+  assert.equal(request.operation, continuation.operation);
+  const { operation: _operation, ...fields } = request;
+  assert.deepEqual(Object.keys(fields).sort(), [...continuation.requestFields].sort());
+  assert.deepEqual(worker[continuation.workerField], {
+    turnId: request.turnId,
+    runtimeBootId: request.runtimeBootId,
+  });
+  assert.equal(disabled[continuation.workerField], null);
+  assert.equal(Object.hasOwn(oldHost, continuation.workerField), false);
+  assert.equal(receipt.requestId, request.requestId);
+  assert.equal(receipt.controlOutcome, "accepted");
+});
+
 test("paired Worker assignment is an additive versioned operation on the existing route", () => {
   const key = REMOTE_CAPABILITIES.access.projectAgentAssignmentVersion;
   assert.equal(

@@ -4,9 +4,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  ApiError,
+  REMOTE_ERROR_CODES,
   WebClient,
-  type ConversationClientBridge,
   type ConversationSessionSummary,
   type SessionStreamHandlers,
 } from "@agentkib/web-client";
@@ -92,62 +91,64 @@ async function fixture(delayBusy = false) {
     },
   });
   await service.initialize();
-  const bridge: ConversationClientBridge = {
-    async request<Result>(path: string, body?: unknown): Promise<Result> {
-      const response = await service.localRequest(path, body);
-      if (path === "catalog") {
-        catalogResponses.push(response.status);
-        if (delayBusy && response.status === 409) await busyResponse.promise;
-      }
-      if (response.status >= 400) {
-        const error = response.body as {
-          error: string;
-          controlOutcome?: "unknown" | "not-dispatched";
-        };
-        throw new ApiError(response.status, error.error, error.controlOutcome);
-      }
-      return response.body as Result;
-    },
-    stream(id, handlers) {
-      streams.set(id, handlers);
-      let closed = false;
-      queueMicrotask(async () => {
-        if (closed) return;
-        handlers.open();
-        if (id) {
-          // A manual refresh replaces the subscription and reads a fresh baseline.
-          const response = await service.localRequest(`live?sessionId=${id}`);
-          if (closed) return;
-          expect(response.status).toBe(200);
-          handlers.event(
-            "session-event",
-            JSON.stringify({
-              protocolVersion: 2,
-              subscriptionId: id,
-              sessionId: id,
-              runtimeBootId: "runtime",
-              epoch: "epoch",
-              seq: 0,
-              cursor: "cursor",
-              type: "snapshot",
-              payload: { live: response.body },
-            }),
+  let catalogBusy = false;
+  const transport: typeof fetch = async (input, init) => {
+    const url = new URL(String(input), "http://localhost");
+    const catalogRead = url.pathname === "/api/web/v1/catalog";
+    // Model a busy transport while retaining the actual host's command and settlement.
+    const response =
+      catalogRead && catalogBusy
+        ? { status: 409, body: { error: REMOTE_ERROR_CODES.operationBusy } }
+        : await service.localRequest(
+            url.pathname + url.search,
+            typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
           );
-        }
-      });
-      return () => {
-        closed = true;
-        if (streams.get(id) === handlers) streams.delete(id);
-      };
-    },
-    uploadAttachment: vi.fn(),
+    if (catalogRead) {
+      catalogResponses.push(response.status);
+      if (delayBusy && response.status === 409) await busyResponse.promise;
+    }
+    return response.status === 204
+      ? new Response(null, { status: 204 })
+      : Response.json(response.body, { status: response.status });
   };
+  const client = new WebClient(transport);
+  vi.spyOn(client, "stream").mockImplementation((id, handlers) => {
+    streams.set(id, handlers);
+    let closed = false;
+    queueMicrotask(async () => {
+      if (closed) return;
+      handlers.open();
+      if (id) {
+        // A manual refresh replaces the subscription and reads a fresh baseline.
+        const response = await service.localRequest(`live?sessionId=${id}`);
+        if (closed) return;
+        expect(response.status).toBe(200);
+        handlers.event(
+          "session-event",
+          JSON.stringify({
+            protocolVersion: 2,
+            subscriptionId: id,
+            sessionId: id,
+            runtimeBootId: "runtime",
+            epoch: "epoch",
+            seq: 0,
+            cursor: "cursor",
+            type: "snapshot",
+            payload: { live: response.body },
+          }),
+        );
+      }
+    });
+    return () => {
+      closed = true;
+      if (streams.get(id) === handlers) streams.delete(id);
+    };
+  });
   const removeChanged = service.onControlChanged((id) => {
     settled(id);
     streams.get("")?.event("control-changed", JSON.stringify({ sessionId: id }));
     streams.get(id)?.event("control-changed", JSON.stringify({ sessionId: id }));
   });
-  const client = new WebClient(undefined, { type: "same-origin" }, bridge);
   const view = renderHook(() => useSessionController({ client, embedded: true }));
   let pending: ReturnType<typeof service.localRequest> | undefined;
   return {
@@ -173,10 +174,12 @@ async function fixture(delayBusy = false) {
         bootId: view.result.current.access!.bootId,
       });
       await waitFor(() => expect(commandStarted).toHaveBeenCalledOnce());
+      catalogBusy = true;
       sessions[1].title = "Updated native catalog";
     },
     async settle(accepted = true) {
       if (!accepted) unknownReceipts.add(originalRequestId);
+      catalogBusy = false;
       command.resolve({ accepted });
       const response = await pending;
       expect(response).toMatchObject({ status: accepted ? 200 : 502 });

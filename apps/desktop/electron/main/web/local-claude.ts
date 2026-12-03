@@ -22,6 +22,28 @@ import { assertAssignmentWorkers, workerAssignmentProject } from "./worker-assig
 
 export const CLAUDE_LOCAL_OWNER = "agentkib-local-owner";
 const OWNER = CLAUDE_LOCAL_OWNER;
+const localClaudeReads = new Set([
+  "lead-assignment-options",
+  "lead-status",
+  "options",
+  "dsh-bridge-status",
+  "bridge-plugin-status",
+  "bridge-status",
+  "receipt",
+  "catalog",
+  "capabilities",
+  "events",
+  "live",
+  "attachments",
+]);
+
+// The desktop uses this same entry point for reads and writes. Opt in only known reads.
+export function isLocalClaudeRead({ operation, enabled }: Record<string, unknown>): boolean {
+  if (operation === "usage-limit-auto-continue" || operation === "background-tasks")
+    return typeof enabled !== "boolean";
+  return typeof operation === "string" && localClaudeReads.has(operation);
+}
+
 export interface LocalClaudeDependencies {
   managed(params: unknown, semanticSend?: true): Promise<unknown>;
   runtime(params: unknown): Promise<unknown>;

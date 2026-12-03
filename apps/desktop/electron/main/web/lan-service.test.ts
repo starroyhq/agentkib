@@ -550,13 +550,15 @@ describe("hosted LAN transport", () => {
       sourceIssues: [{ ...visible, reasons: [REMOTE_ERROR_CODES.devinSourceChanged] }],
     });
   });
-  it("shares runtime admission and blocks malformed/revoked tokens rather than rebootstrap", async () => {
+  it("serves LAN catalog reads during write admission and still rejects malformed tokens", async () => {
     await bootstrap();
     await pair();
     shared.admission = true;
-    expect((await http("/catalog")).status).toBe(409);
-    expect(runtime).not.toHaveBeenCalled();
+    expect((await http("/catalog")).status).toBe(200);
+    expect(runtime).toHaveBeenCalledWith(expect.objectContaining({ operation: "catalog" }));
+    const calls = runtime.mock.calls.length;
     expect((await http("/access", { Authorization: "Bearer invalid" })).status).toBe(401);
+    expect(runtime).toHaveBeenCalledTimes(calls);
   });
   it("refuses plaintext without confirmation and does not migrate unavailable addresses", async () => {
     await expect(

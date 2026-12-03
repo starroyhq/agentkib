@@ -2137,23 +2137,7 @@ describe("WebAccessService loopback security boundary", () => {
         decision: "accept",
       };
       const control = http(`/api/web/v1/${operation}`, { method: "POST", body });
-      await vi.waitFor(() => expect(finishPreflight).toBeTypeOf("function"));
-      for (const path of ["catalog", "events?sessionId=s"]) {
-        expect((await http(`/api/web/v1/${path}`)).status).toBe(409);
-      }
-      const live = await http("/api/web/v1/live?sessionId=s");
-      expect(live.status).toBe(200);
-      expect(live.json()).toMatchObject({ revision: 4 });
-      expect(
-        (
-          await http(`/api/web/v1/${operation}`, {
-            method: "POST",
-            body: { ...body, sessionId: "other", requestId: "other" },
-          })
-        ).status,
-      ).toBe(409);
-      expect(runtime).toHaveBeenCalledTimes(2);
-      finishPreflight({
+      const preflight = {
         runtimeBootId: "r",
         revision: 4,
         sendEnabled: true,
@@ -2165,20 +2149,54 @@ describe("WebAccessService loopback security boundary", () => {
             availableDecisions: ["accept"],
           },
         ],
-      });
-      await vi.waitFor(() => expect(finishControl).toBeTypeOf("function"));
-      expect((await http("/api/web/v1/catalog")).status).toBe(409);
-      expect(runtime.mock.calls.map(([p]) => (p as { operation: string }).operation)).toEqual([
-        "live",
-        "live",
-        operation,
-      ]);
-      finishControl({ accepted: true });
+      };
+      const operations = () =>
+        runtime.mock.calls.map(([p]) => (p as { operation: string }).operation);
+      try {
+        await vi.waitFor(() => expect(finishPreflight).toBeTypeOf("function"));
+        for (const path of ["catalog", "events?sessionId=s"]) {
+          expect((await http(`/api/web/v1/${path}`)).status).toBe(200);
+        }
+        const live = await http("/api/web/v1/live?sessionId=s");
+        expect(live.status).toBe(200);
+        expect(live.json()).toMatchObject({ revision: 4 });
+        expect(
+          (
+            await http(`/api/web/v1/${operation}`, {
+              method: "POST",
+              body: { ...body, sessionId: "other", requestId: "other" },
+            })
+          ).status,
+        ).toBe(409);
+        expect(operations()).toEqual(["live", "catalog", "catalog", "events", "live"]);
+        finishPreflight(preflight);
+        await vi.waitFor(() => expect(finishControl).toBeTypeOf("function"));
+        expect((await http("/api/web/v1/catalog")).status).toBe(200);
+        expect(operations()).toEqual([
+          "live",
+          "catalog",
+          "catalog",
+          "events",
+          "live",
+          operation,
+          "catalog",
+          "catalog",
+        ]);
+      } finally {
+        finishPreflight?.(preflight);
+        await Promise.race([
+          control,
+          vi
+            .waitFor(() => expect(finishControl).toBeTypeOf("function"))
+            .then(() => finishControl({ accepted: true })),
+        ]);
+        await control;
+      }
       expect((await control).status).toBe(200);
       expect((await http("/api/web/v1/catalog")).status).toBe(200);
     },
   );
-  it("lets existing reads drain before the reserved preflight dispatches control", async () => {
+  it("admits new reads while the reserved preflight waits on a read in the runtime", async () => {
     await bootstrap();
     await pair(true);
     let finishRead!: () => void;
@@ -2198,6 +2216,7 @@ describe("WebAccessService loopback security boundary", () => {
         await readFinished;
         return { runtimeBootId: "r", revision: 4, sendEnabled: true };
       }
+      if (op === "events") return { events: [] };
       if (reading) throw new Error("web-busy");
       return { accepted: true };
     });
@@ -2207,16 +2226,21 @@ describe("WebAccessService loopback security boundary", () => {
       method: "POST",
       body: { sessionId: "s", text: "x", requestId: "r", bootId, expectedRevision: 4 },
     });
-    await vi.waitFor(() => expect(runtime).toHaveBeenCalledTimes(2));
-    expect((await http("/api/web/v1/events?sessionId=s")).status).toBe(409);
-    finishRead();
+    try {
+      await vi.waitFor(() => expect(runtime).toHaveBeenCalledTimes(2));
+      expect((await http("/api/web/v1/events?sessionId=s")).status).toBe(200);
+      expect(reading).toBe(true);
+    } finally {
+      finishRead();
+      await Promise.all([catalog, control]);
+    }
     expect((await catalog).status).toBe(200);
     expect((await control).status).toBe(200);
     const operations = runtime.mock.calls.map(([p]) => (p as { operation: string }).operation);
-    expect(operations.slice(0, 2)).toEqual(["catalog", "live"]);
-    expect(operations.slice(2).sort()).toEqual(["catalog", "send"]);
+    expect(operations.slice(0, 3)).toEqual(["catalog", "live", "events"]);
+    expect(operations.slice(3).sort()).toEqual(["catalog", "send"]);
   });
-  it("releases read admission after preflight rejection without fencing the session", async () => {
+  it("releases write admission after preflight rejection without fencing the session", async () => {
     await bootstrap();
     await pair(true);
     runtime.mockRejectedValueOnce(new Error("preflight unavailable"));
@@ -3650,34 +3674,26 @@ describe("WebAccessService loopback security boundary", () => {
       }
     });
 
-    it("keeps its subscription and coalesces catalog invalidations while write admission is busy", async () => {
+    it("publishes fresh task summaries without waiting for write admission", async () => {
       let status = "running";
       runtime.mockImplementation(async (input) =>
         (input as { operation: string }).operation === "catalog"
           ? { workspaces: workspaceRows(), sessions: [session("task", "allowed", status)] }
           : {},
       );
-      const read = vi.spyOn(taskSource(), "taskSummary");
+      control.admission = true;
       const stream = openStream(cookie, "", undefined, true);
       try {
-        await vi.waitFor(() => expect(readFrames(stream)[0]?.data.taskSummary).toBeDefined());
-        const first = readFrames(stream)[0].data.taskSummary!;
-        control.admission = true;
-        status = "awaiting-approval";
-        pushEvent("invalidate", { domains: ["catalog"] }, 1);
-        await vi.waitFor(() => expect(read.mock.calls.length).toBeGreaterThanOrEqual(2));
-        await expect(read.mock.results[1].value).rejects.toThrow("operation_busy");
+        await vi.waitFor(() =>
+          expect(readFrames(stream)[0]?.data.taskSummary).toMatchObject({
+            groups: { running: { count: 1 } },
+          }),
+        );
+        const first = readFrames(stream)[0]!.data.taskSummary!;
         status = "waiting-input";
-        pushEvent("invalidate", { domains: ["catalog"] }, 2);
-        pushEvent("invalidate", { domains: ["catalog"] }, 3);
+        pushEvent("invalidate", { domains: ["catalog"] }, 1);
         control.events.emit("changed", "task");
         await vi.waitFor(() => expect(stream.chunks.join("")).toContain("event: control-changed"));
-        // Waiting for an actual retry keeps write admission held through one
-        // backoff and confirms that receipt wakeups do not trigger extra reads.
-        await vi.waitFor(() => expect(read.mock.calls.length).toBeGreaterThanOrEqual(3));
-        await expect(read.mock.results[2].value).rejects.toThrow("operation_busy");
-        expect(readFrames(stream)).toHaveLength(1);
-        control.admission = false;
         await vi.waitFor(() =>
           expect(readFrames(stream)[1]?.data.taskSummary).toMatchObject({
             groups: {
@@ -3690,6 +3706,7 @@ describe("WebAccessService loopback security boundary", () => {
         expect(readFrames(stream)[1].data.taskSummary!.version).not.toBe(first.version);
         expect(readFrames(stream)).toHaveLength(2);
         expect(stream.chunks.join("")).not.toContain("event: unavailable");
+        expect(control.admission).toBe(true);
       } finally {
         control.admission = false;
         stream.close();

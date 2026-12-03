@@ -42,10 +42,12 @@ describe("native quit confirmation", () => {
     const confirm = createNativeQuitConfirmation(() => "en-US", show);
     const controller = new AbortController();
     const answer = confirm(pending, controller.signal);
+    expect(confirm.isOpen()).toBe(true);
     await expect(confirm(pending)).resolves.toBeUndefined();
     controller.abort();
     complete({ response: 1, checkboxChecked: true });
     await expect(answer).resolves.toBeUndefined();
+    expect(confirm.isOpen()).toBe(false);
     expect(show).toHaveBeenCalledOnce();
   });
 

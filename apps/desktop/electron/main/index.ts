@@ -185,7 +185,6 @@ const confirmNativeQuit = createNativeQuitConfirmation(
   (options) => dialog.showMessageBox(options),
 );
 const quitGuard = createQuitGuard({
-  approveQuit: () => undefined,
   onTimeout: () =>
     process.stderr.write("AgentKib renderer did not acknowledge the quit request.\n"),
 });
@@ -810,6 +809,7 @@ function showMainWindow(): void {
 }
 
 function requestRendererQuitGuard(): void {
+  if (confirmNativeQuit.isOpen()) return;
   if (quitWorkPreparing || (pendingQuitRequest?.ticket && !rendererUnresponsive)) {
     showMainWindow();
     return;

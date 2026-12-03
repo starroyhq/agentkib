@@ -10,7 +10,7 @@ export function createNativeQuitConfirmation(
   show: (options: MessageBoxOptions) => Promise<MessageBoxReturnValue>,
 ) {
   let open = false;
-  return async (
+  const confirm = async (
     request: QuitRequest,
     signal?: AbortSignal,
   ): Promise<{ resume: boolean } | undefined> => {
@@ -48,6 +48,7 @@ export function createNativeQuitConfirmation(
       open = false;
     }
   };
+  return Object.assign(confirm, { isOpen: () => open });
 }
 
 /** Only a known, ticketed list can be confirmed when the renderer cannot answer. */
@@ -60,7 +61,7 @@ export function rendererQuitNeedsConfirmation(request: QuitRequest): boolean {
 export async function quitWithoutRenderer(
   initial: QuitRequest,
   read: () => Promise<QuitRequest>,
-  confirm: ReturnType<typeof createNativeQuitConfirmation>,
+  confirm: (request: QuitRequest) => Promise<{ resume: boolean } | undefined>,
   approve: (decision: QuitWorkDecision | undefined, allowUnconfirmed: boolean) => Promise<void>,
 ): Promise<void> {
   let request = initial;

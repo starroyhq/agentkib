@@ -28,7 +28,7 @@ export interface QuitGuard {
 export const QUIT_ACKNOWLEDGEMENT_TIMEOUT_MS = 30_000;
 
 export function createQuitGuard(options: {
-  approveQuit(): void;
+  approveQuit?(): void;
   timeoutMs?: number;
   onTimeout?(): void;
 }): QuitGuard {
@@ -42,13 +42,13 @@ export function createQuitGuard(options: {
   const approve = () => {
     const onRendererUnavailable = pendingConfirmation ?? options.approveQuit;
     clear();
-    onRendererUnavailable();
+    onRendererUnavailable?.();
   };
   return {
     request(window, onRendererUnavailable = options.approveQuit) {
       if (!window || !window.isAlive() || window.isUnresponsive()) {
         clear();
-        onRendererUnavailable();
+        onRendererUnavailable?.();
         return;
       }
       window.show();

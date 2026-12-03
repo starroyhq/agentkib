@@ -114,7 +114,7 @@
     "packages/backend/src/history-search-store.ts": 3,
     "packages/backend/src/history-search-worker-entry.ts": 1,
     "packages/backend/src/history-search.ts": 3,
-    "packages/backend/src/index.ts": 54,
+    "packages/backend/src/index.ts": 8,
     "packages/backend/src/insight-refresh.ts": 2,
     "packages/backend/src/lead-turn-origin.ts": 1,
     "packages/backend/src/local-costs.ts": 1,
@@ -129,6 +129,7 @@
     "packages/backend/src/native-chat-documents.ts": 1,
     "packages/backend/src/native-discovery-configured.ts": 8,
     "packages/backend/src/native-home-assets.ts": 2,
+    "packages/backend/src/orchestration/lead-host.ts": 21,
     "packages/backend/src/orchestration-service.ts": 12,
     "packages/backend/src/quota.ts": 1,
     "packages/backend/src/read-state-history.ts": 1,
@@ -149,8 +150,10 @@
     "packages/backend/src/session-store.ts": 4,
     "packages/backend/src/session-subagents.ts": 5,
     "packages/backend/src/sessions/approval-audit-decisions.ts": 1,
+    "packages/backend/src/sessions/backend-routing.ts": 11,
     "packages/backend/src/sessions/interaction-evidence.ts": 4,
     "packages/backend/src/sessions/providers.ts": 1,
+    "packages/backend/src/sessions/session-handoff-host.ts": 6,
     "packages/backend/src/skill-manager.ts": 26,
     "packages/backend/src/usage-limit.ts": 1,
     "packages/backend/src/usage-providers.ts": 1,
@@ -185,7 +188,7 @@
     "packages/backend/src/agents/codex/session-provider.ts": 8504,
     "packages/backend/src/agents/devin/session-provider.ts": 1505,
     "packages/backend/src/agents/dsh/dsh-bridge.ts": 5017,
-    "packages/backend/src/index.ts": 3748,
+    "packages/backend/src/index.ts": 2144,
     "packages/backend/src/mcp.ts": 1670,
     "packages/backend/src/orchestration-service.ts": 3155,
     "packages/backend/src/skill-manager.ts": 3011,
@@ -875,6 +878,10 @@
       "identifier: compatibility": 3,
       "identifier: legacySessionFields": 2
     },
+    "packages/backend/src/agents/claude/backend-routing.ts": {
+      "comment: Compatibility operations the desktop historically carries on claude.managed.": 1,
+      "identifier: legacy": 1
+    },
     "packages/backend/src/agents/claude/claude-assets.ts": {
       "identifier: fallback": 2
     },
@@ -1041,15 +1048,8 @@
       "identifier: fallback": 2
     },
     "packages/backend/src/index.ts": {
-      "comment: Compatibility operations the desktop historically carries on claude.managed.": 1,
-      "comment: Share the Devin chain read. The legacy stream cache still applies its original agent filter.": 1,
       "identifier: AGENTKIB_LEGACY_DEV_DATA_DIR": 1,
-      "identifier: fallback": 3,
-      "identifier: legacy": 5,
-      "identifier: legacyDataDir": 1,
-      "identifier: legacySessionFields": 2,
-      "identifier: readLegacy": 2,
-      "identifier: rpcIncompatibleProtocol": 1
+      "identifier: legacyDataDir": 1
     },
     "packages/backend/src/local-runtime-service.ts": {
       "comment: Remember the replacement without disturbing compatible peers or a user's quit choice.": 1,
@@ -1121,6 +1121,13 @@
     },
     "packages/backend/src/sessions/approval-audit-decisions.ts": {
       "identifier: fallbackDecision": 2
+    },
+    "packages/backend/src/sessions/backend-routing.ts": {
+      "comment: Share the Devin chain read. The legacy stream cache still applies its original agent filter.": 1,
+      "identifier: fallback": 3,
+      "identifier: legacy": 4,
+      "identifier: legacySessionFields": 2,
+      "identifier: readLegacy": 2
     },
     "packages/backend/src/sessions/execution.ts": {
       "identifier: bridgeCompatibility": 2

@@ -85,6 +85,8 @@ export function SessionDirectory({
       setScrollTop: state.setScrollTop,
     })),
   );
+  const creating = useSessionViewStore((state) => state.creatingConversation);
+  const selectedId = creating ? undefined : hub.selected?.id;
   const scrollRef = useRef<HTMLDivElement>(null);
   const position = useRef<ReturnType<typeof sessionScrollPosition> | undefined>(undefined);
   const positionScope = JSON.stringify([view.agent, view.filter, view.host, view.unreadOnly]);
@@ -412,7 +414,7 @@ export function SessionDirectory({
                               data-nested-worker={nested ? "true" : undefined}
                               className={cn(
                                 "session-directory-row group/session flex min-h-8 items-center gap-1 rounded-xl transition-colors hover:bg-sidebar-accent/70",
-                                hub.selected?.id === rowSession.id && "bg-sidebar-accent",
+                                selectedId === rowSession.id && "bg-sidebar-accent",
                               )}
                             >
                               <SessionDirectoryHoverCard
@@ -500,9 +502,7 @@ export function SessionDirectory({
                                       ? "Shift+F10 ContextMenu"
                                       : "Alt+ArrowUp Alt+ArrowDown Shift+F10 ContextMenu"
                                   }
-                                  aria-current={
-                                    hub.selected?.id === rowSession.id ? "page" : undefined
-                                  }
+                                  aria-current={selectedId === rowSession.id ? "page" : undefined}
                                   onClick={() => {
                                     if (
                                       view.unreadOnly &&
@@ -522,7 +522,7 @@ export function SessionDirectory({
                                   <SessionDirectoryEntry
                                     session={rowSession}
                                     sessions={hub.sessions}
-                                    selected={hub.selected?.id === rowSession.id}
+                                    selected={selectedId === rowSession.id}
                                     hideIndicators
                                     nested={nested}
                                   />

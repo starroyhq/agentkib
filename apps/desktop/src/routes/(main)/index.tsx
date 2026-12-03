@@ -215,7 +215,6 @@ function HomeRoute() {
         // A session opens on the sessions page, which needs the session index.
         indexEnabled && hasDesktopConversation() ? (
           <NewSessionComposer
-            placement="home"
             workspaces={workspaces}
             notInstalled={notInstalled}
             onCreated={openWhenListed}

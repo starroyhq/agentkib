@@ -9,7 +9,8 @@ import type {
 } from "@agentkib/web-client";
 import { fillCopy, type InteractionLocale } from "./interaction-model";
 import { newSessionCopy } from "./new-session";
-import { parseGoalDraft, type NewSessionGoalDraft } from "./new-session-draft";
+import { parseGoalDraft } from "./new-session-draft";
+import type { NewSessionComposerDraft, NewSessionDraftStore } from "./new-session-composer-draft";
 
 type GoalEditor = { objective: string; budget: string };
 type ResourceClient = Pick<WebClient, "newSessionResources">;
@@ -51,6 +52,8 @@ export function useNewSessionAdd({
   agent,
   workspaceId,
   client,
+  draft,
+  store,
   resourceAuthority,
   resourcesAllowed,
   resourcesOffered = resourcesAllowed,
@@ -62,6 +65,8 @@ export function useNewSessionAdd({
   agent: ManagedAgent;
   workspaceId?: string;
   client: ResourceClient;
+  draft: NewSessionComposerDraft;
+  store: NewSessionDraftStore;
   resourceAuthority: string;
   resourcesAllowed: boolean;
   resourcesOffered?: boolean;
@@ -86,23 +91,21 @@ export function useNewSessionAdd({
     error?: string;
     failed?: { directoryId?: string; path: string[] };
   }>();
-  const [selection, setSelection] = useState<{
-    scope: typeof scope;
-    items: { resource: SessionResource; authority: string }[];
-  }>();
-  const [savedGoal, setSavedGoal] = useState<{ scope: typeof scope; goal: NewSessionGoalDraft }>();
+  const forTarget = (value: NewSessionComposerDraft["additions"]) =>
+    value?.agent === agent && value.workspaceId === workspaceId ? value : undefined;
+  const additions = forTarget(draft.additions);
   const [editor, setEditor] = useState<{ scope: typeof scope; fields: GoalEditor }>();
   const activeListing = listing?.scope === listingScope && resourcesAllowed ? listing : undefined;
   const resources = useMemo(
     () =>
-      selection?.scope === scope
-        ? selection.items.map(({ resource, authority }) =>
+      additions
+        ? additions.items.map(({ resource, authority }) =>
             authority === resourceAuthority ? resource : { ...resource, available: false },
           )
         : noResources,
-    [resourceAuthority, scope, selection],
+    [resourceAuthority, additions],
   );
-  const goal = savedGoal?.scope === scope ? savedGoal.goal : undefined;
+  const goal = additions?.goal;
   const goalEditor = editor?.scope === scope ? editor.fields : undefined;
 
   useLayoutEffect(() => {
@@ -114,15 +117,21 @@ export function useNewSessionAdd({
   }, [listingScope]);
 
   function setResources(items: SessionResource[]) {
-    setSelection((previous) => {
-      const existing = new Map(
-        previous?.scope === scope ? previous.items.map((item) => [item.resource.id, item]) : [],
-      );
+    if (!workspaceId) return;
+    store.update(({ additions: previous }) => {
+      const retained = forTarget(previous);
+      const existing = retained?.items ?? [];
+      const resourcesById = new Map(existing.map((item) => [item.resource.id, item]));
       return {
-        scope,
-        items: items.map(
-          (item) => existing.get(item.id) ?? { resource: item, authority: resourceAuthority },
-        ),
+        additions: {
+          agent,
+          workspaceId,
+          goal: retained?.goal,
+          items: items.map(
+            (item) =>
+              resourcesById.get(item.id) ?? { resource: item, authority: resourceAuthority },
+          ),
+        },
       };
     });
   }
@@ -151,15 +160,17 @@ export function useNewSessionAdd({
       if (page.workspaceId !== workspaceId) throw new Error("workspace-mismatch");
       setListing({ scope: listingScope, path, page });
       // Preserve the selection if its authority or file changes, so it can't silently be omitted.
-      setSelection((previous) => {
-        if (previous?.scope !== scope) return previous;
+      store.update(({ additions: previous }) => {
+        if (!previous?.items.length || !forTarget(previous)) return {};
         const visible = new Map(page.resources.map((item) => [item.id, item]));
         return {
-          scope,
-          items: previous.items.map((item) => {
-            const next = visible.get(item.resource.id);
-            return next ? { ...item, resource: next } : item;
-          }),
+          additions: {
+            ...previous,
+            items: previous.items.map((item) => {
+              const next = visible.get(item.resource.id);
+              return next ? { ...item, resource: next } : item;
+            }),
+          },
         };
       });
     } catch (error) {
@@ -211,17 +222,21 @@ export function useNewSessionAdd({
       ),
     closeGoal: () => setEditor(undefined),
     saveGoal: () => {
-      if (!editedGoal) return;
-      setSavedGoal({ scope, goal: editedGoal });
+      if (!editedGoal || !workspaceId) return;
+      store.update(({ additions: previous }) => ({
+        additions: {
+          agent,
+          workspaceId,
+          items: forTarget(previous)?.items ?? [],
+          goal: editedGoal,
+        },
+      }));
       setEditor(undefined);
     },
     clearGoal: () => {
-      setSavedGoal(undefined);
-      setEditor(undefined);
-    },
-    clearDraftAdditions: () => {
-      setSelection(undefined);
-      setSavedGoal(undefined);
+      store.update(({ additions: previous }) =>
+        previous && forTarget(previous) ? { additions: { ...previous, goal: undefined } } : {},
+      );
       setEditor(undefined);
     },
   };

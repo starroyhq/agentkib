@@ -6,6 +6,7 @@ import type {
   ProviderPolicyRow,
 } from "@agentkib/runtime-protocol";
 import { queryDefaults, useOptionalQueryClient } from "@/core/query-client";
+import { desktopNewSessionAccessKey } from "@/features/sessions/new-session/desktop-new-session-access";
 import type { AgentSwitchSettings, DisableConfirmation } from "./agent-switch-settings";
 
 const policyKey = ["agents", "provider-policy"] as const;
@@ -91,6 +92,8 @@ export function useAgentProviderPolicy() {
         return latest && latest.revision > row.revision ? latest : row;
       }),
     );
+    if (response.status === "ok")
+      void cache.invalidateQueries({ queryKey: desktopNewSessionAccessKey });
     return response;
   });
 }

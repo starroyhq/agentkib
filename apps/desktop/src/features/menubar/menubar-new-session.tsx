@@ -1,5 +1,4 @@
 import { sessionProviderPolicyDisabled } from "@agentkib/session-ui";
-import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provider-policy";
 import { useRef, useState } from "react";
 import { ChevronDown, Loader2, Plus } from "lucide-react";
 import { AgentMark, agentName } from "@agentkib/agent-identity";
@@ -15,6 +14,7 @@ import {
   readNewSessionTarget,
   rememberNewSessionTarget,
   useNewSessionPermission,
+  useNewSessionComposerDraft,
 } from "@agentkib/session-ui";
 import { cn } from "cn";
 import { Button } from "@agentkib/ui/button";
@@ -32,6 +32,9 @@ import type { WorkspaceSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { recentContinuationWorkspaces } from "@/features/home/home-continuations";
 import { sessionReason } from "@/features/sessions/conversation/session-copy";
+import { desktopNewSessionDraft } from "@/features/sessions/new-session/desktop-new-session-draft";
+import { defaultDesktopNewSessionAgent } from "@/features/sessions/new-session/desktop-new-session-entry";
+import { useDesktopNewSessionAccess } from "@/features/sessions/new-session/desktop-new-session-access";
 import { failureOf, useNewSession } from "@/features/sessions/new-session/use-new-session";
 
 /** Workspaces the target menu lists, most recently active first. */
@@ -46,38 +49,42 @@ export function MenuBarNewSession({
   workspaces,
   notInstalled,
   onCreated,
+  onOpenComposer,
 }: {
   workspaces: WorkspaceSummary[];
   notInstalled: ReadonlySet<string>;
   onCreated: (sessionId: string, draft?: string) => void;
+  onOpenComposer: () => void;
 }) {
   const { locale, tr } = useI18n();
   const copy = newSessionCopy(locale);
-  const [target, setTarget] = useState(readNewSessionTarget);
-  const disabled = useDisabledLocalSessionProviders();
-  const enabledAgents = NEW_SESSION_AGENTS.filter((item) => !disabled.has(item));
-  const agent: ManagedAgent =
-    [target.agent, ...enabledAgents].find(
-      (item) => item && !disabled.has(item) && !notInstalled.has(item),
-    ) ?? "codex";
+  const store = desktopNewSessionDraft;
+  const { snapshot } = useNewSessionComposerDraft(store);
+  const saved = readNewSessionTarget();
+  const target = snapshot.draft.target;
+  const { text, files, additions, planning } = snapshot.draft;
+  const needsComposer =
+    files.length > 0 || !!additions?.items.length || !!additions?.goal || !!planning;
+  const connection = useDesktopNewSessionAccess();
+  const agent = defaultDesktopNewSessionAgent(
+    [target?.agent, saved.agent],
+    notInstalled,
+    connection.access?.disabledSessionProviders,
+  );
   const workspace =
-    workspaces.find((item) => item.id === target.workspaceId) ??
+    workspaces.find((item) => item.id === target?.workspaceId) ??
+    workspaces.find((item) => item.id === saved.workspaceId) ??
     recentContinuationWorkspaces(workspaces, 1)[0];
-  const [text, setText] = useState("");
   // The Agent's options are read once the person starts here: the first Codex read starts an
   // app-server, which merely opening the menu bar should not do.
   const [engaged, setEngaged] = useState(false);
-  const submittedDraft = useRef<string>(undefined);
   const composing = useRef(false);
   const session = useNewSession({
+    connection,
     agent,
     workspaceId: workspace?.id,
     locale,
     readOptions: engaged,
-    // A create checked after its outcome was unknown opens the session it made.
-    onReconciled: (sessionId, own) => {
-      if (own) onCreated(sessionId, submittedDraft.current);
-    },
   });
   const options = session.optionsData;
   const permission = useNewSessionPermission(agent, options, locale, session.fullAccess);
@@ -103,6 +110,10 @@ export function MenuBarNewSession({
     !!text.trim();
 
   async function send() {
+    if (needsComposer) {
+      onOpenComposer();
+      return;
+    }
     if (!canSend || !workspace) return;
     const fresh = options ? undefined : await session.options.refetch();
     const read = options ?? (fresh?.isSuccess ? fresh.data : undefined);
@@ -125,12 +136,15 @@ export function MenuBarNewSession({
     )
       return;
     const draft = promptAtCreate ? undefined : value;
-    submittedDraft.current = draft;
-    rememberNewSessionTarget({ workspaceId: workspace.id, agent });
-    const sessionId = await session.create(promptAtCreate ? { ...fields, prompt: value } : fields);
-    if (!sessionId) return;
-    setText("");
-    onCreated(sessionId, draft);
+    await session.create(
+      promptAtCreate ? { ...fields, prompt: value } : fields,
+      (sessionId, active) => {
+        rememberNewSessionTarget({ workspaceId: workspace.id, agent });
+        if (!active && !promptAtCreate) return;
+        store.consume(snapshot);
+        if (active) onCreated(sessionId, draft);
+      },
+    );
   }
 
   const notice = !workspaces.length
@@ -166,7 +180,13 @@ export function MenuBarNewSession({
           onFocus={() => setEngaged(true)}
           onChange={(event) => {
             setEngaged(true);
-            setText(event.target.value);
+            const text = event.target.value;
+            store.update(({ target }) => ({
+              text,
+              ...(!target && text && workspace
+                ? { target: { agent, workspaceId: workspace.id } }
+                : {}),
+            }));
           }}
           onCompositionStart={() => {
             composing.current = true;
@@ -223,9 +243,7 @@ export function MenuBarNewSession({
               <DropdownMenuLabel>{copy.workspace}</DropdownMenuLabel>
               <DropdownMenuRadioGroup
                 value={workspace.id}
-                onValueChange={(value) =>
-                  setTarget((current) => ({ ...current, workspaceId: String(value) }))
-                }
+                onValueChange={(value) => store.selectTarget({ agent, workspaceId: String(value) })}
               >
                 {recent.map((item) => (
                   <DropdownMenuRadioItem key={item.id} value={item.id}>
@@ -239,28 +257,26 @@ export function MenuBarNewSession({
                 value={agent}
                 onValueChange={(value) => {
                   permission.reset();
-                  setTarget((current) => ({ ...current, agent: value as ManagedAgent }));
+                  store.selectTarget({ agent: value as ManagedAgent, workspaceId: workspace.id });
                 }}
               >
-                {enabledAgents
-                  .filter((item) => !sessionProviderPolicyDisabled(session, item))
-                  .map((item) => (
-                    <DropdownMenuRadioItem
-                      key={item}
-                      value={item}
-                      disabled={
-                        notInstalled.has(item) || !!session.disabledSessionProviders?.[item]
-                      }
-                    >
-                      <AgentMark agent={item} size={14} />
-                      <span className="truncate">{agentName(item)}</span>
-                      {notInstalled.has(item) && !session.disabledSessionProviders?.[item] && (
-                        <span className="ml-auto text-xs text-muted-foreground">
-                          {copy.notInstalled}
-                        </span>
-                      )}
-                    </DropdownMenuRadioItem>
-                  ))}
+                {NEW_SESSION_AGENTS.filter(
+                  (item) => !sessionProviderPolicyDisabled(session, item),
+                ).map((item) => (
+                  <DropdownMenuRadioItem
+                    key={item}
+                    value={item}
+                    disabled={notInstalled.has(item) || !!session.disabledSessionProviders?.[item]}
+                  >
+                    <AgentMark agent={item} size={14} />
+                    <span className="truncate">{agentName(item)}</span>
+                    {notInstalled.has(item) && !session.disabledSessionProviders?.[item] && (
+                      <span className="ml-auto text-xs text-muted-foreground">
+                        {copy.notInstalled}
+                      </span>
+                    )}
+                  </DropdownMenuRadioItem>
+                ))}
               </DropdownMenuRadioGroup>
             </DropdownMenuContent>
           </DropdownMenu>

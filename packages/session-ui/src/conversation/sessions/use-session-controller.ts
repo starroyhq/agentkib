@@ -109,7 +109,9 @@ import { useSessionLive, type WarmSessionNavigation } from "./use-session-live";
 import {
   applyCatalogReadState,
   applyScopedCatalogPatch,
+  catalogVisibility,
   changesCatalogMembership,
+  isHiddenSelection,
   observeSessionCatalog,
   readableCatalogEvidence,
   type ForkNavigation,
@@ -861,10 +863,9 @@ export function useSessionController<Words extends ControllerWords>(
         }
       for (const record of readableEvidence) sessionImages.restoreSessionImages(client, record.id);
       catalogRecords.current = usable ? records : undefined;
-      const listed = (record: ConversationSessionSummary) =>
-        isSessionListed(record, { execution: showExecutionValue.current });
-      const excluded = new Set(records.filter((record) => !listed(record)).map((s) => s.id));
-      const visible = records.filter(listed);
+      const selectedId = selection.current;
+      const visibility = { execution: showExecutionValue.current, selectedId, previous };
+      const { excluded, visible } = catalogVisibility(records, isSessionListed, visibility);
       // Update the dispatch guard before publishing React state. A callback from
       // the previous render must not reopen a record the new catalog excludes.
       excludedIds.current = excluded;
@@ -1916,14 +1917,14 @@ export function useSessionController<Words extends ControllerWords>(
   });
   const choose = useCallback(
     async (id: string, initialDraft?: string) => {
-      if (excludedIds.current.has(id)) {
+      if (selection.current === id) return;
+      const record = catalogSessions.current.find((session) => session.id === id);
+      if (isHiddenSelection(record, showExecutionValue.current, excludedIds.current.has(id))) {
         if (selection.current) leaveSession();
         setCatalogNotice(true);
         return;
       }
-      if (selection.current === id) return;
-      if (catalogSessions.current.find((session) => session.id === id)?.availability !== "readable")
-        return;
+      if (record?.availability !== "readable") return;
       parkSelectedSession(id);
       warmNavigation.current.resume = undefined;
       cancelForkNavigation();

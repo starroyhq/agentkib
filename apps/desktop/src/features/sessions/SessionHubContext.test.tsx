@@ -74,15 +74,15 @@ vi.mock("@/features/remote/remote-catalog-store", () => ({
   refreshRemoteCatalog: mocks.refresh,
 }));
 
-function Directory() {
+function Directory({ filtered = false }: { filtered?: boolean } = {}) {
   const hub = useSessionHub();
   return (
     <>
       {hub.catalogError && <p role="alert">{hub.catalogError}</p>}
       {hub.hiddenSessionNotice && <p>Hidden record notice</p>}
       <button onClick={() => void hub.refresh()}>Refresh</button>
-      <output>{hub.selected?.id ?? "none"}</output>
-      {hub.sessions.map((session) => (
+      <output data-workspace={hub.selectedWorkspace?.id}>{hub.selected?.id ?? "none"}</output>
+      {(filtered ? hub.filtered : hub.sessions).map((session) => (
         <button
           key={session.id}
           data-runtime-reason={session.continuation?.reason ?? undefined}
@@ -126,6 +126,42 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("desktop authoritative session directory", () => {
+  it("keeps the detail and route while list filters hide its row", () => {
+    mocks.search = { sessionId: "unmanaged" };
+    mocks.controlled = [{ ...session("unmanaged"), origin: "execution" }];
+    useSessionViewStore.getState().setExecution(true);
+    render(
+      <SessionHubProvider>
+        <Directory filtered />
+      </SessionHubProvider>,
+    );
+    const assertHiddenRow = () => {
+      expect(screen.getByRole("status").textContent).toBe("unmanaged");
+      expect(screen.queryByRole("button", { name: "unmanaged" })).toBeNull();
+      expect(mocks.navigate).not.toHaveBeenCalled();
+    };
+    const store = useSessionViewStore.getState();
+    act(() => store.setAgent("claude-code"));
+    assertHiddenRow();
+    act(() => {
+      store.setAgent("all");
+      store.setHost("another-host");
+    });
+    assertHiddenRow();
+    act(() => {
+      store.setHost("all");
+      store.setFilter("archived");
+    });
+    assertHiddenRow();
+    act(() => {
+      store.setFilter("current");
+      store.setExecution(false);
+    });
+    assertHiddenRow();
+    act(() => store.setExecution(true));
+    expect(screen.getByRole("button", { name: "unmanaged" })).toBeTruthy();
+  });
+
   it("removes a stopped local Agent from cached rows and the current detail", async () => {
     const devin = { ...session("devin-session"), agent: "devin" as const };
     mocks.indexed = [devin];
@@ -492,6 +528,25 @@ describe("desktop authoritative session directory", () => {
       </SessionHubProvider>,
     );
     expect(screen.getByRole("button", { name: "rootless" })).toBeTruthy();
+  });
+
+  it("keeps an open collection session when its directory filter is switched off", () => {
+    const record = { ...session("rootless"), workspace_id: SESSION_COLLECTIONS.unclassified };
+    mocks.indexed = [record];
+    mocks.controlled = [];
+    mocks.search = { sessionId: record.id };
+    useSessionViewStore.getState().setCollections(true);
+    render(
+      <SessionHubProvider>
+        <Directory filtered />
+      </SessionHubProvider>,
+    );
+    expect(screen.getByRole("button", { name: record.id })).toBeTruthy();
+    act(() => useSessionViewStore.getState().setCollections(false));
+    expect(screen.queryByRole("button", { name: record.id })).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe(record.id);
+    expect(screen.getByRole("status").getAttribute("data-workspace")).toBe(record.workspace_id);
+    expect(mocks.navigate).not.toHaveBeenCalled();
   });
 
   it("prefers the controlled catalog on a duplicate collection identity", () => {

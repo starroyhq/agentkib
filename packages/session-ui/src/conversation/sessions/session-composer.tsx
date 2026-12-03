@@ -1,3 +1,4 @@
+import { pendingScope } from "./pending-controls";
 import {
   sessionMessageLimit,
   sessionProviderDeclaration,
@@ -532,7 +533,10 @@ export function SessionComposer({
   useEffect(() => {
     if (!online || !controlReady || busy || submitted || capabilities?.sessionId !== selected)
       return;
-    const draft = takeNewSessionDraft(selected);
+    const manualScope = access?.device?.id
+      ? pendingScope(client?.origin ?? "", access.device.id)
+      : undefined;
+    const draft = takeNewSessionDraft(selected, Date.now(), manualScope);
     if (!draft) return;
     setMessage(draft.text);
     setResources(draft.resources ?? []);
@@ -556,6 +560,8 @@ export function SessionComposer({
     }
   }, [
     loadStartupGoal,
+    access?.device?.id,
+    client,
     selected,
     online,
     controlReady,

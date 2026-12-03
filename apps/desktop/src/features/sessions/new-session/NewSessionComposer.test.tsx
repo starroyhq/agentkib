@@ -13,16 +13,20 @@ import {
 } from "@agentkib/web-client";
 import {
   composerAddCopy,
+  createNewSessionDraftStore,
   composerGoalCopy,
   composerModelCopy,
   NEW_SESSION_AGENTS,
   newSessionCopy,
   planModeCopy,
+  rememberNewSessionTarget,
   takeNewSessionDraft,
 } from "@agentkib/session-ui";
 import { initializeI18n } from "@/core/i18n";
 import type { ConversationSessionSummary } from "@/core/types";
 import { composerLayoutCopy } from "@agentkib/session-ui";
+import { desktopNewSessionDraft } from "./desktop-new-session-draft";
+import { MenuBarNewSession } from "@/features/menubar/menubar-new-session";
 import { NewSessionComposer, type NewSessionComposerProps } from "./NewSessionComposer";
 import { useOpenWhenListed } from "./use-open-when-listed";
 
@@ -140,7 +144,6 @@ function renderComposer(
 ) {
   const props: NewSessionComposerProps = {
     workspaces,
-    placement: "home",
     onCreated: vi.fn(),
     onAddWorkspace: vi.fn(),
     onOpenSettings: vi.fn(),
@@ -196,6 +199,12 @@ describe("NewSessionComposer", () => {
   beforeAll(() => initializeI18n("en-US"));
   beforeEach(() => {
     vi.resetAllMocks();
+    desktopNewSessionDraft.update(() => ({
+      text: "",
+      files: [],
+      additions: undefined,
+      target: undefined,
+    }));
     // BaseUI measures the slider before it exposes the thumb; jsdom has no layout.
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
       function (this: HTMLElement) {
@@ -241,7 +250,6 @@ describe("NewSessionComposer", () => {
   it("uses an installed Agent when detection rules out the default, keeping the draft", () => {
     const props: NewSessionComposerProps = {
       workspaces,
-      placement: "home",
       onCreated: vi.fn(),
       onAddWorkspace: vi.fn(),
       onOpenSettings: vi.fn(),
@@ -356,6 +364,33 @@ describe("NewSessionComposer", () => {
     expect(doubles.client.managedAction).not.toHaveBeenCalled();
   });
 
+  it.each(["saved", "directory"] as const)(
+    "skips a disabled Devin from the %s target",
+    async (source) => {
+      doubles.client.access.mockResolvedValue({
+        status: "approved",
+        bootId: "boot",
+        protocolVersion: 2,
+        experimentalEnabled: true,
+        disabledSessionProviders: { devin: "session-unavailable" },
+        device: {
+          id: "desktop",
+          accessMode: "full",
+          send: true,
+          manage: true,
+          advancedControl: true,
+        },
+      });
+      if (source === "saved") rememberNewSessionTarget({ agent: "devin", workspaceId: "north" });
+      renderComposer(source === "directory" ? { initial: { agent: "devin" } } : {});
+      await screen.findByRole("button", { name: "Agent: Codex" });
+      await write("Start with an enabled Agent");
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(doubles.client.managedOptions).not.toHaveBeenCalledWith("devin", expect.anything());
+      expect(doubles.client.managedAction).not.toHaveBeenCalled();
+    },
+  );
+
   it("omits a policy-disabled Agent from the new-session menu", async () => {
     doubles.client.access.mockResolvedValue({
       status: "approved",
@@ -370,42 +405,6 @@ describe("NewSessionComposer", () => {
     await userEvent.setup().click(screen.getByRole("button", { name: "Agent: Codex" }));
     expect(await screen.findByRole("menuitem", { name: "Codex" })).toBeVisible();
     expect(screen.queryByRole("menuitem", { name: "Devin" })).toBeNull();
-  });
-
-  it("keeps default-disabled Antigravity visible without probing it or starting a session", async () => {
-    doubles.client.access.mockResolvedValue({
-      status: "approved",
-      bootId: "boot",
-      protocolVersion: 2,
-      experimentalEnabled: true,
-      disabledSessionProviders: { antigravity: "antigravity-acp-disabled" },
-      device: {
-        id: "desktop",
-        accessMode: "full",
-        send: true,
-        manage: true,
-        advancedControl: true,
-      },
-    });
-    renderComposer({ initial: { agent: "antigravity" } });
-
-    await waitFor(() => expect(message()).toBeDisabled());
-    expect(send()).toBeDisabled();
-    expect(screen.getByRole("button", { name: copy.model })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
-    expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.queryByText(copy.optionsUnavailable)).toBeNull();
-    fireEvent.submit(message().closest("form")!);
-    fireEvent.click(screen.getByRole("button", { name: "Agent: Antigravity" }));
-    expect(screen.getByRole("menuitem", { name: "Antigravity" })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
-    expect(screen.getByRole("menuitem", { name: "Codex" })).not.toHaveAttribute("aria-disabled");
-    expect(doubles.client.managedOptions).not.toHaveBeenCalled();
-    expect(doubles.client.managedAction).not.toHaveBeenCalled();
   });
 
   it("shows no selectable permissions or model when this device cannot create sessions", async () => {
@@ -476,6 +475,117 @@ describe("NewSessionComposer", () => {
     await act(refresh);
     expect(optionSlot(copy.model)).toHaveAttribute("aria-disabled", "true");
     expect(send()).toBeDisabled();
+  });
+
+  it("keeps the first message, attachment, resource and goal when moving from home to sessions", async () => {
+    doubles.client.managedOptions.mockResolvedValue({
+      ...options.codex,
+      provider: sessionProviderCapabilities("codex"),
+    });
+    doubles.client.newSessionResources.mockResolvedValue({
+      workspaceId: "north",
+      revision: 0,
+      resources: [{ id: "guide", kind: "file", name: "Guide.md", available: true }],
+    });
+    renderComposer();
+    const user = userEvent.setup();
+    await write("Continue on the sessions page");
+    const file = new File(["screenshot"], "screen.png", { type: "image/png" });
+    fireEvent.change(screen.getByLabelText("Add files", { selector: "input" }), {
+      target: { files: [file] },
+    });
+    await user.click(addContext());
+    await user.click(await screen.findByRole("button", { name: goalCopy.title }));
+    await user.type(screen.getByRole("textbox", { name: goalCopy.objective }), "Improve docs");
+    await user.click(screen.getByRole("button", { name: goalCopy.saveDraft }));
+    await user.click(addContext());
+    await user.click(await screen.findByRole("button", { name: addCopy.filesAndFolders }));
+    await user.click(await screen.findByRole("checkbox", { name: /Guide.md/ }));
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    expect(screen.getByText("Guide.md")).toBeVisible();
+
+    cleanup();
+    renderComposer();
+    expect(message()).toHaveValue("Continue on the sessions page");
+    expect(screen.getByRole("button", { name: "Remove screen.png" })).toBeVisible();
+    expect(screen.getByText("Guide.md")).toBeVisible();
+    expect(screen.getByRole("button", { name: goalCopy.title })).toHaveAttribute(
+      "title",
+      "Improve docs",
+    );
+  });
+
+  it("keeps the draft target when the next entry point offers a different default", async () => {
+    renderComposer({ initial: { agent: "claude-code", workspaceId: "north" } });
+    await write("Continue in the original workspace");
+    cleanup();
+    renderComposer({ initial: { agent: "codex", workspaceId: "south" } });
+    expect(message()).toHaveValue("Continue in the original workspace");
+    expect(screen.getByRole("button", { name: "Agent: Claude Code" })).toBeVisible();
+    expect(desktopNewSessionDraft.read().draft.target).toEqual({
+      agent: "claude-code",
+      workspaceId: "north",
+    });
+  });
+
+  it("shares a live draft with a later window and preserves edits when an older submission completes", async () => {
+    const channelName = "new session draft " + crypto.randomUUID();
+    const mainChannel = new BroadcastChannel(channelName);
+    const menuChannel = new BroadcastChannel(channelName);
+    try {
+      const mainDraft = createNewSessionDraftStore(mainChannel);
+      mainDraft.update(() => ({ text: "Original draft" }));
+      const submitted = mainDraft.read();
+      const menuDraft = createNewSessionDraftStore(menuChannel);
+      await waitFor(() => expect(menuDraft.read().draft.text).toBe("Original draft"));
+
+      menuDraft.update(() => ({ text: "Edited in the other window" }));
+      await waitFor(() => expect(mainDraft.read().draft.text).toBe("Edited in the other window"));
+      mainDraft.consume(submitted);
+      expect(mainDraft.read().draft.text).toBe("Edited in the other window");
+    } finally {
+      mainChannel.close();
+      menuChannel.close();
+    }
+  });
+
+  it("uses the same draft in the menu bar and opens the full composer for attachments", async () => {
+    renderComposer();
+    await write("Continue in the menu bar");
+    fireEvent.change(screen.getByLabelText("Add files", { selector: "input" }), {
+      target: { files: [new File(["screenshot"], "screen.png", { type: "image/png" })] },
+    });
+
+    cleanup();
+    const openComposer = vi.fn();
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MenuBarNewSession
+          workspaces={workspaces.map((workspace) => ({
+            ...workspace,
+            path: `/demo/${workspace.name}`,
+            status: "healthy",
+            asset_count: 0,
+            warning_count: 0,
+            sources: [],
+          }))}
+          notInstalled={new Set()}
+          onCreated={vi.fn()}
+          onOpenComposer={openComposer}
+        />
+      </QueryClientProvider>,
+    );
+    const menuMessage = screen.getByRole("textbox", { name: "New session" });
+    expect(menuMessage).toHaveValue("Continue in the menu bar");
+    fireEvent.change(menuMessage, { target: { value: "Updated in the menu bar" } });
+    fireEvent.keyDown(menuMessage, { key: "Enter" });
+    expect(openComposer).toHaveBeenCalledOnce();
+    expect(doubles.client.managedAction).not.toHaveBeenCalled();
+
+    cleanup();
+    renderComposer();
+    expect(message()).toHaveValue("Updated in the menu bar");
+    expect(screen.getByRole("button", { name: "Remove screen.png" })).toBeVisible();
   });
 
   it("starts a Codex session with the chosen permission and hands it the first message", async () => {
@@ -1012,7 +1122,6 @@ describe("NewSessionComposer", () => {
             <NewSessionComposer
               initial={{ agent: "claude-code" }}
               workspaces={workspaces}
-              placement="home"
               onCreated={onCreated}
               onAddWorkspace={vi.fn()}
               onOpenSettings={vi.fn()}

@@ -249,6 +249,7 @@ export function MenuBarPopover() {
           <MenuBarNewSession
             workspaces={workspaces}
             notInstalled={notInstalled}
+            onOpenComposer={() => openMain({ page: "home", configure_popover: false })}
             onCreated={(sessionId, draft) =>
               openMain({
                 page: "sessions",

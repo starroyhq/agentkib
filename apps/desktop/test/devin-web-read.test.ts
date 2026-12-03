@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -23,7 +24,9 @@ import {
   type HomeSession,
 } from "@agentkib/session-catalog";
 import { DevinManagedRunner } from "../../../packages/backend/src/agents/devin/devin-managed-runner";
+import { DevinRoleLogin } from "../../../packages/backend/src/agents/devin/devin-role-login";
 import type { DevinSessionProvider } from "../../../packages/backend/src/agents/devin/session-provider";
+import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { ACP_INLINE_ATTACHMENT_LIMIT } from "../../../packages/backend/src/acp-prompt-attachments";
 import { Commands } from "../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
@@ -407,6 +410,23 @@ process.on("SIGHUP", () => process.exit(0));
   return f;
 }
 
+it("blocks disabled Devin at registered runtime and scheduler entry points", async () => {
+  const f = fixture();
+  f.environment.AGENTKIB_DISABLED_SESSION_PROVIDERS = "devin";
+  await f.restart();
+  await expect(f.live()).rejects.toThrow("unsupported-session-provider");
+  await expect(f.web.managedControl({ operation: "send", sessionId: f.id })).rejects.toThrow(
+    "unsupported-session-provider",
+  );
+  await expect(f.web.serialScheduleList()).resolves.toEqual([]);
+  await expect(
+    Promise.resolve(f.web.devinSessionProvider().projectAgentRefusal(f.id)),
+  ).resolves.toBe("session-unavailable");
+  expect(f.log("auth.log")).toBe("");
+  expect(f.log("initialize.log")).toBe("");
+  expect(f.log("prompts.log")).toBe("");
+});
+
 it.runIf(process.platform !== "win32")(
   "reports an indexed but logged-out Devin session without spawning ACP",
   async () => {
@@ -422,6 +442,56 @@ it.runIf(process.platform !== "win32")(
 );
 
 describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", () => {
+  it("finishes the resident Devin turn after disabling and holds the queue after reopening", async () => {
+    const f = fixture();
+    const policy = f.web.providerSettings;
+    const ended = Promise.withResolvers<unknown[]>();
+    f.web.observeLanes({ waiting: () => {}, turnEnded: (...args) => ended.resolve(args) });
+    expect(policy.request({ action: "disable-impact", agent: "devin" })).toMatchObject({
+      status: "ok",
+      impact: { total: 0 },
+    });
+    expect(f.log("initialize.log")).toBe("");
+    f.turn({ hold: true });
+    expect(await f.send("Already running")).toMatchObject({ accepted: true });
+    expect(await f.control("queue-add", { text: "Keep pending" })).toMatchObject({
+      accepted: true,
+    });
+    const disable = {
+      action: "change",
+      agent: "devin",
+      enabled: false,
+      expectedRevision: 0,
+    } as const;
+    const blocked = policy.request(disable);
+    expect(blocked).toMatchObject({
+      status: "confirmation-required",
+      impact: { total: 1, objects: [{ id: f.id, kind: "running" }] },
+    });
+    if (blocked.status !== "confirmation-required") throw new Error("missing confirmation");
+    expect(
+      policy.request({ ...disable, confirmationToken: blocked.impact.confirmationToken }).status,
+    ).toBe("ok");
+    await expect(f.live()).rejects.toThrow("unsupported-session-provider");
+    await expect(f.web.serialScheduleList()).resolves.toEqual([]);
+    f.turn();
+    const [id, , outcome, , , , resident] = await ended.promise;
+    expect([id, outcome, resident]).toEqual([f.id, "completed", true]);
+    await f.restart();
+    await expect(f.live()).rejects.toThrow("unsupported-session-provider");
+    expect(
+      f.web.providerSettings.request({ ...disable, enabled: true, expectedRevision: 1 }).status,
+    ).toBe("ok");
+    expect(
+      await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+    ).toMatchObject({
+      paused: true,
+      data: [{ status: "pending", text: "Keep pending" }],
+    });
+    expect(f.log("prompts.log").trim().split("\n")).toEqual(["Already running"]);
+    expect(await f.control("queue-resume")).toMatchObject({ accepted: true });
+  }, 15_000);
+
   it("exposes the host's reorder operation while native queue steer remains unavailable", async () => {
     const f = fixture();
     const features = await f.features();
@@ -1493,9 +1563,16 @@ describe.runIf(process.platform !== "win32")("restart of a managed Devin Worker"
 });
 
 describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
-  function project(f: ReturnType<typeof fixture>) {
+  function project(f: ReturnType<typeof fixture>, providerEligibility = false) {
     const lead = "fixture-lead";
     const reports: string[] = [];
+    const session = (id: string) =>
+      id === f.id ? { agent: "devin" as const, workspaceId: "workspace", title: null } : null;
+    const roles = projectAgentRoleAdapters({
+      session,
+      web: async (read) => await read(f.web),
+      antigravityEnabled: false,
+    });
     const orchestration = new OrchestrationService(
       f.root,
       "fixture-boot",
@@ -1504,8 +1581,11 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
         live: () => f.live(),
         events: async (_sessionId, limit) => f.history.slice(-limit),
         endedTurns: (id) => f.web.devinEndedTurns(id),
-        session: (id) =>
-          id === f.id ? { agent: "devin", workspaceId: "workspace", title: null } : null,
+        session,
+        ...(providerEligibility && {
+          projectAgentRole: (id, role, live) =>
+            id === lead ? Promise.resolve({ executionSide: "agentkib" }) : roles(id, role, live),
+        }),
         managed: async () => true,
         workspaces: () => [{ id: "workspace", name: "Fixture" }],
       },
@@ -1519,6 +1599,7 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
     return {
       orchestration,
       reports,
+      options: () => orchestration.assignmentOptions(lead, "workspace", [f.id]),
       assign: () =>
         orchestration.assignWorkers({
           sessionId: lead,
@@ -1530,6 +1611,60 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
         JSON.parse((await orchestration.call(lead, name, input)).text),
     };
   }
+
+  it.each(["indexed hint", "cold index"])(
+    "disables assignment until an external Devin writer exits (%s)",
+    async (source) => {
+      const f = fixture();
+      const { options, assign } = project(f, true);
+      const login = vi.spyOn(DevinRoleLogin.prototype, "refusal").mockResolvedValue(undefined);
+      const resolve = vi.mocked(f.readers.resolve);
+      resolve.mockRejectedValue(new Error("assignment must not open Devin history"));
+      if (source === "cold index")
+        vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(undefined);
+      const fake = path.join(f.root, "Devin Desktop");
+      copyFileSync("/bin/sleep", fake);
+      chmodSync(fake, 0o755);
+      const writer = spawn(fake, ["30"], { stdio: "ignore" });
+      const exited = once(writer, "exit");
+      try {
+        await once(writer, "spawn");
+        const locks = path.join(f.environment.DEVIN_SESSIONS_DIR, "cli", "session_locks");
+        mkdirSync(locks, { recursive: true });
+        const marker = path.join(locks, "brisk-otter.lock");
+        writeFileSync(marker, String(writer.pid));
+        await expect(options()).resolves.toMatchObject({
+          candidates: [
+            {
+              sessionId: f.id,
+              reason: "session-open-elsewhere",
+              eligibility: {
+                executionSide: "external",
+                availability: { available: false, reason: "session-open-elsewhere" },
+                actions: { send: false },
+              },
+            },
+          ],
+        });
+        await expect(assign()).rejects.toThrow("session-open-elsewhere");
+        expect(login).not.toHaveBeenCalled();
+        writer.kill();
+        await exited;
+        expect(existsSync(marker)).toBe(true);
+        await expect(options()).resolves.toMatchObject({
+          candidates: [{ sessionId: f.id, reason: null }],
+        });
+        await expect(assign()).resolves.toMatchObject({ designated: true });
+        expect(login).toHaveBeenCalledTimes(2);
+        expect(resolve).not.toHaveBeenCalled();
+        expect(f.log("initialize.log")).toBe("");
+        expect(f.log("prompts.log")).toBe("");
+      } finally {
+        if (writer.exitCode === null && writer.signalCode === null) writer.kill("SIGKILL");
+        await exited;
+      }
+    },
+  );
 
   function recordAnswer(f: ReturnType<typeof fixture>, prompt: string, reply: string) {
     const turnId = `worker-${f.history.length}`;

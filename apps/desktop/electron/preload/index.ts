@@ -2,6 +2,7 @@ import {
   parseRemoteErrorCode,
   type DesktopNotificationSettingsPatch,
   type NativeMemoryQuery,
+  type ProviderPolicyRequest,
   type QuitWorkDecision,
 } from "@agentkib/runtime-protocol";
 import type { WebAdminReply } from "../main/web/admin-errors";
@@ -466,6 +467,8 @@ const desktopApi = Object.freeze({
       ipcRenderer.invoke("agentkib:home:resume-interrupted-quit-work", id),
     workspaces: () => ipcRenderer.invoke("agentkib:home:workspaces"),
     agentInstallations: () => ipcRenderer.invoke("agentkib:home:agent-installations"),
+    providerPolicy: (request: ProviderPolicyRequest) =>
+      ipcRenderer.invoke("agentkib:home:provider-policy", request),
     agentTools: (force?: boolean) => ipcRenderer.invoke("agentkib:home:agent-tools", force),
     executeAgentTool: (agent: string, actionId: string) =>
       ipcRenderer.invoke("agentkib:home:execute-agent-tool", agent, actionId),

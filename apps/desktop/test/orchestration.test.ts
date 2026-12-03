@@ -3191,6 +3191,53 @@ describe("orchestration service", () => {
     expect(orchestration.registry.list()).toEqual([]);
   });
 
+  it("reports an observed final turn only once after the Worker Provider is disabled", async () => {
+    let enabled = true;
+    const worker = { agent: "devin", workspaceId: "w1", title: null } as const;
+    const { lanes } = host();
+    const events = vi.fn(lanes.events);
+    const delivered = vi.fn<OrchestrationService["sendReport"]>(() => true);
+    const orchestration = service(
+      {
+        ...lanes,
+        events,
+        managed: async () => true,
+        providerEnabled: (agent) => agent !== worker.agent || enabled,
+        session: (id) => (id === WORKER ? worker : lanes.session(id)),
+      },
+      directory(),
+      "boot",
+      delivered,
+    );
+    await assignWorker(orchestration);
+    enabled = false;
+    await orchestration.laneTurnEnded(WORKER, "stale-observation", "completed");
+    await orchestration.laneTurnEnded(
+      WORKER,
+      "resident-turn",
+      "completed",
+      100,
+      undefined,
+      "Final reply",
+      true,
+    );
+    await orchestration.laneTurnEnded(
+      WORKER,
+      "resident-turn",
+      "completed",
+      100,
+      undefined,
+      "Final reply",
+      true,
+    );
+    expect(events).not.toHaveBeenCalled();
+    expect(delivered).toHaveBeenCalledTimes(1);
+    expect(delivered.mock.calls[0]?.[2]).toContain("Final reply");
+    expect(
+      parse(await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "never" })),
+    ).toMatchObject({ accepted: false, reason: "worker-agent-unsupported" });
+  });
+
   it("keeps Antigravity assignments dormant and does not dispatch their saved reports after restart", async () => {
     const root = directory();
     const agyLead = "agy-lead";

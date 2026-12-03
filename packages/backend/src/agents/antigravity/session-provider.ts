@@ -69,6 +69,7 @@ type AntigravitySessionHost = {
     payload: Record<string, unknown>,
     live: Record<string, unknown>,
   ) => void;
+  launchRevision?(): number | undefined;
   observeTurn(
     sessionId: string,
   ): NonNullable<Parameters<typeof AntigravityManagedRunner.connect>[7]>;
@@ -165,7 +166,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   readonly validateControl: typeof validateAntigravityControl = (request, context) =>
     this.acpEnabled ? validateAntigravityControl(request, context) : { available: false };
   readonly typed = this;
-  readonly acpEnabled: boolean;
+  readonly #acpEnabled: boolean;
+  get acpEnabled(): boolean {
+    return (
+      this.#acpEnabled && (!this.host.launchRevision || this.host.launchRevision() !== undefined)
+    );
+  }
   #runners = new Map<string, AntigravityRunnerRecord>();
   #retiredRevisions = new Map<string, number>();
   #runnerFlights = new Map<string, Promise<AntigravityRunnerRecord>>();
@@ -243,7 +249,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   }
 
   constructor(private readonly host: AntigravitySessionHost) {
-    this.acpEnabled = antigravityAcpEnabled(host.environment);
+    this.#acpEnabled = antigravityAcpEnabled(host.environment);
   }
 
   close(): void {
@@ -254,8 +260,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     this.#retiredRevisions.clear();
   }
 
-  *runningSessionIds(): Iterable<string> {
-    for (const [id, { runner }] of this.#runners) if (runner.running) yield id;
+  *runningSessionIds(inspect?: (id: string, turnId: string) => void): Iterable<string> {
+    for (const [id, { runner }] of this.#runners) {
+      if (inspect && runner.policyActiveTurn) inspect(id, runner.policyActiveTurn);
+      if (runner.running) yield id;
+    }
   }
 
   async contextUsage(sessionId: string) {
@@ -368,7 +377,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           undefined,
           0,
           undefined,
-          { create: true },
+          { create: true, launchRevision: this.host.launchRevision },
         );
         try {
           return {
@@ -476,11 +485,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         undefined,
         0,
         undefined,
-        { create: true, config },
+        { create: true, config, launchRevision: this.host.launchRevision },
       );
       const nativeId = runner.sessionId;
       this.#saveSettings(nativeId, config);
       await runner.send(request.prompt, Number(runner.snapshot().revision), () => {
+        if (!this.acpEnabled) throw new AcpUndispatchedError("session-unavailable");
         dispatchManagedCommand(this.host.dataDir, request.requestId);
         dispatched = true;
       });
@@ -743,7 +753,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     if (cached?.executable === executable && Date.now() - cached.at < ATTACHMENT_PROBE_CACHE_MS)
       return cached.support;
     cached?.client?.shutdown();
-    const support = prepareAntigravityLaunch(executable)
+    const support = prepareAntigravityLaunch(executable, this.host.launchRevision)
       .then(async (ticket) => {
         const probe = this.#attachmentProbe;
         if (probe?.support !== support) return undefined;
@@ -904,6 +914,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       initialRevision,
       this.host.observeTurn(sessionId),
       {
+        launchRevision: this.host.launchRevision,
         leadTools: leadTools ?? undefined,
         config: this.#savedSettings(nativeId),
       },
@@ -996,6 +1007,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const beforeDispatch = () => {
       assertActivityAllows(record.runner.snapshot(), request.operation);
       try {
+        if (!this.acpEnabled) throw new Error("session-unavailable");
         beforeNativeDispatch?.();
       } catch (error) {
         throw new AcpUndispatchedError(

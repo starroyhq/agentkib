@@ -52,6 +52,9 @@ import {
   type ManagedControlRequest,
 } from "./sessions/control-admission";
 import type { LaneObserver } from "./sessions/lane-observer";
+import { ProviderPolicy } from "./sessions/provider-policy";
+import { ProviderPolicyControl } from "./sessions/provider-policy-control";
+import { captureProviderWork, parkProviderWork } from "./sessions/provider-policy-work";
 import {
   createSessionProviders,
   getSessionProviderReader,
@@ -155,6 +158,7 @@ function unavailableClaudeProvider(): SessionProviders["claude-code"] {
 export class WebReadRequests {
   readonly #codex: CodexSessionProvider;
   readonly sessionProviders: SessionProviderRegistry;
+  readonly providerSettings: ProviderPolicyControl;
 
   codexSessionProvider(): CodexSessionProvider {
     return this.#codex;
@@ -219,6 +223,7 @@ export class WebReadRequests {
     > &
       Partial<Pick<OrchestrationService, "userDelegationPaused">>,
     private readonly readCatalogCheckouts: CatalogCheckoutRead = readCatalogCheckoutFacts,
+    private readonly providerPolicy = new ProviderPolicy(dataDir, environment),
   ) {
     this.#codex = new CodexSessionProvider({
       store,
@@ -265,9 +270,10 @@ export class WebReadRequests {
           this.#observeLane((observer) => observer.waiting(sessionId, turnId, "awaiting-approval")),
         ended: (turnId, outcome, durationMs, replyText) =>
           this.#observeLane((observer) =>
-            observer.turnEnded(sessionId, turnId, outcome, durationMs, undefined, replyText),
+            observer.turnEnded(sessionId, turnId, outcome, durationMs, undefined, replyText, true),
           ),
       }),
+      launchRevision: () => providerPolicy.launchRevision("antigravity"),
       admitControl: (request, execute) =>
         this.#managedControlAdmission(request, antigravityManagedControlSchema, execute),
       queue: (request) => this.managedQueueList(request),
@@ -292,10 +298,11 @@ export class WebReadRequests {
       recordResult: (target, result, options) => this.#resultObserver?.(target, result, options),
       taskStarted: (sessionId, requestId, turnId) =>
         this.#observeAcpTaskStart(sessionId, requestId, turnId),
-      turnEnded: (...args) => this.#observeLane((observer) => observer.turnEnded(...args)),
+      turnEnded: (...args) => this.#observeLane((observer) => observer.turnEnded(...args, true)),
       laneWaiting: (sessionId, turnId) =>
         this.#observeLane((observer) => observer.waiting(sessionId, turnId, "waiting-approval")),
-      isShuttingDown: () => this.#shuttingDown,
+      isShuttingDown: () => this.#shuttingDown || !providerPolicy.isEnabled("devin"),
+      launchRevision: () => providerPolicy.launchRevision("devin"),
       serialQueueTarget: (sessionId) => this.#serialQueueTarget(sessionId),
       userDelegationPaused: deferredCodex?.userDelegationPaused,
       admitControl: (request, execute) =>
@@ -309,7 +316,27 @@ export class WebReadRequests {
       personControlled,
       normalizeContextUsage,
     });
-    this.sessionProviders = createSessionProviders(this, dshProvider);
+    const session = (id: string) => store.sessions.get(id);
+    this.providerSettings = new ProviderPolicyControl(dataDir, providerPolicy, {
+      capture: (database, agent) => {
+        const active = new Map<string, string>();
+        const provider = agent === this.#devin.agent ? this.#devin : this.#antigravity;
+        // The iterator consults resident state only, including turns awaiting approval.
+        for (const _ of provider.runningSessionIds((id, turnId) => active.set(id, turnId))) {
+          // Consume the iterator to visit all resident turns.
+        }
+        return captureProviderWork(database, agent, session, active);
+      },
+      park: (database, agent) => parkProviderWork(database, agent, session),
+      committed: (agent, enabled) => {
+        if (!enabled) this.#serialQueue.withdrawProviderPermits(agent);
+        if (!enabled && agent === this.#devin.agent) this.#devin.parkUsageLimits();
+        catalogChanged?.();
+      },
+    });
+    this.sessionProviders = createSessionProviders(this, dshProvider, (id) =>
+      providerPolicy.isEnabled(id),
+    );
     this.#serialQueue = new SerialSessionQueue(
       dataDir,
       this.#bootId,
@@ -320,6 +347,7 @@ export class WebReadRequests {
         this.publishConversationEvent?.(id, "invalidate", {
           domains: ["queue", "receipts", "capabilities"],
         }),
+      (id) => this.#serialQueueTarget(id, true),
     );
   }
 
@@ -540,12 +568,13 @@ export class WebReadRequests {
     return this.#codex.managedResume(value, restrictNativePolicy);
   }
 
-  #serialQueueTarget(sessionId: string) {
+  #serialQueueTarget(sessionId: string, receiptsOnly = false) {
     const summary = this.store.sessions.get(sessionId);
     if (
       !summary ||
       summary.archived ||
       summary.sidechain ||
+      (!receiptsOnly && !this.providerPolicy.isEnabled(summary.agent)) ||
       (summary.agent !== "devin" && summary.agent !== "antigravity")
     )
       return;
@@ -675,7 +704,7 @@ export class WebReadRequests {
   /** A device lost access: AgentKib no longer continues in its name after a usage limit. */
   invalidateUsageLimitDevice(deviceId: string): void {
     this.#codex.invalidateUsageLimitDevice(deviceId);
-    this.#devin.invalidateUsageLimitDevice(deviceId);
+    this.#devin.parkUsageLimits(deviceId);
   }
 
   managedControl(value: unknown, restrictNativePolicy = false) {

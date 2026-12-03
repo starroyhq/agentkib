@@ -13,6 +13,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   prepareAntigravityLaunch,
+  prepareAntigravityControlLaunch,
   prepareDevinLaunch,
   spawnVerifiedAcp,
   type AcpLaunchTicket,
@@ -80,6 +81,12 @@ describe("ACP launch boundary", () => {
     } finally {
       child.kill();
     }
+  });
+
+  it("keeps Antigravity writes unavailable while native ownership evidence is missing", async () => {
+    await expect(prepareAntigravityControlLaunch("/synthetic/agy", () => 7)).rejects.toThrow(
+      "antigravity-acp-disabled",
+    );
   });
 
   it("rejects a script instead of running it as an official Antigravity binary", async () => {

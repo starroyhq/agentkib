@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { realpathSync, statSync } from "node:fs";
 import path from "node:path";
+import { ANTIGRAVITY_ACP_DISABLED } from "../antigravity/acp-enabled";
 
 const ticketBrand = Symbol("ACP launch ticket");
 export type AcpLaunchTicket = { readonly [ticketBrand]: true };
@@ -76,6 +77,16 @@ export async function prepareAntigravityLaunch(
   const claim = identify(candidate, permit);
   await verifyAntigravitySignature(claim.executable.path);
   return issue(claim);
+}
+
+// The launch proof is ready. Write control also needs evidence about App and IDE ownership.
+const antigravityWriteEvidenceReady = false;
+export async function prepareAntigravityControlLaunch(
+  candidate: string,
+  permit?: ReadPermit,
+): Promise<AcpLaunchTicket> {
+  if (!antigravityWriteEvidenceReady) throw new Error(ANTIGRAVITY_ACP_DISABLED);
+  return prepareAntigravityLaunch(candidate, permit);
 }
 
 /** Devin retains its existing executable-selection, authentication and session ownership checks. */

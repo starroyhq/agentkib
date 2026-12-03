@@ -33,7 +33,7 @@ type Permit = {
   sending?: boolean;
 };
 
-const KEY_PREFIX = "serial-session-queue:";
+export const SERIAL_QUEUE_PREFIX = "serial-session-queue:";
 const executionModes: Record<SerialQueueTarget["agent"], string> = {
   devin: "devin-print",
   antigravity: "antigravity-acp-managed",
@@ -113,7 +113,7 @@ function activeSerialQueueKeys(dataDir: string): string[] {
             THEN json_extract(item.value, '$.status') IN (${activeWorkStatuses.map(() => "?").join(",")})
           END
         ) END`)
-        .all(KEY_PREFIX, `${KEY_PREFIX}\uffff`, ...activeWorkStatuses)
+        .all(SERIAL_QUEUE_PREFIX, `${SERIAL_QUEUE_PREFIX}\uffff`, ...activeWorkStatuses)
         .map(({ session_id }) => String(session_id));
     }) ?? []
   );
@@ -154,20 +154,21 @@ export class SerialSessionQueue {
       beforeNativeDispatch: () => void,
     ) => Promise<unknown>,
     private readonly changed?: (sessionId: string) => void,
+    private readonly receiptTarget = target,
   ) {
     this.#store = new ClaudeHostStateStore(dataDir, bootId, {
       requireQueueConfirmation: true,
-      scheduleChanged: (key) => this.changed?.(key.slice(KEY_PREFIX.length, key.lastIndexOf(":"))),
+      scheduleChanged: (key) =>
+        this.changed?.(key.slice(SERIAL_QUEUE_PREFIX.length, key.lastIndexOf(":"))),
     });
   }
 
-  #scope(sessionId: string): QueueScope | undefined {
-    const target = this.target(sessionId);
+  #scope(sessionId: string, target = this.target(sessionId)): QueueScope | undefined {
     if (!target || !target.workspaceId || !target.nativeId) return;
     const identity = createHash("sha256")
       .update(JSON.stringify([target.agent, target.workspaceId, target.nativeId]))
       .digest("hex");
-    return { ...target, sessionId, key: `${KEY_PREFIX}${sessionId}:${identity}` };
+    return { ...target, sessionId, key: `${SERIAL_QUEUE_PREFIX}${sessionId}:${identity}` };
   }
 
   #requireScope(sessionId: string): QueueScope {
@@ -182,7 +183,8 @@ export class SerialSessionQueue {
   }
 
   observeTaskStart(sessionId: string, requestId: string, notify: (id: string) => void) {
-    const scope = this.#scope(sessionId);
+    const target = this.receiptTarget(sessionId);
+    const scope = target && this.#scope(sessionId, target);
     if (!scope) {
       notify(requestId);
       return;
@@ -190,9 +192,15 @@ export class SerialSessionQueue {
     this.#store.observeTaskStart(scope.key, requestId, (_key, origin) => notify(origin));
   }
 
-  #scopes(keys = this.#store.keysWithPrefix(KEY_PREFIX)): QueueScope[] {
+  withdrawProviderPermits(agent: SerialQueueTarget["agent"]): void {
+    // The policy transaction has already returned each unissued claim to pending.
+    for (const [id, permit] of this.#permits)
+      if (permit.scope.agent === agent) this.#permits.delete(id);
+  }
+
+  #scopes(keys = this.#store.keysWithPrefix(SERIAL_QUEUE_PREFIX)): QueueScope[] {
     return keys.flatMap((key) => {
-      const scope = this.#scope(key.slice(KEY_PREFIX.length, key.lastIndexOf(":")));
+      const scope = this.#scope(key.slice(SERIAL_QUEUE_PREFIX.length, key.lastIndexOf(":")));
       return scope?.key === key ? [scope] : [];
     });
   }

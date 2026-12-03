@@ -2127,8 +2127,7 @@ export function useSessionController<Words extends ControllerWords>(
   });
   useEffect(() => {
     if (!live || live.sessionId !== selected) return;
-    // A retained stream may still deliver after its catalog entry disappears.
-    // It cannot recreate a badge outside the current readable directory.
+    // Late events from retained streams must not restore badges for unreadable sessions.
     if (readableSessionIds.current.has(selected))
       setPendingSessions((previous) => ({
         ...previous,

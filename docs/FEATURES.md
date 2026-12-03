@@ -19,6 +19,9 @@ Native acceptance is tied to each QA report's revision and Agent version. Curren
 
 - When the host dispatches queued work, paired clients can still read session lists, history, and settings. Claude Code terminal conversations keep transcript order when live updates overlap history. Worker role presets include Code Reviewer, Product Manager, and UI/UX Designer.
 
+- In managed Claude Code, inputs precede their tool calls and replies even when history overlaps live updates. Desktop and paired Web approval cards support in-card scrolling for long commands. On macOS, AgentKib can verify that a previous managed writer has exited after the same Mac restarts. [Write-lock recovery steps](UPGRADING.md#updating-to-0377)
+- Desktop keeps pasted attachments and long drafts per conversation when switching. Sent images stay stable during live updates on desktop and paired Web. The managed Codex outgoing queue can also be viewed and managed above the composer when permitted.
+
 ### Native session connection
 
 | Surface | Version / platform | Boundary |
@@ -282,6 +285,9 @@ Provider 的认证与来源选择继续由上游采集器及其配置决定，�
 - 桌面 Agent 设置可启停 Antigravity 和 Devin。本版 Codex、Claude Code 和 DeepSeek Harness 的开关置灰。已停用的 Agent 会从桌面和配对网页的候选和浏览结果中移除。新建入口回落到已安装且启用的 Agent 时保留草稿。[升级和降级说明](UPGRADING.md#更新至-0375)
 
 - 宿主派发排队任务时，配对设备仍可读取会话列表、历史和设置。Claude Code 终端会话的实时更新与历史重叠时，回复按原记录顺序显示。Worker 职责可选代码审查工程师、产品经理和 UI/UX 设计师预设。
+
+- 托管 Claude Code 的历史与实时更新重叠时，输入仍先于本轮工具调用和回复。桌面和配对网页的审批卡支持在长命令预览框内滚动。macOS 上，AgentKib 可用同一台 Mac 的重启核对旧托管写入者是否退出。[写入锁恢复步骤](UPGRADING.md#更新至-0377)
+- 桌面按会话保留粘贴的附件和长草稿，切换会话后仍可继续编辑。已发送图片在桌面和配对网页的实时更新中保持稳定。托管 Codex 的待发队列也可在输入框上方查看，有权限时可以管理。
 
 ### 会话历史
 

@@ -30,14 +30,14 @@ After an update, AgentKib switches to the new version when you reopen it. When u
 
 The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
 
-## What’s new in 0.37.6
+## What’s new in 0.37.7
 
-- Paired phone and Web clients can read sessions while queued work is being dispatched.
-- Claude Code terminal replies stay in transcript order, including replies to Worker reports.
-- Choose Code Reviewer, Product Manager, or UI/UX Designer as a Worker role preset. Paired assignment lists filter out disabled agents.
-- Codex shows the available service tier names when there are more than two options. The new-session shortcut fits in a narrow sidebar.
+- Managed Claude Code keeps each input, tool call, and reply in order. When the same approval is still pending, desktop and paired Web can retry an approval once after confirming it was never sent due to stale state.
+- Pasted attachments and long drafts stay with their desktop conversation. Sent images stay stable during live updates, and long approval previews scroll within the card.
+- The managed Codex outgoing queue is visible above the composer on desktop and paired Web.
+- Claude Code review tasks wait for busy terminal Workers. If a managed Claude Code conversation is stuck on **Write locked** on macOS, open it after updating, then restart the same Mac.
 
-See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0376).
+See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0377).
 
 ## Get started
 

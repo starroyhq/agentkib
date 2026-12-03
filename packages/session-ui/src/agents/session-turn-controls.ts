@@ -1,3 +1,4 @@
+import type { SessionMutation } from "../session-control";
 import {
   REMOTE_ERROR_CODES,
   type Access,
@@ -120,6 +121,19 @@ export function sessionControlAvailability({
       sessionStopCapabilityAllows(live, capabilities, selected, provider) &&
       live.turnId
     ),
+  };
+}
+
+export function sessionTurnReadiness(
+  access: Access | undefined,
+  live: Live | undefined,
+  controlReady: boolean,
+  online: boolean,
+  mutation: SessionMutation,
+) {
+  return {
+    ready: controlReady && online && (!mutation || mutation === "send"),
+    sendReady: (controlReady || hostAdmitsManagedSend(access, live)) && online && !mutation,
   };
 }
 

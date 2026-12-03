@@ -154,10 +154,7 @@ import {
   type UserQuestionRequest,
 } from "@agentkib/web-client";
 import { sessionContinuationRegistration } from "../../agents/session-continuation";
-import {
-  hostAdmitsManagedSend,
-  sessionControlAvailability,
-} from "../../agents/session-turn-controls";
+import * as turnControls from "../../agents/session-turn-controls";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 import {
   useInteractionOutcomes,
@@ -663,7 +660,7 @@ export function useSessionController<Words extends ControllerWords>(
   }, []);
   const blocksOutcome = (id: string, action: PendingControl["kind"]) =>
     action === "send" &&
-    hostAdmitsManagedSend(accessRef.current, liveValue.current) &&
+    turnControls.hostAdmitsManagedSend(accessRef.current, liveValue.current) &&
     hasUnconfirmedSettings(durablePending.current, id, awaitsReceiptResponse);
   const isSettingsWriteActive = useCallback(
     (id: string) => {
@@ -2801,9 +2798,8 @@ export function useSessionController<Words extends ControllerWords>(
     ? savingSettingsFor === selected
     : selectedSettingsNotice?.status === "writing";
   const modelWriting = selectedSettingsFeedback?.modelDraftWrite === true;
-  const { canSend, canStop } = sessionControlAvailability({
-    ready: controlReady && online && (!busyMutation || busyMutation === "send"),
-    sendReady: (controlReady || hostAdmitsManagedSend(access, live)) && online && !busyMutation,
+  const { canSend, canStop } = turnControls.sessionControlAvailability({
+    ...turnControls.sessionTurnReadiness(access, live, controlReady, online, busyMutation),
     access,
     live,
     capabilities,

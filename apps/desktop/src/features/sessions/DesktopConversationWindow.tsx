@@ -29,7 +29,8 @@ function createWindowConversation() {
   const warmStreams = createDesktopWarmSessionStreamPool(client);
   const pageCache = createTranscriptPageCache<ConversationEventPage>();
   const attachmentDrafts = createComposerAttachmentDrafts();
-  const drafts = createTranscriptPageCache<{ text: string }>({ maxBytes: 512 * 1024 });
+  // Keep unsent text until the user clears it or the window's scope changes.
+  const drafts = new Map<string, string>();
   const listeners = new Set<() => void>();
   const notify = () => {
     for (const listener of listeners) listener();
@@ -44,11 +45,12 @@ function createWindowConversation() {
     streamEpoch: 0,
     revision: 0,
     getDraft(id: string) {
-      return drafts.peek(id)?.text ?? "";
+      return drafts.get(id) ?? "";
     },
     setDraft(id: string, text: string) {
-      if (text === (drafts.peek(id)?.text ?? "")) return;
-      drafts.set(id, { text });
+      if (text === (drafts.get(id) ?? "")) return;
+      if (text) drafts.set(id, text);
+      else drafts.delete(id);
       notify();
     },
     clearPresentation() {

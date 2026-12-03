@@ -567,7 +567,7 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     await expect(f.live()).rejects.toThrow("unsupported-session-provider");
     await expect(f.web.serialScheduleList()).resolves.toEqual([]);
     f.turn();
-    const [id, , outcome, , , , resident] = await ended.promise;
+    const [id, , outcome, , , , , resident] = await ended.promise;
     expect([id, outcome, resident]).toEqual([f.id, "completed", true]);
     await f.restart();
     await expect(f.live()).rejects.toThrow("unsupported-session-provider");

@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -53,7 +53,7 @@ function matching<T>(items: T[], events: EventEmitter, predicate: (item: T) => b
 function acpPeer(
   options: ConstructorParameters<typeof AntigravityAcp>[2],
   nativeConfig: Record<string, string>,
-  afterConfigure?: (id: string, config: Record<string, string>) => void,
+  afterConfigure?: (id: string, config: Record<string, string>) => (() => void) | void,
 ) {
   const config = { ...nativeConfig };
   const configOptions = () =>
@@ -99,8 +99,9 @@ function acpPeer(
       if (frame.method === "session/set_config_option") {
         const id = String(frame.params?.configId);
         config[id] = String(frame.params?.value);
-        afterConfigure?.(id, config);
+        const afterReply = afterConfigure?.(id, config);
         send({ id: frame.id, result: { configOptions: configOptions() } });
+        afterReply?.();
       }
     }
   });
@@ -222,7 +223,7 @@ async function fixture(leadFixture = false) {
     return { summary, native, workspace };
   });
   const peers: Peer[] = [];
-  let nativeConfig = { model: "native-model", mode: "request-review" };
+  const nativeConfig: Record<string, string> = { model: "native-model", mode: "request-review" };
   let afterConfigure: Parameters<typeof acpPeer>[2];
   vi.spyOn(AntigravityAcp, "spawn").mockImplementation((_ticket, _args, _cwd, _env, options) => {
     const peer = acpPeer(options, nativeConfig, afterConfigure);
@@ -350,6 +351,9 @@ async function fixture(leadFixture = false) {
     setNativeConfig: (config: Record<string, string>) => {
       Object.assign(nativeConfig, config);
     },
+    omitNativeOption: (id: string) => {
+      delete nativeConfig[id];
+    },
     setConfigureBehavior: (behavior: Parameters<typeof acpPeer>[2]) => {
       afterConfigure = behavior;
     },
@@ -465,22 +469,136 @@ it.each(["current_mode_update", "config_option_update"])(
   },
 );
 
-it("does not save a mode reported during an explicit change with a mismatched reply", async () => {
+it("reloads the last confirmed settings after a partial change fails readback", async () => {
   const f = await fixture();
   f.setNativeConfig({ mode: "plan" });
   f.setConfigureBehavior((id, config) => {
     if (id !== "mode") return;
     config.mode = "turbo";
-    f.peer("test-worker").update({ sessionUpdate: "current_mode_update", currentModeId: "turbo" });
+    const notify = () =>
+      f
+        .peer("test-worker")
+        .update({ sessionUpdate: "current_mode_update", currentModeId: "turbo" });
+    notify();
+    return notify;
   });
   const run = f.makeRuntime("mismatched-explicit-mode");
+  const live = await run.live(f.workerId);
+  const requestId = randomUUID();
+  const request = {
+    sessionId: f.workerId,
+    operation: "settings",
+    requestId,
+    deviceId,
+    experimentalEnabled: true,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    model: "changed-model",
+    permissionMode: "request-review",
+  };
+  const failed = await run.control(request);
+  expect(failed).toMatchObject({
+    accepted: false,
+    controlOutcome: "unknown",
+    reason: "session-unavailable",
+  });
+  const settingsFile = join(f.root, "antigravity-session-settings.json");
+  expect(JSON.parse(await readFile(settingsFile, "utf8"))).toEqual({
+    "test-worker": { model: "native-model", mode: "plan" },
+  });
+  const old = f.peer("test-worker");
   expect(
-    await run.direct(f.workerId, "settings", { permissionMode: "request-review" }),
-  ).toMatchObject({ accepted: false, reason: "session-unavailable" });
+    old.frames
+      .filter(({ method }) => method === "session/set_config_option")
+      .map(({ params }) => [params?.configId, params?.value]),
+  ).toEqual([
+    ["model", "changed-model"],
+    ["mode", "request-review"],
+  ]);
+  expect(old.prompts()).toEqual([]);
+  expect(receipt(f.root, requestId)).toMatchObject({ status: "unknown", ack: failed });
+
+  f.setConfigureBehavior(undefined);
+  f.setNativeConfig({ model: "changed-model", mode: "turbo" });
+  const next = await run.direct(f.workerId, "send", { text: "Use the last confirmed settings" });
+  expect(next).toMatchObject({ accepted: true });
+  expect(f.peers).toHaveLength(2);
+  const reloaded = f.peer("test-worker");
   expect(
-    JSON.parse(await readFile(join(f.root, "antigravity-session-settings.json"), "utf8")),
-  ).toMatchObject({ "test-worker": { mode: "plan" } });
+    reloaded.frames
+      .filter(({ method }) => method === "session/set_config_option" || method === "session/prompt")
+      .map(({ method, params }) => [method, params?.configId, params?.value]),
+  ).toEqual([
+    ["session/set_config_option", "model", "native-model"],
+    ["session/set_config_option", "mode", "plan"],
+    ["session/prompt", undefined, undefined],
+  ]);
+  expect(reloaded.prompts().map(promptText)).toEqual(["Use the last confirmed settings"]);
+  const frameCount = reloaded.frames.length;
+  await expect(run.control(request)).resolves.toEqual(failed);
+  expect(reloaded.frames).toHaveLength(frameCount);
+  expect(receipt(f.root, requestId)).toMatchObject({ status: "unknown", ack: failed });
+  reloaded.finish(reloaded.prompts()[0]!.id);
+});
+
+it.each(["model", "mode"])("rejects a cold send when ACP omits %s", async (missing) => {
+  const f = await fixture();
+  f.omitNativeOption(missing);
+  const run = f.makeRuntime(`missing-${missing}`);
+  const requestId = randomUUID();
+  await expect(
+    run.direct(f.workerId, "send", { text: "Must not be written", requestId }, true),
+  ).rejects.toThrow("session-unavailable");
+  expect(f.peers).toHaveLength(1);
   expect(f.peer("test-worker").prompts()).toEqual([]);
+  expect(receipt(f.root, requestId)).toMatchObject({ found: false });
+});
+
+it.each([
+  ["truncated settings", '{"test-lead":{"model":"saved-lead","mode":"plan"},"test-worker":'],
+  ["a non-object settings file", "[]"],
+])("preserves %s and refuses to attach", async (_label, contents) => {
+  const f = await fixture();
+  const settingsFile = join(f.root, "antigravity-session-settings.json");
+  await writeFile(settingsFile, contents);
+  const run = f.makeRuntime("damaged-settings");
+  const requestId = randomUUID();
+  await expect(
+    run.direct(f.workerId, "send", { text: "Must not use native defaults", requestId }),
+  ).rejects.toThrow("session-unavailable");
+  expect(f.peers).toHaveLength(0);
+  expect(receipt(f.root, requestId)).toMatchObject({ found: false });
+  expect(await readFile(settingsFile, "utf8")).toBe(contents);
+});
+
+it("refuses to attach when the settings path cannot be read as a file", async () => {
+  const f = await fixture();
+  const settingsFile = join(f.root, "antigravity-session-settings.json");
+  await mkdir(settingsFile);
+  const sentinel = join(settingsFile, "preserve");
+  await writeFile(sentinel, "unchanged");
+  const run = f.makeRuntime("unreadable-settings");
+  await expect(
+    run.direct(f.workerId, "send", { text: "Must not use native defaults" }),
+  ).rejects.toThrow("session-unavailable");
+  expect(f.peers).toHaveLength(0);
+  expect(await readFile(sentinel, "utf8")).toBe("unchanged");
+});
+
+it("refuses a warm send if the settings file becomes corrupt", async () => {
+  const f = await fixture();
+  const run = f.makeRuntime("warm-damaged-settings");
+  expect(await run.direct(f.workerId, "settings", { permissionMode: "plan" })).toMatchObject({
+    accepted: true,
+  });
+  const settingsFile = join(f.root, "antigravity-session-settings.json");
+  const damaged = '{"test-worker":{"model":"native-model","mode":';
+  await writeFile(settingsFile, damaged);
+  const result = await run.direct(f.workerId, "send", { text: "Must not be written" });
+  expect(result).toMatchObject({ controlOutcome: "not-dispatched", reason: "session-unavailable" });
+  expect(receipt(f.root, result.requestId)).toMatchObject({ status: "not-dispatched" });
+  expect(f.peer("test-worker").prompts()).toEqual([]);
+  expect(await readFile(settingsFile, "utf8")).toBe(damaged);
 });
 
 it.each(["turbo", "auto", "default"])(

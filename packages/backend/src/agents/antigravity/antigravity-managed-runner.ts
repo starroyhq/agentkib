@@ -272,7 +272,6 @@ export class AntigravityManagedRunner {
           !antigravityOptionChoices(runner.#configOptions, id).some(({ id }) => id === value)
         )
           throw new Error("create-permission-unconfirmed");
-
         let changed: unknown;
         try {
           changed = await runner.#waitForResponse(
@@ -365,8 +364,9 @@ export class AntigravityManagedRunner {
   }
 
   #verifySettings(expected: Record<string, string>): void {
-    if (Object.entries(expected).some(([id, value]) => this.option(id) !== value))
-      throw new AcpUndispatchedError("session-unavailable");
+    if (Object.entries(expected).every(([id, value]) => this.option(id) === value)) return;
+    this.close();
+    throw new AcpUndispatchedError("session-unavailable");
   }
 
   get confirmedSettings(): Readonly<Record<string, string>> {

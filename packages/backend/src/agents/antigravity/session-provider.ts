@@ -184,35 +184,37 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     return this.leadCapable(sessionId);
   }
 
-  #savedSettings(nativeId: string): Record<string, string> {
+  #readSettings(): Record<string, unknown> {
     try {
-      const all = JSON.parse(readFileSync(this.#settingsFile(), "utf8")) as Record<string, unknown>;
-      const saved = all[nativeId];
-      return isObject(saved)
-        ? Object.fromEntries(
-            Object.entries(saved).filter(
-              (entry): entry is [string, string] =>
-                ["model", "thought_level", "mode"].includes(entry[0]) &&
-                typeof entry[1] === "string",
-            ),
-          )
-        : {};
-    } catch {
-      return {};
+      const stored: unknown = JSON.parse(readFileSync(this.#settingsFile(), "utf8"));
+      if (isObject(stored)) return stored;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
     }
+    throw new AcpUndispatchedError("session-unavailable");
+  }
+
+  #savedSettings(nativeId: string, all = this.#readSettings()): Record<string, string> {
+    if (!Object.hasOwn(all, nativeId)) return {};
+    const saved = all[nativeId];
+    if (!isObject(saved)) throw new AcpUndispatchedError("session-unavailable");
+    const settings: Record<string, string> = {};
+    for (const id of ["model", "thought_level", "mode"]) {
+      if (!Object.hasOwn(saved, id)) continue;
+      const value = saved[id];
+      if (typeof value !== "string" || !value)
+        throw new AcpUndispatchedError("session-unavailable");
+      settings[id] = value;
+    }
+    return settings;
   }
 
   #saveSettings(nativeId: string, values: Readonly<Record<string, string>>) {
-    const saved = this.#savedSettings(nativeId);
+    const all = this.#readSettings();
+    const saved = this.#savedSettings(nativeId, all);
     if (Object.entries(values).every(([id, value]) => saved[id] === value)) return;
-    let all: Record<string, unknown> = {};
-    try {
-      const stored: unknown = JSON.parse(readFileSync(this.#settingsFile(), "utf8"));
-      if (isObject(stored)) all = stored;
-    } catch {
-      // A missing or unreadable file starts again.
-    }
-    all[nativeId] = { ...saved, ...values };
+    const stored = all[nativeId];
+    all[nativeId] = { ...(isObject(stored) ? stored : {}), ...values };
     const file = this.#settingsFile();
     const temp = `${file}.${process.pid}.tmp`;
     writeFileSync(temp, `${JSON.stringify(all)}\n`, { mode: 0o600 });
@@ -220,7 +222,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   }
 
   #saveNativeMode(record: AntigravityRunnerRecord | undefined, mode: string) {
-    if (!record) return;
+    if (!record?.runner.connected) return;
     try {
       this.#saveSettings(record.nativeId, { mode });
     } catch {
@@ -470,6 +472,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       ...(request.permissionMode ? { mode: request.permissionMode } : {}),
     };
     try {
+      this.#readSettings();
       runner = await AntigravityManagedRunner.connect(
         executable,
         workspace,
@@ -519,6 +522,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       this.#saveSettings(nativeId, runner.confirmedSettings);
       await runner.send(request.prompt, Number(runner.snapshot().revision), () => {
         verify();
+        this.#savedSettings(nativeId);
         if (request.requireInteractivePermission) requireInteractiveMode(runner!);
         if (!this.acpEnabled) throw new AcpUndispatchedError("session-unavailable");
         dispatchManagedCommand(this.host.dataDir, request.requestId);
@@ -1149,10 +1153,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       finishReport = resolve;
     });
     let dispatched = false;
+    let settingsReadbackFailed = false;
     const beforeDispatch = () => {
       assertActivityAllows(record.runner.snapshot(), request.operation);
       try {
         if (!this.acpEnabled) throw new Error("session-unavailable");
+        if (request.operation === "send" || request.operation === "settings")
+          this.#savedSettings(record.nativeId);
         beforeNativeDispatch?.();
       } catch (error) {
         throw new AcpUndispatchedError(
@@ -1231,10 +1238,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         const { version, verify } = await this.#promptAdmission(record.nativeId);
         if (record.idleCliVersion !== version.cli)
           throw new AcpUndispatchedError("session-open-elsewhere");
-        await record.runner.setOptions(changes, revision, () => {
-          verify();
-          beforeDispatch();
-        });
+        try {
+          await record.runner.setOptions(changes, revision, () => {
+            verify();
+            beforeDispatch();
+          });
+        } catch (error) {
+          settingsReadbackFailed = dispatched && error instanceof AcpUndispatchedError;
+          throw error;
+        }
         this.#saveSettings(record.nativeId, record.runner.confirmedSettings);
         this.#rememberIdleVersion(record);
       } else {
@@ -1267,7 +1279,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         requestId: request.requestId,
         runtimeBootId,
       };
-      if (!outcomeUnknown) finishManagedCommand(this.host.dataDir, request.requestId, result);
+      // A failed readback can follow native writes. Keep that receipt unknown, but the
+      // next operation must reconnect and restore the last verified settings before it writes.
+      if (!outcomeUnknown || settingsReadbackFailed)
+        finishManagedCommand(this.host.dataDir, request.requestId, result);
       return result;
     }
   }

@@ -1,4 +1,4 @@
-import type { ClaudeHostWork } from "./claude-host-state";
+import type { ClaudeHostState, ClaudeHostWork } from "./claude-host-state";
 import type { ClaudeRecord } from "./claude-managed-record";
 import type { ClaudeForegroundProcess } from "./claude-session-owner";
 
@@ -38,4 +38,42 @@ export function hostReportIds(work: readonly ClaudeHostWork[]): Set<string> {
     if (!item.workerReportIds?.length || item.id === item.requestId) ids.add(item.id);
   }
   return ids;
+}
+
+export function hostOwnedReportIds(state: ClaudeHostState | null): ReadonlySet<string> {
+  const ids = hostReportIds(state?.work ?? []);
+  for (const [id, { mergedIds }] of Object.entries(state?.terminalReportImports ?? {}))
+    for (const member of [id, ...mergedIds]) ids.add(member);
+  return ids;
+}
+
+export function terminalReportReplay(
+  state: ClaudeHostState,
+  id: string,
+  deviceId?: string,
+): boolean | undefined {
+  const imports = state.terminalReportImports ?? {};
+  const primary = Object.hasOwn(imports, id) ? imports[id] : undefined;
+  if (primary) {
+    // Replay the enqueue result the bridge gave the orchestrator, even if several
+    // bridge batches were combined into one managed turn.
+    if (deviceId !== undefined && primary.deviceId !== deviceId)
+      throw new Error("request-id-reused-with-different-input");
+    return false;
+  }
+  const merged = Object.values(imports).find(({ mergedIds }) => mergedIds.includes(id));
+  if (merged) {
+    if (deviceId !== undefined && merged.deviceId !== deviceId)
+      throw new Error("request-id-reused-with-different-input");
+    return true;
+  }
+  // Older handovers used the primary bridge report ID as both work and request ID.
+  const legacy = state.work.find(
+    (work) => work.kind === "report" && work.id === id && work.requestId === id,
+  );
+  if (legacy) {
+    if (deviceId !== undefined && legacy.deviceId !== deviceId)
+      throw new Error("request-id-reused-with-different-input");
+    return false;
+  }
 }

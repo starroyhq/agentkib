@@ -8,7 +8,11 @@ import type {
 import type { PendingBridgeCommand as Pending } from "./claude-bridge-input-receipts";
 import type { ClaudeLeadToolsRegistration } from "./claude-bridge-lead-tools";
 import type { ClaudeBridgeWorkerStarts } from "./claude-bridge-worker-starts";
-import type { QueuedReport, StoreReturnedTerminalReports } from "./claude-bridge-reports";
+import type {
+  QueuedReport,
+  ReturnedTerminalReport,
+  StoreReturnedTerminalReports,
+} from "./claude-bridge-reports";
 import type { ClaudeBridgeTarget } from "./claude-bridge-files";
 import type { VerifyClaudeTerminalLead } from "./claude-terminal-lead";
 
@@ -69,6 +73,10 @@ export interface BridgeLead {
     save: StoreReturnedTerminalReports,
     toolsOnly: boolean,
   ): boolean;
+  restoreManagedReports?(
+    target: ClaudeBridgeTarget,
+    reports: readonly ReturnedTerminalReport[],
+  ): boolean;
   canAttachBound?(target: ClaudeBridgeTarget): boolean;
   endpointAttached?(sessionId: string): void;
 }
@@ -94,11 +102,11 @@ export function assertBridgeSnapshot(
 export function observeToolsOnlyEvent(
   connection: Connection,
   event: ClaudeBridgeEvent,
-  spoke: () => void,
+  observeTurn: (origin: string | undefined) => void,
 ): void {
   if (event.type === "snapshot") connection.snapshot = event.snapshot;
   connection.gap = event.type !== "snapshot";
-  if (event.type === "turn-start" && event.origin === "terminal") spoke();
+  if (event.type === "turn-start") observeTurn(event.origin);
 }
 
 export async function verifyToolsOnlyLease(
@@ -140,3 +148,13 @@ export type ClaudeTerminalExitSource = {
   revision: number;
   turnId: string | null;
 };
+
+/** Keep automatic turns subject to delegation accounting while leaving terminal control local. */
+export function observeLeadSelfTurn(connection: Connection, id: string, lead?: BridgeLead) {
+  if (!connection.leadTools) return null;
+  try {
+    return lead?.selfTurn?.(id) ?? null;
+  } catch {
+    return null;
+  }
+}

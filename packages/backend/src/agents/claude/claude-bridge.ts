@@ -1,6 +1,7 @@
 import {
   assertBridgeSnapshot,
   observeToolsOnlyEvent,
+  observeLeadSelfTurn,
   verifyToolsOnlyLease,
   type BridgeLead,
   type Connection,
@@ -123,9 +124,12 @@ import { sanitizeSessionText } from "../../session-handoff";
 import { terminalSubagentActivities } from "../../session-activities";
 import type { ClaudeTranscriptObservation } from "./claude-context-usage";
 import {
-  contextWindowEntrySchema,
   contextWindowRegistrySchema,
-  transcriptWindowAnchor,
+  saveTerminalExitModels,
+  saveContextWindows,
+  observedContextWindow,
+  windowFromSnapshot,
+  retainedContextWindow,
   withContextWindow,
   type ContextWindowEntry,
 } from "./claude-bridge-context-window";
@@ -136,7 +140,7 @@ import type { WorkerObserver } from "../../orchestration-service";
 import {
   canOfferTerminalReport,
   ClaudeBridgeReportStore,
-  NATIVE_REPORT_RETRY_MS,
+  reconcileTerminalReports,
   recordTerminalReportMessages,
   type QueuedReport,
 } from "./claude-bridge-reports";
@@ -600,13 +604,7 @@ export class ClaudeBridge {
     });
   }
   #saveTerminalExitModels(): void {
-    const current = new Set([...this.#bindings.values()].map(({ bindingId }) => bindingId));
-    for (const bindingId of this.#terminalExitModels.keys())
-      if (!current.has(bindingId)) this.#terminalExitModels.delete(bindingId);
-    privateJson(path.join(this.root, "terminal-exit-models-v1.json"), {
-      version: 1,
-      models: [...this.#terminalExitModels],
-    });
+    saveTerminalExitModels(this.root, this.#bindings.values(), this.#terminalExitModels);
   }
 
   #reportQueue(sessionId: string): QueuedReport[] {
@@ -620,50 +618,72 @@ export class ClaudeBridge {
     return this.options.lead?.ownedReportIds?.(sessionId) ?? new Set();
   }
 
+  #restoreUnofferedReports(row: Binding): void {
+    try {
+      this.#reportStore.restoreUnoffered(
+        row.bindingId,
+        (reports) => this.options.lead?.restoreManagedReports?.(row.target, reports) === true,
+        () => this.#ownedReports(row.target.sessionId),
+      );
+    } catch {
+      // The bridge copy stays available when the hosted transaction cannot commit.
+    }
+  }
+
+  reconcileManagedReports(
+    id: string,
+    verifyNoOwner: () => Promise<void>,
+  ): Promise<void> | undefined {
+    const row = this.#bindings.get(id);
+    if (!row || !this.#releaseLock || this.#closed || this.holdsLeadEndpoint(id)) return;
+    if (this.#connections.has(id)) this.#disconnect(id);
+    this.#restoreUnofferedReports(row);
+    const lease = this.#lastConnectionLease.get(row);
+    return reconcileTerminalReports(this.#reportStore, row, {
+      owned: () => this.#ownedReports(id),
+      transcript: () => this.#managedReportTranscript(row),
+      verifyNoOwner,
+      isCurrent: () =>
+        !!this.#releaseLock &&
+        !this.#closed &&
+        this.#bindings.get(id) === row &&
+        this.#lastConnectionLease.get(row) === lease,
+      restore: (reports) =>
+        this.options.lead?.restoreManagedReports?.(row.target, reports) === true,
+      retire: (queue, reports, messages) => this.#retireReports(row, queue, reports, messages),
+    });
+  }
+
+  #managedReportTranscript(row: Binding): string | undefined {
+    try {
+      return this.options.validate(row.target, true, row.bindingId, true) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   #retireReports(
     row: Binding,
-    retire: (report: QueuedReport) => boolean,
-    nativeMessages?: ReadonlyMap<string, string>,
+    queued: QueuedReport[],
+    acknowledged: QueuedReport[],
+    nativeMessages: ReadonlyMap<string, string>,
   ): void {
-    const sessionId = row.target.sessionId;
-    const queued = this.#reportQueue(sessionId);
-    const acknowledged = queued.filter(retire);
     if (!acknowledged.length) return;
-    const historyChanged = recordTerminalReportMessages(
+    const id = row.target.sessionId;
+    const changed = recordTerminalReportMessages(
       this.options.dataDir,
-      sessionId,
+      id,
       acknowledged,
       nativeMessages,
     );
     this.#reportStore.acknowledge(row.bindingId, acknowledged);
-    const removed = new Set(acknowledged.map(({ id }) => id));
-    this.#reportStore.saveQueue(
-      row.bindingId,
-      queued.filter(({ id }) => !removed.has(id)),
-    );
-    if (historyChanged)
-      this.options.publish(
-        sessionId,
-        "invalidate",
-        { domains: ["history"] },
-        this.live(sessionId, true),
-      );
+    this.#reportStore.remove(row.bindingId, queued, acknowledged);
+    if (changed)
+      this.options.publish(id, "invalidate", { domains: ["history"] }, this.live(id, true));
   }
 
   #saveContextWindows(): void {
-    const active = new Set(
-      [...this.#bindings.values()].filter((row) => !row.revoked).map((row) => row.bindingId),
-    );
-    for (const id of this.#contextWindows.keys())
-      if (!active.has(id)) this.#contextWindows.delete(id);
-    try {
-      privateJson(path.join(this.root, "context-usage-v1.json"), {
-        version: 1,
-        observations: [...this.#contextWindows.values()],
-      });
-    } catch {
-      // Observable window metadata never changes the terminal lease or event acknowledgement.
-    }
+    saveContextWindows(this.root, this.#bindings.values(), this.#contextWindows);
   }
 
   #readLegacyBindings(): void {
@@ -871,9 +891,11 @@ export class ClaudeBridge {
         if (item.target.sessionId === input.sessionId) this.#challenges.delete(ticket);
       const row = this.#bindings.get(input.sessionId);
       if (row) {
+        const hosted = !this.#sourceReadable(row);
         row.revoked = true;
         this.#save();
-        this.#reportStore.forget(row.bindingId);
+        if (hosted) this.#restoreUnofferedReports(row);
+        else this.#reportStore.forget(row.bindingId);
         if (this.#contextWindows.delete(row.bindingId)) this.#saveContextWindows();
         rmSync(this.#credentialPath(row.bindingId), { force: true });
         // Respect the disconnect: automatic pairing must not reconnect this session.
@@ -1030,45 +1052,16 @@ export class ClaudeBridge {
     }
   }
 
-  #windowFromSnapshot(
-    row: Binding,
-    observation: ClaudeTranscriptObservation | undefined,
-    snapshot: ClaudeBridgeSnapshot | null,
-  ): ContextWindowEntry | undefined {
-    const report = snapshot?.usage;
-    if (!report?.window || !snapshot?.capabilities.read || snapshot.compacting) return undefined;
-    const anchor = transcriptWindowAnchor(observation);
-    if (!anchor || report.observedAt < Date.parse(anchor.updatedAt)) return undefined;
-    // A model-less report can establish the window only for this exact compaction boundary.
-    const entry = contextWindowEntrySchema.safeParse({
-      bindingId: row.bindingId,
-      anchor,
-      window: report.window,
-      reportedModel: snapshot.model ?? null,
-    });
-    return entry.success ? entry.data : undefined;
-  }
-
   #rememberContextWindow(row: Binding, snapshot: ClaudeBridgeSnapshot): void {
-    // The plugin sends a cleared snapshot before releasing its lease on exit.
-    // Binding revocation is handled separately from that terminal lifecycle event.
     if (snapshot.status === "disconnected" && !snapshot.capabilities.read) return;
     const previous = this.#contextWindows.get(row.bindingId);
-    const started = this.#compactStartedAt.get(row);
-    const invalid =
-      snapshot.compacting ||
-      !snapshot.capabilities.read ||
-      (previous &&
-        ((snapshot.model && snapshot.model !== previous.anchor.model) ||
-          (snapshot.usage?.window && snapshot.usage.window !== previous.window) ||
-          (started !== undefined && Date.parse(previous.anchor.updatedAt) < started)));
-    // An unchanged live window needs no new transcript read on each streamed
-    // snapshot. The first report and the next idle snapshot capture the anchor.
-    const observed =
-      snapshot.usage?.window && (!previous || invalid || !snapshot.currentTurnId)
-        ? this.#windowFromSnapshot(row, this.#readTranscriptObservation(row, snapshot), snapshot)
-        : undefined;
-    const next = observed ?? (invalid ? undefined : previous);
+    const next = observedContextWindow(
+      row.bindingId,
+      previous,
+      this.#compactStartedAt.get(row),
+      snapshot,
+      () => this.#readTranscriptObservation(row, snapshot),
+    );
     if (stable(next) === stable(previous)) return;
     if (next) this.#contextWindows.set(row.bindingId, next);
     else this.#contextWindows.delete(row.bindingId);
@@ -1080,17 +1073,12 @@ export class ClaudeBridge {
     observation: ClaudeTranscriptObservation | undefined,
     snapshot: ClaudeBridgeSnapshot | null,
   ): ContextWindowEntry | undefined {
-    if (snapshot?.compacting || snapshot?.capabilities.read === false) return undefined;
-    const previous = this.#contextWindows.get(row.bindingId);
-    if (!previous || (snapshot?.model && snapshot.model !== previous.anchor.model))
-      return undefined;
-    const anchor = transcriptWindowAnchor(observation);
-    const started = this.#compactStartedAt.get(row);
-    return anchor &&
-      (started === undefined || Date.parse(anchor.updatedAt) >= started) &&
-      stable(anchor) === stable(previous.anchor)
-      ? previous
-      : undefined;
+    return retainedContextWindow(
+      this.#contextWindows.get(row.bindingId),
+      this.#compactStartedAt.get(row),
+      observation,
+      snapshot,
+    );
   }
 
   /** The managed read may reuse a window while the original executor is offline. */
@@ -1133,7 +1121,7 @@ export class ClaudeBridge {
     const observation = this.#readTranscriptObservation(row, snapshot);
     if (!observation || observation.usage.contextWindow !== undefined) return observation;
     const window =
-      this.#windowFromSnapshot(row, observation, snapshot) ??
+      windowFromSnapshot(row.bindingId, observation, snapshot) ??
       this.#retainedWindow(row, observation, snapshot);
     return window
       ? { ...observation, usage: withContextWindow(observation.usage, window) }
@@ -2202,7 +2190,10 @@ export class ClaudeBridge {
       chmodSync(socket, 0o600);
       this.#startupFailed = false;
       // A Runtime restart keeps the native executor and credential identity, but not its lease.
-      for (const row of this.#bindings.values()) if (!row.revoked) this.#writeCredential(row);
+      for (const row of this.#bindings.values()) {
+        if (!row.revoked) this.#writeCredential(row);
+        this.#restoreUnofferedReports(row);
+      }
       this.#writeDiscovery();
     })()
       .catch((error) => {
@@ -2516,7 +2507,7 @@ export class ClaudeBridge {
                 throw new Error("stale-bridge-lease");
             },
             (_returned, leadOnly) => {
-              this.#disconnect(row.target.sessionId);
+              this.#disconnect(row.target.sessionId, true);
               row.cliVersion = hello.cliVersion;
               this.#save();
               this.#writeCredential(row);
@@ -2583,7 +2574,8 @@ export class ClaudeBridge {
         if (
           connection.leadOnly &&
           input.events.some(
-            ({ event }) => event.type === "turn-start" && event.origin === "terminal",
+            ({ event }) =>
+              event.type === "turn-start" && (!event.origin || event.origin === "terminal"),
           )
         )
           await this.#verifyLeadOnly(row, connection);
@@ -2626,10 +2618,15 @@ export class ClaudeBridge {
           const nativeMessages = new Map(
             input.reportAckMessages?.map(({ reportId, messageId }) => [reportId, messageId]),
           );
+          const queued = this.#reportQueue(sessionId);
           this.#retireReports(
             row,
-            (report) =>
-              !!report.offered && (report.nativeReceipt ? nativeTaken : legacyTaken).has(report.id),
+            queued,
+            queued.filter(
+              (report) =>
+                !!report.offered &&
+                (report.nativeReceipt ? nativeTaken : legacyTaken).has(report.id),
+            ),
             nativeMessages,
           );
           for (const id of nativeTaken) nativeOffers?.delete(id);
@@ -2656,6 +2653,8 @@ export class ClaudeBridge {
             return "user-paused";
           }
         };
+        const reportsPaused = (reason: string | null) =>
+          reason === "user-paused" || (!!connection.leadOnly && reason !== null);
         // What a terminal Project Agent needs: its tools, and the reports for it to queue.
         const lead = (stopping = false) => {
           if (!connection.leadTools || !this.options.lead) return {};
@@ -2668,30 +2667,15 @@ export class ClaudeBridge {
             readUnknownManagedCommands(this.options.dataDir, sessionId).some(
               ({ evidence }) => evidence?.operation === "handover-terminal",
             );
-          const now = Date.now();
-          const offered =
-            stopping || connection.leadReportsPaused || paused === "user-paused" || handover
+          const reports =
+            stopping || connection.leadReportsPaused || reportsPaused(paused) || handover
               ? []
-              : reportCandidates()
-                  .filter(({ id }) => (nativeOffers?.get(id) ?? 0) <= now)
-                  .slice(0, 4);
-          if (offered.some((report) => !report.offered)) {
-            const offeredIds = new Set(offered.map(({ id }) => id));
-            this.#reportStore.saveQueue(
-              row.bindingId,
-              this.#reportQueue(sessionId).map((report) =>
-                offeredIds.has(report.id)
-                  ? {
-                      ...report,
-                      offered: true as const,
-                      ...(nativeReceipts ? { nativeReceipt: true as const } : {}),
-                    }
-                  : report,
-              ),
-            );
-          }
-          for (const { id } of offered) nativeOffers?.set(id, now + NATIVE_REPORT_RETRY_MS);
-          const reports = offered.map(({ id, text }) => ({ id, text }));
+              : this.#reportStore.offer(
+                  row.bindingId,
+                  this.#reportQueue(sessionId),
+                  reportCandidates(),
+                  nativeOffers,
+                );
           return { lead: { tools, reports, paused, toolsRegistrationId } };
         };
         connection.pollActive = true;
@@ -2714,7 +2698,7 @@ export class ClaudeBridge {
           }
           const now = Date.now();
           const nextReportAt =
-            connection.leadReportsPaused || !connection.leadTools || pauseReason() === "user-paused"
+            connection.leadReportsPaused || !connection.leadTools || reportsPaused(pauseReason())
               ? Infinity
               : nextReportOfferAt(reportCandidates(), nativeOffers, now);
           const waitMs = firstLeadPoll
@@ -2946,7 +2930,10 @@ export class ClaudeBridge {
     if (event.type === "invalidated") return this.#disconnect(id);
     if (event.type === "snapshot") assertBridgeSnapshot(row.target, connection, event.snapshot);
     if (connection.leadOnly)
-      return observeToolsOnlyEvent(connection, event, () => this.#leadSpoke(connection, id));
+      return observeToolsOnlyEvent(connection, event, (origin) => {
+        if (origin === "terminal") this.#leadSpoke(connection, id);
+        else if (origin === undefined) observeLeadSelfTurn(connection, id, this.options.lead);
+      });
     if (event.type === "gap") {
       connection.workerStarts.forgetObservation();
       connection.gap = true;
@@ -3012,13 +2999,10 @@ export class ClaudeBridge {
           } catch {
             // Reporting must not affect the terminal's message.
           }
-        } else if (event.origin === undefined && connection.leadTools)
-          try {
-            const refused = this.options.lead?.selfTurn?.(id);
-            if (refused) stop = { turnId: event.turnId, deviceId: refused.stopAs };
-          } catch {
-            /* A lead's bookkeeping never disturbs the terminal. */
-          }
+        } else if (event.origin === undefined) {
+          const refused = observeLeadSelfTurn(connection, id, this.options.lead);
+          if (refused) stop = { turnId: event.turnId, deviceId: refused.stopAs };
+        }
       } else if (event.type === "text") {
         if (snapshot.currentTurnId !== event.turnId) throw new Error("bridge-turn-mismatch");
         if (Buffer.byteLength(snapshot.streamText + event.text) > 128 * 1024) {
@@ -3274,7 +3258,7 @@ export class ClaudeBridge {
       );
     }
   }
-  #disconnect(id: string): void {
+  #disconnect(id: string, replacingLease = false): void {
     const connection = this.#connections.get(id);
     if (!connection) return;
     const overlays = [...connection.publishedTools.keys()];
@@ -3296,6 +3280,10 @@ export class ClaudeBridge {
       pending.resolve(result);
     }
     if (!connection.leadOnly) this.#publish(id);
+    else {
+      const row = this.#bindings.get(id);
+      if (row && !replacingLease) this.#restoreUnofferedReports(row);
+    }
     if (overlays.length) this.#dropToolOverlays(id, overlays);
   }
   async close(): Promise<void> {

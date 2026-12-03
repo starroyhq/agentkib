@@ -112,6 +112,7 @@ import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-in
 import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
+import { claudeProjectAgentBridge } from "./agents/claude/claude-project-agent-bridge";
 import { workerObserver } from "./orchestration-worker-observer";
 import {
   assertAssignmentWorkspace,
@@ -971,6 +972,8 @@ export class TypeScriptBackend {
                 this.#claudeBridge?.blocksManagedResume(sessionId, ignoreManagedReceipts) ?? false
               );
             },
+            reconcileTerminalReports: (...args) =>
+              this.#claudeBridge?.reconcileManagedReports(...args),
             terminalHandover: claudeTerminalHandoverCallbacks(
               () => this.#claudeBridge,
               (sessionId) => this.#orchestration?.status(sessionId)?.deviceId,
@@ -1146,47 +1149,7 @@ export class TypeScriptBackend {
               pluginDirectory: claudePluginDirectory,
             }),
           }),
-          // A connected terminal session may be a Project Agent (docs/agents/project-agent.md).
-          lead: {
-            canAttachBound: ({ sessionId, workspaceId }) =>
-              this.#orchestration?.canAttachTerminalLead(sessionId, workspaceId) === true,
-            endpointAttached: (id) => this.#orchestration?.terminalLeadAttached(id),
-            tools: (sessionId) => this.#orchestration?.leadToolSpecs(sessionId) ?? null,
-            call: async (sessionId, name, input, hostResources = false) => {
-              if (!this.#orchestration)
-                return workerToolTransportFailure(
-                  name,
-                  input,
-                  performance.now(),
-                  "not-dispatched",
-                  REMOTE_ERROR_CODES.orchestrationUnavailable,
-                );
-              return this.#orchestration.call(sessionId, name, input, { hostResources });
-            },
-            userSpoke: (sessionId) => {
-              if (this.#orchestration?.status(sessionId)) this.#orchestration.userSpoke(sessionId);
-            },
-            // Its own turns count toward the limit and can stop as the device that set the lead up.
-            selfTurn: (sessionId) => {
-              const lead = this.#orchestration?.status(sessionId);
-              if (!lead) return null;
-              return this.#orchestration!.leadSelfTurn(sessionId)
-                ? null
-                : { stopAs: lead.deviceId };
-            },
-            paused: (sessionId) => this.#orchestration?.leadPauseReason(sessionId) ?? null,
-            ownedReportIds: (sessionId) => claudeOwner.ownedTerminalReportIds(sessionId),
-            drainReturnedReports: (sessionId, save, toolsOnly) =>
-              claudeOwner.drainReturnedReports(sessionId, save, toolsOnly),
-            reportPauseChanged: (sessionId, paused) => {
-              const orchestration = this.#orchestration;
-              const lead = orchestration?.status(sessionId);
-              if (!orchestration || !lead) return;
-              if (paused && !lead.paused) orchestration.pause(sessionId, "usage-limit");
-              else if (!paused && lead.reason === "usage-limit")
-                return orchestration.limitEnded(sessionId);
-            },
-          },
+          lead: claudeProjectAgentBridge(claudeOwner, () => this.#orchestration),
           target: (id, nativeId, activeWorkspace, acquiring) =>
             claudeOwner.nativeBridgeTarget(id, nativeId, activeWorkspace, acquiring),
           acquireTerminal: (target, claim, accept) =>

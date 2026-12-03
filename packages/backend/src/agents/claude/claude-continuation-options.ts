@@ -25,6 +25,7 @@ export type ClaudeContinuationOptions = {
   selfTurn?: (sessionId: string) => boolean;
   isSessionObserved?: (sessionId: string) => boolean;
   isSessionBridged?: (sessionId: string, ignoreManagedReceipts?: boolean) => boolean;
+  reconcileTerminalReports?: ClaudeBridge["reconcileManagedReports"];
   terminalHandover?: ClaudeTerminalHandoverCallbacks;
   retainedTerminalUsage?: (
     sessionId: string,

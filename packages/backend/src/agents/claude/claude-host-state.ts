@@ -76,40 +76,13 @@ import {
   beginNativeHandoverModel,
   type NativeHandoverModelState,
 } from "./claude-handover-model-state";
-import type { StoreReturnedTerminalReports } from "./claude-bridge-reports";
-import { claudeReportsForTerminal, hostReportIds } from "./claude-terminal-handback";
+import type { ReturnedTerminalReport, StoreReturnedTerminalReports } from "./claude-bridge-reports";
+import {
+  claudeReportsForTerminal,
+  hostOwnedReportIds,
+  hostReportIds,
+} from "./claude-terminal-handback";
 import { z } from "zod";
-
-function terminalReportReplay(
-  state: ClaudeHostState,
-  id: string,
-  deviceId?: string,
-): boolean | undefined {
-  const imports = state.terminalReportImports ?? {};
-  const primary = Object.hasOwn(imports, id) ? imports[id] : undefined;
-  if (primary) {
-    // Replay the enqueue result the bridge gave the orchestrator, even if several
-    // bridge batches were combined into one managed turn.
-    if (deviceId !== undefined && primary.deviceId !== deviceId)
-      throw new Error("request-id-reused-with-different-input");
-    return false;
-  }
-  const merged = Object.values(imports).find(({ mergedIds }) => mergedIds.includes(id));
-  if (merged) {
-    if (deviceId !== undefined && merged.deviceId !== deviceId)
-      throw new Error("request-id-reused-with-different-input");
-    return true;
-  }
-  // Older handovers used the primary bridge report ID as both work and request ID.
-  const legacy = state.work.find(
-    (work) => work.kind === "report" && work.id === id && work.requestId === id,
-  );
-  if (legacy) {
-    if (deviceId !== undefined && legacy.deviceId !== deviceId)
-      throw new Error("request-id-reused-with-different-input");
-    return false;
-  }
-}
 
 /** Evidence owned by the managed route, read without creating or settling a receipt. */
 export function readManagedClaudeReportReplay(
@@ -387,6 +360,40 @@ function enqueueLeadReport(
     text,
   );
   return false;
+}
+
+function importTerminalReportBatches(
+  state: ClaudeHostState,
+  database: DatabaseSync,
+  sessionId: string,
+  reportDeviceId: string,
+  reports: readonly ReturnedTerminalReport[],
+): void {
+  const imports = (state.terminalReportImports ??= Object.create(null));
+  const owned = hostReportIds(state.work);
+  for (const { id, text, mergedIds = [] } of reports) {
+    const reportIds = [id, ...mergedIds];
+    if (reportIds.every((reportId) => owned.has(reportId))) continue;
+    const batchIds = new Set(reportIds);
+    // An older host may have extended the terminal copy after a crash. Its batch
+    // already contains any pending managed report fully covered by these IDs.
+    state.work = state.work.filter(
+      (work) =>
+        work.kind !== "report" ||
+        work.status !== "pending" ||
+        !work.workerReportIds?.length ||
+        work.workerReportIds.some((id) => !batchIds.has(id)),
+    );
+    const workId = state.work.some((work) => work.id === id) ? randomUUID() : id;
+    enqueueLeadReport(state, database, sessionId, reportDeviceId, text, reportIds, workId);
+    for (const reportId of reportIds) owned.add(reportId);
+    imports[id] = {
+      deviceId: reportDeviceId,
+      length: text.length,
+      fingerprint: controlReceiptFingerprint(text),
+      mergedIds: [...mergedIds],
+    };
+  }
 }
 
 const stable = (value: unknown): string => {
@@ -900,38 +907,31 @@ export class ClaudeHostStateStore {
           usage: null,
         });
       }
-      if (reportDeviceId && reports.length) {
-        const imports = (state.terminalReportImports ??= Object.create(null));
-        const owned = hostReportIds(state.work);
-        for (const { id, text, mergedIds = [] } of reports) {
-          const reportIds = [id, ...mergedIds];
-          if (reportIds.every((reportId) => owned.has(reportId))) continue;
-          const batchIds = new Set(reportIds);
-          // An older host may have extended the terminal copy after a crash. Its batch
-          // already contains any pending managed report fully covered by these IDs.
-          state.work = state.work.filter(
-            (work) =>
-              work.kind !== "report" ||
-              work.status !== "pending" ||
-              !work.workerReportIds?.length ||
-              work.workerReportIds.some((id) => !batchIds.has(id)),
-          );
-          const workId = state.work.some((work) => work.id === id) ? randomUUID() : id;
-          enqueueLeadReport(state, database, sessionId, reportDeviceId, text, reportIds, workId);
-          for (const reportId of reportIds) owned.add(reportId);
-          imports[id] = {
-            deviceId: reportDeviceId,
-            length: text.length,
-            fingerprint: controlReceiptFingerprint(text),
-            mergedIds: [...mergedIds],
-          };
-        }
-      }
+      if (reportDeviceId && reports.length)
+        importTerminalReportBatches(state, database, sessionId, reportDeviceId, reports);
     });
   }
 
+  restoreTerminalReports(
+    sessionId: string,
+    deviceId: string,
+    reports: readonly ReturnedTerminalReport[],
+  ): true {
+    if (!validClaudeDeviceId(deviceId)) throw new Error("claude-terminal-report-owner-unavailable");
+    this.#transaction(sessionId, (state, database) => {
+      const pending = reports.filter(({ id, mergedIds = [] }) =>
+        [id, ...mergedIds].some((reportId) => terminalReportReplay(state, reportId) === undefined),
+      );
+      if (pending.length) {
+        importTerminalReportBatches(state, database, sessionId, deviceId, pending);
+        state.revision++;
+      }
+    });
+    return true;
+  }
+
   ownedTerminalReportIds(sessionId: string): ReadonlySet<string> {
-    return hostReportIds(this.peek(sessionId)?.work ?? []);
+    return hostOwnedReportIds(this.peek(sessionId));
   }
 
   drainReturnedTerminalReports(sessionId: string, save: StoreReturnedTerminalReports): boolean {

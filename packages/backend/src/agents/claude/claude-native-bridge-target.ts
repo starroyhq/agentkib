@@ -11,8 +11,7 @@ export function verifyClaudeNativeBridgeTarget(
   target: ClaudeBridgeTarget,
   forControl: boolean,
   record: ClaudeRecord | null,
-  store: BackendStore,
-  sessions: SessionReaders,
+  { store, sessions }: { store: BackendStore; sessions: SessionReaders },
   validate: (record: ClaudeRecord) => void,
 ): string | undefined {
   if (record) {
@@ -84,4 +83,19 @@ export function verifyClaudeBridgeAliases(
       binding && alias === id ? { ...binding, nativeId } : undefined,
     );
   }
+}
+
+export function verifiedClaudeHandoverTranscript(
+  sessions: SessionReaders,
+  target: ClaudeBridgeTarget,
+) {
+  const historyWorkspace = sessions.claudeControlWorkspace(
+    target.nativeId,
+    target.registeredWorkspace,
+  );
+  // A migrated worktree sometimes still has its history under the opening cwd.
+  // Resume there would silently change the session's working directory.
+  if (historyWorkspace !== target.workspace)
+    throw new Error("claude-terminal-handover-workspace-unavailable");
+  return sessions.verifiedClaudeControlTarget(target.nativeId, target.workspace);
 }

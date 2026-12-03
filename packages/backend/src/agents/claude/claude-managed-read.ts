@@ -1,4 +1,5 @@
 import {
+  verifiedClaudeHandoverTranscript,
   verifyClaudeBridgeAliases,
   verifyClaudeNativeBridgeTarget,
 } from "./claude-native-bridge-target";
@@ -194,7 +195,7 @@ import {
 } from "./claude-session-owner";
 import { assertNewClaudeForeground } from "./claude-terminal-handback";
 import type { ClaudeTerminalResumeClaim } from "./claude-bridge-refusal";
-import type { StoreReturnedTerminalReports } from "./claude-bridge-reports";
+import type { ReturnedTerminalReport, StoreReturnedTerminalReports } from "./claude-bridge-reports";
 import { validHistoryControl } from "../../history-control-schema";
 import { Commands } from "../../commands";
 import {
@@ -352,7 +353,11 @@ import {
   reconcileClaudeManagedInputReceipt,
 } from "./claude-managed-input-receipts";
 import { LeadReportNotDispatched } from "../../message-lead-reports";
-import type { ClaudeTerminalExitSource, ClaudeTerminalHandoverSource } from "./claude-bridge";
+import type {
+  ClaudeBridgeTarget,
+  ClaudeTerminalExitSource,
+  ClaudeTerminalHandoverSource,
+} from "./claude-bridge";
 
 export { ClaudeHostControlPreflightError } from "./claude-host-control-input";
 export { supportsClaudeVersion } from "./claude-version";
@@ -1184,6 +1189,10 @@ export class ClaudeManagedReadOwner {
         }
         try {
           await this.#ensureNoExternalOwner(record.nativeId);
+          if (record.terminalHandover && !record.released)
+            await this.continuation.reconcileTerminalReports?.(id, () =>
+              this.#ensureNoExternalOwner(record.nativeId),
+            );
           sendProof = this.#refreshIdleHistory(
             record,
             !terminalAdoption,
@@ -3123,15 +3132,7 @@ export class ClaudeManagedReadOwner {
 
   #terminalHandoverTranscript({ target, bindingId }: ClaudeTerminalHandoverSource) {
     this.validateNativeBridgeTarget(target, false, bindingId);
-    const historyWorkspace = this.sessions.claudeControlWorkspace(
-      target.nativeId,
-      target.registeredWorkspace,
-    );
-    // A migrated worktree sometimes still has its history under the opening cwd.
-    // Resume there would silently change the session's working directory.
-    if (historyWorkspace !== target.workspace)
-      throw new Error("claude-terminal-handover-workspace-unavailable");
-    return this.sessions.verifiedClaudeControlTarget(target.nativeId, target.workspace);
+    return verifiedClaudeHandoverTranscript(this.sessions, target);
   }
 
   async terminalHandoverModel(source: ClaudeTerminalHandoverSource) {
@@ -3476,7 +3477,6 @@ export class ClaudeManagedReadOwner {
     };
   }
 
-  /** Establish the verified execution identity as part of this message's preparation. */
   async #sessionForSend(
     id: string,
     expectedRevision: number,
@@ -5838,13 +5838,7 @@ export class ClaudeManagedReadOwner {
   }
 
   validateNativeBridgeTarget(
-    target: {
-      sessionId: string;
-      nativeId: string;
-      workspaceId: string;
-      workspace: string;
-      registeredWorkspace: string;
-    },
+    target: ClaudeBridgeTarget,
     forControl: boolean,
     bindingId?: string,
     acquiring = false,
@@ -5858,13 +5852,8 @@ export class ClaudeManagedReadOwner {
         target.workspace,
         bindingId ? { bindingId, workspaceId: target.workspaceId } : undefined,
       );
-    return verifyClaudeNativeBridgeTarget(
-      target,
-      forControl,
-      record,
-      this.store,
-      this.sessions,
-      (row) => this.#validate(row),
+    return verifyClaudeNativeBridgeTarget(target, forControl, record, this, (row) =>
+      this.#validate(row),
     );
   }
 
@@ -5950,6 +5939,17 @@ export class ClaudeManagedReadOwner {
       }
       install();
     });
+  }
+
+  restoreTerminalReports(
+    target: ClaudeBridgeTarget,
+    deviceId: string,
+    reports: readonly ReturnedTerminalReport[],
+  ) {
+    const record = this.#load(target.sessionId);
+    if (!record?.terminalHandover || record.released) return false;
+    this.validateNativeBridgeTarget(target, false, undefined, true);
+    return this.#hostState.restoreTerminalReports(record.id, deviceId, reports);
   }
 
   ownedTerminalReportIds(id: string): ReadonlySet<string> {

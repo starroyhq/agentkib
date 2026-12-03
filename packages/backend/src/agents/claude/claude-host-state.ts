@@ -235,6 +235,8 @@ export type ClaudeHostWork = {
   originDeviceId: string;
   originRequestId?: string;
   withdrawnBy?: "worker-removed";
+  // Legacy queue readers accept this optional field on version 1 records.
+  editedByDeviceId?: string;
   outcomeUnconfirmed?: true;
   /**
    * `report`: what a lead's lanes did, delivered to the lead (`orchestration-service.ts`).

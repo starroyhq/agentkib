@@ -5309,6 +5309,41 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(await store.pendingRequests(sessionId)).toHaveLength(0);
     });
 
+    it("keeps the original Claude queue owner when a paired device edits the input", async () => {
+      const sessionId = await create();
+      const initial = await live(sessionId);
+      expect(
+        await service.localRequest("/managed/action", {
+          operation: "queue-add",
+          agent: "claude-code",
+          sessionId,
+          bootId,
+          expectedRevision: initial.revision,
+          requestId: randomUUID(),
+          text: "before edit",
+        }),
+      ).toMatchObject({ status: 200 });
+      const store = new ClaudeHostStateStore(data, initial.runtimeBootId);
+      const original = store.peek(sessionId)!.work[0]!;
+      const editId = randomUUID();
+      expect(
+        await action(sessionId, "queue-update", {
+          requestId: editId,
+          queuedSubmissionId: original.id,
+          text: "after edit",
+        }),
+      ).toMatchObject({ status: 200 });
+      expect(store.peek(sessionId)!.work[0]).toMatchObject({
+        id: original.id,
+        requestId: original.requestId,
+        deviceId: original.deviceId,
+        originDeviceId: original.originDeviceId,
+        originRequestId: editId,
+        editedByDeviceId: deviceId,
+        input: "after edit",
+      });
+    });
+
     it("rejects adding attachments while editing a text queue entry without pinning them", async () => {
       const sessionId = await create();
       await action(sessionId, "queue-add", { text: "original text" });

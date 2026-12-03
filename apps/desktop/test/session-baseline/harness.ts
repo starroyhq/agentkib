@@ -260,6 +260,7 @@ export async function startHost({
         return { status, body: response };
       },
       desktop: (path: string, body?: Record<string, unknown>) => service.localRequest(path, body),
+      localClaude: (input: unknown) => service.localClaude(input),
       bootId,
       deviceId: device.id,
       calls,

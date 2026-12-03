@@ -1,13 +1,15 @@
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
 import { disabledSessionProviderReader } from "./disabled-session-providers";
 import {
+  antigravityPermissionRequiresFullAccess,
+  isAntigravityPermissionMode,
   CONVERSATION_PROTOCOL_VERSION,
-  CLAUDE_PERMISSION_MODES,
   HISTORY_SEARCH_METHODS,
   SESSION_OUTCOME_GRACE_MS,
   REMOTE_CAPABILITIES,
   REMOTE_CONTROL_OUTCOMES,
   parseRemoteErrorCode,
+  queueEditIsCrossDevice,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
   REMOTE_FEATURE_VERSIONS,
@@ -254,7 +256,12 @@ import type { PushAlertContext, PushAlertKind, PushTarget } from "../push/notifi
 import { PushApprovalActions } from "../push/actions";
 import { projectNotificationActivity, type NotificationActivitySession } from "../push/activity";
 import { notificationPolicyVersion, type NotificationPolicyStore } from "../push/policy";
-
+import {
+  CLAUDE_OBSERVED_PERMISSION_MODES,
+  DEVIN_PERMISSION_MODES,
+  knownPermissionMode,
+  projectPermissionModes,
+} from "./permission-catalog";
 import {
   HOSTED_ORIGIN,
   isPrivateIPv4,
@@ -264,12 +271,7 @@ import {
 } from "./web-access-config";
 
 export { HOSTED_ORIGIN, isPrivateIPv4, type WebConfig };
-/** Native modes, including the read-only observations. */
-const CLAUDE_OBSERVED_PERMISSION_MODES = new Set<string>([
-  ...CLAUDE_PERMISSION_MODES,
-  "dontAsk",
-  "bypassPermissions",
-]);
+
 /**
  * The form each executor takes attachments in, by execution mode. Whether a session takes them
  * now is its `attachments` capability; a mode missing here takes none.
@@ -506,11 +508,6 @@ type ActionDispatch = {
 const token = () => randomBytes(32).toString("base64url");
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const MAX_AGE = 30 * 24 * 60 * 60 * 1000;
-/** Devin CLI's permission modes, which apply to a whole `devin -p` turn. */
-const DEVIN_PERMISSION_MODES = ["auto", "accept-edits", "smart", "dangerous"];
-/** Antigravity's own session modes (`agy acp`); `auto` also runs commands it judges safe. */
-const ANTIGRAVITY_PERMISSION_MODES = ["default", "accept-edits", "auto", "plan"];
-
 /** A paired device counts as online this long after its last request, or while it holds a stream. */
 const ONLINE_WINDOW_MS = 60_000;
 type DevicePermissions = Required<Pick<WebDevice, keyof typeof REMOTE_CAPABILITIES.device>>;
@@ -1230,10 +1227,11 @@ export class WebAccessService {
         throw new Error(REMOTE_ERROR_CODES.controlUnavailable);
       return { restrictNativePolicy: !this.isFullAccess(current) };
     }
+    const antigravity = session.agent === "antigravity";
     const verified =
       session.agent === "devin"
         ? this.options.verifiedDevinManaged
-        : session.agent === "antigravity"
+        : antigravity
           ? this.options.verifiedAntigravityManaged &&
             !this.options.disabledSessionProviders?.antigravity
           : this.options.verifiedClaudeManaged;
@@ -1262,6 +1260,12 @@ export class WebAccessService {
     if (work.requiresAttachments) this.grant(hash, REMOTE_CAPABILITIES.device.attachments);
     if (!this.controlsEnabled(session.sessionId, current))
       throw new Error(REMOTE_ERROR_CODES.controlUnavailable);
+    if (antigravity)
+      return {
+        restrictNativePolicy:
+          !this.isFullAccess(current) ||
+          queueEditIsCrossDevice(work.editedByDeviceId, work.deviceId),
+      };
   }
 
   private invalidateScheduledDevice(deviceId: string, source: ScheduleInvalidationSource) {
@@ -3438,7 +3442,7 @@ export class WebAccessService {
       },
     };
   }
-  private projectSettings(raw: unknown, usage?: unknown) {
+  private projectSettings(raw: unknown, usage: unknown, fullAccess: boolean) {
     const data =
       raw && typeof raw === "object"
         ? (raw as {
@@ -3610,14 +3614,7 @@ export class WebAccessService {
       ...(value(current, "effort") ? { effort: value(current, "effort") } : {}),
       ...(value(current, "mode") ? { mode: value(current, "mode") } : {}),
       ...(value(current, "policyId") ? { policyId: value(current, "policyId") } : {}),
-      ...((data.executionMode === "devin-print"
-        ? DEVIN_PERMISSION_MODES
-        : data.executionMode === "acp-managed"
-          ? ANTIGRAVITY_PERMISSION_MODES
-          : data.executionMode === "claude-follower"
-            ? [...CLAUDE_OBSERVED_PERMISSION_MODES]
-            : [...CLAUDE_PERMISSION_MODES]
-      ).includes(value(current, "permissionMode") ?? "")
+      ...(knownPermissionMode(data.executionMode, value(current, "permissionMode"))
         ? { permissionMode: value(current, "permissionMode") }
         : {}),
       ...(value(current, "serviceTier", "serviceTierId")
@@ -3721,28 +3718,12 @@ export class WebAccessService {
         data.executionMode === "devin-print" ||
         data.executionMode === "acp-managed"
           ? {
-              permissionModes: Array.isArray(data.permissionModes)
-                ? data.permissionModes.slice(0, 4).flatMap((value) => {
-                    if (!value || typeof value !== "object") return [];
-                    const mode = value as Record<string, unknown>;
-                    const ids =
-                      data.executionMode === "devin-print"
-                        ? DEVIN_PERMISSION_MODES
-                        : data.executionMode === "acp-managed"
-                          ? ANTIGRAVITY_PERMISSION_MODES
-                          : [...CLAUDE_PERMISSION_MODES];
-                    if (!ids.includes(String(mode.id))) return [];
-                    return [
-                      {
-                        id: mode.id,
-                        name: this.optionalString(mode.name, 128) ?? mode.id,
-                        ...(typeof mode.available === "boolean"
-                          ? { available: mode.available }
-                          : {}),
-                      },
-                    ];
-                  })
-                : [],
+              permissionModes: projectPermissionModes(
+                data.executionMode,
+                data.permissionModes,
+                fullAccess,
+                (value, max) => this.optionalString(value, max),
+              ),
             }
           : {}),
         collaborationModes: Array.isArray(data.collaborationModes)
@@ -5248,7 +5229,10 @@ export class WebAccessService {
       if (this.fullAccess(hash, "advancedControl").id !== device.id)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
       this.grant(hash, REMOTE_CAPABILITIES.device.settings);
-      return this.json(res, 200, { sessionId, ...this.projectSettings(settings) });
+      return this.json(res, 200, {
+        sessionId,
+        ...this.projectSettings(settings, undefined, this.isFullAccess(this.grant(hash))),
+      });
     } finally {
       if (!started) {
         this.active.delete(sessionId);
@@ -6018,13 +6002,14 @@ export class WebAccessService {
         creationNeedsFullAccess = mode === "smart" || mode === "dangerous";
         params.permissionMode = mode;
       }
-      if (agent === "antigravity" && body.permissionMode !== undefined) {
-        const mode = String(body.permissionMode);
-        if (!ANTIGRAVITY_PERMISSION_MODES.includes(mode))
-          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.unsupportedPermissionMode);
-        // Auto also runs commands Antigravity judges safe: full access only.
-        creationNeedsFullAccess = mode === "auto";
-        params.permissionMode = mode;
+      if (agent === "antigravity") {
+        if (!this.isFullAccess(this.grant(hash))) params.requireInteractivePermission = true;
+        if (body.permissionMode !== undefined) {
+          if (!isAntigravityPermissionMode(body.permissionMode))
+            throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.unsupportedPermissionMode);
+          creationNeedsFullAccess = antigravityPermissionRequiresFullAccess(body.permissionMode);
+          params.permissionMode = body.permissionMode;
+        }
       }
       if (creationNeedsFullAccess) this.fullAccess(hash);
       if (provider?.create.mode === "with-first-message") {
@@ -8261,7 +8246,10 @@ export class WebAccessService {
                   throw error;
                 return undefined;
               });
-        result = { sessionId, ...this.projectSettings(settings, usage) };
+        result = {
+          sessionId,
+          ...this.projectSettings(settings, usage, this.isFullAccess(this.grant(hash))),
+        };
       } else if (path === REMOTE_ROUTE.managedGoals) {
         const goal = await this.runtime({ operation: "goal", sessionId });
         this.fullAccess(hash, "advancedControl");

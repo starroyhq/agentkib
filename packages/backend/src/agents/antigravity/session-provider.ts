@@ -1,3 +1,9 @@
+import {
+  antigravityPermissionRequiresFullAccess,
+  isAntigravityPermissionMode,
+  REMOTE_ERROR_CODES,
+} from "@agentkib/runtime-protocol";
+import { antigravityChoices } from "./antigravity-config-options";
 import { AntigravityLocalStore } from "./antigravity-local-store";
 import { prepareAntigravityLaunch } from "../acp/native-launch";
 import { withPersonStop } from "../../sessions/person-stop";
@@ -39,10 +45,7 @@ import {
   type ApplyManagedControl,
 } from "../../sessions/control-admission";
 import { legacySessionFields } from "../../sessions/routing";
-import {
-  ANTIGRAVITY_PERMISSION_MODES,
-  validateAntigravityControl,
-} from "../../sessions/validate/antigravity";
+import { validateAntigravityControl } from "../../sessions/validate/antigravity";
 import type { BackendStore } from "../../store";
 import { anchorWorkerReportMessage } from "../../worker-report-ledger";
 import { ANTIGRAVITY_ACP_DISABLED, antigravityAcpEnabled } from "./acp-enabled";
@@ -115,41 +118,18 @@ const antigravityCreateSchema = z
       .regex(/^[A-Za-z0-9._:@/+-]{1,128}$/)
       .optional(),
     effort: z.string().min(1).max(64).optional(),
-    permissionMode: z.enum(ANTIGRAVITY_PERMISSION_MODES).optional(),
+    permissionMode: z.string().refine(isAntigravityPermissionMode).optional(),
+    requireInteractivePermission: z.literal(true).optional(),
   })
   .strict();
 
-type ConfigOption = Record<string, unknown>;
-
-function optionValues(options: readonly ConfigOption[], id: string) {
-  const option = options.find((entry) => entry.id === id);
-  const values = Array.isArray(option?.options) ? option.options : [];
-  return values.flatMap((entry) =>
-    isObject(entry) && typeof entry.value === "string"
-      ? [{ id: entry.value, name: typeof entry.name === "string" ? entry.name : entry.value }]
-      : [],
-  );
-}
-
-/** The models, thought levels and modes a session's ACP options offer, as the composer reads them. */
-function antigravityChoices(options: readonly ConfigOption[]) {
-  const efforts = optionValues(options, "thought_level").map((entry) => entry.id);
-  return {
-    models: optionValues(options, "model").map((entry) => ({
-      id: entry.id,
-      displayName: entry.name,
-      efforts,
-      serviceTierIds: [],
-    })),
-    serviceTiers: [],
-    permissionModes: optionValues(options, "mode")
-      .filter((entry) => (ANTIGRAVITY_PERMISSION_MODES as readonly string[]).includes(entry.id))
-      .map((entry) => ({ id: entry.id, name: entry.name })),
-  };
-}
-
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function requireInteractiveMode(runner: AntigravityManagedRunner): void {
+  if (antigravityPermissionRequiresFullAccess(runner.option("mode")))
+    throw new AcpUndispatchedError(REMOTE_ERROR_CODES.permissionDenied);
 }
 
 type AntigravityRunnerRecord = {
@@ -284,9 +264,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     return this.host.queue(request);
   }
 
-  control(value: Record<string, unknown>, beforeNativeDispatch?: () => void) {
+  control(
+    value: Record<string, unknown>,
+    beforeNativeDispatch?: () => void,
+    restrictNativePolicy = false,
+  ) {
     return this.host.admitControl(value, (request, fingerprint) =>
-      this.#executeControl(request, fingerprint, beforeNativeDispatch),
+      this.#executeControl(request, fingerprint, beforeNativeDispatch, restrictNativePolicy),
     );
   }
 
@@ -346,7 +330,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       current: settings,
       selected: settings,
       settings,
-      defaults: { model: null, effort: null, permissionMode: "default" },
+      defaults: { model: null, effort: null, permissionMode: null },
       applicationStatus: "confirmed",
       ...choices,
       writable: {
@@ -401,7 +385,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             defaults: {
               model: runner.option("model") ?? null,
               effort: runner.option("thought_level") ?? null,
-              permissionMode: runner.option("mode") ?? "default",
+              permissionMode: runner.option("mode") ?? null,
             },
           };
         } finally {
@@ -447,6 +431,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       ...extra,
     });
     if (!this.acpEnabled) return result("not-dispatched", { reason: ANTIGRAVITY_ACP_DISABLED });
+    if (
+      request.requireInteractivePermission &&
+      antigravityPermissionRequiresFullAccess(request.permissionMode)
+    )
+      return result("not-dispatched", { reason: REMOTE_ERROR_CODES.permissionDenied });
+
     const refusal = await this.host.sessions.antigravityWriter.refusal(true);
     if (refusal) return result("not-dispatched", { reason: refusal });
     let workspace: string;
@@ -511,11 +501,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           beforeConfigure: () => this.#checkWritable(true),
         },
       );
+      if (request.requireInteractivePermission) requireInteractiveMode(runner);
       const nativeId = runner.sessionId;
       const verify = await this.#promptAdmission(nativeId, true);
       this.#saveSettings(nativeId, config);
       await runner.send(request.prompt, Number(runner.snapshot().revision), () => {
         verify();
+        if (request.requireInteractivePermission) requireInteractiveMode(runner!);
         if (!this.acpEnabled) throw new AcpUndispatchedError("session-unavailable");
         dispatchManagedCommand(this.host.dataDir, request.requestId);
         dispatched = true;
@@ -981,6 +973,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     leadTools: LeadToolRegistration | null,
   ): Promise<AntigravityRunnerRecord> {
     const verify = await this.#promptAdmission(nativeId);
+    const resumeEffort = this.#savedSettings(nativeId).thought_level;
     const runner = await AntigravityManagedRunner.connect(
       this.host.sessions.antigravityControlExecutable(),
       workspace,
@@ -1014,7 +1007,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       {
         launchRevision: this.host.launchRevision,
         leadTools: leadTools ?? undefined,
-        config: this.#savedSettings(nativeId),
+        config: resumeEffort ? { thought_level: resumeEffort } : undefined,
         beforeAttach: () => this.#checkWritable(true),
         beforeConfigure: async () => {
           await this.#checkWritable(true);
@@ -1053,7 +1046,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   async #executeControl(
     request: AntigravityControl,
     fingerprint: string,
-    beforeNativeDispatch?: () => void,
+    beforeNativeDispatch: (() => void) | undefined,
+    restrictNativePolicy: boolean,
   ) {
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (request.effort === null || request.serviceTier === null)
@@ -1140,6 +1134,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     };
     try {
       if (request.operation === "send") {
+        if (restrictNativePolicy) requireInteractiveMode(record.runner);
         const prompt = request.input?.length
           ? await acpPromptInput(
               this.host.dataDir,
@@ -1156,6 +1151,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           revision,
           () => {
             verify();
+            if (restrictNativePolicy) requireInteractiveMode(record.runner);
             beforeDispatch();
           },
           {
@@ -1188,6 +1184,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           beforeDispatch,
         );
       } else if (request.operation === "settings") {
+        if (
+          request.permissionMode &&
+          !antigravityChoices(record.runner.configOptions).permissionModes.some(
+            ({ id }) => id === request.permissionMode,
+          )
+        )
+          throw new Error(REMOTE_ERROR_CODES.unsupportedPermissionMode);
         const changes = {
           ...(typeof request.model === "string" ? { model: request.model } : {}),
           ...(typeof request.effort === "string" ? { thought_level: request.effort } : {}),

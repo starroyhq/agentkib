@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
+  queueEditIsCrossDevice,
   type RemoteErrorCode,
 } from "@agentkib/runtime-protocol";
 import { z } from "zod";
@@ -93,6 +94,7 @@ const scheduleRequest = z.discriminatedUnion("operation", [
     ...scheduleTarget,
     operation: z.literal("schedule-dispatch"),
     permitId: z.uuid(),
+    restrictNativePolicy: z.boolean().optional(),
   }),
   z.strictObject({
     ...identifiers,
@@ -154,6 +156,7 @@ export class SerialSessionQueue {
     private readonly send: (
       request: Record<string, unknown>,
       beforeNativeDispatch: () => void,
+      restrictNativePolicy: boolean,
     ) => Promise<unknown>,
     private readonly changed?: (sessionId: string) => void,
     private readonly receiptTarget = target,
@@ -373,6 +376,7 @@ export class SerialSessionQueue {
         }
         item.input = textOf(request.text);
         item.originRequestId = request.requestId;
+        item.editedByDeviceId = request.deviceId;
         recordActivationQueueItem(database, scope, item);
         return { completed: false, queuedSubmission: submission(item) };
       },
@@ -397,7 +401,12 @@ export class SerialSessionQueue {
 
   #releasePermits(scope: QueueScope, deviceId?: string): void {
     for (const [id, permit] of this.#permits)
-      if (permit.scope.key === scope.key && (!deviceId || permit.item.deviceId === deviceId))
+      if (
+        permit.scope.key === scope.key &&
+        (!deviceId ||
+          permit.item.deviceId === deviceId ||
+          permit.item.editedByDeviceId === deviceId)
+      )
         this.#releasePermit(id, permit);
   }
 
@@ -440,6 +449,7 @@ export class SerialSessionQueue {
                 requestId: next.requestId,
                 deviceId: next.deviceId,
                 originDeviceId: next.originDeviceId,
+                editedByDeviceId: next.editedByDeviceId,
                 kind: "queue" as const,
                 requiresAttachments: false,
               }
@@ -528,6 +538,9 @@ export class SerialSessionQueue {
           text: permit.item.input,
         },
         beforeNativeDispatch,
+        // An edit by a different device cannot inherit the queue owner's full access.
+        request.restrictNativePolicy !== false ||
+          queueEditIsCrossDevice(permit.item.editedByDeviceId, request.deviceId),
       );
       result = response && typeof response === "object" ? (response as State) : {};
     } catch {

@@ -31,11 +31,15 @@ type Frame = {
   result?: object;
 };
 
-function fakeAcp() {
+function fakeAcp(nativeMode = "default") {
   let notify: (frame: Omit<Frame, "jsonrpc">) => void;
   let promptCapabilities: Record<string, boolean> | undefined;
   const frames: Frame[] = [];
-  const config: Record<string, string> = { model: "flash", thought_level: "high", mode: "default" };
+  const config: Record<string, string> = {
+    model: "flash",
+    thought_level: "high",
+    mode: nativeMode,
+  };
   const choices: Record<string, string[]> = {
     model: ["flash", "sonnet"],
     thought_level: ["low", "high"],
@@ -406,36 +410,33 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       if (permissionMode === "plan") {
         await host.dispose();
         await backend.close();
-        acp = fakeAcp();
+        acp = fakeAcp("auto");
         backend = await openBackend(true);
         host = await startHost({ root, workspace, rpc: backend.rpc, enableClaudeScheduler: true });
         settings = await host.http(settingsPath);
         expect(settings).toMatchObject({
           status: 200,
           body: {
-            current: { permissionMode: "plan" },
-            selected: { permissionMode: "plan" },
+            current: { permissionMode: "auto" },
+            selected: { permissionMode: "auto" },
             writable: { permissionMode: allowed },
           },
         });
         expect(await host.desktop(settingsPath)).toMatchObject({
           status: 200,
           body: {
-            current: { permissionMode: "plan" },
+            current: { permissionMode: "auto" },
             writable: { permissionMode: allowed },
           },
         });
-        expect(acp.frames).toContainEqual(
-          expect.objectContaining({
-            method: "session/set_config_option",
-            params: { sessionId: nativeId, configId: "mode", value: "plan" },
-          }),
+        expect(acp.frames.some((frame) => frame.method === "session/set_config_option")).toBe(
+          false,
         );
       }
     }
   });
 
-  it("assigns an ACP worker, reports approvals and replies, and stops its exact turn", async () => {
+  it.each(["phone", "desktop"])("runs the Worker queue after a %s edit", async (editor) => {
     const leadId = "offline-claude-lead";
     const deviceId = "agentkib-local-owner";
     const reports: string[] = [];
@@ -470,6 +471,14 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         { sessionId: localSessionId, reason: "worker-not-controllable" },
       ],
     });
+    if (editor === "desktop") {
+      await host.localClaude({ operation: "lead-designate", sessionId: leadId });
+      expect(host.calls).toContainEqual(
+        expect.objectContaining({
+          params: expect.objectContaining({ operation: "lead-designate", deviceId }),
+        }),
+      );
+    }
     await lead("lead-assign-workers", { workers: [sessionId] });
     await lead("lead-update", { scope: { approvals: ["command"] } });
     expect(acp.spawn).not.toHaveBeenCalled();
@@ -491,9 +500,11 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       prompt: [{ type: "text", text: "Read the handoff" }],
     });
     const queuePath = `/managed/queue?${new URLSearchParams({ sessionId, agent: "antigravity" })}`;
-    const queue = (operation: string, fields: Record<string, unknown> = {}) =>
-      live().then(({ body }) =>
-        host.http("/managed/action", {
+    const queue = (operation: string, fields: Record<string, unknown> = {}) => {
+      const request =
+        operation === "queue-update" && editor === "desktop" ? host.desktop : host.http;
+      return live().then(({ body }) =>
+        request("/managed/action", {
           operation,
           agent: "antigravity",
           sessionId,
@@ -503,6 +514,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
           ...fields,
         }),
       );
+    };
     expect(await call("worker_send", { text: "Queued by the project Agent" })).toMatchObject({
       accepted: true,
       operation: "queue-add",
@@ -519,11 +531,22 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     expect(
       await queue("queue-update", { queuedSubmissionId, text: "Edited by the user" }),
     ).toMatchObject({ status: 200 });
+    if (editor === "desktop")
+      expect(host.calls).toContainEqual(
+        expect.objectContaining({
+          params: expect.objectContaining({
+            operation: "queue-update",
+            deviceId: "desktop-local",
+          }),
+        }),
+      );
     expect(await host.http(queuePath)).toMatchObject({
       status: 200,
       body: { paused: true, data: [{ id: queuedSubmissionId, text: "Edited by the user" }] },
     });
-    expect(await queue("queue-add", { text: "Added by the user" })).toMatchObject({ status: 200 });
+    expect(await queue("queue-add", { text: "Added by the user" })).toMatchObject({
+      status: 200,
+    });
     await expect.poll(() => reports.at(-1)).toContain("the user sent it a message directly");
     const both = await host.http(queuePath);
     expect(both).toMatchObject({
@@ -594,7 +617,29 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     expect(acp.frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(1);
     expect(await queue("queue-resume")).toMatchObject({ status: 200 });
     await host.tickClaudeQueue();
+    if (editor === "phone") {
+      expect(acp.frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(1);
+      expect(await host.http(queuePath)).toMatchObject({
+        status: 200,
+        body: { paused: true, data: [{ id: queuedSubmissionId, text: "Edited by the user" }] },
+      });
+      expect(await queue("settings", { permissionMode: "plan" })).toMatchObject({ status: 200 });
+      expect(await queue("queue-resume")).toMatchObject({ status: 200 });
+      await host.tickClaudeQueue();
+    }
     expect(acp.frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(2);
+    if (editor === "desktop") {
+      expect(acp.frames.some((frame) => frame.method === "session/set_config_option")).toBe(false);
+      expect(host.calls).toContainEqual(
+        expect.objectContaining({
+          params: expect.objectContaining({
+            operation: "schedule-dispatch",
+            deviceId,
+            restrictNativePolicy: false,
+          }),
+        }),
+      );
+    }
     const next = acp.frames.filter((frame) => frame.method === "session/prompt").at(-1)!;
     expect(next.params).toEqual({
       sessionId: nativeId,

@@ -75,20 +75,32 @@ const oversizedMcpInput = {
 function fakeCli({
   modeConfirmation,
   promptCapabilities,
+  nativeMode = "default",
 }: {
   modeConfirmation?: "missing" | "mismatch" | "rejected" | "stale" | "confirmed";
   promptCapabilities?: Record<string, boolean>;
+  nativeMode?: string;
 } = {}) {
   const fromAgent = new PassThrough();
   const toAgent = new PassThrough();
   const frames: Frame[] = [];
-  const config: Record<string, string> = { model: "flash", thought_level: "high", mode: "default" };
+  const config: Record<string, string> = {
+    model: "flash",
+    thought_level: "high",
+    mode: nativeMode,
+  };
   const configOptions = () =>
     Object.entries(config).map(([id, currentValue]) => ({
       id,
       type: "select",
       currentValue,
-      options: [],
+      options:
+        id === "mode"
+          ? ["default", "plan", "auto", "turbo", "request-review", "accept-edits"].map((value) => ({
+              value,
+              name: value,
+            }))
+          : [],
     }));
   const send = (frame: Frame) =>
     fromAgent.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
@@ -308,11 +320,19 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
     "confirmed",
     "already-active",
     "omitted",
+    "inherited-turbo",
+    "explicit-turbo",
+    "interactive-native-choice",
   ] as const)(
     "requires native confirmation before the first Antigravity message (%s)",
     async (confirmation) => {
       const implicit = confirmation === "already-active" || confirmation === "omitted";
-      const cli = fakeCli({ modeConfirmation: implicit ? "missing" : confirmation });
+      const turbo = confirmation === "inherited-turbo" || confirmation === "explicit-turbo";
+      const nativeReview = confirmation === "interactive-native-choice";
+      const cli = fakeCli({
+        modeConfirmation: turbo || nativeReview ? "confirmed" : implicit ? "missing" : confirmation,
+        nativeMode: turbo ? "turbo" : undefined,
+      });
       const root = await realpath(await mkdtemp(join(tmpdir(), "ak-agy-create-")));
       const store = new BackendStore(join(root, "agentkib.db"));
       const commands = new Commands();
@@ -360,20 +380,32 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
           deviceId: "phone",
           workspaceId: "workspace",
           prompt: "Only send with confirmed permissions",
-          ...(confirmation === "omitted"
+          ...(confirmation === "omitted" || confirmation === "inherited-turbo"
             ? {}
             : {
                 permissionMode:
                   confirmation === "already-active" || confirmation === "stale"
                     ? "default"
-                    : "plan",
+                    : nativeReview
+                      ? "request-review"
+                      : confirmation === "explicit-turbo"
+                        ? "turbo"
+                        : "plan",
               }),
+          ...(turbo || nativeReview ? { requireInteractivePermission: true } : {}),
           ...(confirmation === "stale" ? { model: "sonnet" } : {}),
         };
         const create = () => web.sessionProviderCreate("antigravity", request);
         const result = await create();
         const methods = cli.frames.map((frame) => frame.method);
-        if (confirmation === "confirmed" || implicit) {
+        if (turbo) {
+          expect(result).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: "permission_denied",
+          });
+          expect(methods).toEqual([]);
+        } else if (confirmation === "confirmed" || implicit || nativeReview) {
           expect(result).toMatchObject({
             accepted: true,
             sessionId: store.sessions.id("antigravity", "fresh"),
@@ -381,7 +413,7 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
           expect(methods).toEqual([
             "initialize",
             "session/new",
-            ...(confirmation === "confirmed" ? ["session/set_config_option"] : []),
+            ...(confirmation === "confirmed" || nativeReview ? ["session/set_config_option"] : []),
             "session/prompt",
           ]);
         } else {

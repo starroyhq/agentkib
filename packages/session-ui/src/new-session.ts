@@ -37,10 +37,16 @@ export interface NewSessionOptions {
     isDefault?: boolean;
     defaultEffort?: string;
   }[];
-  defaults?: { model?: string | null; effort?: string | null };
+  defaults?: { model?: string | null; effort?: string | null; permissionMode?: string | null };
   serviceTiers?: { id: string }[];
   policies?: { id: string; name?: string; description?: string }[];
-  permissionModes?: { id: string; name?: string; description?: string }[];
+  permissionModes?: {
+    id: string;
+    name?: string;
+    description?: string;
+    risky?: boolean;
+    fullAccessOnly?: boolean;
+  }[];
   agentPresets?: {
     id: string;
     name: string | null;
@@ -97,7 +103,13 @@ function offeredPermissions(
   const offered = spec.field === "policyId" ? options?.policies : options?.permissionModes;
   if (!offered || (spec.fullAccessOnly && !fullAccess)) return [];
   const choices = spec.useNativeCatalog
-    ? offered.map((item) => ({ ...spec.choices.find(({ id }) => id === item.id), id: item.id }))
+    ? offered.map((item) => {
+        const nativeRisk =
+          spec.permissionRequiresFullAccess?.(item.id) ??
+          ("fullAccessOnly" in item && item.fullAccessOnly === true);
+        const base = spec.choices.find(({ id }) => id === item.id);
+        return { ...base, id: item.id, ...(nativeRisk && { risky: true, fullAccessOnly: true }) };
+      })
     : spec.choices;
   return choices.filter(
     ({ id, fullAccessOnly }) =>
@@ -129,7 +141,9 @@ export function newSessionPermissions(
   if (!choices.length) return undefined;
   const words = spec.copy(locale);
   const catalog = spec.field === "policyId" ? options?.policies : options?.permissionModes;
-  const initial = spec.defaultId ?? (spec.sendShown ? choices[0].id : undefined);
+  const initial = spec.useNativeDefault
+    ? (options?.defaults?.permissionMode ?? undefined)
+    : (spec.defaultId ?? (spec.sendShown ? choices[0].id : undefined));
   return {
     title: words.title,
     initial: choices.some(({ id }) => id === initial) ? initial : undefined,
@@ -138,7 +152,8 @@ export function newSessionPermissions(
       const label = Object.hasOwn(words.choices, id) ? words.choices[id] : undefined;
       return {
         id,
-        name: label?.name ?? native?.name ?? id,
+        name:
+          (spec.useNativeDefault ? native?.name : label?.name) ?? native?.name ?? label?.name ?? id,
         risky: !!risky,
       };
     }),
@@ -250,7 +265,7 @@ export interface NewSessionCreateFields {
   serviceTierId?: string;
   policyId?: string;
   mode?: "plan";
-  permissionMode?: ClaudeStartMode | DevinStartMode;
+  permissionMode?: string;
   agentPreset?: string;
   /** The first message for a provider that creates sessions with a message. */
   prompt?: string;
@@ -292,7 +307,7 @@ export function newSessionCreateFields(
     ...(spec && sent
       ? spec.field === "policyId"
         ? { policyId: sent }
-        : { permissionMode: sent as ClaudeStartMode | DevinStartMode }
+        : { permissionMode: sent }
       : {}),
     // Without a choice an Agent starts its own default preset.
     ...(preset && preset !== defaultId && presets.some(({ id, broken }) => id === preset && !broken)

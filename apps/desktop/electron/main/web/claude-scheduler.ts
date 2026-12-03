@@ -63,6 +63,7 @@ export interface ClaudeScheduledSession {
     requestId: string;
     deviceId: string;
     originDeviceId?: string;
+    editedByDeviceId?: string;
     kind: "queue" | "goal" | "report" | "continue";
     requiresAttachments?: boolean;
   };
@@ -488,7 +489,7 @@ export class ClaudeHostScheduler {
           expectedRevision: prepared.expectedRevision,
           runtimeBootId: prepared.runtimeBootId,
           permitId: prepared.permitId,
-          ...(session.agent === "codex" && {
+          ...((session.agent === "codex" || verified) && {
             restrictNativePolicy: verified?.restrictNativePolicy !== false,
           }),
         });

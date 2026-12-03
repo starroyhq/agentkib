@@ -69,7 +69,7 @@ import {
   readClaudeRemovalRequest,
   assertClaudeScheduleDispatchPermit,
   assertClaudeScheduleInput,
-  claudeWorkerQueueRefusal,
+  claudeWorkerQueueProof,
   claudeNativeDispatch,
   isClaudeWorkerControl,
 } from "./claude-host-control-input";
@@ -2387,7 +2387,7 @@ export class ClaudeManagedReadOwner {
               forkSourceSessionId: record.nativeId,
             };
           case "queue-add": {
-            const refusal = claudeWorkerQueueRefusal(value, host, database, id);
+            const { refusal, workerReview } = claudeWorkerQueueProof(value, host, database, id);
             if (refusal) return refusal;
             if (
               host.work.filter((work) =>
@@ -2406,6 +2406,7 @@ export class ClaudeManagedReadOwner {
               id: randomUUID(),
               requestId: randomUUID(),
               originRequestId: value.requestId,
+              ...(workerReview && { workerReview }),
               deviceId: value.deviceId,
               originDeviceId: value.deviceId,
               kind: "queue",

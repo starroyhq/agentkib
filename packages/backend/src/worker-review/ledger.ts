@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { beginManagedLedgerWrite } from "../managed-ledger";
+import { withdrawWorkerQueue } from "../sessions/worker-queue-withdrawal";
 import type { WorkerReview } from "./model";
 
 const MAX_ACTIVE_REVIEWS = 16;
@@ -126,6 +127,15 @@ export class WorkerReviewLedger {
           previous.revision,
           previous.finishedAt ?? null,
         );
+      if (result.changes && previous.finishedAt === undefined && next.finishedAt !== undefined) {
+        const recipient = previous.participants[previous.waitingFor];
+        withdrawWorkerQueue(
+          this.database,
+          previous.leadId,
+          { id: recipient.laneId, sessionId: recipient.sessionId },
+          { requestId: previous.delivery.requestId },
+        );
+      }
       return Number(result.changes) === 1;
     });
   }

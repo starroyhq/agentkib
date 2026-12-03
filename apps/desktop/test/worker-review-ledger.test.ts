@@ -7,6 +7,11 @@ import { expect, it, onTestFinished } from "vitest";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
 import type { WorkerReview } from "../../../packages/backend/src/worker-review/model";
+import { registeredClaudeReviewTask } from "../../../packages/backend/src/agents/claude/claude-review-delegation";
+import {
+  rememberWorkerTask,
+  WORKER_TURN_SOURCES_TABLES,
+} from "../../../packages/backend/src/orchestration-turn-sources";
 
 function registerLeads(database: DatabaseSync) {
   database.exec(
@@ -55,6 +60,72 @@ function review(serial: number, leadId = "lead-a", at = serial): WorkerReview {
 function finish(previous: WorkerReview, at = previous.updatedAt): WorkerReview {
   return { ...previous, revision: previous.revision + 1, finishedAt: at, outcome: "approved" };
 }
+
+it("requires the pinned Claude review claim, both current participants and the original device", () => {
+  const { database, ledger } = memoryLedger();
+  database.exec(WORKER_TURN_SOURCES_TABLES);
+  const pending = review(1, "lead-a", Date.now());
+  const receiver = pending.participants.reviewer.sessionId;
+  const request = pending.delivery.requestId;
+  const deviceId = "original-device";
+  const lanes = Object.values(pending.participants).map(({ laneId, ...rest }) => ({
+    ...rest,
+    id: laneId,
+  }));
+  const lead = database.prepare(
+    "UPDATE orchestration_leads SET record=? WHERE session_id='lead-a'",
+  );
+  const saveLead = (patch: Record<string, unknown> = {}) =>
+    lead.run(
+      JSON.stringify({
+        deviceId,
+        paused: false,
+        reason: null,
+        lanes,
+        ...patch,
+      }),
+    );
+  saveLead();
+  ledger.create(pending);
+  rememberWorkerTask(database, "lead-a", "reviewer", request, "host-forwarded");
+  const check = (session = receiver, id = request, device = deviceId) =>
+    registeredClaudeReviewTask(database, session, id, device);
+  expect(check()).toBeUndefined();
+  const claimed: WorkerReview = {
+    ...pending,
+    revision: 1,
+    delivery: { ...pending.delivery, status: "dispatching", deviceId },
+  };
+  expect(ledger.replace(pending, claimed)).toBe(true);
+  const proof = { leadId: "lead-a", exchange: claimed.exchange, requestId: request };
+  expect(check()).toEqual(proof);
+  expect(check(pending.participants.author.sessionId)).toBeUndefined();
+  expect(check(receiver, "other-request")).toBeUndefined();
+  expect(check(receiver, request, "another-device")).toBeUndefined();
+  saveLead({ paused: true, reason: "user-paused" });
+  expect(check()).toBeUndefined();
+  saveLead({ paused: true, reason: "usage-limit" });
+  expect(check()).toEqual(proof);
+  saveLead({ lanes: [lanes[1]] });
+  expect(check()).toBeUndefined();
+  saveLead();
+  const queued: WorkerReview = {
+    ...claimed,
+    revision: 2,
+    delivery: { ...claimed.delivery, status: "queued" },
+  };
+  expect(ledger.replace(claimed, queued)).toBe(true);
+  expect(check()).toBeUndefined();
+  expect(
+    registeredClaudeReviewTask(database, receiver, request, deviceId, {
+      ...proof,
+      exchange: "x-00000002",
+    }),
+  ).toBeUndefined();
+  expect(registeredClaudeReviewTask(database, receiver, request, deviceId, proof)).toEqual(proof);
+  expect(ledger.replace(queued, finish(queued))).toBe(true);
+  expect(registeredClaudeReviewTask(database, receiver, request, deviceId, proof)).toBeUndefined();
+});
 
 it("scopes review IDs and the 16 active slots to their own project lead", () => {
   const { ledger } = memoryLedger();

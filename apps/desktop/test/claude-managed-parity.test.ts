@@ -69,6 +69,8 @@ import type { BackendStore } from "../../../packages/backend/src/store";
 import type { SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { Commands } from "../../../packages/backend/src/commands";
 import type { ClaudeTerminalHandoverSource } from "../../../packages/backend/src/agents/claude/claude-bridge";
+import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
+import { workerObserver } from "../../../packages/backend/src/orchestration-worker-observer";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -621,9 +623,163 @@ async function dispatch(owner: ClaudeManagedReadOwner, permit: Record<string, an
   return owner.request({ operation: "schedule-dispatch", ...value });
 }
 
+async function workerReviewFixture(f: ReturnType<typeof fixture>, worker: string) {
+  const lead = "indexed-session";
+  const author = "review-author";
+  const nativeControl = vi.fn<LaneHost["control"]>((value) =>
+    f.owner.request(claudeWorkerControlInput(value)),
+  );
+  const authority = new OrchestrationService(
+    f.root,
+    f.owner.bootId,
+    {
+      control: nativeControl,
+      live: async (id) =>
+        id === worker
+          ? f.owner.live(id, true)
+          : {
+              status: id === lead ? "running" : "idle",
+              sendEnabled: id !== lead,
+              runtimeBootId: f.owner.bootId,
+            },
+      events: async () => [],
+      session: (id) =>
+        [lead, worker, author].includes(id)
+          ? {
+              agent: id === author ? "codex" : "claude-code",
+              workspaceId: "workspace",
+              title: null,
+            }
+          : null,
+      managed: async () => true,
+      workspaces: () => [{ id: "workspace", name: "Fixture" }],
+    },
+    (id) => id === lead,
+  );
+  cleanups.push(() => authority.close());
+  f.owner.observeWorkers(workerObserver(() => authority));
+  await authority.assignWorkers({
+    sessionId: lead,
+    deviceId: "desktop-local",
+    workspaceId: "workspace",
+    workers: [worker, author],
+  });
+  const [reviewer, writer] = authority.status(lead)!.lanes;
+  const brief = {
+    reviewer: reviewer!.name,
+    author: writer!.name,
+    subject: "Synthetic review",
+    text: "Check the fixture",
+  };
+  return { lead, authority, nativeControl, brief };
+}
+
 describe.skipIf(!["darwin", "linux"].includes(process.platform))(
   "Claude remote owner parity (synthetic offline CLI)",
   () => {
+    it.each(["managed", "terminal"] as const)(
+      "sends a review from a running %s lead exactly once",
+      async (side) => {
+        const f = fixture();
+        const { sessionId } = await create(f.owner);
+        const { lead, authority, nativeControl, brief } = await workerReviewFixture(f, sessionId);
+        let result;
+        if (side === "terminal") {
+          const bridgeCleanups: Array<() => Promise<void>> = [];
+          cleanups.push(async () => {
+            for (const cleanup of bridgeCleanups.reverse()) await cleanup();
+          });
+          const terminal = await createClaudeBridgeFixture(bridgeCleanups)(1000, {
+            tools: (id) => authority.leadToolSpecs(id),
+            call: (id, name, input) => authority.call(id, name, input),
+          });
+          await terminal.post("/v1/commands", {
+            afterCommandId: null,
+            waitMs: 0,
+            leadTools: true,
+            leadWorkerReview: true,
+          });
+          const reply = await terminal.post("/v1/lead-call", {
+            name: "worker_review",
+            input: brief,
+          });
+          expect(reply.status).toBe(200);
+          result = reply.body;
+        } else result = await authority.call(lead, "worker_review", brief);
+        expect(JSON.parse(result.text)).toMatchObject({ accepted: true });
+        await authority.catchUp();
+        await authority.catchUp();
+        expect(nativeControl).toHaveBeenCalledOnce();
+        const input = nativeControl.mock.calls[0]![0];
+        expect(input).toMatchObject({ operation: "send", sessionId });
+        expect(
+          f
+            .frames()
+            .filter(({ type }) => type === "user")
+            .map(({ uuid }) => uuid),
+        ).toEqual([input.requestId]);
+      },
+    );
+
+    it.each(["deliver", "cancel", "remove", "revoke"] as const)(
+      "checks a review again before scheduled stdin: %s",
+      async (outcome) => {
+        const f = fixture("2.1.286", 0, "turn-control-gate");
+        const { sessionId } = await create(f.owner);
+        const { lead, authority, nativeControl, brief } = await workerReviewFixture(f, sessionId);
+        const busy = randomUUID();
+        await control(f.owner, sessionId, "send", { requestId: busy, text: "Current turn" });
+        await f.waitForResultGate(busy);
+        const { exchange } = JSON.parse((await authority.call(lead, "worker_review", brief)).text);
+        await authority.catchUp();
+        expect(nativeControl).toHaveBeenCalledOnce();
+        const input = nativeControl.mock.calls[0]![0];
+        expect(input).toMatchObject({ operation: "queue-add", sessionId });
+        const queued = readControlReceipt(f.root, {
+          requestId: String(input.requestId),
+          deviceId: "desktop-local",
+        });
+        expect(queued).toMatchObject({
+          status: "accepted",
+          ack: { queuedSubmission: { id: expect.any(String) } },
+        });
+        const queueId = (queued as { ack: { queuedSubmission: { id: string } } }).ack
+          .queuedSubmission.id;
+        await expect(
+          control(f.owner, sessionId, "queue-update", {
+            queuedSubmissionId: queueId,
+            text: "Edited review request",
+          }),
+        ).resolves.toMatchObject({ accepted: true });
+        f.releaseResult(busy);
+        await expect.poll(async () => (await f.owner.live(sessionId, true)).status).toBe("idle");
+        const permit = await prepare(f.owner, sessionId);
+        if (outcome === "cancel")
+          await authority.call(lead, "worker_review", { exchange, cancel: true });
+        else if (outcome === "remove") authority.removeWorker(lead, sessionId);
+        else if (outcome === "revoke")
+          authority.registry.update(lead, (current) => {
+            current.deviceId = "replacement-device";
+          });
+        const sent = await dispatch(f.owner, permit);
+        if (outcome === "deliver") {
+          expect(sent).toMatchObject({ accepted: true });
+          await f.waitForResultGate(permit.requestId);
+          const review = async () =>
+            JSON.parse((await authority.call(lead, "worker_review", { exchange })).text);
+          await expect.poll(async () => (await review()).status).toBe("running");
+          f.releaseResult(permit.requestId);
+          await expect.poll(async () => (await f.owner.live(sessionId, true)).status).toBe("idle");
+        } else expect(sent).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+        expect(
+          f
+            .frames()
+            .filter(({ type }) => type === "user")
+            .map(({ uuid }) => uuid),
+        ).toEqual(outcome === "deliver" ? [busy, permit.requestId] : [busy]);
+      },
+    );
+
     it("traces cold and warm sends without logging session or input data", async () => {
       const f = fixture();
       const { sessionId } = await create(f.owner);

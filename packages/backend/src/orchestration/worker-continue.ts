@@ -11,6 +11,8 @@ import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
 import type { LaneHost } from "../orchestration-service";
 import { isObject, workerHostQueue, workerStatus } from "../orchestration-worker-state";
 
+import type { WorkerEvidenceEvent } from "./worker-role-delivery";
+
 const requestIdSchema = z.uuid();
 
 const texts: Record<string, string> = {
@@ -22,6 +24,30 @@ const texts: Record<string, string> = {
 };
 
 type Live = Record<string, unknown>;
+type ContinuationProbe = {
+  revision: unknown;
+  bootId: string;
+  result: Promise<ConversationReadState | undefined>;
+  events?: Promise<readonly WorkerEvidenceEvent[]>;
+};
+const probesByHost = new WeakMap<LaneHost, Map<string, ContinuationProbe>>();
+
+function continuationProbe(host: LaneHost, sessionId: string, revision: unknown, bootId: string) {
+  let probes = probesByHost.get(host);
+  if (!probes) {
+    probes = new Map();
+    probesByHost.set(host, probes);
+  }
+  const previous = probes.get(sessionId);
+  const probe =
+    previous?.revision === revision && previous?.bootId === bootId
+      ? previous
+      : { revision, bootId, result: host.continuationResult!(sessionId).catch(() => undefined) };
+  probes.delete(sessionId);
+  probes.set(sessionId, probe);
+  if (probes.size > 256) probes.delete(probes.keys().next().value!);
+  return probe;
+}
 
 export async function workerContinuation(
   registry: LeadRegistry,
@@ -46,10 +72,10 @@ export async function workerContinuation(
   )
     return null;
   const start = lane.latestTaskStart;
-  // A Worker without a bound task cannot be resumed. In particular, reading
-  // result metadata can start a native observer while the assignment is being read.
+  // A Worker without a bound task cannot be resumed.
   if (!start && !registry.hasStartedWorkerTask(lead.sessionId, lane.id)) return null;
-  const state: ConversationReadState | undefined = await host.continuationResult(lane.sessionId);
+  const probe = continuationProbe(host, lane.sessionId, live.revision, live.runtimeBootId);
+  const state = await probe.result;
   const result = state?.latestResult;
   if (state?.freshness !== "current") return null;
   const interrupted = result?.turnId && ["cancelled", "failed"].includes(result.outcome);
@@ -57,7 +83,9 @@ export async function workerContinuation(
   if (start && start.turnId !== result?.turnId && start.bootId !== registry.bootId) {
     const completedAt = result?.completedAt ? Date.parse(result.completedAt) : -Infinity;
     if (completedAt < start.startedAt) {
-      const events = await host.events(lane.sessionId, 50);
+      probe.events ??=
+        host.workerEvidenceEvents?.(lane.sessionId, 50).catch(() => []) ?? Promise.resolve([]);
+      const events = await probe.events;
       const latestInput = events.filter(({ kind }) => kind === "user-message").at(-1);
       if (latestInput?.turn_id === start.turnId) turnId = start.turnId;
     }
@@ -166,8 +194,6 @@ export async function dispatchContinuation(
     !workspaceMatches(lane, live)
   )
     return unavailable;
-  const previous = registry.workerTurnTaskSources(sessionId, lane.id, input.turnId).at(-1);
-  if (!previous) return unavailable;
   const request = {
     operation: "send",
     sessionId: worker,
@@ -179,15 +205,8 @@ export async function dispatchContinuation(
     experimentalEnabled: true,
   };
   try {
-    registry.rememberWorkerTask(
-      sessionId,
-      lane.id,
-      input.requestId,
-      undefined,
-      "user-continue",
-      undefined,
-      previous.requestId,
-    );
+    if (!registry.claimWorkerContinuation(sessionId, lane.id, input.requestId, input.turnId))
+      return known() ? (replay() ?? unknown) : unavailable;
   } catch {
     return { ...unavailable, reason: REMOTE_ERROR_CODES.workerTaskRegistrationFailed };
   }

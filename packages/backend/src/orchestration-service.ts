@@ -1,7 +1,11 @@
 import { leadOverview } from "./orchestration/lead-overview";
 import { dispatchContinuation } from "./orchestration/worker-continue";
 import type { ConversationReadState } from "@agentkib/runtime-protocol";
-import { workerRoleDelivery, workerRoleGeneration } from "./orchestration/worker-role-delivery";
+import {
+  workerRoleDelivery,
+  workerRoleGeneration,
+  type WorkerEvidenceEvent,
+} from "./orchestration/worker-role-delivery";
 import {
   clearLeadAutoTurns,
   countLeadAutoTurn,
@@ -319,6 +323,8 @@ export type LaneHost = {
    * (`catchUp`). A turn whose start is not known has a null `startedAt`.
    */
   endedTurns?(sessionId: string): Promise<LaneEndedTurn[]>;
+  /** Existing host evidence only. These readers must not contact or start an Agent. */
+  workerEvidenceEvents?(sessionId: string, limit: number): Promise<readonly WorkerEvidenceEvent[]>;
   continuationResult?(sessionId: string): Promise<ConversationReadState | undefined>;
   personSend?(value: Record<string, unknown>): Promise<unknown>;
 };
@@ -2502,7 +2508,9 @@ export class OrchestrationService {
       return refuse(workerReason(live) ?? "worker-busy");
     const requestId = review?.delivery.requestId ?? randomUUID();
     const generation = !review && lane.role ? workerRoleGeneration(live) : null;
-    const events = generation ? await this.lanes.events(lane.sessionId, 50).catch(() => []) : [];
+    const events = generation
+      ? ((await this.lanes.workerEvidenceEvents?.(lane.sessionId, 50).catch(() => [])) ?? [])
+      : [];
     const current = revalidate();
     const assigned = current.lanes.find(({ id }) => id === lane.id)!;
     const { delivery, includeDescription } = workerRoleDelivery(

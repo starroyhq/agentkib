@@ -850,6 +850,42 @@ export class SessionReaders {
       );
     return { summary, native, workspace };
   }
+  /** Read a verified local transcript without retaining a client history cursor. */
+  async workerEvidenceEvents(
+    target: {
+      provider: SessionAgent;
+      nativeId: string;
+      workspace: string;
+      transcript: string | null;
+    },
+    limit: number,
+  ) {
+    if (!target.transcript || !this.#history.has(target.provider)) return [];
+    const native: NativeSession = {
+      native_ref: target.nativeId,
+      agent: target.provider,
+      title: null,
+      created_at: null,
+      updated_at: null,
+      message_count: null,
+      git_branch: null,
+      archived: false,
+      sidechain: false,
+      availability: "readable",
+      origin: "interactive",
+      cwd: target.workspace,
+    };
+    const page = await this.#readEvents(
+      native,
+      target.workspace,
+      null,
+      limit,
+      target.transcript,
+      false,
+    );
+    return page.events;
+  }
+
   /** `retainCursor` false keeps no cursor; see [SessionPaging.read]. */
   async events(value: unknown): Promise<ConversationEventPage> {
     const { sessionId, cursor, limit, retainCursor } = parameters(

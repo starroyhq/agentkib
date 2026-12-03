@@ -29,6 +29,8 @@ import {
   pendingWorkerTaskRequestIds,
   readWorkerTurnSources,
   rememberWorkerTask,
+  claimWorkerContinuation,
+  prepareWorkerContinuations,
   removeWorkerTurnSources,
   workerTurnsByNativeReceipt,
   WORKER_TURN_SOURCES_TABLES,
@@ -480,17 +482,11 @@ export class LeadRegistry {
     title?: string,
     source: WorkerTaskSource["source"] = "worker-send",
     roleDelivery?: WorkerRoleDelivery,
-    previousTaskRequestId?: string,
   ): void {
     this.#transaction(leadId, (lead, database) => {
       const lane = lead?.lanes.find(({ id }) => id === laneId);
       if (!lead || !lane) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
       rememberWorkerTask(database, leadId, laneId, requestId, source);
-      if (source === "user-continue" && previousTaskRequestId) {
-        addLeadRecord(lead, "send", laneId, requestId, source);
-        lead.records.at(-1)!.previousTaskRequestId = previousTaskRequestId;
-        lead.revision++;
-      }
       if (source === "worker-send") {
         if (roleDelivery) lane.roleDelivery = roleDelivery;
         else delete lane.roleDelivery;
@@ -502,6 +498,33 @@ export class LeadRegistry {
         lead.revision++;
       }
       return { lead, value: undefined };
+    });
+  }
+
+  claimWorkerContinuation(
+    leadId: string,
+    laneId: string,
+    requestId: string,
+    turnId: string,
+  ): boolean {
+    return this.#transaction(leadId, (lead, database) => {
+      const lane = lead?.lanes.find(({ id }) => id === laneId);
+      if (
+        !lead ||
+        !lane ||
+        lead.paused ||
+        (lane.latestTaskStart && lane.latestTaskStart.turnId !== turnId)
+      )
+        return { lead, value: false };
+      const previous = readWorkerTurnSources(database, leadId, laneId, turnId).at(-1);
+      if (!previous) return { lead, value: false };
+      prepareWorkerContinuations(database);
+      if (!claimWorkerContinuation(database, leadId, laneId, requestId, previous.requestId))
+        return { lead, value: false };
+      addLeadRecord(lead, "send", laneId, requestId, "user-continue");
+      lead.records.at(-1)!.previousTaskRequestId = previous.requestId;
+      lead.revision++;
+      return { lead, value: true };
     });
   }
 

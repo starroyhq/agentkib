@@ -4,6 +4,8 @@ import type { WorkerRole } from "@agentkib/runtime-protocol";
 const ROLE_REFRESH_MS = 24 * 60 * 60_000;
 const ROLE_REFRESH_DISPATCHES = 20;
 
+export type WorkerEvidenceEvent = { id?: unknown; kind?: unknown; turn_id?: unknown };
+
 export type WorkerRoleDelivery = {
   digest: string;
   generation: string;
@@ -31,7 +33,7 @@ export function workerRoleDelivery(
   previous: WorkerRoleDelivery | undefined,
   role: WorkerRole | undefined,
   generation: string | null,
-  events: readonly Record<string, unknown>[],
+  events: readonly WorkerEvidenceEvent[],
   requestId: string,
   canOmit: boolean,
   now = Date.now(),

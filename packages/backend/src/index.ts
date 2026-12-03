@@ -2847,8 +2847,10 @@ export class TypeScriptBackend {
         web: (read) => this.#withWebRead(read),
         antigravityEnabled: antigravityAcpEnabled(this.environment),
       }),
-      continuationResult: (id) =>
-        this.#readStates?.get(id, "observer").catch(() => undefined) ?? Promise.resolve(undefined),
+      continuationResult: async (id) => this.#readStates?.workerContinuationResult(id),
+      workerEvidenceEvents: async (id, limit) =>
+        (await (dsh(id)?.workerEvidenceEvents(id, limit) ??
+          this.#readStates?.workerEvidenceEvents(id, limit))) ?? [],
       personSend: async (request) =>
         this.#requestWebSession(request, { restrictCodexNativePolicy: true }),
       endedTurns: async (sessionId) => {

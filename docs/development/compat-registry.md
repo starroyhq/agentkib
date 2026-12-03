@@ -11,6 +11,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
 | `packages/backend/src/orchestration-registry.ts` | `Compatibility: An old host applied its default limit as a hard pause.` | 升级后解除默认 25 轮留下的自动暂停，自设上限与人工暂停仍保留。新记录的轮次提醒、职责送达与最后派活信息是可选 JSON 键，旧宿主仍可读取。 | 0.37.6 及更早宿主写出的委派记录。 | 按 U45 保留至 0.38.0（含），且受支持的升级、回退来源都不会再留下默认轮次暂停。 |
+| `packages/backend/src/orchestration-turn-sources.ts` | `Compatibility: Previous hosts keep reading and writing the original task columns.` | 首次认领「继续」时在任务表补可空的 `previous_request_id`，同一 Worker 的同一原任务只能有一个未撤的继续认领。旧宿主读写原有列，落下的空值仍可读。 | 降级到 0.37.6 及更早版本共用的托管账本。 | 保留至 0.38.0（含），确认受支持的升级起点均已有新列后移除补列分支。 |
 | `packages/backend/src/agents/antigravity/antigravity-history.ts` | `A fallback starts a local snapshot. Keep its cursor bound to that source.` | ACP 历史不可读时，旧 ACP 会话 ID 仍可打开同工作区的 App／IDE 本地历史，旧游标保持原来源。 | 保存了原始 ACP 会话 ID 的索引及本地 App／IDE 记录。 | 受支持版本均采用统一会话键，且分页保存了读源和归属后，移除此跨来源兼容。 |
 | `packages/backend/src/agents/devin/devin-role-login.ts` | `Legacy builds before the shared ACP daemon accepted plain` | 旧 Devin 沿用 `devin acp`，新版明确使用独立进程。 | Devin 3000.14 和 3000.15 | 最低受支持的 Devin 提供显式独立进程模式时移除。 |
 | `apps/desktop/src/core/query-client.ts` | `fallbackQueryClient` | 保留在主应用 QueryClientProvider 外独立渲染的桌面入口所用的共享查询客户端。 | 仍可独立挂载的桌面入口及其夹具。 | 确认所有入口均由 QueryClientProvider 包裹后移除。 |

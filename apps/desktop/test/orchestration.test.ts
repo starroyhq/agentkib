@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { parkAntigravityActivationWork } from "../../../packages/backend/src/sessions/provider-policy-work";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -1395,6 +1395,9 @@ describe("Worker roles", () => {
     expect(personSend).not.toHaveBeenCalled();
     expect(await run()).toMatchObject({ controlOutcome: "unknown" });
     expect(await run()).toMatchObject({ controlOutcome: "unknown" });
+    expect(await run({ requestId: randomUUID() })).toMatchObject({
+      controlOutcome: "not-dispatched",
+    });
     expect(personSend).toHaveBeenCalledExactlyOnceWith({
       operation: "send",
       sessionId: WORKER,
@@ -1419,6 +1422,106 @@ describe("Worker roles", () => {
       ),
     ).toEqual([{ requestId: "b617e326-3733-4646-8081-fee66e83e13c", source: "user-continue" }]);
   });
+
+  it.each([
+    { agent: "claude-code", sessionId: "claude-other", devices: [DEVICE, DEVICE] },
+    { agent: "codex", sessionId: WORKER, devices: [DEVICE, "phone"] },
+  ])(
+    "sends only one native Continue for concurrent $agent requests",
+    async ({ sessionId, devices }) => {
+      const root = directory();
+      const native = path.join(root, "native-inputs.jsonl");
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const firstInput = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      const personSend = vi.fn(async ({ requestId, text }: Record<string, unknown>) => {
+        appendFileSync(native, JSON.stringify({ requestId, text }) + "\n");
+        firstInput.resolve();
+        await finish.promise;
+        return { accepted: true, controlOutcome: "accepted" };
+      });
+      // Both calls see the interrupted turn. Hold both while they fetch the same evidence.
+      const continuationResult: NonNullable<LaneHost["continuationResult"]> = async () => {
+        entered.resolve();
+        await release.promise;
+        return {
+          source: "agentkib",
+          freshness: "current",
+          status: "read",
+          version: "native",
+          latestResult: {
+            id: "old-result",
+            outcome: "failed",
+            turnId: "old-turn",
+            itemId: null,
+            completedAt: null,
+          },
+          firstUnread: null,
+        };
+      };
+      const { lanes, calls, lives } = host({
+        personSend,
+        continuationResult,
+        managed: async () => true,
+      });
+      const orchestration = service(lanes, root);
+      await assignWorker(orchestration, sessionId);
+      lives.set(sessionId, { ...(await lanes.live(sessionId)), workerContinuationSupported: true });
+      const lane = orchestration.status(LEAD)!.lanes[0]!;
+      await orchestration.call(LEAD, "worker_send", { worker: lane.name, text: "Prior task" });
+      orchestration.workerTaskStarted(sessionId, String(calls.at(-1)!.requestId), "old-turn");
+
+      const start = (device: string) =>
+        orchestration.continueWorker(
+          LEAD,
+          sessionId,
+          device,
+          {
+            requestId: randomUUID(),
+            turnId: "old-turn",
+            runtimeBootId: "boot",
+          },
+          () => {},
+        );
+      const first = start(devices[0]!);
+      await entered.promise;
+      const sampled = Promise.withResolvers<void>();
+      const proceed = Promise.withResolvers<void>();
+      const claude = devices[0] === devices[1];
+      if (claude) {
+        const live = lanes.live;
+        vi.spyOn(lanes, "live").mockImplementationOnce(async (id) => {
+          const snapshot = await live(id);
+          sampled.resolve();
+          await proceed.promise;
+          return snapshot;
+        });
+      }
+      const second = start(devices[1]!);
+      if (claude) await sampled.promise;
+      release.resolve();
+      await firstInput.promise;
+      if (claude) {
+        finish.resolve();
+        expect(await first).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+        proceed.resolve();
+      }
+      try {
+        expect(await second).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      } finally {
+        finish.resolve();
+      }
+      expect(await first).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      expect(personSend).toHaveBeenCalledOnce();
+      expect(
+        readFileSync(native, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line).text),
+      ).toEqual(["Continue"]);
+    },
+  );
 
   it("does not read a result before a task starts or resume a normally ended Claude task", async () => {
     const continuationResult = vi.fn(async () => ({
@@ -1473,23 +1576,31 @@ describe("Worker roles", () => {
 
   it("offers continuation across a host restart only for the most recent proven native input", async () => {
     let nativeTurn = "old-start";
+    const events = vi.fn(async () => [{ kind: "user-message", turn_id: nativeTurn }]);
+    const continuationResult = vi.fn(
+      async () =>
+        ({
+          source: "agentkib",
+          freshness: "current",
+          status: "read",
+          version: "native",
+          latestResult: {
+            id: "last-result",
+            turnId: "older-completed",
+            itemId: null,
+            outcome: "completed",
+            completedAt: "2026-01-01T00:00:00Z",
+          },
+          firstUnread: null,
+        }) satisfies Awaited<ReturnType<NonNullable<LaneHost["continuationResult"]>>>,
+    );
     const { lanes, calls, lives } = host({
       personSend: async () => ({ accepted: true, controlOutcome: "accepted" }),
-      events: async () => [{ kind: "user-message", turn_id: nativeTurn }],
-      continuationResult: async () => ({
-        source: "agentkib",
-        freshness: "current",
-        status: "read",
-        version: "native",
-        latestResult: {
-          id: "last-result",
-          turnId: "older-completed",
-          itemId: null,
-          outcome: "completed",
-          completedAt: "2026-01-01T00:00:00Z",
-        },
-        firstUnread: null,
-      }),
+      events: async () => {
+        throw new Error("Unexpected native history request");
+      },
+      workerEvidenceEvents: events,
+      continuationResult,
     });
     const root = directory();
     const before = service(lanes, root, "earlier-boot");
@@ -1498,19 +1609,31 @@ describe("Worker roles", () => {
     await before.call(LEAD, "worker_send", { ...worker, text: "Prior task" });
     before.workerTaskStarted(WORKER, String(calls.at(-1)!.requestId), "old-start");
     expect((await before.overview(LEAD))?.workers).toMatchObject([{ continuation: null }]);
+    expect(events).not.toHaveBeenCalled();
     await before.close();
     lives.set(WORKER, { ...(await lanes.live(WORKER)), runtimeBootId: "new-boot" });
     const after = service(lanes, root, "new-boot");
-    expect((await after.overview(LEAD))?.workers).toMatchObject([
-      { continuation: { turnId: "old-start", runtimeBootId: "new-boot" } },
-    ]);
+    for (const overview of await Promise.all([after.overview(LEAD), after.overview(LEAD)]))
+      expect(overview?.workers).toMatchObject([
+        { continuation: { turnId: "old-start", runtimeBootId: "new-boot" } },
+      ]);
+    expect(events).toHaveBeenCalledExactlyOnceWith(WORKER, 50);
+    expect(continuationResult).toHaveBeenCalledTimes(2);
     nativeTurn = "newer-input";
+    lives.set(WORKER, { ...(await lanes.live(WORKER)), revision: 4 });
     expect((await after.overview(LEAD))?.workers).toMatchObject([{ continuation: null }]);
+    expect(events).toHaveBeenCalledTimes(2);
+    expect(continuationResult).toHaveBeenCalledTimes(3);
   });
 
   it("only omits responsibilities after a native start in the same verified context", async () => {
     const events = [{ id: "anchor", kind: "agent-message" }];
-    const { lanes, calls, lives } = host({ events: async () => events });
+    const { lanes, calls, lives } = host({
+      events: async () => {
+        throw new Error("Unexpected native history request");
+      },
+      workerEvidenceEvents: async () => events,
+    });
     const orchestration = service(lanes);
     await assignWorker(orchestration);
     const live = {

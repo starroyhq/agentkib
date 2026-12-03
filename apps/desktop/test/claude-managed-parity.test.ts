@@ -1327,12 +1327,6 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             released: false,
             writerCleanup: { version: 1, system: original },
           });
-          expect((await first.capabilities(id, true)).features).toMatchObject({
-            "writer-cleanup-restart": { available: true },
-          });
-          expect((await first.capabilities(id, false)).features).not.toHaveProperty(
-            "writer-cleanup-restart",
-          );
           await first.shutdown();
           if (scenario !== "same boot")
             system.mockReturnValue({

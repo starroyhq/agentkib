@@ -84,7 +84,6 @@ import {
 } from "./claude-pending-receipt-sessions";
 import {
   canObserveClaudeWriterCleanup,
-  claudeOwnedWriterUnconfirmed,
   recordClaudeWriterCleanup,
   recoverClaudeWriterCleanup,
 } from "./claude-writer-cleanup";
@@ -136,6 +135,7 @@ import {
   type ClaudeRecoveryObservation,
 } from "./claude-reconcile";
 import {
+  claudeOwnedWriterUnconfirmed,
   ClaudeReconciliationState,
   projectClaudeRecoveryFeatures,
   restrictClaudeLiveControls,
@@ -6317,12 +6317,15 @@ export class ClaudeManagedReadOwner {
       ? { available: false, reason: deleteReason }
       : { available: true };
     if (controls)
-      projectClaudeRecoveryFeatures(features, live, {
-        record,
-        canEndProcess:
-          this.#ownerLocks.has(id) && this.#runners.get(id)?.canEndOwnedProcess === true,
-        canFork: recoveryFork && map.fork,
-      });
+      projectClaudeRecoveryFeatures(
+        features,
+        live,
+        !checking &&
+          live.status === "outcome-unknown" &&
+          this.#ownerLocks.has(id) &&
+          this.#runners.get(id)?.canEndOwnedProcess === true,
+        recoveryFork && map.fork,
+      );
     return {
       sessionId: id,
       executionMode: live.executionMode,

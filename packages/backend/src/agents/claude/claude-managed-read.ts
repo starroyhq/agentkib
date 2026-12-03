@@ -44,6 +44,7 @@ import {
 import {
   captureClaudeSettings,
   prepareClaudeSettingsRevision,
+  projectClaudeCatalogContinuation,
   projectClaudeLiveOwnership,
   projectClaudeManagedLiveSource,
   projectClaudeMissingHistory,
@@ -334,7 +335,6 @@ import {
   assertClaudeBridgeUnclaimed,
   claudeReleaseHasPendingInput,
   claudeReleaseOwnerAvailable,
-  coldClaudeStatus,
   interruptedSelfTurn,
   settledClaudeSnapshot,
   type ClaudeCatalogFacts,
@@ -4432,60 +4432,16 @@ export class ClaudeManagedReadOwner {
     unconfirmed = this.#catalogUnconfirmed.has(id),
     missingHistory = false,
   ): Record<string, unknown> | undefined {
-    const runner = this.#runners.get(id);
-    const runnerStatus =
-      unconfirmed && !runner?.hasWorker
-        ? "outcome-unknown"
-        : (runner?.status ?? (persisted && coldClaudeStatus(persisted)));
-    if (missingHistory)
-      return { status: "outcome-unknown", executionLocation: null, reason: CLAUDE_HISTORY_MISSING };
-    const status = runnerStatus === "waiting-approval" ? "awaiting-approval" : runnerStatus;
-    // A cached external owner cannot turn an unresolved outcome into a fork choice.
-    if (status === "outcome-unknown")
-      return {
-        status,
-        executionLocation: runner?.hasWorker ? "agentkib" : null,
-        ownershipReason: null,
-        reason: "control-outcome-unconfirmed",
-      };
-    if (runner?.isRetiring)
-      return {
-        status: status ?? "idle",
-        executionLocation: "agentkib",
-        ownershipReason: null,
-        reason: "session-retiring",
-      };
-    const ownership = this.#ownershipCache.get(id);
-    const reason = ownership && Date.now() - ownership.at < 5000 ? ownership.reason : null;
-    if (runner?.hasWorker || this.#starting.has(id))
-      return {
-        status: this.#starting.has(id) ? "starting" : (status ?? "idle"),
-        executionLocation: "agentkib",
-        ownershipReason: reason,
-        ...(runner?.backgroundTaskCount ? { backgroundTasks: runner.backgroundTaskCount } : {}),
-      };
-    if (reason)
-      return {
-        status: "idle",
-        executionLocation: [
-          "claude-owner-busy",
-          "claude-background-session-running",
-          "owner-opened-elsewhere",
-        ].includes(reason)
-          ? "external"
-          : null,
-        ownershipReason: reason,
-        reason,
-      };
-    if (!supportsClaudeManagedRunner())
-      return { status: "unsupported", executionLocation: null, reason: "platform-unsupported" };
-    if (this.#version && this.#version.value === null)
-      return {
-        status: "unsupported",
-        executionLocation: null,
-        reason: this.#installationMissing(),
-      };
-    return undefined;
+    return projectClaudeCatalogContinuation({
+      persisted,
+      unconfirmed,
+      missingHistory,
+      runner: this.#runners.get(id),
+      ownership: this.#ownershipCache.get(id),
+      starting: this.#starting.has(id),
+      supported: supportsClaudeManagedRunner(),
+      installationMissing: this.#version?.value === null ? this.#installationMissing() : undefined,
+    });
   }
 
   #nativeMetadata(nativeId: string, workspace: string, share?: ClaudeControlMetadataShare) {

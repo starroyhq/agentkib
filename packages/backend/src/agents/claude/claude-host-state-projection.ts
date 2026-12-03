@@ -1,3 +1,4 @@
+import { coldClaudeStatus } from "./claude-execution";
 import { supportsClaudeVersion } from "./claude-version";
 import {
   CLAUDE_CREATION_PERMISSION_MODES,
@@ -409,4 +410,81 @@ export function projectClaudeSettingsMenu(
     apps: [],
     contextReferences: { supportedTypes: ["file", "directory", "skill"] },
   };
+}
+
+export function projectClaudeCatalogContinuation({
+  persisted,
+  unconfirmed,
+  missingHistory,
+  runner,
+  ownership,
+  starting,
+  supported,
+  installationMissing,
+}: {
+  persisted?: Record<string, unknown>;
+  unconfirmed: boolean;
+  missingHistory: boolean;
+  runner?: ClaudeManagedRunnerProcess;
+  ownership?: { at: number; reason: string | null };
+  starting: boolean;
+  supported: boolean;
+  installationMissing?: string;
+}): Record<string, unknown> | undefined {
+  const runnerStatus =
+    unconfirmed && !runner?.hasWorker
+      ? "outcome-unknown"
+      : (runner?.status ?? (persisted && coldClaudeStatus(persisted)));
+  if (missingHistory)
+    return {
+      status: "outcome-unknown",
+      executionLocation: null,
+      reason: REMOTE_ERROR_CODES.claudeTranscriptMissing,
+    };
+  const status = runnerStatus === "waiting-approval" ? "awaiting-approval" : runnerStatus;
+  // A cached external owner cannot turn an unresolved outcome into a fork choice.
+  if (status === "outcome-unknown")
+    return {
+      status,
+      executionLocation: runner?.hasWorker ? "agentkib" : null,
+      ownershipReason: null,
+      reason: "control-outcome-unconfirmed",
+    };
+  if (runner?.isRetiring)
+    return {
+      status: status ?? "idle",
+      executionLocation: "agentkib",
+      ownershipReason: null,
+      reason: "session-retiring",
+    };
+  const reason = ownership && Date.now() - ownership.at < 5000 ? ownership.reason : null;
+  if (runner?.hasWorker || starting)
+    return {
+      status: starting ? "starting" : (status ?? "idle"),
+      executionLocation: "agentkib",
+      ownershipReason: reason,
+      ...(runner?.backgroundTaskCount ? { backgroundTasks: runner.backgroundTaskCount } : {}),
+    };
+  if (reason)
+    return {
+      status: "idle",
+      executionLocation: [
+        "claude-owner-busy",
+        "claude-background-session-running",
+        "owner-opened-elsewhere",
+      ].includes(reason)
+        ? "external"
+        : null,
+      ownershipReason: reason,
+      reason,
+    };
+  if (!supported)
+    return { status: "unsupported", executionLocation: null, reason: "platform-unsupported" };
+  if (installationMissing)
+    return {
+      status: "unsupported",
+      executionLocation: null,
+      reason: installationMissing,
+    };
+  return undefined;
 }

@@ -114,6 +114,10 @@ const probes: Record<string, Record<string, unknown>> = {
   [RUNTIME_METHODS.observeLocalCosts]: { provider: "fixture-invalid" },
 };
 
+it("keeps the initialized method inventory complete during a split", () => {
+  expect(methods).toHaveLength(206);
+});
+
 it.each(methods)("routes %s to a handler", async (method) => {
   // Most routes can be reached using empty arguments and their own validation.
   const invoke = () => rpc(method, probes[method]);

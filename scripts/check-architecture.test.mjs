@@ -312,6 +312,37 @@ test("new files cannot receive more counts than the base contained", (t) => {
   );
 });
 
+test("a transfer cannot borrow spare ceiling from another existing file", (t) => {
+  const { lint, write, writeBaseline, commit, registry } = gitFixture(t);
+  const other = "apps/desktop/src/existing.ts";
+  write(app, comparison + "\n" + marker);
+  write(other, "");
+  writeBaseline({
+    ...empty,
+    agent: { [app]: 1, [other]: 1 },
+    compatibility: { [app]: markerBudget, [other]: markerBudget },
+  });
+  write(registry, table(record(app, marker.slice(3)) + record(other, marker.slice(3))));
+  const base = commit();
+  write(app, "");
+  write(other, comparison + "\n" + marker);
+  write(moved, 'if (agent === "devin") dispatch();');
+  writeBaseline({ ...empty, agent: { [other]: 1, [moved]: 1 } });
+  assert.match(lint("--base", base).stderr, /claim 1 agent counts, but originals released only 0/);
+
+  write(moved, marker);
+  writeBaseline({
+    ...empty,
+    agent: { [other]: 1 },
+    compatibility: { [other]: markerBudget, [moved]: markerBudget },
+  });
+  write(registry, table(record(other, marker.slice(3)) + record(moved, marker.slice(3))));
+  assert.match(
+    lint("--base", base).stderr,
+    /claim 1 compatibility counts, but originals released only 0/,
+  );
+});
+
 test("spare ceilings and previously existing files do not qualify as transfers", (t) => {
   const { lint, write, writeBaseline, commit } = gitFixture(t);
   const other = "apps/desktop/src/existing.ts";

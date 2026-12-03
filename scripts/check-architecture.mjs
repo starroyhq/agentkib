@@ -411,7 +411,8 @@ function revisionBaseline(root, tree) {
   return captureBaseline(scanFiles(files));
 }
 
-function checkBaselineGrowth(root, tree, baseline, files) {
+function checkBaselineGrowth(root, base, baseline, files) {
+  const tree = revisionTree(root, base);
   const previous = revisionBaseline(root, tree);
   validateBaseline(previous);
   const current = { ...baseline };
@@ -426,6 +427,7 @@ function checkBaselineGrowth(root, tree, baseline, files) {
     }
     return sourceCounts.get(file);
   }
+  let changedOriginals;
   const movedMarkers = new Set();
   for (const [section, budgetCount, sourceCount] of [
     ["agent", (count) => count ?? 0, (file) => file?.agentJudgments.length ?? 0],
@@ -467,9 +469,19 @@ function checkBaselineGrowth(root, tree, baseline, files) {
       const actualReduction = sourceCount(baseCounts(file)) - sourceCount(files.get(file));
       removed += Math.min(reduction, Math.max(0, actualReduction));
     }
-    if (added > removed)
+    // An existing file can absorb a moved comparison without spending more baseline.
+    // Count its actual growth against transfers too, even if its ceiling is unchanged.
+    changedOriginals ??= git(root, ["diff", "--no-renames", "--name-only", "-z", base, "--"])
+      .split("\0")
+      .filter((file) => jsFamilyFile.test(file) && tree.has(file));
+    const netRemoved = changedOriginals.reduce(
+      (total, file) => total + sourceCount(baseCounts(file)) - sourceCount(files.get(file)),
+      0,
+    );
+    const transferable = Math.max(0, Math.min(removed, netRemoved));
+    if (added > transferable)
       throw new Error(
-        `Architecture baseline grew: new files claim ${added} ${section} counts, but originals released only ${removed}.`,
+        `Architecture baseline grew: new files claim ${added} ${section} counts, but originals released only ${transferable}.`,
       );
   }
   if (!isDeepStrictEqual(tightenedBaseline(current, previous), current))
@@ -518,9 +530,7 @@ function main() {
   validateBaseline(baseline);
   const files = scanFiles(workingSources(root));
   const movedMarkers =
-    values.base === undefined
-      ? undefined
-      : checkBaselineGrowth(root, revisionTree(root, values.base), baseline, files);
+    values.base === undefined ? undefined : checkBaselineGrowth(root, values.base, baseline, files);
   const errors = violations(
     files,
     baseline,

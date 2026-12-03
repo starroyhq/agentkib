@@ -808,8 +808,14 @@ describe("Project Agent from a paired device", () => {
         "lead-status",
         assignment.assignOperation,
       ]);
+      const before = Date.now();
       const readback = await device.api("managed/project-agent?sessionId=claude-session");
-      expect(readback).toEqual({ status: 200, data: { lead: assigned, capable: true } });
+      expect(readback).toEqual({
+        status: 200,
+        data: { lead: assigned, capable: true, hostNow: expect.any(Number) },
+      });
+      expect(readback.data.hostNow).toBeGreaterThanOrEqual(before);
+      expect(readback.data.hostNow).toBeLessThanOrEqual(Date.now());
     },
   );
 

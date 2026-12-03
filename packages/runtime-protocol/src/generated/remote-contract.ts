@@ -520,6 +520,29 @@ export const REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT = {
   },
 } as const;
 
+export const REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT = {
+  leadField: "lead",
+  noticeField: "notice",
+  noticeOptional: true,
+  notice: {
+    type: "object",
+    additionalProperties: false,
+    required: ["text", "expiresAt"],
+    properties: {
+      text: {
+        type: "string",
+        minLength: 1,
+        maxLength: 300,
+      },
+      expiresAt: {
+        type: "integer",
+        minimum: 0,
+        description: "Expiry as Unix epoch milliseconds.",
+      },
+    },
+  },
+} as const;
+
 export const REMOTE_SENT_ATTACHMENT_CONTRACT = {
   field: "attachments",
   eventKind: "user-message",
@@ -8376,6 +8399,12 @@ export type ProjectAgentReviewSummary = {
   status: "reviewing" | "fixing" | "waiting-limit" | "paused";
   /** ISO 8601 creation time. */
   createdAt: string;
+};
+
+export type ProjectAgentNotice = {
+  text: string;
+  /** Expiry as Unix epoch milliseconds. */
+  expiresAt: number;
 };
 
 export type ConversationSentAttachment = {

@@ -316,6 +316,7 @@ const traceSessionOperations = new Set<string>([
 ]);
 const traceWorkerWrites = new Set([
   "worker_send",
+  "worker_notice",
   "worker_stop",
   "worker_restart",
   "worker_settings",

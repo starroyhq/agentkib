@@ -8,7 +8,8 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import type { ConversationSubscription, SessionStreamEvent } from "@agentkib/conversation-state";
 import type { Access, ConversationReadState, Live } from "@agentkib/web-client";
 import { StrictMode } from "react";
@@ -635,4 +636,74 @@ it("reports a full stream budget and restores live controls when a slot is relea
     }),
   );
   expect(await screen.findByText("Live reply after reopening")).toBeVisible();
+});
+
+it("opens a review participant in the real desktop window route", async () => {
+  const lead = { ...session, agent: "claude-code" } as const;
+  const worker = { ...session, id: "review-worker", title: "Review Worker" };
+  vi.mocked(api.workspaceSessions).mockResolvedValue([lead, worker]);
+  const host = createHost({
+    catalogSessions: [lead, worker],
+    state: { ...live, executionMode: "claude-managed", executionLocation: "agentkib" },
+  });
+  const request = host.request.getMockImplementation()!;
+  host.request.mockImplementation((path, body) =>
+    path.startsWith("events?") &&
+    new URLSearchParams(path.split("?")[1]).get("sessionId") === worker.id
+      ? Promise.resolve({
+          status: 200,
+          body: {
+            events: [transcriptEvent("worker-history", "Participant native history")],
+            warnings: [],
+          },
+        })
+      : request(path, body),
+  );
+  const claude = {
+    request: vi.fn(async ({ operation }: { operation: string }) =>
+      operation === "lead-status"
+        ? {
+            lead: {
+              sessionId: lead.id,
+              paused: false,
+              scope: { workspaceIds: [workspace.id], policies: [], maxLanes: 4, maxAutoTurns: 25 },
+              pendingReports: 0,
+              workers: [],
+              reviews: [
+                {
+                  exchange: "review",
+                  subject: "Check export",
+                  author: "Worker reviewing the export",
+                  authorSessionId: worker.id,
+                  reviewer: "Other participant",
+                  waitingFor: "Other participant",
+                  round: 1,
+                  maxRounds: 3,
+                  status: "reviewing",
+                  createdAt: "2026-12-02T12:00:00Z",
+                },
+              ],
+            },
+          }
+        : { available: false },
+    ),
+  };
+  vi.stubGlobal("agentkibDesktop", {
+    claude,
+    events: { onRuntimeStatus: () => () => {} },
+  });
+  window.desktopConversation = host.bridge;
+  const router = await renderDesktop(lead);
+  expect(await screen.findByText("Existing window history")).toBeVisible();
+
+  const user = userEvent.setup();
+  const toolbar = document.querySelector<HTMLElement>("[data-session-window-session]")!;
+  await user.click(within(toolbar).getByRole("button", { name: tr("common.moreActions") }));
+  await user.click(await screen.findByRole("menuitem", { name: "Session actions…" }));
+  const participant = await screen.findByRole("button", { name: "Worker reviewing the export" });
+  await user.click(participant);
+
+  await waitFor(() => expect(router.state.location.search).toMatchObject({ sessionId: worker.id }));
+  expect(await screen.findByText("Participant native history")).toBeVisible();
+  expect(screen.queryByRole("dialog", { name: "Session actions" })).not.toBeInTheDocument();
 });

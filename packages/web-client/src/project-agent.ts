@@ -15,6 +15,7 @@ export type {
   ProjectAgentExecutionSide,
   ProjectAgentLeadEligibility,
   ProjectAgentReviewSummary,
+  ProjectAgentNotice,
   ProjectAgentRoleAvailability,
   ProjectAgentRoleReason,
   ProjectAgentWorkerAction,
@@ -33,6 +34,7 @@ import type {
   WorkerRoleInput,
   ProjectAgentLeadEligibility,
   ProjectAgentReviewSummary,
+  ProjectAgentNotice,
   ProjectAgentWorkerEligibility,
 } from "@agentkib/runtime-protocol";
 
@@ -100,6 +102,8 @@ export interface WorkerModelSettings {
 }
 
 export interface ProjectAgentStatus {
+  /** Host Unix time in milliseconds at the end of an overview read. */
+  hostNow?: number;
   lead: ProjectAgentState | null;
   capable?: boolean;
   eligibility?: ProjectAgentLeadEligibility;
@@ -137,6 +141,8 @@ export async function verifyProjectAgentAssignment(
 
 export interface ProjectAgentState {
   sessionId: string;
+  /** Absent on older hosts and when no notice is active. */
+  readonly notice?: ProjectAgentNotice;
   paused: boolean;
   /** The host will resume delegation once recovery completes. */
   recovering?: true;

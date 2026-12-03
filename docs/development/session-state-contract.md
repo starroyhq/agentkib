@@ -46,6 +46,10 @@ AgentKib 正在运行一轮时，按同一轮次标识记为已取消，确认�
 
 ## 版本协商
 
+项目 Agent 的概览可包含 `lead.notice`，字段为 `text` 和 Unix 纪元毫秒 `expiresAt`。
+旧宿主、公告已清除或已到期时省略该字段，面板不占位。概览只有读取入口，现有项目
+Agent 面板的会话及工作区授权同样适用。
+
 主机通过 `/access` 一起声明 `sessionStateVersion: 1` 和 `sessionStateProviders`。列表使用 Provider 的协议标识，只列出本设备、授权范围内确实为每条可读会话提供完整 v1 的 Provider。例如只接线 Claude 时，列表为 `["claude-code"]`，同一主机的 Codex 会话仍走已有字段。主机开始发送符合契约的状态后才公告。首批契约仅定义这两个可选字段，协议主版本沿用现值。
 
 客户端在快照和整个 `live.state` 替换到达时，用当前 `/access` 和所选会话自己的 Provider 调用 `negotiateSessionState`。TypeScript 和生成的 Dart 提供同样的三种结论。
@@ -65,3 +69,7 @@ AgentKib 正在运行一轮时，按同一轮次标识记为已取消，确认�
 3. 桌面与 Web 从共享 `session-ui` 迁移 `session-display-state.ts`、`use-session-controller.ts`、`session-composer.tsx`。优先收拢 Claude 的模型与权限选择、审批和交接面板、目录行和托盘的归属判断。模型入口遵循 `modelEntry`。独立的 `SessionWorkerAssignmentDialog.tsx` 使用宿主返回的候选结论。
 4. 手机把协商字段接入 `packages/agentkib_client/lib/src/models.dart` 的 `Access`，用生成的 `negotiateSessionState` 读取快照和增量。迁移 `LiveState.isTerminalClaude`、`ConversationController.canSend/canStop`、`conversation_controls.dart` 和 `conversation_status.dart`，同步核对设置、提问卡和接管入口。远端只展示授权投影给出的实际操作。
 5. 用同一个案例核对宿主准入、目录、详情、发消息及指派，包含设置孤儿回执、重启和旧插件结束事件迟到。协商夹具覆盖同一主机的已覆盖和未覆盖 Provider，以及覆盖内状态丢失或无效。界面接收自动核对的结论和失效通知。
+
+## 项目 Agent 概览时间
+
+已授权的 `GET /managed/project-agent?sessionId=…` 概览可附 `hostNow`，单位为 Unix 毫秒，与 `lead.notice.expiresAt` 使用同一宿主时钟。Web 接收后使用单调时钟计算经过时间。旧宿主缺少 `hostNow` 时，Web 显示公告正文，省略倒计时。

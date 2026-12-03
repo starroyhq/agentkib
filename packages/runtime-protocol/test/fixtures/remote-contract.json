@@ -102,6 +102,48 @@
       "experimentalEnabled": true
     }
   },
+  "projectAgentOverview": {
+    "withNotice": {
+      "capable": true,
+      "lead": {
+        "sessionId": "example-lead",
+        "paused": false,
+        "reason": null,
+        "scope": {
+          "workspaceIds": ["example-workspace"],
+          "policies": [],
+          "maxLanes": 10,
+          "maxAutoTurns": 3
+        },
+        "autoTurns": 0,
+        "pendingReports": 0,
+        "workers": [],
+        "roleChanges": [],
+        "notice": {
+          "text": "Run the relevant tests before handing off.",
+          "expiresAt": 1796241600000
+        }
+      }
+    },
+    "beforeNoticeSupport": {
+      "capable": true,
+      "lead": {
+        "sessionId": "example-lead",
+        "paused": false,
+        "reason": null,
+        "scope": {
+          "workspaceIds": ["example-workspace"],
+          "policies": [],
+          "maxLanes": 10,
+          "maxAutoTurns": 3
+        },
+        "autoTurns": 0,
+        "pendingReports": 0,
+        "workers": [],
+        "roleChanges": []
+      }
+    }
+  },
   "projectAgentAssignment": {
     "optionsQuery": {
       "operation": "lead-assignment-options",

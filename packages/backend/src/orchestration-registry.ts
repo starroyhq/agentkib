@@ -542,6 +542,21 @@ export class LeadRegistry {
     });
   }
 
+  hasStartedWorkerTask(leadId: string, laneId: string): boolean {
+    return (
+      withManagedLedgerReader(
+        this.dataDir,
+        (database) =>
+          hasWorkerTasksTable(database) &&
+          database
+            .prepare(
+              "SELECT 1 FROM orchestration_worker_tasks WHERE lead_id=? AND lane_id=? AND turn_id IS NOT NULL LIMIT 1",
+            )
+            .get(leadId, laneId) !== undefined,
+      ) === true
+    );
+  }
+
   hasWorkerContinuation(leadId: string, laneId: string, requestId: string): boolean {
     return (
       withManagedLedgerReader(

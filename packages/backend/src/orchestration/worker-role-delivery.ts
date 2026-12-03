@@ -14,45 +14,17 @@ export type WorkerRoleDelivery = {
   confirmed?: true;
 };
 
-class WorkerRoleContentGenerations {
-  readonly #ids = new WeakMap<object, number>();
-  #next = 0;
-
-  get(connection: object): number {
-    const existing = this.#ids.get(connection);
-    if (existing !== undefined) return existing;
-    const generation = ++this.#next;
-    this.#ids.set(connection, generation);
-    return generation;
-  }
-}
-
-const workerRoleContentGenerations = new WorkerRoleContentGenerations();
-
-export function withCodexWorkerContext(
-  live: Record<string, unknown>,
-  runner?: { session: { connected: boolean }; retiring?: boolean },
-) {
-  if (live.executionMode !== "codex-managed" || !runner?.session.connected || runner.retiring)
-    return live;
-  return {
-    ...live,
-    connectionGeneration: String(workerRoleContentGenerations.get(runner.session)),
-  };
-}
-
-export function workerRoleGeneration(agent: string, live: Record<string, unknown>): string | null {
-  const { runtimeBootId, connectionGeneration, executionMode, executionLocation } = live;
+export function workerRoleGeneration(live: Record<string, unknown>): string | null {
+  const { runtimeBootId, workerRoleContextGeneration, executionMode, executionLocation } = live;
   if (
-    !["claude-code", "codex", "deepseek-harness"].includes(agent) ||
     typeof runtimeBootId !== "string" ||
-    typeof connectionGeneration !== "string" ||
-    connectionGeneration === runtimeBootId ||
+    typeof workerRoleContextGeneration !== "string" ||
+    workerRoleContextGeneration === runtimeBootId ||
     !executionLocation ||
     live.activity === "compacting"
   )
     return null;
-  return JSON.stringify([agent, executionMode, runtimeBootId, connectionGeneration]);
+  return JSON.stringify([executionMode, runtimeBootId, workerRoleContextGeneration]);
 }
 
 export function workerRoleDelivery(

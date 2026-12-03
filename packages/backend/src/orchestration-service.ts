@@ -2501,7 +2501,7 @@ export class OrchestrationService {
     if (operation === "send" && live.sendEnabled !== true && !canWait)
       return refuse(workerReason(live) ?? "worker-busy");
     const requestId = review?.delivery.requestId ?? randomUUID();
-    const generation = !review && lane.role ? workerRoleGeneration(agent, live) : null;
+    const generation = !review && lane.role ? workerRoleGeneration(live) : null;
     const events = generation ? await this.lanes.events(lane.sessionId, 50).catch(() => []) : [];
     const current = revalidate();
     const assigned = current.lanes.find(({ id }) => id === lane.id)!;

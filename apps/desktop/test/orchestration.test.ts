@@ -1355,6 +1355,7 @@ describe("Worker roles", () => {
     });
     const orchestration = service(lanes);
     await assignWorker(orchestration);
+    lives.set(WORKER, { ...(await lanes.live(WORKER)), workerContinuationSupported: true });
     await orchestration.call(LEAD, "worker_send", { ...worker, text: "Previous instructions" });
     orchestration.workerTaskStarted(WORKER, String(calls.at(-1)!.requestId), "old-turn");
     const allowed = vi.fn();
@@ -1419,6 +1420,57 @@ describe("Worker roles", () => {
     ).toEqual([{ requestId: "b617e326-3733-4646-8081-fee66e83e13c", source: "user-continue" }]);
   });
 
+  it("does not read a result before a task starts or resume a normally ended Claude task", async () => {
+    const continuationResult = vi.fn(async () => ({
+      source: "agentkib" as const,
+      freshness: "current" as const,
+      status: "read" as const,
+      version: "native",
+      latestResult: {
+        id: "result",
+        turnId: "normal-turn",
+        itemId: null,
+        outcome: "ended" as const,
+        completedAt: "2026-12-03T08:00:00Z",
+      },
+      firstUnread: null,
+    }));
+    const personSend = vi.fn();
+    const { lanes, calls, lives } = host({
+      continuationResult,
+      personSend,
+      managed: async () => true,
+    });
+    const orchestration = service(lanes);
+    await orchestration.assignWorkers({ ...OWNER, workers: ["claude-other"] });
+    lives.set("claude-other", {
+      status: "idle",
+      runtimeBootId: "boot",
+      revision: 3,
+      sendEnabled: true,
+      workerContinuationSupported: true,
+    });
+    const overview = () => orchestration.overview(LEAD);
+    expect((await overview())?.workers).toMatchObject([{ continuation: null }]);
+    const lane = orchestration.status(LEAD)!.lanes[0]!;
+    await orchestration.call(LEAD, "worker_send", { worker: lane.name, text: "Review" });
+    expect((await overview())?.workers).toMatchObject([{ continuation: null }]);
+    expect(continuationResult).not.toHaveBeenCalled();
+    orchestration.workerTaskStarted(lane.sessionId, String(calls.at(-1)!.requestId), "normal-turn");
+    expect((await overview())?.workers).toMatchObject([{ continuation: null }]);
+    expect(continuationResult).toHaveBeenCalledExactlyOnceWith(lane.sessionId);
+    expect(
+      await orchestration.continueWorker(
+        LEAD,
+        lane.sessionId,
+        DEVICE,
+        { requestId: randomUUID(), turnId: "normal-turn", runtimeBootId: "boot" },
+        () => {},
+      ),
+    ).toMatchObject({ controlOutcome: "not-dispatched" });
+    expect(personSend).not.toHaveBeenCalled();
+  });
+
   it("offers continuation across a host restart only for the most recent proven native input", async () => {
     let nativeTurn = "old-start";
     const { lanes, calls, lives } = host({
@@ -1442,6 +1494,7 @@ describe("Worker roles", () => {
     const root = directory();
     const before = service(lanes, root, "earlier-boot");
     await assignWorker(before);
+    lives.set(WORKER, { ...(await lanes.live(WORKER)), workerContinuationSupported: true });
     await before.call(LEAD, "worker_send", { ...worker, text: "Prior task" });
     before.workerTaskStarted(WORKER, String(calls.at(-1)!.requestId), "old-start");
     expect((await before.overview(LEAD))?.workers).toMatchObject([{ continuation: null }]);
@@ -1467,7 +1520,7 @@ describe("Worker roles", () => {
       turnId: null,
       executionLocation: "agentkib",
       executionMode: "codex-managed",
-      connectionGeneration: "runner-1",
+      workerRoleContextGeneration: "runner-1",
       sendEnabled: true,
     };
     lives.set(WORKER, live);
@@ -1491,7 +1544,7 @@ describe("Worker roles", () => {
     const compacted = await send();
     expect(compacted.text).toContain(role.description);
     orchestration.workerTaskStarted(WORKER, compacted.requestId, "native-compacted");
-    lives.set(WORKER, { ...live, connectionGeneration: "runner-2" });
+    lives.set(WORKER, { ...live, workerRoleContextGeneration: "runner-2" });
     expect((await send()).text).toContain(role.description);
   });
 

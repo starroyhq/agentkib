@@ -30,7 +30,7 @@ export async function workerContinuation(
   lane: Lane,
   live: Live | null,
 ): Promise<ProjectAgentWorkerContinuation | null | undefined> {
-  if (!host.continuationResult || !["claude-code", "codex"].includes(lane.agent ?? "codex")) return;
+  if (!host.continuationResult || (live && live.workerContinuationSupported !== true)) return;
   if (
     lead.paused ||
     !live ||
@@ -45,11 +45,14 @@ export async function workerContinuation(
     )
   )
     return null;
+  const start = lane.latestTaskStart;
+  // A Worker without a bound task cannot be resumed. In particular, reading
+  // result metadata can start a native observer while the assignment is being read.
+  if (!start && !registry.hasStartedWorkerTask(lead.sessionId, lane.id)) return null;
   const state: ConversationReadState | undefined = await host.continuationResult(lane.sessionId);
   const result = state?.latestResult;
   if (state?.freshness !== "current") return null;
-  const start = lane.latestTaskStart;
-  const interrupted = result?.turnId && ["cancelled", "failed", "ended"].includes(result.outcome);
+  const interrupted = result?.turnId && ["cancelled", "failed"].includes(result.outcome);
   let turnId = interrupted ? result.turnId : null;
   if (start && start.turnId !== result?.turnId && start.bootId !== registry.bootId) {
     const completedAt = result?.completedAt ? Date.parse(result.completedAt) : -Infinity;

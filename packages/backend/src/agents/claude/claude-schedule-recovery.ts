@@ -212,10 +212,11 @@ export function claudeWorkerLiveControls(
   state: ClaudeHostState | null,
   runner?: { hasWorker: boolean; isRetiring: boolean; subagentEpoch: string },
 ) {
+  const generation = runner?.hasWorker && !runner.isRetiring ? runner.subagentEpoch : undefined;
   return {
     workerQueue: claudeWorkerQueueAdmission(state),
-    connectionGeneration:
-      runner?.hasWorker && !runner.isRetiring ? runner.subagentEpoch : undefined,
+    connectionGeneration: generation,
+    workerRoleContextGeneration: generation,
   };
 }
 

@@ -34,11 +34,16 @@ describe("Worker role delivery evidence", () => {
       workerRoleDelivery(sent, role, generation, [{ id: "unrelated" }], "next", true, 1)
         .includeDescription,
     ).toBe(true);
+    const live = {
+      runtimeBootId: "boot",
+      executionMode: "managed",
+      executionLocation: "agentkib",
+      connectionGeneration: "process",
+    };
+    expect(workerRoleGeneration(live)).toBeNull();
+    expect(workerRoleGeneration({ ...live, workerRoleContextGeneration: "boot" })).toBeNull();
     expect(
-      workerRoleGeneration("devin", { runtimeBootId: "boot", connectionGeneration: "process" }),
-    ).toBeNull();
-    expect(
-      workerRoleGeneration("claude-code", { runtimeBootId: "boot", connectionGeneration: "boot" }),
-    ).toBeNull();
+      workerRoleGeneration({ ...live, workerRoleContextGeneration: "process" }),
+    ).not.toBeNull();
   });
 });

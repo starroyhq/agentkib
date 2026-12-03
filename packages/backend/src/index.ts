@@ -2635,7 +2635,7 @@ export class TypeScriptBackend {
     };
     const live: LaneHost["live"] = async (sessionId, intent) => {
       const bridge = dsh(sessionId);
-      if (bridge) return bridge.live(sessionId, true);
+      if (bridge) return this.#dshSessionProvider.workerLive(sessionId);
       const agent = session(sessionId)?.agent;
       if (agent === "codex")
         return this.#withWebRead((owner) =>

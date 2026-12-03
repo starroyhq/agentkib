@@ -1,5 +1,5 @@
-import { withCodexWorkerContext } from "../../orchestration/worker-role-delivery";
 import { createHash, randomUUID } from "node:crypto";
+import { withCodexWorkerContext } from "./worker-context";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";

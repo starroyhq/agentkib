@@ -81,6 +81,7 @@ import {
   claudeReportsForTerminal,
   hostOwnedReportIds,
   hostReportIds,
+  terminalReportReplay,
 } from "./claude-terminal-handback";
 import { z } from "zod";
 

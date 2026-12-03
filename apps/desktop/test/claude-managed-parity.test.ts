@@ -1477,6 +1477,20 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         f.source.reports.map((report) => ({ ...report, mergedIds: [] })),
       );
       expect(owner.queuedReports(id)).toBe(0);
+      const reports = f.source.reports;
+      expect(() =>
+        owner.restoreTerminalReports(
+          { ...f.source.target, workspaceId: "different" },
+          "lead-owner",
+          reports,
+        ),
+      ).toThrow("unverified-session-identity");
+      expect(owner.queuedReports(id)).toBe(0);
+      expect(owner.restoreTerminalReports(f.source.target, "lead-owner", reports)).toBe(true);
+      expect(owner.restoreTerminalReports(f.source.target, "lead-owner", reports)).toBe(true);
+      expect(owner.queuedReports(id)).toBe(1);
+      expect(owner.ownedTerminalReportIds(id)).toEqual(new Set(reports.map(({ id }) => id)));
+
       foreground.mockResolvedValueOnce({ ...native, pid: native.pid + 1 });
       await expect(verify!(claim.assertAuthorized, true)).rejects.toThrow(
         "held:terminal-unverified",

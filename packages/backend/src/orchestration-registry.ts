@@ -25,6 +25,7 @@ import {
   bindWorkerTaskStart,
   discardUnstartedWorkerTask,
   expandWorkerHistoryTurns,
+  hasUnsettledWorkerContinuationClaim,
   hasWorkerContinuationTask,
   hasWorkerTasksTable,
   pendingWorkerTaskRequestIds,
@@ -519,11 +520,7 @@ export class LeadRegistry {
         return { lead, value: false };
       const previous = readWorkerTurnSources(database, leadId, laneId, turnId).at(-1);
       if (!previous) return { lead, value: false };
-      const claim = lane.continuationClaim;
-      if (
-        claim?.previousRequestId === previous.requestId &&
-        hasWorkerContinuationTask(database, leadId, laneId, claim.requestId)
-      )
+      if (hasUnsettledWorkerContinuationClaim(database, leadId, lane, previous.requestId))
         return { lead, value: false };
       if (!rememberWorkerTask(database, leadId, laneId, requestId, "user-continue"))
         return { lead, value: false };
@@ -533,6 +530,18 @@ export class LeadRegistry {
       lead.revision++;
       return { lead, value: true };
     });
+  }
+
+  canClaimWorkerContinuation(leadId: string, lane: Lane, turnId: string): boolean {
+    return (
+      withManagedLedgerReader(this.dataDir, (database) => {
+        const previous = readWorkerTurnSources(database, leadId, lane.id, turnId).at(-1);
+        return (
+          !!previous &&
+          !hasUnsettledWorkerContinuationClaim(database, leadId, lane, previous.requestId)
+        );
+      }) === true
+    );
   }
 
   discardUnstartedWorkerTask(leadId: string, laneId: string, requestId: string): void {

@@ -1424,6 +1424,103 @@ describe("Worker roles", () => {
   });
 
   it.each([
+    "not-dispatched",
+    "unknown",
+    "accepted",
+    "wrong-session",
+    "wrong-operation",
+    "implicit",
+  ] as const)(
+    "only releases an unknown continuation after its exact refused receipt (%s)",
+    async (settlement) => {
+      const root = directory();
+      const requestId = randomUUID();
+      const deviceId = "person-device";
+      const personSend = vi
+        .fn<LaneHost["control"]>()
+        .mockImplementationOnce(async () => {
+          claimManagedCommand(
+            root,
+            requestId,
+            settlement === "wrong-session" ? "other-session" : WORKER,
+            "fixture-fingerprint",
+            deviceId,
+            { operation: settlement === "wrong-operation" ? "steer" : "send" },
+          );
+          return { accepted: false, controlOutcome: "unknown" };
+        })
+        .mockResolvedValue({ accepted: true, controlOutcome: "accepted" });
+      const { lanes, calls, lives } = host({
+        personSend,
+        continuationResult: async () => ({
+          source: "agentkib",
+          freshness: "current",
+          status: "read",
+          version: "native",
+          latestResult: {
+            id: "result",
+            turnId: "interrupted",
+            itemId: null,
+            outcome: "failed",
+            completedAt: null,
+          },
+          firstUnread: null,
+        }),
+      });
+      const before = service(lanes, root, "old-host");
+      await assignWorker(before);
+      lives.set(WORKER, { ...(await lanes.live(WORKER)), workerContinuationSupported: true });
+      await before.call(LEAD, "worker_send", { ...worker, text: "Previous task" });
+      before.workerTaskStarted(WORKER, String(calls.at(-1)!.requestId), "interrupted");
+      const run = (orchestration: OrchestrationService, id: string, device = deviceId) =>
+        orchestration.continueWorker(
+          LEAD,
+          WORKER,
+          device,
+          {
+            requestId: id,
+            turnId: "interrupted",
+            runtimeBootId: "boot",
+          },
+          () => {},
+        );
+      expect(await run(before, requestId)).toMatchObject({ controlOutcome: "unknown" });
+      expect(await run(before, randomUUID())).toMatchObject({ controlOutcome: "not-dispatched" });
+      await before.close();
+
+      const outcome =
+        settlement === "unknown" || settlement === "accepted" ? settlement : "not-dispatched";
+      finishManagedCommand(root, requestId, {
+        requestId,
+        sessionId: settlement === "wrong-session" ? "other-session" : WORKER,
+        accepted: outcome === "accepted",
+        completed: false,
+        ...(settlement === "implicit" ? {} : { controlOutcome: outcome }),
+      });
+      const after = service(lanes, root, "new-host");
+      const released = settlement === "not-dispatched";
+      expect((await after.overview(LEAD))?.workers).toMatchObject([
+        {
+          continuation: released ? { turnId: "interrupted", runtimeBootId: "boot" } : null,
+        },
+      ]);
+      expect(await run(after, randomUUID(), "another-device")).toMatchObject({
+        accepted: released,
+        controlOutcome: released ? "accepted" : "not-dispatched",
+      });
+      if (released) {
+        expect(await run(after, requestId)).toMatchObject({
+          requestId,
+          accepted: false,
+          controlOutcome: "not-dispatched",
+        });
+        expect(await run(after, randomUUID())).toMatchObject({ controlOutcome: "not-dispatched" });
+      }
+      expect(personSend).toHaveBeenCalledTimes(released ? 2 : 1);
+    },
+  );
+
+  it.each([
     { agent: "claude-code", sessionId: "claude-other", devices: [DEVICE, DEVICE] },
     { agent: "codex", sessionId: WORKER, devices: [DEVICE, "phone"] },
   ])(

@@ -3,6 +3,7 @@ import {
   ApiError,
   sessionMessageFits,
   sessionMessageLimit,
+  sessionManagementCapabilities,
   type Access,
   type ConversationSessionSummary,
   type Live,
@@ -35,6 +36,7 @@ import { composerSettingsStatus } from "./composer-layout-copy";
 import { OperationDisclosure, OperationGroup, OperationRow } from "./operation-layout";
 import { blockedWhileCompacting } from "./session-activity";
 import { sessionAgentCopy } from "./session-agent-copy";
+import { CLAUDE_MISSING_HISTORY_REASON } from "../../reason-code-presentation";
 import { sessionCopyForSurface, sessionReason } from "./session-copy";
 import { webLayoutCopy } from "./web-layout-copy";
 
@@ -277,6 +279,9 @@ export function SessionTools({
       capabilities.features[action]?.available
     );
   }
+  const removesMissingHistory =
+    capabilities?.sessionId === selected && capabilities.reason === CLAUDE_MISSING_HISTORY_REASON;
+  const archiveLabel = removesMissingHistory ? copy.removeFromList : copy.archive;
   const actionLabels: Record<string, string> = {
     inspect: copy.inspect,
     steer: copy.steer,
@@ -289,7 +294,7 @@ export function SessionTools({
     "queue-pause": agentCopy.pauseQueue,
     "queue-resume": agentCopy.resumeQueue,
     rename: copy.rename,
-    archive: copy.archive,
+    archive: archiveLabel,
     unarchive: copy.unarchive,
     delete: copy.delete,
     fork: copy.fork,
@@ -302,6 +307,7 @@ export function SessionTools({
     try {
       const result = await runSessionAction(action, fields);
       if (result) {
+        if (action === "archive" && removesMissingHistory && result.accepted !== true) return false;
         if (action === "inspect") setContext(result.context);
         if (action === "fork" && result.sessionId && result.sessionId !== selected) {
           setOpen(false);
@@ -343,12 +349,15 @@ export function SessionTools({
       </div>
     );
   };
-  const archiveAction: SessionAction | null =
-    capabilities?.features.archive || capabilities?.features.unarchive
-      ? current.archived
-        ? "unarchive"
-        : "archive"
-      : null;
+  const archiveAction = current.archived ? "unarchive" : "archive";
+  const showArchive =
+    sessionManagementCapabilities(
+      current.agent,
+      capabilities?.sessionId === selected ? capabilities : undefined,
+    ).includes(archiveAction) &&
+    (removesMissingHistory
+      ? enabled(archiveAction)
+      : !!(capabilities?.features.archive || capabilities?.features.unarchive));
   const reorderable = operationsQueue ? reorderableQueueItems(queue?.data, operationsQueue) : [];
   const offeredQueueAction = (action: SessionQueueAction) =>
     operationsQueue?.actions.includes(action) === true;
@@ -444,11 +453,10 @@ export function SessionTools({
             </OperationRow>
             <OperationRow className="block space-y-2">
               <div className="flex flex-wrap items-start gap-2">
-                {/* Archiving is the agent's own (Codex); AgentKib keeps no archive of its own. */}
-                {archiveAction &&
+                {showArchive &&
                   actionButton(
                     archiveAction,
-                    archiveAction === "unarchive" ? copy.unarchive : copy.archive,
+                    archiveAction === "unarchive" ? copy.unarchive : archiveLabel,
                     {},
                     true,
                     "default",

@@ -19,6 +19,7 @@ export function SessionDirectoryTrailing({
   remoteReadStateMarkSupported,
   onChanged,
   onDeleted,
+  onRemovedFromList,
   onConnectTerminal,
   onOpenIntegrations,
   onOpenWorkspaces,
@@ -33,6 +34,7 @@ export function SessionDirectoryTrailing({
   remoteReadStateMarkSupported?: boolean;
   onChanged: () => void;
   onDeleted: () => void;
+  onRemovedFromList: () => void;
   onConnectTerminal: () => void;
   onOpenIntegrations?: () => void;
   onOpenWorkspaces?: () => void;
@@ -119,6 +121,7 @@ export function SessionDirectoryTrailing({
         }}
         onChanged={onChanged}
         onDeleted={onDeleted}
+        onRemovedFromList={onRemovedFromList}
         onConnectTerminal={onConnectTerminal}
         onOpenIntegrations={onOpenIntegrations}
         onOpenWorkspaces={onOpenWorkspaces}

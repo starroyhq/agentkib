@@ -32,6 +32,7 @@ import {
   type WebClient,
 } from "@agentkib/web-client";
 import { sessionContinuationRegistration } from "../../agents/session-continuation";
+import { CLAUDE_MISSING_HISTORY_REASON } from "../../reason-code-presentation";
 import type { InteractionLocale } from "../../interaction-model";
 import type { SessionPlatform } from "../../session-platform";
 import { retryBusyRead } from "../../session-read-retry";
@@ -205,6 +206,7 @@ export type SessionManagementRowMenuProps = {
     | "rowMenu"
     | "rename"
     | "archive"
+    | "removeFromList"
     | "unarchive"
     | "fork"
     | "delete"
@@ -239,6 +241,7 @@ export type SessionManagementRowMenuProps = {
   onArchiveError?(message: string): void | Promise<void>;
   onChanged?(): void;
   onDeleted?(): void;
+  onRemovedFromList?(): void;
 };
 
 /** Manage a visible row with the current host grant and revision, without selecting it. */
@@ -266,6 +269,7 @@ export function SessionManagementRowMenu({
   onArchiveError,
   onChanged,
   onDeleted,
+  onRemovedFromList,
 }: SessionManagementRowMenuProps) {
   const {
     Button,
@@ -499,8 +503,12 @@ export function SessionManagementRowMenu({
     setBusy(true);
     setFailure("");
     try {
-      await runSessionManagement(client, session, action, fields);
+      const result = await runSessionManagement(client, session, action, fields);
+      if (action === "archive" && removesMissingHistory && result.accepted !== true)
+        throw new ApiError(409, "outcome_unknown", "unknown");
       if (action === "delete") onDeleted?.();
+      else if (action === "archive" && removesMissingHistory && onRemovedFromList)
+        onRemovedFromList();
       else onChanged?.();
       setDialog(null);
     } catch (error) {
@@ -522,7 +530,13 @@ export function SessionManagementRowMenu({
 
   const close = () => setDialog(null);
   const archiveAction = archived ? "unarchive" : "archive";
-  const archiveLabel = archived ? copy.unarchive : copy.archive;
+  const removesMissingHistory =
+    !archived && features?.sessionReason === CLAUDE_MISSING_HISTORY_REASON;
+  const archiveLabel = removesMissingHistory
+    ? copy.removeFromList
+    : archived
+      ? copy.unarchive
+      : copy.archive;
   const offers = (action: SessionManagementAction) => canManage && registered.includes(action);
   const unavailable = (action: SessionManagementAction) =>
     busy || !managementAllowed || features?.[action]?.available !== true;

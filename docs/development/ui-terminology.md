@@ -234,6 +234,8 @@ D10、D11 的同 Agent 续接以“能否继续、在哪里运行”为准。用
 | 后台任务开关不可用：CLI 版本过低 | 需要 Claude Code {minimum} 或更新版本（当前 {version}）。 | 需要 Claude Code {minimum} 或更新版本（目前 {version}）。 | Claude Code {minimum} 以降が必要です（現在 {version}）。 | Requires Claude Code {minimum} or later (this computer has {version}). |
 | Claude Code 中途外部打开 | 你在 Claude Code 里打开了这条会话，AgentKib 已停止，避免两边同时写入 | 你在 Claude Code 裡開啟了這段對話，AgentKib 已停止，避免兩邊同時寫入 | Claude Code でこの会話が開かれたため、同時に書き込まれないよう AgentKib を停止しました。 | You opened this session in Claude Code. AgentKib stopped to avoid both sides writing at once. |
 | Windows Claude Code 原因 | Windows 上暂不支持在这里继续 Claude Code 会话 | Windows 上暫不支援在這裡繼續 Claude Code 對話 | Windows では、ここで Claude Code の会話を続ける機能はまだ使えません | Continuing Claude Code sessions here isn't supported on Windows yet |
+| 宿主确认 Claude 原生历史已移除 | 原生历史已移除 | 原生歷史已移除 | 元の履歴が削除されました | Native history removed |
+| 隐藏已移除原生历史的会话（宿主允许归档时） | 从列表移除 | 從列表移除 | 一覧から除外 | Remove from list |
 | Codex 版本过低原因 | Codex 版本过低，升级后可以在这里继续 | Codex 版本過舊，升級後可以在這裡繼續 | Codex のバージョンが古いため、更新するとここで続けられます。 | Your Codex version is too old. Update it to continue here. |
 
 Devin 一轮没有运行或没有完成的原因用 Devin 自己的说法写在输入框上方，桌面和 Web 一致；打开终端的按钮只在桌面端、只对未登录和未信任出现，AgentKib 只启动命令，Web 和手机只显示说明。达到使用上限的一轮不算失败，只显示使用上限的提示，不同时显示原因。碰到上限时先说“请稍后再试”；AgentKib 从 Devin 的 `/usage` 读出重置时间后，提示写出时间，和 Codex 一样有“不自动继续”“重置后自动继续”。

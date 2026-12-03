@@ -134,6 +134,13 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/backend/src/agents/claude/claude-schedule-recovery.ts` | `retireLegacyArchive` | 将旧版归档状态迁移为暂停，保留队列和目标。 | 桌面至 0.38.0（含） | 核对受支持的升级起点均已迁移后移除。 |
 | `packages/backend/src/orchestration-registry.ts` | `Compatibility: Recover task sources from titles recorded by older hosts.` | 旧版派工只保存待用的标题。收到原生轮次开始时，用原请求 ID 回填任务来源，保留原有标题更新。 | 从 0.37.2 及以前升级的桌面，保留至 0.38.0（含） | 受支持的升级起点都已写入任务来源，且旧版待用标题已结清后移除回填。 |
 | `packages/backend/src/orchestration-turn-sources.ts` | `Compatibility: Older ledgers may lack the worker task table until the first write.` | 旧库在首次写入前可能缺任务来源表。只读查询返回无新增来源，原有待用标题仍可读。 | 从 0.37.2 及以前升级的桌面，保留至 0.38.0（含） | 受支持的升级起点或数据库初始化均已创建新表，验证冷读和升级后移除。 |
+| `packages/backend/src/agents/claude/backend-routing.ts` | `Compatibility operations the desktop historically carries on claude.managed.` | 保留桌面在 `claude.managed` 上使用的桥接、调度和主控宿主操作。 | 仍调用这些操作的桌面宿主 | 支持范围内的桌面均迁到新入口后移除。 |
+| `packages/backend/src/agents/claude/backend-routing.ts` | `legacy` | 先把旧式 `claude.managed` 载荷交给 Claude Provider 适配，再处理宿主操作。 | 仍调用 `claude.managed` 的桌面宿主 | 旧请求形状完成迁移并验证后移除。 |
+| `packages/backend/src/sessions/backend-routing.ts` | `legacy` | 将旧式 DSH 会话读取和控制交给 DSH Provider，并保留原有子代理帧投影。 | 仍使用旧会话路由和原有子代理投影的客户端 | 活跃客户端已迁到类型化 Provider 请求和统一子代理投影后移除。 |
+| `packages/backend/src/sessions/backend-routing.ts` | `legacySessionFields` | 类型化 Provider 请求复用原有 Web 路由时转换会话字段。 | 仍复用原有 Web 路由的 Provider | 迁完各 Provider 读取并通过配对 Web 回归后移除。 |
+| `packages/backend/src/sessions/backend-routing.ts` | `fallback` | 缺少扩展审批审计证据时，保留原请求可确定的来源、风险和决定。 | 可省略扩展审计信息的客户端及无法取得原生卡片证据的操作 | 审计输入契约能覆盖所有调用方与无卡片的原生操作后重新核对。 |
+| `packages/backend/src/sessions/backend-routing.ts` | `readLegacy` | 保留原有子代理流的 Agent 过滤与响应形状。 | 仍读取原有子代理流的客户端 | 旧流的消费者切换到统一子代理投影后移除。 |
+| `packages/backend/src/sessions/backend-routing.ts` | `Share the Devin chain read. The legacy stream cache still applies its original agent filter.` | Devin 的子代理和活动分支共享一次读取，旧流缓存仍沿用原过滤条件。 | 旧流的 Agent 过滤与新的活动投影并存期间 | 两种投影统一且调用方迁移后移除。 |
 | `packages/backend/src/orchestration-service.ts` | `Compatibility: Use receipt time when a bridge completion has no native timestamp.` | 没有可用的原生完成时刻时用宿主接收时刻，跳过迟到补读。 | 协议 1，缺少原生完成时刻的事件与旧桥接插件。 | 支持范围内的桥接均提供可用原生时刻，且旧事件已处理。 |
 | `packages/backend/src/agents/claude/claude-worker-turns.ts` | `Compatibility: Terminal completions without a shared native ID are paired provisionally.` | 缺少可核验原生输入回执的终端轮次，可在同一次扫描中按时间一对一配对。只有回执或共享原生标识可以持久化为别名。 | 协议 1，未带原生输入 UUID 回执的桥接插件和历史终端轮次。 | 支持范围内的桥接均提供持久原生轮次身份，且旧记录已处理。 |
 | `packages/backend/src/orchestration-report-keys.ts` | `Import legacy report keys` | 将近期轮次键和编排记录里可核实的汇报键导入持久去重表，防止升级后把已汇报的轮次当成新轮次。 | 支持从 0.37.0 及以前版本升级的桌面数据，保留至 0.38.0（含） | 0.38.0 以后，核对所有受支持的升级起点及留存的项目都已导入去重键，再删除旧记录的导入和读时识别。 |

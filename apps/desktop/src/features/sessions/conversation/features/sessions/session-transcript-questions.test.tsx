@@ -72,7 +72,8 @@ afterEach(() => {
 it("shows pending history questions and disables every option without adding answer controls", () => {
   render(<SessionTranscript {...props} events={[questionEvent]} />);
   const card = screen.getByRole("region", { name: "Question waiting" });
-  expect(within(card).getByRole("heading", { name: "Layout · Which layout?" })).toBeVisible();
+  expect(within(card).getByText("Layout")).toBeVisible();
+  expect(within(card).getByRole("heading", { name: "Which layout?" })).toBeVisible();
   expect(within(card).getByRole("heading", { name: "Which features?" })).toBeVisible();
   expect(within(card).getByRole("heading", { name: "Any notes?" })).toBeVisible();
   expect(within(card).getByText("Less spacing")).toBeVisible();
@@ -144,10 +145,14 @@ it("keeps the assistant paragraphs in order around a standalone question and too
   expect(screen.getByText(after.content!)).toBe(lastParagraph);
   const history = screen.getByRole("region", { name: "Question answered" });
   expect(history).toBe(pending);
-  expect(within(history).getByRole("button", { name: "Compact" })).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
+  const disclosure = within(history).getByRole("button", { name: /Question answered.*Compact/ });
+  expect(disclosure).toHaveAttribute("aria-expanded", "false");
+  expect(within(history).queryByText("Less spacing")).not.toBeInTheDocument();
+  expect(within(history).queryByText("Spacious")).not.toBeInTheDocument();
+  fireEvent.click(disclosure);
+  expect(disclosure).toHaveAttribute("aria-expanded", "true");
+  expect(within(history).getByText("Compact").closest("li")).toHaveAttribute("data-selected");
+  expect(within(history).getByText("Spacious").closest("li")).not.toHaveAttribute("data-selected");
   expect(within(history).getByText("Preview from option")).toBeVisible();
   expect(within(history).queryByText("Note")).not.toBeInTheDocument();
 });
@@ -173,6 +178,11 @@ it("renders history answer notes alongside preview when present and leaves older
   };
   render(<SessionTranscript {...props} events={[withNotes]} />);
   const card = screen.getByRole("region", { name: "Question answered" });
+  const disclosure = within(card).getByRole("button", {
+    name: /Question answered.*Put open entries first/,
+  });
+  expect(card.querySelector("pre")).toBeNull();
+  fireEvent.click(disclosure);
   expect(within(card).getByText("Note")).toBeVisible();
   expect(within(card).getByText("Put open entries first.")).toBeVisible();
   expect(card.querySelector("pre")?.textContent).toBe("Open\n  Review draft");
@@ -284,12 +294,14 @@ it("shows selections and preview and puts the image in the custom answer of a co
     />,
   );
   const card = screen.getByRole("region", { name: "Question answered" });
-  const compact = within(card).getByRole("button", { name: "Compact" });
-  expect(compact).toBeDisabled();
-  expect(compact).toHaveAttribute("aria-pressed", "true");
-  expect(within(card).getByRole("checkbox", { name: "Search" })).toBeChecked();
-  expect(within(card).getByRole("checkbox", { name: "Sync" })).toBeChecked();
-  expect(within(card).getByRole("checkbox", { name: "Export" })).not.toBeChecked();
+  const disclosure = within(card).getByRole("button", { name: /Question answered/ });
+  expect(disclosure).toHaveTextContent("Search, Sync");
+  expect(disclosure).toHaveTextContent("“Keep this exact text (Image attached)”");
+  expect(imageLoader).not.toHaveBeenCalled();
+  fireEvent.click(disclosure);
+  for (const selected of ["Compact", "Search", "Sync"])
+    expect(within(card).getByText(selected).closest("li")).toHaveAttribute("data-selected");
+  expect(within(card).getByText("Export").closest("li")).not.toHaveAttribute("data-selected");
   expect(within(card).getByText("Selected layout preview")).toBeVisible();
   expect(within(card).getByText("Sync option preview")).toBeVisible();
   expect(within(card).queryByText("Preview from option")).toBeNull();
@@ -356,13 +368,14 @@ it("loads a refreshed Claude history image in the associated question after the 
 
   try {
     const view = render(<History imageId="expired-image" />);
+    fireEvent.click(screen.getByRole("button", { name: /Question answered/ }));
     await screen.findByRole("button", { name: "Retry image: preview.png" });
     version++;
     view.rerender(<History imageId="refreshed-image" />);
     const remarks = screen.getByRole("region", { name: "Any notes?" });
     expect(await within(remarks).findByRole("img", { name: "preview.png" })).toBeVisible();
     expect(
-      within(screen.getByRole("region", { name: "Layout · Which layout?" })).queryByRole("img"),
+      within(screen.getByRole("region", { name: "Which layout?" })).queryByRole("img"),
     ).toBeNull();
     expect(loadImage).toHaveBeenNthCalledWith(
       1,

@@ -93,6 +93,44 @@ describe("question card", () => {
     expect(answers()).toEqual({ one: ["方案 A"] });
   });
 
+  it.each([" (推荐)", "（推薦）", " (Recommended)", "（推奨）"])(
+    "displays the localized recommendation but submits the untouched label %s",
+    (suffix) => {
+      const label = `方案 A${suffix}`;
+      const { answers } = renderQuestion({
+        ...single,
+        questions: [
+          { ...single.questions[0], options: [{ label }, { label: "方案 B (推荐草稿)" }] },
+        ],
+      });
+      expect(screen.queryByText(label)).not.toBeInTheDocument();
+      expect(screen.getByText("方案 B (推荐草稿)")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "方案 A · 推荐" }));
+      expect(answers()).toEqual({ one: [label] });
+    },
+  );
+
+  it("lets the user revisit a tagged question and navigate the grouped options with the keyboard", () => {
+    const { onAnswer } = renderQuestion({
+      ...request,
+      questions: [
+        { ...request.questions[0], header: "方案" },
+        { ...request.questions[1], header: "功能" },
+      ],
+    });
+    const first = screen.getByRole("button", { name: "方案 A" });
+    first.focus();
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    const second = screen.getByRole("button", { name: "方案 B" });
+    expect(second).toHaveFocus();
+    fireEvent.keyDown(second, { key: "2" });
+    expect(screen.getByRole("button", { name: "功能" })).toHaveAttribute("aria-current", "step");
+    expect(screen.getByText("多选")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "方案" }));
+    expect(screen.getByRole("button", { name: "方案 B" })).toHaveAttribute("aria-pressed", "true");
+    expect(onAnswer).not.toHaveBeenCalled();
+  });
+
   it("sends a written answer in place of an option, never a blank one", () => {
     const { onAnswer, answers } = renderQuestion(single);
     const input = screen.getByLabelText("选择方案 · 或自行撰写回复");

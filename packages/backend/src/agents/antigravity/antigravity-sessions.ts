@@ -99,20 +99,21 @@ export class AntigravitySessions {
   #closed = false;
   #paging = new AntigravityPaging({
     executable: () => JSON.stringify(this.#command()),
-    resolve: (ref, deadline) => this.resolve(ref, deadline),
-    replay: (ref, deadline) => this.readReplay(ref, deadline),
+    resolve: (ref, deadline, workspace) => this.resolve(ref, deadline, workspace),
+    replay: (ref, deadline, workspace) => this.readReplay(ref, deadline, workspace),
   });
   constructor(
     readonly env: NodeJS.ProcessEnv = process.env,
     readonly executable?: string,
+    private readonly beforeReplay?: () => Promise<void>,
   ) {}
   close(): void {
     this.#closed = true;
     for (const client of this.#clients) client.shutdown();
     this.#clients.clear();
   }
-  readEvents(nativeRef: string, cursor: string | null, limit: number) {
-    return this.#paging.readEvents(nativeRef, cursor, limit);
+  readEvents(nativeRef: string, cursor: string | null, limit: number, workspace?: string) {
+    return this.#paging.readEvents(nativeRef, cursor, limit, workspace);
   }
   async readHandoff(nativeRef: string) {
     const deadline = performance.now() + 15_000,
@@ -125,9 +126,13 @@ export class AntigravitySessions {
       warnings: parsed.warnings,
     };
   }
-  async readDocument(nativeRef: string, source: DocumentSource): Promise<SessionDocument> {
+  async readDocument(
+    nativeRef: string,
+    source: DocumentSource,
+    workspace?: string,
+  ): Promise<SessionDocument> {
     const deadline = performance.now() + 15_000,
-      { session, updates } = await this.readReplay(nativeRef, deadline),
+      { session, updates } = await this.readReplay(nativeRef, deadline, workspace),
       parsed = parseAntigravityReplay(updates, deadline);
     return finishDocument(
       {
@@ -213,9 +218,10 @@ export class AntigravitySessions {
   async resolve(
     nativeRef: string,
     deadline = performance.now() + 30_000,
+    workspace?: string,
   ): Promise<AntigravitySession> {
     validateRef(nativeRef);
-    const collected = await this.#collect(this.#command(), null, deadline),
+    const collected = await this.#collect(this.#command(), workspace ?? null, deadline),
       sessions = collected.sessions.filter((session) => session.id === nativeRef);
     if (sessions.length !== 1) throw new Error("Antigravity session is unavailable or ambiguous");
     return sessions[0]!;
@@ -223,12 +229,14 @@ export class AntigravitySessions {
   async readReplay(
     nativeRef: string,
     deadline = performance.now() + 15_000,
+    workspace?: string,
   ): Promise<{ session: AntigravitySession; updates: Record<string, unknown>[] }> {
-    const session = await this.resolve(nativeRef, deadline),
+    const session = await this.resolve(nativeRef, deadline, workspace),
       client = await this.#connect(this.#command(), session.workspace, deadline);
     try {
       if (!client.compatibility!.loadSession)
         throw new Error("Antigravity ACP does not support session/load");
+      await this.beforeReplay?.();
       const request = await client.loadSession(session.id, session.workspace),
         replayDeadline = Math.min(deadline, performance.now() + 10_000),
         updates: Record<string, unknown>[] = [];

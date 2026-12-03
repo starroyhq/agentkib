@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { ANTIGRAVITY_ACP_DISABLED } from "../antigravity/acp-enabled";
@@ -145,19 +145,34 @@ export function readAcpProcessStart(pid: number): Promise<string | null> {
   );
 }
 
+const ownedAcpProcesses = new Map<number, ChildProcess>();
+
+export function isOwnedAcpProcess(pid: number): boolean {
+  const child = ownedAcpProcesses.get(pid);
+  return child !== undefined && child.exitCode === null && child.signalCode === null;
+}
+
 export function spawnVerifiedAcp(
   ticket: AcpLaunchTicket,
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
 ) {
-  return spawn(consume(ticket), args, {
+  const child = spawn(consume(ticket), args, {
     cwd,
     env,
     stdio: ["pipe", "pipe", "ignore"],
     detached: process.platform !== "win32",
     windowsHide: true,
   });
+  const pid = child.pid;
+  if (pid !== undefined) {
+    ownedAcpProcesses.set(pid, child);
+    child.once("exit", () => {
+      if (ownedAcpProcesses.get(pid) === child) ownedAcpProcesses.delete(pid);
+    });
+  }
+  return child;
 }
 
 export async function verifiedAntigravityVersion(candidate: string): Promise<string | undefined> {

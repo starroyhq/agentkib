@@ -5,13 +5,15 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { sessionInteractionItems } from "@agentkib/session-ui";
 import type { Live } from "@agentkib/web-client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import {
   AntigravityManagedRunner,
   antigravityTurnFailure,
 } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { parseAntigravityReplay } from "../../../packages/backend/src/agents/antigravity/antigravity-replay";
+import { AntigravityWriter } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
+import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { Commands } from "../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
@@ -173,6 +175,10 @@ const settle = async (check: () => boolean) => {
   expect(check()).toBe(true);
 };
 
+beforeEach(() => {
+  vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
+  vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue("fixture");
+});
 afterEach(() => vi.restoreAllMocks());
 
 describe("Antigravity CLI control (agy acp 1.5.14)", () => {

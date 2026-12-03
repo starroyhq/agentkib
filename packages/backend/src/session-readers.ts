@@ -360,6 +360,10 @@ export class SessionReaders {
   codexThreadWritten(nativeRef: string): boolean {
     return this.#codex.writtenThreadIds([nativeRef]).has(nativeRef.toLowerCase());
   }
+  get antigravityWriter() {
+    return this.#antigravity.writer;
+  }
+
   antigravityControlExecutable(): string {
     return this.#antigravity.controlExecutable();
   }

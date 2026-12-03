@@ -10,6 +10,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/backend/src/agents/antigravity/antigravity-history.ts` | `A fallback starts a local snapshot. Keep its cursor bound to that source.` | ACP 历史不可读时，旧 ACP 会话 ID 仍可打开同工作区的 App／IDE 本地历史，旧游标保持原来源。 | 保存了原始 ACP 会话 ID 的索引及本地 App／IDE 记录。 | 受支持版本均采用统一会话键，且分页保存了读源和归属后，移除此跨来源兼容。 |
 | `packages/backend/src/agents/devin/devin-role-login.ts` | `Legacy builds before the shared ACP daemon accepted plain` | 旧 Devin 沿用 `devin acp`，新版明确使用独立进程。 | Devin 3000.14 和 3000.15 | 最低受支持的 Devin 提供显式独立进程模式时移除。 |
 | `packages/backend/src/sessions/provider-policy-work.ts` | `Matches structured attribution, with the old generated envelope as a conservative fallback.` | 停用 Provider 时保留早期汇报的原批次。缺少结构化来源时按生成标题辨认对应 Provider。 | 旧桌面汇报记录至 0.38.0（含） | 确认保留的待发汇报都带结构化来源后移除。 |
 | `packages/backend/src/agents/claude/claude-goal-usage.ts` | `Legacy terminal usage was already included in tokensUsed. Unknown outcomes were not.` | 保留旧宿主状态里已计入预算的轮次，升级时不重复计数。 | 旧数据迁移至 0.38.0（含） | 所有支持的升级起点均写入 `usageAccounted` 且存量数据完成迁移后移除。 |

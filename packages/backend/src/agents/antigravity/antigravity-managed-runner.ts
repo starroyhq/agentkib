@@ -91,6 +91,8 @@ function isRecord(value: unknown): value is JsonRecord {
 /** Owns one verified native Antigravity ACP session and publishes bounded live projections. */
 export type AntigravityAttachOptions = {
   launchRevision?(): number | undefined;
+  beforeAttach?(): Promise<void>;
+  beforeConfigure?(): Promise<void>;
   /** The Project Agent MCP tools registered for this session, if any. */
   leadTools?: LeadToolRegistration;
   /** Start a new session with `session/new` instead of resuming one. */
@@ -228,6 +230,7 @@ export class AntigravityManagedRunner {
         ? [{ type: "http", name: leadTools.serverName, url: leadTools.url, headers: [] }]
         : [];
       let attached: unknown;
+      await options.beforeAttach?.();
       if (options.create) {
         attached = await runner.#waitForResponse(
           await client.newSession(workspace, mcpServers),
@@ -249,6 +252,7 @@ export class AntigravityManagedRunner {
             : await client.loadSession(sessionId, workspace, mcpServers);
         attached = await runner.#waitForResponse(attach, method, deadline);
       }
+      await options.beforeConfigure?.();
       runner.#configOptions = configOptionsOf(attached) ?? [];
       if (leadTools) {
         for (const toolName of leadTools.toolNames)

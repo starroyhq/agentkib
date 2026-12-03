@@ -236,11 +236,13 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   }
 
   #terminalWorkerLive(sessionId: string) {
-    const live = projectClaudeWorkerTerminalLive(
+    // The native outbox cannot revalidate a review claim at actual submission.
+    const terminal = projectClaudeWorkerTerminalLive(
       this.bridge,
       sessionId,
       this.bridge.live(sessionId, true),
     );
+    const live: Record<string, unknown> = { ...terminal, workerReviewSendOnly: true };
     if (live.status !== "idle" || live.terminalSend === true) return live;
     return {
       ...live,

@@ -279,12 +279,56 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
   // The native projection is ordered even when its bounded window does not
   // cover an entire turn. Identity-only appends would move older recovered
   // rows behind the tail and move new live rows ahead of covered history.
-  return mergeOrderedPersistedHistory(
+  const merged = mergeOrderedPersistedHistory(
     visible,
     native,
     "latest",
     coverage.preserveItemsOutsideCoverage,
   );
+  const nativeIds = pagination?.rawHistoryIds;
+  return source && nativeIds && (snapshotSource === undefined || sameNativeSnapshot)
+    ? orderTurnOpeners(merged, nativeIds, source, sameNativeSnapshot)
+    : merged;
+}
+
+function orderTurnOpeners(
+  items: ConversationEvent[],
+  nativeIds: ReadonlySet<string>,
+  source: string,
+  sameNativeSnapshot: boolean,
+): ConversationEvent[] {
+  const firstResponseItem = new Map<string, number>();
+  const openers = new Map<number, ConversationEvent>();
+  const moved = new Set<number>();
+  for (const [index, item] of items.entries()) {
+    const turn = item.turn_id;
+    if (!turn) continue;
+    if (
+      (item.kind === "agent-message" || item.kind === "tool-summary") &&
+      (sameNativeSnapshot || conversationBlockIdentity(item.block_identity)?.scope === source) &&
+      !firstResponseItem.has(turn)
+    ) {
+      firstResponseItem.set(turn, index);
+    } else if (
+      item.kind === "user-message" &&
+      !item.ephemeral &&
+      item.id === turn &&
+      nativeIds.has(item.id)
+    ) {
+      const first = firstResponseItem.get(turn);
+      if (first === undefined) continue;
+      // The raw turn starts here. The stream can see output before its
+      // bounded native snapshot has caught up to the input.
+      openers.set(first, item);
+      moved.add(index);
+    }
+  }
+  if (!moved.size) return items;
+  return items.flatMap((item, index) => {
+    if (moved.has(index)) return [];
+    const opener = openers.get(index);
+    return opener ? [opener, item] : [item];
+  });
 }
 
 /** A final answer alone does not prove that a bounded history page covers its whole turn. */

@@ -222,7 +222,7 @@ describe("Web NewSessionComposer", () => {
     client.managedAction.mockRejectedValueOnce(new ApiError(504, "request_timeout"));
     await write("Original draft");
     fireEvent.click(send());
-    await screen.findByText("Result unconfirmed");
+    await screen.findByText("Outcome unconfirmed");
     const requestId = String(client.managedAction.mock.calls[0]![1].requestId);
 
     view.rerender(<></>);
@@ -959,7 +959,7 @@ describe("Web NewSessionComposer", () => {
     await user.keyboard("{Escape}");
     await write("Check the parser");
     fireEvent.click(send());
-    await screen.findByText("Result unconfirmed");
+    await screen.findByText("Outcome unconfirmed");
     const request = client.managedAction.mock.calls[0]![1];
     expect(request).toMatchObject({
       agent: "devin",
@@ -1156,7 +1156,7 @@ describe("Web NewSessionComposer", () => {
     client.managedAction.mockRejectedValue(new ApiError(504, "request_timeout"));
     await write("Add rate limiting");
     fireEvent.click(send());
-    expect(await screen.findByText("Result unconfirmed")).toBeVisible();
+    expect(await screen.findByText("Outcome unconfirmed")).toBeVisible();
     expect(send()).toBeDisabled();
     const requestId = (client.managedAction.mock.calls[0] as unknown[])[1] as {
       requestId: string;
@@ -1220,7 +1220,7 @@ describe("Web NewSessionComposer", () => {
     client.managedAction.mockRejectedValueOnce(new ApiError(504, "request_timeout"));
     await write("Work in Codex");
     fireEvent.click(send());
-    await screen.findByText("Result unconfirmed");
+    await screen.findByText("Outcome unconfirmed");
     expect(send()).toBeDisabled();
 
     const user = userEvent.setup();
@@ -1239,7 +1239,7 @@ describe("Web NewSessionComposer", () => {
     await user.click(screen.getByRole("button", { name: "Agent: Claude Code" }));
     await user.click(await screen.findByRole("menuitem", { name: "Codex" }));
     fireEvent.change(message(), { target: { value: "Check the original target" } });
-    expect(await screen.findByText("Result unconfirmed")).toBeVisible();
+    expect(await screen.findByText("Outcome unconfirmed")).toBeVisible();
     expect(send()).toBeDisabled();
     expect(client.managedAction).toHaveBeenCalledTimes(2);
   });

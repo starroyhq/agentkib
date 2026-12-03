@@ -309,7 +309,7 @@ it("does not cache a stale first read when a settlement notification arrives dur
   });
   expect(await screen.findByText("Session in use")).toBeVisible();
   await act(async () => resolveFirst([{ ...task, status: "unknown" }]));
-  expect(screen.queryByText("Result unconfirmed")).toBeNull();
+  expect(screen.queryByText("Outcome unconfirmed")).toBeNull();
   expect(api.interruptedQuitWorkResults).toHaveBeenCalledTimes(2);
   expect(api.resumeInterruptedQuitWork).not.toHaveBeenCalled();
 });

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.37.7
+
+### English
+
+- Managed Claude Code keeps each input before its tool calls and replies when loaded history overlaps live updates.
+- Desktop and paired Web can retry a managed Claude Code approval once when it was confirmed unsent due to stale state and the same approval is still pending. Long command previews in approval cards scroll within the card and support keyboard scrolling.
+- The review workflow waits for a busy Claude Code terminal Worker before delivering its next task. Cancelling a review or removing a Worker withdraws tasks still waiting in AgentKib. The Project Agent can inspect the reason when delivery is refused.
+- Desktop keeps pasted attachments and long drafts when you switch conversations. Sent images on desktop and paired Web stay stable during live updates and keep loading through a brief delay before offering **Retry**.
+- The managed Codex outgoing queue also appears above the composer on desktop and paired Web, with editing, reordering, and removal where permitted.
+- On macOS, you can reopen a managed Claude Code conversation stuck on **Write locked** and restart the same Mac so AgentKib can verify the previous writer exited. Once verified, an eligible terminal can reconnect and recover its existing Worker tools. See the [upgrade guide](docs/UPGRADING.md#updating-to-0377) for the required order and prerequisites.
+
+### 简体中文
+
+- 托管 Claude Code 的历史与实时更新重叠时，每轮输入按原顺序显示在这一轮的工具调用和回复之前。
+- 桌面和配对网页的托管 Claude Code 审批如果因状态过期而明确未派发，同一张审批卡仍待处理时可自动重试一次。审批卡里的长命令预览支持框内滚动和键盘操作。
+- Claude Code 终端 Worker 忙时，审查任务等到它空闲才送达。取消审查或移出 Worker 会撤回仍在 AgentKib 队列里的任务。投递被拒时，项目 Agent 可以查看原因。
+- 切换会话时，桌面保留粘贴的附件和长正文草稿。桌面和配对网页的已发送图片在实时更新时保持稳定，短暂读不到时会先继续加载，再按实际结果显示「重试」。
+- 托管 Codex 的待发队列也显示在桌面和配对网页的输入框上方，有权限时可以编辑、排序和移除。
+- macOS 上托管 Claude Code 会话卡在「写入锁定」时，可先打开原会话，再重启同一台 Mac，让 AgentKib 核对旧写入进程是否退出。核实后，符合条件的终端可以重新连接并恢复原有的 Worker 工具。操作顺序和前提见[升级指南](docs/UPGRADING.md#更新至-0377)。
+
 ## 0.37.6
 
 - Paired phone and Web clients can keep reading the session list, history, and settings while AgentKib dispatches queued work. These reads previously could fail while a write was in progress.

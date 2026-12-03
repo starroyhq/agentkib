@@ -11,6 +11,40 @@ type ComposerAttachment = {
   previewUrl?: string;
 };
 
+type RetainedAttachment = Omit<ComposerAttachment, "previewUrl">;
+
+export function createComposerAttachmentDrafts() {
+  const drafts = new Map<string, RetainedAttachment[]>();
+  let revision = 0;
+  return {
+    take(key: string) {
+      const openedAt = revision;
+      const items = drafts.get(key) ?? [];
+      drafts.delete(key);
+      return {
+        items,
+        save(items: RetainedAttachment[]) {
+          if (openedAt === revision && items.length) drafts.set(key, items);
+        },
+      };
+    },
+    clear() {
+      revision++;
+      drafts.clear();
+    },
+  };
+}
+
+function attachmentPreview(file: File | undefined) {
+  // Preview only local raster files. Documents and SVG remain ordinary attachments.
+  if (
+    file &&
+    ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(file.type) &&
+    typeof URL.createObjectURL === "function"
+  )
+    return URL.createObjectURL(file);
+}
+
 export function useComposerAttachments({
   client,
   sessionId,
@@ -19,6 +53,8 @@ export function useComposerAttachments({
   canUpload,
   onError,
   copy,
+  retainedDrafts,
+  retainedKey,
 }: {
   client: Pick<WebClient, "uploadAttachment" | "request">;
   sessionId: string;
@@ -27,8 +63,18 @@ export function useComposerAttachments({
   canUpload: boolean;
   onError: (value: string) => void;
   copy: { limit: string; error: string };
+  retainedDrafts?: ReturnType<typeof createComposerAttachmentDrafts>;
+  retainedKey?: string;
 }) {
-  const [uploads, setUploads] = useState<ComposerAttachment[]>([]);
+  const [uploads, publishUploads] = useState<ComposerAttachment[]>([]);
+  const draftItems = useRef(uploads);
+  const setUploads = useCallback(
+    (next: ComposerAttachment[] | ((current: ComposerAttachment[]) => ComposerAttachment[])) => {
+      draftItems.current = typeof next === "function" ? next(draftItems.current) : next;
+      publishUploads(draftItems.current);
+    },
+    [],
+  );
   const [previewKey, setPreviewKey] = useState<string>();
   const previewUrls = useRef(new Map<string, string>());
   const active = useRef(new Map<string, AbortController>());
@@ -48,13 +94,30 @@ export function useComposerAttachments({
     releaseFiles();
     setUploads([]);
     setPreviewKey(undefined);
-  }, [releaseFiles]);
+  }, [releaseFiles, setUploads]);
 
   useLayoutEffect(() => {
-    setUploads([]);
+    const retained = granted && retainedKey ? retainedDrafts?.take(retainedKey) : undefined;
+    const items = (retained?.items ?? []).map((item) => {
+      const previewUrl = item.failed ? undefined : attachmentPreview(item.file);
+      if (previewUrl) previewUrls.current.set(item.key, previewUrl);
+      return { ...item, previewUrl };
+    });
+    count.current = items.length;
+    setUploads(items);
     setPreviewKey(undefined);
-    return releaseFiles;
-  }, [sessionId, authority, granted, releaseFiles]);
+    return () => {
+      // Keep the original file even when navigation interrupts its upload.
+      // The next visit can retry it without borrowing the new session's grant.
+      retained?.save(
+        draftItems.current.map(({ previewUrl: _preview, ...item }) => ({
+          ...item,
+          failed: !item.result,
+        })),
+      );
+      releaseFiles();
+    };
+  }, [sessionId, authority, granted, retainedDrafts, retainedKey, releaseFiles, setUploads]);
 
   const releasePreview = useCallback((key: string) => {
     const url = previewUrls.current.get(key);
@@ -82,7 +145,7 @@ export function useComposerAttachments({
         return removed > 0 ? next : items;
       });
     },
-    [releasePreview],
+    [releasePreview, setUploads],
   );
 
   function unavailablePreview(key: string) {
@@ -127,12 +190,7 @@ export function useComposerAttachments({
 
   function upload(key: string, file: File, replace = false) {
     const abort = new AbortController();
-    // Preview only local raster files. Documents and SVG remain ordinary attachments.
-    const previewUrl =
-      ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(file.type) &&
-      typeof URL.createObjectURL === "function"
-        ? URL.createObjectURL(file)
-        : undefined;
+    const previewUrl = attachmentPreview(file);
     if (previewUrl) previewUrls.current.set(key, previewUrl);
     active.current.set(key, abort);
     const upload: ComposerAttachment = { key, name: file.name, file, percent: 0, previewUrl };

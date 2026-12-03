@@ -621,6 +621,10 @@ abstract final class AgentKibRemoteContract {
             "paused",
           ],
         },
+        "deliveryRefusalReason": {
+          "type": "string",
+          "description": "Registered refusal code for the current pending delivery. May be awaiting automatic retry.",
+        },
         "createdAt": {
           "type": "string",
           "description": "ISO 8601 creation time.",
@@ -2588,6 +2592,7 @@ abstract final class AgentKibRemoteContract {
     "workerControlRecordFailed": "worker-control-record-failed",
     "workerFailed": "worker-failed",
     "devinWorkspaceUntrusted": "devin-workspace-untrusted",
+    "devinWorkspaceTrustUnverified": "devin-workspace-trust-unverified",
     "dshAttachmentsUnavailable": "dsh-attachments-unavailable",
     "dshCommandAttachments": "dsh-command-attachments",
     "dshCommandFailed": "dsh-command-failed",
@@ -4838,6 +4843,18 @@ abstract final class AgentKibRemoteContract {
         "kind": "result",
         "field": "reason",
         "reason": "devin-workspace-untrusted",
+      },
+    },
+    "devinWorkspaceTrustUnverified": {
+      "code": "devin-workspace-trust-unverified",
+      "retry": "after-user-action",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "devin-workspace-trust-unverified",
       },
     },
     "dshAttachmentsUnavailable": {

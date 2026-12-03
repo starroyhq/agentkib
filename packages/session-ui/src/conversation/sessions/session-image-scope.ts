@@ -269,12 +269,19 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
     const state = sessionScopes.get(JSON.stringify([owner.binding, sessionId]));
     if (state?.blocked) advanceSessionScope(state, sessionId, false);
   }
-  let runtimeBoot: { connection: string; boot: string } | undefined;
-  function noteSessionImageBoot(client: WebClient, boot: string | undefined) {
+  // The directory transport and the session execution can report different runtime boots.
+  let runtimeBoots: { connection: string; session?: string; catalog?: string } | undefined;
+  function noteSessionImageBoot(
+    client: WebClient,
+    boot: string | undefined,
+    source: "session" | "catalog",
+  ) {
     if (!boot || owner?.client !== client) return;
     const connection = connectionKey(client);
-    if (runtimeBoot?.connection === connection && runtimeBoot.boot !== boot) externalBoundary();
-    runtimeBoot = { connection, boot };
+    if (runtimeBoots?.connection !== connection) runtimeBoots = { connection };
+    const previous = runtimeBoots[source];
+    runtimeBoots[source] = boot;
+    if (previous !== undefined && previous !== boot) externalBoundary();
   }
   function sessionImageCacheScope(
     client: WebClient,
@@ -305,6 +312,15 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
     isCurrent: () => boolean,
   ): MessageImageLoader {
     const cacheScope = sessionImageCacheScope(client, access, sessionId, indexEnabled);
+    const awaitingAccess =
+      !cacheScope &&
+      !!owner &&
+      owner.client === client &&
+      owner.mounts > 0 &&
+      !owner.verified &&
+      !!sessionId &&
+      indexEnabled &&
+      access?.status === "approved";
     return Object.assign(
       async (imageId: string, signal: AbortSignal) => {
         const proof = revision;
@@ -328,7 +344,7 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
           throw error;
         }
       },
-      { cacheScope },
+      { cacheScope, awaitingAccess },
     );
   }
   return {

@@ -1,3 +1,4 @@
+import type { ProviderRolePurpose } from "../project-agent-role-adapters";
 import { withPersonStop } from "../../sessions/person-stop";
 import { REMOTE_ERROR_CODES, type ConversationReadResult } from "@agentkib/runtime-protocol";
 import { createHash, randomUUID } from "node:crypto";
@@ -353,10 +354,11 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   #roleReadiness = new DevinRoleReadiness();
 
   #providerClosed = () => !!this.host.launchRevision && this.host.launchRevision() === undefined;
-  projectAgentRefusal(sessionId: string) {
+  projectAgentRefusal(sessionId: string, purpose: ProviderRolePurpose = "assign") {
+    const runner = this.#runners.get(sessionId)?.runner;
     return this.#providerClosed()
       ? REMOTE_ERROR_CODES.sessionUnavailable
-      : this.#roleReadiness.refusal(this.host, sessionId, this.#runners.get(sessionId)?.runner);
+      : this.#roleReadiness.refusal(this.host, sessionId, purpose, runner);
   }
   #savedSettings: DevinSessionSettings | undefined;
   /**
@@ -562,6 +564,8 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       this.host.sessions.eventsForNative("devin", nativeId, workspace, null, limit);
     return {
       launchRevision: this.host.launchRevision,
+      readiness: this.#roleReadiness.login,
+      trust: this.#roleReadiness.trust,
       executable: () => devinExecutable(environment),
       modelCatalog: () => this.#readCatalog(),
       environment,

@@ -30,6 +30,7 @@ const dir = ${JSON.stringify(root)};
 const log = (line) => fs.appendFileSync(${JSON.stringify(log)}, line + "\\n");
 const read = (name) => { try { return fs.readFileSync(path.join(dir, name), "utf8"); } catch { return null; } };
 const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("devin 3000.14.30833 (a165b2eb0a68)"); process.exit(0); }
 if (args[0] === "auth") { console.log(${JSON.stringify(loggedIn ? "Logged in as tester" : "Not logged in.")}); process.exit(0); }
 if (args[0] === "models") { const value = ${JSON.stringify(JSON.stringify(models))}; if (value === "null") process.exit(1); console.log(value); process.exit(0); }
 if (args[0] !== "acp") process.exit(2);

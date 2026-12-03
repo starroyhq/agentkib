@@ -1,28 +1,91 @@
-import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
-import { devinExecutable } from "./devin-executable";
-import { devinChildEnvironment, devinLoginStatus } from "./devin-managed-runner";
+import { REMOTE_ERROR_CODES as codes, type RemoteErrorCode } from "@agentkib/runtime-protocol";
+import { bindDevinLaunch, probeDevinLaunch } from "../acp/native-launch";
 
-/** Probes the account once for many candidates, without opening ACP or keeping account data. */
+type Binding = ReturnType<typeof bindDevinLaunch>;
+type Launch = {
+  args: string[];
+  binding: Binding;
+};
+type Readiness = { launch: Launch; reason?: never } | { reason: RemoteErrorCode };
+
+export function devinChildEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  // ACP uses the CLI's login. Do not inherit the enclosing ACP host's account.
+  const { ACP_BACKEND: _host, ...rest } = environment;
+  return rest;
+}
+
+async function acpArguments(binding: Binding, environment: NodeJS.ProcessEnv) {
+  const version = await probeDevinLaunch(binding.ticket(), ["--version"], environment);
+  const firstLine = version.stdout.split(/\r?\n/, 1)[0]?.trim() ?? "";
+  const match = version.ok && /^devin\s+v?(\d+)\.(\d+)\.\d+(?: \([a-f\d]+\))?$/i.exec(firstLine);
+  if (!match) return { reason: codes.devinCliUnavailable } as const;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  if (major < 3000 || (major === 3000 && minor < 14))
+    return { reason: codes.devinCliUpdateRequired } as const;
+  // Legacy builds before the shared ACP daemon accepted plain `devin acp`.
+  if (major === 3000 && minor < 16) return { args: ["acp"] };
+  // Recent builds may attach to a shared daemon by default. Keep each owned runner in its
+  // own process so stopping, lock ownership and native write receipts still refer to it.
+  const help = await probeDevinLaunch(binding.ticket(), ["acp", "--help"], environment);
+  return help.ok && help.output.includes("--process-model") && help.output.includes("in-process")
+    ? { args: ["acp", "--process-model", "in-process"] }
+    : ({ reason: codes.devinCliUnavailable } as const);
+}
+
+async function loginRefusal(binding: Binding, environment: NodeJS.ProcessEnv) {
+  const login = await probeDevinLaunch(binding.ticket(), ["auth", "status"], environment);
+  if (/not (?:logged in|authenticated)/i.test(login.output)) return codes.devinLoginRequired;
+  if (!login.ok || !/(?:^|\n)\s*(?:logged in\b|authenticated as\b)/i.test(login.output))
+    return codes.devinAuthProbeFailed;
+}
+
+/** Coalesce passive role checks. A dispatch still asks the selected CLI for fresh login proof. */
 export class DevinRoleLogin {
-  #probe?: { executable: string; expiresAt: number; status: ReturnType<typeof devinLoginStatus> };
+  #build?: { key: string; answer: ReturnType<typeof acpArguments> };
+  #login?: { key: string; expires: number; answer: ReturnType<typeof loginRefusal> };
 
-  async refusal(inherited: NodeJS.ProcessEnv) {
-    const environment = devinChildEnvironment({ ...process.env, ...inherited });
-    const executable = devinExecutable(environment);
-    if (!executable) return codes.devinCliUnavailable;
-    if (this.#probe?.executable !== executable || this.#probe.expiresAt <= Date.now()) {
-      const probe = {
-        executable,
-        expiresAt: Infinity,
-        status: devinLoginStatus(executable, environment),
-      };
-      this.#probe = probe;
-      void probe.status.then(() => {
-        probe.expiresAt = Date.now() + 5_000;
+  async readiness(
+    executable: string | null,
+    environment: NodeJS.ProcessEnv,
+    permit?: () => number | undefined,
+    fresh = false,
+  ): Promise<Readiness> {
+    if (permit && permit() === undefined) return { reason: codes.sessionUnavailable };
+    if (!executable) return { reason: codes.devinCliUnavailable };
+    let binding: Binding;
+    try {
+      binding = bindDevinLaunch(executable, permit);
+      const key = binding.identity;
+      if (this.#build?.key !== key)
+        this.#build = { key, answer: acpArguments(binding, environment) };
+      const build = this.#build;
+      const version = await build.answer.catch((error: unknown) => {
+        if (this.#build === build) this.#build = undefined;
+        throw error;
       });
+      if (!version.args) {
+        if (version.reason === codes.devinCliUnavailable && this.#build === build)
+          this.#build = undefined;
+        return { reason: version.reason };
+      }
+      if (fresh || this.#login?.key !== key || this.#login.expires <= Date.now()) {
+        const probe = { key, expires: Infinity, answer: loginRefusal(binding, environment) };
+        this.#login = probe;
+        void probe.answer.then(
+          () => {
+            probe.expires = Date.now() + 5_000;
+          },
+          () => {
+            probe.expires = 0;
+          },
+        );
+      }
+      const reason = await this.#login.answer;
+      binding.assertCurrent();
+      return reason ? { reason } : { launch: { args: version.args, binding } };
+    } catch {
+      return { reason: codes.sessionUnavailable };
     }
-    const login = await this.#probe.status;
-    if (login === "logged-out") return codes.devinLoginRequired;
-    if (login === "unverified") return codes.devinAuthProbeFailed;
   }
 }

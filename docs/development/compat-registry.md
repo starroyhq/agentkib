@@ -10,6 +10,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/backend/src/agents/devin/devin-role-login.ts` | `Legacy builds before the shared ACP daemon accepted plain` | 旧 Devin 沿用 `devin acp`，新版明确使用独立进程。 | Devin 3000.14 和 3000.15 | 最低受支持的 Devin 提供显式独立进程模式时移除。 |
 | `packages/backend/src/sessions/provider-policy-work.ts` | `Matches structured attribution, with the old generated envelope as a conservative fallback.` | 停用 Provider 时保留早期汇报的原批次。缺少结构化来源时按生成标题辨认对应 Provider。 | 旧桌面汇报记录至 0.38.0（含） | 确认保留的待发汇报都带结构化来源后移除。 |
 | `packages/backend/src/agents/claude/claude-goal-usage.ts` | `Legacy terminal usage was already included in tokensUsed. Unknown outcomes were not.` | 保留旧宿主状态里已计入预算的轮次，升级时不重复计数。 | 旧数据迁移至 0.38.0（含） | 所有支持的升级起点均写入 `usageAccounted` 且存量数据完成迁移后移除。 |
 | `apps/desktop/src/features/mcp/McpManagementPanel.tsx` | `Legacy backends only report the count.` | 旧后台只报告无法读取的服务数量，保留原有汇总状态。带条目身份的回包在各行显示状态和可用操作。 | 能与新桌面连接并返回服务计数的旧本机后台 | 所有仍可连接的后台都返回坏条目身份后，删除旧计数的界面回退。 |

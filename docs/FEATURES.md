@@ -10,6 +10,13 @@ Native acceptance is tied to each QA report's revision and Agent version. Curren
 
 ## English
 
+### Session actions and Agent availability
+
+- On desktop and paired Web, eligible managed Claude Code sends use the host’s current writer, permissions, and settings. A turn that ends before an addition is dispatched can turn that draft into a new send. If the host refuses the submitted addition because the turn ended, **Retry** uses the preserved draft. Visible Claude Code progress summaries appear in the conversation. Private thinking is excluded.
+- On desktop and paired Web, a Project Agent shows active reviews between assigned Workers and its active notice. You can open the relevant Worker from a report. On a compatible Claude Code terminal bridge, the Project Agent can also use the review and notice tools.
+- Eligible Codex default Auto sessions can resume inside the existing workspace after confirmation on desktop when sending or setting a project role. The workspace is writable with on-request approvals and restricted network access. Confirmations are local to the computer.
+- Desktop Agent settings support enabling and disabling Antigravity and Devin. Codex, Claude Code, and DeepSeek Harness switches are disabled in 0.37.5. Disabled agents are filtered from desktop and paired Web selection and discovery. The new-session flow preserves drafts when it falls back to an installed, enabled agent. [Upgrade and rollback details](UPGRADING.md#updating-to-0375)
+
 ### Native session connection
 
 | Surface | Version / platform | Boundary |
@@ -264,6 +271,13 @@ Provider 的认证与来源选择继续由上游采集器及其配置决定，�
 ```
 
 浏览、预览和诊断不会创建 manifest，也不会修改 Agent 配置。工作区不需要预先存在 `.agentkib/manifest.yaml`；只有首次保存共享资产时，AgentKib 才会把它加入待审查的 ChangeSet。
+
+### 会话操作和 Agent 可用性
+
+- 桌面和配对网页的托管 Claude Code 发送由宿主核对写入者、权限和设置。插话派发前轮次已结束时，符合条件的草稿可改为新消息。宿主在轮次结束后拒绝已提交的插话时，可点击「重试」发送保留的原稿。会话内显示原生公开的中途摘要，私有思考保持隐藏。
+- 桌面和配对网页的项目 Agent 面板显示 Worker 审查进度和有效公告，汇报可打开对应 Worker 会话。使用兼容桥接插件的 Claude Code 终端主控也能使用审查和公告工具。
+- Codex 默认 Auto 会话符合条件时，桌面可在发送或设置项目角色前确认留在原工作区续接。工作区内仍可写入，按需审批，网络保持受限。确认只在本机进行。
+- 桌面 Agent 设置可启停 Antigravity 和 Devin。本版 Codex、Claude Code 和 DeepSeek Harness 的开关置灰。已停用的 Agent 会从桌面和配对网页的候选和浏览结果中移除。新建入口回落到已安装且启用的 Agent 时保留草稿。[升级和降级说明](UPGRADING.md#更新至-0375)
 
 ### 会话历史
 

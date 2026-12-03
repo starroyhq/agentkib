@@ -65,6 +65,8 @@ AgentKib 运行的 Devin 会话可以设为项目 Agent。每一轮新建或加�
 
 AgentKib 记录自己运行的每轮结果并向项目 Agent 汇报。你在 AgentKib 里直接给 Worker 发消息或停止当前轮次，也会通知项目 Agent。成为 Worker 后开始的轮次，如果 AgentKib 已记录终态但还没汇报，重启后可以补报。Devin 的审批进入“等待你”时会汇报给项目 Agent；Devin 不提自由回答的问题。代批沿用项目 Agent 的设定。Devin Desktop 或终端直接运行的轮次仍可从历史读取，但会话库没有可靠的轮次终态，AgentKib 无法据此补报它们的结果。见[项目 Agent](project-agent.md)。
 
+**0.37.5 的已知限制。** 中断轮次没有实时汇报、后来从历史补报时，汇报可能缺少 Devin 在中断前已经写下的文字。
+
 ## 规则、Skills 与 MCP
 
 - 上下文预览按 Devin 文档的加载规则列出常驻指令：`~/.config/devin/AGENTS.md`；工作区里的 `AGENTS.md`、`AGENTS.local.md`、`AGENT.md`、`.windsurfrules`；`.devin/global_rules.md`，没有时用 `.windsurf/global_rules.md`；`.devin/rules`、`.windsurf/rules` 中 `trigger: always_on` 的规则；`.cursor/rules` 中 `alwaysApply` 的规则；`CLAUDE.md` 与 `~/.claude/CLAUDE.md`。按需激活或无法确认激活方式的规则不并入，并给出提示。`.devin/config.json`、`.devin/config.local.json` 和用户配置里的 `read_config_from` 关闭某个来源时，预览同步排除。Devin Desktop 还会读取 Windsurf 稳定版的 `~/.codeium/windsurf/memories/global_rules.md`，这一点在本机核实过。

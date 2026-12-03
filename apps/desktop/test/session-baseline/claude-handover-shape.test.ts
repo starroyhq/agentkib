@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync, rmSync, watch } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, watch } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
@@ -309,5 +309,58 @@ describe.skipIf(process.platform === "win32")("Claude handover recovery invarian
     expect(userFrames()).toMatchObject([
       { uuid: requestId, message: { role: "user", content: text } },
     ]);
+  });
+
+  it("seeds the U118 queue: A dispatched by the old backend, B pending, queue paused", () => {
+    const cli = createFakeClaude("agentkib-claude-u118-queue-");
+    const dataDir = join(cli.root, "data");
+    mkdirSync(dataDir, { mode: 0o700 });
+    const previousBootId = randomUUID();
+    const seeded = seedClaudeHandoverSettings({
+      dataDir,
+      workspaceId: "workspace-u118",
+      workspace: cli.workspace,
+      home: cli.config,
+      deviceId: "device-u118",
+      previousBootId,
+      queue: "u118",
+    });
+    const database = new DatabaseSync(join(dataDir, "codex-managed", "executions.sqlite"), {
+      readOnly: true,
+    });
+    try {
+      const state = JSON.parse(
+        String(
+          database
+            .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
+            .get(seeded.sessionId)?.record,
+        ),
+      );
+      expect(state).toMatchObject({
+        bootId: previousBootId,
+        paused: true,
+        reason: "scheduled-outcome-unknown",
+        work: [
+          { id: seeded.queue!.dispatchedWorkId, status: "dispatched", kind: "queue" },
+          { id: seeded.queue!.pendingWorkId, status: "pending", kind: "queue" },
+        ],
+      });
+      const receipt = database
+        .prepare("SELECT phase, result, evidence FROM managed_commands WHERE request_id=?")
+        .get(seeded.queue!.dispatchedRequestId);
+      expect(receipt).toMatchObject({ phase: "dispatched", result: null });
+      expect(JSON.parse(String(receipt?.evidence))).toMatchObject({
+        operation: "send",
+        runtimeBootId: previousBootId,
+      });
+      expect(
+        database
+          .prepare("SELECT 1 FROM managed_commands WHERE request_id=?")
+          .get(seeded.queue!.pendingRequestId),
+      ).toBeUndefined();
+    } finally {
+      database.close();
+      rmSync(cli.root, { recursive: true, force: true });
+    }
   });
 });

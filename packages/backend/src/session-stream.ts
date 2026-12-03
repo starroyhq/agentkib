@@ -13,7 +13,13 @@ import {
   type SessionStreamEvent,
   type SessionSubscription,
 } from "@agentkib/runtime-protocol";
-import { bindNativeBlockRemovals, SessionBlockProjection } from "./session-block-projection";
+import {
+  bindNativeBlockRemovals,
+  mergePublishedSnapshotItems,
+  retainSnapshotBlockSource,
+  retainedCoverage,
+  SessionBlockProjection,
+} from "./session-block-projection";
 import {
   isReconciling,
   mergeReconciliationPhase,
@@ -667,17 +673,9 @@ export class SessionStreamHub {
           if (complete && isString(item.turn_id) && !nativeToolIdOfPreview(item))
             source.removedTurnIds.add(item.turn_id);
         }
-      let items = complete
-        ? []
-        : source.snapshot.items.filter((item) => !replaceIds.has(String(item.id)));
-      for (const item of incoming) {
-        const index = items.findIndex((candidate) => candidate.id === item.id);
-        if (index >= 0) items[index] = item;
-        else items.push(item);
-        if (isString(item.id)) source.removedItemIds.delete(item.id);
-        if (isString(item.turn_id)) source.removedTurnIds.delete(item.turn_id);
-      }
-      items = source.blocks.project(previousItems, items, source.removedItemIds);
+      const publication = mergePublishedSnapshotItems(source, incoming, replaceIds, complete);
+      const { blockSourceScope } = publication;
+      const items = source.blocks.project(previousItems, publication.items, source.removedItemIds);
       for (const item of items) {
         if (isString(item.id)) source.removedItemIds.delete(item.id);
         if (isString(item.turn_id)) source.removedTurnIds.delete(item.turn_id);
@@ -688,6 +686,7 @@ export class SessionStreamHub {
         live: live ?? (isRecord(payload.live) ? payload.live : source.snapshot.live),
         items,
         completeItems: complete && retainedAll,
+        ...(blockSourceScope && { blockSourceScope }),
         authoritativeTurnIds: retainedCoverage(
           source.snapshot.authoritativeTurnIds,
           beforeRetention,
@@ -724,6 +723,7 @@ export class SessionStreamHub {
         ...source.snapshot,
         items,
         completeItems: false,
+        blockSourceScope: retainSnapshotBlockSource(source.snapshot.blockSourceScope, [payload]),
         authoritativeTurnIds: retainedAll ? source.snapshot.authoritativeTurnIds : [],
       };
       source.removedItemIds.delete(payload.id);
@@ -1094,6 +1094,9 @@ export class SessionStreamHub {
         live: live ?? source.snapshot.live,
         items,
         completeItems: false,
+        blockSourceScope: retainSnapshotBlockSource(source.snapshot.blockSourceScope, [
+          replacement,
+        ]),
         authoritativeTurnIds: retainedAll ? source.snapshot.authoritativeTurnIds : [],
       };
       source.historyRevision += 1;
@@ -1123,6 +1126,7 @@ export class SessionStreamHub {
       live: live ?? source.snapshot.live,
       items,
       completeItems: false,
+      blockSourceScope: retainSnapshotBlockSource(source.snapshot.blockSourceScope, [item]),
       authoritativeTurnIds: retainedAll ? source.snapshot.authoritativeTurnIds : [],
     };
     source.historyRevision += 1;
@@ -1486,15 +1490,4 @@ function historyItemIdentity(item: Record<string, unknown>): string | Record<str
 function rememberOmittedHistory(coverage: CompleteHistoryCoverage, prefix?: HistoryPrefix): void {
   if (prefix && (!coverage.omitted || prefix.length > coverage.omitted.length))
     coverage.omitted = prefix;
-}
-
-function retainedCoverage(
-  turns: string[] | undefined,
-  before: Record<string, unknown>[],
-  after: Record<string, unknown>[],
-): string[] {
-  const retained = new Set(after.map((item) => item.id));
-  return (turns ?? []).filter((turn) =>
-    before.every((item) => item.turn_id !== turn || retained.has(item.id)),
-  );
 }

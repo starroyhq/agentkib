@@ -14,6 +14,7 @@ const entries = [
   "idle-prompt.js",
   "prompt-content.js",
   "quit-queue.js",
+  "queue-migration.js",
   "launcher-version.js",
   "history-import.js",
   "client.js",

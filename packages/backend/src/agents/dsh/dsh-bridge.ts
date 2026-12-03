@@ -23,8 +23,6 @@ import {
   dshBridgeCompatibility,
   dshBridgePluginCompatibility,
   sessionMessageFits,
-  sessionProviderDeclaration,
-  type ConversationQuestionnaire,
   type DshBridgeAgentPreset,
   type DshBridgeCommand,
   type DshBridgeCommandEntry,
@@ -83,7 +81,7 @@ import type { UsageLimitView } from "../../usage-limit";
 import { sanitizeSessionText } from "../../session-handoff";
 import type { DocumentSource } from "../../session-document-providers";
 import type { ConversationEvent, ConversationEventPage } from "../../session-events";
-import { truncateUtf8 } from "../../session-event-values";
+import { historyQuestionnaire } from "./dsh-history-questions";
 import { decodedSessionImage, sessionImageResult } from "../../session-images";
 import type { DocumentOptions, SessionDocument } from "../../session-model";
 import type { NativeSession } from "../../session-store";
@@ -370,6 +368,7 @@ const servicesSchema = z
     turnScopedCancel: z.boolean().optional(),
     quitWork: z.boolean().optional(),
     idlePrompt: z.boolean().optional(),
+    queueMigration: z.boolean().optional(),
     contextUsage: z.boolean().optional(),
     approvals: z.boolean(),
     questions: z.boolean(),
@@ -473,66 +472,6 @@ const promptContentSchema = z
   )
   .min(1)
   .max(32);
-const historyQuestionText = z.string().max(16 * 1024);
-const historyQuestionsSchema = z
-  .array(
-    z.object({
-      id: z.string().min(1).max(128),
-      question: historyQuestionText,
-      header: historyQuestionText.optional(),
-      multiSelect: z.boolean(),
-      options: z
-        .array(
-          z.object({
-            label: historyQuestionText,
-            description: historyQuestionText.optional(),
-          }),
-        )
-        .max(20),
-      answer: z.object({
-        selected: z.array(historyQuestionText).max(20),
-        custom: historyQuestionText.optional(),
-      }),
-    }),
-  )
-  .min(1)
-  .max(8);
-
-function displayQuestionText(value: string, maxBytes: number): string {
-  const { content, truncated } = truncateUtf8(sanitizeSessionText(value, { value: 0 }), maxBytes);
-  return truncated ? `${content}…` : content;
-}
-
-/** Old plugins omit this projection. A malformed projection cannot hide the ordinary tool row. */
-function historyQuestionnaire(value: unknown): ConversationQuestionnaire | undefined {
-  if (value === undefined || !sessionProviderDeclaration("deepseek-harness")?.history.questionnaire)
-    return;
-  const result = historyQuestionsSchema.safeParse(value);
-  if (!result.success) return;
-  return {
-    status: "answered",
-    questions: result.data.map((question) => ({
-      id: question.id,
-      question: displayQuestionText(question.question, 4096),
-      ...(question.header !== undefined
-        ? { header: displayQuestionText(question.header, 8192) }
-        : {}),
-      multiSelect: question.multiSelect,
-      options: question.options.map((option) => ({
-        label: displayQuestionText(option.label, 1024),
-        ...(option.description !== undefined
-          ? { description: displayQuestionText(option.description, 8192) }
-          : {}),
-      })),
-      answer: {
-        selected: question.answer.selected.map((label) => displayQuestionText(label, 1024)),
-        ...(question.answer.custom !== undefined
-          ? { custom: displayQuestionText(question.answer.custom, 8192) }
-          : {}),
-      },
-    })),
-  };
-}
 /** Pages of one conversation read for a handoff or search: at most 64 pages of 3 MiB. */
 const DOCUMENT_PAGE_LIMIT = 64;
 /** Images a handoff document carries inline; the rest are named as left in DSH. */
@@ -4533,7 +4472,7 @@ export class DshBridge {
               const row = this.#catalog.get(nativeId);
               if (
                 this.#closed ||
-                this.#quitReserved ||
+                this.#quitAdmission.reserved ||
                 this.#controlRuntime(nativeId) !== runtime ||
                 !row ||
                 row.archived ||

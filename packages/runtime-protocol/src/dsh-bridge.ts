@@ -41,6 +41,7 @@ export interface DshBridgeServices {
   quitWork?: boolean;
   /** Starts a host-queued entry without entering the native queue behind other work. */
   idlePrompt?: boolean;
+  queueMigration?: boolean;
   /** Reads the native context-pressure projection without resuming the session. */
   contextUsage?: boolean;
   approvals: boolean;
@@ -336,6 +337,14 @@ export type DshBridgeCommand = { commandId: string } & (
       content: DshBridgePromptPart[];
     }
   | { type: "idle-prompt-revoke"; permit: DshIdlePromptPermit }
+  | { type: "queue-migration-read"; sessionId: string; requestIds: string[] }
+  | { type: "queue-migration-check"; sessionId: string; requestId: string; cursor: number }
+  | {
+      type: "queue-migration-cut";
+      sessionId: string;
+      generation: string;
+      item: { id: string; requestId: string; signature: string };
+    }
   /** One image the session's log references, as `{ mediaType, data }` with base64 data. */
   | { type: "image"; sessionId: string; attachmentId: string }
   | {

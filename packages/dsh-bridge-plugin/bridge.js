@@ -8,6 +8,12 @@ import { readDshVersion } from "./launcher-version.js";
 import { BridgeHttpError, callLeadTool, discover, discoveryRoots, post } from "./client.js";
 import { DSH_COMMAND_LINE, DSH_HIDDEN_COMMANDS, dshCommandRefusal } from "./commands.js";
 import { quitQueueSnapshot } from "./quit-queue.js";
+import {
+  checkQueueMigration,
+  cutQueueMigration,
+  readQueueMigration,
+  supportsQueueMigration,
+} from "./queue-migration.js";
 import { attachmentRefusal, IMAGE_TYPES, promptContent } from "./prompt-content.js";
 import {
   createIdlePromptPermits,
@@ -1434,6 +1440,16 @@ export function createBridge(ctx, options = {}) {
                 : { kind: "remove" },
         });
       }
+      case "queue-migration-read":
+      case "queue-migration-check":
+      case "queue-migration-cut":
+        if (!supportsQueueMigration(service, dshVersion))
+          throw new Error("queue-migration-unavailable");
+        if (command.type === "queue-migration-read") return readQueueMigration(service, command);
+        if (command.type === "queue-migration-check") return checkQueueMigration(service, command);
+        return cutQueueMigration(service, command, () =>
+          host.closed || !host.token ? null : host.generation,
+        );
       case "cancel-turn": {
         if (!canCancelTurn()) throw new Error("dsh-stop-unavailable");
         const { sessionId, turn } = command;
@@ -1806,6 +1822,7 @@ export function createBridge(ctx, options = {}) {
       turnScopedCancel: canCancelTurn(),
       quitWork: canQuitWork(),
       idlePrompt: supportsIdlePrompt(service),
+      queueMigration: supportsQueueMigration(service, dshVersion),
       contextUsage: projects && typeof service("tokenMeter")?.contextPressure === "function",
       approvals: true,
       questions: typeof service("userQuestions")?.ask === "function",

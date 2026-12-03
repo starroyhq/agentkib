@@ -60,6 +60,11 @@ import { terminalCommandFingerprint, terminalInputFeatures, validSend } from "./
 export { discoverAgentKib, runtimeReachable, safeSocket } from "./connection-discovery.js";
 export { validSend };
 
+const CLIENT_FEATURES = [
+  ...terminalInputFeatures(),
+  CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
+  INPUT_MESSAGE_IDS_FEATURE,
+];
 const CLI_VERSION = CLAUDE_BRIDGE_COMPATIBILITY.minimumCliVersion;
 const PLUGIN_VERSION = CLAUDE_BRIDGE_COMPATIBILITY.pluginVersion;
 // Native prompt.submit has no atomic idle/CAS option and waits for an idle
@@ -771,14 +776,7 @@ async function identity($, state) {
     cliVersion: version.version,
     instanceId: state.instanceId,
     pluginVersion: PLUGIN_VERSION,
-    clientFeatures: [
-      ...terminalInputFeatures(),
-      CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
-      INPUT_MESSAGE_IDS_FEATURE,
-      ...(typeof $.command?.run === "function" && typeof $.command?.list === "function"
-        ? [CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE]
-        : []),
-    ],
+    clientFeatures: state.identity?.clientFeatures ?? CLIENT_FEATURES,
     nativeCapabilities: state.identity?.nativeCapabilities ?? {
       version: CLAUDE_BRIDGE_COMPATIBILITY.capabilityVersion,
       available: [],
@@ -891,6 +889,7 @@ export async function probeCapabilities($, state) {
   }
   if (missing.length)
     throw compatibilityFailure("bridge-capabilities-missing", observed.cliVersion, missing);
+  const reloadPluginsSupported = await hasNativeCommand($, "reload-plugins");
   if (
     state.generation !== generation ||
     state.identity?.nativeId !== observed.nativeId ||
@@ -902,11 +901,16 @@ export async function probeCapabilities($, state) {
     version: CLAUDE_BRIDGE_COMPATIBILITY.capabilityVersion,
     available: [...CLAUDE_BRIDGE_REQUIRED_CAPABILITIES],
   };
+  const clientFeatures = reloadPluginsSupported
+    ? [...CLIENT_FEATURES, CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE]
+    : CLIENT_FEATURES;
   // Another identity read can replace the object while these calls await.
   // Publish the successful probe to the matching current identity too, so its
   // first snapshot cannot lose the report accepted in the pairing handshake.
   observed.nativeCapabilities = report;
   state.identity.nativeCapabilities = report;
+  observed.clientFeatures = clientFeatures;
+  state.identity.clientFeatures = clientFeatures;
   return observed;
 }
 

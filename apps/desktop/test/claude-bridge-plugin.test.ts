@@ -99,16 +99,24 @@ it.each([
   { negotiated: true, idle: true, builtin: false, calls: 0 },
 ])("reloads only an idle negotiated native command: %j", async (plan) => {
   const native = vi.fn(async () => ({}));
+  const list = vi.fn(async () => [
+    { name: "reload-plugins", source: plan.builtin ? "builtin" : "plugin" },
+  ]);
   const f = await fixture({
     features: plan.negotiated ? ["reload-plugins"] : [],
     activeAtStart: !plan.idle,
     configure(api) {
       Object.assign(api.command, {
-        list: async () => [{ name: "reload-plugins", source: plan.builtin ? "builtin" : "plugin" }],
+        list,
         run: native,
       });
     },
   });
+  const offered = f.calls.find(({ url }) => url.endsWith("/pair"))?.body.clientFeatures;
+  expect(offered).toBeDefined();
+  expect(offered.includes("reload-plugins")).toBe(plan.builtin);
+  await f.tick();
+  expect(list).toHaveBeenCalledTimes(1);
   const reloadPlugins = {
     commandId: randomUUID(),
     expectedRevision: f.snapshots().at(-1).revision,

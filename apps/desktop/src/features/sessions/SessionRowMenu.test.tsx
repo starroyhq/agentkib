@@ -481,6 +481,69 @@ describe("a session row's menu on the desktop", () => {
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 
+  it("confirms only the Worker that needs workspace resume before assigning the entire selection", async () => {
+    const user = userEvent.setup();
+    const session = { ...summary("claude-code"), id: "lead" };
+    const sessions = [
+      session,
+      { ...summary("codex"), id: "resume", title: "Resume Worker" },
+      { ...summary("codex"), id: "ordinary", title: "Ordinary Worker" },
+    ];
+    const intent = {
+      operation: "lead-assign-workers",
+      sessionId: "lead",
+      workers: ["resume", "ordinary"],
+    };
+    claudeRequest.mockImplementation(async ({ operation, sessionId }) => {
+      if (operation === "lead-assignment-options")
+        return {
+          capable: true,
+          remaining: 2,
+          candidates: [
+            { sessionId: "resume", reason: "native-policy-sandbox-slash-tmp-mismatch" },
+            { sessionId: "ordinary", reason: null },
+          ],
+        };
+      if (operation === "codex-workspace-resume-preview")
+        return {
+          sessionId,
+          ticket: "synthetic-ticket",
+          expiresAt: Date.now() + 120_000,
+          restriction: "workspace-only",
+        };
+      return { capable: true };
+    });
+    const onClose = vi.fn();
+    render(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog session={session} sessions={sessions} onClose={onClose} />
+      </AppDialogProvider>,
+    );
+    await user.click(await screen.findByRole("button", { name: "Resume Worker" }));
+    await user.click(screen.getByRole("button", { name: "Ordinary Worker" }));
+    const assign = screen.getByRole("button", { name: "Assign" });
+    await user.click(assign);
+    let dialog = await screen.findByRole("alertdialog", { name: "Resume in workspace" });
+    expect(dialog).toHaveTextContent("Resume Worker");
+    expect(dialog).not.toHaveTextContent("Ordinary Worker");
+    expect(claudeRequest).toHaveBeenCalledWith({
+      operation: "codex-workspace-resume-preview",
+      sessionId: "resume",
+      intent,
+    });
+    expect(claudeRequest).not.toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "lead-assign-workers" }),
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await user.click(assign);
+    dialog = await screen.findByRole("alertdialog", { name: "Resume in workspace" });
+    await user.click(within(dialog).getByRole("button", { name: "Resume in workspace" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(
+      claudeRequest.mock.calls.filter(([call]) => call.operation === "lead-assign-workers"),
+    ).toEqual([[{ ...intent, workspaceResumeTickets: { resume: "synthetic-ticket" } }]]);
+  });
+
   it("assigns existing Workers from the row and shows only a short inline status word for unavailable candidates", async () => {
     const user = userEvent.setup();
     const session = { ...summary("claude-code"), id: "lead" };

@@ -266,6 +266,58 @@ it("keeps the host notice visible without a countdown when the overview has no h
   expect(screen.getByText("Current notice").parentElement).toHaveTextContent(/^Current notice$/);
 });
 
+it("binds desktop designation to the scope that was previewed and does not offer it on Web", async () => {
+  const status = {
+    lead: null,
+    eligibility: {
+      executionSide: "external",
+      toolsReady: false,
+      availability: { available: false, reason: codes.nativePolicySandboxTmpdirMismatch },
+    },
+  };
+  request.mockResolvedValue(status);
+  projectAgent.mockResolvedValue(status);
+  const confirmWorkspaceResume = vi.fn().mockResolvedValue({ "lead-1": "synthetic-ticket" });
+  render(
+    <SessionPlatformProvider
+      platform={
+        {
+          kind: "desktop",
+          components,
+          desktop: { confirmWorkspaceResume },
+        } as unknown as SessionPlatform
+      }
+    >
+      <ProjectAgentPanel
+        locale="en-US"
+        selected="lead-1"
+        choose={choose}
+        formatCatalogTime={String}
+        client={desktopProjectAgentClient}
+        device={{ id: "test", name: "Test", ...full }}
+      />
+    </SessionPlatformProvider>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Make Project Agent…" }));
+  fireEvent.click(screen.getByRole("button", { name: "Make Project Agent" }));
+  await act(async () => {});
+  expect(confirmWorkspaceResume).toHaveBeenCalledOnce();
+  const [intent] = confirmWorkspaceResume.mock.calls[0];
+  expect(intent).toMatchObject({
+    operation: "lead-designate",
+    sessionId: "lead-1",
+    scope: expect.any(Object),
+  });
+  expect(request).toHaveBeenCalledWith({
+    ...intent,
+    workspaceResumeTickets: { "lead-1": "synthetic-ticket" },
+  });
+  cleanup();
+  render(<WebPanel device={full} />);
+  expect(await screen.findByRole("button", { name: "Make Project Agent…" })).toBeDisabled();
+  expect(manageProjectAgent).not.toHaveBeenCalled();
+});
+
 it.each([
   { platform: "desktop", read: request, panel: <DesktopPanel /> },
   { platform: "Web", read: projectAgent, panel: <WebPanel device={full} /> },

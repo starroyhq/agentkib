@@ -1,5 +1,6 @@
 import type { ConversationSessionSummary, Live } from "@agentkib/web-client";
 import type { ComposerModelLocale } from "./composer-model-copy";
+import { workspaceResumeCopy } from "./agents/codex/workspace-resume";
 import { catalogCopy } from "./catalog-copy";
 import { OrchestrationNote } from "./orchestration-note";
 import { projectAgentCopy } from "./project-agent-copy";
@@ -59,6 +60,7 @@ export function SessionDetailHeader({
   sourceTitle,
   banner,
   executionMode,
+  workspaceResumeRestriction,
   delegationInStatusBar = false,
 }: {
   session?: ConversationSessionSummary;
@@ -67,6 +69,7 @@ export function SessionDetailHeader({
   sourceTitle: (id: string) => string;
   banner?: { title: string; body: string };
   executionMode?: Live["executionMode"];
+  workspaceResumeRestriction?: Live["workspaceResumeRestriction"];
   /** The paused delegation is already said in the page's status bar. */
   delegationInStatusBar?: boolean;
 }) {
@@ -80,6 +83,11 @@ export function SessionDetailHeader({
           {banner.title && <strong className="mb-1 block">{banner.title}</strong>}
           {banner.body}
         </aside>
+      )}
+      {workspaceResumeRestriction === "temporary-directory" && (
+        <p className="mx-auto mb-4 w-full max-w-3xl text-xs text-muted-foreground">
+          {workspaceResumeCopy(locale).restricted}
+        </p>
       )}
       {session?.forked_from_session_id && (
         <p className="mx-auto mb-4 w-full max-w-3xl text-xs text-muted-foreground">

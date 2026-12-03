@@ -54,6 +54,8 @@ const DOCTOR_SUMMARY_BATCH_LIMIT = 100;
 
 export const api = {
   claudeRequest: (request: Record<string, unknown>) => desktopApi().claude.request(request),
+  previewWorkspaceResume: (sessionId: string, intent: Record<string, unknown>) =>
+    desktopApi().claude.request({ operation: "codex-workspace-resume-preview", sessionId, intent }),
   remoteRequest: <T extends RemoteRequest>(request: T) => desktopApi().remote.request(request),
   scan: (project: string) => desktopApi().workspace.scan(project),
   manifest: async (project: string) => {

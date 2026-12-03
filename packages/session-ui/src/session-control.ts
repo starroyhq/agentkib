@@ -29,6 +29,11 @@ import {
 } from "@agentkib/web-client";
 import { isValidMessage } from "@agentkib/conversation-state";
 import { sessionMessageLimit } from "@agentkib/web-client";
+import {
+  isWorkspaceResumeSend,
+  type WorkspaceResumeIntent,
+  type WorkspaceResumeTickets,
+} from "./agents/codex/workspace-resume";
 import { canSubmitGoalDraft } from "./session-composer-capabilities";
 import { capabilityAccessBinding } from "./use-session-capabilities";
 import { answerRequestBody } from "./interaction-model";
@@ -674,6 +679,10 @@ export function createSessionControl<Pending extends SessionControlPending>({
       resourceSelections?: readonly symbol[];
       requiresGoal?: boolean;
       nativeDecision?: unknown;
+      confirmWorkspaceResume?: (
+        intent: WorkspaceResumeIntent,
+        stillCurrent: () => boolean,
+      ) => Promise<WorkspaceResumeTickets | undefined>;
       answerNotes?: Record<string, string>;
       /**
        * A slash command sent as a message of its own. The draft, its
@@ -811,16 +820,62 @@ export function createSessionControl<Pending extends SessionControlPending>({
         ? { kind, item: kind === "approve" ? approval! : question! }
         : undefined;
     if (card && interactionOutcome(card.kind, card.item)) return;
+    const g = generation.current;
+    const id = selected;
+    const presentationId = crypto.randomUUID();
+    let requestId = presentationId;
+    const sendFields = {
+      text,
+      ...(historyReferences.length
+        ? { historyReferences: historyReferences.map((item) => item.reference) }
+        : {}),
+      ...(extra?.attachmentIds?.length ? { attachmentIds: extra.attachmentIds } : {}),
+      ...(extra?.resourceIds?.length ? { resourceIds: extra.resourceIds } : {}),
+    };
+    const accessBinding = capabilityAccessBinding(access);
+    let workspaceResumeTickets: WorkspaceResumeTickets | undefined;
+    if (kind === "send" && !settingsRefused && extra?.confirmWorkspaceResume) {
+      const stillCurrent = () => {
+        const current = liveValue.current;
+        return (
+          g === generation.current &&
+          selection.current === id &&
+          !mutating.current &&
+          !excludedIds.current.has(id) &&
+          controlReadyRef.current &&
+          streamReady.current &&
+          !refreshRequired.current &&
+          capabilityAccessBinding(accessRef.current) === accessBinding &&
+          accessRef.current?.device?.send === true &&
+          isWorkspaceResumeSend(current) &&
+          sameModelSendState(live, current) &&
+          current.revision === live.revision
+        );
+      };
+      if (!stillCurrent()) return;
+      try {
+        workspaceResumeTickets = await extra.confirmWorkspaceResume(
+          {
+            operation: "send",
+            sessionId: id,
+            requestId,
+            expectedRevision: live.revision,
+            ...sendFields,
+          },
+          stillCurrent,
+        );
+      } catch {
+        if (stillCurrent()) setNotice("notDispatched", undefined, "send");
+        return;
+      }
+      if (!stillCurrent() || !workspaceResumeTickets?.[id]) return;
+    }
     if (!settingsRefused) {
       mutating.current = kind === "send" ? "send" : stopWhileSending ? "send-and-stop" : true;
       setBusy(mutating.current);
       setNotice(undefined);
       readinessEpoch.current++;
     }
-    const g = generation.current,
-      id = selected;
-    const presentationId = crypto.randomUUID();
-    let requestId = presentationId;
     const preview =
       kind === "send" &&
       managedAgentOf(catalogSessions.current.find((item) => item.id === id)?.agent ?? "")
@@ -877,7 +932,6 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const takeContext = extra?.draft?.take ?? sendDraftVersion.current?.draft?.take;
     const context = detachInput ? takeContext?.() : undefined;
     if (detachInput) removeSubmittedText();
-    const accessBinding = capabilityAccessBinding(access);
     const refusedPreview = identifiedPreview ?? (settingsRefused && preview ? preview : undefined);
     const handleRefusal = refusedPreview
       ? () =>
@@ -939,6 +993,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       if (
         !hostAdmission &&
         kind === "send" &&
+        !workspaceResumeTickets &&
         (live.executionMode === "claude-managed" || extra?.draft)
       ) {
         const admissionRefused = () =>
@@ -1051,12 +1106,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
           expectedRevision,
           ...(kind === "send"
             ? {
-                text,
-                ...(historyReferences.length
-                  ? { historyReferences: historyReferences.map((item) => item.reference) }
-                  : {}),
-                ...(extra?.attachmentIds?.length ? { attachmentIds: extra.attachmentIds } : {}),
-                ...(extra?.resourceIds?.length ? { resourceIds: extra.resourceIds } : {}),
+                ...sendFields,
+                ...(workspaceResumeTickets && { workspaceResumeTickets }),
               }
             : kind === "stop"
               ? { turnId: live.turnId }

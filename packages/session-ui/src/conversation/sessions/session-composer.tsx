@@ -34,9 +34,14 @@ import {
 } from "../../agents/session-queue";
 import {
   hostAdmitsManagedSend,
+  sessionControlAvailability,
   sessionStopCapabilityAllows,
 } from "../../agents/session-turn-controls";
 import { sessionTurnNotice } from "../../agents/session-turn-notice";
+import {
+  isWorkspaceResumeSend,
+  type WorkspaceResumeIntent,
+} from "../../agents/codex/workspace-resume";
 import { commandPrompt } from "../../command-prompts";
 import {
   ComposerAttachmentStrip,
@@ -216,7 +221,22 @@ export function SessionComposer({
         ? capabilities.reason
         : undefined,
   );
-  const canSend = sessionCanSend && !providerDisabled;
+  const confirmWorkspaceResume = desktop?.confirmWorkspaceResume;
+  const workspaceResume =
+    !sessionCanSend &&
+    !!confirmWorkspaceResume &&
+    isWorkspaceResumeSend(live) &&
+    sessionControlAvailability({
+      ready: online && controlReady && !busy,
+      access,
+      live: { ...live, sendEnabled: true },
+      capabilities,
+      selected,
+      provider: sessionProviderDeclaration(current?.id === selected ? current.agent : undefined),
+      canWriteSend: !settingsOnlyBlocked && !session.blocksOutcome?.("send"),
+      canWriteStop: false,
+    }).canSend;
+  const canSend = (sessionCanSend || workspaceResume) && !providerDisabled;
   const canStop = sessionCanStop && !providerDisabled;
   const directSendReady = controlReady || hostAdmitsManagedSend(access, live);
   // U118: Unknown outcomes never lock the composer input, send button, or attachments.
@@ -593,6 +613,16 @@ export function SessionComposer({
   const readyResources = resources.filter((item) => item.available);
   const resourceIds = readyResources.map((item) => item.id);
   const resourceSelections = readyResources.map((item) => item[resourceSelection]);
+  const resumeDraftKey = workspaceResume
+    ? JSON.stringify([
+        message,
+        attachmentIds,
+        resourceIds,
+        historyReferences.map(({ reference }) => reference),
+      ])
+    : undefined;
+  const currentResumeDraft = useRef(resumeDraftKey);
+  currentResumeDraft.current = resumeDraftKey;
   const { registerSendDraft } = session;
   const detachDirect = !!registerSendDraft && live?.executionMode === "claude-managed";
   const snapshotSendDraft = () => {
@@ -763,6 +793,22 @@ export function SessionComposer({
     const detached = detachDirect && action === "send" && (!mapped || mapped.action === "send");
     submitPending.current = true;
     const editAtClick = draftEdits.current;
+    const resumeConsent =
+      workspaceResume && confirmWorkspaceResume
+        ? {
+            confirmWorkspaceResume: (intent: WorkspaceResumeIntent, stillCurrent: () => boolean) =>
+              confirmWorkspaceResume(
+                intent,
+                [{ id: selected }],
+                locale,
+                () =>
+                  stillCurrent() &&
+                  generation.current === requestGeneration &&
+                  draftEdits.current === editAtClick &&
+                  currentResumeDraft.current === resumeDraftKey,
+              ),
+          }
+        : undefined;
     try {
       const settings =
         action === "send" && (!mapped || mapped.action === "send")
@@ -807,6 +853,7 @@ export function SessionComposer({
         mapped?.action === "send"
           ? await control("send", undefined, undefined, undefined, undefined, {
               prompt: commandPrompt(locale, mapped.prompt),
+              ...resumeConsent,
               ...sendDraft,
             })
           : mapped
@@ -814,6 +861,7 @@ export function SessionComposer({
             : action === "send"
               ? await control("send", undefined, undefined, undefined, undefined, {
                   attachmentIds,
+                  ...resumeConsent,
                   ...sendDraft,
                   ...(startupGoal ? { requiresGoal: true } : {}),
                   ...(resourceIds.length ? { resourceIds, resourceSelections } : {}),
@@ -844,7 +892,13 @@ export function SessionComposer({
           }
         }
         setSubmitted(false);
-      } else if (!result && !settings && !detached && requestGeneration === generation.current) {
+      } else if (
+        !result &&
+        !settings &&
+        !detached &&
+        !resumeConsent &&
+        requestGeneration === generation.current
+      ) {
         pendingAcceptedCleanup.current = true;
       }
     } finally {
@@ -969,6 +1023,7 @@ export function SessionComposer({
   if (
     resume?.loadResumeCommand &&
     display.continuation === "view-only" &&
+    !workspaceResume &&
     !composerCapabilities.settingsReadable &&
     !composerCapabilities.resourcesReadable &&
     !localGoal &&

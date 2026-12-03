@@ -194,6 +194,73 @@ it("writes a detached model choice to the original authorized session revision",
   expect(result.current.settingsNotice).toBeUndefined();
 });
 
+it.each(["cancelled", "confirmed", "changed session"])(
+  "keeps the confirmed Codex send bound to its preview when %s",
+  async (outcome) => {
+    const host = baseFixture(
+      {
+        ...baseIdle("original"),
+        sendEnabled: false,
+        sendDisabledReason: "native-policy-sandbox-tmpdir-mismatch",
+      },
+      "codex",
+    );
+    const access = await host.client.access();
+    vi.mocked(host.client.access).mockResolvedValue({
+      ...access,
+      device: { ...access.device!, attachments: true },
+    });
+    vi.mocked(host.client.sessionCapabilities).mockImplementation(async (sessionId) => ({
+      sessionId,
+      executionMode: "codex-managed",
+      status: "idle",
+      features: { fork: { available: true }, attachments: { available: true } },
+    }));
+    const { result } = await open(host);
+    await act(async () => result.current.setMessage("Original draft"));
+    const confirmWorkspaceResume = vi.fn(async (_intent, stillCurrent: () => boolean) => {
+      expect(stillCurrent()).toBe(true);
+      expect(host.request).not.toHaveBeenCalled();
+      if (outcome === "changed session") {
+        await result.current.choose("other");
+        result.current.setMessage("Other draft");
+      }
+      return outcome === "cancelled" ? undefined : { original: "synthetic-ticket" };
+    });
+    await act(async () => {
+      await result.current.control("send", undefined, undefined, undefined, undefined, {
+        attachmentIds: ["fixture-image"],
+        confirmWorkspaceResume,
+      });
+    });
+    expect(confirmWorkspaceResume).toHaveBeenCalledExactlyOnceWith(
+      {
+        operation: "send",
+        sessionId: "original",
+        expectedRevision: 1,
+        requestId: expect.any(String),
+        text: "Original draft",
+        attachmentIds: ["fixture-image"],
+      },
+      expect.any(Function),
+    );
+    if (outcome === "confirmed") {
+      const { operation, ...intent } = confirmWorkspaceResume.mock.calls[0][0];
+      expect(operation).toBe("send");
+      expect(host.request).toHaveBeenCalledExactlyOnceWith("send", {
+        ...intent,
+        bootId: "boot",
+        workspaceResumeTickets: { original: "synthetic-ticket" },
+      });
+    } else {
+      expect(host.request).not.toHaveBeenCalled();
+      expect(result.current.message).toBe(
+        outcome === "cancelled" ? "Original draft" : "Other draft",
+      );
+    }
+  },
+);
+
 describe("catalog refresh source authority", () => {
   it("does not retain the old workspace row when a global session moves during a partial refresh", async () => {
     const host = baseFixture(baseIdle("original"), "codex");

@@ -454,6 +454,12 @@ export { sessionTurnStatus } from "./session-turn-status";
 export { SessionDetail, type SessionDetailProps } from "./session-detail";
 export { useSessionDetailReadState } from "./session-detail-read-state";
 export {
+  isWorkspaceResumeRefusal,
+  workspaceResumeCopy,
+  type ConfirmWorkspaceResume,
+  type WorkspaceResumeIntent,
+} from "./agents/codex/workspace-resume";
+export {
   DelegationPausedSlot,
   isDelegationPaused,
   SessionDetailHeader,

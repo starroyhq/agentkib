@@ -458,6 +458,8 @@ const titleOf = (projections) => {
  */
 export function sessionSummary(item, archived, pinned) {
   if (!item || typeof item.sessionId !== "string" || typeof item.cwd !== "string") return null;
+  // DSH keeps side conversations under their source session, outside the main session list.
+  if (item.origin === "side") return null;
   return {
     sessionId: item.sessionId,
     cwd: item.cwd,

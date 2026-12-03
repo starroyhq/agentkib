@@ -8,6 +8,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -58,6 +59,7 @@ import {
   managedHost,
 } from "../../../packages/dsh-bridge-plugin/bridge.js";
 import { post } from "../../../packages/dsh-bridge-plugin/client.js";
+import { readDshVersion } from "../../../packages/dsh-bridge-plugin/launcher-version.js";
 import * as dshClient from "../../../packages/dsh-bridge-plugin/client.js";
 import { projectAgentFixture } from "./fixtures/project-agent";
 import {
@@ -92,6 +94,7 @@ function fakeDsh(cwd: string, attachmentByReference = false) {
       updatedAt: number;
       selection?: unknown;
       parentSessionId?: string;
+      origin?: "subagent" | "side";
     }
   >();
   // Goals as DSH's goal service keeps them: every change names the goal's current revision.
@@ -221,8 +224,14 @@ function fakeDsh(cwd: string, attachmentByReference = false) {
         };
       },
       async listSessions() {
-        return [...sessions.keys()].map((id) => ({
-          header: { id, cwd, createdAt: 1 },
+        return [...sessions.entries()].map(([id, session]) => ({
+          header: {
+            id,
+            cwd,
+            createdAt: 1,
+            parentSession: session.parentSessionId,
+            origin: session.origin,
+          },
           live: true,
         }));
       },
@@ -264,9 +273,8 @@ function fakeDsh(cwd: string, attachmentByReference = false) {
             agentAvailable: true,
             blank: false,
             projections: { kind: "sequenced", asOfSeq: 0, values: { title: session.title } },
-            ...(session.parentSessionId
-              ? { parentSessionId: session.parentSessionId, origin: "subagent" }
-              : {}),
+            ...(session.parentSessionId ? { parentSessionId: session.parentSessionId } : {}),
+            ...(session.origin ? { origin: session.origin } : {}),
           })),
         };
       },
@@ -661,7 +669,12 @@ function fakeDsh(cwd: string, attachmentByReference = false) {
     };
     return agent;
   };
-  const create = (id: string, title: string, parentSessionId?: string) => {
+  const create = (
+    id: string,
+    title: string,
+    parentSessionId?: string,
+    origin: "subagent" | "side" = "subagent",
+  ) => {
     const agent = newAgent(id);
     sessions.set(id, {
       events: [],
@@ -669,7 +682,7 @@ function fakeDsh(cwd: string, attachmentByReference = false) {
       title,
       updatedAt: Date.now(),
       selection: undefined,
-      ...(parentSessionId ? { parentSessionId } : {}),
+      ...(parentSessionId ? { parentSessionId, origin } : {}),
     });
     emit("agent/created", { agent, source: "startup" });
     return agent;
@@ -1276,6 +1289,61 @@ describe("DeepSeek Harness bridge", () => {
     expect(f.changed.flat()).toContain("workspace");
   });
 
+  it.skipIf(process.platform === "win32")(
+    "reads DSH 0.2.3-alpha.3 from the npm CLI symlink target",
+    () => {
+      const root = mkdtempSync(path.join(tmpdir(), "ak-dsh-bin-"));
+      cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+      const modules = path.join(root, "node_modules");
+      const launcher = path.join(modules, "@deepseek-ai", "dsh");
+      mkdirSync(path.join(launcher, "lib"), { recursive: true });
+      mkdirSync(path.join(modules, ".bin"));
+      writeFileSync(
+        path.join(launcher, "package.json"),
+        JSON.stringify({ name: "@deepseek-ai/dsh", version: "0.2.3-alpha.3" }),
+      );
+      writeFileSync(path.join(launcher, "lib", "bin.js"), "");
+      const entry = path.join(modules, ".bin", "dsh");
+      symlinkSync("../@deepseek-ai/dsh/lib/bin.js", entry);
+
+      expect(readDshVersion(entry)).toBe("0.2.3-alpha.3");
+    },
+  );
+
+  it.each(["controller", "query"] as const)(
+    "lists ordinary DSH 0.2.3-alpha.3 sessions without exposing side conversations via %s",
+    async (source) => {
+      const catalog = new EventEmitter();
+      const f = await fixture({
+        dshVersion: "0.2.3-alpha.3",
+        onSessionsChanged: (ids) => catalog.emit("changed", ids),
+      });
+      const controller = f.dsh.ctx.sessionController;
+      if (source === "query") {
+        vi.spyOn(controller, "list").mockRejectedValue(new Error("list unavailable"));
+      }
+
+      const changed = once(catalog, "changed", { signal: AbortSignal.timeout(3_000) });
+      // Both rows are published in the same refresh. The top-level blank flag and optional
+      // title projection cover a summary without sessionListMetadata.
+      f.dsh.create("session-side", "Side conversation", "session-a", "side");
+      f.dsh.create("session-b", "Another root");
+      await changed;
+      const sessions = f.bridge.list(f.workspace).sessions;
+      expect(sessions.map((session) => session.native_ref).sort()).toEqual([
+        "session-a",
+        "session-b",
+      ]);
+      if (source === "controller") {
+        expect(sessions.find((session) => session.native_ref === "session-b")?.title).toBe(
+          "Another root",
+        );
+      }
+      expect(f.bridge.handles("ak-session-side")).toBe(false);
+      expect(f.dsh.prompts).toEqual([]);
+    },
+  );
+
   it("projects native DSH catalog changes and waiting state without a session index refresh", async () => {
     const completed = new EventEmitter();
     const f = await fixture({
@@ -1326,6 +1394,62 @@ describe("DeepSeek Harness bridge", () => {
     const answer = { answers: [{ id: "q1", selected: ["Yes"] }] };
     f.dsh.nativeAnswers[0]!.resolve(answer);
     await expect(question).resolves.toEqual(answer);
+  });
+
+  it("uses the native fork, slash commands and timed questions on DSH 0.2.3-alpha.3", async () => {
+    const f = await fixture({ dshVersion: "0.2.3-alpha.3" });
+    const nativeFork = vi.spyOn(f.dsh.ctx.sessionController, "fork");
+    expect(await f.control("fork")).toMatchObject({
+      accepted: true,
+      completed: true,
+      sessionId: "ak-session-a-fork",
+    });
+    expect(nativeFork.mock.calls).toEqual([[{ sessionId: "session-a" }]]);
+    expect(f.bridge.handles("ak-session-a-fork")).toBe(true);
+
+    expect(f.bridge.capabilities("ak-session-a", true).commands).toContainEqual({
+      name: "plan",
+      description: "Enter or leave plan mode",
+      argumentHint: "[off|message]",
+    });
+    expect(await f.control("send", { text: "/plan" })).toMatchObject({ accepted: true });
+    expect(f.dsh.executed).toEqual(["/plan"]);
+    const history = await f.bridge.events("session-a", null, 50);
+    expect(history.events.map((event) => [event.kind, event.content])).toEqual([
+      ["user-message", "/plan"],
+      ["agent-message", "Plan mode on. Use /plan off to leave."],
+    ]);
+    expect(f.dsh.prompts).toEqual([]);
+
+    const waiting = Promise.withResolvers<void>();
+    f.publish.mockImplementation((id, type, payload) => {
+      if (id === "ak-session-a" && type === "state" && payload.status === "waiting-input")
+        waiting.resolve();
+    });
+    const agent = f.dsh.sessions.get("session-a")!.agent;
+    const pending = f.dsh.ctx.waterfall(
+      { scoped: agent },
+      "user-questions/request",
+      {
+        agent,
+        wait: { callId: "alpha-question", timed: true },
+        questions: [{ id: "q1", question: "Continue?", options: [{ label: "Yes" }] }],
+      },
+      () => Promise.reject(new Error("no answerer")),
+    );
+    await waiting.promise;
+    const liveQuestion = f.bridge.live("ak-session-a", true).questions as Array<{
+      requestId: string;
+      turnId: string;
+    }>;
+    expect(liveQuestion).toMatchObject([{ questions: [{ id: "q1", question: "Continue?" }] }]);
+    const { requestId, turnId } = liveQuestion[0]!;
+    await expect(
+      f.control("answer", { turnId, questionId: requestId, answers: { q1: ["Yes"] } }),
+    ).resolves.toMatchObject({ accepted: true });
+    await expect(pending).resolves.toEqual({ answers: [{ id: "q1", selected: ["Yes"] }] });
+    expect(f.dsh.nativeAnswers[0]!.request.signal.aborted).toBe(true);
+    expect(f.dsh.prompts).toEqual([]);
   });
 
   it("takes a plugin of another release and leaves off what it does not report", async () => {

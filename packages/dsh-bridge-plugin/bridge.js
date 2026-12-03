@@ -2,11 +2,11 @@
 // pending interactions to every AgentKib Runtime it can discover, and runs their commands
 // through DSH's own session services. It never rewrites the log or starts another executor.
 import { createHash, randomUUID } from "node:crypto";
-import { constants, readFileSync } from "node:fs";
+import { constants } from "node:fs";
 import { open } from "node:fs/promises";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { DSH_BRIDGE_COMPATIBILITY } from "./compatibility.js";
+import { readDshVersion } from "./launcher-version.js";
 import { BridgeHttpError, callLeadTool, discover, discoveryRoots, post } from "./client.js";
 import { DSH_COMMAND_LINE, DSH_HIDDEN_COMMANDS, dshCommandRefusal } from "./commands.js";
 import {
@@ -143,37 +143,6 @@ function attachmentRefusal(error) {
       ? "model-images-unsupported"
       : "attachment-invalid",
   );
-}
-
-const DSH_PACKAGE = /^@deepseek-ai\/dsh(-desktop-host)?$/;
-
-/**
- * Best effort: the launcher package next to the running entry point names the release
- * (npm CLI: `@deepseek-ai/dsh`; DSH Desktop: `@deepseek-ai/dsh-desktop-host`). The plugin can
- * still connect without it, because every operation is also gated by the services it reports.
- */
-export function readDshVersion(entry = process.argv[1]) {
-  const require = createRequire(import.meta.url);
-  try {
-    const version = require("@deepseek-ai/dsh/package.json")?.version;
-    if (typeof version === "string") return version;
-  } catch {
-    // Not resolvable from this installation.
-  }
-  if (typeof entry === "string" && path.isAbsolute(entry))
-    for (let directory = path.dirname(entry), depth = 0; depth < 8; depth++) {
-      try {
-        const manifest = JSON.parse(readFileSync(path.join(directory, "package.json"), "utf8"));
-        if (DSH_PACKAGE.test(manifest?.name) && typeof manifest.version === "string")
-          return manifest.version;
-      } catch {
-        // Keep walking up.
-      }
-      const parent = path.dirname(directory);
-      if (parent === directory) break;
-      directory = parent;
-    }
-  return "unknown";
 }
 
 const sleep = (ms, signal) =>

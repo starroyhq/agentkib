@@ -69,6 +69,8 @@ type AstNode = {
   properties?: AstNode[];
   property?: AstNode;
   right?: AstNode;
+  typeAnnotation?: AstNode;
+  typeName?: AstNode;
 };
 
 function staticName(node?: AstNode, computed = false): string | undefined {
@@ -102,7 +104,9 @@ function expressionOrigin(expression: AstNode | undefined, aliases: Aliases): Or
     const receiver = expressionOrigin(callee?.object, aliases);
     if (
       (receiver === "service" && authorizationReaders.has(method)) ||
-      (receiver === "authorization" && elementReaders.has(method))
+      (receiver === "authorization" && elementReaders.has(method)) ||
+      (authorizationReaders.has(callee?.name ?? "") &&
+        expressionOrigin(node.arguments?.[0], aliases) === "service")
     )
       return "authorization";
   }
@@ -156,8 +160,17 @@ function authorizationWrites(source: string) {
     if (node.type === "BlockStatement") aliases = new Map(aliases);
     if (node.type.endsWith("FunctionExpression") || node.type === "FunctionDeclaration") {
       aliases = new Map(aliases);
+      if (node.type === "FunctionDeclaration") method = node.id?.name ?? method;
       node.params?.forEach((param, index) =>
-        bindAlias(param, aliases, index === 0 ? firstArgument : undefined),
+        bindAlias(
+          param,
+          aliases,
+          index === 0
+            ? param.typeAnnotation?.typeAnnotation?.typeName?.name === "WebAccessService"
+              ? "service"
+              : firstArgument
+            : undefined,
+        ),
       );
     }
     if (node.type === "ForOfStatement" && node.left?.type === "VariableDeclaration") {
@@ -205,14 +218,31 @@ function authorizationWrites(source: string) {
       statement.type === "ExportNamedDeclaration" ? statement.declaration : statement,
     )
     .find((node) => node?.type === "ClassDeclaration" && node.id?.name === "WebAccessService");
-  if (!service) throw new Error("Missing WebAccessService");
-  visit(service, new Map(), "<outside method>");
+  if (service) visit(service, new Map(), "<outside method>");
+  for (const statement of body) {
+    const node = statement.type === "ExportNamedDeclaration" ? statement.declaration : statement;
+    if (node?.type === "FunctionDeclaration") visit(node, new Map(), "<outside method>");
+  }
   return writes;
 }
 
 it("writes host authorization state only in changeAuthorization", () => {
-  const source = readFileSync(new URL("service.ts", import.meta.url), "utf8");
-  const writes = authorizationWrites(source);
+  const sources = [
+    "service.ts",
+    "accounts-admin.ts",
+    "local-desktop.ts",
+    "server-lifecycle.ts",
+    "session-actions.ts",
+    "session-history.ts",
+    "session-projection.ts",
+    "routes/device.ts",
+    "routes/controls.ts",
+    "routes/session-reads.ts",
+    "routes/streams.ts",
+  ];
+  const writes = sources.flatMap((file) =>
+    authorizationWrites(readFileSync(new URL(file, import.meta.url), "utf8")),
+  );
   expect(writes.length).toBeGreaterThan(0);
   expect(writes.filter(({ method }) => method !== "changeAuthorization")).toEqual([]);
 });

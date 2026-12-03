@@ -49,7 +49,7 @@ type CleanupProof = {
   system?: MacBootIdentity;
 };
 
-function capturedCleanup(record: ClaudeRecord): CleanupProof | undefined {
+function readCleanupProof(record: ClaudeRecord): CleanupProof | undefined {
   const proof = record.writerCleanup;
   if (
     !proof ||
@@ -57,10 +57,25 @@ function capturedCleanup(record: ClaudeRecord): CleanupProof | undefined {
     !("version" in proof) ||
     proof.version !== 1 ||
     !("scope" in proof) ||
-    proof.scope !== cleanupScope(record)
+    typeof proof.scope !== "string"
   )
     return;
   return proof as CleanupProof;
+}
+
+function capturedCleanup(record: ClaudeRecord): CleanupProof | undefined {
+  const proof = readCleanupProof(record);
+  return proof && proof.scope === cleanupScope(record) ? proof : undefined;
+}
+
+function needsBootObservation(record: ClaudeRecord, system: MacBootIdentity): boolean {
+  if (!record.writerCleanup) return true;
+  const proof = readCleanupProof(record);
+  return (
+    !!proof &&
+    proof.scope !== cleanupScope(record) &&
+    (proof.system === undefined || proof.system?.machine === system.machine)
+  );
 }
 
 function systemRestarted(previous: MacBootIdentity | undefined, system: MacBootIdentity) {
@@ -107,7 +122,9 @@ export function canObserveClaudeWriterCleanup(
   const proof = capturedCleanup(record);
   if (proof?.identities !== undefined) return true;
   const system = macBootIdentity();
-  return Boolean(system && (!record.writerCleanup || systemRestarted(proof?.system, system)));
+  return Boolean(
+    system && (needsBootObservation(record, system) || systemRestarted(proof?.system, system)),
+  );
 }
 
 export async function recoverClaudeWriterCleanup(
@@ -127,9 +144,9 @@ export async function recoverClaudeWriterCleanup(
   )
     return false;
   const system = runner ? undefined : macBootIdentity();
-  if (system && !original.writerCleanup) {
-    // Compatibility: Older records have no proof. Observe this device's current boot under
-    // the writer lease so only a subsequent restart of this machine can prove exit.
+  if (system && needsBootObservation(original, system)) {
+    // Compatibility: Older records have no proof. A changed snapshot can also invalidate its
+    // proof. Observe the boot under the lease and wait for a subsequent restart.
     original.writerCleanup = { version: 1, scope: cleanupScope(original), system };
     options.save(original);
     return false;

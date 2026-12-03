@@ -5905,8 +5905,7 @@ export class ClaudeManagedReadOwner {
         throw new Error("stale-instance");
       if (claudeOwnedWriterUnconfirmed(record)) {
         claim.assertAuthorized();
-        await this.#requestLocked("live", () => undefined, id, false);
-        record = this.#load(id);
+        await this.#requestLocked("live", () => (record = this.#load(id)), id, false);
       }
       const install = (returned?: ClaudeRecord) => {
         claim.assertAuthorized();

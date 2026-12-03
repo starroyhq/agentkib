@@ -17,6 +17,7 @@ export function macBootIdentity(): MacBootIdentity | undefined {
     );
     const uuid = Buffer.alloc(16);
     const timeout = Buffer.alloc(16);
+    timeout.writeBigInt64LE(1n); // timespec.tv_sec; a zero timespec waits indefinitely.
     const boot = Buffer.alloc(37);
     const length = Buffer.alloc(8);
     length.writeBigUInt64LE(BigInt(boot.length));

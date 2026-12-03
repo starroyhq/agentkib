@@ -1267,7 +1267,16 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it.each(["captured tree", "same boot", "new boot", "different Mac", "pending receipt"])(
+    const cleanupBridgeScenarios = [
+      "captured tree",
+      "same boot",
+      "new boot",
+      "different Mac",
+      "pending receipt",
+      "stale proof",
+      "stale proof from another Mac",
+    ];
+    it.each(cleanupBridgeScenarios)(
       "keeps a recovered foreground terminal on the normal bridge path (%s)",
       async (scenario) => {
         const original = { machine: "a".repeat(64), boot: "b".repeat(64) };
@@ -1293,13 +1302,26 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           sendEnabled: false,
           stopEnabled: false,
         };
-        if (scenario === "captured tree") {
+        const staleProof = scenario.startsWith("stale proof");
+        if (scenario === "captured tree" || staleProof) {
           recordClaudeWriterCleanup(record, {
             cleanupEvidence: [[23, "1", "12"]],
             cleanupExitObservation: null,
             isRetiring: false,
           });
           exit.mockImplementation((proof) => Array.isArray(proof));
+        }
+        const oldProof = record.writerCleanup;
+        const firstBoot = staleProof
+          ? {
+              machine:
+                scenario === "stale proof from another Mac" ? "d".repeat(64) : original.machine,
+              boot: "e".repeat(64),
+            }
+          : original;
+        if (staleProof) {
+          record.snapshot.revision++;
+          system.mockReturnValue(firstBoot);
         }
         writeFileSync(file, JSON.stringify(record));
         f.registerForeground();
@@ -1325,12 +1347,20 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect(accept).not.toHaveBeenCalled();
           expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
             released: false,
-            writerCleanup: { version: 1, system: original },
+            writerCleanup:
+              scenario === "stale proof from another Mac"
+                ? oldProof
+                : { version: 1, system: firstBoot },
           });
+          if (scenario === "stale proof") {
+            const saved = JSON.parse(readFileSync(file, "utf8")).writerCleanup;
+            expect(saved.scope).not.toBe(oldProof.scope);
+            expect(saved).not.toHaveProperty("identities");
+          }
           await first.shutdown();
           if (scenario !== "same boot")
             system.mockReturnValue({
-              machine: scenario === "different Mac" ? "d".repeat(64) : original.machine,
+              machine: scenario === "different Mac" ? "d".repeat(64) : firstBoot.machine,
               boot: "c".repeat(64),
             });
           const next = f.makeOwner(undefined, undefined, 60_000);
@@ -1341,11 +1371,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               executionMode: "claude-managed",
               runtimeBootId: first.bootId,
             });
-          if (scenario === "new boot") await expect(reconnect(next)).resolves.toBeUndefined();
+          if (scenario === "new boot" || scenario === "stale proof")
+            await expect(reconnect(next)).resolves.toBeUndefined();
           else await expect(reconnect(next)).rejects.toThrow("held:writer-unconfirmed");
         }
         const saved = JSON.parse(readFileSync(file, "utf8"));
-        if (scenario === "captured tree" || scenario === "new boot") {
+        if (["captured tree", "new boot", "stale proof"].includes(scenario)) {
           expect(accept).toHaveBeenCalledExactlyOnceWith(true);
           expect(saved).toMatchObject({ released: true, terminalReturn: "terminal" });
           expect(saved).not.toHaveProperty("writerCleanup");

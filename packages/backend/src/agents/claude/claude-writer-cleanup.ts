@@ -1,8 +1,16 @@
 import { createHash } from "node:crypto";
+import path from "node:path";
+import { setImmediate as yieldToHost } from "node:timers/promises";
+import { acquirePortableFileLease } from "../../managed-session-lock";
 import { macBootIdentity, type MacBootIdentity } from "../../mac-boot-identity";
 import { macOwnedExitConfirmed } from "../../mac-owned-process-tree";
 import { settledClaudeSnapshot } from "./claude-execution";
-import type { ClaudeRecord } from "./claude-managed-record";
+import {
+  listClaudeRecordIds,
+  readClaudeRecord,
+  writeClaudeRecord,
+  type ClaudeRecord,
+} from "./claude-managed-record";
 import type { ClaudeManagedRunnerProcess } from "./claude-managed-runner";
 import { claudeOwnedWriterUnconfirmed } from "./claude-reconciliation-state";
 
@@ -127,6 +135,57 @@ export function canObserveClaudeWriterCleanup(
   );
 }
 
+function bootObservation(record: ClaudeRecord, system: MacBootIdentity): CleanupProof {
+  return { version: 1, scope: cleanupScope(record), system };
+}
+
+function legacyWriterFence(record: ClaudeRecord | null): record is ClaudeRecord {
+  return (
+    record !== null &&
+    !record.released &&
+    record.snapshot.status === "outcome-unknown" &&
+    record.writerCleanup === undefined &&
+    claudeOwnedWriterUnconfirmed(record)
+  );
+}
+
+/** Capture the current boot before the host becomes ready, even for conversations never opened. */
+export async function recordStartupClaudeWriterBoots(
+  dataDir: string,
+  active: () => boolean,
+): Promise<void> {
+  if (process.platform !== "darwin") return;
+  const directory = path.join(dataDir, "claude-managed");
+  let ids: string[];
+  try {
+    ids = listClaudeRecordIds(directory);
+  } catch {
+    return; // Unreadable metadata cannot supply cleanup evidence.
+  }
+  let system: MacBootIdentity | undefined;
+  for (const id of ids) {
+    await yieldToHost();
+    if (!active()) return;
+    const file = path.join(directory, `${id}.json`);
+    try {
+      if (!legacyWriterFence(readClaudeRecord(file, id))) continue;
+      system ??= macBootIdentity();
+      if (!system) return;
+      const release = acquirePortableFileLease(path.join(directory, `${id}.lock`));
+      try {
+        const current = readClaudeRecord(file, id);
+        if (!legacyWriterFence(current)) continue;
+        current.writerCleanup = bootObservation(current, system);
+        writeClaudeRecord(file, current);
+      } finally {
+        release();
+      }
+    } catch {
+      // A concurrent owner or unreadable record leaves this fence for ordinary recovery.
+    }
+  }
+}
+
 export async function recoverClaudeWriterCleanup(
   original: ClaudeRecord,
   runner: ClaudeCleanupRunner | undefined,
@@ -147,7 +206,7 @@ export async function recoverClaudeWriterCleanup(
   if (system && needsBootObservation(original, system)) {
     // Compatibility: Older records have no proof. A changed snapshot can also invalidate its
     // proof. Observe the boot under the lease and wait for a subsequent restart.
-    original.writerCleanup = { version: 1, scope: cleanupScope(original), system };
+    original.writerCleanup = bootObservation(original, system);
     options.save(original);
     return false;
   }

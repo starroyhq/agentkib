@@ -18,6 +18,7 @@ import {
   type OutcomeDraftItems,
   isWaitingForOwnerAcknowledgement,
   sessionControlRefusalReason,
+  sendAfterSteerTurn,
   type ControlKind,
   type ControlNotice,
   type SessionMutation,
@@ -51,7 +52,6 @@ import {
   sameQueueAppendSession,
   settleWebSettingsFeedback,
   verifySettingsWrite,
-  settingsNoticeGroup,
   type SettingsFeedback,
 } from "../../session-control-receipts";
 import { dshNativeStatusDisplay } from "../../session-continuation";
@@ -82,7 +82,7 @@ import {
 } from "../../session-read-retry";
 import { capabilityAccessBinding, useSessionCapabilities } from "../../use-session-capabilities";
 import { catalogCopy } from "../../catalog-copy";
-import { sessionLiveText, type unavailableReasonText } from "../live-status";
+import { sessionLiveText } from "../live-status";
 import { useAppearance } from "../preferences/use-appearance";
 import { useOutcomeDrafts } from "./outcome-drafts";
 import { useSessionResourceDraft } from "./session-resource-draft";
@@ -143,7 +143,6 @@ import {
   type ConversationCatalog,
   type ConversationCatalogPatch,
   type Access,
-  type WebConnection,
   type SessionAction,
   type SessionActionBody,
   type Approval,
@@ -162,45 +161,15 @@ import {
   type InteractionOperation,
 } from "../../interaction-outcomes";
 import type { SessionPlatform } from "../../session-platform";
-import type { createSessionImageScope } from "./session-image-scope";
-
-type SettingsTarget = ReturnType<typeof settingsNoticeGroup>;
-export type SettingsNotice = {
-  group?: SettingsTarget;
-  target?: SettingsTarget;
-  sessionId?: string;
-  scope?: string;
-  status: SettingsFeedback["status"];
-  reason?: string;
-};
+import type {
+  ControllerBindings,
+  ControllerWords,
+  SessionOptions,
+  SettingsNotice,
+} from "./session-controller-types";
+export type { SessionOptions, SettingsNotice } from "./session-controller-types";
 
 type CatalogStatus = "loading" | "ready" | "error";
-type ControllerWords = Readonly<Record<string, string>> &
-  Parameters<typeof unavailableReasonText>[1];
-
-type ControllerBindings<Words extends ControllerWords> = {
-  usePlatform(client: WebClient): SessionPlatform;
-  words(locale: Locale): Words;
-  sessionImages: ReturnType<typeof createSessionImageScope>;
-  displaySessionTitle(title: string | null | undefined, untitled: string): string;
-  isSessionListed(session: ConversationSessionSummary, visibility: { execution: boolean }): boolean;
-};
-
-export type SessionOptions = {
-  origin?: string;
-  connection?: WebConnection;
-  disconnect?: () => void;
-  initialLocale?: Locale;
-  initialTheme?: string;
-  initialSessionId?: string;
-  readInitialCatalog?: (sessionId: string) => ConversationCatalog | undefined;
-  /** The containing desktop window already observes and scopes its directory. */
-  observeCatalog?: (receive: (catalog: ConversationCatalog) => void) => () => void;
-  client?: WebClient;
-  embedded?: boolean;
-  /** Also list and open program-started sessions (the directory option). */
-  showExecution?: boolean;
-};
 
 export function useSessionController<Words extends ControllerWords>(
   {
@@ -2279,6 +2248,7 @@ export function useSessionController<Words extends ControllerWords>(
     draftItems?: OutcomeDraftItems,
     modelDraftMode?: DraftWrite,
   ) {
+    const draftAtClick = sendDraftVersion.current?.draft;
     const modelDraftWrite = !!modelDraftMode;
     const settingsAction = isSessionSettingsAction(action);
     const settingsLocked = (state: Live | undefined, grants = capabilities) =>
@@ -2315,9 +2285,9 @@ export function useSessionController<Words extends ControllerWords>(
     const g = generation.current;
     const accessBinding = capabilityAccessBinding(access);
     const runtimeBootId = live.runtimeBootId;
+    const sameVisit = () => generation.current === g && selection.current === id;
     const stillCurrent = () =>
-      generation.current === g &&
-      selection.current === id &&
+      sameVisit() &&
       durableScope.current === scope &&
       (desktop || !excludedIds.current.has(id)) &&
       capabilityAccessBinding(accessRef.current) === accessBinding &&
@@ -2346,6 +2316,11 @@ export function useSessionController<Words extends ControllerWords>(
       if (desktop) setSavingSettingsFor(undefined);
       setSettingsFeedback((previous) => closeSettingsWriteFeedback(previous, scope, id, requestId));
     };
+    const releaseAction = () => {
+      mutating.current = false;
+      if (settingsContext) closeSettingsWrite();
+      else setBusy(false);
+    };
     if (settingsContext) {
       // A desktop window can revisit this session before its settings readback settles.
       if (desktop) setSavingSettingsFor(id);
@@ -2367,36 +2342,54 @@ export function useSessionController<Words extends ControllerWords>(
         : refresh(false, true));
     }
     const checked = queueAppend ? capabilities : await verifyCapabilities();
+    const next = liveValue.current;
+    const ended = action === "steer" && turnControls.steerTurnEnded(live, next, fields.turnId);
     if (
-      g !== generation.current ||
-      selection.current !== id ||
+      ended &&
+      stillCurrent() &&
+      turnControls.hostAdmitsManagedSend(access, live) &&
+      turnControls.hostAdmitsManagedSend(accessRef.current, next) &&
+      !blocksOutcome(id, "send") &&
+      typeof fields.text === "string" &&
+      (!fields.historyReferences?.length || draftItems?.historyReferences.length)
+    ) {
+      mutating.current = false;
+      try {
+        return await sendAfterSteerTurn(control, fields, draftItems, message, draftAtClick?.take);
+      } finally {
+        if (!mutating.current) setBusy(false);
+      }
+    }
+    if (
+      !sameVisit() ||
       capabilityAccessBinding(accessRef.current) !== accessBinding ||
-      liveValue.current?.sessionId !== id ||
-      (queueAppend ? !currentQueueScope() : liveValue.current?.status !== live.status) ||
-      settingsLocked(liveValue.current, checked) ||
-      (dismissingOwnerWait && !canDismissOwnerWait(liveValue.current)) ||
-      (liveValue.current?.activity === "compacting" && blockedWhileCompacting(action)) ||
+      next?.sessionId !== id ||
+      (queueAppend ? !currentQueueScope() : next.status !== live.status) ||
+      settingsLocked(next, checked) ||
+      (dismissingOwnerWait && !canDismissOwnerWait(next)) ||
+      (next.activity === "compacting" && blockedWhileCompacting(action)) ||
       !checked?.features[action]?.available ||
       (action === "fork" && !accessRef.current?.device?.manage) ||
       (action !== "inspect" &&
         ((!canFork(action, checked) && (refreshRequired.current || !streamReady.current)) ||
           blocksOutcome(id, action)))
     ) {
-      if (g === generation.current && selection.current === id) {
+      if (sameVisit()) {
         const outcomeUnknown =
           blocksOutcome(id, action) ||
           checked?.features[action]?.reason === "control-outcome-unconfirmed" ||
           checked?.reason === "control-outcome-unconfirmed";
         // This fork never dispatched, but a concurrent receipt can still fence
         // the conversation. Do not replace that outcome with this local refusal.
-        const reason =
-          checked?.features[action]?.reason ?? checked?.reason ?? "session-state-unavailable";
+        const reason = ended
+          ? "steer-turn-ended"
+          : (checked?.features[action]?.reason ?? checked?.reason ?? "session-state-unavailable");
         if (settingsContext && (!desktop || !outcomeUnknown))
           reportSettings("notDispatched", reason);
         else if (!settingsContext)
           setActionUnavailable(outcomeUnknown ? undefined : { binding: settingsBinding, reason });
         if (!settingsContext || outcomeUnknown) {
-          retryAction.sync(!outcomeUnknown && !settingsContext, {
+          retryAction.sync(!ended && !outcomeUnknown && !settingsContext, {
             sessionId: id,
             generation: g,
             action,
@@ -2406,9 +2399,7 @@ export function useSessionController<Words extends ControllerWords>(
           setNotice(outcomeUnknown ? "uncertain" : "notDispatched", undefined, action);
         }
       }
-      mutating.current = false;
-      if (settingsContext) closeSettingsWrite();
-      else setBusy(false);
+      releaseAction();
       if (modelDraftWrite) throw new ApiError(409, "session-state-unavailable", "not-dispatched");
       return;
     }
@@ -2510,8 +2501,7 @@ export function useSessionController<Words extends ControllerWords>(
       } finally {
         activeReceipts.current.delete(requestId);
         settingsInFlight.current = undefined;
-        closeSettingsWrite();
-        mutating.current = false;
+        releaseAction();
       }
     }
     if (action === "inspect") {
@@ -2529,8 +2519,7 @@ export function useSessionController<Words extends ControllerWords>(
         if (generation.current === g) setError(true);
         return;
       } finally {
-        mutating.current = false;
-        setBusy(false);
+        releaseAction();
       }
     }
     const attempt = async (refreshedRevision?: number) => {
@@ -2608,8 +2597,7 @@ export function useSessionController<Words extends ControllerWords>(
       return undefined;
     } finally {
       activeReceipts.current.delete(requestId);
-      mutating.current = false;
-      setBusy(false);
+      releaseAction();
     }
   }
   const modelRevision = () =>

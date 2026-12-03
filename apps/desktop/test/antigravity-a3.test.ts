@@ -267,7 +267,7 @@ async function fixture() {
         session,
         live,
         control: (request, _intent, _interaction, check) =>
-          web.managedControl(request, false, check),
+          web.managedControl(request, false, { beforeAcpDispatch: check }),
         projectAgentRole: roles,
         workspaces: () => [{ id: workspaceId, name: "Fixture" }],
         endedTurns: async () => [], // ACP v1 history has no durable terminal outcome.

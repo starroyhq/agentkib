@@ -158,6 +158,7 @@ it.skipIf(!["darwin", "linux"].includes(process.platform))(
         "worker_settings",
         "worker_stop",
         "worker_restart",
+        "worker_notice",
       ]);
       const call = async (name: string, input: Record<string, unknown> = {}) =>
         JSON.parse((await client.callTool({ name, arguments: input })).content[0].text);

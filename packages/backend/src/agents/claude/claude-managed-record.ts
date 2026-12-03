@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   accessSync,
   type BigIntStats,
@@ -435,20 +435,4 @@ export function listClaudeRecords(directory: string): ClaudeRecord[] {
     );
     return record ? [record] : [];
   });
-}
-
-export function freshClaudeRecordFingerprint(record: ClaudeRecord): string {
-  return createHash("sha256")
-    .update(
-      JSON.stringify([
-        record.id,
-        record.nativeId,
-        record.workspace,
-        record.home,
-        record.fresh,
-        record.released,
-        ...(record.forkSourceNativeId ? [record.forkSourceNativeId, record.forkCutoff] : []),
-      ]),
-    )
-    .digest("hex");
 }

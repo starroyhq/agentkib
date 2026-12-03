@@ -1493,12 +1493,14 @@ describe("a Codex Project Agent's thread", () => {
     const listed = await request({ id: 2, method: "tools/list" });
     const { result } = await listed.json();
     expect(result.tools.map(({ name }: { name: string }) => name)).toEqual([
+      "worker_review",
       "worker_list",
       "worker_send",
       "worker_read",
       "worker_settings",
       "worker_stop",
       "worker_restart",
+      "worker_notice",
     ]);
     // Released while its turn runs: the thread starts again once the turn ends.
     enabled = false;

@@ -3893,13 +3893,19 @@ describe.skipIf(process.platform === "win32")(
       expect((await leadPoll(f, { reportAckIds: [id] })).body.lead.reports).toEqual([]);
     });
 
-    it("offers only assigned-worker tools and refuses retired calls through the bridge", async () => {
+    it("negotiates worker_notice with plugin 0.5.23 and refuses unoffered tools", async () => {
       const lead = projectAgentFixture("indexed-session", "workspace");
       cleanups.push(lead.close);
-      const f = await fixture(1000, {
-        tools: (id) => lead.service.leadToolSpecs(id),
-        call: (id, name, input) => lead.service.call(id, name, input),
-      });
+      const f = await fixture(
+        1000,
+        {
+          tools: (id) => lead.service.leadToolSpecs(id),
+          call: (id, name, input) => lead.service.call(id, name, input),
+        },
+        undefined,
+        undefined,
+        "0.5.23",
+      );
       const offered = (await leadPoll(f)).body;
       expect(offered.lead.tools.map(({ name }: { name: string }) => name)).toEqual([
         "worker_list",

@@ -62,7 +62,6 @@ import {
   stringField,
   isObject,
   progressSignal,
-  reasonCode,
   ACCESS_REASONS,
   offlineState,
   observedTurn,
@@ -109,8 +108,8 @@ type LeadToolsDependencies = {
   delegationChanged: OrchestrationService["delegationChanged"];
   lanes: LaneHost;
   workerWatch: Map<string, WorkerWatch>;
-  readonly closed: boolean;
-  readonly reviews: WorkerReviewRuntime;
+  closed(): boolean;
+  reviews(): WorkerReviewRuntime;
   enabledLead(sessionId: string): boolean;
   enabledProvider(agent: string | undefined): boolean;
   inAssignedWorkspace(lane: Lane, live?: Record<string, unknown> | null): boolean;
@@ -120,8 +119,8 @@ type LeadToolsDependencies = {
     purpose: ProviderRolePurpose,
     live?: Record<string, unknown> | null,
   ): ReturnType<typeof readWorkerEligibility>;
-  laneEvents: Pick<LaneEvents, "clearStall" | "kickReviews">;
-  reportPipeline: Pick<ReportPipeline, "report">;
+  laneEvents(): Pick<LaneEvents, "clearStall" | "kickReviews">;
+  reportPipeline(): Pick<ReportPipeline, "report">;
 };
 
 export class LeadTools {
@@ -152,10 +151,10 @@ export class LeadTools {
       switch (name) {
         case "worker_review": {
           const call = async () =>
-            this.deps.reviews.tool(lead, input, (worker) => this.#lane(lead, { worker }));
+            this.deps.reviews().tool(lead, input, (worker) => this.#lane(lead, { worker }));
           if (!mutating) return this.#authorizedWorkerRead(lead, name, call);
           const result = await call();
-          if (!result.isError) this.deps.laneEvents.kickReviews();
+          if (!result.isError) this.deps.laneEvents().kickReviews();
           return result;
         }
         case "worker_notice":
@@ -347,7 +346,7 @@ export class LeadTools {
     const current = this.deps.registry.get(lead.sessionId);
     if (!current) return refuse("not-a-project-agent");
     const assigned = new Map(current.lanes.map((lane) => [lane.id, lane]));
-    const reviews = this.deps.reviews.list(lead.sessionId);
+    const reviews = this.deps.reviews().list(lead.sessionId);
     return text({
       paused: current.paused,
       ...(reviews.length && { reviews }),
@@ -371,7 +370,7 @@ export class LeadTools {
     const lane = this.#lane(lead, input);
     const revalidate = () => {
       const current = this.#currentAssignment(lead, lane, true, !!review);
-      if (review && !this.deps.reviews.canDispatch(current, review))
+      if (review && !this.deps.reviews().canDispatch(current, review))
         throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
       return current;
     };
@@ -535,7 +534,7 @@ export class LeadTools {
     const waiting =
       result.accepted && isObject(reply.raw) && reply.raw.status === "waiting-for-owner";
     if (result.accepted && !waiting && operation === "send")
-      this.deps.laneEvents.clearStall(lane.id, null);
+      this.deps.laneEvents().clearStall(lane.id, null);
     recordWorkerControl(
       this.deps.registry,
       lead.sessionId,
@@ -834,29 +833,36 @@ export class LeadTools {
   }
 
   #restartUserOnly(lead: Lead, lane: Lane): EndpointResult {
-    this.deps.reportPipeline.report(
-      lead.sessionId,
-      lane,
-      "restart:user-only",
-      workerReport(lane, "requires user action to reconnect or restart this session."),
-      { kind: "restart-user-only", requiresUser: true, reasonCode: "worker-restart-user-only" },
-    );
+    this.deps
+      .reportPipeline()
+      .report(
+        lead.sessionId,
+        lane,
+        "restart:user-only",
+        workerReport(lane, "requires user action to reconnect or restart this session."),
+        { kind: "restart-user-only", requiresUser: true, reasonCode: "worker-restart-user-only" },
+      );
     return refuse("worker-restart-user-only");
   }
 
   #restartRateLimit(lead: Lead, lane: Lane, retryAt: number): EndpointResult {
-    this.deps.reportPipeline.report(
-      lead.sessionId,
-      lane,
-      `restart:limit:${retryAt}`,
-      workerReport(lane, "reached three restart attempts in the last hour. Requires user action."),
-      {
-        kind: "restart-rate-limit",
-        requiresUser: true,
-        reasonCode: "worker-restart-rate-limit",
-        meta: { retryAt: new Date(retryAt).toISOString() },
-      },
-    );
+    this.deps
+      .reportPipeline()
+      .report(
+        lead.sessionId,
+        lane,
+        `restart:limit:${retryAt}`,
+        workerReport(
+          lane,
+          "reached three restart attempts in the last hour. Requires user action.",
+        ),
+        {
+          kind: "restart-rate-limit",
+          requiresUser: true,
+          reasonCode: "worker-restart-rate-limit",
+          meta: { retryAt: new Date(retryAt).toISOString() },
+        },
+      );
     return refuse("worker-restart-rate-limit", { retryAt });
   }
 
@@ -915,7 +921,7 @@ export class LeadTools {
     let outcome: WorkerRestartResult;
     try {
       outcome = await this.deps.lanes.restart(request, () => {
-        if (this.deps.closed) throw new Error(REMOTE_ERROR_CODES.workerNotControllable);
+        if (this.deps.closed()) throw new Error(REMOTE_ERROR_CODES.workerNotControllable);
         this.#currentAssignment(lead, lane, true);
         if (!this.deps.inAssignedWorkspace(lane)) throw new Error("workspace-not-allowed");
         if (reserved) return;
@@ -960,36 +966,40 @@ export class LeadTools {
             ? "restart outcome is unknown. AgentKib will verify the writer before another attempt."
             : `restart was refused${reason ? ` (${reason})` : ""}.`;
       preserveWorkerOutcome(() =>
-        this.deps.reportPipeline.report(
-          lead.sessionId,
-          lane,
-          `restart:${request.requestId}`,
-          workerReport(lane, report),
-          {
-            kind: "restart-result",
-            outcome: result,
-            requiresUser: false,
-            reasonCode: reason ?? undefined,
-          },
-        ),
+        this.deps
+          .reportPipeline()
+          .report(
+            lead.sessionId,
+            lane,
+            `restart:${request.requestId}`,
+            workerReport(lane, report),
+            {
+              kind: "restart-result",
+              outcome: result,
+              requiresUser: false,
+              reasonCode: reason ?? undefined,
+            },
+          ),
       );
     } else if (result === "unknown") {
       preserveWorkerOutcome(() =>
-        this.deps.reportPipeline.report(
-          lead.sessionId,
-          lane,
-          "restart:unconfirmed-control",
-          workerReport(
+        this.deps
+          .reportPipeline()
+          .report(
+            lead.sessionId,
             lane,
-            "has an unconfirmed control outcome. AgentKib will check the session owner.",
+            "restart:unconfirmed-control",
+            workerReport(
+              lane,
+              "has an unconfirmed control outcome. AgentKib will check the session owner.",
+            ),
+            {
+              kind: "restart-result",
+              outcome: "unconfirmed-control",
+              requiresUser: false,
+              reasonCode: "control-outcome-unconfirmed",
+            },
           ),
-          {
-            kind: "restart-result",
-            outcome: "unconfirmed-control",
-            requiresUser: false,
-            reasonCode: "control-outcome-unconfirmed",
-          },
-        ),
       );
     }
     if (outcome.accepted && reserved)

@@ -40,8 +40,8 @@ type ReportPipelineDependencies = {
   registry: LeadRegistry;
   lanes: LaneHost;
   workerWatch: Map<string, WorkerWatch>;
-  readonly closed: boolean;
-  readonly reviews: WorkerReviewRuntime;
+  closed(): boolean;
+  reviews(): WorkerReviewRuntime;
   enabledLead(sessionId: string): boolean;
   enabledProvider(agent: string | undefined): boolean;
   inAssignedWorkspace(lane: Lane, live?: Record<string, unknown> | null): boolean;
@@ -52,8 +52,8 @@ type ReportPipelineDependencies = {
   pause: OrchestrationService["pause"];
   sendReport: OrchestrationService["sendReport"];
   catchUp(now?: number): Promise<void>;
-  laneEvents: Pick<LaneEvents, "kickReviews">;
-  leadTools: Pick<LeadTools, "state">;
+  laneEvents(): Pick<LaneEvents, "kickReviews">;
+  leadTools(): Pick<LeadTools, "state">;
 };
 
 export class ReportPipeline {
@@ -93,8 +93,8 @@ export class ReportPipeline {
       return;
     }
     const hold = this.leadUsageHolds.get(sessionId);
-    const live = await this.deps.leadTools.state(sessionId);
-    if (this.deps.closed || this.leadUsageHolds.get(sessionId) !== hold) return;
+    const live = await this.deps.leadTools().state(sessionId);
+    if (this.deps.closed() || this.leadUsageHolds.get(sessionId) !== hold) return;
     if (live?.executionMode === "dsh-follower") {
       const ready = live.sendEnabled === true || live.queueEnabled === true;
       if (
@@ -215,7 +215,7 @@ export class ReportPipeline {
   // ---- reports -----------------------------------------------------------------------------
 
   #deferredCodexAssignment(owner: DeferredCodexSendOwner): { lead: Lead; lane: Lane } | null {
-    if (this.deps.closed || !this.deps.enabledLead(owner.leadId)) return null;
+    if (this.deps.closed() || !this.deps.enabledLead(owner.leadId)) return null;
     const lead = this.deps.registry.get(owner.leadId);
     const lane = lead?.lanes.find(
       (item) =>
@@ -279,7 +279,7 @@ export class ReportPipeline {
   reportBatch(leadId: string, reports: LaneReport[], now = Date.now(), hold = false): void {
     const waiting = this.completions.get(leadId);
     if (
-      this.deps.closed ||
+      this.deps.closed() ||
       (!this.deps.enabledLead(leadId) &&
         !reports.some(({ residentTerminal }) => residentTerminal)) ||
       (!reports.length && (!waiting || (!hold && now < waiting.until)))
@@ -323,11 +323,13 @@ export class ReportPipeline {
             lanes.size > 1 &&
             !(
               turnKeys &&
-              this.deps.reviews.needsImmediateReport(
-                database,
-                () => keys.taskSources(lane, report.taskTurnId ?? turnKeys[0]!),
-                report.reviewReply,
-              )
+              this.deps
+                .reviews()
+                .needsImmediateReport(
+                  database,
+                  () => keys.taskSources(lane, report.taskTurnId ?? turnKeys[0]!),
+                  report.reviewReply,
+                )
             )
           ) {
             const index = pending.findIndex(
@@ -400,17 +402,19 @@ export class ReportPipeline {
             continue;
           const review =
             turnId && meta?.kind === "turn-ended"
-              ? this.deps.reviews.observeEnd(
-                  database,
-                  leadId,
-                  lane,
-                  turnId,
-                  sources,
-                  meta.outcome ?? "",
-                  report.reviewReply,
-                  report.reviewLimit,
-                )
-              : this.deps.reviews.observeLimit(database, leadId, lane, meta);
+              ? this.deps
+                  .reviews()
+                  .observeEnd(
+                    database,
+                    leadId,
+                    lane,
+                    turnId,
+                    sources,
+                    meta.outcome ?? "",
+                    report.reviewReply,
+                    report.reviewLimit,
+                  )
+              : this.deps.reviews().observeLimit(database, leadId, lane, meta);
           reviewChanged ||= review?.changed === true;
           if (text === null || review?.suppress) continue;
           const content =
@@ -448,7 +452,7 @@ export class ReportPipeline {
       if (error instanceof Error && error.message === REMOTE_ERROR_CODES.leadUnavailable) return;
       throw error;
     }
-    if (reviewChanged) this.deps.laneEvents.kickReviews();
+    if (reviewChanged) this.deps.laneEvents().kickReviews();
     if (fresh || pendingCount !== (waiting?.reports.length ?? 0)) this.deps.delegationChanged();
     if (fresh && !hold) this.kickReports(leadId, now);
   }
@@ -513,7 +517,8 @@ export class ReportPipeline {
     allowManualUsage = false,
     usageReady = false,
   ): void {
-    if (this.deps.closed || this.#reportPumps.has(leadId) || !this.deps.enabledLead(leadId)) return;
+    if (this.deps.closed() || this.#reportPumps.has(leadId) || !this.deps.enabledLead(leadId))
+      return;
     const lead = this.deps.registry.get(leadId);
     if (!lead || lead.reason === "authorization-changed") return;
     if (!lead.reportDeliveries?.some((report) => this.enabledReport(lead, report)))
@@ -529,7 +534,7 @@ export class ReportPipeline {
     usageReady: boolean,
   ): Promise<void> {
     try {
-      while (!this.deps.closed) {
+      while (!this.deps.closed()) {
         if (!this.deps.enabledLead(leadId)) return;
         const lead = this.deps.registry.get(leadId);
         if (!lead || lead.reason === "authorization-changed" || lead.reason === "user-paused")
@@ -586,7 +591,7 @@ export class ReportPipeline {
         const canSend = () => {
           const current = this.deps.registry.get(leadId);
           if (
-            this.deps.closed ||
+            this.deps.closed() ||
             !this.deps.enabledLead(leadId) ||
             current?.createdAt !== lead.createdAt ||
             current.deviceId !== lead.deviceId ||

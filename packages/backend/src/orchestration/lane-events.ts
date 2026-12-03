@@ -40,7 +40,6 @@ import {
   elapsed,
   limitReport,
   progressSignal,
-  reasonCode,
   observeWorkerOutage,
   observedTurn,
   workerCommands,
@@ -64,9 +63,9 @@ type LaneEventsDependencies = {
   registry: LeadRegistry;
   lanes: LaneHost;
   workerWatch: Map<string, WorkerWatch>;
-  readonly closed: boolean;
-  readonly reviews: WorkerReviewRuntime;
-  readonly notifications: OrchestrationNotifications;
+  closed(): boolean;
+  reviews(): WorkerReviewRuntime;
+  notifications(): OrchestrationNotifications;
   enabledLead(sessionId: string): boolean;
   enabledProvider(agent: string | undefined): boolean;
   inAssignedWorkspace(lane: Lane, live?: Record<string, unknown> | null): boolean;
@@ -75,7 +74,7 @@ type LaneEventsDependencies = {
   pause: OrchestrationService["pause"];
   queuedReports: OrchestrationService["queuedReports"];
   userSpoke(sessionId: string): void;
-  reportPipeline: Pick<
+  reportPipeline(): Pick<
     ReportPipeline,
     | "checkReportRecovery"
     | "completions"
@@ -84,7 +83,7 @@ type LaneEventsDependencies = {
     | "report"
     | "reportBatch"
   >;
-  leadTools: Pick<LeadTools, "state" | "workerRestarts">;
+  leadTools(): Pick<LeadTools, "state" | "workerRestarts">;
 };
 
 export class LaneEvents {
@@ -109,7 +108,7 @@ export class LaneEvents {
     occurredAt?: number,
     residentTerminal?: true,
   ): Promise<void> {
-    if (this.deps.closed) return;
+    if (this.deps.closed()) return;
     const owner = this.deps.registry.leadOfLane(sessionId);
     if (
       !owner ||
@@ -133,7 +132,7 @@ export class LaneEvents {
           )
         : undefined;
     this.clearStall(owner.lane.id, turnId, historyTurnId);
-    await this.deps.notifications.prepareReport(
+    await this.deps.notifications().prepareReport(
       owner.lead.sessionId,
       owner.lane.id,
       replyText === undefined,
@@ -150,11 +149,11 @@ export class LaneEvents {
             : replyText,
           endedAt,
         ).then((report) =>
-          this.deps.reviews.withFailureEvidence(owner.lead.sessionId, owner.lane, report),
+          this.deps.reviews().withFailureEvidence(owner.lead.sessionId, owner.lane, report),
         ),
       (report) => {
         if (report && !this.deps.isUpgradeInterruption(sessionId, turnId))
-          this.deps.reportPipeline.reportBatch(owner.lead.sessionId, [
+          this.deps.reportPipeline().reportBatch(owner.lead.sessionId, [
             {
               ...report,
               residentTerminal: true,
@@ -179,7 +178,7 @@ export class LaneEvents {
     upgrade = false,
     reason?: RemoteErrorCode,
   ): void {
-    if (this.deps.closed || !this.deps.enabledLead(assignment.leadId)) return;
+    if (this.deps.closed() || !this.deps.enabledLead(assignment.leadId)) return;
     const owner = this.deps.registry.leadOfLane(sessionId);
     if (!owner || owner.lead.sessionId !== assignment.leadId || owner.lane.id !== assignment.laneId)
       return;
@@ -214,7 +213,7 @@ export class LaneEvents {
         parts: [{ text, occurredAt, sourceLaneIds: [lane.id], meta }],
       });
     });
-    this.deps.reportPipeline.kickReports(assignment.leadId);
+    this.deps.reportPipeline().kickReports(assignment.leadId);
   }
 
   /**
@@ -222,10 +221,10 @@ export class LaneEvents {
    * joined count, and recent endings are left to live observers.
    */
   async catchUp(now = Date.now()): Promise<void> {
-    if (this.deps.closed) return;
+    if (this.deps.closed()) return;
     return (this.#catchingUp ??= this.#scanWorkers(now)
       .then(() => {
-        if (!this.deps.closed) return this.deps.reviews.pump.run();
+        if (!this.deps.closed()) return this.deps.reviews().pump.run();
       })
       .finally(() => {
         this.#catchingUp = undefined;
@@ -233,7 +232,11 @@ export class LaneEvents {
   }
 
   kickReviews(): void {
-    if (!this.deps.closed) void this.deps.reviews.pump.run().catch(() => undefined);
+    if (!this.deps.closed())
+      void this.deps
+        .reviews()
+        .pump.run()
+        .catch(() => undefined);
   }
 
   workerTaskStarted(
@@ -244,7 +247,7 @@ export class LaneEvents {
   ): void {
     if (!this.deps.registry.taskStarted(sessionId, requestId, turnId, updateTitle)) return;
     const owner = this.deps.registry.leadOfLane(sessionId);
-    if (turnId && owner) this.deps.reviews.start(owner.lead.sessionId, owner.lane, requestId);
+    if (turnId && owner) this.deps.reviews().start(owner.lead.sessionId, owner.lane, requestId);
     this.deps.delegationChanged();
   }
 
@@ -258,20 +261,20 @@ export class LaneEvents {
         watch: this.deps.workerWatch,
         samples: this.workerSamples,
         missingTerminalSamples: this.#missingTerminalSamples,
-        closed: () => this.deps.closed,
-        restarting: (id) => this.deps.leadTools.workerRestarts.has(id),
+        closed: () => this.deps.closed(),
+        restarting: (id) => this.deps.leadTools().workerRestarts.has(id),
         delegationChanged: () => this.deps.delegationChanged(),
         enabledLead: (id) => this.deps.enabledLead(id),
         requireHistoryStart: (lane) => lane.agent === "devin",
         inAssignedWorkspace: (lane, live) => this.deps.inAssignedWorkspace(lane, live),
-        state: (id, intent) => this.deps.leadTools.state(id, intent),
+        state: (id, intent) => this.deps.leadTools().state(id, intent),
         isUpgradeInterruption: (id, turnId) => this.deps.isUpgradeInterruption(id, turnId),
         supervise: (...args) => this.#supervise(...args),
-        report: (id, reports, at) => this.deps.reportPipeline.reportBatch(id, reports, at),
-        checkReportRecovery: (id) => this.deps.reportPipeline.checkReportRecovery(id),
+        report: (id, reports, at) => this.deps.reportPipeline().reportBatch(id, reports, at),
+        checkReportRecovery: (id) => this.deps.reportPipeline().checkReportRecovery(id),
         maybeAutoAdoptTerminalLead: (lead, observations) =>
           this.#maybeAutoAdoptTerminalLead(lead, observations),
-        kickReports: (id, at) => this.deps.reportPipeline.kickReports(id, at),
+        kickReports: (id, at) => this.deps.reportPipeline().kickReports(id, at),
       },
       previousSamples,
       now,
@@ -285,7 +288,7 @@ export class LaneEvents {
       return;
     const running = observations.filter(({ live }) => workerStatus(live) === "running");
     const canAdopt = () => {
-      if (this.deps.closed) return false;
+      if (this.deps.closed()) return false;
       const current = this.deps.registry.get(id);
       if (
         current?.createdAt !== lead.createdAt ||
@@ -306,10 +309,11 @@ export class LaneEvents {
         ) ||
         current.pendingReports.length > 0 ||
         current.reportDeliveries?.some((report) =>
-          this.deps.reportPipeline.enabledReport(current, report),
+          this.deps.reportPipeline().enabledReport(current, report),
         ) === true ||
-        this.deps.reportPipeline.completions
-          .get(id)
+        this.deps
+          .reportPipeline()
+          .completions.get(id)
           ?.reports.some(
             ({ text, laneId }) =>
               text !== null &&
@@ -527,7 +531,7 @@ export class LaneEvents {
     )
       return;
     this.clearStall(owner.lane.id, turnId);
-    const live = await this.deps.leadTools.state(sessionId);
+    const live = await this.deps.leadTools().state(sessionId);
     const pending = live ? waitingItems(live, owner.lead.scope) : [];
     const mine = pending.filter((item) => item.youMayDecide);
     const question = status === "waiting-input";
@@ -546,13 +550,15 @@ export class LaneEvents {
           "```",
         ].join("\n")
       : "The user decides in AgentKib; you hear when the turn ends.";
-    this.deps.reportPipeline.report(
-      owner.lead.sessionId,
-      owner.lane,
-      key,
-      `${workerReport(owner.lane, `waiting for the user's ${what}`)}\n\n${body}`,
-      waitingReportDetails(pending, question),
-    );
+    this.deps
+      .reportPipeline()
+      .report(
+        owner.lead.sessionId,
+        owner.lane,
+        key,
+        `${workerReport(owner.lane, `waiting for the user's ${what}`)}\n\n${body}`,
+        waitingReportDetails(pending, question),
+      );
   }
 
   /** The person sent to or stopped a lane themselves; called for requests the service did not make. */
@@ -579,15 +585,11 @@ export class LaneEvents {
       operation === "stop"
         ? "the user stopped its turn directly"
         : "the user sent it a message directly";
-    this.deps.reportPipeline.report(
-      owner.lead.sessionId,
-      owner.lane,
-      null,
-      workerReport(owner.lane, event),
-      {
+    this.deps
+      .reportPipeline()
+      .report(owner.lead.sessionId, owner.lane, null, workerReport(owner.lane, event), {
         kind: "user-intervention",
         meta: { operation },
-      },
-    );
+      });
   }
 }

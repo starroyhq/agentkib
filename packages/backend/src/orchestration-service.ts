@@ -259,29 +259,16 @@ export class OrchestrationService {
   ) {
     this.registry = new LeadRegistry(dataDir, bootId, lanes.antigravityAcpEnabled === true);
 
-    const service = this;
     const dependencies = {
       registry: this.registry,
       lanes: this.lanes,
       workerWatch: this.#workerWatch,
-      get closed() {
-        return service.#closed;
-      },
-      get reviews() {
-        return service.#reviews;
-      },
-      get notifications() {
-        return service.#notifications;
-      },
-      get leadTools() {
-        return service.#leadTools;
-      },
-      get reportPipeline() {
-        return service.#reportPipeline;
-      },
-      get laneEvents() {
-        return service.#laneEvents;
-      },
+      closed: () => this.#closed,
+      reviews: () => this.#reviews,
+      notifications: () => this.#notifications,
+      leadTools: () => this.#leadTools,
+      reportPipeline: () => this.#reportPipeline,
+      laneEvents: () => this.#laneEvents,
       enabledLead: (id: string) => this.#enabledLead(id),
       enabledProvider: (agent: string | undefined) => this.#enabledProvider(agent),
       inAssignedWorkspace: (lane: Lane, live?: Record<string, unknown> | null) =>

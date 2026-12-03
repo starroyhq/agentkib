@@ -54,6 +54,29 @@ type WorkerScan = {
   kickReports(id: string, now: number): void;
 };
 
+export async function lateWorkerTurn(
+  lanes: LaneHost,
+  registry: LeadRegistry,
+  leadId: string,
+  lane: Lane,
+  turnId: string,
+): Promise<LaneEndedTurn | undefined> {
+  const started = performance.now();
+  try {
+    const turns = (await lanes.endedTurns?.(lane.sessionId)) ?? [];
+    return registry
+      .workerReportHistory(leadId, lane, turns)
+      .find((turn) => turn.turnId === turnId || turn.reportTurnIds?.includes(turnId));
+  } catch (error) {
+    traceWorkerFailure(
+      "worker-turn-scan",
+      started,
+      workerToolReason(error) ?? REMOTE_ERROR_CODES.workerHistoryReadFailed,
+    );
+    return undefined;
+  }
+}
+
 export async function scanWorkers(
   scan: WorkerScan,
   previousSamples: ReadonlyMap<string, number>,

@@ -50,6 +50,7 @@ import {
 import {
   CATCH_UP_GRACE_MS,
   CATCH_UP_MS,
+  lateWorkerTurn,
   scanWorkers,
   type WorkerObservation,
 } from "./orchestration/worker-scan";
@@ -1023,7 +1024,7 @@ export class OrchestrationService {
       occurredAt !== undefined && occurredAt > 0 && occurredAt <= now ? occurredAt : now;
     const history =
       now - endedAt >= CATCH_UP_GRACE_MS
-        ? await this.#lateWorkerTurn(owner.lead, owner.lane, turnId)
+        ? await lateWorkerTurn(this.lanes, this.registry, owner.lead.sessionId, owner.lane, turnId)
         : undefined;
     this.#clearStall(owner.lane.id, turnId, historyTurnId);
     await this.#notifications.prepareReport(
@@ -1056,27 +1057,6 @@ export class OrchestrationService {
           ]);
       },
     );
-  }
-
-  async #lateWorkerTurn(
-    lead: Lead,
-    lane: Lane,
-    turnId: string,
-  ): Promise<LaneEndedTurn | undefined> {
-    const started = performance.now();
-    try {
-      const turns = (await this.lanes.endedTurns?.(lane.sessionId)) ?? [];
-      return this.registry
-        .workerReportHistory(lead.sessionId, lane, turns)
-        .find((turn) => turn.turnId === turnId || turn.reportTurnIds?.includes(turnId));
-    } catch (error) {
-      traceWorkerFailure(
-        "worker-turn-scan",
-        started,
-        workerToolReason(error) ?? REMOTE_ERROR_CODES.workerHistoryReadFailed,
-      );
-      return undefined;
-    }
   }
 
   /** Report a verified quit interruption to the same Project Agent assignment. */

@@ -115,7 +115,9 @@ export function SessionDirectoryControls({
         onChange={onAgentChange}
         disabled={!hub.enabled}
       />
-      <button
+      <Button
+        variant="bare"
+        size="content"
         type="button"
         data-sidebar-navigate=""
         aria-current={newSessionActive ? "page" : undefined}
@@ -123,7 +125,7 @@ export function SessionDirectoryControls({
         disabled={newSessionState !== "ready"}
         onClick={() => startDesktopNewSession(hub)}
         className={cn(
-          "group/new-session mx-2 mb-2 flex h-9 min-h-9 min-w-0 items-center gap-2 rounded-[0.625rem] px-3 text-left text-[0.8125rem] font-[520] text-[color:color-mix(in_srgb,var(--sidebar-foreground)_82%,transparent)] hover:bg-sidebar-accent/70 hover:text-sidebar-accent-foreground active:translate-y-px active:scale-[0.99] active:bg-sidebar-accent motion-reduce:transform-none focus-visible:!outline-sidebar-ring disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent pointer-coarse:min-h-11",
+          "group/new-session mx-2 mb-2 flex h-9 min-h-9 min-w-0 items-center justify-start gap-2 rounded-[0.625rem] px-3 text-left text-[0.8125rem] font-[520] text-[color:color-mix(in_srgb,var(--sidebar-foreground)_82%,transparent)] hover:bg-sidebar-accent/70 hover:text-sidebar-accent-foreground active:translate-y-px active:scale-[0.99] active:bg-sidebar-accent motion-reduce:transform-none focus-visible:!outline-sidebar-ring disabled:pointer-events-auto disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent pointer-coarse:min-h-11",
           hasAgentFilter && "mt-1.5",
           newSessionActive && "bg-sidebar-accent font-semibold text-sidebar-accent-foreground",
         )}
@@ -139,7 +141,7 @@ export function SessionDirectoryControls({
         >
           {formatShortcut(newSessionShortcut)}
         </kbd>
-      </button>
+      </Button>
       <div
         data-session-directory-toolbar
         className="flex min-h-9 items-center justify-between gap-2 pr-5.5 pl-3.5"

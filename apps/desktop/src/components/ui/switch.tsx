@@ -7,12 +7,16 @@ import { cn } from "cn";
 function Switch({
   className,
   size = "default",
+  nativeButton,
+  render = nativeButton ? <button type="button" /> : undefined,
   ...props
 }: SwitchPrimitive.Root.Props & {
   size?: "sm" | "default";
 }) {
   return (
     <SwitchPrimitive.Root
+      nativeButton={nativeButton}
+      render={render}
       data-slot="switch"
       data-size={size}
       className={cn(

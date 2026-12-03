@@ -5302,7 +5302,6 @@ describe("DeepSeek Harness sessions as Project Agents", () => {
         "worker_settings",
         "worker_stop",
         "worker_restart",
-        "worker_notice",
       ];
       await until(() => f.dsh.toolsOf("session-a").length === expected.length);
       expect(f.dsh.toolsOf("session-a").map(({ name }: { name: string }) => name)).toEqual(

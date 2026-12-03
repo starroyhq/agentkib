@@ -30,7 +30,7 @@ const slotCopy = {
     notRun: "未执行",
   },
   "zh-Hant": {
-    queuePaused: "排隊已暫停",
+    queuePaused: "佇列已暫停",
     resume: "恢復",
     resuming: "恢復中",
     resumeFailed: "恢復失敗",

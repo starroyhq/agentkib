@@ -58,11 +58,11 @@ export class DevinRoleReadiness {
       launchRevision,
     );
     if (ready.reason) return ready.reason;
-    if (
-      purpose === "assign" &&
-      !(await this.trust.confirmed(workspace, ready.launch.binding.identity, environment))
-    )
-      return codes.workerNotControllable;
+    if (purpose === "assign") {
+      const trust = await this.trust.read(workspace, ready.launch.binding.identity, environment);
+      if (trust === "untrusted") return codes.devinWorkspaceUntrusted;
+      if (trust === "unverified") return codes.devinWorkspaceTrustUnverified;
+    }
     const current = sessions.get(sessionId);
     if (!current || current.archived || current.availability !== "readable")
       return codes.workerNotControllable;

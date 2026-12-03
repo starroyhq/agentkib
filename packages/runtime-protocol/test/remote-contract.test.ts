@@ -530,6 +530,18 @@ test("paired Worker assignment is an additive versioned operation on the existin
       ({ assigned, reason }) => assigned && reason === REMOTE_ERROR_CODES.sessionIsAWorker,
     ),
   );
+  for (const error of [
+    REMOTE_ERROR_CONTRACT.devinWorkspaceUntrusted,
+    REMOTE_ERROR_CONTRACT.devinWorkspaceTrustUnverified,
+  ]) {
+    const reason = error.code;
+    const candidate = options.candidates.find((item) => item.reason === reason);
+    assert.equal(candidate?.agent, "devin");
+    assert.deepEqual(candidate?.eligibility?.availability, { available: false, reason });
+    assert.equal(candidate?.eligibility?.actions.send, false);
+    assert.equal(error.retry, "after-user-action");
+    assert.equal(error.http.status, 409);
+  }
 });
 
 test("manual read-state updates are optional and only advertised to approved readers", () => {

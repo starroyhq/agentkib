@@ -237,8 +237,10 @@ export function AgentsPage({
     saveSection(next, "overview");
   }, [agentsWithData, errors, loading, saveSection, visibleAgentKinds]);
 
+  // Search and filters only change the list (U167): the selected Agent is replaced only once it
+  // is gone from every list, not when the current one merely hides it.
   useEffect(() => {
-    if (visibleAgentKinds.length > 0 && !visibleAgentKinds.includes(selected)) {
+    if (visibleAgentKinds.length > 0 && !agentKinds.includes(selected)) {
       const next = visibleAgentKinds[0];
       setSelected(next);
       saveSection(next, "overview");
@@ -255,7 +257,8 @@ export function AgentsPage({
     setAgentQuery("");
     onClearFilters?.();
   };
-  const selectedVisible = visibleAgentKinds.includes(selected);
+  // The right side keeps the selected Agent even while the list hides it (U167).
+  const selectedVisible = agentKinds.includes(selected);
   const pageTabs: AgentDetailSection[] = agentSupportsInsights(selected)
     ? ["overview", "assets", "workspaces", "usage"]
     : ["overview", "assets", "workspaces"];

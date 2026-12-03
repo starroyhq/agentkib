@@ -173,6 +173,8 @@ D10、D11 的同 Agent 续接以“能否继续、在哪里运行”为准。用
 | DeepSeek Harness 桥接未连接，无法确认原会话状态 | 实时状态未知 | 即時狀態未知 | リアルタイムの状態は不明 | Live status unknown |
 | 已连接终端的列表徽标 | 终端 | 終端 | ターミナル | Terminal |
 | 列表里有审批或提问在等 | 等待你 | 等待你 | 対応待ち | Needs you |
+| 提问的选项带有原生推荐标记 | 推荐 | 推薦 | 推奨 | Recommended |
+| 提问允许选多个选项 | 多选 | 多選 | 複数選択 | Multi-select |
 | 连接的终端正在跑一轮 | 在终端中运行 | 在終端中執行 | ターミナルで実行中 | Running in terminal |
 | Codex 应用等其他客户端正在跑一轮 | 在 {agent} 中运行 | 在 {agent} 中執行 | {agent} で実行中 | Running in {agent} |
 | 分组标题里正在运行的数量 | {n} 个运行中 | {n} 個執行中 | 実行中 {n} | {n} running |

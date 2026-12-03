@@ -1,9 +1,9 @@
-import type { CodexCatalogObservationInput } from "./agents/codex/catalog-observation";
 import { HandoffWork } from "./handoff-work";
 import { McpReadWork } from "./mcp-read-work";
 import { SessionTransferReadWork } from "./session-transfer-read-work";
 import type { HandoffReadInput, HandoffReadKind, HandoffReadOutput } from "./handoff-read-tasks";
 import { BackendTaskError, BoundedTaskQueue } from "./task-executor";
+import type { CatalogObservationInput } from "./sessions/history-provider";
 
 type NativeRead = Extract<
   HandoffReadKind,
@@ -49,7 +49,7 @@ export class NativeHistoryWork {
     });
   }
 
-  observeCodexCatalog(input: CodexCatalogObservationInput) {
+  observeCodexCatalog(input: CatalogObservationInput) {
     return this.#catalogQueue.run((task) => {
       if (!this.#catalogWorker || this.#catalogWorker.closed)
         this.#catalogWorker = new HandoffWork({ filename: this.filename });

@@ -1,8 +1,4 @@
 import { randomUUID } from "node:crypto";
-import {
-  CODEX_CATALOG_SWEEP_INTERVAL_MS,
-  type CodexCatalogObservationResult,
-} from "./agents/codex/catalog-observation";
 import { z } from "zod";
 import {
   isCatalogSourceReason,
@@ -26,6 +22,7 @@ import {
 } from "./session-source-reasons";
 import { BackendTaskError } from "./task-executor";
 import { applyNativeCatalogListing } from "./session-catalog-index";
+import type { CatalogObservationResult } from "./sessions/history-provider";
 import {
   catalogWatchSources,
   SessionCatalogWatch,
@@ -45,6 +42,7 @@ interface Refresh {
   promise: Promise<ReturnType<SessionStore["list"]>>;
 }
 
+const CATALOG_SWEEP_INTERVAL_MS = 5_000;
 const MAX_REPORTED_RECORD_ISSUES = 2048;
 const nativeRecordIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PARTIAL_SOURCE_DETAIL =
@@ -116,7 +114,7 @@ export class SessionIndex {
           return { agent };
         });
         this.#observeCatalog(changes);
-      }, CODEX_CATALOG_SWEEP_INTERVAL_MS);
+      }, CATALOG_SWEEP_INTERVAL_MS);
       this.#sweepTimer.unref();
     }
   }
@@ -344,7 +342,7 @@ export class SessionIndex {
         if (this.#closed || this.#epoch !== epoch || !this.enabled()) return;
         const workspaces = this.#sweepAgents.has(agent) ? this.#observationWorkspaces() : undefined;
         const sweep = this.#sweepPending.delete(agent);
-        let listing: CodexCatalogObservationResult | undefined;
+        let listing: CatalogObservationResult | undefined;
         try {
           listing = workspaces
             ? await this.readers.observeCatalog?.(

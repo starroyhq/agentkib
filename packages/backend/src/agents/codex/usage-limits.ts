@@ -25,7 +25,7 @@ import {
   type UsageLimit,
   type UsageLimitView,
 } from "../../usage-limit";
-import { usageLimitAccountChanged, usageLimitAccountKey } from "../../usage-limit-account";
+import { usageLimitAccountChanged, usageLimitAccountKey } from "../../sessions/usage-limit-account";
 import type { CodexAppServerSession } from "./codex-app-server";
 import type { EndedTurn } from "./codex-external-turns";
 import type { ManagedCodexState } from "./managed-codex-state";

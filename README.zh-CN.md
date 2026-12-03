@@ -4,7 +4,7 @@
 
 <h1 align="center">AgentKib</h1>
 
-<p align="center"><strong>在一处找到你的 AI 编程会话，接着上次继续，也能用手机跟进。</strong></p>
+<p align="center"><strong>在一处接着用你已有的 Codex 和 Claude Code 会话，离开电脑也能用手机审批。</strong></p>
 
 <p align="center">
   <a href="https://github.com/starroyhq/agentkib/releases/latest"><strong>下载 AgentKib</strong></a> ·
@@ -12,23 +12,35 @@
   <a href="README.md">English</a>
 </p>
 
-AgentKib 把 Codex、Claude Code 等工具的会话放进同一个桌面应用。在这里就能看到哪些任务还在运行、哪些在等你批准、哪些已经完成。Agent 支持时，你可以直接在原会话里继续工作。
+- **用原来的会话接着做。** AgentKib 自动找到 Codex App、Claude Code 终端和 DeepSeek Harness 留在本机的会话。符合续接条件时，直接在原会话发下一条消息。[会话发现](docs/sessions/discovery.md)
+- **让项目 Agent 派工、收汇报。** 把已有会话指派为 Worker，例如让 Claude Code 协调、Codex 执行。项目 Agent 可以分任务，并收到各个 Worker 的汇报。符合条件的 Claude Code 主控在终端退出后，仍有任务或汇报时可由 AgentKib 接管。[项目 Agent 指南](docs/agents/project-agent.md)
+- **离开电脑也能跟进。** 用配对的手机或浏览器查看进度，在支持的会话里发消息、处理请求。兼容的 iPhone 可从锁屏处理符合条件的审批。官方远程服务可连回正在运行的电脑，无需配置路由器端口转发。[手机访问](docs/remote/phone-access.md)
 
-## 下载和安装
+## 支持的平台和 Agent
 
-| 你的电脑                         | 选这个安装包                                                                                   |
-| -------------------------------- | ---------------------------------------------------------------------------------------------- |
-| **Mac**（macOS 13.3 或更新版本） | 下载 Apple 芯片（`arm64`）或 Intel（`x64`）对应的 `.dmg`，打开后把 AgentKib 拖到「应用程序」。 |
-| **Windows 11**                   | 运行 `x64` 的 `.exe` 安装包。Windows ARM64 安装包为预览版。                                    |
-| **Linux**                        | Ubuntu 22.04 选 `.deb` 或 AppImage，Fedora 选 `.rpm`。Linux ARM64 安装包为预览版。             |
+| 平台 | 支持范围 | 安装包 |
+| --- | --- | --- |
+| macOS 13.3 或更新版本 | 正式支持 Apple 芯片和 Intel | `macos-arm64.dmg` 或 `macos-x64.dmg` |
+| Windows 11 x64 | 正式支持 | `windows-x64.exe` |
+| Linux x64 | Beta | Ubuntu 22.04 的 `.deb`、Fedora 的 `.rpm` 或 AppImage |
 
-请从官方发布页下载并核对对应的 `.sha256` 校验文件。Mac 正式包已签名并经 Apple 公证。Windows 安装包目前未签名，SmartScreen 可能弹出提示。已安装 AgentKib 的用户可在「设置 → 常规 → 检查更新」检查新版，各安装包的更新方式见[升级指南](docs/UPGRADING.md)。
+Windows 和 Linux 的 ARM64 安装包为预览版。macOS 正式包已签名并通过公证。Windows 直装包目前未签名，可能出现 SmartScreen 提示。[安装指南](docs/INSTALL.md#简体中文)
 
-已打包的开发版也能通过「检查更新」找到正式版更新。
+- **Codex** 支持新建和继续会话。跟随 Codex App 里正在运行的线程需要 macOS 和兼容的连接。[Codex 指南](docs/agents/codex-managed.md)
+- **Claude Code** 支持符合条件的托管会话。在 macOS 上检测到兼容的 Claude Code 后，默认安装桥接插件以连接终端。[托管会话](docs/agents/claude-code-managed.md) · [终端连接](docs/agents/claude-code-terminal.md)
+- **DeepSeek Harness** 在 macOS 上提供 Beta 续接支持。[DeepSeek Harness 指南](docs/agents/deepseek-harness.md)
+- **Devin** 可通过兼容的 CLI 新建和继续会话。[Devin 指南](docs/agents/devin.md)
+- **Antigravity** 仅支持读取可用的本机 App 和 IDE 会话历史。[Antigravity 指南](docs/agents/antigravity.md)
 
-升级后重新打开 AgentKib，即可切换到新版。从 0.36.0 升到后续版本时，符合条件的托管轮次会在重新打开后自动续跑。
+可用操作取决于 Agent、平台和会话状态。Cursor、OpenCode、OpenClaw、Hermes 和 Grok Build 的可读本机历史也能浏览。[功能与兼容矩阵](docs/FEATURES.md#简体中文)
 
-Windows 发布流程支持构建供 Microsoft Store 提交的 x64 MSIX 包，商店上架待定。
+## 安装和首次使用
+
+1. **安装 AgentKib。** 从官方发布页下载适合这台电脑的安装包和对应的 `.sha256` 文件，核对校验值后按平台指南安装。[下载](https://github.com/starroyhq/agentkib/releases/latest) · [安装指南](docs/INSTALL.md#简体中文)
+2. **打开一条会话。** 启动 AgentKib，进入「会话」，按 Agent 或工作区找到已有会话。输入框可发送时，发一条消息就能继续。找不到项目可以从「工作区」添加文件夹，也可以点「新建会话」开始。查看本机历史无需 AgentKib 账号。[首次使用指南](docs/INSTALL.md#打开已有会话)
+3. **需要远程访问时再配对。** 在电脑上打开「设置 → 远程连接 → 连接手机」，选择设备权限，用手机 App 或浏览器扫码并输入授权码。保持电脑唤醒和 AgentKib 运行。[配对指南](docs/remote/phone-access.md)
+
+已安装 AgentKib 的用户可参见[升级指南](docs/UPGRADING.md#简体中文)。
 
 ## 0.37.7 更新
 
@@ -38,14 +50,6 @@ Windows 发布流程支持构建供 Microsoft Store 提交的 x64 MSIX 包，商
 - Claude Code 审查任务会等终端 Worker 空闲再送达。macOS 上托管 Claude Code 会话卡在「写入锁定」时，升级后先打开该会话，再重启同一台 Mac。
 
 详见[更新记录](CHANGELOG.md)和[升级指南](docs/UPGRADING.md#更新至-0377)。
-
-## 第一次使用
-
-1. **打开 AgentKib。** 它会查找电脑上已有的 Agent 和项目。找不到项目时，到「工作区 → 添加工作区」选择项目文件夹。
-2. **进入「会话」。** 按项目或 Agent 找到之前的对话，打开就能查看记录。支持继续的会话可以直接发消息。要另开一段对话，选择「新建会话」和可用的 Agent。
-3. **想用手机跟进时再配对。** 在电脑上打开「设置 → 远程连接 → 连接手机」，用 AgentKib 手机 App 或浏览器扫码并输入授权码。请让电脑上的 AgentKib 保持运行。[手机访问指南](docs/remote/phone-access.md)
-
-默认 Agent 未安装时，AgentKib 可选用已检测到的可用 Agent，并保留草稿。[安装与首次使用](docs/INSTALL.md#简体中文)
 
 ![AgentKib 桌面首页，展示待处理事项、最近会话和工作区](docs/assets/agentkib-home.zh-CN.png)
 
@@ -76,16 +80,6 @@ Worker 写入会话记录时，目录只更新受影响的条目，减轻后台�
 
 桌面会话目录加载超时会自动重试一次，仍无法加载时会说明原因，并提供手动重试入口。
 
-## 支持哪些 Agent？
-
-- **Codex** 支持新建和继续会话。在 macOS 上，AgentKib 可以接手符合条件且未在 Codex 应用中打开的会话。[Codex 指南](docs/agents/codex-managed.md)
-- **Claude Code** 可以由 AgentKib 运行，也可以从 macOS 上支持的终端连接。终端的审批和提问可只读查看并推送到 iPhone，配对设备可以把符合条件的会话转到 AgentKib 继续。在 macOS 上检测到 Claude Code 后，AgentKib 默认会把随附的桥接插件装到当前用户范围。在终端输入 `/agentkib-status` 可查看连接详情。[Claude Code 终端指南](docs/agents/claude-code-terminal.md)
-- **Devin** 可通过受支持 CLI 的 ACP 连接新建、继续和控制会话，也可以担任项目 Agent。用量查询会读取完整结果。[Devin 指南](docs/agents/devin.md)
-- **Antigravity** 可读取本机应用和 IDE 的会话记录并导入到支持的 Agent，按 Google 对个人账号的条款，ACP 控制和委派已停用。[Antigravity 指南](docs/agents/antigravity.md)
-- **DeepSeek Harness** 在 macOS 上提供 Beta 支持。可以将支持的 Agent 的历史审查后导入新会话，也可以预览 DSH 历史中的图片。新建或继续会话时如有需要，AgentKib 会自动启动兼容的 DSH。[DeepSeek Harness 指南](docs/agents/deepseek-harness.md)
-
-Cursor、OpenCode、OpenClaw、Hermes 和 Grok Build 也可查看本机已有的会话记录。各 Agent 和平台的具体能力见[兼容性说明](docs/FEATURES.md)。
-
 ## 账号与隐私
 
 查看本机会话记录无需 AgentKib 账号，也不会调用模型。发送消息时沿用所用 Agent 的登录状态、权限和额度。
@@ -96,7 +90,7 @@ Cursor、OpenCode、OpenClaw、Hermes 和 Grok Build 也可查看本机已有的
 
 电脑分别限制实时连接、线路检测和普通请求，让手机远程访问更稳定，并在触发限流时告诉手机多久后再试。[手机访问指南](docs/remote/phone-access.md)
 
-使用兼容的 iPhone App，可从锁屏通知直接处理支持的审批。在「设置 → 会话 → 通知」选择提醒类别、设置勿扰时段，或只在离开电脑时接收提醒。[手机通知](docs/remote/phone-access.md#手机通知)
+使用兼容的 iPhone App，可从锁屏通知直接处理支持的审批。在「设置 → 通知」选择提醒类别、设置勿扰时段，或只在离开电脑时接收提醒。[手机通知](docs/remote/phone-access.md#手机通知)
 
 iPhone 实时活动的会话标题只放在加密载荷中。[手机访问指南](docs/remote/phone-access.md)
 
@@ -108,6 +102,6 @@ iPhone 实时活动的会话标题只放在加密载荷中。[手机访问指南
 
 排查后台卡顿时，可在「设置 → 诊断 → 导出诊断」获取最近的卡顿记录和追踪摘要。
 
-[常见问题](docs/FAQ.md#简体中文) · [使用文档](docs/README.md) · [版本更新记录](https://github.com/starroyhq/agentkib/releases) · [反馈问题](https://github.com/starroyhq/agentkib/issues) · [私下报告安全问题](SECURITY.md)
+[常见问题](docs/sessions/faq.md#简体中文) · [使用文档](docs/README.md) · [版本更新记录](https://github.com/starroyhq/agentkib/releases) · [反馈问题](https://github.com/starroyhq/agentkib/issues) · [私下报告安全问题](SECURITY.md)
 
 源码构建与测试请查阅[开发文档](docs/DEVELOPMENT.md)。AgentKib 使用 [Apache License 2.0](LICENSE) 开源。

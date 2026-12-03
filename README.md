@@ -4,7 +4,7 @@
 
 <h1 align="center">AgentKib</h1>
 
-<p align="center"><strong>Find your coding conversations, pick up where you left off, and check in from your phone.</strong></p>
+<p align="center"><strong>Continue your existing Codex and Claude Code conversations in one place, and handle approvals from your phone.</strong></p>
 
 <p align="center">
   <a href="https://github.com/starroyhq/agentkib/releases/latest"><strong>Download AgentKib</strong></a> ·
@@ -12,23 +12,35 @@
   <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-AgentKib brings conversations from tools such as Codex and Claude Code into one desktop app. See which tasks are running, need your approval, or have finished. When an agent supports it, you can keep working in the same conversation.
+- **Pick up the conversations you already have.** AgentKib finds local sessions from the Codex app, Claude Code terminals, and DeepSeek Harness. When a session can be continued, send your next message in the same conversation. [Session discovery](docs/sessions/discovery.md)
+- **Let a Project Agent coordinate the work.** Assign existing conversations as Workers, for example a Claude Code lead with Codex Workers. The Project Agent can give them tasks and receive their reports. If an eligible Claude Code lead’s terminal closes with work or reports pending, AgentKib can take over. [Project Agent guide](docs/agents/project-agent.md)
+- **Keep work moving away from your computer.** Pair a phone or browser to check progress, send messages, and handle requests in supported sessions. On a compatible iPhone, you can handle eligible approvals from the lock screen. Official remote access connects to your running computer without router port forwarding. [Phone access](docs/remote/phone-access.md)
 
-## Download and install
+## Supported platforms and agents
 
-| Your computer                 | Choose this installer                                                                                  |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------ |
-| **Mac** (macOS 13.3 or later) | Choose the Apple silicon (`arm64`) or Intel (`x64`) `.dmg`. Open it and drag AgentKib to Applications. |
-| **Windows 11**                | Run the `x64` `.exe`. The Windows ARM64 installer is a preview.                                        |
-| **Linux**                     | Choose `.deb` or AppImage for Ubuntu 22.04, or `.rpm` for Fedora. Linux ARM64 packages are previews.   |
+| Platform | Support | Installer |
+| --- | --- | --- |
+| macOS 13.3 or later | Stable, Apple silicon and Intel | `macos-arm64.dmg` or `macos-x64.dmg` |
+| Windows 11 x64 | Stable | `windows-x64.exe` |
+| Linux x64 | Beta | Ubuntu 22.04 `.deb`, Fedora `.rpm`, or AppImage |
 
-Download from the official release and check the matching `.sha256` file before installing. Mac releases are signed and notarized. Windows installers are currently unsigned, so SmartScreen may show a warning. If you already have AgentKib, use **Settings → General → Check for updates** or follow the [upgrade guide](docs/UPGRADING.md) for your package.
+Windows and Linux ARM64 packages are previews. Stable macOS releases are signed and notarized. The direct-download Windows installer is currently unsigned and may trigger SmartScreen. [Installation guide](docs/INSTALL.md#english)
 
-Packaged development builds can also check for stable releases.
+- **Codex** supports new and existing sessions. Following live threads in the Codex app requires macOS and a compatible connection. [Codex guide](docs/agents/codex-managed.md)
+- **Claude Code** supports managed sessions where available. On macOS, AgentKib installs the bridge plugin by default for compatible Claude Code terminals. [Managed sessions](docs/agents/claude-code-managed.md) · [Terminal setup](docs/agents/claude-code-terminal.md)
+- **DeepSeek Harness** supports continuing sessions on macOS in beta. [DeepSeek Harness guide](docs/agents/deepseek-harness.md)
+- **Devin** supports starting and continuing sessions through a compatible CLI. [Devin guide](docs/agents/devin.md)
+- **Antigravity** is read-only for available local app and IDE history. [Antigravity guide](docs/agents/antigravity.md)
 
-After an update, AgentKib switches to the new version when you reopen it. When updating from 0.36.0 or later, eligible managed turns resume automatically after reopening.
+Available controls depend on the agent, platform, and session state. You can also browse supported local history from Cursor, OpenCode, OpenClaw, Hermes, and Grok Build. [Features and compatibility](docs/FEATURES.md#english)
 
-The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
+## Install and start in three steps
+
+1. **Install AgentKib.** Download the package for your computer and its matching `.sha256` file from the official release. Verify the checksum, then follow the instructions for your platform. [Download](https://github.com/starroyhq/agentkib/releases/latest) · [Installation guide](docs/INSTALL.md#english)
+2. **Open a conversation.** Launch AgentKib and open **Sessions** to find a conversation by agent or workspace. If sending is available, continue it with a message. Add a missing folder from **Workspaces**, or choose **New session** to start fresh. Reading local history requires no AgentKib account. [First-use guide](docs/INSTALL.md#open-an-existing-session)
+3. **Pair a phone or browser if you want remote access.** On your computer, open **Settings → Remote connections → Connect phone**. Choose the device’s access, scan the QR code, and enter the pairing code. Keep the computer awake and AgentKib running. [Pairing guide](docs/remote/phone-access.md)
+
+Already using AgentKib? See the [upgrade guide](docs/UPGRADING.md#english).
 
 ## What’s new in 0.37.7
 
@@ -38,14 +50,6 @@ The Windows release workflow can build an x64 MSIX for Microsoft Store submissio
 - Claude Code review tasks wait for busy terminal Workers. If a managed Claude Code conversation is stuck on **Write locked** on macOS, open it after updating, then restart the same Mac.
 
 See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0377).
-
-## Get started
-
-1. **Open AgentKib.** It looks for coding agents and projects already on your computer. If a project is missing, open **Workspaces → Add workspace** and choose its folder.
-2. **Open Sessions.** Pick a project or filter by agent to find a conversation. Open it to read the history or continue it when the agent offers that option. To start fresh, choose **New session** and select an available agent.
-3. **Connect your phone if you want remote access.** On your computer, open **Settings → Remote connections → Connect phone**. Scan the QR code, enter the pairing code, and use the AgentKib app or your browser. Keep AgentKib running on the computer. [Phone setup guide](docs/remote/phone-access.md)
-
-If your default agent is missing, AgentKib can select an installed agent and keep your draft. [Installation and first use](docs/INSTALL.md#english)
 
 ![AgentKib desktop home showing items that need attention, recent conversations, and workspaces](docs/assets/agentkib-home.png)
 
@@ -76,16 +80,6 @@ Worker activity updates the affected rows in the session list, reducing backend 
 
 The desktop session list retries once if loading times out. If it still cannot load, it shows the reason and lets you retry.
 
-## Which agents work with AgentKib?
-
-- **Codex** supports starting and continuing conversations. On macOS, AgentKib can take over eligible conversations that aren’t open in the Codex app. [Codex guide](docs/agents/codex-managed.md)
-- **Claude Code** can run in AgentKib or connect from a supported macOS terminal. View terminal approval requests and questions as read-only, get notifications on iPhone, and move eligible sessions into AgentKib from a paired device. When AgentKib detects Claude Code on macOS, it installs the bundled bridge plugin for the current user by default. Run `/agentkib-status` in the terminal for connection details. [Claude Code terminal guide](docs/agents/claude-code-terminal.md)
-- **Devin** can start, continue, and control sessions through a supported CLI's ACP connection and can serve as a Project Agent. Usage checks read the full result. [Devin guide](docs/agents/devin.md)
-- **Antigravity** lets you read local app and IDE history and import it into supported agents, with ACP control and delegation disabled under Google's terms for personal accounts. [Antigravity guide](docs/agents/antigravity.md)
-- **DeepSeek Harness** is in beta on macOS. Import reviewed history from supported agents into a new session and preview images in DSH history. AgentKib starts a compatible DSH automatically when you create or continue a session that needs it. [DeepSeek Harness guide](docs/agents/deepseek-harness.md)
-
-You can also browse available local history from Cursor, OpenCode, OpenClaw, Hermes, and Grok Build. See the [compatibility guide](docs/FEATURES.md) for your agent and platform.
-
 ## Accounts and privacy
 
 Reading local history needs no AgentKib account and makes no model calls. Sending a message uses your agent's own sign-in, permissions, and usage limits.
@@ -96,7 +90,7 @@ If phone pairing fails, AgentKib shows the reason and what you can do next. [Pho
 
 To keep phone access responsive, the host limits live connections, connection checks, and ordinary requests separately and tells the phone how long to wait if it hits a limit. [Phone access guide](docs/remote/phone-access.md)
 
-With a compatible iPhone app, you can act on supported approvals from a lock-screen notification. In **Settings → Sessions → Notifications**, choose which alerts to get, set quiet hours, or get alerts only while away from the computer. [Phone notifications](docs/remote/phone-access.md#手机通知)
+With a compatible iPhone app, you can act on supported approvals from a lock-screen notification. In **Settings → Notifications**, choose which alerts to get, set quiet hours, or get alerts only while away from the computer. [Phone notifications](docs/remote/phone-access.md#手机通知)
 
 Session titles in iPhone Live Activity updates are shared only in the encrypted payload. [Phone access guide](docs/remote/phone-access.md)
 
@@ -108,6 +102,6 @@ AgentKib prompts you when your desktop sign-in expires. Choose **Sign in again**
 
 To investigate a slow backend, use **Settings → Diagnostics → Export diagnostics** to export recent stalls and a trace summary.
 
-[FAQ](docs/FAQ.md#english) · [User guides](docs/README.md) (mostly in Chinese) · [Release notes](https://github.com/starroyhq/agentkib/releases) · [Report an issue](https://github.com/starroyhq/agentkib/issues) · [Report a security issue privately](SECURITY.md)
+[FAQ](docs/sessions/faq.md#english) · [User guides](docs/README.md) (mostly in Chinese) · [Release notes](https://github.com/starroyhq/agentkib/releases) · [Report an issue](https://github.com/starroyhq/agentkib/issues) · [Report a security issue privately](SECURITY.md)
 
 For source builds and tests, see the [development guide](docs/DEVELOPMENT.md). AgentKib is open source under the [Apache License 2.0](LICENSE).

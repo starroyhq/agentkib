@@ -2273,6 +2273,7 @@ export const REMOTE_ERROR_CODES = {
   backendClosing: "backend-closing",
   workerBusy: "worker-busy",
   workerQueuePaused: "worker-queue-paused",
+  workerRemoved: "worker-removed",
   workerCommandUnsupported: "worker-command-unsupported",
   workerTaskRegistrationFailed: "worker-task-registration-failed",
   workerControlRecordFailed: "worker-control-record-failed",
@@ -4452,6 +4453,13 @@ export const REMOTE_ERROR_CONTRACT = {
   workerQueuePaused: {
     code: "worker-queue-paused",
     retry: "after-user-action",
+    ipc: {
+      kind: "none",
+    },
+  },
+  workerRemoved: {
+    code: "worker-removed",
+    retry: "never",
     ipc: {
       kind: "none",
     },

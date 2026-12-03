@@ -30,6 +30,7 @@ import {
 } from "../../usage-limit";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { firstClaudeQueueWork, pausedClaudeWorkerItems } from "./claude-worker-delegation";
+import { ClaudeUndispatchedError } from "./claude-runner-errors";
 import {
   active,
   activeWorkStatuses,
@@ -233,6 +234,7 @@ export type ClaudeHostWork = {
   deviceId: string;
   originDeviceId: string;
   originRequestId?: string;
+  withdrawnBy?: "worker-removed";
   outcomeUnconfirmed?: true;
   /**
    * `report`: what a lead's lanes did, delivered to the lead (`orchestration-service.ts`).
@@ -996,6 +998,7 @@ export class ClaudeHostStateStore {
   dispatched(sessionId: string, itemId: string): void {
     this.update(sessionId, (state, database) => {
       const item = state.work.find((work) => work.id === itemId);
+      if (item?.withdrawnBy) throw new ClaudeUndispatchedError(item.withdrawnBy);
       if (
         !item ||
         item.status !== "claimed" ||

@@ -2066,6 +2066,7 @@
       }
     },
     "workerQueuePaused": {},
+    "workerRemoved": {},
     "workerCommandUnsupported": {
       "http": {
         "status": 409,

@@ -248,6 +248,7 @@ export type DeferredCodexSendResult =
  */
 export type LaneHost = {
   resumeDueUsageLimit?(sessionId: string): void;
+  workerQueueChanged?(sessionId: string): void;
   antigravityAcpEnabled?: boolean;
   providerEnabled?(agent: string | undefined): boolean;
   hostResources?(): Promise<HostResourceSummary>;
@@ -712,6 +713,7 @@ export class OrchestrationService {
     });
     this.#interventions.delete(worker);
     this.#notifications.remove(sessionId, laneId);
+    this.lanes.workerQueueChanged?.(worker);
   }
 
   /**

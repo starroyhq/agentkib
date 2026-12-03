@@ -717,7 +717,14 @@ export class WebReadRequests {
     this.#devin.parkUsageLimits(deviceId);
   }
 
-  managedControl(value: unknown, restrictNativePolicy = false, beforeAcpDispatch?: () => void) {
+  managedControl(
+    value: unknown,
+    restrictNativePolicy = false,
+    {
+      delegated = false,
+      beforeAcpDispatch,
+    }: { delegated?: boolean; beforeAcpDispatch?: () => void } = {},
+  ) {
     return this.#runOperation(() => {
       if (!isObject(value) || typeof value.sessionId !== "string")
         throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
@@ -736,7 +743,7 @@ export class WebReadRequests {
           "queue-resume",
         ].includes(String(value.operation))
       )
-        return this.#serialQueue.control(value);
+        return this.#serialQueue.control(value, delegated);
       if (value.operation === "settings" && "updateSettings" in provider)
         return provider.updateSettings(value);
       if (provider === this.#antigravity)

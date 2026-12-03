@@ -477,6 +477,27 @@ describe("Project Agent panel on desktop", () => {
     expect(screen.getByRole("button", { name: "Change settings…" })).toBeInTheDocument();
   });
 
+  it("shows unreadable queue state when Worker removal rolls back", async () => {
+    request.mockResolvedValueOnce(
+      agent({
+        workers: [{ name: "api", sessionId: "codex-1", title: "Fix login", status: "idle" }],
+      }),
+    );
+    render(<DesktopPanel />);
+    await act(async () => undefined);
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    request.mockRejectedValueOnce(
+      Object.assign(new Error("AgentKib command failed"), {
+        data: { detail: codes.projectAgentFailed, reason: codes.workerStateUnavailable },
+      }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    });
+    expect(screen.getByText("Unable to read state")).toBeInTheDocument();
+    expect(screen.getByText("1 worker")).toBeInTheDocument();
+  });
+
   it("explains a refusal with short phrases, handles unknown reasons, and hides when host fails initial read", async () => {
     request.mockResolvedValueOnce(agent());
     render(<DesktopPanel />);

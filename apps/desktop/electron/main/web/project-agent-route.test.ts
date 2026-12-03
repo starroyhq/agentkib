@@ -956,6 +956,27 @@ describe("Project Agent from a paired device", () => {
     },
   );
 
+  it("keeps the HTTP failure code and exposes unreadable queue state when removing a Worker", async () => {
+    await startService();
+    const device = await phone();
+    managed.mockRejectedValueOnce(
+      new RuntimeRequestError({
+        code: REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
+        message: "AgentKib command failed",
+        data: { detail: "project-agent-failed", reason: "worker-state-unavailable" },
+      }),
+    );
+    const result = await device.api("managed/project-agent", {
+      sessionId: "claude-session",
+      operation: "remove-worker",
+      worker: "codex-worker",
+    });
+    expect(result).toMatchObject({
+      status: 500,
+      data: { error: "project_agent_failed", reason: "worker-state-unavailable" },
+    });
+  });
+
   it("keeps the paired stop conflict when a worker live probe fails", async () => {
     await startService();
     const device = await phone();

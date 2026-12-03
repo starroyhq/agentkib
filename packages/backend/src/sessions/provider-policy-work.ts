@@ -22,7 +22,7 @@ import {
 } from "./provider-activation-work";
 import { switchableProviders, type SwitchableProvider } from "./provider-policy";
 
-import { SERIAL_QUEUE_PREFIX } from "./serial-session-queue";
+import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "./worker-queue-withdrawal";
 
 type StoredSession = { agent: string; title: string | null; workspace_id: string };
 type SessionSummary = (id: string) => StoredSession | null | undefined;

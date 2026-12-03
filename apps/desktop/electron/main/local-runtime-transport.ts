@@ -7,6 +7,7 @@ import {
   tryAcquireLocalRuntimeLaunchLease,
   type LocalRuntimeIdentity,
   type LocalRuntimePresence,
+  type LocalRuntimeReplacementQuitBlockedReason,
   type LocalRuntimeReplacementQuitReply,
   type LocalRuntimeReplacementQuitRequest,
 } from "@agentkib/backend/local-runtime-ipc";
@@ -27,6 +28,8 @@ const ATTACH_TIMEOUT_MS = 18_000;
 const HANDOFF_TIMEOUT_MS = 60_000;
 const IDENTITY_TIMEOUT_MS = 3_000;
 const RETRY_MS = 120;
+const REPLACEMENT_RETRY_DELAYS_MS = [1_000, 2_000, 3_000];
+const REPLACEMENT_RETRY_WINDOW_MS = 8_000; // Six seconds of backoff plus the host's two-second admission check.
 
 interface LocalRuntimeTransportConfig {
   root: string;
@@ -57,6 +60,7 @@ async function probeRuntime<T>(
   method: string,
   params: unknown,
 ) {
+  signal.throwIfAborted();
   const lines = createInterface({ input: socket, crlfDelay: Infinity });
   try {
     const id = method === LOCAL_RUNTIME_IDENTITY ? "local-runtime-identity" : method;
@@ -106,23 +110,46 @@ async function requestRuntimeReplacement(
   confirm: NonNullable<LocalRuntimeTransportConfig["confirmReplacement"]>,
   expiresAt: number,
 ): Promise<boolean> {
+  let retryUntil: number | undefined;
+  const retrySignal = () => {
+    if (retryUntil === undefined) return signal;
+    const remaining = Math.ceil(retryUntil - performance.now());
+    return remaining > 0
+      ? AbortSignal.any([signal, AbortSignal.timeout(remaining)])
+      : AbortSignal.abort();
+  };
   const request = async (params: LocalRuntimeReplacementQuitRequest) => {
     const reply = await probeRuntime<LocalRuntimeReplacementQuitReply>(
       socket,
-      signal,
+      retrySignal(),
       LOCAL_RUNTIME_REPLACEMENT_QUIT,
       params,
     );
     if (!reply.error && reply.result) return reply.result;
     throw new Error("Invalid local runtime replacement response");
   };
-  while (!signal.aborted && Date.now() < expiresAt) {
+  let retries = 0;
+  let confirmedPreview = false;
+  const waitForRetry = async (reason: LocalRuntimeReplacementQuitBlockedReason | undefined) => {
+    if (reason === "desktops") return false;
+    if (reason === "expired") expiresAt = 0;
+    const wait = REPLACEMENT_RETRY_DELAYS_MS[retries++];
+    if (wait === undefined) return false;
+    retryUntil ??= performance.now() + REPLACEMENT_RETRY_WINDOW_MS;
+    if (performance.now() + wait >= retryUntil) return false;
+    await delay(wait, undefined, { signal: retrySignal() });
+    return true;
+  };
+  while (!signal.aborted) {
+    if (Date.now() >= expiresAt) {
+      if ((await identifyRuntime(socket, retrySignal(), requesterVersion))?.replacementQuit !== 1)
+        return false;
+      expiresAt = Date.now() + HANDOFF_TIMEOUT_MS;
+    }
     const prepared = await request({ action: "prepare" });
     if (prepared.status === "closing") return true;
     if (prepared.status === "blocked") {
-      // Other desktops may still be leaving. Keep the authenticated probe
-      // connected; polling on it doesn't join the daemon or reset its idle timer.
-      await delay(1_000, undefined, { signal });
+      if (!(await waitForRetry(prepared.reason))) return false;
       continue;
     }
     if (
@@ -132,16 +159,17 @@ async function requestRuntimeReplacement(
     )
       throw new Error("Invalid local runtime replacement preview");
     const { preview } = prepared;
-    const decision =
-      preview.work.length || preview.reason ? await confirm(preview, signal) : { resume: false };
+    const decidingSince = performance.now();
+    // Even identical display rows can describe a different native queue.
+    const needsConfirmation = confirmedPreview || preview.work.length > 0 || !!preview.reason;
+    const decision = needsConfirmation ? await confirm(preview, signal) : { resume: false };
+    if (retryUntil !== undefined) retryUntil += performance.now() - decidingSince;
     if (signal.aborted) return false;
     if (!decision) throw new RuntimeTransportCancelledError();
+    if (needsConfirmation) confirmedPreview = true;
     if (Date.now() >= expiresAt) {
       // The person may take longer than the daemon's replacement lease to decide.
       // Re-identify and show a fresh preview before any confirmation is sent.
-      if ((await identifyRuntime(socket, signal, requesterVersion))?.replacementQuit !== 1)
-        return false;
-      expiresAt = Date.now() + HANDOFF_TIMEOUT_MS;
       continue;
     }
     const reply = await request({
@@ -153,7 +181,7 @@ async function requestRuntimeReplacement(
     if (reply.status !== "blocked")
       throw new Error("Invalid local runtime replacement confirmation");
     // The same ticket cannot be replayed if the list or presence changed.
-    await delay(RETRY_MS, undefined, { signal });
+    if (!(await waitForRetry(reply.reason))) return false;
   }
   return false;
 }

@@ -302,7 +302,16 @@ it("leaves a legacy runtime unjoined and waits for its lease after the endpoint 
   expect(reopened.handshake.pid).toBe(runtime.children[0]?.pid);
 }, 30_000);
 
-it.each(["changed", "cancelled", "expired"] as const)(
+it.each([
+  "changed",
+  "unverified",
+  "cancelled",
+  "expired",
+  "host-expired",
+  "blocked",
+  "desktops",
+  "idle-closed",
+] as const)(
   "keeps replacement tickets on one authenticated connection (%s)",
   async (outcome) => {
     const runtime = await runtimeFixture();
@@ -317,13 +326,19 @@ it.each(["changed", "cancelled", "expired"] as const)(
     const sockets = new Set<Socket>();
     const probes: string[] = [];
     const confirmations: unknown[] = [];
+    const preparedAt: number[] = [];
     let prepares = 0;
     let lastResponse!: () => void;
     const closing = new Promise<void>((resolve) => {
       lastResponse = resolve;
     });
+    let notifyProbeClosed!: () => void;
+    const probeClosed = new Promise<void>((resolve) => {
+      notifyProbeClosed = resolve;
+    });
     const oldHost = createLocalRuntimeServer(key, (socket) => {
       sockets.add(socket);
+      socket.once("close", notifyProbeClosed);
       createInterface({ input: socket, crlfDelay: Infinity }).on("line", (line) => {
         const { id, method, params } = JSON.parse(line) as {
           id: string;
@@ -336,6 +351,13 @@ it.each(["changed", "cancelled", "expired"] as const)(
           socket.write(reply({ version: "0.34.0", replacementQuit: 1 }));
         } else if (method === LOCAL_RUNTIME_REPLACEMENT_QUIT && params.action === "prepare") {
           prepares++;
+          preparedAt.push(performance.now());
+          if (outcome === "blocked" || outcome === "desktops") {
+            socket.write(
+              reply({ status: "blocked", reason: outcome === "blocked" ? "busy" : "desktops" }),
+            );
+            return;
+          }
           socket.write(
             reply({
               status: "preview",
@@ -345,7 +367,7 @@ it.each(["changed", "cancelled", "expired"] as const)(
                 work: [
                   {
                     id: "native",
-                    title: `Native work ${prepares}`,
+                    title: outcome === "unverified" ? "Native work" : `Native work ${prepares}`,
                     agent: "deepseek-harness",
                     resumable: false,
                   },
@@ -355,7 +377,15 @@ it.each(["changed", "cancelled", "expired"] as const)(
           );
         } else if (method === LOCAL_RUNTIME_REPLACEMENT_QUIT) {
           confirmations.push(params);
-          if (prepares === 1) socket.write(reply({ status: "blocked" }));
+          if (outcome === "idle-closed") socket.end(reply({ status: "blocked" }), lastResponse);
+          else if (prepares === 1)
+            socket.write(
+              reply({
+                status: "blocked",
+                ...(outcome === "host-expired" && { reason: "expired" }),
+                ...(outcome === "changed" && { reason: "changed" }),
+              }),
+            );
           else socket.end(reply({ status: "closing" }), lastResponse);
         } else {
           socket.destroy();
@@ -393,14 +423,25 @@ it.each(["changed", "cancelled", "expired"] as const)(
       expect(runtime.children).toHaveLength(0);
       return;
     }
-    await closing;
-    expect(confirm.mock.calls.map(([preview]) => preview.ticket)).toEqual(["ticket-1", "ticket-2"]);
-    expect(confirmations).toEqual([
-      ...(outcome === "expired" ? [] : [{ action: "confirm", ticket: "ticket-1", resume: false }]),
-      { action: "confirm", ticket: "ticket-2", resume: false },
-    ]);
+    if (outcome === "blocked" || outcome === "desktops") {
+      await probeClosed;
+      expect(preparedAt).toHaveLength(outcome === "blocked" ? 4 : 1);
+      if (outcome === "blocked")
+        expect(preparedAt[3] - preparedAt[0]).toBeGreaterThanOrEqual(5_900);
+      expect(confirm).not.toHaveBeenCalled();
+      expect(confirmations).toEqual([]);
+    } else {
+      await closing;
+      const tickets = outcome === "idle-closed" ? ["ticket-1"] : ["ticket-1", "ticket-2"];
+      expect(confirm.mock.calls.map(([preview]) => preview.ticket)).toEqual(tickets);
+      expect(confirmations).toEqual(
+        tickets
+          .filter((ticket) => outcome !== "expired" || ticket !== "ticket-1")
+          .map((ticket) => ({ action: "confirm", ticket, resume: false })),
+      );
+    }
     expect(probes.filter((method) => method === LOCAL_RUNTIME_IDENTITY)).toHaveLength(
-      outcome === "expired" ? 2 : 1,
+      outcome === "expired" || outcome === "host-expired" ? 2 : 1,
     );
     expect(sockets.size).toBe(1);
     expect(runtime.children).toHaveLength(0);

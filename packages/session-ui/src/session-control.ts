@@ -542,7 +542,11 @@ interface SessionControlContext<Pending extends SessionControlPending> {
     payload?: OutcomeDraftPayload,
     preview?: PendingSendPreview,
   ) => void;
-  detachOutcomeDraft: (sessionId: string, requestId: string) => void;
+  detachOutcomeDraft: (
+    sessionId: string,
+    requestId: string,
+    acceptedAttachments?: readonly string[],
+  ) => void;
   settleResources: (submitted: readonly symbol[] | undefined) => void;
   setBusy: (busy: SessionMutation) => void;
   setNotice: (notice?: ControlNotice, reason?: NotDispatchedReason, source?: ControlKind) => void;
@@ -1284,7 +1288,17 @@ export function createSessionControl<Pending extends SessionControlPending>({
           }),
         });
       }
-      if (g !== generation.current) return;
+      if (g !== generation.current) {
+        if (
+          kind === "send" &&
+          !detachInput &&
+          extra?.attachmentIds?.length &&
+          (!scope || scope === durableScope.current) &&
+          sameAccess(accessRef.current)
+        )
+          detachOutcomeDraft(id, requestId, extra.attachmentIds);
+        return;
+      }
       // An accepted queue entry owns no native turn yet. The current owner may run its own turns.
       receipt.current =
         kind === "send" && isWaitingForOwnerAcknowledgement(result)

@@ -3,12 +3,21 @@
 import "@testing-library/jest-dom/vitest";
 import { SESSION_MESSAGE_LIMITS, sessionMessageLimit } from "@agentkib/runtime-protocol";
 import { useState, type ReactNode } from "react";
-import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UploadedAttachment } from "@agentkib/web-client";
 import {
   composerAddCopy,
+  createComposerAttachmentDrafts,
   sessionContinuationCopy,
   offerNewSessionDraft,
   takeNewSessionDraft,
@@ -20,6 +29,7 @@ import type { SessionResource } from "@agentkib/web-client";
 import type { SessionPanels } from "@agentkib/session-ui";
 import type { SessionController } from "../../desktop-session-controller";
 import { useSessionResourceDraft } from "../../../../../../../../packages/session-ui/src/conversation/sessions/session-resource-draft";
+import { useOutcomeDrafts } from "../../../../../../../../packages/session-ui/src/conversation/sessions/outcome-drafts";
 
 const doubles = vi.hoisted(() => ({
   session: {} as Partial<SessionController>,
@@ -452,6 +462,137 @@ describe("composer sending shortcuts", () => {
         { attachmentIds: [attachment.id] },
       ),
     );
+  });
+
+  it("restores pasted images and files only in the original conversation without uploading again", async () => {
+    const original = { ...doubles.session, attachmentDrafts: createComposerAttachmentDrafts() };
+    doubles.session = original;
+    const files = [
+      new File(["png"], "draft.png", { type: "image/png" }),
+      new File(["abc"], "draft.txt", { type: "text/plain" }),
+    ];
+    const received = files.map((file) => ({ ...attachment, name: file.name, id: file.name }));
+    received.forEach((file) => doubles.upload.mockResolvedValueOnce(file));
+    const view = renderComposer("");
+    fireEvent.paste(view.input, { clipboardData: { files } });
+    for (const file of files) await screen.findByLabelText(file.name, { selector: "li" });
+
+    doubles.session = {
+      ...original,
+      selected: "other",
+      current: { ...original.current!, id: "other" },
+      live: { ...original.live!, sessionId: "other" },
+      capabilities: { ...original.capabilities!, sessionId: "other" },
+    };
+    view.rerender(<SessionComposer />);
+    for (const file of files)
+      expect(screen.queryByLabelText(file.name, { selector: "li" })).not.toBeInTheDocument();
+    view.unmount();
+
+    doubles.session = original;
+    const returned = renderComposer("");
+    for (const file of files)
+      expect(screen.getByLabelText(file.name, { selector: "li" })).toBeVisible();
+    expect(doubles.upload.mock.calls.map(([, file]) => file)).toEqual(files);
+    fireEvent.submit(returned.form);
+    await waitFor(() =>
+      expect(doubles.control.mock.lastCall?.[5]).toEqual({
+        attachmentIds: received.map(({ id }) => id),
+      }),
+    );
+  });
+
+  it("keeps an interrupted paste retryable and discards retained files on access invalidation", async () => {
+    const attachmentDrafts = createComposerAttachmentDrafts();
+    doubles.session.attachmentDrafts = attachmentDrafts;
+    const upload = deferred<UploadedAttachment>();
+    doubles.upload.mockReturnValueOnce(upload.promise);
+    const file = new File(["abc"], "note.txt", { type: "text/plain" });
+    const view = renderComposer("");
+    fireEvent.paste(view.input, { clipboardData: { files: [file] } });
+    const signal = doubles.upload.mock.calls[0]?.[3] as AbortSignal;
+    view.unmount();
+    expect(signal.aborted).toBe(true);
+    await act(async () => upload.resolve(attachment));
+
+    const returned = renderComposer("");
+    const item = screen.getByLabelText(/note.txt.*upload failed/i, { selector: "li" });
+    doubles.upload.mockResolvedValueOnce(attachment);
+    await act(async () => fireEvent.click(within(item).getByRole("button", { name: /retry/i })));
+    expect(doubles.upload.mock.calls.map(([, file]) => file)).toEqual([file, file]);
+    expect(screen.getByLabelText(file.name, { selector: "li" })).toBeVisible();
+    attachmentDrafts.clear();
+    returned.unmount();
+    renderComposer("");
+    expect(screen.queryByLabelText(file.name, { selector: "li" })).not.toBeInTheDocument();
+  });
+
+  it("removes sent attachments on return after detaching sends in two different sessions", async () => {
+    const original = { ...doubles.session, attachmentDrafts: createComposerAttachmentDrafts() };
+    const outcomes = renderHook(
+      ({ selected }) =>
+        useOutcomeDrafts(
+          { selected, messageValue: { current: "" } },
+          { current: [] },
+          vi.fn(),
+          vi.fn(),
+          vi.fn(),
+        ),
+      { initialProps: { selected: "a" } },
+    );
+    const view = renderComposer("");
+    const choose = (id: string, loaded = true) => {
+      outcomes.rerender({ selected: id });
+      doubles.session = {
+        ...original,
+        selected: id,
+        current: loaded ? { ...original.current!, id } : undefined,
+        live: { ...original.live!, sessionId: id },
+        capabilities: { ...original.capabilities!, sessionId: id },
+        ...outcomes.result.current.projection,
+      };
+      view.rerender(<SessionComposer />);
+    };
+    const paste = async (name: string) => {
+      const file = new File(["png"], name, { type: "image/png" });
+      doubles.upload.mockResolvedValueOnce({ ...attachment, name, id: name });
+      fireEvent.paste(screen.getByRole("textbox", { name: "Message" }), {
+        clipboardData: { files: [file] },
+      });
+      await screen.findByLabelText(name, { selector: "li" });
+      await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+    };
+    for (const [id, next] of [
+      ["a", "b"],
+      ["b", "c"],
+    ]) {
+      choose(id);
+      const reply = deferred<boolean>();
+      doubles.control.mockReturnValueOnce(reply.promise);
+      const name = `${id}.png`;
+      await paste(name);
+      fireEvent.submit(screen.getByRole("textbox", { name: "Message" }).closest("form")!);
+      await waitFor(() =>
+        expect(doubles.control.mock.lastCall?.[5]).toEqual({ attachmentIds: [name] }),
+      );
+      act(() => {
+        outcomes.result.current.keep(id, `send-${id}`, "scope", "", { attachmentIds: [name] });
+        outcomes.result.current.detach(id, `send-${id}`);
+      });
+      choose(next);
+      await act(async () => reply.resolve(true));
+    }
+
+    await paste("c-unsent.png");
+    choose("a", false);
+    expect(outcomes.result.current.projection.detachedOutcomeDraft?.sessionId).toBe("a");
+    for (const id of ["a", "b"]) {
+      choose(id);
+      expect(screen.queryByLabelText(`${id}.png`, { selector: "li" })).not.toBeInTheDocument();
+    }
+    choose("c");
+    expect(screen.getByLabelText("c-unsent.png", { selector: "li" })).toBeVisible();
+    expect(doubles.upload).toHaveBeenCalledTimes(3);
   });
 
   it("keeps failed attachments from dispatching a text message", async () => {

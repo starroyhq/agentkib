@@ -113,7 +113,9 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     canSend: boolean;
     canStop: boolean;
     detachedOutcomeDraft?: DetachedOutcomeDraft;
+    consumeDetachedOutcomeDraft?: (draft: DetachedOutcomeDraft) => void;
     resourceDraft?: ReturnType<typeof useSessionResourceDraft>;
+    attachmentDrafts?: Parameters<typeof useComposerAttachments>[0]["retainedDrafts"];
     registerSendDraft?: ReturnType<typeof useSendDraftRegistration>["registerSendDraft"];
     keepRefusedSend?: ReturnType<typeof useRefusedSends>["keep"];
     checkContinuation?: () => unknown;
@@ -373,6 +375,10 @@ export function SessionComposer({
     legacyReads: isCodex && typeof client.sessionCapabilities !== "function",
   });
   const canUploadDraft = uploadPermission && !busy && !submitted && !sendOutcomePending;
+  const attachmentDraftKey =
+    session.attachmentDrafts && current?.id === selected
+      ? JSON.stringify([selected, workspaceId, access?.bootId, access?.device?.id])
+      : undefined;
   const {
     uploads,
     add,
@@ -393,6 +399,8 @@ export function SessionComposer({
     canUpload: canUploadDraft,
     copy,
     onError: setError,
+    retainedDrafts: session.attachmentDrafts,
+    retainedKey: attachmentDraftKey,
   });
   const draftUnknown = false;
   const draftReady =
@@ -520,15 +528,20 @@ export function SessionComposer({
   }, [notice, submitted, setMessage, setHistoryReferences, clearUploads, session.blocksOutcome]);
   const detachedDraft =
     session.detachedOutcomeDraft?.sessionId === selected ? session.detachedOutcomeDraft : undefined;
-  const detachedDraftId = detachedDraft?.requestId;
-  const cleanedDraft = useRef<string | undefined>(undefined);
-  useEffect(() => {
-    if (!detachedDraft || !detachedDraftId || cleanedDraft.current === detachedDraftId) return;
-    cleanedDraft.current = detachedDraftId;
-    if (detachedDraft.attachmentIds.length) {
-      removeUploadsByIds(detachedDraft.attachmentIds);
-    }
-  }, [detachedDraft, detachedDraftId, removeUploadsByIds]);
+  const { consumeDetachedOutcomeDraft } = session;
+  useLayoutEffect(() => {
+    if (!detachedDraft) return;
+    if (session.attachmentDrafts && (!attachmentDraftKey || !access?.device?.attachments)) return;
+    removeUploadsByIds(detachedDraft.attachmentIds);
+    consumeDetachedOutcomeDraft?.(detachedDraft);
+  }, [
+    access?.device?.attachments,
+    attachmentDraftKey,
+    consumeDetachedOutcomeDraft,
+    detachedDraft,
+    removeUploadsByIds,
+    session.attachmentDrafts,
+  ]);
   useEffect(() => {
     if (!online || !controlReady || busy || submitted || capabilities?.sessionId !== selected)
       return;

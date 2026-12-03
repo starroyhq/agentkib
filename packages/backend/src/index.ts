@@ -274,7 +274,7 @@ import {
   BACKEND_DEFAULT_MANIFEST,
   BACKEND_PLAN_PROJECT_ASSETS,
 } from "./migration";
-import { haltOwnTurns } from "./lead-turn-origin";
+import { handleLeadOwnTurn } from "./lead-turn-origin";
 import { NativeMemoryOwner, nativeMemoryQuerySchema } from "./native-memory";
 import { NATIVE_MEMORY_CHANGED, QUIT_WORK_RESULTS_CHANGED } from "@agentkib/runtime-protocol";
 import { SCHEDULE_CHANGED, schedulesMayBeReady } from "@agentkib/runtime-protocol";
@@ -2499,48 +2499,10 @@ export class TypeScriptBackend {
     };
   }
 
-  /**
-   * A Codex or DeepSeek Harness Project Agent started a turn by itself, as a goal goes on: it
-   * counts as an automatic turn (`OrchestrationService.leadSelfTurn`). Past the limit delegation
-   * pauses, and in the name of the device that set the lead up a Codex goal pauses (the round under
-   * way ends by itself) or a DSH round stops (`haltOwnTurns`). Never a step the person's own
-   * controls go through.
-   */
-  async #leadOwnTurn(sessionId: string, turnId: string): Promise<void> {
-    const orchestration = this.#orchestration;
-    const lead = orchestration?.status(sessionId);
-    if (!orchestration || !lead || orchestration.leadSelfTurn(sessionId)) return;
-    try {
-      const dsh = this.#dshBridge;
-      if (dsh?.handles(sessionId))
-        await haltOwnTurns(
-          { live: async (id) => dsh.live(id, true), control: (value) => dsh.request(value) },
-          sessionId,
-          turnId,
-          lead.deviceId,
-          "deepseek-harness",
-        );
-      else
-        await this.#withWebRead((owner) =>
-          haltOwnTurns(
-            {
-              live: async (id) =>
-                (await owner.request({
-                  operation: "live",
-                  sessionId: id,
-                  experimentalEnabled: true,
-                })) as Record<string, unknown>,
-              control: (value) => owner.managedControl(value),
-            },
-            sessionId,
-            turnId,
-            lead.deviceId,
-            "codex",
-          ),
-        );
-    } catch {
-      /* Delegation stays paused, and the panel says why; the turn is the person's to stop. */
-    }
+  #leadOwnTurn(sessionId: string, turnId: string) {
+    return handleLeadOwnTurn(sessionId, turnId, this.#orchestration, this.#dshBridge, (read) =>
+      this.#withWebRead(read),
+    );
   }
 
   /**

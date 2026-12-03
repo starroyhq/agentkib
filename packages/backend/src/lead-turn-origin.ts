@@ -1,3 +1,6 @@
+import type { DshBridge } from "./agents/dsh/dsh-bridge";
+import type { OrchestrationService } from "./orchestration-service";
+import type { WebReadRequests } from "./web-read";
 /**
  * Which turns of a Codex or DeepSeek Harness Project Agent its agent started by itself, such as a
  * goal's next round, and which a person started in the agent's own window. A Project Agent's
@@ -159,4 +162,46 @@ export async function haltOwnTurns(
   };
   if (agent === "codex") await act("goal-pause", (live) => object(live.goal).status === "active");
   else await act("stop", (live) => live.turnId === turnId && live.stopEnabled === true, { turnId });
+}
+
+/** A provider-started turn counts toward the limit. Pause its native goal when the limit is hit. */
+export async function handleLeadOwnTurn(
+  sessionId: string,
+  turnId: string,
+  orchestration: Pick<OrchestrationService, "status" | "leadSelfTurn"> | undefined,
+  dsh: Pick<DshBridge, "handles" | "live" | "request"> | undefined,
+  withWebRead: (read: (owner: WebReadRequests) => Promise<void>) => Promise<void>,
+): Promise<void> {
+  const lead = orchestration?.status(sessionId);
+  if (!orchestration || !lead || orchestration.leadSelfTurn(sessionId)) return;
+  try {
+    if (dsh?.handles(sessionId))
+      await haltOwnTurns(
+        { live: async (id) => dsh.live(id, true), control: (value) => dsh.request(value) },
+        sessionId,
+        turnId,
+        lead.deviceId,
+        "deepseek-harness",
+      );
+    else
+      await withWebRead((owner) =>
+        haltOwnTurns(
+          {
+            live: async (id) =>
+              (await owner.request({
+                operation: "live",
+                sessionId: id,
+                experimentalEnabled: true,
+              })) as Record<string, unknown>,
+            control: (value) => owner.managedControl(value),
+          },
+          sessionId,
+          turnId,
+          lead.deviceId,
+          "codex",
+        ),
+      );
+  } catch {
+    /* Delegation stays paused, and the panel says why; the turn is the person's to stop. */
+  }
 }

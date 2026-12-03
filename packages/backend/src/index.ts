@@ -3583,6 +3583,7 @@ export class TypeScriptBackend {
           "bridge-disconnect",
           "bridge-auto-connect",
           "bridge-plugin-retry",
+          "bridge-plugin-reload",
           "bridge-plugin-status",
           "bridge-plugin-auto-update",
         ].includes(operation)

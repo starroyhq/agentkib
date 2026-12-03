@@ -14,7 +14,6 @@ import {
 import {
   CLAUDE_BRIDGE_COMPATIBILITY,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
-  CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   claudeBridgeCompatibility,
   claudeBridgePluginCompatibility,
@@ -775,9 +774,6 @@ async function identity($, state) {
       ...terminalInputFeatures(),
       CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
       INPUT_MESSAGE_IDS_FEATURE,
-      ...(typeof $.command?.run === "function" && typeof $.command?.list === "function"
-        ? [CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE]
-        : []),
     ],
     nativeCapabilities: state.identity?.nativeCapabilities ?? {
       version: CLAUDE_BRIDGE_COMPATIBILITY.capabilityVersion,
@@ -1343,7 +1339,7 @@ async function snapshot($, state) {
       ? observation.rows
       : undefined;
   if (offersPicker && state.modelPickerSupported === undefined)
-    state.modelPickerSupported = await hasNativeCommand($, "model");
+    state.modelPickerSupported = await hasNativeModelPicker($);
   if (offersHandover && state.handoverSupported === undefined)
     state.handoverSupported = await hasNativeHandoverExit($);
   const waiting = waitingState(state);
@@ -1685,10 +1681,10 @@ async function handoverExit($, state, command, result) {
   }
 }
 
-async function hasNativeCommand($, name) {
+async function hasNativeModelPicker($) {
   try {
     // A command registered by a plugin under the same name cannot stand in for the built-in.
-    const matches = (await $.command.list()).filter((entry) => entry.name === name);
+    const matches = (await $.command.list()).filter((entry) => entry.name === "model");
     return matches.length === 1 && matches[0].source === "builtin";
   } catch {
     return false;
@@ -1696,11 +1692,8 @@ async function hasNativeCommand($, name) {
 }
 
 function canOpenModelPicker(state) {
-  return state.modelPickerSupported === true && canRunIdleCommand(state);
-}
-
-function canRunIdleCommand(state) {
   return (
+    state.modelPickerSupported === true &&
     writable(state) &&
     state.activityVerified &&
     state.nativeWorking === false &&
@@ -1711,30 +1704,13 @@ function canRunIdleCommand(state) {
   );
 }
 
-async function reloadPlugins($, state, offer, connection) {
-  const current = () =>
-    state.connection === connection &&
-    connection.features?.includes(CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE) &&
-    canRunIdleCommand(state) &&
-    !state.unconfirmedReport &&
-    offer?.expectedRevision === state.revision &&
-    validNativeMessageId(offer.commandId) &&
-    state.pluginReloadId !== offer.commandId;
-  if (!current() || !(await hasNativeCommand($, "reload-plugins"))) return;
-  await identity($, state);
-  if (!current()) return;
-  state.pluginReloadId = offer.commandId;
-  // Reload can unload this module before the call completes. The new lease owns confirmation.
-  await $.command.run({ command: "reload-plugins" });
-}
-
 async function openModelPicker($, state, command, result) {
   const connection = state.connection;
   if (!connection?.features?.includes("open-model-picker") || !canOpenModelPicker(state)) {
     result.reason = "session-not-idle";
     return;
   }
-  if (!(await hasNativeCommand($, "model"))) {
+  if (!(await hasNativeModelPicker($))) {
     state.modelPickerSupported = false;
     result.reason = "native-model-picker-unavailable";
     return;
@@ -2292,11 +2268,6 @@ async function pump($, state, nativeEvent = false) {
       return;
     }
     if (rateLimitOffered) state.leadRateLimitReported = reportsPaused;
-    if (response.reloadPlugins !== undefined) {
-      if (!response.commands.length)
-        await reloadPlugins($, state, response.reloadPlugins, connection);
-      return;
-    }
     // The Runtime has dropped them; a report still listed again is taken only once.
     for (const id of taken)
       if (!response.lead?.reports?.some?.((r) => r?.id === id)) state.takenReports.delete(id);

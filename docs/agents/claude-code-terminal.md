@@ -16,8 +16,6 @@ AgentKib 确认用户范围的版本就绪后，用 Claude Code CLI 移除之前
 
 设置和连接面板都显示安装范围、版本和失败原因。自动安装失败时提供手动安装命令，连接面板也可以重试自动操作。
 
-已连接终端使用较旧插件时，连接状态可提示「插件待重载」。支持原地重载的插件可以在会话空闲后选择「重载插件」。较旧插件可复制 `/reload-plugins`，在原终端执行。重载成功以新版插件在同一会话连接并确认工具为准。
-
 也可在 Claude Code 的 `/plugin` 中打开“Marketplaces”，选择 `agentkib-local` 并开启自动更新。Claude Code 可能使用已安装的缓存副本，版本号相同时仍会保留该副本。重新构建到其他目录也不会更新已登记的插件来源。 [Claude Code 更新插件](https://code.claude.com/docs/en/plugins/install#keep-plugins-updated) · [插件缓存与版本](https://code.claude.com/docs/en/plugins/loading#versions-and-updates)
 
 ### 自动连接（默认开启）

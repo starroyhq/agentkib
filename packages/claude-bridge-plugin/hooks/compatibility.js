@@ -7,7 +7,7 @@
 export const CLAUDE_BRIDGE_COMPATIBILITY = Object.freeze({
   minimumCliVersion: "2.1.301",
   verifiedCliVersions: Object.freeze(["2.1.301", "2.1.310"]),
-  pluginVersion: "0.5.24",
+  pluginVersion: "0.5.23",
   minimumPluginVersion: "0.4.0",
   capabilityVersion: 1,
 });
@@ -15,7 +15,6 @@ export const CLAUDE_BRIDGE_COMPATIBILITY = Object.freeze({
 export const CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE = "terminal-lease-refusals";
 export const CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE = "terminal-long-messages";
 export const CLAUDE_BRIDGE_STEER_STARTED_FEATURE = "terminal-steer-started";
-export const CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE = "reload-plugins";
 export const CLAUDE_BRIDGE_MANAGED_ENV = "AGENTKIB_CLAUDE_MANAGED";
 export const CLAUDE_BRIDGE_LEASE_REFUSALS = Object.freeze([
   "held:writer-unconfirmed",

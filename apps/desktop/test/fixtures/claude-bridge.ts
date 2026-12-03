@@ -132,7 +132,7 @@ export function createClaudeBridgeFixture(cleanups: Array<() => Promise<void>>) 
       leaseId: connection.leaseId,
       nativeId: target.nativeId,
       cwd: workspace,
-      instanceId: hello.instanceId,
+      instanceId,
     });
     const post = (url: string, value: object) =>
       http(url, { ...lease(), ...value }, connection.token);

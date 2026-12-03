@@ -5,15 +5,10 @@ import type {
 } from "./antigravity-history-worker";
 import { AntigravityLocalHistory } from "./antigravity-local-history";
 
-const environment = workerData as { HOME?: unknown; AGENTKIB_ENABLE_ANTIGRAVITY_ACP?: unknown };
+const environment = workerData as { HOME?: unknown };
 if (!parentPort || typeof environment?.HOME !== "string") throw new Error("Invalid history worker");
 const port = parentPort;
-const history = new AntigravityLocalHistory({
-  HOME: environment.HOME,
-  ...(environment.AGENTKIB_ENABLE_ANTIGRAVITY_ACP === "1" && {
-    AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1",
-  }),
-});
+const history = new AntigravityLocalHistory({ HOME: environment.HOME });
 port.on("message", (input: AntigravityHistoryRequest) => {
   const send = (reply: AntigravityHistoryReply) => port.postMessage(reply);
   void (

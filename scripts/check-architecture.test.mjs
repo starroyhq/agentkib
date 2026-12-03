@@ -71,6 +71,26 @@ test("exempts Agent implementation directories and the central Provider declarat
   assert.equal(scanSource("packages/backend/src/agents/codex/control.ts", text).markers.size, 1);
 });
 
+test("ACP adapter code cannot import process creation around the launch boundary", () => {
+  const folder = "packages/backend/src/agents/antigravity/";
+  const checked = violations(
+    scan({
+      [folder + "direct.ts"]: 'import { spawn as start } from "node:child_process";',
+      [folder + "lazy.ts"]: 'void import("child_process");',
+      [folder + "required.ts"]: 'const start = require("cross-spawn");',
+      [folder + "type.ts"]: 'import type { ChildProcess } from "node:child_process";',
+      "packages/backend/src/agents/acp/native-launch.ts":
+        'import { spawn } from "node:child_process";',
+    }),
+    empty,
+    new Map(),
+  );
+  assert.deepEqual(
+    checked.map((entry) => entry.split(":")[0]),
+    [folder + "direct.ts", folder + "lazy.ts", folder + "required.ts"],
+  );
+});
+
 test("uses each file's own comparison limit", () => {
   const source = 'agent === "codex";';
   const baseline = captureBaseline(scan({ [app]: source }));
@@ -254,7 +274,25 @@ test("forbids duplicate UI primitives across packages/ui, desktop, and web while
     "apps/web/src/components/ui/switch.tsx",
   ]);
   assert.equal(dupErrors.length, 4);
-  assert.ok(dupErrors.some((e) => e.includes("apps/desktop/src/components/ui/button.tsx") && e.includes("packages/ui/src/button.tsx")));
-  assert.ok(dupErrors.some((e) => e.includes("apps/web/src/features/conversation/components/ui/button.tsx") && e.includes("packages/ui/src/button.tsx")));
-  assert.ok(dupErrors.some((e) => e.includes("apps/web/src/components/ui/switch.tsx") && e.includes("apps/desktop/src/components/ui/switch.tsx")));
+  assert.ok(
+    dupErrors.some(
+      (e) =>
+        e.includes("apps/desktop/src/components/ui/button.tsx") &&
+        e.includes("packages/ui/src/button.tsx"),
+    ),
+  );
+  assert.ok(
+    dupErrors.some(
+      (e) =>
+        e.includes("apps/web/src/features/conversation/components/ui/button.tsx") &&
+        e.includes("packages/ui/src/button.tsx"),
+    ),
+  );
+  assert.ok(
+    dupErrors.some(
+      (e) =>
+        e.includes("apps/web/src/components/ui/switch.tsx") &&
+        e.includes("apps/desktop/src/components/ui/switch.tsx"),
+    ),
+  );
 });

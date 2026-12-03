@@ -1,3 +1,4 @@
+import { prepareAntigravityLaunch } from "../acp/native-launch";
 import { withPersonStop } from "../../sessions/person-stop";
 import { createHash } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -172,7 +173,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   #attachmentProbe?: {
     executable: string;
     at: number;
-    client: AntigravityAcp;
+    client?: AntigravityAcp;
     support: Promise<AcpPromptAttachmentSupport | undefined>;
   };
   /** Sessions whose ACP control was confirmed (not App or IDE history read from disk). */
@@ -246,7 +247,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   }
 
   close(): void {
-    this.#attachmentProbe?.client.shutdown();
+    this.#attachmentProbe?.client?.shutdown();
     this.#attachmentProbe = undefined;
     for (const record of this.#runners.values()) record.runner.close();
     this.#runners.clear();
@@ -741,28 +742,30 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const cached = this.#attachmentProbe;
     if (cached?.executable === executable && Date.now() - cached.at < ATTACHMENT_PROBE_CACHE_MS)
       return cached.support;
-    cached?.client.shutdown();
-    try {
-      const client = AntigravityAcp.spawn(
-        executable,
-        antigravityAcpArgs(executable),
-        canonicalize(this.host.dataDir),
-        { ...process.env, ...this.host.environment },
-        { timeout: ATTACHMENT_PROBE_TIMEOUT_MS, version: "0.15.1" },
-      );
-      // Only a composer capability query probes an inactive process. It never attaches a session.
-      const support = initializeAcpProbe(client, ATTACHMENT_PROBE_TIMEOUT_MS)
-        .then((initialized) => {
+    cached?.client?.shutdown();
+    const support = prepareAntigravityLaunch(executable)
+      .then(async (ticket) => {
+        const probe = this.#attachmentProbe;
+        if (probe?.support !== support) return undefined;
+        const client = AntigravityAcp.spawn(
+          ticket,
+          antigravityAcpArgs(executable),
+          canonicalize(this.host.dataDir),
+          this.host.environment,
+          { timeout: ATTACHMENT_PROBE_TIMEOUT_MS, version: "0.15.1" },
+        );
+        probe.client = client;
+        try {
+          const initialized = await initializeAcpProbe(client, ATTACHMENT_PROBE_TIMEOUT_MS);
           verifyAcpControlIdentity(initialized);
           return client.compatibility?.promptAttachments;
-        })
-        .catch(() => undefined)
-        .finally(() => client.shutdown());
-      this.#attachmentProbe = { executable, at: Date.now(), client, support };
-      return support;
-    } catch {
-      return Promise.resolve(undefined);
-    }
+        } finally {
+          client.shutdown();
+        }
+      })
+      .catch(() => undefined);
+    this.#attachmentProbe = { executable, at: Date.now(), support };
+    return support;
   }
 
   async #target(sessionId: string) {

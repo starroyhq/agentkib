@@ -7,6 +7,7 @@ import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { prepareAntigravityLaunch } from "../../../../packages/backend/src/agents/acp/native-launch";
 import { AntigravityAcp } from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravitySessionProvider } from "../../../../packages/backend/src/agents/antigravity/session-provider";
 import { ClaudeManagedReadOwner } from "../../../../packages/backend/src/agents/claude/claude-managed-read";
@@ -928,8 +929,12 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       sendEnabled: false,
       stopEnabled: true,
     });
+    const verification = vi.mocked(prepareAntigravityLaunch);
+    expect(verification).toHaveBeenCalledWith(join(root, "synthetic-acp"));
+    const ticket = await verification.mock.results.at(-1)?.value;
+    expect(ticket).toBeDefined();
     expect(acp.spawn).toHaveBeenCalledExactlyOnceWith(
-      join(root, "synthetic-acp"),
+      ticket,
       [],
       workspace,
       expect.objectContaining({ HOME: join(root, "home") }),
@@ -1118,3 +1123,12 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     expect(acp.frames).toEqual([]);
   });
 });
+
+// The fixture replaces startup with its in-process ACP peer.
+vi.mock(
+  import("../../../../packages/backend/src/agents/acp/native-launch"),
+  async (importOriginal) => ({
+    ...(await importOriginal()),
+    prepareAntigravityLaunch: vi.fn(async () => ({})),
+  }),
+);

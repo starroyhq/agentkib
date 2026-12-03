@@ -539,7 +539,10 @@ class SessionProviderAdapter implements TypedSessionProvider {
 export class SessionProviderRegistry {
   readonly #providers: SessionProviders;
 
-  constructor(providers: SessionProviders) {
+  constructor(
+    providers: SessionProviders,
+    private readonly enabled: (agent: LiveSessionAgent) => boolean = () => true,
+  ) {
     this.#providers = providers;
   }
 
@@ -552,7 +555,11 @@ export class SessionProviderRegistry {
   }
 
   get(agent: unknown) {
-    return agent === "antigravity" ? this.#providers.antigravity : this.creatable(agent);
+    return agent === "antigravity"
+      ? this.enabled(agent)
+        ? this.#providers.antigravity
+        : undefined
+      : this.creatable(agent);
   }
 
   typed(agent: unknown, execute?: ExecuteSessionRequest): TypedSessionProvider | undefined {
@@ -563,7 +570,9 @@ export class SessionProviderRegistry {
   }
 
   creatable(agent: unknown) {
-    return isSessionProviderAgent(agent) ? this.#providers[agent] : undefined;
+    return isSessionProviderAgent(agent) && this.enabled(agent)
+      ? this.#providers[agent]
+      : undefined;
   }
 
   require(agent: unknown) {

@@ -16,7 +16,7 @@ Antigravity App 和 IDE 的可读历史、AgentKib 以前创建且能在本地�
 | Antigravity ACP server | 1.1.1      | 旧版独立服务：ACP v1 会话列表、加载、续接、发送、停止和逐次审批                      |
 | ACP protocol           | v1         | `session/list`、`session/load`、`session/resume`、`session/prompt`、`session/cancel` |
 
-内部兼容测试的 ACP 连接可从绝对路径环境变量 `AGENTKIB_ANTIGRAVITY_ACP_BIN` 查找服务器，也可从 PATH 查找旧版 `agy_acp_server.par`、`agy_acp_server.exe` 或新版 `agy acp`。发送、停止和审批的协议测试校验服务端身份及版本。旧版独立服务报告 `antigravity-acp`，版本完整匹配 `agy_acp_server_数字.数字.数字` 且不低于 `1.1.1`。新版 CLI 报告 `Antigravity ACP Server`，版本为三段数字且不低于 `1.5.14`。
+内部 ACP 路径保持默认关闭。macOS 启动和版本探测都核对实际可执行文件的 Apple Developer ID 签名、Google Team ID 及本机架构。`AGENTKIB_ANTIGRAVITY_ACP_BIN` 只提供查找路径。Windows 和 Linux 继续通过本地记录浏览。
 
 上下文占用仅接收原生 `usage_update.used` 与 `size`，缺失或无效时保持未知。连接声明可选的 ACP v1 `session.compaction` 扩展；收到压缩通知时按原生 `compactionId` 保存有界生命周期、摘要块及 nullable patch，首次接收位置保持不变，历史允许从终态开始。未知状态不能确认压缩结束；压缩结束也不能确认当前轮次结束。压缩期间禁用新发送，保留停止及有效原生审批；没有这些通知时只依赖原有运行状态锁。扩展处理与离线测试通过不证明已安装服务器实际会上报它们。
 
@@ -28,11 +28,9 @@ Antigravity App 和 IDE 的可读历史、AgentKib 以前创建且能在本地�
 
 会话目录独立发现 `~/.gemini/antigravity`（App）与 `~/.gemini/antigravity-ide`（IDE），不要求安装 ACP。只读打开 `conversation_summaries.db`，或读取 `agyhub_summaries_proto.pb` 的已核验摘要字段；只将有可信工作区、原生 ID 与对应历史文件的条目加入项目。迁移到两个目录的同 ID、同工作区会话择更新时间较新的来源，时间相同时优先使用 App，只显示一份。缺少摘要、无法证明工作区的孤立 `.pb` 不猜测归属。
 
-桌面、Web 和手机默认只读本地文件，包括搜索和导入预览。后台 Worker 不读取 daemon 元数据或认证凭据，也不请求 App 本机服务。已有索引中仍能核验本地归属的会话继续列出。缺少可读正文时只显示元数据。
+桌面、Web 和手机通过有界的后台 Worker 串行读取本地 SQLite 搜索索引和 protobuf 摘要。搜索和导入预览也用同一份本地历史。即使在内部启用 ACP，后台 Worker 也不读取 daemon 元数据或认证凭据，不请求 App 本机服务。已有索引中仍能核验本地归属的会话继续列出。
 
-正文从 SQLite 搜索索引尾部按页读取，按原生 step 与 UTF-8 字节偏移恢复文字顺序。运行中的数据库使用 SQLite 只读事务，已关闭的 WAL 库读取时不会创建辅助文件。分页游标绑定来源和数据库及 WAL 的版本。索引仅覆盖部分正文时，显示部分历史。
-
-App 和 IDE 的读取由串行、有界的后台 Worker 处理。本机服务连接保留供内部兼容测试，受 ACP 开关控制。
+正文从 SQLite 搜索索引尾部按页读取，按原生 step 和 UTF-8 字节偏移恢复文字顺序。运行中的数据库使用 SQLite 只读事务，已关闭的 WAL 库读取时不会创建辅助文件。分页游标绑定来源及数据库和 WAL 的版本。索引只覆盖部分正文时显示部分历史，缺少可读正文时只显示可核验的元数据。
 
 已有会话 ID 会与同一工作区中可核验的本地记录关联。可读的部分历史沿用导入预览、脱敏、损失确认和回读验证流程。
 

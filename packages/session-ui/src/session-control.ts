@@ -21,6 +21,8 @@ import {
   type Live,
   type ResolvedHistoryReference,
   type SessionCapabilities,
+  type SessionActionBody,
+  type SessionActionResult,
   type SessionResource,
   type UserQuestionRequest,
   type WebClient,
@@ -584,6 +586,29 @@ async function readBeforeSend<T>(read: (signal: AbortSignal) => Promise<T>) {
   }
 }
 
+/** Keep the observed revision from the click and anchor the preview at handoff. */
+export async function sendAfterSteerTurn(
+  control: ReturnType<typeof createSessionControl>,
+  fields: Partial<SessionActionBody>,
+  draftItems: OutcomeDraftItems | undefined,
+  message: string,
+  presentation: { take?: ComposerSendDraft["take"]; afterEventId?: string },
+): Promise<(SessionActionResult & { sentAfterSteer: true }) | undefined> {
+  const sent = await control("send", undefined, undefined, undefined, undefined, {
+    attachmentIds: fields.attachmentIds,
+    resourceIds: fields.resourceIds,
+    resourceSelections: draftItems?.resourceSelections,
+    draft: {
+      message: message.trim() === fields.text ? message : (fields.text ?? ""),
+      references: [...(draftItems?.historyReferences ?? [])],
+      take: presentation.take,
+      previewAnchor: { afterEventId: presentation.afterEventId },
+      preserveText: false,
+    },
+  });
+  return sent ? { accepted: true, sentAfterSteer: true } : undefined;
+}
+
 export function createSessionControl<Pending extends SessionControlPending>({
   client,
   committedModel,
@@ -666,6 +691,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
         references: ResolvedHistoryReference[];
         take?: () => SendDraftContext;
         preserveText: boolean;
+        previewAnchor?: { afterEventId?: string };
         settingsRefused?: boolean;
       };
     },
@@ -800,7 +826,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const preview =
       kind === "send" &&
       managedAgentOf(catalogSessions.current.find((item) => item.id === id)?.agent ?? "")
-        ? { text, afterEventId: page?.events.at(-1)?.id }
+        ? { text, ...(extra?.draft?.previewAnchor ?? { afterEventId: page?.events.at(-1)?.id }) }
         : undefined;
     // Managed Claude assigns the direct send request ID to the original user message.
     // A host that doesn't prove this binding only gets the existing short-lived preview.

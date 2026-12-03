@@ -7,7 +7,9 @@ import {
   WebClient,
   type Access,
   type ConversationClientBridge,
+  type ConversationEvent,
   type Live,
+  type ResolvedHistoryReference,
 } from "@agentkib/web-client";
 import type { RemoteErrorCode } from "@agentkib/runtime-protocol";
 import { deferred } from "@/test/deferred";
@@ -38,6 +40,22 @@ const { scenarios } = admissionScenarios as { scenarios: Scenario[] };
 const draft = "Continue from the reply";
 const device = "this-device";
 const attachment = "staged-image";
+const quote: ResolvedHistoryReference = {
+  reference: {
+    sessionId: "session",
+    recordId: "answer",
+    chunkId: "text",
+    sourceRevision: "source",
+    start: 0,
+    end: 4,
+    contentHash: "hash",
+  },
+  title: "Quoted reply",
+  agent: "claude-code",
+  kind: "assistant",
+  toolName: null,
+  content: "Test",
+};
 beforeEach(() => sessionStorage.clear());
 afterEach(cleanup);
 
@@ -47,6 +65,7 @@ async function open(
   scenario: Scenario,
   respondToSend: (attempt: number, expectedRevision: number) => Promise<Accepted>,
   respondToStop = async (): Promise<Accepted> => ({ status: "accepted" }),
+  respondToSteer = async (): Promise<Accepted> => ({ status: "accepted" }),
 ) {
   const {
     shown,
@@ -60,7 +79,16 @@ async function open(
     csrfToken: "test",
     experimentalEnabled: true,
     sendAdmissionVersion: hostSendAdmissionVersion ?? undefined,
-    device: { id: device, name: "Desktop", send: true, approve: true, attachments: true },
+    historySearch: true,
+    historySearchScope: "workspace",
+    device: {
+      id: device,
+      name: "Desktop",
+      send: true,
+      approve: true,
+      attachments: true,
+      accessMode: "full",
+    },
   };
   const shownLive: Live = {
     sessionId: "session",
@@ -77,8 +105,11 @@ async function open(
   let now = 0;
   let sending = false;
   let holdLive: Promise<void> | undefined;
+  let holdCapabilities: (() => Promise<void>) | undefined;
   let notifyControl: (() => void) | undefined;
   let emitLive: ((patch: Partial<Live>) => void) | undefined;
+  let emitItem: ((item: ConversationEvent) => void) | undefined;
+  const events: ConversationEvent[] = [];
   const calls: string[] = [];
   const writes: {
     requestId: string;
@@ -87,6 +118,7 @@ async function open(
     attachmentIds: string[];
   }[] = [];
   const stops: { turnId: string; expectedRevision: number }[] = [];
+  const steers: { turnId: string; expectedRevision: number; text: string }[] = [];
   const bridge: ConversationClientBridge = {
     async request<Result>(path: string, body?: unknown) {
       const operation = path.split("?")[0]!;
@@ -102,6 +134,13 @@ async function open(
       if (operation === "stop") {
         stops.push(body as (typeof stops)[number]);
         return respond(await respondToStop());
+      }
+      if (
+        operation === "managed/action" &&
+        (body as { operation?: string })?.operation === "steer"
+      ) {
+        steers.push(body as (typeof steers)[number]);
+        return respond(await respondToSteer());
       }
       if (operation === "access") return respond(access);
       if (operation === "live") {
@@ -134,8 +173,11 @@ async function open(
             },
           ],
         });
-      if (operation === "events") return respond({ events: [], warnings: [] });
-      if (operation === "managed/capabilities")
+      if (operation === "events") return respond({ events: [...events], warnings: [] });
+      if (operation === "managed/capabilities") {
+        const hold = holdCapabilities;
+        holdCapabilities = undefined;
+        if (hold) await hold();
         return respond({
           sessionId: shownLive.sessionId,
           executionMode: shownLive.executionMode,
@@ -144,8 +186,11 @@ async function open(
             send: { available: true },
             stop: { available: true },
             attachments: { available: true },
+            context: { available: true },
+            steer: { available: observedLive.status === "running" },
           },
         });
+      }
       if (operation.startsWith("requests/")) return respond({ found: false });
       return respond({ available: false });
     },
@@ -154,8 +199,7 @@ async function open(
       if (id) {
         let seq = 0;
         notifyControl = () => handlers.event("control-changed", JSON.stringify({ sessionId: id }));
-        emitLive = (patch) => {
-          observedLive = { ...observedLive, ...patch };
+        const emit = (type: "state" | "item-upsert", payload: Partial<Live> | ConversationEvent) =>
           handlers.event(
             "session-event",
             JSON.stringify({
@@ -166,10 +210,17 @@ async function open(
               epoch: "epoch",
               seq: ++seq,
               cursor: `cursor-${seq}`,
-              type: "state",
-              payload: patch,
+              type,
+              payload,
             }),
           );
+        emitLive = (patch) => {
+          observedLive = { ...observedLive, ...patch };
+          emit("state", patch);
+        };
+        emitItem = (item) => {
+          events.push(item);
+          emit("item-upsert", item);
         };
       }
       queueMicrotask(() => {
@@ -214,11 +265,38 @@ async function open(
     });
   };
   return {
+    setHostLive(patch: Partial<Live>) {
+      observedLive = { ...observedLive, ...patch };
+    },
+    publishItem: (item: ConversationEvent) => emitItem!(item),
     calls,
     writes,
     stops,
+    steers,
     view,
     send,
+    holdSteerCheck() {
+      const entered = deferred<void>();
+      const leave = deferred<void>();
+      holdCapabilities = () => {
+        entered.resolve();
+        return leave.promise;
+      };
+      return { entered: entered.promise, release: leave.resolve };
+    },
+    steer() {
+      return view.result.current.runSessionAction(
+        "steer",
+        {
+          text: draft,
+          turnId: "turn-shown",
+          attachmentIds: [attachment],
+          historyReferences: [quote.reference],
+          resourceIds: ["workspace-file"],
+        },
+        { historyReferences: [quote], resourceSelections: [Symbol("selected file")] },
+      );
+    },
     publishLive: (patch: Partial<Live>) => emitLive!(patch),
     startControlRead() {
       const gate = deferred<void>();
@@ -261,6 +339,146 @@ it.each(desktopScenarios)("uses the expected client path for $id", async (scenar
 });
 
 const nextRevision = desktopScenarios.find(({ id }) => id === "W2-own-settings-v1-desktop")!;
+
+it.each([
+  { state: "ended", supported: true, refusal: false, sends: 1, steers: 0 },
+  { state: "running", supported: true, refusal: false, sends: 0, steers: 1 },
+  {
+    state: "ended after another device wrote",
+    supported: true,
+    refusal: true,
+    sends: 1,
+    steers: 0,
+  },
+  { state: "ended on a legacy snapshot", supported: false, refusal: false, sends: 0, steers: 0 },
+  { state: "running when dispatched", supported: true, refusal: true, sends: 0, steers: 1 },
+])(
+  "steers or sends exactly once when the turn is $state",
+  async ({ state, supported, refusal, sends, steers }) => {
+    const revision = nextRevision.shown.revision;
+    const interveningInputRevision = refusal && sends ? revision + 1 : undefined;
+    const host = await open(
+      { ...nextRevision, liveSendAdmissionVersion: supported ? 1 : null },
+      async (_attempt, expectedRevision) => {
+        expect(expectedRevision).toBe(revision);
+        expect(readPending(pendingScope("", device)).map(({ kind }) => kind)).toEqual(["send"]);
+        if (interveningInputRevision !== undefined && expectedRevision < interveningInputRevision)
+          throw new ApiError(409, "stale_state", "not-dispatched", "stale-Claude-revision");
+        return { status: "accepted" };
+      },
+      undefined,
+      async () => {
+        if (refusal) {
+          // The next read sees the end of the turn before any new stream frame arrives.
+          host.setHostLive({ status: "idle", revision: revision + 1, sendEnabled: true });
+          throw new ApiError(409, "stale_state", "not-dispatched");
+        }
+        return { status: "accepted" };
+      },
+    );
+    await act(async () => {
+      host.view.result.current.setHistoryReferences([quote]);
+      host.publishLive({ status: "running", turnId: "turn-shown", sendEnabled: false });
+    });
+    await waitFor(() =>
+      expect(host.view.result.current.capabilities?.features.steer?.available).toBe(true),
+    );
+    const check = host.holdSteerCheck();
+    let submission!: ReturnType<typeof host.steer>;
+    await act(async () => {
+      submission = host.steer();
+      await check.entered;
+    });
+    if (state.startsWith("ended"))
+      await act(async () =>
+        host.publishLive({
+          status: "idle",
+          revision: (interveningInputRevision ?? revision) + 1,
+          sendEnabled: true,
+        }),
+      );
+    await act(async () => {
+      check.release();
+      await submission;
+    });
+    expect(host.writes).toHaveLength(sends);
+    expect(host.steers).toHaveLength(steers);
+    if (sends)
+      expect(host.writes[0]).toMatchObject({
+        expectedRevision: revision,
+        text: draft,
+        attachmentIds: [attachment],
+        historyReferences: [quote.reference],
+        resourceIds: ["workspace-file"],
+      });
+    if (steers)
+      expect(host.steers[0]).toMatchObject({
+        expectedRevision: revision,
+        text: draft,
+        turnId: "turn-shown",
+      });
+    if (!supported || (refusal && steers)) {
+      expect(host.view.result.current.actionUnavailableReason).toBe("steer-turn-ended");
+      expect(host.view.result.current.canRetryNotDispatchedAction).toBe(false);
+    }
+    expect(host.view.result.current.message).toBe(refusal || !supported ? draft : "");
+    expect(host.view.result.current.historyReferences).toEqual(
+      refusal || !supported ? [quote] : [],
+    );
+    expect(readPending(pendingScope("", device))).toEqual([]);
+  },
+);
+
+it.each(["accepted", "refused"] as const)(
+  "anchors the %s converted send after the reply published during preflight",
+  async (outcome) => {
+    const revision = nextRevision.shown.revision;
+    const response = deferred<Accepted>();
+    const host = await open(nextRevision, () => response.promise);
+    const reply = (id: string, content: string): ConversationEvent => ({
+      id,
+      content,
+      kind: "agent-message",
+      attachment_count: 0,
+      truncated: false,
+    });
+    await act(async () => {
+      host.publishItem(reply("earlier-reply", "Working on it"));
+      host.publishLive({ status: "running", turnId: "turn-shown", sendEnabled: false });
+    });
+    await waitFor(() =>
+      expect(host.view.result.current.capabilities?.features.steer?.available).toBe(true),
+    );
+    const check = host.holdSteerCheck();
+    let submission!: ReturnType<typeof host.steer>;
+    await act(async () => {
+      submission = host.steer();
+      await check.entered;
+    });
+    await act(async () => {
+      host.publishItem(reply("final-reply", "The last turn is complete"));
+      host.publishLive({ status: "idle", revision: revision + 1, sendEnabled: true });
+    });
+    expect(host.view.result.current.page?.events.at(-1)?.id).toBe("final-reply");
+    await act(async () => check.release());
+    expect(host.writes).toMatchObject([{ expectedRevision: revision }]);
+    expect(host.steers).toHaveLength(0);
+    expect(host.view.result.current.pendingMessagePreviews).toMatchObject([
+      { text: draft, afterEventId: "final-reply", sending: true },
+    ]);
+    if (outcome === "refused") {
+      act(() => host.view.result.current.setMessage("A separate draft"));
+      response.reject(new ApiError(409, "stale_state", "not-dispatched", "turn-interleaved"));
+    } else response.resolve({ status: "accepted" });
+    await act(async () => submission);
+    if (outcome === "refused") {
+      expect(host.view.result.current.message).toBe("A separate draft");
+      expect(host.view.result.current.pendingMessagePreviews).toMatchObject([
+        { text: draft, afterEventId: "final-reply", recover: expect.any(Function) },
+      ]);
+    }
+  },
+);
 
 it("uses legacy preflight when access advertises admission but the snapshot omits it", async () => {
   const revision = nextRevision.shown.revision + 1;

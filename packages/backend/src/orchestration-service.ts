@@ -1,3 +1,4 @@
+import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
 import {
   reportAllowedWithoutProviderControl,
   restoreParkedProviderReports,
@@ -87,7 +88,6 @@ import {
   type WorkerReportDetails,
 } from "./worker-report-parts";
 import {
-  openLeadEndpoint,
   type EndpointResult,
   type EndpointTool,
   type LeadEndpoint,
@@ -253,6 +253,7 @@ export type DeferredCodexSendResult =
  * The existing session controls and reads. Calls about a Worker go to its assigned provider.
  */
 export type LaneHost = {
+  terminalLeadOwnsEndpoint?(id: string): boolean;
   resumeDueUsageLimit?(sessionId: string): void;
   workerQueueChanged?(sessionId: string): void;
   antigravityAcpEnabled?: boolean;
@@ -353,9 +354,7 @@ export class OrchestrationService {
   readonly registry: LeadRegistry;
   #reviews: WorkerReviewRuntime;
   readonly assignmentAdmissions = new ActiveAssignmentAdmissions();
-  #endpoints = new Map<string, Promise<LeadEndpoint>>();
-  /** Endpoints of leads whose tools changed, still used by the CLI that runs (`update`). */
-  #retiredEndpoints = new Map<string, Array<Promise<LeadEndpoint>>>();
+  #endpoints = new LeadEndpointRegistry();
   #interventions = new Map<string, number>();
   #workerWatch = new Map<string, WorkerWatch>();
   #settingsReads = new WorkerSettingsReads();
@@ -653,15 +652,7 @@ export class OrchestrationService {
     });
     // The next CLI of this lead gets an endpoint that offers the new tools and says so in its
     // instructions; the one running now keeps its endpoint until then (`leadTools`).
-    if (toolsChanged) {
-      const endpoint = this.#endpoints.get(input.sessionId);
-      this.#endpoints.delete(input.sessionId);
-      if (endpoint)
-        this.#retiredEndpoints.set(input.sessionId, [
-          ...(this.#retiredEndpoints.get(input.sessionId) ?? []),
-          endpoint,
-        ]);
-    }
+    if (toolsChanged) this.#endpoints.retire(input.sessionId);
     return toolsChanged;
   }
 
@@ -699,13 +690,7 @@ export class OrchestrationService {
     this.#endedUsageHolds.delete(sessionId);
     this.#completions.delete(sessionId);
     this.#notifications.remove(sessionId);
-    const endpoint = this.#endpoints.get(sessionId);
-    this.#endpoints.delete(sessionId);
-    await Promise.all(
-      [endpoint, ...this.#closeRetired(sessionId)].map((value) =>
-        value?.then((open) => open.close()).catch(() => undefined),
-      ),
-    );
+    await this.#endpoints.revoke(sessionId);
     return removed;
   }
 
@@ -2087,32 +2072,41 @@ export class OrchestrationService {
     return (await this.leadEndpoint(sessionId))?.mcpConfig ?? null;
   }
 
-  /** Opens or reuses the endpoint with the tool registration for the current lead scope. */
-  async leadEndpoint(sessionId: string): Promise<LeadEndpoint | null> {
-    if (this.#closed || !this.#enabledLead(sessionId) || !this.registry.get(sessionId)) return null;
-    let endpoint = this.#endpoints.get(sessionId);
-    if (!endpoint) {
-      // A CLI that asks starts with these tools; the one an older endpoint served is retired.
-      for (const retired of this.#closeRetired(sessionId))
-        void retired.then((open) => open.close()).catch(() => undefined);
-      const { scope } = this.registry.get(sessionId)!;
-      endpoint = openLeadEndpoint({
-        serverName: SERVER_NAME,
-        instructions: leadInstructions(scope),
-        tools: [...this.tools(scope), workerNotices.workerNoticeTool],
-        call: (name, input) => this.call(sessionId, name, input),
-      });
-      this.#endpoints.set(sessionId, endpoint);
-      endpoint.catch(() => this.#endpoints.delete(sessionId));
-    }
-    return endpoint;
+  canAttachTerminalLead(id: string, workspaceId: string): boolean {
+    if (
+      this.#closed ||
+      !this.#enabledLead(id) ||
+      this.lanes.session(id)?.workspaceId !== workspaceId
+    )
+      return false;
+    const pause = this.registry.pauseReason(id);
+    return pause !== undefined && pause !== "authorization-changed";
   }
 
-  /** Takes a lead's retired endpoints off the books, for the caller to close. */
-  #closeRetired(sessionId: string): Array<Promise<LeadEndpoint>> {
-    const retired = this.#retiredEndpoints.get(sessionId) ?? [];
-    this.#retiredEndpoints.delete(sessionId);
-    return retired;
+  terminalLeadAttached(id: string): void {
+    void this.#endpoints.revoke(id);
+    void Promise.resolve()
+      .then(() => this.#kickReports(id))
+      .catch(() => undefined);
+  }
+
+  /** Opens or reuses the endpoint with the tool registration for the current lead scope. */
+  async leadEndpoint(sessionId: string): Promise<LeadEndpoint | null> {
+    if (
+      this.#closed ||
+      this.lanes.terminalLeadOwnsEndpoint?.(sessionId) ||
+      !this.#enabledLead(sessionId)
+    )
+      return null;
+    const lead = this.registry.get(sessionId);
+    if (!lead) return null;
+    const { scope } = lead;
+    return this.#endpoints.open(sessionId, () => ({
+      serverName: SERVER_NAME,
+      instructions: leadInstructions(scope),
+      tools: [...this.tools(scope), workerNotices.workerNoticeTool],
+      call: (name, input) => this.call(sessionId, name, input),
+    }));
   }
 
   async close(): Promise<void> {
@@ -2123,20 +2117,12 @@ export class OrchestrationService {
     } finally {
       this.#closed = true;
       clearInterval(this.#catchUp);
-      const endpoints = [
-        ...this.#endpoints.values(),
-        ...[...this.#retiredEndpoints.values()].flat(),
-      ];
-      this.#endpoints.clear();
-      this.#retiredEndpoints.clear();
       this.#workerWatch.clear();
       this.#workerSamples.clear();
       this.#completions.clear();
       this.#notifications.clear();
       this.#endedUsageHolds.clear();
-      await Promise.all(
-        endpoints.map((endpoint) => endpoint.then((value) => value.close()).catch(() => undefined)),
-      );
+      await this.#endpoints.close();
     }
   }
 

@@ -1493,6 +1493,35 @@ describe("Project Agent worker notice", () => {
     expect(calls).toEqual([]);
   });
 
+  it("revokes an opening hosted endpoint when the verified terminal takes the lead", async () => {
+    let terminal = false;
+    const { lanes } = host({ terminalLeadOwnsEndpoint: (id) => terminal && id === LEAD });
+    const orchestration = service(lanes);
+    await assignWorker(orchestration);
+    expect(orchestration.canAttachTerminalLead(LEAD, "w1")).toBe(true);
+    expect(orchestration.canAttachTerminalLead(LEAD, "w2")).toBe(false);
+    const previous = (await orchestration.leadEndpoint(LEAD))!;
+    const client = new Client({ name: "old-hosted-lead", version: "1.0.0" });
+    cleanups.push(() => client.close());
+    await client.connect(new StreamableHTTPClientTransport(new URL(previous.url)));
+    const opening = orchestration.leadEndpoint(LEAD);
+    terminal = true;
+    orchestration.terminalLeadAttached(LEAD);
+    await expect(opening).resolves.toBeNull();
+    await expect(orchestration.leadEndpoint(LEAD)).resolves.toBeNull();
+    await expect(client.callTool({ name: "worker_send", arguments: {} })).rejects.toThrow();
+    expect(parse(await orchestration.call(LEAD, "worker_list", {}))).toMatchObject({
+      workers: expect.arrayContaining([expect.objectContaining({ worker: "worker-1" })]),
+    });
+
+    terminal = false;
+    const replacement = await orchestration.leadEndpoint(LEAD);
+    expect(replacement?.url).toBeDefined();
+    expect(replacement?.url).not.toBe(previous.url);
+    expect(orchestration.pause(LEAD, "authorization-changed")).toBeDefined();
+    expect(orchestration.canAttachTerminalLead(LEAD, "w1")).toBe(false);
+  });
+
   it("offers the host tool to a managed lead without changing the terminal plugin offer", async () => {
     const { lanes } = host();
     const orchestration = service(lanes);

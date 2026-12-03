@@ -3844,6 +3844,99 @@ describe.skipIf(process.platform === "win32")(
       return { entered: entered.promise, restore: () => timer.mockRestore() };
     }
 
+    it("serves tools and acknowledges reports on a protected reconnect without taking the writer lease", async () => {
+      const l = terminalLead();
+      l.setLeading(true);
+      let allowed = true;
+      let writerLocked = false;
+      const attached = vi.fn();
+      const f = await fixture(
+        1000,
+        {
+          ...l.lead,
+          canAttachBound: () => allowed,
+          endpointAttached: attached,
+        },
+        undefined,
+        undefined,
+        "0.5.23",
+      );
+      const id = f.target.sessionId;
+      const reportId = randomUUID();
+      const messageId = randomUUID();
+      const old = f.connection;
+      const verify = vi.fn(async (assertCurrent: () => void) => {
+        assertCurrent();
+        return !writerLocked;
+      });
+      writerLocked = true;
+      Object.assign(f.options, {
+        validate: (_target: unknown, _control: boolean, _binding: string, acquiring: boolean) => {
+          if (writerLocked && !acquiring) throw new Error("held:writer-unconfirmed");
+        },
+        acquireTerminal: async (
+          _target: unknown,
+          claim: ClaudeTerminalResumeClaim,
+          accept: (returned?: boolean, proof?: typeof verify) => void,
+        ) => {
+          expect(claim).toMatchObject({ source: "reconnect", bindingId: old.bindingId });
+          expect(claim.allowLeadOnly?.()).toBe(true);
+          accept(undefined, verify);
+        },
+      });
+      await f.reconnect();
+      expect(attached).toHaveBeenLastCalledWith(id);
+      await f.events({ type: "snapshot", snapshot: f.snapshot });
+      expect(f.bridge.holdsLeadEndpoint(id)).toBe(true);
+      expect(f.bridge.claimsExecution(id)).toBe(false);
+      expect(f.live().sendEnabled).toBe(false);
+      expect(f.bridge.canQueueLeadReport(id)).toBe(true);
+      const oldResult = await f.post("/v1/results", {
+        commandId: randomUUID(),
+        revision: f.snapshot.revision,
+        status: "rejected",
+      });
+      expect(oldResult).toMatchObject({ status: 200, body: { ok: true } });
+      const first = await leadPoll(f, { waitMs: 20_000, reportAckIds: [] });
+      expect(first.body.lead.tools).toEqual(
+        expect.arrayContaining([expect.objectContaining({ name: "worker_list" })]),
+      );
+      f.bridge.queueReport(id, "The Worker completed.", reportId);
+      const delivered = await leadPoll(f, { reportAckIds: [] });
+      expect(delivered.body).toMatchObject({
+        commands: [],
+        lead: {
+          tools: expect.arrayContaining([expect.objectContaining({ name: "worker_list" })]),
+          reports: [{ id: reportId, text: "The Worker completed." }],
+        },
+      });
+      expect(f.bridge.leadCapable(id)).toBe(true);
+      const call = { name: "worker_list", input: {} };
+      expect((await f.post("/v1/lead-call", call)).status).toBe(200);
+      expect((await f.post("/v1/lead-call", { ...call, leaseId: old.leaseId })).status).toBe(410);
+      expect(l.calls).toHaveLength(1);
+      const ack = await leadPoll(f, {
+        reportAckIds: [reportId],
+        reportAckMessages: [{ reportId, messageId }],
+      });
+      expect(ack.body.lead.reports).toEqual([]);
+      expect(f.bridge.reportReceipt(id, reportId)).toBeDefined();
+
+      writerLocked = false;
+      expect((await leadPoll(f, { reportAckIds: [] })).status).toBe(200);
+      expect(f.bridge.claimsExecution(id)).toBe(true);
+      expect(f.live().sendEnabled).toBe(true);
+      expect(f.connection.leaseId).not.toBe(old.leaseId);
+      expect(attached).toHaveBeenCalledTimes(2);
+
+      writerLocked = true;
+      await f.reconnect();
+      allowed = false;
+      expect((await f.post("/v1/lead-call", call)).status).toBe(409);
+      expect(f.bridge.holdsLeadEndpoint(id)).toBe(false);
+      expect(l.calls).toHaveLength(1);
+    });
+
     it("holds one terminal poll across ten paused seconds and wakes it on resume", async () => {
       const l = terminalLead();
       let paused: string | null = "user-paused";

@@ -1388,6 +1388,110 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it("keeps the writer fence while the verified foreground lead receives tools and reports", async () => {
+      const original = { machine: "a".repeat(64), boot: "b".repeat(64) };
+      const system = vi.spyOn(macSystem, "macBootIdentity").mockReturnValue(original);
+      vi.spyOn(macOwnedProcesses, "macOwnedExitConfirmed").mockReturnValue(false);
+      const f = handoverFixture();
+      const { id } = f;
+      await expect(
+        f.owner.adoptExitedTerminal(
+          id,
+          f.bridge,
+          () => "lead-owner",
+          () => true,
+        ),
+      ).resolves.toBe(true);
+      await f.owner.shutdown();
+      const file = path.join(f.root, "claude-managed", id + ".json");
+      const record = JSON.parse(readFileSync(file, "utf8"));
+      record.snapshot = {
+        ...record.snapshot,
+        status: "outcome-unknown",
+        reason: "Claude process cleanup unconfirmed: owned root exited before frozen capture",
+        sendEnabled: false,
+        stopEnabled: false,
+      };
+      writeFileSync(file, JSON.stringify(record));
+      f.registerForeground();
+      const native = { pid: process.pid, start: "Fri Nov 30 05:00:00 2099" };
+      const foreground = vi
+        .spyOn(ClaudeSessionOwnerProbe.prototype, "foregroundProcess")
+        .mockResolvedValue(native);
+      const owner = f.makeOwner(undefined, undefined, 60_000);
+      const before = readFileSync(f.transcript(id));
+      const claim = {
+        source: "reconnect" as const,
+        instanceId: randomUUID(),
+        bindingId: f.source.bindingId,
+        assertAuthorized: vi.fn(),
+      };
+      const accept =
+        vi.fn<
+          (
+            returned?: boolean,
+            verify?: (assertCurrent: () => void, upgrade: boolean) => Promise<boolean>,
+          ) => void
+        >();
+      const attach = (allowed: boolean) =>
+        owner.acquireNativeTerminal(
+          f.source.target,
+          { ...claim, allowLeadOnly: () => allowed },
+          accept,
+        );
+      await expect(attach(false)).rejects.toThrow("held:writer-unconfirmed");
+      foreground.mockRejectedValueOnce(new Error("claude-owner-busy"));
+      await expect(attach(true)).rejects.toThrow("claude-owner-busy");
+      foreground.mockResolvedValueOnce(undefined);
+      await expect(attach(true)).rejects.toThrow("held:terminal-unverified");
+      expect(accept).not.toHaveBeenCalled();
+
+      await expect(attach(true)).resolves.toBeUndefined();
+      expect(foreground).toHaveBeenLastCalledWith(id, undefined, null, f.workspace, true);
+      const [returned, verify] = accept.mock.calls[0]!;
+      expect(returned).toBeUndefined();
+      expect(verify).toBeTypeOf("function");
+      expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
+        released: false,
+        snapshot: { status: "outcome-unknown", sendEnabled: false },
+      });
+      await expect(
+        owner.request({
+          operation: "send",
+          sessionId: id,
+          requestId: randomUUID(),
+          deviceId: "lead-owner",
+          runtimeBootId: owner.bootId,
+          expectedRevision: (await owner.live(id, true)).revision,
+          experimentalEnabled: true,
+          text: "Host input must not reach the transcript",
+        }),
+      ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      const save = vi.fn((reports) => ({ moved: new Set(reports), remaining: false }));
+      expect(owner.drainReturnedReports(id, save)).toBe(false);
+      expect(save).not.toHaveBeenCalled();
+      expect(owner.drainReturnedReports(id, save, true)).toBe(false);
+      expect(save).toHaveBeenCalledWith(
+        f.source.reports.map((report) => ({ ...report, mergedIds: [] })),
+      );
+      expect(owner.queuedReports(id)).toBe(0);
+      foreground.mockResolvedValueOnce({ ...native, pid: native.pid + 1 });
+      await expect(verify!(claim.assertAuthorized, true)).rejects.toThrow(
+        "held:terminal-unverified",
+      );
+      await expect(verify!(claim.assertAuthorized, true)).resolves.toBe(false);
+      expect(readFileSync(f.transcript(id))).toEqual(before);
+
+      system.mockReturnValue({ ...original, boot: "c".repeat(64) });
+      await expect(verify!(claim.assertAuthorized, true)).resolves.toBe(true);
+      expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
+        released: true,
+        terminalReturn: "terminal",
+      });
+      expect(accept).toHaveBeenCalledTimes(1);
+      expect(readFileSync(f.transcript(id))).toEqual(before);
+    });
+
     it.skipIf(process.platform !== "darwin")(
       "automatically settles a resident Claude writer after a captured native tree exits",
       async () => {

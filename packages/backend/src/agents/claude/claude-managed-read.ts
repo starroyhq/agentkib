@@ -1,3 +1,8 @@
+import {
+  verifyClaudeBridgeAliases,
+  verifyClaudeNativeBridgeTarget,
+} from "./claude-native-bridge-target";
+import { acquireClaudeTerminalLead, type VerifyClaudeTerminalLead } from "./claude-terminal-lead";
 import type { ClaudeSendPhase } from "@agentkib/runtime-protocol";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import {
@@ -332,7 +337,6 @@ import type { ManagedAttributionChange } from "../../scope-versions";
 import { admitControlReceipt, bindControlReceipt } from "../../sessions/control-receipts";
 import { projectSessionExecution } from "../../sessions/execution";
 import {
-  assertClaudeBridgeUnclaimed,
   claudeReleaseHasPendingInput,
   claudeReleaseOwnerAvailable,
   interruptedSelfTurn,
@@ -5854,47 +5858,20 @@ export class ClaudeManagedReadOwner {
         target.workspace,
         bindingId ? { bindingId, workspaceId: target.workspaceId } : undefined,
       );
-    if (record) {
-      this.#validate(record);
-      if (
-        record.nativeId !== target.nativeId ||
-        record.workspaceId !== target.workspaceId ||
-        record.workspace !== target.workspace ||
-        canonicalize(this.store.workspacePath(record.workspaceId)) !== target.registeredWorkspace
-      )
-        throw new Error("unverified-session-identity");
-      return forControl
-        ? this.sessions.verifiedClaudeControlTarget(target.nativeId, target.workspace)
-        : undefined;
-    }
-    const indexed = this.store.sessions.get(target.sessionId);
-    if (
-      !indexed ||
-      indexed.agent !== "claude-code" ||
-      indexed.sidechain ||
-      indexed.workspace_id !== target.workspaceId ||
-      this.store.sessions.id("claude-code", target.nativeId) !== target.sessionId ||
-      canonicalize(this.store.workspacePath(target.workspaceId)) !== target.registeredWorkspace ||
-      canonicalize(target.workspace) !== target.workspace
-    )
-      throw new Error("unverified-session-identity");
-    if (forControl) {
-      const sourceWorkspace = this.sessions.claudeControlWorkspace(
-        target.nativeId,
-        target.registeredWorkspace,
-      );
-      return this.sessions.verifiedClaudeBridgeTranscript(
-        target.nativeId,
-        sourceWorkspace,
-        target.workspace,
-      );
-    }
+    return verifyClaudeNativeBridgeTarget(
+      target,
+      forControl,
+      record,
+      this.store,
+      this.sessions,
+      (row) => this.#validate(row),
+    );
   }
 
   async acquireNativeTerminal(
     target: Parameters<ClaudeManagedReadOwner["validateNativeBridgeTarget"]>[0],
     claim: ClaudeTerminalResumeClaim,
-    accept: (returned?: boolean) => void,
+    accept: (returned?: boolean, leadOnly?: VerifyClaudeTerminalLead) => void,
   ): Promise<void> {
     const id = target.sessionId;
     await this.#serializeSession(id, async () => {
@@ -5907,6 +5884,34 @@ export class ClaudeManagedReadOwner {
         claim.assertAuthorized();
         await this.#requestLocked("live", () => (record = this.#load(id)), id, false);
       }
+      if (
+        record?.terminalHandover &&
+        claudeOwnedWriterUnconfirmed(record) &&
+        claim.source === "reconnect" &&
+        claim.bindingId &&
+        claim.allowLeadOnly?.()
+      )
+        return acquireClaudeTerminalLead({
+          probe: this.#ownership,
+          record,
+          claim,
+          accept,
+          lock: () => this.#catalogMaintenanceLock(id),
+          validate: () => {
+            this.validateNativeBridgeTarget(target, false, claim.bindingId, true);
+            this.#assertBridgeAvailable(
+              id,
+              this.#load(id),
+              target.nativeId,
+              target.workspace,
+              undefined,
+              true,
+            );
+          },
+          canUpgrade: () =>
+            !claudeOwnedWriterUnconfirmed(this.#load(id)) || this.automaticReconciliationNeeded(id),
+          upgrade: (next, install) => this.acquireNativeTerminal(target, next, install),
+        });
       const install = (returned?: ClaudeRecord) => {
         claim.assertAuthorized();
         this.validateNativeBridgeTarget(target, true, claim.bindingId);
@@ -5951,9 +5956,10 @@ export class ClaudeManagedReadOwner {
     return this.#hostState.ownedTerminalReportIds(id);
   }
 
-  drainReturnedReports(id: string, save: StoreReturnedTerminalReports): boolean {
+  drainReturnedReports(id: string, save: StoreReturnedTerminalReports, toolsOnly = false): boolean {
     const record = this.#load(id);
-    if (record && !record.released) return false;
+    if (record && !record.released && !(toolsOnly && claudeOwnedWriterUnconfirmed(record)))
+      return false;
     return this.#hostState.drainReturnedTerminalReports(id, save);
   }
 
@@ -6041,27 +6047,21 @@ export class ClaudeManagedReadOwner {
     allowOwnHandback = false,
   ): void {
     if (this.#shuttingDown) throw new Error("session-unavailable");
-    const aliases = new Map([[id, record]]);
-    if (nativeId)
-      for (const other of this.#listRecords())
-        if (
-          other.nativeId === nativeId &&
-          (other.workspace === workspace ||
-            (workspace !== undefined &&
-              path.dirname(workspace) === path.join(other.workspace, ".claude", "worktrees"))) &&
-          other.home === this.#home()
-        )
-          aliases.set(other.id, other);
-    for (const [alias, candidate] of aliases) {
-      if (allowOwnHandback && alias === id) continue;
-      const runner = this.#runners.get(alias);
-      assertClaudeBridgeUnclaimed(
-        candidate,
-        !!(runner?.hasWorker || runner?.isRetiring || this.#starting.has(alias)),
-        () => readUnknownManagedCommands(this.dataDir, alias),
-        binding && alias === id ? { ...binding, nativeId } : undefined,
-      );
-    }
+    verifyClaudeBridgeAliases(
+      id,
+      record,
+      nativeId,
+      workspace,
+      binding,
+      allowOwnHandback,
+      this.dataDir,
+      () => this.#listRecords(),
+      () => this.#home(),
+      (alias) => {
+        const runner = this.#runners.get(alias);
+        return !!(runner?.hasWorker || runner?.isRetiring || this.#starting.has(alias));
+      },
+    );
   }
 
   #inputReceiptMark(record: ClaudeRecord, proof?: ClaudeResumeProof) {

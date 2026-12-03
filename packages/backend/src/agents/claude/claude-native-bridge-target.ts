@@ -1,0 +1,87 @@
+import path from "node:path";
+import { readUnknownManagedCommands } from "../../managed-ledger";
+import { assertClaudeBridgeUnclaimed } from "./claude-execution";
+import { canonicalize } from "../../paths";
+import type { BackendStore } from "../../store";
+import type { SessionReaders } from "../../session-readers";
+import type { ClaudeBridgeTarget } from "./claude-bridge-files";
+import type { ClaudeRecord } from "./claude-managed-record";
+
+export function verifyClaudeNativeBridgeTarget(
+  target: ClaudeBridgeTarget,
+  forControl: boolean,
+  record: ClaudeRecord | null,
+  store: BackendStore,
+  sessions: SessionReaders,
+  validate: (record: ClaudeRecord) => void,
+): string | undefined {
+  if (record) {
+    validate(record);
+    if (
+      record.nativeId !== target.nativeId ||
+      record.workspaceId !== target.workspaceId ||
+      record.workspace !== target.workspace ||
+      canonicalize(store.workspacePath(record.workspaceId)) !== target.registeredWorkspace
+    )
+      throw new Error("unverified-session-identity");
+    return forControl
+      ? sessions.verifiedClaudeControlTarget(target.nativeId, target.workspace)
+      : undefined;
+  }
+  const indexed = store.sessions.get(target.sessionId);
+  if (
+    !indexed ||
+    indexed.agent !== "claude-code" ||
+    indexed.sidechain ||
+    indexed.workspace_id !== target.workspaceId ||
+    store.sessions.id("claude-code", target.nativeId) !== target.sessionId ||
+    canonicalize(store.workspacePath(target.workspaceId)) !== target.registeredWorkspace ||
+    canonicalize(target.workspace) !== target.workspace
+  )
+    throw new Error("unverified-session-identity");
+  if (forControl) {
+    const sourceWorkspace = sessions.claudeControlWorkspace(
+      target.nativeId,
+      target.registeredWorkspace,
+    );
+    return sessions.verifiedClaudeBridgeTranscript(
+      target.nativeId,
+      sourceWorkspace,
+      target.workspace,
+    );
+  }
+}
+
+export function verifyClaudeBridgeAliases(
+  id: string,
+  record: ClaudeRecord | null,
+  nativeId: string | undefined,
+  workspace: string | undefined,
+  binding: { bindingId: string; workspaceId: string } | undefined,
+  allowOwnHandback: boolean,
+  dataDir: string,
+  records: () => ClaudeRecord[],
+  home: () => string,
+  hasWriter: (id: string) => boolean,
+): void {
+  const aliases = new Map([[id, record]]);
+  if (nativeId)
+    for (const other of records())
+      if (
+        other.nativeId === nativeId &&
+        (other.workspace === workspace ||
+          (workspace !== undefined &&
+            path.dirname(workspace) === path.join(other.workspace, ".claude", "worktrees"))) &&
+        other.home === home()
+      )
+        aliases.set(other.id, other);
+  for (const [alias, candidate] of aliases) {
+    if (allowOwnHandback && alias === id) continue;
+    assertClaudeBridgeUnclaimed(
+      candidate,
+      hasWriter(alias),
+      () => readUnknownManagedCommands(dataDir, alias),
+      binding && alias === id ? { ...binding, nativeId } : undefined,
+    );
+  }
+}

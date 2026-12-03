@@ -1016,8 +1016,9 @@ export class TypeScriptBackend {
           async (sessionId, deviceId, text, ...admission) => {
             const [canSend, reportId] = admission;
             if (
-              claudeExecution(sessionId) !== "agentkib" &&
-              this.#claudeBridge?.canQueueLeadReport(sessionId) === true
+              this.#claudeBridge?.canQueueLeadReport(sessionId) === true &&
+              (claudeExecution(sessionId) !== "agentkib" ||
+                this.#claudeBridge.holdsLeadEndpoint(sessionId))
             ) {
               if (canSend && !canSend())
                 throw new LeadReportNotDispatched("report-authorization-changed");
@@ -1147,6 +1148,9 @@ export class TypeScriptBackend {
           }),
           // A connected terminal session may be a Project Agent (docs/agents/project-agent.md).
           lead: {
+            canAttachBound: ({ sessionId, workspaceId }) =>
+              this.#orchestration?.canAttachTerminalLead(sessionId, workspaceId) === true,
+            endpointAttached: (id) => this.#orchestration?.terminalLeadAttached(id),
             tools: (sessionId) => this.#orchestration?.leadToolSpecs(sessionId) ?? null,
             call: async (sessionId, name, input, hostResources = false) => {
               if (!this.#orchestration)
@@ -1172,8 +1176,8 @@ export class TypeScriptBackend {
             },
             paused: (sessionId) => this.#orchestration?.leadPauseReason(sessionId) ?? null,
             ownedReportIds: (sessionId) => claudeOwner.ownedTerminalReportIds(sessionId),
-            drainReturnedReports: (sessionId, save) =>
-              claudeOwner.drainReturnedReports(sessionId, save),
+            drainReturnedReports: (sessionId, save, toolsOnly) =>
+              claudeOwner.drainReturnedReports(sessionId, save, toolsOnly),
             reportPauseChanged: (sessionId, paused) => {
               const orchestration = this.#orchestration;
               const lead = orchestration?.status(sessionId);
@@ -2648,6 +2652,7 @@ export class TypeScriptBackend {
     const claudeLimit = (sessionId: string) =>
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
+      terminalLeadOwnsEndpoint: (id) => this.#claudeBridge?.holdsLeadEndpoint(id) === true,
       resumeDueUsageLimit: (id) => {
         this.#webRead?.resumeDueUsageLimit(id);
         this.#claudeBridge?.leadChanged(id);

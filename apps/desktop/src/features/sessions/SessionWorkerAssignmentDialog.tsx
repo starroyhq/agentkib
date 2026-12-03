@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check } from "lucide-react";
 import {
   DelayedSpinner,
   LoadingSkeleton,
   extractProjectAgentFailure,
+  isWorkspaceResumeRefusal,
   projectAgentCopy,
   projectAgentReasonPhrase,
   projectAgentReasonRetry,
@@ -32,6 +33,7 @@ import type { ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { AgentIcon } from "@/features/agents/AgentIcon";
 import { displaySessionTitle } from "@/features/workspace/session-title";
+import { createWorkspaceResumeConfirmation } from "./confirm-workspace-resume";
 import { refreshConversationCatalog } from "./conversation-catalog";
 import { worktreeLabel } from "./session-labels";
 import { workerAssignmentCopy } from "./worker-assignment-copy";
@@ -264,6 +266,13 @@ function WorkerAssignmentDialog({
     candidateRows.flatMap(({ row, aliases }) => [row.id, ...aliases]).sort(),
   );
   const requestKey = JSON.stringify([session.id, candidateKey, revision]);
+  const requestScope = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    requestScope.current = requestKey;
+    return () => {
+      requestScope.current = undefined;
+    };
+  }, [requestKey]);
   const currentResponse = response?.key === requestKey ? response : undefined;
   const result = currentResponse?.value;
   const options = result ?? previous;
@@ -353,18 +362,37 @@ function WorkerAssignmentDialog({
     setRevision((version) => version + 1);
   }
 
-  async function change(params: Record<string, unknown>) {
+  async function change(
+    params: Record<string, unknown>,
+    resumeSessions: readonly { id: string; title: string }[] = [],
+  ) {
     const attemptedWorkers = Array.isArray(params.workers)
       ? params.workers.filter((id): id is string => typeof id === "string")
       : [];
     setActionFailure(null);
     setBusy(true);
-    // Qualification shown while revalidating is advisory. Mutations still go through runtime checks.
-    pending.current = undefined;
-    assignmentCache.get(bridge)?.delete(scope);
-    setPrevious(undefined);
+    const stillCurrent = () => requestScope.current === requestKey;
+    let sent = false;
     try {
-      await bridge.claude.request({ ...params, sessionId: session.id });
+      const command = { ...params, sessionId: session.id };
+      const workspaceResumeTickets = resumeSessions.length
+        ? await createWorkspaceResumeConfirmation(dialogs.confirm)(
+            { ...command, operation: "lead-assign-workers" },
+            resumeSessions,
+            locale,
+            stillCurrent,
+          )
+        : undefined;
+      if (!stillCurrent() || (resumeSessions.length && !workspaceResumeTickets)) return;
+      // Qualification shown while revalidating is advisory. Mutations still go through runtime checks.
+      pending.current = undefined;
+      assignmentCache.get(bridge)?.delete(scope);
+      setPrevious(undefined);
+      sent = true;
+      await bridge.claude.request({
+        ...command,
+        ...(workspaceResumeTickets && { workspaceResumeTickets }),
+      });
       onChanged?.();
       if (params.operation === "lead-assign-workers") onClose();
       else reload();
@@ -379,7 +407,7 @@ function WorkerAssignmentDialog({
           findOwnerLeadId(sessions, session, parsed.code, attemptedWorkers);
       }
       setActionFailure({ failure: parsed, attemptedWorkers, ownerLeadId });
-      reload();
+      if (sent) reload();
     } finally {
       setBusy(false);
     }
@@ -458,9 +486,17 @@ function WorkerAssignmentDialog({
     const candidate = hasAssignmentRole(canonical) ? canonical : (linked ?? canonical);
     return { row, candidate };
   });
+  const resumeCandidates = candidates.filter(({ candidate }) =>
+    isWorkspaceResumeRefusal(candidateReasonOf(candidate)),
+  );
   const eligible = new Set(
     candidates
-      .filter(({ candidate }) => candidate && !candidate.assigned && !candidateReasonOf(candidate))
+      .filter(
+        ({ candidate }) =>
+          candidate &&
+          !candidate.assigned &&
+          (!candidateReasonOf(candidate) || isWorkspaceResumeRefusal(candidateReasonOf(candidate))),
+      )
       .map(({ row }) => row.id),
   );
   const workers =
@@ -667,7 +703,7 @@ function WorkerAssignmentDialog({
                   const candidateReason = candidateReasonOf(candidate);
                   const rowBlocked =
                     !candidate?.assigned &&
-                    (!!candidateReason ||
+                    ((!!candidateReason && !isWorkspaceResumeRefusal(candidateReason)) ||
                       !leadAvailable ||
                       paused ||
                       (!checked && remaining === 0));
@@ -738,7 +774,17 @@ function WorkerAssignmentDialog({
           </Button>
           <Button
             disabled={!workers.length || busy}
-            onClick={() => void change({ operation: "lead-assign-workers", workers })}
+            onClick={() =>
+              void change(
+                { operation: "lead-assign-workers", workers },
+                resumeCandidates
+                  .filter(({ row }) => workers.includes(row.id))
+                  .map(({ row }) => ({
+                    id: row.id,
+                    title: displaySessionTitle(row.title, tr),
+                  })),
+              )
+            }
           >
             {copy.assign}
           </Button>

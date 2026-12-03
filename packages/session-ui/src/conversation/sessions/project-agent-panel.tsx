@@ -8,7 +8,11 @@ import {
   type WorkerRoleInput,
 } from "@agentkib/web-client";
 import { LoaderCircle } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  isWorkspaceResumeRefusal,
+  type WorkspaceResumeTickets,
+} from "../../agents/codex/workspace-resume";
 import { useDelayedBusy } from "../../delayed-busy";
 import {
   projectAgentCopy,
@@ -32,6 +36,10 @@ type ProjectAgentCommand = Parameters<WebClient["manageProjectAgent"]>[0];
 export type ProjectAgentPanelClient = {
   projectAgent(sessionId: string): Promise<unknown>;
   manageProjectAgent(command: ProjectAgentCommand): Promise<unknown>;
+  designateWithWorkspaceResume?(
+    command: ProjectAgentCommand,
+    tickets: WorkspaceResumeTickets,
+  ): Promise<unknown>;
 };
 
 function projectAgentOf(value: unknown): ProjectAgent | null | undefined {
@@ -290,6 +298,7 @@ export function ProjectAgentPanel({
 }) {
   const {
     kind,
+    desktop: desktopOperations,
     components: { Button, Input, NativeCheckbox },
   } = useSessionPlatform();
   const desktop = kind === "desktop";
@@ -335,35 +344,65 @@ export function ProjectAgentPanel({
     }
   }, []);
 
+  const confirmWorkspaceResume = desktopOperations?.confirmWorkspaceResume;
+  const full = device?.accessMode === "full";
+  const mayLead = full && !!device?.send && !!device.manage && !!device.advancedControl;
+  const leadUnavailableReason =
+    leadEligibility && !leadEligibility.availability.available
+      ? leadEligibility.availability.reason
+      : undefined;
+  const designateWithResume =
+    !!confirmWorkspaceResume &&
+    !!client.designateWithWorkspaceResume &&
+    isWorkspaceResumeRefusal(leadUnavailableReason);
+  const canConfirmDesignation = useRef(false);
+  useLayoutEffect(() => {
+    canConfirmDesignation.current =
+      !!selected && !providerDisabled && mayLead && designateWithResume;
+    return () => {
+      canConfirmDesignation.current = false;
+    };
+  }, [selected, providerDisabled, mayLead, designateWithResume]);
+
   const refreshStatus = useCallback(() => {
     if (!selected) return;
     void client.projectAgent(selected).then(applyStatus, () => undefined);
   }, [selected, client, applyStatus]);
 
   /** Resolves to whether the host did it; a refusal stays on screen with its reason. */
-  const run = useCallback(
-    (params: Omit<ProjectAgentCommand, "sessionId">): Promise<boolean> => {
-      if (!selected) return Promise.resolve(false);
-      setBusyOperation(params.operation);
-      setFailure(null);
-      return client
-        .manageProjectAgent({ ...params, sessionId: selected })
-        .then(
-          (value) => {
-            applyStatus(value);
-            return true;
-          },
-          (error: unknown) => {
-            const parsed = extractProjectAgentFailure(error, locale);
-            setFailure(parsed);
-            if (parsed.outcomeUnknown) refreshStatus();
-            return false;
-          },
-        )
-        .finally(() => setBusyOperation(undefined));
-    },
-    [selected, locale, client, applyStatus, refreshStatus],
-  );
+  async function run(params: Omit<ProjectAgentCommand, "sessionId">): Promise<boolean> {
+    if (!selected) return false;
+    setBusyOperation(params.operation);
+    setFailure(null);
+    const command = { ...params, sessionId: selected };
+    try {
+      if (
+        params.operation === "designate" &&
+        designateWithResume &&
+        confirmWorkspaceResume &&
+        client.designateWithWorkspaceResume
+      ) {
+        const tickets = await confirmWorkspaceResume(
+          { ...command, operation: "lead-designate" },
+          [{ id: selected }],
+          locale,
+          () => canConfirmDesignation.current,
+        );
+        if (!tickets || !canConfirmDesignation.current) return false;
+        applyStatus(await client.designateWithWorkspaceResume(command, tickets));
+      } else {
+        applyStatus(await client.manageProjectAgent(command));
+      }
+      return true;
+    } catch (error) {
+      const parsed = extractProjectAgentFailure(error, locale);
+      setFailure(parsed);
+      if (parsed.outcomeUnknown) refreshStatus();
+      return false;
+    } finally {
+      setBusyOperation(undefined);
+    }
+  }
 
   useEffect(() => {
     if (!selected) return;
@@ -386,15 +425,10 @@ export function ProjectAgentPanel({
   }, [selected, client, applyStatus]);
 
   // Desktop only mounts this panel for a user with local manage access.
-  const full = device?.accessMode === "full";
-  const mayLead = full && !!device?.send && !!device.manage && !!device.advancedControl;
   const leadAvailable = leadEligibility ? leadEligibility.availability.available : capable;
-  const leadUnavailableReason =
-    leadEligibility && !leadEligibility.availability.available
-      ? leadEligibility.availability.reason
-      : undefined;
-  const designateBlocked = !mayLead || !leadAvailable;
-  if (agent === undefined || !selected || (desktop && agent === null)) return null;
+  const designateBlocked = !mayLead || (!leadAvailable && !designateWithResume);
+  if (agent === undefined || !selected || (desktop && agent === null && !designateWithResume))
+    return null;
   const mayApprove = desktop || !!device?.approve;
   // Changing settings or resuming delegation takes the same permissions as setting it up.
   const mayTakeOver = desktop || (mayLead && (!agent?.scope.approvals?.length || mayApprove));
@@ -578,7 +612,7 @@ export function ProjectAgentPanel({
     return (
       <OperationGroup title={text.title}>
         <OperationRow className="flex-wrap">
-          {!providerDisabled && !designateBlocked && (
+          {!providerDisabled && !designateBlocked && !designateWithResume && (
             <OperationCopy className="basis-64">
               {text.hint}
               <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />

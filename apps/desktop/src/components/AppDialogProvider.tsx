@@ -35,7 +35,7 @@ import { Label } from "@/components/ui/label";
 type DialogTone = "default" | "destructive" | "warning";
 
 interface DialogOptions {
-  description: string;
+  description?: string;
   title?: string;
   tone?: DialogTone;
   confirmLabel?: string;
@@ -162,7 +162,9 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
                 {active.title ??
                   tr(active.kind === "notify" ? "dialog.noticeTitle" : "dialog.confirmTitle")}
               </AlertDialogTitle>
-              <AlertDialogDescription>{active.description}</AlertDialogDescription>
+              {active.description && (
+                <AlertDialogDescription>{active.description}</AlertDialogDescription>
+              )}
             </AlertDialogHeader>
             {active.body}
             <AlertDialogFooter>
@@ -229,8 +231,12 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
   );
 }
 
+export function useOptionalAppDialogs() {
+  return useContext(AppDialogContext);
+}
+
 export function useAppDialogs() {
-  const value = useContext(AppDialogContext);
+  const value = useOptionalAppDialogs();
   if (!value) throw new Error("useAppDialogs must be used within AppDialogProvider");
   return value;
 }

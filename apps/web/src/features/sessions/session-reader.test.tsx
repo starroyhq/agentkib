@@ -57,6 +57,24 @@ function moveTo(top: number) {
   return node;
 }
 
+it("shows the host's temporary-directory status only on the matching Codex session", () => {
+  state.live = {
+    sessionId: "first",
+    revision: 4,
+    status: "idle",
+    executionMode: "codex-managed",
+    sendEnabled: false,
+    approvals: [],
+    workspaceResumeRestriction: "temporary-directory",
+  };
+  const view = render(<SessionReader />);
+  expect(screen.getByText("临时目录受限")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "在工作区内续接" })).not.toBeInTheDocument();
+  state.live = { ...state.live, sessionId: "second" };
+  view.rerender(<SessionReader />);
+  expect(screen.queryByText("临时目录受限")).not.toBeInTheDocument();
+});
+
 it("shows legacy tool details inline and leaves empty rows static", () => {
   const first: ConversationEvent = {
     id: "mcp-tool",

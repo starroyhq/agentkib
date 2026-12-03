@@ -504,6 +504,8 @@ export interface UsageLimitNotice {
 export interface Live extends SessionStateLiveFields {
   /** A native command could not write to a temporary directory outside the confirmed workspace. */
   workspaceResumeRestriction?: "temporary-directory";
+  /** Why an otherwise idle session cannot accept a send. */
+  sendDisabledReason?: string;
   /** A narrower transport ceiling for this session. */
   messageTextLimitBytes?: number;
   sessionId: string;

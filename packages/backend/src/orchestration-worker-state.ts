@@ -7,7 +7,6 @@ export const isObject = (value: unknown): value is Record<string, unknown> =>
 
 export type WorkerLimit = Pick<UsageLimitView, "kind" | "resetsAt" | "continueAt" | "manual">;
 
-export type WorkerOutage = { since: number; reason: string; userOnly: boolean; reported: boolean };
 export type WorkerProgress = { turnId: string; signal: string; since: number; notice?: LaneReport };
 export type WorkerWatch = {
   terminal: boolean;

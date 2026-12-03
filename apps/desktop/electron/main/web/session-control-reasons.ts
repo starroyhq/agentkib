@@ -3,6 +3,8 @@ import {
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
   parseRemoteErrorCode,
+  SESSION_MESSAGE_LIMITS,
+  sessionMessageFits,
   type SessionPendingInteraction,
 } from "@agentkib/runtime-protocol";
 import {
@@ -23,6 +25,111 @@ export interface SessionActionSnapshot {
   executionLocation?: string | null;
   ownershipReason?: string | null;
   queueAppendScope?: string | null;
+}
+
+export interface SessionTurnSnapshot {
+  runtimeBootId?: string;
+  revision?: number;
+  status?: string;
+  executionMode?: string;
+  turnId?: string;
+  sendEnabled?: boolean;
+  sendAdmission?: string;
+  sendAdmissionVersion?: number;
+  sendClaimSequence?: number;
+  stopEnabled?: boolean;
+  questions?: {
+    requestId: unknown;
+    turnId: string;
+    supported: boolean;
+    questions: {
+      id: string;
+      multiSelect: boolean;
+      allowCustom: boolean;
+      options: { label: string }[];
+    }[];
+  }[];
+  approvals?: {
+    requestId: unknown;
+    turnId: string;
+    supported: boolean;
+    availableDecisions: string[];
+    decisionOptions?: { decision: unknown }[];
+    requiresExtendedApproval?: boolean;
+  }[];
+}
+
+export function readSessionTurnInput(
+  operation: string,
+  body: Record<string, unknown>,
+  params: Record<string, unknown>,
+  field: (value: unknown) => string,
+  grantExtendedApproval: () => void,
+  interactionDecisionId?: string,
+) {
+  const frozenText =
+    body.text === undefined && body.historyReferences !== undefined ? "" : body.text;
+  if (operation === "send") {
+    if (
+      typeof frozenText !== "string" ||
+      (!frozenText.trim() &&
+        body.historyReferences === undefined &&
+        !(Array.isArray(body.attachmentIds) && body.attachmentIds.length)) ||
+      !sessionMessageFits(frozenText, SESSION_MESSAGE_LIMITS.bytes)
+    )
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidText);
+    params.text = frozenText;
+  } else if (operation === "stop") {
+    params.turnId = field(body.turnId);
+  } else if (operation === "answer") {
+    params.turnId = field(body.turnId);
+    params.questionId =
+      typeof body.questionId === "number" &&
+      Number.isSafeInteger(body.questionId) &&
+      body.questionId >= 0
+        ? body.questionId
+        : field(body.questionId);
+    if (!body.answers || typeof body.answers !== "object" || Array.isArray(body.answers))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidAnswers);
+    const entries = Object.entries(body.answers);
+    if (
+      !entries.length ||
+      entries.length > 32 ||
+      entries.some(
+        ([key, values]) =>
+          !key ||
+          key.length > 4096 ||
+          !Array.isArray(values) ||
+          !values.length ||
+          values.length > 64 ||
+          values.some(
+            (value) =>
+              typeof value !== "string" ||
+              !value.trim() ||
+              value.length > 4096 ||
+              Buffer.byteLength(value, "utf8") > 8192,
+          ) ||
+          new Set(values).size !== values.length,
+      )
+    )
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidAnswers);
+    params.answers = body.answers;
+    if (body.answerNotes !== undefined) params.answerNotes = body.answerNotes;
+  } else {
+    params.turnId = field(body.turnId);
+    params.approvalId =
+      typeof body.approvalId === "number" && Number.isSafeInteger(body.approvalId)
+        ? body.approvalId
+        : field(body.approvalId);
+    if (body.nativeDecision !== undefined) {
+      grantExtendedApproval();
+      if (JSON.stringify(body.nativeDecision).length > 16384)
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidDecision);
+      params.nativeDecision = body.nativeDecision;
+      params.decision = typeof body.decision === "string" ? body.decision : "native";
+    } else if (!interactionDecisionId) params.decision = field(body.decision);
+  }
+  return frozenText;
 }
 
 export function validateSessionActionSnapshot(

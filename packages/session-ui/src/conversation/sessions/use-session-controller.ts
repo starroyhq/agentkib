@@ -20,6 +20,7 @@ import {
   sessionControlRefusalReason,
   type ControlKind,
   type ControlNotice,
+  type SessionMutation,
   type NotDispatchedReason,
 } from "../../session-control";
 import { warmSessionAuthority } from "../../warm-session-stream";
@@ -60,6 +61,7 @@ import { historyMessageText, historyReferenceDraft } from "../history/history-re
 import {
   abandonPending,
   forgetPending,
+  hasUnconfirmedSettings,
   isSessionInputControl,
   newestPendingInputIds,
   pendingScope,
@@ -150,7 +152,10 @@ import {
   type UserQuestionRequest,
 } from "@agentkib/web-client";
 import { sessionContinuationRegistration } from "../../agents/session-continuation";
-import { sessionControlAvailability } from "../../agents/session-turn-controls";
+import {
+  hostAdmitsManagedSend,
+  sessionControlAvailability,
+} from "../../agents/session-turn-controls";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 import {
   useInteractionOutcomes,
@@ -304,7 +309,7 @@ export function useSessionController<Words extends ControllerWords>(
     [live, publishLive] = useState<Live>(),
     [controlReady, publishControlReady] = useState(false),
     [indexEnabled, setIndexEnabled] = useState(true),
-    [busy, setBusy] = useState(false),
+    [busyMutation, setBusy] = useState<SessionMutation>(false),
     [savingSettingsFor, setSavingSettingsFor] = useState<string>(),
     [error, setError] = useState(false),
     [pairingError, setPairingError] = useState<string>(),
@@ -543,7 +548,7 @@ export function useSessionController<Words extends ControllerWords>(
   const selection = useRef(""),
     accessRef = useRef<Access | undefined>(undefined),
     scroll = useRef<HTMLElement>(null),
-    mutating = useRef(false);
+    mutating = useRef<SessionMutation>(false);
   const earlierAnchor = useRef<{ scope: EarlierHistoryFlight; restore: () => void }>(undefined);
   useLayoutEffect(() => {
     const anchor = earlierAnchor.current;
@@ -632,12 +637,6 @@ export function useSessionController<Words extends ControllerWords>(
   const resetRefusedSends = refusedSends.reset;
   const interactionOutcome = (kind: InteractionOperation, item: InteractionIdentity) =>
     readInteractionOutcome(durablePending.current, selected, kind, item);
-  // U118: Unknown outcomes never lock inputs or controls; pending receipts stay tracked
-  // U118: Unknown outcomes stay tracked for reconciliation and never auto-replay.
-  const blocksOutcome = useCallback(
-    (_id: string, _action: PendingControl["kind"]): boolean => false,
-    [],
-  );
   const selectedSettingsFeedback =
     settingsFeedback?.scope === durableScope.current &&
     settingsFeedback?.sessionId === selected &&
@@ -660,6 +659,10 @@ export function useSessionController<Words extends ControllerWords>(
       active.bootId === accessRef.current?.bootId
     );
   }, []);
+  const blocksOutcome = (id: string, action: PendingControl["kind"]) =>
+    action === "send" &&
+    hostAdmitsManagedSend(accessRef.current, liveValue.current) &&
+    hasUnconfirmedSettings(durablePending.current, id, awaitsReceiptResponse);
   const isSettingsWriteActive = useCallback(
     (id: string) => {
       const active = settingsInFlight.current;
@@ -2137,7 +2140,7 @@ export function useSessionController<Words extends ControllerWords>(
   }
   const earlier = createEarlierSessionHistory({
     selected,
-    busy,
+    busy: !!busyMutation,
     generation,
     selection,
     nativeCoverage,
@@ -2798,7 +2801,8 @@ export function useSessionController<Words extends ControllerWords>(
     : selectedSettingsNotice?.status === "writing";
   const modelWriting = selectedSettingsFeedback?.modelDraftWrite === true;
   const { canSend, canStop } = sessionControlAvailability({
-    ready: controlReady && online && !busy,
+    ready: controlReady && online && (!busyMutation || busyMutation === "send"),
+    sendReady: (controlReady || hostAdmitsManagedSend(access, live)) && online && !busyMutation,
     access,
     live,
     capabilities,
@@ -2916,7 +2920,7 @@ export function useSessionController<Words extends ControllerWords>(
     streamReconnecting,
     controlReady,
     indexEnabled,
-    busy,
+    busy: !!busyMutation,
     pairingError,
     error: error || catalogObservationFailed,
     incompatible,

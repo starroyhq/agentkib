@@ -30,6 +30,7 @@ import {
   type RemoteErrorCode,
   type RuntimeHandshakeResult,
   type SessionApprovalAuditContext,
+  type ClaudeSendPhase,
   type SessionScopeClaim,
   type ResolvedHistoryReference,
   type SessionPendingInteraction,
@@ -78,12 +79,16 @@ import {
   assertLegacySendPreflight,
   carryClaudeSendAdmission,
   claudeSendAccess,
+  CLAUDE_SEND_ADMISSION_PHASES,
+  dispatchSemanticClaudeSend,
+  reserveWebTurn,
   stopDuringClaudeSend,
   trackWaitingClaudeSend,
   usesClaudeSendAdmission,
   requestSessionWithTerminalDisplay,
   settingsWriteStateRequest,
   terminalHandoverRefusal,
+  WEB_ADMISSION_RELEASED,
 } from "./claude-dispatch";
 import {
   expiredInteractionRefusal,
@@ -92,10 +97,12 @@ import {
   nativeApprovalOffered,
   pendingInteractionRefusal,
   projectQueueActionAck,
+  readSessionTurnInput,
   refusedReceiptReason,
   queueActionRefusal,
   stopRefusal,
   validateSessionActionSnapshot,
+  type SessionTurnSnapshot,
   type SessionActionSnapshot,
 } from "./session-control-reasons";
 import {
@@ -589,6 +596,7 @@ export type HostSessionRequest = {
     target?: SessionTarget;
     request: Record<string, unknown>;
     terminalDisplay?: true;
+    claudeSendPhase?: ClaudeSendPhase;
     restrictCodexNativePolicy?: true;
     approvalAudit?: SessionApprovalAuditContext;
     scope?: SessionScopeClaim;
@@ -793,6 +801,7 @@ export class WebAccessService {
     target?: SessionTarget,
     restrictCodexNativePolicy = false,
     approvalAudit?: SessionApprovalAuditContext,
+    claudeSendPhase?: HostSessionRequest["host"]["claudeSendPhase"],
   ): Promise<unknown> => {
     const { terminalDisplay, catalogDisplay, catalogProof, ...request } = params as Record<
       string,
@@ -807,6 +816,7 @@ export class WebAccessService {
           ...(target ? { target } : {}),
           ...(restrictCodexNativePolicy ? { restrictCodexNativePolicy: true } : {}),
           ...(approvalAudit ? { approvalAudit } : {}),
+          ...(claudeSendPhase ? { claudeSendPhase } : {}),
         },
       });
     const dispatch =
@@ -825,6 +835,7 @@ export class WebAccessService {
   private set admission(value: boolean) {
     if (this.options.sharedControl) this.options.sharedControl.admission = value;
     else this.controlAdmission = value;
+    if (!value) this.controlEvents.emit(WEB_ADMISSION_RELEASED);
   }
   private get addresses() {
     return (this.options.addresses ?? lanAddresses)();
@@ -941,41 +952,50 @@ export class WebAccessService {
           : REMOTE_ERROR_CODES.outcomeUnknown,
       };
     }
-    if (reserve) {
-      this.admission = true;
-      if (sessionId) this.active.add(sessionId);
-    }
-    let releaseSend: (() => void) | undefined;
+    const slot = reserve ? this.reserveTurnAdmission(sessionId) : undefined;
+    const boot = this.bootId;
     let dispatched = false;
     let released = false;
     let approvalAudit: SessionApprovalAuditContext | undefined =
       this.options.sessionRequest && (operation === "approve" || operation === "answer")
         ? { source: { kind: "desktop", deviceId: CLAUDE_LOCAL_OWNER } }
         : undefined;
-    const invoke = (target: SessionTarget | undefined, params: unknown) => {
+    const invoke = (target: SessionTarget | undefined, params: unknown, semanticSend?: true) => {
       const value = params as Record<string, unknown>;
       const dispatching = mutation && value.operation === operation;
-      if (dispatching) {
-        dispatched = true;
-        releaseSend = trackWaitingClaudeSend(this.active, value);
-        if (requestId) rememberRequest(this.requests, requestId);
-        if (sessionId && requestId && operation !== "reconcile") {
-          this.trackOutcome("desktop-local", codexPermission(operation), {
-            sessionId,
-            requestId,
-            operation,
-            deviceId: CLAUDE_LOCAL_OWNER,
-          });
-        }
-      } else if (!mutation && this.admission)
-        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
-      return this.requestSession(params, target, false, dispatching ? approvalAudit : undefined);
+      const dispatch = (phase?: Exclude<ClaudeSendPhase, "wait">) => {
+        if (dispatching) {
+          dispatched = true;
+          if (requestId) rememberRequest(this.requests, requestId);
+          if (sessionId && requestId && operation !== "reconcile") {
+            this.trackOutcome("desktop-local", codexPermission(operation), {
+              sessionId,
+              requestId,
+              operation,
+              deviceId: CLAUDE_LOCAL_OWNER,
+            });
+          }
+        } else if (!mutation && this.admission)
+          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+        return this.requestSession(
+          params,
+          target,
+          false,
+          dispatching ? approvalAudit : undefined,
+          phase,
+        );
+      };
+      return semanticSend
+        ? this.sendThroughAdmission(value, slot!, dispatch, () =>
+            boot !== this.bootId ? REMOTE_ERROR_CODES.staleBoot : undefined,
+          )
+        : dispatch();
     };
     try {
       const result = await localClaudeRequest(
         {
           requireManagedStop: operation === "stop" && !reserve,
-          managed: (params) => invoke("claude-code", params),
+          managed: (params, semanticSend) => invoke("claude-code", params, semanticSend),
           runtime: (params) => invoke(undefined, params),
           approvalEvidence: async (snapshot, params) => {
             if (approvalAudit)
@@ -1038,11 +1058,7 @@ export class WebAccessService {
       }
       return result;
     } finally {
-      releaseSend?.();
-      if (reserve) {
-        if (sessionId) this.active.delete(sessionId);
-        this.admission = false;
-      }
+      slot?.release();
       if (mutation) {
         this.notifyControlChanged(sessionId ?? "");
         if (released && sessionId) this.scheduler?.sessionReleased(sessionId);
@@ -1736,6 +1752,40 @@ export class WebAccessService {
       if (shared) this.admission = false;
       this.notifyControlChanged(sessionId);
     };
+  }
+
+  private reserveTurnAdmission(sessionId?: string) {
+    return reserveWebTurn(this.active, sessionId, {
+      held: () => this.admission,
+      set: (held) => {
+        this.admission = held;
+      },
+      events: this.controlEvents,
+    });
+  }
+
+  private async sendThroughAdmission(
+    params: Record<string, unknown>,
+    slot: ReturnType<WebAccessService["reserveTurnAdmission"]>,
+    dispatch: (phase?: Exclude<ClaudeSendPhase, "wait">) => Promise<unknown>,
+    validate: () => string | void | Promise<string | void>,
+  ) {
+    const finishWaiting = trackWaitingClaudeSend(this.active, this.field(params.sessionId));
+    // Legacy v1 runtimes wait inside a single request.
+    const split =
+      this.options.sessionRequest &&
+      this.options.scopeRuntime?.()?.capabilities.includes(CLAUDE_SEND_ADMISSION_PHASES);
+    return dispatchSemanticClaudeSend(params, slot, {
+      dispatch,
+      validate,
+      wait: split
+        ? () =>
+            this.runtime(
+              params,
+              this.requestSession(params, "claude-code", false, undefined, "wait"),
+            )
+        : undefined,
+    }).finally(finishWaiting);
   }
 
   private trackOutcome(
@@ -7610,77 +7660,22 @@ export class WebAccessService {
         expectedRevision: body.expectedRevision,
         experimentalEnabled: true,
       };
-      let frozenText =
-        body.text === undefined && body.historyReferences !== undefined ? "" : body.text;
-      let historyScopeKey: string | undefined;
-      if (operation === "send") {
-        if (
-          typeof frozenText !== "string" ||
-          (!frozenText.trim() &&
-            body.historyReferences === undefined &&
-            !(Array.isArray(body.attachmentIds) && body.attachmentIds.length)) ||
-          !sessionMessageFits(frozenText, SESSION_MESSAGE_LIMITS.bytes)
-        )
-          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidText);
-        params.text = frozenText;
-      } else if (operation === "stop") {
-        params.turnId = this.field(body.turnId);
-      } else if (operation === "answer") {
-        params.turnId = this.field(body.turnId);
-        params.questionId =
-          typeof body.questionId === "number" &&
-          Number.isSafeInteger(body.questionId) &&
-          body.questionId >= 0
-            ? body.questionId
-            : this.field(body.questionId);
-        if (!body.answers || typeof body.answers !== "object" || Array.isArray(body.answers))
-          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidAnswers);
-        const entries = Object.entries(body.answers);
-        if (
-          !entries.length ||
-          entries.length > 32 ||
-          entries.some(
-            ([key, values]) =>
-              !key ||
-              key.length > 4096 ||
-              !Array.isArray(values) ||
-              !values.length ||
-              values.length > 64 ||
-              values.some(
-                (value) =>
-                  typeof value !== "string" ||
-                  !value.trim() ||
-                  value.length > 4096 ||
-                  Buffer.byteLength(value, "utf8") > 8192,
-              ) ||
-              new Set(values).size !== values.length,
-          )
-        )
-          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidAnswers);
-        params.answers = body.answers;
-        if (body.answerNotes !== undefined) params.answerNotes = body.answerNotes;
-      } else {
-        params.turnId = this.field(body.turnId);
-        params.approvalId =
-          typeof body.approvalId === "number" && Number.isSafeInteger(body.approvalId)
-            ? body.approvalId
-            : this.field(body.approvalId);
-        if (body.nativeDecision !== undefined) {
+      let frozenText = readSessionTurnInput(
+        operation,
+        body,
+        params,
+        (value) => this.field(value),
+        () => {
           this.grant(hash, REMOTE_CAPABILITIES.device.extendedApproval);
-          if (JSON.stringify(body.nativeDecision).length > 16384)
-            throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidDecision);
-          params.nativeDecision = body.nativeDecision;
-          params.decision = typeof body.decision === "string" ? body.decision : "native";
-        } else if (!interactionDecisionId) params.decision = this.field(body.decision);
-      }
+        },
+        interactionDecisionId,
+      );
+      let historyScopeKey: string | undefined;
       if (this.admission && !parallelStop)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
       this.rate(`control:${hash}`, 30);
       if (!interactionDecisionId) rememberRequest(this.requests, requestId);
-      if (!parallelStop) {
-        this.active.add(sessionId);
-        this.admission = true;
-      }
+      const slot = parallelStop ? undefined : this.reserveTurnAdmission(sessionId);
       const boot = this.bootId;
       let dispatched = false;
       let newlyPinnedDevice: string | undefined;
@@ -7693,37 +7688,7 @@ export class WebAccessService {
           },
           undefined,
           true,
-        )) as {
-          runtimeBootId?: string;
-          revision?: number;
-          status?: string;
-          executionMode?: string;
-          turnId?: string;
-          sendEnabled?: boolean;
-          sendAdmission?: string;
-          sendAdmissionVersion?: number;
-          sendClaimSequence?: number;
-          stopEnabled?: boolean;
-          questions?: {
-            requestId: unknown;
-            turnId: string;
-            supported: boolean;
-            questions: {
-              id: string;
-              multiSelect: boolean;
-              allowCustom: boolean;
-              options: { label: string }[];
-            }[];
-          }[];
-          approvals?: {
-            requestId: unknown;
-            turnId: string;
-            supported: boolean;
-            availableDecisions: string[];
-            decisionOptions?: { decision: unknown }[];
-            requiresExtendedApproval?: boolean;
-          }[];
-        };
+        )) as SessionTurnSnapshot;
         this.grant(hash, permission);
         if (boot !== this.bootId)
           throw new HttpError(
@@ -8079,31 +8044,49 @@ export class WebAccessService {
           this.grant(hash, REMOTE_CAPABILITIES.device.extendedApproval);
         params.runtimeBootId = snapshot.runtimeBootId;
         carryClaudeSendAdmission(params, snapshot);
-        rememberRequest(this.requests, requestId);
-        dispatched = true;
-        control.dispatched = true;
-        this.requestTraces.get(res)?.markDispatched();
-        this.trackOutcome(hash, permission, {
-          sessionId,
-          requestId,
-          operation,
-          deviceId: String(params.deviceId),
-          workspaceId: this.optionalString(snapshotField(snapshot, "workspaceId")),
-        });
-        const freeReservation = parallelStop
-          ? () => this.notifyControlChanged(sessionId)
-          : this.releaseDispatch(sessionId, true);
-        const release = trackWaitingClaudeSend(this.active, params, freeReservation);
+        const dispatch = async (phase?: Exclude<ClaudeSendPhase, "wait">) => {
+          rememberRequest(this.requests, requestId);
+          dispatched = control.dispatched = true;
+          this.requestTraces.get(res)?.markDispatched();
+          this.trackOutcome(hash, permission, {
+            sessionId,
+            requestId,
+            operation,
+            deviceId: device.id,
+            workspaceId: this.optionalString(snapshotField(snapshot, "workspaceId")),
+          });
+          const claude = ["claude-managed", "claude-follower"].includes(
+            String(snapshot.executionMode),
+          );
+          const invoke = (value: unknown) =>
+            this.requestSession(
+              value,
+              phase ? "claude-code" : undefined,
+              !claude && restrictCodexNativePolicy,
+              approvalAudit,
+              phase,
+            );
+          return claude && this.options.receiptRequest
+            ? dispatchClaude(invoke, this.options.receiptRequest, params)
+            : invoke(params);
+        };
+        const stamp = this.grantStamp(hash);
+        const release = () => {
+          slot?.release();
+          this.notifyControlChanged(sessionId);
+        };
         const pending = (
-          ["claude-managed", "claude-follower"].includes(
-            String((snapshot as { executionMode?: string }).executionMode),
-          ) && this.options.receiptRequest
-            ? dispatchClaude(
-                (value) => this.requestSession(value, undefined, false, approvalAudit),
-                this.options.receiptRequest,
-                params,
-              )
-            : this.requestSession(params, undefined, restrictCodexNativePolicy, approvalAudit)
+          semanticSend && slot
+            ? this.sendThroughAdmission(params, slot, dispatch, async () => {
+                const current = this.grant(hash, permission);
+                if (!(await this.controlsEnabledForSnapshot(sessionId, snapshot, current, true)))
+                  throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.providerControlNotAllowed);
+                if (historyScopeKey) await this.assertHistoryScope(hash, historyScopeKey, true);
+                this.grant(hash, permission);
+                if (stamp !== this.grantStamp(hash))
+                  throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+              })
+            : dispatch()
         ).finally(release);
         const result = await this.runtime(params, pending).finally(release);
         // Runtime admission is not owner dispatch: the bridge rechecks state
@@ -8181,8 +8164,7 @@ export class WebAccessService {
         if (!dispatched && !parallelStop) {
           if (newlyPinnedDevice)
             await this.attachmentStore.settle(newlyPinnedDevice, sessionId, requestId);
-          this.active.delete(sessionId);
-          this.admission = false;
+          slot?.release();
         }
       }
     }

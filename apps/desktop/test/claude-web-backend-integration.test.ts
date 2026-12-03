@@ -1446,6 +1446,54 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       );
     });
 
+    it("keeps the semantic wait read-only and dispatches its authorized input once", async () => {
+      const sessionId = await create();
+      const state = await live(sessionId);
+      expect(state.sendAdmissionVersion).toBe(1);
+      const requestId = randomUUID();
+      const request = {
+        operation: "send",
+        sessionId,
+        requestId,
+        deviceId,
+        runtimeBootId: state.runtimeBootId,
+        expectedRevision: state.revision,
+        sendClaimSequence: state.sendClaimSequence,
+        experimentalEnabled: true,
+        text: "Separate wait and dispatch",
+      };
+      const runPhase = (claudeSendPhase: "wait" | { grant: string }) =>
+        rpc(RUNTIME_METHODS.sessionRequest, {
+          host: { target: "claude-code", claudeSendPhase, request },
+        });
+      const ready = await runPhase("wait");
+      expect(ready).toEqual({ ready: true, grant: expect.any(String) });
+      expect(await rpc("control.receipt", { deviceId, requestId })).toMatchObject({ found: false });
+      expect(nativeUserInputs()).toEqual([]);
+      expect(await runPhase({ grant: ready.grant })).toMatchObject({ accepted: true, requestId });
+      await idle(sessionId);
+      expect(await runPhase("wait")).toMatchObject({ accepted: true, requestId });
+      expect(nativeUserInputs()).toHaveLength(1);
+
+      const current = await live(sessionId);
+      request.requestId = randomUUID();
+      request.expectedRevision = current.revision;
+      request.sendClaimSequence = current.sendClaimSequence;
+      const beforeRevocation = await runPhase("wait");
+      expect(beforeRevocation.ready).toBe(true);
+      await rpc(RUNTIME_METHODS.claudeManaged, {
+        operation: "schedule-invalidate",
+        deviceId,
+        authorizationSource: "device-revoked",
+      });
+      expect(await runPhase({ grant: beforeRevocation.grant })).toMatchObject({
+        requestId: request.requestId,
+        controlOutcome: "not-dispatched",
+        error: "authorization-changed",
+      });
+      expect(nativeUserInputs()).toHaveLength(1);
+    });
+
     it.each(["rename", "directory-sync"] as const)(
       "reports only visible managed attribution changes when release fails at %s",
       async (stage) => {

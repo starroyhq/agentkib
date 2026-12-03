@@ -5,10 +5,12 @@ import { claudeNativeControlFingerprint } from "./claude-send-admission";
 import type { ClaudeSendHistory } from "./claude-send-history";
 import { recordClaudeControlPreflightRefusal } from "./claude-receipt-scope";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
+import { isClaudeWorkerControl } from "./claude-host-control-input";
 
 type Claim = { sequence: number; requestId: string; deviceId: string; personal: boolean };
 type ClaimTimeline = { sequence: number; claims: Claim[] };
 type SendWait = {
+  checkReceipt?: boolean;
   pending?: Promise<void>;
   reconciling?: boolean;
   observe?: () => Record<string, unknown> | undefined;
@@ -53,8 +55,13 @@ export class ClaudeSendClaims {
   ) {
     if (input.runtimeBootId !== bootId) return;
     const changed = this.changed(sessionId, input);
-    const observed = wait.observe?.();
+    const observe =
+      input.sendAdmission === undefined && !input.schedulePermitId && !isClaudeWorkerControl(input)
+        ? wait.observe
+        : undefined;
+    const observed = observe?.();
     if (
+      !wait.checkReceipt &&
       !changed &&
       !wait.reconciling &&
       !(observed && history.settling(sessionId, observed, String(input.deviceId)))
@@ -75,7 +82,7 @@ export class ClaudeSendClaims {
         !(await history.waitForReconciliation(input, wait.pending))
       )
         throw new ClaudeUndispatchedError("send-admission-unsettled");
-      if (wait.observe) await history.waitForTurn(sessionId, input, wait.observe);
+      if (observe) await history.waitForTurn(sessionId, input, observe);
     } catch (error) {
       if (!(error instanceof ClaudeUndispatchedError)) throw error;
       const refusal = recordClaudeControlPreflightRefusal(

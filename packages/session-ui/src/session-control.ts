@@ -38,6 +38,7 @@ import type {
 import { DEVIN_TURN_REASONS } from "./devin-terminal";
 import { refreshRefusedSend, retryBusyRead, type SessionRefresh } from "./session-read-retry";
 import {
+  hostAdmitsManagedSend,
   sameModelSendState,
   sessionControlAvailability,
   sessionStopCapabilityAllows,
@@ -477,6 +478,9 @@ export function useRefusedSends(
   return { keep, reset, previews };
 }
 
+/** Other writes are exclusive. A send and one stop may overlap. */
+export type SessionMutation = boolean | "send" | "send-and-stop";
+
 interface SessionControlContext<Pending extends SessionControlPending> {
   client: WebClient;
   committedModel: RefObject<CommittedSettings | undefined>;
@@ -508,7 +512,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   streamReady: RefObject<boolean>;
   catalogSessions: RefObject<ConversationSessionSummary[]>;
   excludedIds: RefObject<ReadonlySet<string>>;
-  mutating: RefObject<boolean>;
+  mutating: RefObject<SessionMutation>;
   activeReceipts: RefObject<Map<string, ActiveControlReceipt>>;
   durableScope: RefObject<string | undefined>;
   durablePending: RefObject<Pending[]>;
@@ -533,7 +537,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   ) => void;
   detachOutcomeDraft: (sessionId: string, requestId: string) => void;
   settleResources: (submitted: readonly symbol[] | undefined) => void;
-  setBusy: (busy: boolean) => void;
+  setBusy: (busy: SessionMutation) => void;
   setNotice: (notice?: ControlNotice, reason?: NotDispatchedReason, source?: ControlKind) => void;
   setControlReady: (ready: boolean) => void;
   setPendingSend: (pending?: PendingSend & { sessionId: string }) => void;
@@ -667,12 +671,26 @@ export function createSessionControl<Pending extends SessionControlPending>({
     },
   ) {
     const settingsRefused = kind === "send" && extra?.draft?.settingsRefused === true;
+    const hostAdmission = kind === "send" && hostAdmitsManagedSend(access, live);
+    const currentAccess = accessRef.current;
+    const stopWhileSending = kind === "stop" && mutating.current === "send";
     if (
-      (!settingsRefused && mutating.current) ||
+      (!settingsRefused && mutating.current && !stopWhileSending) ||
       !access ||
       !live ||
       !online ||
-      !controlReady ||
+      (!hostAdmission && !controlReady) ||
+      (hostAdmission &&
+        (live.sessionId !== selected ||
+          currentAccess?.status !== "approved" ||
+          currentAccess.protocolVersion !== 2 ||
+          !currentAccess.experimentalEnabled ||
+          !currentAccess.device?.send ||
+          currentAccess.bootId !== access.bootId ||
+          currentAccess.device.id !== access.device?.id ||
+          currentAccess.historySearchScope !== access.historySearchScope ||
+          currentAccess.accountLogin?.accountId !== access.accountLogin?.accountId ||
+          currentAccess.accountLogin?.bound !== access.accountLogin?.bound)) ||
       excludedIds.current.has(selected) ||
       selection.current !== selected ||
       blocksOutcome(selected, kind)
@@ -692,7 +710,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
     );
     if (
       kind === "send" &&
-      (live.activity === "compacting" ||
+      ((!hostAdmission && live.activity === "compacting") ||
         (command !== undefined
           ? !command.startsWith("/") ||
             !isValidMessage(command, false, messageLimit) ||
@@ -709,14 +727,15 @@ export function createSessionControl<Pending extends SessionControlPending>({
               )))
     )
       return;
+    const device = (hostAdmission ? currentAccess : access)?.device;
     if (
       extra?.attachmentIds?.length &&
-      (!access.device?.attachments || !capabilities?.features.attachments?.available)
+      (!device?.attachments || !capabilities?.features.attachments?.available)
     )
       return;
     if (
       extra?.resourceIds?.length &&
-      (access.device?.accessMode !== "full" ||
+      (device?.accessMode !== "full" ||
         !(capabilities?.features as Record<string, { available?: boolean } | undefined> | undefined)
           ?.context?.available)
     )
@@ -769,8 +788,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
         : undefined;
     if (card && interactionOutcome(card.kind, card.item)) return;
     if (!settingsRefused) {
-      mutating.current = true;
-      setBusy(true);
+      mutating.current = kind === "send" ? "send" : stopWhileSending ? "send-and-stop" : true;
+      setBusy(mutating.current);
       setNotice(undefined);
       readinessEpoch.current++;
     }
@@ -863,7 +882,10 @@ export function createSessionControl<Pending extends SessionControlPending>({
     if (preview) setPendingSend({ sessionId: id, ...(sendingPreview ?? preview) });
     let enteredTransport = false;
     try {
-      if (extra?.attachmentIds?.length || extra?.resourceIds?.length || extra?.requiresGoal) {
+      if (
+        !hostAdmission &&
+        (extra?.attachmentIds?.length || extra?.resourceIds?.length || extra?.requiresGoal)
+      ) {
         const checked = await verifyCapabilities();
         if (
           g !== generation.current ||
@@ -889,7 +911,12 @@ export function createSessionControl<Pending extends SessionControlPending>({
       }
       let expectedRevision = live.revision;
       let sentState = live;
-      if (kind === "send" && (live.executionMode === "claude-managed" || extra?.draft)) {
+      // Compatibility: Preserve the client preflight when the host does not admit the send.
+      if (
+        !hostAdmission &&
+        kind === "send" &&
+        (live.executionMode === "claude-managed" || extra?.draft)
+      ) {
         const admissionRefused = () =>
           new ApiError(409, "session-state-unavailable", "not-dispatched");
         // A transcript may show the completed reply before its host control frame arrives.
@@ -1056,18 +1083,21 @@ export function createSessionControl<Pending extends SessionControlPending>({
           kind !== "send" ||
           !scope ||
           sentState.executionMode !== "claude-managed" ||
-          !sentState.runtimeBootId ||
+          (!hostAdmission && !sentState.runtimeBootId) ||
           !stillCurrent() ||
           !(error instanceof ApiError) ||
           error.status !== 409 ||
           error.code !== REMOTE_ERROR_CODES.staleState ||
-          (error.reason !== undefined &&
-            error.reason !== REMOTE_ERROR_CODES.staleState &&
-            error.reason !== REMOTE_ERROR_CODES.staleClaudeRevision) ||
+          (hostAdmission
+            ? error.reason !== REMOTE_ERROR_CODES.sendAdmissionUnsettled
+            : error.reason !== undefined &&
+              error.reason !== REMOTE_ERROR_CODES.staleState &&
+              error.reason !== REMOTE_ERROR_CODES.staleClaudeRevision) ||
           error.controlOutcome !== REMOTE_CONTROL_OUTCOMES.notDispatched
         )
           throw error;
-        // Keep the previous receipt fenced while the host proves the same send is still safe.
+        // A refresh checks access. V1 sends the same observed revision so the host can
+        // still detect changes that the user did not see during the retry.
         const checked = await readBeforeSend(async (signal) => {
           const [currentAccess, next] = await Promise.all([
             client.access(signal),
@@ -1075,11 +1105,22 @@ export function createSessionControl<Pending extends SessionControlPending>({
           ]);
           return { currentAccess, next };
         }).catch(() => undefined);
-        const streamed = liveValue.current;
         if (
           !checked ||
           !sameAccess(checked.currentAccess) ||
           !stillCurrent() ||
+          blocksOutcome(id, kind)
+        )
+          throw error;
+        const streamed = liveValue.current;
+        if (hostAdmission) {
+          const { next, currentAccess } = checked;
+          const readyToRetry =
+            next.status === "idle" ||
+            (next.status !== "running" && next.reconciliation?.phase === "reconciling");
+          if (!hostAdmitsManagedSend(currentAccess, next) || next.sessionId !== id || !readyToRetry)
+            throw error;
+        } else if (
           !sameState(checked.next) ||
           (streamed &&
             (streamed.runtimeBootId !== sentState.runtimeBootId ||
@@ -1101,7 +1142,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
         }
         activeReceipts.current.delete(previous);
         requestId = crypto.randomUUID();
-        expectedRevision = checked.next.revision;
+        if (!hostAdmission) expectedRevision = checked.next.revision;
         const nextPreview = previewForRequest(true);
         if (nextPreview) {
           if (canRetainPreview) sendPreviews.replaceRequest(scope, id, previous, nextPreview);
@@ -1203,9 +1244,10 @@ export function createSessionControl<Pending extends SessionControlPending>({
       }
     } finally {
       activeReceipts.current.delete(requestId);
-      if (g === generation.current) setPendingSend(undefined);
-      mutating.current = false;
-      setBusy(false);
+      if (kind === "send" && g === generation.current) setPendingSend(undefined);
+      mutating.current =
+        mutating.current === "send-and-stop" ? (kind === "send" ? true : "send") : false;
+      setBusy(mutating.current);
     }
   };
 }

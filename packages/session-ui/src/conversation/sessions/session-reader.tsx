@@ -40,6 +40,7 @@ import { SessionStatusSlot } from "../../session-status-slot";
 import { useSessionDetailReadState } from "../../session-detail-read-state";
 import { SessionInteractionDock } from "../../session-interaction-dock";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
+import { hostAdmitsManagedSend } from "../../agents/session-turn-controls";
 import { claudeComposerWriteLock } from "../../agents/claude-code/session-reconcile";
 import { ComposerPrimaryStatus } from "../../session-composer-input";
 import { useSessionPlatform } from "../../session-platform";
@@ -330,7 +331,8 @@ export function SessionReader({
         }
       : slotNotDispatched && session.noticeSource === "send"
         ? async () => {
-            if (!session.controlReady) await refreshRefusedSend(session.refresh);
+            if (!session.controlReady && !hostAdmitsManagedSend(access, selectedLive))
+              await refreshRefusedSend(session.refresh);
             else if (composerSurface === "managed") await retrySendRef.current?.();
             else if (composerSurface === "basic") await control("send");
           }

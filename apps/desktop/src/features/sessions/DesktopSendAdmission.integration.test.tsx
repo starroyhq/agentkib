@@ -1,0 +1,490 @@
+// @vitest-environment jsdom
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { forgetPending, pendingScope, readPending, rememberPending } from "@agentkib/session-ui";
+import {
+  ApiError,
+  WebClient,
+  type Access,
+  type ConversationClientBridge,
+  type Live,
+} from "@agentkib/web-client";
+import type { RemoteErrorCode } from "@agentkib/runtime-protocol";
+import { deferred } from "@/test/deferred";
+import admissionScenarios from "../../../../../packages/runtime-protocol/test/fixtures/send-admission-scenarios.json";
+import { useSessionController } from "./conversation/desktop-session-controller";
+
+type Scenario = {
+  id: string;
+  agent: string;
+  client: string;
+  executionMode: Live["executionMode"];
+  hostSendAdmissionVersion: number | null;
+  liveSendAdmissionVersion?: number | null;
+  shown: { revision: number; transcriptTurn?: string };
+  timeline: { atMs: number; revision: number; status?: string }[];
+  expected: {
+    nativeInputs: number;
+    outcome: "accepted" | "not-dispatched";
+    reason: RemoteErrorCode | null;
+    keepDraft: boolean;
+    canBlockBeforeHost: boolean;
+    automaticRetries: number;
+  };
+};
+
+const { scenarios } = admissionScenarios as { scenarios: Scenario[] };
+
+const draft = "Continue from the reply";
+const device = "this-device";
+const attachment = "staged-image";
+beforeEach(() => sessionStorage.clear());
+afterEach(cleanup);
+
+type Accepted = { status: "accepted" };
+
+async function open(
+  scenario: Scenario,
+  respondToSend: (attempt: number, expectedRevision: number) => Promise<Accepted>,
+  respondToStop = async (): Promise<Accepted> => ({ status: "accepted" }),
+) {
+  const {
+    shown,
+    hostSendAdmissionVersion,
+    liveSendAdmissionVersion = hostSendAdmissionVersion,
+  } = scenario;
+  const access: Access = {
+    status: "approved",
+    protocolVersion: 2,
+    bootId: "host",
+    csrfToken: "test",
+    experimentalEnabled: true,
+    sendAdmissionVersion: hostSendAdmissionVersion ?? undefined,
+    device: { id: device, name: "Desktop", send: true, approve: true, attachments: true },
+  };
+  const shownLive: Live = {
+    sessionId: "session",
+    executionMode: scenario.executionMode,
+    status: "idle",
+    approvals: [],
+    revision: shown.revision,
+    sendAdmissionVersion: liveSendAdmissionVersion ?? undefined,
+    sendEnabled: true,
+    transcriptTurnId: shown.transcriptTurn,
+    ...(hostSendAdmissionVersion && { runtimeBootId: "runtime" }),
+  };
+  let observedLive = shownLive;
+  let now = 0;
+  let sending = false;
+  let holdLive: Promise<void> | undefined;
+  let notifyControl: (() => void) | undefined;
+  let emitLive: ((patch: Partial<Live>) => void) | undefined;
+  const calls: string[] = [];
+  const writes: {
+    requestId: string;
+    expectedRevision: number;
+    text: string;
+    attachmentIds: string[];
+  }[] = [];
+  const stops: { turnId: string; expectedRevision: number }[] = [];
+  const bridge: ConversationClientBridge = {
+    async request<Result>(path: string, body?: unknown) {
+      const operation = path.split("?")[0]!;
+      if (sending) calls.push(operation);
+      const respond = (value: unknown) => value as Result;
+      if (operation === "send") {
+        const write = body as (typeof writes)[number];
+        writes.push(write);
+        const result = respondToSend(writes.length, write.expectedRevision);
+        now = scenario.timeline.at(-1)?.atMs ?? now;
+        return respond(await result);
+      }
+      if (operation === "stop") {
+        stops.push(body as (typeof stops)[number]);
+        return respond(await respondToStop());
+      }
+      if (operation === "access") return respond(access);
+      if (operation === "live") {
+        const held = holdLive;
+        holdLive = undefined;
+        if (held) await held;
+        // The unversioned read endpoint can still be on the last
+        // displayed projection while dispatch knows more. W1 exposes the running turn.
+        const current =
+          sending && (hostSendAdmissionVersion || shown.transcriptTurn)
+            ? scenario.timeline.filter(({ atMs }) => atMs <= now).at(-1)
+            : undefined;
+        return respond({
+          ...observedLive,
+          revision: current?.revision ?? observedLive.revision,
+          ...(current?.status === "running" && { sendEnabled: false, status: "running" }),
+        });
+      }
+      if (operation === "catalog")
+        return respond({
+          indexEnabled: true,
+          sessions: [
+            {
+              id: shownLive.sessionId,
+              agent: scenario.agent,
+              availability: "readable",
+              workspace_id: "workspace",
+              archived: false,
+              sidechain: false,
+            },
+          ],
+        });
+      if (operation === "events") return respond({ events: [], warnings: [] });
+      if (operation === "managed/capabilities")
+        return respond({
+          sessionId: shownLive.sessionId,
+          executionMode: shownLive.executionMode,
+          status: shownLive.status,
+          features: {
+            send: { available: true },
+            stop: { available: true },
+            attachments: { available: true },
+          },
+        });
+      if (operation.startsWith("requests/")) return respond({ found: false });
+      return respond({ available: false });
+    },
+    stream(id, handlers) {
+      let closed = false;
+      if (id) {
+        let seq = 0;
+        notifyControl = () => handlers.event("control-changed", JSON.stringify({ sessionId: id }));
+        emitLive = (patch) => {
+          observedLive = { ...observedLive, ...patch };
+          handlers.event(
+            "session-event",
+            JSON.stringify({
+              protocolVersion: 2,
+              subscriptionId: "stream",
+              sessionId: id,
+              runtimeBootId: "runtime",
+              epoch: "epoch",
+              seq: ++seq,
+              cursor: `cursor-${seq}`,
+              type: "state",
+              payload: patch,
+            }),
+          );
+        };
+      }
+      queueMicrotask(() => {
+        if (closed) return;
+        handlers.open();
+        if (id)
+          handlers.event(
+            "session-event",
+            JSON.stringify({
+              protocolVersion: 2,
+              subscriptionId: "stream",
+              sessionId: id,
+              runtimeBootId: "runtime",
+              epoch: "epoch",
+              seq: 0,
+              cursor: "cursor",
+              type: "snapshot",
+              payload: { live: shownLive },
+            }),
+          );
+      });
+      return () => {
+        closed = true;
+      };
+    },
+    uploadAttachment: vi.fn(),
+  };
+  const client = new WebClient(undefined, { type: "same-origin" }, bridge);
+  const view = renderHook(() => useSessionController({ client, embedded: true }));
+  await waitFor(() => expect(view.result.current.sessions).toHaveLength(1));
+  await act(async () => view.result.current.choose(shownLive.sessionId));
+  await waitFor(() => {
+    expect(view.result.current.controlReady).toBe(true);
+    expect(view.result.current.capabilities?.features.send?.available).toBe(true);
+  });
+  act(() => view.result.current.setMessage(draft));
+
+  const send = () => {
+    sending = true;
+    return view.result.current.control("send", undefined, undefined, undefined, undefined, {
+      attachmentIds: [attachment],
+    });
+  };
+  return {
+    calls,
+    writes,
+    stops,
+    view,
+    send,
+    publishLive: (patch: Partial<Live>) => emitLive!(patch),
+    startControlRead() {
+      const gate = deferred<void>();
+      holdLive = gate.promise;
+      notifyControl!();
+      return gate.resolve;
+    },
+  };
+}
+
+const desktopScenarios = scenarios.filter(({ client }) => client === "desktop");
+it.each(desktopScenarios)("uses the expected client path for $id", async (scenario) => {
+  const { expected, shown } = scenario;
+  let nativeInputs = 0;
+  const host = await open(scenario, async () => {
+    if (expected.outcome === "not-dispatched")
+      throw new ApiError(409, "stale_state", "not-dispatched", expected.reason ?? undefined);
+    nativeInputs++;
+    return { status: "accepted" };
+  });
+  await act(async () => host.send());
+
+  expect(nativeInputs).toBe(expected.nativeInputs);
+  expect(host.view.result.current.message).toBe(expected.keepDraft ? draft : "");
+  if (expected.keepDraft) expect(host.view.result.current.notice).toBe("notDispatched");
+  if (expected.canBlockBeforeHost) {
+    expect(host.calls[0]).not.toBe("send");
+    expect(host.writes).toHaveLength(shown.transcriptTurn ? 0 : 1);
+    return;
+  }
+  expect(host.calls[0]).toBe("send");
+  expect(host.writes).toHaveLength(1 + expected.automaticRetries);
+  for (const write of host.writes)
+    expect(write).toMatchObject({
+      expectedRevision: shown.revision,
+      text: draft,
+      attachmentIds: [attachment],
+    });
+  expect(new Set(host.writes.map(({ requestId }) => requestId)).size).toBe(host.writes.length);
+});
+
+const nextRevision = desktopScenarios.find(({ id }) => id === "W2-own-settings-v1-desktop")!;
+
+it("uses legacy preflight when access advertises admission but the snapshot omits it", async () => {
+  const revision = nextRevision.shown.revision + 1;
+  const host = await open(
+    {
+      ...nextRevision,
+      liveSendAdmissionVersion: null,
+      timeline: [{ revision, atMs: 0, status: "idle" }],
+    },
+    async (_attempt, expectedRevision) => {
+      if (expectedRevision !== revision) throw new ApiError(409, "stale_state", "not-dispatched");
+      return { status: "accepted" };
+    },
+  );
+
+  await act(async () => host.send());
+
+  expect(host.calls.slice(0, 3)).toEqual(["managed/capabilities", "live", "send"]);
+  expect(host.writes).toMatchObject([{ expectedRevision: revision }]);
+  expect(host.view.result.current.message).toBe("");
+  expect(host.view.result.current.notice).not.toBe("notDispatched");
+});
+
+it("holds a v1 send until this session's unknown settings write is settled", async () => {
+  const host = await open(nextRevision, async () => ({ status: "accepted" }));
+  const scope = pendingScope("", device);
+  const waiting = {
+    requestId: crypto.randomUUID(),
+    sessionId: "session",
+    kind: "settings",
+  } as const;
+  act(() => {
+    rememberPending(scope, { ...waiting, sessionId: "other", requestId: crypto.randomUUID() });
+    rememberPending(scope, waiting);
+  });
+
+  expect(host.view.result.current.canSend).toBe(false);
+  await act(async () => host.send());
+  expect(host.writes).toHaveLength(0);
+  expect(host.view.result.current.message).toBe(draft);
+
+  act(() => forgetPending(scope, waiting.requestId));
+  expect(host.view.result.current.canSend).toBe(true);
+  await act(async () => host.send());
+  expect(host.writes).toHaveLength(1);
+});
+
+it.each([
+  { phase: "first attempt", retry: false, stopFirst: true },
+  { phase: "retry", retry: true, stopFirst: false },
+])(
+  "can stop during the $phase without unlocking another send or a duplicate stop",
+  async ({ retry, stopFirst }) => {
+    const first = deferred<Accepted>();
+    const second = deferred<Accepted>();
+    const stopped = deferred<Accepted>();
+    const host = await open(
+      nextRevision,
+      (attempt) => (attempt === 1 ? first.promise : second.promise),
+      () => stopped.promise,
+    );
+    let sending!: ReturnType<typeof host.send>;
+    act(() => {
+      sending = host.send();
+    });
+    if (retry) {
+      await act(async () => {
+        first.reject(
+          new ApiError(409, "stale_state", "not-dispatched", "send-admission-unsettled"),
+        );
+      });
+      expect(host.writes).toHaveLength(2);
+    }
+    const sendingResponse = retry ? second : first;
+    const revision = nextRevision.shown.revision + 1;
+    act(() =>
+      host.publishLive({
+        status: "running",
+        revision,
+        turnId: "running-turn",
+        stopEnabled: true,
+        sendEnabled: false,
+      }),
+    );
+    expect(host.view.result.current.canStop).toBe(true);
+
+    let stopping!: ReturnType<typeof host.view.result.current.control>;
+    act(() => {
+      stopping = host.view.result.current.control("stop");
+    });
+    expect(host.view.result.current.canStop).toBe(false);
+    expect(host.stops).toMatchObject([{ expectedRevision: revision, turnId: "running-turn" }]);
+    await act(async () => {
+      await host.view.result.current.control("stop");
+      await host.send();
+    });
+    expect(host.stops).toHaveLength(1);
+    expect(host.writes).toHaveLength(retry ? 2 : 1);
+
+    await act(async () => {
+      if (stopFirst) {
+        stopped.resolve({ status: "accepted" });
+        await stopping;
+      } else {
+        sendingResponse.resolve({ status: "accepted" });
+        await sending;
+      }
+    });
+    expect(host.view.result.current.busy).toBe(true);
+    if (stopFirst) {
+      expect(host.view.result.current.pendingMessagePreviews).toMatchObject([{ sending: true }]);
+    }
+    await act(async () => {
+      if (stopFirst) sendingResponse.resolve({ status: "accepted" });
+      else stopped.resolve({ status: "accepted" });
+      await Promise.all([sending, stopping]);
+    });
+    expect(host.view.result.current.busy).toBe(false);
+  },
+);
+it("keeps the original draft if the send refresh still shows a running turn", async () => {
+  const host = await open(
+    {
+      ...nextRevision,
+      timeline: [
+        { revision: nextRevision.shown.revision, atMs: 0 },
+        { revision: nextRevision.shown.revision + 1, atMs: 4_000, status: "running" },
+      ],
+    },
+    async () => {
+      throw new ApiError(409, "stale_state", "not-dispatched", "send-admission-unsettled");
+    },
+  );
+
+  await act(async () => host.send());
+
+  expect(host.calls.slice(0, 3)).toEqual(["send", "access", "live"]);
+  expect(host.writes).toHaveLength(1);
+  expect(host.view.result.current.message).toBe(draft);
+  expect(host.view.result.current.notice).toBe("notDispatched");
+  expect(readPending(pendingScope("", device))).toEqual([]);
+});
+
+it.each([null, 1])(
+  "leaves a pending control read out of v1 send admission (%s)",
+  async (version) => {
+    const response = deferred<Accepted>();
+    const host = await open(
+      { ...nextRevision, hostSendAdmissionVersion: version },
+      () => response.promise,
+    );
+    let finishRead!: () => void;
+    act(() => {
+      finishRead = host.startControlRead();
+    });
+    expect(host.view.result.current.controlReady).toBe(false);
+    expect(host.view.result.current.canSend).toBe(version === 1);
+
+    let operation: ReturnType<typeof host.send>;
+    act(() => {
+      operation = host.send();
+    });
+    expect(host.calls).toEqual(version === 1 ? ["send"] : []);
+    await act(async () => {
+      finishRead();
+      response.resolve({ status: "accepted" });
+      await operation!;
+    });
+    expect(host.view.result.current.message).toBe(version === 1 ? "" : draft);
+  },
+);
+
+it.each(["not-dispatched", "unknown", undefined] as const)(
+  "only retries an unsettled send with an explicit refusal (%s)",
+  async (stage) => {
+    const first = deferred<Accepted>();
+    const second = deferred<Accepted>();
+    const host = await open({ ...nextRevision, hostSendAdmissionVersion: 2 }, (attempt) =>
+      attempt === 1 ? first.promise : second.promise,
+    );
+    let operation: ReturnType<typeof host.send>;
+    act(() => {
+      operation = host.send();
+    });
+    expect(host.calls).toEqual(["send"]);
+    const [original] = host.writes;
+    expect(host.view.result.current.pendingMessagePreviews).toMatchObject([
+      { requestId: original!.requestId, sending: true },
+    ]);
+    await act(async () => {
+      first.reject(new ApiError(409, "stale_state", stage, "send-admission-unsettled"));
+    });
+    if (stage === "not-dispatched") {
+      expect(host.calls.slice(0, 4)).toEqual(["send", "access", "live", "send"]);
+      const retried = host.writes[1]!;
+      expect(retried.requestId).not.toBe(original!.requestId);
+      expect(retried).toEqual({ ...original, requestId: retried.requestId });
+      expect(host.view.result.current.pendingMessagePreviews).toMatchObject([
+        { requestId: retried.requestId, presentationId: original!.requestId, sending: true },
+      ]);
+      second.resolve({ status: "accepted" });
+    }
+    await act(async () => operation!);
+    expect(host.writes).toHaveLength(stage === "not-dispatched" ? 2 : 1);
+    expect(readPending(pendingScope("", device))).toEqual(
+      stage === "not-dispatched"
+        ? []
+        : [expect.objectContaining({ requestId: original!.requestId, kind: "send" })],
+    );
+    if (stage !== "not-dispatched") {
+      expect(host.calls.filter((call) => call.startsWith("requests/"))).toEqual([
+        `requests/${original!.requestId}`,
+      ]);
+      const next = "A separate follow-up";
+      act(() => host.view.result.current.setMessage(next));
+      expect(host.view.result.current.canSend).toBe(true);
+      second.resolve({ status: "accepted" });
+      await act(async () => host.send());
+      expect(host.writes).toHaveLength(2);
+      expect(host.writes[1]).toMatchObject({ text: next });
+      expect(host.writes[1]?.requestId).not.toBe(original!.requestId);
+      expect(readPending(pendingScope("", device))).toMatchObject([
+        { requestId: original!.requestId },
+      ]);
+    }
+  },
+);

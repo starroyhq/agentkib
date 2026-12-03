@@ -92,6 +92,7 @@ function createHost({
   unmanaged = false,
   follower = false,
   legacySettingsReceipt = false,
+  sendAdmissionVersion = undefined as number | undefined,
   events = history,
   holdSettings = undefined as Promise<"accepted" | "not-dispatched"> | undefined,
 } = {}) {
@@ -152,6 +153,7 @@ function createHost({
       status: "idle",
       revision: 1,
       executionMode: "claude-managed",
+      sendAdmissionVersion,
       executionLocation: null,
       sendEnabled: true,
       approvals: [],
@@ -273,7 +275,7 @@ function createHost({
           }),
       });
     }
-    if (path === "access") return Response.json(access);
+    if (path === "access") return Response.json({ ...access, sendAdmissionVersion });
     if (path === "catalog")
       return Response.json({
         indexEnabled: true,
@@ -1301,11 +1303,16 @@ describe("Claude Remote parity", () => {
     expect(host.state.mutations[0]).not.toHaveProperty("model");
   });
 
-  it.each(["accepted", "not-dispatched"] as const)(
-    "keeps the draft editable and sends only after a revisioned settings receipt (%s)",
-    async (outcome) => {
+  it.each([
+    ["accepted", undefined],
+    ["accepted", 1],
+    ["not-dispatched", undefined],
+  ] as const)(
+    "keeps the draft editable and sends only after a revisioned settings receipt (%s, v%s)",
+    async (outcome, sendAdmissionVersion) => {
       let reply!: (value: typeof outcome) => void;
       const host = createHost({
+        sendAdmissionVersion,
         holdSettings: new Promise((resolve) => {
           reply = resolve;
         }),
@@ -1336,7 +1343,7 @@ describe("Claude Remote parity", () => {
         await waitFor(() => expect(host.state.mutations).toHaveLength(2));
         expect(host.state.mutations[1]).toMatchObject({
           text: "Use the selected model",
-          expectedRevision: 2,
+          expectedRevision: sendAdmissionVersion ? 1 : 2,
         });
         expect(
           host.fetcher.mock.calls.filter(([url]) => String(url).includes("/managed/settings?")),

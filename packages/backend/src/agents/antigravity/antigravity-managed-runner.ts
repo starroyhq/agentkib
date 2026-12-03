@@ -1,4 +1,8 @@
-import { antigravityOptionChoices } from "./antigravity-config-options";
+import {
+  antigravityConfigOptionsOf,
+  antigravityOptionChoices,
+  antigravitySettingsInOrder,
+} from "./antigravity-config-options";
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
@@ -93,22 +97,16 @@ function isRecord(value: unknown): value is JsonRecord {
 export type AntigravityAttachOptions = {
   launchRevision?(): number | undefined;
   beforeAttach?(): Promise<void>;
-  beforeConfigure?(): Promise<void>;
+  beforeConfigure?(sessionId: string): Promise<void>;
   /** The Project Agent MCP tools registered for this session, if any. */
   leadTools?: LeadToolRegistration;
   /** Start a new session with `session/new` instead of resuming one. */
   create?: boolean;
   /** ACP option values the session should run with, set before its next turn. */
   config?: Record<string, string>;
+  confirmSettings?: boolean;
+  onIdle?(): void;
 };
-
-/** The ACP options (`configOptions`) a session response or update carries. */
-export function configOptionsOf(value: unknown): JsonRecord[] | undefined {
-  if (!isRecord(value) || !Array.isArray(value.configOptions)) return undefined;
-  return value.configOptions.filter(
-    (option): option is JsonRecord => isRecord(option) && typeof option.id === "string",
-  );
-}
 
 /** Why Antigravity could not run a turn, in the reason codes clients explain. */
 export function antigravityTurnFailure(message: string): string {
@@ -124,7 +122,9 @@ export class AntigravityManagedRunner {
   #cli = false;
   /** The session's own ACP options (model, thought level, mode), as Antigravity last told. */
   #configOptions: JsonRecord[] = [];
-  #confirmedMode?: string;
+  #confirmedConfig: readonly JsonRecord[] = [];
+  #expectedSettings?: Record<string, string>;
+  #onIdle?: () => void;
   /** Requests whose answers a caller awaits while the event pump reads them. */
   #pendingResponses = new Map<
     string,
@@ -175,7 +175,7 @@ export class AntigravityManagedRunner {
       payload: JsonRecord,
       live: JsonRecord,
     ) => void,
-    private readonly recoverHistory?: () => Promise<JsonRecord[]>,
+    private readonly recoverHistory?: () => Promise<JsonRecord[] | undefined>,
     private readonly observeTurn?: AntigravityTurnObserver,
   ) {}
 
@@ -252,13 +252,16 @@ export class AntigravityManagedRunner {
             : await client.loadSession(sessionId, workspace, mcpServers);
         attached = await runner.#waitForResponse(attach, method, deadline);
       }
-      await options.beforeConfigure?.();
+      await options.beforeConfigure?.(runner.sessionId);
       runner.#readConfig(attached);
-      // The person's choices apply before the next message: Antigravity keeps a session's model
-      // and mode, but a resumed session starts again at the default thought level.
-      for (const [id, value] of Object.entries(options.config ?? {})) {
+      // A new ACP process can report defaults after loading an existing session.
+      const settings = options.confirmSettings
+        ? runner.#attachmentSettings(options.config)
+        : (options.config ?? {});
+      for (const [id, value] of antigravitySettingsInOrder(settings)) {
         const verify = options.create && id === "mode";
-        if (runner.option(id) === value) continue;
+        const restore = options.confirmSettings && !options.create && options.config?.[id];
+        if (!restore && runner.option(id) === value) continue;
         if (
           verify &&
           !antigravityOptionChoices(runner.#configOptions, id).some(({ id }) => id === value)
@@ -280,6 +283,11 @@ export class AntigravityManagedRunner {
         if (verify && runner.option("mode") !== value)
           throw new Error("create-permission-unconfirmed");
       }
+      if (options.confirmSettings) {
+        runner.#verifySettings(settings);
+        runner.#expectedSettings = settings;
+      }
+      runner.#onIdle = options.onIdle;
       // Attachment replays native history. It establishes the baseline, not a live turn.
       runner.#items.clear();
       runner.#messageText.clear();
@@ -332,17 +340,35 @@ export class AntigravityManagedRunner {
   }
 
   option(id: string): string | undefined {
-    if (id === "mode") return this.#confirmedMode;
-    const value = this.#configOptions.find((option) => option.id === id)?.currentValue;
-    return typeof value === "string" ? value : undefined;
+    const value = this.#confirmedConfig.find((option) => option.id === id)?.currentValue;
+    return typeof value === "string" && value ? value : undefined;
   }
 
   #readConfig(result: unknown): void {
-    const config = configOptionsOf(result);
+    const config = antigravityConfigOptionsOf(result);
     this.#configOptions = config ?? this.#configOptions;
-    // A setting can reset other choices. An old catalog cannot confirm the effective mode.
-    const mode = config?.find(({ id }) => id === "mode")?.currentValue;
-    this.#confirmedMode = typeof mode === "string" ? mode : undefined;
+    // A settings change can reset other choices. A previous catalog cannot confirm any value.
+    this.#confirmedConfig = config ?? [];
+  }
+
+  #attachmentSettings(config?: Record<string, string>): Record<string, string> {
+    const model = config?.model ?? this.option("model");
+    const mode = config?.mode ?? this.option("mode");
+    if (!model || !mode) throw new AcpUndispatchedError("session-unavailable");
+    return { model, mode, ...config };
+  }
+
+  #verifySettings(expected: Record<string, string>): void {
+    if (Object.entries(expected).some(([id, value]) => this.option(id) !== value))
+      throw new AcpUndispatchedError("session-unavailable");
+  }
+
+  get confirmedSettings(): Readonly<Record<string, string>> {
+    return this.#expectedSettings ?? {};
+  }
+
+  confirmPromptSettings(): void {
+    if (this.#expectedSettings) this.#verifySettings(this.#expectedSettings);
   }
 
   /** Sets the session's own ACP options while no turn runs; the next turn uses them. */
@@ -354,18 +380,24 @@ export class AntigravityManagedRunner {
     this.#checkRevision(expectedRevision);
     if (this.#status !== "idle" || this.#turnId !== null || this.#recoveringHistory)
       throw new Error("session-busy");
-    const pending = Object.entries(changes).filter(([id, value]) => this.option(id) !== value);
-    if (!pending.length) return;
+    const expected = { ...this.#expectedSettings, ...changes };
+    if (Object.entries(expected).every(([id, value]) => this.option(id) === value)) {
+      if (this.#expectedSettings) this.#expectedSettings = expected;
+      return;
+    }
     beforeDispatch?.();
     try {
-      for (const [id, value] of pending) {
-        this.#confirmedMode = undefined;
+      for (const [id, value] of antigravitySettingsInOrder(expected)) {
+        if (this.option(id) === value) continue;
+        this.#confirmedConfig = [];
         const request = await this.client.setConfigOption(this.sessionId, id, value);
         const result = await new Promise<unknown>((resolve, reject) =>
           this.#pendingResponses.set(acpIdText(request), { resolve, reject }),
         );
         this.#readConfig(result);
       }
+      this.#verifySettings(expected);
+      if (this.#expectedSettings) this.#expectedSettings = expected;
     } finally {
       this.#revision += 1;
       this.#publishSnapshot();
@@ -699,6 +731,7 @@ export class AntigravityManagedRunner {
       this.#cancellingAt = null;
       this.#approvals.clear();
       this.#historySyncPending = true;
+      if (!replay) this.#onIdle?.();
       this.#recoveringHistory = Boolean(
         this.recoverHistory && this.client.compatibility?.loadSession,
       );
@@ -760,7 +793,8 @@ export class AntigravityManagedRunner {
       return;
     }
     if (update.sessionUpdate === "current_mode_update") {
-      if (update.currentModeId !== this.#confirmedMode) this.#confirmedMode = undefined;
+      if (update.currentModeId !== this.option("mode"))
+        this.#confirmedConfig = this.#confirmedConfig.filter(({ id }) => id !== "mode");
       return;
     }
     const wasCompacting = this.#liveCompactionIds.size > 0;

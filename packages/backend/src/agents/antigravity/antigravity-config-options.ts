@@ -7,6 +7,21 @@ function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** The ACP options (`configOptions`) a session response or update carries. */
+export function antigravityConfigOptionsOf(value: unknown): Record<string, unknown>[] | undefined {
+  if (!object(value) || !Array.isArray(value.configOptions)) return undefined;
+  return value.configOptions.filter(
+    (option): option is Record<string, unknown> => object(option) && typeof option.id === "string",
+  );
+}
+
+export function antigravitySettingsInOrder(values: Record<string, string>): [string, string][] {
+  // Model selection can reset options that belong to the model.
+  return ["model", "thought_level", "mode"].flatMap((id): [string, string][] =>
+    values[id] === undefined ? [] : [[id, values[id]]],
+  );
+}
+
 export function antigravityOptionChoices(options: readonly Record<string, unknown>[], id: string) {
   const choices = options.find((entry) => entry.id === id)?.options;
   if (!Array.isArray(choices)) return [];

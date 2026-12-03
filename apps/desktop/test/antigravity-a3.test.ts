@@ -8,6 +8,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
+import { AntigravitySessionProvider } from "../../../packages/backend/src/agents/antigravity/session-provider";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { Commands } from "../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
@@ -52,6 +53,7 @@ function matching<T>(items: T[], events: EventEmitter, predicate: (item: T) => b
 function acpPeer(
   options: ConstructorParameters<typeof AntigravityAcp>[2],
   nativeConfig: Record<string, string>,
+  afterConfigure?: (id: string, config: Record<string, string>) => void,
 ) {
   const config = { ...nativeConfig };
   const configOptions = () =>
@@ -95,7 +97,9 @@ function acpPeer(
           result: { sessionId: frame.params?.sessionId, configOptions: configOptions() },
         });
       if (frame.method === "session/set_config_option") {
-        config[String(frame.params?.configId)] = String(frame.params?.value);
+        const id = String(frame.params?.configId);
+        config[id] = String(frame.params?.value);
+        afterConfigure?.(id, config);
         send({ id: frame.id, result: { configOptions: configOptions() } });
       }
     }
@@ -154,7 +158,7 @@ afterEach(async () => {
   }
 });
 
-async function fixture() {
+async function fixture(leadFixture = false) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "agentkib-closed-acp-a3-")));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const workspace = join(root, "workspace");
@@ -185,6 +189,12 @@ async function fixture() {
   store.sessions.sync(workspaceId, "antigravity", natives);
   const ids = natives.map((native) => store.sessions.id(native.agent, native.native_ref));
   const [leadId, workerId] = ids;
+  if (leadFixture) {
+    // Keep the ACP lead transport fixtures available while the product permits only Workers.
+    vi.spyOn(AntigravitySessionProvider.prototype, "leadCapable").mockImplementation(
+      (sessionId) => sessionId === leadId,
+    );
+  }
   const environment = {
     HOME: root,
     USERPROFILE: root,
@@ -198,8 +208,10 @@ async function fixture() {
   const readers = new SessionReaders(store.sessions, commands, environment, { profiles: () => [] });
   cleanups.push(() => readers.close());
   const outsideWriter = vi.spyOn(readers.antigravityWriter, "refusal").mockResolvedValue(null);
-  vi.spyOn(readers.antigravityWriter, "lastClear", "get").mockReturnValue(true);
-  vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue("fixture-v1");
+  vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue({
+    cli: "fixture-v1",
+    appIde: null,
+  });
   vi.spyOn(readers, "antigravityControlExecutable").mockReturnValue(
     join(root, "unexecutable-fake-agy"),
   );
@@ -210,9 +222,10 @@ async function fixture() {
     return { summary, native, workspace };
   });
   const peers: Peer[] = [];
-  let nativeConfig: Record<string, string> = {};
+  let nativeConfig = { model: "native-model", mode: "request-review" };
+  let afterConfigure: Parameters<typeof acpPeer>[2];
   vi.spyOn(AntigravityAcp, "spawn").mockImplementation((_ticket, _args, _cwd, _env, options) => {
-    const peer = acpPeer(options, nativeConfig);
+    const peer = acpPeer(options, nativeConfig, afterConfigure);
     peers.push(peer);
     return peer.client;
   });
@@ -335,7 +348,10 @@ async function fixture() {
   };
   return {
     setNativeConfig: (config: Record<string, string>) => {
-      nativeConfig = config;
+      Object.assign(nativeConfig, config);
+    },
+    setConfigureBehavior: (behavior: Parameters<typeof acpPeer>[2]) => {
+      afterConfigure = behavior;
     },
     root,
     leadId,
@@ -357,7 +373,7 @@ function receipt(root: string, requestId: unknown) {
   return readControlReceipt(root, { requestId: String(requestId), deviceId });
 }
 
-it("restores only thought level after native model and mode change outside AgentKib", async () => {
+it("restores the model, thought level and mode after a cold attachment", async () => {
   const f = await fixture();
   f.setNativeConfig({ model: "original", mode: "request-review", thought_level: "high" });
   const before = f.makeRuntime("before");
@@ -377,22 +393,26 @@ it("restores only thought level after native model and mode change outside Agent
     sessionId: f.workerId,
   });
   expect(settings).toMatchObject({
-    current: { model: "native", permissionMode: "turbo", effort: "low" },
+    current: { model: "first", permissionMode: "plan", effort: "low" },
   });
   expect(
     f.peers
       .at(-1)
       ?.frames.filter(({ method }) => method === "session/set_config_option")
       .map(({ params }) => [params?.configId, params?.value]),
-  ).toEqual([["thought_level", "low"]]);
+  ).toEqual([
+    ["model", "first"],
+    ["thought_level", "low"],
+    ["mode", "plan"],
+  ]);
   expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
 });
 
-it.each(["turbo", "auto", "default", undefined])(
+it.each(["turbo", "auto", "default"])(
   "rejects a restricted cold send in native mode %s until switched to Request Review",
   async (mode) => {
     const f = await fixture();
-    f.setNativeConfig(mode === undefined ? {} : { mode });
+    f.setNativeConfig({ mode });
     const run = f.makeRuntime("restricted");
     const send = () => run.direct(f.workerId, "send", { text: "Restricted input" }, true);
     const result = await send();
@@ -405,7 +425,6 @@ it.each(["turbo", "auto", "default", undefined])(
     expect(receipt(f.root, result.requestId)).toMatchObject({ status: "not-dispatched" });
     const lane = f.peer("test-worker");
     expect(lane.prompts()).toEqual([]);
-    if (mode === undefined) return;
     expect(
       await run.direct(f.workerId, "settings", { permissionMode: "request-review" }, true),
     ).toMatchObject({ accepted: true });
@@ -509,9 +528,73 @@ it("does not lend a queue owner's full access to another device's replacement in
   });
 });
 
+it("keeps CLI Workers eligible while forbidding an Antigravity lead", async () => {
+  const f = await fixture();
+  const run = f.makeRuntime("worker-only");
+  expect(run.web.antigravityLeadCapable(f.leadId)).toBe(false);
+  await expect(run.web.prepareAntigravityLead(f.leadId)).resolves.toBe(false);
+  await expect(run.web.antigravityWorkerRefusal(f.workerId)).resolves.toBeNull();
+  expect(f.peers).toHaveLength(0);
+});
+
+it("rejects the send before the first prompt if a later setter resets the confirmed model", async () => {
+  const f = await fixture();
+  const original = f.makeRuntime("before-reset");
+  expect(
+    await original.direct(f.workerId, "settings", {
+      model: "saved-model",
+      permissionMode: "plan",
+    }),
+  ).toMatchObject({ accepted: true });
+  await original.close();
+
+  f.setNativeConfig({ model: "default-model", mode: "request-review" });
+  f.setConfigureBehavior((id, config) => {
+    if (id === "mode") config.model = "default-model";
+  });
+  const after = f.makeRuntime("after-reset");
+  const requestId = randomUUID();
+  await expect(
+    after.direct(f.workerId, "send", { text: "Must not be written", requestId }),
+  ).rejects.toThrow("session-unavailable");
+  expect(
+    f
+      .peer("test-worker")
+      .frames.filter(({ method }) => method === "session/set_config_option")
+      .map(({ params }) => [params?.configId, params?.value]),
+  ).toEqual([
+    ["model", "saved-model"],
+    ["mode", "plan"],
+  ]);
+  expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
+  expect(receipt(f.root, requestId)).toMatchObject({ found: false });
+});
+
+it("lets an existing prompt finish when the App opens, but refuses the next one", async () => {
+  const f = await fixture();
+  const run = f.makeRuntime("external-app");
+  expect(await run.direct(f.workerId, "send", { text: "First" })).toMatchObject({ accepted: true });
+  const lane = f.peer("test-worker");
+  const frame = await lane.prompt();
+  f.outsideWriter.mockResolvedValue("session-open-elsewhere");
+  await expect(run.live(f.workerId)).resolves.toMatchObject({
+    status: "running",
+    stopEnabled: true,
+  });
+  await expect(run.web.antigravityWorkerRefusal(f.workerId)).resolves.toBe(
+    "session-open-elsewhere",
+  );
+  lane.finish(frame.id);
+  await run.waitLive(f.workerId, (view) => view.completedTurnId === String(frame.id));
+  await expect(run.direct(f.workerId, "send", { text: "While occupied" })).rejects.toThrow(
+    "session-open-elsewhere",
+  );
+  expect(lane.prompts().map(promptText)).toEqual(["First"]);
+});
+
 describe("Antigravity A3 over isolated ACP", () => {
   it("uses only the designated lead tools after switching an ordinary connection, without writing on assignment", async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     const run = f.makeRuntime("before-switch");
     const initial = await run.direct(f.leadId, "send", { text: "Ordinary turn" });
     expect(initial).toMatchObject({ accepted: true });
@@ -566,7 +649,7 @@ describe("Antigravity A3 over isolated ACP", () => {
   });
 
   it("rechecks delegated approval at the native write and never answers one approval twice", async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     const run = f.makeRuntime("approval");
     await run.assign();
     await run.orchestration.update({
@@ -631,7 +714,7 @@ describe("Antigravity A3 over isolated ACP", () => {
   });
 
   it("cancels only its original turn, then dispatches queued Worker inputs and delivers reports in order", async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     const run = f.makeRuntime("queue");
     await run.assign();
     const first = await run.invoke("worker_send", { ...worker, text: "Before cancel" });
@@ -718,7 +801,7 @@ describe("Antigravity A3 over isolated ACP", () => {
   });
 
   it("keeps an unconfirmed command scoped to its original receipt across runtime restart", async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     const before = f.makeRuntime("failed-transport");
     await before.assign();
     const nativePrompt = AntigravityAcp.prototype.prompt;
@@ -755,7 +838,7 @@ describe("Antigravity A3 over isolated ACP", () => {
   });
 
   it("delivers a recorded terminal report once after a runtime restart", async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     const before = f.makeRuntime("recorded-result");
     await before.assign();
     const task = await before.invoke("worker_send", { ...worker, text: "Complete before closing" });
@@ -790,7 +873,7 @@ describe("Antigravity A3 over isolated ACP", () => {
   });
 
   it("reports a proven started but unconfirmed terminal outcome once after a runtime restart", async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     const before = f.makeRuntime("started-without-result");
     await before.assign();
     const text = "Started but has no terminal evidence";

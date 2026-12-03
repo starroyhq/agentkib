@@ -2565,6 +2565,7 @@ export function useSessionController<Words extends ControllerWords>(
       );
       finishPending();
       if (queueAppend ? !stillCurrent() : generation.current !== g) return;
+      if (action.startsWith("queue-")) publishSessionInvalidation(client, id, ["queue"]);
       retryAction.clear();
       setNotice("accepted", undefined, action);
       if (["steer", "queue-add"].includes(action)) {

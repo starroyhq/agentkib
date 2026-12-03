@@ -667,7 +667,13 @@ export function SessionComposer({
   const valid =
     ready && validHistoryMessage(draft, historyReferences, attachmentIds.length > 0, limit);
   const queuePanel =
-    current?.id === selected ? registeredSessionQueue(current.agent, provider) : undefined;
+    current?.id === selected
+      ? registeredSessionQueue(
+          current.agent,
+          provider,
+          live?.sessionId === selected ? live.executionMode : undefined,
+        )
+      : undefined;
   const turnNotice = sessionTurnNotice({
     current,
     selected,

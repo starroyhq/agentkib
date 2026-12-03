@@ -88,9 +88,11 @@ export function SessionSendQueue({
   const serial = panel?.serial === true;
   // An automatic queue can drain at a turn boundary without a local action.
   const automaticTurn = panel?.automatic && live?.sessionId === selected ? live.turnId : undefined;
+  const queueList =
+    capabilities?.sessionId === selected ? capabilities.features["queue-list"] : undefined;
   const readable =
     canReadSessionQueue(panel, selected, capabilities, access) &&
-    (!panel?.automatic || capabilities?.features["queue-list"]?.available === true);
+    (!panel?.automatic || queueList?.available === true);
   const scope = JSON.stringify([selected, agent, access?.bootId, access?.device?.id]);
   const authority = useMemo(() => ({ client, scope, readable }), [client, scope, readable]);
   const [snapshot, setSnapshot] = useState<{
@@ -187,7 +189,7 @@ export function SessionSendQueue({
     }
   }
   if (!readable) {
-    if (panel.automatic) return null;
+    if (panel.automatic && !queueList) return null;
     return (
       <div className="mx-4">
         <Button type="button" size="sm" variant="ghost" disabled>

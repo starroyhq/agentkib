@@ -244,7 +244,6 @@ describe("Codex composer", () => {
         action === "queue-delete" || typeof body?.text !== "string"
           ? []
           : [{ id: "queued", text: body.text }];
-      publishSessionInvalidation(state.client, "s", ["queue"]);
       return { accepted: true };
     });
 
@@ -253,6 +252,7 @@ describe("Codex composer", () => {
       const editor = screen.getByRole("textbox", { name: state.t.message });
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(state.runSessionAction).toHaveBeenCalledWith("queue-add", { text: "next" });
+      act(() => publishSessionInvalidation(state.client, "s", ["queue"]));
       const queue = await screen.findByRole("list", { name: copy.queue });
       expect(within(queue).getByText("next")).toBeVisible();
       expect(queue.compareDocumentPosition(editor) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -267,11 +267,13 @@ describe("Codex composer", () => {
         queuedSubmissionId: "queued",
         text: "revised",
       });
+      act(() => publishSessionInvalidation(state.client, "s", ["queue"]));
       expect(await within(queue).findByText("revised")).toBeVisible();
       fireEvent.click(within(queue).getByRole("button", { name: copy.queueDelete }));
       expect(state.runSessionAction).toHaveBeenCalledWith("queue-delete", {
         queuedSubmissionId: "queued",
       });
+      act(() => publishSessionInvalidation(state.client, "s", ["queue"]));
       await waitFor(() => expect(queue).not.toBeInTheDocument());
     } finally {
       if (previousPreference === null) localStorage.removeItem(preference);
@@ -279,26 +281,34 @@ describe("Codex composer", () => {
     }
   });
 
-  it.each(["follower", "no queue capability", "no advanced control"] as const)(
-    "does not start an inline queue read for Codex with %s",
-    async (stateMissing) => {
-      state.current = { id: "s", agent: "codex" } as typeof state.current;
-      state.live = {
-        ...state.live!,
-        sessionId: "s",
-        executionMode: stateMissing === "follower" ? "codex-follower" : "codex-managed",
+  it.each([
+    "follower",
+    "no queue capability",
+    "no advanced control",
+    "queue capability denied",
+  ] as const)("does not start an inline queue read for Codex with %s", async (stateMissing) => {
+    state.current = { id: "s", agent: "codex" } as typeof state.current;
+    state.live = {
+      ...state.live!,
+      sessionId: "s",
+      executionMode: stateMissing === "follower" ? "codex-follower" : "codex-managed",
+    };
+    if (stateMissing !== "no queue capability")
+      state.capabilities!.features["queue-list"] = {
+        available: stateMissing !== "queue capability denied",
       };
-      if (stateMissing !== "no queue capability")
-        state.capabilities!.features["queue-list"] = { available: true };
-      if (stateMissing === "no advanced control") state.access!.device!.advancedControl = false;
-      render(<SessionComposer />);
-      await act(async () => {});
-      expect(state.client.codexQueue).not.toHaveBeenCalled();
-      expect(
-        screen.queryByRole("list", { name: sessionCopyForSurface("zh-CN", "web").queue }),
-      ).toBeNull();
-    },
-  );
+    if (stateMissing === "no advanced control") state.access!.device!.advancedControl = false;
+    render(<SessionComposer />);
+    await act(async () => {});
+    expect(state.client.codexQueue).not.toHaveBeenCalled();
+    const label = sessionCopyForSurface("zh-CN", "web").queue;
+    expect(screen.queryByRole("list", { name: label })).toBeNull();
+    const queue = screen.queryByRole("button", { name: label });
+    if (stateMissing === "no advanced control" || stateMissing === "queue capability denied") {
+      expect(queue).toBeDisabled();
+      expect(queue).not.toHaveAttribute("title");
+    } else expect(queue).toBeNull();
+  });
 
   it("refreshes settings and goals from native invalidation without scanning resources", async () => {
     state.current = { id: "s", agent: "codex" } as typeof state.current;

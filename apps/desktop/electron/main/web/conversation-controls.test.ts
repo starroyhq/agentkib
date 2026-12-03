@@ -248,6 +248,38 @@ describe("Codex conversation controls", () => {
     return client;
   }
 
+  it("projects native tier names and descriptions from the managed settings catalog", async () => {
+    const paired = await fullBrowser();
+    const read = runtime.getMockImplementation()!;
+    const tier = { id: "priority", name: "Native Fast", description: "Native speed description" };
+    await runtime.withImplementation(
+      async (raw) => {
+        const result = await read(raw);
+        if ((raw as { operation: string }).operation !== "settings-state") return result;
+        return {
+          ...(result as object),
+          serviceTiers: [],
+          models: [
+            {
+              id: "model-a",
+              name: "Native Model A",
+              serviceTiers: ["priority"],
+              serviceTierOptions: [tier],
+            },
+          ],
+        };
+      },
+      async () => {
+        const { response, data } = await paired.api("managed/settings?sessionId=session");
+        expect(response.status).toBe(200);
+        expect(data.options.models).toMatchObject([
+          { id: "model-a", name: "Native Model A", serviceTierIds: ["priority"] },
+        ]);
+        expect(data.options.serviceTiers).toEqual([tier]);
+      },
+    );
+  });
+
   it.each(["empty", "error"] as const)(
     "projects history when the live usage read is %s",
     async (mode) => {

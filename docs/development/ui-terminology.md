@@ -295,6 +295,9 @@ Claude Code 自动结束仅在用户停留期间真实回收进程时显示一�
 | 指挥其他会话的 Claude Code、Codex 或 DeepSeek Harness 会话 | 项目 Agent | 專案 Agent | プロジェクト Agent | Project Agent |
 | 由项目 Agent 开出、派任务的 Codex 或 DeepSeek Harness 会话 | Worker | Worker | ワーカー | Worker |
 | 项目 Agent 交给 Worker 的工作 | 任务 | 任務 | タスク | Task |
+| Worker 职责预设（审查） | 代码审查工程师 | 程式碼審查工程師 | コードレビュアー | Code Reviewer |
+| Worker 职责预设（产品） | 产品经理 | 產品經理 | プロダクトマネージャー | Product Manager |
+| Worker 职责预设（设计） | UI/UX 设计师 | UI/UX 設計師 | UI/UX デザイナー | UI/UX Designer |
 | Worker 的结果送回项目 Agent | 汇报 | 回報 | 報告 | Report |
 | 开 Worker、派任务这件事（暂停和恢复的对象） | 委派 | 委派 | 委任 | Delegation |
 | 设定入口 | 设为项目 Agent… | 設為專案 Agent… | プロジェクト Agent にする… | Make Project Agent… |

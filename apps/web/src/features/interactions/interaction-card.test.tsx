@@ -824,6 +824,30 @@ function renderApprovals(
 }
 
 describe("approval card", () => {
+  it("gives the command preview keyboard focus without consuming scroll keys", () => {
+    const longCommand = Array.from({ length: 60 }, (_, index) => `echo line ${index + 1}`).join(
+      "\n",
+    );
+    const onChoose = renderApprovals([{ ...command, command: ["/bin/zsh", "-lc", longCommand] }]);
+    const card = screen.getByRole("region", { name: "等待审批" });
+    const preview = within(card).getByRole("group", { name: "终端" });
+    expect(preview).toHaveAttribute("tabindex", "0");
+    expect(preview).toHaveTextContent(/echo line 1.*echo line 60/);
+
+    preview.focus();
+    for (const key of ["ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End"]) {
+      expect(fireEvent.keyDown(preview, { key })).toBe(true);
+      expect(preview).toHaveFocus();
+    }
+    fireEvent.keyDown(preview, { key: "1" });
+    expect(onChoose).not.toHaveBeenCalled();
+
+    const allow = within(card).getByRole("button", { name: "允许一次" });
+    allow.focus();
+    fireEvent.keyDown(allow, { key: "ArrowDown" });
+    expect(within(card).getByRole("button", { name: "允许此会话" })).toHaveFocus();
+  });
+
   it("asks in the agent's words and shows the bare command, the reason and what each option keeps", () => {
     renderApprovals([command]);
     const card = screen.getByRole("region", { name: "等待审批" });

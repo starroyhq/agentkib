@@ -495,7 +495,7 @@ function ApprovalCard({
       hidden={hidden}
       onKeyDown={(event) => {
         const target = event.target as HTMLElement;
-        if (target.closest("input, textarea, summary, pre")) return;
+        if (target.closest("input, textarea, summary, pre, [role=group][tabindex]")) return;
         if (/^[1-9]$/.test(event.key) && choices[Number(event.key) - 1]) {
           event.preventDefault();
           choose(choices[Number(event.key) - 1]);
@@ -514,7 +514,12 @@ function ApprovalCard({
       }}
     >
       {model.block && (
-        <div className="space-y-1 rounded-lg border bg-muted/40 px-3 py-2">
+        <div
+          role="group"
+          aria-label={model.block.label}
+          tabIndex={0}
+          className="max-h-[min(12rem,35dvh)] space-y-1 overflow-y-auto rounded-lg border bg-muted/40 px-3 py-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+        >
           <p className="text-xs text-muted-foreground">{model.block.label}</p>
           {model.block.lines.map((line, index) => (
             <p

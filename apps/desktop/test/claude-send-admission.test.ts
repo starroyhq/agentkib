@@ -216,6 +216,49 @@ it("checks binding and settings without treating a rollback before stdin as a tu
   ).toThrow("settings-changed");
 });
 
+it.each([
+  {
+    title: "admits a send after settling the recorded turn",
+    turnId: "recorded-turn",
+    reason: null,
+  },
+  {
+    title: "rejects an orphaned turn from another device when settlement reveals it",
+    turnId: "other-device-orphan",
+    reason: "turn-interleaved",
+  },
+])("$title at the same revision", ({ turnId, reason }) => {
+  const history = new ClaudeSendHistory();
+  const host = { revision: 0, settings: {} } as ClaudeHostState;
+  const record = {
+    nativeId: "native",
+    workspaceId: "workspace",
+    released: false,
+    snapshot: { revision: 5, status: "outcome-unknown", turnId: "recorded-turn" },
+  } as ClaudeRecord;
+  const live = {
+    revision: 5,
+    runtimeBootId: "boot",
+    executionMode: "claude-managed",
+    status: "idle",
+    turnId: null,
+  };
+  history.capture("s", live, record, host);
+
+  // Cold reconciliation can expose a turn without advancing the revision or restoring its actor.
+  const snapshot = { ...record.snapshot, status: "idle", turnId };
+  const input = {
+    expectedRevision: 5,
+    runtimeBootId: "boot",
+    requestId: "new-request",
+    deviceId: "this-device",
+  };
+  const send = () =>
+    history.beforeWrite("s", input, snapshot, { ...record, snapshot }, host, () => undefined);
+  if (reason) expect(send).toThrow(reason);
+  else expect(send).not.toThrow();
+});
+
 it("counts changes in send facts instead of consuming the history on display updates", () => {
   const history = new ClaudeSendHistory();
   const facts = {

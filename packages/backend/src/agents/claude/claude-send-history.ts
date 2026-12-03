@@ -51,7 +51,10 @@ export function claudeSendFacts(live: Live, record: ClaudeRecord | null, host: C
     source: record?.nativeId ?? live.sourceSessionId,
     workspace: record?.workspaceId ?? live.workspaceId,
     settings: stableJson(host.settings),
-    turn: typeof live.turnId === "string" && live.turnId ? live.turnId : null,
+    turn:
+      (typeof live.turnId === "string" && live.turnId) ||
+      (typeof record?.snapshot?.turnId === "string" && record.snapshot.turnId) ||
+      null,
   };
 }
 

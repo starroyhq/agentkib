@@ -81,6 +81,7 @@ export function sessionStopCapabilityAllows(
 
 export function sessionControlAvailability({
   ready,
+  sendReady = ready,
   access,
   live,
   capabilities,
@@ -90,6 +91,7 @@ export function sessionControlAvailability({
   canWriteStop,
 }: {
   ready: boolean;
+  sendReady?: boolean;
   access?: Access;
   live?: Live;
   capabilities?: SessionCapabilities;
@@ -99,10 +101,11 @@ export function sessionControlAvailability({
   canWriteStop: boolean;
 }) {
   const permitted =
-    ready && access?.protocolVersion === 2 && access.experimentalEnabled && access.device?.send;
+    access?.protocolVersion === 2 && access.experimentalEnabled && access.device?.send;
   return {
     canSend: !!(
       permitted &&
+      sendReady &&
       canWriteSend &&
       live?.sendEnabled &&
       live.sessionId === selected &&
@@ -111,12 +114,21 @@ export function sessionControlAvailability({
     ),
     canStop: !!(
       permitted &&
+      ready &&
       canWriteStop &&
       live?.stopEnabled === true &&
       sessionStopCapabilityAllows(live, capabilities, selected, provider) &&
       live.turnId
     ),
   };
+}
+
+export function hostAdmitsManagedSend(access: Access | undefined, live: Live | undefined) {
+  return (
+    (access?.sendAdmissionVersion ?? 0) >= 1 &&
+    live?.executionMode === "claude-managed" &&
+    (live.sendAdmissionVersion ?? 0) >= 1
+  );
 }
 
 export function sameModelSendState(previous: Live, current: Live) {

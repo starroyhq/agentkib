@@ -1,4 +1,9 @@
-import { managedAgentOf, type ManagedAgent, type SessionAction } from "@agentkib/web-client";
+import {
+  isSessionSettingsAction,
+  managedAgentOf,
+  type ManagedAgent,
+  type SessionAction,
+} from "@agentkib/web-client";
 import { isInteractionOperation, type InteractionIdentity } from "../../interaction-outcomes";
 /** Only command identity and timestamps are persisted; never prompts, answers or approval details. */
 export type PendingControl = {
@@ -21,6 +26,17 @@ export type PendingControl = {
     | "reconcile"
     | SessionAction;
 };
+export function hasUnconfirmedSettings(
+  pending: readonly PendingControl[],
+  id: string,
+  awaitsReceiptResponse: (requestId: string) => boolean,
+) {
+  return pending.some(
+    ({ sessionId, kind, requestId }) =>
+      sessionId === id && isSessionSettingsAction(kind) && !awaitsReceiptResponse(requestId),
+  );
+}
+
 // Keep persisted identities exhaustive when native actions are added.
 const pendingKinds = {
   send: true,

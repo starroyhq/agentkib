@@ -829,9 +829,13 @@ describe("active control receipt ownership", () => {
 });
 
 describe("direct send draft", () => {
-  async function openIdleSession() {
+  async function openIdleSession(
+    sendAdmissionVersion?: number,
+    liveSendAdmissionVersion: number | null | undefined = sendAdmissionVersion,
+  ) {
     const { client, host } = fixture(false, {
       executionMode: "claude-managed",
+      sendAdmissionVersion: liveSendAdmissionVersion ?? undefined,
       runtimeBootId: "runtime",
       executionLocation: "agentkib",
       model: "haiku",
@@ -840,7 +844,7 @@ describe("direct send draft", () => {
     vi.spyOn(client, "access").mockImplementation(async (...args) => {
       const access = await readAccess(...args);
       return access.device
-        ? { ...access, device: { ...access.device, attachments: true } }
+        ? { ...access, sendAdmissionVersion, device: { ...access.device, attachments: true } }
         : access;
     });
     vi.spyOn(client, "sessionCapabilities").mockImplementation(async (sessionId) => ({
@@ -873,6 +877,52 @@ describe("direct send draft", () => {
       });
     return { client, host, view, writes, send, perform };
   }
+
+  it("keeps the send preflight when only access advertises admission", async () => {
+    const { client, writes, perform, view } = await openIdleSession(1, null);
+    const shown = view.result.current.live!;
+    const read = vi
+      .spyOn(client, "live")
+      .mockResolvedValue({ ...shown, revision: shown.revision + 1 });
+    const capability = vi.spyOn(client, "sessionCapabilities").mockClear();
+
+    await act(async () => perform());
+
+    expect(read).toHaveBeenCalled();
+    expect(capability).toHaveBeenCalled();
+    expect(writes).toMatchObject([{ expectedRevision: shown.revision + 1 }]);
+    expect(view.result.current.message).toBe("");
+  });
+
+  it("sends the displayed revision directly to a host with send admission", async () => {
+    const { client, send, writes, perform, view } = await openIdleSession(1);
+    const shownRevision = view.result.current.live!.revision;
+    const read = vi.spyOn(client, "live");
+    const capability = vi.spyOn(client, "sessionCapabilities").mockClear();
+    const response = deferred<{ accepted: boolean }>();
+    send.mockReturnValueOnce(response.promise);
+
+    let operation: ReturnType<typeof perform>;
+    act(() => {
+      operation = perform();
+    });
+    expect(writes).toEqual([
+      expect.objectContaining({
+        expectedRevision: shownRevision,
+        text: "First message after takeover",
+        attachmentIds: ["staged-screenshot"],
+      }),
+    ]);
+    expect(read).not.toHaveBeenCalled();
+    expect(capability).not.toHaveBeenCalled();
+    await act(async () => {
+      response.reject(new ApiError(409, "stale_state", "not-dispatched", "turn-interleaved"));
+      await operation!;
+    });
+    expect(writes).toHaveLength(1);
+    expect(view.result.current.message).toBe("First message after takeover");
+    expect(view.result.current.notice).toBe("notDispatched");
+  });
 
   it("clears the submitted text while the send is in flight and preserves the next draft", async () => {
     const { send, writes, perform, view } = await openIdleSession();

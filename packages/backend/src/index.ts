@@ -2948,6 +2948,8 @@ export class TypeScriptBackend {
   }
   #requestHostSession({ target, request, ...options }: HostSessionRequest) {
     const { restrictCodexNativePolicy, approvalAudit, terminalDisplay } = options;
+    if (target === "claude-code" && options.claudeSendPhase && request.operation === "send")
+      return this.#claudeSessionProvider!.hostSend(request, options.claudeSendPhase);
     const params =
       terminalDisplay && request.operation === "live" ? { ...request, terminalDisplay } : request;
     const image = this.#sentAttachments?.image(params);

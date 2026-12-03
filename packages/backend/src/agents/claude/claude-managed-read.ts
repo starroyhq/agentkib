@@ -1,3 +1,4 @@
+import type { ClaudeSendPhase } from "@agentkib/runtime-protocol";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -813,9 +814,13 @@ export class ClaudeManagedReadOwner {
     ],
   ]);
 
-  async request(value: unknown): Promise<unknown> {
+  async request(value: unknown, sendPhase?: ClaudeSendPhase): Promise<unknown> {
     if (!isObject(value) || typeof value.operation !== "string")
       throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
+    if (sendPhase && value.operation === "send" && typeof value.sessionId === "string") {
+      const id = value.sessionId;
+      return this.#requestOperation(value, (params) => this.#control(params, id), sendPhase);
+    }
     const operation = this.sessionOperations.get(value.operation);
     if (operation) return operation(value);
     return this.#requestOperation(value, () => {
@@ -826,6 +831,7 @@ export class ClaudeManagedReadOwner {
   async #requestOperation(
     value: Record<string, unknown>,
     operation: ClaudeManagedOperation,
+    sendPhase?: ClaudeSendPhase,
   ): Promise<unknown> {
     if (!isObject(value) || typeof value.operation !== "string")
       throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
@@ -857,18 +863,17 @@ export class ClaudeManagedReadOwner {
           });
     if (!id) return run();
     if (name === "send") {
-      this.#sendGrants.set(value, this.#scheduleGeneration(undefined, String(value.deviceId)));
-      const replay = await this.#sendClaims.preflight(id, this.bootId, value, this.#sendHistory, {
-        pending: this.#sessionQueues.get(id),
-        reconciling: this.#reconciliation.checking(id),
-        observe:
-          value.sendAdmission === undefined &&
-          !value.schedulePermitId &&
-          !isClaudeWorkerControl(value)
-            ? () => this.#runners.get(id)?.snapshot()
-            : undefined,
-      });
-      if (replay) return replay;
+      const grant = this.#scheduleGeneration(undefined, String(value.deviceId));
+      this.#sendGrants.set(value, typeof sendPhase === "object" ? sendPhase.grant : grant);
+      const replay =
+        typeof sendPhase !== "object" &&
+        (await this.#sendClaims.preflight(id, this.bootId, value, this.#sendHistory, {
+          checkReceipt: sendPhase === "wait",
+          pending: this.#sessionQueues.get(id),
+          reconciling: this.#reconciliation.checking(id),
+          observe: () => this.#runners.get(id)?.snapshot(),
+        }));
+      if (replay || sendPhase === "wait") return replay || { ready: true, grant };
       if (this.#shuttingDown) {
         const refusal = this.#recordPreflightRefusal(id, value, "session-unavailable");
         if (refusal) return refusal;

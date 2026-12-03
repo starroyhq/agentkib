@@ -3,6 +3,7 @@ import {
   REMOTE_ERROR_CODES,
   projectAgentRoleReason,
   type ProjectAgentRoleReason,
+  type ClaudeSendPhase,
 } from "@agentkib/runtime-protocol";
 import {
   sessionResultProjectors,
@@ -332,6 +333,10 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
           );
         break;
     }
+    return this.#personControl(operation, request);
+  }
+
+  #personControl(operation: string, request: NativeRequest): NativeRequest {
     if (!personOperations.has(operation)) return request;
     return async (value) => {
       const result = await withPersonStop(
@@ -354,11 +359,18 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
     };
   }
 
-  async #run(value: Record<string, unknown>, managed: NativeRequest, terminal?: NativeRequest) {
+  async #run(
+    value: Record<string, unknown>,
+    managed: NativeRequest,
+    terminal?: NativeRequest,
+    managedSendOnly = false,
+  ) {
     try {
       const { sessionId } = value;
       let source =
-        terminal && typeof sessionId === "string" ? this.executionSource(sessionId) : null;
+        (terminal || managedSendOnly) && typeof sessionId === "string"
+          ? this.executionSource(sessionId)
+          : null;
       if (source === null && typeof sessionId === "string") {
         switch (value.operation) {
           case "settings-state":
@@ -400,9 +412,11 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
         source === "terminal" &&
         typeof sessionId === "string" &&
         value.operation === "send" &&
-        typeof value.sendAdmission === "string"
+        (managedSendOnly || typeof value.sendAdmission === "string")
       ) {
-        const reason = "stale-Claude-revision";
+        const reason = managedSendOnly
+          ? REMOTE_ERROR_CODES.bindingChanged
+          : "stale-Claude-revision";
         const refusal = recordClaudeControlPreflightRefusal(
           this.managed.dataDir,
           this.managed.bootId,
@@ -484,6 +498,14 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
 
   legacy(value: Record<string, unknown>): Promise<unknown> | undefined {
     return this.#route(value)?.legacy?.(value);
+  }
+
+  hostSend(value: Record<string, unknown>, phase: ClaudeSendPhase) {
+    const managed: NativeRequest = (input) => this.managed.request(input, phase);
+    if (phase === "wait") return managed(value);
+    return this.#personControl("send", (input) => this.#run(input, managed, undefined, true))(
+      value,
+    );
   }
 
   /** Worker and compatibility callers use the native result, independent of the person's bookkeeping. */

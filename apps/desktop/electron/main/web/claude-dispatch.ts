@@ -2,11 +2,80 @@ import {
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
   REMOTE_FEATURE_VERSIONS,
+  type ClaudeSendPhase,
 } from "@agentkib/runtime-protocol";
 import { RuntimeRequestError } from "../runtime-host";
 import { sendAdmissionRefusal } from "./continuation-reason";
 import { HttpError } from "./http-error";
 import type { HostSessionRequest } from "./service";
+import { once, type EventEmitter } from "node:events";
+
+export const CLAUDE_SEND_ADMISSION_PHASES = "claude-send-admission-phases";
+export const WEB_ADMISSION_RELEASED = "admission-released";
+const ADMISSION_REENTRY_MS = 750;
+
+export async function waitForWebAdmission(take: () => boolean, events: EventEmitter) {
+  const deadline = AbortSignal.timeout(ADMISSION_REENTRY_MS);
+  while (!deadline.aborted) {
+    if (take()) return true;
+    try {
+      await once(events, WEB_ADMISSION_RELEASED, { signal: deadline });
+    } catch (error) {
+      if (deadline.aborted) return false;
+      throw error;
+    }
+  }
+  return false;
+}
+
+export function reserveWebTurn(
+  active: Set<string>,
+  sessionId: string | undefined,
+  gate: { held(): boolean; set(held: boolean): void; events: EventEmitter },
+) {
+  gate.set(true);
+  if (sessionId) active.add(sessionId);
+  let globalHeld = true;
+  let released = false;
+  const yieldGlobal = () => {
+    if (!globalHeld) return;
+    globalHeld = false;
+    gate.set(false);
+  };
+  return {
+    yieldGlobal,
+    isOpen: () => !released,
+    resumeGlobal: () =>
+      waitForWebAdmission(() => {
+        if (released || gate.held()) return false;
+        globalHeld = true;
+        gate.set(true);
+        return true;
+      }, gate.events),
+    release: () => {
+      if (released) return;
+      released = true;
+      if (sessionId) active.delete(sessionId);
+      yieldGlobal();
+    },
+  };
+}
+
+export function unsettledClaudeSend(
+  params: Record<string, unknown>,
+  reason: string = REMOTE_ERROR_CODES.sendAdmissionUnsettled,
+) {
+  return {
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+    requestId: params.requestId,
+    sessionId: params.sessionId,
+    runtimeBootId: params.runtimeBootId,
+    reason,
+    error: reason,
+  };
+}
 
 export function claudeSendAccess(scopeRuntime?: () => { capabilities: string[] } | undefined) {
   return !scopeRuntime || scopeRuntime()?.capabilities.includes("claude-send-admission-v1")
@@ -70,25 +139,14 @@ export function stopDuringClaudeSend(active: Set<string>, operation: string, ses
   );
 }
 
-export function trackWaitingClaudeSend(
-  active: Set<string>,
-  params: Record<string, unknown>,
-  release?: () => void,
-): () => void {
-  if (
-    params.operation !== "send" ||
-    typeof params.sessionId !== "string" ||
-    typeof params.sendClaimSequence !== "number"
-  )
-    return release ?? (() => undefined);
-  const sessionId = params.sessionId;
+export function trackWaitingClaudeSend(active: Set<string>, sessionId?: string): () => void {
+  if (!sessionId) return () => undefined;
   const waiting = waitingClaudeSends.get(active) ?? new Map<string, symbol>();
   const marker = Symbol();
   waiting.set(sessionId, marker);
   waitingClaudeSends.set(active, waiting);
   return () => {
     if (waiting.get(sessionId) === marker) waiting.delete(sessionId);
-    release?.();
   };
 }
 
@@ -161,6 +219,33 @@ function preDispatchReason(error: unknown, operation: unknown): string | undefin
       (operation === "release" && error.message === REMOTE_ERROR_CODES.controlOutcomeUnconfirmed))
   )
     return error.message;
+}
+
+export async function dispatchSemanticClaudeSend(
+  params: Record<string, unknown>,
+  slot: ReturnType<typeof reserveWebTurn>,
+  options: {
+    wait?: () => Promise<unknown>;
+    dispatch(phase?: Exclude<ClaudeSendPhase, "wait">): Promise<unknown>;
+    validate(): string | void | Promise<string | void>;
+  },
+) {
+  if (!options.wait) return options.dispatch();
+  slot.yieldGlobal();
+  const prepared = await options.wait();
+  if (
+    typeof prepared !== "object" ||
+    !prepared ||
+    !("ready" in prepared) ||
+    prepared.ready !== true
+  )
+    return prepared;
+  if (!("grant" in prepared) || typeof prepared.grant !== "string")
+    return unsettledClaudeSend(params);
+  if (!(await slot.resumeGlobal())) return unsettledClaudeSend(params);
+  const refusal = await options.validate();
+  if (refusal || !slot.isOpen()) return unsettledClaudeSend(params, refusal || undefined);
+  return options.dispatch({ grant: prepared.grant });
 }
 
 /** A preflight rejection describes this attempt, not necessarily the original request. */

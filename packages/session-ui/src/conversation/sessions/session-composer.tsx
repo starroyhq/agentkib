@@ -32,7 +32,10 @@ import {
   registeredRunningSteer,
   registeredSessionQueue,
 } from "../../agents/session-queue";
-import { sessionStopCapabilityAllows } from "../../agents/session-turn-controls";
+import {
+  hostAdmitsManagedSend,
+  sessionStopCapabilityAllows,
+} from "../../agents/session-turn-controls";
 import { sessionTurnNotice } from "../../agents/session-turn-notice";
 import { commandPrompt } from "../../command-prompts";
 import {
@@ -215,6 +218,7 @@ export function SessionComposer({
   );
   const canSend = sessionCanSend && !providerDisabled;
   const canStop = sessionCanStop && !providerDisabled;
+  const directSendReady = controlReady || hostAdmitsManagedSend(access, live);
   // U118: Unknown outcomes never lock the composer input, send button, or attachments.
   const sendOutcomePending = false;
   const reason = (code?: string | null) =>
@@ -386,7 +390,7 @@ export function SessionComposer({
     provider: commandProvider,
     selected,
     capabilities,
-    canSend: canSend && controlReady && !settingsOnlyBlocked,
+    canSend: canSend && directSendReady && !settingsOnlyBlocked,
     canReadNativeCommands:
       canSend || (access?.status === "approved" && access.device?.send === true),
     localOwner: commandOwner,
@@ -402,7 +406,8 @@ export function SessionComposer({
       !settingsOnlyBlocked &&
       !session.blocksOutcome?.(action) &&
       ((action === "goal-set" && localGoal && composerCapabilities.goalDraftOffered) ||
-        (controlReady && (action !== "send" || canSend) && feature(action)?.available === true)),
+        ((action === "send" ? directSendReady && canSend : controlReady) &&
+          feature(action)?.available === true)),
     actionDisabledReason: (action) => reason(feature(action)?.reason),
   });
   // A refused command keeps its draft; the explanation goes once the draft changes.
@@ -736,8 +741,8 @@ export function SessionComposer({
       setMessage("");
       return;
     }
-    if (!controlReady || (action === "send" && (!mapped || mapped.action === "send") && !canSend))
-      return;
+    const direct = action === "send" && (!mapped || mapped.action === "send");
+    if (direct ? !directSendReady || !canSend : !controlReady) return;
     const refusal = decision?.refusal;
     if (refusal && !(mapped && feature(mapped.action)?.available)) {
       setCommandNotice({
@@ -862,7 +867,7 @@ export function SessionComposer({
     };
   }, [connectionFailure, connectionToastId, display.reason, notifications, selected]);
   const canSubmit =
-    online && controlReady && canSend && !settingsOnlyBlocked && !readOnlyTerminalWait;
+    online && directSendReady && canSend && !settingsOnlyBlocked && !readOnlyTerminalWait;
   useEffect(() => {
     const first = firstMessage.current;
     if (!first) return;

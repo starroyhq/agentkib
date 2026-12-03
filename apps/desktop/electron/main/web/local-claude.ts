@@ -22,7 +22,7 @@ import { assertAssignmentWorkers, workerAssignmentProject } from "./worker-assig
 export const CLAUDE_LOCAL_OWNER = "agentkib-local-owner";
 const OWNER = CLAUDE_LOCAL_OWNER;
 export interface LocalClaudeDependencies {
-  managed(params: unknown): Promise<unknown>;
+  managed(params: unknown, semanticSend?: true): Promise<unknown>;
   runtime(params: unknown): Promise<unknown>;
   requireManagedStop?: boolean;
   receipt(params: { requestId: string; deviceId: string }): Promise<unknown>;
@@ -98,10 +98,14 @@ export async function localClaudeRequest(
         priorUncertain = alreadyUncertain;
       return result;
     },
-    managed: (params: unknown) => {
+    managed: (params: unknown, semanticSend?: true) => {
       if (mutation && record(params).operation === input.operation) dispatched = true;
       return mutation && record(params).operation === input.operation
-        ? dispatchClaude(deps.managed, deps.receipt, record(params))
+        ? dispatchClaude(
+            semanticSend ? (value) => deps.managed(value, true) : deps.managed,
+            deps.receipt,
+            record(params),
+          )
         : deps.managed(params);
     },
     runtime: (params: unknown) => {
@@ -448,7 +452,7 @@ async function localClaudeRequestInner(
     await deps.approvalEvidence?.(live, params);
   await validateHistory?.();
   carryClaudeSendAdmission(params, live);
-  const result = record(await deps.managed(params));
+  const result = record(await (semanticSend ? deps.managed(params, true) : deps.managed(params)));
   if (result.requestId === requestId && result.controlOutcome === "not-dispatched")
     await deps.attachments.settle(OWNER, sessionId, requestId);
   return result;

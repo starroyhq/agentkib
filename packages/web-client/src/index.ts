@@ -505,6 +505,8 @@ export interface UsageLimitNotice {
   autoContinues: number;
 }
 export interface Live extends SessionStateLiveFields {
+  /** Managed runtime support for semantic send admission. */
+  sendAdmissionVersion?: number;
   /** A narrower transport ceiling for this session. */
   messageTextLimitBytes?: number;
   sessionId: string;
@@ -727,11 +729,6 @@ export type SessionAction =
   | "open-model-picker";
 /** @deprecated Use SessionAction for managed session operations. */
 export type CodexAction = LegacyCodexAction;
-
-/** Settings-related receipts refresh the composer without reloading the transcript. */
-export function isSessionSettingsAction(kind: string): kind is "settings" | "open-model-picker" {
-  return kind === "settings" || kind === "open-model-picker";
-}
 export type { ClaudePermissionMode };
 export type DevinPermissionMode = "auto" | "accept-edits" | "smart" | "dangerous";
 /**
@@ -1101,7 +1098,7 @@ export interface SessionActionResult {
   context?: unknown;
 }
 
-export { matchesSettingsAck } from "./settings-receipt";
+export { isSessionSettingsAction, matchesSettingsAck } from "./settings-receipt";
 
 /** Trusted desktop transport. It implements the same public request projections. */
 export interface ConversationClientBridge {

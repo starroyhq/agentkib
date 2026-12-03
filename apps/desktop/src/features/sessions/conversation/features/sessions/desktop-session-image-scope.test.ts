@@ -178,6 +178,7 @@ describe("session image authority scopes", () => {
         expect(sessionImageCacheScope(target.client, access, "session", true)).toBeUndefined();
         const loader = createSessionImageLoader(target.client, access, "session", true, () => true);
         expect(loader.cacheScope).toBeUndefined();
+        expect(loader.awaitingAccess).toBe(state === "unverified");
         await expect(loader("image", new AbortController().signal)).rejects.toMatchObject({
           name: "AbortError",
         });
@@ -449,14 +450,29 @@ describe("session image authority scopes", () => {
     expect(messageImageCache.snapshot(image.scope, "image").phase).toBe("ready");
   });
 
-  it("clears warm bytes on a known runtime boot transition", async () => {
-    const current = host();
-    enter(current.client);
-    noteSessionImageBoot(current.client, "runtime-one");
-    const image = await warm(current.client);
-    noteSessionImageBoot(current.client, "runtime-two");
-    expect(messageImageCache.snapshot(image.scope, "image").phase).toBe("idle");
-  });
+  it.each(["session", "catalog"] as const)(
+    "retains warm bytes across interleaved boot observations until the %s boot changes",
+    async (source) => {
+      const { client, read } = host();
+      enter(client);
+      noteSessionImageBoot(client, "managed-claude-boot", "session");
+      acceptSessionImageAccess(client, access);
+      const image = await warm(client);
+      const ready = messageImageCache.snapshot(image.scope, "image");
+
+      noteSessionImageBoot(client, "directory-transport-boot", "catalog");
+      noteSessionImageBoot(client, "managed-claude-boot", "session");
+      noteSessionImageBoot(client, "directory-transport-boot", "catalog");
+
+      expect(messageImageCache.snapshot(image.scope, "image")).toBe(ready);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(revoke).not.toHaveBeenCalled();
+
+      noteSessionImageBoot(client, "restarted-boot", source);
+      expect(messageImageCache.snapshot(image.scope, "image").phase).toBe("idle");
+      expect(revoke).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("clears a disabled native index while its controller is unmounted", async () => {
     const old = useAppStore.getState().runtime;

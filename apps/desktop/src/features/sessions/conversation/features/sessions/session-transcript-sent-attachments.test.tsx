@@ -2,7 +2,11 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConversationEvent, ConversationSentAttachment } from "@agentkib/web-client";
+import {
+  ApiError,
+  type ConversationEvent,
+  type ConversationSentAttachment,
+} from "@agentkib/web-client";
 import {
   SessionTranscript,
   clearMessageImageCache,
@@ -55,6 +59,132 @@ afterEach(() => {
 });
 
 describe("sent message attachments", () => {
+  const justSent: ConversationEvent = {
+    id: "native-send",
+    clientUserMessageId: "request-send",
+    kind: "user-message",
+    content: "Check the pasted image",
+    attachment_count: 1,
+    attachments: [
+      {
+        name: "image.png",
+        kind: "image",
+        mimeType: "image/png",
+        size: 1024,
+        available: true,
+        imageId: "img-just-sent",
+      },
+    ],
+    truncated: false,
+  };
+
+  it("keeps the first native attachment loading while it becomes readable", async () => {
+    vi.useFakeTimers();
+    const imageLoader = Object.assign(
+      vi
+        .fn()
+        .mockRejectedValueOnce(new ApiError(404, "image_unavailable"))
+        .mockResolvedValue(pngData),
+      { cacheScope: "newly-sent" },
+    );
+    const preview = {
+      text: justSent.content!,
+      requestId: "request-send",
+      attachmentFiles: [
+        new File([new Uint8Array([137, 80, 78, 71])], "image.png", { type: "image/png" }),
+      ],
+    };
+    const view = render(
+      <SessionTranscript
+        {...props}
+        events={[]}
+        pendingMessagePreviews={[preview]}
+        imageLoader={imageLoader}
+      />,
+    );
+
+    view.rerender(
+      <SessionTranscript
+        {...props}
+        events={[justSent]}
+        pendingMessagePreviews={[preview]}
+        imageLoader={imageLoader}
+      />,
+    );
+    await act(async () => {});
+    expect(imageLoader).toHaveBeenCalledOnce();
+    expect(screen.getAllByText("Check the pasted image")).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "Retry image: image.png" })).toBeNull();
+    const card = view.container.querySelector('[data-slot="sent-attachment-card"]');
+    expect(card).toHaveAttribute("data-sent-attachment-state", "loading");
+
+    await act(async () => vi.advanceTimersByTimeAsync(600));
+    fireEvent.load(screen.getByRole("img", { name: "image.png" }));
+    expect(card).toHaveAttribute("data-sent-attachment-state", "image");
+    expect(imageLoader).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not fetch or show Retry while the host access is being verified", async () => {
+    const awaiting = Object.assign(
+      vi.fn().mockRejectedValue(new DOMException("pending", "AbortError")),
+      {
+        awaitingAccess: true,
+      },
+    );
+    const verified = Object.assign(vi.fn().mockResolvedValue(pngData), {
+      cacheScope: "just-verified",
+    });
+    const view = render(
+      <SessionTranscript {...props} events={[justSent]} imageLoader={awaiting} />,
+    );
+    await act(async () => {});
+    expect(awaiting).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Retry image: image.png" })).toBeNull();
+    expect(view.container.querySelector('[data-slot="sent-attachment-card"]')).toHaveAttribute(
+      "data-sent-attachment-state",
+      "loading",
+    );
+
+    view.rerender(<SessionTranscript {...props} events={[justSent]} imageLoader={verified} />);
+    const img = await screen.findByRole("img", { name: "image.png" });
+    fireEvent.load(img);
+    expect(verified).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { error: new ApiError(404, "image_unavailable"), reads: 2 },
+    { error: new ApiError(403, "forbidden"), reads: 1 },
+  ])("stops waiting after $reads reads on $error", async ({ error, reads }) => {
+    vi.useFakeTimers();
+    const imageLoader = Object.assign(vi.fn().mockRejectedValue(error), {
+      cacheScope: "unreadable",
+    });
+    render(<SessionTranscript {...props} events={[justSent]} imageLoader={imageLoader} />);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(screen.getByRole("button", { name: "Retry image: image.png" })).toBeVisible();
+    await act(async () => vi.advanceTimersByTimeAsync(10_000));
+    expect(imageLoader).toHaveBeenCalledTimes(reads);
+  });
+
+  it("does not repeat an unavailable read after its image scope is withdrawn", async () => {
+    vi.useFakeTimers();
+    const imageLoader = Object.assign(
+      vi.fn().mockRejectedValue(new ApiError(404, "image_unavailable")),
+      { cacheScope: "withdrawn-during-wait" },
+    );
+    render(<SessionTranscript {...props} events={[justSent]} imageLoader={imageLoader} />);
+    await act(async () => {});
+    expect(imageLoader).toHaveBeenCalledOnce();
+
+    act(() => clearMessageImageCache(imageLoader.cacheScope));
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    expect(imageLoader).toHaveBeenCalledOnce();
+    expect(createObjectURL).not.toHaveBeenCalled();
+  });
+
   it("renders protocol fixture images, files, unavailable entries and native images cleanly", async () => {
     const events = sentAttachmentsFixture.current.events as ConversationEvent[];
     const imageLoader = Object.assign(vi.fn().mockResolvedValue(pngData), {

@@ -39,6 +39,15 @@ import { createConversationState, reduceSessionStreamEvent } from "@agentkib/con
 import { register as registerPlugin } from "../../../packages/claude-bridge-plugin/hooks/register.js";
 import type { ClaudeTranscriptObservation } from "../../../packages/backend/src/agents/claude/claude-context-usage";
 import type { ClaudeObservedPermissionMode } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
+import type { Commands } from "../../../packages/backend/src/commands";
+import type { SessionReaders } from "../../../packages/backend/src/session-readers";
+import type { BackendStore } from "../../../packages/backend/src/store";
+import { observeReadHistory } from "../../../packages/backend/src/read-state-history";
+import {
+  conversationReadKey,
+  ReadStateLedger,
+} from "../../../packages/backend/src/read-state-ledger";
 import {
   claudeAdoptedRecord,
   parseClaudeRecord,
@@ -2677,6 +2686,216 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       endedAt,
     );
   });
+
+  it.each([
+    "positioned-live-result",
+    "different-native-prompt",
+    "history-first",
+    "lead-stopped",
+  ] as const)(
+    "delivers a time-paired Claude Worker result once across restart (%s)",
+    async (variant) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      cleanups.push(async () => {
+        vi.useRealTimers();
+      });
+      const now = Date.now();
+      const startedAt = now + 1_000;
+      const endedAt = now + 5_000;
+      const f = await fixture(1000, undefined, undefined, undefined, "0.5.21");
+      const { sessionId: worker, nativeId, workspaceId, workspace } = f.target;
+      const lead = "report-identity-project-agent";
+      const home = path.join(f.root, ".claude");
+      const transcript = path.join(workspace, "native-session.jsonl");
+      const bridgeTurn = randomUUID();
+      const prompt = variant === "positioned-live-result" ? bridgeTurn : randomUUID();
+      const replyId = randomUUID();
+      const markerId = randomUUID();
+      const historyTurn = `claude-history:${markerId}`;
+      const reply = "One native Worker result";
+      const key = conversationReadKey("claude-code", home, nativeId);
+      const ledger = new ReadStateLedger(f.options.dataDir);
+      Object.assign(f.options, {
+        completed: (
+          _target: unknown,
+          turnId: string,
+          aborted: boolean,
+          timing: {
+            occurredAt: number;
+            startedAt: number;
+          },
+        ) => {
+          ledger.record(
+            key,
+            {
+              id: `turn:${turnId}`,
+              turnId,
+              itemId: null,
+              outcome: aborted ? "cancelled" : "ended",
+              completedAt: new Date(timing.occurredAt).toISOString(),
+            },
+            false,
+            new Date(timing.startedAt).toISOString(),
+          );
+        },
+      });
+
+      const delivered = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+      const open = (boot: string) => {
+        const reader = new ClaudeManagedReadOwner(
+          {} as BackendStore,
+          {
+            verifiedClaudeReadSource: () => ({ nativeId, transcript }),
+          } as unknown as SessionReaders,
+          {} as Commands,
+          f.options.dataDir,
+          { HOME: f.root },
+          boot,
+        );
+        cleanups.push(() => reader.shutdown());
+        const service = new OrchestrationService(
+          f.options.dataDir,
+          boot,
+          {
+            control: (input) => f.bridge.request(input),
+            live: async () => f.live(),
+            events: async () => [{ id: replyId, kind: "agent-message", content: reply }],
+            session: (id) =>
+              id === worker || id === lead
+                ? { agent: "claude-code", workspaceId, title: null }
+                : null,
+            managed: async () => true,
+            workspaces: () => [{ id: workspaceId, name: "Fixture" }],
+            endedTurns: (id) => reader.endedTurns(id),
+          },
+          (id) => id === lead,
+          delivered,
+        );
+        cleanups.push(() => service.close());
+        return service;
+      };
+      const before = open(f.options.bootId);
+      const owner = { sessionId: lead, deviceId: "browser-a", workspaceId };
+      before.designate(owner);
+      await before.assignWorkers({ ...owner, workers: [worker] });
+      if (variant === "lead-stopped") before.laneControlled(lead, "stop", true);
+      let reported: Promise<void> | undefined;
+      const observe = (service: OrchestrationService) =>
+        f.bridge.observeWorkers({
+          ...workerObserver(() => service),
+          turnEnded: (...args) => {
+            reported = service.laneTurnEnded(...args);
+          },
+        });
+
+      const rows = [
+        {
+          type: "user",
+          uuid: prompt,
+          timestamp: new Date(startedAt).toISOString(),
+          message: { role: "user", content: "Inspect this change" },
+        },
+        {
+          type: "assistant",
+          uuid: replyId,
+          parentUuid: prompt,
+          timestamp: new Date(endedAt - 2).toISOString(),
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: reply }],
+            stop_reason: "end_turn",
+          },
+        },
+        {
+          type: "system",
+          subtype: "turn_duration",
+          uuid: markerId,
+          parentUuid: replyId,
+          timestamp: new Date(endedAt + 1).toISOString(),
+          durationMs: endedAt - startedAt,
+        },
+      ];
+      writeFileSync(
+        transcript,
+        rows
+          .map((row) =>
+            JSON.stringify({ ...row, sessionId: nativeId, cwd: workspace, entrypoint: "cli" }),
+          )
+          .join("\n") + "\n",
+      );
+      const complete = async () => {
+        expect(
+          (
+            await f.events(
+              { type: "turn-start", turnId: bridgeTurn, revision: 1, occurredAt: startedAt },
+              {
+                type: "turn-complete",
+                turnId: bridgeTurn,
+                revision: 2,
+                text: reply,
+                aborted: false,
+                startedAt,
+                occurredAt: endedAt,
+              },
+            )
+          ).status,
+        ).toBe(200);
+        expect(reported).toBeDefined();
+        await reported;
+      };
+      if (variant !== "history-first") {
+        vi.setSystemTime(endedAt);
+        observe(before);
+        await complete();
+        expect(delivered).toHaveBeenCalledTimes(variant === "lead-stopped" ? 0 : 1);
+      }
+
+      expect(observeReadHistory(ledger, key, "claude-code", transcript).complete).toBe(true);
+      await before.close();
+      await f.restart(true, randomUUID());
+      expect(
+        (
+          await f.events({
+            type: "snapshot",
+            snapshot: {
+              ...f.snapshot,
+              revision: variant === "history-first" ? 0 : 2,
+            },
+          })
+        ).status,
+      ).toBe(200);
+      const after = open(f.options.bootId);
+      vi.setSystemTime(endedAt + 20_000);
+      await after.catchUp();
+      if (variant === "history-first") {
+        expect(delivered).toHaveBeenCalledOnce();
+        observe(after);
+        await complete();
+        expect(delivered).toHaveBeenCalledOnce();
+        await after.catchUp(endedAt + 40_000);
+      }
+      if (variant === "lead-stopped") {
+        expect(delivered).not.toHaveBeenCalled();
+        after.resume(lead, owner.deviceId);
+        await expect.poll(() => delivered.mock.calls.length).toBe(1);
+        await after.catchUp(endedAt + 40_000);
+      }
+      expect(delivered).toHaveBeenCalledOnce();
+      expect(delivered.mock.calls[0]?.[2]).toContain(reply);
+      const persisted = new LeadRegistry(f.options.dataDir, f.options.bootId);
+      const savedLead = persisted.get(lead)!;
+      const lane = savedLead.lanes[0]!;
+      const firstReported = variant === "history-first" ? historyTurn : bridgeTurn;
+      expect(persisted.reportedKeys(savedLead, lane, [bridgeTurn, historyTurn])).toEqual(
+        new Set([firstReported]),
+      );
+      expect(
+        persisted.workerHistoryTurnIds(lead, lane, [
+          { turnId: firstReported, outcome: "completed", startedAt: null, endedAt: null },
+        ]),
+      ).toEqual(new Set(variant === "history-first" ? [firstReported, prompt] : [firstReported]));
+    },
+  );
 
   it("binds a late send to the original task and report without replacing the newer title", async () => {
     const f = await fixture(30);

@@ -56,8 +56,15 @@ import {
   type ReportPart,
   scopedPendingReportCount,
 } from "./report-delivery";
-import { CATCH_UP_MS, scanWorkers, type WorkerObservation } from "./orchestration/worker-scan";
+import {
+  CATCH_UP_GRACE_MS,
+  CATCH_UP_MS,
+  lateWorkerTurn,
+  scanWorkers,
+  type WorkerObservation,
+} from "./orchestration/worker-scan";
 import { rememberWorkerReport } from "./worker-report-ledger";
+import { readyReportKeysByLane } from "./orchestration-report-keys";
 import {
   attributeTurnReport,
   MAX_REPLY,
@@ -163,13 +170,22 @@ import {
   type WorkerLimit,
 } from "./orchestration-worker-state";
 
-export type LaneEndedTurn = {
+export type LaneTurnEnd = {
   turnId: string;
   outcome: string;
   startedAt: string | null;
   endedAt: string | null;
   historyTurnId?: string;
   taskTurnId?: string;
+};
+
+export type LaneEndedTurn = LaneTurnEnd & {
+  /** Provisional time pairing. The assignment's native receipt can override this. */
+  pairedNativeTurn?: LaneTurnEnd;
+  /** An unverified history match for this scan, usable only to check for repeat delivery. */
+  provisionalNativeTurn?: Pick<LaneTurnEnd, "turnId" | "taskTurnId">;
+  /** Other verified IDs for this completion, scoped to the same Worker assignment. */
+  reportTurnIds?: readonly string[];
   replyText?: string | null;
   /** Native history confirms a different turn started after this one ended. */
   superseded?: boolean;
@@ -1001,8 +1017,13 @@ export class OrchestrationService {
     )
       return;
     const now = Date.now();
+    // Compatibility: Use receipt time when a bridge completion has no native timestamp.
     const endedAt =
       occurredAt !== undefined && occurredAt > 0 && occurredAt <= now ? occurredAt : now;
+    const history =
+      now - endedAt >= CATCH_UP_GRACE_MS
+        ? await lateWorkerTurn(this.lanes, this.registry, owner.lead.sessionId, owner.lane, turnId)
+        : undefined;
     this.#clearStall(owner.lane.id, turnId, historyTurnId);
     await this.#notifications.prepareReport(
       owner.lead.sessionId,
@@ -1023,7 +1044,18 @@ export class OrchestrationService {
         ),
       (report) => {
         if (report && !this.isUpgradeInterruption(sessionId, turnId))
-          this.#reportBatch(owner.lead.sessionId, [{ ...report, residentTerminal: true }]);
+          this.#reportBatch(owner.lead.sessionId, [
+            {
+              ...report,
+              residentTerminal: true,
+              ...(history && {
+                turnKeys: [turnId, history.turnId, ...(history.reportTurnIds ?? [])],
+                taskTurnId: history.taskTurnId,
+                pairedNativeTurnId: history.pairedNativeTurn?.turnId,
+                provisionalNativeTurn: history.provisionalNativeTurn,
+              }),
+            },
+          ]);
       },
     );
   }
@@ -1470,7 +1502,14 @@ export class OrchestrationService {
           if (!lane || (!report.residentTerminal && !this.#enabledProvider(lane.agent))) continue;
           const turnKeys =
             report.turnKeys &&
-            keys.turnKeys(lane, report.turnKeys[0]!, report.turnKeys.slice(1), report.taskTurnId);
+            keys.turnKeys(
+              lane,
+              report.turnKeys[0]!,
+              report.turnKeys.slice(1),
+              report.taskTurnId,
+              report.pairedNativeTurnId,
+            );
+          if (turnKeys === null) continue;
           if (turnKeys?.some((key) => keys.has(lane, key))) {
             if (!report.missingTerminalTask) keys.rememberTurn(lane, turnKeys);
             continue;
@@ -1500,6 +1539,7 @@ export class OrchestrationService {
         const held = hold || lead.paused;
         const usageHeld = lead.reason === "usage-limit";
         const primary = new Set(ready);
+        const readyKeys = readyReportKeysByLane(ready);
         const previews = new Set<string>();
         if (ready.some(({ text }) => text !== null)) {
           for (const lane of lanes.values()) {
@@ -1525,6 +1565,7 @@ export class OrchestrationService {
           const lane = lanes.get(laneId);
           if (!lane) continue;
           const turnId = turnKeys?.[0];
+          if (keys.coveredByHistory(lane, report, readyKeys.get(laneId))) continue;
           const attributedTurn = taskTurnId ?? turnId;
           const taskRequests = attributedTurn
             ? keys.taskSources(lane, attributedTurn).map(({ requestId }) => requestId)

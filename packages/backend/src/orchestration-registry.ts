@@ -26,10 +26,16 @@ import {
   readWorkerTurnSources,
   rememberWorkerTask,
   removeWorkerTurnSources,
+  workerTurnsByNativeReceipt,
   WORKER_TURN_SOURCES_TABLES,
   type WorkerTaskSource,
 } from "./orchestration-turn-sources";
 import { readUnreportedStartedTasks } from "./orchestration-worker-task-recovery";
+import {
+  preferNativeReceiptPairs,
+  sameNativeReportTurn,
+} from "./orchestration/native-report-pairing";
+import type { LaneEndedTurn } from "./orchestration-service";
 import {
   compactHeldReports,
   reportRetryDelay,
@@ -496,12 +502,10 @@ export class LeadRegistry {
     );
   }
 
-  workerHistoryTurnIds(
-    leadId: string,
-    lane: Lane,
-    turns: readonly { turnId: string; taskTurnId?: string }[],
-  ): Set<string> {
-    const turnIds = new Set(turns.map(({ turnId }) => turnId));
+  workerHistoryTurnIds(leadId: string, lane: Lane, turns: readonly LaneEndedTurn[]): Set<string> {
+    const turnIds = new Set(
+      turns.flatMap(({ turnId, reportTurnIds }) => [turnId, ...(reportTurnIds ?? [])]),
+    );
     const promptIds = turns.flatMap(({ taskTurnId }) => (taskTurnId ? [taskTurnId] : []));
     for (const promptId of promptIds) turnIds.add(promptId);
     if (turnIds.size > 0)
@@ -510,6 +514,50 @@ export class LeadRegistry {
           expandWorkerHistoryTurns(database, leadId, lane, turnIds, promptIds);
       });
     return turnIds;
+  }
+
+  /** A verified dispatch takes precedence over a provisional time match. */
+  workerReportHistory(leadId: string, lane: Lane, turns: LaneEndedTurn[]): LaneEndedTurn[] {
+    const promptIds = turns.flatMap(({ pairedNativeTurn, taskTurnId }) => {
+      const prompt = pairedNativeTurn?.taskTurnId ?? taskTurnId;
+      return prompt ? [prompt] : [];
+    });
+    const receipts = promptIds.length
+      ? withManagedLedgerReader(this.dataDir, (database) =>
+          hasWorkerTasksTable(database)
+            ? workerTurnsByNativeReceipt(database, leadId, lane, promptIds)
+            : undefined,
+        )
+      : undefined;
+    const confirmed = receipts?.size ? preferNativeReceiptPairs(turns, receipts) : turns;
+    return confirmed.map(({ pairedNativeTurn, ...turn }) => {
+      // A time match can keep two candidates together in this scan, but cannot
+      // reserve the other candidate's report keys, task origin or native reply.
+      const proven =
+        pairedNativeTurn &&
+        (sameNativeReportTurn(pairedNativeTurn, turn) ||
+          (!!pairedNativeTurn.taskTurnId &&
+            receipts?.get(pairedNativeTurn.taskTurnId) === turn.turnId))
+          ? pairedNativeTurn
+          : undefined;
+      const prompt = proven?.taskTurnId ?? turn.taskTurnId;
+      const receipt = prompt ? receipts?.get(prompt) : undefined;
+      if (!proven) {
+        const aliases = [receipt, prompt].filter((id): id is string => !!id);
+        return {
+          ...turn,
+          provisionalNativeTurn: pairedNativeTurn,
+          ...(aliases.length && { reportTurnIds: aliases }),
+        };
+      }
+      return {
+        ...turn,
+        pairedNativeTurn: proven,
+        historyTurnId: turn.historyTurnId ?? proven.historyTurnId,
+        taskTurnId: prompt,
+        reportTurnIds: [proven.turnId, ...(prompt ? [prompt] : [])],
+      };
+    });
   }
 
   /** Reserve the event keys in the same write as holding or enqueuing their reports. */

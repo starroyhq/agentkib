@@ -37,7 +37,8 @@ Starting with v0.36.3, a routine release uses one tagged workflow run.
    the workflow creates a draft GitHub
    Release, verifies the asset manifest, SHA-256 checksums and Electron
    updater metadata, uploads the files, checks their remote names and sizes,
-   and publishes the release.
+   and publishes the release. A successful stable GitHub Release then starts
+   the COS mirror job for the website's nine desktop installer choices.
 5. Complete the brief [published asset checks](beta-checklist.md#published-asset-checks)
    for signatures, notarization, Gatekeeper, installers and update manifests.
    The Partner Center account owner follows the separate
@@ -60,6 +61,39 @@ suffix, such as `v0.2.0-beta.1`, are published as prereleases.
 The workflow refuses to publish when the tag does not exactly match the
 desktop version or the tagged commit is not contained in `origin/main`. Every
 build job checks out the same resolved commit.
+
+## Website installer mirror
+
+The **Mirror Desktop Release to COS** workflow verifies that the selected tag
+is a published stable release on `main` and checks each installer against the
+size and SHA-256 published by GitHub. It uploads missing objects under
+`desktop/releases/vX.Y.Z/` in the `agentkib-download-1308799022` COS bucket
+(`ap-guangzhou`). It reuses existing objects only if their public bytes match
+and verifies every installer through `download.agentkib.starroy.com` before
+updating `desktop/latest.json`. Website requests read the manifest from the
+bucket origin on click, so regular releases need no website rebuild. Published
+version keys use immutable caching; `latest.json` uses revalidation.
+
+Configure the `COS_SECRET_ID` and `COS_SECRET_KEY` Actions secrets for a
+dedicated publisher scoped to `desktop/` in this bucket. The SDK requires
+`PutObject`, `InitiateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`,
+`ListMultipartUploads` and `ListParts` for multipart uploads. Enable anonymous
+read access to the installer keys and `desktop/latest.json` and keep the
+download domain bound to the bucket with a valid HTTPS certificate. Electron
+auto-update metadata and payloads continue to be served by GitHub Releases.
+
+Before switching the website to COS, mirror the latest published stable tag
+and verify that the COS job succeeded. The same command retries a failed COS
+mirror without rebuilding or re-publishing GitHub assets:
+
+```bash
+gh workflow run mirror-desktop-release.yml --ref main -f tag=vX.Y.Z
+```
+
+Manual and automatic mirrors share one publication queue. The publisher rejects
+older versions and conflicting bytes for an already mirrored version. If a
+mirror fails before promotion, the download index keeps the previous release.
+Use the mirror workflow as the sole writer of `desktop/latest.json`.
 
 ## Targeted checks before publication
 

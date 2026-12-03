@@ -255,6 +255,7 @@ describe("Codex composer", () => {
       act(() => publishSessionInvalidation(state.client, "s", ["queue"]));
       const queue = await screen.findByRole("list", { name: copy.queue });
       expect(within(queue).getByText("next")).toBeVisible();
+      expect(screen.queryByText(copy.queue)).not.toBeInTheDocument();
       expect(queue.compareDocumentPosition(editor) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       expect(within(queue).queryByRole("button", { name: copy.queueSteerItem })).toBeNull();
 

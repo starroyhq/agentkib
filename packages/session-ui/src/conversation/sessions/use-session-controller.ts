@@ -572,7 +572,7 @@ export function useSessionController<Words extends ControllerWords>(
   const resourceDraft = useSessionResourceDraft(client, access, selected, current?.workspace_id);
   const { settleResources } = resourceDraft;
   const {
-    detachedOutcomeDraft,
+    projection: detachedOutcomeProjection,
     drafts: outcomeDrafts,
     latestInput,
     detach: detachOutcomeDraft,
@@ -581,7 +581,7 @@ export function useSessionController<Words extends ControllerWords>(
     prune: pruneOutcomeDrafts,
     reset: resetOutcomeDrafts,
   } = useOutcomeDrafts(
-    messageValue,
+    { selected, messageValue },
     historyReferencesValue,
     setMessage,
     setHistoryReferences,
@@ -2855,7 +2855,7 @@ export function useSessionController<Words extends ControllerWords>(
     ),
     selectedOutcomes,
     interactionOutcome,
-    detachedOutcomeDraft,
+    ...detachedOutcomeProjection,
     canContinueOutcome,
     continueOutcome,
     blocksOutcome: (action: PendingControl["kind"]) => blocksOutcome(selected, action),

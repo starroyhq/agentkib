@@ -58,18 +58,43 @@ export function removeSettledHistoryReferences(
 }
 
 export function useOutcomeDrafts(
-  messageValue: RefObject<string>,
+  { selected, messageValue }: { selected: string; messageValue: RefObject<string> },
   historyReferencesValue: RefObject<ResolvedHistoryReference[]>,
   setMessage: (value: string) => void,
   setHistoryReferences: (references: ResolvedHistoryReference[]) => void,
   settleResources: (submitted: readonly symbol[] | undefined) => void,
 ) {
-  const [detachedOutcomeDraft, setDetachedOutcomeDraft] = useState<DetachedOutcomeDraft>();
+  const [detached, setDetached] = useState(() => new Map<string, DetachedOutcomeDraft>());
   const drafts = useRef(new Map<string, OutcomeDraftRecord>());
   const latestInput = useRef(new Map<string, string>());
 
+  const recordDetached = useCallback(
+    (sessionId: string, requestId: string, attachmentIds: readonly string[] | undefined) => {
+      if (!attachmentIds?.length) return;
+      setDetached((current) => {
+        const previous = current.get(sessionId);
+        return new Map(current).set(sessionId, {
+          sessionId,
+          requestId,
+          attachmentIds: [...new Set([...(previous?.attachmentIds ?? []), ...attachmentIds])],
+        });
+      });
+    },
+    [],
+  );
+  const consumeDetachedOutcomeDraft = useCallback((draft: DetachedOutcomeDraft) => {
+    setDetached((current) => {
+      if (current.get(draft.sessionId) !== draft) return current;
+      const next = new Map(current);
+      next.delete(draft.sessionId);
+      return next;
+    });
+  }, []);
+
   const detach = useCallback(
-    (sessionId: string, requestId: string) => {
+    (sessionId: string, requestId: string, acceptedAttachments?: readonly string[]) => {
+      // A reply from another visit can clean up its own attachments only.
+      if (acceptedAttachments) return recordDetached(sessionId, requestId, acceptedAttachments);
       const draft = drafts.current.get(requestId);
       if (!draft || !draft.text || messageValue.current === draft.text) setMessage("");
       const remaining = removeSettledHistoryReferences(
@@ -78,13 +103,16 @@ export function useOutcomeDrafts(
       );
       if (remaining) setHistoryReferences(remaining);
       settleResources(draft?.resourceSelections);
-      setDetachedOutcomeDraft({
-        sessionId,
-        requestId,
-        attachmentIds: draft?.attachmentIds ?? [],
-      });
+      recordDetached(sessionId, requestId, draft?.attachmentIds);
     },
-    [messageValue, historyReferencesValue, setMessage, setHistoryReferences, settleResources],
+    [
+      messageValue,
+      historyReferencesValue,
+      setMessage,
+      setHistoryReferences,
+      settleResources,
+      recordDetached,
+    ],
   );
 
   const keep = useCallback(
@@ -149,11 +177,11 @@ export function useOutcomeDrafts(
 
   const reset = useCallback(() => {
     latestInput.current.clear();
-    setDetachedOutcomeDraft(undefined);
+    setDetached(new Map());
   }, []);
 
   return {
-    detachedOutcomeDraft,
+    projection: { detachedOutcomeDraft: detached.get(selected), consumeDetachedOutcomeDraft },
     drafts,
     latestInput,
     detach,

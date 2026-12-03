@@ -3,7 +3,15 @@
 import "@testing-library/jest-dom/vitest";
 import { SESSION_MESSAGE_LIMITS, sessionMessageLimit } from "@agentkib/runtime-protocol";
 import { useState, type ReactNode } from "react";
-import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UploadedAttachment } from "@agentkib/web-client";
@@ -21,6 +29,7 @@ import type { SessionResource } from "@agentkib/web-client";
 import type { SessionPanels } from "@agentkib/session-ui";
 import type { SessionController } from "../../desktop-session-controller";
 import { useSessionResourceDraft } from "../../../../../../../../packages/session-ui/src/conversation/sessions/session-resource-draft";
+import { useOutcomeDrafts } from "../../../../../../../../packages/session-ui/src/conversation/sessions/outcome-drafts";
 
 const doubles = vi.hoisted(() => ({
   session: {} as Partial<SessionController>,
@@ -516,6 +525,74 @@ describe("composer sending shortcuts", () => {
     returned.unmount();
     renderComposer("");
     expect(screen.queryByLabelText(file.name, { selector: "li" })).not.toBeInTheDocument();
+  });
+
+  it("removes sent attachments on return after detaching sends in two different sessions", async () => {
+    const original = { ...doubles.session, attachmentDrafts: createComposerAttachmentDrafts() };
+    const outcomes = renderHook(
+      ({ selected }) =>
+        useOutcomeDrafts(
+          { selected, messageValue: { current: "" } },
+          { current: [] },
+          vi.fn(),
+          vi.fn(),
+          vi.fn(),
+        ),
+      { initialProps: { selected: "a" } },
+    );
+    const view = renderComposer("");
+    const choose = (id: string, loaded = true) => {
+      outcomes.rerender({ selected: id });
+      doubles.session = {
+        ...original,
+        selected: id,
+        current: loaded ? { ...original.current!, id } : undefined,
+        live: { ...original.live!, sessionId: id },
+        capabilities: { ...original.capabilities!, sessionId: id },
+        ...outcomes.result.current.projection,
+      };
+      view.rerender(<SessionComposer />);
+    };
+    const paste = async (name: string) => {
+      const file = new File(["png"], name, { type: "image/png" });
+      doubles.upload.mockResolvedValueOnce({ ...attachment, name, id: name });
+      fireEvent.paste(screen.getByRole("textbox", { name: "Message" }), {
+        clipboardData: { files: [file] },
+      });
+      await screen.findByLabelText(name, { selector: "li" });
+      await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+    };
+    for (const [id, next] of [
+      ["a", "b"],
+      ["b", "c"],
+    ]) {
+      choose(id);
+      const reply = deferred<boolean>();
+      doubles.control.mockReturnValueOnce(reply.promise);
+      const name = `${id}.png`;
+      await paste(name);
+      fireEvent.submit(screen.getByRole("textbox", { name: "Message" }).closest("form")!);
+      await waitFor(() =>
+        expect(doubles.control.mock.lastCall?.[5]).toEqual({ attachmentIds: [name] }),
+      );
+      act(() => {
+        outcomes.result.current.keep(id, `send-${id}`, "scope", "", { attachmentIds: [name] });
+        outcomes.result.current.detach(id, `send-${id}`);
+      });
+      choose(next);
+      await act(async () => reply.resolve(true));
+    }
+
+    await paste("c-unsent.png");
+    choose("a", false);
+    expect(outcomes.result.current.projection.detachedOutcomeDraft?.sessionId).toBe("a");
+    for (const id of ["a", "b"]) {
+      choose(id);
+      expect(screen.queryByLabelText(`${id}.png`, { selector: "li" })).not.toBeInTheDocument();
+    }
+    choose("c");
+    expect(screen.getByLabelText("c-unsent.png", { selector: "li" })).toBeVisible();
+    expect(doubles.upload).toHaveBeenCalledTimes(3);
   });
 
   it("keeps failed attachments from dispatching a text message", async () => {

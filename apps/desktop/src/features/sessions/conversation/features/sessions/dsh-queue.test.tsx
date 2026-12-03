@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, screen } from "@testing-library/react";
+import { cleanup, fireEvent, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -56,6 +56,27 @@ beforeEach(() => {
   });
 });
 afterEach(cleanup);
+
+it("previews a queued Worker task without the project notice and edits the full message", async () => {
+  const text =
+    'Project Agent notice:\nRelease notice\n\nA second paragraph.\n\nWorker role: "Reviewer"\nReview changes.\n\nTask from your Project Agent:\nRun the queue tests.';
+  state = session(state.capabilities!.features, [
+    { id: "assigned", status: "pending", text },
+    { id: "manual", status: "pending", text: "Project Agent notice:\nAn ordinary draft." },
+  ]);
+  render(<SessionSendQueue session={state} agent="deepseek-harness" />);
+  const [assigned, manual] = await screen.findAllByRole("listitem");
+  expect(within(assigned!).getByText("Run the queue tests.")).toHaveAttribute(
+    "title",
+    "Run the queue tests.",
+  );
+  expect(assigned).not.toHaveTextContent("Release notice");
+  expect(manual).toHaveTextContent("An ordinary draft.");
+  await userEvent.click(within(assigned!).getByRole("button", { name: "Edit message" }));
+  expect(within(assigned!).getByRole("textbox", { name: "Message text" })).toHaveValue(
+    text.replaceAll("\n", ""),
+  );
+});
 
 it("loads and edits the Antigravity queue through the managed session routes only", async () => {
   const client = new WebClient();

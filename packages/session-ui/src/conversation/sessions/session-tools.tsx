@@ -23,6 +23,7 @@ import {
   moveQueuedItemUp,
   queueActionGranted,
   queueItemPending,
+  queueItemPreview,
   registeredSessionQueue,
   reorderableQueueItems,
 } from "../../agents/session-queue";
@@ -607,7 +608,9 @@ export function SessionTools({
                   (editing !== item.id || (!!text.trim() && sessionMessageFits(text, limit)));
                 return (
                   <OperationRow key={item.id} className="block space-y-2">
-                    <p className="whitespace-pre-wrap break-words">{item.text || item.id}</p>
+                    <p className="whitespace-pre-wrap break-words">
+                      {queueItemPreview(item.text) || item.id}
+                    </p>
                     {item.reason ? (
                       <span role="status" className="text-xs text-muted-foreground">
                         {explainReason(item.reason).text}

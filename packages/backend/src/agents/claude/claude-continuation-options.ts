@@ -33,6 +33,7 @@ export type ClaudeContinuationOptions = {
     readEarlier?: () => ClaudeTranscriptObservation,
   ) => ClaudeTranscriptObservation["usage"] | undefined;
   isCatalogObserved?: () => boolean;
+  isProjectAgentMember?: (sessionId: string) => boolean;
 };
 
 export type TerminalHandoverBridge = Pick<

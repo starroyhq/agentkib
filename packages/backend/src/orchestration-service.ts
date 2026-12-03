@@ -145,12 +145,12 @@ import {
 } from "./orchestration-tools";
 export { LEAD_INSTRUCTIONS, leadInstructions } from "./orchestration-tools";
 import {
+  assertWorkerSettingsMutation,
   delegatedWorkerSettings,
   projectWorkerSettings,
   WorkerSettingsReads,
   workerSettingsInput,
   workerSettingsPatch,
-  workerSettingsRunning,
 } from "./orchestration-worker-settings";
 import {
   codexExternalTurn,
@@ -2685,7 +2685,7 @@ export class OrchestrationService {
     if (!this.#inAssignedWorkspace(lane, live))
       return refuse(REMOTE_ERROR_CODES.workerNotControllable);
     const status = workerStatus(live);
-    if (changing && workerSettingsRunning(live, status)) return refuse("worker-running");
+    if (changing) assertWorkerSettingsMutation(live, status);
     if (!route) return refuse("worker-settings-unavailable");
     const session = { sessionId: lane.sessionId };
     const agent = lane.agent ?? "codex";
@@ -2735,7 +2735,7 @@ export class OrchestrationService {
     if (!this.#inAssignedWorkspace(lane, latest))
       return refuse(REMOTE_ERROR_CODES.workerNotControllable);
     const latestStatus = workerStatus(latest);
-    if (workerSettingsRunning(latest, latestStatus)) return refuse("worker-running");
+    assertWorkerSettingsMutation(latest, latestStatus);
     const patch = workerSettingsPatch(change, view);
     if (!view.settings.editable || latestStatus !== "idle" || latest.activity === "compacting")
       return refuse("worker-settings-unavailable");

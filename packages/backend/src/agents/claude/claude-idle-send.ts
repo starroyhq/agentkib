@@ -1,3 +1,5 @@
+import type { SessionStore } from "../../session-store";
+import type { ClaudeRecord } from "./claude-managed-record";
 import type { SessionReaders } from "../../session-readers";
 import type { ClaudeTerminalHandoverSource } from "./claude-bridge";
 import type { ClaudeOwnershipRead } from "./claude-session-owner";
@@ -63,4 +65,24 @@ export function unownedClaudeLive(
     permissionMode: "cli-configured",
     usage,
   };
+}
+
+export function readClaudeNativeTarget(
+  sessions: SessionReaders,
+  store: SessionStore,
+  id: string,
+  managed: ClaudeRecord | null,
+  verifyStoredTranscript: boolean,
+) {
+  if (managed) {
+    const { workspaceId, workspace, nativeId } = managed;
+    if (verifyStoredTranscript && !managed.fresh)
+      sessions.verifiedClaudeControlTarget(nativeId, workspace);
+    return { workspaceId, workspace, nativeId };
+  }
+  const { workspaceId, workspace, nativeId, directoryMissing } =
+    sessions.verifiedClaudeReadSource(id);
+  if (directoryMissing) throw new Error("session-directory-missing");
+  if (store.get(id)?.availability !== "readable") throw new Error("session-unavailable");
+  return { workspaceId, workspace, nativeId };
 }

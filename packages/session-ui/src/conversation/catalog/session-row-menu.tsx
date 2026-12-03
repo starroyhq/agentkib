@@ -312,7 +312,10 @@ export function SessionManagementRowMenu({
   const showPin =
     hasSessionPinning(session) || (!!sidebar && !!sessionProviderDeclaration(agent)?.pinning);
   const canManage = !pinOnly && !!managedAgentOf(agent);
-  const registered = sessionManagementCapabilities(agent);
+  const registered = sessionManagementCapabilities(
+    agent,
+    managementAllowed ? { reason: features?.sessionReason, features } : undefined,
+  );
   const readStateProvider = sessionDetailCapabilities(agent).history.readState;
   const sameProbeScope = probeState.host === cacheHost && probeState.scopeKey === cacheScopeKey;
   const cachedRegistration = readCachedReadStateMarkRegistration(cacheHost, cacheScopeKey);

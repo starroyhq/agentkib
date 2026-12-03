@@ -958,6 +958,10 @@ export class TypeScriptBackend {
           {
             isSessionObserved: (id) => this.#sessionStream?.hasSubscribers(id) ?? false,
             isCatalogObserved: () => this.#sessionStream?.hasSubscribers("") ?? false,
+            isProjectAgentMember: (id) => {
+              const registry = this.#orchestration?.registry;
+              return !!(registry?.get(id) || registry?.leadOfLane(id));
+            },
             quitContinuationPending: (id) => this.#quitWork?.continuationPending(id) ?? true,
             isSessionBridged: (sessionId, ignoreManagedReceipts) => {
               this.#claudeBridge?.assertRegistryValid();

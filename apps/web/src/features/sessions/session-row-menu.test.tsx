@@ -157,6 +157,27 @@ describe("a session row's menu in the browser", () => {
     },
   );
 
+  it.each([
+    ["claude-transcript-missing", true, true],
+    ["claude-transcript-missing", false, false],
+    [undefined, true, false],
+  ])(
+    "only offers Claude archive for missing history with permission (%s, %s)",
+    async (reason, available, offered) => {
+      client.sessionCapabilities.mockResolvedValue({
+        sessionId: "session",
+        reason,
+        features: { archive: { available } },
+      });
+      render(<SessionRowMenu session={summary("claude-code")} />);
+      await act(async () => openMenu());
+      const name = /^(Archive|Remove from list)$/;
+      if (offered)
+        expect(await screen.findByRole("menuitem", { name })).not.toHaveAttribute("aria-disabled");
+      else expect(screen.queryByRole("menuitem", { name })).not.toBeInTheDocument();
+    },
+  );
+
   it("is rendered beside the row, never inside its button", () => {
     render(
       <SessionCatalog

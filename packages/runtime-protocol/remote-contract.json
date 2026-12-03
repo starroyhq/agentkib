@@ -3597,6 +3597,18 @@
         "reason": "claude-terminal-report-unconfirmed"
       }
     },
+    "claudeTranscriptMissing": {
+      "code": "claude-transcript-missing",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "claude-transcript-missing"
+      }
+    },
     "clientLimit": {
       "code": "client_limit",
       "retry": "unclassified",

@@ -2304,7 +2304,7 @@ export class ClaudeManagedReadOwner {
         throw new Error("unverified-session-identity");
       const fingerprint = this.#targetFingerprint(record.nativeId, record.workspace);
       if (target.fingerprint !== fingerprint) throw new Error("claude-session-fingerprint-changed");
-      const forkCutoff = await this.#verifiedForkCutoff(record, idle);
+      const forkCutoff = await verifiedClaudeForkCutoff(this.sessions, this.dataDir, record, idle);
       if (this.#targetFingerprint(record.nativeId, record.workspace) !== fingerprint)
         throw new Error("claude-session-fingerprint-changed");
       const existingFork = this.#load(value.requestId);
@@ -4771,6 +4771,7 @@ export class ClaudeManagedReadOwner {
       this.#runners.get(id) !== runner ||
       this.#starting.has(id) ||
       this.#activeHostClaims.has(id) ||
+      this.continuation.terminalHandover?.hasInflightInput?.(id) ||
       this.#isSessionBridged(current, true) ||
       this.#hostState.unknownScheduleRequestIds(id).size > 0 ||
       this.#hostState
@@ -4784,9 +4785,9 @@ export class ClaudeManagedReadOwner {
       read: () => this.#load(id),
       save: (current) => this.#save(current),
       stillAllowed: (current) => !blocked(current),
-      verifyNoOwner: async () => {
+      verifyOwnership: async () => {
         this.#assertNativeAliasesConfirmed(id, nativeId, record.workspace);
-        await this.#ensureNoExternalOwner(nativeId);
+        await verifyPreviousManagedWriterExited(this.#ownership, record);
         this.#assertNativeAliasesConfirmed(id, nativeId, record.workspace);
       },
     });
@@ -5897,11 +5898,15 @@ export class ClaudeManagedReadOwner {
   ): Promise<void> {
     const id = target.sessionId;
     await this.#serializeSession(id, async () => {
-      const record = this.#load(id);
       if (this.#shuttingDown) throw new Error("session-unavailable");
+      this.validateNativeBridgeTarget(target, true, claim.bindingId, true);
+      let record = this.#load(id);
       if (claim.instanceId === record?.terminalHandoverInstanceId)
         throw new Error("stale-instance");
-      this.validateNativeBridgeTarget(target, true, claim.bindingId, true);
+      if (claudeOwnedWriterUnconfirmed(record)) {
+        claim.assertAuthorized();
+        await this.#requestLocked("live", () => (record = this.#load(id)), id, false);
+      }
       const install = (returned?: ClaudeRecord) => {
         claim.assertAuthorized();
         this.validateNativeBridgeTarget(target, true, claim.bindingId);
@@ -6143,7 +6148,7 @@ export class ClaudeManagedReadOwner {
       (await canRecoverClaudeFork(
         record,
         () => this.#starting.has(id),
-        () => this.#verifiedForkCutoff(record, false),
+        () => verifiedClaudeForkCutoff(this.sessions, this.dataDir, record, false),
       ));
     const inactiveDraft = version && controls && this.#inactiveDraftAvailable(id, live);
     const readableResources = owned || inactiveDraft;
@@ -6332,10 +6337,6 @@ export class ClaudeManagedReadOwner {
       commands: this.#commandCatalog(id),
       features,
     };
-  }
-
-  #verifiedForkCutoff(record: ClaudeRecord, idle: boolean) {
-    return verifiedClaudeForkCutoff(this.sessions, this.dataDir, record, idle);
   }
 
   /** Whether a Claude Desktop record names this session; null when its records cannot be read. */

@@ -7,6 +7,7 @@ import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/p
 import { claudeWorkerControlInput } from "../../../packages/backend/src/agents/claude/claude-host-control-input";
 import { recordClaudeWriterCleanup } from "../../../packages/backend/src/agents/claude/claude-writer-cleanup";
 import { readClaudeManagedCompletion } from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
+import * as macSystem from "../../../packages/backend/src/mac-boot-identity";
 import * as macOwnedProcesses from "../../../packages/backend/src/mac-owned-process-tree";
 import { createHash, randomUUID } from "node:crypto";
 import { withPersonStop } from "../../../packages/backend/src/sessions/person-stop";
@@ -1263,6 +1264,127 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             expect(JSON.parse(readFileSync(recordFile, "utf8"))).toMatchObject({ released: true });
           }
         }
+      },
+    );
+
+    const cleanupBridgeScenarios = [
+      "captured tree",
+      "same boot",
+      "new boot",
+      "different Mac",
+      "pending receipt",
+      "stale proof",
+      "stale proof from another Mac",
+    ];
+    it.each(cleanupBridgeScenarios)(
+      "keeps a recovered foreground terminal on the normal bridge path (%s)",
+      async (scenario) => {
+        const original = { machine: "a".repeat(64), boot: "b".repeat(64) };
+        const system = vi.spyOn(macSystem, "macBootIdentity").mockReturnValue(original);
+        const exit = vi.spyOn(macOwnedProcesses, "macOwnedExitConfirmed").mockReturnValue(false);
+        const f = handoverFixture();
+        const { id } = f;
+        await expect(
+          f.owner.adoptExitedTerminal(
+            id,
+            f.bridge,
+            () => "lead-owner",
+            () => true,
+          ),
+        ).resolves.toBe(true);
+        await f.owner.shutdown();
+        const file = path.join(f.root, "claude-managed", id + ".json");
+        const record = JSON.parse(readFileSync(file, "utf8"));
+        record.snapshot = {
+          ...record.snapshot,
+          status: "outcome-unknown",
+          reason: "Claude process cleanup unconfirmed: owned root exited before frozen capture",
+          sendEnabled: false,
+          stopEnabled: false,
+        };
+        const staleProof = scenario.startsWith("stale proof");
+        if (scenario === "captured tree" || staleProof) {
+          recordClaudeWriterCleanup(record, {
+            cleanupEvidence: [[23, "1", "12"]],
+            cleanupExitObservation: null,
+            isRetiring: false,
+          });
+          exit.mockImplementation((proof) => Array.isArray(proof));
+        }
+        const oldProof = record.writerCleanup;
+        const firstBoot = staleProof
+          ? {
+              machine:
+                scenario === "stale proof from another Mac" ? "d".repeat(64) : original.machine,
+              boot: "e".repeat(64),
+            }
+          : original;
+        if (staleProof) {
+          record.snapshot.revision++;
+          system.mockReturnValue(firstBoot);
+        }
+        writeFileSync(file, JSON.stringify(record));
+        f.registerForeground();
+        vi.spyOn(ClaudeSessionOwnerProbe.prototype, "foregroundProcess").mockResolvedValue({
+          pid: process.pid,
+          start: "Fri Nov 30 05:00:00 2099",
+        });
+        const claim = {
+          source: "reconnect" as const,
+          instanceId: randomUUID(),
+          bindingId: f.source.bindingId,
+          assertAuthorized: vi.fn(),
+        };
+        const accept = vi.fn();
+        const reconnect = (owner: ClaudeManagedReadOwner) =>
+          owner.acquireNativeTerminal(f.source.target, claim, accept);
+        const first = f.makeOwner(undefined, undefined, 60_000);
+        const before = f.frames();
+        if (scenario === "captured tree") {
+          await expect(reconnect(first)).resolves.toBeUndefined();
+        } else {
+          await expect(reconnect(first)).rejects.toThrow("held:writer-unconfirmed");
+          expect(accept).not.toHaveBeenCalled();
+          expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
+            released: false,
+            writerCleanup:
+              scenario === "stale proof from another Mac"
+                ? oldProof
+                : { version: 1, system: firstBoot },
+          });
+          if (scenario === "stale proof") {
+            const saved = JSON.parse(readFileSync(file, "utf8")).writerCleanup;
+            expect(saved.scope).not.toBe(oldProof.scope);
+            expect(saved).not.toHaveProperty("identities");
+          }
+          await first.shutdown();
+          if (scenario !== "same boot")
+            system.mockReturnValue({
+              machine: scenario === "different Mac" ? "d".repeat(64) : firstBoot.machine,
+              boot: "c".repeat(64),
+            });
+          const next = f.makeOwner(undefined, undefined, 60_000);
+          if (scenario === "pending receipt")
+            claimManagedCommand(f.root, randomUUID(), id, "inflight", "desktop-local", {
+              operation: "send",
+              workspaceId: "workspace",
+              executionMode: "claude-managed",
+              runtimeBootId: first.bootId,
+            });
+          if (scenario === "new boot" || scenario === "stale proof")
+            await expect(reconnect(next)).resolves.toBeUndefined();
+          else await expect(reconnect(next)).rejects.toThrow("held:writer-unconfirmed");
+        }
+        const saved = JSON.parse(readFileSync(file, "utf8"));
+        if (["captured tree", "new boot", "stale proof"].includes(scenario)) {
+          expect(accept).toHaveBeenCalledExactlyOnceWith(true);
+          expect(saved).toMatchObject({ released: true, terminalReturn: "terminal" });
+          expect(saved).not.toHaveProperty("writerCleanup");
+        } else {
+          expect(accept).not.toHaveBeenCalled();
+          expect(saved).toMatchObject({ released: false, snapshot: { status: "outcome-unknown" } });
+        }
+        expect(f.frames()).toEqual(before);
       },
     );
 

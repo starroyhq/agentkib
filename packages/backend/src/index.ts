@@ -198,6 +198,7 @@ import {
   type SessionStreamEvent,
   type SessionSubscription,
   type SubagentCatalog,
+  withoutClaudeUpdateSummaries,
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
 import { SessionStreamHub, sessionStreamNotifier } from "./session-stream";
@@ -611,7 +612,9 @@ export class TypeScriptBackend {
           { key: workspaceSessionsReadKey, until: "start" },
         ),
         [rpc.sessionEvents]: readMethod((params) =>
-          readSessionHistory(() => this.#sessions!.events(params)),
+          readSessionHistory(() => this.#sessions!.events(params)).then(
+            withoutClaudeUpdateSummaries,
+          ),
         ),
         [rpc.sessionDocument]: readMethod((params) => {
           const { sessionId } = parameters(z.object({ sessionId: z.string() }), params);

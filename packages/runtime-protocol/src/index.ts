@@ -38,6 +38,7 @@ export * from "./notification-actions";
 export * from "./notification-policy";
 export * from "./scope-registry";
 export * from "./peer-payload";
+export * from "./claude-update-summary";
 export {
   SESSION_COLLECTIONS,
   sessionCollection,

@@ -24,6 +24,9 @@ import {
   sessionProviderCapabilities,
   sessionProviderDeclaration,
   sessionMessageFits,
+  claudeUpdateSummariesRequested,
+  withoutClaudeUpdateStreamSummary,
+  withoutClaudeUpdateSummaries,
   type ConversationReadStateUpdate,
   type HistoryReference,
   type ManagedAgent,
@@ -115,6 +118,19 @@ import {
 import { CLAUDE_LOCAL_OWNER, localClaudeRequest } from "./local-claude";
 import { requestProjectAgent } from "./project-agent-request";
 import { HttpError, rejectAccessRead } from "./http-error";
+import {
+  type PairedRateClass,
+  type RequestRateWindow,
+  REQUEST_RATE_WINDOW_MS,
+  MAX_REQUEST_RATE_KEYS,
+  PAIRED_REQUEST_LIMIT,
+  PAIRED_STREAM_LIMIT,
+  PAIRED_PROBE_LIMIT,
+  API_REQUEST_LIMIT,
+  PAIRED_REST_LIMIT,
+  pairedRateClass,
+  requestRateError,
+} from "./request-rate";
 import { newPairingCode, tryPairingCode, type PairingCode } from "./pairing-code";
 import {
   continuationPreflightReason,
@@ -429,45 +445,6 @@ function requireConversationProtocol(req: ConversationRequest) {
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.incompatibleProtocol);
 }
 
-type PairedRateClass = "api" | "stream" | "probe" | "other";
-type RequestRateWindow = {
-  count: number;
-  until: number;
-  paired?: Record<Exclude<PairedRateClass, "other">, number>;
-};
-const REQUEST_RATE_WINDOW_MS = 60_000;
-const MAX_REQUEST_RATE_KEYS = 4096;
-const PAIRED_REQUEST_LIMIT = 600;
-const PAIRED_STREAM_LIMIT = 30;
-const PAIRED_PROBE_LIMIT = 30;
-const API_REQUEST_LIMIT = 180;
-const PAIRED_REST_LIMIT = PAIRED_REQUEST_LIMIT - PAIRED_STREAM_LIMIT - PAIRED_PROBE_LIMIT;
-
-function pairedRateClass(
-  method: string | undefined,
-  pathname: string,
-  lan: boolean,
-): PairedRateClass {
-  if (!pathname.startsWith(`${REMOTE_ROUTE_BASE}/`) || (lan && method === "OPTIONS"))
-    return "other";
-  if (method === "GET") {
-    if (pathname === `${REMOTE_ROUTE_BASE}${REMOTE_ROUTE.stream}`) return "stream";
-    if (
-      pathname === `${REMOTE_ROUTE_BASE}${REMOTE_ROUTE.info}` ||
-      pathname === `${REMOTE_ROUTE_BASE}${REMOTE_ROUTE.access}`
-    )
-      return "probe";
-  }
-  return "api";
-}
-
-function requestRateError(until: number, now: number): HttpError {
-  return new HttpError(
-    REMOTE_ERROR_CONTRACT.rateLimited.http.status,
-    REMOTE_ERROR_CODES.rateLimited,
-    Math.max(1, Math.ceil((until - now) / 1000)),
-  );
-}
 type ActionAdmission = {
   hash: string;
   operation: string;
@@ -8725,8 +8702,15 @@ export class WebAccessService {
       if (this.grant(hash).id !== device.id)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
       if (boot !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-      return this.json(res, 200, result);
+      return this.json(
+        res,
+        200,
+        claudeUpdateSummariesRequested(url.searchParams)
+          ? result
+          : withoutClaudeUpdateSummaries(result),
+      );
     }
+    const claudeUpdates = claudeUpdateSummariesRequested(url.searchParams);
     const sessionId =
       path === REMOTE_ROUTE.catalog ||
       (path === REMOTE_ROUTE.stream && !url.searchParams.has("sessionId"))
@@ -9060,7 +9044,9 @@ export class WebAccessService {
           while (queue.length && !closed) {
             const event = queue.shift()!;
             queuedBytes -= Buffer.byteLength(JSON.stringify(event));
-            const value = await project(event);
+            const value = await project(
+              claudeUpdates ? event : withoutClaudeUpdateStreamSummary(event),
+            );
             await write(
               `id: ${value.cursor}\nevent: session-event\ndata: ${JSON.stringify(value)}\n\n`,
             );
@@ -9393,6 +9379,7 @@ export class WebAccessService {
       return this.json(res, 200, { taskSummary }, options);
     }
     if (readCatalog) result = projectCatalogForClient(result, remoteCatalog);
+    if (eventsRead && !claudeUpdates) result = withoutClaudeUpdateSummaries(result);
     return this.json(res, 200, result, { compress: gzip });
   }
   private async static(req: ConversationRequest, res: ConversationResponse) {

@@ -166,6 +166,14 @@ export const REMOTE_CONVERSATION_INPUT_CORRELATION = {
   receiptNull: "stop-waiting-for-native-row",
 } as const;
 
+export const REMOTE_CONVERSATION_CLAUDE_UPDATES = {
+  eventField: "claude_update_summary",
+  query: "claudeUpdates",
+  queryValue: "1",
+  desktopSubscriptionArgument: true,
+  peerEventCapability: "claude-update-summary",
+} as const;
+
 export const REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT = {
   field: "block_identity",
   optional: true,

@@ -175,6 +175,14 @@ abstract final class AgentKibRemoteContract {
     "receiptNull": "stop-waiting-for-native-row",
   };
 
+  static const remoteConversationClaudeUpdates = {
+    "eventField": "claude_update_summary",
+    "query": "claudeUpdates",
+    "queryValue": "1",
+    "desktopSubscriptionArgument": true,
+    "peerEventCapability": "claude-update-summary",
+  };
+
   static const remoteConversationBlockIdentityContract = {
     "field": "block_identity",
     "optional": true,

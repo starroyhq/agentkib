@@ -21,6 +21,7 @@ import {
 } from "../antigravity/antigravity-acp";
 import { devinUsageLimitHit, type UsageLimitHit, type UsageLimitView } from "../../usage-limit";
 import { anchorWorkerReportMessage } from "../../worker-report-ledger";
+import { selectWorkerTurnReply } from "../../worker-turn-reply";
 import { DevinRoleLogin } from "./devin-role-login";
 import { DEVIN_NATIVE_ID, devinSessionLock } from "./devin-session-lock";
 import type { DevinWorkspaceTrust } from "./devin-workspace-trust";
@@ -1172,6 +1173,7 @@ export class DevinManagedRunner {
     this.#completedTurnId = turnId;
     this.#turnId = null;
     this.#revision++;
+    const reportedOutcome = stopped ? "cancelled" : failed || limit ? "failed" : "completed";
     // Told before the idle state goes out, so that what follows it already knows the outcome.
     if (this.#nativeId && turnId)
       try {
@@ -1180,8 +1182,8 @@ export class DevinManagedRunner {
           turnId,
           startedAt: new Date(startedAt).toISOString(),
           endedAt: new Date(endedAt).toISOString(),
-          outcome: stopped ? "cancelled" : failed || limit ? "failed" : "completed",
-          ...this.#answer(startedAt, endedAt),
+          outcome: reportedOutcome,
+          ...this.#answer(reportedOutcome, startedAt, endedAt),
           usageLimit: limit,
         });
       } catch {
@@ -1193,11 +1195,11 @@ export class DevinManagedRunner {
   }
 
   /**
-   * The last prompt in the history read, and the answer to it: Devin's last reply in that turn
-   * that is not commentary. AgentKib's own continue is not an item, so a continued turn answers
-   * under the prompt it continues.
+   * A continued turn can still answer under the prompt it continues. Its
+   * timestamp must tie the reported text to this run.
    */
   #answer(
+    outcome: DevinTurnEnd["outcome"],
     startedAt: number,
     endedAt: number,
   ): Pick<
@@ -1212,6 +1214,7 @@ export class DevinManagedRunner {
     const newestFirst = [...this.#items].reverse();
     const prompt = newestFirst.find((item) => item.kind === "user-message");
     const historyTurnId = text(prompt?.turn_id) ?? text(prompt?.id);
+    // Keep the existing native read-state anchor separate from the report.
     const answer = historyTurnId
       ? newestFirst.find(
           (item) =>
@@ -1220,11 +1223,18 @@ export class DevinManagedRunner {
             item.message_phase !== "commentary",
         )
       : undefined;
-    // A failure or very early stop may leave only the previous turn's history. It cannot anchor
-    // this turn's read state or supply its answer in a Worker report.
-    const fresh = [prompt, answer].some((item) =>
-      devinItemInTurn(item?.timestamp, startedAt, endedAt),
-    );
+    // An early stop can leave only the previous prompt and its answer.
+    const reply = historyTurnId
+      ? selectWorkerTurnReply(
+          this.#items,
+          outcome,
+          (item) =>
+            item.turn_id === historyTurnId && devinItemInTurn(item.timestamp, startedAt, endedAt),
+        )
+      : undefined;
+    const fresh =
+      reply !== undefined ||
+      [prompt, answer].some((item) => devinItemInTurn(item?.timestamp, startedAt, endedAt));
     const freshAnswer = devinItemInTurn(answer?.timestamp, startedAt, endedAt);
     const answerItemId = text(answer?.id);
     return {
@@ -1234,9 +1244,7 @@ export class DevinManagedRunner {
       ...(answerItemId && answer?.message_phase === "final_answer" && freshAnswer
         ? { observedAnswerItemId: answerItemId }
         : {}),
-      ...(typeof answer?.content === "string" && freshAnswer
-        ? { observedReplyText: answer.content }
-        : {}),
+      ...(reply === undefined ? {} : { observedReplyText: reply }),
     };
   }
 

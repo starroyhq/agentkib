@@ -197,6 +197,8 @@ refusal when a handback is blocked.
 Snapshots are previews of the latest 80 text rows and 100 tool records, subject to
 a byte budget. Clipped text has an explicit marker. Complete history continues to
 use AgentKib's original history provider. Hidden thinking is never forwarded.
+Hosts can show completed Claude Code updates marked as visible narration from
+native history when the viewer opts in. The plugin does not send thinking bodies.
 
 When the Runtime offers `terminal-worker-activity`, version 0.5.5 can report
 foreground work for a Project Agent's Worker. The main turn's tool call hook

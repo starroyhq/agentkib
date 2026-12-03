@@ -26,6 +26,7 @@ export interface BridgeLead {
   selfTurn?(sessionId: string): { stopAs: string } | null;
   /** Why its delegation is paused, or null; the terminal tells the person. */
   paused?(sessionId: string): string | null;
+  reportUnconfirmed?(sessionId: string, reportIds: readonly string[]): void;
   reportPauseChanged?(sessionId: string, paused: boolean): void | Promise<void>;
   ownedReportIds?(sessionId: string): ReadonlySet<string>;
   drainReturnedReports?(

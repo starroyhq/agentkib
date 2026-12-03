@@ -25,6 +25,7 @@ export type ClaudeTerminalHandoverCallbacks = {
   source: ClaudeBridge["terminalHandoverSource"];
   finish: ClaudeBridge["finishTerminalHandover"];
   reportOwner: (id: string) => string | undefined;
+  recoverReports?: ClaudeBridge["reconcileManagedReports"];
   recoverInputs?: ClaudeBridge["reconcileExitedTerminalInputs"];
   hasInflightInput?: ClaudeBridge["hasTerminalInputInflight"];
   inflightInputSessions?: () => Iterable<string>;
@@ -38,6 +39,7 @@ export function claudeTerminalHandoverCallbacks(
     source: (id) => bridge()?.terminalHandoverSource(id),
     finish: (source) => bridge()?.finishTerminalHandover(source),
     reportOwner,
+    recoverReports: (...args) => bridge()?.reconcileManagedReports(...args),
     recoverInputs: async (id, verify, finalize) =>
       (await bridge()?.reconcileExitedTerminalInputs(id, verify, finalize)) ?? false,
     hasInflightInput: (id) => bridge()?.hasTerminalInputInflight(id) ?? false,

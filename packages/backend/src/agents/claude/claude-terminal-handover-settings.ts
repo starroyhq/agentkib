@@ -1,11 +1,19 @@
-import { isClaudePermissionMode, type ClaudePermissionMode } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  isClaudePermissionMode,
+  type ClaudePermissionMode,
+} from "@agentkib/runtime-protocol";
 import type {
   ClaudeContinuationOptions,
   StagedTerminalAdoption,
 } from "./claude-continuation-options";
-import type { ClaudeSettings } from "./claude-host-state";
+import {
+  validClaudeDeviceId,
+  type ClaudeHostStateStore,
+  type ClaudeSettings,
+} from "./claude-host-state";
 import type { ClaudeRecord } from "./claude-managed-record";
-import type { ClaudeTerminalHandoverSource } from "./claude-bridge";
+import type { ClaudeBridge, ClaudeTerminalHandoverSource } from "./claude-bridge";
 import { readClaudeTranscriptObservation } from "./claude-context-usage";
 import { object } from "./claude-managed-io";
 import { normalizeObservedPermissionMode } from "./claude-runner-options";
@@ -123,6 +131,15 @@ export function currentClaudeHandoverSource(
   source: ClaudeTerminalHandoverSource,
   current: ClaudeTerminalHandoverSource | undefined,
 ): ClaudeTerminalHandoverSource {
+  assertCurrentClaudeHandoverBinding(source, current);
+  if (current.reason) throw new Error(current.reason);
+  return current;
+}
+
+function assertCurrentClaudeHandoverBinding(
+  source: ClaudeTerminalHandoverSource,
+  current: ClaudeTerminalHandoverSource | undefined,
+): asserts current is ClaudeTerminalHandoverSource {
   if (
     !current ||
     current.bindingId !== source.bindingId ||
@@ -134,8 +151,59 @@ export function currentClaudeHandoverSource(
     current.target.registeredWorkspace !== source.target.registeredWorkspace
   )
     throw new Error("unverified-session-identity");
-  if (current.reason) throw new Error(current.reason);
-  return current;
+}
+
+export async function settleClaudeHandoverReports(
+  source: ClaudeTerminalHandoverSource,
+  read: () => ClaudeTerminalHandoverSource | undefined,
+  verifyNoOwner: () => Promise<void>,
+  reconcile?: ClaudeBridge["reconcileManagedReports"],
+): Promise<ClaudeTerminalHandoverSource> {
+  const current = read();
+  if (current?.reason !== REMOTE_ERROR_CODES.claudeTerminalReportUnconfirmed || !reconcile)
+    return currentClaudeHandoverSource(source, current);
+  const verify = async () => {
+    await verifyNoOwner();
+    assertCurrentClaudeHandoverBinding(source, read());
+  };
+  await verify();
+  await reconcile(source.target.sessionId, verify, true);
+  return currentClaudeHandoverSource(source, read());
+}
+
+export function claudeHandoverResult(sessionId: string, requestId: string, runtimeBootId: string) {
+  return (controlOutcome: "accepted" | "not-dispatched" | "unknown", reason?: string) => ({
+    accepted: controlOutcome === "accepted",
+    completed: controlOutcome === "accepted",
+    controlOutcome,
+    sessionId,
+    requestId,
+    runtimeBootId,
+    ...(reason ? { reason } : {}),
+  });
+}
+
+export function prepareClaudeHandoverCommit(
+  record: ClaudeRecord,
+  source: ClaudeTerminalHandoverSource,
+  reportDeviceId: string | undefined,
+  settings: ClaudeSettings,
+  host: ClaudeHostStateStore,
+  commit: () => void,
+  finish: ClaudeBridge["finishTerminalHandover"],
+) {
+  const id = record.id;
+  if (source.reports.length && !validClaudeDeviceId(reportDeviceId))
+    throw new Error("claude-terminal-report-owner-unavailable");
+  return (continuation?: { id: string; deviceId: string; text: string }) => {
+    record.terminalHandover = true;
+    if (source.lastLeaseId) record.terminalHandoverLeaseId = source.lastLeaseId;
+    record.terminalHandoverInstanceId = source.lastInstanceId;
+    record.terminalHandoverAt = new Date().toISOString();
+    host.importTerminalHandover(id, settings, source.reports, reportDeviceId, continuation);
+    commit();
+    finish(source);
+  };
 }
 
 export async function stageUnboundClaudeWorkerSend(

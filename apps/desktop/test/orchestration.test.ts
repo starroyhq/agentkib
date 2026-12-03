@@ -1522,6 +1522,40 @@ describe("Project Agent worker notice", () => {
     expect(orchestration.canAttachTerminalLead(LEAD, "w1")).toBe(false);
   });
 
+  it("lets a hosted tool call already admitted finish after the terminal takes over", async () => {
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    let terminal = false;
+    const send = vi.fn(async () => {
+      started.resolve();
+      await finish.promise;
+      return { accepted: true, controlOutcome: "accepted" };
+    });
+    const { lanes } = host({ control: send, terminalLeadOwnsEndpoint: () => terminal });
+    const orchestration = service(lanes);
+    await assignWorker(orchestration);
+    const endpoint = (await orchestration.leadEndpoint(LEAD))!;
+    const client = new Client({ name: "hosted-lead", version: "1.0.0" });
+    cleanups.push(() => client.close());
+    await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url)));
+    const task = { name: "worker_send", arguments: { worker: "worker-1", text: "Task" } };
+    const reply = client.callTool(task).catch(() => undefined);
+    try {
+      await started.promise;
+      terminal = true;
+      orchestration.terminalLeadAttached(LEAD);
+      await expect(orchestration.leadEndpoint(LEAD)).resolves.toBeNull();
+      await expect(client.callTool(task)).rejects.toThrow();
+    } finally {
+      finish.resolve();
+    }
+    await reply;
+    await expect.poll(() => orchestration.registry.get(LEAD)?.records).toEqual(
+      expect.arrayContaining([expect.objectContaining({ kind: "send", outcome: "accepted" })]),
+    );
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it("offers the host notice to managed leads and only to Claude terminal leads", async () => {
     const { lanes } = host();
     const orchestration = service(lanes);

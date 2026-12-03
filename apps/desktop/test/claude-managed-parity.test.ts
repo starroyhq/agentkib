@@ -2141,6 +2141,33 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it.each(["verified", "unconfirmed", "binding-changed"])(
+      "settles offered reports inside the normal automatic takeover (%s)",
+      async (scenario) => {
+        const f = handoverFixture();
+        f.source.reason = "claude-terminal-report-unconfirmed";
+        const reconcile = vi.fn(async (_id, verifyNoOwner: () => Promise<void>) => {
+          await verifyNoOwner();
+          if (scenario === "binding-changed")
+            f.bridge.terminalHandoverSource.mockReturnValue({
+              ...f.source,
+              bindingId: randomUUID(),
+              reason: null,
+            });
+          else if (scenario === "verified") f.source.reason = null;
+        });
+        const bridge = { ...f.bridge, reconcileManagedReports: reconcile };
+        const success = scenario === "verified";
+        await expect(
+          f.owner.adoptExitedTerminal(f.id, bridge, () => "lead-owner", () => true),
+        ).resolves.toBe(success);
+        expect(reconcile).toHaveBeenCalledExactlyOnceWith(f.id, expect.any(Function), true);
+        expect(f.owner.queuedReports(f.id)).toBe(success ? 1 : 0);
+        expect(f.bridge.finishTerminalHandover).toHaveBeenCalledTimes(success ? 1 : 0);
+        expect(f.frames()).toEqual([]);
+      },
+    );
+
     it("withholds managed settings while a resumed terminal has not rejoined the bridge", async () => {
       const f = handoverFixture();
       await expect(

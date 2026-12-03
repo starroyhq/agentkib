@@ -151,7 +151,10 @@ import {
 import { ensureNoWindowsClaudeRecoveryOwner } from "./claude-windows-recovery-owner";
 import {
   applyUnboundWorkerPermission,
+  claudeHandoverResult,
   currentClaudeHandoverSource,
+  prepareClaudeHandoverCommit,
+  settleClaudeHandoverReports,
   proveClaudeHandoverSettings,
   prepareClaudeTerminalSend,
   stageUnboundClaudeWorkerSend,
@@ -3177,6 +3180,7 @@ export class ClaudeManagedReadOwner {
       canAdopt: () => !this.#shuttingDown && canAdopt(),
       record: () => this.#load(id),
       source: () => bridge.terminalHandoverSource(id),
+      canRecoverReports: !!bridge.reconcileManagedReports,
       returnRefusal: (record) => automaticClaudeHandoverRefusal(this.dataDir, record),
       // Without a plugin, a terminal exit leaves no event to invalidate a cached owner.
       live: () => this.#requestOperation(live, () => this.#live(id, true, 0, true)),
@@ -3238,18 +3242,7 @@ export class ClaudeManagedReadOwner {
       const release = owned ? null : this.#tryLock(id);
       if (!owned && !release) throw new Error("session-managed-by-another-runtime");
       if (release) this.#ownerLocks.set(id, release);
-      const result = (
-        controlOutcome: "accepted" | "not-dispatched" | "unknown",
-        reason?: string,
-      ) => ({
-        accepted: controlOutcome === "accepted",
-        completed: controlOutcome === "accepted",
-        controlOutcome,
-        sessionId: id,
-        requestId,
-        runtimeBootId,
-        ...(reason ? { reason } : {}),
-      });
+      const result = claudeHandoverResult(id, requestId, runtimeBootId);
       let externalEffect = false;
       try {
         const source = bridge.terminalHandoverSource(id);
@@ -3257,7 +3250,8 @@ export class ClaudeManagedReadOwner {
         if (automatic && (source.bindingId !== automatic.bindingId || !automatic.canAdopt()))
           return result("not-dispatched", "report-authorization-changed");
         const modelAtAdmission = source.model;
-        if (source.reason && !remote) throw new Error(source.reason);
+        if (source.reason && !remote && source.reason !== "claude-terminal-report-unconfirmed")
+          throw new Error(source.reason);
         if (this.managedWorkspace(id)) throw new Error("session-already-managed");
         if (!supportsClaudeManagedRunner() || !(await this.#installationVersion()))
           throw new Error("claude-terminal-handover-unavailable");
@@ -3358,7 +3352,12 @@ export class ClaudeManagedReadOwner {
             throw new Error(String(previous.reason ?? "session-busy"));
         }
         const readSource = () => bridge.terminalHandoverSource(id, remote ? requestId : undefined);
-        const handoverSource = currentClaudeHandoverSource(source, readSource());
+        const handoverSource = await settleClaudeHandoverReports(
+          source,
+          readSource,
+          () => this.#ensureNoExternalOwner(source.target.nativeId),
+          bridge.reconcileManagedReports?.bind(bridge),
+        );
         let settingsProof;
         try {
           settingsProof = await this.#terminalHandoverSettingsProof(
@@ -3455,26 +3454,18 @@ export class ClaudeManagedReadOwner {
     settings: ClaudeSettings,
     finish: TerminalHandoverBridge["finishTerminalHandover"],
   ) {
-    const id = record.id;
-    const reportDeviceId = reportOwner(id);
-    if (source.reports.length && !validClaudeDeviceId(reportDeviceId))
-      throw new Error("claude-terminal-report-owner-unavailable");
-    return (continuation?: { id: string; deviceId: string; text: string }) => {
-      record.terminalHandover = true;
-      this.#lastPermission.delete(id);
-      if (source.lastLeaseId) record.terminalHandoverLeaseId = source.lastLeaseId;
-      record.terminalHandoverInstanceId = source.lastInstanceId;
-      record.terminalHandoverAt = new Date().toISOString();
-      this.#hostState.importTerminalHandover(
-        id,
-        settings,
-        source.reports,
-        reportDeviceId,
-        continuation,
-      );
-      this.#save(record, true);
-      finish(source);
-    };
+    return prepareClaudeHandoverCommit(
+      record,
+      source,
+      reportOwner(record.id),
+      settings,
+      this.#hostState,
+      () => {
+        this.#lastPermission.delete(record.id);
+        this.#save(record, true);
+      },
+      finish,
+    );
   }
 
   async #sessionForSend(
@@ -3526,7 +3517,13 @@ export class ClaudeManagedReadOwner {
         (source.target.nativeId !== target.nativeId || source.target.workspace !== target.workspace)
       )
         throw new Error("claude-terminal-handover-unavailable");
-      if (source?.reason) throw new Error(source.reason);
+      if (source?.reason && handover)
+        await settleClaudeHandoverReports(
+          source,
+          () => handover.source(id),
+          () => this.#ensureNoExternalOwner(target.nativeId),
+          handover.recoverReports,
+        );
       const record = this.#adoptedRecord(
         id,
         existing,

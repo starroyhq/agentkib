@@ -101,6 +101,7 @@ export async function adoptExitedClaudeTerminal(options: {
   canAdopt: () => boolean;
   record: () => ClaudeRecord | null;
   source: () => ClaudeTerminalHandoverSource | undefined;
+  canRecoverReports?: boolean;
   returnRefusal: (record: ClaudeRecord | null) => string | undefined;
   live: () => Promise<unknown>;
   adopt: (value: Record<string, unknown>, bindingId: string) => Promise<unknown>;
@@ -124,7 +125,10 @@ export async function adoptExitedClaudeTerminal(options: {
     if (record && !record.released) return false;
     source = options.source();
     if (!source) return refuse("claude-terminal-handover-unavailable");
-    const refusal = source.reason ?? options.returnRefusal(record);
+    const reason = source.reason;
+    const canRecover =
+      options.canRecoverReports && reason === codes.claudeTerminalReportUnconfirmed;
+    const refusal = (canRecover ? null : reason) ?? options.returnRefusal(record);
     if (refusal) {
       options.projection.noteRefusal(options.sessionId, source);
       return refuse(refusal);

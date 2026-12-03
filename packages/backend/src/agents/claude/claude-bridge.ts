@@ -151,6 +151,7 @@ import {
   ClaudeBridgeReportStore,
   reconcileTerminalReports,
   recordTerminalReportMessages,
+  type NativeTerminalReport,
   type QueuedReport,
 } from "./claude-bridge-reports";
 export type { BridgeLead } from "./claude-bridge-lead-tools";
@@ -621,11 +622,12 @@ export class ClaudeBridge {
   reconcileManagedReports(
     id: string,
     verifyNoOwner: () => Promise<void>,
+    forAdoption = false,
   ): Promise<void> | undefined {
     const row = this.#bindings.get(id);
     if (!row || !this.#releaseLock || this.#closed || this.holdsLeadEndpoint(id)) return;
     if (this.#connections.has(id)) this.#disconnect(id);
-    this.#restoreUnofferedReports(row);
+    if (!forAdoption) this.#restoreUnofferedReports(row);
     const lease = this.#lastConnectionLease.get(row);
     return reconcileTerminalReports(this.#reportStore, row, {
       owned: () => this.#ownedReports(id),
@@ -636,8 +638,10 @@ export class ClaudeBridge {
         !this.#closed &&
         this.#bindings.get(id) === row &&
         this.#lastConnectionLease.get(row) === lease,
-      restore: (reports) =>
-        this.options.lead?.restoreManagedReports?.(row.target, reports) === true,
+      restore: forAdoption
+        ? undefined
+        : (reports) => this.options.lead?.restoreManagedReports?.(row.target, reports) === true,
+      unconfirmed: (reports) => this.options.lead?.reportUnconfirmed?.(id, reports),
       retire: (queue, reports, messages) => this.#retireReports(row, queue, reports, messages),
     });
   }
@@ -646,7 +650,7 @@ export class ClaudeBridge {
     row: Binding,
     queued: QueuedReport[],
     acknowledged: QueuedReport[],
-    nativeMessages: ReadonlyMap<string, string>,
+    nativeMessages: ReadonlyMap<string, NativeTerminalReport>,
   ): void {
     if (!acknowledged.length) return;
     const id = row.target.sessionId;
@@ -2615,7 +2619,7 @@ export class ClaudeBridge {
         const legacyTaken = new Set(input.takenReports);
         if (nativeTaken.size || legacyTaken.size) {
           const nativeMessages = new Map(
-            input.reportAckMessages?.map(({ reportId, messageId }) => [reportId, messageId]),
+            input.reportAckMessages?.map(({ reportId, messageId }) => [reportId, { messageId }]),
           );
           const queued = this.#reportQueue(sessionId);
           this.#retireReports(

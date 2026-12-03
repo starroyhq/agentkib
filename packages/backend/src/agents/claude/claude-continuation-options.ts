@@ -44,7 +44,8 @@ export type TerminalHandoverBridge = Pick<
   | "requestTerminalExit"
   | "confirmRemoteTerminalExit"
   | "finishTerminalHandover"
->;
+> &
+  Partial<Pick<ClaudeBridge, "reconcileManagedReports">>;
 export type StagedTerminalAdoption =
   | { bridge: NonNullable<ClaudeContinuationOptions["terminalHandover"]>; bindingId: string }
   | { version: string; permissionMode: ClaudePermissionMode };

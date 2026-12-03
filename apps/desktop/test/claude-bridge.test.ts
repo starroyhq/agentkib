@@ -4144,9 +4144,18 @@ describe.skipIf(process.platform === "win32")(
       },
     );
 
-    it.each(["delivered", "not-written", "compacted", "unreadable"])(
+    it.each([
+      "delivered",
+      "marker-text-differs",
+      "marker-quoted",
+      "not-written",
+      "adoption-not-written",
+      "compacted",
+      "unreadable",
+    ])(
       "settles an offered tools-only report after verified terminal exit (%s)",
       async (scenario) => {
+        const reportUnconfirmed = vi.fn();
         const l = terminalLead();
         l.setLeading(true);
         let host: ClaudeHostStateStore;
@@ -4154,6 +4163,7 @@ describe.skipIf(process.platform === "win32")(
           1000,
           {
             ...l.lead,
+            reportUnconfirmed,
             canAttachBound: () => true,
             ownedReportIds: (id) => host.ownedTerminalReportIds(id),
             restoreManagedReports: ({ sessionId }, reports) =>
@@ -4178,10 +4188,34 @@ describe.skipIf(process.platform === "win32")(
         const reportId = randomUUID();
         const messageId = randomUUID();
         const text = "Worker result";
+        const meta = {
+          kind: "turn-ended" as const,
+          agent: "codex",
+          workerSessionId: "test-worker",
+          workerName: "Worker",
+          occurredAt: "2026-11-26T12:00:00.000Z",
+          requiresUser: false,
+        };
+        rememberWorkerReport(f.options.dataDir, sessionId, {
+          reportId,
+          text,
+          parts: [{ text, meta }],
+        });
         f.bridge.queueReport(sessionId, text, reportId);
         expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([
           { id: reportId, text },
         ]);
+        const marker = `[AgentKib report ID: ${reportId}]`;
+        const delivered = scenario === "delivered" || scenario === "marker-text-differs";
+        const unconfirmed = ["marker-quoted", "compacted", "unreadable"].includes(scenario);
+        const nativeText =
+          scenario === "delivered"
+            ? `${text}\n\n${marker}`
+            : scenario === "marker-text-differs"
+              ? `${text} (reformatted)\r\n\r\n${marker}\r\n`
+              : scenario === "marker-quoted"
+                ? `I saw "${marker}" earlier.`
+                : "Unrelated native input";
         const nativeRow = (content: string) =>
           JSON.stringify({
             type: "user",
@@ -4191,13 +4225,7 @@ describe.skipIf(process.platform === "win32")(
             message: { role: "user", content },
           });
         if (scenario !== "unreadable") {
-          const rows = [
-            nativeRow(
-              scenario === "delivered"
-                ? `${text}\n\n[AgentKib report ID: ${reportId}]`
-                : "Unrelated native input",
-            ),
-          ];
+          const rows = [nativeRow(nativeText)];
           if (scenario === "compacted")
             rows.push(
               JSON.stringify({
@@ -4217,23 +4245,36 @@ describe.skipIf(process.platform === "win32")(
         expect(
           (await f.events({ type: "invalidated", reason: "terminal-exit", revision: 1 })).status,
         ).toBe(200);
-        await f.bridge.reconcileManagedReports(sessionId, verifyNoOwner);
-        await f.bridge.reconcileManagedReports(sessionId, verifyNoOwner);
+        const forAdoption = scenario === "adoption-not-written";
+        await f.bridge.reconcileManagedReports(sessionId, verifyNoOwner, forAdoption);
+        await f.bridge.reconcileManagedReports(sessionId, verifyNoOwner, forAdoption);
+        if (forAdoption) {
+          const source = f.bridge.terminalHandoverSource(sessionId)!;
+          expect(source.reports).toEqual([{ id: reportId, text }]);
+          expect(host.ownedTerminalReportIds(sessionId).has(reportId)).toBe(false);
+          host.importTerminalHandover(sessionId, {}, source.reports, "desktop-local");
+          f.bridge.finishTerminalHandover(source);
+          expect(f.bridge.queuedReports(sessionId)).toBe(0);
+        }
         expect(verifyNoOwner).toHaveBeenCalledTimes(
-          scenario === "unreadable" ? 0 : scenario === "compacted" ? 2 : 1,
+          scenario === "unreadable" ? 0 : unconfirmed ? 2 : 1,
         );
-        expect(f.bridge.reportReceipt(sessionId, reportId)).toBe(
-          scenario === "delivered" ? false : undefined,
-        );
+        expect(f.bridge.reportReceipt(sessionId, reportId)).toBe(delivered ? false : undefined);
+        if (unconfirmed) expect(reportUnconfirmed).toHaveBeenCalledWith(sessionId, [reportId]);
+        else expect(reportUnconfirmed).not.toHaveBeenCalled();
+        if (delivered)
+          expect(projectWorkerReports(f.options.dataDir, sessionId, {
+            kind: "user-message",
+            id: messageId,
+            content: nativeText,
+          })).toMatchObject({ worker_reports: { reportId, parts: [meta] } });
         expect(
           host
             .peek(sessionId)
             ?.work.filter(({ workerReportIds }) => workerReportIds?.includes(reportId)) ?? [],
-        ).toHaveLength(scenario === "not-written" ? 1 : 0);
+        ).toHaveLength(scenario === "not-written" || forAdoption ? 1 : 0);
         expect(f.bridge.terminalHandoverSource(sessionId)?.reason).toBe(
-          scenario === "compacted" || scenario === "unreadable"
-            ? "claude-terminal-report-unconfirmed"
-            : null,
+          unconfirmed ? "claude-terminal-report-unconfirmed" : null,
         );
       },
     );

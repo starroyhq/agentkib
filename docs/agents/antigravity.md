@@ -8,6 +8,8 @@ Google 限制在消费者登录下使用 Antigravity 作为第三方 Agent 或�
 
 Antigravity App 和 IDE 的可读历史、AgentKib 以前创建且能在本地核验的会话，以及配置资产管理仍然可用。本地有可读内容时，可以预览并导入 Codex、Claude Code 或 OpenCode 等现有目标。只在 ACP 服务中可回放的旧会话保留已索引的元数据，正文需要原生 `session/load`。
 
+桌面的 Agent 设置可以停用 Antigravity，在桌面和配对网页隐藏它的会话浏览和候选入口。重新启用后可继续查看本机历史，ACP 的默认限制仍然生效。
+
 ## 当前适配基线
 
 | 组件                   | 已验证版本 | 用途                                                                                 |

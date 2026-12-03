@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.37.5
+
+### Sending and session history
+
+- Managed Claude Code on desktop and paired Web checks the conversation at dispatch. The host can wait up to four seconds for an eligible turn from the same device to settle, then rechecks access, settings, and the active writer. If it confirms the message was never sent and the state is ready, AgentKib can refresh and try once. For an unknown outcome it checks the original receipt. Repeating the same request ID while it is in progress can return the original result after it settles, with one native write.
+- If the target turn ends during preflight, an eligible **Add to this turn** draft becomes a new message. Its preview follows the last reply visible at handoff. If an already submitted addition is refused because the turn ended, the draft stays in place and **Retry** sends it as a new message.
+- Spend less time preparing cold managed Claude Code sends. Changing reasoning effort when the current model and runner are ready can take effect without restarting the runner. After an interrupted managed process is verified to have exited, sending and settings can become available again.
+- Desktop and paired Web show Claude Code’s native visible progress summaries in their original position. Private thinking stays hidden. If AgentKib confirms that an adopted conversation’s native history is gone, it can retire an idle entry after checking for pending work and unresolved receipts. When a receipt is unresolved, eligible clients can remove the entry from the list while keeping the receipt.
+
+### Project Agents
+
+- A Project Agent can start a review between two assigned Workers and receive the final result. Desktop and paired Web show the current round and participants. A Project Agent can also post a notice, shown in its panel and included with new tasks while the notice is active, for up to 24 hours. The bundled Claude Code bridge 0.5.23 adds these tools to compatible terminal Project Agents and keeps managed Claude processes from taking a terminal binding.
+- Removing a Worker withdraws that Project Agent’s tasks that are still waiting in the AgentKib queue. Pausing delegation also holds tasks that have not yet reached the agent. Claude Worker reports use native completion evidence to avoid reporting the same turn again when a live report or history arrives late. Open the Worker conversation directly from a report on desktop or paired Web.
+- Devin assignments and sends check the installed CLI, sign-in, and whether the original session can be used. A workspace trust refusal keeps the task unsent.
+- A confirmed local action can continue an eligible Codex default Auto conversation in its original workspace. Use this from the desktop when sending, setting a Project Agent, or assigning a Worker. Codex keeps on-request approval and network restrictions. Temporary directories outside the workspace remain outside the write scope.
+
+### Desktop, Web, and phone
+
+- Enable or disable Antigravity and Devin in desktop Agent settings. Disabled agents are filtered out of new sessions, browsing, search, and assignment on desktop and paired Web. Active turns can settle and queued work is held. Antigravity’s existing ACP restrictions still apply. The Codex, Claude Code, and DeepSeek Harness switches are disabled in this release.
+- Desktop and paired Web share the new-session flow, keep drafts, and choose an installed, enabled agent when needed. Onboarding and Web Home prioritize conversations you can act on and keep read-only history openable.
+- An unreadable MCP entry appears on its own row. The remaining services can still be read and edited. Open the owning configuration or remove an entry that AgentKib can safely identify.
+- Paired clients that declare support can read active review and notice data. The host keeps the original outcomes of settled control requests while trimming large receipt payloads after seven days. Existing clients keep their compatible views and receipts. Mobile catalog traffic reductions require the corresponding phone app update.
+
+**Known limitation.** If an interrupted Devin turn reaches its Project Agent only through history catch-up, text Devin already wrote may be missing from the report.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0375) before rolling back with reviews or queued work.
+
+### 发送与会话记录
+
+- 桌面和配对网页在派发时核对托管 Claude Code 会话。宿主可为同一设备符合条件的轮次等待最多四秒，派发前再核对权限、设置和写入者。明确未派发且状态就绪时，可以刷新后重试一次。结果未知时核对原回执。同一请求号在途重放可等原请求结清后返回原结果，原生只写入一次。
+- 预检时目标轮次已结束，符合条件的「加入本轮」草稿会作为新消息发出，预览接在交接时最后可见的回复后。已经提交的插话因轮次结束被拒时保留原稿，点击「重试」可作为新消息发送。
+- 缩短托管 Claude Code 冷启动发送的准备时间。模型和进程已就绪时，单改推理强度可以原地生效。核实旧托管进程已经退出后，可以恢复发送和设置。
+- 桌面和配对网页在原位置显示 Claude Code 原生公开的中途摘要，私有思考保持隐藏。接管过的会话确认原生转录已不存在时，空闲且没有待办或未结清回执的记录可以自动从目录退役。若有未结清回执，有权限的客户端可从列表移除条目并保留回执。
+
+### 项目 Agent
+
+- 项目 Agent 可让两名已指派的 Worker 进行审查、修改和复审，完成后收到终报。桌面和配对网页显示轮次和参与者。项目 Agent 也能发布公告，公告显示在面板里，在有效期内随新任务附送，最长 24 小时。随包的 Claude Code 桥接插件升到 0.5.23，为兼容的终端主控提供这两项工具，并防止托管进程抢占终端绑定。
+- 移除 Worker 会撤回该主控在 AgentKib 队列中尚未派发的任务。暂停委派也会让尚未交给 Agent 的任务留在队列。Claude Worker 的实时汇报与迟到的历史补报按原生完成证据去重。桌面和配对网页可从汇报直接打开 Worker 会话。
+- 指派 Devin 或向它派工时，核对已安装的 CLI、登录及原会话能否接续。工作区信任被拒时，任务保持未发送。
+- 符合条件的 Codex 默认 Auto 会话，可以在本机确认后留在原工作区续接。发送、设为项目 Agent、指派 Worker 都可触发确认。Codex 仍按需审批，网络仍受限，工作区外的临时目录不在可写范围内。
+
+### 桌面、Web 与手机
+
+- 在桌面的 Agent 设置里可启停 Antigravity 和 Devin。停用后会从桌面和配对网页的新建菜单、浏览、搜索及指派候选中移除，正在运行的轮次可结清，排队任务会暂停。Antigravity 原有的 ACP 限制继续生效。Codex、Claude Code 和 DeepSeek Harness 的开关在本版置灰。
+- 桌面和配对网页的新建入口统一，保留草稿，必要时选择已安装且启用的 Agent。首次使用建议和 Web 首页优先显示可操作的会话，只读历史仍可打开。
+- 无法读取的 MCP 服务单独标记，其余服务照常查看和编辑。可以打开所属配置，能安全识别的条目也可以移除。
+- 声明支持的配对客户端可读取进行中的审查和公告。宿主在七天后精简已结清回执的大字段，保留原结果，旧客户端的兼容读取照常。手机端减少整份目录读取需要对应的手机 App 更新。
+
+**已知限制。** Devin 的中断轮次如果通过历史补报才汇报给项目 Agent，汇报可能缺少已经写下的内容。
+
+有进行中的审查或排队任务时，回退前请先看[升级指南](docs/UPGRADING.md#更新至-0375)。
+
 ## 0.37.4
 
 ### Claude Code and Project Agents

@@ -41,6 +41,21 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0375"></a>
+
+### Updating to 0.37.5
+
+- **Managed Claude Code sends.** The host can wait for an eligible turn from this device to finish before sending. When the host confirms an addition missed the end of a turn, **Retry** can send the preserved draft as a new message. If a request’s outcome is unknown, wait for AgentKib to check its original receipt before trying again.
+- **Codex default Auto conversations.** From the desktop, AgentKib may ask for confirmation before sending, setting a Project Agent, or assigning a Worker. Confirm only if the original workspace is the one you intend to use. Writes to external temporary directories remain restricted.
+- **Agent switches.** Antigravity and Devin can be enabled or disabled from desktop settings. After you re-enable an agent, review its paused queue and resume the work you want to run. The Codex, Claude Code, and DeepSeek Harness switches are disabled in 0.37.5.
+- **Devin reports.** An interrupted turn reported later from history may be missing text Devin wrote before the interruption. Live reporting can include text it observed before the interruption.
+
+#### Downgrading to 0.37.4
+
+1. Finish or cancel active Worker reviews in 0.37.5. Let pending Worker reports and queued inputs settle, and save any notice text you still need. The older app has no review or notice controls.
+2. Check for pending work from an agent you disabled. Leave it paused or remove it before downgrading. 0.37.4 does not apply the new Agent switches or resume work parked by the newer provider policy. Review that work after returning to 0.37.5 before resuming.
+3. Quit completely and back up the application-data directory before reinstalling the verified 0.37.4 package. An entry removed from the Claude Code directory because the native history is missing can appear again in the older list. Reinstalling does not restore the native history. A trimmed receipt can still retain its outcome while older views lack some of the original details.
+
 <a id="updating-to-0374"></a>
 
 ### Updating to 0.37.4
@@ -124,6 +139,21 @@ AgentKib v0.3.1 是首个包含应用内更新器的版本。从 v0.3.0 或更�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0375"></a>
+
+### 更新至 0.37.5
+
+- **托管 Claude Code 发送。** 宿主可以等本设备符合条件的轮次结束，再派发新消息。插话因轮次结束被明确拒绝时，可以点击「重试」，把保留的原稿作为新消息发出。请求结果未知时，请先等 AgentKib 核对原回执。
+- **Codex 默认 Auto 会话。** 桌面在发送、设置项目 Agent 或指派 Worker 前，可能要求确认留在原工作区续接。请核对要使用的工作区，工作区外的临时目录仍受写入限制。
+- **Agent 开关。** 桌面设置可启停 Antigravity 和 Devin。重新启用后请检查暂停的队列，按需恢复。本版 Codex、Claude Code 和 DeepSeek Harness 的开关置灰。
+- **Devin 汇报。** 中断轮次如果从历史补报，汇报中可能缺少 Devin 在中断前写下的文字。实时汇报可以带上当时已观察到的内容。
+
+#### 降级至 0.37.4
+
+1. 在 0.37.5 等进行中的 Worker 审查完成，或主动取消。等候待发汇报和排队输入结清，并保存仍需要的公告。旧版没有审查和公告入口。
+2. 检查已经停用的 Agent 名下是否有待办。降级前让这些任务保持暂停，或从队列移除。0.37.4 不读取新的 Agent 开关，也不会恢复新版停放的任务。升回 0.37.5 后，请核对待办再恢复。
+3. 完全退出并备份 AgentKib 应用数据目录，再安装已验证的 0.37.4 安装包。因原生历史缺失而从 Claude Code 目录移除的条目，可能在旧版重新出现，原生历史仍需从原来源恢复。精简后的控制回执仍可保留原结论，旧版界面可能缺少部分原详情。
 
 <a id="更新至-0374"></a>
 

@@ -30,17 +30,16 @@ After an update, AgentKib switches to the new version when you reopen it. When u
 
 The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
 
-## What’s new in 0.37.4
+## What’s new in 0.37.5
 
-- Assign eligible Claude Code sessions as Workers after their terminals exit. AgentKib can take over on the first task, confirms the previous model when evidence is available, and keeps conversations visible when they return to the terminal.
-- Stopping the Project Agent’s current turn pauses new delegation. Tasks already queued in a Worker can still run. Worker reports wait and keep their order on resume. Eligible scheduled work can still continue after a quota reset if AgentKib restarted in the meantime.
-- After you remove the last item from a paused Claude Code queue, the Project Agent can queue new tasks again if nothing else is held. If a quota continuation is still waiting, the pause keeps it from starting until you choose **Resume**.
-- The conversation page shows connection loss after about two seconds once connected, and clears the status on reconnect. Home shows a retry when the workspace list cannot load, and the sidebar shortcuts follow its order.
-- Sending clears the composer and keeps a preview until the message appears in the agent’s history. You can send as soon as you return to a managed Claude Code conversation. Model and reasoning effort changes take effect together on the next message. If the host confirms a stale-state rejection happened before dispatch, AgentKib can retry once after checking the current state. If that check times out after four seconds, the original draft stays available to retry.
-- Opening notification settings checks the system’s current permission. The Web pairing page keeps the code and buttons in view at phone width. On iPhone, running Workers count toward their Project Agent’s Live Activity.
-- Large conversation lists scroll more smoothly. Background refreshes use less CPU with many conversations, skills or workspaces, and read-status updates do less repeated work.
+- Managed Claude Code sends can wait briefly for the previous turn to finish. If **Add to this turn** reaches a finished turn during preflight, the draft can go out as a new message.
+- Project Agents can run reviews between two assigned Workers and post notices that travel with new tasks. Desktop and paired Web show the review and open Worker conversations from their reports.
+- Confirm an eligible Codex default Auto continuation inside its existing workspace from the desktop. Writes to external temporary directories remain restricted.
+- Enable or disable Antigravity and Devin in desktop settings. New session picks an installed, enabled agent, and keeps the draft.
+- Desktop and paired Web show native visible Claude Code progress summaries. Missing native history is marked when an unresolved receipt keeps the conversation in the list.
+- MCP shows unreadable services individually, so you can still view and edit the others.
 
-Before switching Codex accounts, empty the native queue. Before going back to 0.37.2 or 0.37.3, let any pending Worker reports finish delivering. See the [upgrade guide](docs/UPGRADING.md#updating-to-0374) and [changelog](CHANGELOG.md).
+If you need to go back to 0.37.4, review the [upgrade guide](docs/UPGRADING.md#updating-to-0375). See the [changelog](CHANGELOG.md) for details and known limitations.
 
 ## Get started
 

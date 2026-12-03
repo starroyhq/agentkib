@@ -440,3 +440,12 @@ export function listClaudeRecords(directory: string): ClaudeRecord[] {
     return record ? [record] : [];
   });
 }
+
+/** Keep hosted SDK runs in the catalog, including returned terminal sessions with an SDK tail. */
+export function catalogManagedClaudeNativeIds(records: readonly ClaudeRecord[]): Set<string> {
+  return new Set(
+    records
+      .filter((record) => !record.released || !record.adopted || record.terminalHandover)
+      .map((record) => record.nativeId.toLowerCase()),
+  );
+}

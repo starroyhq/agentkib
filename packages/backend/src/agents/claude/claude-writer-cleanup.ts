@@ -127,9 +127,16 @@ export function canObserveClaudeWriterCleanup(
       runnerCleanupScopes.get(runner) === cleanupScope(record) &&
       (runner.cleanupExitObservation !== null || runner.cleanupEvidence !== undefined)
     );
+  return canObserveColdCleanup(record, macBootIdentity);
+}
+
+function canObserveColdCleanup(
+  record: ClaudeRecord,
+  bootIdentity: () => MacBootIdentity | undefined,
+): boolean {
   const proof = capturedCleanup(record);
   if (proof?.identities !== undefined) return true;
-  const system = macBootIdentity();
+  const system = bootIdentity();
   return Boolean(
     system && (needsBootObservation(record, system) || systemRestarted(proof?.system, system)),
   );
@@ -144,46 +151,60 @@ function legacyWriterFence(record: ClaudeRecord | null): record is ClaudeRecord 
     record !== null &&
     !record.released &&
     record.snapshot.status === "outcome-unknown" &&
-    record.writerCleanup === undefined &&
     claudeOwnedWriterUnconfirmed(record)
   );
 }
 
-/** Capture the current boot before the host becomes ready, even for conversations never opened. */
+function observeStartupBoot(file: string, id: string, system: MacBootIdentity) {
+  const release = acquirePortableFileLease(path.join(path.dirname(file), `${id}.lock`));
+  try {
+    const current = readClaudeRecord(file, id);
+    if (!legacyWriterFence(current) || !needsBootObservation(current, system)) return current;
+    current.writerCleanup = bootObservation(current, system);
+    writeClaudeRecord(file, current);
+    return current;
+  } finally {
+    release();
+  }
+}
+
+/** Observe old fences before the host becomes ready, and seed recovery from the same scan. */
 export async function recordStartupClaudeWriterBoots(
   dataDir: string,
   active: () => boolean,
-): Promise<void> {
-  if (process.platform !== "darwin") return;
+): Promise<string[]> {
+  if (process.platform !== "darwin") return [];
   const directory = path.join(dataDir, "claude-managed");
   let ids: string[];
   try {
     ids = listClaudeRecordIds(directory);
   } catch {
-    return; // Unreadable metadata cannot supply cleanup evidence.
+    return []; // Unreadable metadata cannot supply cleanup evidence.
   }
-  let system: MacBootIdentity | undefined;
+  const recovery: string[] = [];
+  let system: MacBootIdentity | null | undefined;
+  const bootIdentity = () => system ?? undefined;
   for (const id of ids) {
     await yieldToHost();
-    if (!active()) return;
+    if (!active()) return [];
     const file = path.join(directory, `${id}.json`);
     try {
-      if (!legacyWriterFence(readClaudeRecord(file, id))) continue;
-      system ??= macBootIdentity();
-      if (!system) return;
-      const release = acquirePortableFileLease(path.join(directory, `${id}.lock`));
-      try {
-        const current = readClaudeRecord(file, id);
-        if (!legacyWriterFence(current)) continue;
-        current.writerCleanup = bootObservation(current, system);
-        writeClaudeRecord(file, current);
-      } finally {
-        release();
-      }
+      let record = readClaudeRecord(file, id);
+      if (!legacyWriterFence(record)) continue;
+      if (system === undefined) system = macBootIdentity() ?? null;
+      if (system && needsBootObservation(record, system))
+        try {
+          record = observeStartupBoot(file, id, system);
+        } catch {
+          // Leave the candidate for recovery to retry under the session lease.
+        }
+      if (legacyWriterFence(record) && canObserveColdCleanup(record, bootIdentity))
+        recovery.push(id);
     } catch {
-      // A concurrent owner or unreadable record leaves this fence for ordinary recovery.
+      // Unreadable metadata affects only this candidate.
     }
   }
+  return recovery;
 }
 
 export async function recoverClaudeWriterCleanup(

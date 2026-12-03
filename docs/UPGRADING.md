@@ -45,7 +45,7 @@ Devin sends its usage-limit continuation directly. A scheduled continuation can 
 
 ### Updating to 0.37.8
 
-For a managed Claude Code conversation stuck on **Write locked** on macOS, launch AgentKib 0.37.8 on the Mac that ran the conversation. Once AgentKib has started, restart the same Mac and reopen the conversation. You can leave the conversation closed before restarting. AgentKib still checks ownership and any unsettled writes before clearing the lock. Keep the AgentKib data directory and `~/.claude` local to that Mac.
+For a managed Claude Code conversation stuck on **Write locked** on macOS, launch AgentKib 0.37.8 on the Mac that ran the conversation. Once AgentKib has started, restart the same Mac and launch AgentKib again. It checks ownership and any unsettled writes in the background before clearing the lock. The conversation can stay closed throughout. Keep the AgentKib data directory and `~/.claude` local to that Mac.
 
 <a id="updating-to-0377"></a>
 
@@ -167,7 +167,7 @@ Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍�
 
 ### 更新至 0.37.8
 
-macOS 上托管 Claude Code 会话卡在「写入锁定」时，在原来运行会话的 Mac 上启动 AgentKib 0.37.8。等 AgentKib 启动完成，重启同一台 Mac，再打开原会话。重启前可以关着该会话。AgentKib 仍会核对归属和未结写入，再解除写入锁。AgentKib 数据目录和 `~/.claude` 请保留在该 Mac 本机。
+macOS 上托管 Claude Code 会话卡在「写入锁定」时，在原来运行会话的 Mac 上启动 AgentKib 0.37.8。等 AgentKib 启动完成，重启同一台 Mac，再启动 AgentKib。它会在后台核对归属和未结写入，再解除写入锁。整个过程可以关着原会话。AgentKib 数据目录和 `~/.claude` 请保留在该 Mac 本机。
 
 <a id="更新至-0377"></a>
 

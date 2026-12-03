@@ -906,30 +906,38 @@ it("checks one unresolved session at a time and allows retirement on the third c
   ]);
 });
 
-it("keeps the first 64 sessions and discovers the overflow when slots free up", async () => {
-  vi.useFakeTimers();
-  vi.setSystemTime(0);
-  const pending = new ClaudeAutomaticReconciliation();
-  const durable = new Set(Array.from({ length: 80 }, (_, index) => `session-${index}`));
-  const check = vi.fn(async (id: string) => durable.delete(id));
-  try {
-    pending.start(check, () => durable);
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(check).toHaveBeenCalledExactlyOnceWith("session-0", false);
-    expect(pending.has("session-1")).toBe(true);
-    expect(pending.has("session-63")).toBe(true);
-    expect(pending.has("session-64")).toBe(false);
-    expect(pending.has("session-79")).toBe(false);
-    await vi.advanceTimersByTimeAsync(79_000);
-    expect(check.mock.calls.map(([id]) => id)).toEqual(
-      Array.from({ length: 80 }, (_, index) => `session-${index}`),
-    );
-    expect(durable.size).toBe(0);
-  } finally {
-    await pending.stop();
-    vi.useRealTimers();
-  }
-});
+it.each(["ledger", "startup writers"])(
+  "keeps the first 64 %s candidates and discovers the overflow when slots free up",
+  async (source) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const pending = new ClaudeAutomaticReconciliation();
+    const durable = new Set(Array.from({ length: 80 }, (_, index) => `session-${index}`));
+    const check = vi.fn(async (id: string) => durable.delete(id));
+    try {
+      if (source === "startup writers") {
+        pending.start(check);
+        pending.discoverStartupWriters([...durable]);
+      } else {
+        pending.start(check, () => durable);
+      }
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(check).toHaveBeenCalledExactlyOnceWith("session-0", false);
+      expect(pending.has("session-1")).toBe(true);
+      expect(pending.has("session-63")).toBe(true);
+      expect(pending.has("session-64")).toBe(false);
+      expect(pending.has("session-79")).toBe(false);
+      await vi.advanceTimersByTimeAsync(109_000);
+      expect(check.mock.calls.map(([id]) => id)).toEqual(
+        Array.from({ length: 80 }, (_, index) => `session-${index}`),
+      );
+      expect(durable.size).toBe(0);
+    } finally {
+      await pending.stop();
+      vi.useRealTimers();
+    }
+  },
+);
 
 it("reaches a settled lease behind an overflow cursor without evicting any of the 64 held leases", async () => {
   vi.useFakeTimers();

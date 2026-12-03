@@ -17,7 +17,6 @@ import { claudeTerminalHandoverCallbacks } from "./agents/claude/claude-lease-re
 import { ClaudeBridgePluginUpdater } from "./agents/claude/claude-bridge-plugin-update";
 import { readClaudeTranscriptObservation } from "./agents/claude/claude-context-usage";
 import { ClaudeSessionProvider } from "./agents/claude/session-provider";
-import { recordStartupClaudeWriterBoots } from "./agents/claude/claude-writer-cleanup";
 import type { CodexSessionProvider } from "./agents/codex/session-provider";
 import { DSH_EXECUTION_MODE, DSH_NATIVE_TURN_OBSERVED, DshBridge } from "./agents/dsh/dsh-bridge";
 import { DshHistoryImport, validateDshImportApplicationData } from "./agents/dsh/history-import";
@@ -1479,7 +1478,7 @@ export class TypeScriptBackend {
         );
         this.#historySearch.refresh();
         return Promise.all([
-          recordStartupClaudeWriterBoots(dataDir, () => this.#store === store && !this.#stopping),
+          leadOwner.recordStartupWriterBoots(() => this.#store === store && !this.#stopping),
           this.#mcpHub.start(),
           this.#remoteAgent?.start(),
           this.#historySearch.enabled() ? undefined : this.#historySearch.clear(),

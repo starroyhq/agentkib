@@ -374,7 +374,11 @@ export async function readTerminalReportEvidence(
   nativeId: string,
   reports: readonly QueuedReport[],
 ) {
-  const markers = new Set(reports.filter(({ nativeReceipt }) => nativeReceipt).map(({ id }) => id));
+  const markers = new Map(
+    reports
+      .filter(({ nativeReceipt }) => nativeReceipt)
+      .map(({ id, text }) => [id, terminalReportText(text, id)]),
+  );
   if (!markers.size) return;
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const deadline = performance.now() + 500;
@@ -385,7 +389,6 @@ export async function readTerminalReportEvidence(
     transcript,
     async (log, version) => {
       const delivered = new Map<string, NativeTerminalReport>();
-      const present = new Set<string>();
       const size = Number(version.size);
       let complete = size > 0 && size <= MAX_CLAUDE_TAIL_BYTES;
       let sawNativeInput = false;
@@ -412,22 +415,18 @@ export async function readTerminalReportEvidence(
         const text = messageText(row.message.content);
         if (text == null) continue;
         sawNativeInput = true;
-        const ids = new Set(
-          [...text.matchAll(/\[AgentKib report ID: ([\da-f-]+)\]/gu)]
-            .map((match) => match[1]!)
-            .filter((id) => markers.has(id)),
-        );
-        for (const id of ids) present.add(id);
-        const marker = /^[ \t]*\[AgentKib report ID: ([\da-f-]+)\][ \t]*\r?$/gmu;
-        if (ids.size === 1) {
-          const native = [...text.matchAll(marker)].find((match) => ids.has(match[1]!))?.[1];
-          if (native && !delivered.has(native))
-            delivered.set(native, { messageId: row.uuid, text });
+        for (const match of text.matchAll(/\[AgentKib report ID: ([\da-f-]+)\]/gu)) {
+          const id = match[1]!;
+          const expected = markers.get(id);
+          if (expected === undefined) continue;
+          // A quoted or reformatted marker is neither a receipt nor evidence of absence.
+          if (expected !== text || delivered.has(id)) complete = false;
+          if (expected === text && !delivered.has(id))
+            delivered.set(id, { messageId: row.uuid, text });
         }
       }
       return {
         delivered,
-        present,
         absent: complete && sawNativeInput,
         stillCurrent: async () =>
           sameClaudeTranscript(version, await lstat(transcript, { bigint: true })),
@@ -500,7 +499,7 @@ export async function reconcileTerminalReports(
         const queue = readQueue();
         const pending = queue.filter(
           (report) =>
-            report.nativeReceipt && offered.includes(report) && !proof.present.has(report.id),
+            report.nativeReceipt && offered.includes(report) && !proof.delivered.has(report.id),
         );
         if (options.restore) store.restore(bindingId, queue, pending, options.restore);
         else store.makeAdoptable(bindingId, queue, pending);

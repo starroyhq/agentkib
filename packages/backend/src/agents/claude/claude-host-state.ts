@@ -79,7 +79,6 @@ import {
 import type { ReturnedTerminalReport, StoreReturnedTerminalReports } from "./claude-bridge-reports";
 import {
   claudeReportsForTerminal,
-  hostOwnedReportIds,
   hostReportIds,
   terminalReportReplay,
 } from "./claude-terminal-handback";
@@ -369,7 +368,8 @@ function importTerminalReportBatches(
   sessionId: string,
   reportDeviceId: string,
   reports: readonly ReturnedTerminalReport[],
-): void {
+): boolean {
+  let imported = false;
   const imports = (state.terminalReportImports ??= Object.create(null));
   const owned = hostReportIds(state.work);
   for (const { id, text, mergedIds = [] } of reports) {
@@ -387,6 +387,7 @@ function importTerminalReportBatches(
     );
     const workId = state.work.some((work) => work.id === id) ? randomUUID() : id;
     enqueueLeadReport(state, database, sessionId, reportDeviceId, text, reportIds, workId);
+    imported = true;
     for (const reportId of reportIds) owned.add(reportId);
     imports[id] = {
       deviceId: reportDeviceId,
@@ -395,6 +396,7 @@ function importTerminalReportBatches(
       mergedIds: [...mergedIds],
     };
   }
+  return imported;
 }
 
 const stable = (value: unknown): string => {
@@ -920,19 +922,16 @@ export class ClaudeHostStateStore {
   ): true {
     if (!validClaudeDeviceId(deviceId)) throw new Error("claude-terminal-report-owner-unavailable");
     this.#transaction(sessionId, (state, database) => {
-      const pending = reports.filter(({ id, mergedIds = [] }) =>
-        [id, ...mergedIds].some((reportId) => terminalReportReplay(state, reportId) === undefined),
-      );
-      if (pending.length) {
-        importTerminalReportBatches(state, database, sessionId, deviceId, pending);
+      // An old host can return the report to the bridge and retain its import receipt.
+      // Only the work row establishes that the hosted route still owns the batch.
+      if (importTerminalReportBatches(state, database, sessionId, deviceId, reports))
         state.revision++;
-      }
     });
     return true;
   }
 
   ownedTerminalReportIds(sessionId: string): ReadonlySet<string> {
-    return hostOwnedReportIds(this.peek(sessionId));
+    return hostReportIds(this.peek(sessionId)?.work ?? []);
   }
 
   drainReturnedTerminalReports(sessionId: string, save: StoreReturnedTerminalReports): boolean {

@@ -4146,7 +4146,9 @@ describe.skipIf(process.platform === "win32")(
 
     it.each([
       "delivered",
+      "marker-trailing-newline",
       "marker-text-differs",
+      "marker-split",
       "marker-quoted",
       "not-written",
       "adoption-not-written",
@@ -4205,18 +4207,32 @@ describe.skipIf(process.platform === "win32")(
         expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([
           { id: reportId, text },
         ]);
+        const neighboringReport = scenario === "marker-trailing-newline" ? randomUUID() : null;
+        if (neighboringReport) {
+          f.bridge.queueReport(sessionId, "Another report", neighboringReport);
+          expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toContainEqual({
+            id: neighboringReport,
+            text: "Another report",
+          });
+        }
         const marker = `[AgentKib report ID: ${reportId}]`;
-        const delivered = scenario === "delivered" || scenario === "marker-text-differs";
-        const unconfirmed = ["marker-quoted", "compacted", "unreadable"].includes(scenario);
-        const nativeText =
-          scenario === "delivered"
-            ? `${text}\n\n${marker}`
-            : scenario === "marker-text-differs"
-              ? `${text} (reformatted)\r\n\r\n${marker}\r\n`
-              : scenario === "marker-quoted"
-                ? `I saw "${marker}" earlier.`
-                : "Unrelated native input";
-        const nativeRow = (content: string) =>
+        const delivered = scenario === "delivered";
+        const unconfirmed =
+          scenario.startsWith("marker-") || scenario === "compacted" || scenario === "unreadable";
+        const nativeText: string | Array<{ type: string; text: string }> =
+          (
+            {
+              delivered: `${text}\n\n${marker}`,
+              "marker-trailing-newline": `${text}\n\n${marker}\n`,
+              "marker-text-differs": `${text} (reformatted)\r\n\r\n${marker}\r\n`,
+              "marker-quoted": `I saw "${marker}" earlier.`,
+              "marker-split": [text, marker, "Trailing text"].map((text) => ({
+                type: "text",
+                text,
+              })),
+            } as Record<string, string | Array<{ type: string; text: string }>>
+          )[scenario] ?? "Unrelated native input";
+        const nativeRow = (content: typeof nativeText) =>
           JSON.stringify({
             type: "user",
             entrypoint: "cli",
@@ -4260,14 +4276,24 @@ describe.skipIf(process.platform === "win32")(
           scenario === "unreadable" ? 0 : unconfirmed ? 2 : 1,
         );
         expect(f.bridge.reportReceipt(sessionId, reportId)).toBe(delivered ? false : undefined);
-        if (unconfirmed) expect(reportUnconfirmed).toHaveBeenCalledWith(sessionId, [reportId]);
+        if (unconfirmed)
+          expect(reportUnconfirmed).toHaveBeenCalledWith(
+            sessionId,
+            neighboringReport ? [reportId, neighboringReport] : [reportId],
+          );
         else expect(reportUnconfirmed).not.toHaveBeenCalled();
+        if (neighboringReport) {
+          expect(host.ownedTerminalReportIds(sessionId).has(neighboringReport)).toBe(false);
+          expect(f.bridge.queuedReports(sessionId)).toBe(2);
+        }
         if (delivered)
-          expect(projectWorkerReports(f.options.dataDir, sessionId, {
-            kind: "user-message",
-            id: messageId,
-            content: nativeText,
-          })).toMatchObject({ worker_reports: { reportId, parts: [meta] } });
+          expect(
+            projectWorkerReports(f.options.dataDir, sessionId, {
+              kind: "user-message",
+              id: messageId,
+              content: nativeText,
+            }),
+          ).toMatchObject({ worker_reports: { reportId, parts: [meta] } });
         expect(
           host
             .peek(sessionId)

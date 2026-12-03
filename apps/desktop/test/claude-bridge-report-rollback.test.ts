@@ -339,6 +339,25 @@ describe("Claude report queue across v0.37.2 rollback and restart", () => {
     expect(f.newest().queue()).toEqual([]);
   });
 
+  it("restores a report returned by v0.37.2 despite the retained import receipt", () => {
+    const f = fixture();
+    const item = report();
+    f.older().push(f.bindingId, item.text, item.id);
+    f.newest().takeOver();
+    handBackWithV0372(f, item);
+
+    const upgraded = f.newest();
+    const unoffered = upgraded.queue();
+    expect(unoffered).toEqual([item]);
+    expect(upgraded.host.restoreTerminalReports(f.sessionId, deviceId, unoffered)).toBe(true);
+    // A crash before removing the bridge copy still leaves the hosted work authoritative.
+    const restarted = f.newest();
+    expect(restarted.queue()).toEqual([]);
+    expect(restarted.host.restoreTerminalReports(f.sessionId, deviceId, unoffered)).toBe(true);
+    expect(consumeManagedReport(f, restarted.host)).toMatchObject({ workerReportIds: [item.id] });
+    expect(f.newest().host.next(f.sessionId)).toBeNull();
+  });
+
   it("returns a v0.37.2 import after upgrading even if the old host wrote a terminal receipt", () => {
     const f = fixture();
     const item = report();

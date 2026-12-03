@@ -40,13 +40,6 @@ export function hostReportIds(work: readonly ClaudeHostWork[]): Set<string> {
   return ids;
 }
 
-export function hostOwnedReportIds(state: ClaudeHostState | null): ReadonlySet<string> {
-  const ids = hostReportIds(state?.work ?? []);
-  for (const [id, { mergedIds }] of Object.entries(state?.terminalReportImports ?? {}))
-    for (const member of [id, ...mergedIds]) ids.add(member);
-  return ids;
-}
-
 export function terminalReportReplay(
   state: ClaudeHostState,
   id: string,

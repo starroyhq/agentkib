@@ -2519,6 +2519,8 @@ export class OrchestrationService {
       return refuse(REMOTE_ERROR_CODES.workerQueuePaused);
     }
     const operation = workerMessageOperation(live, mode, running, canWait, queue);
+    if (review && live.workerReviewSendOnly === true && operation !== "send")
+      return refuse(REMOTE_ERROR_CODES.workerRunning);
     if (operation === "send" && live.sendEnabled !== true && !canWait)
       return refuse(workerReason(live) ?? "worker-busy");
     const current = revalidate();

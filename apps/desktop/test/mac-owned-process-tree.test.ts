@@ -2,10 +2,23 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { afterEach, describe, expect, it } from "vitest";
+import { macBootIdentity } from "../../../packages/backend/src/mac-boot-identity";
 import {
   MacOwnedProcessTree,
   macOwnedExitConfirmed,
 } from "../../../packages/backend/src/mac-owned-process-tree";
+
+it.skipIf(process.platform !== "darwin")(
+  "reads the stable macOS machine and boot identities",
+  () => {
+    const identity = macBootIdentity();
+    expect(identity).toEqual({
+      machine: expect.stringMatching(/^[a-f0-9]{64}$/),
+      boot: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    expect(macBootIdentity()).toEqual(identity);
+  },
+);
 
 const started: ChildProcess[] = [];
 afterEach(() => {

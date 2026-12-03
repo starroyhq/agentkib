@@ -286,8 +286,15 @@ export class LeadRegistry {
       if (stored) importReportKeys(database, stored.lead);
       const { lead, value } = fn(stored?.lead ?? null, database, stored?.unsupportedLanes ?? []);
       if (lead === null) {
-        if (row)
+        if (row) {
+          for (const lane of previousLanes) {
+            for (const task of withdrawWorkerQueue(database, sessionId, lane, {})) {
+              settled.push(task.origin);
+              if (task.attempt) settled.push(task.attempt);
+            }
+          }
           database.prepare("DELETE FROM orchestration_leads WHERE session_id=?").run(sessionId);
+        }
       } else {
         if (this.recordsActivationWork) recordActivationReports(database, lead, previousReports);
         lead.pendingReports ??= [];

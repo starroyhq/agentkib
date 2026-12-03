@@ -414,7 +414,7 @@ const copy = {
     attach: "Add files",
     send: "Send",
     details: "Details",
-    unknown: "Result unconfirmed",
+    unknown: "Outcome unconfirmed",
     openSettings: "Open Settings",
     noWorkspace: "No workspaces yet",
     noWorkspaceHint: "Add a workspace to start sessions here.",

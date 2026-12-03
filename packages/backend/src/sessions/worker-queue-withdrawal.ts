@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
+import { hasWorkerTasksTable } from "../orchestration-turn-sources";
 
 export const serialQueuePrefix = "serial-session-queue:";
 
@@ -31,23 +32,38 @@ export function withdrawWorkerQueue(
   database: DatabaseSync,
   leadId: string,
   lane: { id: string; sessionId: string },
+  review?: { requestId?: string },
 ): WithdrawnTask[] {
-  if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='claude_host_states'").get())
+  if (
+    !hasWorkerTasksTable(database) ||
+    !database.prepare("SELECT 1 FROM sqlite_schema WHERE name='claude_host_states'").get()
+  )
     return [];
   const session = lane.sessionId;
+  const reason = review ? REMOTE_ERROR_CODES.delegationPaused : REMOTE_ERROR_CODES.workerRemoved;
   const origins = database
     .prepare(`SELECT task.request_id AS requestId, command.device_id AS deviceId,
       json_extract(command.result,'$.queuedSubmission.id') AS itemId,
       json_extract(command.evidence,'$.executionMode')='claude-managed' AS managed
     FROM orchestration_worker_tasks task JOIN managed_commands command ON command.request_id=task.request_id
-    WHERE task.lead_id=? AND task.lane_id=? AND task.source='worker-send' AND task.turn_id IS NULL
+    WHERE task.lead_id=? AND task.lane_id=? AND task.turn_id IS NULL
+      AND (? IS NULL OR task.request_id=?)
       AND command.session_id=? AND command.phase='resolved'
       AND CASE WHEN json_valid(command.evidence) AND json_valid(command.result)
         THEN json_extract(command.evidence,'$.operation')='queue-add'
           AND json_extract(command.evidence,'$.executionMode') IN ('claude-managed','devin-print','antigravity-acp-managed')
+          AND ((?=0 AND task.source='worker-send') OR
+            (task.source='host-forwarded' AND json_extract(command.evidence,'$.executionMode')='claude-managed'))
           AND json_type(command.result,'$.accepted')='true'
           AND COALESCE(json_extract(command.result,'$.controlOutcome'),'accepted')='accepted' END`)
-    .all(leadId, lane.id, session) as {
+    .all(
+      leadId,
+      lane.id,
+      review?.requestId ?? null,
+      review?.requestId ?? null,
+      session,
+      Number(!!review),
+    ) as {
     requestId: string;
     deviceId: string;
     itemId: string | null;
@@ -96,7 +112,7 @@ export function withdrawWorkerQueue(
         continue;
       item.status = "cancelled";
       item.input = "";
-      item.withdrawnBy = REMOTE_ERROR_CODES.workerRemoved;
+      item.withdrawnBy = reason;
       state.settledRequests ??= [];
       for (const id of new Set([origin.requestId, item.originRequestId]))
         if (id && !state.settledRequests.includes(id)) state.settledRequests.push(id);
@@ -104,7 +120,7 @@ export function withdrawWorkerQueue(
         accepted: false,
         completed: false,
         controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
-        reason: REMOTE_ERROR_CODES.workerRemoved,
+        reason,
       };
       settle.run(
         JSON.stringify({ ...refusal, requestId: origin.requestId, queuedSubmission: null }),

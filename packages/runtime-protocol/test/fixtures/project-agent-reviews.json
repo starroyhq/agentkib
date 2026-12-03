@@ -121,6 +121,7 @@
           "maxRounds": 2,
           "waitingFor": "worker-1",
           "status": "paused",
+          "deliveryRefusalReason": "claude-terminal-handover-permission-unconfirmed",
           "createdAt": "2026-12-02T10:00:00Z"
         }
       ]

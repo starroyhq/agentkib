@@ -548,6 +548,11 @@ export const REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT = {
         type: "string",
         enum: ["reviewing", "fixing", "waiting-limit", "paused"],
       },
+      deliveryRefusalReason: {
+        type: "string",
+        description:
+          "Registered refusal code for the current pending delivery. May be awaiting automatic retry.",
+      },
       createdAt: {
         type: "string",
         description: "ISO 8601 creation time.",
@@ -2380,6 +2385,7 @@ export const REMOTE_ERROR_CODES = {
   workerControlRecordFailed: "worker-control-record-failed",
   workerFailed: "worker-failed",
   devinWorkspaceUntrusted: "devin-workspace-untrusted",
+  devinWorkspaceTrustUnverified: "devin-workspace-trust-unverified",
   dshAttachmentsUnavailable: "dsh-attachments-unavailable",
   dshCommandAttachments: "dsh-command-attachments",
   dshCommandFailed: "dsh-command-failed",
@@ -4630,6 +4636,18 @@ export const REMOTE_ERROR_CONTRACT = {
       kind: "result",
       field: "reason",
       reason: "devin-workspace-untrusted",
+    },
+  },
+  devinWorkspaceTrustUnverified: {
+    code: "devin-workspace-trust-unverified",
+    retry: "after-user-action",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "devin-workspace-trust-unverified",
     },
   },
   dshAttachmentsUnavailable: {
@@ -8521,6 +8539,8 @@ export type ProjectAgentReviewSummary = {
   maxRounds: 2 | 3;
   waitingFor: string;
   status: "reviewing" | "fixing" | "waiting-limit" | "paused";
+  /** Registered refusal code for the current pending delivery. May be awaiting automatic retry. */
+  deliveryRefusalReason?: string;
   /** ISO 8601 creation time. */
   createdAt: string;
 };

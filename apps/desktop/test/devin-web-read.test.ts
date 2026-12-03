@@ -10,7 +10,9 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -496,7 +498,7 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     mkdirSync(path.dirname(f.trustMarker), { recursive: true });
     writeFileSync(f.trustMarker, "opaque synthetic vendor state");
     const refusal = () => f.web.devinSessionProvider().projectAgentRefusal(f.id);
-    await expect(refusal()).resolves.toBe("worker-not-controllable");
+    await expect(refusal()).resolves.toBe("devin-workspace-trust-unverified");
     expect(f.log("acp-argv.log")).toBe("");
     const ended = Promise.withResolvers<void>();
     f.web.observeLanes({ waiting: () => {}, turnEnded: () => ended.resolve() });
@@ -506,7 +508,7 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     expect(f.log("acp-argv.log")).toBe("acp --process-model in-process\n");
     expect(readFileSync(f.trustMarker, "utf8")).toBe("opaque synthetic vendor state");
     writeFileSync(f.trustMarker, "changed opaque state");
-    await expect(refusal()).resolves.toBe("worker-not-controllable");
+    await expect(refusal()).resolves.toBe("devin-workspace-trust-unverified");
 
     writeFileSync(path.join(f.root, "bin", "logged-out"), "");
     expect(await f.send("Fresh account check")).toMatchObject({
@@ -1712,7 +1714,7 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
       const f = fixture();
       const { options, assign } = project(f, true);
       const login = vi.spyOn(DevinRoleLogin.prototype, "readiness");
-      const trust = vi.spyOn(DevinWorkspaceTrust.prototype, "confirmed").mockResolvedValue(true);
+      const trust = vi.spyOn(DevinWorkspaceTrust.prototype, "read").mockResolvedValue("trusted");
       const resolve = vi.mocked(f.readers.resolve);
       resolve.mockRejectedValue(new Error("assignment must not open Devin history"));
       if (source === "cold index")
@@ -1773,13 +1775,69 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
     return lead;
   }
 
+  it("assigns a trusted native workspace across a cold host restart without opening a session", async () => {
+    const f = fixture();
+    mkdirSync(path.dirname(f.trustMarker), { recursive: true });
+    const nativeTrust = JSON.stringify({ trusted_paths: [f.workspace] });
+    writeFileSync(f.trustMarker, nativeTrust);
+    await f.restart();
+
+    const lead = project(f, true);
+    await expect(lead.options()).resolves.toMatchObject({
+      candidates: [{ sessionId: f.id, reason: null }],
+    });
+    await expect(lead.assign()).resolves.toMatchObject({ designated: true });
+    expect(readFileSync(f.trustMarker, "utf8")).toBe(nativeTrust);
+    expect(f.log("initialize.log")).toBe("");
+    expect(f.log("resume.log")).toBe("");
+    expect(f.log("prompts.log")).toBe("");
+  });
+
+  it("rechecks a replaced trust file at assignment and distinguishes unreadable evidence", async () => {
+    const f = fixture();
+    const lead = project(f, true);
+    const replaceTrust = (value: unknown) => {
+      mkdirSync(path.dirname(f.trustMarker), { recursive: true });
+      const next = f.trustMarker + ".next";
+      writeFileSync(next, JSON.stringify(value));
+      renameSync(next, f.trustMarker);
+    };
+    replaceTrust({ trusted_paths: [f.workspace] });
+    await expect(lead.options()).resolves.toMatchObject({
+      candidates: [{ sessionId: f.id, reason: null }],
+    });
+    replaceTrust({ trusted_paths: [f.workspace + "-different"] });
+    await expect(lead.assign()).rejects.toThrow("devin-workspace-untrusted");
+    await expect(lead.options()).resolves.toMatchObject({
+      candidates: [{ sessionId: f.id, reason: "devin-workspace-untrusted" }],
+    });
+
+    replaceTrust({ paths: [f.workspace] });
+    await expect(lead.assign()).rejects.toThrow("devin-workspace-trust-unverified");
+    writeFileSync(
+      f.trustMarker,
+      `{"trusted_paths":[],"trusted_paths":${JSON.stringify([f.workspace])}}`,
+    );
+    await expect(lead.assign()).rejects.toThrow("devin-workspace-trust-unverified");
+    rmSync(f.trustMarker);
+    const fixtureTarget = path.join(f.root, "other-trust.json");
+    writeFileSync(fixtureTarget, JSON.stringify({ trusted_paths: [f.workspace] }));
+    symlinkSync(fixtureTarget, f.trustMarker);
+    await expect(lead.options()).resolves.toMatchObject({
+      candidates: [{ sessionId: f.id, reason: "devin-workspace-trust-unverified" }],
+    });
+    await expect(lead.assign()).rejects.toThrow("devin-workspace-trust-unverified");
+    expect(f.log("initialize.log")).toBe("");
+    expect(f.log("prompts.log")).toBe("");
+  });
+
   it("still requires workspace evidence on both candidate read and assignment", async () => {
     const f = fixture();
     const lead = project(f, true);
     await expect(lead.options()).resolves.toMatchObject({
-      candidates: [{ sessionId: f.id, reason: "worker-not-controllable" }],
+      candidates: [{ sessionId: f.id, reason: "devin-workspace-untrusted" }],
     });
-    await expect(lead.assign()).rejects.toThrow("worker-not-controllable");
+    await expect(lead.assign()).rejects.toThrow("devin-workspace-untrusted");
     expect(f.log("initialize.log")).toBe("");
   });
 
@@ -1790,7 +1848,7 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
     await f.restart();
     const lead = project(f, true);
     await expect(f.web.devinSessionProvider().projectAgentRefusal(f.id)).resolves.toBe(
-      "worker-not-controllable",
+      "devin-workspace-trust-unverified",
     );
     await expect(
       lead.call("worker_send", { worker: "worker-1", text: "After restart" }),
@@ -1799,10 +1857,13 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
     expect(f.log("prompts.log")).toBe("Establish workspace proof\nAfter restart\n");
   });
 
-  it("passes through native workspace refusal, clears evidence and does not retry", async () => {
+  it("honors native workspace refusal even when the trust file still lists the workspace", async () => {
     const f = fixture();
-    const lead = await establishAssignment(f);
-    const before = f.log("initialize.log");
+    mkdirSync(path.dirname(f.trustMarker), { recursive: true });
+    writeFileSync(f.trustMarker, JSON.stringify({ trusted_paths: [f.workspace] }));
+    const lead = project(f, true);
+    await expect(lead.assign()).resolves.toMatchObject({ designated: true });
+    expect(f.log("initialize.log")).toBe("");
     writeFileSync(path.join(f.root, "bin", "refuse-attach"), "Error: this workspace is untrusted");
     await expect(
       lead.call("worker_send", { worker: "worker-1", text: "Do not send" }),
@@ -1812,10 +1873,10 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
       reason: "devin-workspace-untrusted",
     });
     await expect(lead.orchestration.catchUp()).resolves.toBeUndefined();
-    expect(f.log("initialize.log")).toBe(before + "initialize\n");
-    expect(f.log("prompts.log")).toBe("Establish workspace proof\n");
+    expect(f.log("initialize.log")).toBe("initialize\n");
+    expect(f.log("prompts.log")).toBe("");
     await expect(f.web.devinSessionProvider().projectAgentRefusal(f.id)).resolves.toBe(
-      "worker-not-controllable",
+      "devin-workspace-untrusted",
     );
   });
 

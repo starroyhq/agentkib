@@ -138,6 +138,24 @@ it("waits for an already opened Claude Worker before checking where to send", as
   expect(native).toHaveBeenCalledTimes(2);
 });
 
+it("advertises direct-send-only review delivery for a terminal Worker", async () => {
+  const provider = new ClaudeSessionProvider(
+    { sessionOperations: new Map() } as unknown as ClaudeManagedReadOwner,
+    {
+      sessionOperations: new Map(),
+      live: () => ({ status: "running", queueEnabled: true }),
+    } as unknown as ClaudeBridge,
+    (_value, result) => result,
+    () => undefined,
+  );
+  vi.spyOn(provider, "executionSource").mockReturnValue("terminal");
+  expect(await provider.workerLive("worker", "send")).toMatchObject({
+    status: "running",
+    queueEnabled: true,
+    workerReviewSendOnly: true,
+  });
+});
+
 it("keeps an eligible Worker dispatchable while the composer shows automatic adoption", async () => {
   const adoption = Promise.withResolvers<boolean>();
   const idleSendRefusal = vi.fn<() => Promise<string | null>>().mockResolvedValue(null);

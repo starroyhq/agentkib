@@ -1644,6 +1644,28 @@ describe("hosted SSE", () => {
     ]);
   });
 
+  it.each([false, true])(
+    "advertises Claude updates only for opted-in details (%s)",
+    async (claudeUpdates) => {
+      const transport = vi
+        .fn()
+        .mockResolvedValueOnce(json(access))
+        .mockResolvedValue(json({ events: [] }));
+      const client = new WebClient(transport, undefined, undefined, { claudeUpdates });
+      await client.access();
+      await expect(client.events("session", "older")).resolves.toEqual({ events: [] });
+      const handlers = { event: vi.fn(), open: vi.fn(), error: vi.fn() };
+      client.stream("session", handlers)();
+      client.stream("", handlers)();
+      const optIn = claudeUpdates ? "&claudeUpdates=1" : "";
+      expect(transport.mock.calls.slice(1).map(([path]) => path)).toEqual([
+        `/api/web/v1/events?sessionId=session&limit=50&cursor=older${optIn}`,
+        `/api/web/v1/stream?protocolVersion=2&sessionId=session${optIn}`,
+        "/api/web/v1/stream?protocolVersion=2",
+      ]);
+    },
+  );
+
   it("parses CRLF, multiline data and arbitrary network chunks", () => {
     const emit = vi.fn();
     const parser = new SseParser(emit);

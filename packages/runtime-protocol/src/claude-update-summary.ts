@@ -29,6 +29,11 @@ export function claudeUpdateSummariesRequested(query: URLSearchParams): boolean 
   return values.length === 1 && values[0] === queryValue;
 }
 
+export function requestClaudeUpdateSummaries(query: URLSearchParams): void {
+  const { query: key, queryValue } = REMOTE_CONVERSATION_CLAUDE_UPDATES;
+  query.set(key, queryValue);
+}
+
 // Legacy streams retain the original cursor even for an omitted summary row.
 export function withoutClaudeUpdateStreamSummary(event: SessionStreamEvent): SessionStreamEvent {
   if (event.type === "item-upsert" && includesSummary(event.payload)) {

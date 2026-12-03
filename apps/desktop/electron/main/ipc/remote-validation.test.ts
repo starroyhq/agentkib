@@ -43,7 +43,10 @@ describe("remote IPC allowlist", () => {
     });
     expect(
       requireRemoteRequest({ operation: "events", id: "host", sessionId: "session" }),
-    ).toHaveProperty("accepts", PEER_RESPONSE_CAPABILITIES);
+    ).toHaveProperty("accepts", {
+      ...PEER_RESPONSE_CAPABILITIES,
+      eventKinds: [...PEER_RESPONSE_CAPABILITIES.eventKinds, "claude-update-summary"],
+    });
     expect(requireRemoteRequest({ operation: "connect", id: "host" })).not.toHaveProperty(
       "accepts",
     );

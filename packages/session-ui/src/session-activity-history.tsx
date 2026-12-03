@@ -1,5 +1,10 @@
 import { mergeOrderedPersistedHistory } from "@agentkib/conversation-state";
-import { ApiError, type ConversationEventPage, type WebClient } from "@agentkib/web-client";
+import {
+  ApiError,
+  requestClaudeUpdateSummaries,
+  type ConversationEventPage,
+  type WebClient,
+} from "@agentkib/web-client";
 import { Button } from "@base-ui/react/button";
 import { ArrowLeft } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -109,6 +114,7 @@ export function SessionActivityHistory({
       const query = new URLSearchParams({ sessionId, subagentId: childId });
       const cursor = previous?.next_cursor;
       if (cursor) query.set("cursor", cursor);
+      requestClaudeUpdateSummaries(query);
       setView({ ...scope, page: previous, loading: true });
       try {
         const signal = AbortSignal.any([

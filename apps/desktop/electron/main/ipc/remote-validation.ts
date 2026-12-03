@@ -3,13 +3,15 @@ import {
   isConversationReadStateMark,
   isPeerCatalogVersion,
   PEER_RESPONSE_CAPABILITIES,
+  REMOTE_CONVERSATION_CLAUDE_UPDATES,
+  type PeerResponseDeclaration,
 } from "@agentkib/runtime-protocol";
 import type { RemoteRequest } from "../../../src/core/remote-types";
 import { requireObject } from "./validation";
 
 export function requireRemoteRequest(
   value: unknown,
-): RemoteRequest & { accepts?: typeof PEER_RESPONSE_CAPABILITIES } {
+): RemoteRequest & { accepts?: PeerResponseDeclaration } {
   const input = requireObject(value, "remote request");
   const text = (key: string, max: number): string => {
     const value = input[key];
@@ -118,7 +120,13 @@ export function requireRemoteRequest(
         sessionId: text("sessionId", 256),
         cursor,
         limit: input.limit as number | undefined,
-        accepts: PEER_RESPONSE_CAPABILITIES,
+        accepts: {
+          ...PEER_RESPONSE_CAPABILITIES,
+          eventKinds: [
+            ...PEER_RESPONSE_CAPABILITIES.eventKinds,
+            REMOTE_CONVERSATION_CLAUDE_UPDATES.peerEventCapability,
+          ],
+        },
       };
     }
     default:

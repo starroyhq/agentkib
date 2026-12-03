@@ -73,6 +73,14 @@ function isWorkerReportEvent(event: ConversationEvent): boolean {
   );
 }
 
+function isClaudeUpdateSummary(event: ConversationEvent | undefined): boolean {
+  return (
+    event?.kind === "agent-message" &&
+    event.message_phase === "commentary" &&
+    event.claude_update_summary === true
+  );
+}
+
 function messageRoleOf(event: ConversationEvent): TranscriptMessage["role"] {
   if (event.kind === "compaction-boundary") return "boundary";
   if (isWorkerReportEvent(event)) return "report";
@@ -92,7 +100,10 @@ function projectMessages(events: ConversationEvent[], incomplete: boolean): Tran
   const groups = groupConversationEvents(events, {
     incomplete,
     isStandalone: (event) =>
-      !!event.questionnaire || event.kind === "compaction-boundary" || isWorkerReportEvent(event),
+      !!event.questionnaire ||
+      event.kind === "compaction-boundary" ||
+      isWorkerReportEvent(event) ||
+      isClaudeUpdateSummary(event),
     isHidden: (event) =>
       isHiddenWrapperTool(event) ||
       (event.kind === "user-message" &&
@@ -547,7 +558,9 @@ function MessageBlock({
   const firstProcess = message.segments.find((segment) => segment.kind === "process")?.key;
   const copy = transcriptProcessCopy(locale);
   const hasVisibleReply = message.segments.some(
-    (segment) => segment.kind === "event" && segment.events.some((event) => !event.questionnaire),
+    (segment) =>
+      segment.kind === "event" &&
+      segment.events.some((event) => !event.questionnaire && !isClaudeUpdateSummary(event)),
   );
   const blocks = messageActionGroups(message.segments);
   const fileActivity = message.fileActivity && (
@@ -558,7 +571,10 @@ function MessageBlock({
     />
   );
   const fileActivityReply =
-    fileActivity && [...blocks].reverse().find((block) => block.kind === "message");
+    fileActivity &&
+    [...blocks]
+      .reverse()
+      .find((block) => block.kind === "message" && !isClaudeUpdateSummary(block.events[0]));
   const showFailure =
     message.outcome === "failed" &&
     !message.segments.some((segment) => segment.kind === "process" && segment.outcome === "failed");
@@ -596,7 +612,22 @@ function MessageBlock({
             )}
             {blocks.map((group) => {
               if (group.kind === "message") {
-                const eventId = group.events[0].id;
+                const event = group.events[0];
+                const eventId = event.id;
+                if (isClaudeUpdateSummary(event))
+                  return (
+                    <div
+                      key={eventId}
+                      data-event-id={eventId}
+                      data-claude-update-summary=""
+                      className="flex min-w-0 flex-col gap-0.5 text-sm leading-6 text-muted-foreground"
+                    >
+                      <div data-message-body className="min-w-0 select-text">
+                        <SafeMarkdown text={event.content ?? ""} literal locale={locale} />
+                      </div>
+                      <span className="text-xs">· {copy.claudeUpdateSummary}</span>
+                    </div>
+                  );
                 const pending = recoverPending?.find(
                   (preview) => (preview.presentationId ?? preview.requestId) === eventId,
                 );

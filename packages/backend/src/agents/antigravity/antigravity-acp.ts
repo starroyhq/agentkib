@@ -381,29 +381,40 @@ export class AntigravityAcp {
       return request;
     });
   }
-  cancel(value: string): Promise<void> {
+  cancel(value: string, beforeDispatch?: () => void): Promise<void> {
     return this.#serialize(async () => {
       this.#ready();
-      if (!this.#active.has(value)) throw new Error("ACP session has no active turn");
+      if (!this.#active.has(value) || this.#cancelled.has(value))
+        throw new AcpUndispatchedError("session-not-running");
+      beforeDispatch?.();
       await this.#write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: value } });
       this.#cancelled.add(value);
       for (const [id, permission] of this.#permissions)
         if (permission.sessionId === value) await this.#respondPermission(id, null);
     });
   }
-  respondPermission(value: AcpId, option: string | null): Promise<void> {
-    return this.#serialize(() => this.#respondPermission(value, option));
+  respondPermission(
+    value: AcpId,
+    option: string | null,
+    beforeDispatch?: () => void,
+  ): Promise<void> {
+    return this.#serialize(() => this.#respondPermission(value, option, beforeDispatch));
   }
-  async #respondPermission(value: AcpId, option: string | null): Promise<void> {
+  async #respondPermission(
+    value: AcpId,
+    option: string | null,
+    beforeDispatch?: () => void,
+  ): Promise<void> {
     this.#ready();
     const permission = this.#permissions.get(value);
-    if (!permission) throw new Error("ACP permission request is no longer pending");
+    if (!permission) throw new AcpUndispatchedError("approval-not-waiting");
     if (
       option !== null &&
       (this.#cancelled.has(permission.sessionId) ||
         !permission.options.some((item) => item.optionId === option))
     )
-      throw new Error("ACP permission option is not available");
+      throw new AcpUndispatchedError("approval-not-waiting");
+    beforeDispatch?.();
     await this.#write({
       jsonrpc: "2.0",
       id: value,

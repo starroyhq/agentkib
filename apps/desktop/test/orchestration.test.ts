@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { parkAntigravityActivationWork } from "../../../packages/backend/src/sessions/provider-policy-work";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -3789,6 +3790,229 @@ describe("orchestration service", () => {
       candidates: [{ sessionId: "codex-branch", reason: null }],
     });
   });
+
+  it("keeps legacy Antigravity reports parked through a new personal turn, quota reset and a device change", async () => {
+    const root = directory();
+    const { lanes } = host({ antigravityAcpEnabled: true, managed: async () => true });
+    const hostWithLead = {
+      ...lanes,
+      session: (id: string) =>
+        id === LEAD ? { agent: "antigravity", workspaceId: "w1", title: null } : lanes.session(id),
+    };
+    const before = service(hostWithLead, root, "legacy-boot");
+    await assignWorker(before);
+    const lane = before.registry.get(LEAD)!.lanes[0]!;
+    const report = {
+      reportId: "legacy-batch",
+      sourceLaneIds: [lane.id],
+      text: "Verified unsent report",
+    };
+    before.registry.update(LEAD, (lead) => {
+      lead.paused = true;
+      lead.reason = "usage-limit";
+      lead.reportDeliveries = [report];
+    });
+    await before.close();
+    parkAntigravityActivationWork(root, (id) => {
+      const current = hostWithLead.session(id);
+      return current
+        ? { agent: current.agent, title: current.title, workspace_id: current.workspaceId }
+        : null;
+    });
+
+    const delivered = Promise.withResolvers<void>();
+    const send = vi.fn<OrchestrationService["sendReport"]>(async () => {
+      delivered.resolve();
+      return true;
+    });
+    const after = service(hostWithLead, root, "upgraded-boot", send);
+    after.userSpoke(LEAD);
+    await after.limitEnded(LEAD);
+    await after.catchUp();
+    expect(after.leadPauseReason(LEAD)).toBe("user-paused");
+    expect(after.registry.get(LEAD)?.providerParkedReports).toEqual([report]);
+    expect(send).not.toHaveBeenCalled();
+    after.invalidateDevice(DEVICE);
+    expect(after.leadPauseReason(LEAD)).toBe("authorization-changed");
+    expect(() => after.resume(LEAD, "other-device", ["w9"], "w1")).toThrow();
+    await after.catchUp();
+    expect(send).not.toHaveBeenCalled();
+    after.resume(LEAD, DEVICE, ["w1"], "w1");
+    await delivered.promise;
+    await after.catchUp();
+    const expectedReport = send.mock.calls.map(([, device, text, , id]) => [device, text, id]);
+    expect(expectedReport).toEqual([[DEVICE, report.text, report.reportId]]);
+    expect(after.registry.get(LEAD)?.providerParkedReports).toBeUndefined();
+  });
+
+  it.each([
+    { source: "the old report queue", alreadyParked: false },
+    { source: "a previous provider stop", alreadyParked: true },
+    {
+      source: "a queue with an unconfirmed legacy report",
+      alreadyParked: false,
+      unconfirmed: true,
+    },
+  ])(
+    "offers a Codex lead explicit resume for its Antigravity report from $source",
+    async ({ alreadyParked, unconfirmed }) => {
+      const root = directory();
+      const worker = "agy-worker";
+      const { lanes } = host({
+        antigravityAcpEnabled: true,
+        managed: async () => true,
+        session: (id) => ({
+          agent: id === worker ? "antigravity" : "codex",
+          workspaceId: "w1",
+          title: null,
+        }),
+      });
+      const before = service(lanes, root, "legacy-boot");
+      await assignWorker(before, worker);
+      const report = {
+        reportId: "agy-batch",
+        text: "Antigravity Worker completed",
+        sourceLaneIds: [before.registry.get(LEAD)!.lanes[0]!.id],
+      };
+      before.registry.update(LEAD, (lead) => {
+        if (alreadyParked) lead.providerParkedReports = [report];
+        else lead.reportDeliveries = [report];
+        if (unconfirmed) {
+          lead.paused = true;
+          lead.reason = "report-undelivered";
+          lead.pendingReports = ["This old batch may already have been sent"];
+        }
+      });
+      await before.close();
+      const session = (id: string) => ({
+        agent: lanes.session(id)!.agent,
+        workspace_id: "w1",
+        title: null,
+      });
+      parkAntigravityActivationWork(root, session);
+
+      const sent = Promise.withResolvers<void>();
+      const deliver = vi.fn<OrchestrationService["sendReport"]>(() => {
+        sent.resolve();
+        return true;
+      });
+      const after = service(lanes, root, "next-boot", deliver);
+      expect(await after.overview(LEAD)).toMatchObject({
+        paused: true,
+        reason: "user-paused",
+        pendingReports: 1,
+      });
+      expect(await after.overview(LEAD, "w1", ["w1"])).toMatchObject({ pendingReports: 1 });
+      if (unconfirmed)
+        expect(after.registry.get(LEAD)).toMatchObject({
+          legacyUnconfirmedReports: ["This old batch may already have been sent"],
+          records: expect.arrayContaining([
+            expect.objectContaining({ kind: "report-delivery", outcome: "retained" }),
+          ]),
+        });
+      after.userSpoke(LEAD);
+      after.limitEnded(LEAD);
+      await after.catchUp();
+      expect(after.leadPauseReason(LEAD)).toBe("user-paused");
+      expect(deliver).not.toHaveBeenCalled();
+
+      after.resume(LEAD, DEVICE);
+      await sent.promise;
+      await after.catchUp();
+      parkAntigravityActivationWork(root, session);
+      await after.catchUp();
+      expect(deliver.mock.calls.map(([, , text, , id]) => [text, id])).toEqual([
+        [report.text, report.reportId],
+      ]);
+      expect(await after.overview(LEAD)).toMatchObject({ paused: false, pendingReports: 0 });
+    },
+  );
+
+  it.each([{ parts: undefined }, { parts: [null] }])(
+    "keeps an unattempted old report on a Codex-only lead (parts: $parts)",
+    async ({ parts }) => {
+      const root = directory();
+      const { lanes } = host({
+        antigravityAcpEnabled: true,
+        session: () => ({ agent: "codex", workspaceId: "w1", title: null }),
+      });
+      const before = service(lanes, root, "legacy-boot");
+      await assignWorker(before);
+      before.pause(LEAD, "user-paused");
+      const text = "Unsent report from the old Codex-only project";
+      before.registry.update(LEAD, (lead) => {
+        lead.pendingReports = [text];
+        lead.pendingReportParts = parts;
+      });
+      await before.close();
+      parkAntigravityActivationWork(root, () => ({
+        agent: "codex",
+        workspace_id: "w1",
+        title: null,
+      }));
+      const send = vi.fn<OrchestrationService["sendReport"]>(() => true);
+      const after = service(lanes, root, "next-boot", send);
+      expect(after.registry.get(LEAD)).toMatchObject({ pendingReports: [text] });
+      expect(after.registry.get(LEAD)?.providerParkedReports).toBeUndefined();
+      await after.catchUp();
+      expect(send).not.toHaveBeenCalled();
+      after.resume(LEAD, DEVICE);
+      await after.catchUp();
+      expect(send.mock.calls.map(([, , body]) => body)).toEqual([text]);
+      expect(await after.overview(LEAD)).toMatchObject({ paused: false, pendingReports: 0 });
+    },
+  );
+
+  it.each([false, true])(
+    "records and counts a parked Antigravity report with an unknown delivery (already parked: %s)",
+    async (alreadyParked) => {
+      const root = directory();
+      const { lanes } = host({
+        antigravityAcpEnabled: true,
+        session: (id) => ({
+          agent: id === LEAD ? "antigravity" : "codex",
+          workspaceId: "w1",
+          title: null,
+        }),
+      });
+      const before = service(lanes, root, "legacy-boot");
+      await assignWorker(before);
+      const report = {
+        reportId: "unconfirmed-batch",
+        text: "The lead may already have received this report",
+        attempted: true as const,
+        sourceLaneIds: [before.registry.get(LEAD)!.lanes[0]!.id],
+      };
+      const failure = { phase: "confirmation", code: "legacy-outcome-unknown" } as const;
+      before.registry.update(LEAD, (lead) => {
+        if (alreadyParked) lead.providerParkedReports = [{ ...report, failure }];
+        else lead.reportDeliveries = [report];
+      });
+      await before.close();
+      const session = (id: string) => ({
+        agent: lanes.session(id)!.agent,
+        workspace_id: "w1",
+        title: null,
+      });
+      const send = vi.fn<OrchestrationService["sendReport"]>(() => true);
+      const after = service(lanes, root, "next-boot", send);
+      for (let activation = 0; activation < 2; activation++) {
+        parkAntigravityActivationWork(root, session);
+        expect(await after.overview(LEAD)).toMatchObject({ paused: true, pendingReports: 1 });
+        expect(await after.overview(LEAD, "w1", ["w1"])).toMatchObject({ pendingReports: 1 });
+        expect(
+          after.registry
+            .get(LEAD)
+            ?.records.filter(({ requestId }) => requestId === report.reportId),
+        ).toMatchObject([{ kind: "report-delivery", outcome: "retained", reportFailure: failure }]);
+      }
+      after.resume(LEAD, DEVICE);
+      await after.catchUp();
+      expect(send).not.toHaveBeenCalled();
+      expect(await after.overview(LEAD)).toMatchObject({ paused: false, pendingReports: 1 });
+      expect(after.registry.get(LEAD)?.providerParkedReports).toEqual([{ ...report, failure }]);
+    },
+  );
 
   it("keeps legacy and new assignments, without exposing or losing a future Worker type", async () => {
     const root = directory();

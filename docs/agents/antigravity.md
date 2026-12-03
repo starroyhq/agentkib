@@ -55,7 +55,7 @@ Antigravity App 和 IDE 的可读历史、AgentKib 以前创建且能在本地�
 - **与 App 共用会话**：`agy acp` 的 `session/list` 列出的就是 Antigravity App 的会话。实测 ACP 列出了 App 库里 40 条会话中的 38 条。相同会话只显示一份，ACP 确认可控制时优先使用该来源，只在 App/IDE 本地存储里的条目仍然只读（“请在 Antigravity 中继续”）。
 - **受控 Agent**：Antigravity 加入 `MANAGED_AGENTS`。新建会话时在所选工作区 `session/new`，按选择设置模型、推理档位和模式后发出第一条消息；新建选项取自一个不发消息的临时会话（CLI 不保存没有消息的会话）。
 - **设置**：模型、推理档位（`thought_level`）和模式（`mode`：default、accept-edits、auto、plan）是会话自己的 ACP 选项，在两轮之间用 `session/set_config_option` 设置，下一轮生效。Antigravity 续接会话时推理档位回到默认值，所以 AgentKib 把用户的选择记在数据目录的 `antigravity-session-settings.json`，每次连接时重新设置。`auto` 会自动执行它认为安全的命令，只接受完全访问的设备。
-- **审批**：CLI 的工具参数与旧服务不同（命令为 `CommandLine`，编辑为 `Path`、`Target`、`Replacement` 加上差异），AgentKib 先映射到既有的核对规则：命令显示命令行，编辑以差异显示。对于能完整展示工具名和参数的具名 MCP 请求，也可在会话中审批。参数被脱敏、缺失或无法核对时不可审批。只提供 CLI 给出的“允许一次”和“拒绝”。
+- **审批**：CLI 的工具参数与旧服务不同（命令为 `CommandLine`，编辑为 `Path`、`Target`、`Replacement` 加上差异），AgentKib 先映射到既有的核对规则：命令显示命令行，编辑以差异显示。对于能完整展示工具名和参数的具名 MCP 请求，也可在会话中审批。参数被脱敏、缺失或无法核对时不可审批。只提供 CLI 给出的“允许一次”和“拒绝”。 若权限帧只给出 MCP 工具名，项目 Agent 的同名工具也走这套逐次审批。代批在原生写出前再次核对委派范围。
 - **项目 Agent 协议夹具**：测试验证 `agentkib_workers` 只匹配回环端点实际登记的完整工具名。ACP 停用期间，界面上的负责人和 Worker 操作保持置灰。
 - **失败原因**：一轮没能运行或完成时，会话保持可用，输入框上方说明原因：额度或速率限制（`antigravity-usage-limited`）、未登录（`antigravity-login-required`，在终端运行一次 `agy` 登录）或其他失败（`antigravity-run-failed`）。
 - **附件与运行中发送**：空闲 ACP 会话按原生协商支持图片和文件。普通文件使用 Markdown 链接，并按协商提供资源内容或链接。内嵌内容合计上限 600 KiB。运行中的消息仍按队列在一轮结束后发送，队列与新建会话的首条消息接收文字。
@@ -70,10 +70,12 @@ ACP v1 的 `session/new` 没有导入外部历史的参数。Antigravity CLI 1.2
 
 测试使用合成 ACP 服务覆盖指派、派发、停止、受限审批和轮次汇报。现有指派和队列记录保留。当前版本不运行这些派工、审批或队列发送。
 
+升级后首次启用 ACP 时，等待恢复的 Antigravity 汇报计入项目 Agent 面板。即使主控使用 Codex 或其他 Agent，也在该面板恢复委派后，才会投递已核实未派发的汇报。无 Antigravity 归属证据的旧汇报沿用原有投递流程。
+
 ## 源码与验收
 
 [Antigravity 会话 Provider](../../packages/backend/src/agents/antigravity/session-provider.ts)发布控制能力和可用状态。[历史读取](../../packages/backend/src/agents/antigravity/history-reader.ts)处理本机 App／IDE 与 ACP 记录。已有待发消息仍保存在 AgentKib 的[串行会话队列](../../packages/backend/src/sessions/serial-session-queue.ts)。
 
-[会话基线](../../apps/desktop/test/session-baseline/antigravity.test.ts)覆盖 ACP 会话的发送、停止、审批和排队，以及未核实的控制保持不可用。[CLI 控制测试](../../apps/desktop/test/antigravity-cli-control.test.ts)覆盖首轮设置、轮次之间修改选项、项目 Agent 工具审批以及有明确原因的轮次失败。
+[会话基线](../../apps/desktop/test/session-baseline/antigravity.test.ts)覆盖 ACP 会话的发送、停止、审批和排队，以及未核实的控制保持不可用。[CLI 控制测试](../../apps/desktop/test/antigravity-cli-control.test.ts)覆盖首轮设置、轮次之间修改选项、项目 Agent 工具审批以及有明确原因的轮次失败。 [A3 合成验收](../../apps/desktop/test/antigravity-a3.test.ts)覆盖主控工具接线、撤权和重复审批、停止、队列、重启回执与汇报。
 
 完整验收定义、八个跨 Agent 方向、A01–A14 场景和证据要求见 [`qa/ANTIGRAVITY-ACCEPTANCE.md`](../../qa/ANTIGRAVITY-ACCEPTANCE.md)。其中 A05 是整体放行条件：只要 Codex/Claude Code → Antigravity 仍不能创建可重启、可继续的 Antigravity 原生历史，完整支持就不能验收通过。

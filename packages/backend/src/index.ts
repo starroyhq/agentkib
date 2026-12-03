@@ -147,7 +147,7 @@ import os from "node:os";
 import { devinExecutable } from "./agents/devin/devin-executable";
 import { ProviderPolicy } from "./sessions/provider-policy";
 import { providerPolicyRequest } from "./sessions/provider-policy-control";
-import { parkProviderWork } from "./sessions/provider-policy-work";
+import { initializeProviderWork, parkProviderWork } from "./sessions/provider-policy-work";
 import { antigravityAcpEnabled } from "./agents/antigravity/acp-enabled";
 import type { AntigravitySessionProvider } from "./agents/antigravity/session-provider";
 import { DEVIN_EXECUTION_MODE, devinChildEnvironment } from "./agents/devin/devin-managed-runner";
@@ -681,6 +681,7 @@ export class TypeScriptBackend {
           onWorkspaceRegistryChanged: this.#scope.registryChanged,
           onSessionAttributionChanged: this.#scope.attributionChanged,
         });
+        initializeProviderWork(dataDir, store, this.environment);
         this.#stopObservingCodexAttribution = observeCodexAttribution(dataDir, (change) =>
           this.#scope.attributionChanged({ ...change, agent: "codex" }),
         );
@@ -2745,7 +2746,7 @@ export class TypeScriptBackend {
           (state !== null && claudeScheduleNeedsUser(state))
         );
       },
-      control: (value, intent, interaction) => {
+      control: (value, intent, interaction, beforeAcpDispatch) => {
         if (typeof value.sessionId !== "string") throw new Error("session-unavailable");
         if (intent === "desktop-owner-handoff") {
           if (value.operation !== "send" || session(value.sessionId)?.agent !== "codex")
@@ -2769,7 +2770,11 @@ export class TypeScriptBackend {
             if (bridge) return bridge.request(value);
             if (session(sessionId)?.agent === "claude-code")
               return this.#claudeSessionProvider!.native(claudeWorkerControlInput(value));
-            return this.#withWebRead((owner) => owner.managedControl(value));
+            return this.#withWebRead((owner) =>
+              beforeAcpDispatch
+                ? owner.managedControl(value, false, beforeAcpDispatch)
+                : owner.managedControl(value),
+            );
           },
           interaction,
         );

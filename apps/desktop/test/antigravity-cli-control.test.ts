@@ -474,7 +474,7 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
     runner.close();
   });
 
-  it("auto-approves only the Project Agent's registered tools and shows the other requests", async () => {
+  it("keeps ACP permission requests visible even when the MCP tool name matches the Project Agent registration", async () => {
     const cli = fakeCli();
     const runner = await AntigravityManagedRunner.connect(
       "/bin/agy",
@@ -547,15 +547,12 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
       });
     });
     await runner.send("List the workers", Number(runner.snapshot().revision));
-    await settle(() => (runner.snapshot().approvals as unknown[]).length === 3);
-    expect(cli.frames.find((frame) => frame.id === 900)?.result).toEqual({
-      outcome: { outcome: "selected", optionId: "allow" },
-    });
+    await settle(() => (runner.snapshot().approvals as unknown[]).length === 4);
     const approvals = runner.snapshot().approvals as Array<Record<string, unknown>>;
-    expect(approvals.map((approval) => approval.requestId)).toEqual(["901", "902", "903"]);
+    expect(approvals.map((approval) => approval.requestId)).toEqual(["900", "901", "902", "903"]);
     expect(runner.snapshot().status).toBe("waiting-approval");
-    expect(cli.frames.some((frame) => frame.id === 901 || frame.id === 902)).toBe(false);
-    expect(approvals[2]).toMatchObject({
+    expect(cli.frames.some((frame) => typeof frame.id === "number" && frame.id >= 900)).toBe(false);
+    expect(approvals[3]).toMatchObject({
       supported: true,
       availableDecisions: ["allow", "deny"],
       toolCall: { kind: "execute", rawInput: { command: "touch ran.txt" } },

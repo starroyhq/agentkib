@@ -1087,7 +1087,21 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const live = record.runner.snapshot();
     if (activityBlocks(live, request.operation))
       return this.host.compactingRejection(request, this.host.runtimeBootId);
-    if (request.expectedRevision !== live.revision) throw new Error("stale-or-disabled-control");
+    const revision = live.revision;
+    // An idle attachment may have been replaced solely to register the current lead tools.
+    const rebound =
+      request.operation === "send" &&
+      !!cached &&
+      cached.runner !== record.runner &&
+      cached.leadUrl !== record.leadUrl &&
+      cached.nativeId === record.nativeId &&
+      cached.workspaceId === record.workspaceId &&
+      pathIdentity(cached.workspace) === pathIdentity(record.workspace) &&
+      before.status === "idle" &&
+      live.status === "idle" &&
+      revision === request.expectedRevision + 1;
+    if (typeof revision !== "number" || (request.expectedRevision !== revision && !rebound))
+      throw new Error("stale-or-disabled-control");
     const claimed = claimManagedCommand(
       this.host.dataDir,
       request.requestId,
@@ -1139,7 +1153,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         const verify = await this.#promptAdmission(record.nativeId);
         await record.runner.send(
           prompt,
-          request.expectedRevision,
+          revision,
           () => {
             verify();
             beforeDispatch();
@@ -1202,7 +1216,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       return result;
     } catch (error) {
       finishReport(false);
-      const outcomeUnknown = dispatched || record.runner.snapshot().status === "outcome-unknown";
+      const outcomeUnknown =
+        dispatched ||
+        (!(error instanceof AcpUndispatchedError) &&
+          record.runner.snapshot().status === "outcome-unknown");
       const result = {
         accepted: false,
         completed: false,

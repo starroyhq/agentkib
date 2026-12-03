@@ -16,6 +16,7 @@ import {
   activeWorkStatuses,
 } from "../agents/claude/claude-schedule-recovery";
 import { withManagedLedgerReader } from "../managed-ledger";
+import { recordActivationQueueItem } from "./provider-activation-work";
 
 export type SerialQueueTarget = {
   agent: "devin" | "antigravity";
@@ -287,7 +288,7 @@ export class SerialSessionQueue {
       scope.key,
       { ...request, serialQueueTarget: scope.key },
       scope.workspaceId,
-      (state) => {
+      (state, database) => {
         this.#assertLive(scope, live, request.expectedRevision);
         if (live.status === "unsupported") throw new Error("queue-unavailable");
         mutated = true;
@@ -309,6 +310,7 @@ export class SerialSessionQueue {
             usage: null,
           };
           state.work.push(item);
+          recordActivationQueueItem(database, scope, item);
           return { completed: false, queuedSubmission: submission(item) };
         }
         if (request.operation === "queue-pause") {
@@ -322,6 +324,8 @@ export class SerialSessionQueue {
             throw new Error("control-outcome-unconfirmed");
           state.paused = false;
           state.reason = null;
+          delete state.queueResumeRequired;
+          for (const item of state.work) delete item.requiresUpgradeResume;
           return {};
         }
         if (request.operation === "queue-reorder") {
@@ -357,6 +361,7 @@ export class SerialSessionQueue {
         }
         item.input = textOf(request.text);
         item.originRequestId = request.requestId;
+        recordActivationQueueItem(database, scope, item);
         return { completed: false, queuedSubmission: submission(item) };
       },
       false,

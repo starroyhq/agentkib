@@ -128,8 +128,6 @@ export class AntigravityManagedRunner {
     string,
     { resolve(value: unknown): void; reject(error: Error): void }
   >();
-  /** Fully qualified MCP names this connection offered from the Project Agent endpoint. */
-  readonly #leadToolNames = new Set<string>();
   #status = "idle";
   #revision = 0;
   #turnId: string | null = null;
@@ -254,10 +252,6 @@ export class AntigravityManagedRunner {
       }
       await options.beforeConfigure?.();
       runner.#configOptions = configOptionsOf(attached) ?? [];
-      if (leadTools) {
-        for (const toolName of leadTools.toolNames)
-          runner.#leadToolNames.add(`mcp_${leadTools.serverName}_${toolName}`);
-      }
       // The person's choices apply before the next message: Antigravity keeps a session's model
       // and mode, but a resumed session starts again at the default thought level.
       let confirmedMode = runner.option("mode");
@@ -517,15 +511,19 @@ export class AntigravityManagedRunner {
     )
       throw new Error("stale Antigravity turn");
     try {
-      beforeDispatch?.();
-      await this.client.cancel(this.sessionId);
-      this.#cancellingAt = Date.now();
+      await this.client.cancel(this.sessionId, () => {
+        if (this.#turnId !== turnId || this.#cancellingAt !== null)
+          throw new AcpUndispatchedError("session-not-running");
+        beforeDispatch?.();
+        this.#cancellingAt = Date.now();
+      });
+      if (this.#turnId !== turnId) return;
       this.#approvals.clear();
       this.#status = "running";
       this.#revision += 1;
       this.#publishSnapshot();
     } catch (error) {
-      this.#fail(error);
+      if (!(error instanceof AcpUndispatchedError)) this.#fail(error);
       throw error;
     }
   }
@@ -546,14 +544,22 @@ export class AntigravityManagedRunner {
     if (!permission.availableDecisions.includes(optionId))
       throw new Error("Antigravity approval option is unavailable");
     try {
-      beforeDispatch?.();
-      await this.client.respondPermission(permission.id, optionId);
+      await this.client.respondPermission(permission.id, optionId, () => {
+        if (
+          this.#turnId !== turnId ||
+          this.#cancellingAt !== null ||
+          this.#approvals.get(requestId) !== permission
+        )
+          throw new AcpUndispatchedError("approval-not-waiting");
+        beforeDispatch?.();
+      });
+      if (this.#turnId !== turnId) return;
       this.#approvals.delete(requestId);
       this.#status = this.#approvals.size ? "waiting-approval" : "running";
       this.#revision += 1;
       this.#publishSnapshot();
     } catch (error) {
-      this.#fail(error);
+      if (!(error instanceof AcpUndispatchedError)) this.#fail(error);
       throw error;
     }
   }
@@ -927,16 +933,7 @@ export class AntigravityManagedRunner {
     )
       throw new Error("reused or excessive ACP permission request");
     this.#seenPermissions.add(key);
-    // Designating the session a Project Agent is the person's permission for its worker tools.
-    const lead = request.options.find((option) => option.kind === "allow_once");
-    if (
-      lead &&
-      typeof request.toolCall.name === "string" &&
-      this.#leadToolNames.has(request.toolCall.name)
-    ) {
-      void this.client.respondPermission(id, lead.optionId).catch((error) => this.#fail(error));
-      return;
-    }
+    // The tool name in ACP permission frames does not establish the originating MCP endpoint.
     if (
       !request.options.length ||
       new Set(request.options.map((option) => option.optionId)).size !== request.options.length

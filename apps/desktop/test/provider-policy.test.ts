@@ -3,13 +3,19 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
+import {
+  claimManagedCommand,
+  finishManagedCommand,
+  openManagedLedger,
+} from "../../../packages/backend/src/managed-ledger";
 import {
   ProviderPolicyControl,
   providerPolicyRequest,
 } from "../../../packages/backend/src/sessions/provider-policy-control";
 import {
   captureProviderWork,
+  initializeProviderWork,
+  parkAntigravityActivationWork,
   parkProviderWork,
   restoreParkedProviderReports,
 } from "../../../packages/backend/src/sessions/provider-policy-work";
@@ -383,5 +389,122 @@ describe("local Provider policy settings", () => {
     } finally {
       reopened.close();
     }
+  });
+
+  it("rolls back activation and report parking on a failed startup or commit, then retains only verifiably unsent reports for explicit recovery", () => {
+    const root = dataDir();
+    const session = (id: string) => ({
+      agent: id === "lead" ? "antigravity" : "codex",
+      title: null,
+      workspace_id: "ws",
+    });
+    const mixed = {
+      reportId: "mixed",
+      text: "Original mixed batch",
+      sourceLaneIds: ["agy", "other"],
+    };
+    const reports = [
+      { reportId: "accepted", text: "Already sent", sourceLaneIds: ["agy"], attempted: true },
+      {
+        reportId: "unknown",
+        text: "With unknown outcome",
+        sourceLaneIds: ["agy"],
+        attempted: true,
+      },
+      mixed,
+    ];
+    const original = {
+      sessionId: "lead",
+      createdAt: "legacy-lead",
+      revision: 4,
+      reason: "user-paused",
+      paused: true,
+      resumeOnMessage: true,
+      deviceId: "device-a",
+      lanes: [
+        { id: "agy", agent: "antigravity", sessionId: "worker" },
+        { id: "other", agent: "codex", sessionId: "other-worker" },
+      ],
+      pendingReports: [],
+      reportDeliveries: reports,
+    };
+    const db = openManagedLedger(root, true)!;
+    try {
+      db.exec("CREATE TABLE orchestration_leads (session_id TEXT PRIMARY KEY, record TEXT)");
+      db.prepare("INSERT INTO orchestration_leads VALUES (?,?)").run(
+        "lead",
+        JSON.stringify(original),
+      );
+    } finally {
+      db.close();
+    }
+    claimManagedCommand(root, "accepted", "lead", "legacy-report", "device-a", {
+      operation: "send",
+    });
+    finishManagedCommand(root, "accepted", { accepted: true });
+    const read = (): Lead => {
+      const db = openManagedLedger(root)!;
+      try {
+        return JSON.parse(
+          String(
+            db.prepare("SELECT record FROM orchestration_leads WHERE session_id='lead'").get()
+              ?.record,
+          ),
+        );
+      } finally {
+        db.close();
+      }
+    };
+    const store = { sessions: { get: vi.fn(session) }, close: vi.fn() };
+    initializeProviderWork(root, store, { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "0" });
+    expect(store.sessions.get).not.toHaveBeenCalled();
+    expect(read()).toEqual(original);
+    const crash = openManagedLedger(root)!;
+    try {
+      crash.exec(
+        `CREATE TRIGGER abort_activation BEFORE UPDATE ON orchestration_leads BEGIN SELECT RAISE(ABORT, 'fixture interruption'); END;`,
+      );
+      expect(() =>
+        initializeProviderWork(root, store, { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" }),
+      ).toThrow("fixture interruption");
+      expect(store.close).toHaveBeenCalledOnce();
+      expect(read()).toEqual(original);
+      expect(
+        crash.prepare("SELECT 1 FROM sqlite_master WHERE name='provider_activation_work'").get(),
+      ).toBeUndefined();
+      crash.exec("DROP TRIGGER abort_activation");
+      crash.exec(`
+        CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+        CREATE TABLE fixture_deferred(id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER fail_activation_commit AFTER UPDATE ON orchestration_leads
+        BEGIN INSERT INTO fixture_deferred VALUES (1); END;
+      `);
+      expect(() => parkAntigravityActivationWork(root, session)).toThrow("FOREIGN KEY");
+      expect(read()).toEqual(original);
+      expect(crash.prepare("SELECT * FROM fixture_deferred").all()).toEqual([]);
+      expect(
+        crash.prepare("SELECT 1 FROM sqlite_master WHERE name='provider_activation_work'").get(),
+      ).toBeUndefined();
+      crash.exec("DROP TRIGGER fail_activation_commit");
+    } finally {
+      crash.close();
+    }
+    parkAntigravityActivationWork(root, session);
+    const parked = read();
+    expect(parked).toMatchObject({ paused: true, reason: "user-paused", reportDeliveries: [] });
+    expect(parked).not.toHaveProperty("resumeOnMessage");
+    expect(parked.providerParkedReports).toMatchObject([
+      { reportId: "unknown", failure: { code: "legacy-outcome-unknown" } },
+      mixed,
+    ]);
+    parkAntigravityActivationWork(root, session);
+    expect(read()).toEqual(parked);
+    restoreParkedProviderReports(parked, () => false);
+    expect(parked.reportDeliveries).toEqual([]);
+    restoreParkedProviderReports(parked, () => true);
+    expect(parked.reportDeliveries).toEqual([mixed]);
+    expect(parked.providerParkedReports?.map(({ reportId }) => reportId)).toEqual(["unknown"]);
+    restoreParkedProviderReports(parked, () => true);
+    expect(parked.reportDeliveries).toEqual([mixed]);
   });
 });

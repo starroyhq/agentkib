@@ -209,14 +209,18 @@ async function fixture(leadFixture = false) {
   const readers = new SessionReaders(store.sessions, commands, environment, { profiles: () => [] });
   cleanups.push(() => readers.close());
   const outsideWriter = vi.spyOn(readers.antigravityWriter, "refusal").mockResolvedValue(null);
-  vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue({
-    cli: "fixture-v1",
-    appIde: null,
-  });
+  const trajectory = vi
+    .spyOn(AntigravityLocalStore.prototype, "trajectoryVersion")
+    .mockReturnValue({
+      cli: "fixture-v1",
+      appIde: null,
+    });
   vi.spyOn(readers, "antigravityControlExecutable").mockReturnValue(
     join(root, "unexecutable-fake-agy"),
   );
+  let beforeResolve: ((id: string) => Promise<void>) | undefined;
   vi.spyOn(readers, "resolve").mockImplementation(async (id) => {
+    if (beforeResolve) await beforeResolve(id);
     const native = natives[ids.indexOf(id)];
     const summary = store.sessions.get(id);
     if (!native || !summary) throw new Error("unknown fixture session");
@@ -231,7 +235,7 @@ async function fixture(leadFixture = false) {
     return peer.client;
   });
 
-  const makeRuntime = (boot: string) => {
+  const makeRuntime = (boot: string, beforeWorkerControl?: (request: View) => Promise<void>) => {
     const views: Array<{ id: string; live: View }> = [];
     const events = new EventEmitter();
     const web = new WebReadRequests(
@@ -280,8 +284,10 @@ async function fixture(leadFixture = false) {
         antigravityAcpEnabled: true,
         session,
         live,
-        control: (request, _intent, _interaction, check) =>
-          web.managedControl(request, false, { beforeAcpDispatch: check }),
+        control: async (request, _intent, _interaction, check) => {
+          if (beforeWorkerControl) await beforeWorkerControl(request);
+          return web.managedControl(request, false, { beforeAcpDispatch: check });
+        },
         projectAgentRole: roles,
         workspaces: () => [{ id: workspaceId, name: "Fixture" }],
         endedTurns: async () => [], // ACP v1 history has no durable terminal outcome.
@@ -354,6 +360,10 @@ async function fixture(leadFixture = false) {
     omitNativeOption: (id: string) => {
       delete nativeConfig[id];
     },
+    beforeResolve: (barrier: typeof beforeResolve) => {
+      beforeResolve = barrier;
+    },
+    updateCliVersion: (cli: string) => trajectory.mockReturnValue({ cli, appIde: null }),
     setConfigureBehavior: (behavior: Parameters<typeof acpPeer>[2]) => {
       afterConfigure = behavior;
     },
@@ -548,7 +558,11 @@ it.each(["model", "mode"])("rejects a cold send when ACP omits %s", async (missi
   const requestId = randomUUID();
   await expect(
     run.direct(f.workerId, "send", { text: "Must not be written", requestId }, true),
-  ).rejects.toThrow("session-unavailable");
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-unavailable",
+  });
   expect(f.peers).toHaveLength(1);
   expect(f.peer("test-worker").prompts()).toEqual([]);
   expect(receipt(f.root, requestId)).toMatchObject({ found: false });
@@ -565,7 +579,11 @@ it.each([
   const requestId = randomUUID();
   await expect(
     run.direct(f.workerId, "send", { text: "Must not use native defaults", requestId }),
-  ).rejects.toThrow("session-unavailable");
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-unavailable",
+  });
   expect(f.peers).toHaveLength(0);
   expect(receipt(f.root, requestId)).toMatchObject({ found: false });
   expect(await readFile(settingsFile, "utf8")).toBe(contents);
@@ -580,7 +598,11 @@ it("refuses to attach when the settings path cannot be read as a file", async ()
   const run = f.makeRuntime("unreadable-settings");
   await expect(
     run.direct(f.workerId, "send", { text: "Must not use native defaults" }),
-  ).rejects.toThrow("session-unavailable");
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-unavailable",
+  });
   expect(f.peers).toHaveLength(0);
   expect(await readFile(sentinel, "utf8")).toBe("unchanged");
 });
@@ -749,7 +771,11 @@ it("rejects the send before the first prompt if a later setter resets the confir
   const requestId = randomUUID();
   await expect(
     after.direct(f.workerId, "send", { text: "Must not be written", requestId }),
-  ).rejects.toThrow("session-unavailable");
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-unavailable",
+  });
   expect(
     f
       .peer("test-worker")
@@ -779,13 +805,129 @@ it("lets an existing prompt finish when the App opens, but refuses the next one"
   );
   lane.finish(frame.id);
   await run.waitLive(f.workerId, (view) => view.completedTurnId === String(frame.id));
-  await expect(run.direct(f.workerId, "send", { text: "While occupied" })).rejects.toThrow(
-    "session-open-elsewhere",
-  );
+  await expect(run.direct(f.workerId, "send", { text: "While occupied" })).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-open-elsewhere",
+  });
   expect(lane.prompts().map(promptText)).toEqual(["First"]);
 });
 
 describe("Antigravity A3 over isolated ACP", () => {
+  it.each(["cold attachment", "warm reload"])(
+    "dispatches a Worker task once after a %s emits multiple revisions",
+    async (scenario) => {
+      const f = await fixture(true);
+      const run = f.makeRuntime(scenario);
+      await run.assign();
+      const warm = scenario === "warm reload";
+      if (warm) {
+        await run.web.sessionProviderSettingsState({
+          operation: "settings-state",
+          sessionId: f.workerId,
+        });
+        f.updateCliVersion("fixture-v2");
+      }
+      const before = await run.live(f.workerId);
+      const advanced = Number(before.revision) + (warm ? 5 : 4);
+      f.beforeResolve(async (id) => {
+        if (id !== f.workerId || f.peers.length !== (warm ? 2 : 1)) return;
+        f.beforeResolve(undefined);
+        const updated = run.waitLive(id, (live) => live.revision === advanced);
+        const attached = f.peer("test-worker");
+        for (let index = 0; index < 4; index++)
+          attached.update({ sessionUpdate: "available_commands_update", availableCommands: [] });
+        await updated;
+      });
+      const result = await run.invoke("worker_send", { ...worker, text: "Run after loading" });
+      expect(result).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      expect(receipt(f.root, result.requestId)).toMatchObject({
+        status: "accepted",
+        expectedRevision: before.revision,
+      });
+      expect(f.peers).toHaveLength(warm ? 2 : 1);
+      expect(f.peers.flatMap((peer) => peer.prompts()).map(promptText)).toEqual([
+        "Run after loading",
+      ]);
+      const lane = f.peer("test-worker");
+      lane.finish(lane.prompts()[0]!.id);
+    },
+  );
+
+  it("does not adopt another control's revision after opening a Worker attachment", async () => {
+    const f = await fixture(true);
+    const run = f.makeRuntime("competing-setting");
+    await run.assign();
+    const beforePrompt = Promise.withResolvers<void>();
+    const releasePrompt = Promise.withResolvers<void>();
+    f.beforeResolve(async (id) => {
+      if (id !== f.workerId || !f.peers.length) return;
+      f.beforeResolve(undefined);
+      // Allow the post-attach writer check, then pause the fresh check for the prompt.
+      f.outsideWriter.mockResolvedValueOnce(null).mockImplementationOnce(async () => {
+        beforePrompt.resolve();
+        await releasePrompt.promise;
+        return null;
+      });
+    });
+    const pending = run.invoke("worker_send", {
+      ...worker,
+      text: "Before someone else's settings",
+    });
+    await beforePrompt.promise;
+    try {
+      await expect(
+        run.direct(f.workerId, "settings", { permissionMode: "plan" }),
+      ).resolves.toMatchObject({ accepted: true });
+    } finally {
+      releasePrompt.resolve();
+    }
+    const result = await pending;
+    expect(result).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "stale-or-disabled-control",
+    });
+    expect(receipt(f.root, result.requestId)).toMatchObject({ status: "not-dispatched" });
+    const lane = f.peer("test-worker");
+    expect(lane.prompts()).toEqual([]);
+    expect(
+      lane.frames
+        .filter(({ method }) => method === "session/set_config_option")
+        .map(({ params }) => [params?.configId, params?.value]),
+    ).toEqual([["mode", "plan"]]);
+  });
+
+  it("reports a stale Worker send as not dispatched with no native prompt or receipt", async () => {
+    const f = await fixture(true);
+    const run = f.makeRuntime("stale-worker-send", async ({ operation, expectedRevision }) => {
+      if (operation !== "send") return;
+      const next = run.waitLive(
+        f.workerId,
+        (live) => live.revision === Number(expectedRevision) + 1,
+      );
+      f.peer("test-worker").update({
+        sessionUpdate: "available_commands_update",
+        availableCommands: [],
+      });
+      await next;
+    });
+    await run.assign();
+    await run.web.sessionProviderSettingsState({
+      operation: "settings-state",
+      sessionId: f.workerId,
+    });
+    const result = await run.invoke("worker_send", { ...worker, text: "Must not be dispatched" });
+    expect(result).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "stale-or-disabled-control",
+    });
+    expect(receipt(f.root, result.requestId)).toMatchObject({ found: false });
+    expect(f.peers).toHaveLength(1);
+    expect(f.peers[0]!.prompts()).toEqual([]);
+  });
+
   it("uses only the designated lead tools after switching an ordinary connection, without writing on assignment", async () => {
     const f = await fixture(true);
     const run = f.makeRuntime("before-switch");

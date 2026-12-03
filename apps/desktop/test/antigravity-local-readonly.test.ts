@@ -120,7 +120,11 @@ describe("local Antigravity sessions remain browse-only", () => {
           expectedRevision: 0,
           experimentalEnabled: true,
         }),
-      ).rejects.toThrow("session-read-only");
+      ).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "session-read-only",
+      });
       expect(f.executable).not.toHaveBeenCalled();
       expect(f.connect).not.toHaveBeenCalled();
       expect(readUnknownManagedCommands(f.root, f.id)).toEqual([]);
@@ -188,7 +192,11 @@ describe("local Antigravity sessions remain browse-only", () => {
         experimentalEnabled: true,
         text: "Continue",
       }),
-    ).rejects.toThrow("synthetic-acp-connect");
+    ).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "synthetic-acp-connect",
+    });
     expect(f.connect).toHaveBeenCalledOnce();
     expect(readUnknownManagedCommands(f.root, f.id)).toEqual([]);
   });
@@ -258,7 +266,11 @@ describe("local Antigravity sessions remain browse-only", () => {
           experimentalEnabled: true,
           text: "Must stay in AgentKib",
         }),
-      ).rejects.toThrow(kind === "record" ? "session-read-only" : "session-open-elsewhere");
+      ).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: kind === "record" ? "session-read-only" : "session-open-elsewhere",
+      });
       expect(readUnknownManagedCommands(f.root, f.id)).toEqual([]);
       expect(f.connect).toHaveBeenCalledOnce();
     },

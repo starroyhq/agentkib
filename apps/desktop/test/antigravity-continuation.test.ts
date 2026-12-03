@@ -179,7 +179,11 @@ describe("Antigravity sessions run by AgentKib", () => {
         text: "A subsequent message",
       });
     expect(f.connect).toHaveBeenCalledOnce();
-    await expect(send(previous.revision)).rejects.toThrow("stale-or-disabled-control");
+    await expect(send(previous.revision)).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "stale-or-disabled-control",
+    });
     expect(f.connect).toHaveBeenCalledOnce();
     await expect(send(inactive.revision)).resolves.toMatchObject({ accepted: true });
     expect(f.connect).toHaveBeenCalledTimes(2);
@@ -258,9 +262,14 @@ describe("Antigravity sessions run by AgentKib", () => {
           experimentalEnabled: true,
           text: "Must not dispatch",
         }),
-      ).rejects.toThrow("control-outcome-unconfirmed");
+      ).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "control-outcome-unconfirmed",
+      });
     }
     expect(f.connect).toHaveBeenCalledOnce();
+    expect(f.sendNative).toHaveBeenCalledOnce();
   });
 
   it("show a running turn and a permission it waits for in the catalog, as Devin's do", async () => {

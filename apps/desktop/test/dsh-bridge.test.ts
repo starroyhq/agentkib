@@ -43,6 +43,11 @@ import type { LeadRegistry } from "../../../packages/backend/src/orchestration-r
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import type { ContextUsage } from "../../../packages/backend/src/context-usage";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
+import {
+  DshQuitAdmission,
+  DshQuitQueueSampling,
+} from "../../../packages/backend/src/agents/dsh/dsh-quit-queue";
+import { QUIT_ADMISSION_LEASE_MS } from "../../../packages/backend/src/local-runtime-ipc";
 import { QuitWork } from "../../../packages/backend/src/sessions/quit-work";
 import { withSessionActivities } from "../../../packages/backend/src/session-activities";
 import { SessionApprovalAuditStore } from "../../../packages/backend/src/sessions/approval-audit";
@@ -5007,6 +5012,84 @@ describe("DeepSeek Harness started in the background", () => {
 });
 
 describe("DeepSeek Harness quit work", () => {
+  it("expires the reservation and releases a denied or cancelled admission", async () => {
+    vi.useFakeTimers();
+    try {
+      const admission = new DshQuitAdmission();
+      const read = async () => [];
+      expect(await admission.check(read, undefined, [], true, false)).toBe(true);
+      await vi.advanceTimersByTimeAsync(QUIT_ADMISSION_LEASE_MS - 1);
+      expect(admission.reserved).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(admission.reserved).toBe(false);
+      const pending = Promise.withResolvers<null>();
+      const checking = admission.check(() => pending.promise, undefined, null, true, false);
+      admission.cancel();
+      expect(await admission.check(read, undefined, [], true, false)).toBe(true);
+      pending.resolve(null);
+      expect(await checking).toBe(false);
+      expect(admission.reserved).toBe(true);
+      admission.cancel();
+      expect(await admission.check(async () => null, undefined, [], true, false)).toBe(false);
+      expect(admission.reserved).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("backs off native queue sampling and resets it when work changes", () => {
+    const sampling = new DshQuitQueueSampling();
+    let now = 0;
+    for (const ms of [5_000, 10_000, 20_000, 60_000, 60_000]) {
+      expect(sampling.ready(now)).toBe(true);
+      sampling.defer(now, 5_000);
+      expect(sampling.ready(now + ms - 1)).toBe(false);
+      now += ms;
+    }
+    sampling.defer(now, 5_000);
+    sampling.reset();
+    expect(sampling.ready(now)).toBe(true);
+  });
+
+  it("sends during an unfenced first sample and waits behind the empty-queue recheck", async () => {
+    const f = await managedFixture({ idleMs: 0 });
+    const first = Promise.withResolvers<void>();
+    const finishFirst = Promise.withResolvers<Awaited<ReturnType<DshBridge["quitQueue"]>>>();
+    const second = Promise.withResolvers<void>();
+    const finishSecond = Promise.withResolvers<Awaited<ReturnType<DshBridge["quitQueue"]>>>();
+    expect(await f.send("start background DSH")).toMatchObject({ controlOutcome: "accepted" });
+    const probe = vi.spyOn(f.bridge, "quitQueue").mockImplementationOnce(() => {
+      first.resolve();
+      return finishFirst.promise;
+    });
+    try {
+      f.dsh.finishTurn("session-a", "done");
+      await first.promise;
+      expect(await f.send("send during first sample")).toMatchObject({
+        controlOutcome: "accepted",
+      });
+      probe.mockResolvedValueOnce([]).mockImplementationOnce(() => {
+        second.resolve();
+        return finishSecond.promise;
+      });
+      finishFirst.resolve([]);
+      f.dsh.finishTurn("session-a", "done");
+      await second.promise;
+      const started = vi.spyOn(Date, "now");
+      const command = f.send("wait for the recheck");
+      // It reaches the bridge before the recheck finishes, without reaching native prompt.
+      await until(() => started.mock.calls.length > 0);
+      expect(f.dsh.prompts).toHaveLength(2);
+      finishSecond.resolve([]);
+      await expect(command).resolves.toMatchObject({ controlOutcome: "accepted" });
+      expect(f.dsh.prompts).toHaveLength(3);
+      expect(f.stops).toHaveLength(0);
+    } finally {
+      finishFirst.resolve(null);
+      finishSecond.resolve(null);
+    }
+  });
+
   it("does not review or stop DSH started by the user", async () => {
     const f = await managedFixture();
     const external = f.userDsh();

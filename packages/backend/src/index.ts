@@ -391,17 +391,17 @@ export class TypeScriptBackend {
   }
 
   async prepareUpgradeQuitWork(): Promise<QuitWorkDecision | undefined> {
-    try {
-      const preview = await this.#quitWork?.prepare();
-      return preview?.work.length ? { ticket: preview.ticket, resume: true } : undefined;
-    } catch {
-      console.error("AgentKib could not prepare interrupted work before an upgrade");
-      return undefined;
-    }
+    return this.#quitWork?.prepareUpgrade();
   }
   admitQuit(ticket?: string, reserve = false, allowUnconfirmed = false): Promise<boolean> {
-    const queue = this.#quitWork ? this.#quitWork.confirmedQueue(ticket) : [];
-    return this.#dshBridge?.admitQuit(queue, reserve, allowUnconfirmed) ?? Promise.resolve(true);
+    return (
+      this.#quitWork?.admitQuit(
+        (queue, verify) =>
+          this.#dshBridge?.admitQuit(queue, reserve, allowUnconfirmed, verify) ??
+          Promise.resolve(true),
+        ticket,
+      ) ?? Promise.resolve(true)
+    );
   }
   cancelQuitAdmission(): null {
     this.#dshBridge?.cancelQuitAdmission();
@@ -680,8 +680,8 @@ export class TypeScriptBackend {
       return runtimeHandshake(params, this.environment, this.#scope.boot);
     if (method === RUNTIME_METHODS.shutdown) {
       const decision = quitWorkDecisionSchema.safeParse(params.quitWork).data;
-      if (!decision && params.reason === "application-update")
-        return this.prepareUpgradeQuitWork()
+      if (params.reason === "application-update")
+        return (decision ? Promise.resolve(decision) : this.prepareUpgradeQuitWork())
           .then((prepared) => this.closeAsync(prepared, true))
           .then(() => null);
       return this.closeAsync(decision).then(() => null);

@@ -77,6 +77,8 @@ import {
 import type { QuitRequest } from "../api";
 import {
   admitRuntimeQuit,
+  cancelRuntimeQuit,
+  prepareUpdateQuit,
   quitRuntimeDisposition,
   quitWorkConfirmation,
   readDesktopQuitWork,
@@ -729,12 +731,9 @@ function registerApplicationIpc(dataDir: string): void {
       quitApproved = true;
     });
   }
-  registerUpdateIpc(handle, isDevelopmentApp, updatesManagedByStore, async () => {
-    const cancel = await admitDesktopQuit();
-    return async () => {
-      if (!quitApproved && !shutdownStarted) await cancel?.();
-    };
-  });
+  registerUpdateIpc(handle, isDevelopmentApp, updatesManagedByStore, () =>
+    prepareUpdateQuit(admitDesktopQuit, () => shutdownStarted),
+  );
   ipcHandlersRegistered = true;
 }
 
@@ -828,7 +827,6 @@ function requestRendererQuitGuard(): void {
       quitWorkPreparing = false;
     });
 }
-
 async function quitWork(): Promise<QuitRequest> {
   if (!runtimeHandshake) return { work: [] };
   return readDesktopQuitWork({
@@ -841,25 +839,27 @@ async function quitWork(): Promise<QuitRequest> {
     record: (event) => webRequestTrace?.record(event),
   });
 }
-
-async function admitDesktopQuit(ticket?: string, allowUnconfirmed = false) {
-  if (runtimeHandshake)
-    return admitRuntimeQuit(requireRuntime(), !usesSharedRuntime, { ticket, allowUnconfirmed });
-}
-
+const admitDesktopQuit = (ticket?: string, allowUnconfirmed = false) =>
+  runtimeHandshake && admitRuntimeQuit(requireRuntime(), true, { ticket, allowUnconfirmed });
 async function approveDesktopQuit(
   decision?: QuitWorkDecision,
   userQuit = false,
   allowUnconfirmed = false,
 ): Promise<void> {
   if (quitApproved || shutdownStarted) return;
-  await admitDesktopQuit(decision?.ticket, allowUnconfirmed);
+  const release = await admitDesktopQuit(decision?.ticket, allowUnconfirmed);
   quitWorkDecision = decision;
   quitAllowsUnconfirmed = allowUnconfirmed;
   if (userQuit) shutdownReason = "user-quit";
   pendingQuitRequest = undefined;
   quitApproved = true;
   app.quit();
+  if (!shutdownStarted) {
+    quitApproved = false;
+    quitWorkDecision = shutdownReason = undefined;
+    quitAllowsUnconfirmed = false;
+    if (release) await release();
+  }
 }
 
 function isRuntimePresence(value: unknown): value is LocalRuntimePresence {
@@ -950,7 +950,6 @@ function registerShellIpc(): void {
   handle("agentkib:shell:hide-window", (event) => {
     BrowserWindow.fromWebContents(event.sender)?.hide();
   });
-  // The menu bar popover opens the main window at a page, or at a session it was asked about.
   handle("agentkib:shell:open-main", (_event, request: unknown) =>
     openMainWindowAt(request === undefined ? undefined : requireMainWindowRequest(request)),
   );
@@ -974,8 +973,10 @@ function registerShellIpc(): void {
       event.sender === mainWindow?.webContents &&
       event.senderFrame === event.sender.mainFrame &&
       ticket === pendingQuitRequest?.ticket
-    )
+    ) {
       pendingQuitRequest = undefined;
+      if (runtimeHandshake) return cancelRuntimeQuit(requireRuntime());
+    }
   });
   ipcMain.on("agentkib:quit-acknowledged", (event) => {
     if (!mainWindow || event.sender !== mainWindow.webContents) return;

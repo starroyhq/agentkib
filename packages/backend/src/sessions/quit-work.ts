@@ -65,6 +65,7 @@ const checkpointSchema = sessionSchema.extend({
   reported: z.boolean(),
   upgrade: z.literal(true).optional(),
   reason: z.unknown().transform(quitWorkReason).optional(),
+  nativeQueueCount: z.number().int().positive().optional(),
 });
 const journalSchema = z.object({
   version: z.literal(1),
@@ -100,7 +101,11 @@ export class QuitWork {
   #entries: Checkpoint[] = [];
   readonly #tickets = new Map<
     string,
-    { candidates: Candidate[]; queue: QuitWorkNativeQueue | null }
+    {
+      candidates: Candidate[];
+      queue: QuitWorkNativeQueue | null;
+      verified?: QuitWorkNativeQueue | null;
+    }
   >();
   readonly #verifiedManual = new Map<string, "continue" | "open-session">();
   readonly #inFlight = new Set<Promise<unknown>>();
@@ -202,21 +207,30 @@ export class QuitWork {
     }
   }
 
+  async prepareUpgrade(): Promise<QuitWorkDecision | undefined> {
+    try {
+      const preview = await this.prepare();
+      return preview.work.length ? { ticket: preview.ticket, resume: true } : undefined;
+    } catch {
+      console.error("AgentKib could not prepare interrupted work before an upgrade");
+      return undefined;
+    }
+  }
+
   async prepare(): Promise<QuitWorkPreview> {
     const started = performance.now();
     const ticket = randomUUID();
     const resumeByDefault = this.dependencies.resumeByDefault();
+    const queueRead = this.dependencies.nativeQueue?.().catch(() => null) ?? [];
     const sessions = await this.dependencies.sessions().catch(() => undefined);
-    if (!sessions) {
+    if (!sessions)
       recordQuitWorkTrace(RUNTIME_METHODS.quitWorkPrepare, started, {
         stage: "quit-work-prepare",
         outcome: "failed",
         reason: codes.quitWorkPlanUnavailable,
       });
-      return { ticket, resumeByDefault, work: [], reason: codes.quitWorkPlanUnavailable };
-    }
     const candidates = await Promise.all(
-      sessions.slice(0, MAX_ENTRIES).map(async (session): Promise<Candidate> => {
+      (sessions ?? []).slice(0, MAX_ENTRIES).map(async (session): Promise<Candidate> => {
         const started = performance.now();
         let reason: RemoteErrorCode | undefined;
         const candidate = await this.dependencies
@@ -242,9 +256,7 @@ export class QuitWork {
         };
       }),
     );
-    const queue = this.dependencies.nativeQueue
-      ? await this.dependencies.nativeQueue().catch(() => null)
-      : [];
+    const queue = await queueRead;
     const queuedOnly = (queue ?? []).flatMap(({ sessionId, title, agent }) => {
       const candidate = candidates.find((item) => item.sessionId === sessionId);
       const reason = codes.quitWorkQueueUnconfirmed;
@@ -271,13 +283,28 @@ export class QuitWork {
         })),
         ...queuedOnly,
       ],
-      ...(queue === null && { reason: codes.quitWorkQueueUnconfirmed }),
+      ...(queue === null
+        ? { reason: codes.quitWorkQueueUnconfirmed }
+        : !sessions && !queue.length && { reason: codes.quitWorkPlanUnavailable }),
     };
   }
 
   confirmedQueue(ticket?: string): QuitWorkNativeQueue | null {
     const prepared = ticket ? this.#tickets.get(ticket) : undefined;
     return prepared ? prepared.queue : [];
+  }
+
+  admitQuit(
+    admit: (
+      queue: QuitWorkNativeQueue | null,
+      verify: (queue: QuitWorkNativeQueue | null) => void,
+    ) => Promise<boolean>,
+    ticket?: string,
+  ): Promise<boolean> {
+    const prepared = ticket ? this.#tickets.get(ticket) : undefined;
+    return admit(prepared ? prepared.queue : [], (queue) => {
+      if (prepared) prepared.verified = queue;
+    });
   }
 
   isUpgradeInterruption(sessionId: string, turnId: string): boolean {
@@ -340,6 +367,26 @@ export class QuitWork {
     // user already chose to continue manually. A queue-only or unreadable preview
     // cannot replace the previous batch. Save each proof as soon as it is ready.
     if (!upgrade && prepared && (plan.length || prepared.queue?.length === 0)) this.#write([]);
+    const queue = prepared?.verified;
+    if (upgrade && queue?.length) {
+      const manual = queue.map(({ sessionId, title, agent, count }): Checkpoint => {
+        const id = randomUUID();
+        return {
+          id,
+          sessionId,
+          title,
+          agent,
+          turnId: id,
+          evidence: { manualOnly: true },
+          nativeQueueCount: count,
+          phase: "manual",
+          reason: codes.quitWorkQueueUnconfirmed,
+          reported: false,
+          upgrade: true,
+        };
+      });
+      this.#write([...this.#entries, ...manual].slice(-MAX_ENTRIES));
+    }
     await Promise.all(
       plan.slice(0, MAX_ENTRIES).map(async (candidate) => {
         const turnId = candidate.turnId;
@@ -420,6 +467,10 @@ export class QuitWork {
   }
 
   async #checkManual(entry: Checkpoint): Promise<QuitWorkResult> {
+    if (entry.nativeQueueCount !== undefined) {
+      this.#verifiedManual.set(entry.id, "open-session");
+      return { outcome: "manual-required", reason: codes.quitWorkQueueUnconfirmed };
+    }
     const started = performance.now();
     let reason: RemoteErrorCode | undefined;
     let check: boolean | "open-session";

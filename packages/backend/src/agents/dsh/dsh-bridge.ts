@@ -1,3 +1,4 @@
+import { QUIT_ADMISSION_TIMEOUT_MS } from "../../local-runtime-ipc";
 import { REMOTE_ERROR_CODES as roleCodes } from "@agentkib/runtime-protocol";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -87,7 +88,7 @@ import type { NativeSession } from "../../session-store";
 import { dshTurnOrigin, type LeadTurnOrigin } from "../../lead-turn-origin";
 import { projectContextUsage, type ContextUsage } from "../../context-usage";
 import type { QuitWorkNativeQueue } from "../../sessions/quit-work";
-import { confirmedDshQuitQueue, readDshQuitQueue } from "./dsh-quit-queue";
+import { DshQuitAdmission, DshQuitQueueSampling, readDshQuitQueue } from "./dsh-quit-queue";
 import {
   createSelectionSchema,
   matchesSelection,
@@ -1005,10 +1006,10 @@ export class DshBridge {
   #reconciling = new Set<string>();
   /** A background DSH starting for a control, history read or new session; later ones join it. */
   #managedStart?: Promise<Runtime>;
-  #quitReserved = false;
-  /** Since when the background DSH has had nothing to do. */
+  readonly #quitAdmission = new DshQuitAdmission();
+  #idleReview?: Promise<void>;
+  readonly #queueSampling = new DshQuitQueueSampling();
   #idleSince: number | null = null;
-  /** When a command last went to the background DSH. */
   #managedTouched = 0;
   /** The background DSH being stopped; it may not register again while it exits. */
   #managedStopping: number | null = null;
@@ -1066,7 +1067,7 @@ export class DshBridge {
     this.#timer.unref();
     if (options.managed) {
       this.#managedTimer = setInterval(
-        () => void this.#reviewManaged(),
+        () => void this.#reviewManaged().catch(() => undefined),
         options.managed.reviewMs ?? 5_000,
       );
       this.#managedTimer.unref();
@@ -1295,7 +1296,7 @@ export class DshBridge {
    */
   #startable(): boolean {
     const managed = this.options.managed;
-    if (!managed || this.#closed || this.#quitReserved || !this.supported) return false;
+    if (!managed || this.#closed || this.#quitAdmission.reserved || !this.supported) return false;
     if (this.#online().some((runtime) => runtime.services.sessionController)) return false;
     return this.#managedAvailability().available;
   }
@@ -1311,10 +1312,6 @@ export class DshBridge {
     return "dsh-runtime-offline";
   }
   /**
-   * The background DSH, started if needed, once its plugin has registered and listed sessions.
-   * Rejects with the reason as the message.
-   */
-  /**
    * The background DSH can take requests once its plugin has reported and DSH's session service
    * is up. Its session list may come later: an empty one is not reported by older plugins.
    */
@@ -1327,8 +1324,13 @@ export class DshBridge {
       (pid === undefined || runtime.pid === pid)
     );
   }
-  #ensureManaged(): Promise<Runtime> {
-    if (this.#quitReserved) return Promise.reject(new Error("control-unavailable"));
+  async #ensureManaged(): Promise<Runtime> {
+    if (this.#idleReview) {
+      this.#managedTouched = Date.now();
+      await this.#idleReview;
+    }
+    if (this.#closed || this.#quitAdmission.reserved)
+      return Promise.reject(new Error("control-unavailable"));
     const running = this.#managedRuntime();
     if (this.#managedReady(running)) return Promise.resolve(running);
     const managed = this.options.managed;
@@ -1362,13 +1364,13 @@ export class DshBridge {
   managedExited(pid: number): void {
     this.#availability = undefined;
     this.#idleSince = null;
+    this.#queueSampling.reset();
     for (const runtime of [...this.#runtimes.values()])
       if (runtime.managed && runtime.pid === pid) this.#drop(runtime);
   }
-  /** Something still runs or waits in the background DSH, so it keeps running. */
   #managedBusy(runtime: Runtime): boolean {
     const settle = this.options.managed?.settleMs ?? MANAGED_SETTLE_MS;
-    if (this.#quitReserved || Date.now() - this.#managedTouched < settle) return true;
+    if (this.#quitAdmission.reserved || Date.now() - this.#managedTouched < settle) return true;
     if (runtime.interactions.size || runtime.commands.size) return true;
     if ([...this.#inflight.values()].some((item) => item.runtime === runtime.token)) return true;
     for (const state of runtime.states.values())
@@ -1376,10 +1378,7 @@ export class DshBridge {
         return true;
     return false;
   }
-  /**
-   * Stops the background DSH once it has had nothing to do for a while, or as soon as it is idle
-   * when the user's own DSH connects. DSH keeps a session it resumed until it exits.
-   */
+  /** Yield an idle managed DSH without discarding its native queue. */
   async #reviewManaged(): Promise<void> {
     const managed = this.options.managed;
     const runtime = this.#managedRuntime();
@@ -1389,9 +1388,11 @@ export class DshBridge {
     }
     if (this.#managedBusy(runtime)) {
       this.#idleSince = null;
+      this.#queueSampling.reset();
       return;
     }
     const now = Date.now();
+    if (!this.#queueSampling.ready(now)) return;
     this.#idleSince ??= now;
     this.#reviewing = true;
     try {
@@ -1403,27 +1404,44 @@ export class DshBridge {
         : (await managed.runtime.desktopRunning())
           ? (managed.desktopIdleMs ?? MANAGED_DESKTOP_IDLE_MS)
           : (managed.idleMs ?? MANAGED_IDLE_MS);
-      if (
-        now - this.#idleSince >= limit &&
-        !this.#managedBusy(runtime) &&
-        (await this.admitQuit([], true))
-      ) {
-        this.cancelQuitAdmission();
-        if (this.#managedRuntime() !== runtime || this.#managedBusy(runtime)) return;
+      if (now - this.#idleSince < limit || this.#managedBusy(runtime)) return;
+      const sample = await this.quitQueue();
+      if (sample?.length !== 0) {
+        this.#queueSampling.defer(now, managed.reviewMs ?? 5_000);
+        return;
+      }
+      if (this.#managedRuntime() !== runtime || this.#managedBusy(runtime)) return;
+      let release!: () => void;
+      this.#idleReview = new Promise((resolve) => {
+        release = resolve;
+      });
+      const touched = this.#managedTouched;
+      try {
+        const current = await this.quitQueue();
+        if (
+          current?.length !== 0 ||
+          this.#managedRuntime() !== runtime ||
+          this.#managedBusy(runtime) ||
+          touched !== this.#managedTouched
+        )
+          return;
         this.#idleSince = null;
-        // Nothing new goes to it from here on, and it may not come back while it exits.
         this.#managedStopping = runtime.pid;
         this.#drop(runtime);
-        try {
-          await managed.runtime.stop();
-        } finally {
-          this.#managedStopping = null;
-        }
+      } finally {
+        this.#idleReview = undefined;
+        release();
+      }
+      try {
+        await managed.runtime.stop();
+      } finally {
+        this.#managedStopping = null;
       }
     } finally {
       this.#reviewing = false;
     }
   }
+
   /**
    * Sessions whose working directory lies in this registered workspace. Subagents stay out.
    * A DSH session keeps its history while DSH is closed, so it stays readable; its live state
@@ -2093,6 +2111,7 @@ export class DshBridge {
       if (previous?.status === "running" || previous?.activity === "compacting")
         refreshContext.add(state.sessionId);
     }
+    if (runtime.managed && queueChanged.size) this.#queueSampling.reset();
     if (report.interactions) {
       const next = new Map(
         report.interactions.map((item) => [item.id, item as DshBridgeInteraction]),
@@ -2138,16 +2157,21 @@ export class DshBridge {
     });
   }
 
-  #command(
+  async #command(
     runtime: Runtime,
     command: Command,
     timeoutMs = this.options.commandTimeoutMs ?? 12_000,
     onDelivered?: () => void,
   ): Promise<{ ok: boolean; value?: unknown; error?: string; outcome?: "timeout" }> {
     if (runtime.managed && command.type !== "quit-queues") {
-      if (this.#quitReserved && !["quit-candidate", "quit-interrupt"].includes(command.type))
-        return Promise.resolve({ ok: false, error: "not-dispatched" });
       this.#managedTouched = Date.now();
+      if (this.#idleReview) await this.#idleReview;
+      if (
+        !this.#runtimes.has(runtime.token) ||
+        (this.#quitAdmission.reserved &&
+          !["quit-candidate", "quit-interrupt"].includes(command.type))
+      )
+        return { ok: false, error: "not-dispatched" };
     }
     return new Promise((resolve) => {
       const waiter: CommandWaiter = {
@@ -2192,7 +2216,7 @@ export class DshBridge {
     return { nativeId, cwd: row.cwd };
   }
 
-  async quitQueue(): Promise<QuitWorkNativeQueue | null> {
+  async quitQueue(timeoutMs = QUIT_ADMISSION_TIMEOUT_MS): Promise<QuitWorkNativeQueue | null> {
     if (this.#managedStart) return null;
     const pid = this.options.managed?.runtime.pid;
     if (pid == null) return [];
@@ -2201,7 +2225,7 @@ export class DshBridge {
     const result = await this.#command(
       runtime,
       { commandId: randomUUID(), type: "quit-queues" },
-      ACTIVITY_READ_TIMEOUT_MS,
+      timeoutMs,
     );
     if (
       !result.ok ||
@@ -2219,22 +2243,23 @@ export class DshBridge {
     confirmed: QuitWorkNativeQueue | null,
     reserve = false,
     allowUnconfirmed = false,
+    verified?: (queue: QuitWorkNativeQueue | null) => void,
   ): Promise<boolean> {
-    if (this.#quitReserved) return false;
-    // Fence new host commands before sampling. Earlier commands stay ahead of the
-    // probe in the plugin's poll, and its probe refuses to guess while they run.
-    this.#quitReserved = reserve;
-    let allowed = false;
-    try {
-      const current = await this.quitQueue().catch(() => null);
-      return (allowed = confirmedDshQuitQueue(current, confirmed, allowUnconfirmed));
-    } finally {
-      if (reserve && !allowed) this.cancelQuitAdmission();
-    }
+    return (
+      !this.#closed &&
+      this.#quitAdmission.check(
+        (timeout) => (this.#closed ? Promise.resolve(null) : this.quitQueue(timeout)),
+        this.#idleReview,
+        confirmed,
+        reserve,
+        allowUnconfirmed,
+        verified,
+      )
+    );
   }
 
   cancelQuitAdmission(): void {
-    this.#quitReserved = false;
+    this.#quitAdmission.cancel();
   }
 
   #quitWorkRuntime(nativeId: string) {
@@ -4948,6 +4973,7 @@ export class DshBridge {
     this.#closed = true;
     clearInterval(this.#timer);
     clearInterval(this.#managedTimer);
+    this.cancelQuitAdmission();
     if (this.#contextSaveTimer) this.#saveContextReadings();
     // The DSH this AgentKib started goes with it; a turn still running there is recorded by DSH
     // as interrupted. The user was told before quitting.

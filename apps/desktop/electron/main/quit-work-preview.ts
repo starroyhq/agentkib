@@ -5,6 +5,7 @@ import {
   type QuitWorkDecision,
   type QuitWorkPreview,
 } from "@agentkib/runtime-protocol";
+import { QUIT_ADMISSION_TIMEOUT_MS } from "@agentkib/backend/local-runtime-ipc";
 import type { LocalRuntimeTraceEvent } from "@agentkib/backend/local-runtime-trace";
 import type { QuitRequest } from "../api";
 import {
@@ -38,7 +39,19 @@ type QuitWorkReads = {
   record?: (event: LocalRuntimeTraceEvent) => void;
 };
 
-const QUIT_WORK_DEADLINE_MS = 2_000;
+export async function cancelRuntimeQuit(runtime: Pick<RuntimeHost, "request">): Promise<void> {
+  await runtime.request(RUNTIME_METHODS.quitWorkPrepare, { cancelAdmission: true });
+}
+
+export async function prepareUpdateQuit(
+  admit: () => false | Promise<(() => Promise<void>) | undefined> | undefined,
+  quitting: () => boolean,
+): Promise<() => Promise<void>> {
+  const cancel = await admit();
+  return async () => {
+    if (!quitting() && cancel) await cancel();
+  };
+}
 
 export function quitWorkConfirmation(
   request: QuitRequest | undefined,
@@ -62,9 +75,12 @@ export function quitRuntimeDisposition(
   reason: RuntimeStopReason | undefined,
   allowUnconfirmed: boolean,
 ): RuntimeStop | undefined {
-  if (allowUnconfirmed && reason === "user-quit")
-    return { reason, allowUnconfirmed: true, ...(decision && { quitWork: decision }) };
-  return decision ?? (reason ? { reason } : undefined);
+  if (!reason) return decision;
+  return {
+    reason,
+    ...(allowUnconfirmed && { allowUnconfirmed: true }),
+    ...(decision && { quitWork: decision }),
+  };
 }
 
 export async function admitRuntimeQuit(
@@ -73,7 +89,7 @@ export async function admitRuntimeQuit(
   {
     ticket,
     allowUnconfirmed = false,
-    deadline = QUIT_WORK_DEADLINE_MS,
+    deadline = QUIT_ADMISSION_TIMEOUT_MS,
   }: {
     ticket?: string;
     allowUnconfirmed?: boolean;
@@ -81,7 +97,7 @@ export async function admitRuntimeQuit(
   } = {},
 ): Promise<(() => Promise<void>) | undefined> {
   const method = RUNTIME_METHODS.quitWorkPrepare;
-  const cancel = async () => void (await runtime.request(method, { cancelAdmission: true }));
+  const cancel = () => cancelRuntimeQuit(runtime);
   const request = runtime
     .request<{ allowed: boolean }>(method, {
       admission: { ticket, reserve, ...(allowUnconfirmed && { allowUnconfirmed: true }) },
@@ -114,7 +130,7 @@ export async function admitRuntimeQuit(
 /** The catalog fallback can warn about work. Only a verified runtime preview carries a ticket. */
 export async function readDesktopQuitWork(
   read: QuitWorkReads,
-  deadline = QUIT_WORK_DEADLINE_MS,
+  deadline = QUIT_ADMISSION_TIMEOUT_MS,
 ): Promise<QuitRequest> {
   async function prepare(): Promise<QuitRequest> {
     if (((await read.peers?.().catch(() => 0)) ?? 0) > 0) return { work: [] };
@@ -128,14 +144,12 @@ export async function readDesktopQuitWork(
           resumable,
           ...(reason && { reason }),
         }));
-        return work.length || preview.reason
-          ? {
-              work,
-              ticket: preview.ticket,
-              resumeByDefault: preview.resumeByDefault,
-              ...(preview.reason && { reason: preview.reason }),
-            }
-          : { work };
+        return {
+          work,
+          ticket: preview.ticket,
+          resumeByDefault: preview.resumeByDefault,
+          ...(preview.reason && { reason: preview.reason }),
+        };
       }
       failed = true;
     } catch (error) {

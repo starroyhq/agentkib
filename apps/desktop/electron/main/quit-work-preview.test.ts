@@ -47,6 +47,13 @@ it("reports a read timeout with no stale ticket", async () => {
   expect(catalog).not.toHaveBeenCalled();
 });
 
+it("carries the verified empty ticket so an ordinary quit can retire the previous batch", async () => {
+  const preview = { ticket: "verified-empty", resumeByDefault: false, work: [] };
+  const catalog = vi.fn();
+  expect(await readDesktopQuitWork({ prepare: async () => preview, catalog })).toEqual(preview);
+  expect(catalog).not.toHaveBeenCalled();
+});
+
 it("carries the host ticket when it cannot read the native queue", async () => {
   const prepare = vi.fn().mockResolvedValue({
     ticket: "unknown-queue",

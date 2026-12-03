@@ -22,6 +22,8 @@ import {
   connectLocalRuntime,
   LOCAL_RUNTIME_IDENTITY,
   LOCAL_RUNTIME_PRESENCE,
+  LOCAL_RUNTIME_REPLACEMENT_QUIT,
+  type LocalRuntimeReplacementQuitReply,
   LOCAL_RUNTIME_PRESENCE_CHANGED,
   LOCAL_RUNTIME_SCOPE_SHADOW,
   localRuntimePaths,
@@ -260,6 +262,98 @@ it("preserves a changed native queue if it changed after the desktop approved qu
   readQueue.mockResolvedValue([]);
   await daemon.closed;
   expect(stop).toHaveBeenCalledOnce();
+});
+
+it("carries the last desktop's confirmed install admission through shared shutdown", async () => {
+  const runtime = await prepare();
+  const queue = [
+    {
+      sessionId: "native-queue",
+      title: "Pending DSH work",
+      agent: "deepseek-harness",
+      signature: "same-writer:pending",
+      count: 2,
+    },
+  ];
+  const readQueue = vi.spyOn(DshBridge.prototype, "quitQueue").mockResolvedValue(queue);
+  const daemon = await runtime.serve(60_000);
+  const quitting = await runtime.attach("quitting");
+  const preview = await quitting.request<QuitWorkPreview>(RUNTIME_METHODS.quitWorkPrepare);
+  const admission = { ticket: preview.ticket, reserve: true };
+  expect(await quitting.request(RUNTIME_METHODS.quitWorkPrepare, { admission })).toEqual({
+    allowed: true,
+  });
+  expect(readQueue).toHaveBeenCalledTimes(2);
+  await quitting.request(RUNTIME_METHODS.shutdown, {
+    reason: "application-update",
+    quitWork: { ticket: preview.ticket, resume: true },
+  });
+  await daemon.closed;
+  expect(readQueue).toHaveBeenCalledTimes(2);
+  const journal = JSON.parse(readFileSync(path.join(runtime.dataDir, "quit-work.json"), "utf8"));
+  expect(journal.entries).toEqual([
+    expect.objectContaining({ sessionId: "native-queue", nativeQueueCount: 2, phase: "manual" }),
+  ]);
+
+  const successor = await runtime.serve(60_000, NEXT_APP_VERSION);
+  const desktop = await runtime.attach("successor", PROTOCOL_VERSION, NEXT_APP_VERSION);
+  const manual = await desktop.request(RUNTIME_METHODS.quitWorkList);
+  expect(manual).toEqual([
+    expect.objectContaining({ title: "Pending DSH work", openSession: true, resumable: false }),
+  ]);
+  await successor.close();
+});
+
+it("only lets a replacement confirm its own current preview after all old desktops leave", async () => {
+  const runtime = await prepare();
+  const queue = {
+    sessionId: "native-queue",
+    title: "Pending DSH work",
+    agent: "deepseek-harness",
+    signature: "same-writer:pending",
+    count: 1,
+  };
+  const readQueue = vi.spyOn(DshBridge.prototype, "quitQueue").mockResolvedValue([queue]);
+  const daemon = await runtime.serve(60_000);
+  const desktop = await runtime.attach("old desktop");
+  const successor = await runtime.connect();
+  const identify = () =>
+    successor.request(LOCAL_RUNTIME_IDENTITY, { requesterVersion: NEXT_APP_VERSION });
+  const prepareQuit = () =>
+    successor.request<LocalRuntimeReplacementQuitReply>(LOCAL_RUNTIME_REPLACEMENT_QUIT, {
+      action: "prepare",
+    });
+  expect(await prepareQuit()).toEqual({ status: "blocked" });
+  expect(await identify()).toEqual({ version: APP_VERSION, replacementQuit: 1 });
+  expect(await prepareQuit()).toEqual({ status: "blocked" });
+  await desktop.request(RUNTIME_METHODS.shutdown);
+  const prepared = await prepareQuit();
+  expect(prepared).toMatchObject({
+    status: "preview",
+    preview: { work: [expect.objectContaining({ title: queue.title, resumable: false })] },
+  });
+  if (prepared.status !== "preview") throw new Error("Replacement preview unavailable");
+  const confirmation = { action: "confirm", ticket: prepared.preview.ticket, resume: true };
+  const otherSocket = await runtime.connect();
+  await otherSocket.request(LOCAL_RUNTIME_IDENTITY, { requesterVersion: NEXT_APP_VERSION });
+  expect(await otherSocket.request(LOCAL_RUNTIME_REPLACEMENT_QUIT, confirmation)).toEqual({
+    status: "blocked",
+  });
+  readQueue.mockResolvedValue([{ ...queue, signature: "same-writer:later" }]);
+  expect(await successor.request(LOCAL_RUNTIME_REPLACEMENT_QUIT, confirmation)).toEqual({
+    status: "blocked",
+  });
+  readQueue.mockResolvedValue(null);
+  const unreadable = await prepareQuit();
+  if (unreadable.status !== "preview") throw new Error("Replacement preview unavailable");
+  expect(unreadable.preview.reason).toBe(REMOTE_ERROR_CODES.quitWorkQueueUnconfirmed);
+  expect(
+    await successor.request(LOCAL_RUNTIME_REPLACEMENT_QUIT, {
+      ...confirmation,
+      ticket: unreadable.preview.ticket,
+    }),
+  ).toEqual({ status: "closing" });
+  await daemon.closed;
 });
 
 it.each([true, false])(
@@ -1375,6 +1469,7 @@ describe("shared local runtime service", () => {
         ),
       ).resolves.toEqual({
         version: APP_VERSION,
+        ...(mode !== "application-update" && { replacementQuit: 1 }),
       });
       await expect(quitting.request(LOCAL_RUNTIME_PRESENCE)).resolves.toEqual({
         peers: 0,

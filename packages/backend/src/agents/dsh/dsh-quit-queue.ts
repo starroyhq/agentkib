@@ -1,3 +1,4 @@
+import { QUIT_ADMISSION_LEASE_MS, QUIT_ADMISSION_TIMEOUT_MS } from "../../local-runtime-ipc";
 import { z } from "zod";
 import type { QuitWorkNativeQueue } from "../../sessions/quit-work";
 
@@ -37,4 +38,66 @@ export function confirmedDshQuitQueue(
       ({ sessionId, signature }) => sessionId === item.sessionId && signature === item.signature,
     ),
   );
+}
+
+/** Poll only until the queue changes. The owning bridge observes changes on its normal stream. */
+export class DshQuitQueueSampling {
+  #index = 0;
+  #nextAt = 0;
+
+  ready(now: number): boolean {
+    return now >= this.#nextAt;
+  }
+
+  defer(now: number, interval: number): void {
+    const delays = [1, 2, 4, 12] as const;
+    this.#nextAt = now + delays[this.#index]! * interval;
+    this.#index = Math.min(this.#index + 1, delays.length - 1);
+  }
+
+  reset(): void {
+    this.#index = 0;
+    this.#nextAt = 0;
+  }
+}
+
+export class DshQuitAdmission {
+  #reservation?: NodeJS.Timeout;
+
+  get reserved(): boolean {
+    return this.#reservation !== undefined;
+  }
+
+  async check(
+    read: (timeoutMs: number) => Promise<QuitWorkNativeQueue | null>,
+    wait: Promise<void> | undefined,
+    confirmed: QuitWorkNativeQueue | null,
+    reserve: boolean,
+    allowUnconfirmed: boolean,
+    verified?: (queue: QuitWorkNativeQueue | null) => void,
+  ): Promise<boolean> {
+    const deadline = performance.now() + QUIT_ADMISSION_TIMEOUT_MS;
+    if (wait) await wait;
+    if (this.reserved) return false;
+    const reservation = reserve
+      ? setTimeout(() => this.cancel(), QUIT_ADMISSION_LEASE_MS).unref()
+      : undefined;
+    this.#reservation = reservation;
+    let allowed = false;
+    try {
+      const remaining = deadline - performance.now();
+      const current = remaining > 0 ? await read(remaining).catch(() => null) : null;
+      if (reserve && this.#reservation !== reservation) return false;
+      allowed = confirmedDshQuitQueue(current, confirmed, allowUnconfirmed);
+      if (allowed && reserve) verified?.(current);
+      return allowed;
+    } finally {
+      if (reservation && !allowed && this.#reservation === reservation) this.cancel();
+    }
+  }
+
+  cancel(): void {
+    clearTimeout(this.#reservation);
+    this.#reservation = undefined;
+  }
 }

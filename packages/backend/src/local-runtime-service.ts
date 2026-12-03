@@ -10,6 +10,7 @@ import {
   SESSION_EVENT_NOTIFICATION,
   type LocalCostProvider,
   type QuitWorkDecision,
+  type QuitWorkPreview,
 } from "@agentkib/runtime-protocol";
 import { TypeScriptBackend } from "./index";
 import {
@@ -26,6 +27,9 @@ import {
   LOCAL_RUNTIME_PRESENCE,
   LOCAL_RUNTIME_PRESENCE_CHANGED,
   LOCAL_RUNTIME_SCOPE_SHADOW,
+  LOCAL_RUNTIME_REPLACEMENT_QUIT,
+  QUIT_ADMISSION_LEASE_MS,
+  type LocalRuntimeReplacementQuitReply,
   localRuntimePaths,
   type LocalRuntimeIdentity,
   type LocalRuntimePresence,
@@ -33,7 +37,7 @@ import {
 import { acquirePortableFileLease, existingFileLeaseBusy } from "./managed-session-lock";
 import { BACKEND_INITIALIZE } from "./migration";
 import { readPreferences } from "./preferences";
-import { quitWorkDecisionSchema } from "./sessions/quit-work";
+import { quitWorkDecisionSchema, quitWorkPrepareSchema } from "./sessions/quit-work";
 import { restrictRemotePath } from "./remote-tls";
 import {
   finalizeScopedSubscriptionReply,
@@ -48,7 +52,20 @@ const IDLE_TIMEOUT_MS = 15_000;
 const REPLACEMENT_REQUEST_TTL_MS = 60_000;
 
 type RecordValue = Record<string, unknown>;
-type Client = { socket: Socket; requests: number; observesMemory: boolean; ending?: boolean };
+type Client = {
+  socket: Socket;
+  requests: number;
+  observesMemory: boolean;
+  ending?: boolean;
+  replacement?: { expiresAt: number; ticket?: string };
+};
+type QuitAdmission = {
+  client: Client;
+  ticket?: string;
+  allowUnconfirmed: boolean;
+  until: number;
+  ready: boolean;
+};
 
 function record(value: unknown): RecordValue | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -236,7 +253,9 @@ export async function serveLocalRuntime(
 ) {
   if (!path.isAbsolute(dataDir)) throw new Error("Local runtime data directory must be absolute");
   const paths = localRuntimePaths(root);
-  const identity: LocalRuntimeIdentity = { version: environment.AGENTKIB_APP_VERSION ?? "0.13.0" };
+  const identity: LocalRuntimeIdentity = {
+    version: environment.AGENTKIB_APP_VERSION ?? "0.13.0",
+  };
   privateRoot(paths.root);
   const release = acquirePortableFileLease(paths.lock);
   const key = randomBytes(32);
@@ -257,6 +276,9 @@ export async function serveLocalRuntime(
   let lastQuitAllowsUnconfirmed = false;
   let lastQuitReason: "application-update" | "user-quit" | undefined;
   let replacementExpiresAt = 0;
+  let quitAdmission: QuitAdmission | undefined;
+  let confirmedDeparture = false;
+  let replacementClosing = false;
   let closing = false;
   let endpointOwned = false;
   let keyOwned = false;
@@ -310,7 +332,32 @@ export async function serveLocalRuntime(
     return [...costObservers.values()].at(-1) ?? null;
   }
 
+  function releaseQuitAdmission(client: Client) {
+    if (quitAdmission?.client !== client) return;
+    quitAdmission = undefined;
+    backend.cancelQuitAdmission();
+  }
+
+  async function reserveQuit(client: Client, ticket?: string, allowUnconfirmed = false) {
+    const now = performance.now();
+    if (quitAdmission && now < quitAdmission.until) return false;
+    const reservation = {
+      client,
+      ticket,
+      allowUnconfirmed,
+      until: now + QUIT_ADMISSION_LEASE_MS,
+      ready: false,
+    };
+    quitAdmission = reservation;
+    const allowed = await backend.admitQuit(ticket, true, allowUnconfirmed).catch(() => false);
+    if (quitAdmission !== reservation) return false;
+    if (allowed) reservation.ready = true;
+    else quitAdmission = undefined;
+    return allowed;
+  }
+
   function onClientClose(client: Client) {
+    releaseQuitAdmission(client);
     clients.delete(client);
     const changed = compatibleClients.delete(client);
     if (closing) return;
@@ -355,22 +402,85 @@ export async function serveLocalRuntime(
         typeof params?.requesterVersion === "string" &&
         params.requesterVersion.length > 0 &&
         params.requesterVersion !== identity.version
-      )
+      ) {
         replacementExpiresAt = performance.now() + REPLACEMENT_REQUEST_TTL_MS;
-      return respond({ jsonrpc: "2.0", id, result: identity });
+        client.replacement = { expiresAt: replacementExpiresAt };
+      }
+      const result = client.replacement ? { ...identity, replacementQuit: 1 } : identity;
+      return respond({ jsonrpc: "2.0", id, result });
+    }
+    if (method === LOCAL_RUNTIME_REPLACEMENT_QUIT) {
+      const reply = (result: LocalRuntimeReplacementQuitReply) =>
+        respond({ jsonrpc: "2.0", id, result });
+      const replacement = client.replacement;
+      if (
+        !replacement ||
+        performance.now() >= replacement.expiresAt ||
+        closing ||
+        replacementClosing ||
+        compatibleClients.size
+      )
+        return reply({ status: "blocked" });
+      if (params?.action === "prepare") {
+        const prepared = await backend.handleAsync(request(RUNTIME_METHODS.quitWorkPrepare, {}));
+        const preview = "result" in prepared ? (prepared.result as QuitWorkPreview) : undefined;
+        if (!preview || compatibleClients.size || closing || client.replacement !== replacement)
+          return reply({ status: "blocked" });
+        replacement.ticket = preview.ticket;
+        return reply({ status: "preview", preview });
+      }
+      const decision = quitWorkDecisionSchema.safeParse({
+        ticket: params?.ticket,
+        resume: params?.resume,
+      }).data;
+      if (
+        params?.action !== "confirm" ||
+        !decision ||
+        decision.ticket !== replacement.ticket ||
+        !(await reserveQuit(client, decision.ticket))
+      )
+        return reply({ status: "blocked" });
+      if (
+        compatibleClients.size ||
+        closing ||
+        !clients.has(client) ||
+        client.replacement !== replacement ||
+        replacement.ticket !== decision.ticket
+      ) {
+        releaseQuitAdmission(client);
+        return reply({ status: "blocked" });
+      }
+      replacementClosing = true;
+      quitAdmission = undefined; // Shutdown now owns the lease.
+      const response = { jsonrpc: "2.0", id, result: { status: "closing" } };
+      client.socket.end(
+        `${JSON.stringify(response)}
+`,
+        () => {
+          void close(decision, true).catch(() => {
+            process.exitCode = 1;
+          });
+        },
+      );
+      return response;
     }
     if (method === RUNTIME_METHODS.handshake) {
+      if (replacementClosing) return respond(failure(id, -32001, "Local runtime is stopping"));
       const reply = await backend.handleAsync(value, onAbort);
       if (!reply.error && record(params?.client)?.version !== identity.version)
         return respond(failure(id, -32001, "Local runtime version does not match"));
       const joined =
         !reply.error &&
         !closing &&
+        !replacementClosing &&
         clients.has(client) &&
         !client.ending &&
         !compatibleClients.has(client);
       if (joined) {
+        if (quitAdmission) releaseQuitAdmission(quitAdmission.client);
         compatibleClients.add(client);
+        if (confirmedDeparture) backend.cancelQuitAdmission();
+        confirmedDeparture = false;
         lastQuitDecision = undefined;
         lastQuitAllowsUnconfirmed = false;
         lastQuitReason = undefined;
@@ -386,12 +496,20 @@ export async function serveLocalRuntime(
     }
     if (method === LOCAL_RUNTIME_PRESENCE)
       return respond({ jsonrpc: "2.0", id, result: presence(client) });
-    if (
-      method === RUNTIME_METHODS.quitWorkPrepare &&
-      compatibleClients.size > 1 &&
-      record(params?.admission)
-    )
-      return respond({ jsonrpc: "2.0", id, result: { allowed: true } });
+    if (method === RUNTIME_METHODS.quitWorkPrepare) {
+      const input = quitWorkPrepareSchema.safeParse(params).data;
+      if (input?.cancelAdmission) {
+        releaseQuitAdmission(client);
+        return respond({ jsonrpc: "2.0", id, result: null });
+      }
+      const admission = input?.admission;
+      if (admission && compatibleClients.size > 1)
+        return respond({ jsonrpc: "2.0", id, result: { allowed: true } });
+      if (admission?.reserve) {
+        const allowed = await reserveQuit(client, admission.ticket, admission.allowUnconfirmed);
+        return respond({ jsonrpc: "2.0", id, result: { allowed } });
+      }
+    }
     if (method === BACKEND_INITIALIZE) {
       // RuntimeRouter sends this on every window connection and transport reconnect.
       const exactDirectory =
@@ -406,12 +524,20 @@ export async function serveLocalRuntime(
       return reply;
     }
     if (method === RUNTIME_METHODS.shutdown) {
-      // A quit decision can only accompany the last desktop leaving. The actual stop
-      // still waits for idle; a desktop joining the same runtime cancels the decision.
+      // Only the last desktop can transfer its admitted quit to the runtime.
       if (compatibleClients.size === 1) {
         lastQuitDecision = quitWorkDecisionSchema.safeParse(params?.quitWork).data;
         const reason = params?.reason;
-        lastQuitAllowsUnconfirmed = reason === "user-quit" && params?.allowUnconfirmed === true;
+        lastQuitAllowsUnconfirmed =
+          (reason === "user-quit" || reason === "application-update") &&
+          params?.allowUnconfirmed === true;
+        confirmedDeparture =
+          quitAdmission?.client === client &&
+          quitAdmission.ready &&
+          quitAdmission.ticket === lastQuitDecision?.ticket &&
+          quitAdmission.allowUnconfirmed === lastQuitAllowsUnconfirmed &&
+          performance.now() < quitAdmission.until;
+        if (confirmedDeparture) quitAdmission = undefined; // The lease now belongs to shutdown.
         lastQuitReason =
           reason === "application-update" || reason === "user-quit" ? reason : undefined;
       }
@@ -422,7 +548,7 @@ export async function serveLocalRuntime(
       const reply = { jsonrpc: "2.0", id, result: null };
       client.socket.end(`${JSON.stringify(reply)}\n`);
       publishPresence();
-      scheduleIdleCheck();
+      scheduleIdleCheck(confirmedDeparture ? 0 : undefined);
       return reply;
     }
     if (
@@ -549,7 +675,7 @@ export async function serveLocalRuntime(
       });
       for (const client of clients) client.socket.destroy();
       // Read the live providers while they can still verify their exact active turns.
-      const decision = upgrade ? await backend.prepareUpgradeQuitWork() : quitWork;
+      const decision = upgrade && !quitWork ? await backend.prepareUpgradeQuitWork() : quitWork;
       backend.cancelPendingOperations();
       await Promise.allSettled([...pending, scopeShadow.drain()]);
       await backend.closeAsync(decision, upgrade);
@@ -567,21 +693,22 @@ export async function serveLocalRuntime(
     }
   }
 
-  const noActiveDesktops = () => !closing && compatibleClients.size === 0;
+  const noActiveDesktops = () => !closing && !replacementClosing && !compatibleClients.size;
 
-  function scheduleIdleCheck() {
+  function scheduleIdleCheck(delay = idleTimeoutMs) {
     if (!noActiveDesktops()) return;
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
       void closeWhenIdle().catch(() => {
         process.exitCode = 1;
       });
-    }, idleTimeoutMs);
+    }, delay);
   }
 
   async function closeWhenIdle() {
     if (!noActiveDesktops()) return;
     const decision = lastQuitDecision;
+    if (confirmedDeparture) return close(decision, lastQuitReason === "application-update");
     const allowed = await backend.admitQuit(decision?.ticket, true, lastQuitAllowsUnconfirmed);
     if (!noActiveDesktops() || decision !== lastQuitDecision) {
       if (allowed) backend.cancelQuitAdmission();

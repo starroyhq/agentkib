@@ -66,6 +66,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/backend/src/agents/claude/claude-reconciliation-state.ts` | `Compatibility: Project Claude recovery in the legacy capability fields.` | 保留 `features.reconcile` 的可用性和原因，按各自条件投影 `features["end-process"]` 和 `features["recovery-fork"]`，供旧端读取恢复操作。 | 未协商完整 v1 状态的受支持桌面、已载入的配对 Web 和手机 | 所有受支持客户端都改用 v1 的 `recoveries` 和对应 `controls`。复验各设备授权下单项、双项和禁用的组合后，删除旧能力的映射。 |
 | `apps/desktop/electron/main/web/service.ts` | `Legacy abandonment only drops receipt observation; the command ID remains consumed.` | 已经打开的旧客户端可以停止观察旧回执。该操作不释放写入归属，也不允许重新派发原请求。 | 仍发送旧停止核对操作的桌面和配对 Web 客户端 | 最早受支持客户端已使用自动结清，不再调用旧操作后移除。 |
 | `packages/backend/src/orchestration-tool-results.ts` | `legacyPanelStopReason` | 停止 Worker 时，原生运行器已不可用仍使用旧 RPC `detail: project-agent-failed`，具体原因由 `reason: session-runner-unavailable` 返回。 | 仍读取旧 RPC 主码的项目 Agent 面板客户端，包括 0.36.4 | 所有受支持的面板已读取 `reason`，并核对旧主码的任何依赖已移除后，删除映射。 |
+| `packages/backend/src/local-runtime-service.ts` | `compatibleClients` | 同版本桌面在共享后台上协作。替换版本只可在最后一台旧桌面离开后，通过本机版本协商、在同一连接确认退出预览。仍支持旧桌面按原来的方式离开。 | 当前所有本机共享后台 | 共享后台的跨版本交接协议淘汰后移除该分支。 |
 | `apps/desktop/electron/main/quit-work-preview.ts` | `The catalog fallback can warn about work.` | 旧后台不提供退出预检时，从目录读取仍在运行的任务供用户确认。目录只用于提醒，续跑票据来自当前后台核验。 | 仍可连接未实现 `quitWork.prepare` 的同机后台版本 | 最早受支持后台均实现预检后，用空任务、读失败和旧后台夹具核对，再移除旧版 RPC 分支。 |
 | `apps/desktop/electron/main/runtime-router.ts` | `Legacy shared backends reject catalog caller metadata.` | 共享后台未声明 `catalog-read-caller` 时省略调用方标签，保留原目录和授权参数。 | 未声明该能力的受支持共享后台，包括 0.37.1 | 所有受支持的共享后台都能读取调用方标签，且混合版本及重连测试确认后，移除兼容分支。 |
 | `apps/desktop/test/read-state-claude-history.test.ts` | `legacyReport` | 核对旧桥接插件以 `isMeta` 写入的汇报仍有独立原生轮次，且已读只能使用当前记录的回复。 | 可读取含旧桥接汇报的 Claude Code 记录的宿主 | 确认所有受支持的历史和导入来源均不再含这一形状后，移除配套识别和测试。 |
@@ -188,3 +189,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | --- | --- | --- | --- |
 | [client.dart 的限流等待](https://github.com/starroyhq/agentkib-flutter/blob/4a7eb09925ab602ddea60300b1fd2296e2c97bb0/packages/agentkib_client/lib/src/client.dart#L4430-L4441) | 老主机用尽请求配额后可能省略 `Retry-After`，手机用固定窗口等待。 | 0.35.0 以前的主机 | **可删。** 在 0.35.0 上核对 `rate_limited` 带 `Retry-After`，保留对代理或临时网络异常的安全退避。 |
 | [conversation_menu.dart 的旧主机菜单回退](https://github.com/starroyhq/agentkib-flutter/blob/4a7eb09925ab602ddea60300b1fd2296e2c97bb0/lib/conversations/conversation_menu.dart#L88-L100) | 会话目录省略 `projectAgent` 时，手机允许进入项目 Agent 页再向主机核对。 | 0.35.0 以前的主机 | **可删。** 核对 0.35.0 会话目录给受支持和不受支持的会话都提供能力声明，由手机按声明决定入口。 |
+
+## V1 interrupted-work records
+
+AgentKib 0.37.6 can write an optional `nativeQueueCount` to `quit-work.json` for DSH work interrupted during an update. It is a manual entry that opens the session. The entry contains a count and no native turn proof or message body. Older versions ignore the count and cannot resume the entry.

@@ -9,6 +9,7 @@ import {
   pendingScope,
   readPending,
   rememberPending,
+  sessionContinuationListState,
 } from "@agentkib/session-ui";
 import { dictionaries } from "@/features/conversation/i18n";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
@@ -203,6 +204,31 @@ describe("Web home", () => {
     setup({ list: sessions.slice(3) });
     expect(screen.getByRole("heading", { name: home.allClear })).toBeInTheDocument();
     expect(screen.getByText(home.allClearHint)).toBeInTheDocument();
+  });
+
+  it("prioritizes controllable sessions over the same view-only history shown in the directory", () => {
+    const history = session("native", "Read a Claude transcript", {
+      agent: "claude-code",
+      updated_at: minutesAgo(1),
+      continuation: { status: "idle", reason: "claude-cli-unavailable" },
+    });
+    const { fake } = setup({
+      wide: false,
+      list: [history, session("idle", "Continue from Codex", { updated_at: minutesAgo(50) })],
+    });
+    const recent = screen.getByRole("region", { name: home.recentSessions });
+    const rows = within(recent).getAllByRole("listitem");
+    expect(rows[0]).toHaveTextContent("Continue from Codex");
+    expect(rows[1]).toHaveTextContent("Read a Claude transcript");
+    expect(sessionContinuationListState(history, "en-US")?.label).toBe("View only");
+    expect(rows[1]).toHaveTextContent("View only");
+    fireEvent.click(within(rows[1]).getByRole("button", { name: /Read a Claude transcript/ }));
+    expect(fixture.navigate).toHaveBeenCalledWith({
+      to: "/sessions/$sessionId",
+      params: { sessionId: "native" },
+    });
+    expect(fake.live).not.toHaveBeenCalled();
+    expect(fake.request).not.toHaveBeenCalled();
   });
 
   it("never says all caught up when the catalog could not be read", () => {

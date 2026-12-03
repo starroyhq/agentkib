@@ -2667,7 +2667,7 @@
   "onboarding.detectedAgents": "已检测到本机 Agent：",
   "onboarding.foundSessions": "已找到这台电脑上的 {{count}} 条会话",
   "onboarding.workspaceCount": "{{count}} 个工作区",
-  "onboarding.resumeRecent": "继续最近的会话",
+  "onboarding.recommendedSessions": "推荐会话",
   "onboarding.resumeSession": "继续会话",
   "onboarding.addFolder": "添加目录",
   "onboarding.addFirstWorkspace": "暂无已发现的会话",

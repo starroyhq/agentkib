@@ -2667,7 +2667,7 @@
   "onboarding.detectedAgents": "検出したローカル Agent：",
   "onboarding.foundSessions": "このパソコンで {{count}} 件の会話が見つかりました",
   "onboarding.workspaceCount": "{{count}} 個のワークスペース",
-  "onboarding.resumeRecent": "最近の会話を続ける",
+  "onboarding.recommendedSessions": "おすすめの会話",
   "onboarding.resumeSession": "続ける",
   "onboarding.addFolder": "フォルダーを追加",
   "onboarding.addFirstWorkspace": "まだ会話が見つかっていません",

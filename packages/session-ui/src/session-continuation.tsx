@@ -600,6 +600,39 @@ export function dshNativeStatusDisplay(
     } as const;
 }
 
+function externalCatalogOwner(state: SessionListSession["continuation"]) {
+  return (
+    state?.executionLocation === "external" ||
+    [
+      "codex-owner-busy",
+      "claude-owner-busy",
+      "claude-background-session-running",
+      "owner-opened-elsewhere",
+    ].includes(state?.ownershipReason ?? "")
+  );
+}
+
+function attachedCatalogTerminal(session: Pick<SessionListSession, "agent" | "continuation">) {
+  return session.continuation?.executionLocation === "terminal" && session.agent === "claude-code";
+}
+
+export function sessionCatalogReadOnly(
+  session: Pick<SessionListSession, "agent" | "availability" | "continuation" | "remote">,
+) {
+  if (session.remote) return false;
+  if (session.availability === "metadata-only") return true;
+  const state = session.continuation;
+  return !!(
+    state &&
+    state.status !== "outcome-unknown" &&
+    state.reason !== "control-outcome-unconfirmed" &&
+    !externalCatalogOwner(state) &&
+    state.executionLocation !== "agentkib" &&
+    !attachedCatalogTerminal(session) &&
+    (state.status === "unsupported" || state.reason)
+  );
+}
+
 /**
  * List presentation uses observed runtime state and never grants controls. In order: a request
  * waiting for the person, a turn running in AgentKib, in a connected terminal or in the Codex app,
@@ -685,33 +718,10 @@ export function sessionContinuationListState(
   if (!state) return undefined;
   // Lists show only what is known without probing other clients. Use elsewhere is confirmed when
   // the session is opened; a short-lived observation here would flicker in and out.
-  if (
-    state.executionLocation === "external" ||
-    [
-      "codex-owner-busy",
-      "claude-owner-busy",
-      "claude-background-session-running",
-      "owner-opened-elsewhere",
-    ].includes(state.ownershipReason ?? "")
-  )
-    return undefined;
-  if (state.executionLocation === "terminal" && session.agent === "claude-code")
+  if (externalCatalogOwner(state)) return undefined;
+  if (attachedCatalogTerminal(session))
     return session.archived ? undefined : { label: copy.terminalBadge, dot: true, terminal: true };
-  // A runner that stays after its turn is idle.
-  if (state.executionLocation === "agentkib") return undefined;
-  if (
-    [
-      "platform-unsupported",
-      "claude-cli-unavailable",
-      "claude-cli-too-old",
-      "unsupported-codex-cli-version",
-      "codex-cli-version-too-old",
-    ].includes(state.reason ?? "") ||
-    state.status === "unsupported" ||
-    !!state.reason
-  )
-    return { label: copy.viewOnly };
-  return undefined;
+  return sessionCatalogReadOnly(session) ? { label: copy.viewOnly } : undefined;
 }
 
 export function SessionContinuationDot({

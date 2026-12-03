@@ -2667,7 +2667,7 @@
   "onboarding.detectedAgents": "Local Agents detected:",
   "onboarding.foundSessions": "Found {{count}} sessions on this computer",
   "onboarding.workspaceCount": "{{count}} workspaces",
-  "onboarding.resumeRecent": "Resume recent sessions",
+  "onboarding.recommendedSessions": "Recommended sessions",
   "onboarding.resumeSession": "Resume",
   "onboarding.addFolder": "Add folder",
   "onboarding.addFirstWorkspace": "No sessions found yet",

@@ -23,16 +23,19 @@ import {
   LOCAL_RUNTIME_IDENTITY,
   LOCAL_RUNTIME_PRESENCE,
   LOCAL_RUNTIME_PRESENCE_CHANGED,
+  LOCAL_RUNTIME_REPLACEMENT_QUIT,
   localRuntimePaths,
   type LocalRuntimePresence,
+  type LocalRuntimeReplacementQuitRequest,
 } from "@agentkib/backend/local-runtime-ipc";
 import {
   RUNTIME_METHODS,
   SESSION_EVENT_NOTIFICATION,
+  type QuitWorkPreview,
   type SessionStreamEvent,
   type SessionSubscription,
 } from "@agentkib/runtime-protocol";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import {
   acquirePortableFileLease,
   existingFileLeaseBusy,
@@ -114,14 +117,21 @@ async function runtimeFixture() {
     children.push(child);
     return child;
   };
-  async function attach(flavor: "dev" | "formal", version = "0.34.0") {
+  async function attach(
+    flavor: "dev" | "formal",
+    version = "0.34.0",
+    confirmReplacement?: (
+      preview: QuitWorkPreview,
+      signal: AbortSignal,
+    ) => Promise<{ resume: boolean } | undefined>,
+  ) {
     const profile = flavor === "dev" ? dev : formal;
     const { shared } = profile;
     if (!shared) throw new Error("Fixture requires the shared runtime");
     const host = new DesktopRuntimeHost({
       executablePath:
         process.env.AGENTKIB_TEST_BACKEND_BUNDLE ?? path.resolve("dist-electron/backend.cjs"),
-      maxRestarts: 0,
+      maxRestarts: confirmReplacement ? 3 : 0,
       clientVersion: version,
       environment: {
         ...environment,
@@ -135,6 +145,7 @@ async function runtimeFixture() {
           root: shared.root,
           electronPath,
           spawnProcess: spawnDaemon,
+          confirmReplacement,
         }),
     });
     const router = new RuntimeRouter(host, profile.dataDir);
@@ -290,6 +301,117 @@ it("leaves a legacy runtime unjoined and waits for its lease after the endpoint 
   expect(reopened.handshake.runtime.version).toBe("0.35.0");
   expect(reopened.handshake.pid).toBe(runtime.children[0]?.pid);
 }, 30_000);
+
+it.each(["changed", "cancelled", "expired"] as const)(
+  "keeps replacement tickets on one authenticated connection (%s)",
+  async (outcome) => {
+    const runtime = await runtimeFixture();
+    const paths = localRuntimePaths(runtime.shared.root);
+    mkdirSync(paths.root, { mode: 0o700 });
+    const releaseLease = acquirePortableFileLease(paths.lock);
+    let released = false;
+    cleanups.push(() => {
+      if (!released) releaseLease();
+    });
+    const key = randomBytes(32);
+    const sockets = new Set<Socket>();
+    const probes: string[] = [];
+    const confirmations: unknown[] = [];
+    let prepares = 0;
+    let lastResponse!: () => void;
+    const closing = new Promise<void>((resolve) => {
+      lastResponse = resolve;
+    });
+    const oldHost = createLocalRuntimeServer(key, (socket) => {
+      sockets.add(socket);
+      createInterface({ input: socket, crlfDelay: Infinity }).on("line", (line) => {
+        const { id, method, params } = JSON.parse(line) as {
+          id: string;
+          method: string;
+          params: LocalRuntimeReplacementQuitRequest;
+        };
+        probes.push(method);
+        const reply = (result: unknown) => JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n";
+        if (method === LOCAL_RUNTIME_IDENTITY) {
+          socket.write(reply({ version: "0.34.0", replacementQuit: 1 }));
+        } else if (method === LOCAL_RUNTIME_REPLACEMENT_QUIT && params.action === "prepare") {
+          prepares++;
+          socket.write(
+            reply({
+              status: "preview",
+              preview: {
+                ticket: `ticket-${prepares}`,
+                resumeByDefault: false,
+                work: [
+                  {
+                    id: "native",
+                    title: `Native work ${prepares}`,
+                    agent: "deepseek-harness",
+                    resumable: false,
+                  },
+                ],
+              },
+            }),
+          );
+        } else if (method === LOCAL_RUNTIME_REPLACEMENT_QUIT) {
+          confirmations.push(params);
+          if (prepares === 1) socket.write(reply({ status: "blocked" }));
+          else socket.end(reply({ status: "closing" }), lastResponse);
+        } else {
+          socket.destroy();
+        }
+      });
+    });
+    const closeOld = async () => {
+      if (!oldHost.listening) return;
+      const stopped = new Promise<void>((resolve) => oldHost.close(() => resolve()));
+      for (const socket of sockets) socket.destroy();
+      await stopped;
+      rmSync(paths.key, { force: true });
+    };
+    cleanups.push(closeOld);
+    const listening = once(oldHost, "listening");
+    oldHost.listen(paths.endpoint);
+    await listening;
+    if (process.platform !== "win32") chmodSync(paths.endpoint, 0o600);
+    writeFileSync(paths.key, key, { mode: 0o600 });
+    const currentTime = Date.now.bind(Date);
+    const confirm = vi.fn(async (_preview: QuitWorkPreview) => {
+      if (outcome === "expired" && prepares === 1) {
+        const clock = vi.spyOn(Date, "now").mockImplementation(() => currentTime() + 61_000);
+        cleanups.push(() => clock.mockRestore());
+      }
+      return outcome === "cancelled" ? undefined : { resume: false };
+    });
+    const opening = runtime.attach("formal", "0.35.0", confirm);
+    void opening.catch(() => undefined);
+    if (outcome === "cancelled") {
+      await expect(opening).rejects.toThrow("runtime replacement was cancelled");
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(probes).toEqual([LOCAL_RUNTIME_IDENTITY, LOCAL_RUNTIME_REPLACEMENT_QUIT]);
+      expect(confirmations).toEqual([]);
+      expect(runtime.children).toHaveLength(0);
+      return;
+    }
+    await closing;
+    expect(confirm.mock.calls.map(([preview]) => preview.ticket)).toEqual(["ticket-1", "ticket-2"]);
+    expect(confirmations).toEqual([
+      ...(outcome === "expired" ? [] : [{ action: "confirm", ticket: "ticket-1", resume: false }]),
+      { action: "confirm", ticket: "ticket-2", resume: false },
+    ]);
+    expect(probes.filter((method) => method === LOCAL_RUNTIME_IDENTITY)).toHaveLength(
+      outcome === "expired" ? 2 : 1,
+    );
+    expect(sockets.size).toBe(1);
+    expect(runtime.children).toHaveLength(0);
+    await closeOld();
+    releaseLease();
+    released = true;
+    expect((await opening).handshake.runtime.version).toBe("0.35.0");
+    expect(runtime.previousOwnerAtLaunch).toEqual([false]);
+  },
+  30_000,
+);
 
 it("retains the benchmark data override as an isolated worker", async () => {
   const directory = path.join(tmpdir(), "unused-agentkib-benchmark-override");

@@ -69,6 +69,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/backend/src/local-runtime-service.ts` | `compatibleClients` | 同版本桌面在共享后台上协作。替换版本只可在最后一台旧桌面离开后，通过本机版本协商、在同一连接确认退出预览。仍支持旧桌面按原来的方式离开。 | 当前所有本机共享后台 | 共享后台的跨版本交接协议淘汰后移除该分支。 |
 | `apps/desktop/electron/main/quit-work-preview.ts` | `The catalog fallback can warn about work.` | 旧后台不提供退出预检时，从目录读取仍在运行的任务供用户确认。目录只用于提醒，续跑票据来自当前后台核验。 | 仍可连接未实现 `quitWork.prepare` 的同机后台版本 | 最早受支持后台均实现预检后，用空任务、读失败和旧后台夹具核对，再移除旧版 RPC 分支。 |
 | `apps/desktop/electron/main/runtime-router.ts` | `Legacy shared backends reject catalog caller metadata.` | 共享后台未声明 `catalog-read-caller` 时省略调用方标签，保留原目录和授权参数。 | 未声明该能力的受支持共享后台，包括 0.37.1 | 所有受支持的共享后台都能读取调用方标签，且混合版本及重连测试确认后，移除兼容分支。 |
+| `apps/desktop/electron/main/local-runtime-transport.ts` | `Compatibility: Hosts without replacementQuit only support waiting for the lease.` | 缺少替换确认能力时等待旧宿主释放租约。 | 尚未声明 `replacementQuit: 1` 的共享宿主。 | 最旧受支持的共享宿主也声明此能力，且已复验无窗口启动、用户取消和跨版本接替后移除。 |
 | `apps/desktop/test/read-state-claude-history.test.ts` | `legacyReport` | 核对旧桥接插件以 `isMeta` 写入的汇报仍有独立原生轮次，且已读只能使用当前记录的回复。 | 可读取含旧桥接汇报的 Claude Code 记录的宿主 | 确认所有受支持的历史和导入来源均不再含这一形状后，移除配套识别和测试。 |
 | `apps/desktop/electron/main/application-data-dir.ts` | `migrateLegacyDataDirectory` | 正式桌面应用首次启动时将旧数据目录迁到当前目录，保留用户配置和历史。 | 桌面至 0.38.0（含） | 0.38.0 之后，确认支持的升级起点已使用新目录，旧数据迁移已完成。 |
 | `packages/backend/src/store-migrations.ts` | `normalizeLegacyWorkspaceTimestamps` | 把旧 SQLite 工作区和来源记录的时间字段转成当前时间格式。 | 桌面至 0.38.0（含） | 0.38.0 之后，确认支持的升级起点已完成 schema 10 的时间转换，并保留当前格式的建库流程。 |

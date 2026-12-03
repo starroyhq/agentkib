@@ -87,7 +87,7 @@ export function SessionDirectoryTrailing({
     );
   } else if (session.origin === "execution") {
     indicator = <Bot size={12} aria-label={tr("sessions.executionSession")} />;
-  } else if (status && session.continuation?.reason === "codex-cli-version-too-old") {
+  } else if (status?.requiresRuntimeUpdate) {
     indicator = (
       <span title={status.label}>
         <CircleAlert size={12} aria-hidden="true" />

@@ -565,6 +565,7 @@ export type SessionListSession = {
 export type SessionListState = {
   label: string;
   inlineLabel?: string;
+  requiresRuntimeUpdate?: true;
   /** A turn runs now, in AgentKib, in a connected terminal or in another client. */
   active?: boolean;
   /** An approval or a question waits for the person. */
@@ -650,11 +651,15 @@ export function sessionContinuationListState(
   const unreadText = session.readState?.latestResult ? readCopy.unread : readCopy.manualUnread;
   const unreadLabel = unread ? ` · ${unreadText}` : "";
   if (session.remote) return unread ? { label: unreadText, dot: true, unread: true } : undefined;
-  if (session.availability === "metadata-only") return { label: copy.viewOnly };
+  const state = session.continuation;
+  const viewOnly = (): SessionListState => ({
+    label: copy.viewOnly,
+    ...(state?.reason === "codex-cli-version-too-old" && { requiresRuntimeUpdate: true }),
+  });
+  if (session.availability === "metadata-only") return viewOnly();
   // Only managed sessions (the Agents a new session can start) report a continuation.
   if (!(NEW_SESSION_AGENTS as readonly string[]).includes(session.agent))
     return unread ? { label: unreadText, dot: true, unread: true } : undefined;
-  const state = session.continuation;
   if (!session.archived && state?.reason === CLAUDE_MISSING_HISTORY_REASON) {
     const phrase = presentReasonCode(state.reason, continuationLocale(locale)).phrase;
     return {
@@ -721,7 +726,7 @@ export function sessionContinuationListState(
   if (externalCatalogOwner(state)) return undefined;
   if (attachedCatalogTerminal(session))
     return session.archived ? undefined : { label: copy.terminalBadge, dot: true, terminal: true };
-  return sessionCatalogReadOnly(session) ? { label: copy.viewOnly } : undefined;
+  return sessionCatalogReadOnly(session) ? viewOnly() : undefined;
 }
 
 export function SessionContinuationDot({

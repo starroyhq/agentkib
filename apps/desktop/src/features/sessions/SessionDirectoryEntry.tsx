@@ -98,7 +98,7 @@ export function SessionDirectoryEntry({
             unread={status.unread}
           />
         )}
-        {status && !status.dot && session.continuation?.reason === "codex-cli-version-too-old" && (
+        {status?.requiresRuntimeUpdate && (
           <span className="shrink-0 text-xs text-muted-foreground">{status.label}</span>
         )}
         {session.origin === "execution" && (

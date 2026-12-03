@@ -5880,10 +5880,6 @@ export class ClaudeManagedReadOwner {
       let record = this.#load(id);
       if (claim.instanceId === record?.terminalHandoverInstanceId)
         throw new Error("stale-instance");
-      if (claudeOwnedWriterUnconfirmed(record)) {
-        claim.assertAuthorized();
-        await this.#requestLocked("live", () => (record = this.#load(id)), id, false);
-      }
       if (
         record?.terminalHandover &&
         claudeOwnedWriterUnconfirmed(record) &&
@@ -5912,6 +5908,10 @@ export class ClaudeManagedReadOwner {
             !claudeOwnedWriterUnconfirmed(this.#load(id)) || this.automaticReconciliationNeeded(id),
           upgrade: (next, install) => this.acquireNativeTerminal(target, next, install),
         });
+      if (claudeOwnedWriterUnconfirmed(record)) {
+        claim.assertAuthorized();
+        await this.#requestLocked("live", () => (record = this.#load(id)), id, false);
+      }
       const install = (returned?: ClaudeRecord) => {
         claim.assertAuthorized();
         this.validateNativeBridgeTarget(target, true, claim.bindingId);

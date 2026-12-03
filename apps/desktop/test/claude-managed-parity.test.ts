@@ -1446,7 +1446,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       await expect(attach(true)).rejects.toThrow("held:terminal-unverified");
       expect(accept).not.toHaveBeenCalled();
 
+      system.mockClear();
       await expect(attach(true)).resolves.toBeUndefined();
+      expect(system).not.toHaveBeenCalled();
       expect(foreground).toHaveBeenLastCalledWith(id, undefined, null, f.workspace, true);
       const [returned, verify] = accept.mock.calls[0]!;
       expect(returned).toBeUndefined();

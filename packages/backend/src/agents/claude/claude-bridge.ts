@@ -2563,8 +2563,8 @@ export class ClaudeBridge {
         if (!connection.leadOnly) this.options.validate(row.target, false, row.bindingId);
         else if (request.url !== CLAUDE_BRIDGE_PATHS.events) {
           // The plugin replays old command receipts before it polls for lead tools.
-          const polling = request.url === CLAUDE_BRIDGE_PATHS.commands;
-          await this.#verifyLeadOnly(row, connection, polling);
+          const upgrade = request.url === CLAUDE_BRIDGE_PATHS.commands && connection.leadTools;
+          await this.#verifyLeadOnly(row, connection, upgrade);
         }
       } catch (error) {
         if (this.#connections.get(row.target.sessionId) === connection)

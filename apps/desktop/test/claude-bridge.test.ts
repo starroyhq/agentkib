@@ -3865,9 +3865,9 @@ describe.skipIf(process.platform === "win32")(
       const reportId = randomUUID();
       const messageId = randomUUID();
       const old = f.connection;
-      const verify = vi.fn(async (assertCurrent: () => void) => {
+      const verify = vi.fn(async (assertCurrent: () => void, upgrade: boolean) => {
         assertCurrent();
-        return !writerLocked;
+        return upgrade && !writerLocked;
       });
       writerLocked = true;
       Object.assign(f.options, {

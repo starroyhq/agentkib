@@ -456,6 +456,29 @@ export const REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT = {
   assignSuccessOutcome: "accepted",
 } as const;
 
+export const REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT = {
+  leadField: "lead",
+  noticeField: "notice",
+  noticeOptional: true,
+  notice: {
+    type: "object",
+    additionalProperties: false,
+    required: ["text", "expiresAt"],
+    properties: {
+      text: {
+        type: "string",
+        minLength: 1,
+        maxLength: 300,
+      },
+      expiresAt: {
+        type: "integer",
+        minimum: 0,
+        description: "Expiry as Unix epoch milliseconds.",
+      },
+    },
+  },
+} as const;
+
 export const REMOTE_SENT_ATTACHMENT_CONTRACT = {
   field: "attachments",
   eventKind: "user-message",
@@ -8302,6 +8325,12 @@ export type WorkerRoleChange = {
   updatedBy: "user" | "project-agent";
   /** ISO 8601 edit time. */
   updatedAt: string;
+};
+
+export type ProjectAgentNotice = {
+  text: string;
+  /** Expiry as Unix epoch milliseconds. */
+  expiresAt: number;
 };
 
 export type ConversationSentAttachment = {

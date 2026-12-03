@@ -122,6 +122,7 @@ import {
   workerToolReason,
   type WorkerStopResult,
 } from "./orchestration-tool-results";
+import * as workerNotices from "./orchestration/worker-notice";
 import {
   applyWorkerRole,
   assertWorkerRoleToolInput,
@@ -1995,6 +1996,7 @@ export class OrchestrationService {
           )
         : this.#effectiveScope(current, workspaceId),
       autoTurns: current.autoTurns,
+      ...workerNotices.workerNoticeView(current.notice),
       pendingReports: pendingReportCount(current, authorized ? visibleIds : undefined),
       workers: visible.map(({ view }) => view),
       roleChanges: current.records.flatMap(({ laneId, roleChange }) =>
@@ -2041,7 +2043,7 @@ export class OrchestrationService {
       endpoint = openLeadEndpoint({
         serverName: SERVER_NAME,
         instructions: leadInstructions(scope),
-        tools: this.tools(scope),
+        tools: [...this.tools(scope), workerNotices.workerNoticeTool],
         call: (name, input) => this.call(sessionId, name, input),
       });
       this.#endpoints.set(sessionId, endpoint);
@@ -2113,6 +2115,8 @@ export class OrchestrationService {
       const mutating = !workerToolReadOnly(name, input);
       if (mutating && lead.paused) return refuse("delegation-paused", { why: lead.reason });
       switch (name) {
+        case "worker_notice":
+          return workerNotices.applyWorkerNotice(this, lead, input);
         case "worker_list":
           return await this.#authorizedWorkerRead(lead, name, () =>
             withClaudeReadSources(() => this.#list(lead, options.hostResources !== false)),
@@ -2298,6 +2302,7 @@ export class OrchestrationService {
     const assigned = new Map(current.lanes.map((lane) => [lane.id, lane]));
     return text({
       paused: current.paused,
+      ...workerNotices.workerNoticeView(current.notice),
       ...(current.reason ? { reason: current.reason } : {}),
       workers: lanes.flatMap(({ id, view }) => {
         const lane = assigned.get(id);
@@ -2433,7 +2438,7 @@ export class OrchestrationService {
       return refuse(workerReason(live) ?? "worker-busy");
     const current = this.#currentAssignment(lead, lane, true);
     const role = current.lanes.find(({ id }) => id === lane.id)?.role;
-    const task = workerTaskWithRole(body, role);
+    const task = workerTaskWithRole(body, role, current.notice);
     if (task.length > MAX_TEXT)
       return refuse("invalid-text", { maxLength: MAX_TEXT - (task.length - body.length) });
     const codexWorkerTurn =

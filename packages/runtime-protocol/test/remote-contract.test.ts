@@ -18,6 +18,7 @@ import {
   REMOTE_MANAGED_ACTION_OPERATIONS,
   REMOTE_NOTIFICATION_POLICY_CONTRACT,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
+  REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT,
   REMOTE_READ_STATE_UPDATE_CONTRACT,
   REMOTE_RECEIPT_ROUTE,
   REMOTE_REQUEST_PATH,
@@ -34,6 +35,7 @@ import {
   SESSION_MESSAGE_LIMITS,
   parseSessionState,
   type ConversationBlockIdentity,
+  type ProjectAgentNotice,
   type RemoteErrorRetry,
   type SessionQuestionReplyFields,
   type SessionState,
@@ -399,6 +401,25 @@ test("approved hosts may advertise the shared UTF-8 message budget", () => {
   assert.equal(fixture.access.approved[key], undefined);
   assert.ok(Buffer.byteLength("长篇报告".repeat(50_000)) <= SESSION_MESSAGE_LIMITS.bytes);
   assert.ok(6 * SESSION_MESSAGE_LIMITS.bytes < SESSION_MESSAGE_LIMITS.requestBodyBytes);
+});
+
+test("Project Agent notice is an optional field on the existing lead overview", () => {
+  const {
+    leadField,
+    noticeField,
+    noticeOptional,
+    notice: schema,
+  } = REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT;
+  const { withNotice, beforeNoticeSupport } = fixture.projectAgentOverview;
+  const { [noticeField]: notice, ...lead }: { notice: ProjectAgentNotice } = withNotice[leadField];
+  assert.equal(noticeOptional, true);
+  assert.deepEqual({ ...withNotice, [leadField]: lead }, beforeNoticeSupport);
+  assert.deepEqual(Object.keys(notice).sort(), [...schema.required].sort());
+  assert.ok(notice.text.length > 0 && notice.text.length <= schema.properties.text.maxLength);
+  assert.ok(
+    Number.isSafeInteger(notice.expiresAt) &&
+      notice.expiresAt >= schema.properties.expiresAt.minimum,
+  );
 });
 
 test("paired Worker assignment is an additive versioned operation on the existing route", () => {

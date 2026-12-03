@@ -30,6 +30,7 @@ import {
   LOCAL_RUNTIME_REPLACEMENT_QUIT,
   QUIT_ADMISSION_LEASE_MS,
   type LocalRuntimeReplacementQuitReply,
+  type LocalRuntimeReplacementQuitBlockedReason,
   localRuntimePaths,
   type LocalRuntimeIdentity,
   type LocalRuntimePresence,
@@ -278,6 +279,7 @@ export async function serveLocalRuntime(
   let replacementExpiresAt = 0;
   let quitAdmission: QuitAdmission | undefined;
   let confirmedDeparture = false;
+  let checkingIdleQuit = false;
   let replacementClosing = false;
   let closing = false;
   let endpointOwned = false;
@@ -340,7 +342,7 @@ export async function serveLocalRuntime(
 
   async function reserveQuit(client: Client, ticket?: string, allowUnconfirmed = false) {
     const now = performance.now();
-    if (quitAdmission && now < quitAdmission.until) return false;
+    if (checkingIdleQuit || (quitAdmission && now < quitAdmission.until)) return "busy" as const;
     const reservation = {
       client,
       ticket,
@@ -350,10 +352,13 @@ export async function serveLocalRuntime(
     };
     quitAdmission = reservation;
     const allowed = await backend.admitQuit(ticket, true, allowUnconfirmed).catch(() => false);
-    if (quitAdmission !== reservation) return false;
-    if (allowed) reservation.ready = true;
-    else quitAdmission = undefined;
-    return allowed;
+    if (quitAdmission !== reservation) return "busy" as const;
+    if (allowed) {
+      reservation.ready = true;
+      return true as const;
+    }
+    quitAdmission = undefined;
+    return "changed" as const;
   }
 
   function onClientClose(client: Client) {
@@ -412,20 +417,20 @@ export async function serveLocalRuntime(
     if (method === LOCAL_RUNTIME_REPLACEMENT_QUIT) {
       const reply = (result: LocalRuntimeReplacementQuitReply) =>
         respond({ jsonrpc: "2.0", id, result });
+      const blocked = (reason: LocalRuntimeReplacementQuitBlockedReason) =>
+        reply({ status: "blocked", reason });
       const replacement = client.replacement;
-      if (
-        !replacement ||
-        performance.now() >= replacement.expiresAt ||
-        closing ||
-        replacementClosing ||
-        compatibleClients.size
-      )
-        return reply({ status: "blocked" });
+      if (!replacement || performance.now() >= replacement.expiresAt) return blocked("expired");
+      if (closing || replacementClosing) return reply({ status: "closing" });
+      if (compatibleClients.size) return blocked("desktops");
       if (params?.action === "prepare") {
         const prepared = await backend.handleAsync(request(RUNTIME_METHODS.quitWorkPrepare, {}));
         const preview = "result" in prepared ? (prepared.result as QuitWorkPreview) : undefined;
-        if (!preview || compatibleClients.size || closing || client.replacement !== replacement)
-          return reply({ status: "blocked" });
+        if (closing || replacementClosing) return reply({ status: "closing" });
+        if (compatibleClients.size) return blocked("desktops");
+        if (client.replacement !== replacement || performance.now() >= replacement.expiresAt)
+          return blocked("expired");
+        if (!preview) return blocked("busy");
         replacement.ticket = preview.ticket;
         return reply({ status: "preview", preview });
       }
@@ -433,22 +438,23 @@ export async function serveLocalRuntime(
         ticket: params?.ticket,
         resume: params?.resume,
       }).data;
+      if (params?.action !== "confirm" || !decision || decision.ticket !== replacement.ticket)
+        return blocked("changed");
+      const reserved = await reserveQuit(client, decision.ticket);
+      if (reserved !== true) return blocked(reserved);
       if (
-        params?.action !== "confirm" ||
-        !decision ||
-        decision.ticket !== replacement.ticket ||
-        !(await reserveQuit(client, decision.ticket))
-      )
-        return reply({ status: "blocked" });
-      if (
-        compatibleClients.size ||
         closing ||
+        replacementClosing ||
+        compatibleClients.size ||
         !clients.has(client) ||
         client.replacement !== replacement ||
+        performance.now() >= replacement.expiresAt ||
         replacement.ticket !== decision.ticket
       ) {
         releaseQuitAdmission(client);
-        return reply({ status: "blocked" });
+        if (closing || replacementClosing) return reply({ status: "closing" });
+        if (compatibleClients.size) return blocked("desktops");
+        return blocked("expired");
       }
       replacementClosing = true;
       quitAdmission = undefined; // Shutdown now owns the lease.
@@ -506,7 +512,8 @@ export async function serveLocalRuntime(
       if (admission && compatibleClients.size > 1)
         return respond({ jsonrpc: "2.0", id, result: { allowed: true } });
       if (admission?.reserve) {
-        const allowed = await reserveQuit(client, admission.ticket, admission.allowUnconfirmed);
+        const allowed =
+          (await reserveQuit(client, admission.ticket, admission.allowUnconfirmed)) === true;
         return respond({ jsonrpc: "2.0", id, result: { allowed } });
       }
     }
@@ -709,7 +716,16 @@ export async function serveLocalRuntime(
     if (!noActiveDesktops()) return;
     const decision = lastQuitDecision;
     if (confirmedDeparture) return close(decision, lastQuitReason === "application-update");
-    const allowed = await backend.admitQuit(decision?.ticket, true, lastQuitAllowsUnconfirmed);
+    if (checkingIdleQuit || (quitAdmission && performance.now() < quitAdmission.until)) {
+      scheduleIdleCheck();
+      return;
+    }
+    checkingIdleQuit = true;
+    const allowed = await backend
+      .admitQuit(decision?.ticket, true, lastQuitAllowsUnconfirmed)
+      .finally(() => {
+        checkingIdleQuit = false;
+      });
     if (!noActiveDesktops() || decision !== lastQuitDecision) {
       if (allowed) backend.cancelQuitAdmission();
       scheduleIdleCheck();

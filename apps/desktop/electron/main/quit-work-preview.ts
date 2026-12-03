@@ -132,25 +132,26 @@ export async function readDesktopQuitWork(
   read: QuitWorkReads,
   deadline = QUIT_ADMISSION_TIMEOUT_MS,
 ): Promise<QuitRequest> {
+  let partial: QuitRequest | undefined;
   async function prepare(): Promise<QuitRequest> {
     if (((await read.peers?.().catch(() => 0)) ?? 0) > 0) return { work: [] };
     let failed = false;
     try {
       const preview = await read.prepare();
-      if (!preview.reason || preview.reason === codes.quitWorkQueueUnconfirmed) {
-        const work = preview.work.map(({ title, agent, resumable, reason }) => ({
-          title,
-          agent,
-          resumable,
-          ...(reason && { reason }),
-        }));
-        return {
-          work,
-          ticket: preview.ticket,
-          resumeByDefault: preview.resumeByDefault,
-          ...(preview.reason && { reason: preview.reason }),
-        };
-      }
+      const work = preview.work.map(({ title, agent, resumable, reason }) => ({
+        title,
+        agent,
+        resumable,
+        ...(reason && { reason }),
+      }));
+      const prepared = {
+        work,
+        ticket: preview.ticket,
+        resumeByDefault: preview.resumeByDefault,
+        ...(preview.reason && { reason: preview.reason }),
+      };
+      if (!preview.reason || preview.reason === codes.quitWorkQueueUnconfirmed) return prepared;
+      if (preview.ticket && preview.reason === codes.quitWorkPlanUnavailable) partial = prepared;
       failed = true;
     } catch (error) {
       // An older runtime can relay the catalog without implementing preparation.
@@ -163,6 +164,18 @@ export async function readDesktopQuitWork(
           .slice(0, 50)
           .map((session) => ({ title: session.title ?? "", agent: session.agent }))
       : [];
+    if (partial) {
+      const listed = new Set(
+        partial.work.map(({ title, agent }) => JSON.stringify([agent, title])),
+      );
+      return {
+        ...partial,
+        work: [
+          ...partial.work,
+          ...work.filter(({ title, agent }) => !listed.has(JSON.stringify([agent, title]))),
+        ],
+      };
+    }
     return { work, ...((failed || !sessions) && { reason: codes.quitWorkPlanUnavailable }) };
   }
 
@@ -170,9 +183,12 @@ export async function readDesktopQuitWork(
   const started = performance.now();
   try {
     const request = await Promise.race([
-      prepare().catch(() => ({ work: [], reason: codes.quitWorkPlanUnavailable })),
+      prepare().catch(() => partial ?? { work: [], reason: codes.quitWorkPlanUnavailable }),
       new Promise<QuitRequest>((resolve) => {
-        timer = setTimeout(() => resolve({ work: [], reason: codes.deadlineExceeded }), deadline);
+        timer = setTimeout(
+          () => resolve(partial ?? { work: [], reason: codes.deadlineExceeded }),
+          deadline,
+        );
       }),
     ]);
     if (request.reason)

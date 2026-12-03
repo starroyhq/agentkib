@@ -5037,6 +5037,28 @@ describe("DeepSeek Harness quit work", () => {
     }
   });
 
+  it("keeps rejecting new DSH work when shutdown outlasts the quit lease", async () => {
+    const f = await managedFixture();
+    expect(await f.send("Start the managed DSH")).toMatchObject({ controlOutcome: "accepted" });
+    f.dsh.finishTurn("session-a", "done");
+    const queue = vi.spyOn(f.bridge, "quitQueue").mockResolvedValue([]);
+    vi.useFakeTimers();
+    try {
+      expect(await f.bridge.admitQuit([], true)).toBe(true);
+      f.bridge.beginShutdown();
+      await vi.advanceTimersByTimeAsync(QUIT_ADMISSION_LEASE_MS + 1);
+      f.bridge.cancelQuitAdmission();
+    } finally {
+      vi.useRealTimers();
+      queue.mockRestore();
+    }
+    expect(f.stops).toHaveLength(0);
+    await expect(f.send("Do not send while finishing shutdown")).resolves.toMatchObject({
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.dsh.prompts).toHaveLength(1);
+  });
+
   it("backs off native queue sampling and resets it when work changes", () => {
     const sampling = new DshQuitQueueSampling();
     let now = 0;

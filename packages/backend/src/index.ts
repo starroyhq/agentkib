@@ -369,6 +369,7 @@ export class TypeScriptBackend {
   /** Cancel producers before draining RPC requests; keep their stores open until they settle. */
   cancelPendingOperations(): void {
     this.#stopping = true;
+    this.#dshBridge?.beginShutdown();
     this.#stopManagedCommandRetention?.();
     this.#stopManagedCommandRetention = undefined;
     this.#methodScheduler.stop();
@@ -385,12 +386,12 @@ export class TypeScriptBackend {
     this.#mcp?.close();
   }
 
-  /** A desktop has opened this runtime. Recover at most once in its lifetime. */
   activateQuitWork(): void {
     if (!this.#stopping) this.#quitWork?.start();
   }
 
   async prepareUpgradeQuitWork(): Promise<QuitWorkDecision | undefined> {
+    this.#dshBridge?.beginShutdown();
     return this.#quitWork?.prepareUpgrade();
   }
   admitQuit(ticket?: string, reserve = false, allowUnconfirmed = false): Promise<boolean> {

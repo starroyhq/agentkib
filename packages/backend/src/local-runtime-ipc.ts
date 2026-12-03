@@ -25,9 +25,11 @@ export type LocalRuntimeIdentity = { version: string; replacementQuit?: 1 };
 export type LocalRuntimeReplacementQuitRequest =
   | { action: "prepare" }
   | ({ action: "confirm" } & import("@agentkib/runtime-protocol").QuitWorkDecision);
+export type LocalRuntimeReplacementQuitBlockedReason = "busy" | "desktops" | "expired" | "changed";
 export type LocalRuntimeReplacementQuitReply =
   | { status: "preview"; preview: import("@agentkib/runtime-protocol").QuitWorkPreview }
-  | { status: "blocked" | "closing" };
+  | { status: "blocked"; reason: LocalRuntimeReplacementQuitBlockedReason }
+  | { status: "closing" };
 export type LocalRuntimePresence = { peers: number; primary: boolean };
 
 const AUTH_TIMEOUT_MS = 3000;

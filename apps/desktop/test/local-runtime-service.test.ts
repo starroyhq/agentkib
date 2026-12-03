@@ -323,9 +323,9 @@ it("only lets a replacement confirm its own current preview after all old deskto
     successor.request<LocalRuntimeReplacementQuitReply>(LOCAL_RUNTIME_REPLACEMENT_QUIT, {
       action: "prepare",
     });
-  expect(await prepareQuit()).toEqual({ status: "blocked" });
+  expect(await prepareQuit()).toEqual({ status: "blocked", reason: "expired" });
   expect(await identify()).toEqual({ version: APP_VERSION, replacementQuit: 1 });
-  expect(await prepareQuit()).toEqual({ status: "blocked" });
+  expect(await prepareQuit()).toEqual({ status: "blocked", reason: "desktops" });
   await desktop.request(RUNTIME_METHODS.shutdown);
   const prepared = await prepareQuit();
   expect(prepared).toMatchObject({
@@ -338,21 +338,36 @@ it("only lets a replacement confirm its own current preview after all old deskto
   await otherSocket.request(LOCAL_RUNTIME_IDENTITY, { requesterVersion: NEXT_APP_VERSION });
   expect(await otherSocket.request(LOCAL_RUNTIME_REPLACEMENT_QUIT, confirmation)).toEqual({
     status: "blocked",
+    reason: "changed",
   });
   readQueue.mockResolvedValue([{ ...queue, signature: "same-writer:later" }]);
   expect(await successor.request(LOCAL_RUNTIME_REPLACEMENT_QUIT, confirmation)).toEqual({
     status: "blocked",
+    reason: "changed",
   });
   readQueue.mockResolvedValue(null);
   const unreadable = await prepareQuit();
   if (unreadable.status !== "preview") throw new Error("Replacement preview unavailable");
   expect(unreadable.preview.reason).toBe(REMOTE_ERROR_CODES.quitWorkQueueUnconfirmed);
-  expect(
-    await successor.request(LOCAL_RUNTIME_REPLACEMENT_QUIT, {
-      ...confirmation,
-      ticket: unreadable.preview.ticket,
-    }),
-  ).toEqual({ status: "closing" });
+  const request = { ...confirmation, ticket: unreadable.preview.ticket };
+  const entered = Promise.withResolvers<void>();
+  const allow = Promise.withResolvers<void>();
+  readQueue.mockImplementationOnce(async () => {
+    entered.resolve();
+    await allow.promise;
+    return null;
+  });
+  const first = successor.request(LOCAL_RUNTIME_REPLACEMENT_QUIT, request);
+  try {
+    await entered.promise;
+    expect(await successor.request(LOCAL_RUNTIME_REPLACEMENT_QUIT, request)).toEqual({
+      status: "blocked",
+      reason: "busy",
+    });
+  } finally {
+    allow.resolve();
+  }
+  expect(await first).toEqual({ status: "closing" });
   await daemon.closed;
 });
 

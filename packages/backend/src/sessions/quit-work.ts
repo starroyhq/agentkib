@@ -103,6 +103,7 @@ export class QuitWork {
     string,
     {
       candidates: Candidate[];
+      planAvailable: boolean;
       queue: QuitWorkNativeQueue | null;
       verified?: QuitWorkNativeQueue | null;
     }
@@ -268,7 +269,7 @@ export class QuitWork {
     if (!this.#stopping) {
       if (this.#tickets.size >= MAX_TICKETS)
         this.#tickets.delete(this.#tickets.keys().next().value!);
-      this.#tickets.set(ticket, { candidates, queue });
+      this.#tickets.set(ticket, { candidates, planAvailable: sessions !== undefined, queue });
     }
     return {
       ticket,
@@ -283,9 +284,9 @@ export class QuitWork {
         })),
         ...queuedOnly,
       ],
-      ...(queue === null
-        ? { reason: codes.quitWorkQueueUnconfirmed }
-        : !sessions && !queue.length && { reason: codes.quitWorkPlanUnavailable }),
+      ...(!sessions
+        ? { reason: codes.quitWorkPlanUnavailable }
+        : queue === null && { reason: codes.quitWorkQueueUnconfirmed }),
     };
   }
 
@@ -366,7 +367,12 @@ export class QuitWork {
     // Replace the preceding explicit quit's batch. An upgrade preserves work the
     // user already chose to continue manually. A queue-only or unreadable preview
     // cannot replace the previous batch. Save each proof as soon as it is ready.
-    if (!upgrade && prepared && (plan.length || prepared.queue?.length === 0)) this.#write([]);
+    if (
+      !upgrade &&
+      prepared &&
+      (plan.length || (prepared.planAvailable && prepared.queue?.length === 0))
+    )
+      this.#write([]);
     const queue = prepared?.verified;
     if (upgrade && queue?.length) {
       const manual = queue.map(({ sessionId, title, agent, count }): Checkpoint => {

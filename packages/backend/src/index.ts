@@ -1,3 +1,4 @@
+import { codexWorkspaceResume, withCodexWorkspaceResume } from "./agents/codex/workspace-resume";
 import { withPersonStop } from "./sessions/person-stop";
 import { Context } from "./context";
 import { SessionReaders } from "./session-readers";
@@ -63,6 +64,7 @@ import { DshSessionProvider } from "./agents/dsh/session-provider";
 import {
   isSessionMethod,
   legacySessionFields,
+  isDesktopWorkspaceResumePreview,
   readHostSessionRequest,
   readSessionRequest,
   requireHostSessionMethod,
@@ -145,6 +147,9 @@ import { InstructionImports } from "./instruction-adoption";
 import { z } from "zod";
 import os from "node:os";
 import { devinExecutable } from "./agents/devin/devin-executable";
+import { ProviderPolicy } from "./sessions/provider-policy";
+import { providerPolicyRequest } from "./sessions/provider-policy-control";
+import { initializeProviderWork, parkProviderWork } from "./sessions/provider-policy-work";
 import { antigravityAcpEnabled } from "./agents/antigravity/acp-enabled";
 import type { AntigravitySessionProvider } from "./agents/antigravity/session-provider";
 import { DEVIN_EXECUTION_MODE, devinChildEnvironment } from "./agents/devin/devin-managed-runner";
@@ -195,6 +200,7 @@ import {
   type SessionStreamEvent,
   type SessionSubscription,
   type SubagentCatalog,
+  withoutClaudeUpdateSummaries,
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
 import { SessionStreamHub, sessionStreamNotifier } from "./session-stream";
@@ -209,7 +215,11 @@ import {
 } from "./session-catalog-stream";
 import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream";
 import { SessionSnapshotHistory, snapshotHistoryFromPage } from "./session-snapshot-history";
-import { observeManagedCommandResolutions, retainManagedLedgerReaders } from "./managed-ledger";
+import {
+  observeManagedCommandResolutions,
+  retainManagedLedgerReaders,
+  startManagedCommandRetention,
+} from "./managed-ledger";
 import { projectCatalogRoles } from "./orchestration-notifications";
 import {
   finishCatalogReadStage,
@@ -266,7 +276,7 @@ import {
   BACKEND_DEFAULT_MANIFEST,
   BACKEND_PLAN_PROJECT_ASSETS,
 } from "./migration";
-import { haltOwnTurns } from "./lead-turn-origin";
+import { handleLeadOwnTurn } from "./lead-turn-origin";
 import { NativeMemoryOwner, nativeMemoryQuerySchema } from "./native-memory";
 import { NATIVE_MEMORY_CHANGED, QUIT_WORK_RESULTS_CHANGED } from "@agentkib/runtime-protocol";
 import { SCHEDULE_CHANGED, schedulesMayBeReady } from "@agentkib/runtime-protocol";
@@ -288,6 +298,7 @@ export class TypeScriptBackend {
   #dataDir?: string;
   #approvalAudit?: SessionApprovalAuditStore;
   #releaseManagedLedgerReaders?: () => void;
+  #stopManagedCommandRetention?: () => void;
   #commands = new Commands();
   #git?: Git;
   #context?: Context;
@@ -318,6 +329,7 @@ export class TypeScriptBackend {
     this.#sessionStream?.invalidateCatalog(reason === "read-state" ? reason : full);
   }
   #webRead?: WebReadRequests;
+  #providerPolicy?: ProviderPolicy;
   #readStates?: ConversationReadStates;
   #sessionPins?: SessionPins;
   #sessionIndex?: SessionIndex;
@@ -357,6 +369,8 @@ export class TypeScriptBackend {
   /** Cancel producers before draining RPC requests; keep their stores open until they settle. */
   cancelPendingOperations(): void {
     this.#stopping = true;
+    this.#stopManagedCommandRetention?.();
+    this.#stopManagedCommandRetention = undefined;
     this.#methodScheduler.stop();
     this.#nativeMemory?.close();
     this.#skills?.stop();
@@ -441,6 +455,7 @@ export class TypeScriptBackend {
     this.#cursorBridge?.close();
     this.#cursorBridge = undefined;
     this.#webRead = undefined;
+    this.#providerPolicy = undefined;
     void this.#readStates?.close().catch(() => undefined);
     this.#readStates = undefined;
     this.#sessionPins = undefined;
@@ -606,7 +621,9 @@ export class TypeScriptBackend {
           { key: workspaceSessionsReadKey, until: "start" },
         ),
         [rpc.sessionEvents]: readMethod((params) =>
-          readSessionHistory(() => this.#sessions!.events(params)),
+          readSessionHistory(() => this.#sessions!.events(params)).then(
+            withoutClaudeUpdateSummaries,
+          ),
         ),
         [rpc.sessionDocument]: readMethod((params) => {
           const { sessionId } = parameters(z.object({ sessionId: z.string() }), params);
@@ -676,6 +693,7 @@ export class TypeScriptBackend {
           onWorkspaceRegistryChanged: this.#scope.registryChanged,
           onSessionAttributionChanged: this.#scope.attributionChanged,
         });
+        initializeProviderWork(dataDir, store, this.environment);
         this.#stopObservingCodexAttribution = observeCodexAttribution(dataDir, (change) =>
           this.#scope.attributionChanged({ ...change, agent: "codex" }),
         );
@@ -686,6 +704,10 @@ export class TypeScriptBackend {
           this.#catalogCheckoutWork = new CatalogCheckoutWork(this.catalogCheckoutWorkerFilename);
         this.#store = store;
         this.#dataDir = dataDir;
+        this.#providerPolicy = new ProviderPolicy(dataDir, { ...process.env, ...this.environment });
+        this.#providerPolicy.parkForced((database, agent) =>
+          parkProviderWork(database, agent, (id) => store.sessions.get(id)),
+        );
         const sentAttachments = (this.#sentAttachments = new SessionSentAttachments(dataDir, {
           ...process.env,
           ...this.environment,
@@ -693,6 +715,7 @@ export class TypeScriptBackend {
         const nativeHistory = (this.#nativeHistory ??= this.createNativeHistory?.());
         this.#approvalAudit = new SessionApprovalAuditStore(dataDir);
         this.#releaseManagedLedgerReaders = retainManagedLedgerReaders(dataDir);
+        this.#stopManagedCommandRetention = startManagedCommandRetention(dataDir);
         this.#nativeMemory = new NativeMemoryOwner({
           store,
           environment: { ...process.env, ...this.environment },
@@ -937,6 +960,10 @@ export class TypeScriptBackend {
           {
             isSessionObserved: (id) => this.#sessionStream?.hasSubscribers(id) ?? false,
             isCatalogObserved: () => this.#sessionStream?.hasSubscribers("") ?? false,
+            isProjectAgentMember: (id) => {
+              const registry = this.#orchestration?.registry;
+              return !!(registry?.get(id) || registry?.leadOfLane(id));
+            },
             quitContinuationPending: (id) => this.#quitWork?.continuationPending(id) ?? true,
             isSessionBridged: (sessionId, ignoreManagedReceipts) => {
               this.#claudeBridge?.assertRegistryValid();
@@ -1504,6 +1531,12 @@ export class TypeScriptBackend {
       const value = parameters(z.object({ active: z.boolean() }).strict(), params);
       this.#nativeMemory!.observe("desktop", value.active);
       return null;
+    }
+    if (method === RUNTIME_METHODS.agentProviderPolicy) {
+      const request = providerPolicyRequest(params);
+      if (request.action === "status")
+        return { status: "ok", providers: this.#providerPolicy!.rows() };
+      return this.#withWebRead((owner) => owner.providerSettings.request(request));
     }
     if (method === RUNTIME_METHODS.sessionsSubscribe) {
       const request = parameters(
@@ -2340,9 +2373,15 @@ export class TypeScriptBackend {
     params: Record<string, unknown>,
     orchestration: OrchestrationService,
     scope: ProjectAgentRequestScope,
-  ) {
+  ): Promise<unknown> {
     const { sessionId, deviceId, assignmentWorkspaces } = scope;
     const { operation } = params;
+    if (codexWorkspaceResume() && deviceId === PROJECT_AGENT_LOCAL_OWNER)
+      return this.#withWebRead((owner) =>
+        owner.confirmCodexWorkspaceRoles(params, () =>
+          this.#executeLeadRequest(params, orchestration, scope),
+        ),
+      );
     const agent = this.#store?.sessions.get(sessionId)?.agent;
     if (agent === undefined || agent === "codex" || agent === "devin" || agent === "antigravity")
       await this.#withWebRead(() => undefined);
@@ -2472,48 +2511,10 @@ export class TypeScriptBackend {
     };
   }
 
-  /**
-   * A Codex or DeepSeek Harness Project Agent started a turn by itself, as a goal goes on: it
-   * counts as an automatic turn (`OrchestrationService.leadSelfTurn`). Past the limit delegation
-   * pauses, and in the name of the device that set the lead up a Codex goal pauses (the round under
-   * way ends by itself) or a DSH round stops (`haltOwnTurns`). Never a step the person's own
-   * controls go through.
-   */
-  async #leadOwnTurn(sessionId: string, turnId: string): Promise<void> {
-    const orchestration = this.#orchestration;
-    const lead = orchestration?.status(sessionId);
-    if (!orchestration || !lead || orchestration.leadSelfTurn(sessionId)) return;
-    try {
-      const dsh = this.#dshBridge;
-      if (dsh?.handles(sessionId))
-        await haltOwnTurns(
-          { live: async (id) => dsh.live(id, true), control: (value) => dsh.request(value) },
-          sessionId,
-          turnId,
-          lead.deviceId,
-          "deepseek-harness",
-        );
-      else
-        await this.#withWebRead((owner) =>
-          haltOwnTurns(
-            {
-              live: async (id) =>
-                (await owner.request({
-                  operation: "live",
-                  sessionId: id,
-                  experimentalEnabled: true,
-                })) as Record<string, unknown>,
-              control: (value) => owner.managedControl(value),
-            },
-            sessionId,
-            turnId,
-            lead.deviceId,
-            "codex",
-          ),
-        );
-    } catch {
-      /* Delegation stays paused, and the panel says why; the turn is the person's to stop. */
-    }
+  #leadOwnTurn(sessionId: string, turnId: string) {
+    return handleLeadOwnTurn(sessionId, turnId, this.#orchestration, this.#dshBridge, (read) =>
+      this.#withWebRead(read),
+    );
   }
 
   /**
@@ -2652,7 +2653,10 @@ export class TypeScriptBackend {
         this.#claudeBridge?.leadChanged(id);
         this.#publishSession(id, "invalidate", { domains: ["queue"] });
       },
+      workerQueueChanged: (id) =>
+        this.#publishSession(id, "invalidate", { domains: ["queue", "receipts"] }),
       antigravityAcpEnabled: antigravityAcpEnabled(this.environment),
+      providerEnabled: (agent) => this.#providerPolicy?.isEnabled(agent) ?? true,
       assignmentProjectKey: assignmentProjectLookup(
         store,
         dataDir,
@@ -2729,7 +2733,7 @@ export class TypeScriptBackend {
           (state !== null && claudeScheduleNeedsUser(state))
         );
       },
-      control: (value, intent, interaction) => {
+      control: (value, intent, interaction, beforeAcpDispatch) => {
         if (typeof value.sessionId !== "string") throw new Error("session-unavailable");
         if (intent === "desktop-owner-handoff") {
           if (value.operation !== "send" || session(value.sessionId)?.agent !== "codex")
@@ -2753,7 +2757,9 @@ export class TypeScriptBackend {
             if (bridge) return bridge.request(value);
             if (session(sessionId)?.agent === "claude-code")
               return this.#claudeSessionProvider!.native(claudeWorkerControlInput(value));
-            return this.#withWebRead((owner) => owner.managedControl(value));
+            return this.#withWebRead((owner) =>
+              owner.managedControl(value, false, { delegated: true, beforeAcpDispatch }),
+            );
           },
           interaction,
         );
@@ -2865,11 +2871,12 @@ export class TypeScriptBackend {
         this.#orchestration?.registry,
         this.#claudeSessionProvider,
       );
-    const invoke = () => {
-      if (host && (hostOperation === "events" || hostOperation === "desktop-events"))
-        return readSessionHistory(() => this.#requestHostSession(host));
-      return host ? this.#requestHostSession(host) : this.#requestTypedSession(params);
-    };
+    const invoke = () =>
+      withCodexWorkspaceResume(host?.workspaceResume, () => {
+        if (host && (hostOperation === "events" || hostOperation === "desktop-events"))
+          return readSessionHistory(() => this.#requestHostSession(host));
+        return host ? this.#requestHostSession(host) : this.#requestTypedSession(params);
+      });
     const dispatch = (check?: ScopeDispatchCheck) => {
       const run = withScopeDispatch(invoke, check);
       const result = this.#auditApprovalDecision(host?.request ?? params, host?.approvalAudit, run);
@@ -2924,6 +2931,10 @@ export class TypeScriptBackend {
   }
   #requestHostSession({ target, request, ...options }: HostSessionRequest) {
     const { restrictCodexNativePolicy, approvalAudit, terminalDisplay } = options;
+    if (target === "claude-code" && options.claudeSendPhase && request.operation === "send")
+      return this.#claudeSessionProvider!.hostSend(request, options.claudeSendPhase);
+    if (isDesktopWorkspaceResumePreview({ target, request, ...options }))
+      return this.#withWebRead((owner) => owner.prepareCodexWorkspaceResume(request));
     const params =
       terminalDisplay && request.operation === "live" ? { ...request, terminalDisplay } : request;
     const image = this.#sentAttachments?.image(params);
@@ -3123,7 +3134,7 @@ export class TypeScriptBackend {
       agent === "deepseek-harness"
         ? await this.#dshSessionProvider.request(request)
         : agent === "claude-code"
-          ? await this.#claudeSessionProvider!.request(request)
+          ? await this.#claudeSessionProvider!.request(request, source)
           : await this.#withWebRead((owner) => {
               const provider = owner.sessionProviders.typed(
                 agent,
@@ -3420,7 +3431,7 @@ export class TypeScriptBackend {
           REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
           "TypeScript backend has not been initialized",
         );
-      const { WebReadRequests } = await import("./web-read");
+      const { assembleRuntimeProviders } = await import("./sessions/runtime-providers");
       currentTask()?.checkpoint();
       if (this.#stopping) throw new BackendTaskError("backend-closing");
       // Initialization or shutdown can run during import. Attach only to the same open store.
@@ -3430,43 +3441,45 @@ export class TypeScriptBackend {
           "Backend initialization changed while loading web services",
         );
       const checkoutWork = this.#catalogCheckoutWork;
-      this.#webRead ??= new WebReadRequests(
-        store,
-        sessions,
-        dataDir,
-        () => this.#sessionIndex?.generation() ?? -1n,
-        { ...process.env, ...this.environment },
-        (sessionId, type, payload, live, item) =>
-          this.#publishSession(sessionId, type, payload, live, item),
-        (sessionId) => this.#sessionStream?.hasSubscribers(sessionId) ?? false,
-        this.#sessionIndex,
-        () => this.#catalogChanged("session-publish", false),
-        this.#claudeSessionProvider,
-        this.#dshSessionProvider,
-        this.#workerObserver.controlled,
-        async (request) => this.#requestWebSession(request),
+      this.#webRead ??= assembleRuntimeProviders(
+        [
+          store,
+          sessions,
+          dataDir,
+          () => this.#sessionIndex?.generation() ?? -1n,
+          { ...process.env, ...this.environment },
+          (sessionId, type, payload, live, item) =>
+            this.#publishSession(sessionId, type, payload, live, item),
+          (sessionId) => this.#sessionStream?.hasSubscribers(sessionId) ?? false,
+          this.#sessionIndex,
+          () => this.#catalogChanged("session-publish", false),
+          this.#claudeSessionProvider,
+          this.#dshSessionProvider,
+          this.#workerObserver.controlled,
+          async (request) => this.#requestWebSession(request),
+          {
+            userDelegationPaused: (id) => this.#orchestration?.userDelegationPaused(id) === true,
+            checkDeferredCodexSend: (owner) =>
+              this.#orchestration?.checkDeferredCodexSend(owner) ?? "revoked",
+            deferredCodexSendResult: (owner, requestId, result) =>
+              this.#orchestration?.deferredCodexSendResult(owner, requestId, result),
+          },
+          checkoutWork && ((input, deadlineAt) => checkoutWork.read(input, deadlineAt)),
+          this.#providerPolicy,
+        ],
         {
-          userDelegationPaused: (id) => this.#orchestration?.userDelegationPaused(id) === true,
-          checkDeferredCodexSend: (owner) =>
-            this.#orchestration?.checkDeferredCodexSend(owner) ?? "revoked",
-          deferredCodexSendResult: (owner, requestId, result) =>
-            this.#orchestration?.deferredCodexSendResult(owner, requestId, result),
+          lanes: {
+            taskStarted: this.#workerObserver.taskStarted,
+            turnEnded: this.#workerObserver.turnEnded,
+            waiting: this.#workerObserver.waiting,
+            ownTurn: (sessionId, turnId) => void this.#leadOwnTurn(sessionId, turnId),
+            limitEnded: (sessionId) => this.#orchestration?.limitEnded(sessionId),
+          },
+          results: (target, result, timing) =>
+            this.#readStates?.recordTerminal(target, result, timing),
+          leadEndpoint: (sessionId) =>
+            this.#orchestration?.leadEndpoint(sessionId) ?? Promise.resolve(null),
         },
-        checkoutWork && ((input, deadlineAt) => checkoutWork.read(input, deadlineAt)),
-      );
-      this.#webRead.observeLanes({
-        taskStarted: this.#workerObserver.taskStarted,
-        turnEnded: this.#workerObserver.turnEnded,
-        waiting: this.#workerObserver.waiting,
-        ownTurn: (sessionId, turnId) => void this.#leadOwnTurn(sessionId, turnId),
-        limitEnded: (sessionId) => this.#orchestration?.limitEnded(sessionId),
-      });
-      // Devin's history marks no turn's end: the turns AgentKib ran record their own results.
-      this.#webRead.observeResults((target, result, timing) =>
-        this.#readStates?.recordTerminal(target, result, timing),
-      );
-      this.#webRead.leadEndpoints(
-        (sessionId) => this.#orchestration?.leadEndpoint(sessionId) ?? Promise.resolve(null),
       );
     }
     return await operation(this.#webRead);

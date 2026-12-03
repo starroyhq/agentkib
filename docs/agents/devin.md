@@ -31,11 +31,11 @@ Devin 在 `subagent_heads` 里记下每个子代理的链头，子代理的消�
 
 每一轮由 AgentKib 启动一次 Devin CLI 的 ACP 服务（`devin acp`，3000.14 起用 CLI 自己的登录）：新建时 `session/new` 后发出第一条消息，继续时 `session/load` 这个会话；这一轮要用的模型和权限模式用 `session/set_config_option` 设置，然后 `session/prompt`。这一轮结束后进程退出，Devin Desktop 或终端在两轮之间可以打开这个会话。加载时 Devin 回放的历史不推给界面，进度和历史仍从 Devin 的会话库读回。停止发 `session/cancel`，5 秒内没有结束就结束进程。客户端及已有回执继续使用执行模式标识 `devin-print`。
 
-- **登录**：`devin acp` 用 `devin auth login` 保存的登录；AgentKib 不读取也不保存凭据。3000.12 及更早的 CLI 在 ACP 模式下拒绝自己的登录，AgentKib 说明需要更新 Devin（`devin-cli-update-required`）。CLI 未登录时同样说明并提供终端登录按钮。
+- **版本和登录**：AgentKib 核对实际选中的 CLI 版本与 `auth status`，使用 `devin auth login` 保存的登录。低于 3000.14 的 CLI 会提示更新，CLI 未登录时提供终端登录按钮。3000.16 起必须支持 `acp --process-model in-process`，托管会话由 AgentKib 跟踪自己的进程。AgentKib 不读取或保存凭据。
 - **权限和模型**：四档对应 Devin 的 ACP 模式，整轮生效：`accept-edits`（默认，Devin 的 Code 模式：自动批准工作区内的文件修改，其他操作先问你）、`auto`（显示为“只读”，Devin 的 Ask 模式：只回答和阅读，不修改代码）、`smart`（快速模型判断安全的操作自动执行，其余先问你）、`dangerous`（Bypass，自动批准所有工具）。Devin 发来的审批进入“等待你”，只提供“允许一次”和“拒绝”，不提供会写入 Devin 配置的“始终允许”。`smart` 和 `dangerous` 只接受完全访问的设备。
   用 3000.14.30833 和 swe-2 在临时工作区实测，`auto` 下没有写入文件，`accept-edits` 下运行 shell 命令会请求一次性审批。
-- **工作区信任**：沿用 Devin 自己的工作区信任。Devin 还没信任的工作区会拒绝运行，AgentKib 说明需要先在那个目录里运行一次 `devin` 并选择信任。读取重置时间时启动的交互式 `devin` 也不替用户回答信任提问（见“重置时间”）。
-- **会话锁**：Devin 在 `session_locks/<会话 ID>.lock` 里记下持有者的 PID，退出后文件仍留着。持有者仍是运行中的 Devin 进程（例如会话正在 Devin Desktop 或终端里打开）时，AgentKib 不发送，并提示到那边关掉后再发。
+- **工作区信任**：沿用 Devin 自己的工作区信任。未信任时，用户在该目录里运行一次 `devin` 并选择信任。指派前需要当前 AgentKib 进程在该工作区有一轮通过原生信任校验并完成的记录。该记录只在当前进程内使用，重启或信任文件变化后需为新指派重新取得。已指派 Worker 的派发和直接发送都由 Devin 核对信任。如果原生拒绝，回执标明「未派发」和「工作区未信任」。读取重置时间时的交互式 `devin` 也由用户自行决定信任（见“重置时间”）。
+- **会话锁**：Devin 在 `session_locks/<会话 ID>.lock` 里记下持有者的 PID，退出后文件仍可能留着。指派和发送都会核对这个会话的锁。macOS 和 Linux 用进程启动时间识别明显的 PID 复用。锁仍被持有或证据无法核实时，发送保持不可用，原生加载会话时还会复核。
 - **模型**：桌面首页和已有会话使用 `devin models list --format json` 提供的家族、名称和规格。每轮以 ACP `configOptions` 核对实际模型和档位。只选家族时沿用该家族的 ACP 默认配置（例如 SWE-2 的 `swe-2-high`），推理强度用独立的 `thought_level`，速度用 ACP 的 `speed`。旧保存项里的组合值按目录识别并拆成 ACP 实际提供的模型和档位。已有会话的改动从下一轮生效。没有登录时列表为空，沿用 Devin 的默认配置。列表缓存 10 分钟。
 - **环境**：Devin 给 ACP 宿主（例如 Devin Desktop）下的进程设置 `ACP_BACKEND`，继承了它的 CLI 会不用自己的登录。AgentKib 启动 `devin` 时去掉这个变量。
 - **上下文用量**：已有会话复用上下文圆环。详情中的模型上限取自目录的 `max_context_tokens`。如果当前会话主链保存了同一模型变体的最近一次请求用量，可以显示该次请求的输入 token 和比例，并标明是历史记录。未找到匹配记录时，详情只显示已知的模型上限。日／周账户额度独立计算。
@@ -44,7 +44,7 @@ Devin 在 `subagent_heads` 里记下每个子代理的链头，子代理的消�
 - **运行中的一轮**：会话目录里标为“在 AgentKib 中运行”，首页的“进行中”、菜单栏的计数和手机的实时活动都算它。退出 AgentKib 会结束这一轮的 `devin acp`，所以退出确认里会列出它。AgentKib 新建的会话第一轮就算在内。
 - **一轮的结果**：Devin 的会话库不记一轮在哪里结束，所以 AgentKib 在它运行的每一轮结束时，自己记下结果（完成、失败或被停止）作为已读状态，指向这一轮的提问和 Devin 的回答。之后和 Codex、Claude Code 会话一样：首页的“待查看”里有它，手机收到一轮结束的提醒，在桌面、Web 或手机上读到这条回答就标为已读。在 Devin Desktop 或终端里运行的轮次没有结果；AgentKib 没运行过任何一轮的会话没有待查看的内容。
 - **访问范围**：只开放了部分工作区的设备，只能发送、停止和设置这些工作区里的 Devin 会话，知道其他会话的 ID 也不行。会话的实时状态和推送的状态都带 `workspaceId`，服务按它核对；Antigravity 会话同样如此。
-- **一轮没有运行或没有完成**：原因用 Devin 自己的说法写在输入框上方（桌面和 Web）：CLI 未登录（`devin-login-required`）、工作区未信任（`devin-workspace-untrusted`）、找不到 CLI（`devin-cli-unavailable`）、CLI 需要更新（`devin-cli-update-required`）、会话在 Devin Desktop 或终端里打开着（`session-open-elsewhere`）、此会话未协商到对应附件能力（`attachments-unsupported`）、运行失败（`devin-run-failed`）、`devin acp` 的进程在没人停止时被信号结束（`devin-run-stopped`）、结束后没找到 Devin 保存的会话（`devin-session-not-found`）。前两种在桌面端另有打开终端的按钮（见“登录”）。新建失败时，新建输入框用同样的说法。
+- **一轮没有运行或没有完成**：原因用 Devin 自己的说法写在输入框上方（桌面和 Web）：CLI 未登录（`devin-login-required`）、工作区未信任（`devin-workspace-untrusted`）、CLI 找不到或无法核验（`devin-cli-unavailable`）、CLI 需要更新（`devin-cli-update-required`）、会话在 Devin Desktop 或终端里打开着（`session-open-elsewhere`）、此会话未协商到对应附件能力（`attachments-unsupported`）、运行失败（`devin-run-failed`）、`devin acp` 的进程在没人停止时被信号结束（`devin-run-stopped`）、结束后没找到 Devin 保存的会话（`devin-session-not-found`）。前两种在桌面端另有打开终端的按钮（见“登录”）。新建失败时，新建输入框用同样的说法。
 - **使用上限**：额度用完时，Devin 的服务以 JSON-RPC 错误 `-32011`（`cognition.ai/errorKind: resource_exhausted`）结束这一轮，原文如 “Your daily usage quota has been exhausted. Visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload.”，也有 weekly；CLI 自己的错误还有 “Quota exhausted”“Usage limit reached”“Organization usage limit reached”、每月上限、ChatGPT 订阅上限和 “Rate limited”。AgentKib 根据 ACP 返回的错误文字或错误代码判断额度，回复里的引用不会触发用量提示。这一轮按结束处理，会话照常可以发送，输入框上方马上提示“已达到每周使用上限。请稍后再试。”（每周额度）或“你已达到使用上限。请稍后再试。”，Devin 的原文保存在 `usageLimit.message`。
 - **重置时间**：一轮的报错不说什么时候重置。重置时间（账户的 `daily_quota_reset_at_unix`、`weekly_quota_reset_at_unix`）只在交互式 CLI 的 `/usage` 面板里显示，CLI 用自己的登录去读。所以 AgentKib 在后台用 `script(1)` 提供的伪终端（仓库里没有伪终端库，也没为此加依赖）启动一次交互式 `devin`：当前目录是这个会话的工作区，HOME 和登录都是用户平常的。它就绪（终端收到 OSC 7501 `state=idle`）后键入 `/usage`、单独按回车，读出面板里的窗口，如 “Weekly ■■■ 66% used · resets Nov 22, 4:00 PM (UTC+8)”（时间按括号里的 UTC 偏移换算，不写年份时取下一个这样的时间），然后关掉终端：`script` 和整个进程组一起结束，Devin 的终端随之挂断。整个过程最多 20 秒（实测约 6 秒），超时就结束整组进程；每次碰到上限至多读一次，几个会话同时碰到时共用一次读取。Devin 先问别的（例如是否信任这个目录）时 AgentKib 什么都不键入，直接放弃；面板说没有数据或未登录时也一样。读不到时间时保持上面的提示。启动交互式 CLI 也会启动 Devin 为这个工作区配置的 MCP 服务器。只在 macOS（BSD `script`）和 Linux（util-linux `script`）上读；Windows 上没有伪终端，只有提示。
 - **自动继续**：读到时间后，按 Devin 原文里说的窗口（daily、weekly）取它的重置时间；原文没说时取用完（100%）的窗口里最晚重置的那个，和 Codex 一样。之后和 Codex 会话一样排上重置后自动继续，提示改为“……，11月22日 16:00 重置，重置后自动继续。”，可以选“不自动继续”或“重置后自动继续”（`usage-limit-cancel` / `usage-limit-continue`，能发消息的设备都可以点，手机也一样）；重新排上时以点选的设备的名义发出。发出的是 `AUTO_CONTINUE_TEXT.devin`（“Your Devin usage quota has reset. Continue the task…”），它是给模型的，会话记录、交接文档和搜索里都不出现，Devin 的回答归入它继续的那一轮。
@@ -61,7 +61,7 @@ AgentKib 运行的 Devin 会话可以设为项目 Agent。每一轮新建或加�
 
 ## 作为项目 Agent 的 Worker
 
-在桌面「指派 Worker」中选择已有的 Devin 会话。项目 Agent 可以发文字任务、读状态和回复、停止当前轮次。运行中排队的任务等当前轮次结束后再发，仍使用该会话已保存的模型和权限设置。AgentKib 每次只发送一个待处理的提示，当前轮次不支持插话。
+在桌面「指派 Worker」中选择已有的 Devin 会话。Devin Desktop 或终端仍占用会话时，选项显示「占用中」。进程退出后，重新读取候选时会恢复可选。项目 Agent 可以发文字任务、读状态和回复、停止当前轮次。运行中排队的任务等当前轮次结束后再发，仍使用该会话已保存的模型和权限设置。AgentKib 每次只发送一个待处理的提示，当前轮次不支持插话。
 
 AgentKib 记录自己运行的每轮结果并向项目 Agent 汇报。你在 AgentKib 里直接给 Worker 发消息或停止当前轮次，也会通知项目 Agent。成为 Worker 后开始的轮次，如果 AgentKib 已记录终态但还没汇报，重启后可以补报。Devin 的审批进入“等待你”时会汇报给项目 Agent；Devin 不提自由回答的问题。代批沿用项目 Agent 的设定。Devin Desktop 或终端直接运行的轮次仍可从历史读取，但会话库没有可靠的轮次终态，AgentKib 无法据此补报它们的结果。见[项目 Agent](project-agent.md)。
 

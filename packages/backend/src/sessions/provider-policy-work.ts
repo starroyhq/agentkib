@@ -1,0 +1,418 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import type { ProviderDisableImpact } from "@agentkib/runtime-protocol";
+import { antigravityAcpEnabled } from "../agents/antigravity/acp-enabled";
+import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
+import {
+  active,
+  receiptObject,
+  retireScheduleWork,
+  scheduleReceipt,
+} from "../agents/claude/claude-schedule-recovery";
+import { beginManagedLedgerWrite, openManagedLedger } from "../managed-ledger";
+import { addLeadRecord, type Lead } from "../orchestration-registry";
+import { awaitsProviderResume, takeHeldReports, type ReportDelivery } from "../report-delivery";
+import type { UsageLimit } from "../usage-limit";
+import {
+  activationQueueKey,
+  activationReportKey,
+  activationWorkTable,
+  knowsActivationWork,
+  recordActivationWork,
+} from "./provider-activation-work";
+import { switchableProviders, type SwitchableProvider } from "./provider-policy";
+
+import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "./worker-queue-withdrawal";
+
+type StoredSession = { agent: string; title: string | null; workspace_id: string };
+type SessionSummary = (id: string) => StoredSession | null | undefined;
+type StoredRow = { session_id: string; record: string };
+
+function hasTable(db: DatabaseSync, name: string) {
+  return db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+}
+
+function leads(db?: DatabaseSync) {
+  if (!db || !hasTable(db, "orchestration_leads")) return [];
+  return (db.prepare("SELECT record FROM orchestration_leads").all() as { record: string }[]).map(
+    ({ record }) => JSON.parse(record) as Lead,
+  );
+}
+
+export function captureProviderWork(
+  db: DatabaseSync | undefined,
+  agent: SwitchableProvider,
+  session: SessionSummary,
+  activeTurns: Iterable<readonly [string, string]>,
+) {
+  const entries: Array<ProviderDisableImpact["objects"][number] & { binding: string }> = [];
+  for (const lead of leads(db)) {
+    const indexed = session(lead.sessionId);
+    const identity = [lead.sessionId, lead.deviceId, lead.createdAt, indexed?.workspace_id];
+    if (indexed?.agent === agent)
+      entries.push({
+        kind: "lead",
+        id: lead.sessionId,
+        title: indexed.title ?? lead.sessionId,
+        binding: JSON.stringify([identity, lead.scope]),
+      });
+    for (const lane of lead.lanes) {
+      if (lane.agent !== agent) continue;
+      const worker = session(lane.sessionId);
+      entries.push({
+        kind: "worker",
+        id: lane.sessionId,
+        title: worker?.title ?? lane.name,
+        binding: JSON.stringify([
+          identity,
+          lane.id,
+          lane.workspaceId,
+          lane.createdAt,
+          worker?.workspace_id,
+        ]),
+      });
+    }
+  }
+  for (const [id, turnId] of activeTurns) {
+    const indexed = session(id);
+    entries.push({
+      kind: "running",
+      id,
+      title: indexed?.title ?? id,
+      binding: JSON.stringify([indexed?.workspace_id, turnId]),
+    });
+  }
+  return entries;
+}
+
+const providerReportNames = { antigravity: "Antigravity", devin: "Devin" };
+
+function matchesGeneratedReport(text: string, agent: SwitchableProvider): boolean {
+  const pattern = new RegExp(
+    `^\\[AgentKib report\\] Worker ".*" \\(${providerReportNames[agent]}\\) ·`,
+    "m",
+  );
+  return pattern.test(text);
+}
+
+/** Matches structured attribution, with the old generated envelope as a conservative fallback. */
+function belongsToProvider(
+  report: ReportDelivery,
+  lanes: ReadonlySet<string>,
+  agent: SwitchableProvider,
+) {
+  return (
+    (report.quitLaneId !== undefined && lanes.has(report.quitLaneId)) ||
+    report.sourceLaneIds?.some((id) => lanes.has(id)) ||
+    report.parts?.some(({ meta }) => meta?.agent === agent) ||
+    (!report.sourceLaneIds?.length && matchesGeneratedReport(report.text, agent))
+  );
+}
+
+export function restoreParkedProviderReports(
+  lead: Lead,
+  enabled: (agent: SwitchableProvider) => boolean,
+): void {
+  if (!lead.providerParkedReports?.length) return;
+  const disabled = switchableProviders
+    .filter((agent) => !enabled(agent))
+    .map((agent) => ({
+      agent,
+      lanes: new Set(lead.lanes.filter((lane) => lane.agent === agent).map(({ id }) => id)),
+    }));
+  const parked: ReportDelivery[] = [];
+  const ready: ReportDelivery[] = [];
+  for (const report of lead.providerParkedReports) {
+    const target =
+      !awaitsProviderResume(report) ||
+      disabled.some(({ agent, lanes }) => belongsToProvider(report, lanes, agent))
+        ? parked
+        : ready;
+    target.push(report);
+  }
+  (lead.reportDeliveries ??= []).unshift(...ready);
+  if (parked.length) lead.providerParkedReports = parked;
+  else delete lead.providerParkedReports;
+}
+
+export function reportAllowedWithoutProviderControl(
+  lead: Lead,
+  {
+    text,
+    quitLaneId,
+    sourceLaneIds,
+  }: Pick<ReportDelivery, "text" | "quitLaneId" | "sourceLaneIds">,
+  agent: SwitchableProvider,
+): boolean {
+  return !(
+    lead.lanes.some(
+      (lane) =>
+        lane.agent === agent && (quitLaneId === lane.id || sourceLaneIds?.includes(lane.id)),
+    ) || matchesGeneratedReport(text, agent)
+  );
+}
+
+/** Seal pre-activation ACP work before any runtime that can consume it is published. */
+export function parkAntigravityActivationWork(dataDir: string, session: SessionSummary): void {
+  const database = openManagedLedger(dataDir, true)!;
+  try {
+    beginManagedLedgerWrite(database);
+    database.exec(activationWorkTable);
+    parkProviderWork(database, "antigravity", session, true);
+    database.exec("COMMIT");
+  } finally {
+    database.close();
+  }
+}
+
+export function initializeProviderWork(
+  dataDir: string,
+  store: { sessions: { get: SessionSummary }; close: () => void },
+  environment: NodeJS.ProcessEnv,
+) {
+  if (!antigravityAcpEnabled(environment)) return;
+  try {
+    parkAntigravityActivationWork(dataDir, (id) => store.sessions.get(id));
+  } catch (error) {
+    store.close();
+    throw error;
+  }
+}
+
+function settleActivationReport(db: DatabaseSync, lead: Lead, report: ReportDelivery) {
+  const row = scheduleReceipt(db, report.reportId);
+  if (!row && !report.attempted) return true;
+  const evidence = receiptObject(row?.evidence ?? null);
+  const result = receiptObject(row?.result ?? null);
+  if (
+    row?.phase === "resolved" &&
+    row.session_id === lead.sessionId &&
+    row.device_id === lead.deviceId &&
+    ["send", "queue-add", "queue-update"].includes(String(evidence?.operation))
+  ) {
+    if (
+      result?.accepted === true &&
+      (result.controlOutcome === undefined || result.controlOutcome === "accepted")
+    )
+      return false;
+    if (
+      !report.attempts &&
+      result?.accepted === false &&
+      result.controlOutcome === "not-dispatched"
+    )
+      return true;
+  }
+  report.failure = { phase: "confirmation", code: "legacy-outcome-unknown" };
+  return true;
+}
+
+function retireActivationQueue(
+  db: DatabaseSync,
+  queue: ClaudeHostState,
+  id: string,
+  unseen: ClaudeHostWork[],
+) {
+  queue.settledRequests ??= [];
+  for (const item of unseen) {
+    const row = scheduleReceipt(db, item.requestId);
+    // A cold reservation is only eligible again if no command could have reached
+    // ACP. Keep the old receipt and queue identity when using a new native attempt.
+    const evidence = receiptObject(row?.evidence ?? null);
+    const result =
+      row?.phase === "resolved" &&
+      row.session_id === id &&
+      row.device_id === item.deviceId &&
+      evidence?.operation === "send" &&
+      evidence.executionMode === "antigravity-acp-managed"
+        ? receiptObject(row.result)
+        : null;
+    const definitelyUnsent =
+      result?.accepted === false && result.controlOutcome === "not-dispatched";
+    if (definitelyUnsent || (!row && (item.status === "pending" || item.status === "claimed"))) {
+      item.status = "pending";
+      item.requiresUpgradeResume = true;
+      if (definitelyUnsent) item.requestId = randomUUID();
+      delete item.dispatchedAt;
+      continue;
+    }
+    const delivered =
+      result?.accepted === true &&
+      (result.controlOutcome === undefined || result.controlOutcome === "accepted");
+    retireScheduleWork(queue, item, delivered);
+  }
+}
+
+/** Called under the policy write lock. Changes only owned state, never the native session. */
+export function parkProviderWork(
+  db: DatabaseSync,
+  agent: SwitchableProvider,
+  session: SessionSummary,
+  activation = false,
+) {
+  const assigned = new Set<string>();
+  for (const lead of leads(db)) {
+    const unconfirmedPending = lead.reason === "report-undelivered" && !lead.reportRetryable;
+    const owner = session(lead.sessionId)?.agent === agent;
+    const lanes = new Set(
+      lead.lanes
+        .filter((lane) => lane.agent === agent)
+        .map((lane) => {
+          assigned.add(lane.sessionId);
+          return lane.id;
+        }),
+    );
+    if (owner) assigned.add(lead.sessionId);
+    const parkLead =
+      owner && (!activation || !knowsActivationWork(db, "lead", lead.sessionId, lead.createdAt));
+    if (parkLead && activation) recordActivationWork(db, "lead", lead.sessionId, lead.createdAt);
+    const deliveryBelongs = (report: ReportDelivery) =>
+      (belongsToProvider(report, lanes, agent) || (activation && owner)) &&
+      (!activation ||
+        !knowsActivationWork(db, "report", lead.sessionId, activationReportKey(report)));
+    let retiredQuitReport = false;
+    if (activation && lead.pendingQuitReports?.length) {
+      lead.pendingQuitReports = lead.pendingQuitReports.filter((report) => {
+        const delivery = { reportId: randomUUID(), quitLaneId: report.laneId, text: report.text };
+        if (!deliveryBelongs(delivery)) return true;
+        if (report.attempted) {
+          (lead.legacyUnconfirmedReports ??= []).push(report.text);
+          retiredQuitReport = true;
+        } else (lead.reportDeliveries ??= []).push(delivery);
+        return false;
+      });
+    }
+    const pending = takeHeldReports(lead);
+    if (activation && unconfirmedPending)
+      for (const report of pending)
+        if (deliveryBelongs(report))
+          report.failure = { phase: "confirmation", code: "legacy-outcome-unknown" };
+    const parked = [...(lead.reportDeliveries ?? []), ...pending].filter(deliveryBelongs);
+    let settledParked = false;
+    let needsReportResume = false;
+    let recordedRetained = false;
+    const retainedIds = new Set(
+      lead.records
+        ?.filter(({ kind, outcome }) => kind === "report-delivery" && outcome === "retained")
+        .map(({ requestId }) => requestId),
+    );
+    const settle = (report: ReportDelivery) => {
+      const keep = settleActivationReport(db, lead, report);
+      if (!keep) return false;
+      if (awaitsProviderResume(report)) needsReportResume = true;
+      else if (!retainedIds.has(report.reportId)) {
+        lead.records ??= [];
+        addLeadRecord(lead, "report-delivery", null, report.reportId, "retained", report.failure);
+        retainedIds.add(report.reportId);
+        recordedRetained = true;
+      }
+      return keep;
+    };
+    if (activation && lead.providerParkedReports?.length) {
+      lead.providerParkedReports = lead.providerParkedReports.filter((report) => {
+        if (!deliveryBelongs(report)) return true;
+        const before = report.failure?.code;
+        const keep = settle(report);
+        settledParked ||= !keep || before !== report.failure?.code;
+        return keep;
+      });
+    }
+    const keep = activation ? parked.filter(settle) : parked;
+    const pauseChanged =
+      (parkLead || needsReportResume) &&
+      lead.reason !== "authorization-changed" &&
+      (!lead.paused || lead.reason !== "user-paused" || lead.resumeOnMessage === true);
+    if (
+      !(activation && parkLead) &&
+      !parked.length &&
+      !retiredQuitReport &&
+      !settledParked &&
+      !pauseChanged &&
+      !recordedRetained
+    )
+      continue;
+    if (pauseChanged) {
+      lead.paused = true;
+      lead.reason = "user-paused";
+      delete lead.resumeOnMessage;
+    }
+    if (keep.length) (lead.providerParkedReports ??= []).push(...keep);
+    lead.reportDeliveries = (lead.reportDeliveries ?? []).filter(
+      (report) => !deliveryBelongs(report),
+    );
+    let retainedPending = false;
+    for (const report of pending) {
+      if (deliveryBelongs(report)) continue;
+      // Changing an old pause reason must not bypass the registry's unconfirmed-report migration.
+      if (unconfirmedPending && pauseChanged) {
+        (lead.legacyUnconfirmedReports ??= []).push(report.text);
+        retainedPending = true;
+        continue;
+      }
+      lead.pendingReports.push(report.text);
+      (lead.pendingReportParts ??= []).push(report.parts ?? null);
+    }
+    if (retainedPending) {
+      lead.records ??= [];
+      addLeadRecord(lead, "report-delivery", null, null, "retained", {
+        phase: "confirmation",
+        code: "legacy-outcome-unknown",
+      });
+    }
+    lead.revision++;
+    db.prepare("UPDATE orchestration_leads SET record=? WHERE session_id=?").run(
+      JSON.stringify(lead),
+      lead.sessionId,
+    );
+  }
+  const matches = (id: string) => assigned.has(id) || session(id)?.agent === agent;
+  if (hasTable(db, "claude_host_states")) {
+    const rows = db
+      .prepare(
+        "SELECT session_id,record FROM claude_host_states WHERE session_id>=? AND session_id<?",
+      )
+      .all(SERIAL_QUEUE_PREFIX, `${SERIAL_QUEUE_PREFIX}\uffff`) as StoredRow[];
+    const update = db.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?");
+    for (const { session_id, record } of rows) {
+      const id = session_id.slice(SERIAL_QUEUE_PREFIX.length, session_id.lastIndexOf(":"));
+      if (!matches(id)) continue;
+      const queue = JSON.parse(record) as ClaudeHostState;
+      const unseen = activation
+        ? queue.work.filter(
+            (item) =>
+              active(item) &&
+              !knowsActivationWork(db, "queue", session_id, activationQueueKey(item)),
+          )
+        : queue.work.filter(active);
+      if (!unseen.length) continue;
+      const needsPause = !queue.paused || queue.reason === "usage-limit";
+      if (!activation && !needsPause && !unseen.some(({ status }) => status === "claimed"))
+        continue;
+      if (needsPause) {
+        queue.paused = true;
+        queue.reason = "user-paused";
+      }
+      // A native dispatch already recorded in the ledger must still settle on its own receipt.
+      if (activation) {
+        const previousReason = queue.reason;
+        retireActivationQueue(db, queue, id, unseen);
+        for (const item of unseen)
+          recordActivationWork(db, "queue", session_id, activationQueueKey(item));
+        queue.reason = previousReason;
+      } else for (const item of queue.work) if (item.status === "claimed") item.status = "pending";
+      queue.revision++;
+      update.run(JSON.stringify(queue), session_id);
+    }
+  }
+  if (hasTable(db, "managed_usage_limits")) {
+    const rows = db
+      .prepare("SELECT session_id,record FROM managed_usage_limits")
+      .all() as StoredRow[];
+    const update = db.prepare("UPDATE managed_usage_limits SET record=? WHERE session_id=?");
+    for (const { session_id, record } of rows) {
+      if (!matches(session_id)) continue;
+      const hold = JSON.parse(record) as UsageLimit;
+      if (hold.continueAt === null) continue;
+      update.run(JSON.stringify({ ...hold, continueAt: null, manual: "cancelled" }), session_id);
+    }
+  }
+}

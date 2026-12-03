@@ -25,7 +25,7 @@ function ReaderContextUsage({ source, capacity }: ReaderContextUsageProps) {
   return <ContextUsageGauge source={source} limit={capacity} />;
 }
 
-export function SessionReader() {
+export function SessionReader({ onOpenSession }: { onOpenSession?: (id: string) => void } = {}) {
   const session = useSession();
   const panels = useSessionPanels();
   const queue = useBasicSendQueue(session);
@@ -64,6 +64,7 @@ export function SessionReader() {
       imageLoader={imageLoader}
       queue={queue}
       agentMark={(workerAgent) => <AgentMark agent={workerAgent} size={16} />}
+      onOpenSession={onOpenSession}
       Transcript={SessionTranscript}
       Operations={DesktopSessionOperations}
       Composer={SessionComposer}

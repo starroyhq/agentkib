@@ -1,0 +1,184 @@
+import type { DatabaseSync } from "node:sqlite";
+import { beginManagedLedgerWrite } from "../managed-ledger";
+import type { WorkerReview } from "./model";
+
+const MAX_ACTIVE_REVIEWS = 16;
+const MAX_ARCHIVED_REVIEWS = 50;
+const ARCHIVE_AGE_MS = 7 * 24 * 60 * 60_000;
+
+const UNREPORTED = `finished_at IS NOT NULL
+  AND json_type(record, '$.terminalReport') IS 'object'
+  AND json_type(record, '$.terminalReport.delivered') IS NOT 'true'`;
+
+const SCHEMA = `
+  CREATE TABLE IF NOT EXISTS orchestration_worker_reviews (
+    lead_id TEXT NOT NULL REFERENCES orchestration_leads(session_id) ON DELETE CASCADE,
+    exchange TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    record TEXT NOT NULL,
+    PRIMARY KEY (lead_id, exchange)
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS orchestration_worker_reviews_active
+    ON orchestration_worker_reviews (lead_id, updated_at, exchange) WHERE finished_at IS NULL;
+  CREATE INDEX IF NOT EXISTS orchestration_worker_reviews_archive
+    ON orchestration_worker_reviews (lead_id, finished_at DESC, exchange DESC)
+    WHERE finished_at IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS orchestration_worker_reviews_unreported
+    ON orchestration_worker_reviews (finished_at, lead_id, exchange) WHERE ${UNREPORTED};
+`;
+
+type Row = { record: string };
+
+function readReview(row: Row): WorkerReview {
+  return JSON.parse(row.record) as WorkerReview;
+}
+
+/** The caller owns the managed ledger connection and initializes the lead registry. */
+export class WorkerReviewLedger {
+  constructor(private readonly database: DatabaseSync) {
+    if (!WorkerReviewLedger.exists(database)) this.#write(() => database.exec(SCHEMA));
+  }
+
+  static exists(database: DatabaseSync): boolean {
+    return !!database
+      .prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='orchestration_worker_reviews'",
+      )
+      .get();
+  }
+
+  create(review: WorkerReview): boolean {
+    if (review.finishedAt !== undefined) return false;
+    return this.#write(() => {
+      const result = this.database
+        .prepare(`INSERT INTO orchestration_worker_reviews (lead_id, exchange, revision, updated_at, record)
+          SELECT ?, ?, ?, ?, ?
+          WHERE EXISTS (SELECT 1 FROM orchestration_leads WHERE session_id = ?)
+          AND (SELECT count(*) FROM orchestration_worker_reviews WHERE lead_id = ? AND finished_at IS NULL) < ?
+          ON CONFLICT (lead_id, exchange) DO NOTHING`)
+        .run(
+          review.leadId,
+          review.exchange,
+          review.revision,
+          review.updatedAt,
+          JSON.stringify(review),
+          review.leadId,
+          review.leadId,
+          MAX_ACTIVE_REVIEWS,
+        );
+      return Number(result.changes) === 1;
+    });
+  }
+
+  get(leadId: string, exchange: string): WorkerReview | undefined {
+    const row = this.database
+      .prepare("SELECT record FROM orchestration_worker_reviews WHERE lead_id = ? AND exchange = ?")
+      .get(leadId, exchange) as Row | undefined;
+    return row && readReview(row);
+  }
+
+  active(leadId?: string): WorkerReview[] {
+    const rows = this.database
+      .prepare(`SELECT record FROM orchestration_worker_reviews
+        WHERE finished_at IS NULL${leadId === undefined ? "" : " AND lead_id = ?"}
+        ORDER BY updated_at, lead_id, exchange`)
+      .all(...(leadId === undefined ? [] : [leadId])) as Row[];
+    return rows.map(readReview);
+  }
+
+  unreported(): WorkerReview[] {
+    const rows = this.database
+      .prepare(`SELECT record FROM orchestration_worker_reviews WHERE ${UNREPORTED}
+        ORDER BY finished_at, lead_id, exchange`)
+      .all() as Row[];
+    return rows.map(readReview);
+  }
+
+  /** Persist the conclusion, state and next delivery together, before sending anything. */
+  replace(previous: WorkerReview, next: WorkerReview): boolean {
+    if (
+      previous.leadId !== next.leadId ||
+      previous.exchange !== next.exchange ||
+      next.revision !== previous.revision + 1 ||
+      (previous.finishedAt !== undefined && previous.finishedAt !== next.finishedAt)
+    )
+      return false;
+    return this.#write(() => {
+      if (
+        previous.delivery.status === "pending" &&
+        next.delivery.status === "dispatching" &&
+        !this.#mayClaim(previous)
+      )
+        return false;
+      const result = this.database
+        .prepare(`UPDATE orchestration_worker_reviews
+          SET revision = ?, updated_at = ?, finished_at = ?, record = ?
+          WHERE lead_id = ? AND exchange = ? AND revision = ? AND finished_at IS ?`)
+        .run(
+          next.revision,
+          next.updatedAt,
+          next.finishedAt ?? null,
+          JSON.stringify(next),
+          previous.leadId,
+          previous.exchange,
+          previous.revision,
+          previous.finishedAt ?? null,
+        );
+      return Number(result.changes) === 1;
+    });
+  }
+
+  /** Serialize each recipient's review messages in the same write that claims a dispatch. */
+  #mayClaim(review: WorkerReview): boolean {
+    return (
+      this.database
+        .prepare(
+          `SELECT 1 FROM orchestration_worker_reviews
+        WHERE finished_at IS NULL AND (lead_id, exchange) <> (?, ?)
+          AND json_extract(record, '$.participants.' || json_extract(record, '$.waitingFor') || '.sessionId') = ?
+          AND (json_extract(record, '$.delivery.status') IN ('dispatching', 'unknown', 'queued', 'running')
+            OR (json_extract(record, '$.createdAt'), lead_id, exchange) < (?, ?, ?))
+        LIMIT 1`,
+        )
+        .get(
+          review.leadId,
+          review.exchange,
+          review.participants[review.waitingFor].sessionId,
+          review.createdAt,
+          review.leadId,
+          review.exchange,
+        ) === undefined
+    );
+  }
+
+  prune(now: number): void {
+    this.#write(() => {
+      this.database
+        .prepare(`DELETE FROM orchestration_worker_reviews
+          WHERE NOT (${UNREPORTED}) AND (finished_at < ? OR (lead_id, exchange) IN (
+            SELECT lead_id, exchange FROM (
+              SELECT lead_id, exchange,
+                row_number() OVER (PARTITION BY lead_id ORDER BY finished_at DESC, exchange DESC) AS position
+              FROM orchestration_worker_reviews WHERE finished_at IS NOT NULL AND NOT (${UNREPORTED})
+            ) WHERE position > ?
+          ))`)
+        .run(now - ARCHIVE_AGE_MS, MAX_ARCHIVED_REVIEWS);
+    });
+  }
+
+  #write<T>(write: () => T): T {
+    // A completion and the ordinary report's durable turn keys share one transaction.
+    if (this.database.isTransaction) return write();
+    beginManagedLedgerWrite(this.database);
+    try {
+      const result = write();
+      this.database.exec("COMMIT");
+      return result;
+    } catch (error) {
+      if (this.database.isTransaction) this.database.exec("ROLLBACK");
+      throw error;
+    }
+  }
+}

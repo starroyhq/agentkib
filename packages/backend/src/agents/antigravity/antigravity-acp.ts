@@ -1,4 +1,5 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import { spawnVerifiedAcp, type AcpLaunchTicket } from "../acp/native-launch";
 import type { Readable, Writable } from "node:stream";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -242,14 +243,13 @@ export class AntigravityAcp {
     writer.on("error", (error) => this.#poison(error));
   }
   static spawn(
-    executable: string,
+    ticket: AcpLaunchTicket,
     args: string[],
     cwd: string,
     env: NodeJS.ProcessEnv = process.env,
     options: { timeout?: number; deadline?: number; version?: string } = {},
   ): AntigravityAcp {
-    if (!path.isAbsolute(executable) || !path.isAbsolute(cwd))
-      throw new Error("ACP executable and cwd must be absolute");
+    if (!path.isAbsolute(cwd)) throw new Error("ACP cwd must be absolute");
     if (
       options.timeout !== undefined &&
       (!Number.isFinite(options.timeout) || options.timeout <= 0)
@@ -257,13 +257,7 @@ export class AntigravityAcp {
       throw new Error("ACP timeout must be positive");
     if (options.deadline !== undefined && !Number.isFinite(options.deadline))
       throw new Error("Invalid ACP deadline");
-    const child = spawn(executable, args, {
-      cwd,
-      env,
-      stdio: ["pipe", "pipe", "ignore"],
-      detached: process.platform !== "win32",
-      windowsHide: true,
-    });
+    const child = spawnVerifiedAcp(ticket, args, cwd, env);
     const client = new AntigravityAcp(child.stdout!, child.stdin!, options);
     client.#child = child;
     child.on("error", (error) => client.#poison(error));
@@ -387,29 +381,40 @@ export class AntigravityAcp {
       return request;
     });
   }
-  cancel(value: string): Promise<void> {
+  cancel(value: string, beforeDispatch?: () => void): Promise<void> {
     return this.#serialize(async () => {
       this.#ready();
-      if (!this.#active.has(value)) throw new Error("ACP session has no active turn");
+      if (!this.#active.has(value) || this.#cancelled.has(value))
+        throw new AcpUndispatchedError("session-not-running");
+      beforeDispatch?.();
       await this.#write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: value } });
       this.#cancelled.add(value);
       for (const [id, permission] of this.#permissions)
         if (permission.sessionId === value) await this.#respondPermission(id, null);
     });
   }
-  respondPermission(value: AcpId, option: string | null): Promise<void> {
-    return this.#serialize(() => this.#respondPermission(value, option));
+  respondPermission(
+    value: AcpId,
+    option: string | null,
+    beforeDispatch?: () => void,
+  ): Promise<void> {
+    return this.#serialize(() => this.#respondPermission(value, option, beforeDispatch));
   }
-  async #respondPermission(value: AcpId, option: string | null): Promise<void> {
+  async #respondPermission(
+    value: AcpId,
+    option: string | null,
+    beforeDispatch?: () => void,
+  ): Promise<void> {
     this.#ready();
     const permission = this.#permissions.get(value);
-    if (!permission) throw new Error("ACP permission request is no longer pending");
+    if (!permission) throw new AcpUndispatchedError("approval-not-waiting");
     if (
       option !== null &&
       (this.#cancelled.has(permission.sessionId) ||
         !permission.options.some((item) => item.optionId === option))
     )
-      throw new Error("ACP permission option is not available");
+      throw new AcpUndispatchedError("approval-not-waiting");
+    beforeDispatch?.();
     await this.#write({
       jsonrpc: "2.0",
       id: value,

@@ -1,4 +1,3 @@
-import type { CatalogWorkspace } from "./agents/codex/catalog-observation";
 import type { ConversationReadResult } from "@agentkib/runtime-protocol";
 import {
   closeSync,
@@ -54,6 +53,7 @@ import { readCheckout } from "./git-checkouts";
 import { isReparseOrSymlink } from "./native-files";
 import {
   withSessionDirectory,
+  type CatalogWorkspace,
   type DshSessionSource,
   type NativeListing,
   type SessionHistoryContext,
@@ -360,6 +360,10 @@ export class SessionReaders {
   codexThreadWritten(nativeRef: string): boolean {
     return this.#codex.writtenThreadIds([nativeRef]).has(nativeRef.toLowerCase());
   }
+  get antigravityWriter() {
+    return this.#antigravity.writer;
+  }
+
   antigravityControlExecutable(): string {
     return this.#antigravity.controlExecutable();
   }

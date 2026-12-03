@@ -3,6 +3,8 @@ import {
   isPeerResponseDeclaration,
   isPeerCatalogVersion,
   peerResponseCapabilities,
+  REMOTE_CONVERSATION_CLAUDE_UPDATES,
+  withoutClaudeUpdateSummaries,
   projectCatalogSourceIssues,
   sessionHistoryReadReason,
   REMOTE_ERROR_CODES,
@@ -1426,10 +1428,14 @@ export class RemoteAgent {
       throw new Error("limit");
     const params = { sessionId, cursor: request.cursor ?? null, limit: request.limit };
     const { eventKinds } = peerResponseCapabilities(request.accepts);
+    const updates =
+      isPeerResponseDeclaration(request.accepts) &&
+      request.accepts.eventKinds.includes(REMOTE_CONVERSATION_CLAUDE_UPDATES.peerEventCapability);
     return async () => {
       const page = await this.readers.events(params);
       // Keep the underlying page cursor and warnings even when no rows survive.
-      return { ...page, events: page.events.filter(({ kind }) => eventKinds.has(kind)) };
+      const supported = { ...page, events: page.events.filter(({ kind }) => eventKinds.has(kind)) };
+      return updates ? supported : withoutClaudeUpdateSummaries(supported);
     };
   }
   #touchDevice(id: string) {

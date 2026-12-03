@@ -1,7 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Lane } from "./orchestration-registry";
 import { workerReport, type LaneReport } from "./orchestration-report-content";
-import type { LaneEndedTurn } from "./orchestration-service";
 import { workerStatus } from "./orchestration-worker-state";
 import { workerReportPart } from "./worker-report-parts";
 
@@ -53,11 +52,10 @@ export function canRecoverWorkerTaskTerminal(live: Record<string, unknown> | nul
 export function interruptedTaskReports(
   lane: Lane,
   tasks: readonly StartedTask[],
-  turns: readonly LaneEndedTurn[],
+  seen: Set<string>,
   now: number,
 ): LaneReport[] {
   if (!tasks.length) return [];
-  const seen = new Set(turns.flatMap(({ turnId, taskTurnId }) => [turnId, taskTurnId]));
   const reports: LaneReport[] = [];
   for (const { requestId, turnId } of tasks) {
     if (seen.has(turnId)) continue;

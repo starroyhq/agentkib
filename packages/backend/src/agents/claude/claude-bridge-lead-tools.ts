@@ -1,16 +1,17 @@
 import { randomUUID } from "node:crypto";
+import { OPTIONAL_LEAD_TOOLS, type ClaudeBridgeCommandsRequest } from "@agentkib/runtime-protocol";
 import type { BridgeLead } from "./claude-bridge";
 
 export function offeredLeadTools(
   lead: BridgeLead | undefined,
   sessionId: string,
-  workerSettings: boolean | undefined,
+  tools: readonly string[] | undefined,
 ) {
   try {
     return (
       lead
         ?.tools(sessionId)
-        ?.filter(({ name }) => workerSettings || name !== "worker_settings")
+        ?.filter(({ name }) => ClaudeLeadToolsRegistration.allows(name, tools))
         .sort(
           (a, b) => Number(a.name === "worker_restart") - Number(b.name === "worker_restart"),
         ) ?? null
@@ -23,6 +24,17 @@ export function offeredLeadTools(
 
 /** A lease can acknowledge only the complete tool list this host offered to it. */
 export class ClaudeLeadToolsRegistration {
+  static optional(input: Partial<ClaudeBridgeCommandsRequest>): string[] {
+    return Object.entries(OPTIONAL_LEAD_TOOLS)
+      .filter(([, { field }]) => input[field] === true)
+      .map(([name]) => name);
+  }
+
+  static allows(name: string, tools?: readonly string[]): boolean {
+    // Compatibility: A terminal lease can only call the optional tools it declared.
+    return !Object.hasOwn(OPTIONAL_LEAD_TOOLS, name) || tools?.includes(name) === true;
+  }
+
   #offer?: { key: string; id: string };
   #acknowledged?: string;
 

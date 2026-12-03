@@ -67,6 +67,44 @@ export function applyCatalogReadState(
   setSessions(sessionsRef.current);
 }
 
+export function catalogVisibility(
+  records: ConversationSessionSummary[],
+  isSessionListed: (
+    record: ConversationSessionSummary,
+    visibility: { execution: boolean },
+  ) => boolean,
+  {
+    execution,
+    selectedId,
+    previous,
+  }: {
+    execution: boolean;
+    selectedId: string;
+    previous: readonly ConversationSessionSummary[] | undefined;
+  },
+) {
+  // Turning off the list filter keeps a known execution open. An authoritative
+  // change of origin is a different event and can exclude the record.
+  const keepSelected = previous?.some(
+    (record) => record.id === selectedId && record.origin === "execution",
+  );
+  const listed = (record: ConversationSessionSummary) =>
+    isSessionListed(record, { execution }) ||
+    (keepSelected && record.origin === "execution" && record.id === selectedId);
+  return {
+    excluded: new Set(records.filter((record) => !listed(record)).map(({ id }) => id)),
+    visible: records.filter(listed),
+  };
+}
+
+export function isHiddenSelection(
+  record: ConversationSessionSummary | undefined,
+  showExecution: boolean,
+  excluded: boolean,
+) {
+  return excluded || (record?.origin === "execution" && !showExecution);
+}
+
 export function changesCatalogMembership(patch: ConversationCatalogPatch) {
   return patch.updates.some(
     ({ row, removed, archived }) => row || removed || archived !== undefined,

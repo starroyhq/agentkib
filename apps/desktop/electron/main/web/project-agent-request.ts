@@ -451,5 +451,6 @@ export async function requestProjectAgent(
   )
     throw HttpError.fromContract(errors.accessChanged);
   if (deps.grant().id !== device.id) throw HttpError.fromContract(errors.accessEnded);
-  return projectAgentView(result);
+  const view = projectAgentView(result);
+  return method === "GET" ? { ...view, hostNow: Date.now() } : view;
 }

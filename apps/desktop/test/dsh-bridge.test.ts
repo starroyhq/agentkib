@@ -5294,15 +5294,19 @@ describe("DeepSeek Harness sessions as Project Agents", () => {
           call: (id, name, input) => lead.service.call(id, name, input),
         },
       });
-      await until(() => f.dsh.toolsOf("session-a").length === 6);
-      expect(f.dsh.toolsOf("session-a").map(({ name }: { name: string }) => name)).toEqual([
+      const expected = [
+        "worker_review",
         "worker_list",
         "worker_send",
         "worker_read",
         "worker_settings",
         "worker_stop",
         "worker_restart",
-      ]);
+      ];
+      await until(() => f.dsh.toolsOf("session-a").length === expected.length);
+      expect(f.dsh.toolsOf("session-a").map(({ name }: { name: string }) => name)).toEqual(
+        expected,
+      );
       const token = [...f.plugin.hosts.values()][0]!.token;
       const discovery = JSON.parse(
         readFileSync(path.join(f.agentkibHome, "dsh-bridge", "discovery-v1.json"), "utf8"),

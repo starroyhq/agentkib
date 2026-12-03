@@ -1,3 +1,4 @@
+import { pendingScope } from "./pending-controls";
 import {
   sessionMessageLimit,
   sessionProviderDeclaration,
@@ -31,8 +32,16 @@ import {
   registeredRunningSteer,
   registeredSessionQueue,
 } from "../../agents/session-queue";
-import { sessionStopCapabilityAllows } from "../../agents/session-turn-controls";
+import {
+  hostAdmitsManagedSend,
+  sessionControlAvailability,
+  sessionStopCapabilityAllows,
+} from "../../agents/session-turn-controls";
 import { sessionTurnNotice } from "../../agents/session-turn-notice";
+import {
+  isWorkspaceResumeSend,
+  type WorkspaceResumeIntent,
+} from "../../agents/codex/workspace-resume";
 import { commandPrompt } from "../../command-prompts";
 import {
   ComposerAttachmentStrip,
@@ -212,8 +221,24 @@ export function SessionComposer({
         ? capabilities.reason
         : undefined,
   );
-  const canSend = sessionCanSend && !providerDisabled;
+  const confirmWorkspaceResume = desktop?.confirmWorkspaceResume;
+  const workspaceResume =
+    !sessionCanSend &&
+    !!confirmWorkspaceResume &&
+    isWorkspaceResumeSend(live) &&
+    sessionControlAvailability({
+      ready: online && controlReady && !busy,
+      access,
+      live: { ...live, sendEnabled: true },
+      capabilities,
+      selected,
+      provider: sessionProviderDeclaration(current?.id === selected ? current.agent : undefined),
+      canWriteSend: !settingsOnlyBlocked && !session.blocksOutcome?.("send"),
+      canWriteStop: false,
+    }).canSend;
+  const canSend = (sessionCanSend || workspaceResume) && !providerDisabled;
   const canStop = sessionCanStop && !providerDisabled;
+  const directSendReady = controlReady || hostAdmitsManagedSend(access, live);
   // U118: Unknown outcomes never lock the composer input, send button, or attachments.
   const sendOutcomePending = false;
   const reason = (code?: string | null) =>
@@ -385,7 +410,7 @@ export function SessionComposer({
     provider: commandProvider,
     selected,
     capabilities,
-    canSend: canSend && controlReady && !settingsOnlyBlocked,
+    canSend: canSend && directSendReady && !settingsOnlyBlocked,
     canReadNativeCommands:
       canSend || (access?.status === "approved" && access.device?.send === true),
     localOwner: commandOwner,
@@ -401,7 +426,8 @@ export function SessionComposer({
       !settingsOnlyBlocked &&
       !session.blocksOutcome?.(action) &&
       ((action === "goal-set" && localGoal && composerCapabilities.goalDraftOffered) ||
-        (controlReady && (action !== "send" || canSend) && feature(action)?.available === true)),
+        ((action === "send" ? directSendReady && canSend : controlReady) &&
+          feature(action)?.available === true)),
     actionDisabledReason: (action) => reason(feature(action)?.reason),
   });
   // A refused command keeps its draft; the explanation goes once the draft changes.
@@ -532,7 +558,10 @@ export function SessionComposer({
   useEffect(() => {
     if (!online || !controlReady || busy || submitted || capabilities?.sessionId !== selected)
       return;
-    const draft = takeNewSessionDraft(selected);
+    const manualScope = access?.device?.id
+      ? pendingScope(client?.origin ?? "", access.device.id)
+      : undefined;
+    const draft = takeNewSessionDraft(selected, Date.now(), manualScope);
     if (!draft) return;
     setMessage(draft.text);
     setResources(draft.resources ?? []);
@@ -556,6 +585,8 @@ export function SessionComposer({
     }
   }, [
     loadStartupGoal,
+    access?.device?.id,
+    client,
     selected,
     online,
     controlReady,
@@ -582,6 +613,16 @@ export function SessionComposer({
   const readyResources = resources.filter((item) => item.available);
   const resourceIds = readyResources.map((item) => item.id);
   const resourceSelections = readyResources.map((item) => item[resourceSelection]);
+  const resumeDraftKey = workspaceResume
+    ? JSON.stringify([
+        message,
+        attachmentIds,
+        resourceIds,
+        historyReferences.map(({ reference }) => reference),
+      ])
+    : undefined;
+  const currentResumeDraft = useRef(resumeDraftKey);
+  currentResumeDraft.current = resumeDraftKey;
   const { registerSendDraft } = session;
   const detachDirect = !!registerSendDraft && live?.executionMode === "claude-managed";
   const snapshotSendDraft = () => {
@@ -730,8 +771,8 @@ export function SessionComposer({
       setMessage("");
       return;
     }
-    if (!controlReady || (action === "send" && (!mapped || mapped.action === "send") && !canSend))
-      return;
+    const direct = action === "send" && (!mapped || mapped.action === "send");
+    if (direct ? !directSendReady || !canSend : !controlReady) return;
     const refusal = decision?.refusal;
     if (refusal && !(mapped && feature(mapped.action)?.available)) {
       setCommandNotice({
@@ -752,6 +793,22 @@ export function SessionComposer({
     const detached = detachDirect && action === "send" && (!mapped || mapped.action === "send");
     submitPending.current = true;
     const editAtClick = draftEdits.current;
+    const resumeConsent =
+      workspaceResume && confirmWorkspaceResume
+        ? {
+            confirmWorkspaceResume: (intent: WorkspaceResumeIntent, stillCurrent: () => boolean) =>
+              confirmWorkspaceResume(
+                intent,
+                [{ id: selected }],
+                locale,
+                () =>
+                  stillCurrent() &&
+                  generation.current === requestGeneration &&
+                  draftEdits.current === editAtClick &&
+                  currentResumeDraft.current === resumeDraftKey,
+              ),
+          }
+        : undefined;
     try {
       const settings =
         action === "send" && (!mapped || mapped.action === "send")
@@ -796,6 +853,7 @@ export function SessionComposer({
         mapped?.action === "send"
           ? await control("send", undefined, undefined, undefined, undefined, {
               prompt: commandPrompt(locale, mapped.prompt),
+              ...resumeConsent,
               ...sendDraft,
             })
           : mapped
@@ -803,6 +861,7 @@ export function SessionComposer({
             : action === "send"
               ? await control("send", undefined, undefined, undefined, undefined, {
                   attachmentIds,
+                  ...resumeConsent,
                   ...sendDraft,
                   ...(startupGoal ? { requiresGoal: true } : {}),
                   ...(resourceIds.length ? { resourceIds, resourceSelections } : {}),
@@ -823,7 +882,7 @@ export function SessionComposer({
       if (result && requestGeneration === generation.current) {
         pendingAcceptedCleanup.current = false;
         if (action === "send" && !mapped) confirmFirstMessage(live?.revision);
-        if (!detached) {
+        if (!detached && !(typeof result === "object" && "sentAfterSteer" in result)) {
           if (settings) removeUploadsByIds(attachmentIds);
           else {
             clearUploads();
@@ -833,7 +892,13 @@ export function SessionComposer({
           }
         }
         setSubmitted(false);
-      } else if (!result && !settings && !detached && requestGeneration === generation.current) {
+      } else if (
+        !result &&
+        !settings &&
+        !detached &&
+        !resumeConsent &&
+        requestGeneration === generation.current
+      ) {
         pendingAcceptedCleanup.current = true;
       }
     } finally {
@@ -856,7 +921,7 @@ export function SessionComposer({
     };
   }, [connectionFailure, connectionToastId, display.reason, notifications, selected]);
   const canSubmit =
-    online && controlReady && canSend && !settingsOnlyBlocked && !readOnlyTerminalWait;
+    online && directSendReady && canSend && !settingsOnlyBlocked && !readOnlyTerminalWait;
   useEffect(() => {
     const first = firstMessage.current;
     if (!first) return;
@@ -880,7 +945,8 @@ export function SessionComposer({
     !settingsOnlyBlocked
   );
   // A provider without steering has just one follow-up action. A temporarily
-  // unavailable action keeps its meaning rather than silently sending another way.
+  // unavailable action keeps its meaning. A steer can hand off to send if its turn ends
+  // during preflight and the host supports semantic send admission.
   const followUp = running || compacting;
   const runningAction = runningSendAction(steerOffered ? followUpPreference : "queue");
   // The shortcut also replaces the old menu for explicitly adding to an idle serial queue.
@@ -958,6 +1024,7 @@ export function SessionComposer({
   if (
     resume?.loadResumeCommand &&
     display.continuation === "view-only" &&
+    !workspaceResume &&
     !composerCapabilities.settingsReadable &&
     !composerCapabilities.resourcesReadable &&
     !localGoal &&

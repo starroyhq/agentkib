@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { activationReportKeys, recordActivationReports } from "./sessions/provider-activation-work";
 import {
   REMOTE_ERROR_CODES,
   PROJECT_AGENT_MAX_WORKERS,
@@ -8,6 +9,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import {
   beginManagedLedgerWrite,
+  notifyManagedCommandResolution,
   openManagedLedger,
   withManagedLedgerReader,
 } from "./managed-ledger";
@@ -20,15 +22,24 @@ import {
 import {
   bindWorkerTaskStart,
   discardUnstartedWorkerTask,
+  expandWorkerHistoryTurns,
   hasWorkerTasksTable,
   pendingWorkerTaskRequestIds,
   readWorkerTurnSources,
   rememberWorkerTask,
   removeWorkerTurnSources,
+  workerTurnsByNativeReceipt,
   WORKER_TURN_SOURCES_TABLES,
   type WorkerTaskSource,
 } from "./orchestration-turn-sources";
 import { readUnreportedStartedTasks } from "./orchestration-worker-task-recovery";
+import { withdrawWorkerQueue } from "./sessions/worker-queue-withdrawal";
+import {
+  preferNativeReceiptPairs,
+  sameNativeReportTurn,
+} from "./orchestration/native-report-pairing";
+import type { LaneEndedTurn } from "./orchestration-service";
+import type { WorkerNotice } from "./orchestration/worker-notice";
 import {
   compactHeldReports,
   reportRetryDelay,
@@ -171,6 +182,7 @@ export type Lead = {
   /** A person's next message resumes the pause created by Stop. */
   resumeOnMessage?: true;
   scope: LeadScope;
+  notice?: WorkerNotice;
   autoTurns: number;
   lanes: Lane[];
   records: LeadRecord[];
@@ -183,6 +195,8 @@ export type Lead = {
   /** A recovery batch may have reached the provider if the host stopped before its reply. */
   deliveringReports?: string[];
   reportDeliveries?: ReportDelivery[];
+  /** Existing reports parked by a Provider switch, released by explicit delegation resume. */
+  providerParkedReports?: ReportDelivery[];
   /** Unconfirmed pre-ID deliveries, retained without replaying unkeyed native sends. */
   legacyUnconfirmedReports?: string[];
   /** Quit status survives a restart and has its own delivery rules. */
@@ -191,7 +205,14 @@ export type Lead = {
 
 type NewLead = Omit<
   Lead,
-  "version" | "bootId" | "revision" | "records" | "lanes" | "autoTurns" | "pendingReports"
+  | "version"
+  | "bootId"
+  | "revision"
+  | "records"
+  | "lanes"
+  | "notice"
+  | "autoTurns"
+  | "pendingReports"
 >;
 
 const TABLE =
@@ -231,6 +252,7 @@ export class LeadRegistry {
   constructor(
     readonly dataDir: string,
     readonly bootId: string,
+    private readonly recordsActivationWork = false,
   ) {}
 
   #open() {
@@ -257,14 +279,17 @@ export class LeadRegistry {
         .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
         .get(sessionId) as { record: string } | undefined;
       const stored = row ? this.#readRecord(row.record) : null;
-      const laneIds = stored?.lead.lanes.map(({ id }) => id) ?? [];
+      const previousReports =
+        this.recordsActivationWork && stored ? activationReportKeys(stored.lead) : undefined;
+      const previousLanes = stored?.lead.lanes.slice() ?? [];
+      const settled: string[] = [];
       if (stored) importReportKeys(database, stored.lead);
       const { lead, value } = fn(stored?.lead ?? null, database, stored?.unsupportedLanes ?? []);
       if (lead === null) {
         if (row)
           database.prepare("DELETE FROM orchestration_leads WHERE session_id=?").run(sessionId);
       } else {
-        lead.records = lead.records.slice(-MAX_RECORDS);
+        if (this.recordsActivationWork) recordActivationReports(database, lead, previousReports);
         lead.pendingReports ??= [];
         if (lead.reason !== "usage-limit" && !lead.reportRetryable && !lead.deliveringReports)
           compactHeldReports(lead, MAX_PENDING_REPORTS);
@@ -273,9 +298,18 @@ export class LeadRegistry {
         const now = Date.now();
         for (const lane of lead.lanes)
           lane.reportedTurns = retainReportedTurns(lane.reportedTurns, now);
-        const removedLanes = laneIds.filter((id) => !lead.lanes.some((lane) => lane.id === id));
+        const removedLanes = previousLanes.filter(
+          ({ id }) => !lead.lanes.some((lane) => lane.id === id),
+        );
         if (removedLanes.length) {
-          const removed = JSON.stringify(removedLanes);
+          for (const lane of removedLanes) {
+            for (const task of withdrawWorkerQueue(database, sessionId, lane)) {
+              addLeadRecord(lead, "send", lane.id, task.origin, "not-dispatched");
+              settled.push(task.origin);
+              if (task.attempt) settled.push(task.attempt);
+            }
+          }
+          const removed = JSON.stringify(removedLanes.map(({ id }) => id));
           database
             .prepare(
               "DELETE FROM orchestration_report_keys WHERE lead_id=? AND lane_id IN (SELECT value FROM json_each(?))",
@@ -283,6 +317,7 @@ export class LeadRegistry {
             .run(sessionId, removed);
           removeWorkerTurnSources(database, sessionId, removed);
         }
+        lead.records = lead.records.slice(-MAX_RECORDS);
         database
           .prepare(
             "INSERT INTO orchestration_leads(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
@@ -296,6 +331,7 @@ export class LeadRegistry {
           );
       }
       database.exec("COMMIT");
+      for (const id of settled) notifyManagedCommandResolution(this.dataDir, id);
       return value;
     } catch (error) {
       try {
@@ -493,14 +529,72 @@ export class LeadRegistry {
     );
   }
 
+  workerHistoryTurnIds(leadId: string, lane: Lane, turns: readonly LaneEndedTurn[]): Set<string> {
+    const turnIds = new Set(
+      turns.flatMap(({ turnId, reportTurnIds }) => [turnId, ...(reportTurnIds ?? [])]),
+    );
+    const promptIds = turns.flatMap(({ taskTurnId }) => (taskTurnId ? [taskTurnId] : []));
+    for (const promptId of promptIds) turnIds.add(promptId);
+    if (turnIds.size > 0)
+      withManagedLedgerReader(this.dataDir, (database) => {
+        if (hasWorkerTasksTable(database))
+          expandWorkerHistoryTurns(database, leadId, lane, turnIds, promptIds);
+      });
+    return turnIds;
+  }
+
+  /** A verified dispatch takes precedence over a provisional time match. */
+  workerReportHistory(leadId: string, lane: Lane, turns: LaneEndedTurn[]): LaneEndedTurn[] {
+    const promptIds = turns.flatMap(({ pairedNativeTurn, taskTurnId }) => {
+      const prompt = pairedNativeTurn?.taskTurnId ?? taskTurnId;
+      return prompt ? [prompt] : [];
+    });
+    const receipts = promptIds.length
+      ? withManagedLedgerReader(this.dataDir, (database) =>
+          hasWorkerTasksTable(database)
+            ? workerTurnsByNativeReceipt(database, leadId, lane, promptIds)
+            : undefined,
+        )
+      : undefined;
+    const confirmed = receipts?.size ? preferNativeReceiptPairs(turns, receipts) : turns;
+    return confirmed.map(({ pairedNativeTurn, ...turn }) => {
+      // A time match can keep two candidates together in this scan, but cannot
+      // reserve the other candidate's report keys, task origin or native reply.
+      const proven =
+        pairedNativeTurn &&
+        (sameNativeReportTurn(pairedNativeTurn, turn) ||
+          (!!pairedNativeTurn.taskTurnId &&
+            receipts?.get(pairedNativeTurn.taskTurnId) === turn.turnId))
+          ? pairedNativeTurn
+          : undefined;
+      const prompt = proven?.taskTurnId ?? turn.taskTurnId;
+      const receipt = prompt ? receipts?.get(prompt) : undefined;
+      if (!proven) {
+        const aliases = [receipt, prompt].filter((id): id is string => !!id);
+        return {
+          ...turn,
+          provisionalNativeTurn: pairedNativeTurn,
+          ...(aliases.length && { reportTurnIds: aliases }),
+        };
+      }
+      return {
+        ...turn,
+        pairedNativeTurn: proven,
+        historyTurnId: turn.historyTurnId ?? proven.historyTurnId,
+        taskTurnId: prompt,
+        reportTurnIds: [proven.turnId, ...(prompt ? [prompt] : [])],
+      };
+    });
+  }
+
   /** Reserve the event keys in the same write as holding or enqueuing their reports. */
   updateReports<T>(
     sessionId: string,
-    fn: (lead: Lead, keys: ReturnType<typeof reportKeyWriter>) => T,
+    fn: (lead: Lead, keys: ReturnType<typeof reportKeyWriter>, database: DatabaseSync) => T,
   ): T {
     return this.#transaction(sessionId, (lead, database) => {
       if (!lead) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
-      const value = fn(lead, reportKeyWriter(database, sessionId));
+      const value = fn(lead, reportKeyWriter(database, sessionId), database);
       lead.revision++;
       return { lead, value };
     });

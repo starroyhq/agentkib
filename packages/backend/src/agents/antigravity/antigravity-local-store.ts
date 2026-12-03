@@ -324,6 +324,19 @@ export class AntigravityLocalStore {
   #home() {
     return this.env.HOME ?? this.env.USERPROFILE ?? homedir();
   }
+  /** Identity only, limited to the two files for this native record. No database or body read. */
+  trajectoryVersion(id: string): string | null {
+    if (!UUID.test(id)) throw new Error("session-unavailable");
+    const versions = (["app", "ide"] as const).map((surface) => {
+      const root = safeRoot(this.#home(), surface);
+      const file = root && safeFile(root, `conversations/${id.toLowerCase()}.pb`, Infinity);
+      if (!file) return null;
+      const stat = lstatSync(file, { bigint: true });
+      if (!stat.isFile()) throw new Error("session-unavailable");
+      return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    });
+    return versions.some((version) => version !== null) ? JSON.stringify(versions) : null;
+  }
   list(
     workspace?: string,
     onlyId?: string,

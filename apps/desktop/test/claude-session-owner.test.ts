@@ -1,12 +1,33 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Commands, type CommandOutput } from "../../../packages/backend/src/commands";
 import {
+  ClaudeOwnershipCache,
   ClaudeSessionOwnerProbe,
   type ClaudeOwnerObservationShare,
 } from "../../../packages/backend/src/agents/claude/claude-session-owner";
+import * as activity from "../../../packages/backend/src/local-runtime-activity";
+
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  return {
+    ...fs,
+    openSync: vi.fn(fs.openSync),
+    realpathSync: Object.assign(vi.fn(fs.realpathSync), { native: fs.realpathSync.native }),
+  };
+});
 
 const nativeId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const childId = "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -14,9 +35,14 @@ const procStart = "Mon Oct 19 04:52:14 2026";
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
+  vi.useRealTimers();
+  vi.mocked(openSync).mockClear();
+  vi.mocked(realpathSync).mockClear();
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
   vi.restoreAllMocks();
 });
+
+const ioError = (code: string) => Object.assign(new Error("private diagnostic text"), { code });
 
 function output(value: unknown): CommandOutput {
   return {
@@ -104,6 +130,196 @@ function fixture() {
 }
 
 describe.skipIf(process.platform === "win32")("Claude session ownership probe", () => {
+  describe.each([
+    [
+      "process-table-unavailable",
+      (f: ReturnType<typeof fixture>, temporary: boolean) => {
+        const error = ioError(temporary ? "EAGAIN" : "EACCES");
+        if (temporary) f.failPsOnce(error);
+        else f.failPs(error);
+      },
+    ],
+    [
+      "registry-unreadable",
+      (f: ReturnType<typeof fixture>, temporary: boolean) => {
+        f.process(101, "unrelated process");
+        f.record(101, { sessionId: childId });
+        if (temporary)
+          vi.mocked(openSync).mockImplementationOnce(() => {
+            throw ioError("EBUSY");
+          });
+        else writeFileSync(path.join(f.registry, "101.json"), "{");
+      },
+    ],
+    [
+      "identity-unverified",
+      (f: ReturnType<typeof fixture>, temporary: boolean) => {
+        const executable = path.join(f.registry, "unknown-executable");
+        f.process(101, `${executable} --resume ${nativeId}`);
+        if (temporary)
+          vi.mocked(realpathSync).mockImplementationOnce(() => {
+            f.processes.delete(101);
+            throw ioError("EINTR");
+          });
+      },
+    ],
+  ] as const)("%s", (reason, interrupt) => {
+    it.each([true, false])(
+      "supplements only temporary failures (%s) before publishing",
+      async (temporary) => {
+        const f = fixture();
+        const changed = vi.fn();
+        const publication = new ClaudeOwnershipCache(changed);
+        const trace = vi.spyOn(activity, "recordLocalRuntimeTrace");
+        const record = {
+          workspaceId: "workspace",
+          registeredWorkspace: "/work",
+          workspace: "/work",
+          home: "/home",
+          nativeId,
+          createdAt: "created",
+          released: false,
+        };
+        const live = { status: "idle", cliVersion: "test" };
+        const scope = publication.queueScope(nativeId, record, live);
+        const check = f.probe.check.bind(f.probe);
+        vi.spyOn(f.probe, "check").mockImplementation((id, pid, share) => {
+          if (share?.supplement) {
+            expect(changed).not.toHaveBeenCalled();
+            expect(publication.get(nativeId)).toBeUndefined();
+            expect(publication.queueScope(nativeId, record, live)).toBe(scope);
+          }
+          return check(id, pid, share);
+        });
+        interrupt(f, temporary);
+        await expect(
+          publication.reason(f.probe, nativeId, nativeId, null, 3000, { supplement: true }),
+        ).resolves.toBe(temporary ? null : "claude-owner-check-unavailable");
+        expect(f.probe.check).toHaveBeenCalledTimes(temporary ? 2 : 1);
+        expect(trace).toHaveBeenCalledExactlyOnceWith({
+          kind: "claude-owner-probe",
+          reason,
+          temporary,
+          supplement: false,
+          durationMs: expect.any(Number),
+        });
+        expect(changed).toHaveBeenCalledTimes(1);
+        if (temporary) expect(publication.queueScope(nativeId, record, live)).toBe(scope);
+        else expect(publication.queueScope(nativeId, record, live)).not.toBe(scope);
+      },
+    );
+  });
+
+  it("fails closed within the supplement budget when the read finishes too late", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const f = fixture();
+    const trace = vi.spyOn(activity, "recordLocalRuntimeTrace");
+    f.failPsOnce(ioError("EAGAIN"));
+    let signal: AbortSignal | undefined;
+    let finish: (() => void) | undefined;
+    const run = f.run.getMockImplementation()!;
+    f.run.mockImplementation((command, args, options) => {
+      if (options?.signal) {
+        signal = options.signal;
+        return new Promise((resolve) => {
+          finish = () => resolve(output([]));
+        });
+      }
+      return run(command, args, options);
+    });
+    const cache = new ClaudeOwnershipCache(() => {});
+    const result = cache.reason(f.probe, nativeId, nativeId, null, 3000, { supplement: true });
+    await vi.advanceTimersByTimeAsync(349);
+    expect(signal?.aborted).toBe(false);
+    expect(cache.get(nativeId)).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(result).resolves.toBe("claude-owner-check-unavailable");
+    expect(signal?.aborted).toBe(true);
+    finish?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cache.get(nativeId)?.reason).toBe("claude-owner-check-unavailable");
+    expect(trace).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        kind: "claude-owner-probe",
+        reason: "supplement-timeout",
+        supplement: true,
+      }),
+    );
+    expect(f.run.mock.calls.map(([command]) => command)).toEqual([
+      f.executable,
+      "/bin/ps",
+      f.executable,
+    ]);
+  });
+
+  it("uses fresh registration after the opened inode changes", async () => {
+    const f = fixture();
+    f.process(101, "foreground launcher without a session flag");
+    f.record(101, { sessionId: childId });
+    f.record(102, { pid: 101 });
+    const native = await vi.importActual<typeof import("node:fs")>("node:fs");
+    vi.mocked(openSync).mockImplementationOnce((file, flags, mode) => {
+      renameSync(path.join(f.registry, "102.json"), path.join(f.registry, "101.json"));
+      return native.openSync(file, flags, mode);
+    });
+    const trace = vi.spyOn(activity, "recordLocalRuntimeTrace");
+    const cache = new ClaudeOwnershipCache(() => {});
+    await expect(
+      cache.reason(f.probe, nativeId, nativeId, null, 3000, { supplement: true }),
+    ).resolves.toBe("claude-owner-busy");
+    expect(trace).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        kind: "claude-owner-probe",
+        reason: "registry-replaced",
+        temporary: true,
+      }),
+    );
+  });
+
+  it("re-reads the process table only once when a pre-claim command times out", async () => {
+    const f = fixture();
+    const timeout = new Error("/bin/ps command timed out");
+    f.failPs(timeout);
+    const trace = vi.spyOn(activity, "recordLocalRuntimeTrace");
+    const cache = new ClaudeOwnershipCache(() => {});
+    await expect(
+      cache.reason(f.probe, nativeId, nativeId, null, 3000, { supplement: true }),
+    ).resolves.toBe("claude-owner-check-unavailable");
+    expect(f.run.mock.calls.map(([command]) => command)).toEqual([
+      f.executable,
+      "/bin/ps",
+      f.executable,
+      "/bin/ps",
+    ]);
+    expect(trace.mock.calls.map(([event]) => event)).toMatchObject([
+      { reason: "process-table-timeout", temporary: true, supplement: false },
+      { reason: "process-table-timeout", temporary: false, supplement: true },
+    ]);
+  });
+
+  it("does not supplement when a transient identity failure accompanies malformed registration", async () => {
+    const f = fixture();
+    f.process(101);
+    writeFileSync(path.join(f.registry, "101.json"), "{");
+    f.process(102, `${f.registry}/unknown-executable --resume ${nativeId}`);
+    vi.mocked(realpathSync).mockImplementationOnce(() => {
+      throw ioError("EINTR");
+    });
+    const trace = vi.spyOn(activity, "recordLocalRuntimeTrace");
+    const cache = new ClaudeOwnershipCache(() => {});
+    await expect(
+      cache.reason(f.probe, nativeId, nativeId, null, 3000, { supplement: true }),
+    ).resolves.toBe("claude-owner-check-unavailable");
+    expect(f.run.mock.calls.map(([command]) => command)).toEqual([f.executable, "/bin/ps"]);
+    expect(trace).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "claude-owner-probe",
+        reason: "registry-unreadable",
+        temporary: false,
+      }),
+    );
+  });
+
   it("finds the single foreground process while the managed writer is still alive", async () => {
     const f = fixture();
     const cwd = "/verified/workspace";

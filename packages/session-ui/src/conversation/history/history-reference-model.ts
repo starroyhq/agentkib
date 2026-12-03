@@ -1,4 +1,5 @@
 import type { RefObject } from "react";
+import type { SessionMutation } from "../../session-control";
 import type { Access } from "@agentkib/web-client";
 import {
   formatHistoryReferences,
@@ -41,7 +42,7 @@ export function historyReferenceDraft({
   historyReferencesValue,
   setHistoryReferences,
 }: {
-  mutating: RefObject<boolean>;
+  mutating: RefObject<SessionMutation>;
   selection: RefObject<string>;
   accessRef: RefObject<Access | undefined>;
   historyReferencesValue: RefObject<ResolvedHistoryReference[]>;

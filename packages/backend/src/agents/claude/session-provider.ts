@@ -3,6 +3,7 @@ import {
   REMOTE_ERROR_CODES,
   projectAgentRoleReason,
   type ProjectAgentRoleReason,
+  type ClaudeSendPhase,
 } from "@agentkib/runtime-protocol";
 import {
   sessionResultProjectors,
@@ -20,6 +21,7 @@ import { validateClaudeControl } from "../../sessions/validate/claude-code";
 import type { UsageLimitView } from "../../usage-limit";
 import type { ClaudeBridge, ClaudeTerminalHandoverSource } from "./claude-bridge";
 import { claudeExecutionSource, projectClaudeWorkerTerminalLive } from "./claude-execution";
+import { claudeWorkerControlInput } from "./claude-host-control-input";
 import { object } from "./claude-managed-io";
 import {
   ClaudeHostControlPreflightError,
@@ -270,10 +272,28 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
         const live = await this.managed.live(sessionId, false);
         return { ...live, ...this.managed.workerObservation(sessionId, live.turnId) };
       }
-      if (!this.managed.automaticReconciliationNeeded(sessionId))
-        return { status: "idle", ...state, usageLimit: usageLimit() };
+      if (!this.managed.automaticReconciliationNeeded(sessionId)) {
+        const check = this.managed.recheckWorkerInstallation();
+        if (!check) return { status: "idle", ...state, usageLimit: usageLimit() };
+        await check;
+        if (this.executionSource(sessionId) === "agentkib") {
+          const latest = this.managed.catalogContinuation(sessionId);
+          if (latest?.status !== "running")
+            return {
+              status: "idle",
+              ...latest,
+              usageLimit: usageLimit(),
+              ...(latest?.reason === "claude-cli-unavailable" && {
+                cliUnavailableSample: this.managed.workerCliUnavailableSample() ?? null,
+              }),
+            };
+        }
+      }
     }
-    return (await this.native({ operation: "live", sessionId })) as Record<string, unknown>;
+    const live = (await this.native({ operation: "live", sessionId })) as Record<string, unknown>;
+    return live.reason === "claude-cli-unavailable"
+      ? { ...live, cliUnavailableSample: this.managed.workerCliUnavailableSample() ?? null }
+      : live;
   }
 
   #legacyRoute(operation: string, run: NativeRequest): NativeRequest {
@@ -313,6 +333,10 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
           );
         break;
     }
+    return this.#personControl(operation, request);
+  }
+
+  #personControl(operation: string, request: NativeRequest): NativeRequest {
     if (!personOperations.has(operation)) return request;
     return async (value) => {
       const result = await withPersonStop(
@@ -335,11 +359,18 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
     };
   }
 
-  async #run(value: Record<string, unknown>, managed: NativeRequest, terminal?: NativeRequest) {
+  async #run(
+    value: Record<string, unknown>,
+    managed: NativeRequest,
+    terminal?: NativeRequest,
+    managedSendOnly = false,
+  ) {
     try {
       const { sessionId } = value;
       let source =
-        terminal && typeof sessionId === "string" ? this.executionSource(sessionId) : null;
+        (terminal || managedSendOnly) && typeof sessionId === "string"
+          ? this.executionSource(sessionId)
+          : null;
       if (source === null && typeof sessionId === "string") {
         switch (value.operation) {
           case "settings-state":
@@ -381,9 +412,11 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
         source === "terminal" &&
         typeof sessionId === "string" &&
         value.operation === "send" &&
-        typeof value.sendAdmission === "string"
+        (managedSendOnly || typeof value.sendAdmission === "string")
       ) {
-        const reason = "stale-Claude-revision";
+        const reason = managedSendOnly
+          ? REMOTE_ERROR_CODES.bindingChanged
+          : "stale-Claude-revision";
         const refusal = recordClaudeControlPreflightRefusal(
           this.managed.dataDir,
           this.managed.bootId,
@@ -467,6 +500,14 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
     return this.#route(value)?.legacy?.(value);
   }
 
+  hostSend(value: Record<string, unknown>, phase: ClaudeSendPhase) {
+    const managed: NativeRequest = (input) => this.managed.request(input, phase);
+    if (phase === "wait") return managed(value);
+    return this.#personControl("send", (input) => this.#run(input, managed, undefined, true))(
+      value,
+    );
+  }
+
   /** Worker and compatibility callers use the native result, independent of the person's bookkeeping. */
   native(value: Record<string, unknown>): Promise<unknown> {
     const route = this.#route(value);
@@ -481,15 +522,20 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
 
   request<Request extends SessionProviderRequest>(
     request: Request,
+    source?: "worker",
   ): Promise<SessionProviderResponse<Request["operation"]>>;
-  async request(request: SessionProviderRequest): Promise<SessionProviderResponse> {
+  async request(
+    request: SessionProviderRequest,
+    source?: "worker",
+  ): Promise<SessionProviderResponse> {
     const { operation } = request;
     let raw: unknown;
     if (request.operation === "create") {
       const { prompt: _prompt, ...fields } = request;
       raw = await this.create(fields);
     } else {
-      const fields = legacySessionFields(request);
+      const input = legacySessionFields(request);
+      const fields = source === "worker" ? claudeWorkerControlInput(input) : input;
       raw = await (this.legacy(fields) ?? this.native(fields));
     }
     return {

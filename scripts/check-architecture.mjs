@@ -66,6 +66,31 @@ function walk(node, visit) {
   }
 }
 
+const acpAdapterDirectory = /^packages\/backend\/src\/agents\/(?:acp|antigravity|devin)\//;
+const acpProcessOwners = new Set([
+  "packages/backend/src/agents/acp/native-launch.ts",
+  // Existing Devin account/status commands. These do not construct the ACP transport.
+  "packages/backend/src/agents/devin/devin-managed-runner.ts",
+  "packages/backend/src/agents/devin/devin-usage.ts",
+]);
+const directProcessModule = new Set(["node:child_process", "child_process", "cross-spawn"]);
+
+function processImport(node) {
+  if (node.type === "ImportDeclaration" && node.importKind !== "type")
+    return (
+      !(
+        node.specifiers.length > 0 && node.specifiers.every((part) => part.importKind === "type")
+      ) && directProcessModule.has(node.source.value)
+    );
+  if (node.type === "ImportExpression") return directProcessModule.has(node.source.value);
+  return (
+    node.type === "CallExpression" &&
+    node.callee.type === "Identifier" &&
+    node.callee.name === "require" &&
+    directProcessModule.has(node.arguments[0]?.value)
+  );
+}
+
 function physicalLines(source) {
   if (source === "") return 0;
   const lines = source.split(/\r\n|\n|\r/);
@@ -91,8 +116,9 @@ function increment(markers, kind, text, position) {
 export function scanSource(file, source) {
   const size = productFile(file) ? physicalLines(source) : 0;
   const agentJudgments = [];
+  const processImports = [];
   const markers = new Map();
-  if (!jsFamilyFile.test(file)) return { size, agentJudgments, markers };
+  if (!jsFamilyFile.test(file)) return { size, agentJudgments, markers, processImports };
 
   const { program, comments, errors } = parseSync(file, source, { sourceType: "unambiguous" });
   if (errors.length) {
@@ -105,7 +131,10 @@ export function scanSource(file, source) {
     !file.split("/").includes("agents");
   const countMarkers = workspaceSource.test(file);
   const identifierPositions = new Set();
+  const checkLaunch =
+    acpAdapterDirectory.test(file) && productFile(file) && !acpProcessOwners.has(file);
   walk(program, (node) => {
+    if (checkLaunch && processImport(node)) processImports.push(node.start);
     if (
       countAgentJudgments &&
       ((node.type === "BinaryExpression" &&
@@ -140,7 +169,7 @@ export function scanSource(file, source) {
       position += line.length + 1;
     }
   }
-  return { size, agentJudgments, markers };
+  return { size, agentJudgments, markers, processImports };
 }
 
 export function registryEntries(markdown) {
@@ -175,7 +204,7 @@ export function captureBaseline(files) {
   const agent = new Map(),
     large = new Map(),
     compatibility = new Map();
-  for (const [file, { size, agentJudgments, markers }] of files) {
+  for (const [file, { size, agentJudgments, markers, processImports }] of files) {
     if (agentJudgments.length) agent.set(file, agentJudgments.length);
     if (size > maxProductLines) large.set(file, size);
     if (markers.size)
@@ -269,7 +298,11 @@ export function duplicateUiPrimitiveViolations(filePaths) {
 
 export function violations(files, baseline, registry) {
   const errors = duplicateUiPrimitiveViolations(files.keys());
-  for (const [file, { source, size, agentJudgments, markers }] of files) {
+  for (const [file, { source, size, agentJudgments, markers, processImports = [] }] of files) {
+    for (const position of processImports)
+      errors.push(
+        `${file}:${resolvedLine(source, position)}: ACP adapters must launch through native-launch tickets.`,
+      );
     const agentLimit = baseline.agent[file] ?? 0;
     if (agentJudgments.length > agentLimit)
       errors.push(

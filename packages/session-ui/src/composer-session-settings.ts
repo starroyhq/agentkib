@@ -242,6 +242,18 @@ export function projectComposerSettingsControls({
               };
             });
           }
+          if (permission?.useNativeCatalog)
+            return (reportedModes ?? []).map((item) => ({
+              id: item.id,
+              name: item.name,
+              risky: item.risky ?? permission.risky(item.id),
+              selected: selection?.permissionMode === item.id,
+              disabled:
+                !canChoosePermission ||
+                item.available === false ||
+                (!full && (item.fullAccessOnly || permission.risky(item.id))),
+              fields: { permissionMode: item.id },
+            }));
           return knownModes
             .filter((id) => !!reportedModes?.some((item) => item.id === id))
             .map((permissionMode) => {

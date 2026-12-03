@@ -18,6 +18,8 @@ import {
   REMOTE_MANAGED_ACTION_OPERATIONS,
   REMOTE_NOTIFICATION_POLICY_CONTRACT,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
+  REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT,
+  REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT,
   REMOTE_READ_STATE_UPDATE_CONTRACT,
   REMOTE_RECEIPT_ROUTE,
   REMOTE_REQUEST_PATH,
@@ -34,6 +36,7 @@ import {
   SESSION_MESSAGE_LIMITS,
   parseSessionState,
   type ConversationBlockIdentity,
+  type ProjectAgentNotice,
   type RemoteErrorRetry,
   type SessionQuestionReplyFields,
   type SessionState,
@@ -50,7 +53,7 @@ import type {
   ConversationEvent,
   ConversationEventPage,
 } from "../../web-client/src/conversation-event.ts";
-import type { ControlReceipt } from "../../web-client/src/index.ts";
+import type { ControlReceipt, ProjectAgentState } from "../../web-client/src/index.ts";
 
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
@@ -218,6 +221,41 @@ test("Worker role editing shares limits, authorship and activity fields across c
   assert.deepEqual(change.properties.roleLabel.type, ["string", "null"]);
 });
 
+test("Project Agent review overview keeps navigation IDs optional and exposes four display states", () => {
+  const { container, field, optional, schema } = REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT;
+  const rows = JSON.parse(
+    readFileSync(new URL("./fixtures/project-agent-reviews.json", import.meta.url), "utf8"),
+  ) as Record<"legacy" | "withoutParticipantIds" | "current", { lead: ProjectAgentState }>;
+  assert.equal(optional, true);
+  assert.equal(Object.hasOwn(rows.legacy[container], field), false);
+  const olderReview = rows.withoutParticipantIds[container][field]?.[0];
+  assert.ok(olderReview);
+  assert.deepEqual(Object.keys(olderReview).sort(), [...schema.required].sort());
+  assert.equal(schema.properties.authorSessionId.type, "string");
+  assert.equal(schema.properties.reviewerSessionId.type, "string");
+  const current = rows.current[container];
+  const reviews = current[field];
+  assert.ok(reviews);
+  assert.deepEqual(
+    reviews.map(({ status }) => status),
+    schema.properties.status.enum,
+  );
+  for (const review of reviews) {
+    assert.deepEqual(Object.keys(review).sort(), Object.keys(schema.properties).sort());
+    assert.equal(
+      current.workers.find(({ sessionId }) => sessionId === review.authorSessionId)?.name,
+      review.author,
+    );
+    assert.equal(
+      current.workers.find(({ sessionId }) => sessionId === review.reviewerSessionId)?.name,
+      review.reviewer,
+    );
+    assert.ok([review.author, review.reviewer].includes(review.waitingFor));
+    assert.ok(schema.properties.maxRounds.enum.includes(review.maxRounds));
+    assert.ok(Number.isFinite(Date.parse(review.createdAt)));
+  }
+});
+
 test("Claude body identity examples keep fields optional and preserve the legacy wire data", () => {
   type Example = {
     live: {
@@ -383,6 +421,13 @@ test("the shared info and access responses negotiate current and legacy hosts", 
     fixture.access.approved[REMOTE_CAPABILITIES.access.taskSummaryVersion],
     REMOTE_FEATURE_VERSIONS.taskSummaryVersion,
   );
+  const sendAdmission = REMOTE_CAPABILITIES.access.sendAdmissionVersion;
+  assert.equal(
+    fixture.access.approvedWithAnswerNotes[sendAdmission],
+    REMOTE_FEATURE_VERSIONS.sendAdmissionVersion,
+  );
+  assert.equal(fixture.access.approved[sendAdmission], undefined);
+  assert.equal(fixture.access.unpaired[sendAdmission], undefined);
   const notesCapability = REMOTE_CAPABILITIES.access.answerNotesVersion;
   assert.equal(
     fixture.access.approvedWithAnswerNotes[notesCapability],
@@ -399,6 +444,25 @@ test("approved hosts may advertise the shared UTF-8 message budget", () => {
   assert.equal(fixture.access.approved[key], undefined);
   assert.ok(Buffer.byteLength("长篇报告".repeat(50_000)) <= SESSION_MESSAGE_LIMITS.bytes);
   assert.ok(6 * SESSION_MESSAGE_LIMITS.bytes < SESSION_MESSAGE_LIMITS.requestBodyBytes);
+});
+
+test("Project Agent notice is an optional field on the existing lead overview", () => {
+  const {
+    leadField,
+    noticeField,
+    noticeOptional,
+    notice: schema,
+  } = REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT;
+  const { withNotice, beforeNoticeSupport } = fixture.projectAgentOverview;
+  const { [noticeField]: notice, ...lead }: { notice: ProjectAgentNotice } = withNotice[leadField];
+  assert.equal(noticeOptional, true);
+  assert.deepEqual({ ...withNotice, [leadField]: lead }, beforeNoticeSupport);
+  assert.deepEqual(Object.keys(notice).sort(), [...schema.required].sort());
+  assert.ok(notice.text.length > 0 && notice.text.length <= schema.properties.text.maxLength);
+  assert.ok(
+    Number.isSafeInteger(notice.expiresAt) &&
+      notice.expiresAt >= schema.properties.expiresAt.minimum,
+  );
 });
 
 test("paired Worker assignment is an additive versioned operation on the existing route", () => {

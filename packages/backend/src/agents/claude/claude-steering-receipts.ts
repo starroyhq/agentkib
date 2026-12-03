@@ -1,10 +1,12 @@
 import { lstatSync } from "node:fs";
 import { openManagedLedger } from "../../managed-ledger";
-import { completedClaudeForkResult } from "./claude-fork-history";
+import type { SessionReaders } from "../../session-readers";
+import { completedClaudeForkResult, readClaudeForkHistory } from "./claude-fork-history";
 import type { ClaudeRecord } from "./claude-managed-record";
 import { claudeSteeringCompletionPending } from "./claude-reconcile";
 import { readClaudeSteeredAnswer } from "./claude-terminal-turn-evidence";
-import { sameClaudeTranscript } from "./claude-transcript-proof";
+import { uuidPattern } from "./claude-quit-evidence";
+import { CONTROL_TRANSCRIPT_LIMIT, sameClaudeTranscript } from "./claude-transcript-proof";
 
 const acceptedSteering = `
   session_id=? AND request_id=? AND phase='resolved'
@@ -117,4 +119,34 @@ export async function confirmedClaudeForkCutoff(
   } finally {
     database.close();
   }
+}
+
+export async function canRecoverClaudeFork(
+  record: ClaudeRecord,
+  starting: () => boolean,
+  verifiedCutoff: () => Promise<string>,
+): Promise<boolean> {
+  if (record.fresh || starting()) return false;
+  try {
+    await verifiedCutoff();
+    return !starting();
+  } catch {
+    return false;
+  }
+}
+
+export async function verifiedClaudeForkCutoff(
+  sessions: SessionReaders,
+  dataDir: string,
+  record: ClaudeRecord,
+  idle: boolean,
+): Promise<string> {
+  const { nativeId, workspace } = record;
+  const file = sessions.verifiedClaudeControlTarget(nativeId, workspace);
+  if (lstatSync(file, { bigint: true }).size > CONTROL_TRANSCRIPT_LIMIT)
+    throw new Error("invalid-Claude-transcript");
+  const { anchor, userUuid } = await readClaudeForkHistory(file, nativeId, uuidPattern, idle);
+  if (!anchor || !(await confirmedClaudeForkCutoff(dataDir, record, file, anchor, userUuid)))
+    throw new Error("fork-cutoff-unavailable");
+  return anchor.uuid;
 }

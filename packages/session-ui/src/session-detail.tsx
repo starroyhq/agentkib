@@ -14,6 +14,7 @@ import { LoadingSkeleton } from "./loading-feedback";
 import { contextUsageCopyForSurface } from "./context-usage-copy";
 import type { ComposerModelLocale } from "./composer-model-copy";
 import { presentHistoryPageWarnings } from "./reason-code-presentation";
+import { CLAUDE_MISSING_HISTORY_WARNING } from "@agentkib/conversation-state";
 import { dshNativeStatusDisplay, sessionContinuationCopy } from "./session-continuation";
 import {
   runningTurnLabel,
@@ -275,6 +276,9 @@ export function SessionDetail({
   const warningAction = pageWarnings?.items.find(
     (item) => (item.action === "retry" || item.action === "refresh") && item.actionLabel,
   );
+  const onlyMissingHistory =
+    pageWarnings?.items.length === 1 &&
+    pageWarnings.items[0].code === CLAUDE_MISSING_HISTORY_WARNING;
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       {operations}
@@ -303,7 +307,11 @@ export function SessionDetail({
         ) : (
           <div ref={contentRef} className="reader-content min-w-0 shrink-0 px-4 pb-2 md:px-8">
             {beforeTranscript}
-            {pageWarnings && pageWarnings.items.length > 0 && (
+            {onlyMissingHistory ? (
+              <p role="status" className="mx-auto max-w-3xl py-2 text-xs text-muted-foreground">
+                {pageWarnings.items[0].phrase}
+              </p>
+            ) : pageWarnings && pageWarnings.items.length > 0 ? (
               <aside
                 role={pageWarnings.suppressEmptyState ? "alert" : "status"}
                 data-history-warnings="true"
@@ -322,7 +330,7 @@ export function SessionDetail({
                   </button>
                 )}
               </aside>
-            )}
+            ) : null}
             <Transcript
               key={sessionId}
               events={page.events}

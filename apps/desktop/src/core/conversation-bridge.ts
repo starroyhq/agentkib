@@ -12,6 +12,7 @@ import {
   type Live,
   type UploadedAttachment,
 } from "@agentkib/web-client";
+import { REMOTE_CONVERSATION_CLAUDE_UPDATES } from "@agentkib/runtime-protocol";
 
 export interface DesktopConversationResponse {
   status: number;
@@ -32,6 +33,7 @@ export interface DesktopConversationBridge {
     sessionId: string,
     afterCursor?: string,
     requestId?: string,
+    claudeUpdates?: boolean,
   ): Promise<ConversationSubscription<Live>>;
   cancelSubscribe?(requestId: string): Promise<void>;
   acknowledge(subscriptionId: string, cursor: string): Promise<void>;
@@ -100,6 +102,7 @@ export async function desktopConversationRequest<Result>(
 
 export function createDesktopConversationAdapter(
   getBridge: () => DesktopConversationBridge = requireBridge,
+  claudeUpdates = false,
 ): ConversationClientBridge {
   return {
     async request<Result>(path: string, body?: unknown, signal?: AbortSignal) {
@@ -228,9 +231,16 @@ export function createDesktopConversationAdapter(
         const requestId = bridge.cancelSubscribe ? crypto.randomUUID() : undefined;
         pendingSubscribe = requestId;
         try {
-          const result = requestId
-            ? await bridge.subscribe(sessionId, cursor, requestId)
-            : await bridge.subscribe(sessionId, cursor);
+          const result = claudeUpdates
+            ? await bridge.subscribe(
+                sessionId,
+                cursor,
+                requestId,
+                REMOTE_CONVERSATION_CLAUDE_UPDATES.desktopSubscriptionArgument,
+              )
+            : requestId
+              ? await bridge.subscribe(sessionId, cursor, requestId)
+              : await bridge.subscribe(sessionId, cursor);
           if (closed || generation !== attempt) {
             void bridge.unsubscribe(result.subscriptionId).catch(() => {});
             return;
@@ -367,5 +377,10 @@ export function createDesktopConversationAdapter(
 }
 
 export function createDesktopConversationClient(): WebClient {
-  return new WebClient(undefined, { type: "same-origin" }, createDesktopConversationAdapter());
+  return new WebClient(
+    undefined,
+    { type: "same-origin" },
+    createDesktopConversationAdapter(requireBridge, true),
+    { claudeUpdates: true },
+  );
 }

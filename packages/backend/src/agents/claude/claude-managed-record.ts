@@ -52,6 +52,9 @@ export type ClaudeRecord = {
   fingerprint: string | null;
   snapshot: Record<string, unknown>;
   reconcileFailure?: ClaudeReconcileFailure;
+  writerCleanup?: unknown;
+  // Compatibility: Older hosts ignore the catalog-only dismissal marker.
+  catalogDismissed?: true;
   completedRequests: string[];
   forkSourceNativeId?: string;
   forkCutoff?: string;
@@ -80,7 +83,9 @@ export function claudeAdoptedRecord(
   const preserved = { ...existing };
   delete preserved.terminalReturn;
   delete preserved.reconcileFailure;
+  delete preserved.writerCleanup;
   delete preserved.nativeTitle;
+  delete preserved.catalogDismissed;
   return {
     ...preserved,
     version: 1,

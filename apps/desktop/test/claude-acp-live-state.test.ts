@@ -649,7 +649,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         accepted: false,
         completed: false,
         controlOutcome: "not-dispatched",
-        error: "stale-Claude-revision",
+        error: "send-admission-revision-unavailable",
         requestId: request.requestId,
         sessionId: f.id,
         runtimeBootId: f.boot,
@@ -1194,3 +1194,13 @@ describe("ACP offline managed stream", () => {
     expect((f.runner.snapshot().usage as Record<string, unknown>).percent).toBeUndefined();
   });
 });
+
+// The fixture replaces startup with its in-process ACP peer.
+vi.mock(
+  import("../../../packages/backend/src/agents/acp/native-launch"),
+  async (importOriginal) => ({
+    ...(await importOriginal()),
+    prepareAntigravityControlLaunch: vi.fn(async () => ({})),
+    prepareAntigravityLaunch: vi.fn(async () => ({})),
+  }),
+);

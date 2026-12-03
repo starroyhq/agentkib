@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { claudeVisibleUpdate } from "./agents/claude/claude-visible-update";
 import {
   REMOTE_CONVERSATION_EVENTS,
   sessionProviderDeclaration,
@@ -1068,32 +1069,47 @@ function parseRecord(
         : stopReason === "end_turn"
           ? "final_answer"
           : undefined;
+    const canShowUpdate =
+      row.type === "assistant" &&
+      row.message?.role === "assistant" &&
+      row.thinkingDisplay === "updates" &&
+      !row.isMeta &&
+      !row.isSidechain &&
+      !row.isVirtual &&
+      !row.isSynthetic &&
+      row.parent_tool_use_id == null &&
+      row.parentToolUseId == null &&
+      !synthetic;
     if (kind === "agent-message" && Array.isArray(content) && !claudeCommandMarkup(text ?? "")) {
       for (let index = content.length - 1; index >= 0; index--) {
         const block = content[index];
-        if (
-          !["text", "input_text", "output_text"].includes(block?.type) ||
-          typeof block.text !== "string"
-        )
-          continue;
-        if (!hasText(block.text) || claudeCommandMarkup(block.text)) continue;
+        const update = canShowUpdate ? claudeVisibleUpdate(block) : undefined;
+        const body =
+          update ??
+          (["text", "input_text", "output_text"].includes(block?.type) ? block.text : undefined);
+        if (typeof body !== "string" || !hasText(body) || claudeCommandMarkup(body)) continue;
         const pendingCount = state.pending.length;
         message(
           state,
           offset,
           kind,
           timestamp,
-          block.text,
+          body,
           0,
           true,
           null,
-          messagePhase,
+          update === undefined ? messagePhase : "commentary",
           page,
-          index === 0 ? messageId : `${messageId}:text:${index}`,
+          update === undefined
+            ? index === 0
+              ? messageId
+              : `${messageId}:text:${index}`
+            : `${messageId}:update:${index}`,
         );
         if (state.pending.length > pendingCount) {
           const event = state.pending.pop()!;
           if (synthetic) markCliOutput([event]);
+          if (update !== undefined) event.claude_update_summary = true;
           rowEvents.push({ index, event });
         }
       }
@@ -1149,7 +1165,7 @@ function parseRecord(
     ) {
       const first = [...rowEvents]
         .sort((a, b) => a.index - b.index)
-        .find(({ event }) => event.kind === kind);
+        .find(({ event }) => event.kind === kind && !event.claude_update_summary);
       if (first) {
         first.event.images = images;
         first.event.attachment_count = Math.max(first.event.attachment_count, attachments);
@@ -1172,7 +1188,7 @@ function parseRecord(
     // The file is read newest-first and the page is reversed before return.
     // Queue this row in reverse block order so text and tool items retain the
     // exact order of the native content array after that final reversal.
-    if (rowEvents.length === 1) {
+    if (rowEvents.length === 1 && !rowEvents[0]!.event.claude_update_summary) {
       const { event } = rowEvents[0]!;
       const identity = nativeClaudeBlockIdentity(
         state.claudeBlockSource,

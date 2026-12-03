@@ -33,6 +33,7 @@ abstract final class AgentKibRemoteContract {
       "sessionStateVersion": 1,
       "projectAgentAssignmentVersion": 1,
       "taskSummaryVersion": 1,
+      "sendAdmissionVersion": 1,
       "approvalRulesVersion": 1,
       "approvalAuditVersion": 1,
       "pushPolicyVersion": 2,
@@ -52,6 +53,7 @@ abstract final class AgentKibRemoteContract {
     "sessionStateVersion": 1,
     "projectAgentAssignmentVersion": 1,
     "taskSummaryVersion": 1,
+    "sendAdmissionVersion": 1,
     "approvalRulesVersion": 1,
     "approvalAuditVersion": 1,
     "pushPolicyVersion": 2,
@@ -78,6 +80,7 @@ abstract final class AgentKibRemoteContract {
       "sessionStateProviders": "sessionStateProviders",
       "projectAgentAssignmentVersion": "projectAgentAssignmentVersion",
       "taskSummaryVersion": "taskSummaryVersion",
+      "sendAdmissionVersion": "sendAdmissionVersion",
       "approvalRulesVersion": "approvalRulesVersion",
       "approvalAuditVersion": "approvalAuditVersion",
       "pushPolicyVersion": "pushPolicyVersion",
@@ -122,6 +125,8 @@ abstract final class AgentKibRemoteContract {
       "catalog-read-caller",
       "session-scope-proof",
       "session-scope-http-refusals",
+      "claude-send-admission-v1",
+      "claude-send-admission-phases",
       "memory",
       "native-memory",
       "git",
@@ -173,6 +178,14 @@ abstract final class AgentKibRemoteContract {
     "receiptField": "nativeMessageId",
     "optional": true,
     "receiptNull": "stop-waiting-for-native-row",
+  };
+
+  static const remoteConversationClaudeUpdates = {
+    "eventField": "claude_update_summary",
+    "query": "claudeUpdates",
+    "queryValue": "1",
+    "desktopSubscriptionArgument": true,
+    "peerEventCapability": "claude-update-summary",
   };
 
   static const remoteConversationBlockIdentityContract = {
@@ -518,6 +531,102 @@ abstract final class AgentKibRemoteContract {
     "optionsOperation": "lead-assignment-options",
     "assignOperation": "lead-assign-workers",
     "assignSuccessOutcome": "accepted",
+  };
+
+  static const remoteProjectAgentOverviewContract = {
+    "leadField": "lead",
+    "noticeField": "notice",
+    "noticeOptional": true,
+    "notice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "expiresAt",
+      ],
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+        },
+        "expiresAt": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Expiry as Unix epoch milliseconds.",
+        },
+      },
+    },
+  };
+
+  static const remoteProjectAgentReviewsContract = {
+    "container": "lead",
+    "field": "reviews",
+    "optional": true,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "exchange",
+        "subject",
+        "author",
+        "reviewer",
+        "round",
+        "maxRounds",
+        "waitingFor",
+        "status",
+        "createdAt",
+      ],
+      "properties": {
+        "exchange": {
+          "type": "string",
+        },
+        "subject": {
+          "type": "string",
+        },
+        "author": {
+          "type": "string",
+        },
+        "reviewer": {
+          "type": "string",
+        },
+        "authorSessionId": {
+          "type": "string",
+          "description": "Author's session ID for navigation. Only included when both participants are visible to the caller.",
+        },
+        "reviewerSessionId": {
+          "type": "string",
+          "description": "Reviewer's session ID for navigation. Only included when both participants are visible to the caller.",
+        },
+        "round": {
+          "type": "integer",
+          "description": "Review round. Zero before the initial submission.",
+        },
+        "maxRounds": {
+          "type": "integer",
+          "enum": [
+            2,
+            3,
+          ],
+        },
+        "waitingFor": {
+          "type": "string",
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "reviewing",
+            "fixing",
+            "waiting-limit",
+            "paused",
+          ],
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO 8601 creation time.",
+        },
+      },
+    },
   };
 
   static const remoteSentAttachmentContract = {
@@ -2423,6 +2532,7 @@ abstract final class AgentKibRemoteContract {
     "claudeTerminalHandoverWorkspaceUnavailable": "claude-terminal-handover-workspace-unavailable",
     "claudeTerminalReportOwnerUnavailable": "claude-terminal-report-owner-unavailable",
     "claudeTerminalReportUnconfirmed": "claude-terminal-report-unconfirmed",
+    "claudeTranscriptMissing": "claude-transcript-missing",
     "clientLimit": "client_limit",
     "codexCliUnavailable": "codex-cli-unavailable",
     "codexCliVersionTooOld": "codex-cli-version-too-old",
@@ -2472,6 +2582,7 @@ abstract final class AgentKibRemoteContract {
     "backendClosing": "backend-closing",
     "workerBusy": "worker-busy",
     "workerQueuePaused": "worker-queue-paused",
+    "workerRemoved": "worker-removed",
     "workerCommandUnsupported": "worker-command-unsupported",
     "workerTaskRegistrationFailed": "worker-task-registration-failed",
     "workerControlRecordFailed": "worker-control-record-failed",
@@ -2730,6 +2841,12 @@ abstract final class AgentKibRemoteContract {
     "sourcePartial": "source-partial",
     "sourceUnavailable": "source-unavailable",
     "staleCursor": "stale_cursor",
+    "sendAdmissionUnsettled": "send-admission-unsettled",
+    "sendAdmissionRevisionUnavailable": "send-admission-revision-unavailable",
+    "turnInterleaved": "turn-interleaved",
+    "settingsChanged": "settings-changed",
+    "bindingChanged": "binding-changed",
+    "runtimeRestarted": "runtime-restarted",
     "staleState": "stale_state",
     "staleQueueOrder": "stale-queue-order",
     "stateUnavailable": "state_unavailable",
@@ -4159,6 +4276,18 @@ abstract final class AgentKibRemoteContract {
         "reason": "claude-terminal-report-unconfirmed",
       },
     },
+    "claudeTranscriptMissing": {
+      "code": "claude-transcript-missing",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "claude-transcript-missing",
+      },
+    },
     "clientLimit": {
       "code": "client_limit",
       "retry": "unclassified",
@@ -4651,6 +4780,13 @@ abstract final class AgentKibRemoteContract {
     "workerQueuePaused": {
       "code": "worker-queue-paused",
       "retry": "after-user-action",
+      "ipc": {
+        "kind": "none",
+      },
+    },
+    "workerRemoved": {
+      "code": "worker-removed",
+      "retry": "never",
       "ipc": {
         "kind": "none",
       },
@@ -7436,6 +7572,84 @@ abstract final class AgentKibRemoteContract {
         "kind": "rpc",
         "rpcCode": -32000,
         "detail": "TRANSCRIPT_CURSOR_STALE",
+      },
+    },
+    "sendAdmissionUnsettled": {
+      "code": "send-admission-unsettled",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state",
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "send-admission-unsettled",
+      },
+    },
+    "sendAdmissionRevisionUnavailable": {
+      "code": "send-admission-revision-unavailable",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state",
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "send-admission-revision-unavailable",
+      },
+    },
+    "turnInterleaved": {
+      "code": "turn-interleaved",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state",
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "turn-interleaved",
+      },
+    },
+    "settingsChanged": {
+      "code": "settings-changed",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state",
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "settings-changed",
+      },
+    },
+    "bindingChanged": {
+      "code": "binding-changed",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state",
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "binding-changed",
+      },
+    },
+    "runtimeRestarted": {
+      "code": "runtime-restarted",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state",
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "runtime-restarted",
       },
     },
     "staleState": {

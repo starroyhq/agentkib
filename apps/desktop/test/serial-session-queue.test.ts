@@ -6,6 +6,18 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
+import {
+  parkAntigravityActivationWork,
+  parkProviderWork,
+} from "../../../packages/backend/src/sessions/provider-policy-work";
+import {
+  claimManagedCommand,
+  dispatchManagedCommand,
+  finishManagedCommand,
+  readManagedUsageLimit,
+  saveManagedUsageLimit,
+} from "../../../packages/backend/src/managed-ledger";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
   SerialSessionQueue,
@@ -94,6 +106,120 @@ async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
 }
 
 describe("host-scheduled text for Devin and Antigravity", () => {
+  it("seals pre-upgrade Antigravity reservations before any scheduled dispatch and resumes the original pending work once", async () => {
+    const f = await fixture("antigravity");
+    const inputs = [
+      "Already accepted",
+      "Outcome unknown",
+      "First pending",
+      "Second pending",
+      "Confirmed refusal",
+    ];
+    for (const text of inputs) await f.control()("queue-add", { text });
+    const store = new ClaudeHostStateStore(f.directory, f.queue.bootId);
+    const [key] = store.keysWithPrefix("serial-session-queue:");
+    const work = store.peek(key!)!.work;
+    store.update(key!, (state) => {
+      state.work[0]!.status = "dispatched";
+      state.work[1]!.status = "unknown";
+      state.work[3]!.status = "claimed";
+      state.work[4]!.status = "dispatched";
+    });
+    for (const [index, result] of [
+      [0, { accepted: true }],
+      [1, { accepted: false, controlOutcome: "unknown" }],
+      [4, { accepted: false, controlOutcome: "not-dispatched" }],
+    ] as const) {
+      const { requestId, deviceId } = work[index]!;
+      claimManagedCommand(f.directory, requestId, f.sessionId, "0.37.4-fixture", deviceId, {
+        operation: "send",
+        executionMode: "antigravity-acp-managed",
+        workspaceId: "workspace",
+      });
+      dispatchManagedCommand(f.directory, requestId);
+      finishManagedCommand(f.directory, requestId, result);
+    }
+    const resetsAt = Date.now() - 1;
+    saveManagedUsageLimit(f.directory, f.sessionId, {
+      agent: "antigravity",
+      resetsAt,
+      continueAt: resetsAt,
+      autoContinues: 1,
+      deviceId: "device-a",
+    });
+    const isolate = () =>
+      parkAntigravityActivationWork(f.directory, () => ({
+        agent: "antigravity",
+        title: null,
+        workspace_id: "workspace",
+      }));
+    isolate();
+    const parked = store.peek(key!)!;
+    expect(parked).toMatchObject({ paused: true, reason: "user-paused" });
+    expect(parked.work.map(({ id }) => id)).toEqual(work.map(({ id }) => id));
+    expect(parked.work.slice(0, 4).map(({ requestId }) => requestId)).toEqual(
+      work.slice(0, 4).map(({ requestId }) => requestId),
+    );
+    expect(parked.work[4]!.requestId).not.toEqual(work[4]!.requestId);
+    expect(
+      readControlReceipt(f.directory, { requestId: work[4]!.requestId, deviceId: "device-a" }),
+    ).toMatchObject({ status: "not-dispatched" });
+    expect(parked.work).toMatchObject([
+      { status: "succeeded" },
+      { status: "cancelled", outcomeUnconfirmed: true },
+      { status: "pending", requiresUpgradeResume: true },
+      { status: "pending", requiresUpgradeResume: true },
+      { status: "pending", requiresUpgradeResume: true },
+    ]);
+    expect(readManagedUsageLimit(f.directory, f.sessionId)?.limit).toMatchObject({
+      resetsAt,
+      continueAt: null,
+      manual: "cancelled",
+      autoContinues: 1,
+      deviceId: "device-a",
+    });
+    isolate();
+    expect(store.peek(key!)).toEqual(parked);
+    const restarted = f.open("upgraded");
+    restarted.invalidate("device-a", true);
+    restarted.invalidate("device-a");
+    expect(await restarted.scheduleList()).toMatchObject([{ paused: true, next: null }]);
+    expect(f.send).not.toHaveBeenCalled();
+    await f.control(restarted)("queue-resume");
+    for (let index = 2; index < parked.work.length; index++) {
+      const request = await f.prepare(restarted);
+      expect(request).toMatchObject({
+        requestId: parked.work[index]!.requestId,
+        itemId: work[index]!.id,
+      });
+      expect(await restarted.schedule(request)).toMatchObject({ accepted: true });
+    }
+    isolate();
+    expect(await f.open("after-recovery").scheduleList()).toEqual([]);
+    expect(f.requests.map(({ text }) => text)).toEqual(inputs.slice(2));
+
+    await f.control(restarted)("queue-add", { text: "Added after activation" });
+    isolate();
+    expect(await restarted.scheduleList()).toMatchObject([
+      { paused: false, next: { kind: "queue" } },
+    ]);
+    // A downgraded writer does not know the side table when it admits new work.
+    store.update(key!, (state) => {
+      const item = state.work.find(({ status }) => status === "pending")!;
+      state.work.push({
+        ...item,
+        id: randomUUID(),
+        requestId: randomUUID(),
+        originRequestId: randomUUID(),
+        input: "Added while downgraded",
+      });
+    });
+    isolate();
+    expect(await f.open("upgraded-again").scheduleList()).toMatchObject([
+      { paused: true, next: null },
+    ]);
+    expect(f.requests.map(({ text }) => text)).toEqual(inputs.slice(2));
+  });
   it("signals an active candidate that could not be read", async () => {
     const f = await fixture();
     await f.control()("queue-add", { text: "Keep waiting" });
@@ -103,6 +229,53 @@ describe("host-scheduled text for Devin and Antigravity", () => {
     expect(skipped).toHaveBeenCalledOnce();
     f.live({ workspaceId: "workspace" });
     expect(await f.queue.scheduleList()).toMatchObject([{ next: { kind: "queue" } }]);
+  });
+
+  it("withdraws a prepared permit at Provider disable and keeps the same submission pending", async () => {
+    const f = await fixture();
+    const request = await f.control()("queue-add", { text: "Keep waiting" });
+    expect(request).toMatchObject({ accepted: true });
+    const permit = await f.prepare();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    f.send.mockImplementationOnce(async (_request, beforeDispatch) => {
+      entered.resolve();
+      await release.promise;
+      beforeDispatch();
+      throw new Error("retired permit reached native dispatch");
+    });
+    const dispatched = f.queue.schedule(permit);
+    await entered.promise;
+    try {
+      const policy = new ProviderPolicy(f.directory, {});
+      policy.change("devin", false, (db) =>
+        parkProviderWork(db, "devin", () => ({
+          agent: "devin",
+          title: null,
+          workspace_id: "workspace",
+        })),
+      );
+      f.queue.withdrawProviderPermits("devin");
+      policy.change("devin", true, () => {});
+    } finally {
+      release.resolve();
+    }
+    expect(await dispatched).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "schedule-permit-unavailable",
+    });
+    expect(f.queue.list(f.sessionId)).toMatchObject({
+      paused: true,
+      reason: "user-paused",
+      data: [
+        { id: permit.itemId, requestId: permit.requestId, text: "Keep waiting", status: "pending" },
+      ],
+    });
+    expect(f.requests).toEqual([]);
+    await f.control()("queue-resume");
+    expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
+    expect(f.requests).toHaveLength(1);
   });
 
   it("filters 100 settled queues before projecting any sessions", async () => {

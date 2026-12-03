@@ -40,6 +40,7 @@ import { SessionStatusSlot } from "../../session-status-slot";
 import { useSessionDetailReadState } from "../../session-detail-read-state";
 import { SessionInteractionDock } from "../../session-interaction-dock";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
+import { hostAdmitsManagedSend } from "../../agents/session-turn-controls";
 import { claudeComposerWriteLock } from "../../agents/claude-code/session-reconcile";
 import { ComposerPrimaryStatus } from "../../session-composer-input";
 import { useSessionPlatform } from "../../session-platform";
@@ -126,6 +127,7 @@ type SessionReaderProps = {
   imageLoader?: History["imageLoader"];
   queue: { list?: ReactNode; action?: ReactNode };
   agentMark?: SessionTranscriptProps["agentMark"];
+  onOpenSession?: SessionTranscriptProps["onOpenSession"];
   Transcript?: ComponentType<SessionTranscriptProps>;
   Operations: ComponentType<{ open: boolean; onOpenChange: (open: boolean) => void }>;
   Composer: ComponentType<{
@@ -151,6 +153,7 @@ export function SessionReader({
   imageLoader,
   queue,
   agentMark,
+  onOpenSession,
   Transcript,
   Operations,
   Composer,
@@ -328,9 +331,12 @@ export function SessionReader({
       ? async () => {
           await session.retryNotDispatchedAction?.();
         }
-      : slotNotDispatched && session.noticeSource === "send"
+      : slotNotDispatched &&
+          (session.noticeSource === "send" ||
+            session.actionUnavailableReason === "steer-turn-ended")
         ? async () => {
-            if (!session.controlReady) await refreshRefusedSend(session.refresh);
+            if (!session.controlReady && !hostAdmitsManagedSend(access, selectedLive))
+              await refreshRefusedSend(session.refresh);
             else if (composerSurface === "managed") await retrySendRef.current?.();
             else if (composerSurface === "basic") await control("send");
           }
@@ -374,7 +380,7 @@ export function SessionReader({
         jumpLabel={webLayoutCopy[locale].jumpToLatest}
         viewportRef={scroll}
         agentMark={agentMark}
-        onOpenSession={session.choose}
+        onOpenSession={onOpenSession ?? session.choose}
         Transcript={Transcript}
         history={{
           page,
@@ -449,6 +455,7 @@ export function SessionReader({
             sourceTitle={session.sourceTitle}
             banner={inlineBanner}
             executionMode={selectedLive?.executionMode}
+            workspaceResumeRestriction={selectedLive?.workspaceResumeRestriction}
             delegationInStatusBar
           />
         }

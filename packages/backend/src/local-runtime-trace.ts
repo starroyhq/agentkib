@@ -219,6 +219,43 @@ const shellEnvironmentFailures = [
 ] as const;
 export type RuntimeShellEnvironmentFailure = (typeof shellEnvironmentFailures)[number];
 
+const claudeSendRetireReasons = [
+  "settings-changed",
+  "lead-tools-changed",
+  "goal-tools-changed",
+  "external-owner",
+] as const;
+export type ClaudeSendRetireReason = (typeof claudeSendRetireReasons)[number];
+export const claudeSendTimingStages = [
+  "ownershipMs",
+  "retireMs",
+  "transcriptMs",
+  "spawnMs",
+  "initializeMs",
+  "getSettingsMs",
+  "stdinMs",
+  "receiptMs",
+] as const;
+export type ClaudeSendTimingTrace = {
+  kind: "claude-send-timing";
+  durationMs: number;
+  spawned: boolean;
+  retireReason: ClaudeSendRetireReason | null;
+} & Record<(typeof claudeSendTimingStages)[number], number>;
+
+const claudeOwnerProbeFailures = [
+  "process-table-timeout",
+  "process-table-unavailable",
+  "process-table-invalid",
+  "registry-unreadable",
+  "registry-replaced",
+  "identity-unverified",
+  "supplement-timeout",
+] as const;
+export type ClaudeOwnerProbeFailure = (typeof claudeOwnerProbeFailures)[number];
+
+const reviewObservations = ["advanced", "finished", "no-verdict", "duplicate", "late"] as const;
+
 export type LocalRuntimeTraceEvent =
   | ({ kind: "request"; durationMs: number; budgetExceeded?: true } & LocalRuntimeTraceContext &
       (LocalRuntimeTraceResult | { stage?: never; outcome?: never; reason?: never }))
@@ -241,11 +278,20 @@ export type LocalRuntimeTraceEvent =
       source: DelegationAuthorizationSource;
       device: string;
     }
+  | { kind: "worker-review"; observation: (typeof reviewObservations)[number]; count: number }
   | { kind: "runtime"; state: "started" }
   | { kind: "runtime-shell-environment"; reason: RuntimeShellEnvironmentFailure }
   | { kind: "event-loop-delay"; samples: number; p50Ms: number; p99Ms: number }
   | CatalogReadTraceEvent
   | RuntimeReadDeadlineTrace
+  | ClaudeSendTimingTrace
+  | {
+      kind: "claude-owner-probe";
+      reason: ClaudeOwnerProbeFailure;
+      temporary: boolean;
+      supplement: boolean;
+      durationMs: number;
+    }
   | SessionScopeShadowTrace
   | LocalPushTraceEvent;
 
@@ -313,6 +359,7 @@ const traceSessionOperations = new Set<string>([
 ]);
 const traceWorkerWrites = new Set([
   "worker_send",
+  "worker_notice",
   "worker_stop",
   "worker_restart",
   "worker_settings",
@@ -435,6 +482,41 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
         return { kind: "event-loop-delay", samples, p50Ms, p99Ms };
       break;
     }
+    case "claude-owner-probe": {
+      const { durationMs, temporary, supplement } = value;
+      const reason = claudeOwnerProbeFailures.find((entry) => entry === value.reason);
+      if (
+        reason &&
+        duration(durationMs) &&
+        typeof temporary === "boolean" &&
+        typeof supplement === "boolean"
+      )
+        return { kind: "claude-owner-probe", reason, temporary, supplement, durationMs };
+      break;
+    }
+    case "claude-send-timing": {
+      const { durationMs, spawned } = value;
+      const retireReason = claudeSendRetireReasons.find((reason) => reason === value.retireReason);
+      if (
+        !duration(durationMs) ||
+        typeof spawned !== "boolean" ||
+        (value.retireReason !== null && !retireReason)
+      )
+        break;
+      const stages = {} as Record<(typeof claudeSendTimingStages)[number], number>;
+      for (const stage of claudeSendTimingStages) {
+        const elapsed = value[stage];
+        if (!duration(elapsed)) return;
+        stages[stage] = elapsed;
+      }
+      return {
+        kind: "claude-send-timing",
+        durationMs,
+        spawned,
+        retireReason: retireReason ?? null,
+        ...stages,
+      };
+    }
     case "session-scope-shadow": {
       const operation = sessionScopeShadowOperations.find((entry) => entry === value.operation);
       const outcome = sessionScopeShadowOutcomes.find((entry) => entry === value.outcome);
@@ -526,6 +608,12 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
     case "runtime":
       if (value.state === "started") return { kind: "runtime", state: "started" };
       break;
+    case "worker-review": {
+      const observation = reviewObservations.find((entry) => entry === value.observation);
+      if (observation && counter(value.count) && value.count > 0)
+        return { kind: "worker-review", observation, count: value.count };
+      break;
+    }
     case "runtime-shell-environment": {
       const reason = shellEnvironmentFailures.find((entry) => entry === value.reason);
       if (reason) return { kind: "runtime-shell-environment", reason };

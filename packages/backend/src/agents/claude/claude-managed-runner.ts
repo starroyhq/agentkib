@@ -55,8 +55,19 @@ import {
   interruptedClaudeResult,
   unsuccessfulClaudeResult,
 } from "./claude-runner-result";
-import { spawnClaudeRunner, UnixProcessGroup } from "./claude-runner-spawn";
-import { ClaudeUndispatchedError, errorMessage, inbound } from "./claude-runner-errors";
+import {
+  claudeManagedSpawnEnvironment,
+  spawnClaudeRunner,
+  UnixProcessGroup,
+} from "./claude-runner-spawn";
+import * as sendTrace from "./claude-send-trace";
+import {
+  ClaudeUndispatchedError,
+  claudeRunnerVersionNumber,
+  errorMessage,
+  inbound,
+  logClaudeRunnerDiagnostics,
+} from "./claude-runner-errors";
 import {
   effortLevels,
   confirmedClaudeAppliedSettings,
@@ -83,7 +94,7 @@ import {
   type FinalizedClaudeTextBlock,
   type JsonObject,
 } from "./claude-managed-io";
-import type { SupervisedClaudeChild } from "./claude-runner-supervisor";
+import type { ClaudeProcessTree, SupervisedClaudeChild } from "./claude-runner-supervisor";
 import { ClaudeStreamBlocks, type ClaudeBlockScopeProof } from "./claude-block-identity";
 
 export { parseClaudeFrame, validateClaudeContent } from "./claude-managed-io";
@@ -1850,7 +1861,6 @@ export class ClaudeRunnerState {
   }
 }
 
-type ClaudeProcessTree = { terminate(child: ChildProcess): Promise<void> };
 type RunnerLease = { release: () => void };
 
 /** Persistent Claude CLI stream-json process with an owned-process-tree fence. */
@@ -2199,7 +2209,9 @@ export class ClaudeManagedRunnerProcess {
 
   async confirmsAutoPermission(): Promise<boolean> {
     if (this.#observedPermissionMode !== "auto") return false;
-    const { applied } = await this.#requestControl({ subtype: "get_settings" }, 4_000);
+    const { applied } = await sendTrace.measureClaudeSendWait("getSettingsMs", () =>
+      this.#requestControl({ subtype: "get_settings" }, 4_000),
+    );
     const confirmed = confirmedClaudeAppliedSettings(applied, this.#settings.model, this.#models);
     if (!confirmed || this.#observedPermissionMode !== "auto") return false;
     Object.assign(this.#effectiveSettings, confirmed);
@@ -2667,7 +2679,19 @@ export class ClaudeManagedRunnerProcess {
   }
 
   get canEndOwnedProcess(): boolean {
-    return this.#cleanupError !== null && MacOwnedProcessTree.hasLiveRoot(this.#tree);
+    return (
+      (this.#cleanupError !== null && MacOwnedProcessTree.hasLiveRoot(this.#tree)) ||
+      (this.cleanupExitObservation === "pending" && this.#child?.connected === true)
+    );
+  }
+
+  get cleanupEvidence() {
+    return this.#tree instanceof MacOwnedProcessTree && this.#cleanupError
+      ? this.#tree.exitEvidence()
+      : undefined;
+  }
+  get cleanupExitObservation() {
+    return this.#cleanupError ? (this.#tree?.exitObservation?.() ?? null) : null;
   }
 
   #start(executable: string): ChildProcess {
@@ -2683,7 +2707,8 @@ export class ClaudeManagedRunnerProcess {
     this.#wroteUserMessage = false;
     let child: ReturnType<typeof spawnClaudeRunner>;
     try {
-      child = spawnClaudeRunner(
+      child = sendTrace.traceClaudeSpawn(
+        spawnClaudeRunner,
         executable,
         (mcpConfigFile) =>
           claudeManagedArgs(
@@ -2696,19 +2721,11 @@ export class ClaudeManagedRunnerProcess {
           ),
         {
           cwd: this.workspace,
-          // Background work (Bash run_in_background, background sub-agents) outlives the turn
-          // AgentKib starts and makes the CLI start turns of its own. Where the runner cannot
-          // follow and end that work, it is turned off at the source, over whatever the user's
-          // environment says. (The Monitor tool is offered either way.)
-          env: {
-            ...this.environment,
-            ...(this.state.backgroundTasksEnabled
-              ? {}
-              : { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" }),
-            ...(this.options.catalogOnly === true
-              ? { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" }
-              : {}),
-          },
+          env: claudeManagedSpawnEnvironment(
+            this.environment,
+            this.state.backgroundTasksEnabled,
+            this.options.catalogOnly === true,
+          ),
           detached: true,
           stdio: ["pipe", "pipe", "ignore"],
           windowsHide: true,
@@ -2959,7 +2976,7 @@ export class ClaudeManagedRunnerProcess {
           response = inbound(() => this.state.frame(frame, verifiedText?.index));
           if (this.#interruptEnded && this.state.interrupting === null) this.#interruptEnded();
         } finally {
-          this.#logDiagnostics();
+          logClaudeRunnerDiagnostics(this.state.diagnostics, this.options.cliVersion);
           const result = this.state.terminalResult;
           if (result && result !== this.#reportedResult) {
             this.#reportedResult = result;
@@ -3009,6 +3026,7 @@ export class ClaudeManagedRunnerProcess {
           void this.stop(turnId, revision).catch(() => undefined);
         }
         if (!wasInitialized && this.state.initialized) {
+          sendTrace.traceClaudeInitialized(child);
           const initialized = frame.response?.response;
           inbound(() => this.#discoverOptions(initialized));
           // Newer CLIs report the current mode before the first user frame can be written.
@@ -3437,9 +3455,7 @@ export class ClaudeManagedRunnerProcess {
         this.#pendingDispatch = undefined;
       }
       if (firstTurn) this.#firstTurnId = String(frame.uuid);
-      await new Promise<void>((resolve, reject) => {
-        child.stdin!.write(data, (error) => (error ? reject(error) : resolve()));
-      });
+      await sendTrace.writeClaudeStdin(child.stdin!, data, submitsUserMessage);
       if (submitsUserMessage) this.#wroteUserMessage = true;
       if (firstTurn) {
         // Use the submitted native UUID. Once Claude writes or replays the message, it
@@ -3616,23 +3632,6 @@ export class ClaudeManagedRunnerProcess {
     }
   }
 
-  /** The CLI's version number when it is newer than the version managed sessions were verified through. */
-  #versionNumber(): string | null {
-    return /^(\d+\.\d+\.\d+) \(Claude Code\)$/.exec(this.options.cliVersion ?? "")?.[1] ?? null;
-  }
-
-  #logDiagnostics(): void {
-    try {
-      const version = this.#versionNumber();
-      for (const { label, key } of this.state.diagnostics.takeNew())
-        console.warn(
-          `Claude Code protocol: ${label} "${key}"${version ? ` (Claude Code ${version})` : ""}`,
-        );
-    } catch {
-      // A log line must never change what happens to the frame.
-    }
-  }
-
   /**
    * `code` marks a reason AgentKib can explain to the user; the stored reason is then
    * `<code>: <detail>` and the UI shows the explanation. Other failures keep their plain text.
@@ -3658,7 +3657,7 @@ export class ClaudeManagedRunnerProcess {
               reason,
               isNewerThanVerified(this.options.cliVersion)
                 ? {
-                    version: this.#versionNumber()!,
+                    version: claudeRunnerVersionNumber(this.options.cliVersion)!,
                     verified: CLAUDE_MANAGED_VERIFIED_THROUGH,
                   }
                 : undefined,
@@ -3694,6 +3693,19 @@ export class ClaudeManagedRunnerProcess {
     }
   }
 
+  /** Call only after the owned tree has been proved exited. */
+  dropExitedWorker(): void {
+    this.#child = undefined;
+    this.#tree = undefined;
+    this.#fragments = [];
+    this.#bufferLength = 0;
+    this.#releaseLease();
+    this.#closed = false;
+    this.#stopping = false;
+    this.#initializing = undefined;
+    this.#cleanupError = null;
+  }
+
   async #terminateWorker(): Promise<void> {
     this.#steeringDeadline.clear();
     const child = this.#child;
@@ -3711,22 +3723,11 @@ export class ClaudeManagedRunnerProcess {
     this.#rejectInitialization?.(new Error("Claude worker stopped before initialization"));
     try {
       await tree.terminate(child);
-      // Only contained trees can prove that no detached descendant remains.
       const mac = tree instanceof MacOwnedProcessTree;
       this.#startupCleanupKind = mac ? "mac-owned-process-tree" : undefined;
-      this.#child = undefined;
-      this.#tree = undefined;
-      this.#fragments = [];
-      this.#bufferLength = 0;
-      this.#releaseLease();
-      this.#closed = false;
-      this.#stopping = false;
-      this.#initializing = undefined;
-      if (
-        this.#steeringCleanupPending &&
-        !(tree instanceof UnixProcessGroup) &&
-        !this.#cleanupError
-      ) {
+      this.dropExitedWorker();
+      // Successful owned-tree termination supersedes the prior error. A process group is not proof.
+      if (this.#steeringCleanupPending && !(tree instanceof UnixProcessGroup)) {
         this.state.confirmSteeringCleanup();
         this.#notify();
       }

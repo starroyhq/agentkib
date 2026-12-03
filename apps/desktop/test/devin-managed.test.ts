@@ -7,6 +7,8 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,10 +26,10 @@ import {
   devinModelCatalog,
   devinModelVariant,
   devinRunFailure,
-  devinSessionLockedElsewhere,
   resolveDevinModel,
   type DevinRunnerHost,
 } from "../../../packages/backend/src/agents/devin/devin-managed-runner";
+import { devinSessionLock } from "../../../packages/backend/src/agents/devin/devin-session-lock";
 import { DevinSessionSettings } from "../../../packages/backend/src/agents/devin/devin-session-settings";
 import { fakeDevinAcp } from "./fixtures/fake-devin-acp";
 import { devinUsageLimitHit, holdUsageLimit } from "../../../packages/backend/src/usage-limit";
@@ -639,24 +641,28 @@ describe.runIf(posix)("Devin session locks", () => {
     const environment = { ...process.env, DEVIN_SESSIONS_DIR: root };
     const locks = path.join(root, "cli", "session_locks");
     mkdirSync(locks, { recursive: true });
-    expect(await devinSessionLockedElsewhere(environment, "free-session")).toBe(false);
+    expect(await devinSessionLock(environment, "free-session")).toBe("free");
     // Devin leaves lock files behind; one naming an exited process is free.
     writeFileSync(path.join(locks, "stale-session.lock"), "999999\n");
-    expect(await devinSessionLockedElsewhere(environment, "stale-session")).toBe(false);
-    // A live process that is not Devin does not hold it either.
+    expect(await devinSessionLock(environment, "stale-session")).toBe("free");
+    // An unrelated live PID does not prove the session is free.
     writeFileSync(path.join(locks, "other-session.lock"), `${process.pid}\n`);
-    expect(await devinSessionLockedElsewhere(environment, "other-session")).toBe(false);
+    expect(await devinSessionLock(environment, "other-session")).toBe("unverified");
     const fake = path.join(root, "devin");
     copyFileSync("/bin/sleep", fake);
     chmodSync(fake, 0o755);
     const holder = spawn(fake, ["30"], { stdio: "ignore" });
     try {
       writeFileSync(path.join(locks, "held-session.lock"), `${holder.pid}\n`);
-      expect(await devinSessionLockedElsewhere(environment, "held-session")).toBe(true);
-      expect(await devinSessionLockedElsewhere(environment, "held-session", holder.pid)).toBe(
-        false,
-      );
-      expect(await devinSessionLockedElsewhere(environment, "../held-session")).toBe(false);
+      expect(await devinSessionLock(environment, "held-session")).toBe("external");
+      expect(await devinSessionLock(environment, "held-session", holder.pid)).toBe("owned");
+      utimesSync(path.join(locks, "held-session.lock"), 1, 1);
+      expect(await devinSessionLock(environment, "held-session")).toBe("free");
+      writeFileSync(path.join(locks, "malformed.lock"), "unverified");
+      expect(await devinSessionLock(environment, "malformed")).toBe("unverified");
+      symlinkSync(path.join(locks, "malformed.lock"), path.join(locks, "symlink.lock"));
+      expect(await devinSessionLock(environment, "symlink")).toBe("unverified");
+      expect(await devinSessionLock(environment, "../held-session")).toBe("unverified");
     } finally {
       holder.kill("SIGKILL");
     }

@@ -4,7 +4,9 @@ import { projectContextUsage } from "../../context-usage";
 import { isCompressedRollout } from "./codex-rollout-files";
 import { jsonTimestamp } from "../../session-history";
 import {
+  isVerifiedWorkspaceProfile,
   readCodexNativeTurnPolicy,
+  verifyWorkspaceResumeSettings,
   unconfirmedCodexNativePolicy,
   type CodexNativePolicy,
 } from "./codex-native-policy";
@@ -61,15 +63,38 @@ function startsTurnContext(line: Buffer): boolean {
   );
 }
 
+function workspaceSettingsEvidence(cwd: string) {
+  let latest: { value: unknown } | undefined;
+  return {
+    observe: (value: unknown) => {
+      latest ??= { value };
+    },
+    resolve(policy: CodexNativePolicy) {
+      if (!latest || !isVerifiedWorkspaceProfile(policy)) return policy;
+      return (
+        verifyWorkspaceResumeSettings(latest.value, cwd) ??
+        (policy.policyId === null
+          ? { policyId: null, reason: policy.reason }
+          : unconfirmedCodexNativePolicy)
+      );
+    },
+  };
+}
+
+const settingsAppliedMarker = '"thread_settings_applied"';
+
 function readRows(bytes: Buffer, cwd: string, startsMidRow: boolean): CodexHistoricalSettings {
   const result: CodexHistoricalSettings = {};
   let hasSettings = false;
   let newerContext = false;
+  const workspaceSettings = workspaceSettingsEvidence(cwd);
   // Only newline-terminated records are committed. Skip the partial record
   // where a bounded tail starts in the middle of a line.
   let end = bytes.lastIndexOf(10);
-  if (startsTurnContext(bytes.subarray(end + 1)))
-    result.nativePolicy = unconfirmedCodexNativePolicy;
+  const trailing = bytes.subarray(end + 1);
+  if (trailing.subarray(0, 512).includes(settingsAppliedMarker))
+    workspaceSettings.observe(undefined);
+  if (startsTurnContext(trailing)) result.nativePolicy = unconfirmedCodexNativePolicy;
   while (end >= 0 && (!hasSettings || !result.usage || !result.nativePolicy)) {
     const start = end > 0 ? bytes.lastIndexOf(10, end - 1) : -1;
     if (start < 0 && startsMidRow) break;
@@ -77,23 +102,31 @@ function readRows(bytes: Buffer, cwd: string, startsMidRow: boolean): CodexHisto
     end = start;
     const settings = (!hasSettings || !result.nativePolicy) && line.includes('"turn_context"');
     const usage = !result.usage && line.includes('"token_count"');
-    if (!settings && !usage) continue;
+    const changedSettings = !result.nativePolicy && line.includes(settingsAppliedMarker);
+    if (!settings && !usage && !changedSettings) continue;
     let row: Record<string, unknown> | undefined;
     try {
       row = record(JSON.parse(line.toString("utf8")));
     } catch {
+      if (changedSettings && line.subarray(0, 512).includes(settingsAppliedMarker))
+        workspaceSettings.observe(undefined);
       if (settings && !result.nativePolicy && startsTurnContext(line))
         result.nativePolicy = unconfirmedCodexNativePolicy;
       continue;
     }
     const payload = record(row?.payload);
+    if (row?.type === "event_msg" && payload?.type === "thread_settings_applied")
+      workspaceSettings.observe(payload.thread_settings);
     if (settings && row?.type === "turn_context") {
       if (!result.nativePolicy) {
         const policy = payload
           ? readCodexNativeTurnPolicy(payload, cwd)
           : unconfirmedCodexNativePolicy;
         // If newer turns stopped reporting permissions, a prior policy is no longer current.
-        if (policy) result.nativePolicy = newerContext ? unconfirmedCodexNativePolicy : policy;
+        if (policy)
+          result.nativePolicy = newerContext
+            ? unconfirmedCodexNativePolicy
+            : workspaceSettings.resolve(policy);
         newerContext = true;
       }
       if (!hasSettings && payload) {
@@ -145,6 +178,7 @@ function scanNativePolicy(
   let rowEnd = size;
   let terminated = false;
   let newerContext = false;
+  const workspaceSettings = workspaceSettingsEvidence(cwd);
 
   const inspect = (block: Buffer, offset: number, rowStart: number) => {
     const length = rowEnd - rowStart;
@@ -155,25 +189,31 @@ function scanNativePolicy(
       const prefix = line.length >= prefixLength ? line : read(rowStart, prefixLength);
       if (prefix.length < prefixLength) return unconfirmedCodexNativePolicy;
       const type = nativeRowType.exec(prefix.subarray(0, prefixLength).toString("utf8"))?.[1];
-      if (type && type !== "turn_context") return;
+      if (type && type !== "turn_context" && type !== "event_msg") return;
+      if (type === "event_msg" && !prefix.includes(settingsAppliedMarker)) return;
       if (length > maxPolicyRowBytes) return unconfirmedCodexNativePolicy;
       line = read(rowStart, length);
       if (line.length !== length) return unconfirmedCodexNativePolicy;
     }
-    if (!line.includes('"turn_context"')) return;
+    if (!line.includes('"turn_context"') && !line.includes(settingsAppliedMarker)) return;
 
     let row: Record<string, unknown> | undefined;
     try {
       row = record(JSON.parse(line.toString("utf8")));
     } catch {
       if (startsTurnContext(line)) return unconfirmedCodexNativePolicy;
+      if (line.subarray(0, 512).includes(settingsAppliedMarker))
+        workspaceSettings.observe(undefined);
       return;
     }
+    const payload = record(row?.payload);
+    if (row?.type === "event_msg" && payload?.type === "thread_settings_applied")
+      workspaceSettings.observe(terminated ? payload.thread_settings : undefined);
     if (row?.type !== "turn_context") return;
-    const payload = record(row.payload);
     if (!terminated || !payload) return unconfirmedCodexNativePolicy;
     const policy = readCodexNativeTurnPolicy(payload, cwd);
-    if (policy) return newerContext ? unconfirmedCodexNativePolicy : policy;
+    if (policy)
+      return newerContext ? unconfirmedCodexNativePolicy : workspaceSettings.resolve(policy);
     newerContext = true;
   };
 

@@ -1382,6 +1382,36 @@ describe("native conversation event delivery", () => {
     },
   );
 
+  it.each(["desktop", "web"] as const)(
+    "keeps the %s control fence when the settings read takes over and fails",
+    async (surface) => {
+      const view = setup(undefined, undefined, surface);
+      view.emit(0, "snapshot", { live: initial });
+      let finishOldRead!: (live: Live) => void;
+      vi.mocked(view.client.live)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finishOldRead = resolve;
+            }),
+        )
+        .mockRejectedValueOnce(new ApiError(503, "session-state-unavailable"));
+      act(() => view.handlers[0].event("control-changed", JSON.stringify({ sessionId: "s" })));
+      expect(view.result.current.ready).toBe(false);
+
+      await act(async () => view.result.current.readSettingsControls.current?.("s", () => true));
+      expect(view.fail).not.toHaveBeenCalled();
+      expect(view.result.current.online).toBe(true);
+      await act(async () => finishOldRead(initial));
+      act(() => view.handlers[0].event("session-ready", JSON.stringify({ cursor: "c0" })));
+      expect(view.result.current.ready).toBe(false);
+      view.emit(1, "text-delta", { itemId: "reply", text: "continued", offset: 0 });
+      expect(view.result.current.ready).toBe(false);
+      view.emit(2, "snapshot", { live: initial });
+      expect(view.result.current.ready).toBe(true);
+    },
+  );
+
   it("ignores a quiet settings projection superseded by a full refresh", async () => {
     const view = setup();
     view.emit(0, "snapshot", { live: initial });

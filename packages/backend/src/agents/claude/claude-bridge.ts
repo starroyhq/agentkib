@@ -20,7 +20,6 @@ import {
   CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
   SESSION_MESSAGE_LIMITS,
   sessionMessageFits,
-  claudeBridgeCompatibility,
   type ClaudeBridgeConnectionFailure,
   type ClaudeBridgeIdentity,
   type ClaudeBridgeCommand,
@@ -44,12 +43,21 @@ import {
   terminalToolItems,
 } from "./claude-bridge-tool-detail";
 import { acquirePortableFileLease } from "../../managed-session-lock";
-import { privateJson, privatePath, readPrivateBridgeJson } from "./claude-bridge-files";
+import {
+  bindingRegistrySchema,
+  privateJson,
+  privatePath,
+  readPrivateBridgeJson,
+  targetSchema,
+  type ClaudeBridgeTarget,
+  type TerminalBridgeBinding as Binding,
+} from "./claude-bridge-files";
 import {
   acceptClaudeTerminal,
   claudeBridgeManagedRefusal,
   BridgeHandshakeError,
   bridgePairRefusal,
+  compatibilityStatus,
   publicClaudeBridgeRequestError,
   reconnectFailureSchema,
   reportedCliVersion,
@@ -80,11 +88,13 @@ import {
   projectTerminalHandoverSource,
   readRemoteTerminalExitSource,
   readTerminalBridgeReceipt,
+  refuseUnsentBridgeCommand,
   settleExitedClaudeTerminalInputs,
   stableTerminalValue as stable,
   terminalControlResult,
   terminalExitCommand,
   terminalInputClaim,
+  type PendingBridgeCommand as Pending,
 } from "./claude-bridge-input-receipts";
 import {
   acknowledgeDispatchedManagedCommand,
@@ -98,6 +108,8 @@ import { admitControlReceipt } from "../../sessions/control-receipts";
 import { projectSessionExecution } from "../../sessions/execution";
 import { LeadReportNotDispatched } from "../../message-lead-reports";
 import { validHistoryControl } from "../../history-control-schema";
+import { isClaudeWorkerControl } from "./claude-host-control-input";
+import { canWriteClaudeWorkerTask } from "./claude-worker-delegation";
 import { sanitizeSessionText } from "../../session-handoff";
 import { terminalSubagentActivities } from "../../session-activities";
 import type { ClaudeTranscriptObservation } from "./claude-context-usage";
@@ -121,6 +133,7 @@ import {
   type StoreReturnedTerminalReports,
 } from "./claude-bridge-reports";
 export type { ClaudeTerminalResumeClaim } from "./claude-bridge-refusal";
+export type { ClaudeBridgeTarget } from "./claude-bridge-files";
 
 const MAX_BODY = 1024 * 1024;
 const HEARTBEAT_MS = 35_000;
@@ -133,31 +146,6 @@ const terminalAttachmentInputSchema = z.tuple([
     text: z.string().max(SESSION_MESSAGE_LIMITS.bytes),
   }),
 ]);
-const targetSchema = z
-  .object({
-    sessionId: z.string().min(1).max(256),
-    nativeId: uuid,
-    workspaceId: z.string().min(1),
-    workspace: z.string().min(1),
-    registeredWorkspace: z.string().min(1),
-  })
-  .strict();
-export type ClaudeBridgeTarget = z.infer<typeof targetSchema>;
-const bindingSchema = z
-  .object({
-    version: z.literal(1),
-    bindingId: uuid,
-    target: targetSchema,
-    token: z.string().regex(/^[a-f0-9]{64}$/),
-    revoked: z.boolean(),
-    cliVersion: z.string().max(64).optional(),
-    inflight: z
-      .object({ requestId: uuid, commandId: uuid, turnId: uuid.nullable() })
-      .strict()
-      .nullable(),
-  })
-  .strict();
-type Binding = z.infer<typeof bindingSchema>;
 type ClaudeBridgeSessionScope = {
   value: Record<string, unknown>;
   id: string;
@@ -165,9 +153,6 @@ type ClaudeBridgeSessionScope = {
   controls: boolean;
 };
 type ClaudeBridgeSessionOperation = (value: Record<string, unknown>) => Promise<unknown>;
-const bindingRegistrySchema = z
-  .object({ version: z.literal(1), bindings: z.array(bindingSchema).max(64) })
-  .strict();
 type Challenge = { target: ClaudeBridgeTarget; expires: number };
 type ConnectionAttempt = (
   | { challenge: Challenge; bindingId?: never; auto?: never }
@@ -193,15 +178,6 @@ const terminalExitModelsSchema = z.object({
   models: z.array(z.tuple([uuid, z.string().min(1).max(128)])).max(64),
 });
 
-type Pending = {
-  command: ClaudeBridgeCommand;
-  requestId: string;
-  deviceId: string;
-  receipt: Pick<ReturnType<typeof admitControlReceipt>, "dispatch" | "finish">;
-  delivered: boolean;
-  resolve(value: Record<string, unknown>): void;
-  timer: ReturnType<typeof setTimeout>;
-};
 type Connection = {
   identity: ClaudeBridgeIdentity;
   leaseId: string;
@@ -222,7 +198,7 @@ type Connection = {
   /** The plugin can register a Project Agent's tools (feature `lead-tools`). */
   leadTools?: boolean;
   leadToolsRegistration?: ClaudeLeadToolsRegistration;
-  leadWorkerSettings?: boolean;
+  leadOptionalTools?: readonly string[];
   leadReportsPaused?: boolean;
   leadReportsRecovery?: Promise<void>;
   nativeReportOffers?: Map<string, number>;
@@ -328,13 +304,6 @@ interface BridgeOptions {
 }
 
 const digest = (value: string) => createHash("sha256").update(value).digest();
-
-function compatibilityStatus(connection?: Connection) {
-  if (!connection) return undefined;
-  const cliVersion = connection.identity.cliVersion;
-  const status = claudeBridgeCompatibility(cliVersion);
-  return status === "verified" || status === "unverified" ? { cliVersion, status } : undefined;
-}
 
 /** A borrowed native execution host. Closing this broker never signals a Claude process. */
 export class ClaudeBridge {
@@ -1035,7 +1004,8 @@ export class ClaudeBridge {
         connectionMissingCapabilities: this.#connectionAttempts.get(input.sessionId)
           ?.missingCapabilities,
         bridgeCompatibility: hasBinding
-          ? (compatibilityStatus(this.#connections.get(input.sessionId)) ?? null)
+          ? (compatibilityStatus(this.#connections.get(input.sessionId)?.identity.cliVersion) ??
+            null)
           : null,
         autoConnect: this.#autoStatus(target),
         reason: this.supported
@@ -1406,7 +1376,9 @@ export class ClaudeBridge {
           snapshot?.capabilities.queue === true),
       connectionGeneration: connection?.leaseId ?? this.options.bootId,
       cliVersion: connection ? `${connection.identity.cliVersion} (Claude Code)` : undefined,
-      bridgeCompatibility: valid ? (compatibilityStatus(connection) ?? null) : null,
+      bridgeCompatibility: valid
+        ? (compatibilityStatus(connection?.identity.cliVersion) ?? null)
+        : null,
       bridgeConnectionFailure: connectionFailure,
       revision: connection?.revision ?? this.#revision,
       status,
@@ -1754,16 +1726,7 @@ export class ClaudeBridge {
         (deviceId && pending.deviceId !== deviceId)
       )
         continue;
-      connection.pending = null;
-      clearTimeout(pending.timer);
-      const row = this.#bindings.get(id)!;
-      if (row.inflight?.commandId === pending.command.commandId) row.inflight = null;
-      this.#save();
-      const result = this.#result(row, pending.requestId, "not-dispatched");
-      pending.receipt.finish(result);
-      pending.resolve(result);
-      connection.wake?.();
-      this.#publish(id);
+      this.#refuseUnsent(this.#bindings.get(id)!, connection, pending);
     }
   }
 
@@ -1932,7 +1895,15 @@ export class ClaudeBridge {
       row.inflight = { requestId, commandId: command.commandId, turnId: null };
       this.#save();
     }
-    return this.#queueCommand(row, connection, command, requestId, deviceId, receipt);
+    return this.#queueCommand(
+      row,
+      connection,
+      command,
+      requestId,
+      deviceId,
+      receipt,
+      isClaudeWorkerControl(value),
+    );
   }
 
   #queueCommand(
@@ -1942,6 +1913,7 @@ export class ClaudeBridge {
     requestId: string,
     deviceId: string,
     receipt: Pending["receipt"],
+    workerTask?: boolean,
   ): Promise<Record<string, unknown>> {
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
@@ -1965,6 +1937,7 @@ export class ClaudeBridge {
         deviceId,
         receipt,
         delivered: false,
+        workerTask,
         resolve,
         timer,
       };
@@ -1981,6 +1954,20 @@ export class ClaudeBridge {
       completed,
       this.live(sessionId, true),
     );
+  }
+
+  #refuseUnsent(row: Binding, connection: Connection, pending: Pending, reason?: string) {
+    refuseUnsentBridgeCommand(
+      connection,
+      row,
+      pending,
+      () => this.#save(),
+      () => ({
+        ...this.#result(row, pending.requestId, "not-dispatched"),
+        ...(reason && { reason }),
+      }),
+    );
+    this.#publish(row.target.sessionId);
   }
 
   #credentialPath(bindingId: string): string {
@@ -2105,7 +2092,7 @@ export class ClaudeBridge {
     return offeredLeadTools(
       connection.leadTools ? this.options.lead : undefined,
       sessionId,
-      connection.leadWorkerSettings,
+      connection.leadOptionalTools,
     );
   }
 
@@ -2624,7 +2611,7 @@ export class ClaudeBridge {
         const sessionId = row.target.sessionId;
         if (input.leadTools !== undefined && this.options.lead)
           connection.leadTools = input.leadTools;
-        connection.leadWorkerSettings = !!connection.leadTools && input.leadWorkerSettings === true;
+        connection.leadOptionalTools = ClaudeLeadToolsRegistration.optional(input);
         if (input.leadToolsRegistration !== undefined && this.options.lead) {
           const registration = (connection.leadToolsRegistration ??=
             new ClaudeLeadToolsRegistration());
@@ -2751,7 +2738,18 @@ export class ClaudeBridge {
             return;
           }
           const pending = connection.pending;
-          if (pending && !pending.delivered) {
+          if (
+            pending?.workerTask &&
+            !pending.delivered &&
+            !canWriteClaudeWorkerTask(
+              this.options.dataDir,
+              sessionId,
+              pending.requestId,
+              pending.deviceId,
+            )
+          )
+            this.#refuseUnsent(row, connection, pending, "delegation-paused");
+          if (pending && connection.pending === pending && !pending.delivered) {
             this.options.validate(row.target, true, row.bindingId);
             const offered = lead(pending.command.kind === "stop");
             pending.receipt.dispatch();
@@ -2769,7 +2767,7 @@ export class ClaudeBridge {
         if (
           !connection.leadTools ||
           !this.options.lead ||
-          (input.name === "worker_settings" && !connection.leadWorkerSettings)
+          !ClaudeLeadToolsRegistration.allows(input.name, connection.leadOptionalTools)
         )
           throw new Error("bridge-feature-unavailable");
         // The binding must still be one AgentKib lets control this session.
@@ -3168,6 +3166,7 @@ export class ClaudeBridge {
           duration,
           undefined,
           event.text.trim() ? event.text : null,
+          event.occurredAt,
         );
       }
     } catch {

@@ -32,6 +32,7 @@
 | Agent 自己的目录中发现的资产 | Agent 目录中的资产 | Agent 目錄中的資產 | Agent フォルダー内のアセット | Assets in Agent folders |
 | 共用的资产来源 | 共用资产 | 共用資產 | 共有アセット | Shared assets |
 | 会话有可读取的历史 | 有历史内容 | 有歷史內容 | 履歴あり | History available |
+| Claude Code 在一轮中公开的中途摘要 | 摘要 | 摘要 | 要約 | Summary |
 | 只有会话信息，没有历史正文 | 无历史内容 | 無歷史內容 | 履歴なし | No history content |
 | 没有归属工作区的会话分组 | 未归属工作区 | 未歸屬工作區 | プロジェクトなし | No project |
 | 按 Agent 展示诊断结果 | 各 Agent 的检查结果 | 各 Agent 的檢查結果 | Agent ごとの検査結果 | Checks by Agent |
@@ -51,6 +52,8 @@
 | 发现局域网中的 AgentKib 电脑 | 附近的电脑 | 附近的電腦 | 近くのコンピューター | Nearby computers |
 | 发起配对所用的码 | 配对码 | 配對碼 | ペアリングコード | Pairing code |
 | 生成终端连接所用的码 | 生成连接码 | 產生連線碼 | 接続コードを生成 | Generate connection code |
+| 确认收窄后的 Codex 续接 | 在工作区内续接 | 在工作區內續接 | ワークスペース内で再開 | Resume in workspace |
+| Codex 原生命令的临时目录限制 | 临时目录受限 | 暫存目錄受限 | 一時ディレクトリに制限あり | Temporary directory restricted |
 
 MCP 页标题为“MCP 服务”，连接说明置于页头；折叠区使用“高级设置”，旁边始终显示灰字“官方目录、运行实例与网络”。选择 Agent 的菜单保留省略号，对话框标题使用“选择 Agent · {服务名}”。作用域以拉丁字母或数字结尾时，在中文后缀前留空格，例如“项目 northstar-api 里有 1 个服务”。“同步到 Agent”只同步已审查的服务中心连接，不表示安装 Agent、启用上游服务或改变工具分配；这些行为继续分别确认。“有历史内容”和“无历史内容”描述可读历史是否存在，不表示发送权限或运行状态；会话信息与原始文件缺失原因仍可查看。“未分类”保持原称。
 
@@ -234,6 +237,8 @@ D10、D11 的同 Agent 续接以“能否继续、在哪里运行”为准。用
 | 后台任务开关不可用：CLI 版本过低 | 需要 Claude Code {minimum} 或更新版本（当前 {version}）。 | 需要 Claude Code {minimum} 或更新版本（目前 {version}）。 | Claude Code {minimum} 以降が必要です（現在 {version}）。 | Requires Claude Code {minimum} or later (this computer has {version}). |
 | Claude Code 中途外部打开 | 你在 Claude Code 里打开了这条会话，AgentKib 已停止，避免两边同时写入 | 你在 Claude Code 裡開啟了這段對話，AgentKib 已停止，避免兩邊同時寫入 | Claude Code でこの会話が開かれたため、同時に書き込まれないよう AgentKib を停止しました。 | You opened this session in Claude Code. AgentKib stopped to avoid both sides writing at once. |
 | Windows Claude Code 原因 | Windows 上暂不支持在这里继续 Claude Code 会话 | Windows 上暫不支援在這裡繼續 Claude Code 對話 | Windows では、ここで Claude Code の会話を続ける機能はまだ使えません | Continuing Claude Code sessions here isn't supported on Windows yet |
+| 宿主确认 Claude 原生历史已移除 | 原生历史已移除 | 原生歷史已移除 | 元の履歴が削除されました | Native history removed |
+| 隐藏已移除原生历史的会话（宿主允许归档时） | 从列表移除 | 從列表移除 | 一覧から除外 | Remove from list |
 | Codex 版本过低原因 | Codex 版本过低，升级后可以在这里继续 | Codex 版本過舊，升級後可以在這裡繼續 | Codex のバージョンが古いため、更新するとここで続けられます。 | Your Codex version is too old. Update it to continue here. |
 
 Devin 一轮没有运行或没有完成的原因用 Devin 自己的说法写在输入框上方，桌面和 Web 一致；打开终端的按钮只在桌面端、只对未登录和未信任出现，AgentKib 只启动命令，Web 和手机只显示说明。达到使用上限的一轮不算失败，只显示使用上限的提示，不同时显示原因。碰到上限时先说“请稍后再试”；AgentKib 从 Devin 的 `/usage` 读出重置时间后，提示写出时间，和 Codex 一样有“不自动继续”“重置后自动继续”。
@@ -302,6 +307,22 @@ Claude Code 自动结束仅在用户停留期间真实回收进程时显示一�
 | 改动已设定的项目 Agent | 修改设定… | 修改設定… | 設定を変更… | Change settings… |
 
 “Agent”仍指 Claude Code、Codex 这类产品；项目 Agent 是一个会话担任的角色，三级依次是个人 Agent、项目 Agent、Worker。Worker 与 Agent 一样在中文界面保留英文，日文写“ワーカー”。Worker 是会话列表里能看到的独立 Codex 或 DeepSeek Harness 会话，不能叫“子代理”，子代理在一个会话内部。简体中文写“汇报”，不写“回报”，避免读成收益；繁体中文写“回報”。给 Claude Code 看的工具名（`worker_*`）和汇报开头（`[AgentKib report]`）固定用英文。
+
+### 审查闭环与主控公告
+
+| 概念 | 简体中文 | 繁體中文 | 日本語 | English |
+| --- | --- | --- | --- | --- |
+| 闭环分组 | 审查闭环 | 審查閉環 | レビューループ | Review loops |
+| 审查方处理 | 审查中 | 審查中 | レビュー中 | Reviewing |
+| 作者处理 | 修改中 | 修改中 | 修正中 | Fixing |
+| 等待额度 | 等额度 | 等額度 | 上限待ち | Waiting on limit |
+| 闭环暂停 | 已暂停 | 已暫停 | 一時停止中 | Paused |
+| Worker 参与闭环 | 审查闭环 | 審查閉環 | レビューループ | In review |
+| 公告标题 | 当前公告 | 目前公告 | 現在の連絡 | Current notice |
+| 剩余小时和分钟 | 剩余 {H} 小时 {M} 分 | 剩餘 {H} 小時 {M} 分 | 残り {H}時間{M}分 | {H}h {M}m left |
+| 剩余整小时 | 剩余 {H} 小时 | 剩餘 {H} 小時 | 残り {H}時間 | {H}h left |
+| 剩余分钟 | 剩余 {M} 分 | 剩餘 {M} 分 | 残り {M}分 | {M}m left |
+| 剩余不足一分钟 | 即将到期 | 即將到期 | まもなく終了 | Ending soon |
 
 ### Worker 汇报卡（2026-11-27）
 

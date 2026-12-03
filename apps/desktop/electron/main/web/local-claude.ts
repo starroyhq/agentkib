@@ -1,5 +1,10 @@
+import { workspaceResumeIntent } from "./codex-workspace-resume";
 import { RuntimeRequestError } from "../runtime-host";
-import { carryClaudeSendAdmission, dispatchClaude } from "./claude-dispatch";
+import {
+  carryClaudeSendAdmission,
+  dispatchClaude,
+  usesClaudeSendAdmission,
+} from "./claude-dispatch";
 import { continuationPreflightReason } from "./continuation-reason";
 import { AttachmentStore } from "./attachments";
 import { replayClaudeAttachments, settleClaudeAttachments } from "./claude-attachment-receipts";
@@ -18,8 +23,9 @@ import { assertAssignmentWorkers, workerAssignmentProject } from "./worker-assig
 export const CLAUDE_LOCAL_OWNER = "agentkib-local-owner";
 const OWNER = CLAUDE_LOCAL_OWNER;
 export interface LocalClaudeDependencies {
-  managed(params: unknown): Promise<unknown>;
+  managed(params: unknown, semanticSend?: true): Promise<unknown>;
   runtime(params: unknown): Promise<unknown>;
+  requireManagedStop?: boolean;
   receipt(params: { requestId: string; deviceId: string }): Promise<unknown>;
   sawDispatch?(requestId: string): boolean;
   approvalEvidence?(snapshot: unknown, params: Record<string, unknown>): Promise<void>;
@@ -93,10 +99,14 @@ export async function localClaudeRequest(
         priorUncertain = alreadyUncertain;
       return result;
     },
-    managed: (params: unknown) => {
+    managed: (params: unknown, semanticSend?: true) => {
       if (mutation && record(params).operation === input.operation) dispatched = true;
       return mutation && record(params).operation === input.operation
-        ? dispatchClaude(deps.managed, deps.receipt, record(params))
+        ? dispatchClaude(
+            semanticSend ? (value) => deps.managed(value, true) : deps.managed,
+            deps.receipt,
+            record(params),
+          )
         : deps.managed(params);
     },
     runtime: (params: unknown) => {
@@ -148,6 +158,24 @@ async function localClaudeRequestInner(
       candidateIds: assignmentCandidateIds(input.candidateIds),
       deviceId: OWNER,
     });
+  if (operation === "codex-workspace-resume-preview") {
+    const intent = record(input.intent);
+    const sessionId = field(input.sessionId);
+    if (
+      intent.sessionId !== sessionId &&
+      !(
+        intent.operation === "lead-assign-workers" &&
+        assignmentWorkers(intent.workers).includes(sessionId)
+      )
+    )
+      throw new Error("invalid_request");
+    return deps.managed({
+      operation,
+      sessionId,
+      deviceId: OWNER,
+      intent: workspaceResumeIntent(intent),
+    });
+  }
   if (operation === "lead-assign-workers") return assignLocalWorkers(deps, input);
   if (operation === "options") return deps.managed({ operation });
   // The DeepSeek Harness connection status is per computer.
@@ -356,12 +384,15 @@ async function localClaudeRequestInner(
   const live = record(
     await deps.managed({ operation: "live", sessionId, experimentalEnabled: true }),
   );
+  if (deps.requireManagedStop && live.executionMode !== "claude-managed")
+    throw new Error(REMOTE_ERROR_CODES.operationBusy);
   const replay = receipt.found === true && receipt.sessionId === sessionId;
   const olderManagedStop =
     operation === "stop" &&
     live.executionMode === "claude-managed" &&
     Number(input.expectedRevision) < Number(live.revision);
-  if (!replay && !olderManagedStop && live.revision !== input.expectedRevision) {
+  const semanticSend = usesClaudeSendAdmission(operation, live);
+  if (!replay && !semanticSend && !olderManagedStop && live.revision !== input.expectedRevision) {
     deps.expiredApproval?.(live, input);
     throw new Error("stale_state");
   }
@@ -377,7 +408,7 @@ async function localClaudeRequestInner(
   let validateHistory: (() => Promise<void>) | undefined;
   if (operation === "send") {
     if (input.resourceIds !== undefined) throw new Error("context_unavailable");
-    if (!replay && live.sendEnabled !== true)
+    if (!replay && !semanticSend && live.sendEnabled !== true)
       throw new Error(
         continuationPreflightReason(live.ownershipReason ?? live.reason, "control_unavailable"),
       );
@@ -440,7 +471,7 @@ async function localClaudeRequestInner(
     await deps.approvalEvidence?.(live, params);
   await validateHistory?.();
   carryClaudeSendAdmission(params, live);
-  const result = record(await deps.managed(params));
+  const result = record(await (semanticSend ? deps.managed(params, true) : deps.managed(params)));
   if (result.requestId === requestId && result.controlOutcome === "not-dispatched")
     await deps.attachments.settle(OWNER, sessionId, requestId);
   return result;

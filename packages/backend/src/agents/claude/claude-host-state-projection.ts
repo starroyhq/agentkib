@@ -1,3 +1,4 @@
+import { coldClaudeStatus } from "./claude-execution";
 import { supportsClaudeVersion } from "./claude-version";
 import {
   CLAUDE_CREATION_PERMISSION_MODES,
@@ -27,7 +28,17 @@ import {
 import { claudeEffortNeedsModel } from "./claude-runner-options";
 import { claudeScheduleNeedsUser, claudeScheduleView } from "./claude-schedule-recovery";
 
-/** The current or last observed permission, with the CLI default only as a hint. */
+/**
+ * Which permission mode this session runs in, for display only. The CLI's own report wins;
+ * a retired worker keeps showing its last report (marked `previous`); only a session whose
+ * mode was never observed and that has no selection can carry the "possibly auto" hint.
+ * Nothing here is inferred: an unknown mode stays `mode: null`. Every observation passing
+ * through also becomes the session's last report.
+ *
+ * Total on purpose. The runner reports a failing snapshot callback as a session failure and
+ * kills the process, and #streamLive runs inside that callback for every CLI frame, so this
+ * returns undefined (no `permission` field) instead of ever throwing.
+ */
 export function projectClaudePermissionView(
   id: string,
   runner: ClaudeManagedRunnerProcess | undefined,
@@ -54,6 +65,40 @@ export function projectClaudePermissionView(
   }
 }
 
+export function projectClaudeLiveOwnership(
+  live: Record<string, unknown>,
+  ownershipReason: string | null,
+): void {
+  if (ownershipReason) {
+    live.sendEnabled = false;
+    if (live.status !== "outcome-unknown") live.reason = ownershipReason;
+    if (
+      ["claude-owner-busy", "claude-background-session-running", "owner-opened-elsewhere"].includes(
+        ownershipReason,
+      )
+    )
+      live.executionLocation = "external";
+  } else if (
+    typeof live.reason === "string" &&
+    [
+      "claude-owner-busy",
+      "claude-background-session-running",
+      "owner-opened-elsewhere",
+      "claude-owner-check-unavailable",
+    ].includes(live.reason)
+  )
+    live.reason = null;
+}
+
+export function projectClaudeMissingHistory(live: Record<string, unknown>): void {
+  Object.assign(live, {
+    status: "outcome-unknown",
+    reason: REMOTE_ERROR_CODES.claudeTranscriptMissing,
+    sendEnabled: false,
+    stopEnabled: false,
+  });
+}
+
 export function projectClaudeManagedLiveSource(
   record: Pick<ClaudeRecord, "nativeId" | "workspaceId" | "released"> | null | undefined,
   bootId: string,
@@ -64,6 +109,7 @@ export function projectClaudeManagedLiveSource(
     workspaceId: record?.workspaceId ?? null,
     runtimeBootId: bootId,
     executionMode: "claude-managed",
+    ...(record && !record.released && { sendAdmissionVersion: 1 }),
     ...(record &&
       !record.released &&
       typeof blockScope === "function" && {
@@ -174,6 +220,31 @@ export function verifyClaudeCatalogSelection(
   if (settings.effort && !option?.supportedEffortLevels?.includes(settings.effort))
     throw new Error("unsupported-effort");
   return settings.model && option ? { ...settings, model: option.value } : settings;
+}
+
+export function shouldStageClaudeNativeSelection(
+  input: Record<string, unknown>,
+  host: ClaudeHostState,
+  runner: ClaudeManagedRunnerProcess | undefined,
+  pendingSelection: boolean,
+  hasGoalEndpoint: boolean,
+): boolean {
+  if (
+    input.operation !== "settings" ||
+    !host.nativeHandoverModel ||
+    input.resetDefaults === true ||
+    input.permissionMode !== undefined ||
+    (input.model === undefined && typeof input.effort !== "string") ||
+    hasGoalEndpoint ||
+    !runner?.canStageIdleSettings()
+  )
+    return false;
+  const model = host.settings.model;
+  // Only a confirmed, explicit selection already active on this runner can
+  // take an effort-only change without altering the next launch selection.
+  if (pendingSelection || !model || input.model !== undefined) return true;
+  const option = claudeModelOption(runner.optionsSnapshot.models, model);
+  return !option?.supportedEffortLevels?.some((level) => level === input.effort);
 }
 
 function handoverEffortNeedsModel(host: ClaudeHostState) {
@@ -339,4 +410,81 @@ export function projectClaudeSettingsMenu(
     apps: [],
     contextReferences: { supportedTypes: ["file", "directory", "skill"] },
   };
+}
+
+export function projectClaudeCatalogContinuation({
+  persisted,
+  unconfirmed,
+  missingHistory,
+  runner,
+  ownership,
+  starting,
+  supported,
+  installationMissing,
+}: {
+  persisted?: Record<string, unknown>;
+  unconfirmed: boolean;
+  missingHistory: boolean;
+  runner?: ClaudeManagedRunnerProcess;
+  ownership?: { at: number; reason: string | null };
+  starting: boolean;
+  supported: boolean;
+  installationMissing?: string;
+}): Record<string, unknown> | undefined {
+  const runnerStatus =
+    unconfirmed && !runner?.hasWorker
+      ? "outcome-unknown"
+      : (runner?.status ?? (persisted && coldClaudeStatus(persisted)));
+  if (missingHistory)
+    return {
+      status: "outcome-unknown",
+      executionLocation: null,
+      reason: REMOTE_ERROR_CODES.claudeTranscriptMissing,
+    };
+  const status = runnerStatus === "waiting-approval" ? "awaiting-approval" : runnerStatus;
+  // A cached external owner cannot turn an unresolved outcome into a fork choice.
+  if (status === "outcome-unknown")
+    return {
+      status,
+      executionLocation: runner?.hasWorker ? "agentkib" : null,
+      ownershipReason: null,
+      reason: "control-outcome-unconfirmed",
+    };
+  if (runner?.isRetiring)
+    return {
+      status: status ?? "idle",
+      executionLocation: "agentkib",
+      ownershipReason: null,
+      reason: "session-retiring",
+    };
+  const reason = ownership && Date.now() - ownership.at < 5000 ? ownership.reason : null;
+  if (runner?.hasWorker || starting)
+    return {
+      status: starting ? "starting" : (status ?? "idle"),
+      executionLocation: "agentkib",
+      ownershipReason: reason,
+      ...(runner?.backgroundTaskCount ? { backgroundTasks: runner.backgroundTaskCount } : {}),
+    };
+  if (reason)
+    return {
+      status: "idle",
+      executionLocation: [
+        "claude-owner-busy",
+        "claude-background-session-running",
+        "owner-opened-elsewhere",
+      ].includes(reason)
+        ? "external"
+        : null,
+      ownershipReason: reason,
+      reason,
+    };
+  if (!supported)
+    return { status: "unsupported", executionLocation: null, reason: "platform-unsupported" };
+  if (installationMissing)
+    return {
+      status: "unsupported",
+      executionLocation: null,
+      reason: installationMissing,
+    };
+  return undefined;
 }

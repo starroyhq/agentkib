@@ -10,7 +10,7 @@ import {
   usageLimitContinue,
   type UsageLimit,
 } from "../../usage-limit";
-import { usageLimitAccountChanged } from "../../usage-limit-account";
+import { usageLimitAccountChanged } from "../../sessions/usage-limit-account";
 import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
 
 export type TaskStartObserver = (sessionId: string, requestId: string) => void;
@@ -178,6 +178,17 @@ export function claudeScheduleNeedsUser(state: ClaudeHostState): boolean {
   return (state.automaticWorkFailures?.count ?? 0) > automaticWorkDelays.length;
 }
 
+function claudeScheduleHasUnsettledDispatch(state: ClaudeHostState): boolean {
+  return state.work.some(({ status }) => status === "dispatched" || status === "unknown");
+}
+
+export function canResumeClaudeScheduleQueue(state: ClaudeHostState): boolean {
+  return (
+    (state.paused || state.queueResumeRequired === true || claudeScheduleNeedsUser(state)) &&
+    !claudeScheduleHasUnsettledDispatch(state)
+  );
+}
+
 export function claudeWorkerQueueNeedsResume(state: ClaudeHostState): boolean {
   const reason = state.reason;
   return (
@@ -328,6 +339,24 @@ export function resumeClaudeScheduleQueue(state: ClaudeHostState, resumeUnconfir
     return;
   }
   clearClaudeSchedulePause(state);
+}
+
+export function resumeClaudeScheduleControl(
+  state: ClaudeHostState,
+  operation: "queue-resume" | "goal-resume",
+) {
+  if (claudeScheduleHasUnsettledDispatch(state)) throw new Error("control-outcome-unconfirmed");
+  resumeClaudeScheduleQueue(state, operation === "queue-resume");
+  if (operation === "goal-resume") {
+    const goal = state.goal;
+    if (!goal || goal.status === "completed") throw new Error("goal-unavailable");
+    if (goal.tokenBudget !== null && goal.usageIncomplete) throw new Error("usage-unavailable");
+    if (goal.tokenBudget !== null && goal.tokensUsed >= goal.tokenBudget)
+      throw new Error("token-budget-exhausted");
+    goal.status = "active";
+    goal.reason = null;
+  }
+  return {};
 }
 
 /** System observations leave an explicit pause in place. */

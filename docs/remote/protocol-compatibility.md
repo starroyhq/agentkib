@@ -75,6 +75,12 @@ Claude 的原生用户行可带 `clientUserMessageId`（原请求 UUID），历�
 
 出自已核验历史页的流快照在 `snapshot.payload.blockSourceScope` 携带相同代别名，包括没有事件的快照。原生行和轮次的删除标记只对同代历史生效。终端工具和实时预览保留原有删除标记，旧版客户端仍可按原有协议处理。
 
+## Claude Code 中途摘要
+
+支持渲染 Claude Code「summary」的客户端在会话历史 `/events`、子会话历史 `/subagent/events` 和详情 `/stream` 上声明 `claudeUpdates=1`。桌面 IPC 订阅使用第四个参数 `true`，历史使用同一查询参数。对端 TLS 历史在既有 `accepts.eventKinds` 中追加 `claude-update-summary`，并保留 `agent-message`。切换能力时重新读取历史、建立新订阅。
+
+已落盘的可见摘要是 `kind: "agent-message"`、`message_phase: "commentary"`、`claude_update_summary: true` 的独立行。旧客户端未声明能力时省略这些行，沿用原游标。若某条摘要独立作为流事件发出，旧客户端收到同序号的空失效帧。新客户端接旧宿主时，字段可缺席。摘要使用已完成的原生记录，终端流与托管流上的思考增量不提供正文。 [共享样例](../../packages/runtime-protocol/test/fixtures/claude-visible-updates.json)
+
 ## 配对设备指派 Worker
 
 通过 `GET /api/web/v1/access` 的可选字段 `projectAgentAssignmentVersion: 1` 启用指派入口。配对设备按现有目录授权读取工作区。指派需要完整访问以及 `device.send`、`device.manage`、`device.advancedControl` 和 `device.settings`。项目 Agent 已委派审批时还需要 `device.approve`。

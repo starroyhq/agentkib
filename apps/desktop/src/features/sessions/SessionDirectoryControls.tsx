@@ -2,7 +2,9 @@ import { DesktopHistorySearch } from "./DesktopHistorySearch";
 import { readStateCopy } from "@agentkib/session-ui";
 import { useEffect, useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { Bell, ListFilter, SlidersHorizontal, X } from "lucide-react";
+import { Bell, ListFilter, SlidersHorizontal, SquarePen, X } from "lucide-react";
+import { cn } from "cn";
+import { ariaShortcut, formatShortcut, getShortcutDefinition } from "@/core/keyboard-shortcuts";
 import { AGENT_KINDS } from "@/core/agents";
 import type { AgentKind } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
@@ -12,6 +14,7 @@ import {
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
@@ -23,6 +26,12 @@ import {
 import { useSessionHub } from "./SessionHubContext";
 import { useSessionViewStore, type SessionRecordFilter } from "./session-view-store";
 import { SessionDirectoryAgentFilter } from "./SessionDirectoryAgentFilter";
+import {
+  startDesktopNewSession,
+  useDesktopNewSessionEntry,
+} from "./new-session/desktop-new-session-entry";
+
+const recordFilters = ["current", "archived", "metadata", "all"] as const;
 
 export function SessionDirectoryControls({
   onAgentChange,
@@ -33,6 +42,10 @@ export function SessionDirectoryControls({
 }) {
   const { tr, locale } = useI18n();
   const hub = useSessionHub();
+  const { state: newSessionState } = useDesktopNewSessionEntry(hub);
+  const creating = useSessionViewStore((state) => state.creatingConversation);
+  const newSessionActive = newSessionState === "ready" && (!hub.selected || creating);
+  const newSessionShortcut = getShortcutDefinition("new-session");
   const view = useSessionViewStore(
     useShallow((state) => ({
       agent: state.agent,
@@ -73,9 +86,27 @@ export function SessionDirectoryControls({
     Number(view.execution) +
     Number(view.collections);
   const filtersActive = activeFilterCount > 0;
+  const counts = useMemo(() => {
+    const counts = { current: 0, archived: 0, metadata: 0, all: 0 };
+    const workspaces = new Set(hub.workspaces.map(({ id }) => id));
+    for (const session of hub.sessions) {
+      if (!workspaces.has(session.workspace_id)) continue;
+      if (agent !== "all" && session.agent !== agent) continue;
+      if (view.host !== "all" && (session.remote?.host_id ?? "local") !== view.host) continue;
+      counts.all++;
+      if (session.archived) counts.archived++;
+      if (!session.archived && session.availability === "readable") counts.current++;
+      if (session.availability === "metadata-only") counts.metadata++;
+    }
+    return counts;
+  }, [hub.sessions, hub.workspaces, agent, view.host]);
+  const countsAvailable = hub.usable ?? hub.ready;
   return (
     <div
-      className={`session-directory-controls grid pb-2 ${hasAgentFilter ? "gap-1 pt-0.5" : "gap-3 pt-3"}`}
+      className={cn(
+        "session-directory-controls @container grid pb-1.5",
+        hasAgentFilter ? "pt-0.5" : "pt-2.5",
+      )}
     >
       <SessionDirectoryAgentFilter
         agents={agents}
@@ -84,6 +115,33 @@ export function SessionDirectoryControls({
         onChange={onAgentChange}
         disabled={!hub.enabled}
       />
+      <Button
+        variant="bare"
+        size="content"
+        type="button"
+        data-sidebar-navigate=""
+        aria-current={newSessionActive ? "page" : undefined}
+        aria-keyshortcuts={ariaShortcut(newSessionShortcut)}
+        disabled={newSessionState !== "ready"}
+        onClick={() => startDesktopNewSession(hub)}
+        className={cn(
+          "group/new-session mx-2 mb-2 flex h-9 min-h-9 min-w-0 items-center justify-start gap-2 rounded-[0.625rem] px-3 text-left text-[0.8125rem] font-[520] text-[color:color-mix(in_srgb,var(--sidebar-foreground)_82%,transparent)] hover:bg-sidebar-accent/70 hover:text-sidebar-accent-foreground active:translate-y-px active:scale-[0.99] active:bg-sidebar-accent motion-reduce:transform-none focus-visible:!outline-sidebar-ring disabled:pointer-events-auto disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent pointer-coarse:min-h-11",
+          hasAgentFilter && "mt-1.5",
+          newSessionActive && "bg-sidebar-accent font-semibold text-sidebar-accent-foreground",
+        )}
+      >
+        <SquarePen size={16} strokeWidth={1.8} className="shrink-0" aria-hidden />
+        <span className="min-w-0 flex-1 truncate">{tr("sessions.newConversation")}</span>
+        <kbd
+          className={cn(
+            "shrink-0 font-sans text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 tabular-nums group-hover/new-session:text-muted-foreground @max-[13rem]:hidden",
+            newSessionActive && "text-muted-foreground",
+          )}
+          aria-hidden
+        >
+          {formatShortcut(newSessionShortcut)}
+        </kbd>
+      </Button>
       <div
         data-session-directory-toolbar
         className="flex min-h-9 items-center justify-between gap-2 pr-5.5 pl-3.5"
@@ -127,7 +185,22 @@ export function SessionDirectoryControls({
                 </span>
               )}
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-48" positionerClassName="z-80">
+            <DropdownMenuContent align="end" className="min-w-52" positionerClassName="z-80">
+              <DropdownMenuRadioGroup
+                value={view.filter}
+                onValueChange={(value) => view.setFilter(value as SessionRecordFilter)}
+              >
+                <DropdownMenuLabel>{tr("conversations.filterLabel")}</DropdownMenuLabel>
+                {recordFilters.map((filter) => (
+                  <DropdownMenuRadioItem key={filter} value={filter} className="min-h-8">
+                    {tr(`conversations.filter.${filter}`)}{" "}
+                    <span className="ml-auto pl-4 text-xs text-muted-foreground tabular-nums">
+                      {countsAvailable ? counts[filter] : "—"}
+                    </span>
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+              <DropdownMenuSeparator />
               {!!hub.remoteHosts?.length && (
                 <DropdownMenuSub>
                   <DropdownMenuSubTrigger>{tr("remote.hostFilter")}</DropdownMenuSubTrigger>
@@ -148,21 +221,6 @@ export function SessionDirectoryControls({
                   </DropdownMenuSubContent>
                 </DropdownMenuSub>
               )}
-              <DropdownMenuSub>
-                <DropdownMenuSubTrigger>{tr("conversations.filterLabel")}</DropdownMenuSubTrigger>
-                <DropdownMenuSubContent className="min-w-44" positionerClassName="z-80">
-                  <DropdownMenuRadioGroup
-                    value={view.filter}
-                    onValueChange={(value) => view.setFilter(value as SessionRecordFilter)}
-                  >
-                    {(["current", "archived", "metadata", "all"] as const).map((filter) => (
-                      <DropdownMenuRadioItem key={filter} value={filter}>
-                        {tr(`conversations.filter.${filter}`)}
-                      </DropdownMenuRadioItem>
-                    ))}
-                  </DropdownMenuRadioGroup>
-                </DropdownMenuSubContent>
-              </DropdownMenuSub>
               <DropdownMenuCheckboxItem
                 checked={view.execution}
                 onCheckedChange={(checked) => view.setExecution(checked)}

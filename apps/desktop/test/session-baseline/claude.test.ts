@@ -352,9 +352,66 @@ describe.skipIf(process.platform === "win32")(
       expect(userFrames()).toHaveLength(1);
     });
 
+    it("serializes duplicate sends while the first request is prepared but not dispatched", async () => {
+      cli.setPlan({ noResult: true });
+      const sessionId = await create();
+      // The repeated request still carries the cursor from before the original claim.
+      const request = { ...(await receiptRequest(sessionId)), sendClaimSequence: 0 };
+      const prepared = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const send = ClaudeManagedRunnerProcess.prototype.send;
+      const recorded = vi
+        .spyOn(ClaudeManagedRunnerProcess.prototype, "send")
+        .mockImplementationOnce(async function (...args) {
+          prepared.resolve();
+          await release.promise;
+          return send.apply(this, args);
+        });
+      const first = submit(request);
+      let duplicate: Promise<unknown> | undefined;
+      try {
+        await Promise.race([
+          prepared.promise,
+          first.then(() => {
+            throw new Error("send completed before reaching the dispatch barrier");
+          }),
+        ]);
+        expect(
+          readControlReceipt(dataDir(), {
+            requestId: request.requestId,
+            deviceId: request.deviceId,
+          }),
+        ).toMatchObject({ found: true, status: "unknown", ack: null });
+        expect(userFrames()).toHaveLength(0);
+        duplicate = submit(request);
+        void duplicate.catch(() => undefined);
+      } finally {
+        release.resolve();
+        await first;
+      }
+      const ack = await first;
+      expect(ack).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      await expect(duplicate).resolves.toEqual(ack);
+      await expect(findReceipt(request.requestId)).resolves.toMatchObject({
+        found: true,
+        status: "accepted",
+        ack,
+      });
+      expect(recorded).toHaveBeenCalledTimes(1);
+      expect(await waitForUserFrames(1)).toMatchObject([
+        { uuid: request.requestId, message: { role: "user", content: request.text } },
+      ]);
+    });
+
     it("replays send and host queue acknowledgments after reboot with a fresh boot ID", async () => {
       const sessionId = await create();
       const send = await receiptRequest(sessionId);
+      const { sendAdmission } = (await submit({
+        operation: "live",
+        sessionId,
+        experimentalEnabled: true,
+      })) as Body;
+      expect(sendAdmission).toMatch(/^[a-f0-9]{64}$/);
       const sent = await submit(send);
       await expect.poll(() => live(sessionId)).toMatchObject({ status: "idle" });
       const queue = await receiptRequest(sessionId, "queue-add");
@@ -373,8 +430,29 @@ describe.skipIf(process.platform === "win32")(
       const { runtimeBootId } = await live(sessionId);
       expect(runtimeBootId).toBeTypeOf("string");
       expect(runtimeBootId).not.toBe(send.runtimeBootId);
-      await expect(submit(send)).rejects.toThrow("invalid-managed-control");
+      await expect(submit(send)).resolves.toEqual(sent);
       await expect(submit({ ...send, runtimeBootId })).resolves.toEqual(sent);
+      for (const { input, error } of [
+        { input: { ...send, requestId: randomUUID() }, error: "runtime-restarted" },
+        {
+          input: { ...send, requestId: randomUUID(), sendAdmission },
+          error: "stale-runtime-boot",
+        },
+      ]) {
+        const refusal = await submit(input);
+        expect(refusal).toMatchObject({
+          requestId: input.requestId,
+          accepted: false,
+          completed: false,
+          controlOutcome: "not-dispatched",
+          error,
+        });
+        await expect(findReceipt(input.requestId)).resolves.toMatchObject({
+          found: true,
+          status: "not-dispatched",
+          ack: refusal,
+        });
+      }
       await expect(submit({ ...queue, runtimeBootId })).resolves.toEqual(queued);
       await expect(
         Promise.all([send, queue].map(({ requestId }) => findReceipt(requestId))),

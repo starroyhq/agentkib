@@ -8,9 +8,10 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import type { ConversationSubscription, SessionStreamEvent } from "@agentkib/conversation-state";
-import type { Access, ConversationReadState, Live } from "@agentkib/web-client";
+import type { Access, ConversationEvent, ConversationReadState, Live } from "@agentkib/web-client";
 import { StrictMode } from "react";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { AppDialogProvider } from "@/components/AppDialogProvider";
@@ -103,11 +104,13 @@ function createHost({
   state = live,
   catalogSession = session,
   catalogSessions = [catalogSession],
+  history = () => [transcriptEvent("history", "Existing window history")],
   streamLimit = Infinity,
 }: {
   state?: Live;
   catalogSession?: ConversationSessionSummary;
   catalogSessions?: ConversationSessionSummary[];
+  history?: (sessionId: string) => ConversationEvent[];
   streamLimit?: number;
 } = {}) {
   const listeners = new Set<(event: SessionStreamEvent<Live>) => void>();
@@ -140,7 +143,10 @@ function createHost({
         case "events":
           return {
             status: 200,
-            body: { events: [transcriptEvent("history", "Existing window history")], warnings: [] },
+            body: {
+              events: history(new URLSearchParams(path.split("?")[1]).get("sessionId") ?? ""),
+              warnings: [],
+            },
           };
         case "live": {
           const sessionId = new URLSearchParams(path.split("?")[1]).get("sessionId") ?? session.id;
@@ -309,7 +315,9 @@ async function openDesktopConversation(options?: Parameters<typeof createHost>[0
   window.desktopConversation = host.bridge;
   const router = await renderDesktop();
   expect(screen.getByText("Existing window history")).toBeVisible();
-  await waitFor(() => expect(host.subscribe).toHaveBeenCalledWith(session.id, undefined));
+  await waitFor(() =>
+    expect(host.subscribe).toHaveBeenCalledWith(session.id, undefined, undefined, true),
+  );
   return { host, router };
 }
 
@@ -323,6 +331,49 @@ function directorySpinner() {
 function runningHint() {
   return document.querySelector("[data-session-turn-status='running']");
 }
+
+it.each(["all", "claude-code"] as const)(
+  "opens the Worker report target in the desktop route with the %s Agent filter",
+  async (filter) => {
+    const lead = { ...session, agent: "claude-code" } as const;
+    const worker = { ...session, id: "codex-worker", title: "Codex Worker" };
+    useSessionViewStore.getState().setAgent(filter);
+    const { router } = await openDesktopConversation({
+      catalogSessions: [lead, worker],
+      history: (id) =>
+        id === worker.id
+          ? [transcriptEvent("worker-history", "Worker native history")]
+          : [
+              transcriptEvent("history", "Existing window history"),
+              {
+                ...transcriptEvent("worker-report", "A Worker finished the task"),
+                kind: "user-message",
+                worker_reports: {
+                  reportId: "report",
+                  parts: [
+                    {
+                      kind: "turn-ended",
+                      workerSessionId: worker.id,
+                      workerName: "worker-1",
+                      agent: "codex",
+                      occurredAt: "2026-12-02T12:00:00Z",
+                      requiresUser: false,
+                      outcome: "completed",
+                    },
+                  ],
+                },
+              },
+            ],
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "View session" }));
+
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({ sessionId: worker.id }),
+    );
+    expect(await screen.findByText("Worker native history")).toBeVisible();
+  },
+);
 
 it("uses the restored Claude catalog title for both the sidebar and the open conversation", async () => {
   const title = "Claude title saved by AgentKib";
@@ -544,7 +595,9 @@ it("opens a fresh subscription when the index is re-enabled during a conversatio
 
   await act(async () => setIndexEnabled(true));
   expect(await screen.findByText("Existing window history")).toBeVisible();
-  await waitFor(() => expect(host.subscribe).toHaveBeenCalledWith(session.id, undefined));
+  await waitFor(() =>
+    expect(host.subscribe).toHaveBeenCalledWith(session.id, undefined, undefined, true),
+  );
   expect(host.envelope(0).subscriptionId).not.toBe(subscription);
   const operations = host.request.mock.calls.map(([path]) => path.split("?")[0]);
   expect(operations).toContain("events");
@@ -570,7 +623,9 @@ it("rotates beyond the desktop stream limit and releases all owners when the win
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${target.title}`) }));
     });
-    await waitFor(() => expect(host.subscribe).toHaveBeenCalledWith(target.id, undefined));
+    await waitFor(() =>
+      expect(host.subscribe).toHaveBeenCalledWith(target.id, undefined, undefined, true),
+    );
     expect(host.limitRejections).toEqual([]);
     await waitFor(() => expect(stop()).toBeEnabled());
     const reply = `Live reply from ${target.title}`;
@@ -635,4 +690,74 @@ it("reports a full stream budget and restores live controls when a slot is relea
     }),
   );
   expect(await screen.findByText("Live reply after reopening")).toBeVisible();
+});
+
+it("opens a review participant in the real desktop window route", async () => {
+  const lead = { ...session, agent: "claude-code" } as const;
+  const worker = { ...session, id: "review-worker", title: "Review Worker" };
+  vi.mocked(api.workspaceSessions).mockResolvedValue([lead, worker]);
+  const host = createHost({
+    catalogSessions: [lead, worker],
+    state: { ...live, executionMode: "claude-managed", executionLocation: "agentkib" },
+  });
+  const request = host.request.getMockImplementation()!;
+  host.request.mockImplementation((path, body) =>
+    path.startsWith("events?") &&
+    new URLSearchParams(path.split("?")[1]).get("sessionId") === worker.id
+      ? Promise.resolve({
+          status: 200,
+          body: {
+            events: [transcriptEvent("worker-history", "Participant native history")],
+            warnings: [],
+          },
+        })
+      : request(path, body),
+  );
+  const claude = {
+    request: vi.fn(async ({ operation }: { operation: string }) =>
+      operation === "lead-status"
+        ? {
+            lead: {
+              sessionId: lead.id,
+              paused: false,
+              scope: { workspaceIds: [workspace.id], policies: [], maxLanes: 4, maxAutoTurns: 25 },
+              pendingReports: 0,
+              workers: [],
+              reviews: [
+                {
+                  exchange: "review",
+                  subject: "Check export",
+                  author: "Worker reviewing the export",
+                  authorSessionId: worker.id,
+                  reviewer: "Other participant",
+                  waitingFor: "Other participant",
+                  round: 1,
+                  maxRounds: 3,
+                  status: "reviewing",
+                  createdAt: "2026-12-02T12:00:00Z",
+                },
+              ],
+            },
+          }
+        : { available: false },
+    ),
+  };
+  vi.stubGlobal("agentkibDesktop", {
+    claude,
+    events: { onRuntimeStatus: () => () => {} },
+  });
+  window.desktopConversation = host.bridge;
+  const router = await renderDesktop(lead);
+  expect(await screen.findByText("Existing window history")).toBeVisible();
+
+  const user = userEvent.setup();
+  const toolbar = document.querySelector<HTMLElement>("[data-session-window-session]")!;
+  await user.click(within(toolbar).getByRole("button", { name: tr("common.moreActions") }));
+  await user.click(await screen.findByRole("menuitem", { name: "Session actions…" }));
+  const participant = await screen.findByRole("button", { name: "Worker reviewing the export" });
+  await user.click(participant);
+
+  await waitFor(() => expect(router.state.location.search).toMatchObject({ sessionId: worker.id }));
+  expect(await screen.findByText("Participant native history")).toBeVisible();
+  expect(screen.queryByRole("dialog", { name: "Session actions" })).not.toBeInTheDocument();
 });

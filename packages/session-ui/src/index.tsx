@@ -55,7 +55,7 @@ export {
   sessionBannerAtComposer,
   sessionConnectionBanner,
 } from "./agents/session-connection-notices";
-export { resolveSessionProvider } from "./session-provider";
+export { resolveSessionProvider, sessionProviderPolicyDisabled } from "./session-provider";
 export {
   connectionManagementUnavailableReason,
   sessionConnectionPanels,
@@ -205,6 +205,7 @@ export {
 export { livePreviewCopy } from "./conversation/sessions/live-preview-copy";
 export {
   offerNewSessionDraft,
+  keepNewSessionDraftUnsent,
   takeNewSessionDraft,
   readNewSessionTarget,
   rememberNewSessionTarget,
@@ -453,6 +454,12 @@ export { sessionTurnStatus } from "./session-turn-status";
 export { SessionDetail, type SessionDetailProps } from "./session-detail";
 export { useSessionDetailReadState } from "./session-detail-read-state";
 export {
+  isWorkspaceResumeRefusal,
+  workspaceResumeCopy,
+  type ConfirmWorkspaceResume,
+  type WorkspaceResumeIntent,
+} from "./agents/codex/workspace-resume";
+export {
   DelegationPausedSlot,
   isDelegationPaused,
   SessionDetailHeader,
@@ -616,6 +623,14 @@ export {
 } from "./new-session-add";
 
 export {
+  createNewSessionDraftStore,
+  useNewSessionComposerDraft,
+  trackNewSessionDraftReceipt,
+  takeNewSessionDraftReceipt,
+  type NewSessionComposerDraft,
+  type NewSessionDraftStore,
+} from "./new-session-composer-draft";
+export {
   parseGoalDraft,
   useNewSessionGoalDraft,
   type NewSessionDraft,
@@ -643,3 +658,4 @@ export {
   useKeepWindowedSessionRow,
   WindowedSessionRows,
 } from "./windowed-session-rows";
+export { homeSessionAction } from "./home-session-action";

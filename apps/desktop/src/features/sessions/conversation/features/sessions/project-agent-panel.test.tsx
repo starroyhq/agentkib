@@ -4,10 +4,16 @@ import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import {
   ProjectAgentPanel,
   SessionPlatformProvider,
+  type ProjectAgentPanelClient,
   type SessionPlatform,
 } from "@agentkib/session-ui";
-import { ApiError, type Access } from "@agentkib/web-client";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  ApiError,
+  WebClient,
+  type Access,
+  type ProjectAgentReviewSummary,
+} from "@agentkib/web-client";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { cn } from "cn";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Button } from "@agentkib/ui/button";
@@ -39,7 +45,13 @@ function DesktopPanel({ locale = "en-US" }: { locale?: string }) {
   );
 }
 
-function WebPanel({ device }: { device: DeviceGrants }) {
+function WebPanel({
+  device,
+  panelClient = client,
+}: {
+  device: DeviceGrants;
+  panelClient?: ProjectAgentPanelClient;
+}) {
   return (
     <SessionPlatformProvider platform={{ kind: "web", components } as SessionPlatform}>
       <ProjectAgentPanel
@@ -47,7 +59,7 @@ function WebPanel({ device }: { device: DeviceGrants }) {
         selected="lead-1"
         choose={choose}
         formatCatalogTime={() => "3 min ago"}
-        client={client}
+        client={panelClient}
         device={{ id: "test", name: "Test", send: false, approve: false, ...device }}
       />
     </SessionPlatformProvider>
@@ -95,6 +107,216 @@ beforeEach(() => {
   projectAgent.mockResolvedValue({ lead: null });
 });
 afterEach(cleanup);
+
+const review = (overrides: Partial<ProjectAgentReviewSummary> = {}): ProjectAgentReviewSummary => ({
+  exchange: "exchange",
+  subject: "Review the export",
+  author: "Alex",
+  reviewer: "Sam",
+  round: 0,
+  maxRounds: 3,
+  waitingFor: "Alex",
+  status: "fixing",
+  createdAt: "2026-12-02T08:00:00Z",
+  ...overrides,
+});
+
+it.each([
+  { platform: "desktop", read: request, panel: <DesktopPanel /> },
+  { platform: "Web", read: projectAgent, panel: <WebPanel device={full} /> },
+])(
+  "keeps review order, participant identities, and Worker labels on $platform",
+  async ({ read, panel }) => {
+    read.mockResolvedValue(
+      agent({
+        workers: [
+          { name: "Alex", sessionId: "alex-1", status: "idle" },
+          { name: "Alex", sessionId: "alex-2", status: "idle" },
+          { name: "Sam", sessionId: "sam", status: "idle" },
+        ],
+        reviews: [
+          review({
+            exchange: "paused",
+            subject: "Paused review",
+            status: "paused",
+            createdAt: "2026-12-02T08:03:00Z",
+          }),
+          review({
+            exchange: "limited",
+            subject: "Waiting review",
+            status: "waiting-limit",
+            waitingFor: "Sam",
+            createdAt: "2026-12-02T08:02:00Z",
+          }),
+          review({ authorSessionId: "alex-2" }),
+          review({
+            exchange: "reviewing",
+            subject: "Second review",
+            status: "reviewing",
+            round: 2,
+            waitingFor: "Sam",
+            createdAt: "2026-12-02T08:01:00Z",
+          }),
+        ],
+      }),
+    );
+    render(panel);
+
+    const group = await screen.findByRole("region", { name: "Review loops" });
+    const items = within(group).getAllByRole("listitem");
+    expect(items.map((item) => item.querySelector("[title]")?.getAttribute("title"))).toEqual([
+      "Review the export",
+      "Second review",
+      "Waiting review",
+      "Paused review",
+    ]);
+    expect(within(items[0]).getByText("Fixing")).toBeVisible();
+    expect(within(items[0]).queryByText("0/3")).not.toBeInTheDocument();
+    expect(within(items[1]).getByText("2/3")).toBeVisible();
+    expect(within(items[1]).getByText("Reviewing")).toBeVisible();
+    expect(within(items[2]).getByText("Waiting on limit")).toBeVisible();
+    expect(within(items[3]).getByText("Paused")).toBeVisible();
+    expect(within(items[3]).queryByRole("button", { name: "Alex" })).not.toBeInTheDocument();
+    expect(within(items[3]).getByText("Alex")).toBeVisible();
+    fireEvent.click(within(items[0]).getByRole("button", { name: "Alex" }));
+    fireEvent.click(within(items[1]).getByRole("button", { name: "Sam" }));
+    expect(choose.mock.calls).toEqual([["alex-2"], ["sam"]]);
+    expect(screen.getAllByText("Fixing")).toHaveLength(2);
+    expect(screen.getAllByText("Reviewing")).toHaveLength(2);
+    expect(screen.queryByText("In review")).not.toBeInTheDocument();
+    expect(within(group).queryByRole("button", { name: /stop review/i })).not.toBeInTheDocument();
+  },
+);
+
+it("omits optional sections for an older host, and hides the read-only notice at expiry", async () => {
+  request.mockResolvedValue(agent());
+  const view = render(<DesktopPanel />);
+  await screen.findByRole("button", { name: "Pause delegation" });
+  expect(screen.queryByText("Review loops")).not.toBeInTheDocument();
+  expect(screen.queryByText("Current notice")).not.toBeInTheDocument();
+  view.unmount();
+
+  vi.useFakeTimers();
+  try {
+    const now = new Date("2026-12-02T08:00:00Z");
+    vi.setSystemTime(now);
+    request.mockResolvedValue(
+      agent({
+        reviews: [],
+        notice: { text: "Keep the release checks targeted.", expiresAt: now.getTime() + 90_000 },
+      }),
+    );
+    render(<DesktopPanel />);
+    await act(async () => {});
+    expect(screen.getByText("Current notice")).toBeVisible();
+    expect(screen.getByText("1m left")).toBeVisible();
+    expect(screen.getByText("Keep the release checks targeted.")).toBeVisible();
+    expect(screen.queryByText("Review loops")).not.toBeInTheDocument();
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(screen.getByText("Ending soon")).toBeVisible();
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(screen.queryByText("Current notice")).not.toBeInTheDocument();
+    expect(manageProjectAgent).not.toHaveBeenCalled();
+  } finally {
+    cleanup();
+    vi.useRealTimers();
+  }
+});
+
+it.each([-300_000, 300_000])(
+  "uses the host clock when the paired browser is skewed by %d ms",
+  async (offset) => {
+    vi.useFakeTimers();
+    try {
+      const hostStart = Date.parse("2026-12-02T08:00:00Z");
+      vi.setSystemTime(hostStart + offset);
+      const panelClient = new WebClient(async () =>
+        Response.json(
+          {
+            ...agent({
+              notice: { text: "Host announcement.", expiresAt: hostStart + 90_000 },
+            }),
+            hostNow: hostStart + performance.now(),
+          },
+          offset < 0
+            ? undefined
+            : { headers: { Date: new Date(hostStart + offset).toUTCString() } },
+        ),
+      );
+      render(<WebPanel device={full} panelClient={panelClient} />);
+      await act(async () => {});
+      expect(screen.getByText("1m left")).toBeVisible();
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(screen.getByText("Ending soon")).toBeVisible();
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(screen.queryByText("Current notice")).not.toBeInTheDocument();
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("keeps the host notice visible without a countdown when the overview has no host time", async () => {
+  const panelClient = new WebClient(async () =>
+    Response.json(agent({ notice: { text: "Host announcement.", expiresAt: 1 } })),
+  );
+  render(<WebPanel device={full} panelClient={panelClient} />);
+  expect(await screen.findByText("Host announcement.")).toBeVisible();
+  expect(screen.getByText("Current notice").parentElement).toHaveTextContent(/^Current notice$/);
+});
+
+it("binds desktop designation to the scope that was previewed and does not offer it on Web", async () => {
+  const status = {
+    lead: null,
+    eligibility: {
+      executionSide: "external",
+      toolsReady: false,
+      availability: { available: false, reason: codes.nativePolicySandboxTmpdirMismatch },
+    },
+  };
+  request.mockResolvedValue(status);
+  projectAgent.mockResolvedValue(status);
+  const confirmWorkspaceResume = vi.fn().mockResolvedValue({ "lead-1": "synthetic-ticket" });
+  render(
+    <SessionPlatformProvider
+      platform={
+        {
+          kind: "desktop",
+          components,
+          desktop: { confirmWorkspaceResume },
+        } as unknown as SessionPlatform
+      }
+    >
+      <ProjectAgentPanel
+        locale="en-US"
+        selected="lead-1"
+        choose={choose}
+        formatCatalogTime={String}
+        client={desktopProjectAgentClient}
+        device={{ id: "test", name: "Test", ...full }}
+      />
+    </SessionPlatformProvider>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Make Project Agent…" }));
+  fireEvent.click(screen.getByRole("button", { name: "Make Project Agent" }));
+  await act(async () => {});
+  expect(confirmWorkspaceResume).toHaveBeenCalledOnce();
+  const [intent] = confirmWorkspaceResume.mock.calls[0];
+  expect(intent).toMatchObject({
+    operation: "lead-designate",
+    sessionId: "lead-1",
+    scope: expect.any(Object),
+  });
+  expect(request).toHaveBeenCalledWith({
+    ...intent,
+    workspaceResumeTickets: { "lead-1": "synthetic-ticket" },
+  });
+  cleanup();
+  render(<WebPanel device={full} />);
+  expect(await screen.findByRole("button", { name: "Make Project Agent…" })).toBeDisabled();
+  expect(manageProjectAgent).not.toHaveBeenCalled();
+});
 
 it.each([
   { platform: "desktop", read: request, panel: <DesktopPanel /> },
@@ -475,6 +697,27 @@ describe("Project Agent panel on desktop", () => {
       scope: update,
     });
     expect(screen.getByRole("button", { name: "Change settings…" })).toBeInTheDocument();
+  });
+
+  it("shows unreadable queue state when Worker removal rolls back", async () => {
+    request.mockResolvedValueOnce(
+      agent({
+        workers: [{ name: "api", sessionId: "codex-1", title: "Fix login", status: "idle" }],
+      }),
+    );
+    render(<DesktopPanel />);
+    await act(async () => undefined);
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    request.mockRejectedValueOnce(
+      Object.assign(new Error("AgentKib command failed"), {
+        data: { detail: codes.projectAgentFailed, reason: codes.workerStateUnavailable },
+      }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    });
+    expect(screen.getByText("Unable to read state")).toBeInTheDocument();
+    expect(screen.getByText("1 worker")).toBeInTheDocument();
   });
 
   it("explains a refusal with short phrases, handles unknown reasons, and hides when host fails initial read", async () => {

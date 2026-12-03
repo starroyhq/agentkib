@@ -53,12 +53,17 @@ Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体
 | `worker_settings` | 只传 `worker` 可读取设置及 Provider 提供的选项。附带 `modelId`、`reasoningEffort` 或 `serviceTierId` 可修改空闲 Worker 的设置，会话模型按钮会显示同一份设置。单独传 `role: { label, description }` 可编辑职责，`role: null` 清除 |
 | `worker_stop` | 停止 Worker 当前这一轮。托管 Claude Code 的待发队列可继续运行 |
 | `worker_restart` | 恢复 AgentKib 自己运行的 Worker，可能中断当前轮次。各家的恢复能力见下文 |
+| `worker_review` | 在两名已指派 Worker 之间开启审查闭环。传入 `reviewer`、`author`、`subject` 和 `text`。可以用返回的 `exchange` 查看进度或加 `cancel: true` 停止后续派发 |
 | `worker_approve` | 只在允许代批时提供：对允许的审批“接受一次”或“拒绝” |
 | `worker_answer` | 只在允许代答时提供：回答 Worker 的提问卡片 |
 
 **Worker 职责**由用户或项目 Agent 设置，包括简短标签和职责说明。AgentKib 记录修改者和时间。每次派发、排队或加入当前轮次都会带上派发时的职责，汇报带上记录汇报时的标签。职责与当前任务标题分开，派工、停止和审批继续沿用既有权限。
 
 宿主暂停 Worker 队列时，`worker_list` 和 `worker_read` 返回 `queue.paused: true`。暂停原因 `queue.reason` 分为 `user`、`system`、`usage-limit`，`queue.requiresResume` 表示是否需要用户恢复，`queue.canQueue` 表示现在能否接受派工。已安排继续的额度暂停可以接收第一条任务，恢复后按顺序执行。需要用户恢复或仍在核对上一条派发时，排队派工返回 `worker-queue-paused` 和 `not-dispatched`。加入当前轮次沿用各自的准入规则。
+
+主控的委派停止时，AgentKib 保留它派给托管 Claude Worker 的宿主排队项。用户自己排的输入可继续，主控恢复委派后，它派的任务按队列中的次序继续。AgentKib 在接受新派工和交给原生端之前复核委派，已经交给 CLI 或终端插件的输入照常结算。
+
+移除 Worker 会撤回该主控在 AgentKib 宿主队列中尚未派发的任务，原请求回执结算为 `not-dispatched`，原因为 `worker-removed`。用户自己排的消息、已经派发的输入和原生队列照原来的规则处理。
 
 排队确认后，`worker_list` 和 `worker_read` 仍显示当前任务的标题。AgentKib 核实新请求已在原生会话开始执行后才切换标题。
 
@@ -82,6 +87,14 @@ Worker 写操作回执的 `controlOutcome` 区分 `accepted`、`not-dispatched` 
 
 用户指派已有的 **DeepSeek Harness 会话**作为 Worker 时，会话保留原有权限预设。发送、排队、加入当前轮次、停止和回答提问都走 DSH 插件的会话控制，与用户在 AgentKib 里操作 DSH 会话相同。用户直接操作该 Worker 时，项目 Agent 同样会收到汇报。
 
+## Worker 审查闭环
+
+闭环默认最多三轮。项目 Agent 创建时可把 `maxRounds` 设为 2，或用 `first: "author"` 先让作者准备、再请审查方检查。两个 Worker 固定在本次闭环。同一 Worker 同时只收到一条闭环消息，其他闭环按创建顺序等候。
+
+`worker_list` 提供进行中的闭环。正常的审查、修改和复审直接转给对方，项目 Agent 收到一次终报。如果同一轮也完成了项目 Agent 直接派的任务，该任务仍有普通汇报。暂停委派、达到自动轮次上限或撤销授权会挡住后续转发。
+
+闭环消息开始执行 30 分钟后，如果对应 Worker 已空闲、闭环当前没有暂停，而且仍没有收到回合结束或裁决，AgentKib 会按“没有裁决”收尾并发送一份汇报。等待审批或回答仍算忙。闭环从暂停恢复时，执行超时重新计时。
+
 ## 代批和代答
 
 - **代批**：只限普通审批，即只有“接受”“拒绝”的那种。要联网、要更多权限、要授权目录或要改执行规则的审批，以及 MCP 和权限请求，一律留给用户。项目 Agent 只能“接受一次”或“拒绝”，不能“本会话都接受”。
@@ -92,7 +105,7 @@ Worker 写操作回执的 `controlOutcome` 区分 `accepted`、`not-dispatched` 
 ## 汇报
 
 - **什么时候**：Worker 的一轮结束（完成、失败或被停止）；Worker 开始等用户审批或回答；用户直接给 Worker 发消息或停止它（同一个 Worker 一分钟内只报一次）。指派多个 Worker 时，普通完成从第一条起等约 1 分钟，把窗口内完成的 Worker 合成一条汇报。等待审批或回答、失败、被停止、已确认断线和限额照常汇报，也会带上积攒的完成汇报。单个 Worker 的完成照常汇报。Worker 在 Codex 应用里跟随时，AgentKib 连着它就能汇报一轮结束和等待；没连着时（包括 AgentKib 没在运行），一轮结束按 Codex 的会话记录补报，用时按记录里的开始和结束时间算。只补报成为 Worker 之后开始的轮次；等待只在连着时汇报。DeepSeek Harness Worker 由插件报告会话状态，AgentKib 从 DSH 的会话记录读出轮次结局和用时；DSH 再次连上后也会按记录补报。
-- 汇报以 `[AgentKib report] Worker "<名称>" (<Agent 名称>) · <发生了什么>` 开头。能读到用时时，轮次结束的汇报会附上用时，例如 `turn ended: completed after 3m 12s`。Codex 提供自己的计时，DSH 用会话记录里的开始和结束时间计算。汇报带上本轮最后一条回复，按交接和正文搜索的规则脱敏，最多 4,000 字符，并标明内容来自 Worker。对 AgentKib 托管的 Codex Worker，即使原生历史尚未显示回复，实时完成汇报也能带上本轮已保存的正文。没有记录到本轮回复时，汇报显示 `(no reply was recorded)`。每一轮只报一次。
+- 汇报以 `[AgentKib report] Worker "<名称>" (<Agent 名称>) · <发生了什么>` 开头。能读到用时时，轮次结束的汇报会附上用时，例如 `turn ended: completed after 3m 12s`。Codex 提供自己的计时，DSH 用会话记录里的开始和结束时间计算。汇报带上本轮最后一条回复，按交接和正文搜索的规则脱敏，最多 4,000 字符，并标明内容来自 Worker。对 AgentKib 托管的 Codex Worker，即使原生历史尚未显示回复，实时完成汇报也能带上本轮已保存的正文。正常结束时汇报最终回复。中断时汇报 Worker 本轮最后写下的内容，并标为未完成。Claude Code 自动生成的中途摘要不参与汇报。没有记录到本轮回复时，汇报显示 `(no reply was recorded)`。每一轮只报一次。
 - 从历史补报时，正常完成已超过 35 秒、找不到本轮回复，且记录能确认后来一轮已经开始的，只记为已处理。实时结束、刚结束的补报、带回复的旧轮次以及失败或停止照常汇报。
 - **怎么送达**：由 AgentKib 运行的 Claude Code 项目 Agent，汇报作为会话的自动待办，与排队消息、持续目标走同一套派发：空闲时才送，用户自己排的消息先送；还没送出的汇报合并成一条；派发前按设定项目 Agent 的设备重新授权。有后台任务在跑但不在一轮当中时照常送达。终端里的项目 Agent，汇报进入插件的发件箱，终端空闲时作为一轮提交；插件取走之前到的汇报合并成一条。由 AgentKib 运行的 Codex 项目 Agent，汇报是 AgentKib 以设定它的设备的名义发给它的消息：空闲时直接发送，正在运行时排进 Codex 的队列；还在队列里没开始的汇报合并成一条（改写队列里那条）。Codex 应用占用会话期间，AgentKib 保留尚未排入的汇报，稍后重试。Devin 的 ACP 接入使用会话队列投递汇报，未开始的汇报可合并。DeepSeek Harness 项目 Agent 一样，消息经 DSH 插件发送或排进 DSH 的队列，排队的汇报按发送它的请求认出并合并；没有 DSH 在运行时，发送会在后台启动一个（同新建 DSH 会话），暂时无法启动时保留汇报，稍后重试。
 - **重试**：每条汇报在首次投递前登记 ID。会话暂不可用、队列写入失败或回执不明时，AgentKib 保留原 ID，按退避间隔重试。其他已就绪的汇报和派工继续。诊断只记录失败阶段和固定错误码。升级前缺少 ID 且送达不明的记录保留待核对。Claude Code 桥接插件 0.5.9 支持按 ID 核对原生开轮，旧插件仍可接收汇报。

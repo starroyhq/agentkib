@@ -14,6 +14,8 @@ export {
 export type {
   ProjectAgentExecutionSide,
   ProjectAgentLeadEligibility,
+  ProjectAgentNotice,
+  ProjectAgentReviewSummary,
   ProjectAgentRoleAvailability,
   ProjectAgentRoleReason,
   ProjectAgentWorkerAction,
@@ -31,6 +33,8 @@ import type {
   WorkerRoleChange,
   WorkerRoleInput,
   ProjectAgentLeadEligibility,
+  ProjectAgentNotice,
+  ProjectAgentReviewSummary,
   ProjectAgentWorkerEligibility,
 } from "@agentkib/runtime-protocol";
 
@@ -98,6 +102,8 @@ export interface WorkerModelSettings {
 }
 
 export interface ProjectAgentStatus {
+  /** Host Unix time in milliseconds at the end of an overview read. */
+  hostNow?: number;
   lead: ProjectAgentState | null;
   capable?: boolean;
   eligibility?: ProjectAgentLeadEligibility;
@@ -135,6 +141,8 @@ export async function verifyProjectAgentAssignment(
 
 export interface ProjectAgentState {
   sessionId: string;
+  /** Absent on older hosts and when no notice is active. */
+  readonly notice?: ProjectAgentNotice;
   paused: boolean;
   /** The host will resume delegation once recovery completes. */
   recovering?: true;
@@ -143,6 +151,8 @@ export interface ProjectAgentState {
   pendingReports: number;
   /** Worker role edits, oldest first. Absent on hosts without role editing. */
   roleChanges?: WorkerRoleChange[];
+  /** Active reviews whose participants are both visible to this client. */
+  reviews?: ProjectAgentReviewSummary[];
   workers: Array<{
     name: string;
     sessionId: string;

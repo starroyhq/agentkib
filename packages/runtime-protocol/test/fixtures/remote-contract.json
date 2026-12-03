@@ -84,6 +84,7 @@
     "approvedWithAnswerNotes": {
       "status": "approved",
       "answerNotesVersion": 1,
+      "sendAdmissionVersion": 1,
       "protocolVersion": 2,
       "readStateVersion": 1,
       "pendingInteractions": {
@@ -100,6 +101,48 @@
       "bootId": "example-boot",
       "pairingMode": "code",
       "experimentalEnabled": true
+    }
+  },
+  "projectAgentOverview": {
+    "withNotice": {
+      "capable": true,
+      "lead": {
+        "sessionId": "example-lead",
+        "paused": false,
+        "reason": null,
+        "scope": {
+          "workspaceIds": ["example-workspace"],
+          "policies": [],
+          "maxLanes": 10,
+          "maxAutoTurns": 3
+        },
+        "autoTurns": 0,
+        "pendingReports": 0,
+        "workers": [],
+        "roleChanges": [],
+        "notice": {
+          "text": "Run the relevant tests before handing off.",
+          "expiresAt": 1796241600000
+        }
+      }
+    },
+    "beforeNoticeSupport": {
+      "capable": true,
+      "lead": {
+        "sessionId": "example-lead",
+        "paused": false,
+        "reason": null,
+        "scope": {
+          "workspaceIds": ["example-workspace"],
+          "policies": [],
+          "maxLanes": 10,
+          "maxAutoTurns": 3
+        },
+        "autoTurns": 0,
+        "pendingReports": 0,
+        "workers": [],
+        "roleChanges": []
+      }
     }
   },
   "projectAgentAssignment": {
@@ -250,6 +293,7 @@
     "runtimeUnavailable": "after-backoff",
     "claudeTerminalHandoverWorkspaceUnavailable": "after-user-action",
     "claudeTerminalReportUnconfirmed": "reconcile-only",
+    "claudeTranscriptMissing": "after-refresh",
     "controlOutcomeUnconfirmed": "reconcile-only",
     "outcomeUnknown": "reconcile-only",
     "interactionNoLongerPending": "after-refresh",
@@ -1601,6 +1645,21 @@
         }
       }
     },
+    "claudeTranscriptMissing": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "claude-transcript-missing"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "reason": "claude-transcript-missing"
+        }
+      }
+    },
     "clientLimit": {
       "http": {
         "status": 429,
@@ -2066,6 +2125,7 @@
       }
     },
     "workerQueuePaused": {},
+    "workerRemoved": {},
     "workerCommandUnsupported": {
       "http": {
         "status": 409,
@@ -5091,6 +5151,102 @@
           "data": {
             "detail": "TRANSCRIPT_CURSOR_STALE"
           }
+        }
+      }
+    },
+    "sendAdmissionUnsettled": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "send-admission-unsettled"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "send-admission-unsettled"
+        }
+      }
+    },
+    "sendAdmissionRevisionUnavailable": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "send-admission-revision-unavailable"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "send-admission-revision-unavailable"
+        }
+      }
+    },
+    "turnInterleaved": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "turn-interleaved"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "turn-interleaved"
+        }
+      }
+    },
+    "settingsChanged": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "settings-changed"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "settings-changed"
+        }
+      }
+    },
+    "bindingChanged": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "binding-changed"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "binding-changed"
+        }
+      }
+    },
+    "runtimeRestarted": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "runtime-restarted"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "runtime-restarted"
         }
       }
     },

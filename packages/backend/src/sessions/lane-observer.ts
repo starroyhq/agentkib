@@ -8,6 +8,8 @@ export type LaneObserver = {
     durationMs: number | null,
     historyTurnId?: string,
     replyText?: string | null,
+    occurredAt?: number,
+    residentTerminal?: true,
   ): void;
   waiting(sessionId: string, turnId: string | null, status: string): void;
   /**

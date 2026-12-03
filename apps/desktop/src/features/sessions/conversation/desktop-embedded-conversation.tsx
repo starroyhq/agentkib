@@ -385,7 +385,8 @@ function EmbeddedReader() {
     },
   );
   if (excluded) return null;
-  if (id && readable && selected === id) return <SessionReader />;
+  if (id && readable && selected === id)
+    return <SessionReader onOpenSession={props.onSessionChange} />;
   if (id && preview) {
     const summary = props.readInitialCatalog?.(id)?.sessions.find((record) => record.id === id);
     return (

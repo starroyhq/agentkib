@@ -4,6 +4,7 @@ import type { ConversationSubscription, SessionStreamEvent } from "@agentkib/con
 import type { Live } from "@agentkib/web-client";
 import {
   createDesktopConversationAdapter,
+  createDesktopConversationClient,
   decodeConversationResponse,
   desktopConversationRequest,
   type DesktopConversationBridge,
@@ -95,6 +96,24 @@ afterEach(() => {
 });
 
 describe("desktop conversation bridge", () => {
+  it("declares Claude summaries on the renderer's history and detail subscription", async () => {
+    const { bridge } = bridgeFixture();
+    bridge.cancelSubscribe = vi.fn(async () => {});
+    vi.stubGlobal("desktopConversation", bridge);
+    vi.mocked(bridge.request)
+      .mockResolvedValueOnce({ status: 200, body: { protocolVersion: 2, status: "approved" } })
+      .mockResolvedValueOnce({ status: 200, body: { events: [] } });
+    const client = createDesktopConversationClient();
+    await client.access();
+    await expect(client.events("session", "earlier")).resolves.toEqual({ events: [] });
+    expect(bridge.request).toHaveBeenLastCalledWith(
+      "events?sessionId=session&limit=50&cursor=earlier&claudeUpdates=1",
+      undefined,
+    );
+    const close = client.stream("session", { event: vi.fn(), open: vi.fn(), error: vi.fn() });
+    expect(bridge.subscribe).toHaveBeenCalledWith("session", undefined, expect.any(String), true);
+    close();
+  });
   it.each(["history/search", "history/locate", "history/references", "history/status"])(
     "discards a cancelled body-bearing read for %s",
     async (path) => {

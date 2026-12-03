@@ -2,8 +2,24 @@ import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { CLAUDE_BRIDGE_MANAGED_ENV } from "@agentkib/runtime-protocol";
 import { restrictRemotePath } from "../../remote-tls";
 import { spawnClaudeSupervisor, type SupervisedClaudeChild } from "./claude-runner-supervisor";
+
+export function claudeManagedSpawnEnvironment(
+  environment: NodeJS.ProcessEnv,
+  backgroundTasksEnabled: boolean,
+  catalogOnly: boolean,
+): NodeJS.ProcessEnv {
+  // A runner that cannot follow and end work after its foreground turn disables it at the source.
+  // The Monitor tool is available either way.
+  return {
+    ...environment,
+    [CLAUDE_BRIDGE_MANAGED_ENV]: "1",
+    ...(backgroundTasksEnabled ? {} : { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" }),
+    ...(catalogOnly ? { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" } : {}),
+  };
+}
 
 /** An owned process group cannot confirm the exit of descendants that made their own group. */
 export class UnixProcessGroup {

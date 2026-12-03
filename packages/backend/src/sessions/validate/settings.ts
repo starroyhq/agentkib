@@ -16,8 +16,9 @@ export type SettingsPolicy = {
   clearMode?: boolean;
   clearServiceTier?: boolean;
   requireWriteScope?: boolean;
-  permissionModes?: readonly string[];
+  permissionModes?: readonly string[] | "native";
   fullAccessPermissionModes?: readonly string[];
+  permissionRequiresFullAccess?(id: string): boolean;
 };
 
 type SettingsValues = { model?: string };
@@ -34,6 +35,7 @@ type SettingsState = {
   writable?: Record<string, unknown>;
   defaults?: Record<string, unknown>;
   models?: SettingsModel[];
+  permissionModes?: { id?: string }[];
   collaborationModes?: { id?: string }[];
   policies?: { id?: string }[];
   revision?: number;
@@ -135,10 +137,18 @@ export function validateProviderSettings(
     if (!policy.permissionModes)
       throw new ControlValidationError(400, REMOTE_ERROR_CODES.unsupportedPermissionMode);
     ensureWritable("permissionMode");
-    const permissionMode = String(body.permissionMode);
-    if (!policy.permissionModes.includes(permissionMode))
+    const permissionMode = typeof body.permissionMode === "string" ? body.permissionMode : "";
+    const offered =
+      policy.permissionModes === "native"
+        ? state.permissionModes?.some((mode) => mode.id === permissionMode)
+        : policy.permissionModes.includes(permissionMode);
+    if (!offered)
       throw new ControlValidationError(400, REMOTE_ERROR_CODES.unsupportedPermissionMode);
-    if (policy.fullAccessPermissionModes?.includes(permissionMode)) requireFullAccess();
+    if (
+      policy.permissionRequiresFullAccess?.(permissionMode) ||
+      policy.fullAccessPermissionModes?.includes(permissionMode)
+    )
+      requireFullAccess();
     params.permissionMode = body.permissionMode;
   }
   if (mode !== undefined) {

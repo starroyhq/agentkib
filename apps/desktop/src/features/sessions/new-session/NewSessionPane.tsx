@@ -1,40 +1,58 @@
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
-import { newSessionAgentOf } from "@agentkib/session-ui";
-import { useHomeInstallations, useHomeWorkspaces } from "@/features/home/home-query";
 import { useSessionHub } from "../SessionHubContext";
 import { useSessionViewStore } from "../session-view-store";
 import { NewSessionComposer } from "./NewSessionComposer";
+import {
+  initialDesktopNewSessionTarget,
+  isNewSessionWorkspace,
+  type useDesktopNewSessionEntry,
+} from "./desktop-new-session-entry";
 import { useAddWorkspace } from "./use-add-workspace";
 import { useOpenWhenListed } from "./use-open-when-listed";
 
-/** The sessions page's "New session": the composer alone, in the middle of the page. */
-export function NewSessionPane() {
+export function NewSessionPane({
+  notInstalled,
+  disabled,
+}: Pick<ReturnType<typeof useDesktopNewSessionEntry>, "notInstalled" | "disabled">) {
   const hub = useSessionHub();
   const navigate = useNavigate();
   const addWorkspace = useAddWorkspace();
-  // Sessions start only on this computer, in a registered workspace.
-  const workspaces = useHomeWorkspaces();
-  const from = useSessionViewStore((state) => state.creatingFrom);
-  const installations = useHomeInstallations();
-  const notInstalled = new Set(
-    (installations.data ?? []).filter((item) => !item.installed).map((item) => item.agent),
+  const workspaces = hub.workspaces.filter(isNewSessionWorkspace);
+  const [initial] = useState(() =>
+    initialDesktopNewSessionTarget({
+      from: useSessionViewStore.getState().creatingFrom,
+      filter: useSessionViewStore.getState(),
+      workspaces,
+      notInstalled,
+      disabled,
+    }),
   );
-  const agent = newSessionAgentOf(from?.agent);
-  // Selecting it keeps this page in creation until the outer route agrees on it.
+  const focus = useSessionViewStore((view) => view.newSessionFocus);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (!focus) return;
+    // Restore focus after the drawer has finished its own focus cleanup.
+    const frame = requestAnimationFrame(() => {
+      const input = editor.current;
+      input?.focus({ preventScroll: true });
+      input?.setSelectionRange(input.value.length, input.value.length);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focus]);
+
   const openWhenListed = useOpenWhenListed(hub.sessions, (session) => {
     useSessionViewStore.getState().revealSession(session);
     hub.select(session.id);
   });
   return (
-    <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto p-6 max-[600px]:p-4">
+    <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 pt-8 pb-[max(2rem,8vh)] max-[600px]:px-4 max-[600px]:py-5 [@media(max-height:519px)]:justify-start">
       <div className="w-full max-w-3xl">
         <NewSessionComposer
-          placement="page"
-          workspaces={workspaces.data ?? []}
+          workspaces={workspaces}
           notInstalled={notInstalled}
-          initial={
-            from ? { workspaceId: from.workspaceId, ...(agent ? { agent } : {}) } : undefined
-          }
+          initial={initial}
+          editorRef={editor}
           onCreated={openWhenListed}
           onAddWorkspace={addWorkspace}
           onOpenSettings={() =>

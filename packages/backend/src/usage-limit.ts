@@ -15,7 +15,7 @@
 
 import { plainTerminalText } from "./conversation-tools";
 import { readPreferences } from "./preferences";
-import { usageLimitAccountChanged } from "./usage-limit-account";
+import { usageLimitAccountChanged } from "./sessions/usage-limit-account";
 
 export type UsageLimitAgent = "claude-code" | "codex" | "deepseek-harness" | "devin";
 const DURABLE_USAGE_LIMITS: Record<UsageLimitAgent, boolean> = {

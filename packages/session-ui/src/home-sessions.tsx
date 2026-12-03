@@ -28,6 +28,7 @@ export interface HomeRowText {
   workspace?: string;
   /** When it last changed, such as "12 minutes ago". */
   time?: string;
+  viewOnly?: boolean;
 }
 
 const copy = {
@@ -503,9 +504,16 @@ export function HomeSessionList<S extends { id: string; pinned?: boolean }>({
                     onClick={() => onOpen(session)}
                   >
                     {agentMark?.(session) ?? <span />}
-                    <span className="flex min-w-0 items-center gap-2">
-                      <span className="truncate text-sm">{text.title}</span>
-                      {pinMark(session)}
+                    <span className="grid min-w-0">
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className="truncate text-sm">{text.title}</span>
+                        {pinMark(session)}
+                      </span>
+                      {text.viewOnly && (
+                        <span className="text-xs text-muted-foreground">
+                          {continuation.viewOnly}
+                        </span>
+                      )}
                     </span>
                     {wide ? (
                       <>

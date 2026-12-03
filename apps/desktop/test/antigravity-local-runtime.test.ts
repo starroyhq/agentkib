@@ -4,10 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import * as http from "node:http";
 import { pathToFileURL } from "node:url";
-import {
-  AntigravityHistory,
-  antigravityLocalRef,
-} from "../../../packages/backend/src/agents/antigravity/antigravity-history";
+import { AntigravityHistoryWorker } from "../../../packages/backend/src/agents/antigravity/antigravity-history-worker";
 import {
   AntigravityLocalRuntime,
   antigravityNativePage,
@@ -153,39 +150,32 @@ describe("Antigravity native read-only history", () => {
     dispose.push(() => rmSync(home, { recursive: true, force: true }));
     expect(new AntigravityLocalRuntime({ HOME: home }).available("app")).toBe(false);
   });
-  it("sends no request to the App's local service when browsing by default (U150)", async () => {
-    let requests = 0;
-    const f = await fixture((_req, res) => {
-      requests++;
-      res.end(JSON.stringify({ trajectorySummaries: {}, steps: [] }));
-    });
-    const workspace = path.join(f.home, "workspace");
-    mkdirSync(workspace);
-    const history = new AntigravityHistory(
-      { HOME: f.home },
-      { workerFilename: path.resolve("dist-electron/backend-antigravity-history.cjs") },
-    );
-    try {
-      await history.list(workspace);
-      await history
-        .readDocument(
-          antigravityLocalRef("app", id),
-          {
-            workspace_id: "fixture",
-            agent: "antigravity",
-            title: "Fixture",
-            created_at: null,
-            updated_at: null,
-            git_branch: null,
-          },
-          workspace,
-        )
-        .catch(() => undefined);
-      expect(requests).toBe(0);
-    } finally {
-      await history.close();
-    }
-  });
+  it.each(["0", "1"])(
+    "sends no daemon requests from the built history worker with ACP=%s",
+    async (acp) => {
+      const requests: string[] = [];
+      const f = await fixture((req, res) => {
+        requests.push(req.url ?? "");
+        res.end(JSON.stringify({ trajectorySummaries: {}, steps: [] }));
+      });
+      const workspace = path.join(f.home, "workspace");
+      mkdirSync(workspace);
+      const history = new AntigravityHistoryWorker(
+        { HOME: f.home, AGENTKIB_ENABLE_ANTIGRAVITY_ACP: acp },
+        path.resolve("dist-electron/backend-antigravity-history.cjs"),
+      );
+      try {
+        await expect(history.read("records", [workspace])).resolves.toMatchObject({
+          records: [],
+          incomplete: false,
+        });
+        expect(requests).toEqual([]);
+        expect(f.runtime.available("app")).toBe(true);
+      } finally {
+        await history.close();
+      }
+    },
+  );
   it.skipIf(!setGlobalProxyFromEnv)(
     "connects directly to the native daemon even when Node has an HTTP proxy",
     async () => {

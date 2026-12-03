@@ -270,7 +270,16 @@ export class WebReadRequests {
           this.#observeLane((observer) => observer.waiting(sessionId, turnId, "awaiting-approval")),
         ended: (turnId, outcome, durationMs, replyText) =>
           this.#observeLane((observer) =>
-            observer.turnEnded(sessionId, turnId, outcome, durationMs, undefined, replyText, true),
+            observer.turnEnded(
+              sessionId,
+              turnId,
+              outcome,
+              durationMs,
+              undefined,
+              replyText,
+              undefined,
+              true,
+            ),
           ),
       }),
       launchRevision: () => providerPolicy.launchRevision("antigravity"),
@@ -298,7 +307,8 @@ export class WebReadRequests {
       recordResult: (target, result, options) => this.#resultObserver?.(target, result, options),
       taskStarted: (sessionId, requestId, turnId) =>
         this.#observeAcpTaskStart(sessionId, requestId, turnId),
-      turnEnded: (...args) => this.#observeLane((observer) => observer.turnEnded(...args, true)),
+      turnEnded: (...args) =>
+        this.#observeLane((observer) => observer.turnEnded(...args, undefined, true)),
       laneWaiting: (sessionId, turnId) =>
         this.#observeLane((observer) => observer.waiting(sessionId, turnId, "waiting-approval")),
       isShuttingDown: () => this.#shuttingDown || !providerPolicy.isEnabled("devin"),

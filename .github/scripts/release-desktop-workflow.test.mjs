@@ -245,4 +245,9 @@ test("stable GitHub publication triggers the same serialized COS mirror as manua
   });
   assert.deepEqual(workflow.permissions, { contents: "read" });
   assert.deepEqual(Object.keys(caller.secrets).sort(), Object.keys(workflow.on.workflow_call.secrets).sort());
+  assert.equal(expression(workflow.jobs.upload.strategy.matrix.option), "fromJSON(needs.preflight.outputs.options)");
+  assert.equal(workflow.jobs.upload.strategy["fail-fast"], false);
+  assert.deepEqual(workflow.jobs.promote.needs, ["preflight", "upload"]);
+  assert.equal(expression(workflow.jobs.promote.if), "needs.upload.result == 'success'");
+  assert.equal(workflow.jobs.upload.env.DESKTOP_MANIFEST, workflow.jobs.promote.env.DESKTOP_MANIFEST);
 });

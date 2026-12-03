@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { prepareManifest, publishDesktopMirror } from "./publish-desktop-cos.mjs";
+import { prepareManifest, promoteDesktopMirror, stageDesktopInstaller } from "./publish-desktop-cos.mjs";
 
 const version = "0.37.4";
 const tag = `v${version}`;
@@ -34,7 +34,8 @@ function mockStore({ current = null, failVerification = false } = {}) {
     operations,
     async readLatest() { return current; },
     async exists(key) { return uploaded.has(key); },
-    async upload(key) {
+    async upload(key, body) {
+      assert.equal(body.toString(), "x");
       operations.push(["upload", key]);
       uploaded.add(key);
     },
@@ -51,49 +52,68 @@ function mockStore({ current = null, failVerification = false } = {}) {
   };
 }
 
-test("matches the nine stable GitHub asset digests before any COS publication", async (t) => {
+async function createInstallers(t) {
   const directory = await mkdtemp(join(tmpdir(), "agentkib-desktop-cos-"));
   t.after(() => rm(directory, { force: true, recursive: true }));
-  const release = { tag_name: tag, draft: false, prerelease: false, published_at: "2026-12-02", assets: [] };
   for (const suffix of Object.values(files)) {
-    const name = `AgentKib_${version}_${suffix}`;
-    await writeFile(join(directory, name), "x");
-    release.assets.push({ name, state: "uploaded", size: 1, digest: `sha256:${expected.sha256}` });
+    await writeFile(join(directory, `AgentKib_${version}_${suffix}`), "x");
   }
-  assert.deepEqual(await prepareManifest(tag, release, directory), manifest);
-  await assert.rejects(prepareManifest(tag, { ...release, prerelease: true }, directory), /published stable/);
-  await assert.rejects(prepareManifest(tag, { ...release, assets: release.assets.slice(1) }, directory), /asset or SHA-256 missing/);
-  await writeFile(join(directory, release.assets[0].name), "y");
-  await assert.rejects(prepareManifest(tag, release, directory), /differs from the published SHA-256/);
+  return directory;
+}
+
+test("takes one immutable snapshot of the nine stable GitHub asset digests", () => {
+  const assets = Object.values(files).map((suffix) => ({
+    name: `AgentKib_${version}_${suffix}`, state: "uploaded", size: 1, digest: `sha256:${expected.sha256}`,
+  }));
+  const release = { tag_name: tag, draft: false, prerelease: false, published_at: "2026-12-02", assets };
+  assert.deepEqual(prepareManifest(tag, release), manifest);
+  assert.throws(() => prepareManifest(tag, { ...release, prerelease: true }), /published stable/);
+  assert.throws(() => prepareManifest(tag, { ...release, assets: assets.slice(1) }), /asset or SHA-256 missing/);
 });
 
-test("promotes after all public checks and reuses an already published version", async () => {
+test("validates the exact bytes in the staging job before uploading", async (t) => {
+  const directory = await createInstallers(t);
   const store = mockStore();
-  await publishDesktopMirror(manifest, "/local/installers", store);
+  await writeFile(join(directory, `AgentKib_${version}_${files.macArm}`), "y");
+  await assert.rejects(stageDesktopInstaller(manifest, "macArm", directory, store), /published SHA-256/);
+  assert.deepEqual(store.operations, []);
+});
+
+test("staging jobs verify in parallel, and retries do not rewrite public files or the same index", async (t) => {
+  const directory = await createInstallers(t);
+  const store = mockStore();
+  const stageAll = () => Promise.all(Object.keys(files).map((id) => stageDesktopInstaller(manifest, id, directory, store)));
+  await stageAll();
+  assert.equal(await store.readLatest(), null);
   const keys = Object.values(files).map((suffix) => `desktop/releases/${tag}/AgentKib_${version}_${suffix}`);
-  assert.deepEqual(store.operations, [
-    ...keys.flatMap((key) => [["upload", key], ["verify", key]]),
-    ["promote", manifest],
-  ]);
+  for (const key of keys) {
+    assert.deepEqual(store.operations.filter(([, target]) => target === key), [["upload", key], ["verify", key]]);
+  }
+  await promoteDesktopMirror(manifest, store);
+  assert.deepEqual(store.operations.at(-1), ["promote", manifest]);
   store.operations.length = 0;
-  await publishDesktopMirror(manifest, "/local/installers", store);
+  await stageAll();
+  await promoteDesktopMirror(manifest, store);
   assert.deepEqual(store.operations, keys.map((key) => ["verify", key]));
 });
 
-test("leaves the previous index in place when any public verification fails", async () => {
+test("an unsuccessful staging job cannot change the previous index", async (t) => {
+  const directory = await createInstallers(t);
   const current = { ...manifest, version: "0.37.3" };
   const store = mockStore({ current, failVerification: true });
-  await assert.rejects(publishDesktopMirror(manifest, "/local/installers", store), /Public RPM/);
+  await assert.rejects(stageDesktopInstaller(manifest, "rpm", directory, store), /Public RPM/);
   assert.equal(await store.readLatest(), current);
   assert.equal(store.operations.some(([action]) => action === "promote"), false);
 });
 
 test("rejects old releases and different bytes for a previously published version", async () => {
   const newer = mockStore({ current: { ...manifest, version: "0.37.10" } });
-  await assert.rejects(publishDesktopMirror(manifest, "/local/installers", newer), /refusing to move backward/);
+  await assert.rejects(stageDesktopInstaller(manifest, "macArm", "/local/installers", newer), /refusing to move backward/);
+  await assert.rejects(promoteDesktopMirror(manifest, newer), /refusing to move backward/);
   assert.deepEqual(newer.operations, []);
 
   const conflict = mockStore({ current: { ...manifest, assets: { ...manifest.assets, deb: { ...expected, size: 2 } } } });
-  await assert.rejects(publishDesktopMirror(manifest, "/local/installers", conflict), /different manifest/);
+  await assert.rejects(stageDesktopInstaller(manifest, "deb", "/local/installers", conflict), /different manifest/);
+  await assert.rejects(promoteDesktopMirror(manifest, conflict), /different manifest/);
   assert.deepEqual(conflict.operations, []);
 });

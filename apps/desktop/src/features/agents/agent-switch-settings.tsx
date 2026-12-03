@@ -114,7 +114,6 @@ function AgentEnableSwitch({
   const control = useRef<HTMLElement>(null);
   return (
     <Switch
-      render={<button type="button" />}
       nativeButton
       ref={control}
       data-agent-row-switch={row || undefined}

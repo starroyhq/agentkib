@@ -314,7 +314,8 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
     const cacheScope = sessionImageCacheScope(client, access, sessionId, indexEnabled);
     const awaitingAccess =
       !cacheScope &&
-      owner?.client === client &&
+      !!owner &&
+      owner.client === client &&
       owner.mounts > 0 &&
       !owner.verified &&
       !!sessionId &&

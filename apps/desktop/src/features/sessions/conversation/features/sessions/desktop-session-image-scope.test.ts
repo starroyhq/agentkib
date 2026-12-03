@@ -4,6 +4,7 @@ import { cleanup, renderHook, waitFor } from "@testing-library/react";
 import { ApiError, WebClient, type Access } from "@agentkib/web-client";
 import {
   clearMessageImageCache,
+  createSessionImageScope,
   messageImageCache,
   messageImageScope,
   useSessionImageLoader,
@@ -137,6 +138,25 @@ describe("session image authority scopes", () => {
     view.rerender();
     await expect(view.result.current("image", signal)).resolves.toEqual(data);
     expect(read).toHaveBeenCalledOnce();
+  });
+
+  it("constructs a fenced image loader before a client or access owner is available", async () => {
+    const getImageSnapshot = vi.fn(() => ({ ready: false }));
+    const images = createSessionImageScope("desktop", { getImageSnapshot });
+    const { result } = renderHook(() =>
+      useSessionImageLoader({
+        images,
+        client: undefined as unknown as WebClient,
+        access: undefined,
+        sessionId: "session",
+      }),
+    );
+    expect(result.current.cacheScope).toBeUndefined();
+    expect(result.current.awaitingAccess).toBe(false);
+    await expect(result.current("image", new AbortController().signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    expect(getImageSnapshot).not.toHaveBeenCalled();
   });
 
   it("rejects an unmounted partial client without inspecting its connection or reading media", async () => {

@@ -35,42 +35,28 @@ export function rememberWorkerTask(
   laneId: string,
   requestId: string,
   source: WorkerTaskSource["source"],
-): void {
-  database
-    .prepare(
-      "INSERT OR IGNORE INTO orchestration_worker_tasks(lead_id,lane_id,request_id,source) VALUES(?,?,?,?)",
-    )
-    .run(leadId, laneId, requestId, source);
-}
-
-// Compatibility: Previous hosts keep reading and writing the original task columns.
-export function prepareWorkerContinuations(database: DatabaseSync): void {
-  if (
-    !database
-      .prepare("PRAGMA table_info(orchestration_worker_tasks)")
-      .all()
-      .some(({ name }) => name === "previous_request_id")
-  )
-    database.exec("ALTER TABLE orchestration_worker_tasks ADD COLUMN previous_request_id TEXT");
-  database.exec(`CREATE UNIQUE INDEX IF NOT EXISTS orchestration_worker_continuations
-    ON orchestration_worker_tasks(lead_id, lane_id, previous_request_id)
-    WHERE source='user-continue' AND previous_request_id IS NOT NULL`);
-}
-
-export function claimWorkerContinuation(
-  database: DatabaseSync,
-  leadId: string,
-  laneId: string,
-  requestId: string,
-  previousRequestId: string,
 ): boolean {
   return Boolean(
     database
       .prepare(
-        `INSERT OR IGNORE INTO orchestration_worker_tasks(lead_id,lane_id,request_id,source,previous_request_id)
-     VALUES(?,?,?,'user-continue',?)`,
+        "INSERT OR IGNORE INTO orchestration_worker_tasks(lead_id,lane_id,request_id,source) VALUES(?,?,?,?)",
       )
-      .run(leadId, laneId, requestId, previousRequestId).changes,
+      .run(leadId, laneId, requestId, source).changes,
+  );
+}
+
+export function hasWorkerContinuationTask(
+  database: DatabaseSync,
+  leadId: string,
+  laneId: string,
+  requestId: string,
+): boolean {
+  return (
+    database
+      .prepare(
+        "SELECT 1 FROM orchestration_worker_tasks WHERE lead_id=? AND lane_id=? AND request_id=? AND source='user-continue'",
+      )
+      .get(leadId, laneId, requestId) !== undefined
   );
 }
 

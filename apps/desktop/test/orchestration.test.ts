@@ -1523,6 +1523,60 @@ describe("Worker roles", () => {
     },
   );
 
+  it("stores only the current continuation claim in the lane without changing SQLite schema", async () => {
+    const root = directory();
+    const { lanes } = host();
+    const orchestration = service(lanes, root);
+    await assignWorker(orchestration);
+    const original = randomUUID();
+    const first = randomUUID();
+    const retry = randomUUID();
+    const next = randomUUID();
+    const laneId = orchestration.registry.leadOfLane(WORKER)!.lane.id;
+    const withLedger = <T>(fn: (database: ReturnType<typeof openManagedLedger>) => T): T => {
+      const database = openManagedLedger(root);
+      try {
+        return fn(database);
+      } finally {
+        database.close();
+      }
+    };
+    const schema = () =>
+      withLedger((database) =>
+        database.prepare("SELECT name, sql FROM sqlite_schema ORDER BY name").all(),
+      );
+    const before = schema();
+    orchestration.registry.rememberWorkerTask(LEAD, laneId, original);
+    orchestration.workerTaskStarted(WORKER, original, "original-turn");
+    expect(
+      orchestration.registry.claimWorkerContinuation(LEAD, laneId, first, "original-turn"),
+    ).toBe(true);
+    expect(schema()).toEqual(before);
+    const reopened = new LeadRegistry(root, "reopened");
+    expect(reopened.leadOfLane(WORKER)?.lane.continuationClaim).toEqual({
+      previousRequestId: original,
+      requestId: first,
+    });
+    expect(reopened.hasWorkerContinuation(LEAD, laneId, first)).toBe(true);
+    expect(reopened.claimWorkerContinuation(LEAD, laneId, retry, "original-turn")).toBe(false);
+    reopened.discardUnstartedWorkerTask(LEAD, laneId, first);
+    expect(reopened.claimWorkerContinuation(LEAD, laneId, retry, "original-turn")).toBe(true);
+    expect(reopened.taskStarted(WORKER, retry, "interrupted-continuation")).toBe(true);
+    expect(
+      orchestration.registry.claimWorkerContinuation(
+        LEAD,
+        laneId,
+        next,
+        "interrupted-continuation",
+      ),
+    ).toBe(true);
+    expect(reopened.leadOfLane(WORKER)?.lane.continuationClaim).toEqual({
+      previousRequestId: retry,
+      requestId: next,
+    });
+    expect(schema()).toEqual(before);
+  });
+
   it("does not read a result before a task starts or resume a normally ended Claude task", async () => {
     const continuationResult = vi.fn(async () => ({
       source: "agentkib" as const,

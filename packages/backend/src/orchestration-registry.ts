@@ -25,12 +25,11 @@ import {
   bindWorkerTaskStart,
   discardUnstartedWorkerTask,
   expandWorkerHistoryTurns,
+  hasWorkerContinuationTask,
   hasWorkerTasksTable,
   pendingWorkerTaskRequestIds,
   readWorkerTurnSources,
   rememberWorkerTask,
-  claimWorkerContinuation,
-  prepareWorkerContinuations,
   removeWorkerTurnSources,
   workerTurnsByNativeReceipt,
   WORKER_TURN_SOURCES_TABLES,
@@ -135,6 +134,8 @@ export type Lane = {
   role?: WorkerRole;
   roleDelivery?: WorkerRoleDelivery;
   latestTaskStart?: { requestId: string; turnId: string; bootId: string; startedAt: number };
+  // Compatibility: Older hosts preserve the optional continuation claim in the lane JSON.
+  continuationClaim?: { previousRequestId: string; requestId: string };
   createdAt: string;
   /** Bounded recent event keys for supervision. Durable report identity is stored separately. */
   reportedTurns: string[];
@@ -518,9 +519,15 @@ export class LeadRegistry {
         return { lead, value: false };
       const previous = readWorkerTurnSources(database, leadId, laneId, turnId).at(-1);
       if (!previous) return { lead, value: false };
-      prepareWorkerContinuations(database);
-      if (!claimWorkerContinuation(database, leadId, laneId, requestId, previous.requestId))
+      const claim = lane.continuationClaim;
+      if (
+        claim?.previousRequestId === previous.requestId &&
+        hasWorkerContinuationTask(database, leadId, laneId, claim.requestId)
+      )
         return { lead, value: false };
+      if (!rememberWorkerTask(database, leadId, laneId, requestId, "user-continue"))
+        return { lead, value: false };
+      lane.continuationClaim = { previousRequestId: previous.requestId, requestId };
       addLeadRecord(lead, "send", laneId, requestId, "user-continue");
       lead.records.at(-1)!.previousTaskRequestId = previous.requestId;
       lead.revision++;
@@ -586,11 +593,7 @@ export class LeadRegistry {
         this.dataDir,
         (database) =>
           hasWorkerTasksTable(database) &&
-          database
-            .prepare(
-              "SELECT 1 FROM orchestration_worker_tasks WHERE lead_id=? AND lane_id=? AND request_id=? AND source='user-continue'",
-            )
-            .get(leadId, laneId, requestId) !== undefined,
+          hasWorkerContinuationTask(database, leadId, laneId, requestId),
       ) === true
     );
   }

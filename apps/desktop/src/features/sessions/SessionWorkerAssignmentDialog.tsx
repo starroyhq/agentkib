@@ -14,6 +14,7 @@ import {
   type ProjectAgentRecoveryKind,
 } from "@agentkib/session-ui";
 import {
+  REMOTE_ERROR_CODES,
   sessionProviderDeclaration,
   type ProjectAgentLeadEligibility,
   type ProjectAgentWorkerEligibility,
@@ -732,8 +733,13 @@ function WorkerAssignmentDialog({
                       !leadAvailable ||
                       paused ||
                       (!checked && remaining === 0));
-                  const statusWord = candidateReason
-                    ? projectAgentReasonPhrase(locale, candidateReason)
+                  const statusReason =
+                    candidateReason === REMOTE_ERROR_CODES.devinWorkspaceUntrusted ||
+                    candidateReason === REMOTE_ERROR_CODES.devinWorkspaceTrustUnverified
+                      ? REMOTE_ERROR_CODES.workerNotControllable
+                      : candidateReason;
+                  const statusWord = statusReason
+                    ? projectAgentReasonPhrase(locale, statusReason)
                     : null;
                   const detail = row.worktree ? worktreeLabel(row.worktree, tr) : null;
                   return (

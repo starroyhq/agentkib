@@ -1257,12 +1257,15 @@ export function createBridge(ctx, options = {}) {
     if (refusal) throw new Error(refusal);
     return { command: name, ...(await runCommand(agent, String(command.requestId), line)) };
   }
-  async function present({ sessionId, requestId, idlePrompt }) {
+  async function present({ sessionId, requestId, idlePrompt, source }) {
     const command = commandRequests.get(String(requestId));
     if (command) return { present: true, live: true, inFlight: !command.done };
     const inFlight = promptsInFlight.has(String(requestId));
     const agent = service("agents")?.get?.(String(sessionId));
-    const matches = (message) => isHumanMessage(message) && message.source?.rpcId === requestId;
+    const matches = (message) =>
+      isHumanMessage(message) &&
+      message.source?.rpcId === (source?.requestId ?? requestId) &&
+      (!source || message.id === source.messageId);
     if (agent && [...(agent.inbox?.nextTurn ?? []), ...(agent.inbox?.nextStep ?? [])].some(matches))
       return { present: true, live: true, inFlight };
     const query = service("sessionQuery");
@@ -1271,7 +1274,7 @@ export function createBridge(ctx, options = {}) {
       return {
         present: observation.events.some((event) =>
           idlePrompt === true
-            ? idlePromptRecorded(event, requestId)
+            ? idlePromptRecorded(event, requestId, source)
             : event?.type === "user/message" && matches(event.data),
         ),
         live: !!agent,
@@ -1360,7 +1363,7 @@ export function createBridge(ctx, options = {}) {
           service,
           permits: host.idlePermits,
           resolveAgent: agentFor,
-          readContent: (parts) => promptContent(parts, true),
+          readContent: (parts) => promptContent(parts, true, command.source?.reclaimed === true),
           authorize: async () => {
             if (host.token !== token || host.closed || lifetime.signal.aborted) return false;
             const result = await post(

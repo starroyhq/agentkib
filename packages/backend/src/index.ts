@@ -60,6 +60,7 @@ import { mcpConnectionInfo, planMcpConnection, verifyMcpConnection } from "./mcp
 import { planNativeMcpMigration } from "./mcp-migration-plan";
 import { webDiff } from "./web-diff";
 import type { WebReadRequests } from "./web-read";
+import { dshLeadReports } from "./agents/dsh/dsh-host-queue";
 import { DshSessionProvider } from "./agents/dsh/session-provider";
 import {
   isSessionMethod,
@@ -877,6 +878,8 @@ export class TypeScriptBackend {
               return null;
             }
           },
+          queueObserved: (id) =>
+            void this.#withWebRead((owner) => owner.observeDshQueue(id)).catch(() => {}),
           sessionsChanged: (workspaceIds) => {
             // Write only the DSH listing; a full refresh would rescan every other source too.
             if (this.#store !== store || readPreferences(dataDir).session_index_enabled === false)
@@ -922,7 +925,12 @@ export class TypeScriptBackend {
           },
         });
         this.#dshBridge = dshBridge;
-        const dshProvider = new DshSessionProvider(dshBridge, this.#workerObserver.controlled);
+        const dshProvider = new DshSessionProvider(
+          dshBridge,
+          this.#workerObserver.controlled,
+          (value, delegated = false) =>
+            this.#withWebRead((owner) => owner.dshQueueRequest(value, delegated)),
+        );
         this.#dshSessionProvider = dshProvider;
         this.#sessions = new SessionReaders(
           store.sessions,
@@ -2567,23 +2575,10 @@ export class TypeScriptBackend {
       }>,
   });
 
-  /** Reports for DeepSeek Harness Project Agents, sent through the DSH bridge's own controls. */
-  #dshLeadReports = new MessageLeadReports({
-    dataDir: () => this.#dataDir,
-    receipt: leadReportReceiptReader(() => this.#dataDir),
-    live: async (sessionId) => {
-      if (!this.#dshBridge) throw new Error("dsh-bridge-unavailable");
-      return this.#dshBridge.live(sessionId, true);
-    },
-    control: async (value) => {
-      if (!this.#dshBridge) throw new Error("dsh-bridge-unavailable");
-      return (await this.#dshBridge.request(value)) as Record<string, unknown>;
-    },
-    queue: async (sessionId) =>
-      ((await this.#dshBridge?.request({ operation: "queue-list", sessionId })) ?? null) as {
-        data?: Array<Record<string, unknown>>;
-      } | null,
-  });
+  #dshLeadReports = dshLeadReports(
+    () => this.#dataDir,
+    () => this.#dshSessionProvider,
+  );
 
   /**
    * A control from a person's device. When the session is a lead's lane,
@@ -2642,7 +2637,7 @@ export class TypeScriptBackend {
     };
     const live: LaneHost["live"] = async (sessionId, intent) => {
       const bridge = dsh(sessionId);
-      if (bridge) return bridge.live(sessionId, true);
+      if (bridge) return this.#withWebRead((owner) => owner.dshQueueLive(sessionId));
       const agent = session(sessionId)?.agent;
       if (agent === "codex")
         return this.#withWebRead((owner) =>
@@ -2769,7 +2764,8 @@ export class TypeScriptBackend {
           { source: { kind: "project-agent" } },
           () => {
             const bridge = dsh(sessionId);
-            if (bridge) return bridge.request(value);
+            if (bridge)
+              return this.#dshSessionProvider.orchestrationRequest({ ...value, sessionId }, true);
             if (session(sessionId)?.agent === "claude-code")
               return this.#claudeSessionProvider!.native(claudeWorkerControlInput(value));
             return this.#withWebRead((owner) =>
@@ -3531,7 +3527,11 @@ export class TypeScriptBackend {
             (owner.codexSessionProvider() as CodexSessionProvider).ownerWaitSchedule(params),
           );
         const agent = this.#store?.sessions.get(params.sessionId)?.agent;
-        if (agent === "devin" || agent === "antigravity")
+        if (
+          agent === "devin" ||
+          agent === "antigravity" ||
+          this.#dshBridge?.handles(params.sessionId)
+        )
           return this.#withWebRead((owner) => owner.serialSchedule(params));
       }
       if (params.operation === "schedule-invalidate") {

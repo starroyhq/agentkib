@@ -9,6 +9,8 @@ export {
   dshBridgePluginCompatibility,
 } from "agentkib-dsh-bridge/compatibility.js";
 
+export const DSH_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
+
 export const DSH_BRIDGE_PROTOCOL = 1 as const;
 export const DSH_BRIDGE_PLUGIN_VERSION: string = DSH_BRIDGE_COMPATIBILITY.pluginVersion;
 export const DSH_BRIDGE_PATHS = {
@@ -208,6 +210,16 @@ export type DshBridgePromptPart =
       name: string;
     };
 
+export type DshIdlePromptSource = {
+  requestId: string;
+  messageId: string;
+  reclaimed?: true;
+};
+
+export type DshNativeQueuePart =
+  | { type: "text"; text: string }
+  | { type: "image" | "file"; attachment: { attachmentId: string; mediaType: string } };
+
 export type DshIdlePromptPermit = {
   id: string;
   generation: string;
@@ -315,7 +327,13 @@ export type DshBridgeCommand = { commandId: string } & (
   | { type: "context-usage"; sessionId: string }
   /** One page of the session's conversation after `after`, read up to `through` when given. */
   | { type: "document"; sessionId: string; after?: number; through?: number }
-  | { type: "verify"; sessionId: string; requestId: string; idlePrompt?: true }
+  | {
+      type: "verify";
+      sessionId: string;
+      requestId: string;
+      idlePrompt?: true;
+      source?: DshIdlePromptSource;
+    }
   /**
    * A message. One that names a command of the session's agent runs as that command, as in DSH's
    * own window; the reply then carries `command` and the command's outcome. `fullAccess` says
@@ -334,7 +352,8 @@ export type DshBridgeCommand = { commandId: string } & (
       sessionId: string;
       requestId: string;
       permit: DshIdlePromptPermit;
-      content: DshBridgePromptPart[];
+      source?: DshIdlePromptSource;
+      content: (DshBridgePromptPart | DshNativeQueuePart)[];
     }
   | { type: "idle-prompt-revoke"; permit: DshIdlePromptPermit }
   | { type: "queue-migration-requests"; sessionId: string }

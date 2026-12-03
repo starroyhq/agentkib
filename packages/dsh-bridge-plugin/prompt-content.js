@@ -48,13 +48,24 @@ async function attachedImage(part) {
 }
 
 /** DSH's prompt content, with each image's bytes in place of AgentKib's file reference. */
-export async function promptContent(content, allowFileReceipt = false) {
+export async function promptContent(
+  content,
+  allowFileReceipt = false,
+  allowNativeAttachment = false,
+) {
   if (!Array.isArray(content) || !content.length || content.length > 32)
     throw new Error("invalid-prompt");
   const parts = [];
   for (const part of content) {
     if (part?.type === "text" && typeof part.text === "string")
       parts.push({ type: "text", text: part.text });
+    else if (
+      allowNativeAttachment &&
+      ["image", "file"].includes(part?.type) &&
+      /^sha256:[a-f0-9]{64}$/.test(part.attachment?.attachmentId ?? "") &&
+      typeof part.attachment.mediaType === "string"
+    )
+      parts.push({ type: part.type, attachment: part.attachment });
     else if (part?.type === "image") parts.push(await attachedImage(part));
     else if (
       allowFileReceipt &&

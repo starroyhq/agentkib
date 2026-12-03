@@ -7,6 +7,7 @@ import {
   type ClaudeHostState,
 } from "../claude/claude-host-state";
 import { unconfirmedQueuePause } from "../claude/claude-schedule-recovery";
+import { dshNativeQueueContent } from "../../sessions/serial-queue-input";
 import { withManagedLedgerReader } from "../../managed-ledger";
 
 export type DshQueueMigrationScope = {
@@ -19,12 +20,6 @@ export type DshQueueMigrationScope = {
 const id = z.string().min(1).max(256);
 const cursor = z.number().int().nonnegative();
 const signature = z.string().regex(/^[a-f0-9]{64}$/);
-const nativeAttachment = z
-  .object({
-    attachmentId: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-    mediaType: z.string().min(1).max(128),
-  })
-  .passthrough();
 export const dshQueueMigrationCopy = z
   .strictObject({
     id,
@@ -32,15 +27,7 @@ export const dshQueueMigrationCopy = z
     position: z.number().int().nonnegative(),
     cursor,
     signature,
-    content: z
-      .array(
-        z.union([
-          z.strictObject({ type: z.literal("text"), text: z.string() }),
-          z.strictObject({ type: z.enum(["image", "file"]), attachment: nativeAttachment }),
-        ]),
-      )
-      .min(1)
-      .max(32),
+    content: dshNativeQueueContent,
   })
   .refine(({ content }) => Buffer.byteLength(JSON.stringify(content)) <= 256 * 1024);
 export type DshQueueMigrationCopy = z.infer<typeof dshQueueMigrationCopy>;

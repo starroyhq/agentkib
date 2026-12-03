@@ -64,12 +64,22 @@ function promptMessages(event) {
       : null;
 }
 
-export function idlePromptRecorded(event, requestId) {
+export function idlePromptRecorded(event, requestId, source) {
+  const rpcId = source?.requestId ?? requestId;
   const messages = promptMessages(event);
   return (
     Array.isArray(messages) &&
-    messages.some((message) => message?.id === requestId && isRequest(message, requestId))
+    messages.some(
+      (message) =>
+        isRequest(message, rpcId) &&
+        (message.id === (source?.messageId ?? requestId) ||
+          (source?.reclaimed && event.type === "user/message")),
+    )
   );
+}
+
+function startedMessageKey(message) {
+  return JSON.stringify([message.source.rpcId, message.id]);
 }
 
 function updateIndex(session, index, through) {
@@ -79,8 +89,11 @@ function updateIndex(session, index, through) {
     const messages = promptMessages(event);
     if (Array.isArray(messages))
       for (const message of messages)
-        if (message?.source?.kind === "user" && typeof message.source.rpcId === "string")
+        if (message?.source?.kind === "user" && typeof message.source.rpcId === "string") {
           index.requests.add(message.source.rpcId);
+          index.started.add(startedMessageKey(message));
+          if (event.type === "user/message") index.users.add(message.source.rpcId);
+        }
     index.offset++;
   }
   return true;
@@ -90,7 +103,12 @@ async function prepareReceiptIndex(session, interrupted) {
   let index = receiptIndexes.get(session);
   if (!index) {
     // A fork does not own the request IDs inherited from its parent.
-    index = { offset: session.inheritedEventCount ?? 0, requests: new Set() };
+    index = {
+      offset: session.inheritedEventCount ?? 0,
+      requests: new Set(),
+      started: new Set(),
+      users: new Set(),
+    };
     receiptIndexes.set(session, index);
   }
   const through = session.seq;
@@ -132,7 +150,10 @@ export async function startIdlePrompt(
   command,
   { permits, service, resolveAgent, readContent, authorize },
 ) {
-  const { permit, sessionId, requestId } = command;
+  const { permit, sessionId, requestId, source } = command;
+  const rpcId = source?.requestId ?? requestId;
+  const messageId = source?.messageId ?? requestId;
+  const messageKey = JSON.stringify([rpcId, messageId]);
   const known = permits.outcome(permit);
   if (known) return known;
   const agents = service("agents");
@@ -149,10 +170,12 @@ export async function startIdlePrompt(
     )
       return refused("dsh-idle-prompt-unavailable");
     const parts = await readContent(command.content);
-    const uploads = parts.some((part) => part.type === "file") ? service("fileUploads") : null;
+    const uploads = parts.some((part) => part.type === "file" && part.receiptId)
+      ? service("fileUploads")
+      : null;
     const receipts = [];
     const content = parts.map((part) => {
-      if (part.type !== "file") return part;
+      if (part.type !== "file" || !part.receiptId) return part;
       const resolved = uploads?.resolve(agent, part.receiptId);
       if (!resolved) throw new Error("attachment-invalid");
       receipts.push(part.receiptId);
@@ -194,17 +217,22 @@ export async function startIdlePrompt(
           if (session.seq - index.offset > EVENTS_PER_SLICE) return result("busy");
           if (session.seq < index.offset || !updateIndex(session, index, session.seq))
             return refused("dsh-idle-prompt-unavailable");
+          const matches = (message) =>
+            isRequest(message, rpcId) && (!source || message.id === messageId);
+          const recorded = source
+            ? index.started.has(messageKey) || (source.reclaimed && index.users.has(rpcId))
+            : index.requests.has(rpcId);
           if (
-            index.requests.has(requestId) ||
-            agent.inbox.nextTurn.some((message) => isRequest(message, requestId)) ||
-            agent.inbox.nextStep.some((message) => isRequest(message, requestId))
+            recorded ||
+            agent.inbox.nextTurn.some(matches) ||
+            agent.inbox.nextStep.some(matches)
           ) {
-            uncertainStarts.get(agent.session)?.delete(requestId);
+            uncertainStarts.get(agent.session)?.delete(rpcId);
             const accepted = result("accepted");
             permits.remember(permit, accepted);
             return accepted;
           }
-          if (uncertainStarts.get(agent.session)?.has(requestId)) return result("unknown");
+          if (uncertainStarts.get(agent.session)?.has(rpcId)) return result("unknown");
           if (
             agent.inbox.nextTurn.length ||
             agent.inbox.nextStep.length ||
@@ -212,24 +240,24 @@ export async function startIdlePrompt(
           )
             return result("busy");
 
-          const binding = receipts.length ? uploads.bindPrompt(agent, receipts, requestId) : null;
+          const binding = receipts.length ? uploads.bindPrompt(agent, receipts, messageId) : null;
           const uncertain = uncertainStarts.get(agent.session) ?? new Set();
           uncertainStarts.set(agent.session, uncertain);
           try {
             // No await between checking the connection, Agent and inboxes and submitting.
             attempted = true;
-            uncertain.add(requestId);
+            uncertain.add(rpcId);
             agent.followup({
-              id: requestId,
+              id: messageId,
               role: "user",
               content: prepared,
-              source: { kind: "user", rpcId: requestId },
+              source: { kind: "user", rpcId },
             });
             binding?.commit();
           } finally {
             binding?.[Symbol.dispose]();
           }
-          uncertain.delete(requestId);
+          uncertain.delete(rpcId);
           const accepted = result("accepted");
           permits.remember(permit, accepted);
           return accepted;

@@ -40,6 +40,8 @@ import {
   type DshLaneBridge,
 } from "../../../packages/backend/src/agents/dsh/dsh-lanes";
 import type { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import { admitControlReceipt } from "../../../packages/backend/src/sessions/control-receipts";
+import { stableJson } from "../../../packages/backend/src/sessions/control-admission";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { routeDshHostQueue } from "../../../packages/backend/src/agents/dsh/dsh-host-queue";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
@@ -1022,6 +1024,7 @@ describe("DeepSeek Harness host queue dispatch", () => {
       permit,
       permits,
       command,
+      events,
       inbox,
       agent,
       services,
@@ -1084,6 +1087,51 @@ describe("DeepSeek Harness host queue dispatch", () => {
       content: f.command.content,
       source: { kind: "user", rpcId: f.command.requestId },
     });
+  });
+
+  it("ignores the cut native insertion but deduplicates the original request after host dispatch", async () => {
+    const f = fixtureIdlePrompt();
+    const original = randomUUID();
+    const source = { requestId: original, messageId: randomUUID(), reclaimed: true };
+    const cutItem = { id: "native-queue-id", source: { kind: "user", rpcId: original } };
+    f.events.push({ seq: 0, type: "agent/inbox/spliced", data: { inserted: [cutItem] } });
+    f.inbox.nextTurn.push(cutItem);
+    await expect(f.start({ source })).resolves.toEqual({ status: "busy" });
+    expect(f.agent.followup).not.toHaveBeenCalled();
+    f.inbox.nextTurn.pop();
+
+    const dispatch = () =>
+      f.start({
+        source,
+        requestId: randomUUID(),
+        permit: { ...f.permit, id: randomUUID() },
+      });
+    await expect(dispatch()).resolves.toEqual({ status: "accepted" });
+    await expect(dispatch()).resolves.toEqual({ status: "accepted" });
+    expect(f.agent.followup).toHaveBeenCalledExactlyOnceWith({
+      role: "user",
+      id: source.messageId,
+      content: f.command.content,
+      source: cutItem.source,
+    });
+
+    const restarted = fixtureIdlePrompt();
+    restarted.events.push(...f.events);
+    await expect(restarted.start({ source })).resolves.toEqual({ status: "accepted" });
+    expect(restarted.agent.followup).not.toHaveBeenCalled();
+  });
+
+  it("does not reissue a reclaimed request already read as a native user message", async () => {
+    const f = fixtureIdlePrompt();
+    const requestId = randomUUID();
+    const source = { requestId, messageId: randomUUID(), reclaimed: true };
+    f.events.push({
+      type: "user/message",
+      seq: 0,
+      data: { id: "native-user-id", source: { kind: "user", rpcId: requestId } },
+    });
+    await expect(f.start({ source })).resolves.toEqual({ status: "accepted" });
+    expect(f.agent.followup).not.toHaveBeenCalled();
   });
 
   it("retains unknown when a native listener throws after accepting input", async () => {
@@ -1426,6 +1474,212 @@ describe("DeepSeek Harness bridge", () => {
     expect(f.dsh.executed).toHaveLength(before);
     expect(f.dsh.prompts).toEqual([]);
   });
+
+  it.skipIf(process.platform !== "darwin")(
+    "reclaims a native queue item through backend reports and dispatches it before new host work",
+    async () => {
+      const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-dsh-host-queue-")));
+      cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+      const dataDir = path.join(root, "data");
+      const workspace = path.join(root, "workspace");
+      const agentkibHome = path.join(root, "agentkib-home");
+      mkdirSync(dataDir);
+      mkdirSync(workspace);
+      const store = new BackendStore(path.join(dataDir, "agentkib.db"));
+      store.sql.run(
+        "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+        "workspace",
+        workspace,
+        "DSH fixture",
+        "healthy",
+        new Date().toISOString(),
+      );
+      const nativeId = "session-a";
+      const sessionId = store.sessions.id("deepseek-harness", nativeId);
+      store.close();
+
+      vi.spyOn(McpHub.prototype, "start").mockResolvedValue();
+      vi.spyOn(RemoteAgent.prototype, "start").mockResolvedValue();
+      const backend = new TypeScriptBackend(
+        {
+          HOME: root,
+          USERPROFILE: root,
+          AGENTKIB_HOME: agentkibHome,
+          AGENTKIB_DSH_PLUGIN_DIR: "",
+          CLAUDE_CONFIG_DIR: path.join(root, ".claude"),
+          CODEX_HOME: path.join(root, ".codex"),
+          DSH_HOME: path.join(root, ".dsh"),
+          PATH: "/usr/bin:/bin",
+        },
+        vi.fn(),
+      );
+      cleanups.push(() => backend.close());
+      const rpc = async (method: string, params: Record<string, unknown>) => {
+        const reply = await backend.handleAsync({
+          jsonrpc: "2.0",
+          id: randomUUID(),
+          method,
+          params,
+        });
+        if (reply.error) throw new Error(JSON.stringify(reply.error));
+        return reply.result as Record<string, any>;
+      };
+      const web = (params: Record<string, unknown>) =>
+        rpc(RUNTIME_METHODS.webRequest, { sessionId, ...params });
+      const schedule = (params: Record<string, unknown>) =>
+        rpc(RUNTIME_METHODS.claudeManaged, params);
+      await rpc("backend.initialize", { dataDir });
+      const original = randomUUID();
+      const oldRequest = {
+        operation: "queue-add",
+        sessionId,
+        requestId: original,
+        deviceId: "desktop-local",
+        expectedRevision: 2,
+        experimentalEnabled: true,
+        text: "Original queued text",
+      };
+      const oldResult = { accepted: true, controlOutcome: "accepted", requestId: original };
+      const receipt = admitControlReceipt(dataDir, original, stableJson(oldRequest));
+      receipt.claim(sessionId, oldRequest.deviceId, {
+        operation: oldRequest.operation,
+        executionMode: "dsh-follower",
+        workspaceId: "workspace",
+        nativeId,
+      });
+      receipt.dispatch();
+      receipt.finish(oldResult);
+
+      const dsh = fakeDsh(workspace);
+      const agent = dsh.create(nativeId, "DSH worker");
+      const records = dsh.sessions.get(nativeId)!.events;
+      const file = {
+        type: "file",
+        attachment: { attachmentId: `sha256:${"a".repeat(64)}`, mediaType: "text/plain" },
+      };
+      const input = [{ type: "text", text: "Original queued text" }, file];
+      const old = {
+        id: "native-old",
+        role: "user",
+        content: input,
+        source: { kind: "user", rpcId: original },
+      };
+      agent.session.header = { id: nativeId, cwd: workspace };
+      agent.session.eventAt = (seq: number) => records[seq];
+      agent.inbox.nextTurn.push(old);
+      dsh.append(nativeId, "agent/inbox/spliced", { inserted: [old] });
+      agent.runMaintenance = async (run: (signal: AbortSignal) => unknown) =>
+        run(new AbortController().signal);
+      agent.followup = vi.fn((message) => dsh.append(nativeId, "user/message", message));
+      dsh.ctx.attachments = { admitPromptContent: async (parts: unknown[]) => parts };
+      dsh.ctx.sessionController.updateQueue = vi.fn(({ itemId, action }) => {
+        expect(itemId).toBe(old.id);
+        expect(action).toEqual({ kind: "remove" });
+        agent.inbox.nextTurn.pop();
+        dsh.emit("agent/inbox/discarded", { agent });
+        dsh.append(nativeId, "agent/inbox/spliced", { outcome: "canceled" });
+        return Promise.resolve({ accepted: true });
+      });
+      dsh.ctx.sessionPersistence = {
+        flush: vi.fn(async () => {}),
+        open: async () => ({
+          header: agent.session.header,
+          read: async (seq: number, count: number) => ({ events: records.slice(seq, seq + count) }),
+          close: async () => {},
+        }),
+      };
+      const plugin = createBridge(dsh.ctx, {
+        roots: [agentkibHome],
+        dshVersion: "0.2.3-alpha.3",
+        discoveryMs: 50,
+        debounceMs: 10,
+      });
+      cleanups.push(() => {
+        plugin.close();
+        dsh.close();
+      });
+      await until(() => [...plugin.hosts.values()].some(({ watch }) => watch.has(nativeId)));
+      let saved: Record<string, any> | undefined;
+      await vi.waitFor(async () => {
+        const { data } = await web({ operation: "queue-list" });
+        saved = data.find((part: Record<string, unknown>) => part.queueSource === "host");
+        expect(saved).toMatchObject({
+          clientUserMessageId: original,
+          input: [input[0], { type: "file" }],
+          actions: { update: { available: true } },
+        });
+      });
+      await expect(web({ ...oldRequest, runtimeBootId: "previous-runtime" })).resolves.toEqual(
+        oldResult,
+      );
+      expect(dsh.prompts).toEqual([]);
+      expect(dsh.ctx.sessionController.updateQueue).toHaveBeenCalledOnce();
+      expect(agent.inbox.nextTurn).toEqual([]);
+
+      const live = await web({ operation: "live", experimentalEnabled: true });
+      const edited = await web({
+        operation: "queue-update",
+        requestId: randomUUID(),
+        deviceId: "desktop-local",
+        expectedRevision: live.revision,
+        runtimeBootId: live.runtimeBootId,
+        experimentalEnabled: true,
+        queuedSubmissionId: saved!.id,
+        text: "Edited after migration",
+      });
+      expect(edited).toMatchObject({
+        accepted: true,
+        queuedSubmission: { clientUserMessageId: original },
+      });
+      const added = await web({
+        operation: "queue-add",
+        requestId: randomUUID(),
+        deviceId: "desktop-local",
+        expectedRevision: live.revision,
+        runtimeBootId: live.runtimeBootId,
+        experimentalEnabled: true,
+        commandAccess: "all",
+        text: "New host input",
+      });
+      expect(added).toMatchObject({ accepted: true });
+      expect(dsh.prompts).toEqual([]);
+      const planned = (await schedule({ operation: "schedule-list" })).sessions.find(
+        (record: Record<string, unknown>) => record.sessionId === sessionId,
+      );
+      expect(planned).toMatchObject({ agent: "deepseek-harness", next: { itemId: saved!.id } });
+      const keys = {
+        sessionId,
+        itemId: planned.next.itemId,
+        requestId: planned.next.requestId,
+        deviceId: planned.next.deviceId,
+        expectedRevision: planned.revision,
+        runtimeBootId: planned.runtimeBootId,
+      };
+      const permit = await schedule({ ...keys, operation: "schedule-prepare" });
+      const result = await schedule({
+        ...keys,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+      });
+      expect(result).toMatchObject({ accepted: true, requestId: keys.requestId });
+      expect(keys.requestId).not.toBe(original);
+      expect(agent.followup).toHaveBeenCalledExactlyOnceWith({
+        id: saved!.id,
+        role: "user",
+        content: [{ type: "text", text: "Edited after migration" }, file],
+        source: { kind: "user", rpcId: original },
+      });
+      expect(
+        readControlReceipt(dataDir, { requestId: keys.requestId, deviceId: "desktop-local" }),
+      ).toMatchObject({ status: "accepted" });
+      await vi.waitFor(async () => {
+        const { data } = await web({ operation: "queue-list" });
+        expect(data).toMatchObject([
+          { queueSource: "host", input: [{ type: "text", text: "New host input" }] },
+        ]);
+      });
+    },
+  );
 
   it.skipIf(process.platform !== "darwin")(
     "routes the registered DSH provider and legacy requests to the same bridge and receipts",

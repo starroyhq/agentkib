@@ -43,6 +43,16 @@ export class DshIdleAdmission {
   }
 }
 
+const idlePromptSourceSchema = z.strictObject({
+  requestId: z.uuid(),
+  messageId: z.uuid(),
+  reclaimed: z.literal(true).optional(),
+});
+
+export function readIdlePromptSource(value: unknown) {
+  return idlePromptSourceSchema.safeParse(value).data;
+}
+
 const permitSchema: z.ZodType<DshIdlePromptPermit> = z.strictObject({
   id: z.uuid(),
   generation: z.uuid(),

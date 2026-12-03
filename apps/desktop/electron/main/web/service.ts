@@ -1228,13 +1228,14 @@ export class WebAccessService {
       return { restrictNativePolicy: !this.isFullAccess(current) };
     }
     const antigravity = session.agent === "antigravity";
-    const verified =
-      session.agent === "devin"
-        ? this.options.verifiedDevinManaged
-        : antigravity
-          ? this.options.verifiedAntigravityManaged &&
-            !this.options.disabledSessionProviders?.antigravity
-          : this.options.verifiedClaudeManaged;
+    const verified = {
+      devin: this.options.verifiedDevinManaged,
+      antigravity:
+        this.options.verifiedAntigravityManaged &&
+        !this.options.disabledSessionProviders?.antigravity,
+      "deepseek-harness": this.options.verifiedDshFollower,
+      claude: this.options.verifiedClaudeManaged,
+    }[session.agent ?? "claude"];
     if (!work || !verified || !this.ownsScheduledDevice(work.deviceId))
       throw new Error("scheduled-control-unavailable");
     const local = [this.localDevice.id, CLAUDE_LOCAL_OWNER].includes(work.deviceId);
@@ -4829,7 +4830,7 @@ export class WebAccessService {
       if (!target || (target.status !== undefined && !removable.includes(target.status)))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueItemUnavailable);
       if (operation === "queue-update") {
-        if (queueEntryHasAttachments(target))
+        if (queueEntryHasAttachments(target) && target.actions?.update?.available !== true)
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueAttachmentsEditUnsupported);
         if (target.actions?.update?.available === false)
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueItemUnavailable);

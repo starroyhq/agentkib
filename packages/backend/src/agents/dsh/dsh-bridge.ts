@@ -20,6 +20,7 @@ import {
   DSH_BRIDGE_PATHS,
   DSH_BRIDGE_PLUGIN_VERSION,
   DSH_BRIDGE_PROTOCOL,
+  type DshIdlePromptSource,
   dshBridgeCompatibility,
   dshBridgePluginCompatibility,
   sessionMessageFits,
@@ -53,9 +54,15 @@ import {
   matchesDshQuitEvidence,
   quitEvidenceSchema,
 } from "./dsh-quit-evidence";
-import { DshIdleAdmission, idleAdmissionSchema, idlePromptReply } from "./dsh-idle-admission";
+import {
+  readIdlePromptSource,
+  DshIdleAdmission,
+  idleAdmissionSchema,
+  idlePromptReply,
+} from "./dsh-idle-admission";
 import { dshTurnOutcome, nativeTurn, turnIdOf } from "./dsh-turn-id";
 import { dshQueueView, queuedFor, queueEditRefusal } from "./dsh-queue-view";
+import { dshNativeQueueContent, dshPromptContentSchema } from "../../sessions/serial-queue-input";
 import { queueMigrationWire } from "./dsh-queue-migration-wire";
 import { acquirePortableFileLease } from "../../managed-session-lock";
 import {
@@ -66,7 +73,6 @@ import {
 } from "../../managed-ledger";
 import { admitControlReceipt } from "../../sessions/control-receipts";
 import {
-  DSH_IMAGE_TYPES,
   documentPageSchema,
   dshSessionDocument,
   historyImageSchema,
@@ -446,33 +452,6 @@ const resultSchema = z
     error: z.string().max(256).optional(),
   })
   .strip();
-/** A message with attachments, as the Host's attachment store builds it for DSH. */
-const promptContentSchema = z
-  .array(
-    z.union([
-      z.object({ type: z.literal("text"), text: z.string().refine(sessionMessageFits) }).strict(),
-      z
-        .object({
-          type: z.literal("image"),
-          path: z
-            .string()
-            .min(1)
-            .max(4096)
-            .refine((value) => path.isAbsolute(value)),
-          sha256: z.string().regex(/^[a-f0-9]{64}$/),
-          size: z
-            .number()
-            .int()
-            .positive()
-            .max(25 * 1024 * 1024),
-          mediaType: z.enum(DSH_IMAGE_TYPES),
-          name: z.string().min(1).max(255),
-        })
-        .strict(),
-    ]),
-  )
-  .min(1)
-  .max(32);
 /** Pages of one conversation read for a handoff or search: at most 64 pages of 3 MiB. */
 const DOCUMENT_PAGE_LIMIT = 64;
 /** Images a handoff document carries inline; the rest are named as left in DSH. */
@@ -602,6 +581,7 @@ export interface DshBridgeOptions {
   ): Promise<DshLocalTurnCheckpoint | null>;
   /** DSH sessions or the runtimes serving them changed in these workspaces; refresh listings. */
   sessionsChanged(workspaceIds: string[]): void;
+  queueObserved?(sessionId: string): void;
   publish(
     sessionId: string,
     type: SessionStreamEvent["type"],
@@ -2006,11 +1986,14 @@ export class DshBridge {
       for (const id of changed) if (!this.#contextCurrent.has(id)) refreshContext.add(id);
     }
     const queueChanged = new Set<string>();
+    const queueObserved = new Set<string>();
     for (const state of report.states ?? []) {
       const previous = runtime.states.get(state.sessionId);
       if (stable(previous) === stable(state)) continue;
       if (stable(queuedFor(previous)) !== stable(queuedFor(state)))
         queueChanged.add(state.sessionId);
+      if (state.live && (!previous?.live || state.status !== previous.status))
+        queueObserved.add(state.sessionId);
       if (stable(controlView(previous)) !== stable(controlView(state)))
         revised.add(state.sessionId);
       runtime.states.set(state.sessionId, state);
@@ -2062,6 +2045,9 @@ export class DshBridge {
       const workspaces = this.#workspaceIds(changed.size ? changed : runtime.summaries.keys());
       this.options.sessionsChanged([...new Set([...workspaces, ...removedWorkspaces])]);
     }
+    if (runtime.services.queueMigration && runtime.services.idlePrompt)
+      for (const id of new Set([...queueObserved, ...queueChanged]))
+        this.options.queueObserved?.(this.options.sessionId(id));
     return [...runtime.summaries.keys()].filter((id) => {
       const row = this.#catalog.get(id);
       return !!row && row.origin !== "subagent" && !!this.options.workspaceFor(row.cwd);
@@ -2670,10 +2656,28 @@ export class DshBridge {
     this.#control(value, id, nativeId),
   );
 
-  dispatchIdlePrompt(value: Record<string, unknown>, beforeDispatch: () => void) {
+  replayQueueSubmission(request: Record<string, unknown>) {
+    const { queueSource: _source, runtimeBootId: _boot, ...value } = request;
+    return admitControlReceipt(this.options.dataDir, uuid.parse(value.requestId), stable(value))
+      .previous;
+  }
+
+  dispatchIdlePrompt(
+    value: Record<string, unknown>,
+    beforeDispatch: () => void,
+    source?: DshIdlePromptSource,
+  ) {
     const { id, nativeId } = this.#sessionScope(value);
     if (value.operation !== "send") throw new Error("invalid-scheduled-operation");
-    return this.#control(value, id, nativeId, beforeDispatch);
+    return this.#control(value, id, nativeId, beforeDispatch, source);
+  }
+
+  queueIdentity(id: string) {
+    const nativeId = this.#ids.get(id);
+    const row = nativeId && this.#catalog.get(nativeId);
+    if (!row || row.archived || row.origin === "subagent") return;
+    const workspaceId = this.options.workspaceFor(row.cwd)?.id;
+    if (workspaceId) return { nativeId: row.id, workspaceId, runtimeBootId: this.options.bootId };
   }
 
   queueMigrationConnection(id: string) {
@@ -2687,7 +2691,8 @@ export class DshBridge {
       !row ||
       row.archived ||
       row.origin === "subagent" ||
-      !runtime?.services.queueMigration
+      !runtime?.services.queueMigration ||
+      !runtime.services.idlePrompt
     )
       return;
     const connection = queueMigrationWire(runtime.activityScope, async (input) => {
@@ -3776,7 +3781,10 @@ export class DshBridge {
           type: "verify",
           sessionId: nativeId,
           requestId: command.requestId,
-          ...(evidence.idlePrompt === true ? { idlePrompt: true } : {}),
+          ...(evidence.idlePrompt === true && {
+            idlePrompt: true,
+            source: readIdlePromptSource(evidence.idleSource),
+          }),
         });
         const found = result.ok
           ? (result.value as { present?: boolean; inFlight?: boolean } | null)
@@ -4021,6 +4029,7 @@ export class DshBridge {
     id: string,
     nativeId: string,
     beforeIdleDispatch?: () => void,
+    idleSource?: DshIdlePromptSource,
   ): Promise<Record<string, unknown>> {
     const allowed = new Set([
       "operation",
@@ -4118,7 +4127,7 @@ export class DshBridge {
       // A message with attachments arrives as content the Host's attachment store built.
       const content = (): DshBridgePromptPart[] => {
         if (!Array.isArray(value.input)) return [{ type: "text", text: text() }];
-        const parts = promptContentSchema.parse(value.input);
+        const parts = dshPromptContentSchema.parse(value.input);
         if (!parts.some((part) => part.type === "image" || part.text.trim()))
           throw new Error("invalid-text-input");
         if (parts.some((part) => part.type === "image") && runtime.services.images !== true)
@@ -4159,7 +4168,11 @@ export class DshBridge {
               generation: runtime.activityScope,
               expiresAt: Date.now() + 12_000,
             },
-            content: content(),
+            source: idleSource,
+            content:
+              idleSource?.reclaimed && Array.isArray(value.input)
+                ? (dshNativeQueueContent.safeParse(value.input).data ?? content())
+                : content(),
           };
           break;
         case "queue-add":
@@ -4469,7 +4482,7 @@ export class DshBridge {
       expectedRevision: revision,
       turnId: value.turnId ?? null,
       executionMode: DSH_EXECUTION_MODE,
-      ...(command.type === "idle-prompt" ? { idlePrompt: true } : {}),
+      ...(command.type === "idle-prompt" ? { idlePrompt: true, idleSource: command.source } : {}),
       ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
       ...(value.historyInputHash ? { historyInputHash: value.historyInputHash } : {}),
       // What an unconfirmed control acted on, for settling it from the state later.

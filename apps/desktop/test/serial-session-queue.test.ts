@@ -126,7 +126,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(queued).toMatchObject({
       input: [{ type: "text", text: "with image" }, { type: "image" }],
       hasAttachments: true,
-      actions: { update: { available: false } },
+      actions: { update: { available: true } },
     });
     expect(queued?.input[1]).toEqual({ type: "image" });
     await expect(
@@ -134,7 +134,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
         queuedSubmissionId: queued?.id,
         text: "rewrite",
       }),
-    ).resolves.toMatchObject({ accepted: false, reason: "queue_attachments_edit_unsupported" });
+    ).resolves.toMatchObject({ accepted: true });
     expect(f.queue.owns(f.sessionId, queued!.id)).toBe(true);
     expect(f.queue.owns(f.sessionId, randomUUID())).toBe(false);
 
@@ -145,7 +145,9 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     await f.control(restarted)("queue-resume");
     const next = await f.prepare(restarted);
     await restarted.schedule(next);
-    expect(f.requests).toEqual([expect.objectContaining({ input })]);
+    expect(f.requests).toEqual([
+      expect.objectContaining({ input: [{ type: "text", text: "rewrite" }, input[1]] }),
+    ]);
     expect(restarted.list(f.sessionId).data).toEqual([]);
   });
 

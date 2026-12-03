@@ -1,8 +1,27 @@
 import path from "node:path";
-import { type DshBridgePromptPart, sessionMessageFits } from "@agentkib/runtime-protocol";
+import {
+  DSH_IMAGE_TYPES,
+  type DshBridgePromptPart,
+  sessionMessageFits,
+} from "@agentkib/runtime-protocol";
 import { z } from "zod";
 
-export const dshQueuedInputSchema: z.ZodType<DshBridgePromptPart[]> = z
+const nativeAttachment = z
+  .object({
+    attachmentId: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    mediaType: z.string().min(1).max(128),
+  })
+  .passthrough();
+export const dshNativeQueueContent = z
+  .array(
+    z.union([
+      z.strictObject({ type: z.literal("text"), text: z.string() }),
+      z.strictObject({ type: z.enum(["image", "file"]), attachment: nativeAttachment }),
+    ]),
+  )
+  .min(1)
+  .max(32);
+export const dshPromptContentSchema: z.ZodType<DshBridgePromptPart[]> = z
   .array(
     z.discriminatedUnion("type", [
       z.strictObject({ type: z.literal("text"), text: z.string().refine(sessionMessageFits) }),
@@ -15,14 +34,17 @@ export const dshQueuedInputSchema: z.ZodType<DshBridgePromptPart[]> = z
           .int()
           .positive()
           .max(25 * 1024 * 1024),
-        mediaType: z.enum(["image/png", "image/jpeg", "image/webp", "image/gif"]),
+        mediaType: z.enum(DSH_IMAGE_TYPES),
         name: z.string().min(1).max(255),
       }),
     ]),
   )
   .min(1)
-  .max(32)
-  .refine((parts) => parts.some((part) => part.type === "image" || part.text.trim()));
+  .max(32);
+
+const dshQueuedInputSchema = dshPromptContentSchema.refine((parts) =>
+  parts.some((part) => part.type === "image" || part.text.trim()),
+);
 
 export function serialQueueInput(input: unknown, text: string | undefined, structured: boolean) {
   if (input !== undefined) {
@@ -34,13 +56,19 @@ export function serialQueueInput(input: unknown, text: string | undefined, struc
   return text;
 }
 
+export function replaceQueueText(input: unknown, text: string | undefined) {
+  if (typeof text !== "string" || !sessionMessageFits(text)) throw new Error("invalid-queue-input");
+  const parts = dshNativeQueueContent.safeParse(input).data ?? dshQueuedInputSchema.parse(input);
+  const attachments = parts.filter(({ type }) => type !== "text");
+  return [{ type: "text" as const, text }, ...attachments];
+}
+
 export function serialQueuePreview(input: unknown) {
   if (typeof input === "string")
     return { text: input, input: [{ type: "text" as const, text: input }] };
-  const loaded = dshQueuedInputSchema.safeParse(input);
-  const content = loaded.success
-    ? loaded.data.map((part) => (part.type === "text" ? part : { type: "image" as const }))
-    : [];
+  const parts =
+    dshQueuedInputSchema.safeParse(input).data ?? dshNativeQueueContent.safeParse(input).data ?? [];
+  const content = parts.map((part) => (part.type === "text" ? part : { type: part.type }));
   return {
     text: content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n"),
     input: content,

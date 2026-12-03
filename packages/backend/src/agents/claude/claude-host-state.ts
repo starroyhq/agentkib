@@ -29,6 +29,7 @@ import {
   type UsageLimitHit,
 } from "../../usage-limit";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
+import { firstClaudeQueueWork, pausedClaudeWorkerItems } from "./claude-worker-delegation";
 import {
   active,
   activeWorkStatuses,
@@ -689,7 +690,7 @@ export class ClaudeHostStateStore {
     sessionId: string,
     value: Record<string, unknown>,
     workspaceId: string,
-    mutate: (state: ClaudeHostState) => Record<string, unknown>,
+    mutate: (state: ClaudeHostState, database: DatabaseSync) => Record<string, unknown>,
     resolveDispatched = false,
     receipt?: { sessionId: string; executionMode: string },
   ): Record<string, unknown> {
@@ -706,7 +707,7 @@ export class ClaudeHostStateStore {
         resolveDispatched,
       );
       if (previous !== undefined) return previous;
-      const payload = mutate(state);
+      const payload = mutate(state, database);
       if (payload.controlOutcome !== REMOTE_CONTROL_OUTCOMES.notDispatched) state.revision++;
       const result = {
         accepted: true,
@@ -762,7 +763,9 @@ export class ClaudeHostStateStore {
                 work.kind === kind && work.status === "pending" && !work.requiresUpgradeResume,
             );
       // The person's queue takes priority over reports, continues and goal steps.
-      const queued = pending("queue");
+      const queued = !claudeScheduleBlocksWork(state, "queue", now)
+        ? firstClaudeQueueWork(database, sessionId, state.work)
+        : undefined;
       if (queued) return structuredClone(queued);
       let item = pending("report") ?? pending("continue");
       const goal =
@@ -963,7 +966,7 @@ export class ClaudeHostStateStore {
   }
 
   claim(sessionId: string, itemId: string, deviceId: string): ClaudeHostWork {
-    return this.update(sessionId, (state) => {
+    return this.update(sessionId, (state, database) => {
       if (state.work.some(unsettledWork)) throw new Error("schedule-paused");
       const item = state.work.find((work) => work.id === itemId);
       if (!item || item.status !== "pending" || item.deviceId !== deviceId)
@@ -971,7 +974,8 @@ export class ClaudeHostStateStore {
       if (
         item.requiresUpgradeResume ||
         this.#automaticWorkPaused(sessionId, item.kind) ||
-        claudeScheduleBlocksWork(state, item.kind)
+        claudeScheduleBlocksWork(state, item.kind) ||
+        pausedClaudeWorkerItems(database, sessionId, [item]).has(item.id)
       )
         throw new Error("schedule-paused");
       if (
@@ -981,9 +985,7 @@ export class ClaudeHostStateStore {
         throw new Error("stale-goal-generation");
       if (item.kind === "goal" && state.goal?.tokenBudget !== null && state.goal?.usageIncomplete)
         throw new Error("usage-unavailable");
-      const firstQueue = state.work.find(
-        (work) => work.kind === "queue" && work.status === "pending" && !work.requiresUpgradeResume,
-      );
+      const firstQueue = firstClaudeQueueWork(database, sessionId, state.work);
       if (firstQueue && firstQueue.id !== item.id && !claudeScheduleBlocksWork(state, "queue"))
         throw new Error("stale-queue-order");
       item.status = "claimed";
@@ -992,14 +994,15 @@ export class ClaudeHostStateStore {
   }
 
   dispatched(sessionId: string, itemId: string): void {
-    this.update(sessionId, (state) => {
+    this.update(sessionId, (state, database) => {
       const item = state.work.find((work) => work.id === itemId);
       if (
         !item ||
         item.status !== "claimed" ||
         item.requiresUpgradeResume ||
         this.#automaticWorkPaused(sessionId, item.kind) ||
-        claudeScheduleBlocksWork(state, item.kind)
+        claudeScheduleBlocksWork(state, item.kind) ||
+        pausedClaudeWorkerItems(database, sessionId, [item]).has(item.id)
       )
         throw new Error("schedule-paused");
       if (item.kind === "goal" && state.goal?.tokenBudget !== null && state.goal?.usageIncomplete)

@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import { z } from "zod";
 
 export function privatePath(value: string, directory = false): void {
   if (!path.isAbsolute(value) || path.normalize(value) !== value)
@@ -56,3 +57,32 @@ export function readPrivateBridgeJson(file: string, maxBytes: number): unknown {
     throw new Error("unsafe-Claude-bridge-path");
   return JSON.parse(readFileSync(file, "utf8"));
 }
+const uuid = z.string().uuid();
+export const targetSchema = z
+  .object({
+    sessionId: z.string().min(1).max(256),
+    nativeId: uuid,
+    workspaceId: z.string().min(1),
+    workspace: z.string().min(1),
+    registeredWorkspace: z.string().min(1),
+  })
+  .strict();
+export type ClaudeBridgeTarget = z.infer<typeof targetSchema>;
+const bindingSchema = z
+  .object({
+    version: z.literal(1),
+    bindingId: uuid,
+    target: targetSchema,
+    token: z.string().regex(/^[a-f0-9]{64}$/),
+    revoked: z.boolean(),
+    cliVersion: z.string().max(64).optional(),
+    inflight: z
+      .object({ requestId: uuid, commandId: uuid, turnId: uuid.nullable() })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+export type TerminalBridgeBinding = z.infer<typeof bindingSchema>;
+export const bindingRegistrySchema = z
+  .object({ version: z.literal(1), bindings: z.array(bindingSchema).max(64) })
+  .strict();

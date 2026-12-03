@@ -60,6 +60,8 @@ Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体
 
 宿主暂停 Worker 队列时，`worker_list` 和 `worker_read` 返回 `queue.paused: true`。暂停原因 `queue.reason` 分为 `user`、`system`、`usage-limit`，`queue.requiresResume` 表示是否需要用户恢复，`queue.canQueue` 表示现在能否接受派工。已安排继续的额度暂停可以接收第一条任务，恢复后按顺序执行。需要用户恢复或仍在核对上一条派发时，排队派工返回 `worker-queue-paused` 和 `not-dispatched`。加入当前轮次沿用各自的准入规则。
 
+主控的委派停止时，AgentKib 保留它派给托管 Claude Worker 的宿主排队项。用户自己排的输入可继续，主控恢复委派后，它派的任务按队列中的次序继续。AgentKib 在接受新派工和交给原生端之前复核委派，已经交给 CLI 或终端插件的输入照常结算。
+
 排队确认后，`worker_list` 和 `worker_read` 仍显示当前任务的标题。AgentKib 核实新请求已在原生会话开始执行后才切换标题。
 
 工具的回执和拒绝原因都是固定的代码，例如 `delegation-paused`、`approval-not-delegated` 和 `codex-owner-busy`（Worker 正被 Codex 应用占用）。项目 Agent 只能操作用户指派给自己的 Worker。旧会话若仍调用 `worker_open` 或 `worker_close`，主机会返回 `tool-not-offered`。

@@ -66,6 +66,7 @@ import { BackendStore } from "../../../packages/backend/src/store";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
+import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { MacOwnedProcessTree } from "../../../packages/backend/src/mac-owned-process-tree";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { BackendTaskError } from "../../../packages/backend/src/task-executor";
@@ -4207,6 +4208,110 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             .slice(1)
             .map((row) => row.message.content),
         ).toEqual(explicitPause ? [] : [reportText]);
+      },
+    );
+
+    it.each(["send", "queue-add"] as const)(
+      "rechecks a stopped Lead at the Claude Worker %s boundary",
+      async (operation) => {
+        const lead = await create();
+        const worker = await create();
+        const assigned = await rpc("claude.managed", {
+          operation: "lead-assign-workers",
+          sessionId: lead,
+          deviceId: "agentkib-local-owner",
+          workers: [worker],
+        });
+        expect(assigned.lead.workers).toHaveLength(1);
+        await awaitTurnResult(lead, async () => {
+          expect((await send(lead, "Start the Lead")).status).toBe(200);
+        });
+        const args = frames().find((frame) => frame.args?.includes("--mcp-config"))!
+          .args as string[];
+        const { mcpServers } = JSON.parse(
+          readFileSync(args[args.indexOf("--mcp-config") + 1]!, "utf8"),
+        );
+        const headers = new Headers({
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        });
+        const post = (message: Record<string, unknown>) =>
+          fetch(mcpServers.agentkib_workers.url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ jsonrpc: "2.0", ...message }),
+          });
+        const init = await post({
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "delegation-barrier", version: "1" },
+          },
+        });
+        expect(init.ok).toBe(true);
+        headers.set("mcp-session-id", init.headers.get("mcp-session-id")!);
+        await init.text();
+        await (await post({ method: "notifications/initialized" })).text();
+        if (operation === "queue-add") {
+          writeFileSync(modeFile, "hold");
+          expect((await send(worker, "Run a personal turn")).status).toBe(200);
+        }
+        const state = await live(worker);
+        const registry = new LeadRegistry(data, state.runtimeBootId);
+        const reached = vi.fn(() =>
+          registry.update(lead, (record) => {
+            record.paused = true;
+            record.reason = "user-paused";
+          }),
+        );
+        const runnerSend = ClaudeManagedRunnerProcess.prototype.send;
+        const hostCommand = ClaudeHostStateStore.prototype.command;
+        const barrier =
+          operation === "send"
+            ? vi
+                .spyOn(ClaudeManagedRunnerProcess.prototype, "send")
+                .mockImplementationOnce(async function (
+                  this: ClaudeManagedRunnerProcess,
+                  ...inputs
+                ) {
+                  reached();
+                  return runnerSend.call(this, ...inputs);
+                })
+            : vi.spyOn(ClaudeHostStateStore.prototype, "command").mockImplementationOnce(function (
+                this: ClaudeHostStateStore,
+                ...inputs
+              ) {
+                reached();
+                return hostCommand.call(this, ...inputs);
+              });
+        try {
+          const response = await post({
+            id: 2,
+            method: "tools/call",
+            params: {
+              name: "worker_send",
+              arguments: { worker: "worker-1", text: "Stopped Lead task" },
+            },
+          });
+          expect(response.ok).toBe(true);
+          const { result } = await response.json();
+          expect(JSON.parse(result.content[0].text)).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: "delegation-paused",
+          });
+          expect(reached).toHaveBeenCalledTimes(1);
+          expect(
+            frames()
+              .filter((row) => row.type === "user")
+              .map((row) => row.message.content),
+          ).not.toEqual(expect.arrayContaining([expect.stringContaining("Stopped Lead task")]));
+          expect(new ClaudeHostStateStore(data, state.runtimeBootId).read(worker).work).toEqual([]);
+        } finally {
+          barrier.mockRestore();
+        }
       },
     );
 

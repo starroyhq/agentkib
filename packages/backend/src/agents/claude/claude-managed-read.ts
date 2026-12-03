@@ -53,7 +53,8 @@ import {
   assertClaudeHostControlInput,
   assertClaudeScheduleDispatchPermit,
   assertClaudeScheduleInput,
-  claudeWorkerQueueBlocked,
+  claudeWorkerQueueRefusal,
+  claudeNativeDispatch,
   isClaudeWorkerControl,
 } from "./claude-host-control-input";
 import {
@@ -188,9 +189,8 @@ import {
 } from "./claude-send-admission";
 import {
   CLAUDE_BACKGROUND_TASKS_MINIMUM,
-  readClaudeInstallation,
+  ClaudeInstallationObserver,
   supportsClaudeVersion,
-  type ClaudeInstallation,
 } from "./claude-version";
 import {
   REMOTE_ERROR_CODES,
@@ -383,7 +383,7 @@ type ClaudeManagedOperationScope = {
 /** Manages Claude session ownership, CLI runners, and read-side state. */
 export class ClaudeManagedReadOwner {
   /** The installation managed sessions run; `value` is its version line when it qualifies. */
-  #version?: { at: number; value: string | null; installation: ClaudeInstallation };
+  #installation = new ClaudeInstallationObserver();
   #startupDiscovery = new ClaudeStartupDiscovery();
   #runners = new Map<string, ClaudeManagedRunnerProcess>();
   // A worker's acknowledged selection can lag the durable selection while a turn runs.
@@ -1229,10 +1229,10 @@ export class ClaudeManagedReadOwner {
     this.#save(record);
     let dispatched = false;
     let nativeAccepted = false;
-    const dispatchInput = () => {
+    const dispatchInput = claudeNativeDispatch(this.dataDir, id, value, () => {
       receipt.dispatch();
       dispatched = true;
-    };
+    });
     let runner = existingRunner;
     if (!runner) {
       runner = this.#newRunner(record, { leadTools }, quit?.launch);
@@ -2391,7 +2391,7 @@ export class ClaudeManagedReadOwner {
       id,
       value,
       record.workspaceId,
-      (host) => {
+      (host, database) => {
         switch (operation) {
           case "settings":
             if (stageSettings) assertStagedSettingsRevision(state, host, resumeNativeDefaults);
@@ -2419,13 +2419,8 @@ export class ClaudeManagedReadOwner {
               forkSourceSessionId: record.nativeId,
             };
           case "queue-add": {
-            if (claudeWorkerQueueBlocked(value, host))
-              return {
-                accepted: false,
-                completed: false,
-                controlOutcome: "not-dispatched",
-                reason: REMOTE_ERROR_CODES.workerQueuePaused,
-              };
+            const refusal = claudeWorkerQueueRefusal(value, host, database, id);
+            if (refusal) return refusal;
             if (
               host.work.filter((work) =>
                 ["pending", "claimed", "dispatched", "unknown"].includes(work.status),
@@ -4923,12 +4918,17 @@ export class ClaudeManagedReadOwner {
     );
   }
 
-  async #installationVersion(): Promise<string | null> {
-    if (this.#version && Date.now() - this.#version.at < 30_000) return this.#version.value;
-    const installation = await readClaudeInstallation(this.commands, this.environment);
-    const value = installation.reason === null ? installation.version : null;
-    this.#version = { at: Date.now(), value, installation };
-    return value;
+  #installationVersion(): Promise<string | null> {
+    return this.#installation.read(this.commands, this.environment);
+  }
+  get #version() {
+    return this.#installation.current;
+  }
+  workerCliUnavailableSample() {
+    return this.#installation.unavailableSample;
+  }
+  recheckWorkerInstallation() {
+    return this.#installation.recheck(this.commands, this.environment);
   }
 
   /** The Claude Code CLI managed sessions run, or why there is none. */

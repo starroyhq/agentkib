@@ -33,6 +33,18 @@ import type {
   ClaudeTerminalHandoverSource,
 } from "./claude-bridge";
 import type { ClaudeManagedReadOwner } from "./claude-managed-read";
+import type { admitControlReceipt } from "../../sessions/control-receipts";
+
+export type PendingBridgeCommand = {
+  command: ClaudeBridgeCommand;
+  requestId: string;
+  deviceId: string;
+  receipt: Pick<ReturnType<typeof admitControlReceipt>, "dispatch" | "finish">;
+  delivered: boolean;
+  workerTask?: boolean;
+  resolve(value: Record<string, unknown>): void;
+  timer: ReturnType<typeof setTimeout>;
+};
 
 export function claudeBridgeTranscriptValidator(
   dataDir: string,
@@ -563,4 +575,21 @@ export async function readTerminalBridgeReceipt<Row extends Binding>(
   } catch {
     return original;
   }
+}
+/** Complete a bridge command that never left the host, without changing the old plugin contract. */
+export function refuseUnsentBridgeCommand(
+  connection: { pending: PendingBridgeCommand | null; wake?: () => void },
+  binding: { inflight: { commandId: string } | null },
+  pending: PendingBridgeCommand,
+  save: () => void,
+  result: () => Record<string, unknown>,
+): void {
+  connection.pending = null;
+  clearTimeout(pending.timer);
+  if (binding.inflight?.commandId === pending.command.commandId) binding.inflight = null;
+  save();
+  const refused = result();
+  pending.receipt.finish(refused);
+  pending.resolve(refused);
+  connection.wake?.();
 }

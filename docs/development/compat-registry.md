@@ -65,6 +65,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/test/claude-reconcile.test.ts` | `legacyOrMissing` | 旧回执缺少种类证据时，仅在启动结清以前保护接管和交还。账本读取失败仍阻挡写入。 | 保存过无种类证据回执的桌面至 0.38.0（含） | 生命期内的旧回执均已核对或明确退役后，可移除专门的旧数据形状夹具。读取失败仍需保留阻挡。 |
 | `packages/backend/src/agents/claude/claude-bridge-refusal.ts` | `claudeBridgePluginCompatibility` | 保留终端桥既有版本与能力核验。它拒绝不兼容的配对，并允许韧性诊断使用旧版本。 | 协议 1，插件 0.4.0 及以后 | 拒绝诊断和承认版本的规则都改用协商的能力、对应旧版用例通过后核对移除。 |
 | `packages/backend/src/agents/claude/claude-bridge-refusal.ts` | `claudeBridgeCompatibility` | 在已安装但版本不同的终端插件上，继续校验并报告 Claude Code 版本和原生能力。 | 协议 1，最低支持的 Claude Code 2.1.301 | 不再为旧原生 API 提供检测后，核对失败码和兼容范围再移除。 |
+| `packages/backend/src/agents/claude/claude-bridge-refusal.ts` | `compatibilityStatus` | 将终端连接的 CLI 版本诊断投影为已验证或未验证，行为沿用原桥接实现。 | 协议 1，最低支持的 Claude Code 2.1.301 | 版本诊断统一改为按原生能力协商，并核对旧插件连线用例后移除。 |
 | `packages/claude-bridge-plugin/hooks/register.js` | `Host compatibility` | 宿主未声明从原生记录读取历史时，快照仍带消息和工具预览。 | 0.5.13 及以上插件连接仍受支持的旧宿主 | 所有受支持宿主均声明 `terminal-transcript-history` 后删除快照预览读取。 |
 | `apps/desktop/electron/main/web/claude-dispatch.ts` | `Same-version legacy runtimes` | 同版本的旧后台拒绝终端显示字段时，使用原请求取得会话状态。 | 同版本连接至 0.36.2 的早期后台构建 | 所有可共享的后台构建均接受终端显示字段后移除。 |
 | `apps/desktop/electron/main/web/claude-dispatch.ts` | `Legacy runtime snapshots omit sendAdmission` | 主机只转发当前 runtime 在准入快照里生成的发送证明。没有证明的旧组合继续要求修订号相等。 | 尚未输出发送证明的共享 runtime 和未转发证明的旧主机 | 所有受支持的共享 runtime 和主机均转发该证明，并通过新旧组合和跨进程竞态测试后移除旧路径。 |

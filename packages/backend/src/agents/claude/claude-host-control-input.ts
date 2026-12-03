@@ -1,7 +1,13 @@
 import { validHistoryControl } from "../../history-control-schema";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import type { DatabaseSync } from "node:sqlite";
 import { validClaudeDeviceId, type ClaudeHostState } from "./claude-host-state";
 import { uuidPattern } from "./claude-quit-evidence";
 import { claudeWorkerQueueAdmission, type ClaudeSchedulePermit } from "./claude-schedule-recovery";
+import {
+  assertClaudeWorkerTaskWrite,
+  registeredClaudeTaskAllowed,
+} from "./claude-worker-delegation";
 
 export function assertClaudeHostControlInput(value: Record<string, unknown>, bootId: string) {
   const operation = value.operation as string;
@@ -52,7 +58,7 @@ export function assertClaudeHostControlInput(value: Record<string, unknown>, boo
 const workerControl = Symbol("claude-worker-control");
 
 export function claudeWorkerControlInput(value: Record<string, unknown>) {
-  return value.operation === "send" || value.operation === "queue-add"
+  return ["send", "queue-add", "steer"].includes(String(value.operation))
     ? { ...value, [workerControl]: true }
     : value;
 }
@@ -67,6 +73,35 @@ export function claudeWorkerQueueBlocked(value: Record<string, unknown>, host: C
     isClaudeWorkerControl(value) &&
     claudeWorkerQueueAdmission(host)?.canQueue === false
   );
+}
+
+export function claudeWorkerQueueRefusal(
+  value: Record<string, unknown>,
+  host: ClaudeHostState,
+  database: DatabaseSync,
+  sessionId: string,
+) {
+  if (!isClaudeWorkerControl(value)) return;
+  const reason = !registeredClaudeTaskAllowed(database, sessionId, value.requestId, value.deviceId)
+    ? REMOTE_ERROR_CODES.delegationPaused
+    : claudeWorkerQueueBlocked(value, host)
+      ? REMOTE_ERROR_CODES.workerQueuePaused
+      : null;
+  if (reason)
+    return { accepted: false, completed: false, controlOutcome: "not-dispatched", reason };
+}
+
+export function claudeNativeDispatch(
+  dataDir: string,
+  sessionId: string,
+  value: Record<string, unknown>,
+  dispatch: () => void,
+) {
+  if (!isClaudeWorkerControl(value)) return dispatch;
+  return () => {
+    assertClaudeWorkerTaskWrite(dataDir, sessionId, value.requestId, value.deviceId);
+    dispatch();
+  };
 }
 
 export function assertClaudeScheduleInput(value: Record<string, unknown>, bootId: string) {

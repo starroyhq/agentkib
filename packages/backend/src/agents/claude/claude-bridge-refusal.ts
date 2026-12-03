@@ -10,6 +10,12 @@ import {
 } from "@agentkib/runtime-protocol";
 import type { ClaudeBridgeTarget } from "./claude-bridge";
 
+export function compatibilityStatus(cliVersion?: string) {
+  if (cliVersion === undefined) return;
+  const status = claudeBridgeCompatibility(cliVersion);
+  return status === "verified" || status === "unverified" ? { cliVersion, status } : undefined;
+}
+
 export type ClaudeTerminalResumeClaim = {
   source: "pair" | "auto-pair" | "reconnect";
   instanceId: string;

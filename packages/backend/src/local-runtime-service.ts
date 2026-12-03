@@ -254,6 +254,7 @@ export async function serveLocalRuntime(
   let listener: Server | undefined;
   let idleTimer: NodeJS.Timeout | undefined;
   let lastQuitDecision: QuitWorkDecision | undefined;
+  let lastQuitAllowsUnconfirmed = false;
   let lastQuitReason: "application-update" | "user-quit" | undefined;
   let replacementExpiresAt = 0;
   let closing = false;
@@ -371,6 +372,7 @@ export async function serveLocalRuntime(
       if (joined) {
         compatibleClients.add(client);
         lastQuitDecision = undefined;
+        lastQuitAllowsUnconfirmed = false;
         lastQuitReason = undefined;
         clearTimeout(idleTimer);
       }
@@ -409,6 +411,7 @@ export async function serveLocalRuntime(
       if (compatibleClients.size === 1) {
         lastQuitDecision = quitWorkDecisionSchema.safeParse(params?.quitWork).data;
         const reason = params?.reason;
+        lastQuitAllowsUnconfirmed = reason === "user-quit" && params?.allowUnconfirmed === true;
         lastQuitReason =
           reason === "application-update" || reason === "user-quit" ? reason : undefined;
       }
@@ -579,7 +582,7 @@ export async function serveLocalRuntime(
   async function closeWhenIdle() {
     if (!noActiveDesktops()) return;
     const decision = lastQuitDecision;
-    const allowed = await backend.admitQuit(decision?.ticket, true);
+    const allowed = await backend.admitQuit(decision?.ticket, true, lastQuitAllowsUnconfirmed);
     if (!noActiveDesktops() || decision !== lastQuitDecision) {
       if (allowed) backend.cancelQuitAdmission();
       scheduleIdleCheck();

@@ -28,14 +28,13 @@ export function readDshQuitQueue(
 
 export function confirmedDshQuitQueue(
   current: QuitWorkNativeQueue | null,
-  confirmed: QuitWorkNativeQueue,
+  confirmed: QuitWorkNativeQueue | null,
+  allowUnconfirmed = false,
 ): boolean {
-  return (
-    current !== null &&
-    current.every((item) =>
-      confirmed.some(
-        ({ sessionId, signature }) => sessionId === item.sessionId && signature === item.signature,
-      ),
-    )
+  if (current === null) return confirmed === null || allowUnconfirmed;
+  return current.every((item) =>
+    confirmed?.some(
+      ({ sessionId, signature }) => sessionId === item.sessionId && signature === item.signature,
+    ),
   );
 }

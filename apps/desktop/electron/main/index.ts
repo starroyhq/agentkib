@@ -75,7 +75,13 @@ import {
   type QuitWorkPreview,
 } from "@agentkib/runtime-protocol";
 import type { QuitRequest } from "../api";
-import { admitRuntimeQuit, readDesktopQuitWork, registerQuitWorkIpc } from "./quit-work-preview";
+import {
+  admitRuntimeQuit,
+  quitRuntimeDisposition,
+  quitWorkConfirmation,
+  readDesktopQuitWork,
+  registerQuitWorkIpc,
+} from "./quit-work-preview";
 import { SkillSyncCoordinator } from "./skill-sync-coordinator";
 import { StartupBenchmark } from "./startup-benchmark";
 import { showStartupFailure } from "./startup-failure";
@@ -153,8 +159,9 @@ let runtimePresence: LocalRuntimePresence | undefined;
 let shutdownStarted = false;
 let quitApproved = false;
 let quitWorkPreparing = false;
-let pendingQuitTicket: string | undefined;
+let pendingQuitRequest: QuitRequest | undefined;
 let quitWorkDecision: QuitWorkDecision | undefined;
+let quitAllowsUnconfirmed = false;
 let shutdownReason: RuntimeStopReason | undefined;
 let closeBehavior: "minimize-to-tray" | "quit" | undefined;
 let appIconPreference: "white" | "black" = "white";
@@ -172,8 +179,8 @@ const nativeMemoryObservation = new NativeMemoryObservation(requireRuntime);
 
 const quitGuard = createQuitGuard({
   approveQuit: () => {
-    void approveDesktopQuit().catch(() => {
-      pendingQuitTicket = undefined;
+    void approveDesktopQuit(undefined, true, true).catch(() => {
+      pendingQuitRequest = undefined;
       process.stderr.write("AgentKib quit was deferred because work could not be verified.\n");
     });
   },
@@ -254,7 +261,7 @@ app.on("before-quit", (event) => {
     } finally {
       await Promise.all([
         runtimeHost?.stop(
-          quitWorkDecision ?? (shutdownReason ? { reason: shutdownReason } : undefined),
+          quitRuntimeDisposition(quitWorkDecision, shutdownReason, quitAllowsUnconfirmed),
         ),
         webRequestTrace?.close(),
       ]);
@@ -796,7 +803,7 @@ function showMainWindow(): void {
 }
 
 function requestRendererQuitGuard(): void {
-  if (quitWorkPreparing || pendingQuitTicket) {
+  if (quitWorkPreparing || (pendingQuitRequest?.ticket && !rendererUnresponsive)) {
     showMainWindow();
     return;
   }
@@ -811,7 +818,7 @@ function requestRendererQuitGuard(): void {
           isUnresponsive: () => rendererUnresponsive,
           show: showMainWindow,
           sendQuitRequest: () => {
-            pendingQuitTicket = request.ticket;
+            pendingQuitRequest = request;
             window.webContents.send("agentkib:quit-requested", request);
           },
         },
@@ -835,16 +842,22 @@ async function quitWork(): Promise<QuitRequest> {
   });
 }
 
-async function admitDesktopQuit(ticket?: string) {
-  if (runtimeHandshake) return admitRuntimeQuit(requireRuntime(), !usesSharedRuntime, ticket);
+async function admitDesktopQuit(ticket?: string, allowUnconfirmed = false) {
+  if (runtimeHandshake)
+    return admitRuntimeQuit(requireRuntime(), !usesSharedRuntime, { ticket, allowUnconfirmed });
 }
 
-async function approveDesktopQuit(decision?: QuitWorkDecision, userQuit = false): Promise<void> {
+async function approveDesktopQuit(
+  decision?: QuitWorkDecision,
+  userQuit = false,
+  allowUnconfirmed = false,
+): Promise<void> {
   if (quitApproved || shutdownStarted) return;
-  await admitDesktopQuit(decision?.ticket);
+  await admitDesktopQuit(decision?.ticket, allowUnconfirmed);
   quitWorkDecision = decision;
+  quitAllowsUnconfirmed = allowUnconfirmed;
   if (userQuit) shutdownReason = "user-quit";
-  pendingQuitTicket = undefined;
+  pendingQuitRequest = undefined;
   quitApproved = true;
   app.quit();
 }
@@ -946,32 +959,23 @@ function registerShellIpc(): void {
     nativeShell?.resizePopover(event.sender, height);
   });
   handle("agentkib:shell:quit", async (event, input: unknown) => {
-    let confirmed: QuitWorkDecision | undefined;
-    if (input !== undefined || pendingQuitTicket) {
-      const decision = input as Partial<QuitWorkDecision> | undefined;
-      if (
-        event.sender !== mainWindow?.webContents ||
-        event.senderFrame !== event.sender.mainFrame ||
-        !pendingQuitTicket ||
-        decision?.ticket !== pendingQuitTicket ||
-        typeof decision.resume !== "boolean"
-      )
-        throw new Error("Quit work confirmation no longer matches");
-      confirmed = { ticket: pendingQuitTicket, resume: decision.resume };
-    }
+    const trusted =
+      event.sender === mainWindow?.webContents && event.senderFrame === event.sender.mainFrame;
+    const confirmed = quitWorkConfirmation(pendingQuitRequest, input, trusted);
     quitGuard.acknowledged();
     await approveDesktopQuit(
       confirmed,
-      event.sender === mainWindow?.webContents && event.senderFrame === event.sender.mainFrame,
+      trusted,
+      trusted && pendingQuitRequest?.reason !== undefined,
     );
   });
   handle("agentkib:shell:cancel-quit", (event, ticket: unknown) => {
     if (
       event.sender === mainWindow?.webContents &&
       event.senderFrame === event.sender.mainFrame &&
-      ticket === pendingQuitTicket
+      ticket === pendingQuitRequest?.ticket
     )
-      pendingQuitTicket = undefined;
+      pendingQuitRequest = undefined;
   });
   ipcMain.on("agentkib:quit-acknowledged", (event) => {
     if (!mainWindow || event.sender !== mainWindow.webContents) return;
@@ -1465,7 +1469,7 @@ async function createMainWindow(initialSessionId?: string): Promise<void> {
   });
   window.webContents.on("render-process-gone", () => {
     if (mainWindow === window) {
-      pendingQuitTicket = undefined;
+      pendingQuitRequest = undefined;
       viewingSession = null;
       observeVisibleWorker();
     }
@@ -1510,7 +1514,7 @@ async function createMainWindow(initialSessionId?: string): Promise<void> {
       desktopLivePreview.clear();
       viewingSession = null;
       observeVisibleWorker();
-      pendingQuitTicket = undefined;
+      pendingQuitRequest = undefined;
     }
   });
 

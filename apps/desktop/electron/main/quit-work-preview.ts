@@ -2,11 +2,17 @@ import { workStoppedByQuit, type HomeSession } from "@agentkib/session-catalog";
 import {
   REMOTE_ERROR_CODES as codes,
   RUNTIME_METHODS,
+  type QuitWorkDecision,
   type QuitWorkPreview,
 } from "@agentkib/runtime-protocol";
 import type { LocalRuntimeTraceEvent } from "@agentkib/backend/local-runtime-trace";
 import type { QuitRequest } from "../api";
-import { RuntimeRequestError, type RuntimeHost } from "./runtime-host";
+import {
+  RuntimeRequestError,
+  type RuntimeHost,
+  type RuntimeStop,
+  type RuntimeStopReason,
+} from "./runtime-host";
 import type { IpcRegistrar } from "./ipc/registrar";
 import { requireBoolean, requireString } from "./ipc/validation";
 
@@ -32,38 +38,103 @@ type QuitWorkReads = {
   record?: (event: LocalRuntimeTraceEvent) => void;
 };
 
+const QUIT_WORK_DEADLINE_MS = 2_000;
+
+export function quitWorkConfirmation(
+  request: QuitRequest | undefined,
+  input: unknown,
+  trustedMainFrame: boolean,
+): QuitWorkDecision | undefined {
+  if (input === undefined && !request?.ticket) return;
+  const decision = input as Partial<QuitWorkDecision> | undefined;
+  if (
+    !trustedMainFrame ||
+    !request?.ticket ||
+    decision?.ticket !== request.ticket ||
+    typeof decision.resume !== "boolean"
+  )
+    throw new Error("Quit work confirmation no longer matches");
+  return { ticket: request.ticket, resume: decision.resume };
+}
+
+export function quitRuntimeDisposition(
+  decision: QuitWorkDecision | undefined,
+  reason: RuntimeStopReason | undefined,
+  allowUnconfirmed: boolean,
+): RuntimeStop | undefined {
+  if (allowUnconfirmed && reason === "user-quit")
+    return { reason, allowUnconfirmed: true, ...(decision && { quitWork: decision }) };
+  return decision ?? (reason ? { reason } : undefined);
+}
+
 export async function admitRuntimeQuit(
   runtime: Pick<RuntimeHost, "request">,
   reserve: boolean,
-  ticket?: string,
+  {
+    ticket,
+    allowUnconfirmed = false,
+    deadline = QUIT_WORK_DEADLINE_MS,
+  }: {
+    ticket?: string;
+    allowUnconfirmed?: boolean;
+    deadline?: number;
+  } = {},
 ): Promise<(() => Promise<void>) | undefined> {
   const method = RUNTIME_METHODS.quitWorkPrepare;
-  const reply = await runtime.request<{ allowed: boolean }>(method, {
-    admission: { ticket, reserve },
-  });
-  if (reply.allowed !== true) throw new Error(codes.quitWorkQueueUnconfirmed);
-  if (reserve) return async () => void (await runtime.request(method, { cancelAdmission: true }));
+  const cancel = async () => void (await runtime.request(method, { cancelAdmission: true }));
+  const request = runtime
+    .request<{ allowed: boolean }>(method, {
+      admission: { ticket, reserve, ...(allowUnconfirmed && { allowUnconfirmed: true }) },
+    })
+    .then(
+      (reply) => reply?.allowed,
+      () => undefined,
+    );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const allowed = await Promise.race([
+      request,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), deadline);
+      }),
+    ]);
+    if (allowed === true) return reserve ? cancel : undefined;
+    if (allowed === undefined && allowUnconfirmed) return;
+    if (allowed === undefined && reserve)
+      void request.then((late) => {
+        // A timed-out request can still have reserved the host. Release that reservation.
+        if (late === true) return cancel().catch(() => undefined);
+      });
+    throw new Error(codes.quitWorkQueueUnconfirmed);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** The catalog fallback can warn about work. Only a verified runtime preview carries a ticket. */
 export async function readDesktopQuitWork(
   read: QuitWorkReads,
-  deadline = 2_000,
+  deadline = QUIT_WORK_DEADLINE_MS,
 ): Promise<QuitRequest> {
   async function prepare(): Promise<QuitRequest> {
     if (((await read.peers?.().catch(() => 0)) ?? 0) > 0) return { work: [] };
     let failed = false;
     try {
       const preview = await read.prepare();
-      if (!preview.reason) {
+      if (!preview.reason || preview.reason === codes.quitWorkQueueUnconfirmed) {
         const work = preview.work.map(({ title, agent, resumable, reason }) => ({
           title,
           agent,
           resumable,
           ...(reason && { reason }),
         }));
-        return work.length
-          ? { work, ticket: preview.ticket, resumeByDefault: preview.resumeByDefault }
+        return work.length || preview.reason
+          ? {
+              work,
+              ticket: preview.ticket,
+              resumeByDefault: preview.resumeByDefault,
+              ...(preview.reason && { reason: preview.reason }),
+            }
           : { work };
       }
       failed = true;

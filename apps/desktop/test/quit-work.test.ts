@@ -93,6 +93,18 @@ describe("explicit desktop quit work", () => {
     expect(deps.interrupt).toHaveBeenCalledOnce();
   });
 
+  it("clears the previous batch on an explicit quit that verified no active or queued work", async () => {
+    const { boot, file } = fixture();
+    const first = boot();
+    await first.stop({ ticket: (await first.prepare()).ticket, resume: false });
+    expect(JSON.parse(readFileSync(file, "utf8")).entries).toHaveLength(1);
+    const empty = boot({ sessions: async () => [], nativeQueue: async () => [] });
+    const preview = await empty.prepare();
+    expect(preview.work).toEqual([]);
+    await empty.stop({ ticket: preview.ticket, resume: false });
+    expect(JSON.parse(readFileSync(file, "utf8")).entries).toEqual([]);
+  });
+
   it("distinguishes a failed candidate read and a broken plan from no active candidates", async () => {
     const { boot, deps } = fixture();
     const runtime = boot();

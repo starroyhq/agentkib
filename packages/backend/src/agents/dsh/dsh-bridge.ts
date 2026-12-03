@@ -97,7 +97,6 @@ import {
   parseModelId,
   selectionSchema,
   type DshCreateSelection,
-  type DshModelSelection,
   type DshModels,
 } from "./dsh-models";
 
@@ -2216,14 +2215,19 @@ export class DshBridge {
     }));
   }
 
-  async admitQuit(confirmed: QuitWorkNativeQueue, reserve = false): Promise<boolean> {
+  async admitQuit(
+    confirmed: QuitWorkNativeQueue | null,
+    reserve = false,
+    allowUnconfirmed = false,
+  ): Promise<boolean> {
     if (this.#quitReserved) return false;
     // Fence new host commands before sampling. Earlier commands stay ahead of the
     // probe in the plugin's poll, and its probe refuses to guess while they run.
     this.#quitReserved = reserve;
     let allowed = false;
     try {
-      return (allowed = confirmedDshQuitQueue(await this.quitQueue(), confirmed));
+      const current = await this.quitQueue().catch(() => null);
+      return (allowed = confirmedDshQuitQueue(current, confirmed, allowUnconfirmed));
     } finally {
       if (reserve && !allowed) this.cancelQuitAdmission();
     }

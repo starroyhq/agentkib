@@ -399,11 +399,9 @@ export class TypeScriptBackend {
       return undefined;
     }
   }
-  admitQuit(ticket?: string, reserve = false): Promise<boolean> {
-    return (
-      this.#dshBridge?.admitQuit(this.#quitWork?.confirmedQueue(ticket) ?? [], reserve) ??
-      Promise.resolve(true)
-    );
+  admitQuit(ticket?: string, reserve = false, allowUnconfirmed = false): Promise<boolean> {
+    const queue = this.#quitWork ? this.#quitWork.confirmedQueue(ticket) : [];
+    return this.#dshBridge?.admitQuit(queue, reserve, allowUnconfirmed) ?? Promise.resolve(true);
   }
   cancelQuitAdmission(): null {
     this.#dshBridge?.cancelQuitAdmission();
@@ -1514,8 +1512,10 @@ export class TypeScriptBackend {
     if (method === RUNTIME_METHODS.quitWorkPrepare) {
       const { admission, cancelAdmission } = parameters(quitWorkPrepareSchema, params);
       if (cancelAdmission) return this.cancelQuitAdmission();
-      if (admission)
-        return this.admitQuit(admission.ticket, admission.reserve).then((allowed) => ({ allowed }));
+      if (admission) {
+        const { ticket, reserve, allowUnconfirmed } = admission;
+        return this.admitQuit(ticket, reserve, allowUnconfirmed).then((allowed) => ({ allowed }));
+      }
       return this.#quitWork!.prepare();
     }
     if (method === RUNTIME_METHODS.quitWorkList) {

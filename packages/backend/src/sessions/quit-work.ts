@@ -39,7 +39,14 @@ const UPGRADE_CONTINUATION =
 export const quitWorkDecisionSchema = z.object({ ticket: z.uuid(), resume: z.boolean() }).strict();
 export const quitWorkPrepareSchema = z
   .object({
-    admission: z.object({ ticket: z.uuid().optional(), reserve: z.boolean() }).strict().optional(),
+    admission: z
+      .object({
+        ticket: z.uuid().optional(),
+        reserve: z.boolean(),
+        allowUnconfirmed: z.literal(true).optional(),
+      })
+      .strict()
+      .optional(),
     cancelAdmission: z.literal(true).optional(),
   })
   .strict();
@@ -235,7 +242,9 @@ export class QuitWork {
         };
       }),
     );
-    const queue = this.dependencies.nativeQueue ? await this.dependencies.nativeQueue() : [];
+    const queue = this.dependencies.nativeQueue
+      ? await this.dependencies.nativeQueue().catch(() => null)
+      : [];
     const queuedOnly = (queue ?? []).flatMap(({ sessionId, title, agent }) => {
       const candidate = candidates.find((item) => item.sessionId === sessionId);
       const reason = codes.quitWorkQueueUnconfirmed;
@@ -266,8 +275,9 @@ export class QuitWork {
     };
   }
 
-  confirmedQueue(ticket?: string): QuitWorkNativeQueue {
-    return (ticket && this.#tickets.get(ticket)?.queue) || [];
+  confirmedQueue(ticket?: string): QuitWorkNativeQueue | null {
+    const prepared = ticket ? this.#tickets.get(ticket) : undefined;
+    return prepared ? prepared.queue : [];
   }
 
   isUpgradeInterruption(sessionId: string, turnId: string): boolean {
@@ -304,7 +314,8 @@ export class QuitWork {
   async stop(decision?: QuitWorkDecision, upgrade = false): Promise<void> {
     this.#stopping = true;
     this.#unobserveReceipts?.();
-    const candidates = decision && this.#tickets.get(decision.ticket)?.candidates;
+    const prepared = decision && this.#tickets.get(decision.ticket);
+    const candidates = prepared?.candidates;
     this.#tickets.clear();
     await Promise.allSettled([...this.#inFlight]);
     const observed = new Map(
@@ -326,9 +337,9 @@ export class QuitWork {
       });
     if (!decision && !plan.length) return;
     // Replace the preceding explicit quit's batch. An upgrade preserves work the
-    // user already chose to continue manually. Save each proof as
-    // soon as it is ready so a slow sibling cannot lose a verified interruption.
-    if (!upgrade && candidates?.length) this.#write([]);
+    // user already chose to continue manually. A queue-only or unreadable preview
+    // cannot replace the previous batch. Save each proof as soon as it is ready.
+    if (!upgrade && prepared && (plan.length || prepared.queue?.length === 0)) this.#write([]);
     await Promise.all(
       plan.slice(0, MAX_ENTRIES).map(async (candidate) => {
         const turnId = candidate.turnId;

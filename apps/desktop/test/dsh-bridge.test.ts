@@ -5089,6 +5089,37 @@ describe("DeepSeek Harness quit work", () => {
     await until(() => f.stops.length === 1, 3000);
   });
 
+  it("lets a user-confirmed unreadable queue quit while protecting known new work", async () => {
+    const f = await managedFixture();
+    expect(await f.send("start background DSH")).toMatchObject({ controlOutcome: "accepted" });
+    const agent = f.dsh.sessions.get("session-a")!.agent;
+    f.dsh.finishTurn("session-a", "done");
+    const work = new QuitWork(f.root, {
+      sessions: async () => [],
+      nativeQueue: () => f.bridge.quitQueue(),
+      resumeByDefault: () => false,
+      candidate: vi.fn(),
+      assignment: vi.fn(),
+      interrupt: vi.fn(),
+      check: vi.fn(),
+      dispatch: vi.fn(),
+      receipt: vi.fn(),
+      report: vi.fn(),
+    });
+    const known = await work.prepare();
+    const list = f.dsh.ctx.agents.list;
+    f.dsh.ctx.agents.list = () => undefined;
+    await expect(f.bridge.admitQuit(work.confirmedQueue(known.ticket))).resolves.toBe(false);
+    const unknown = await work.prepare();
+    expect(unknown.reason).toBe("quit-work-queue-unconfirmed");
+    await expect(f.bridge.admitQuit(work.confirmedQueue(unknown.ticket))).resolves.toBe(true);
+
+    f.dsh.ctx.agents.list = list;
+    agent.inbox.nextTurn = [{ id: "now-visible" }];
+    await expect(f.bridge.admitQuit(work.confirmedQueue(unknown.ticket))).resolves.toBe(false);
+    expect(f.stops).toHaveLength(0);
+  });
+
   const scenarios = [
     "same settings",
     "settings changed during restore",

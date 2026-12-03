@@ -262,6 +262,33 @@ it("preserves a changed native queue if it changed after the desktop approved qu
   expect(stop).toHaveBeenCalledOnce();
 });
 
+it.each([true, false])(
+  "releases the last desktop after an unreadable native queue was allowed (ticket %s)",
+  async (withTicket) => {
+    const runtime = await prepare();
+    vi.spyOn(DshBridge.prototype, "quitQueue").mockResolvedValue(null);
+    const stop = vi.spyOn(DshBridge.prototype, "close");
+    const daemon = await runtime.serve();
+    const quitting = await runtime.attach("quitting");
+    const preview = withTicket
+      ? await quitting.request<QuitWorkPreview>(RUNTIME_METHODS.quitWorkPrepare)
+      : undefined;
+    if (preview) expect(preview.reason).toBe(REMOTE_ERROR_CODES.quitWorkQueueUnconfirmed);
+    const confirmation = preview ? { ticket: preview.ticket } : { allowUnconfirmed: true };
+    await expect(
+      quitting.request(RUNTIME_METHODS.quitWorkPrepare, {
+        admission: { reserve: false, ...confirmation },
+      }),
+    ).resolves.toEqual({ allowed: true });
+    const disposition = preview
+      ? { quitWork: { ticket: preview.ticket, resume: false } }
+      : { reason: "user-quit", allowUnconfirmed: true };
+    await quitting.request(RUNTIME_METHODS.shutdown, disposition);
+    await daemon.closed;
+    expect(stop).toHaveBeenCalledOnce();
+  },
+);
+
 it.each([
   ["devices.json", "{"],
   ["identity.json", "{}"],

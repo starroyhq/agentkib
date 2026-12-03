@@ -416,7 +416,8 @@ export function useSessionLive({
         accept?: (live: Live) => boolean,
       ): Promise<void> => {
         const settingsRead = quiet || (!desktop && isSettingsWriteActive?.(id));
-        if (!settingsRead || controlReconciliationPending.current) {
+        const ownsFence = !settingsRead || !!controlReconciliationPending.current;
+        if (ownsFence) {
           releaseControlReconciliation();
           controlReconciliationPending.current = new AbortController();
           setControlReady(false);
@@ -477,6 +478,8 @@ export function useSessionLive({
             if (!currentResponse()) return;
             if (settingsRead) {
               progressPatch = undefined;
+              // Settled settings do not certify controls when this read took over their fence.
+              controlsReadFailed ||= ownsFence;
               releaseControlReconciliation();
               setControlReady(false);
               // The write has settled. A failed read cannot make its receipt unknown.

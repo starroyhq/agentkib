@@ -176,6 +176,31 @@ export function verifyClaudeCatalogSelection(
   return settings.model && option ? { ...settings, model: option.value } : settings;
 }
 
+export function shouldStageClaudeNativeSelection(
+  input: Record<string, unknown>,
+  host: ClaudeHostState,
+  runner: ClaudeManagedRunnerProcess | undefined,
+  pendingSelection: boolean,
+  hasGoalEndpoint: boolean,
+): boolean {
+  if (
+    input.operation !== "settings" ||
+    !host.nativeHandoverModel ||
+    input.resetDefaults === true ||
+    input.permissionMode !== undefined ||
+    (input.model === undefined && typeof input.effort !== "string") ||
+    hasGoalEndpoint ||
+    !runner?.canStageIdleSettings()
+  )
+    return false;
+  const model = host.settings.model;
+  // Only a confirmed, explicit selection already active on this runner can
+  // take an effort-only change without altering the next launch selection.
+  if (pendingSelection || !model || input.model !== undefined) return true;
+  const option = claudeModelOption(runner.optionsSnapshot.models, model);
+  return !option?.supportedEffortLevels?.some((level) => level === input.effort);
+}
+
 function handoverEffortNeedsModel(host: ClaudeHostState) {
   // Transcript and CLI observations omit selectors such as [1m], opusplan, and default.
   // Even matching effective models cannot prove the selector for the next launch.

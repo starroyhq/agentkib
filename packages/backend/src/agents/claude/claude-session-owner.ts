@@ -11,9 +11,14 @@ import {
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import type { Commands } from "../../commands";
 import { resolveCommand } from "../../command-resolution";
+import { recordLocalRuntimeTrace } from "../../local-runtime-activity";
+import type { ClaudeOwnerProbeFailure } from "../../local-runtime-trace";
+import { currentTask } from "../../task-executor";
 import { resolveClaudeConfig } from "./claude-config";
+import { measureClaudeSendWait } from "./claude-send-trace";
 
 export type ClaudeSessionOwnership =
   | { kind: "idle" }
@@ -22,15 +27,25 @@ export type ClaudeSessionOwnership =
 type Process = { group: number; start: string; command: string };
 type ProcessIdentities = Map<number, Set<string>>;
 /** A live PID's registry file, read once per observation; failures are judged per session. */
-type RegistryEntry = { pid: number; value?: unknown; unreadable?: true };
+type RegistryEntry = { pid: number; value?: unknown; failure?: OwnershipUnavailable };
 /** Read-only ownership sources, collected once and evaluated per session. */
 export type ClaudeOwnerObservation = {
   readonly agents: unknown[] | null;
   readonly processes: ReadonlyMap<number, Process> | null;
-  readonly registry: { readonly uncertain: boolean; readonly entries: readonly RegistryEntry[] };
+  readonly processFailure?: OwnershipUnavailable;
+  readonly registry: {
+    readonly failure?: OwnershipUnavailable;
+    readonly entries: readonly RegistryEntry[];
+  };
 };
 /** Lets one maintenance tick evaluate all of its workers against a single observation. */
-export type ClaudeOwnerObservationShare = { current?: Promise<ClaudeOwnerObservation> };
+export type ClaudeOwnerObservationShare = {
+  current?: Promise<ClaudeOwnerObservation>;
+  preClaimSend?: true;
+  supplement?: { signal: AbortSignal; deadline: number };
+};
+/** Each send can supplement its pre-claim observation at most once. */
+export type ClaudeOwnershipRead = boolean | { supplement: boolean };
 export type ClaudeForegroundProcess = { pid: number; start: string };
 
 type QueueAppendRecord = {
@@ -90,15 +105,26 @@ export class ClaudeOwnershipCache {
     nativeId: string,
     ownedPid: number | null,
     interval: number,
-    fresh = false,
+    fresh: ClaudeOwnershipRead = false,
   ): Promise<string | null> {
     const cached = this.get(id);
     if (!fresh && cached && Date.now() - cached.at < interval) return cached.reason;
-    const share = fresh ? this.freshObservation() : this.observation(interval);
-    const observedAt = this.#observation!.at;
+    // Keep a send's provisional failure out of shared display observations.
+    const send = typeof fresh === "object" ? fresh : undefined;
+    const share: ClaudeOwnerObservationShare = send
+      ? { preClaimSend: true }
+      : fresh
+        ? this.freshObservation()
+        : this.observation(interval);
+    const observedAt = send ? Date.now() : this.#observation!.at;
     let reason: string | null;
     try {
-      const owner = await probe.check(nativeId, ownedPid, share);
+      const owner = await probe.check(nativeId, ownedPid, share).catch((error: unknown) => {
+        if (!send?.supplement || !(error instanceof OwnershipUnavailable) || !error.temporary)
+          throw error;
+        send.supplement = false;
+        return supplementClaudeOwnership(probe, nativeId, ownedPid);
+      });
       reason =
         owner.kind === "idle"
           ? null
@@ -149,7 +175,78 @@ export type ClaudeRegistryTurn = {
   pid: number;
 };
 
-const unavailable = () => new Error("claude-owner-check-unavailable");
+class OwnershipUnavailable extends Error {
+  constructor(
+    readonly reason: ClaudeOwnerProbeFailure,
+    readonly temporary = false,
+  ) {
+    super("claude-owner-check-unavailable");
+  }
+}
+
+function isTemporaryOwnerIo(error: unknown): boolean {
+  return ["EAGAIN", "EINTR", "EBUSY", "EMFILE", "ENFILE"].includes(
+    (error as NodeJS.ErrnoException | undefined)?.code ?? "",
+  );
+}
+
+function preferFailure(previous: OwnershipUnavailable | undefined, next: OwnershipUnavailable) {
+  return !previous || previous.temporary ? next : previous;
+}
+
+function traceProbeFailure(error: OwnershipUnavailable, start: number, supplement: boolean) {
+  recordLocalRuntimeTrace({
+    kind: "claude-owner-probe",
+    reason: error.reason,
+    temporary: error.temporary,
+    supplement,
+    durationMs: performance.now() - start,
+  });
+}
+
+async function supplementClaudeOwnership(
+  probe: ClaudeSessionOwnerProbe,
+  nativeId: string,
+  ownedPid: number | null,
+): Promise<ClaudeSessionOwnership> {
+  // A healthy observation is usually a few hundred milliseconds. This allows one fresh
+  // sample without spending another full command timeout on the send path.
+  const task = currentTask();
+  const budget = task?.remainingMs(350) ?? 350;
+  const start = performance.now();
+  const deadline = start + budget;
+  const controller = new AbortController();
+  const signal = task ? AbortSignal.any([controller.signal, task.signal]) : controller.signal;
+  const timeout = new OwnershipUnavailable("supplement-timeout");
+  const timer = setTimeout(() => controller.abort(timeout), budget);
+  let stop = () => {};
+  const cancelled = new Promise<never>((_, reject) => {
+    stop = () => reject(signal.reason);
+    signal.addEventListener("abort", stop, { once: true });
+    if (signal.aborted) stop();
+  });
+  try {
+    return await Promise.race([
+      cancelled,
+      probe.check(nativeId, ownedPid, { supplement: { signal, deadline } }),
+    ]);
+  } catch (error) {
+    if (error === timeout) traceProbeFailure(timeout, start, true);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", stop);
+  }
+}
+
+function checkSupplementBudget(supplement?: ClaudeOwnerObservationShare["supplement"]) {
+  supplement?.signal.throwIfAborted();
+  if (supplement && performance.now() >= supplement.deadline)
+    throw new OwnershipUnavailable("supplement-timeout");
+}
+
+const processTableTimedOut = (error: unknown) =>
+  error instanceof Error && error.message === "/bin/ps command timed out";
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const object = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
@@ -195,7 +292,7 @@ function readsForkSource(words: string[], nativeId: string, identities?: Set<str
 function claudeProcess(
   words: string[],
   resolvedExecutable: string | null,
-): "claude" | "other" | "uncertain" {
+): "claude" | "other" | OwnershipUnavailable {
   const executable = words[0] ?? "";
   const name = path.posix.basename(executable);
   if (name === "claude") return "claude";
@@ -203,13 +300,14 @@ function claudeProcess(
   if (["sh", "bash", "zsh", "dash", "fish"].includes(name)) {
     // -c/-lc executes command text, while a script named Claude remains unverified.
     if (/^-[a-z]*c[a-z]*$/.test(words[1] ?? "")) return "other";
-    return "uncertain";
+    return new OwnershipUnavailable("identity-unverified");
   }
+  let temporary = false;
   if (path.isAbsolute(executable) && resolvedExecutable) {
     try {
       if (realpathSync(executable) === realpathSync(resolvedExecutable)) return "claude";
-    } catch {
-      // A missing/unreadable candidate cannot supply positive executable identity.
+    } catch (error) {
+      temporary = isTemporaryOwnerIo(error);
     }
   }
   if (name === "node" || name === "nodejs") {
@@ -224,16 +322,16 @@ function claudeProcess(
         return "other";
       // Only self-contained runtime options keep the following word an unambiguous script.
       if (!/^--(?:max-old-space-size=\d+|no-warnings|enable-source-maps)$/.test(option))
-        return "uncertain";
+        return new OwnershipUnavailable("identity-unverified");
       index++;
     }
     const entry = words[index] ?? "";
     if (entry.endsWith("/node_modules/@anthropic-ai/claude-code/cli.js")) return "claude";
-    return "uncertain";
+    return new OwnershipUnavailable("identity-unverified");
   }
   // This is only called after exact session flags match. An older native executable or
   // unfamiliar launcher cannot prove the session is free merely by lacking the word Claude.
-  return "uncertain";
+  return new OwnershipUnavailable("identity-unverified", temporary);
 }
 
 /**
@@ -251,8 +349,23 @@ export class ClaudeSessionOwnerProbe {
     ownedPid: number | null = null,
     share?: ClaudeOwnerObservationShare,
   ): Promise<ClaudeSessionOwnership> {
-    const observation = share ? (share.current ??= this.observe()) : this.observe();
-    return this.#evaluate(await observation, nativeId, ownedPid);
+    const start = performance.now();
+    const supplement = share?.supplement;
+    return measureClaudeSendWait("ownershipMs", async () => {
+      try {
+        const observation = await (share
+          ? (share.current ??= this.observe(share))
+          : this.observe());
+        checkSupplementBudget(supplement);
+        const result = this.#evaluate(observation, nativeId, ownedPid, undefined, supplement);
+        checkSupplementBudget(supplement);
+        return result;
+      } catch (error) {
+        if (error instanceof OwnershipUnavailable && error !== supplement?.signal.reason)
+          traceProbeFailure(error, start, Boolean(supplement));
+        throw error;
+      }
+    });
   }
 
   /** Positive native foreground identity, stricter than the owner-busy check. */
@@ -294,17 +407,32 @@ export class ClaudeSessionOwnerProbe {
     return processes.get(owner.pid)?.start !== owner.start;
   }
 
-  async observe(): Promise<ClaudeOwnerObservation> {
+  async observe(share?: ClaudeOwnerObservationShare): Promise<ClaudeOwnerObservation> {
     if (process.platform !== "darwin" && process.platform !== "linux")
       throw new Error("platform-unsupported");
     // Liveness must be newer than the agents observation: an earlier process snapshot can
     // omit a newly opened session and incorrectly discard positive ownership as a dead PID.
-    const agents = await this.#agents().catch(() => null);
-    const processes = await this.#processes().catch(() => null);
+    const { supplement, preClaimSend } = share ?? {};
+    const agents = await this.#agents(supplement?.signal).catch(() => null);
+    checkSupplementBudget(supplement);
+    let processes: ReadonlyMap<number, Process> | null = null;
+    let processFailure: OwnershipUnavailable | undefined;
+    try {
+      processes = await this.#processes(supplement?.signal, !preClaimSend && !supplement);
+    } catch (error) {
+      processFailure =
+        error instanceof OwnershipUnavailable
+          ? error
+          : processTableTimedOut(error)
+            ? new OwnershipUnavailable("process-table-timeout", Boolean(preClaimSend))
+            : new OwnershipUnavailable("process-table-unavailable", isTemporaryOwnerIo(error));
+    }
+    checkSupplementBudget(supplement);
     return {
       agents,
       processes,
-      registry: processes ? this.#registry(processes) : { uncertain: false, entries: [] },
+      processFailure,
+      registry: processes ? this.#registry(processes, supplement) : { entries: [] },
     };
   }
 
@@ -313,7 +441,7 @@ export class ClaudeSessionOwnerProbe {
     if (process.platform !== "darwin" && process.platform !== "linux") return [];
     const processes = await this.#processes();
     const registry = this.#registry(processes);
-    if (registry.uncertain) return [];
+    if (registry.failure) return [];
     const turns: ClaudeRegistryTurn[] = [];
     for (const { pid, value } of registry.entries) {
       if (!object(value) || value.status !== "working") continue;
@@ -349,6 +477,7 @@ export class ClaudeSessionOwnerProbe {
     nativeId: string,
     ownedPid: number | null,
     foregroundPid?: number,
+    supplement?: ClaudeOwnerObservationShare["supplement"],
   ): ClaudeSessionOwnership {
     const { agents, processes } = observation;
     // The worker leads its own process group (detached spawn). A launcher shim can run the real
@@ -356,15 +485,17 @@ export class ClaudeSessionOwnerProbe {
     const owned = (pid: number) =>
       pid === foregroundPid ||
       (ownedPid !== null && (pid === ownedPid || processes?.get(pid)?.group === ownedPid));
-    let uncertain = false;
+    let failure = observation.processFailure;
     const identities: ProcessIdentities = new Map();
     const resolvedExecutable = resolveCommand("claude", this.environment);
 
     for (const agent of agents ?? []) {
+      checkSupplementBudget(supplement);
       if (!object(agent)) continue;
       const pid = pidOf(agent.pid);
       if (pid === null) {
-        uncertain ||= agent.sessionId === nativeId;
+        if (agent.sessionId === nativeId)
+          failure = preferFailure(failure, new OwnershipUnavailable("identity-unverified"));
         continue;
       }
       if (owned(pid) || (processes && !processes.has(pid))) continue;
@@ -374,10 +505,11 @@ export class ClaudeSessionOwnerProbe {
     }
 
     if (processes) {
-      const registry = this.#registryOwner(observation, nativeId, owned, identities);
+      const registry = this.#registryOwner(observation, nativeId, owned, identities, supplement);
       if (registry.owner) return registry.owner;
-      uncertain ||= registry.uncertain;
+      if (registry.failure) failure = preferFailure(failure, registry.failure);
       for (const [pid, row] of processes) {
+        checkSupplementBudget(supplement);
         if (owned(pid)) continue;
         const words = row.command.trim().split(/\s+/);
         const mentioned = words.some(
@@ -389,8 +521,8 @@ export class ClaudeSessionOwnerProbe {
         if (!mentioned) continue;
         const executable = claudeProcess(words, resolvedExecutable);
         if (executable === "other") continue;
-        if (executable === "uncertain") {
-          uncertain = true;
+        if (executable instanceof OwnershipUnavailable) {
+          failure = preferFailure(failure, executable);
           continue;
         }
         // ps flattens argv: fork-looking words may be user prompt text. Only a positive,
@@ -407,11 +539,12 @@ export class ClaudeSessionOwnerProbe {
     }
     // A successful but empty agents response cannot replace the retained process scan. Older
     // CLIs and sessions that have not registered yet may only be visible through `ps`.
-    if (!processes || uncertain) throw unavailable();
+    if (failure || !processes)
+      throw failure ?? new OwnershipUnavailable("process-table-unavailable");
     return { kind: "idle" };
   }
 
-  async #agents(): Promise<unknown[] | null> {
+  async #agents(signal?: AbortSignal): Promise<unknown[] | null> {
     const executable = resolveCommand("claude", this.environment);
     if (!executable) return null;
     const result = await this.commands.run(executable, ["agents", "--json"], {
@@ -420,6 +553,7 @@ export class ClaudeSessionOwnerProbe {
       limit: 2 * 1024 * 1024,
       strictOutput: true,
       allowFailure: true,
+      signal,
     });
     if (!result.success || result.truncated) return null;
     try {
@@ -430,22 +564,23 @@ export class ClaudeSessionOwnerProbe {
     }
   }
 
-  async #processes(): Promise<Map<number, Process>> {
+  async #processes(signal?: AbortSignal, retryTimeout = true): Promise<Map<number, Process>> {
     const read = () =>
       this.commands.run("/bin/ps", ["-axo", "pid=,pgid=,lstart=,command="], {
         env: { ...this.environment, TZ: "UTC", LC_ALL: "C", LANG: "C" },
         timeout: 3000,
         limit: 4 * 1024 * 1024,
         strictOutput: true,
+        signal,
       });
     const result = await read().catch((error: unknown) => {
-      // A busy event loop can reach the command deadline before handling ps's exit.
-      // Retry that read once with a fresh process table; invalid/partial output and
-      // cancellation remain failures, and a second timeout still fails closed.
-      if (!(error instanceof Error) || error.message !== "/bin/ps command timed out") throw error;
+      // Display and existing last-writer checks keep their ps timeout retry. The pre-claim
+      // send observation uses the single, shorter supplement to re-read all sources.
+      if (!retryTimeout || !processTableTimedOut(error)) throw error;
       return read();
     });
-    if (!result.success || result.truncated) throw unavailable();
+    if (!result.success || result.truncated)
+      throw new OwnershipUnavailable("process-table-invalid");
     const processes = new Map<number, Process>();
     for (const line of result.bytes.toString("utf8").split("\n")) {
       if (!line.trim()) continue;
@@ -453,53 +588,61 @@ export class ClaudeSessionOwnerProbe {
         /^\s*(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/.exec(
           line,
         );
-      if (!match) throw unavailable();
+      if (!match) throw new OwnershipUnavailable("process-table-invalid");
       const pid = pidOf(Number(match[1]));
       const group = Number(match[2]);
-      if (pid === null || !Number.isSafeInteger(group)) throw unavailable();
+      if (pid === null || !Number.isSafeInteger(group))
+        throw new OwnershipUnavailable("process-table-invalid");
       processes.set(pid, { group, start: normalizedStart(match[3]!), command: match[4]! });
     }
     return processes;
   }
 
-  #registry(processes: ReadonlyMap<number, Process>): ClaudeOwnerObservation["registry"] {
+  #registry(
+    processes: ReadonlyMap<number, Process>,
+    supplement?: ClaudeOwnerObservationShare["supplement"],
+  ): ClaudeOwnerObservation["registry"] {
     const home = this.environment.HOME ?? homedir();
     const config = resolveClaudeConfig(this.environment, home);
-    if (config.invalid) return { uncertain: true, entries: [] };
+    const unreadable = (error?: unknown) =>
+      new OwnershipUnavailable("registry-unreadable", isTemporaryOwnerIo(error));
+    if (config.invalid) return { failure: unreadable(), entries: [] };
     const directory = path.join(config.dir, "sessions");
     let names: string[];
     try {
       const stat = lstatSync(directory);
-      if (!stat.isDirectory() || stat.isSymbolicLink()) return { uncertain: true, entries: [] };
+      if (!stat.isDirectory() || stat.isSymbolicLink())
+        return { failure: unreadable(), entries: [] };
       names = readdirSync(directory);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      return { uncertain: code !== "ENOENT" && code !== "ENOTDIR", entries: [] };
+      return {
+        failure: code === "ENOENT" || code === "ENOTDIR" ? undefined : unreadable(error),
+        entries: [],
+      };
     }
-    if (names.length > 4096) return { uncertain: true, entries: [] };
+    if (names.length > 4096) return { failure: unreadable(), entries: [] };
     const entries: RegistryEntry[] = [];
     for (const name of names) {
+      checkSupplementBudget(supplement);
       if (!/^[1-9]\d*\.json$/.test(name)) continue;
       const pid = Number(name.slice(0, -5));
       if (!processes.has(pid)) continue;
       let fd: number | undefined;
+      let closeFailure: OwnershipUnavailable | undefined;
       try {
         const file = path.join(directory, name);
         const stat = lstatSync(file);
         if (stat.isSymbolicLink()) continue;
         if (!stat.isFile() || stat.size > 64 * 1024) {
-          entries.push({ pid, unreadable: true });
+          entries.push({ pid, failure: unreadable() });
           continue;
         }
-        fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+        fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
         const opened = fstatSync(fd);
-        if (
-          !opened.isFile() ||
-          opened.size > 64 * 1024 ||
-          opened.ino !== stat.ino ||
-          opened.dev !== stat.dev
-        )
-          throw unavailable();
+        if (!opened.isFile() || opened.size > 64 * 1024) throw unreadable();
+        if (opened.ino !== stat.ino || opened.dev !== stat.dev)
+          throw new OwnershipUnavailable("registry-replaced", true);
         const bytes = Buffer.alloc(64 * 1024 + 1);
         let length = 0;
         while (length < bytes.length) {
@@ -507,16 +650,26 @@ export class ClaudeSessionOwnerProbe {
           if (size === 0) break;
           length += size;
         }
-        if (length > 64 * 1024) throw unavailable();
+        if (length > 64 * 1024) throw unreadable();
         entries.push({ pid, value: JSON.parse(bytes.subarray(0, length).toString("utf8")) });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-          entries.push({ pid, unreadable: true });
+          entries.push({
+            pid,
+            failure: error instanceof OwnershipUnavailable ? error : unreadable(error),
+          });
       } finally {
-        if (fd !== undefined) closeSync(fd);
+        if (fd !== undefined) {
+          try {
+            closeSync(fd);
+          } catch (error) {
+            closeFailure = unreadable(error);
+          }
+        }
       }
+      if (closeFailure) throw closeFailure;
     }
-    return { uncertain: false, entries };
+    return { entries };
   }
 
   #registryOwner(
@@ -524,15 +677,20 @@ export class ClaudeSessionOwnerProbe {
     nativeId: string,
     owned: (pid: number) => boolean,
     identities: ProcessIdentities,
-  ): { owner: ClaudeSessionOwnership | null; uncertain: boolean } {
+    supplement?: ClaudeOwnerObservationShare["supplement"],
+  ): { owner: ClaudeSessionOwnership | null; failure?: OwnershipUnavailable } {
     const { processes, registry } = observation;
-    if (registry.uncertain || !processes) return { owner: null, uncertain: registry.uncertain };
-    let uncertain = false;
+    if (registry.failure || !processes) return { owner: null, failure: registry.failure };
+    let failure: OwnershipUnavailable | undefined;
     for (const entry of registry.entries) {
+      checkSupplementBudget(supplement);
       // Our own worker's record is skipped before its readability can matter, as it always was.
       if (owned(entry.pid)) continue;
-      if (entry.unreadable || !object(entry.value)) {
-        uncertain = true;
+      if (!object(entry.value)) {
+        failure = preferFailure(
+          failure,
+          entry.failure ?? new OwnershipUnavailable("registry-unreadable"),
+        );
         continue;
       }
       const value = entry.value;
@@ -540,7 +698,8 @@ export class ClaudeSessionOwnerProbe {
       if (typeof value.pidDomain === "string" && value.pidDomain !== process.platform) continue;
       const pid = pidOf(value.pid);
       if (pid !== entry.pid || typeof value.procStart !== "string" || !value.procStart.trim()) {
-        uncertain ||= relevant;
+        if (relevant)
+          failure = preferFailure(failure, new OwnershipUnavailable("identity-unverified"));
         continue;
       }
       // CLI registry records use UTC lstart. Matching the birth time prevents a dead PID's
@@ -550,9 +709,9 @@ export class ClaudeSessionOwnerProbe {
       if (!relevant) continue;
       return {
         owner: { kind: ownershipKind(value.kind), pid, source: "registry" },
-        uncertain,
+        failure,
       };
     }
-    return { owner: null, uncertain };
+    return { owner: null, failure };
   }
 }

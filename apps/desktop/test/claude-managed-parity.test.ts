@@ -49,6 +49,11 @@ import {
 } from "../../../packages/backend/src/managed-ledger";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
+import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
+import {
+  localRuntimeTracePaths,
+  parseLocalRuntimeTraceRow,
+} from "../../../packages/backend/src/local-runtime-trace";
 import { AUTO_CONTINUE_TEXT } from "../../../packages/backend/src/usage-limit";
 import type { BackendStore } from "../../../packages/backend/src/store";
 import type { SessionReaders } from "../../../packages/backend/src/session-readers";
@@ -151,6 +156,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    send({type:'control_response',response:{subtype:'success',request_id:frame.request_id,response:{applied:{model,effort:'medium'}}}});
    return;
   }
+  if(mode==='drop-effort-ack' && frame.request.subtype==='apply_flag_settings') return;
   setTimeout(()=>send({type:'control_response',response:{subtype:'success',request_id:frame.request_id,response:
    frame.request.subtype==='initialize'?{models:sessionCatalog ?? (process.env.PARITY_MODE==='model-alias'
     ? [{value:'fixture-alias',resolvedModel:'fixture-actual-model',displayName:'Fixture',supportedEffortLevels:['low','high']}]
@@ -263,10 +269,12 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     ...(autoHandover ? { PARITY_AUTO_HANDOVER: JSON.stringify(autoHandover) } : {}),
   };
   let externalOwner: string | null = null;
+  let observeProcessTable: ((signal?: AbortSignal) => void) | undefined;
   const commands = {
-    run: vi.fn(async (command: string, args: string[]) => {
+    run: vi.fn(async (command: string, args: string[], options?: { signal?: AbortSignal }) => {
       if (command === "/bin/ps") {
         expect(args).toEqual(["-axo", "pid=,pgid=,lstart=,command="]);
+        observeProcessTable?.(options?.signal);
         // Model only this fixture's owner; process-wide ps parsing has dedicated coverage.
         if (externalOwner) process.kill(process.pid, 0);
         return {
@@ -385,6 +393,9 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     makeOwner,
     owner: makeOwner(),
     frames,
+    observeProcessTable: (observe: typeof observeProcessTable) => {
+      observeProcessTable = observe;
+    },
     waitForResultGate: (turnId: string) => {
       const ready = deferred<void>();
       const mark = `${resultGate}.${turnId}.ready`;
@@ -570,6 +581,165 @@ async function dispatch(owner: ClaudeManagedReadOwner, permit: Record<string, an
 describe.skipIf(!["darwin", "linux"].includes(process.platform))(
   "Claude remote owner parity (synthetic offline CLI)",
   () => {
+    it("traces cold and warm sends without logging session or input data", async () => {
+      const f = fixture();
+      const { sessionId } = await create(f.owner);
+      const trace = startLocalRuntimeDiagnostics(f.root);
+      try {
+        for (const text of ["private cold input", "private warm input"]) {
+          await expect(control(f.owner, sessionId, "send", { text })).resolves.toMatchObject({
+            accepted: true,
+          });
+          await expect.poll(async () => (await f.owner.live(sessionId, true)).status).toBe("idle");
+        }
+      } finally {
+        await trace.close();
+      }
+      const [traceFile] = localRuntimeTracePaths(f.root);
+      const contents = readFileSync(traceFile!, "utf8");
+      expect(contents).not.toContain(sessionId);
+      expect(contents).not.toContain("private");
+      expect(contents).not.toContain(f.workspace);
+      const timings = contents
+        .trim()
+        .split("\n")
+        .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)))
+        .filter((row) => row?.kind === "claude-send-timing");
+      expect(timings.map((row) => row.spawned)).toEqual([true, false]);
+      for (const timing of timings) {
+        expect(timing.ownershipMs).toBeGreaterThan(0);
+        expect(timing.stdinMs).toBeGreaterThan(0);
+        expect(timing.receiptMs).toBeGreaterThan(0);
+        expect(timing.retireReason).toBeNull();
+      }
+      expect(timings[0]!.spawnMs).toBeGreaterThan(0);
+      expect(timings[0]!.initializeMs).toBeGreaterThan(0);
+      expect(timings[1]).toMatchObject({ spawnMs: 0, initializeMs: 0, getSettingsMs: 0 });
+    });
+
+    it.each(["stable", "replacement", "late owner"] as const)(
+      "reuses cold send discovery for the original input anchor with a %s transcript",
+      async (change) => {
+        const f = fixture();
+        const { sessionId, sourceSessionId } = await create(f.owner);
+        await start(f.owner, sessionId);
+        await f.owner.shutdown();
+        const owner = f.makeOwner();
+        const file = f.transcript(sourceSessionId);
+        const original = readFileSync(file);
+        const originalMark = captureClaudeTranscriptMark(file, sourceSessionId);
+        const locate = vi.spyOn(owner.sessions, "verifiedClaudeControlTarget");
+        const check = ClaudeSessionOwnerProbe.prototype.check;
+        let changed = false;
+        vi.spyOn(ClaudeSessionOwnerProbe.prototype, "check").mockImplementation(async function (
+          this: ClaudeSessionOwnerProbe,
+          ...args
+        ) {
+          if (!changed && locate.mock.calls.length === 3 && change !== "stable") {
+            changed = true;
+            if (change === "late owner")
+              return { kind: "interactive", source: "ps", pid: process.pid };
+            const replacement = `${file}.replacement`;
+            writeFileSync(replacement, original, { mode: 0o600 });
+            renameSync(replacement, file);
+          }
+          return check.apply(this, args);
+        });
+        const spawn = claudeRunnerSpawn.spawnClaudeRunner;
+        const lookupsAtSpawn: Array<unknown[]> = [];
+        vi.spyOn(claudeRunnerSpawn, "spawnClaudeRunner").mockImplementation((...args) => {
+          lookupsAtSpawn.push(...locate.mock.calls);
+          return spawn(...args);
+        });
+        const requestId = randomUUID();
+        const result = await control(owner, sessionId, "send", { requestId, text: "Cold resume" });
+        const evidence = withManagedLedgerReader(f.root, (database) => {
+          const row = database
+            .prepare("SELECT evidence FROM managed_commands WHERE request_id=?")
+            .get(requestId);
+          return JSON.parse(String(row?.evidence));
+        });
+        expect(evidence.transcriptMark).toEqual(originalMark);
+        const nativeInputs = () =>
+          f.frames().filter((frame) => frame.type === "user" && frame.uuid === requestId);
+        if (change === "late owner") {
+          expect(result).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            error: "claude-owner-busy",
+          });
+          expect(lookupsAtSpawn).toEqual([]);
+          expect(nativeInputs()).toEqual([]);
+          return;
+        }
+        expect(result).toMatchObject({ accepted: true });
+        // A new content digest also verifies the locator after reading; a cache hit does not.
+        expect(lookupsAtSpawn).toEqual(
+          Array.from({ length: change === "stable" ? 3 : 5 }, () => [sourceSessionId, f.workspace]),
+        );
+        if (change === "replacement")
+          expect(captureClaudeTranscriptMark(file, sourceSessionId)?.ino).not.toBe(
+            originalMark?.ino,
+          );
+        await expect.poll(nativeInputs).toHaveLength(1);
+        await expect.poll(async () => (await owner.live(sessionId, true)).status).toBe("idle");
+      },
+    );
+
+    it.each(["idle", "external", "unavailable"] as const)(
+      "supplements the pre-claim send owner check and admits only a proved idle writer (%s)",
+      async (outcome) => {
+        const f = fixture();
+        const { sessionId, sourceSessionId } = await create(f.owner);
+        await start(f.owner, sessionId);
+        const live = await f.owner.live(sessionId, true);
+        const requestId = randomUUID();
+        let failed = false;
+        let supplements = 0;
+        f.observeProcessTable((signal) => {
+          if (!failed) {
+            failed = true;
+            if (outcome === "external") f.setExternalOwner(sourceSessionId);
+            throw Object.assign(new Error("busy"), { code: "EAGAIN" });
+          }
+          if (signal) {
+            supplements++;
+            expect(receiptPhase(f.root, requestId)).toBeUndefined();
+            if (outcome === "unavailable")
+              throw Object.assign(new Error("busy"), { code: "EAGAIN" });
+          }
+        });
+        const input = {
+          operation: "send",
+          sessionId,
+          deviceId: "browser-device-a",
+          requestId,
+          runtimeBootId: f.owner.bootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          text: "Supplement fixtures",
+        };
+        const result = await f.owner.request(input);
+        expect(failed).toBe(true);
+        expect(supplements).toBe(1);
+        if (outcome === "idle") expect(result).toMatchObject({ accepted: true });
+        else
+          expect(result).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            error: outcome === "external" ? "claude-owner-busy" : "claude-owner-check-unavailable",
+          });
+        expect(receiptPhase(f.root, requestId)).toBe("resolved");
+        await expect(f.owner.request(input)).resolves.toEqual(result);
+        expect(supplements).toBe(1);
+        await expect
+          .poll(() =>
+            f.frames().filter((frame) => frame.type === "user" && frame.uuid === requestId),
+          )
+          .toHaveLength(outcome === "idle" ? 1 : 0);
+      },
+    );
+
     function handoverFixture(
       mode = "inherited-plan",
       permissionMode = "plan",
@@ -1880,6 +2050,189 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         .filter(({ args }) => args)
         .at(-1)!.args;
       expect(launch).toEqual(expect.arrayContaining(["--model", "opus", "--effort", "max"]));
+    });
+
+    async function effortHandover(mode = "effort-models") {
+      const f = fixture("2.1.333", 0, mode);
+      const send = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send");
+      const settings = { model: "fixture-model", effort: "low" };
+      const { sessionId } = await create(f.owner, settings);
+      await start(f.owner, sessionId);
+      const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      host.update(sessionId, (state) => {
+        state.nativeHandoverModel = {
+          generation: 1,
+          evidence: { turnId: randomUUID(), model: settings.model },
+        };
+      });
+      const controls = () =>
+        f.frames().filter((frame) => frame.request?.subtype === "apply_flag_settings");
+      const launches = () => f.frames().filter((frame) => frame.args);
+      return {
+        ...f,
+        sessionId,
+        host,
+        settings,
+        runner: send.mock.contexts[0]!,
+        controls,
+        launches,
+      };
+    }
+
+    it.each(["next send", "native wake", "after restart"] as const)(
+      "applies a confirmed idle handover's effort to its current process (%s)",
+      async (scenario) => {
+        const f = await effortHandover();
+        const pid = f.runner.processId;
+        expect(pid).not.toBeNull();
+        if (scenario === "native wake") f.runner.state.pendingWakes = 1;
+        const changed = await control(f.owner, f.sessionId, "settings", { effort: "high" });
+        expect(changed).toMatchObject({
+          accepted: true,
+          completed: true,
+          settings: { ...f.settings, effort: "high" },
+        });
+        expect(changed).not.toHaveProperty("appliesTo");
+        expect(f.host.read(f.sessionId).settings).toEqual({ ...f.settings, effort: "high" });
+        expect(f.controls()).toMatchObject([
+          { request: { subtype: "apply_flag_settings", settings: { effortLevel: "high" } } },
+        ]);
+        expect(f.runner.optionsSnapshot.settings.effort).toBe("high");
+        expect(f.runner.processId).toBe(pid);
+        expect(f.launches()).toHaveLength(1);
+
+        if (scenario === "native wake") {
+          expect(f.runner.state.pendingWakes).toBe(1);
+          return;
+        }
+        if (scenario === "after restart") {
+          await f.owner.shutdown();
+          await start(f.makeOwner(), f.sessionId);
+          expect(f.launches()).toHaveLength(2);
+          expect(f.launches()[1]!.args).toEqual(
+            expect.arrayContaining(["--model", f.settings.model, "--effort", "high"]),
+          );
+        } else {
+          await start(f.owner, f.sessionId);
+          expect(f.runner.processId).toBe(pid);
+          expect(f.launches()).toHaveLength(1);
+        }
+        expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(2);
+        expect(f.controls()).toHaveLength(1);
+      },
+    );
+
+    it.each([
+      "model",
+      "model and effort",
+      "pending selection",
+      "permission",
+      "clear effort",
+      "defaults",
+    ] as const)("preserves the existing handover setting route for %s", async (scenario) => {
+      const f = await effortHandover();
+      if (scenario === "pending selection")
+        f.host.update(f.sessionId, (state) => {
+          state.settings.permissionMode = "plan";
+        });
+      const fields = {
+        model: { model: "fixture-low-model" },
+        "model and effort": { model: "fixture-model", effort: "high" },
+        "pending selection": { effort: "high" },
+        permission: { permissionMode: "plan" },
+        "clear effort": { effort: null },
+        defaults: { resetDefaults: true },
+      }[scenario];
+      const result = await control(f.owner, f.sessionId, "settings", fields);
+      expect(result).toMatchObject({ accepted: true });
+      expect(f.controls()).toEqual([]);
+      if (
+        scenario === "model" ||
+        scenario === "model and effort" ||
+        scenario === "pending selection"
+      ) {
+        expect(result).toMatchObject({ appliesTo: "next-turn" });
+        expect(f.launches()).toHaveLength(1);
+        await start(f.owner, f.sessionId);
+        expect(f.launches()).toHaveLength(2);
+      } else if (scenario === "permission") {
+        expect(
+          f.frames().filter((frame) => frame.request?.subtype === "set_permission_mode"),
+        ).toMatchObject([{ request: { mode: "plan" } }]);
+        expect(f.launches()).toHaveLength(1);
+      } else {
+        expect(f.host.read(f.sessionId).settings.effort).toBeUndefined();
+        if (scenario === "defaults") expect(f.host.read(f.sessionId).settings).toEqual({});
+      }
+    });
+
+    it.each([
+      "running",
+      "compacting",
+      "missing initialization",
+      "unsupported effort",
+      "no process",
+    ] as const)(
+      "does not apply effort to the current process when there is %s",
+      async (scenario) => {
+        const f = await effortHandover();
+        const change = () =>
+          control(f.owner, f.sessionId, "settings", {
+            effort: scenario === "unsupported effort" ? "max" : "high",
+          });
+        if (scenario === "running") {
+          f.runner.state.status = "running";
+          await expect(change()).resolves.toMatchObject({ accepted: true, appliesTo: "next-turn" });
+          f.runner.state.status = "idle";
+        } else if (scenario === "no process") {
+          await expect(f.runner.retireIfInactive()).resolves.toBe(true);
+          await expect(change()).resolves.toMatchObject({ accepted: true });
+          expect(f.launches()).toHaveLength(1);
+        } else {
+          if (scenario === "compacting") f.runner.state.activity = "compacting";
+          if (scenario === "missing initialization") f.runner.state.initialized = false;
+          await expect(change()).rejects.toMatchObject({
+            result: { accepted: false, controlOutcome: "not-dispatched" },
+          });
+          expect(f.host.read(f.sessionId).settings).toEqual(f.settings);
+        }
+        expect(f.controls()).toEqual([]);
+      },
+    );
+
+    it("keeps the stored effort and retires the process when the native effort ACK is lost", async () => {
+      const f = await effortHandover("drop-effort-ack");
+      const fireTimeout = deferred<() => void>();
+      const setTimer = globalThis.setTimeout;
+      const timers = vi
+        .spyOn(globalThis, "setTimeout")
+        .mockImplementation((callback, ms, ...args) => {
+          const timer = setTimer(callback, ms, ...args);
+          if (ms === 30_000)
+            fireTimeout.resolve(() => {
+              clearTimeout(timer);
+              callback(...args);
+            });
+          return timer;
+        });
+      const requestId = randomUUID();
+      const failure = control(f.owner, f.sessionId, "settings", {
+        requestId,
+        effort: "high",
+      }).catch((error: unknown) => error);
+      await expect.poll(f.controls).toHaveLength(1);
+      (await fireTimeout.promise)();
+      timers.mockRestore();
+      expect(await failure).toMatchObject({ message: "Claude control acknowledgement timed out" });
+      await expect.poll(() => f.runner.hasWorker).toBe(false);
+      expect(f.host.read(f.sessionId).settings).toEqual(f.settings);
+      expect(readControlReceipt(f.root, { requestId, deviceId: "browser-device-a" })).toMatchObject(
+        { status: "unknown" },
+      );
+
+      await start(f.owner, f.sessionId);
+      expect(f.launches()[1]!.args).toEqual(expect.arrayContaining(["--effort", "low"]));
+      expect(f.controls()).toHaveLength(1);
     });
 
     it.each(["retired", "restarted"])(

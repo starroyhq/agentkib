@@ -9,6 +9,30 @@ import {
   registeredClaudeTaskAllowed,
 } from "./claude-worker-delegation";
 
+export const claudeNativeControlFields = new Set([
+  "operation",
+  "sessionId",
+  "requestId",
+  "deviceId",
+  "runtimeBootId",
+  "expectedRevision",
+  "experimentalEnabled",
+  "text",
+  "input",
+  "resourceRefs",
+  "historyReferences",
+  "historyInputHash",
+  "turnId",
+  "approvalId",
+  "questionId",
+  "answers",
+  "answerNotes",
+  "decision",
+  "schedulePermitId",
+  "sendAdmission",
+  "publicInputHash",
+]);
+
 export function assertClaudeHostControlInput(value: Record<string, unknown>, bootId: string) {
   const operation = value.operation as string;
   const allowed = new Set([

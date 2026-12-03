@@ -5066,6 +5066,7 @@ export class WebAccessService {
           this.config.allowedWorkspaceIds,
         ]),
       freshCatalog: () => this.runtime({ operation: "catalog", assignmentScopeCheck: true }),
+      readDisabledSessionProviders: this.readDisabledSessionProviders,
       replyScope: (sessionIds) => this.runtime({ operation: "assignment-reply-scope", sessionIds }),
       scopeAllows: (id, device) => this.historyWorkspaceAllowed(id, device),
       local: hash === "desktop-local",

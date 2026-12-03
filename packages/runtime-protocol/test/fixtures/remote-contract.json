@@ -161,6 +161,7 @@
       "candidates": [
         {
           "sessionId": "example-new-worker",
+          "agent": "codex",
           "reason": null,
           "eligibility": {
             "executionSide": "agentkib",
@@ -170,6 +171,7 @@
         },
         {
           "sessionId": "example-disconnected-worker",
+          "agent": "claude-code",
           "reason": "worker-terminal-disconnected",
           "eligibility": {
             "executionSide": "terminal",
@@ -179,6 +181,7 @@
         },
         {
           "sessionId": "example-assigned-worker",
+          "agent": "codex",
           "reason": "session-is-a-worker",
           "assigned": true
         }

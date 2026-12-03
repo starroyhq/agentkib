@@ -10,6 +10,7 @@ import {
 import type { ProjectAgentState } from "@agentkib/web-client";
 import { RuntimeRequestError } from "../runtime-host";
 import { snapshotField } from "./catalog-stream";
+import type { disabledSessionProviderReader } from "./disabled-session-providers";
 import { HttpError } from "./http-error";
 import { projectAgentOperations } from "./project-agent-operations";
 import { projectAgentResponseError } from "./project-agent-response-error";
@@ -31,6 +32,7 @@ type ProjectAgentRequests = {
   scope: () => Promise<{ workspaces: string[]; token: string }>;
   catalog: () => Promise<unknown>;
   freshCatalog: () => Promise<unknown>;
+  readDisabledSessionProviders: ReturnType<typeof disabledSessionProviderReader>;
   replyScope: (ids: string[]) => Promise<unknown>;
   scopeAllows: (id: string, device: WebDevice) => boolean;
   accessIdentity: () => string;
@@ -73,6 +75,7 @@ function assignmentOptions(
   value: unknown,
   { rows, aliases, projectKey }: ReturnType<typeof assignmentProbe>,
   latest: ReturnType<typeof workerAssignmentProject>,
+  disabledProviders: Awaited<ReturnType<ProjectAgentRequests["readDisabledSessionProviders"]>>,
 ): ProjectAgentAssignmentOptions {
   if (latest.projectKey !== projectKey) throw HttpError.fromContract(errors.accessChanged);
   const result = value as Partial<ProjectAgentAssignmentOptions> | undefined;
@@ -89,14 +92,20 @@ function assignmentOptions(
     result.candidates.map((candidate) => [candidate.sessionId, candidate]),
   );
   const reason = parseRemoteErrorCode(result.reason);
-  const workspaces = new Map(latest.candidates.map(({ id, workspace_id }) => [id, workspace_id]));
+  const currentRows = new Map(latest.candidates.map((row) => [row.id, row]));
+  const disabled = new Set(
+    Object.entries(disabledProviders ?? {})
+      .filter(([, reason]) => reason === codes.sessionUnavailable)
+      .map(([agent]) => agent),
+  );
   return {
     capable: result.capable,
     remaining: result.remaining,
     ...(reason && { reason }),
     eligibility: result.eligibility,
     candidates: rows.flatMap(({ id, workspace_id }) => {
-      if (workspaces.get(id) !== workspace_id) return [];
+      const row = currentRows.get(id);
+      if (!row || row.workspace_id !== workspace_id || disabled.has(row.agent)) return [];
       const current = candidates.get(id);
       if (!current) return [];
       // Old assignments may still use the native index ID for this conversation.
@@ -115,6 +124,7 @@ function assignmentOptions(
       return [
         {
           sessionId: id,
+          agent: row.agent,
           reason:
             view.reason === null
               ? null
@@ -179,7 +189,10 @@ async function finishAssignmentReply(
   } = admission;
   const accessChanged = () => HttpError.fromContract(errors.accessChanged);
   checkIdentity();
-  const latest = await deps.freshCatalog().catch(() => {
+  const [latest, disabledProviders] = await Promise.all([
+    deps.freshCatalog(),
+    outcome.ok && probe && !deps.local ? deps.readDisabledSessionProviders() : undefined,
+  ]).catch(() => {
     throw accessChanged();
   });
   const visible = assignmentCatalog(latest, workspaces);
@@ -251,6 +264,7 @@ async function finishAssignmentReply(
       outcome.value,
       probe,
       workerAssignmentProject(verifiedCatalog, sessionId, workspaces),
+      disabledProviders,
     );
   if (
     !view ||

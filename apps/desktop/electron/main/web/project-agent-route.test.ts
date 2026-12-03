@@ -9,6 +9,7 @@ import {
   REMOTE_ERROR_CONTRACT,
   REMOTE_CONTROL_OUTCOMES as outcomes,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT as assignment,
+  RUNTIME_METHODS,
 } from "@agentkib/runtime-protocol";
 import { RuntimeRequestError } from "../runtime-host";
 import { WebAccessService, type WebAccessLevel } from "./service";
@@ -152,7 +153,13 @@ describe("Project Agent from a paired device", () => {
       .map(([value]) => value as Record<string, unknown>)
       .filter((value) => value.operation === "schedule-invalidate");
 
-  async function startService(verifiedClaudeManaged = true) {
+  async function startService(
+    verifiedClaudeManaged = true,
+    options?: Pick<
+      ConstructorParameters<typeof WebAccessService>[0],
+      "disabledSessionProviders" | "historyRequest"
+    >,
+  ) {
     directory = await mkdtemp(join(tmpdir(), "ak-project-agent-route-"));
     const listener = createServer();
     await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
@@ -174,6 +181,7 @@ describe("Project Agent from a paired device", () => {
       verifiedClaudeManaged,
       verifiedDevinManaged: true,
       verifiedAntigravityManaged: true,
+      ...options,
     });
     await service.initialize();
     await service.request({
@@ -264,7 +272,7 @@ describe("Project Agent from a paired device", () => {
         remaining: 4,
         reason: codes.delegationPaused,
         eligibility,
-        candidates: [candidate],
+        candidates: [{ ...candidate, agent: "codex" }],
       },
     });
     const probe = leadCalls()[0]!;
@@ -291,6 +299,63 @@ describe("Project Agent from a paired device", () => {
     expect(leadCalls()).toHaveLength(1);
   });
 
+  it("uses the current access policy and catalog Agent when returning remote candidates", async () => {
+    let devinEnabled = true;
+    const policy = vi.fn(async (method: string, params: unknown) => {
+      expect(method).toBe(RUNTIME_METHODS.agentProviderPolicy);
+      expect(params).toEqual({ action: "status" });
+      return { providers: [{ agent: "devin", enabled: devinEnabled }] };
+    });
+    await startService(true, {
+      historyRequest: policy,
+      disabledSessionProviders: { antigravity: codes.antigravityAcpDisabled },
+    });
+    const device = await phone();
+    const probing = deferred();
+    const finish = deferred();
+    managed.mockImplementationOnce(async () => {
+      probing.release();
+      await finish.ready;
+      return {
+        capable: true,
+        remaining: 4,
+        eligibility,
+        candidates: [
+          { sessionId: "devin-session", reason: null },
+          { sessionId: "antigravity-session", reason: codes.sessionUnavailable },
+          { sessionId: "codex-worker", reason: null, agent: "devin" },
+        ],
+      };
+    });
+    const pending = device.api(assignmentPath);
+    try {
+      await expect(Promise.race([probing.ready, pending])).resolves.toBeUndefined();
+      devinEnabled = false;
+    } finally {
+      finish.release();
+    }
+    expect(await pending).toEqual({
+      status: 200,
+      data: {
+        capable: true,
+        remaining: 4,
+        eligibility,
+        candidates: [
+          {
+            sessionId: "antigravity-session",
+            reason: codes.sessionUnavailable,
+            agent: "antigravity",
+          },
+          { sessionId: "codex-worker", reason: null, agent: "codex" },
+        ],
+      },
+    });
+    expect((await device.api("access")).data.disabledSessionProviders).toEqual({
+      antigravity: codes.antigravityAcpDisabled,
+      devin: codes.sessionUnavailable,
+    });
+  });
+
   it("projects an older indexed Worker assignment onto its authorized catalog ID", async () => {
     await startService();
     indexedWorkerId = "old-codex-worker";
@@ -310,7 +375,14 @@ describe("Project Agent from a paired device", () => {
         capable: true,
         remaining: 6,
         eligibility,
-        candidates: [{ sessionId: "codex-worker", reason: codes.sessionIsAWorker, assigned: true }],
+        candidates: [
+          {
+            sessionId: "codex-worker",
+            agent: "codex",
+            reason: codes.sessionIsAWorker,
+            assigned: true,
+          },
+        ],
       },
     });
     expect(leadCalls()[0]).toMatchObject({
@@ -645,7 +717,10 @@ describe("Project Agent from a paired device", () => {
           capable: true,
           remaining: 2,
           eligibility,
-          candidates: moved === "canonical" ? [] : [{ sessionId: "codex-worker", reason: null }],
+          candidates:
+            moved === "canonical"
+              ? []
+              : [{ sessionId: "codex-worker", agent: "codex", reason: null }],
         },
       });
       expect(runtime).toHaveBeenCalledWith(
@@ -712,7 +787,7 @@ describe("Project Agent from a paired device", () => {
                 capable: true,
                 remaining: 2,
                 eligibility,
-                candidates: [{ sessionId: "devin-session", reason: null }],
+                candidates: [{ sessionId: "devin-session", agent: "devin", reason: null }],
               },
             }
           : { status: 409, data: { error: codes.accessChanged } },

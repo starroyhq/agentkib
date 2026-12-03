@@ -2825,6 +2825,7 @@ export function useSessionController<Words extends ControllerWords>(
     historyReferences,
     setHistoryReferences,
     resourceDraft,
+    attachmentDrafts: retention?.attachmentDrafts,
     addHistoryReference,
     usageEpoch,
     settingsObservation,

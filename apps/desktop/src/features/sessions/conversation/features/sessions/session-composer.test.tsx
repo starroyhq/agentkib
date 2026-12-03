@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UploadedAttachment } from "@agentkib/web-client";
 import {
   composerAddCopy,
+  createComposerAttachmentDrafts,
   sessionContinuationCopy,
   offerNewSessionDraft,
   takeNewSessionDraft,
@@ -452,6 +453,69 @@ describe("composer sending shortcuts", () => {
         { attachmentIds: [attachment.id] },
       ),
     );
+  });
+
+  it("restores pasted images and files only in the original conversation without uploading again", async () => {
+    const original = { ...doubles.session, attachmentDrafts: createComposerAttachmentDrafts() };
+    doubles.session = original;
+    const files = [
+      new File(["png"], "draft.png", { type: "image/png" }),
+      new File(["abc"], "draft.txt", { type: "text/plain" }),
+    ];
+    const received = files.map((file) => ({ ...attachment, name: file.name, id: file.name }));
+    received.forEach((file) => doubles.upload.mockResolvedValueOnce(file));
+    const view = renderComposer("");
+    fireEvent.paste(view.input, { clipboardData: { files } });
+    for (const file of files) await screen.findByLabelText(file.name, { selector: "li" });
+
+    doubles.session = {
+      ...original,
+      selected: "other",
+      current: { ...original.current!, id: "other" },
+      live: { ...original.live!, sessionId: "other" },
+      capabilities: { ...original.capabilities!, sessionId: "other" },
+    };
+    view.rerender(<SessionComposer />);
+    for (const file of files)
+      expect(screen.queryByLabelText(file.name, { selector: "li" })).not.toBeInTheDocument();
+    view.unmount();
+
+    doubles.session = original;
+    const returned = renderComposer("");
+    for (const file of files)
+      expect(screen.getByLabelText(file.name, { selector: "li" })).toBeVisible();
+    expect(doubles.upload.mock.calls.map(([, file]) => file)).toEqual(files);
+    fireEvent.submit(returned.form);
+    await waitFor(() =>
+      expect(doubles.control.mock.lastCall?.[5]).toEqual({
+        attachmentIds: received.map(({ id }) => id),
+      }),
+    );
+  });
+
+  it("keeps an interrupted paste retryable and discards retained files on access invalidation", async () => {
+    const attachmentDrafts = createComposerAttachmentDrafts();
+    doubles.session.attachmentDrafts = attachmentDrafts;
+    const upload = deferred<UploadedAttachment>();
+    doubles.upload.mockReturnValueOnce(upload.promise);
+    const file = new File(["abc"], "note.txt", { type: "text/plain" });
+    const view = renderComposer("");
+    fireEvent.paste(view.input, { clipboardData: { files: [file] } });
+    const signal = doubles.upload.mock.calls[0]?.[3] as AbortSignal;
+    view.unmount();
+    expect(signal.aborted).toBe(true);
+    await act(async () => upload.resolve(attachment));
+
+    const returned = renderComposer("");
+    const item = screen.getByLabelText(/note.txt.*upload failed/i, { selector: "li" });
+    doubles.upload.mockResolvedValueOnce(attachment);
+    await act(async () => fireEvent.click(within(item).getByRole("button", { name: /retry/i })));
+    expect(doubles.upload.mock.calls.map(([, file]) => file)).toEqual([file, file]);
+    expect(screen.getByLabelText(file.name, { selector: "li" })).toBeVisible();
+    attachmentDrafts.clear();
+    returned.unmount();
+    renderComposer("");
+    expect(screen.queryByLabelText(file.name, { selector: "li" })).not.toBeInTheDocument();
   });
 
   it("keeps failed attachments from dispatching a text message", async () => {

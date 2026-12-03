@@ -559,7 +559,7 @@ export {
   SessionComposerInput,
 } from "./session-composer-input";
 export { SessionComposerToolbar } from "./session-composer-toolbar";
-export { useComposerAttachments } from "./use-composer-attachments";
+export { createComposerAttachmentDrafts, useComposerAttachments } from "./use-composer-attachments";
 export {
   AttachmentFilename,
   AttachmentTypeIcon,

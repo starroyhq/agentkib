@@ -114,6 +114,7 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     canStop: boolean;
     detachedOutcomeDraft?: DetachedOutcomeDraft;
     resourceDraft?: ReturnType<typeof useSessionResourceDraft>;
+    attachmentDrafts?: Parameters<typeof useComposerAttachments>[0]["retainedDrafts"];
     registerSendDraft?: ReturnType<typeof useSendDraftRegistration>["registerSendDraft"];
     keepRefusedSend?: ReturnType<typeof useRefusedSends>["keep"];
     checkContinuation?: () => unknown;
@@ -393,6 +394,11 @@ export function SessionComposer({
     canUpload: canUploadDraft,
     copy,
     onError: setError,
+    retainedDrafts: session.attachmentDrafts,
+    retainedKey:
+      session.attachmentDrafts && current?.id === selected
+        ? JSON.stringify([selected, workspaceId, access?.bootId, access?.device?.id])
+        : undefined,
   });
   const draftUnknown = false;
   const draftReady =

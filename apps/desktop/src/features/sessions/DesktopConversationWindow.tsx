@@ -1,5 +1,9 @@
 import { createTranscriptPageCache } from "@agentkib/conversation-state";
-import { createWarmSessionStreamPool, warmSessionAuthority } from "@agentkib/session-ui";
+import {
+  createComposerAttachmentDrafts,
+  createWarmSessionStreamPool,
+  warmSessionAuthority,
+} from "@agentkib/session-ui";
 import type { Access, ConversationEventPage, Live, WebClient } from "@agentkib/web-client";
 import {
   createContext,
@@ -24,6 +28,7 @@ function createWindowConversation() {
   const client = createDesktopConversationClient();
   const warmStreams = createDesktopWarmSessionStreamPool(client);
   const pageCache = createTranscriptPageCache<ConversationEventPage>();
+  const attachmentDrafts = createComposerAttachmentDrafts();
   const drafts = createTranscriptPageCache<{ text: string }>({ maxBytes: 512 * 1024 });
   const listeners = new Set<() => void>();
   const notify = () => {
@@ -35,6 +40,7 @@ function createWindowConversation() {
     client,
     warmStreams,
     pageCache,
+    attachmentDrafts,
     streamEpoch: 0,
     revision: 0,
     getDraft(id: string) {
@@ -47,6 +53,7 @@ function createWindowConversation() {
     },
     clearPresentation() {
       drafts.clear();
+      attachmentDrafts.clear();
       activeLive = undefined;
       notify();
     },

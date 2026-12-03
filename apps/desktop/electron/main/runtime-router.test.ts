@@ -166,6 +166,23 @@ describe("RuntimeRouter desktop native memory", () => {
   });
 });
 
+describe("RuntimeRouter Agent policy ownership", () => {
+  it.each([
+    { action: "status" },
+    { action: "change", agent: "devin", enabled: false, expectedRevision: 0 },
+  ])("forwards a policy $action exactly once", async (params) => {
+    const host = new Host();
+    const router = new RuntimeRouter(host);
+    await router.start();
+    host.handler = (_method, request) => request;
+    expect(await router.request(RUNTIME_METHODS.agentProviderPolicy, params)).toEqual(params);
+    expect(
+      host.calls.filter((method) => method === RUNTIME_METHODS.agentProviderPolicy),
+    ).toHaveLength(1);
+    await router.stop();
+  });
+});
+
 describe("RuntimeRouter Skill ownership", () => {
   it.each(Object.values(RUNTIME_METHODS).filter((method) => method.startsWith("skills.")))(
     "forwards %s through the real router exactly once",

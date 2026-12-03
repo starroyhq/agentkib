@@ -26,6 +26,7 @@ import {
   type SessionProviders,
 } from "../../../packages/backend/src/session-provider";
 import { antigravityAcpEnabled } from "../../../packages/backend/src/agents/antigravity/acp-enabled";
+import { disabledSessionProviderReader } from "../electron/main/web/disabled-session-providers";
 
 let dir: string | undefined;
 function dataDir() {
@@ -162,6 +163,25 @@ describe("Provider master switch policy", () => {
 });
 
 describe("local Provider policy settings", () => {
+  it("projects changes under the existing access capability and preserves the last result on read failure", async () => {
+    const policy = new ProviderPolicy(dataDir(), {});
+    const nativeGate = { antigravity: "antigravity-acp-disabled" };
+    const request = vi.fn(async () => ({ status: "ok", providers: policy.rows() }));
+    const read = disabledSessionProviderReader({
+      disabledSessionProviders: nativeGate,
+      historyRequest: request,
+    });
+    expect(await read()).toEqual(nativeGate);
+    policy.change("devin", false, () => {});
+    policy.change("antigravity", false, () => {});
+    const disabled = { antigravity: "session-unavailable", devin: "session-unavailable" };
+    expect(await read()).toEqual(disabled);
+    request.mockRejectedValueOnce(new Error("read failed"));
+    expect(await read()).toEqual(disabled);
+    policy.change("devin", true, () => {});
+    policy.change("antigravity", true, () => {});
+    expect(await read()).toEqual(nativeGate);
+  });
   it("returns five rows with two writable values and gives an environment override priority", () => {
     const root = dataDir();
     new ProviderPolicy(root, {}).change("devin", false, () => {});

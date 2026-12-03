@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { displaySessionTitle, isSessionListed } from "@agentkib/session-catalog";
 import { WebClient } from "@agentkib/web-client";
 import {
+  sessionProviderPolicyDisabled,
   useSessionController as useSharedSessionController,
   type SessionOptions as SharedSessionOptions,
 } from "@agentkib/session-ui";
@@ -21,7 +22,7 @@ export function useSessionController(options: SessionOptions) {
         claudeUpdates: true,
       }),
   );
-  return useSharedSessionController(
+  const controller = useSharedSessionController(
     { ...options, client },
     {
       usePlatform,
@@ -31,6 +32,19 @@ export function useSessionController(options: SessionOptions) {
       isSessionListed,
     },
   );
+  const { access, sessions, catalogMeta } = controller;
+  const visible = useMemo(() => {
+    if (!access?.disabledSessionProviders) return { sessions, catalogMeta };
+    const enabled = ({ agent }: { agent: string }) => !sessionProviderPolicyDisabled(access, agent);
+    return {
+      sessions: sessions.filter(enabled),
+      catalogMeta: catalogMeta && {
+        ...catalogMeta,
+        sourceIssues: catalogMeta.sourceIssues?.filter(enabled),
+      },
+    };
+  }, [access, sessions, catalogMeta]);
+  return { ...controller, ...visible };
 }
 
 export type SessionController = ReturnType<typeof useSessionController>;

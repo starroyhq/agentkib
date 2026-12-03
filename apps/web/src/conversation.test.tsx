@@ -1553,6 +1553,31 @@ describe("stale queue append", () => {
 });
 
 describe("ordinary conversation directory", () => {
+  it("drops disabled records from the catalog while retaining read-only sources", async () => {
+    const { client, sessions } = fixture();
+    sessions[0]!.agent = "antigravity";
+    sessions[1]!.agent = "devin";
+    const readAccess = client.access.bind(client);
+    let disabled = false;
+    vi.spyOn(client, "access").mockImplementation(async (...args) => ({
+      ...(await readAccess(...args)),
+      disabledSessionProviders: {
+        antigravity: "antigravity-acp-disabled",
+        ...(disabled && { devin: "session-unavailable" }),
+      },
+    }));
+    const { result } = renderHook(() => useSessionController({ client, embedded: true }));
+    await waitFor(() =>
+      expect(result.current.sessions.map(({ agent }) => agent)).toEqual(["antigravity", "devin"]),
+    );
+
+    disabled = true;
+    await act(async () => result.current.refresh(false, true));
+    await waitFor(() =>
+      expect(result.current.sessions.map(({ agent }) => agent)).toEqual(["antigravity"]),
+    );
+  });
+
   it.each(["auxiliary", "execution"] as const)(
     "rejects a saved %s selection before reading or observing it",
     async (origin) => {

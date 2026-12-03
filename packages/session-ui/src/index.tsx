@@ -55,7 +55,7 @@ export {
   sessionBannerAtComposer,
   sessionConnectionBanner,
 } from "./agents/session-connection-notices";
-export { resolveSessionProvider } from "./session-provider";
+export { resolveSessionProvider, sessionProviderPolicyDisabled } from "./session-provider";
 export {
   connectionManagementUnavailableReason,
   sessionConnectionPanels,

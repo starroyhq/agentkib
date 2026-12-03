@@ -1,3 +1,4 @@
+import { sessionProviderPolicyDisabled } from "@agentkib/session-ui";
 import { sessionProviderDeclaration } from "@agentkib/web-client";
 import {
   homeSessionCopy,
@@ -71,6 +72,7 @@ function WorkspaceShell() {
     setModal,
   } = session;
   const navigate = useNavigate();
+  const disabledSelection = sessionProviderPolicyDisabled(access, session.current?.agent);
   const reading = useLocation({
     select: (location) =>
       location.pathname.startsWith("/sessions/") && location.pathname !== "/sessions/",
@@ -112,6 +114,12 @@ function WorkspaceShell() {
     setPhoneView("home");
     void navigate({ to: "/sessions" });
   }
+  useEffect(() => {
+    if (!disabledSelection) return;
+    leaveSession();
+    setPhoneView("home");
+    void navigate({ to: "/sessions", replace: true });
+  }, [disabledSelection, leaveSession, navigate]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -459,9 +467,7 @@ function WorkspaceShell() {
               reading || phoneView === "home" ? "flex" : "hidden md:flex",
             )}
           >
-            <HomeViewContext value={homeView}>
-              <Outlet />
-            </HomeViewContext>
+            <HomeViewContext value={homeView}>{!disabledSelection && <Outlet />}</HomeViewContext>
           </main>
         </div>
       </div>

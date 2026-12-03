@@ -17,6 +17,7 @@ import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useHomeWorkspaces } from "@/features/home/home-query";
 import { dismissActiveOnboarding } from "@/features/home/onboarding-preference";
 import { useAppStore } from "@/stores/app-store";
+import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provider-policy";
 import { useSessionCatalog } from "./useSessionCatalog";
 import { catalogReadError } from "./catalog-read-error";
 import { filterSessions, isSessionListed } from "./session-catalog";
@@ -130,9 +131,10 @@ function useHub(active: boolean) {
     () => [...localWorkspaces, ...remote.workspaces],
     [localWorkspaces, remote.workspaces],
   );
+  const disabled = useDisabledLocalSessionProviders(active && localEnabled);
   const allSessions = useMemo(
-    () => [...localSessions, ...remote.sessions],
-    [localSessions, remote.sessions],
+    () => [...localSessions.filter(({ agent }) => !disabled.has(agent)), ...remote.sessions],
+    [disabled, localSessions, remote.sessions],
   );
   const execution = useSessionViewStore((state) => state.execution);
   const visibility = useMemo(() => ({ execution }), [execution]);

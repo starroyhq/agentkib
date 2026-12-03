@@ -1,3 +1,5 @@
+import { sessionProviderPolicyDisabled } from "@agentkib/session-ui";
+import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provider-policy";
 import { useRef, useState } from "react";
 import { ChevronDown, Loader2, Plus } from "lucide-react";
 import { AgentMark, agentName } from "@agentkib/agent-identity";
@@ -52,8 +54,12 @@ export function MenuBarNewSession({
   const { locale, tr } = useI18n();
   const copy = newSessionCopy(locale);
   const [target, setTarget] = useState(readNewSessionTarget);
+  const disabled = useDisabledLocalSessionProviders();
+  const enabledAgents = NEW_SESSION_AGENTS.filter((item) => !disabled.has(item));
   const agent: ManagedAgent =
-    target.agent && !notInstalled.has(target.agent) ? target.agent : "codex";
+    [target.agent, ...enabledAgents].find(
+      (item) => item && !disabled.has(item) && !notInstalled.has(item),
+    ) ?? "codex";
   const workspace =
     workspaces.find((item) => item.id === target.workspaceId) ??
     recentContinuationWorkspaces(workspaces, 1)[0];
@@ -236,21 +242,25 @@ export function MenuBarNewSession({
                   setTarget((current) => ({ ...current, agent: value as ManagedAgent }));
                 }}
               >
-                {NEW_SESSION_AGENTS.map((item) => (
-                  <DropdownMenuRadioItem
-                    key={item}
-                    value={item}
-                    disabled={notInstalled.has(item) || !!session.disabledSessionProviders?.[item]}
-                  >
-                    <AgentMark agent={item} size={14} />
-                    <span className="truncate">{agentName(item)}</span>
-                    {notInstalled.has(item) && !session.disabledSessionProviders?.[item] && (
-                      <span className="ml-auto text-xs text-muted-foreground">
-                        {copy.notInstalled}
-                      </span>
-                    )}
-                  </DropdownMenuRadioItem>
-                ))}
+                {enabledAgents
+                  .filter((item) => !sessionProviderPolicyDisabled(session, item))
+                  .map((item) => (
+                    <DropdownMenuRadioItem
+                      key={item}
+                      value={item}
+                      disabled={
+                        notInstalled.has(item) || !!session.disabledSessionProviders?.[item]
+                      }
+                    >
+                      <AgentMark agent={item} size={14} />
+                      <span className="truncate">{agentName(item)}</span>
+                      {notInstalled.has(item) && !session.disabledSessionProviders?.[item] && (
+                        <span className="ml-auto text-xs text-muted-foreground">
+                          {copy.notInstalled}
+                        </span>
+                      )}
+                    </DropdownMenuRadioItem>
+                  ))}
               </DropdownMenuRadioGroup>
             </DropdownMenuContent>
           </DropdownMenu>

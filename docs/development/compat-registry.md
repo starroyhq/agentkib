@@ -12,6 +12,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | --- | --- | --- | --- | --- |
 | `packages/backend/src/agents/antigravity/antigravity-history.ts` | `A fallback starts a local snapshot. Keep its cursor bound to that source.` | ACP 历史不可读时，旧 ACP 会话 ID 仍可打开同工作区的 App／IDE 本地历史，旧游标保持原来源。 | 保存了原始 ACP 会话 ID 的索引及本地 App／IDE 记录。 | 受支持版本均采用统一会话键，且分页保存了读源和归属后，移除此跨来源兼容。 |
 | `packages/backend/src/agents/devin/devin-role-login.ts` | `Legacy builds before the shared ACP daemon accepted plain` | 旧 Devin 沿用 `devin acp`，新版明确使用独立进程。 | Devin 3000.14 和 3000.15 | 最低受支持的 Devin 提供显式独立进程模式时移除。 |
+| `apps/desktop/src/core/query-client.ts` | `fallbackQueryClient` | 保留在主应用 QueryClientProvider 外独立渲染的桌面入口所用的共享查询客户端。 | 仍可独立挂载的桌面入口及其夹具。 | 确认所有入口均由 QueryClientProvider 包裹后移除。 |
+| `apps/desktop/electron/main/web/disabled-session-providers.ts` | `Compatibility: Older runtimes have no provider policy request.` | 保留旧运行时的启动能力投影。临时读失败期间保留最近一次策略。 | 共享运行时尚未支持 `agents.providerPolicy` 的构建。 | 所有仍受支持的运行时都支持读取策略后移除旧方法兼容，保留暂时失败时的已读策略。 |
 | `packages/backend/src/sessions/provider-policy-work.ts` | `Matches structured attribution, with the old generated envelope as a conservative fallback.` | 停用 Provider 时保留早期汇报的原批次。缺少结构化来源时按生成标题辨认对应 Provider。 | 旧桌面汇报记录至 0.38.0（含） | 确认保留的待发汇报都带结构化来源后移除。 |
 | `packages/backend/src/sessions/provider-policy-work.ts` | `legacyUnconfirmedReports` | 隔离激活前尝试过的退出汇报。没有可核对的报告 ID 时保留未确认文本。 | 0.37.4 及更早的退出汇报 | 支持的升级来源均带持久报告 ID 后移除。 |
 | `apps/desktop/test/orchestration.test.ts` | `legacyUnconfirmedReports` | 校验激活暂停时保留可能已投递的旧汇报，以及已核实未派发的汇报可以显式恢复。 | 0.37.4 及更早的汇报 | 旧汇报迁移移除后，删除对应回归。 |

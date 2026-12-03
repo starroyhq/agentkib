@@ -64,6 +64,7 @@ import {
 import { Input } from "@agentkib/ui/input";
 import { cn } from "@/features/conversation/lib/utils";
 import { useSession } from "@/features/conversation/web-session-context";
+import { sessionProviderPolicyDisabled } from "@agentkib/session-ui";
 import { sessionCopyForSurface, sessionReason } from "@/features/conversation/session-copy";
 import { composerLayoutCopy, DelayedSpinner } from "@agentkib/session-ui";
 import { sessionMessageFits, sessionMessageLimit } from "@agentkib/web-client";
@@ -116,7 +117,15 @@ export function NewSessionComposer({
   const copy = newSessionCopy(locale);
   const conversationCopy = sessionCopyForSurface(locale, "web");
   const [target] = useState(readNewSessionTarget);
-  const [agent, setAgent] = useState<ManagedAgent>(target.agent ?? DEFAULT_NEW_SESSION_AGENT);
+  const [preferredAgent, setAgent] = useState<ManagedAgent>(
+    target.agent ?? DEFAULT_NEW_SESSION_AGENT,
+  );
+  const enabledAgents = NEW_SESSION_AGENTS.filter(
+    (item) => !sessionProviderPolicyDisabled(access, item),
+  );
+  const agent = enabledAgents.includes(preferredAgent)
+    ? preferredAgent
+    : (enabledAgents[0] ?? preferredAgent);
   const [workspaceId, setWorkspaceId] = useState(target.workspaceId ?? "");
   const workspace =
     workspaces.find((item) => item.id === workspaceId) ??
@@ -380,7 +389,7 @@ export function NewSessionComposer({
             <ChevronDown className="size-3.5 shrink-0" aria-hidden />
           </DropdownMenuTrigger>
           <DropdownMenuContent className="w-60">
-            {NEW_SESSION_AGENTS.map((item) => (
+            {enabledAgents.map((item) => (
               <DropdownMenuItem
                 key={item}
                 disabled={!!access?.disabledSessionProviders?.[item]}

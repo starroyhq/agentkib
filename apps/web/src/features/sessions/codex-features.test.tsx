@@ -215,6 +215,91 @@ describe("Codex composer", () => {
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
     expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", { text: "next" });
   });
+
+  it("shows and manages an accepted running Codex send above the composer", async () => {
+    const copy = sessionCopyForSurface("zh-CN", "web");
+    const preference = "agentkib.send-while-running";
+    const previousPreference = localStorage.getItem(preference);
+    localStorage.setItem(preference, "queue");
+    state.current = { id: "s", agent: "codex" } as typeof state.current;
+    state.access!.experimentalEnabled = true;
+    state.live = {
+      ...state.live!,
+      sessionId: "s",
+      executionMode: "codex-managed",
+      status: "running",
+      turnId: "turn",
+      activity: "compacting",
+    };
+    state.canSend = false;
+    state.canStop = true;
+    state.message = "next";
+    for (const action of ["queue-list", "queue-update", "queue-delete"] as const)
+      state.capabilities!.features[action] = { available: true };
+    let items: { id: string; text: string }[] = [];
+    const read = vi.mocked(state.client.codexQueue);
+    read.mockImplementation(async () => ({ sessionId: "s", data: items }));
+    vi.mocked(state.runSessionAction).mockImplementation(async (action, body) => {
+      items =
+        action === "queue-delete" || typeof body?.text !== "string"
+          ? []
+          : [{ id: "queued", text: body.text }];
+      publishSessionInvalidation(state.client, "s", ["queue"]);
+      return { accepted: true };
+    });
+
+    try {
+      render(<SessionComposer />);
+      const editor = screen.getByRole("textbox", { name: state.t.message });
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(state.runSessionAction).toHaveBeenCalledWith("queue-add", { text: "next" });
+      const queue = await screen.findByRole("list", { name: copy.queue });
+      expect(within(queue).getByText("next")).toBeVisible();
+      expect(queue.compareDocumentPosition(editor) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(within(queue).queryByRole("button", { name: copy.queueSteerItem })).toBeNull();
+
+      fireEvent.click(within(queue).getByRole("button", { name: copy.queueEditItem }));
+      fireEvent.change(within(queue).getByRole("textbox", { name: copy.text }), {
+        target: { value: "revised" },
+      });
+      fireEvent.click(within(queue).getByRole("button", { name: copy.queueSave }));
+      expect(state.runSessionAction).toHaveBeenCalledWith("queue-update", {
+        queuedSubmissionId: "queued",
+        text: "revised",
+      });
+      expect(await within(queue).findByText("revised")).toBeVisible();
+      fireEvent.click(within(queue).getByRole("button", { name: copy.queueDelete }));
+      expect(state.runSessionAction).toHaveBeenCalledWith("queue-delete", {
+        queuedSubmissionId: "queued",
+      });
+      await waitFor(() => expect(queue).not.toBeInTheDocument());
+    } finally {
+      if (previousPreference === null) localStorage.removeItem(preference);
+      else localStorage.setItem(preference, previousPreference);
+    }
+  });
+
+  it.each(["follower", "no queue capability", "no advanced control"] as const)(
+    "does not start an inline queue read for Codex with %s",
+    async (stateMissing) => {
+      state.current = { id: "s", agent: "codex" } as typeof state.current;
+      state.live = {
+        ...state.live!,
+        sessionId: "s",
+        executionMode: stateMissing === "follower" ? "codex-follower" : "codex-managed",
+      };
+      if (stateMissing !== "no queue capability")
+        state.capabilities!.features["queue-list"] = { available: true };
+      if (stateMissing === "no advanced control") state.access!.device!.advancedControl = false;
+      render(<SessionComposer />);
+      await act(async () => {});
+      expect(state.client.codexQueue).not.toHaveBeenCalled();
+      expect(
+        screen.queryByRole("list", { name: sessionCopyForSurface("zh-CN", "web").queue }),
+      ).toBeNull();
+    },
+  );
+
   it("refreshes settings and goals from native invalidation without scanning resources", async () => {
     state.current = { id: "s", agent: "codex" } as typeof state.current;
     state.access!.device!.accessMode = "full";

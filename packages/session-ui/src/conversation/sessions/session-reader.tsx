@@ -329,7 +329,9 @@ export function SessionReader({
       ? async () => {
           await session.retryNotDispatchedAction?.();
         }
-      : slotNotDispatched && session.noticeSource === "send"
+      : slotNotDispatched &&
+          (session.noticeSource === "send" ||
+            session.actionUnavailableReason === "steer-turn-ended")
         ? async () => {
             if (!session.controlReady && !hostAdmitsManagedSend(access, selectedLive))
               await refreshRefusedSend(session.refresh);

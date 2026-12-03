@@ -131,6 +131,19 @@ export function hostAdmitsManagedSend(access: Access | undefined, live: Live | u
   );
 }
 
+export function steerTurnEnded(previous: Live, next: Live | undefined, turnId?: string) {
+  return (
+    !!turnId &&
+    previous.turnId === turnId &&
+    previous.status === "running" &&
+    next?.status === "idle" &&
+    next.sessionId === previous.sessionId &&
+    next.executionMode === previous.executionMode &&
+    next.runtimeBootId === previous.runtimeBootId &&
+    next.revision >= previous.revision
+  );
+}
+
 export function sameModelSendState(previous: Live, current: Live) {
   return (
     previous.sessionId === current.sessionId &&

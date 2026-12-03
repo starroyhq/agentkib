@@ -828,7 +828,7 @@ export function SessionComposer({
       if (result && requestGeneration === generation.current) {
         pendingAcceptedCleanup.current = false;
         if (action === "send" && !mapped) confirmFirstMessage(live?.revision);
-        if (!detached) {
+        if (!detached && !(typeof result === "object" && "sentAfterSteer" in result)) {
           if (settings) removeUploadsByIds(attachmentIds);
           else {
             clearUploads();

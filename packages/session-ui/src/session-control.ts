@@ -21,6 +21,8 @@ import {
   type Live,
   type ResolvedHistoryReference,
   type SessionCapabilities,
+  type SessionActionBody,
+  type SessionActionResult,
   type SessionResource,
   type UserQuestionRequest,
   type WebClient,
@@ -582,6 +584,28 @@ async function readBeforeSend<T>(read: (signal: AbortSignal) => Promise<T>) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Use the control from the click's render, including its observed revision and send ledger. */
+export async function sendAfterSteerTurn(
+  control: ReturnType<typeof createSessionControl>,
+  fields: Partial<SessionActionBody>,
+  draftItems: OutcomeDraftItems | undefined,
+  message: string,
+  take: ComposerSendDraft["take"] | undefined,
+): Promise<(SessionActionResult & { sentAfterSteer: true }) | undefined> {
+  const sent = await control("send", undefined, undefined, undefined, undefined, {
+    attachmentIds: fields.attachmentIds,
+    resourceIds: fields.resourceIds,
+    resourceSelections: draftItems?.resourceSelections,
+    draft: {
+      message: message.trim() === fields.text ? message : (fields.text ?? ""),
+      references: [...(draftItems?.historyReferences ?? [])],
+      take,
+      preserveText: false,
+    },
+  });
+  return sent ? { accepted: true, sentAfterSteer: true } : undefined;
 }
 
 export function createSessionControl<Pending extends SessionControlPending>({

@@ -513,6 +513,7 @@ const reasons: Record<Locale, Record<string, string>> = {
       "当前执行方式支持浏览文件和文件夹，暂不支持将引用加入消息。",
     "control-disabled": "这台电脑上的 AgentKib 尚未开启执行控制。",
     "session-state-unavailable": "无法读取会话状态",
+    "steer-turn-ended": "轮次已结束",
     "unsupported-codex-cli-version": "当前 Codex 版本未经兼容验证，此能力保持只读。",
     "native-operation-not-integrated": "当前执行方式暂不支持这项操作。",
     "control-outcome-unconfirmed": "结果未确认",
@@ -664,6 +665,7 @@ const reasons: Record<Locale, Record<string, string>> = {
       "目前執行方式支援瀏覽檔案和資料夾，暫不支援將引用加入訊息。",
     "control-disabled": "這台電腦上的 AgentKib 尚未啟用執行控制。",
     "session-state-unavailable": "無法讀取對話狀態",
+    "steer-turn-ended": "輪次已結束",
     "unsupported-codex-cli-version": "目前 Codex 版本未經相容驗證，此能力保持唯讀。",
     "native-operation-not-integrated": "目前執行方式暫不支援這項操作。",
     "control-outcome-unconfirmed": "結果未確認",
@@ -837,6 +839,7 @@ const reasons: Record<Locale, Record<string, string>> = {
       "You can browse files and folders, but this executor cannot add references to messages.",
     "control-disabled": "Execution control is not enabled in AgentKib on this computer.",
     "session-state-unavailable": "Session state unavailable",
+    "steer-turn-ended": "Turn ended",
     "unsupported-codex-cli-version":
       "This Codex version has not passed compatibility verification. This capability remains read-only.",
     "native-operation-not-integrated": "This executor does not support this action yet.",
@@ -1012,6 +1015,7 @@ const reasons: Record<Locale, Record<string, string>> = {
       "ファイルとフォルダーは閲覧できますが、現在の実行方式では参照をメッセージに追加できません。",
     "control-disabled": "このコンピューター上の AgentKib で実行操作が有効になっていません。",
     "session-state-unavailable": "会話の状態を取得できません",
+    "steer-turn-ended": "ターン終了",
     "unsupported-codex-cli-version":
       "この Codex バージョンは互換性が未検証のため、この機能は読み取り専用です。",
     "native-operation-not-integrated": "現在の実行方式ではこの操作にまだ対応していません。",

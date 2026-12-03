@@ -11,6 +11,7 @@ import { quitQueueSnapshot } from "./quit-queue.js";
 import {
   checkQueueMigration,
   cutQueueMigration,
+  pendingQueueMigrationRequests,
   readQueueMigration,
   supportsQueueMigration,
 } from "./queue-migration.js";
@@ -1441,10 +1442,13 @@ export function createBridge(ctx, options = {}) {
         });
       }
       case "queue-migration-read":
+      case "queue-migration-requests":
       case "queue-migration-check":
       case "queue-migration-cut":
         if (!supportsQueueMigration(service, dshVersion))
           throw new Error("queue-migration-unavailable");
+        if (command.type === "queue-migration-requests")
+          return pendingQueueMigrationRequests(service, command);
         if (command.type === "queue-migration-read") return readQueueMigration(service, command);
         if (command.type === "queue-migration-check") return checkQueueMigration(service, command);
         return cutQueueMigration(service, command, () =>

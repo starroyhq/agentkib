@@ -337,6 +337,7 @@ export type DshBridgeCommand = { commandId: string } & (
       content: DshBridgePromptPart[];
     }
   | { type: "idle-prompt-revoke"; permit: DshIdlePromptPermit }
+  | { type: "queue-migration-requests"; sessionId: string }
   | { type: "queue-migration-read"; sessionId: string; requestIds: string[] }
   | { type: "queue-migration-check"; sessionId: string; requestId: string; cursor: number }
   | {

@@ -1,5 +1,20 @@
 // @vitest-environment node
-import { describe, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { unconfirmedQueuePause } from "../../../packages/backend/src/agents/claude/claude-schedule-recovery";
+import {
+  DshQueueMigration,
+  migrateDshQueue,
+} from "../../../packages/backend/src/agents/dsh/dsh-queue-migration";
+import {
+  claimManagedCommand,
+  dispatchManagedCommand,
+  finishManagedCommand,
+} from "../../../packages/backend/src/managed-ledger";
 import {
   checkQueueMigration,
   cutQueueMigration,
@@ -165,5 +180,165 @@ describe("DSH native queue migration", () => {
     f.events.push({ seq: 0, type: "user/message", data: claimed });
     expect(f.check(copy.requestId, copy.cursor)).toBe("consumed");
     expect(f.updateQueue).not.toHaveBeenCalled();
+  });
+});
+
+describe("DSH queue migration journal", () => {
+  const fixtures: string[] = [];
+  afterEach(() => {
+    for (const root of fixtures.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  function journal() {
+    const root = mkdtempSync(path.join(tmpdir(), "agentkib-dsh-queue-migration-"));
+    fixtures.push(root);
+    const target = {
+      sessionId: "session",
+      nativeId: "native",
+      workspaceId: "workspace",
+      key: "scope",
+    };
+    const copy = {
+      id: "queue-native",
+      requestId: randomUUID(),
+      cursor: 3,
+      position: 0,
+      signature: "a".repeat(64),
+      content: [{ type: "text" as const, text: "queued work" }],
+    };
+    let now = 1_000;
+    const clock = () => now;
+    const store = new ClaudeHostStateStore(root, "before", { requireQueueConfirmation: true });
+    const migration = new DshQueueMigration(store, clock);
+    const admit = (overrides: Record<string, unknown> = {}, outcomes = "accepted") => {
+      claimManagedCommand(root, copy.requestId, target.sessionId, "fingerprint", "device-a", {
+        operation: "queue-add",
+        executionMode: "dsh-follower",
+        nativeId: target.nativeId,
+        workspaceId: target.workspaceId,
+        ...overrides,
+      });
+      dispatchManagedCommand(root, copy.requestId);
+      finishManagedCommand(root, copy.requestId, {
+        accepted: outcomes === "accepted",
+        controlOutcome: outcomes,
+      });
+    };
+    const restart = () => {
+      const reopened = new ClaudeHostStateStore(root, "after", { requireQueueConfirmation: true });
+      return { reopened, journal: new DshQueueMigration(reopened, clock) };
+    };
+    return {
+      target,
+      copy,
+      store,
+      migration,
+      admit,
+      restart,
+      advance: (ms: number) => {
+        now += ms;
+      },
+    };
+  }
+
+  it.each([
+    [{ operation: "send" }, "accepted"],
+    [{ workspaceId: "other" }, "accepted"],
+    [{ nativeId: "other" }, "accepted"],
+    [{}, "not-dispatched"],
+  ] as const)(
+    "requires the original scoped queue admission %j with outcome %s",
+    (evidence, outcome) => {
+      const f = journal();
+      f.admit(evidence, outcome);
+      expect(f.migration.prepare(f.target, f.copy)).toBeNull();
+      expect(f.migration.claimCut(f.target, f.copy)).toBe(false);
+      expect(f.store.peek(f.target.key)?.work ?? []).toEqual([]);
+    },
+  );
+
+  it("commits the copy before cutting and publishes a proven cut only once across restart", () => {
+    const f = journal();
+    f.admit();
+    expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
+    expect(f.store.peek(f.target.key)?.work ?? []).toEqual([]);
+    const { reopened, journal: next } = f.restart();
+    expect(next.read(f.target, f.copy.requestId)).toMatchObject({ phase: "copied", copy: f.copy });
+    expect(next.claimCut(f.target, f.copy)).toBe(true);
+    expect(next.finishCut(f.target, f.copy, 3)).toBe(false);
+    expect(next.finishCut(f.target, f.copy, 4)).toBe(true);
+    expect(next.finishCut(f.target, f.copy, 4)).toBe(true);
+    expect(reopened.peek(f.target.key)?.work).toMatchObject([
+      { originRequestId: f.copy.requestId, originDeviceId: "device-a", input: f.copy.content },
+    ]);
+    expect(next.read(f.target, f.copy.requestId)).toMatchObject({ phase: "reclaimed", copy: null });
+    expect(next.prepare(f.target, f.copy)).toBe("recut");
+  });
+
+  it("retires a consumed copy during the native take window without publishing another input", () => {
+    const f = journal();
+    f.admit();
+    f.migration.prepare(f.target, f.copy);
+    f.migration.claimCut(f.target, f.copy);
+    f.migration.notePresence(f.target, f.copy.requestId, "absent");
+    f.advance(9_999);
+    f.migration.notePresence(f.target, f.copy.requestId, "consumed");
+    expect(f.migration.read(f.target, f.copy.requestId)).toMatchObject({
+      phase: "consumed",
+      copy: null,
+    });
+    expect(f.store.peek(f.target.key)?.work ?? []).toEqual([]);
+  });
+
+  it("promotes an unresolved cut as paused after a bounded window across restart", () => {
+    const f = journal();
+    f.admit();
+    f.migration.prepare(f.target, f.copy);
+    f.migration.claimCut(f.target, f.copy);
+    const { reopened, journal: next } = f.restart();
+    next.notePresence(f.target, f.copy.requestId, "absent");
+    f.advance(9_999);
+    next.notePresence(f.target, f.copy.requestId, "absent");
+    expect(reopened.peek(f.target.key)?.work ?? []).toEqual([]);
+    f.advance(1);
+    next.notePresence(f.target, f.copy.requestId, "absent");
+    expect(reopened.peek(f.target.key)).toMatchObject({
+      paused: true,
+      queueResumeRequired: true,
+      reason: unconfirmedQueuePause,
+      work: [{ status: "pending", originRequestId: f.copy.requestId }],
+    });
+  });
+
+  it("ships the cut only for a host-owned request with a durable copy and intent", async () => {
+    const f = journal();
+    f.admit();
+    const user = randomUUID();
+    const connection = {
+      pendingRequests: async () => [user, f.copy.requestId],
+      copy: vi.fn(async (requestIds: string[]) => {
+        expect(requestIds).toEqual([f.copy.requestId]);
+        return [f.copy];
+      }),
+      cut: vi.fn(async (item) => {
+        expect(item).toEqual(f.copy);
+        expect(f.restart().journal.read(f.target, item.requestId)).toMatchObject({
+          phase: "cutting",
+          copy: f.copy,
+        });
+        expect(f.store.peek(f.target.key)?.work ?? []).toEqual([]);
+        return { status: "removed", cursor: 5 };
+      }),
+      presence: vi.fn(async () => "absent"),
+    };
+    await expect(migrateDshQueue(f.migration, f.target, connection)).resolves.toBe(true);
+    expect(connection.cut).toHaveBeenCalledOnce();
+    expect(connection.presence).not.toHaveBeenCalled();
+    expect(f.store.peek(f.target.key)?.work).toMatchObject([
+      {
+        originRequestId: f.copy.requestId,
+        dshQueueMigration: { requestId: f.copy.requestId, cursor: 5 },
+      },
+    ]);
   });
 });

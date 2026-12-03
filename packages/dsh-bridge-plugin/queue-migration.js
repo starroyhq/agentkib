@@ -80,6 +80,14 @@ export function readQueueMigration(service, { sessionId, requestIds }) {
   return items.filter((item) => occurrences.get(item.requestId) === 1);
 }
 
+export function pendingQueueMigrationRequests(service, { sessionId }) {
+  const current = owner(service, sessionId);
+  if (!current || current.agent.inbox.nextTurn.length > 4096) return null;
+  return current.agent.inbox.nextTurn
+    .map(rpcId)
+    .filter((id) => typeof id === "string" && id.length <= 256);
+}
+
 export function checkQueueMigration(service, { sessionId, requestId, cursor }) {
   const current = owner(service, sessionId);
   if (!current || !Number.isSafeInteger(cursor) || cursor < 0) return "unknown";

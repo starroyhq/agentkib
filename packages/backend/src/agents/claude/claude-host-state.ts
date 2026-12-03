@@ -249,6 +249,7 @@ export type ClaudeHostWork = {
   status: "pending" | "claimed" | "dispatched" | "succeeded" | "failed" | "cancelled" | "unknown";
   input: unknown;
   requiresAttachments: boolean;
+  dshQueueMigration?: { requestId: string; cursor: number | null };
   createdAt: string;
   requiresUpgradeResume?: true;
   dispatchedAt?: number;

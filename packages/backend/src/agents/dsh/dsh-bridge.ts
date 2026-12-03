@@ -56,6 +56,7 @@ import {
 import { DshIdleAdmission, idleAdmissionSchema, idlePromptReply } from "./dsh-idle-admission";
 import { dshTurnOutcome, nativeTurn, turnIdOf } from "./dsh-turn-id";
 import { dshQueueView, queuedFor, queueEditRefusal } from "./dsh-queue-view";
+import { queueMigrationWire } from "./dsh-queue-migration-wire";
 import { acquirePortableFileLease } from "../../managed-session-lock";
 import {
   finishManagedCommand,
@@ -2673,6 +2674,36 @@ export class DshBridge {
     const { id, nativeId } = this.#sessionScope(value);
     if (value.operation !== "send") throw new Error("invalid-scheduled-operation");
     return this.#control(value, id, nativeId, beforeDispatch);
+  }
+
+  queueMigrationConnection(id: string) {
+    const sessionId = this.#ids.get(id);
+    if (!sessionId) return;
+    const row = this.#catalog.get(sessionId);
+    const runtime = this.#controlRuntime(sessionId, true);
+    const workspaceId = row && this.options.workspaceFor(row.cwd)?.id;
+    if (
+      !workspaceId ||
+      !row ||
+      row.archived ||
+      row.origin === "subagent" ||
+      !runtime?.services.queueMigration
+    )
+      return;
+    const connection = queueMigrationWire(runtime.activityScope, async (input) => {
+      const current = this.#catalog.get(sessionId);
+      if (
+        !current ||
+        current.archived ||
+        current.cwd !== row.cwd ||
+        this.options.workspaceFor(current.cwd)?.id !== workspaceId ||
+        this.#controlRuntime(sessionId, true) !== runtime
+      )
+        return null;
+      const reply = await this.#command(runtime, { ...input, commandId: randomUUID(), sessionId });
+      return reply.ok ? reply.value : null;
+    });
+    return { nativeId: sessionId, workspaceId, connection };
   }
 
   /** Select by the original operation and pass the request through for native receipt validation. */

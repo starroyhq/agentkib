@@ -1,6 +1,45 @@
 import { randomUUID } from "node:crypto";
 import { OPTIONAL_LEAD_TOOLS, type ClaudeBridgeCommandsRequest } from "@agentkib/runtime-protocol";
-import type { BridgeLead } from "./claude-bridge";
+import type { ClaudeBridgeTarget } from "./claude-bridge-files";
+import type { ReturnedTerminalReport, StoreReturnedTerminalReports } from "./claude-bridge-reports";
+
+/** A Project Agent in a terminal (docs/agents/project-agent.md); `orchestration-service.ts`. */
+export interface BridgeLead {
+  /** Its worker tools, or null when the session directs none. */
+  tools(sessionId: string): Array<{
+    name: string;
+    description: string;
+    inputSchema: Record<string, unknown>;
+  }> | null;
+  call(
+    sessionId: string,
+    name: string,
+    input: Record<string, unknown>,
+    hostResources?: boolean,
+  ): Promise<{ text: string; isError?: boolean }>;
+  /** The person wrote to it, in the terminal or from AgentKib. */
+  userSpoke(sessionId: string): void;
+  /**
+   * Its CLI began a turn by itself (background work woke it). Past the Project Agent's automatic
+   * turns it names the device to stop that turn as; null lets it run.
+   */
+  selfTurn?(sessionId: string): { stopAs: string } | null;
+  /** Why its delegation is paused, or null; the terminal tells the person. */
+  paused?(sessionId: string): string | null;
+  reportPauseChanged?(sessionId: string, paused: boolean): void | Promise<void>;
+  ownedReportIds?(sessionId: string): ReadonlySet<string>;
+  drainReturnedReports?(
+    sessionId: string,
+    save: StoreReturnedTerminalReports,
+    toolsOnly: boolean,
+  ): boolean;
+  restoreManagedReports?(
+    target: ClaudeBridgeTarget,
+    reports: readonly ReturnedTerminalReport[],
+  ): boolean;
+  canAttachBound?(target: ClaudeBridgeTarget): boolean;
+  endpointAttached?(sessionId: string): void;
+}
 
 export function offeredLeadTools(
   lead: BridgeLead | undefined,

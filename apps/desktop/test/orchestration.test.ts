@@ -1522,13 +1522,16 @@ describe("Project Agent worker notice", () => {
     expect(orchestration.canAttachTerminalLead(LEAD, "w1")).toBe(false);
   });
 
-  it("offers the host tool to a managed lead without changing the terminal plugin offer", async () => {
+  it("offers the host notice to managed leads and only to Claude terminal leads", async () => {
     const { lanes } = host();
     const orchestration = service(lanes);
     await assignWorker(orchestration);
     expect(orchestration.leadToolSpecs(LEAD)?.map(({ name }) => name)).not.toContain(
       "worker_notice",
     );
+    expect(
+      orchestration.leadToolSpecs(LEAD, { workerNotice: true })?.map(({ name }) => name),
+    ).toContain("worker_notice");
 
     const endpoint = (await orchestration.leadEndpoint(LEAD))!;
     const client = new Client({ name: "notice-client", version: "1.0.0" });

@@ -3529,6 +3529,30 @@
         "reason": "claude-terminal-handover-not-resumed"
       }
     },
+    "claudeHandoverInitializeUnconfirmed": {
+      "code": "claude-handover-initialize-unconfirmed",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "claude-handover-initialize-unconfirmed"
+      }
+    },
+    "claudeHandoverSettingsUnconfirmed": {
+      "code": "claude-handover-settings-unconfirmed",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "claude-handover-settings-unconfirmed"
+      }
+    },
     "claudeTerminalHandoverPermissionUnconfirmed": {
       "code": "claude-terminal-handover-permission-unconfirmed",
       "retry": "after-user-action",

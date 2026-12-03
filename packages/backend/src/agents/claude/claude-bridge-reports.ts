@@ -415,12 +415,20 @@ function terminalReportText(text: string, id: string) {
   return `${text}\n\n[AgentKib report ID: ${id}]`;
 }
 
+function verifiedReportTranscript(read: () => string | void): string | undefined {
+  try {
+    return read() ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function reconcileTerminalReports(
   store: ClaudeBridgeReportStore,
   { bindingId, target }: { bindingId: string; target: ClaudeBridgeTarget },
   options: {
     owned: () => ReadonlySet<string>;
-    transcript: () => string | undefined;
+    transcript: () => string | void;
     verifyNoOwner: () => Promise<void>;
     isCurrent: () => boolean;
     restore: (reports: readonly ReturnedTerminalReport[]) => boolean;
@@ -438,13 +446,13 @@ export async function reconcileTerminalReports(
   } catch {
     return;
   }
-  const transcript = offered.length ? options.transcript() : undefined;
+  const transcript = offered.length ? verifiedReportTranscript(options.transcript) : undefined;
   if (!transcript) return;
   const proof = await readTerminalReportEvidence(transcript, target.nativeId, offered);
   if (!proof || !options.isCurrent()) return;
   await options.verifyNoOwner();
   if (
-    options.transcript() !== transcript ||
+    verifiedReportTranscript(options.transcript) !== transcript ||
     !(await proof.stillCurrent().catch(() => false)) ||
     !options.isCurrent()
   )

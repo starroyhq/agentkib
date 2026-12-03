@@ -6,13 +6,9 @@ import type {
   ClaudeBridgeTool,
 } from "@agentkib/runtime-protocol";
 import type { PendingBridgeCommand as Pending } from "./claude-bridge-input-receipts";
-import type { ClaudeLeadToolsRegistration } from "./claude-bridge-lead-tools";
+import type { BridgeLead, ClaudeLeadToolsRegistration } from "./claude-bridge-lead-tools";
 import type { ClaudeBridgeWorkerStarts } from "./claude-bridge-worker-starts";
-import type {
-  QueuedReport,
-  ReturnedTerminalReport,
-  StoreReturnedTerminalReports,
-} from "./claude-bridge-reports";
+import type { QueuedReport } from "./claude-bridge-reports";
 import type { ClaudeBridgeTarget } from "./claude-bridge-files";
 import type { VerifyClaudeTerminalLead } from "./claude-terminal-lead";
 
@@ -43,44 +39,6 @@ export type Connection = {
   returnedReports?: boolean;
   leadOnly?: VerifyClaudeTerminalLead;
 };
-/** A Project Agent in a terminal (docs/agents/project-agent.md); `orchestration-service.ts`. */
-export interface BridgeLead {
-  /** Its worker tools, or null when the session directs none. */
-  tools(sessionId: string): Array<{
-    name: string;
-    description: string;
-    inputSchema: Record<string, unknown>;
-  }> | null;
-  call(
-    sessionId: string,
-    name: string,
-    input: Record<string, unknown>,
-    hostResources?: boolean,
-  ): Promise<{ text: string; isError?: boolean }>;
-  /** The person wrote to it, in the terminal or from AgentKib. */
-  userSpoke(sessionId: string): void;
-  /**
-   * Its CLI began a turn by itself (background work woke it). Past the Project Agent's automatic
-   * turns it names the device to stop that turn as; null lets it run.
-   */
-  selfTurn?(sessionId: string): { stopAs: string } | null;
-  /** Why its delegation is paused, or null; the terminal tells the person. */
-  paused?(sessionId: string): string | null;
-  reportPauseChanged?(sessionId: string, paused: boolean): void | Promise<void>;
-  ownedReportIds?(sessionId: string): ReadonlySet<string>;
-  drainReturnedReports?(
-    sessionId: string,
-    save: StoreReturnedTerminalReports,
-    toolsOnly: boolean,
-  ): boolean;
-  restoreManagedReports?(
-    target: ClaudeBridgeTarget,
-    reports: readonly ReturnedTerminalReport[],
-  ): boolean;
-  canAttachBound?(target: ClaudeBridgeTarget): boolean;
-  endpointAttached?(sessionId: string): void;
-}
-
 export function assertBridgeSnapshot(
   target: ClaudeBridgeTarget,
   connection: Connection,

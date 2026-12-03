@@ -12,6 +12,7 @@ import {
   withDesktopAcceptanceSequence,
 } from "./desktop-acceptance-launch.mjs";
 import { verifyDesktopPersistenceInventory } from "./desktop-persistence-inventory.mjs";
+import { readPairedPersistenceCatalog } from "./desktop-persistence-pairing.mjs";
 
 const model = "claude-haiku-5-5";
 const fixtureName = "Persistence terminal lead";
@@ -695,10 +696,17 @@ async function pairedRequest(context, route, { cookie, csrf, input } = {}) {
     signal: AbortSignal.any([context.signal, AbortSignal.timeout(6_000)]),
     redirect: "error",
   });
-  if (!reply.ok)
-    throw Object.assign(new Error("Paired " + route + " returned " + reply.status), {
+  if (!reply.ok) {
+    const body = await reply.json().catch(() => null);
+    const code = ["catalog_stale", "access_changed", "stale_boot"].find(
+      (known) => known === body?.error,
+    );
+    const detail = code ? ` (${code})` : "";
+    throw Object.assign(new Error(`Paired ${route} returned ${reply.status}${detail}`), {
       status: reply.status,
+      code,
     });
+  }
   return { headers: reply.headers, body: await reply.json() };
 }
 
@@ -723,7 +731,10 @@ async function verifyPairings(context, fixture) {
     });
     assertReadOnly(access);
     assert.equal(access.device.id, id);
-    const { body } = await pairedRequest(context, "/catalog", { cookie });
+    const { body } = await readPairedPersistenceCatalog(
+      () => pairedRequest(context, "/catalog", { cookie }),
+      context.signal,
+    );
     assert(body.workspaces.some(({ id }) => id === fixture.workspaceId));
   }
   return fixture.pairings.length;
@@ -1025,6 +1036,7 @@ try {
 
 function failureCategory(error) {
   if (error instanceof assert.AssertionError) return "assertion";
+  if (error?.status === 409 && error.code === "catalog_stale") return "catalog-stale";
   const message = error instanceof Error ? error.message : "";
   if (/timed out/i.test(message)) return "timeout";
   if (/exited during acceptance/i.test(message)) return "app-exit";

@@ -1,7 +1,7 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { OrchestrationService } from "../../orchestration-service";
 import { workerToolTransportFailure } from "../../orchestration-tool-results";
-import type { BridgeLead } from "./claude-bridge-connection";
+import type { BridgeLead } from "./claude-bridge-lead-tools";
 import type { ClaudeManagedReadOwner } from "./claude-managed-read";
 
 export function claudeProjectAgentBridge(
@@ -12,7 +12,7 @@ export function claudeProjectAgentBridge(
     canAttachBound: ({ sessionId, workspaceId }) =>
       current()?.canAttachTerminalLead(sessionId, workspaceId) === true,
     endpointAttached: (id) => current()?.terminalLeadAttached(id),
-    tools: (sessionId) => current()?.leadToolSpecs(sessionId) ?? null,
+    tools: (sessionId) => current()?.leadToolSpecs(sessionId, { workerNotice: true }) ?? null,
     call: async (sessionId, name, input, hostResources = false) => {
       const orchestration = current();
       if (!orchestration)

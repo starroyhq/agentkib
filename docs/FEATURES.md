@@ -17,6 +17,8 @@ Native acceptance is tied to each QA report's revision and Agent version. Curren
 - Eligible Codex default Auto sessions can resume inside the existing workspace after confirmation on desktop when sending or setting a project role. The workspace is writable with on-request approvals and restricted network access. Confirmations are local to the computer.
 - Desktop Agent settings support enabling and disabling Antigravity and Devin. Codex, Claude Code, and DeepSeek Harness switches are disabled in 0.37.5. Disabled agents are filtered from desktop and paired Web selection and discovery. The new-session flow preserves drafts when it falls back to an installed, enabled agent. [Upgrade and rollback details](UPGRADING.md#updating-to-0375)
 
+- When the host dispatches queued work, paired clients can still read session lists, history, and settings. Claude Code terminal conversations keep transcript order when live updates overlap history. Worker role presets include Code Reviewer, Product Manager, and UI/UX Designer.
+
 ### Native session connection
 
 | Surface | Version / platform | Boundary |
@@ -278,6 +280,8 @@ Provider 的认证与来源选择继续由上游采集器及其配置决定，�
 - 桌面和配对网页的项目 Agent 面板显示 Worker 审查进度和有效公告，汇报可打开对应 Worker 会话。使用兼容桥接插件的 Claude Code 终端主控也能使用审查和公告工具。
 - Codex 默认 Auto 会话符合条件时，桌面可在发送或设置项目角色前确认留在原工作区续接。工作区内仍可写入，按需审批，网络保持受限。确认只在本机进行。
 - 桌面 Agent 设置可启停 Antigravity 和 Devin。本版 Codex、Claude Code 和 DeepSeek Harness 的开关置灰。已停用的 Agent 会从桌面和配对网页的候选和浏览结果中移除。新建入口回落到已安装且启用的 Agent 时保留草稿。[升级和降级说明](UPGRADING.md#更新至-0375)
+
+- 宿主派发排队任务时，配对设备仍可读取会话列表、历史和设置。Claude Code 终端会话的实时更新与历史重叠时，回复按原记录顺序显示。Worker 职责可选代码审查工程师、产品经理和 UI/UX 设计师预设。
 
 ### 会话历史
 

@@ -19,6 +19,7 @@ import {
   REMOTE_NOTIFICATION_POLICY_CONTRACT,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
   REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT,
+  REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT,
   REMOTE_READ_STATE_UPDATE_CONTRACT,
   REMOTE_RECEIPT_ROUTE,
   REMOTE_REQUEST_PATH,
@@ -52,7 +53,7 @@ import type {
   ConversationEvent,
   ConversationEventPage,
 } from "../../web-client/src/conversation-event.ts";
-import type { ControlReceipt } from "../../web-client/src/index.ts";
+import type { ControlReceipt, ProjectAgentState } from "../../web-client/src/index.ts";
 
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
@@ -218,6 +219,41 @@ test("Worker role editing shares limits, authorship and activity fields across c
   assert.ok(!input.additionalProperties);
   assert.deepEqual(view.properties.updatedBy.enum, ["user", "project-agent"]);
   assert.deepEqual(change.properties.roleLabel.type, ["string", "null"]);
+});
+
+test("Project Agent review overview keeps navigation IDs optional and exposes four display states", () => {
+  const { container, field, optional, schema } = REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT;
+  const rows = JSON.parse(
+    readFileSync(new URL("./fixtures/project-agent-reviews.json", import.meta.url), "utf8"),
+  ) as Record<"legacy" | "withoutParticipantIds" | "current", { lead: ProjectAgentState }>;
+  assert.equal(optional, true);
+  assert.equal(Object.hasOwn(rows.legacy[container], field), false);
+  const olderReview = rows.withoutParticipantIds[container][field]?.[0];
+  assert.ok(olderReview);
+  assert.deepEqual(Object.keys(olderReview).sort(), [...schema.required].sort());
+  assert.equal(schema.properties.authorSessionId.type, "string");
+  assert.equal(schema.properties.reviewerSessionId.type, "string");
+  const current = rows.current[container];
+  const reviews = current[field];
+  assert.ok(reviews);
+  assert.deepEqual(
+    reviews.map(({ status }) => status),
+    schema.properties.status.enum,
+  );
+  for (const review of reviews) {
+    assert.deepEqual(Object.keys(review).sort(), Object.keys(schema.properties).sort());
+    assert.equal(
+      current.workers.find(({ sessionId }) => sessionId === review.authorSessionId)?.name,
+      review.author,
+    );
+    assert.equal(
+      current.workers.find(({ sessionId }) => sessionId === review.reviewerSessionId)?.name,
+      review.reviewer,
+    );
+    assert.ok([review.author, review.reviewer].includes(review.waitingFor));
+    assert.ok(schema.properties.maxRounds.enum.includes(review.maxRounds));
+    assert.ok(Number.isFinite(Date.parse(review.createdAt)));
+  }
 });
 
 test("Claude body identity examples keep fields optional and preserve the legacy wire data", () => {

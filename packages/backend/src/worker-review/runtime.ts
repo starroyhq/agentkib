@@ -1,5 +1,6 @@
 import {
   REMOTE_ERROR_CODES,
+  type ProjectAgentReviewSummary,
   type RemoteErrorCode,
   type WorkerReportPart,
 } from "@agentkib/runtime-protocol";
@@ -44,16 +45,20 @@ const participant = (lane: Lane): ReviewParticipant => ({
   label: lane.name,
   agent: lane.agent,
 });
-const view = (review: WorkerReview) => ({
+const participantLabel = (worker: ReviewParticipant) => worker.label ?? worker.laneId;
+const reviewInfo = (review: WorkerReview) => ({
   exchange: review.exchange,
   subject: review.subject,
-  author: review.participants.author.label,
-  reviewer: review.participants.reviewer.label,
+  author: participantLabel(review.participants.author),
+  reviewer: participantLabel(review.participants.reviewer),
   round: review.round,
   maxRounds: review.maxRounds,
-  waitingFor: review.participants[review.waitingFor].label,
-  status: review.outcome ?? review.hold ?? review.delivery.status,
+  waitingFor: participantLabel(review.participants[review.waitingFor]),
   createdAt: new Date(review.createdAt).toISOString(),
+});
+const view = (review: WorkerReview) => ({
+  ...reviewInfo(review),
+  status: review.outcome ?? review.hold ?? review.delivery.status,
 });
 
 function reviewLeadPause(lead: Lead): ReviewStopReason | undefined {
@@ -248,6 +253,38 @@ export class WorkerReviewRuntime {
 
   list(leadId: string) {
     return this.#read((ledger) => ledger.active(leadId).map(view)) ?? [];
+  }
+
+  overview(
+    lead: Lead,
+    visibleLanes: ReadonlySet<string>,
+  ): { reviews?: ProjectAgentReviewSummary[] } {
+    if (visibleLanes.size < 2) return {};
+    const pause = reviewLeadPause(lead);
+    const reviews = this.#read((ledger) =>
+      ledger.active(lead.sessionId).flatMap((review): ProjectAgentReviewSummary[] => {
+        const { author, reviewer } = review.participants;
+        if (!visibleLanes.has(author.laneId) || !visibleLanes.has(reviewer.laneId)) return [];
+        const hold = pause ?? review.hold;
+        const status =
+          hold === "participant-usage-limit"
+            ? "waiting-limit"
+            : hold
+              ? "paused"
+              : review.waitingFor === "author"
+                ? "fixing"
+                : "reviewing";
+        return [
+          {
+            ...reviewInfo(review),
+            authorSessionId: author.sessionId,
+            reviewerSessionId: reviewer.sessionId,
+            status,
+          },
+        ];
+      }),
+    );
+    return reviews?.length ? { reviews } : {};
   }
 
   canDispatch(lead: Lead, claim: WorkerReview): boolean {

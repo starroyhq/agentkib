@@ -2066,6 +2066,7 @@ export class OrchestrationService {
       ...workerNotices.workerNoticeView(current.notice),
       pendingReports: pendingReportCount(current, authorized ? visibleIds : undefined),
       workers: visible.map(({ view }) => view),
+      ...(enabled && this.#reviews.overview(current, visibleIds)),
       roleChanges: current.records.flatMap(({ laneId, roleChange }) =>
         roleChange && (!authorized || (laneId && visibleIds.has(laneId))) ? [roleChange] : [],
       ),

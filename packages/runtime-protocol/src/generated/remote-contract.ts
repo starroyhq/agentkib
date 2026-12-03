@@ -479,6 +479,70 @@ export const REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT = {
   },
 } as const;
 
+export const REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT = {
+  container: "lead",
+  field: "reviews",
+  optional: true,
+  schema: {
+    type: "object",
+    additionalProperties: false,
+    required: [
+      "exchange",
+      "subject",
+      "author",
+      "reviewer",
+      "round",
+      "maxRounds",
+      "waitingFor",
+      "status",
+      "createdAt",
+    ],
+    properties: {
+      exchange: {
+        type: "string",
+      },
+      subject: {
+        type: "string",
+      },
+      author: {
+        type: "string",
+      },
+      reviewer: {
+        type: "string",
+      },
+      authorSessionId: {
+        type: "string",
+        description:
+          "Author's session ID for navigation. Only included when both participants are visible to the caller.",
+      },
+      reviewerSessionId: {
+        type: "string",
+        description:
+          "Reviewer's session ID for navigation. Only included when both participants are visible to the caller.",
+      },
+      round: {
+        type: "integer",
+        description: "Review round. Zero before the initial submission.",
+      },
+      maxRounds: {
+        type: "integer",
+        enum: [2, 3],
+      },
+      waitingFor: {
+        type: "string",
+      },
+      status: {
+        type: "string",
+        enum: ["reviewing", "fixing", "waiting-limit", "paused"],
+      },
+      createdAt: {
+        type: "string",
+        description: "ISO 8601 creation time.",
+      },
+    },
+  },
+} as const;
+
 export const REMOTE_SENT_ATTACHMENT_CONTRACT = {
   field: "attachments",
   eventKind: "user-message",
@@ -8331,6 +8395,24 @@ export type ProjectAgentNotice = {
   text: string;
   /** Expiry as Unix epoch milliseconds. */
   expiresAt: number;
+};
+
+export type ProjectAgentReviewSummary = {
+  exchange: string;
+  subject: string;
+  author: string;
+  reviewer: string;
+  /** Author's session ID for navigation. Only included when both participants are visible to the caller. */
+  authorSessionId?: string;
+  /** Reviewer's session ID for navigation. Only included when both participants are visible to the caller. */
+  reviewerSessionId?: string;
+  /** Review round. Zero before the initial submission. */
+  round: number;
+  maxRounds: 2 | 3;
+  waitingFor: string;
+  status: "reviewing" | "fixing" | "waiting-limit" | "paused";
+  /** ISO 8601 creation time. */
+  createdAt: string;
 };
 
 export type ConversationSentAttachment = {

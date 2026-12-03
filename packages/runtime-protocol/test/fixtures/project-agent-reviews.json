@@ -1,0 +1,129 @@
+{
+  "legacy": {
+    "lead": {
+      "sessionId": "lead-session",
+      "paused": false,
+      "reason": null,
+      "scope": { "workspaceIds": ["workspace"], "policies": [], "maxLanes": 8, "maxAutoTurns": 10 },
+      "pendingReports": 0,
+      "workers": []
+    }
+  },
+  "withoutParticipantIds": {
+    "lead": {
+      "sessionId": "lead-session",
+      "paused": false,
+      "reason": null,
+      "scope": { "workspaceIds": ["workspace"], "policies": [], "maxLanes": 8, "maxAutoTurns": 10 },
+      "pendingReports": 0,
+      "workers": [
+        {
+          "name": "worker-1",
+          "sessionId": "reviewer",
+          "status": "idle",
+          "title": null,
+          "lastReportAt": null
+        },
+        {
+          "name": "worker-2",
+          "sessionId": "author",
+          "status": "idle",
+          "title": null,
+          "lastReportAt": null
+        }
+      ],
+      "reviews": [
+        {
+          "exchange": "x-aaaaaaaa",
+          "subject": "Review the runtime changes",
+          "author": "worker-2",
+          "reviewer": "worker-1",
+          "round": 1,
+          "maxRounds": 3,
+          "waitingFor": "worker-1",
+          "status": "reviewing",
+          "createdAt": "2026-12-02T10:00:00Z"
+        }
+      ]
+    }
+  },
+  "current": {
+    "lead": {
+      "sessionId": "lead-session",
+      "paused": false,
+      "reason": null,
+      "scope": { "workspaceIds": ["workspace"], "policies": [], "maxLanes": 8, "maxAutoTurns": 10 },
+      "pendingReports": 0,
+      "workers": [
+        {
+          "name": "worker-1",
+          "sessionId": "reviewer",
+          "status": "idle",
+          "title": null,
+          "lastReportAt": null
+        },
+        {
+          "name": "worker-2",
+          "sessionId": "author",
+          "status": "idle",
+          "title": null,
+          "lastReportAt": null
+        }
+      ],
+      "reviews": [
+        {
+          "exchange": "x-aaaaaaaa",
+          "subject": "Review the runtime changes",
+          "author": "worker-2",
+          "reviewer": "worker-1",
+          "authorSessionId": "author",
+          "reviewerSessionId": "reviewer",
+          "round": 1,
+          "maxRounds": 3,
+          "waitingFor": "worker-1",
+          "status": "reviewing",
+          "createdAt": "2026-12-02T10:00:00Z"
+        },
+        {
+          "exchange": "x-bbbbbbbb",
+          "subject": "Correct receipt tracking",
+          "author": "worker-2",
+          "reviewer": "worker-1",
+          "authorSessionId": "author",
+          "reviewerSessionId": "reviewer",
+          "round": 2,
+          "maxRounds": 3,
+          "waitingFor": "worker-2",
+          "status": "fixing",
+          "createdAt": "2026-12-02T10:00:00Z"
+        },
+        {
+          "exchange": "x-cccccccc",
+          "subject": "Review the reference fixture",
+          "author": "worker-2",
+          "reviewer": "worker-1",
+          "authorSessionId": "author",
+          "reviewerSessionId": "reviewer",
+          "round": 1,
+          "maxRounds": 2,
+          "waitingFor": "worker-1",
+          "status": "waiting-limit",
+          "createdAt": "2026-12-02T10:00:00Z"
+        },
+        {
+          "exchange": "x-dddddddd",
+          "subject": "Review the transport",
+          "author": "worker-2",
+          "reviewer": "worker-1",
+          "authorSessionId": "author",
+          "reviewerSessionId": "reviewer",
+          "round": 1,
+          "maxRounds": 2,
+          "waitingFor": "worker-1",
+          "status": "paused",
+          "createdAt": "2026-12-02T10:00:00Z"
+        }
+      ]
+    }
+  }
+}

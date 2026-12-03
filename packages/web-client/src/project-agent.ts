@@ -15,6 +15,7 @@ export type {
   ProjectAgentExecutionSide,
   ProjectAgentLeadEligibility,
   ProjectAgentNotice,
+  ProjectAgentReviewSummary,
   ProjectAgentRoleAvailability,
   ProjectAgentRoleReason,
   ProjectAgentWorkerAction,
@@ -33,6 +34,7 @@ import type {
   WorkerRoleInput,
   ProjectAgentLeadEligibility,
   ProjectAgentNotice,
+  ProjectAgentReviewSummary,
   ProjectAgentWorkerEligibility,
 } from "@agentkib/runtime-protocol";
 
@@ -147,6 +149,8 @@ export interface ProjectAgentState {
   pendingReports: number;
   /** Worker role edits, oldest first. Absent on hosts without role editing. */
   roleChanges?: WorkerRoleChange[];
+  /** Active reviews whose participants are both visible to this client. */
+  reviews?: ProjectAgentReviewSummary[];
   workers: Array<{
     name: string;
     sessionId: string;

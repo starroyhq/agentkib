@@ -1,5 +1,5 @@
-import { admitControlReceipt as admit } from "../../sessions/control-receipts";
-import { withManagedLedgerReader } from "../../managed-ledger";
+import { controlReceiptFingerprint } from "../../sessions/control-receipts";
+import { readManagedCommandReplay, withManagedLedgerReader } from "../../managed-ledger";
 import { receiptObject, scheduleReceipt } from "./claude-schedule-recovery";
 import { claudeNativeControlFingerprint } from "./claude-send-admission";
 import type { ClaudeSendHistory } from "./claude-send-history";
@@ -69,12 +69,13 @@ export class ClaudeSendClaims {
       return;
     try {
       if (typeof input.requestId === "string") {
-        const replay = admit(
+        const replay = readManagedCommandReplay(
           this.dataDir,
           input.requestId,
-          claudeNativeControlFingerprint(input),
-        ).previous;
-        if (replay) return replay;
+          controlReceiptFingerprint(claudeNativeControlFingerprint(input)),
+        );
+        // The serialized read observes the original send after it has a chance to finish.
+        if (replay) return replay.settled ? replay.result : undefined;
       }
       if (changed) await history.waitForClaims(sessionId, input, this);
       if (

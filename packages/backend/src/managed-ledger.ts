@@ -557,12 +557,16 @@ function projectedManagedResult(value: string, storedEvidence?: string | null) {
   return projectCodexControlAck(result, isObject(evidence) ? evidence.executionMode : undefined);
 }
 
-/** Return a completed receipt or a fail-closed result for any earlier claim. */
-export function replayManagedCommand(
+type ManagedCommandReplay =
+  | { settled: true; result: Record<string, unknown> }
+  | { settled: false; phase: string };
+
+/** Distinguish a stored receipt from a claim that has no result yet. */
+export function readManagedCommandReplay(
   dataDir: string,
   requestId: string,
   fingerprint: string,
-): Record<string, unknown> | null {
+): ManagedCommandReplay | null {
   const database = openManagedLedgerForRead(dataDir);
   if (!database) return null;
   try {
@@ -572,17 +576,30 @@ export function replayManagedCommand(
       | undefined;
     if (!row) return null;
     if (row.fingerprint !== fingerprint) throw new Error("request-id-reused-with-different-input");
-    if (row.result) return projectedManagedResult(row.result, row.evidence);
-    return {
-      accepted: false,
-      completed: false,
-      requestId,
-      controlOutcome: "unknown",
-      reason: row.phase === "prepared" ? "request-interrupted" : "control-outcome-unconfirmed",
-    };
+    return row.result
+      ? { settled: true, result: projectedManagedResult(row.result, row.evidence) }
+      : { settled: false, phase: row.phase };
   } finally {
     releaseManagedLedgerReader(database);
   }
+}
+
+/** Return a completed receipt or a fail-closed result for any earlier claim. */
+export function replayManagedCommand(
+  dataDir: string,
+  requestId: string,
+  fingerprint: string,
+): Record<string, unknown> | null {
+  const replay = readManagedCommandReplay(dataDir, requestId, fingerprint);
+  if (!replay) return null;
+  if (replay.settled) return replay.result;
+  return {
+    accepted: false,
+    completed: false,
+    requestId,
+    controlOutcome: "unknown",
+    reason: replay.phase === "prepared" ? "request-interrupted" : "control-outcome-unconfirmed",
+  };
 }
 
 export function prepareManagedCommandInTransaction(

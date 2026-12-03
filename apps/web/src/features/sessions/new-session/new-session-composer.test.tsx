@@ -222,7 +222,7 @@ describe("Web NewSessionComposer", () => {
     client.managedAction.mockRejectedValueOnce(new ApiError(504, "request_timeout"));
     await write("Original draft");
     fireEvent.click(send());
-    await screen.findByText("Result unconfirmed");
+    await screen.findByText("Outcome unconfirmed");
     const requestId = String(client.managedAction.mock.calls[0]![1].requestId);
 
     view.rerender(<></>);

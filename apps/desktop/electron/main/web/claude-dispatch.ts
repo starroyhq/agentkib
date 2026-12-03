@@ -1,11 +1,55 @@
-import { REMOTE_ERROR_CODES, REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  REMOTE_ERROR_CONTRACT,
+  REMOTE_FEATURE_VERSIONS,
+} from "@agentkib/runtime-protocol";
 import { RuntimeRequestError } from "../runtime-host";
+import { sendAdmissionRefusal } from "./continuation-reason";
+import { HttpError } from "./http-error";
 import type { HostSessionRequest } from "./service";
+
+export function claudeSendAccess(scopeRuntime?: () => { capabilities: string[] } | undefined) {
+  return !scopeRuntime || scopeRuntime()?.capabilities.includes("claude-send-admission-v1")
+    ? { sendAdmissionVersion: REMOTE_FEATURE_VERSIONS.sendAdmissionVersion }
+    : {};
+}
+
+export function assertLegacySendPreflight(snapshot: { sendEnabled?: unknown }, semantic: boolean) {
+  if (semantic) return;
+  if ((snapshot as { activity?: unknown }).activity === "compacting")
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionCompacting);
+  if (snapshot.sendEnabled !== true) throw new HttpError(409, ...sendAdmissionRefusal(snapshot));
+}
+
+export function usesClaudeSendAdmission(
+  operation: unknown,
+  snapshot: {
+    executionMode?: unknown;
+    sendAdmissionVersion?: unknown;
+  },
+): boolean {
+  return (
+    operation === "send" &&
+    snapshot.executionMode === "claude-managed" &&
+    typeof snapshot.sendAdmissionVersion === "number" &&
+    snapshot.sendAdmissionVersion >= 1
+  );
+}
 
 export function carryClaudeSendAdmission(
   params: Record<string, unknown>,
-  snapshot: { executionMode?: unknown; sendAdmission?: unknown },
+  snapshot: {
+    executionMode?: unknown;
+    sendAdmission?: unknown;
+    sendAdmissionVersion?: unknown;
+    sendClaimSequence?: unknown;
+  },
 ) {
+  if (usesClaudeSendAdmission(params.operation, snapshot)) {
+    if (typeof snapshot.sendClaimSequence === "number")
+      params.sendClaimSequence = snapshot.sendClaimSequence;
+    return;
+  }
   // Legacy runtime snapshots omit sendAdmission and keep exact revision checks.
   if (
     params.operation === "send" &&
@@ -14,6 +58,38 @@ export function carryClaudeSendAdmission(
     /^[a-f0-9]{64}$/.test(snapshot.sendAdmission)
   )
     params.sendAdmission = snapshot.sendAdmission;
+}
+
+// The same reservation set is shared by local and remote routes. Only a stop
+// for this session may bypass an admitted semantic send's host reservation.
+const waitingClaudeSends = new WeakMap<Set<string>, Map<string, symbol>>();
+
+export function stopDuringClaudeSend(active: Set<string>, operation: string, sessionId?: string) {
+  return (
+    operation === "stop" && !!sessionId && waitingClaudeSends.get(active)?.has(sessionId) === true
+  );
+}
+
+export function trackWaitingClaudeSend(
+  active: Set<string>,
+  params: Record<string, unknown>,
+  release?: () => void,
+): () => void {
+  if (
+    params.operation !== "send" ||
+    typeof params.sessionId !== "string" ||
+    typeof params.sendClaimSequence !== "number"
+  )
+    return release ?? (() => undefined);
+  const sessionId = params.sessionId;
+  const waiting = waitingClaudeSends.get(active) ?? new Map<string, symbol>();
+  const marker = Symbol();
+  waiting.set(sessionId, marker);
+  waitingClaudeSends.set(active, waiting);
+  return () => {
+    if (waiting.get(sessionId) === marker) waiting.delete(sessionId);
+    release?.();
+  };
 }
 
 export function requestSessionWithTerminalDisplay(

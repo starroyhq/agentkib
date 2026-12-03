@@ -388,6 +388,7 @@ export interface Access extends SessionStateAccessFields {
   readStateVersion?: typeof REMOTE_FEATURE_VERSIONS.readStateVersion;
   readStateMarkVersion?: typeof REMOTE_FEATURE_VERSIONS.readStateMarkVersion;
   projectAgentAssignmentVersion?: typeof REMOTE_FEATURE_VERSIONS.projectAgentAssignmentVersion;
+  sendAdmissionVersion?: number;
   taskSummaryVersion?: typeof REMOTE_FEATURE_VERSIONS.taskSummaryVersion;
   /** Host-wide write restrictions. Session reads and provider declarations remain available. */
   disabledSessionProviders?: Partial<Record<ManagedAgent, string>>;

@@ -20,6 +20,7 @@ import { validateClaudeControl } from "../../sessions/validate/claude-code";
 import type { UsageLimitView } from "../../usage-limit";
 import type { ClaudeBridge, ClaudeTerminalHandoverSource } from "./claude-bridge";
 import { claudeExecutionSource, projectClaudeWorkerTerminalLive } from "./claude-execution";
+import { claudeWorkerControlInput } from "./claude-host-control-input";
 import { object } from "./claude-managed-io";
 import {
   ClaudeHostControlPreflightError,
@@ -499,15 +500,20 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
 
   request<Request extends SessionProviderRequest>(
     request: Request,
+    source?: "worker",
   ): Promise<SessionProviderResponse<Request["operation"]>>;
-  async request(request: SessionProviderRequest): Promise<SessionProviderResponse> {
+  async request(
+    request: SessionProviderRequest,
+    source?: "worker",
+  ): Promise<SessionProviderResponse> {
     const { operation } = request;
     let raw: unknown;
     if (request.operation === "create") {
       const { prompt: _prompt, ...fields } = request;
       raw = await this.create(fields);
     } else {
-      const fields = legacySessionFields(request);
+      const input = legacySessionFields(request);
+      const fields = source === "worker" ? claudeWorkerControlInput(input) : input;
       raw = await (this.legacy(fields) ?? this.native(fields));
     }
     return {

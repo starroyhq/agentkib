@@ -1,5 +1,9 @@
 import { RuntimeRequestError } from "../runtime-host";
-import { carryClaudeSendAdmission, dispatchClaude } from "./claude-dispatch";
+import {
+  carryClaudeSendAdmission,
+  dispatchClaude,
+  usesClaudeSendAdmission,
+} from "./claude-dispatch";
 import { continuationPreflightReason } from "./continuation-reason";
 import { AttachmentStore } from "./attachments";
 import { replayClaudeAttachments, settleClaudeAttachments } from "./claude-attachment-receipts";
@@ -20,6 +24,7 @@ const OWNER = CLAUDE_LOCAL_OWNER;
 export interface LocalClaudeDependencies {
   managed(params: unknown): Promise<unknown>;
   runtime(params: unknown): Promise<unknown>;
+  requireManagedStop?: boolean;
   receipt(params: { requestId: string; deviceId: string }): Promise<unknown>;
   sawDispatch?(requestId: string): boolean;
   approvalEvidence?(snapshot: unknown, params: Record<string, unknown>): Promise<void>;
@@ -356,12 +361,15 @@ async function localClaudeRequestInner(
   const live = record(
     await deps.managed({ operation: "live", sessionId, experimentalEnabled: true }),
   );
+  if (deps.requireManagedStop && live.executionMode !== "claude-managed")
+    throw new Error(REMOTE_ERROR_CODES.operationBusy);
   const replay = receipt.found === true && receipt.sessionId === sessionId;
   const olderManagedStop =
     operation === "stop" &&
     live.executionMode === "claude-managed" &&
     Number(input.expectedRevision) < Number(live.revision);
-  if (!replay && !olderManagedStop && live.revision !== input.expectedRevision) {
+  const semanticSend = usesClaudeSendAdmission(operation, live);
+  if (!replay && !semanticSend && !olderManagedStop && live.revision !== input.expectedRevision) {
     deps.expiredApproval?.(live, input);
     throw new Error("stale_state");
   }
@@ -377,7 +385,7 @@ async function localClaudeRequestInner(
   let validateHistory: (() => Promise<void>) | undefined;
   if (operation === "send") {
     if (input.resourceIds !== undefined) throw new Error("context_unavailable");
-    if (!replay && live.sendEnabled !== true)
+    if (!replay && !semanticSend && live.sendEnabled !== true)
       throw new Error(
         continuationPreflightReason(live.ownershipReason ?? live.reason, "control_unavailable"),
       );

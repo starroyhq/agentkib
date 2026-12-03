@@ -147,7 +147,7 @@ export function recordClaudeControlPreflightRefusal(
     sessionId: id,
     runtimeBootId,
     error:
-      runtimeBootId !== bootId
+      runtimeBootId !== bootId && reason !== "runtime-restarted"
         ? "stale-runtime-boot"
         : operation === "send"
           ? sendPreflightRefusal(reason)

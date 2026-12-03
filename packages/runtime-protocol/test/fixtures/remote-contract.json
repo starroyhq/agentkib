@@ -84,6 +84,7 @@
     "approvedWithAnswerNotes": {
       "status": "approved",
       "answerNotesVersion": 1,
+      "sendAdmissionVersion": 1,
       "protocolVersion": 2,
       "readStateVersion": 1,
       "pendingInteractions": {
@@ -5134,6 +5135,102 @@
           "data": {
             "detail": "TRANSCRIPT_CURSOR_STALE"
           }
+        }
+      }
+    },
+    "sendAdmissionUnsettled": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "send-admission-unsettled"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "send-admission-unsettled"
+        }
+      }
+    },
+    "sendAdmissionRevisionUnavailable": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "send-admission-revision-unavailable"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "send-admission-revision-unavailable"
+        }
+      }
+    },
+    "turnInterleaved": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "turn-interleaved"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "turn-interleaved"
+        }
+      }
+    },
+    "settingsChanged": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "settings-changed"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "settings-changed"
+        }
+      }
+    },
+    "bindingChanged": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "binding-changed"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "binding-changed"
+        }
+      }
+    },
+    "runtimeRestarted": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "runtime-restarted"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "runtime-restarted"
         }
       }
     },

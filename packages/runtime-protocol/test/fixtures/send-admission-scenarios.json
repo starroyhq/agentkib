@@ -1,0 +1,1886 @@
+{
+  "version": 1,
+  "scenarios": [
+    {
+      "id": "W1-transcript-before-live-v1-desktop",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10,
+        "transcriptTurn": "mine"
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-own-reply",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "status": "running",
+          "turn": "mine",
+          "turnActor": "this-device"
+        },
+        {
+          "revision": 11,
+          "atMs": 200,
+          "status": "idle"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 4000
+      }
+    },
+    {
+      "id": "W1-transcript-before-live-legacy-desktop",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": null,
+      "client": "desktop",
+      "shown": {
+        "revision": 10,
+        "transcriptTurn": "mine"
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-own-reply",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "status": "running",
+          "turn": "mine",
+          "turnActor": "this-device"
+        },
+        {
+          "revision": 11,
+          "atMs": 200,
+          "status": "idle"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "control_unavailable",
+        "keepDraft": true,
+        "canBlockBeforeHost": true,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W1-transcript-before-live-v1-mobile",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "mobile",
+      "shown": {
+        "revision": 10,
+        "transcriptTurn": "mine"
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-own-reply",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "status": "running",
+          "turn": "mine",
+          "turnActor": "this-device"
+        },
+        {
+          "revision": 11,
+          "atMs": 200,
+          "status": "idle"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 4000
+      }
+    },
+    {
+      "id": "W1-transcript-before-live-legacy-mobile",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": null,
+      "client": "mobile",
+      "shown": {
+        "revision": 10,
+        "transcriptTurn": "mine"
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-own-reply",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "status": "running",
+          "turn": "mine",
+          "turnActor": "this-device"
+        },
+        {
+          "revision": 11,
+          "atMs": 200,
+          "status": "idle"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "control_unavailable",
+        "keepDraft": true,
+        "canBlockBeforeHost": true,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W2-own-settings-v1-desktop",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-settings",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "settings": "sonnet-high",
+          "settingsActor": "this-device"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W2-own-settings-legacy-desktop",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": null,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-settings",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "settings": "sonnet-high",
+          "settingsActor": "this-device"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "stale_state",
+        "keepDraft": true,
+        "canBlockBeforeHost": true,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W2-own-settings-v1-mobile",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "mobile",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-settings",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "settings": "sonnet-high",
+          "settingsActor": "this-device"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W2-own-settings-legacy-mobile",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": null,
+      "client": "mobile",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-settings",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "settings": "sonnet-high",
+          "settingsActor": "this-device"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "stale_state",
+        "keepDraft": true,
+        "canBlockBeforeHost": true,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W3-warm-cached-view-v1-desktop",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-on-return",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 25,
+          "atMs": 0
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W3-warm-cached-view-legacy-desktop",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": null,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-on-return",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 25,
+          "atMs": 0
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "stale_state",
+        "keepDraft": true,
+        "canBlockBeforeHost": true,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W3-warm-cached-view-v1-mobile",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "mobile",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-on-return",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 25,
+          "atMs": 0
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W3-warm-cached-view-legacy-mobile",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": null,
+      "client": "mobile",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-on-return",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 25,
+          "atMs": 0
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "stale_state",
+        "keepDraft": true,
+        "canBlockBeforeHost": true,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W4-own-takeover-v1-desktop",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-takeover",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "managed": false,
+          "binding": "terminal"
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "managed": true,
+          "binding": "managed",
+          "takeoverActor": "this-device"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W4-own-takeover-legacy-desktop",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": null,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-takeover",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "managed": false,
+          "binding": "terminal"
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "managed": true,
+          "binding": "managed",
+          "takeoverActor": "this-device"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "stale_state",
+        "keepDraft": true,
+        "canBlockBeforeHost": true,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W4-own-takeover-v1-mobile",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "mobile",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-takeover",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "managed": false,
+          "binding": "terminal"
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "managed": true,
+          "binding": "managed",
+          "takeoverActor": "this-device"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W4-own-takeover-legacy-mobile",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": null,
+      "client": "mobile",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-takeover",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "managed": false,
+          "binding": "terminal"
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "managed": true,
+          "binding": "managed",
+          "takeoverActor": "this-device"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "stale_state",
+        "keepDraft": true,
+        "canBlockBeforeHost": true,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W5-transport-recovered-v1-desktop",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-reconnect",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 15,
+          "atMs": 0
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W5-transport-recovered-legacy-desktop",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": null,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-reconnect",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 15,
+          "atMs": 0
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "stale_state",
+        "keepDraft": true,
+        "canBlockBeforeHost": true,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W5-transport-recovered-v1-mobile",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "mobile",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-reconnect",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 15,
+          "atMs": 0
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W5-transport-recovered-legacy-mobile",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": null,
+      "client": "mobile",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-reconnect",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 15,
+          "atMs": 0
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "stale_state",
+        "keepDraft": true,
+        "canBlockBeforeHost": true,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W6-other-quick-turn-v1-desktop",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "turn": "other",
+          "turnActor": "other-device",
+          "status": "running"
+        },
+        {
+          "revision": 12,
+          "atMs": 0,
+          "status": "idle"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "turn-interleaved",
+        "keepDraft": true,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W6-other-quick-turn-legacy-desktop",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": null,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "turn": "other",
+          "turnActor": "other-device",
+          "status": "running"
+        },
+        {
+          "revision": 12,
+          "atMs": 0,
+          "status": "idle"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "stale_state",
+        "keepDraft": true,
+        "canBlockBeforeHost": true,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W6-other-quick-turn-v1-mobile",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "mobile",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "turn": "other",
+          "turnActor": "other-device",
+          "status": "running"
+        },
+        {
+          "revision": 12,
+          "atMs": 0,
+          "status": "idle"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "turn-interleaved",
+        "keepDraft": true,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W6-other-quick-turn-legacy-mobile",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": null,
+      "client": "mobile",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "turn": "other",
+          "turnActor": "other-device",
+          "status": "running"
+        },
+        {
+          "revision": 12,
+          "atMs": 0,
+          "status": "idle"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "stale_state",
+        "keepDraft": true,
+        "canBlockBeforeHost": true,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "another-device-setting",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "settings": "sonnet-high",
+          "settingsActor": "other-device"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "settings-changed",
+        "keepDraft": true,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "external-setting-reverted",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "settings": "default"
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "settings": "high"
+        },
+        {
+          "revision": 12,
+          "atMs": 0,
+          "settings": "default"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "settings-changed",
+        "keepDraft": true,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "other-device-takeover",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "managed": false,
+          "binding": "terminal"
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "managed": true,
+          "binding": "managed",
+          "takeoverActor": "other-device"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "binding-changed",
+        "keepDraft": true,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "runtime-restarted",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "boot": "old"
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "boot": "new"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "runtime-restarted",
+        "keepDraft": true,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "history-no-proof",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 20,
+          "atMs": 0
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "send-admission-revision-unavailable",
+        "keepDraft": true,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "history-exact-fallback",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 20
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 20,
+          "atMs": 0
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "settle-timeout",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "status": "running",
+          "turn": "mine",
+          "turnActor": "this-device"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "send-admission-unsettled",
+        "keepDraft": true,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 4000
+      }
+    },
+    {
+      "id": "settle-timeout-refresh-idle-retry-mobile",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "mobile",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "status": "running",
+          "turn": "mine",
+          "turnActor": "this-device"
+        },
+        {
+          "revision": 11,
+          "atMs": 4001,
+          "status": "idle",
+          "turn": null
+        }
+      ],
+      "refreshAtMs": 4001,
+      "expected": {
+        "firstAttempt": {
+          "nativeInputs": 0,
+          "outcome": "not-dispatched",
+          "reason": "send-admission-unsettled"
+        },
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 1,
+        "maxClientHoldMs": 4001
+      }
+    },
+    {
+      "id": "same-owner-started-another-turn",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "turn": "mine",
+          "turnActor": "this-device"
+        },
+        {
+          "revision": 12,
+          "atMs": 0,
+          "status": "idle"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "other-terminal-started-turn",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "turn": "native",
+          "status": "running"
+        },
+        {
+          "revision": 12,
+          "atMs": 0,
+          "status": "idle"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "turn-interleaved",
+        "keepDraft": true,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "reconciling-then-idle",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "status": "reconciling"
+        },
+        {
+          "revision": 11,
+          "atMs": 100,
+          "status": "idle"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 4000
+      }
+    },
+    {
+      "id": "writer-cleanup-same-device",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "writer-cleanup-same-device",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "status": "idle"
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "status": "running",
+          "turn": "unconfirmed-turn",
+          "turnActor": "this-device"
+        },
+        {
+          "revision": 12,
+          "atMs": 0,
+          "status": "outcome-unknown",
+          "reason": "control-outcome-unconfirmed"
+        },
+        {
+          "revision": 13,
+          "atMs": 0,
+          "status": "idle",
+          "turn": null
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "writer-cleanup-other-turn",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "writer-cleanup-other-turn",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "status": "idle"
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "status": "running",
+          "turn": "unconfirmed-turn"
+        },
+        {
+          "revision": 12,
+          "atMs": 0,
+          "status": "outcome-unknown",
+          "reason": "control-outcome-unconfirmed"
+        },
+        {
+          "revision": 13,
+          "atMs": 0,
+          "status": "idle",
+          "turn": null
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "turn-interleaved",
+        "keepDraft": true,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "writer-cleanup-restart",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "writer-cleanup-restart",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "status": "idle"
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "status": "running",
+          "turn": "unconfirmed-turn",
+          "turnActor": "this-device"
+        },
+        {
+          "revision": 12,
+          "atMs": 0,
+          "status": "outcome-unknown",
+          "reason": "control-outcome-unconfirmed"
+        },
+        {
+          "revision": 13,
+          "atMs": 0,
+          "status": "idle",
+          "turn": null,
+          "boot": "restarted-boot"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "runtime-restarted",
+        "keepDraft": true,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "writer-cleanup-fork",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "writer-cleanup-fork",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "status": "idle"
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "status": "running",
+          "turn": "unconfirmed-turn",
+          "turnActor": "this-device"
+        },
+        {
+          "revision": 12,
+          "atMs": 0,
+          "status": "outcome-unknown",
+          "reason": "control-outcome-unconfirmed"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "control-outcome-unconfirmed",
+        "keepDraft": true,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "blocked-approval",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "status": "waiting-approval"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "session-busy",
+        "keepDraft": true,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "display-only-while-codex",
+      "agent": "codex",
+      "executionMode": "managed-resume",
+      "hostSendAdmissionVersion": null,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 11,
+          "atMs": 0
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "stale_state",
+        "keepDraft": true,
+        "canBlockBeforeHost": true,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "W1-transcript-before-live-v1-mobile-build-11-12",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "mobile",
+      "shown": {
+        "revision": 10,
+        "transcriptTurn": "mine"
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-own-reply",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "status": "running",
+          "turn": "mine",
+          "turnActor": "this-device"
+        },
+        {
+          "revision": 11,
+          "atMs": 200,
+          "status": "idle"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": true,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 4000
+      },
+      "clientBuild": "11-12"
+    },
+    {
+      "id": "W2-own-settings-v1-mobile-build-11-12",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "mobile",
+      "shown": {
+        "revision": 10,
+        "settingsRevisionWasConfirmed": true
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-after-settings",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "settings": "sonnet-high",
+          "settingsActor": "this-device"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": true,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      },
+      "clientBuild": "11-12"
+    },
+    {
+      "id": "W3-warm-cached-view-v1-mobile-build-11-12",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "mobile",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-on-return",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 25,
+          "atMs": 0
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": true,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      },
+      "clientBuild": "11-12"
+    },
+    {
+      "id": "W6-other-quick-turn-v1-mobile-build-11-12",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "mobile",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "turn": "other",
+          "turnActor": "other-device",
+          "status": "running"
+        },
+        {
+          "revision": 12,
+          "atMs": 0,
+          "status": "idle"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "turn-interleaved",
+        "keepDraft": true,
+        "canBlockBeforeHost": true,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      },
+      "clientBuild": "11-12"
+    },
+    {
+      "id": "same-device-another-window-started-turn",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send",
+        "actor": "this-device",
+        "window": "another-window"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "turn": "mine",
+          "turnActor": "this-device"
+        },
+        {
+          "revision": 12,
+          "atMs": 0,
+          "status": "idle"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "project-agent-turn-after-display",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "project-agent-shares-device-but-not-actor",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "status": "idle"
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "status": "idle",
+          "turn": "project-agent-task"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "turn-interleaved",
+        "keepDraft": true,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "project-agent-settings-after-display",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "project-agent-shares-device-but-not-actor",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "revision": 10,
+          "atMs": 0,
+          "status": "idle"
+        },
+        {
+          "revision": 11,
+          "atMs": 0,
+          "status": "idle",
+          "settings": "changed-by-project-agent"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 0,
+        "outcome": "not-dispatched",
+        "reason": "settings-changed",
+        "keepDraft": true,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    },
+    {
+      "id": "same-device-undispatched-rollback-restores-old-turn",
+      "agent": "claude-code",
+      "executionMode": "claude-managed",
+      "hostSendAdmissionVersion": 1,
+      "client": "desktop",
+      "shown": {
+        "revision": 10
+      },
+      "action": {
+        "operation": "send",
+        "scenario": "send-on-return",
+        "actor": "this-device"
+      },
+      "timeline": [
+        {
+          "atMs": 0,
+          "revision": 9,
+          "status": "idle",
+          "turn": "previous-turn",
+          "turnActor": "other-device"
+        },
+        {
+          "atMs": 0,
+          "revision": 10,
+          "status": "running",
+          "turn": "refused-turn",
+          "turnActor": "this-device"
+        },
+        {
+          "atMs": 0,
+          "revision": 11,
+          "status": "idle",
+          "turn": "previous-turn"
+        }
+      ],
+      "expected": {
+        "nativeInputs": 1,
+        "outcome": "accepted",
+        "reason": null,
+        "keepDraft": false,
+        "canBlockBeforeHost": false,
+        "automaticRetries": 0,
+        "maxClientHoldMs": 0
+      }
+    }
+  ]
+}

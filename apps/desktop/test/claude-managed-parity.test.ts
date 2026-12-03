@@ -1430,7 +1430,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             accepted: false,
             completed: false,
             controlOutcome: "not-dispatched",
-            error: "stale-Claude-revision",
+            error: "binding-changed",
             requestId: input.requestId,
             sessionId: f.id,
             runtimeBootId: f.owner.bootId,

@@ -113,10 +113,21 @@ export function sendAdmissionRefusal(snapshot: unknown) {
   ] as const;
 }
 
-export function continuationRuntimeRefusal(result: unknown) {
+export function continuationRuntimeRefusal(
+  result: unknown,
+): readonly [RemoteErrorCode, undefined, RemoteErrorCode | undefined] {
   const reason = snapshotField(result, "reason") ?? snapshotField(result, "error");
   if (reason === "stale-runtime-boot")
     return [REMOTE_ERROR_CODES.staleBoot, undefined, undefined] as const;
+  const sendRefusal = [
+    REMOTE_ERROR_CODES.sendAdmissionUnsettled,
+    REMOTE_ERROR_CODES.sendAdmissionRevisionUnavailable,
+    REMOTE_ERROR_CODES.turnInterleaved,
+    REMOTE_ERROR_CODES.settingsChanged,
+    REMOTE_ERROR_CODES.bindingChanged,
+    REMOTE_ERROR_CODES.runtimeRestarted,
+  ].find((code) => reason === code);
+  if (sendRefusal) return [REMOTE_ERROR_CODES.staleState, undefined, sendRefusal] as const;
   if (reason === "stale-Claude-revision")
     return [REMOTE_ERROR_CODES.staleState, undefined, undefined] as const;
   return [continuationPreflightReason(reason), undefined, codexDesktopIpcRefusal(reason)] as const;

@@ -73,3 +73,43 @@ Agent 面板的会话及工作区授权同样适用。
 ## 项目 Agent 概览时间
 
 已授权的 `GET /managed/project-agent?sessionId=…` 概览可附 `hostNow`，单位为 Unix 毫秒，与 `lead.notice.expiresAt` 使用同一宿主时钟。Web 接收后使用单调时钟计算经过时间。旧宿主缺少 `hostNow` 时，Web 显示公告正文，省略倒计时。
+
+## 托管 Claude 发送准入 v1
+
+`GET /access` 对已授权设备公告可选的数字字段 `sendAdmissionVersion: 1`。客户端用
+`>= 1` 判断。它只覆盖 AgentKib 托管态的 Claude `send`，并沿用当前请求格式。发送时传
+用户所见的 `expectedRevision`，各端照常校验草稿、附件和授权。能力缺失时保留旧端的发前检查。
+新宿主同样接受旧客户端发出的请求。
+
+宿主在串行派发点按执行绑定、设置、轮次身份和发起设备判断。显示变化和本设备的已知操作可
+跨修订通过。历史窗口保留最近 64 次语义变化，同一语义下的显示更新只延长修订区间。
+窗口外要求修订号精确匹配。只有宿主见证的人工操作按认证设备记来源。项目 Agent、日程、
+宿主自动操作和终端均按其他来源处理。同设备轮次仍在运行或收尾、或当前正在核对时，宿主
+在会话控制队列外至多等四秒。进队后直接重判，写入前同步复核语义、所有权和授权。
+
+宿主也核对预检后出现的发送认领。同设备（含另一窗口）上一条已核实未派发时可以放行，
+已接受且仍在运行时按本设备的轮次等待，与其他等待共用四秒期限。上一条结果未知时，
+客户端只查原回执，独立消息按当前实时状态判定。其他设备或项目 Agent 插入操作算冲突。
+认领位置只在宿主和运行时之间传递，旧路径仍使用严格的认领证明。
+
+| 已明确未派发的语义原因                                                                                                | `retry`         |
+| --------------------------------------------------------------------------------------------------------------------- | --------------- |
+| `send-admission-unsettled`                                                                                            | `after-refresh` |
+| `turn-interleaved`、`settings-changed`、`binding-changed`、`runtime-restarted`、`send-admission-revision-unavailable` | `never`         |
+
+语义拒绝的 HTTP 主码是 `409 stale_state`，细项在 `reason`，结果为 `not-dispatched`。
+原信封启动号过期仍沿用 `stale_boot`。只有明确未派发且原因登记为 `after-refresh` 时，
+客户端才刷新。若刷新后仍在运行，走显式队列或保留原稿。其余状态中只有 idle 或正在
+自动核对时，可用新请求号自动重试一次。自动重试保留原来显示的修订号，由宿主再检查期间
+有没有别人插入操作。结果未知按原请求号只读回执，原稿保留。宿主为启动号过期而拒绝的
+发送保留原请求号及明确未派发的回执。
+
+场景源是 `packages/runtime-protocol/test/fixtures/send-admission-scenarios.json`。帧的
+`atMs` 以用户点击为零点，省略的语义事实沿用上一帧，发起设备字段只属于当前帧。
+如有 `expected.firstAttempt`，首个请求按该结果回放；`refreshAtMs` 是刷新读取的时刻。
+`expected` 的其余结果按完整操作断言，包括原生输入总数。重试使用不同的请求号和
+`shown.revision`。
+宿主跑法在 `apps/desktop/test/claude-send-admission.test.ts`。桌面与 Web 客户端使用相同
+时间线回放，Dart 镜像按现有共享夹具的 `sourceBlob` 方式同步。
+标有 `clientBuild: "11-12"` 的行保留已发布手机客户端的本地预检，宿主断言只覆盖请求
+已到宿主之后的结果，旧端的本地阻断由手机侧回放。

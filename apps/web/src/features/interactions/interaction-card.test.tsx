@@ -10,6 +10,7 @@ import {
   type AnswerContext,
   type InteractionDockItem,
   type InteractionLocale,
+  type InteractionNotice,
 } from "@agentkib/session-ui";
 
 afterEach(cleanup);
@@ -44,6 +45,8 @@ function renderQuestion(
     locale?: InteractionLocale;
     answerContext?: AnswerContext;
     answerNotes?: boolean;
+    terminalOwned?: true;
+    notice?: InteractionNotice;
   } = {},
 ) {
   const onAnswer = vi.fn((..._args: unknown[]) => true);
@@ -55,6 +58,8 @@ function renderQuestion(
       enabled: options.enabled ?? true,
       ...(options.answerNotes ? { answerNotes: true } : {}),
       answerContext: options.answerContext,
+      terminalOwned: options.terminalOwned,
+      notice: options.notice,
     },
   ];
   render(
@@ -141,6 +146,19 @@ describe("question card", () => {
     fireEvent.change(input, { target: { value: " 自己的方案 " } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     expect(answers()).toEqual({ one: ["自己的方案"] });
+  });
+
+  it("uses the free-text row's number to focus it and leaves digits typed into it alone", () => {
+    const { onAnswer, answers } = renderQuestion(single);
+    const card = screen.getByRole("region", { name: "有问题待回答" });
+    const input = within(card).getByLabelText("选择方案 · 或自行撰写回复");
+    fireEvent.keyDown(card, { key: "3" });
+    expect(input).toHaveFocus();
+    expect(fireEvent.keyDown(input, { key: "1" })).toBe(true);
+    fireEvent.change(input, { target: { value: "1 个方案" } });
+    expect(onAnswer).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(answers()).toEqual({ one: ["1 个方案"] });
   });
 
   it("cannot answer when this device may not or the request has gone", () => {
@@ -242,8 +260,27 @@ describe("question card", () => {
     // Handover button remains the active control.
     const handover = within(card).getByRole("button", { name: "结束终端并接管" });
     expect(handover).toBeEnabled();
+    expect(handover.parentElement).toHaveClass("justify-end");
     fireEvent.click(handover);
     expect(onHandover).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { tone: "pending", text: "核对中" },
+    { tone: "done", text: "已在别处回答" },
+    { tone: "danger", text: "回答失败" },
+  ] as const)("keeps the terminal question's $tone status without a handover action", (notice) => {
+    renderQuestion(single, { terminalOwned: true, enabled: false, notice });
+    expect(screen.getByRole("status")).toHaveTextContent(notice.text);
+  });
+
+  it("omits terminal question explanations", () => {
+    renderQuestion(single, {
+      terminalOwned: true,
+      enabled: false,
+      notice: { tone: "terminal", text: "请在终端处理" },
+    });
+    expect(screen.queryByText("请在终端处理")).not.toBeInTheDocument();
   });
 
   it("allows answering directly when terminalOwned and supported are both true", () => {

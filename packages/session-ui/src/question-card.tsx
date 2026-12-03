@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { Collapsible } from "@base-ui/react/collapsible";
 import type { ConversationQuestionnaire } from "@agentkib/web-client";
 import { useDelayedBusy } from "./delayed-busy";
@@ -262,6 +262,8 @@ export function HistoryQuestionCard({
   terminalAction?: ReactNode;
 } & Partial<Pick<FrameProps, "hidden" | "pager" | "onCollapse">>) {
   const t = interactionCardCopy(locale as InteractionLocale, surface);
+  const noteSeparator =
+    locale === "zh-CN" || locale === "zh-Hant" || locale === "ja-JP" ? "：" : ": ";
   const id = useId();
   const { status, questions, imageQuestionId } = questionnaire;
   const [expanded, setExpanded] = useState(false);
@@ -396,7 +398,9 @@ export function HistoryQuestionCard({
                         {answer?.notes && (
                           <span className="font-normal text-muted-foreground">
                             {selections.length ? " · " : ""}
-                            {t.note}: {answer.notes}
+                            {t.note}
+                            {noteSeparator}
+                            {answer.notes}
                           </span>
                         )}
                       </span>
@@ -481,6 +485,7 @@ export function QuestionCard({
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [revealedQuestion, setRevealedQuestion] = useState<string>();
   const inputId = useId();
+  const customInput = useRef<HTMLInputElement>(null);
   const locked = !answerable || !item.enabled || busy || sending;
   const notesSupported = item.answerNotes === true;
   const showSending = useDelayedBusy(sending);
@@ -628,9 +633,12 @@ export function QuestionCard({
     !item.outcome &&
     !!q &&
     (q.allowCustom || !q.options.length || (!!item.terminalOwned && !answerable));
+  const customInputNumber =
+    showCustomInput && !q.multiSelect && q.options.length ? q.options.length + 1 : undefined;
   const textInput = showCustomInput && q && (
     <input
       id={inputId}
+      ref={customInput}
       type={secret && !reveal ? "password" : "text"}
       autoComplete={secret ? "new-password" : "off"}
       spellCheck={secret ? false : undefined}
@@ -684,8 +692,8 @@ export function QuestionCard({
               }`}
               aria-hidden="true"
             >
-              {!q.multiSelect && (
-                <span className="group-focus-within:invisible">{q.options.length + 1}</span>
+              {customInputNumber && (
+                <span className="group-focus-within:invisible">{customInputNumber}</span>
               )}
               <Icon
                 name="pencil"
@@ -714,6 +722,11 @@ export function QuestionCard({
       )}
     </QuestionOptions>
   );
+  const noticeTone = item.notice?.tone;
+  const terminalNotice =
+    noticeTone === "pending" || noticeTone === "done" || noticeTone === "danger"
+      ? item.notice
+      : undefined;
   return (
     <Frame
       t={t}
@@ -732,13 +745,21 @@ export function QuestionCard({
       onCollapse={onCollapse}
       hidden={hidden}
       onKeyDown={(event) => {
-        if (locked) return;
+        if (locked || event.nativeEvent.isComposing) return;
         const target = event.target as HTMLElement;
         if (!q || target.closest("input, textarea")) return;
-        if (/^[1-9]$/.test(event.key) && q.options[Number(event.key) - 1]) {
-          event.preventDefault();
-          event.currentTarget.focus();
-          pick(q.options[Number(event.key) - 1].label);
+        if (/^[1-9]$/.test(event.key)) {
+          if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+          const number = Number(event.key);
+          const option = q.options[number - 1];
+          if (option) {
+            event.preventDefault();
+            event.currentTarget.focus();
+            pick(option.label);
+          } else if (number === customInputNumber) {
+            event.preventDefault();
+            customInput.current?.focus();
+          }
         } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && !item.outcome) {
           const options = Array.from(
             event.currentTarget.querySelectorAll<HTMLButtonElement>(
@@ -761,8 +782,19 @@ export function QuestionCard({
     >
       {!viewable || !q ? (
         <>
-          <NoticeLine notice={item.notice ?? { tone: "neutral", text: t.unavailableQuestion }} />
-          {item.terminalOwned && terminalAction && <TerminalHandoverBar action={terminalAction} />}
+          {(!item.terminalOwned || !terminalNotice) && (
+            <NoticeLine
+              notice={
+                (!item.terminalOwned && item.notice) || {
+                  tone: "neutral",
+                  text: t.unavailableQuestion,
+                }
+              }
+            />
+          )}
+          {item.terminalOwned && (
+            <TerminalHandoverBar notice={terminalNotice} action={terminalAction} />
+          )}
         </>
       ) : (
         <>
@@ -881,7 +913,9 @@ export function QuestionCard({
             </p>
           )}
           {failure && <NoticeLine notice={{ tone: "danger", text: failure }} />}
-          {item.terminalOwned && (!answerable || !item.enabled || !!item.notice) && terminalAction}
+          {item.terminalOwned && (!answerable || !item.enabled || !!item.notice) && (
+            <TerminalHandoverBar notice={terminalNotice} action={terminalAction} />
+          )}
         </>
       )}
     </Frame>

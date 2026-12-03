@@ -157,7 +157,12 @@ it("keeps the assistant paragraphs in order around a standalone question and too
   expect(within(history).queryByText("Note")).not.toBeInTheDocument();
 });
 
-it("renders history answer notes alongside preview when present and leaves older records unchanged", () => {
+it.each([
+  ["en-US", "Question answered", "Note", ": "],
+  ["zh-CN", "问题已回答", "备注", "："],
+  ["zh-Hant", "問題已回答", "備註", "："],
+  ["ja-JP", "回答済みの質問", "メモ", "："],
+])("renders history answer notes in %s", (locale, label, note, separator) => {
   const [layout] = questionEvent.questionnaire!.questions;
   const withNotes: ConversationEvent = {
     ...questionEvent,
@@ -176,14 +181,15 @@ it("renders history answer notes alongside preview when present and leaves older
       ],
     },
   };
-  render(<SessionTranscript {...props} events={[withNotes]} />);
-  const card = screen.getByRole("region", { name: "Question answered" });
-  const disclosure = within(card).getByRole("button", {
-    name: /Question answered.*Put open entries first/,
-  });
+  render(<SessionTranscript {...props} locale={locale} events={[withNotes]} />);
+  const card = screen.getByRole("region", { name: label });
+  const disclosure = within(card).getByRole("button", { name: /Put open entries first/ });
+  expect(
+    within(disclosure).getByText(`· ${note}${separator}Put open entries first.`),
+  ).toBeVisible();
   expect(card.querySelector("pre")).toBeNull();
   fireEvent.click(disclosure);
-  expect(within(card).getByText("Note")).toBeVisible();
+  expect(within(card).getByText(note)).toBeVisible();
   expect(within(card).getByText("Put open entries first.")).toBeVisible();
   expect(card.querySelector("pre")?.textContent).toBe("Open\n  Review draft");
 });

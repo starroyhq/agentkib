@@ -15,6 +15,26 @@ export function antigravityConfigOptionsOf(value: unknown): Record<string, unkno
   );
 }
 
+export function antigravityModeUpdate(
+  options: readonly Record<string, unknown>[],
+  mode: unknown,
+): Record<string, unknown>[] {
+  const updated = options.filter(({ id }) => id !== "mode");
+  if (isAntigravityPermissionMode(mode)) updated.push({ id: "mode", currentValue: mode });
+  return updated;
+}
+
+export function antigravityAdoptNativeMode(
+  expected: Record<string, string> | undefined,
+  mode: unknown,
+  changed?: (mode: string) => void,
+): void {
+  if (expected && isAntigravityPermissionMode(mode) && mode !== expected.mode) {
+    expected.mode = mode;
+    changed?.(mode);
+  }
+}
+
 export function antigravitySettingsInOrder(values: Record<string, string>): [string, string][] {
   // Model selection can reset options that belong to the model.
   return ["model", "thought_level", "mode"].flatMap((id): [string, string][] =>

@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -408,6 +408,81 @@ it("restores the model, thought level and mode after a cold attachment", async (
   expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
 });
 
+it.each(["current_mode_update", "config_option_update"])(
+  "follows a native permission change through %s, then restores it after restart",
+  async (sessionUpdate) => {
+    const f = await fixture();
+    f.setNativeConfig({ model: "original", mode: "plan" });
+    const run = f.makeRuntime("native-mode");
+    expect(await run.direct(f.workerId, "send", { text: "Plan" })).toMatchObject({
+      accepted: true,
+    });
+    const lane = f.peer("test-worker");
+    const first = await lane.prompt();
+    const active = await run.live(f.workerId);
+    const applied = run.waitLive(
+      f.workerId,
+      (live) => Number(live.revision) > Number(active.revision),
+    );
+    lane.update(
+      sessionUpdate === "current_mode_update"
+        ? { sessionUpdate, currentModeId: "request-review" }
+        : {
+            sessionUpdate,
+            configOptions: [{ id: "mode", type: "select", currentValue: "request-review" }],
+          },
+    );
+    await applied;
+    expect(
+      JSON.parse(await readFile(join(f.root, "antigravity-session-settings.json"), "utf8")),
+    ).toMatchObject({ "test-worker": { model: "original", mode: "request-review" } });
+    lane.finish(first.id);
+    await run.waitLive(f.workerId, (live) => live.completedTurnId === String(first.id));
+
+    expect(await run.direct(f.workerId, "send", { text: "After plan" }, true)).toMatchObject({
+      accepted: true,
+    });
+    expect(lane.prompts().map(promptText)).toEqual(["Plan", "After plan"]);
+    lane.finish(lane.prompts()[1]!.id);
+    await run.close();
+
+    f.setNativeConfig({ model: "native-default", mode: "plan" });
+    const after = f.makeRuntime("after-native-mode");
+    expect(await after.direct(f.workerId, "send", { text: "After restart" }, true)).toMatchObject({
+      accepted: true,
+    });
+    const reloaded = f.peer("test-worker");
+    expect(reloaded.prompts().map(promptText)).toEqual(["After restart"]);
+    expect(
+      reloaded.frames
+        .filter(({ method }) => method === "session/set_config_option")
+        .map(({ params }) => [params?.configId, params?.value]),
+    ).toEqual([
+      ["model", "original"],
+      ["mode", "request-review"],
+    ]);
+    reloaded.finish(reloaded.prompts()[0]!.id);
+  },
+);
+
+it("does not save a mode reported during an explicit change with a mismatched reply", async () => {
+  const f = await fixture();
+  f.setNativeConfig({ mode: "plan" });
+  f.setConfigureBehavior((id, config) => {
+    if (id !== "mode") return;
+    config.mode = "turbo";
+    f.peer("test-worker").update({ sessionUpdate: "current_mode_update", currentModeId: "turbo" });
+  });
+  const run = f.makeRuntime("mismatched-explicit-mode");
+  expect(
+    await run.direct(f.workerId, "settings", { permissionMode: "request-review" }),
+  ).toMatchObject({ accepted: false, reason: "session-unavailable" });
+  expect(
+    JSON.parse(await readFile(join(f.root, "antigravity-session-settings.json"), "utf8")),
+  ).toMatchObject({ "test-worker": { mode: "plan" } });
+  expect(f.peer("test-worker").prompts()).toEqual([]);
+});
+
 it.each(["turbo", "auto", "default"])(
   "rejects a restricted cold send in native mode %s until switched to Request Review",
   async (mode) => {
@@ -445,17 +520,17 @@ it("rechecks a native mode update at the actual prompt write", async () => {
   const lane = f.peer("test-worker");
   const prompt = lane.client.prompt.bind(lane.client);
   vi.spyOn(lane.client, "prompt").mockImplementationOnce(async (...args) => {
-    const enteredNextRead = Promise.withResolvers<void>();
-    const nextEvent = lane.client.nextEvent.bind(lane.client);
-    vi.spyOn(lane.client, "nextEvent").mockImplementationOnce((...readArgs) => {
-      enteredNextRead.resolve();
-      return nextEvent(...readArgs);
-    });
+    // An empty ACP poll can elapse before the runner applies the mode notification.
+    const dispatching = await run.live(f.workerId);
+    const applied = run.waitLive(
+      f.workerId,
+      (live) => Number(live.revision) > Number(dispatching.revision),
+    );
     lane.update({
       sessionUpdate: "config_option_update",
       configOptions: [{ id: "mode", type: "select", currentValue: "turbo" }],
     });
-    await enteredNextRead.promise;
+    await applied;
     return prompt(...args);
   });
   expect(await run.direct(f.workerId, "send", { text: "Restricted input" }, true)).toMatchObject({

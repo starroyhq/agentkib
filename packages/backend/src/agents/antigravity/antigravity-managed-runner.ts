@@ -1,5 +1,7 @@
 import {
+  antigravityAdoptNativeMode,
   antigravityConfigOptionsOf,
+  antigravityModeUpdate,
   antigravityOptionChoices,
   antigravitySettingsInOrder,
 } from "./antigravity-config-options";
@@ -106,6 +108,7 @@ export type AntigravityAttachOptions = {
   config?: Record<string, string>;
   confirmSettings?: boolean;
   onIdle?(): void;
+  onNativeMode?(mode: string): void;
 };
 
 /** Why Antigravity could not run a turn, in the reason codes clients explain. */
@@ -125,6 +128,8 @@ export class AntigravityManagedRunner {
   #confirmedConfig: readonly JsonRecord[] = [];
   #expectedSettings?: Record<string, string>;
   #onIdle?: () => void;
+  #onNativeMode?: (mode: string) => void;
+  #settingOptions = false;
   /** Requests whose answers a caller awaits while the event pump reads them. */
   #pendingResponses = new Map<
     string,
@@ -288,6 +293,7 @@ export class AntigravityManagedRunner {
         runner.#expectedSettings = settings;
       }
       runner.#onIdle = options.onIdle;
+      runner.#onNativeMode = options.onNativeMode;
       // Attachment replays native history. It establishes the baseline, not a live turn.
       runner.#items.clear();
       runner.#messageText.clear();
@@ -367,10 +373,6 @@ export class AntigravityManagedRunner {
     return this.#expectedSettings ?? {};
   }
 
-  confirmPromptSettings(): void {
-    if (this.#expectedSettings) this.#verifySettings(this.#expectedSettings);
-  }
-
   /** Sets the session's own ACP options while no turn runs; the next turn uses them. */
   async setOptions(
     changes: Record<string, string>,
@@ -386,6 +388,7 @@ export class AntigravityManagedRunner {
       return;
     }
     beforeDispatch?.();
+    this.#settingOptions = true;
     try {
       for (const [id, value] of antigravitySettingsInOrder(expected)) {
         if (this.option(id) === value) continue;
@@ -399,6 +402,7 @@ export class AntigravityManagedRunner {
       this.#verifySettings(expected);
       if (this.#expectedSettings) this.#expectedSettings = expected;
     } finally {
+      this.#settingOptions = false;
       this.#revision += 1;
       this.#publishSnapshot();
     }
@@ -788,13 +792,13 @@ export class AntigravityManagedRunner {
       turn.prompt.observe(update);
       turn.nativeStart(turn.prompt.match());
     }
-    if (update.sessionUpdate === "config_option_update") {
-      this.#readConfig(update);
-      return;
-    }
-    if (update.sessionUpdate === "current_mode_update") {
-      if (update.currentModeId !== this.option("mode"))
-        this.#confirmedConfig = this.#confirmedConfig.filter(({ id }) => id !== "mode");
+    if (["config_option_update", "current_mode_update"].includes(String(update.sessionUpdate))) {
+      if (update.sessionUpdate === "config_option_update") this.#readConfig(update);
+      else
+        this.#confirmedConfig = antigravityModeUpdate(this.#confirmedConfig, update.currentModeId);
+      // Explicit writes must be confirmed by their own response, not a notification.
+      if (!replay && !this.#settingOptions)
+        antigravityAdoptNativeMode(this.#expectedSettings, this.option("mode"), this.#onNativeMode);
       return;
     }
     const wasCompacting = this.#liveCompactionIds.size > 0;
@@ -816,7 +820,7 @@ export class AntigravityManagedRunner {
       }
       return;
     }
-    if (["current_model_update", "config_option_update"].includes(String(update.sessionUpdate))) {
+    if (update.sessionUpdate === "current_model_update") {
       this.#awaitingOrdinaryContext = true;
       this.#usage = {
         ...this.#usage,

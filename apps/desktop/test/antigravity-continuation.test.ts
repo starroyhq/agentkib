@@ -98,7 +98,6 @@ function fixture() {
       reason: state.reason,
     }),
     confirmedSettings: {},
-    confirmPromptSettings: vi.fn(),
     send: vi.fn(async (_text: string, revision: number, beforeDispatch?: () => void) => {
       if (revision !== state.revision) throw new Error("stale Antigravity revision");
       beforeDispatch?.();

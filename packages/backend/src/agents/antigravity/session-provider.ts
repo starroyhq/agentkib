@@ -219,6 +219,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     renameSync(temp, file);
   }
 
+  #saveNativeMode(record: AntigravityRunnerRecord | undefined, mode: string) {
+    if (!record) return;
+    try {
+      this.#saveSettings(record.nativeId, { mode });
+    } catch {
+      console.warn("Could not save the Antigravity native permission mode");
+    }
+  }
+
   #settingsFile() {
     return path.join(this.host.dataDir, "antigravity-session-settings.json");
   }
@@ -484,6 +493,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           create: true,
           config,
           confirmSettings: true,
+          onNativeMode: (mode) => this.#saveNativeMode(record, mode),
           onIdle: () => {
             if (record) this.#rememberIdleVersion(record);
           },
@@ -510,7 +520,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       await runner.send(request.prompt, Number(runner.snapshot().revision), () => {
         verify();
         if (request.requireInteractivePermission) requireInteractiveMode(runner!);
-        runner!.confirmPromptSettings();
         if (!this.acpEnabled) throw new AcpUndispatchedError("session-unavailable");
         dispatchManagedCommand(this.host.dataDir, request.requestId);
         dispatched = true;
@@ -1020,6 +1029,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         leadTools: leadTools ?? undefined,
         config: this.#savedSettings(nativeId),
         confirmSettings: true,
+        onNativeMode: (mode) => this.#saveNativeMode(record, mode),
         onIdle: () => {
           if (record) this.#rememberIdleVersion(record);
         },
@@ -1174,7 +1184,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           () => {
             verify();
             if (restrictNativePolicy) requireInteractiveMode(record.runner);
-            record.runner.confirmPromptSettings();
             beforeDispatch();
           },
           {

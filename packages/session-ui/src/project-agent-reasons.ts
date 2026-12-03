@@ -440,6 +440,11 @@ const knownReasonTokens = [...new Set([...contractRetry.keys(), ...Object.keys(p
 function normalizeReasonKey(code: string | undefined): string | undefined {
   if (!code) return undefined;
   if (code.startsWith("native-policy-")) return "native-policy-mismatch";
+  if (
+    code === "claude-handover-initialize-unconfirmed" ||
+    code === "claude-handover-settings-unconfirmed"
+  )
+    return "claude-terminal-handover-permission-unconfirmed";
   return code;
 }
 

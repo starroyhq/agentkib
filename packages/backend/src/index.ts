@@ -1147,7 +1147,8 @@ export class TypeScriptBackend {
           }),
           // A connected terminal session may be a Project Agent (docs/agents/project-agent.md).
           lead: {
-            tools: (sessionId) => this.#orchestration?.leadToolSpecs(sessionId) ?? null,
+            tools: (sessionId) =>
+              this.#orchestration?.leadToolSpecs(sessionId, { workerNotice: true }) ?? null,
             call: async (sessionId, name, input, hostResources = false) => {
               if (!this.#orchestration)
                 return workerToolTransportFailure(

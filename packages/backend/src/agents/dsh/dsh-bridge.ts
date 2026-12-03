@@ -78,6 +78,7 @@ import type { DshLocalTurnCheckpoint } from "./dsh-local-history";
 import type { DshWriterStatus } from "./dsh-writer";
 import type { DshHistoryImportBridge, DshHistoryImportContext } from "./history-import";
 import { pathIdentity } from "../../paths";
+import { workerRefusal } from "../../orchestration-tool-results";
 import type { UsageLimitView } from "../../usage-limit";
 import { sanitizeSessionText } from "../../session-handoff";
 import type { DocumentSource } from "../../session-document-providers";
@@ -4937,7 +4938,10 @@ export class DshBridge {
           )
             throw new BridgeHttpError(403, "not-a-project-agent");
           runtime.lastSeen = Date.now();
-          const answer = await lead.call(id, call.name, call.input);
+          const answer =
+            call.name === "worker_notice" && !lead.tools(id)?.some(({ name }) => name === call.name)
+              ? workerRefusal(REMOTE_ERROR_CODES.toolNotOffered)
+              : await lead.call(id, call.name, call.input);
           reply(200, { text: answer.text, isError: answer.isError === true });
           return;
         }

@@ -2072,14 +2072,14 @@ export class OrchestrationService {
    */
   leadToolSpecs(
     sessionId: string,
+    { workerNotice = false }: { workerNotice?: boolean } = {},
   ): Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> | null {
     if (!this.#enabledLead(sessionId)) return null;
     const lead = this.registry.get(sessionId);
     if (!lead) return null;
-    return terminalWorkerToolSpecs(
-      [...this.tools(lead.scope), workerNotices.workerNoticeTool],
-      lead.scope,
-    );
+    const tools = this.tools(lead.scope);
+    if (workerNotice) tools.push(workerNotices.workerNoticeTool);
+    return terminalWorkerToolSpecs(tools, lead.scope);
   }
 
   /**

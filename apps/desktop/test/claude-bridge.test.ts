@@ -3899,7 +3899,7 @@ describe.skipIf(process.platform === "win32")(
       const f = await fixture(
         1000,
         {
-          tools: (id) => lead.service.leadToolSpecs(id),
+          tools: (id) => lead.service.leadToolSpecs(id, { workerNotice: true }),
           call: (id, name, input) => lead.service.call(id, name, input),
         },
         undefined,

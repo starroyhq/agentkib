@@ -11,6 +11,7 @@ import { webLayoutCopy } from "@agentkib/session-ui";
 import { contextUsageCopyForSurface } from "@agentkib/session-ui";
 
 vi.mock("../../web-session-context", () => ({ useSession: vi.fn() }));
+vi.mock("../../web-session-navigation", () => ({ useSessionNavigate: () => vi.fn() }));
 vi.mock("./web-session-operations", () => ({ WebSessionOperations: () => null }));
 
 type Session = ReturnType<typeof useSession>;

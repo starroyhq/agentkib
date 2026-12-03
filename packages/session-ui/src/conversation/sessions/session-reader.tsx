@@ -126,6 +126,7 @@ type SessionReaderProps = {
   imageLoader?: History["imageLoader"];
   queue: { list?: ReactNode; action?: ReactNode };
   agentMark?: SessionTranscriptProps["agentMark"];
+  onOpenSession?: SessionTranscriptProps["onOpenSession"];
   Transcript?: ComponentType<SessionTranscriptProps>;
   Operations: ComponentType<{ open: boolean; onOpenChange: (open: boolean) => void }>;
   Composer: ComponentType<{
@@ -151,6 +152,7 @@ export function SessionReader({
   imageLoader,
   queue,
   agentMark,
+  onOpenSession,
   Transcript,
   Operations,
   Composer,
@@ -374,7 +376,7 @@ export function SessionReader({
         jumpLabel={webLayoutCopy[locale].jumpToLatest}
         viewportRef={scroll}
         agentMark={agentMark}
-        onOpenSession={session.choose}
+        onOpenSession={onOpenSession ?? session.choose}
         Transcript={Transcript}
         history={{
           page,

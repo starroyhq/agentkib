@@ -6,10 +6,10 @@ import {
   type LaneReport,
 } from "../orchestration-report-content";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
-import type { LaneEndedTurn, LaneHost, WorkerWatch } from "../orchestration-service";
+import type { LaneEndedTurn, LaneHost } from "../orchestration-service";
 import { traceWorkerFailure, workerToolReason } from "../orchestration-tool-results";
 import { recoverWorkerRestartLeases } from "../orchestration-worker-restart-recovery";
-import { observedTurn, workerStatus } from "../orchestration-worker-state";
+import { observedTurn, workerStatus, type WorkerWatch } from "../orchestration-worker-state";
 import {
   canRecoverWorkerTaskTerminal,
   interruptedTaskReports,

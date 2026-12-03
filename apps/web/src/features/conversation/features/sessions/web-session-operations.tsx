@@ -12,12 +12,16 @@ export function WebSessionOperations({
   onOpenChange: (value: boolean) => void;
 }) {
   const session = useSession();
+  const navigate = useSessionNavigate();
   return (
     <SessionOperations
       open={open}
       onOpenChange={onOpenChange}
       session={session}
       projectAgentClient={session.client}
+      onOpenProjectAgentSession={(sessionId) =>
+        navigate({ to: "/sessions/$sessionId", params: { sessionId } })
+      }
       ExecutionControls={SessionTools}
     />
   );

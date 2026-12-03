@@ -174,7 +174,9 @@ import {
   workerMessageOperation,
   workerReason,
   workerStatus,
-  type WorkerLimit,
+  type WorkerOutage,
+  type WorkerProgress,
+  type WorkerWatch,
 } from "./orchestration-worker-state";
 
 export type LaneTurnEnd = {
@@ -347,15 +349,6 @@ const text = (value: unknown) => ({ text: JSON.stringify(value) });
 const toolSetOf = (scope: Pick<LeadScope, "approvals" | "answers">) =>
   JSON.stringify([[...(scope.approvals ?? [])].sort(), scope.answers === true]);
 
-type Progress = { turnId: string; signal: string; since: number; notice?: LaneReport };
-export type WorkerWatch = {
-  terminal: boolean;
-  offline?: Offline;
-  limit?: { value: WorkerLimit; key: string };
-  progress?: Progress;
-  commands?: { turnId: string; started: Map<string, number> };
-  longCommands?: Array<LaneReport & { key: string }>;
-};
 export class OrchestrationService {
   readonly registry: LeadRegistry;
   #reviews: WorkerReviewRuntime;
@@ -1390,7 +1383,7 @@ export class OrchestrationService {
       previousProgress?.turnId === turnId && previousProgress.signal === signal
         ? previousProgress.since
         : now;
-    const progress: Progress = { turnId, signal, since };
+    const progress: WorkerProgress = { turnId, signal, since };
     watch.progress = progress;
     // Time the computer slept is not time without progress.
     const duration = now - since - localRuntimeSuspendedMs(since);
@@ -1411,7 +1404,7 @@ export class OrchestrationService {
     return { watch, reports };
   }
 
-  #recordedOutage(lane: Lane): Offline | undefined {
+  #recordedOutage(lane: Lane): WorkerOutage | undefined {
     const key = [...lane.reportedTurns].reverse().find((item) => /^offline:\d+$/.test(item));
     if (!key) return undefined;
     const since = Number(key.slice("offline:".length));
@@ -2183,8 +2176,6 @@ export class OrchestrationService {
       if (mutating && lead.paused && !cancelReview)
         return refuse("delegation-paused", { why: lead.reason });
       switch (name) {
-        case "worker_notice":
-          return workerNotices.applyWorkerNotice(this, lead, input);
         case "worker_review": {
           const call = async () =>
             this.#reviews.tool(lead, input, (worker) => this.#lane(lead, { worker }));
@@ -2193,6 +2184,8 @@ export class OrchestrationService {
           if (!result.isError) this.#kickReviews();
           return result;
         }
+        case "worker_notice":
+          return workerNotices.applyWorkerNotice(this, lead, input);
         case "worker_list":
           return await this.#authorizedWorkerRead(lead, name, () =>
             withClaudeReadSources(() => this.#list(lead, options.hostResources !== false)),
@@ -2383,8 +2376,8 @@ export class OrchestrationService {
     const reviews = this.#reviews.list(lead.sessionId);
     return text({
       paused: current.paused,
-      ...workerNotices.workerNoticeView(current.notice),
       ...(reviews.length && { reviews }),
+      ...workerNotices.workerNoticeView(current.notice),
       ...(current.reason ? { reason: current.reason } : {}),
       workers: lanes.flatMap(({ id, view }) => {
         const lane = assigned.get(id);

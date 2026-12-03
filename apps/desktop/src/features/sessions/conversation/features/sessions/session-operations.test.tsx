@@ -17,6 +17,8 @@ vi.mock("@agentkib/session-ui", async (importOriginal) => ({
   SessionTools: ({ open, shortcuts }: { open: boolean; shortcuts: ReactNode }) =>
     open ? <section>{shortcuts}</section> : null,
 }));
+const navigate = vi.hoisted(() => vi.fn());
+vi.mock("../../desktop-session-navigation", () => ({ useSessionNavigate: () => navigate }));
 const requestBridge = vi.fn();
 const backgroundLabel = "Let Claude Code run tasks in the background";
 const dshTitle = "DeepSeek Harness connection";
@@ -57,6 +59,7 @@ beforeEach(() => {
   document.documentElement.dataset.platform = "macos";
   vi.stubGlobal("agentkibDesktop", { claude: { request: requestBridge } });
   requestBridge.mockReset();
+  navigate.mockReset();
   requestBridge.mockImplementation(async ({ operation }: { operation: string }) => {
     if (operation === "background-tasks")
       return { backgroundTasks: { available: true, enabled: true, minimumVersion: "2.1.299" } };
@@ -81,6 +84,41 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
+it("closes session actions and navigates the desktop route to a review participant", async () => {
+  requestBridge.mockResolvedValue({
+    lead: {
+      paused: false,
+      scope: { approvals: [], answers: false },
+      workers: [],
+      pendingReports: 0,
+      reviews: [
+        {
+          exchange: "review",
+          subject: "Check export",
+          author: "Alex",
+          authorSessionId: "worker-1",
+          reviewer: "Sam",
+          reviewerSessionId: "worker-2",
+          waitingFor: "Sam",
+          round: 1,
+          maxRounds: 3,
+          status: "reviewing",
+          createdAt: "2026-12-02T08:00:00Z",
+        },
+      ],
+    },
+  });
+  render(<View />);
+  fireEvent.click(await screen.findByRole("button", { name: "Alex" }));
+
+  expect(navigate).toHaveBeenCalledWith({
+    to: "/sessions/$sessionId",
+    params: { sessionId: "worker-1" },
+  });
+  expect(session.choose).not.toHaveBeenCalled();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
 describe("Claude terminal setup entry", () => {
   it.each(["zh-CN", "zh-Hant", "ja-JP", "en-US"] as const)(
     "keeps the terminal dialog independent of session actions in %s",

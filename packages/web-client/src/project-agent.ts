@@ -102,6 +102,8 @@ export interface WorkerModelSettings {
 }
 
 export interface ProjectAgentStatus {
+  /** Host Unix time in milliseconds at the end of an overview read. */
+  hostNow?: number;
   lead: ProjectAgentState | null;
   capable?: boolean;
   eligibility?: ProjectAgentLeadEligibility;

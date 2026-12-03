@@ -69,3 +69,7 @@ Agent 面板的会话及工作区授权同样适用。
 3. 桌面与 Web 从共享 `session-ui` 迁移 `session-display-state.ts`、`use-session-controller.ts`、`session-composer.tsx`。优先收拢 Claude 的模型与权限选择、审批和交接面板、目录行和托盘的归属判断。模型入口遵循 `modelEntry`。独立的 `SessionWorkerAssignmentDialog.tsx` 使用宿主返回的候选结论。
 4. 手机把协商字段接入 `packages/agentkib_client/lib/src/models.dart` 的 `Access`，用生成的 `negotiateSessionState` 读取快照和增量。迁移 `LiveState.isTerminalClaude`、`ConversationController.canSend/canStop`、`conversation_controls.dart` 和 `conversation_status.dart`，同步核对设置、提问卡和接管入口。远端只展示授权投影给出的实际操作。
 5. 用同一个案例核对宿主准入、目录、详情、发消息及指派，包含设置孤儿回执、重启和旧插件结束事件迟到。协商夹具覆盖同一主机的已覆盖和未覆盖 Provider，以及覆盖内状态丢失或无效。界面接收自动核对的结论和失效通知。
+
+## 项目 Agent 概览时间
+
+已授权的 `GET /managed/project-agent?sessionId=…` 概览可附 `hostNow`，单位为 Unix 毫秒，与 `lead.notice.expiresAt` 使用同一宿主时钟。Web 接收后使用单调时钟计算经过时间。旧宿主缺少 `hostNow` 时，Web 显示公告正文，省略倒计时。

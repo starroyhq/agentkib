@@ -34,6 +34,7 @@ import {
   CLAUDE_BRIDGE_PATHS,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
+  CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
 } from "@agentkib/runtime-protocol";
 import { createConversationState, reduceSessionStreamEvent } from "@agentkib/conversation-state";
 import { register as registerPlugin } from "../../../packages/claude-bridge-plugin/hooks/register.js";
@@ -3939,6 +3940,7 @@ describe.skipIf(process.platform === "win32")(
         CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
         "lead-rate-limit-pause",
         CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
+        CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
         CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
       ]);
       expect(f.bridge.leadCapable(f.target.sessionId)).toBe(false);
@@ -4069,6 +4071,39 @@ describe.skipIf(process.platform === "win32")(
       expect(names((await leadPoll(current)).body)).toEqual(["worker_list"]);
       expect((await current.post("/v1/lead-call", settings)).status).toBe(409);
       expect(lead.calls.map(({ name }) => name)).toEqual(["worker_list", "worker_settings"]);
+    });
+
+    it("offers review and notice independently and drops the new approvals on reconnect", async () => {
+      const lead = terminalLead();
+      lead.setLeading(true);
+      const f = await fixture(1000, {
+        ...lead.lead,
+        tools: () =>
+          ["worker_list", "worker_review", "worker_notice"].map((name) => ({
+            name,
+            description: name,
+            inputSchema: {},
+          })),
+      });
+      const names = async (flags = {}) =>
+        (await leadPoll(f, flags)).body.lead.tools.map(({ name }: { name: string }) => name);
+      const call = (name: string) => f.post("/v1/lead-call", { name, input: {} });
+      expect(await names()).toEqual(["worker_list"]);
+      expect((await call("worker_review")).status).toBe(409);
+      expect((await call("worker_notice")).status).toBe(409);
+      expect(await names({ leadWorkerReview: true })).toEqual(["worker_list", "worker_review"]);
+      expect((await call("worker_review")).status).toBe(200);
+      expect((await call("worker_notice")).status).toBe(409);
+      expect(await names({ leadWorkerReview: true, leadWorkerNotice: true })).toEqual([
+        "worker_list",
+        "worker_review",
+        "worker_notice",
+      ]);
+      expect((await call("worker_notice")).status).toBe(200);
+      await f.reconnect();
+      expect(await names()).toEqual(["worker_list"]);
+      expect((await call("worker_review")).status).toBe(409);
+      expect(lead.calls.map(({ name }) => name)).toEqual(["worker_review", "worker_notice"]);
     });
 
     it("confirms tools only for the current lease, role and complete offer", async () => {

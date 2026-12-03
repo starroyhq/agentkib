@@ -35,7 +35,7 @@ import {
   LEAD_TOOLS,
   refusedLeadTool,
   validLeadTool,
-  workerSettingsOffered,
+  optionalLeadToolClaims,
 } from "./lead-tools.js";
 import {
   clearManagedConnection,
@@ -2257,7 +2257,7 @@ async function pump($, state, nativeEvent = false) {
       ...(leadToolsRegistrationOffered(connection)
         ? { leadToolsRegistration: connection.leadToolsRegistration ?? null }
         : {}),
-      ...(lead && workerSettingsOffered(connection.features) ? { leadWorkerSettings: true } : {}),
+      ...optionalLeadToolClaims(lead ? connection.features : undefined),
       ...(rateLimitOffered ? { leadReportsPaused: reportsPaused } : {}),
       ...(durableReports ? { reportAckIds } : {}),
       ...(reportAckMessages.length ? { reportAckMessages } : {}),
@@ -3149,36 +3149,10 @@ export function register(on) {
   // A Project Agent's worker tools: AgentKib runs each call for this session and answers it. They
   // run without asking while the session leads, unless the person's rules say otherwise
   // (leadToolAllowed).
-  on("tool.call", { tool: "mcp__agentkib-bridge__worker_list" }, ($, e) =>
-    leadCall($, state, "worker_list", e),
-  );
-  on("tool.call", { tool: "mcp__agentkib-bridge__worker_open" }, ($, e) =>
-    leadCall($, state, "worker_open", e),
-  );
-  on("tool.call", { tool: "mcp__agentkib-bridge__worker_send" }, ($, e) =>
-    leadCall($, state, "worker_send", e),
-  );
-  on("tool.call", { tool: "mcp__agentkib-bridge__worker_read" }, ($, e) =>
-    leadCall($, state, "worker_read", e),
-  );
-  on("tool.call", { tool: "mcp__agentkib-bridge__worker_stop" }, ($, e) =>
-    leadCall($, state, "worker_stop", e),
-  );
-  on("tool.call", { tool: "mcp__agentkib-bridge__worker_approve" }, ($, e) =>
-    leadCall($, state, "worker_approve", e),
-  );
-  on("tool.call", { tool: "mcp__agentkib-bridge__worker_answer" }, ($, e) =>
-    leadCall($, state, "worker_answer", e),
-  );
-  on("tool.call", { tool: "mcp__agentkib-bridge__worker_close" }, ($, e) =>
-    leadCall($, state, "worker_close", e),
-  );
-  on("tool.call", { tool: "mcp__agentkib-bridge__worker_restart" }, ($, e) =>
-    leadCall($, state, "worker_restart", e),
-  );
-  on("tool.call", { tool: "mcp__agentkib-bridge__worker_settings" }, ($, e) =>
-    leadCall($, state, "worker_settings", e),
-  );
+  for (const name of LEAD_TOOLS)
+    on("tool.call", { tool: `mcp__agentkib-bridge__${name}` }, ($, e) =>
+      leadCall($, state, name, e),
+    );
   // Managed settings or a Team or Enterprise login load sec-default, which skips classic hooks of
   // user-installed plugins, so the PermissionRequest hook below never runs there. tool.check still
   // does, after tool.call: an `ask` verdict that a person answers (not a host) means the mode's

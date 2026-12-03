@@ -198,7 +198,7 @@ type Connection = {
   /** The plugin can register a Project Agent's tools (feature `lead-tools`). */
   leadTools?: boolean;
   leadToolsRegistration?: ClaudeLeadToolsRegistration;
-  leadWorkerSettings?: boolean;
+  leadOptionalTools?: readonly string[];
   leadReportsPaused?: boolean;
   leadReportsRecovery?: Promise<void>;
   nativeReportOffers?: Map<string, number>;
@@ -2092,7 +2092,7 @@ export class ClaudeBridge {
     return offeredLeadTools(
       connection.leadTools ? this.options.lead : undefined,
       sessionId,
-      connection.leadWorkerSettings,
+      connection.leadOptionalTools,
     );
   }
 
@@ -2611,7 +2611,7 @@ export class ClaudeBridge {
         const sessionId = row.target.sessionId;
         if (input.leadTools !== undefined && this.options.lead)
           connection.leadTools = input.leadTools;
-        connection.leadWorkerSettings = !!connection.leadTools && input.leadWorkerSettings === true;
+        connection.leadOptionalTools = ClaudeLeadToolsRegistration.optional(input);
         if (input.leadToolsRegistration !== undefined && this.options.lead) {
           const registration = (connection.leadToolsRegistration ??=
             new ClaudeLeadToolsRegistration());
@@ -2767,7 +2767,7 @@ export class ClaudeBridge {
         if (
           !connection.leadTools ||
           !this.options.lead ||
-          !ClaudeLeadToolsRegistration.allows(input.name, connection.leadWorkerSettings)
+          !ClaudeLeadToolsRegistration.allows(input.name, connection.leadOptionalTools)
         )
           throw new Error("bridge-feature-unavailable");
         // The binding must still be one AgentKib lets control this session.

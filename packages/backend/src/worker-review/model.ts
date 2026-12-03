@@ -32,15 +32,10 @@ export type ReviewStopReason =
 export function reviewLeadPause(
   lead: Pick<Lead, "paused" | "reason">,
 ): ReviewStopReason | undefined {
-  if (!lead.paused || lead.reason === "usage-limit") return;
-  const { reason } = lead;
-  if (
-    reason === "user-paused" ||
-    reason === "authorization-changed" ||
-    reason === "auto-turn-limit"
-  )
-    return reason;
-  return "lead-paused";
+  if (!lead.paused || lead.reason === "usage-limit" || lead.reason === "auto-turn-limit") return;
+  return lead.reason === "user-paused" || lead.reason === "authorization-changed"
+    ? lead.reason
+    : "lead-paused";
 }
 
 export type ReviewDelivery = {

@@ -471,6 +471,49 @@ export const REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT = {
 
 export const REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT = {
   leadField: "lead",
+  continuation: {
+    operation: "continue-worker",
+    controlOperation: "lead-worker-continue",
+    workerField: "continuation",
+    optional: true,
+    requestFields: ["sessionId", "worker", "requestId", "turnId", "runtimeBootId", "locale"],
+    value: {
+      type: "object",
+      additionalProperties: false,
+      required: ["turnId", "runtimeBootId"],
+      properties: {
+        turnId: {
+          type: "string",
+        },
+        runtimeBootId: {
+          type: "string",
+        },
+      },
+    },
+  },
+  autoTurnWarning: {
+    field: "autoTurnWarning",
+    reason: "auto-turn-milestone",
+    runawayPauseReason: "auto-turn-runaway",
+    optional: true,
+    value: {
+      type: "object",
+      additionalProperties: false,
+      required: ["reason", "turns", "id"],
+      properties: {
+        reason: {
+          type: "string",
+          enum: ["auto-turn-milestone"],
+        },
+        turns: {
+          type: "integer",
+        },
+        id: {
+          type: "string",
+        },
+      },
+    },
+  },
   noticeField: "notice",
   noticeOptional: true,
   notice: {
@@ -8523,6 +8566,17 @@ export type ProjectAgentNotice = {
   text: string;
   /** Expiry as Unix epoch milliseconds. */
   expiresAt: number;
+};
+
+export type ProjectAgentWorkerContinuation = {
+  turnId: string;
+  runtimeBootId: string;
+};
+
+export type ProjectAgentAutoTurnWarning = {
+  reason: "auto-turn-milestone";
+  turns: number;
+  id: string;
 };
 
 export type ProjectAgentReviewSummary = {

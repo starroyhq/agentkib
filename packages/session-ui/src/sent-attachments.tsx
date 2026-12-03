@@ -239,9 +239,10 @@ function SentImageAttachmentCard({
   if (current.phase === "error" && failed !== scope) setFailed(scope);
   if (current.phase === "ready" && failed === scope) setFailed(undefined);
   const error =
-    !load.awaitingAccess &&
-    (current.phase === "error" ||
-      (current.phase === "idle" && (failed === scope || attempted === scope)));
+    !!load.retryAccess ||
+    (!load.awaitingAccess &&
+      (current.phase === "error" ||
+        (current.phase === "idle" && (failed === scope || attempted === scope))));
   const imageDecoded = current.phase === "ready" && decoded === current;
   const loading = active && !error && !imageDecoded;
   const showSkeleton = useDelayedBusy(loading);
@@ -277,7 +278,7 @@ function SentImageAttachmentCard({
     >
       <button
         type="button"
-        disabled={load.awaitingAccess}
+        disabled={load.awaitingAccess && !load.retryAccess}
         title={name}
         aria-label={`${error ? imageCopy.retry : imageCopy.preview}: ${name}`}
         aria-busy={loading || undefined}
@@ -288,7 +289,9 @@ function SentImageAttachmentCard({
             : "border-border/80 bg-muted/20 hover:border-foreground/30"
         }`}
         onClick={() => {
-          if (current.phase === "ready" && imageDecoded) {
+          if (load.retryAccess) {
+            load.retryAccess();
+          } else if (current.phase === "ready" && imageDecoded) {
             setPreviewScope({ scope, resource: current });
           } else if (error || current.phase === "idle") {
             setFailed(undefined);

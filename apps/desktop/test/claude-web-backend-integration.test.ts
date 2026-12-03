@@ -53,6 +53,7 @@ import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/cla
 import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/claude/session-provider";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { ClaudeUndispatchedError } from "../../../packages/backend/src/agents/claude/claude-runner-errors";
 import * as claudeRunnerSpawn from "../../../packages/backend/src/agents/claude/claude-runner-spawn";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import { CatalogCheckoutWork } from "../../../packages/backend/src/catalog-checkout-work";
@@ -782,7 +783,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       }
     });
 
-    it.each(["model observation", "runner retirement", "other send", "other settings"] as const)(
+    it.each([
+      "model observation",
+      "runner retirement",
+      "other send",
+      "other settings",
+      "scheduled send",
+      "first send claim",
+    ] as const)(
       "rechecks Claude sends after host admission when %s advances live",
       async (change) => {
         let worker: ClaudeManagedRunnerProcess | undefined;
@@ -795,9 +803,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           return run.apply(this, args);
         });
         const sessionId = await create();
-        await awaitTurnResult(sessionId, async () => {
-          expect((await send(sessionId, "Warm runner")).status).toBe(200);
-        });
+        if (change !== "first send claim")
+          await awaitTurnResult(sessionId, async () => {
+            expect((await send(sessionId, "Warm runner")).status).toBe(200);
+          });
         const admitted = Promise.withResolvers<Record<string, unknown>>();
         const release = Promise.withResolvers<void>();
         sendAdmissionGate = async (request) => {
@@ -809,7 +818,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         try {
           const request = await admitted.promise;
           const states = new ClaudeHostStateStore(data, String(request.runtimeBootId));
-          const before = (await live(sessionId)).revision;
+          const before = await live(sessionId);
           if (change === "other send") {
             await awaitTurnResult(sessionId, async () => {
               expect(
@@ -827,6 +836,63 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             states.update(sessionId, (state) => {
               state.settings.effort = "high";
             });
+          } else if (change === "scheduled send") {
+            const queued = await rpc("claude.managed", {
+              operation: "queue-add",
+              sessionId,
+              deviceId: request.deviceId,
+              runtimeBootId: request.runtimeBootId,
+              expectedRevision: before.revision,
+              requestId: randomUUID(),
+              text: "Queue dispatched in the admission gap",
+              experimentalEnabled: true,
+            });
+            expect(queued).toMatchObject({ accepted: true });
+            const { id: itemId, requestId: scheduleRequestId } = queued.queuedSubmission;
+            const prepare = {
+              sessionId,
+              itemId,
+              deviceId: request.deviceId,
+              requestId: scheduleRequestId,
+              runtimeBootId: request.runtimeBootId,
+              expectedRevision: (await live(sessionId)).revision,
+            };
+            const prepared = await rpc("claude.managed", {
+              ...prepare,
+              operation: "schedule-prepare",
+            });
+            expect(prepared).toMatchObject({ accepted: true, permitId: expect.any(String) });
+            await awaitTurnResult(sessionId, async () => {
+              expect(
+                await rpc("claude.managed", {
+                  ...prepare,
+                  operation: "schedule-dispatch",
+                  permitId: prepared.permitId,
+                  expectedRevision: prepared.expectedRevision,
+                }),
+              ).toMatchObject({ accepted: true });
+            });
+            expect(
+              nativeUserInputs().filter((text) => text === "Queue dispatched in the admission gap"),
+            ).toHaveLength(1);
+          } else if (change === "first send claim") {
+            const failed = randomUUID();
+            vi.mocked(ClaudeManagedRunnerProcess.prototype.send).mockRejectedValueOnce(
+              new ClaudeUndispatchedError("fixture interrupted before native input"),
+            );
+            expect(
+              await rpc("claude.managed", {
+                ...request,
+                sendAdmission: undefined,
+                expectedRevision: before.revision,
+                requestId: failed,
+                text: "First request claimed but never delivered",
+              }),
+            ).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+            expect(
+              await rpc("control.receipt", { requestId: failed, deviceId: request.deviceId }),
+            ).toMatchObject({ found: true, status: "not-dispatched" });
+            expect(nativeUserInputs()).toEqual([]);
           } else {
             if (change === "runner retirement") {
               expect(worker?.hasWorker).toBe(true);
@@ -840,14 +906,18 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             });
           }
           const after = await live(sessionId);
-          expect(after.revision).not.toBe(before);
+          if (change === "first send claim")
+            expect(after.turnId || null).toBe(before.turnId || null);
+          else expect(after.revision).not.toBe(before.revision);
           expect(after.status).toBe("idle");
         } finally {
           sendAdmissionGate = undefined;
           release.resolve();
         }
         const result = await sending;
-        if (change === "other send" || change === "other settings") {
+        if (
+          ["other send", "other settings", "scheduled send", "first send claim"].includes(change)
+        ) {
           expect(result).toMatchObject({
             status: 409,
             body: { error: "stale_state", controlOutcome: "not-dispatched" },
@@ -862,6 +932,43 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         }
       },
     );
+
+    it("keeps an admitted send across a runtime replacement definitively undispatched", async () => {
+      const sessionId = await create();
+      const admitted = Promise.withResolvers<Record<string, unknown>>();
+      const release = Promise.withResolvers<void>();
+      sendAdmissionGate = async (request) => {
+        admitted.resolve(request);
+        await release.promise;
+      };
+      const requestId = randomUUID();
+      const sending = send(sessionId, "Send admitted by the retired backend", { requestId });
+      const original = await admitted.promise;
+      try {
+        await backend.close();
+        await startBackend();
+        expect((await live(sessionId)).runtimeBootId).not.toBe(original.runtimeBootId);
+      } finally {
+        sendAdmissionGate = undefined;
+        release.resolve();
+      }
+      expect(await sending).toMatchObject({
+        status: 409,
+        body: { error: "stale_boot", controlOutcome: "not-dispatched" },
+      });
+      const receipt = await rpc("control.receipt", { requestId, deviceId: original.deviceId });
+      expect(receipt).toMatchObject({
+        found: true,
+        sessionId,
+        operation: "send",
+        status: "not-dispatched",
+        ack: { requestId, error: "stale-runtime-boot" },
+      });
+      expect(await rpc("control.receipt", { requestId, deviceId: original.deviceId })).toEqual(
+        receipt,
+      );
+      expect(nativeUserInputs()).toEqual([]);
+    });
 
     it("reads a child transcript through its authorized parent without listing auxiliary conversations", async () => {
       const sessionId = await create();

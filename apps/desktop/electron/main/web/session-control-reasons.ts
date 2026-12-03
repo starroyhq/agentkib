@@ -192,6 +192,12 @@ export function refusedReceiptReason(
   );
 }
 
+/** The caller has verified a matching, undispatched refusal. */
+export function settingsActionRefusal(operation: string, reason: unknown) {
+  if (operation === "settings" && reason === REMOTE_ERROR_CODES.staleClaudeRevision)
+    return HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState, reason);
+}
+
 /** Only validations inside the AgentKib-owned serial queue transaction can issue these receipts. */
 function serialQueueTransactionReason(operation: string, executionMode: unknown, reason: unknown) {
   if (!isSerialQueueMode(executionMode)) return undefined;

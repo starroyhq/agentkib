@@ -6240,6 +6240,68 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         );
       },
     );
+    it.each(["unknown", "dispatched"] as const)(
+      "offers Claude queue resume only after the %s dispatch is retired",
+      async (status) => {
+        const f = fixture();
+        const { sessionId } = await create(f.owner);
+        const original = await control(f.owner, sessionId, "queue-add", { text: "Previous input" });
+        const nextInput =
+          status === "unknown"
+            ? await control(f.owner, sessionId, "queue-add", { text: "Next input" })
+            : null;
+        const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+        host.pause(sessionId, status === "unknown" ? "scheduled-outcome-unknown" : "user-paused");
+        const item = host.update(sessionId, (state) => {
+          const work = state.work.find(({ id }) => id === original.queuedSubmission.id)!;
+          work.status = status;
+          return work;
+        });
+
+        expect(await f.owner.capabilities(sessionId, true)).toMatchObject({
+          status: "idle",
+          features: { "queue-resume": { available: false } },
+        });
+        await expect(control(f.owner, sessionId, "queue-resume")).rejects.toMatchObject({
+          message: "control-outcome-unconfirmed",
+          result: { controlOutcome: "not-dispatched" },
+        });
+
+        if (status === "dispatched") {
+          expect(
+            host.recoverScheduleDispatch(sessionId, {
+              itemId: item.id,
+              requestId: item.requestId,
+              deviceId: item.deviceId,
+            }),
+          ).toBe("unknown");
+        }
+        host.retireScheduleDispatchAfterReconcile(sessionId);
+        expect(host.read(sessionId)).toMatchObject({
+          queueResumeRequired: true,
+          work: [
+            { id: item.id, status: "cancelled", outcomeUnconfirmed: true },
+            ...(nextInput ? [{ id: nextInput.queuedSubmission.id, status: "pending" }] : []),
+          ],
+        });
+        expect(await f.owner.capabilities(sessionId, true)).toMatchObject({
+          features: { "queue-resume": { available: true } },
+        });
+        expect(await control(f.owner, sessionId, "queue-resume")).toMatchObject({
+          accepted: true,
+        });
+        const resumed = host.read(sessionId);
+        expect(resumed.queueResumeRequired).toBeUndefined();
+        // Once the final dispatch is retired, an empty user pause has no work left to hold.
+        expect(resumed.paused).toBe(false);
+        expect(resumed.reason).toBeNull();
+        expect(await next(f.owner, sessionId)).toMatchObject({
+          next: nextInput ? { itemId: nextInput.queuedSubmission.id } : null,
+        });
+        expect(f.frames().filter((frame) => frame.type === "user")).toEqual([]);
+      },
+    );
+
     it("keeps legacy send and queue reads below the advanced control version", async () => {
       const f = fixture("2.1.263");
       const created = await create(f.owner);

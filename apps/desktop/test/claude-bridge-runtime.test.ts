@@ -240,6 +240,7 @@ describe.skipIf(process.platform !== "darwin")(
     let snapshot: ClaudeBridgeSnapshot;
     let received: ClaudeBridgeCommand[];
     let beforeExplicitHandover: (() => void) | undefined;
+    let beforeSettingsDispatch: ((requestId: unknown) => Promise<void>) | undefined;
     let onSessionEvent: ((event: SessionStreamEvent) => void) | undefined;
     let interactionNotices: SessionNotificationInteractions[];
     const processScans: Array<Parameters<Commands["run"]>[2]> = [];
@@ -443,6 +444,7 @@ describe.skipIf(process.platform !== "darwin")(
     }
     beforeEach(async () => {
       beforeExplicitHandover = undefined;
+      beforeSettingsDispatch = undefined;
       onSessionEvent = undefined;
       interactionNotices = [];
       processScans.length = 0;
@@ -552,7 +554,12 @@ describe.skipIf(process.platform !== "darwin")(
         desktopOrigin: "app://bundle",
         conversationHub: hub,
         sessionRequest: (params) => {
-          if (params.host.request.operation === "handover-terminal") beforeExplicitHandover?.();
+          const { operation, requestId } = params.host.request;
+          if (operation === "handover-terminal") beforeExplicitHandover?.();
+          if (operation === "settings" && beforeSettingsDispatch)
+            return beforeSettingsDispatch(requestId).then(() =>
+              rpc(RUNTIME_METHODS.sessionRequest, params),
+            );
           return rpc(RUNTIME_METHODS.sessionRequest, params);
         },
         receiptRequest: (params) => rpc("control.receipt", params),
@@ -2858,6 +2865,17 @@ describe.skipIf(process.platform !== "darwin")(
               parentUuid = replyId;
             };
             const readSettings = () => http(`/managed/settings?sessionId=${sessionId}`);
+            const publicRequest = (path: string, body?: Record<string, unknown>) =>
+              nativeWakePending ? service.localRequest(path, body) : http(path, body);
+            const settingsBody = (revision: number, fields: Record<string, unknown>) => ({
+              agent: "claude-code",
+              operation: "settings",
+              sessionId,
+              bootId,
+              requestId: randomUUID(),
+              expectedRevision: revision,
+              ...fields,
+            });
             const changeSettings = async (fields: Record<string, unknown>) => {
               const current = await live();
               return claude<Record<string, unknown>>("settings", {
@@ -2962,12 +2980,91 @@ describe.skipIf(process.platform !== "darwin")(
               ).toBe(64 * 1024);
               // The first settings read returns before background evidence is ready.
               expect(await reading).toMatchObject({ current: { model: null } });
+              expect(
+                await publicRequest(
+                  "/managed/action",
+                  settingsBody((await live()).revision, { effort: "max" }),
+                ),
+              ).toMatchObject({
+                status: 409,
+                body: {
+                  error: REMOTE_ERROR_CODES.nativeModelUnconfirmed,
+                  controlOutcome: "not-dispatched",
+                },
+              });
             } finally {
               releaseHeader.resolve();
               held.mockRestore();
             }
 
-            const settings = await displayAfterProof(input, resumedModel);
+            const current = await live();
+            const edit = settingsBody(current.revision, { model: selectedModel, effort: "max" });
+            const admitted = Promise.withResolvers<void>();
+            const releaseDispatch = Promise.withResolvers<void>();
+            let dispatches = 0;
+            beforeSettingsDispatch = async (requestId) => {
+              if (requestId !== edit.requestId) return;
+              dispatches++;
+              admitted.resolve();
+              await releaseDispatch.promise;
+            };
+            let settings: Awaited<ReturnType<typeof readSettings>>;
+            try {
+              // The public preflight admits the explicit model before the proof changes the revision.
+              const editing = publicRequest("/managed/action", edit);
+              try {
+                await awaitBridgeEvent(
+                  Promise.race([
+                    admitted.promise,
+                    editing.then(({ body }) => {
+                      throw new Error(`Settings refused before dispatch: ${JSON.stringify(body)}`);
+                    }),
+                  ]),
+                  "the admitted settings request reaching the host boundary",
+                );
+                settings = await displayAfterProof(input, resumedModel);
+                expect((await live()).revision).toBeGreaterThan(current.revision);
+              } finally {
+                releaseDispatch.resolve();
+                await editing;
+              }
+              const refused = await editing;
+              expect(refused).toMatchObject({
+                status: 409,
+                body: {
+                  error: REMOTE_ERROR_CODES.staleState,
+                  reason: REMOTE_ERROR_CODES.staleClaudeRevision,
+                  controlOutcome: "not-dispatched",
+                },
+              });
+              const receiptPath = `/requests/${edit.requestId}`;
+              const receipt = await publicRequest(receiptPath);
+              expect(receipt).toMatchObject({
+                status: 200,
+                body: {
+                  found: true,
+                  operation: "settings",
+                  status: "not-dispatched",
+                  ack: {
+                    requestId: edit.requestId,
+                    sessionId,
+                    runtimeBootId: current.runtimeBootId,
+                    accepted: false,
+                    completed: false,
+                    controlOutcome: "not-dispatched",
+                    reason: REMOTE_ERROR_CODES.staleClaudeRevision,
+                  },
+                },
+              });
+              expect(await publicRequest("/managed/action", edit)).toMatchObject({
+                status: refused.status,
+                body: refused.body,
+              });
+              expect((await publicRequest(receiptPath)).body).toEqual(receipt.body);
+              expect(dispatches).toBe(1);
+            } finally {
+              beforeSettingsDispatch = undefined;
+            }
             expect(settings).toMatchObject({
               status: 200,
               body: {
@@ -2995,13 +3092,12 @@ describe.skipIf(process.platform !== "darwin")(
               accepted: false,
               reason: REMOTE_ERROR_CODES.nativeModelUnconfirmed,
             });
-            expect(await changeSettings({ effort: "max" })).toMatchObject({
-              accepted: false,
-              controlOutcome: "not-dispatched",
-              error: REMOTE_ERROR_CODES.nativeModelUnconfirmed,
-            });
             expect(
-              cli.frames().some(({ request }) => request?.subtype === "apply_flag_settings"),
+              cli
+                .frames()
+                .some(({ request }) =>
+                  ["set_model", "apply_flag_settings"].includes(request?.subtype),
+                ),
             ).toBe(false);
 
             const beforeExplicitSelection = cli.frames().length;

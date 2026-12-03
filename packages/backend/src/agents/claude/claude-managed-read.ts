@@ -185,7 +185,7 @@ import { userHome } from "../../mcp-config-read";
 import {
   assertClaudeControlRevision,
   claudeNativeControlFingerprint,
-  claudeSendAdmission,
+  ClaudeSendAdmissions,
 } from "./claude-send-admission";
 import {
   CLAUDE_BACKGROUND_TASKS_MINIMUM,
@@ -256,9 +256,9 @@ import {
 import { usageLimitArmable, usageLimitAutoContinue, usageLimitView } from "../../usage-limit";
 import {
   armClaudeScheduleUsageLimit,
+  canResumeClaudeScheduleQueue,
   claudeScheduleBlocksWork,
   claudeScheduleListEntry,
-  claudeScheduleNeedsUser,
   claudeScheduleQuotaReaders,
   claudeScheduleReady,
   claudeScheduleView,
@@ -267,6 +267,7 @@ import {
   expireClaudeSchedulePermits,
   fenceClaudeSchedulePermit,
   resumeClaudeScheduleQueue,
+  resumeClaudeScheduleControl,
   type ClaudeSchedulePermit,
 } from "./claude-schedule-recovery";
 import { createClaudeUsageLimitAccountReader } from "./claude-usage-limit-account";
@@ -382,6 +383,7 @@ type ClaudeManagedOperationScope = {
 
 /** Manages Claude session ownership, CLI runners, and read-side state. */
 export class ClaudeManagedReadOwner {
+  #sendAdmissions = new ClaudeSendAdmissions();
   /** The installation managed sessions run; `value` is its version line when it qualifies. */
   #installation = new ClaudeInstallationObserver();
   #startupDiscovery = new ClaudeStartupDiscovery();
@@ -1217,6 +1219,7 @@ export class ClaudeManagedReadOwner {
       }
       return claimed;
     }
+    if (operation === "send") this.#sendAdmissions.claimed(id, requestId);
     if (prepareAdoption) {
       prepareAdoption();
       this.#catalogChanged?.();
@@ -2064,7 +2067,7 @@ export class ClaudeManagedReadOwner {
             isClaudeCommandRefusal(reason) || isExplainedClaudeSettingsError(reason)
               ? reason
               : "control-preflight-rejected",
-          ...(value.operation === "queue-add" &&
+          ...((value.operation === "queue-add" || value.operation === "settings") &&
             reason === REMOTE_ERROR_CODES.staleClaudeRevision && { reason }),
           ...(error instanceof ClaudeUndispatchedError &&
             reason === REMOTE_ERROR_CODES.authorizationChanged && { reason }),
@@ -2541,22 +2544,8 @@ export class ClaudeManagedReadOwner {
           case "usage-limit-continue":
             return armClaudeScheduleUsageLimit(host, this.bootId);
           case "queue-resume":
-          case "goal-resume": {
-            if (host.work.some((work) => work.status === "unknown" || work.status === "dispatched"))
-              throw new Error("control-outcome-unconfirmed");
-            resumeClaudeScheduleQueue(host, operation === "queue-resume");
-            if (operation === "goal-resume") {
-              if (!host.goal || host.goal.status === "completed")
-                throw new Error("goal-unavailable");
-              if (host.goal.tokenBudget !== null && host.goal.usageIncomplete)
-                throw new Error("usage-unavailable");
-              if (host.goal.tokenBudget !== null && host.goal.tokensUsed >= host.goal.tokenBudget)
-                throw new Error("token-budget-exhausted");
-              host.goal.status = "active";
-              host.goal.reason = null;
-            }
-            return {};
-          }
+          case "goal-resume":
+            return resumeClaudeScheduleControl(host, operation);
           case "goal-set": {
             if (
               !isObject(value.goal) ||
@@ -5235,7 +5224,8 @@ export class ClaudeManagedReadOwner {
     live.schedule = claudeScheduleView(host, record.released);
     live.usageLimit = usageLimitView(host.usageLimit, this.bootId);
     live.queueAppendScope = this.#ownershipCache.queueScope(id, record, live);
-    if (controls && !unconfirmed) live.sendAdmission = claudeSendAdmission(live, record, host);
+    if (controls && !unconfirmed)
+      live.sendAdmission = this.#sendAdmissions.proof(live, record, host);
     if (record.released) this.#lastPermission.delete(id);
     const settingsUnknown =
       record.terminalHandover &&
@@ -6173,7 +6163,7 @@ export class ClaudeManagedReadOwner {
         this.#runners.get(id)?.hasWorker === true,
       "queue-delete": writable,
       "queue-reorder": writable,
-      "queue-resume": idle && host !== null && (host.paused || claudeScheduleNeedsUser(host)),
+      "queue-resume": idle && host !== null && canResumeClaudeScheduleQueue(host),
       "queue-pause": writable && (host?.paused !== true || host.reason === "cancelled"),
       "usage-limit-cancel": writable && typeof host?.usageLimit?.continueAt === "number",
       "usage-limit-continue":

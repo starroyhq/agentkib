@@ -1339,7 +1339,7 @@ describe("direct send draft", () => {
       reread.resolve({
         ...original,
         revision: original.revision + 1,
-        ...(mode === "another turn" && { transcriptTurnId: "from-another-device" }),
+        ...(mode === "another turn" && { turnId: "from-another-device" }),
         ...(mode === "changed settings" && { model: "fable" }),
       }),
     );

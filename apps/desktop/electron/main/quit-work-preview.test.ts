@@ -47,6 +47,42 @@ it("reports a read timeout with no stale ticket", async () => {
   expect(catalog).not.toHaveBeenCalled();
 });
 
+it("preserves a partial plan and its ticket while recovering running work from the catalog", async () => {
+  const partial = {
+    ticket: "partial-preview",
+    resumeByDefault: false,
+    reason: codes.quitWorkPlanUnavailable,
+    work: [
+      {
+        id: "native-queue",
+        title: "Pending native work",
+        agent: "deepseek-harness",
+        resumable: false,
+        reason: codes.quitWorkQueueUnconfirmed,
+      },
+    ],
+  };
+  const { id: _id, ...nativeItem } = partial.work[0]!;
+  const retained = { ...partial, work: [nativeItem] };
+  const prepare = async () => partial;
+  const withCatalog = {
+    ...retained,
+    work: [...retained.work, { title: "In progress", agent: "codex" }],
+  };
+  await expect(readDesktopQuitWork({ prepare, catalog: async () => [active] })).resolves.toEqual(
+    withCatalog,
+  );
+  await expect(
+    readDesktopQuitWork(
+      {
+        prepare,
+        catalog: () => new Promise(() => undefined),
+      },
+      10,
+    ),
+  ).resolves.toEqual(retained);
+});
+
 it("carries the verified empty ticket so an ordinary quit can retire the previous batch", async () => {
   const preview = { ticket: "verified-empty", resumeByDefault: false, work: [] };
   const catalog = vi.fn();

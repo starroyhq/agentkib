@@ -1378,7 +1378,6 @@ export class DshBridge {
         return true;
     return false;
   }
-  /** Yield an idle managed DSH without discarding its native queue. */
   async #reviewManaged(): Promise<void> {
     const managed = this.options.managed;
     const runtime = this.#managedRuntime();
@@ -2166,13 +2165,12 @@ export class DshBridge {
     if (runtime.managed && command.type !== "quit-queues") {
       this.#managedTouched = Date.now();
       if (this.#idleReview) await this.#idleReview;
-      if (
-        !this.#runtimes.has(runtime.token) ||
-        (this.#quitAdmission.reserved &&
-          !["quit-candidate", "quit-interrupt"].includes(command.type))
-      )
-        return { ok: false, error: "not-dispatched" };
     }
+    if (
+      !this.#runtimes.has(runtime.token) ||
+      this.#quitAdmission.blocks(command.type, runtime.managed)
+    )
+      return { ok: false, error: "not-dispatched" };
     return new Promise((resolve) => {
       const waiter: CommandWaiter = {
         command,
@@ -2198,7 +2196,6 @@ export class DshBridge {
       runtime.waiting?.();
     });
   }
-
   #quitWorkTarget(id: string) {
     const nativeId = this.#ids.get(id);
     const row = nativeId ? this.#catalog.get(nativeId) : null;
@@ -2258,6 +2255,9 @@ export class DshBridge {
     );
   }
 
+  beginShutdown(): void {
+    this.#quitAdmission.beginShutdown();
+  }
   cancelQuitAdmission(): void {
     this.#quitAdmission.cancel();
   }
@@ -4973,7 +4973,7 @@ export class DshBridge {
     this.#closed = true;
     clearInterval(this.#timer);
     clearInterval(this.#managedTimer);
-    this.cancelQuitAdmission();
+    this.beginShutdown();
     if (this.#contextSaveTimer) this.#saveContextReadings();
     // The DSH this AgentKib started goes with it; a turn still running there is recorded by DSH
     // as interrupted. The user was told before quitting.

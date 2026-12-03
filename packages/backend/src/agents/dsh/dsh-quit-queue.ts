@@ -63,9 +63,22 @@ export class DshQuitQueueSampling {
 
 export class DshQuitAdmission {
   #reservation?: NodeJS.Timeout;
+  #shuttingDown = false;
 
   get reserved(): boolean {
-    return this.#reservation !== undefined;
+    return this.#shuttingDown || this.#reservation !== undefined;
+  }
+
+  blocks(command: string, managed: boolean): boolean {
+    return (
+      (this.#shuttingDown || (managed && this.reserved)) &&
+      !["quit-queues", "quit-candidate", "quit-interrupt"].includes(command)
+    );
+  }
+
+  beginShutdown(): void {
+    this.#shuttingDown = true;
+    this.cancel();
   }
 
   async check(

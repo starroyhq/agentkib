@@ -193,4 +193,4 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 ## V1 interrupted-work records
 
-AgentKib 0.37.6 can write an optional `nativeQueueCount` to `quit-work.json` for DSH work interrupted during an update. It is a manual entry that opens the session. The entry contains a count and no native turn proof or message body. Older versions ignore the count and cannot resume the entry.
+AgentKib 0.37.6 can write an optional `nativeQueueCount` to `quit-work.json` for DSH work interrupted during an update. It is a manual entry that opens the session. The entry contains a count and no native turn proof or message body. Older versions ignore the count and cannot resume the entry. If 0.37.5 rewrites it, it becomes an ordinary manual entry with no matching turn in the native log after upgrading again.

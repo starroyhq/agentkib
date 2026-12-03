@@ -168,6 +168,42 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     expect(await read()).not.toHaveProperty("pluginReload");
   });
 
+  it("offers only the copy command after a terminal plugin reload times out", async () => {
+    const f = await fixture(1000, undefined, undefined, undefined, "0.5.24");
+    Object.assign(f.options, {
+      pluginUpdate: {
+        close() {},
+        status: () => ({
+          status: "updated",
+          installations: [{ scope: "user", version: "0.5.25" }],
+        }),
+      },
+    });
+    Object.assign(f.hello, { clientFeatures: [CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE] });
+    expect((await f.reconnect()).body.features).toContain(CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE);
+    await f.events({ type: "snapshot", snapshot: { ...f.snapshot, ...f.hello } });
+    let now = performance.now();
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    await expect(f.manage("bridge-plugin-reload")).resolves.toMatchObject({
+      state: "reloading",
+      enabled: false,
+    });
+    expect((await f.poll()).body.reloadPlugins).toMatchObject({ commandId: expect.any(String) });
+
+    now += 14_999;
+    await expect(f.manage("bridge-status")).resolves.toMatchObject({
+      pluginReload: { state: "reloading", enabled: false },
+    });
+    now += 1;
+    await expect(f.manage("bridge-status")).resolves.toMatchObject({
+      pluginReload: { state: "unconfirmed", action: "copy-command", enabled: true },
+    });
+    await expect(f.manage("bridge-plugin-reload")).rejects.toThrow(
+      "claude-bridge-plugin-reload-unavailable",
+    );
+    expect((await f.poll()).body).not.toHaveProperty("reloadPlugins");
+  });
+
   it.each([false, true])(
     "reconciles a terminal input from scoped native evidence (UUID capability: %s)",
     async (withNativeId) => {

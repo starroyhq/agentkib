@@ -182,7 +182,8 @@ export class WorkerReviewDeliveryPump {
     if (receipt.status === "unconfirmed") return this.#finish(claim, "delivery-unconfirmed");
     if (receipt.status === "pending")
       return this.#defer(claim, { ...claim.delivery, status: "unknown" });
-    this.#refuse(claim, result.reason, receipt.status === "not-dispatched");
+    const verified = receipt.status === "not-dispatched";
+    this.#refuse(claim, verified ? receipt.reason : result.reason, verified);
   }
 
   async #readReceipt(review: WorkerReview, participant: ReviewParticipant) {
@@ -206,7 +207,14 @@ export class WorkerReviewDeliveryPump {
     const now = this.#now();
     this.#replaceDelivery(
       review,
-      { ...review.delivery, status: "queued", queuedAt: now, refusedAt: undefined, text: "" },
+      {
+        ...review.delivery,
+        status: "queued",
+        queuedAt: now,
+        refusedAt: undefined,
+        refusalReason: undefined,
+        text: "",
+      },
       now,
     );
   }
@@ -263,6 +271,8 @@ export class WorkerReviewDeliveryPump {
   }
 
   #finish(review: WorkerReview, outcome: ReviewFinish, reason?: string) {
-    this.store.replace(review, finishWorkerReview(review, outcome, this.#now(), { reason }));
+    const next = finishWorkerReview(review, outcome, this.#now(), { reason });
+    if (outcome === "delivery-failed" && reason) next.delivery.refusalReason = fixedRefusal(reason);
+    this.store.replace(review, next);
   }
 }

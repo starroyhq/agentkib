@@ -103,6 +103,10 @@
         "maxRounds": { "type": "integer", "enum": [2, 3] },
         "waitingFor": { "type": "string" },
         "status": { "type": "string", "enum": ["reviewing", "fixing", "waiting-limit", "paused"] },
+        "deliveryRefusalReason": {
+          "type": "string",
+          "description": "Registered refusal code for the current pending delivery. May be awaiting automatic retry."
+        },
         "createdAt": { "type": "string", "description": "ISO 8601 creation time." }
       }
     }

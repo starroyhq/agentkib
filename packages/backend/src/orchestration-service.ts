@@ -2519,6 +2519,9 @@ export class OrchestrationService {
       return refuse(REMOTE_ERROR_CODES.workerQueuePaused);
     }
     const operation = workerMessageOperation(live, mode, running, canWait, queue);
+    // A terminal outbox cannot recheck the review claim when it later submits an input.
+    if (review && live.executionMode === "claude-follower" && operation !== "send")
+      return refuse(REMOTE_ERROR_CODES.workerRunning);
     if (operation === "send" && live.sendEnabled !== true && !canWait)
       return refuse(workerReason(live) ?? "worker-busy");
     const current = revalidate();

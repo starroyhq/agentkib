@@ -621,6 +621,10 @@ abstract final class AgentKibRemoteContract {
             "paused",
           ],
         },
+        "deliveryRefusalReason": {
+          "type": "string",
+          "description": "Registered refusal code for the current pending delivery. May be awaiting automatic retry.",
+        },
         "createdAt": {
           "type": "string",
           "description": "ISO 8601 creation time.",

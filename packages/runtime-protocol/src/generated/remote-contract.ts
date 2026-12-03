@@ -548,6 +548,11 @@ export const REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT = {
         type: "string",
         enum: ["reviewing", "fixing", "waiting-limit", "paused"],
       },
+      deliveryRefusalReason: {
+        type: "string",
+        description:
+          "Registered refusal code for the current pending delivery. May be awaiting automatic retry.",
+      },
       createdAt: {
         type: "string",
         description: "ISO 8601 creation time.",
@@ -8521,6 +8526,8 @@ export type ProjectAgentReviewSummary = {
   maxRounds: 2 | 3;
   waitingFor: string;
   status: "reviewing" | "fixing" | "waiting-limit" | "paused";
+  /** Registered refusal code for the current pending delivery. May be awaiting automatic retry. */
+  deliveryRefusalReason?: string;
   /** ISO 8601 creation time. */
   createdAt: string;
 };

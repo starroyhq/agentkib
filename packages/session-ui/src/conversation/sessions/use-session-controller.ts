@@ -342,7 +342,7 @@ export function useSessionController<Words extends ControllerWords>(
   const setLive = useCallback(
     (value: SetStateAction<Live | undefined>, display?: Live, observationOnly = false) => {
       let next = typeof value === "function" ? value(liveValue.current) : value;
-      sessionImages.noteSessionImageBoot(client, next?.runtimeBootId);
+      sessionImages.noteSessionImageBoot(client, next?.runtimeBootId, "session");
       if (!next) entryNotice.current = undefined;
       else {
         if (entryNotice.current?.sessionId !== next.sessionId)
@@ -1707,7 +1707,7 @@ export function useSessionController<Words extends ControllerWords>(
           publishSessionInvalidation(client, "", ["receipts"]);
       },
       onAdvanced: (bootId) => {
-        sessionImages.noteSessionImageBoot(client, bootId);
+        sessionImages.noteSessionImageBoot(client, bootId, "catalog");
         wakeDeferredRefresh();
       },
       onInvalidated: (domains) => publishSessionInvalidation(client, "", domains),

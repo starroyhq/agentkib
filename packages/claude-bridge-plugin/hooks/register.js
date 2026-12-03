@@ -897,21 +897,17 @@ export async function probeCapabilities($, state) {
     state.identity?.cliVersion !== observed.cliVersion
   )
     throw new Error("stale-capability-probe");
-  const report = {
-    version: CLAUDE_BRIDGE_COMPATIBILITY.capabilityVersion,
-    available: [...CLAUDE_BRIDGE_REQUIRED_CAPABILITIES],
+  const capabilities = {
+    nativeCapabilities: {
+      version: CLAUDE_BRIDGE_COMPATIBILITY.capabilityVersion,
+      available: [...CLAUDE_BRIDGE_REQUIRED_CAPABILITIES],
+    },
+    clientFeatures: reloadPluginsSupported
+      ? [...CLIENT_FEATURES, CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE]
+      : CLIENT_FEATURES,
   };
-  const clientFeatures = reloadPluginsSupported
-    ? [...CLIENT_FEATURES, CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE]
-    : CLIENT_FEATURES;
-  // Another identity read can replace the object while these calls await.
-  // Publish the successful probe to the matching current identity too, so its
-  // first snapshot cannot lose the report accepted in the pairing handshake.
-  observed.nativeCapabilities = report;
-  state.identity.nativeCapabilities = report;
-  observed.clientFeatures = clientFeatures;
-  state.identity.clientFeatures = clientFeatures;
-  return observed;
+  Object.assign(state.identity, capabilities);
+  return Object.assign(observed, capabilities);
 }
 
 function record(state, event) {

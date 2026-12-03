@@ -36,6 +36,7 @@ import {
   type ContextUsage,
 } from "../../context-usage";
 import {
+  CLAUDE_BRIDGE_MANAGED_ENV,
   claudeModelOption,
   isClaudePermissionMode,
   parseClaudeSlashCommand,
@@ -2702,6 +2703,7 @@ export class ClaudeManagedRunnerProcess {
           // environment says. (The Monitor tool is offered either way.)
           env: {
             ...this.environment,
+            [CLAUDE_BRIDGE_MANAGED_ENV]: "1",
             ...(this.state.backgroundTasksEnabled
               ? {}
               : { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" }),

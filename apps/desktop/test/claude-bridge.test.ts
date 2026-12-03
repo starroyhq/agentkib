@@ -1867,6 +1867,19 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       ).toBe(409);
     }
   });
+  it.each(["0.4.0", "0.5.21"])(
+    "reconnects a supported plugin %s with the v1 contract",
+    async (pluginVersion) => {
+      const f = await fixture(1000, undefined, undefined, undefined, pluginVersion);
+      const { bindingId } = f.connection;
+      const reconnect = await f.reconnect();
+      expect(reconnect).toMatchObject({ status: 200, body: { protocol: 1, bindingId } });
+      const credential = JSON.parse(readFileSync(reconnect.body.credentialPath, "utf8"));
+      expect(credential.pluginVersion).toBe("0.4.0");
+      expect((await f.events({ type: "snapshot", snapshot: f.snapshot })).status).toBe(200);
+      expect(f.live().connectionGeneration).toBe(reconnect.body.leaseId);
+    },
+  );
   it("takes a plugin of another release and drops the fields it does not know", async () => {
     const f = await fixture();
     await f.manage("bridge-disconnect");

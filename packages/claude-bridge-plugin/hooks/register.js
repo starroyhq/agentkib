@@ -2,10 +2,13 @@ import {
   backOffReconnect,
   discoverAgentKib,
   fetchInitialSnapshot,
+  isManagedChild,
   RECONNECT_BACKOFF_TICKS,
   runtimeReachable,
   safeAbsolute,
   safeSocket,
+  savedCredentialMissing,
+  savedCredentialStillMissing,
 } from "./connection-discovery.js";
 // Host calls stay explicit for Claude Code's static plugin validation.
 import {
@@ -2280,6 +2283,7 @@ async function pump($, state, nativeEvent = false) {
 }
 
 async function connect($, state, ticket) {
+  if (await isManagedChild($, state)) throw new Error("session-already-managed");
   // A new one-time ticket is the explicit authorization to bind the currently
   // selected native session after clear/resume or a prior disconnect.
   if (!state.connection && state.closed && !state.pendingSend) state.identity = null;
@@ -2531,8 +2535,15 @@ async function reconnectOnce($, state) {
   try {
     credential = JSON.parse(await $.fs.read(path));
   } catch (error) {
-    if (state.generation === generation && !state.closed)
+    const missing = await savedCredentialMissing($, path);
+    if (state.generation === generation && !state.closed) {
       state.connectionStatusReason = "saved-connection-unreadable";
+      if (missing) {
+        state.needsReconnect = false;
+        state.autoDone.delete(previousIdentity.nativeId);
+        return;
+      }
+    }
     throw error;
   }
   if (state.generation !== generation || state.closed) throw new Error("stale-reconnect");
@@ -2612,6 +2623,7 @@ async function reconnectOnce($, state) {
  * AgentKib always takes precedence.
  */
 export async function autoConnect($, state) {
+  if (await isManagedChild($, state)) return;
   if (
     state.connectionStatusReason === "stale-instance" ||
     state.connection ||
@@ -2638,8 +2650,9 @@ export async function autoConnect($, state) {
     // A session paired earlier reconnects with its own credential instead.
     const credentialPath = await $.store.get(`credentialPath:${nativeId}`);
     requireGeneration(state, generation, "stale-auto-connect");
-    if (typeof credentialPath === "string") {
-      state.autoDone.add(nativeId);
+    const missing = await savedCredentialMissing($, credentialPath);
+    requireGeneration(state, generation, "stale-auto-connect");
+    if (typeof credentialPath === "string" && !missing) {
       if (state.closed) {
         state.identity = null;
         state.closed = false;
@@ -2659,9 +2672,11 @@ export async function autoConnect($, state) {
       if (reachable) sources.push(source);
     }
     if (!sources.length) {
-      state.connectionStatusReason = discovered.length
-        ? "agentkib-unreachable"
-        : "agentkib-not-found";
+      state.connectionStatusReason = missing
+        ? "saved-connection-unreadable"
+        : discovered.length
+          ? "agentkib-unreachable"
+          : "agentkib-not-found";
       return;
     }
     // After /clear or /resume the previous conversation's identity no longer applies.
@@ -2670,6 +2685,8 @@ export async function autoConnect($, state) {
     let statusReason = null;
     const observed = await probeCapabilities($, state);
     if (observed.nativeId !== nativeId) throw new Error("stale-auto-connect");
+    if (missing && !(await savedCredentialStillMissing($, nativeId, credentialPath))) return;
+    requireGeneration(state, generation, "stale-auto-connect");
     for (const source of sources) {
       let response;
       try {
@@ -2733,7 +2750,7 @@ export async function autoConnect($, state) {
       // A stale key or a session not indexed yet: try the next source, then back off.
     }
     if (statusReason) state.connectionFailure = null;
-    state.connectionStatusReason = statusReason;
+    state.connectionStatusReason = statusReason ?? (missing ? "saved-connection-unreadable" : null);
   } catch (error) {
     // A delegated reconnect can already have recorded its own diagnosis.
     if (state.generation === generation && !state.connection && !state.needsReconnect)
@@ -2767,8 +2784,8 @@ export function connectionFailureText(reason, cliVersion) {
   return describeConnectionFailure(reason, version, CLI_VERSION);
 }
 
-function startBridge($, state) {
-  if (state.bridgeStarted || state.closed) return;
+async function startBridge($, state) {
+  if ((await isManagedChild($, state)) || state.bridgeStarted || state.closed) return;
   state.bridgeStarted = true;
   $.clock.every(250, () => flush($, state));
   $.clock.every(250, () => pump($, state));
@@ -2791,6 +2808,7 @@ export function register(on) {
   const state = initialState();
   on("session.start", async ($, e, next) => {
     const generation = state.generation;
+    if ((await isManagedChild($, state)) || state.generation !== generation) return next(e);
     await $.command.register({
       name: "agentkib-connect",
       description: "Connect this session using the one-time connection code shown in AgentKib",
@@ -2802,7 +2820,7 @@ export function register(on) {
       description: "Show local AgentKib connection status without calling a model",
       immediate: true,
     });
-    if (state.generation === generation) startBridge($, state);
+    if (state.generation === generation) await startBridge($, state);
     return next(e);
   });
   on("command.run", { command: "agentkib-connect" }, async ($, e) => {
@@ -2833,7 +2851,7 @@ export function register(on) {
   }));
   on("ui.render", { component: "AbovePrompt" }, async ($, e, next) => {
     // Reloading the plugin into a running terminal may not replay session.start.
-    startBridge($, state);
+    await startBridge($, state);
     // Claude's interactive /model command also sets isWorking while its UI is open.
     // A real turn is still established independently by turn.start or turn.step.
     if (state.modelPicker && !state.currentTurnId && e.props?.isWorking === true) return next(e);
@@ -2929,9 +2947,9 @@ export function register(on) {
     return next(e);
   });
   on("turn.start", async ($, e, next) => {
-    if (e.agentId !== undefined) return next(e);
+    if (e.agentId !== undefined || (await isManagedChild($, state))) return next(e);
     if (state.handoverExit) state.handoverExit.competing = true;
-    startBridge($, state);
+    await startBridge($, state);
     state.currentTurnId = e.turnId;
     state.currentTurnStartedAt = Date.now();
     state.streamText = "";
@@ -3035,7 +3053,7 @@ export function register(on) {
     });
   });
   on("turn.complete", async ($, e, next) => {
-    if (e.agentId !== undefined) return next(e);
+    if (e.agentId !== undefined || (await isManagedChild($, state))) return next(e);
     const startedAt = e.turnId === state.currentTurnId ? state.currentTurnStartedAt : null;
     if (
       e.turnId === state.currentTurnId &&

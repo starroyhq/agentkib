@@ -201,6 +201,40 @@ function fixture(native = true, work?: NativeHistoryWork) {
   };
 }
 
+it("uses only local Worker result and transcript evidence for an indexed Codex session", async () => {
+  const f = fixture();
+  const states = f.makeOwner();
+  appendFileSync(
+    f.file,
+    JSON.stringify({
+      type: "event_msg",
+      payload: { type: "user_message", message: "Local evidence" },
+    }) + "\n",
+  );
+  const key = conversationReadKey("codex", f.home, f.nativeId);
+  expect(await states.workerContinuationResult(f.alias)).toBeUndefined();
+  states.ledger.record(
+    key,
+    {
+      id: "worker-result",
+      turnId: "fixture-turn",
+      itemId: null,
+      outcome: "failed",
+      completedAt: "2026-10-03T01:00:00Z",
+    },
+    true,
+  );
+  expect(await states.workerContinuationResult("managed")).toMatchObject({
+    freshness: "current",
+    latestResult: { turnId: "fixture-turn", outcome: "failed" },
+  });
+  expect(await states.workerEvidenceEvents(f.alias, 50)).toEqual(
+    expect.arrayContaining([expect.objectContaining({ kind: "user-message" })]),
+  );
+  expect(CodexAppServerSession.start).not.toHaveBeenCalled();
+  expect(f.request).not.toHaveBeenCalled();
+});
+
 it.each(["unchanged", "file changed", "ownership changed"] as const)(
   "commits a parsed observer slice only after verifying the current source (%s)",
   async (change) => {

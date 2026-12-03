@@ -10,6 +10,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/backend/src/orchestration-registry.ts` | `Compatibility: An old host applied its default limit as a hard pause.` | 升级后解除默认 25 轮留下的自动暂停，自设上限与人工暂停仍保留。新记录的轮次提醒、职责送达与最后派活信息是可选 JSON 键，旧宿主仍可读取。 | 0.37.6 及更早宿主写出的委派记录。 | 按 U45 保留至 0.38.0（含），且受支持的升级、回退来源都不会再留下默认轮次暂停。 |
+| `packages/backend/src/orchestration-registry.ts` | `Compatibility: Older hosts preserve the optional continuation claim in the lane JSON.` | `lane.continuationClaim` 是可选 JSON 键，与原任务表的续发来源在同一事务中查重并写入。旧记录缺键可读，0.37.6 读取和写回通道时保留该键，账本结构不变。 | 0.37.6 及更早宿主共用的委派记录和托管账本。 | 按 U45 保留至 0.38.0（含），再核对受支持的升级、降级及数据保留范围。 |
 | `packages/backend/src/agents/antigravity/antigravity-history.ts` | `A fallback starts a local snapshot. Keep its cursor bound to that source.` | ACP 历史不可读时，旧 ACP 会话 ID 仍可打开同工作区的 App／IDE 本地历史，旧游标保持原来源。 | 保存了原始 ACP 会话 ID 的索引及本地 App／IDE 记录。 | 受支持版本均采用统一会话键，且分页保存了读源和归属后，移除此跨来源兼容。 |
 | `packages/backend/src/agents/devin/devin-role-login.ts` | `Legacy builds before the shared ACP daemon accepted plain` | 旧 Devin 沿用 `devin acp`，新版明确使用独立进程。 | Devin 3000.14 和 3000.15 | 最低受支持的 Devin 提供显式独立进程模式时移除。 |
 | `apps/desktop/src/core/query-client.ts` | `fallbackQueryClient` | 保留在主应用 QueryClientProvider 外独立渲染的桌面入口所用的共享查询客户端。 | 仍可独立挂载的桌面入口及其夹具。 | 确认所有入口均由 QueryClientProvider 包裹后移除。 |
@@ -48,6 +50,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/backend/src/agents/codex/codex-native-policy.ts` | `Compatibility: Keep the original refusal for older clients.` | 只为可核实的原生 Auto 策略提供桌面单次确认。证据不足时保留原来的拒绝码。 | 无权限细节的 Codex 转录、旧端和配对端 | 当受支持的 Codex 能稳定证明原写入根和原生互斥，再评估简化。 |
 | `packages/backend/src/agents/dsh/session-provider.ts` | `legacyBytes` | 新会话首条消息沿用 DSH 插件提供的较小预算。 | 使用现有 DSH 桥接插件的会话 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/web-client/src/message-text.ts` | `REMOTE_LEGACY_CODEX` | 在使用旧 Codex 写路由时仍按已确认的主机预算校验请求。 | 使用旧 Codex 写入口的客户端 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
+| `apps/desktop/electron/main/web/service-route-inventory.test.ts` | `REMOTE_LEGACY_CODEX` | 路由清单逐项覆盖旧 Codex GET 和 POST 别名。 | 仍使用旧 Codex 别名的客户端。 | 移除协议声明中的别名时同步收紧路由清单。 |
 | `apps/desktop/electron/main/web/conversation-transport.ts` | `legacyOperation` | 旧 Codex 写路由用路径中的操作决定消息 JSON 预算，避免依据请求体中的别名放宽其他操作。 | 仍支持旧 Codex POST 的托管 Web 构建 | 删除旧 Codex POST 后，消息预算只核对通用入口的操作字段。 |
 | `apps/desktop/electron/main/web/service.test.ts` | `approveLegacyBrowser` | 已授权的旧配对夹具用来验证消息路由的普通控制仍沿用原 JSON 预算。 | 支持旧逐项授权配对的主机 | 移除逐项授权配对后，用当前配对流程验证相同边界。 |
 | `apps/desktop/test/claude-web-backend-integration.test.ts` | `approveLegacyBrowser` | 使用发送但无会话管理权限的配对夹具，验证终端退出后可随首发接管。 | 支持逐项授权的旧配对凭据 | 移除逐项授权配对后，改用当时的受限权限夹具。 |

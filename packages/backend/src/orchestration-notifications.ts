@@ -14,6 +14,7 @@ export type SessionRole =
       reportsUnavailable?: true;
       requiresUser?: true;
       recovering?: true;
+      autoTurnWarning?: Lead["autoTurnWarning"];
     }
   | { role: "worker"; leadId: string; name: string; requiresUser?: true };
 
@@ -143,6 +144,7 @@ export class OrchestrationNotifications {
         workers: lead.lanes.length,
         paused: lead.paused,
         reason: lead.paused ? lead.reason : null,
+        ...(lead.autoTurnWarning && { autoTurnWarning: lead.autoTurnWarning }),
         reports: lead.pendingReports.length + (lead.reportDeliveries?.length ?? 0),
       };
       try {

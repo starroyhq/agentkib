@@ -52,6 +52,9 @@ import {
 } from "./claude-host-state-projection";
 import { claudeProjectSkills, claudeResourceInput } from "./claude-resource-input";
 import {
+  CLAUDE_OWNER_DEVICES,
+  ClaudeHostControlPreflightError,
+  assertClaudeCommandAllowed,
   assertClaudeHostControlInput,
   assertClaudeScheduleDispatchPermit,
   assertClaudeScheduleInput,
@@ -259,7 +262,7 @@ import {
   quitWorkReason,
   type NoteQuitWorkReason,
 } from "../../sessions/quit-work-result";
-import { claudeWorkerHistoryTurns, claudeWorkerUnobservedTurns } from "./claude-worker-turns";
+import { readClaudeWorkerEndedTurns } from "./claude-worker-turns";
 import {
   assertClaudeConfigWritable,
   isClaudeConfigDirSet,
@@ -338,45 +341,14 @@ import {
 import { LeadReportNotDispatched } from "../../message-lead-reports";
 import type { ClaudeTerminalExitSource, ClaudeTerminalHandoverSource } from "./claude-bridge";
 
+export { ClaudeHostControlPreflightError } from "./claude-host-control-input";
 export { supportsClaudeVersion } from "./claude-version";
-
-/**
- * Devices that act for the person at this computer, as the terminal does: the desktop app,
- * through its own Web view or the local bridge. Paired browsers are remote devices.
- */
-const CLAUDE_OWNER_DEVICES: ReadonlySet<string> = new Set([
-  "desktop-local",
-  "agentkib-local-owner",
-]);
-
-/** Throws why AgentKib does not send this input for the device (see claude-commands). */
-function assertClaudeCommandAllowed(
-  input: unknown,
-  deviceId: string,
-  commands: readonly ClaudeCommandEntry[],
-): void {
-  const refusal = claudeInputCommandRefusal(input, {
-    owner: CLAUDE_OWNER_DEVICES.has(deviceId),
-    commands,
-  });
-  if (refusal) throw new Error(refusal);
-}
 
 /** What every goal step sends: the objective, then how to report the step. */
 function goalStepInput(objective: string, stepId: string): string {
   return `${objective}\n\nContinue the authorized goal. Before finishing this step, call the AgentKib report_goal_step MCP tool for step ${stepId}. Report continue, complete, or blocked with evidence and remaining work. A normal text reply does not complete the goal.`;
 }
 
-/** The requested mutation is durably rejected before any external effect. */
-export class ClaudeHostControlPreflightError extends Error {
-  constructor(
-    message: string,
-    readonly result: Record<string, unknown>,
-  ) {
-    super(message);
-    this.name = "ClaudeHostControlPreflightError";
-  }
-}
 const TERMINAL_CONTINUE_TEXT =
   "Continue the unfinished turn from this same session. If you were waiting for an answer or approval, ask for it again without assuming any decision.";
 const isObject = (value: unknown): value is Record<string, any> =>
@@ -6470,28 +6442,7 @@ export class ClaudeManagedReadOwner {
       record && !record.fresh
         ? this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace)
         : native?.transcript;
-    const observed = new ReadStateLedger(this.dataDir)
-      .recentTerminalResults(conversationReadKey("claude-code", home, nativeId))
-      .flatMap(({ result, startedAt }): LaneEndedTurn[] =>
-        result.turnId && result.completedAt
-          ? [
-              {
-                turnId: result.turnId,
-                outcome: result.outcome === "ended" ? "completed" : result.outcome,
-                startedAt,
-                endedAt: result.completedAt,
-                ...(result.itemId ? { historyTurnId: result.itemId } : {}),
-              },
-            ]
-          : [],
-      );
-    const history = transcript ? claudeWorkerHistoryTurns(transcript, nativeId) : [];
-    return [
-      ...observed.filter((turn) => turn.startedAt !== null),
-      ...claudeWorkerUnobservedTurns(history, observed),
-    ]
-      .sort((a, b) => Date.parse(a.endedAt!) - Date.parse(b.endedAt!))
-      .slice(-50);
+    return readClaudeWorkerEndedTurns(this.dataDir, home, nativeId, transcript);
   }
 
   #mayAwaitFirstTranscript(record: ClaudeRecord): boolean {

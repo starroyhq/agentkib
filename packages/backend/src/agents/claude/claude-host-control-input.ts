@@ -1,5 +1,9 @@
 import { validHistoryControl } from "../../history-control-schema";
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  claudeInputCommandRefusal,
+  type ClaudeCommandEntry,
+} from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import { validClaudeDeviceId, type ClaudeHostState } from "./claude-host-state";
 import { uuidPattern } from "./claude-quit-evidence";
@@ -32,6 +36,39 @@ export const claudeNativeControlFields = new Set([
   "sendAdmission",
   "publicInputHash",
 ]);
+
+/**
+ * Devices that act for the person at this computer, as the terminal does: the desktop app,
+ * through its own Web view or the local bridge. Paired browsers are remote devices.
+ */
+export const CLAUDE_OWNER_DEVICES: ReadonlySet<string> = new Set([
+  "desktop-local",
+  "agentkib-local-owner",
+]);
+
+/** Throws why AgentKib does not send this input for the device (see claude-commands). */
+export function assertClaudeCommandAllowed(
+  input: unknown,
+  deviceId: string,
+  commands: readonly ClaudeCommandEntry[],
+): void {
+  const refusal = claudeInputCommandRefusal(input, {
+    owner: CLAUDE_OWNER_DEVICES.has(deviceId),
+    commands,
+  });
+  if (refusal) throw new Error(refusal);
+}
+
+/** The requested mutation is durably rejected before any external effect. */
+export class ClaudeHostControlPreflightError extends Error {
+  constructor(
+    message: string,
+    readonly result: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = "ClaudeHostControlPreflightError";
+  }
+}
 
 export function assertClaudeHostControlInput(value: Record<string, unknown>, bootId: string) {
   const operation = value.operation as string;

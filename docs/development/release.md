@@ -76,8 +76,9 @@ version keys use immutable caching; `latest.json` uses revalidation.
 
 Configure the `COS_SECRET_ID` and `COS_SECRET_KEY` Actions secrets for a
 dedicated publisher scoped to `desktop/` in this bucket. The SDK requires
-`PutObject`, `InitiateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`,
-`ListMultipartUploads` and `ListParts` for multipart uploads. Enable anonymous
+`PutObject`, `InitiateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`
+and `AbortMultipartUpload`. Installer uploads use 1 MiB parts with 16 concurrent
+requests, verify part checksums, and log confirmed bytes every 15 seconds. Enable anonymous
 read access to the installer keys and `desktop/latest.json` and keep the
 download domain bound to the bucket with a valid HTTPS certificate. Electron
 auto-update metadata and payloads continue to be served by GitHub Releases.

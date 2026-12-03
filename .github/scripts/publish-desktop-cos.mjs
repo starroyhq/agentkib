@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { multipartUpload } from "./cos-multipart-upload.mjs";
 
 const stableVersion = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 const artifactSuffixes = {
@@ -94,8 +95,9 @@ export async function publishDesktopMirror(manifest, directory, store) {
   for (const [id, suffix] of Object.entries(artifactSuffixes)) {
     const name = fileName(manifest.version, suffix);
     const key = `desktop/releases/v${manifest.version}/${name}`;
-    if (!(await store.exists(key))) await store.upload(key, join(directory, name));
-    await store.verify(key, manifest.assets[id]);
+    const expected = manifest.assets[id];
+    if (!(await store.exists(key))) await store.upload(key, join(directory, name), expected);
+    await store.verify(key, expected);
   }
 
   const current = await store.readLatest();
@@ -106,39 +108,47 @@ export async function publishDesktopMirror(manifest, directory, store) {
   }
 }
 
-function makeStore(client) {
+function makeStore(client, authorize, signal) {
   const cos = { Bucket: bucket, Region: region, ServerSideEncryption: "AES256" };
+  const deadline = (ms) => AbortSignal.any([signal, AbortSignal.timeout(ms)]);
   return {
     async exists(key) {
       const response = await fetch(`${bucketOrigin}/${key}`, {
-        method: "HEAD", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(20_000),
+        method: "HEAD", cache: "no-store", redirect: "error", signal: deadline(20_000),
       });
       if (response.status === 404) return false;
       if (!response.ok) throw new Error(`COS HEAD returned HTTP ${response.status}: ${key}`);
       return true;
     },
-    async upload(key, path) {
+    async upload(key, path, expected) {
+      const body = await readFile(path, { signal });
+      if (body.length !== expected.size || createHash("sha256").update(body).digest("hex") !== expected.sha256) {
+        throw new Error(`Installer changed before upload: ${key}`);
+      }
       console.log(`Uploading ${key}`);
       try {
-        await client.uploadFile({
+        await multipartUpload({
           ...cos,
           Key: key,
-          FilePath: path,
-          SliceSize: 8 * 1024 * 1024,
-          ChunkSize: 16 * 1024 * 1024,
+          Body: body,
+          ContentLength: body.length,
           ContentType: "application/octet-stream",
           ContentDisposition: `attachment; filename="${key.split("/").at(-1)}"`,
           CacheControl: "public, max-age=31536000, immutable",
-          Headers: { "x-cos-forbid-overwrite": "true" },
+        }, {
+          authorize,
+          report: (message) => console.log(`${key}: ${message}`),
+          signal,
         });
       } catch (error) {
-        // An SDK error can include signed request details.
-        throw new Error(`COS upload failed for ${key} (HTTP ${Number(error.statusCode) || "unknown"})`);
+        const code = /^[A-Za-z0-9_]{1,48}$/.test(error.code ?? "") ? error.code : "unknown";
+        throw new Error(`COS upload failed for ${key} (${code}, HTTP ${Number(error.statusCode) || "unknown"})`);
       }
     },
     async verify(key, expected) {
+      console.log(`Verifying public download ${key}`);
       const response = await fetch(`${downloadOrigin}/${key}`, {
-        redirect: "error", signal: AbortSignal.timeout(15 * 60_000),
+        redirect: "error", signal: deadline(15 * 60_000),
       });
       if (response.status !== 200 || !response.body) {
         await response.body?.cancel();
@@ -150,7 +160,7 @@ function makeStore(client) {
     async readLatest() {
       const response = await fetch(`${bucketOrigin}/${latestKey}`, {
         headers: { Accept: "application/json" },
-        cache: "no-store", redirect: "error", signal: AbortSignal.timeout(20_000),
+        cache: "no-store", redirect: "error", signal: deadline(20_000),
       });
       if (response.status === 404) {
         await response.body?.cancel();
@@ -168,6 +178,7 @@ function makeStore(client) {
       return response.json();
     },
     async writeLatest(manifest) {
+      signal.throwIfAborted();
       const body = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
       try {
         await client.putObject({
@@ -191,8 +202,18 @@ async function main([tag, releasePath, directory]) {
   const release = JSON.parse(await readFile(releasePath, "utf8"));
   const manifest = await prepareManifest(tag, release, directory);
   const COS = createRequire(new URL("../cos/package.json", import.meta.url))("cos-nodejs-sdk-v5");
-  const client = new COS({ SecretId, SecretKey, Timeout: 120_000, ChunkParallelLimit: 4 });
-  await publishDesktopMirror(manifest, directory, makeStore(client));
+  const client = new COS({ SecretId, SecretKey, Timeout: 120_000 });
+  const authorize = (params) => COS.getAuthorization({ ...params, SecretId, SecretKey });
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  process.on("SIGINT", abort);
+  process.on("SIGTERM", abort);
+  try {
+    await publishDesktopMirror(manifest, directory, makeStore(client, authorize, controller.signal));
+  } finally {
+    process.off("SIGINT", abort);
+    process.off("SIGTERM", abort);
+  }
   console.log(`Desktop COS download index verified for v${manifest.version}`);
 }
 

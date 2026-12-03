@@ -81,7 +81,7 @@ jobs:
         run: pnpm --dir .github/cos install --ignore-workspace --frozen-lockfile --ignore-scripts
 
       - name: Test the desktop mirror publisher
-        run: node --test .github/scripts/publish-desktop-cos.test.mjs
+        run: node --test .github/scripts/publish-desktop-cos.test.mjs .github/scripts/cos-multipart-upload.test.mjs
 
       - name: Download published installers
         env:

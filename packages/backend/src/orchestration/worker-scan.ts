@@ -1,0 +1,215 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { hasLaterTurn, turnReport, type LaneReport } from "../orchestration-report-content";
+import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
+import type { LaneEndedTurn, LaneHost, WorkerWatch } from "../orchestration-service";
+import { traceWorkerFailure, workerToolReason } from "../orchestration-tool-results";
+import { recoverWorkerRestartLeases } from "../orchestration-worker-restart-recovery";
+import { observedTurn, workerStatus } from "../orchestration-worker-state";
+import {
+  canRecoverWorkerTaskTerminal,
+  interruptedTaskReports,
+} from "../orchestration-worker-task-recovery";
+
+/** How often to check workers and catch up on unreported turns. */
+export const CATCH_UP_MS = 20_000;
+/** A turn this recent is left to the live observers, which report it with Codex's own measure. */
+const CATCH_UP_GRACE_MS = 15_000;
+/** A fresh end keeps its normal report through the first scheduled catch-up that can see it. */
+const FRESH_END_MS = CATCH_UP_GRACE_MS + CATCH_UP_MS;
+
+type WorkerLive = Record<string, unknown> | null;
+export type WorkerObservation = {
+  lane: Lane;
+  live: WorkerLive;
+  observedAt: number;
+  sample: { current: boolean };
+};
+type WorkerScan = {
+  registry: LeadRegistry;
+  lanes: LaneHost;
+  watch: Map<string, WorkerWatch>;
+  samples: Map<string, { current: boolean }>;
+  missingTerminalSamples: Map<string, number>;
+  closed(): boolean;
+  restarting(id: string): boolean;
+  delegationChanged(): void;
+  enabledLead(id: string): boolean;
+  requireHistoryStart(lane: Lane): boolean;
+  inAssignedWorkspace(lane: Lane, live?: WorkerLive): boolean;
+  state(id: string, intent?: "supervision"): Promise<WorkerLive>;
+  isUpgradeInterruption(id: string, turnId: string): boolean;
+  supervise(
+    lane: Lane,
+    live: WorkerLive,
+    stallMinutes: number | undefined,
+    now: number,
+    current: boolean,
+  ): {
+    watch: WorkerWatch;
+    reports: LaneReport[];
+  };
+  report(id: string, reports: LaneReport[], now: number): void;
+  checkReportRecovery(id: string): Promise<void>;
+  maybeAutoAdoptTerminalLead(lead: Lead, observations: readonly WorkerObservation[]): Promise<void>;
+  kickReports(id: string, now: number): void;
+};
+
+export async function scanWorkers(
+  scan: WorkerScan,
+  previousSamples: ReadonlyMap<string, number>,
+  now: number,
+): Promise<void> {
+  try {
+    await recoverWorkerRestartLeases(
+      scan.registry.dataDir,
+      scan.registry.bootId,
+      scan.lanes.reconcileWorkerRestart,
+      (id) => scan.closed() || scan.restarting(id),
+      () => scan.delegationChanged(),
+    );
+    const leads = scan.registry.list();
+    const assigned = new Set(leads.flatMap((lead) => lead.lanes.map((lane) => lane.id)));
+    for (const id of scan.watch.keys()) if (!assigned.has(id)) scan.watch.delete(id);
+    for (const lead of leads) {
+      if (!scan.enabledLead(lead.sessionId)) continue;
+      const reports: LaneReport[] = [];
+      const observations: WorkerObservation[] = [];
+      const recoveries: Array<{
+        lane: Lane;
+        reports: LaneReport[];
+      }> = [];
+      for (const lane of lead.lanes) {
+        if (!scan.inAssignedWorkspace(lane)) {
+          scan.watch.delete(lane.id);
+          continue;
+        }
+        const sample = { current: true };
+        scan.samples.set(lane.id, sample);
+        const live = await scan.state(lane.sessionId, "supervision");
+        if (scan.closed()) return;
+        if (!scan.inAssignedWorkspace(lane, live)) {
+          scan.watch.delete(lane.id);
+          continue;
+        }
+        observations.push({ lane, live, observedAt: Date.now(), sample });
+        let turns: LaneEndedTurn[];
+        let reported: Set<string>;
+        const started = performance.now();
+        try {
+          const tasks =
+            workerStatus(live) === "idle" && scan.lanes.endedTurns
+              ? scan.registry.unreportedStartedTasks(lead.sessionId, lane.id)
+              : [];
+          turns = (await scan.lanes.endedTurns?.(lane.sessionId)) ?? [];
+          reported = scan.registry.reportedKeys(
+            lead,
+            lane,
+            turns.map(({ turnId }) => turnId),
+          );
+          if (tasks.length) {
+            const seen = scan.registry.workerHistoryTurnIds(lead.sessionId, lane, turns);
+            const missing = interruptedTaskReports(lane, tasks, seen, now);
+            if (missing.length) recoveries.push({ lane, reports: missing });
+          }
+        } catch (error) {
+          traceWorkerFailure(
+            "worker-turn-scan",
+            started,
+            workerToolReason(error) ?? REMOTE_ERROR_CODES.workerHistoryReadFailed,
+          );
+          continue;
+        }
+        const joined = Date.parse(lane.createdAt);
+        const activeTurn = observedTurn(live);
+        for (const turn of turns) {
+          const started = turn.startedAt === null ? Number.NaN : Date.parse(turn.startedAt);
+          const ended = turn.endedAt === null ? Number.NaN : Date.parse(turn.endedAt);
+          if (
+            activeTurn &&
+            now >= ended &&
+            (turn.turnId === activeTurn || turn.historyTurnId === activeTurn)
+          )
+            sample.current = false;
+          // A long DeepSeek Harness turn can begin before the history it is read from.
+          const since = turn.startedAt === null ? ended : started;
+          if (
+            reported.has(turn.turnId) ||
+            scan.isUpgradeInterruption(lane.sessionId, turn.turnId) ||
+            (turn.startedAt === null && scan.requireHistoryStart(lane)) ||
+            !(since >= joined) ||
+            !(now - ended >= CATCH_UP_GRACE_MS)
+          )
+            continue;
+          const skipEmpty =
+            (turn.outcome === "completed" || turn.outcome === "ended") &&
+            now - ended > FRESH_END_MS &&
+            hasLaterTurn(turn, ended, turns, now);
+          const report = await turnReport(
+            scan.lanes,
+            lane,
+            turn.turnId,
+            turn.outcome,
+            ended >= started ? ended - started : null,
+            turn.historyTurnId,
+            turn.replyText,
+            ended,
+            skipEmpty,
+          );
+          if (report && !scan.isUpgradeInterruption(lane.sessionId, turn.turnId))
+            reports.push({ ...report, taskTurnId: turn.taskTurnId });
+        }
+      }
+      if (scan.closed()) return;
+      const allowed = new Set(
+        lead.lanes.filter((lane) => scan.inAssignedWorkspace(lane)).map((lane) => lane.id),
+      );
+      for (const { lane, live, observedAt, sample } of observations) {
+        if (!allowed.has(lane.id)) continue;
+        let check = scan.supervise(lane, live, lead.scope.stallMinutes, observedAt, sample.current);
+        if (
+          check.watch.progress?.notice ||
+          check.reports.some(({ key }) => key?.startsWith("stall:"))
+        ) {
+          // Catch-up can spend time reading history after taking the live sample.
+          const latest = await scan.state(lane.sessionId, "supervision");
+          if (scan.closed()) return;
+          if (!scan.inAssignedWorkspace(lane, latest)) {
+            scan.watch.delete(lane.id);
+            continue;
+          }
+          check = scan.supervise(lane, latest, lead.scope.stallMinutes, Date.now(), sample.current);
+        }
+        scan.watch.set(lane.id, check.watch);
+        reports.push(...check.reports);
+      }
+      scan.report(
+        lead.sessionId,
+        reports.filter(({ laneId }) => allowed.has(laneId)),
+        now,
+      );
+      for (const { lane, reports } of recoveries) {
+        const latest = await scan.state(lane.sessionId);
+        if (scan.closed()) return;
+        if (canRecoverWorkerTaskTerminal(latest) && scan.inAssignedWorkspace(lane, latest)) {
+          const checkedAt = Date.now();
+          scan.report(
+            lead.sessionId,
+            reports.filter(({ missingTerminalTask, turnKeys }) => {
+              if (scan.isUpgradeInterruption(lane.sessionId, turnKeys![0]!)) return false;
+              const key = `${lane.id}:${missingTerminalTask}`;
+              const since = previousSamples.get(key) ?? checkedAt;
+              scan.missingTerminalSamples.set(key, since);
+              return checkedAt - since >= CATCH_UP_GRACE_MS;
+            }),
+            now,
+          );
+        }
+      }
+      await scan.checkReportRecovery(lead.sessionId);
+      await scan.maybeAutoAdoptTerminalLead(lead, observations);
+      scan.kickReports(lead.sessionId, now);
+    }
+  } finally {
+    scan.samples.clear();
+  }
+}

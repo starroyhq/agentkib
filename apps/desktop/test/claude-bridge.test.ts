@@ -2643,6 +2643,41 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       expect(f.live().sendEnabled).toBe(true);
     },
   );
+  it("forwards the native completion time to the Worker observer", async () => {
+    const f = await fixture();
+    const turnId = randomUUID();
+    const endedAt = Date.now() - 1_000;
+    const startedAt = endedAt - 4_000;
+    const turnEnded = vi.fn();
+    f.bridge.observeWorkers({
+      ...workerObserver(() => undefined),
+      isWorker: () => true,
+      turnEnded,
+    });
+    const response = await f.events(
+      { type: "turn-start", turnId, revision: 1 },
+      {
+        type: "turn-complete",
+        turnId,
+        revision: 2,
+        text: "Done.",
+        aborted: false,
+        startedAt,
+        occurredAt: endedAt,
+      },
+    );
+    expect(response.status).toBe(200);
+    expect(turnEnded).toHaveBeenCalledExactlyOnceWith(
+      f.target.sessionId,
+      turnId,
+      "completed",
+      4_000,
+      undefined,
+      "Done.",
+      endedAt,
+    );
+  });
+
   it("binds a late send to the original task and report without replacing the newer title", async () => {
     const f = await fixture(30);
     const worker = f.target.sessionId;

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import type { Lane } from "./orchestration-registry";
 
 export const WORKER_TURN_SOURCES_TABLES = `
   CREATE TABLE IF NOT EXISTS orchestration_worker_tasks (
@@ -126,6 +127,69 @@ function canonicalTurn(
       )
       .get(leadId, laneId, turnId)?.turn_id as string | undefined) ?? turnId
   );
+}
+
+/** A native prompt identifies a bridge turn only through the same session's dispatch receipt. */
+export function workerTurnsByNativeReceipt(
+  database: DatabaseSync,
+  leadId: string,
+  lane: Pick<Lane, "id" | "sessionId">,
+  promptIds: readonly string[],
+): Map<string, string> {
+  if (promptIds.length === 0) return new Map();
+  const matches = database
+    .prepare(
+      `WITH receipts AS (
+       SELECT task.turn_id,
+              CASE WHEN json_valid(command.evidence) THEN command.evidence END AS evidence
+       FROM orchestration_worker_tasks task
+       JOIN managed_commands command ON command.request_id=task.request_id AND command.session_id=?
+       WHERE task.lead_id=? AND task.lane_id=? AND task.turn_id IS NOT NULL
+         AND (command.phase='dispatched' OR (command.phase='resolved' AND
+           CASE WHEN json_valid(command.result) THEN json_extract(command.result,'$.controlOutcome') END='accepted'))
+     )
+     SELECT json_extract(evidence,'$.nativeMessageId') AS promptId, min(turn_id) AS turnId
+     FROM receipts
+     WHERE json_extract(evidence,'$.executionMode')='claude-follower'
+       AND json_extract(evidence,'$.operation') IN ('send','steer')
+       AND json_extract(evidence,'$.nativeMessageId') IN (SELECT value FROM json_each(?))
+     GROUP BY promptId HAVING count(DISTINCT turn_id)=1`,
+    )
+    .all(lane.sessionId, leadId, lane.id, JSON.stringify(promptIds)) as Array<{
+    promptId: string;
+    turnId: string;
+  }>;
+  return new Map(matches.map(({ promptId, turnId }) => [promptId, turnId]));
+}
+
+/** Expand durable aliases and newly observed receipt matches before recovering a missing end. */
+export function expandWorkerHistoryTurns(
+  database: DatabaseSync,
+  leadId: string,
+  lane: Pick<Lane, "id" | "sessionId">,
+  turnIds: Set<string>,
+  promptIds: readonly string[],
+): void {
+  for (const turnId of workerTurnsByNativeReceipt(database, leadId, lane, promptIds).values())
+    turnIds.add(turnId);
+  if (turnIds.size === 0) return;
+  const keys = JSON.stringify([...turnIds]);
+  const aliases = database
+    .prepare(
+      `WITH observed(id) AS (SELECT value FROM json_each(?)),
+     canonical(id) AS (
+       SELECT id FROM observed
+       UNION SELECT turn_id FROM orchestration_worker_turn_aliases
+       WHERE lead_id=? AND lane_id=? AND alias IN (SELECT id FROM observed)
+     )
+     SELECT alias, turn_id FROM orchestration_worker_turn_aliases
+     WHERE lead_id=? AND lane_id=? AND turn_id IN (SELECT id FROM canonical)`,
+    )
+    .all(keys, leadId, lane.id, leadId, lane.id) as Array<{ alias: string; turn_id: string }>;
+  for (const row of aliases) {
+    turnIds.add(row.alias);
+    turnIds.add(row.turn_id);
+  }
 }
 
 /** Link identities only when the provider proves they refer to the same native turn. */

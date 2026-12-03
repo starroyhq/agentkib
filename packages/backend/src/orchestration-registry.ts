@@ -20,6 +20,7 @@ import {
 import {
   bindWorkerTaskStart,
   discardUnstartedWorkerTask,
+  expandWorkerHistoryTurns,
   hasWorkerTasksTable,
   pendingWorkerTaskRequestIds,
   readWorkerTurnSources,
@@ -493,6 +494,22 @@ export class LeadRegistry {
         hasWorkerTasksTable(database) ? readUnreportedStartedTasks(database, leadId, laneId) : [],
       ) ?? []
     );
+  }
+
+  workerHistoryTurnIds(
+    leadId: string,
+    lane: Lane,
+    turns: readonly { turnId: string; taskTurnId?: string }[],
+  ): Set<string> {
+    const turnIds = new Set(turns.map(({ turnId }) => turnId));
+    const promptIds = turns.flatMap(({ taskTurnId }) => (taskTurnId ? [taskTurnId] : []));
+    for (const promptId of promptIds) turnIds.add(promptId);
+    if (turnIds.size > 0)
+      withManagedLedgerReader(this.dataDir, (database) => {
+        if (hasWorkerTasksTable(database))
+          expandWorkerHistoryTurns(database, leadId, lane, turnIds, promptIds);
+      });
+    return turnIds;
   }
 
   /** Reserve the event keys in the same write as holding or enqueuing their reports. */

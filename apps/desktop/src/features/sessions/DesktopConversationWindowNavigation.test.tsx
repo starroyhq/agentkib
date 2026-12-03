@@ -310,7 +310,9 @@ async function openDesktopConversation(options?: Parameters<typeof createHost>[0
   window.desktopConversation = host.bridge;
   const router = await renderDesktop();
   expect(screen.getByText("Existing window history")).toBeVisible();
-  await waitFor(() => expect(host.subscribe).toHaveBeenCalledWith(session.id, undefined));
+  await waitFor(() =>
+    expect(host.subscribe).toHaveBeenCalledWith(session.id, undefined, undefined, true),
+  );
   return { host, router };
 }
 
@@ -545,7 +547,9 @@ it("opens a fresh subscription when the index is re-enabled during a conversatio
 
   await act(async () => setIndexEnabled(true));
   expect(await screen.findByText("Existing window history")).toBeVisible();
-  await waitFor(() => expect(host.subscribe).toHaveBeenCalledWith(session.id, undefined));
+  await waitFor(() =>
+    expect(host.subscribe).toHaveBeenCalledWith(session.id, undefined, undefined, true),
+  );
   expect(host.envelope(0).subscriptionId).not.toBe(subscription);
   const operations = host.request.mock.calls.map(([path]) => path.split("?")[0]);
   expect(operations).toContain("events");
@@ -571,7 +575,9 @@ it("rotates beyond the desktop stream limit and releases all owners when the win
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${target.title}`) }));
     });
-    await waitFor(() => expect(host.subscribe).toHaveBeenCalledWith(target.id, undefined));
+    await waitFor(() =>
+      expect(host.subscribe).toHaveBeenCalledWith(target.id, undefined, undefined, true),
+    );
     expect(host.limitRejections).toEqual([]);
     await waitFor(() => expect(stop()).toBeEnabled());
     const reply = `Live reply from ${target.title}`;

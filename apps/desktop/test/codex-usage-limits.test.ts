@@ -116,6 +116,20 @@ async function fixture(
 }
 
 describe("Codex quota reads after a terminal usage-limit error", () => {
+  it("distinguishes a pending quota read from a recovered account for collaboration", async () => {
+    const { limits, hit, live } = await fixture();
+    const resolve = hit("first");
+    expect(live()).not.toHaveProperty("usageLimitPending");
+    const workerLive = () =>
+      limits.projectLive("session", { executionMode: "codex-managed" }, true);
+    expect(workerLive()).toMatchObject({ usageLimit: null, usageLimitPending: true });
+    await expect(limits.refreshWorker("session")).resolves.toBe(false);
+    resolve(Math.ceil(Date.now() / 1000) + 60);
+    await setImmediate();
+    expect(workerLive()).toMatchObject({ usageLimit: { kind: "weekly" } });
+    expect(workerLive()).not.toHaveProperty("usageLimitPending");
+  });
+
   it("retains a due quota continuation until the user's delegation resumes", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     let paused = true;

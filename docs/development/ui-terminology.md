@@ -186,6 +186,10 @@ D10、D11 的同 Agent 续接以“能否继续、在哪里运行”为准。用
 | 外部占用时返回该 Agent | 回 {agent} 继续 | 回 {agent} 繼續 | {agent} で続ける | Continue in {agent} |
 | 平台、Agent 或版本不支持继续 | 仅可查看 | 僅可查看 | 閲覧のみ | View only |
 | 外部或进程占用（槽位 B） | 占用中 | 佔用中 | 使用中 | In use |
+| 写入锁定需重启（本机桌面，锁卡 / 顶栏）                                                                                    | 写入锁定 · 需重启 Mac / 需重启 Mac                   | 寫入鎖定 · 需重啟 Mac / 需重啟 Mac                   | 書き込みロック中 · Mac を再起動 / Mac を再起動                                         | Writes locked · Restart Mac / Restart Mac                                                      |
+| 写入锁定需重启（配对 Web，锁卡 / 顶栏）                                                                                    | 写入锁定 · 需重启电脑 / 需重启电脑                   | 寫入鎖定 · 需重啟電腦 / 需重啟電腦                   | 書き込みロック中 · コンピューターを再起動 / コンピューターを再起動                     | Writes locked · Restart computer / Restart computer                                            |
+| 写入锁卡上的分叉动作 | 建立分支 | 建立分支 | 分岐を作成 | Fork session |
+| 写入锁卡有草稿 | 草稿已保留 | 草稿已保留 | 下書き保持中 | Draft saved |
 | 宿主队列暂停（槽位 B） | 排队已暂停 | 佇列已暫停 | キュー一時停止 | Queue paused |
 | 桌面、Web 会话页与电脑断开约 2 秒（槽位 A） | 连接中断 | 連線中斷 | 接続が切れました | Connection lost |
 | 手机与电脑断开、重连（槽位 A） | 电脑离线 / 重连中 | 電腦離線 / 重新連線中 | オフライン / 再接続中 | Computer offline / Reconnecting |

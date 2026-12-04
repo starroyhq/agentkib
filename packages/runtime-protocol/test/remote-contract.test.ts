@@ -19,7 +19,9 @@ import {
   REMOTE_NOTIFICATION_POLICY_CONTRACT,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
   REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT,
+  REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT,
   REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT,
+  REMOTE_USER_TODO_CONTRACT,
   REMOTE_READ_STATE_UPDATE_CONTRACT,
   REMOTE_RECEIPT_ROUTE,
   REMOTE_REQUEST_PATH,
@@ -40,6 +42,9 @@ import {
   type RemoteErrorRetry,
   type SessionQuestionReplyFields,
   type SessionState,
+  type UserTodoHistoryPage,
+  type UserTodoMutationRequest,
+  type UserTodoMutationResult,
   type WorkerReportView,
 } from "../src/generated/remote-contract.ts";
 import { checkRemoteErrorRetry } from "../scripts/check-remote-error-retry.mjs";
@@ -54,10 +59,45 @@ import type {
   ConversationEventPage,
 } from "../../web-client/src/conversation-event.ts";
 import type { ControlReceipt, ProjectAgentState } from "../../web-client/src/index.ts";
+import type { ConversationTaskSummary } from "../../web-client/src/task-summary.ts";
 
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
 );
+
+const teamFixture = JSON.parse(
+  readFileSync(new URL("./fixtures/project-agent-team-template.json", import.meta.url), "utf8"),
+);
+
+test("team templates negotiate independently from existing Worker assignment", () => {
+  const contract = REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT;
+  const key = REMOTE_CAPABILITIES.access.projectAgentTeamTemplateVersion;
+  assert.ok(contract.optional);
+  assert.equal(
+    teamFixture.capableHost[key],
+    REMOTE_FEATURE_VERSIONS.projectAgentTeamTemplateVersion,
+  );
+  assert.equal(Object.hasOwn(teamFixture.oldHost.access, key), false);
+  const { [contract.overviewField]: team, ...lead } = teamFixture.freeOverview.lead;
+  assert.deepEqual(lead, teamFixture.oldHost.overview.lead);
+  assert.deepEqual(team, { revision: 0, teamRevision: 0, templateId: null, positions: [] });
+  assert.equal(teamFixture.readQuery.operation, contract.readOperation);
+  for (const input of [teamFixture.assignExisting, teamFixture.assignNewSession]) {
+    assert.equal(input.operation, REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT.assignOperation);
+    assert.equal(input.workers.length, 1);
+    assert.equal(input[contract.assignmentField].positionId, "pos-qa");
+    assert.equal(Object.hasOwn(input, "model"), false);
+  }
+  assert.equal(teamFixture.saveTier.operation, contract.saveOperation);
+  assert.equal(teamFixture.setCover.operation, contract.coverOperation);
+  assert.ok(
+    teamFixture.saveTier.confirmedRemovals.every(({ sessionId, positionId }) =>
+      teamFixture.configuredOverview.lead.team.positions.some(
+        (position) => position.sessionId === sessionId && position.positionId === positionId,
+      ),
+    ),
+  );
+});
 
 test("peer history uses shared message, page and controller cache budgets", () => {
   assert.equal(SESSION_MESSAGE_LIMITS.bytes, 640 * 1024);
@@ -78,7 +118,9 @@ const sessionStateSamples = JSON.parse(
   | "unconfirmedSettings"
   | "terminalWaitingForSendAck"
   | "workspaceMismatchWithFork"
-  | "writerCleanupUnconfirmed",
+  | "writerCleanupUnconfirmed"
+  | "writerCleanupHostRestartWithFork"
+  | "writerCleanupHostRestartOnly",
   SessionStateSample
 >;
 
@@ -140,6 +182,42 @@ test("shared live examples preserve the legacy payload and opt into a closed ses
       { kind: "action", action: "fork" },
     ],
   });
+  for (const [sample, mayFork] of [
+    [samples.writerCleanupHostRestartWithFork, true],
+    [samples.writerCleanupHostRestartOnly, false],
+  ] as const) {
+    const state = parseSessionState(sample.live.state)!;
+    assert.deepEqual(state.controls.send, {
+      state: "disabled",
+      reason: "writer-unconfirmed",
+      recoveries: [
+        ...(mayFork ? [{ kind: "action", action: "fork" }] : []),
+        { kind: "automatic", signal: "host-restart" },
+      ],
+    });
+    assert.equal(state.controls.fork.state, mayFork ? "enabled" : "disabled");
+  }
+});
+
+test("skips future recovery choices without hiding the state or enabling a control", () => {
+  const samples = JSON.parse(
+    readFileSync(
+      new URL("./fixtures/session-state-future-recoveries.json", import.meta.url),
+      "utf8",
+    ),
+  ) as Record<string, { send: object; expected: object[] }>;
+  const worker = parseSessionState(sessionStateSamples.managedWorker.live.state)!;
+  for (const [name, { send, expected }] of Object.entries(samples)) {
+    const input = { ...worker, controls: { ...worker.controls, send } };
+    const snapshot = structuredClone(input);
+    const parsed = parseSessionState(input);
+    assert.deepEqual(
+      parsed,
+      { ...worker, controls: { ...worker.controls, send: { ...send, recoveries: expected } } },
+      name,
+    );
+    assert.deepEqual(input, snapshot, name);
+  }
 });
 
 test("rejects malformed session state combinations from the shared TS and Dart fixtures", () => {
@@ -209,6 +287,98 @@ test("shared event examples cover the optional Worker report contract", () => {
   assert.equal(withRole?.workerRoleLabel, "Validation");
   assert.ok(!WorkerReportPart.required.some((key: string) => key === "workerRoleLabel"));
   assert.equal(WorkerReportPart.properties.workerRoleLabel.type, "string");
+});
+
+test("user todos extend the optional task summary without changing the previous groups", () => {
+  const { field, container, optional, operation, tool, schema } = REMOTE_USER_TODO_CONTRACT;
+  const samples = JSON.parse(
+    readFileSync(new URL("./fixtures/user-todos.json", import.meta.url), "utf8"),
+  ) as Record<"legacy" | "empty" | "current", { taskSummary: ConversationTaskSummary }> & {
+    actions: Record<"chooseOption" | "chooseText" | "defer", UserTodoMutationRequest>;
+    results: Record<
+      "accepted" | "stale" | "sourceDeleted" | "notDispatched" | "alreadyResolved",
+      UserTodoMutationResult
+    >;
+    http: { stale: { status: number; body: UserTodoMutationResult } };
+    history: { page: UserTodoHistoryPage };
+  };
+  assert.equal(optional, true);
+  assert.equal(operation, "user-todo");
+  assert.equal(tool, "worker_usertodo");
+  assert.match(tool, /^worker_[a-z]{1,16}$/);
+  assert.equal(Object.hasOwn(samples.legacy[container], field), false);
+  assert.deepEqual(samples.empty[container][field], { count: 0, entries: [] });
+  const current = samples.current[container];
+  assert.deepEqual(current.groups, samples.legacy[container].groups);
+  const todos = current[field]!;
+  assert.deepEqual(
+    todos.entries.map(({ kind }) => kind),
+    schema.$defs.UserTodoKind.enum,
+  );
+  assert.equal(
+    todos.count,
+    todos.entries.filter(({ state, deferred }) => state === "open" && !deferred).length,
+  );
+  assert.equal(todos.entries[1]?.delivery?.state, "unknown");
+  assert.equal(todos.entries[1]?.source.sessionId, undefined);
+  assert.equal(samples.actions.chooseText.action, "choose");
+  assert.ok("text" in samples.actions.chooseText && !("optionId" in samples.actions.chooseText));
+  assert.ok(
+    "optionId" in samples.actions.chooseOption && !("text" in samples.actions.chooseOption),
+  );
+  assert.equal(samples.actions.defer.action, "defer");
+  const { stale, sourceDeleted, notDispatched, alreadyResolved } = samples.results;
+  assert.equal(stale.accepted, false);
+  assert.equal(stale.reason, REMOTE_ERROR_CODES.userTodoChanged);
+  assert.equal(stale.error, stale.reason);
+  assert.deepEqual(samples.http.stale, fixture.errors.userTodoChanged.http);
+  for (const result of Object.values(samples.results))
+    assert.ok(
+      matchesBodySchema(result, schema.$defs.UserTodoMutationResult),
+      JSON.stringify(result),
+    );
+  assert.ok(
+    matchesBodySchema(
+      { accepted: false, reason: stale.reason },
+      schema.$defs.UserTodoMutationResult,
+    ),
+  );
+  assert.ok(
+    !matchesBodySchema({ accepted: true, error: stale.error }, schema.$defs.UserTodoMutationResult),
+  );
+  assert.ok(!matchesBodySchema({ accepted: false }, schema.$defs.UserTodoMutationResult));
+  assert.ok(
+    !matchesBodySchema(
+      { ...stale, error: REMOTE_ERROR_CODES.userTodoAlreadyResolved },
+      schema.$defs.UserTodoMutationResult,
+    ),
+  );
+  assert.ok(
+    !matchesBodySchema(
+      { ...stale, reason: REMOTE_ERROR_CODES.userTodoLimitReached },
+      schema.$defs.UserTodoMutationResult,
+    ),
+  );
+  assert.equal(samples.results.accepted.todo?.delivery?.queued, true);
+  assert.equal(sourceDeleted.accepted, true);
+  assert.equal(sourceDeleted.todo?.state, "done");
+  assert.equal(sourceDeleted.todo?.source.state, "deleted");
+  assert.equal(sourceDeleted.todo?.source.sessionId, undefined);
+  assert.equal(sourceDeleted.todo?.source.turnId, undefined);
+  assert.deepEqual(sourceDeleted.todo?.delivery, { state: "skipped" });
+  assert.equal(notDispatched.accepted, true);
+  assert.equal(notDispatched.todo?.state, "open");
+  assert.equal(notDispatched.todo?.choice, undefined);
+  assert.deepEqual(notDispatched.todo?.delivery, {
+    state: "not-dispatched",
+    reason: REMOTE_ERROR_CODES.requestInterrupted,
+  });
+  assert.equal(alreadyResolved.accepted, false);
+  assert.equal(alreadyResolved.reason, REMOTE_ERROR_CODES.userTodoAlreadyResolved);
+  assert.equal(alreadyResolved.error, alreadyResolved.reason);
+  assert.deepEqual(alreadyResolved.todo, samples.results.accepted.todo);
+  assert.deepEqual(samples.history.page.entries, [samples.results.accepted.todo]);
+  assert.equal(samples.history.page.nextCursor, "fixture-next-page");
 });
 
 test("Worker role editing shares limits, authorship and activity fields across clients", () => {
@@ -473,6 +643,24 @@ test("Project Agent notice is an optional field on the existing lead overview", 
   );
 });
 
+test("Worker continuation is optional, and carries the exact turn and runtime boot", () => {
+  const { continuation } = REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT;
+  const { request, worker, disabled, oldHost, receipt } =
+    fixture.projectAgentOverview.withContinuation;
+  assert.equal(continuation.optional, true);
+  assert.equal(request.operation, continuation.operation);
+  const { operation: _operation, ...fields } = request;
+  assert.deepEqual(Object.keys(fields).sort(), [...continuation.requestFields].sort());
+  assert.deepEqual(worker[continuation.workerField], {
+    turnId: request.turnId,
+    runtimeBootId: request.runtimeBootId,
+  });
+  assert.equal(disabled[continuation.workerField], null);
+  assert.equal(Object.hasOwn(oldHost, continuation.workerField), false);
+  assert.equal(receipt.requestId, request.requestId);
+  assert.equal(receipt.controlOutcome, "accepted");
+});
+
 test("paired Worker assignment is an additive versioned operation on the existing route", () => {
   const key = REMOTE_CAPABILITIES.access.projectAgentAssignmentVersion;
   assert.equal(
@@ -606,6 +794,95 @@ function assertIpc(shape: IpcShape, sample: unknown, code: string) {
   }
 }
 
+type BodySchema = {
+  $ref?: string;
+  oneOf?: readonly BodySchema[];
+  const?: unknown;
+  enum?: readonly unknown[];
+  type?: string;
+  required?: readonly string[];
+  properties?: Readonly<Record<string, BodySchema>>;
+  additionalProperties?: boolean;
+  items?: BodySchema;
+  minItems?: number;
+  maxItems?: number;
+  minLength?: number;
+  maxLength?: number;
+  minimum?: number;
+  format?: string;
+};
+
+const httpBodySchemas: Readonly<Record<string, BodySchema>> =
+  REMOTE_USER_TODO_CONTRACT.schema.$defs;
+
+function matchesBodySchema(value: unknown, schema: BodySchema): boolean {
+  if (schema.$ref) {
+    const name = schema.$ref.slice("#/$defs/".length);
+    assert.ok(
+      schema.$ref.startsWith("#/$defs/") && Object.hasOwn(httpBodySchemas, name),
+      schema.$ref,
+    );
+    return matchesBodySchema(value, httpBodySchemas[name]!);
+  }
+  if (schema.oneOf)
+    return schema.oneOf.filter((variant) => matchesBodySchema(value, variant)).length === 1;
+  if (Object.hasOwn(schema, "const")) return Object.is(value, schema.const);
+  if (schema.enum) return schema.enum.includes(value);
+  if (schema.type === "object") {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    if (!schema.required?.every((key) => Object.hasOwn(value, key))) return false;
+    return Object.entries(value).every(([key, field]) => {
+      const property = schema.properties?.[key];
+      return property ? matchesBodySchema(field, property) : schema.additionalProperties !== false;
+    });
+  }
+  if (schema.type === "array") {
+    assert.ok(schema.items);
+    return (
+      Array.isArray(value) &&
+      value.length >= (schema.minItems ?? 0) &&
+      value.length <= (schema.maxItems ?? Infinity) &&
+      value.every((item) => matchesBodySchema(item, schema.items!))
+    );
+  }
+  if (schema.type === "integer")
+    return (
+      typeof value === "number" && Number.isInteger(value) && value >= (schema.minimum ?? -Infinity)
+    );
+  if (schema.type === "boolean") return typeof value === "boolean";
+  if (schema.type === "string") {
+    if (typeof value !== "string") return false;
+    if (schema.format === "uuid" && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value))
+      return false;
+    if (schema.format === "date-time" && !Number.isFinite(Date.parse(value))) return false;
+    const length = [...value].length;
+    return length >= (schema.minLength ?? 0) && length <= (schema.maxLength ?? Infinity);
+  }
+  throw new Error(`Unsupported HTTP body schema: ${schema.type}`);
+}
+
+function assertErrorHttp(
+  http: { status: number; reasonFor?: string; body?: string },
+  sample: { status: number; body: Record<string, unknown> },
+  code: string,
+) {
+  if (!http.body) {
+    assert.deepEqual(
+      sample,
+      {
+        status: http.status,
+        body: http.reasonFor ? { error: http.reasonFor, reason: code } : { error: code },
+      },
+      code,
+    );
+    return;
+  }
+  assert.deepEqual(sample, { status: http.status, body: sample.body }, code);
+  assert.equal(sample.body.error, http.reasonFor ?? code, code);
+  assert.ok(Object.hasOwn(httpBodySchemas, http.body), http.body);
+  assert.ok(matchesBodySchema(sample.body, httpBodySchemas[http.body]!), code);
+}
+
 test("every error has a shared response example for its HTTP and IPC representations", () => {
   const codes = Object.values(REMOTE_ERROR_CODES);
   assert.equal(new Set(codes).size, codes.length);
@@ -617,14 +894,7 @@ test("every error has a shared response example for its HTTP and IPC representat
     if ("http" in error) {
       const primaryCode = "reasonFor" in error.http ? error.http.reasonFor : undefined;
       if (primaryCode) assert.ok(codes.includes(primaryCode), key);
-      assert.deepEqual(
-        sample.http,
-        {
-          status: error.http.status,
-          body: primaryCode ? { error: primaryCode, reason: error.code } : { error: error.code },
-        },
-        key,
-      );
+      assertErrorHttp(error.http, sample.http, error.code);
       const overrides = "overrides" in error.http ? error.http.overrides : undefined;
       assert.deepEqual(sample.httpStatusOverrides, overrides, key);
       const additional = "additional" in error.http ? error.http.additional : {};
@@ -667,13 +937,7 @@ test("shared retry examples exercise every policy without changing response bodi
     const sample = fixture.errors[name];
     assert.equal(contract.retry, retry, name);
     if ("http" in contract) {
-      const http = contract.http;
-      assert.deepEqual(
-        sample.http.body,
-        "reasonFor" in http
-          ? { error: http.reasonFor, reason: contract.code }
-          : { error: contract.code },
-      );
+      assertErrorHttp(contract.http, sample.http, contract.code);
     } else {
       assert.equal(sample.http, undefined, name);
     }
@@ -832,4 +1096,10 @@ test("native input correlation distinguishes a matching row, retirement and miss
   assert.equal(exitedWriterReceipt.ack?.[receiptField], null);
   assert.equal(exitedWriterReceipt.status, "unknown");
   assert.equal(pendingReceipt.ack?.[receiptField], undefined);
+});
+
+test("uses an optional count and eligibility timestamp for blocked Lead reports", () => {
+  const { withReportWait, beforeReportWait } = fixture.projectAgentOverview;
+  assert.deepEqual(withReportWait.lead.reportWait, { count: 2, since: 1796370000000 });
+  assert.equal("reportWait" in beforeReportWait.lead, false);
 });

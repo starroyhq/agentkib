@@ -45,7 +45,7 @@ export async function invalidateHostSchedule(
 export interface ClaudeScheduledSession {
   sessionId: string;
   /** Absent on the existing Claude host path. */
-  agent?: "devin" | "antigravity" | "codex";
+  agent?: "devin" | "antigravity" | "codex" | "deepseek-harness";
   workspaceId: string;
   runtimeBootId: string;
   revision: number;
@@ -431,7 +431,7 @@ export class ClaudeHostScheduler {
           await this.pause(session, "authorization-revoked");
         continue;
       }
-      const retry = claude ? this.retries.get(session.sessionId) : undefined;
+      const retry = this.retries.get(session.sessionId);
       if (retry && retry.key === scheduleRetryKey(session) && Date.now() < retry.retryAt) continue;
       const authorityIsCurrent = () =>
         this.authorities.has(authority) &&
@@ -462,7 +462,8 @@ export class ClaudeHostScheduler {
           throw error;
         })) as Record<string, unknown> | undefined;
         if (prepared?.accepted !== true || typeof prepared.permitId !== "string") {
-          if (claude) this.deferRetry(session);
+          if (claude || (serial && prepared?.reason === REMOTE_ERROR_CODES.workerBusy))
+            this.deferRetry(session);
           continue;
         }
         if (claude)
@@ -500,14 +501,18 @@ export class ClaudeHostScheduler {
           if (
             serial &&
             outcome?.accepted === false &&
-            outcome.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched &&
-            outcome.reason === REMOTE_ERROR_CODES.workerRemoved
-          )
-            continue;
+            outcome.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched
+          ) {
+            if (outcome.reason === REMOTE_ERROR_CODES.workerRemoved) continue;
+            if (outcome.reason === REMOTE_ERROR_CODES.workerBusy) {
+              this.deferRetry(session);
+              continue;
+            }
+          }
           if (recovery) recoverDispatch(recovery);
           else if (authorityIsCurrent())
             await this.pause(session, "scheduled-dispatch-unconfirmed");
-        } else if (claude) this.retries.delete(session.sessionId);
+        } else this.retries.delete(session.sessionId);
       } catch {
         // A replacement desktop owns an unsent permit's expiry. Once dispatch was attempted,
         // the original request still needs a receipt lookup.

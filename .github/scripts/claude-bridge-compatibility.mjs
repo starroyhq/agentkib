@@ -10,6 +10,7 @@ import {
 const repository = path.resolve(import.meta.dirname, "../..");
 const registry = "https://registry.npmjs.org";
 const systemPath = "/usr/bin:/bin:/usr/sbin:/sbin";
+export const SANDBOX_STARTUP_TIMEOUT_MS = 45_000;
 const bridgeRegressionSuites = [
   "test/claude-bridge-plugin.test.ts",
   "test/claude-bridge-capability-contract.test.ts",
@@ -179,17 +180,20 @@ export function verifySandboxBoundaries(profile, options, bridge = false) {
   // Test-net is only used with the loopback-enabled profile: the deny rule
   // prevents the connection before any packet can leave the machine.
   const remote = bridge ? "203.0.113.1" : "127.0.0.1";
+  // The child only uses the standard library. Avoid start-up hooks, and fail
+  // immediately if an allowed TCP connect would otherwise wait for a network.
+  const python = ["/usr/bin/python3", "-I", "-S", "-c"];
   for (const [label, code] of [
     [
       "network-barrier",
-      `import socket,sys\ns=socket.socket()\ntry: s.connect(('${remote}',9))\nexcept PermissionError as e: sys.exit(0 if e.errno == 1 else 1)\nsys.exit(1)`,
+      `import socket,sys\ns=socket.socket()\ns.setblocking(False)\ntry: s.connect(('${remote}',9))\nexcept PermissionError as e: sys.exit(0 if e.errno == 1 else 1)\nsys.exit(1)`,
     ],
     [
       "personal-directory-barrier",
       "import os,sys\ntry: os.listdir('/Users')\nexcept PermissionError as e: sys.exit(0 if e.errno == 1 else 1)\nsys.exit(1)",
     ],
   ])
-    run(label, "/usr/bin/sandbox-exec", ["-f", profile, "/usr/bin/python3", "-c", code], options);
+    run(label, "/usr/bin/sandbox-exec", ["-f", profile, ...python, code], options);
   if (bridge)
     run(
       "loopback-bind",
@@ -197,8 +201,7 @@ export function verifySandboxBoundaries(profile, options, bridge = false) {
       [
         "-f",
         profile,
-        "/usr/bin/python3",
-        "-c",
+        ...python,
         "import socket\ns=socket.socket()\ns.bind(('127.0.0.1',0))\ns.listen(1)\ns.close()",
       ],
       options,
@@ -229,7 +232,11 @@ export async function checkCompatibility({ version = "latest", cli, bridgeTests 
       await writeFile(path.join(root, file), "manage-package-manager-versions=false\n", {
         mode: 0o600,
       });
-    const options = { env: environment, cwd: path.join(root, "workspace"), timeout: 45_000 };
+    const options = {
+      env: environment,
+      cwd: path.join(root, "workspace"),
+      timeout: SANDBOX_STARTUP_TIMEOUT_MS,
+    };
     let executable = cli;
     if (!executable) {
       run(

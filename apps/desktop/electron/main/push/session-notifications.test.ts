@@ -3,7 +3,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HomeSession } from "@agentkib/session-catalog";
-import type { DesktopNotificationPermission } from "@agentkib/runtime-protocol";
+import {
+  PROJECT_AGENT_URGENT_TODO,
+  type DesktopNotificationPermission,
+} from "@agentkib/runtime-protocol";
 import type { IpcMainInvokeEvent } from "electron";
 import { expect, it, vi } from "vitest";
 import type { TrustedIpcHandler } from "../ipc/registrar";
@@ -13,7 +16,12 @@ import { createSessionNotifications } from "./session-notifications";
 const mocks = vi.hoisted(() => ({
   status: vi.fn<() => Promise<DesktopNotificationPermission>>(),
   requestPermission: vi.fn<() => Promise<DesktopNotificationPermission>>(),
-  show: vi.fn<(notice: { sessionId: string; body: string }) => Promise<boolean>>(),
+  show: vi.fn<
+    (
+      notice: { sessionId: string; body: string },
+      valid?: () => boolean | Promise<boolean>,
+    ) => Promise<boolean>
+  >(),
   permissionChanged: vi.fn<() => void>(),
 }));
 
@@ -86,9 +94,10 @@ it("recovers a timed-out macOS permission request on catalog activity without a 
   mocks.show.mockResolvedValue(true);
   await policy.initialize();
   const notifications = createSessionNotifications(runtime, {
-    remote: { onPushChanged: vi.fn() } as unknown as Parameters<
-      typeof createSessionNotifications
-    >[1]["remote"],
+    remote: {
+      onPushChanged: vi.fn(),
+      runtime: vi.fn().mockResolvedValue(["urgent"]),
+    } as unknown as Parameters<typeof createSessionNotifications>[1]["remote"],
     policy,
     workerStatus: async () => ({ worker: false, delegated: false }),
     computerName: async () => "Mac",
@@ -120,6 +129,22 @@ it("recovers a timed-out macOS permission request on catalog activity without a 
       expect.any(Function),
     );
     expect(mocks.requestPermission).toHaveBeenCalledOnce();
+
+    mocks.show.mockClear();
+    const notice = runtime.on.mock.calls.find(([method]) => method === "notification")?.[1];
+    expect(notice).toBeTypeOf("function");
+    const payload = { sessionId: "session", todoId: "urgent", text: "Do not show this" };
+    notice(PROJECT_AGENT_URGENT_TODO, payload);
+    notice(PROJECT_AGENT_URGENT_TODO, payload);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(mocks.show).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        sessionId: "session",
+        notificationKey: "todo:session",
+        body: "To-dos · 1 blocking",
+      }),
+      expect.any(Function),
+    );
   } finally {
     await notifications.stop();
     await rm(directory, { recursive: true, force: true });

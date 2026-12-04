@@ -415,8 +415,9 @@ function projectQueue(raw: unknown): SessionProviderResults["queue-list"] {
           input.data.some(
             (entry) => entry.type !== "text" || entry.text?.startsWith("User attached file "),
           ));
-      if (!hasAttachments) return item;
-      // The host refuses text edits on queued input with attachments for every provider.
+      if (!hasAttachments || (item.queueSource === "host" && item.actions?.update?.available))
+        return item;
+      // Native queues give no editing guarantee for attached input.
       return {
         ...item,
         actions: {

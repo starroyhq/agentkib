@@ -37,6 +37,8 @@ type Plan = {
   autoProbeMode?: "auto" | "default" | "rejected";
   autoProbePort?: number;
   appliedModel?: string;
+  firstSettingsReadMissing?: boolean;
+  initializeRejected?: boolean;
   permissionModeAck?: "auto" | "default" | "rejected";
   /** Emitted before the initialize response. */
   beforeInitialize?: unknown[];
@@ -90,6 +92,7 @@ const autoProbe = args.includes('--no-session-persistence') &&
   args[args.indexOf('--permission-mode') + 1] === 'auto';
 log({args});
 let first;
+let settingsReads = 0;
 readline.createInterface({input: process.stdin}).on('line', (line) => {
   const frame = JSON.parse(line); log(frame);
   if (frame.type === 'control_request') {
@@ -108,11 +111,13 @@ readline.createInterface({input: process.stdin}).on('line', (line) => {
         supportedEffortLevels: ['low', 'high'], supportsAutoMode: scenario.supportsAutoMode}],
       commands: [],
       current_permission_mode: autoProbe ? scenario.autoProbeMode : scenario.initializeMode,
-    } : subtype === 'get_settings' ? {applied: {model: scenario.appliedModel}}
+    } : subtype === 'get_settings' ? {
+      applied: {model: ++settingsReads === 1 && scenario.firstSettingsReadMissing ? undefined : scenario.appliedModel},
+    }
       : subtype === 'set_permission_mode' ? {mode: scenario.permissionModeAck}
       : {};
     function reply() {
-      if (initialize && autoProbe && scenario.autoProbeMode === 'rejected') {
+      if (initialize && (scenario.initializeRejected || (autoProbe && scenario.autoProbeMode === 'rejected'))) {
         send({type: 'control_response', response: {
           subtype: 'error', request_id: frame.request_id, error: 'Synthetic initialize rejection',
         }});
@@ -213,6 +218,61 @@ async function turn(runner: ClaudeManagedRunnerProcess, f: ReturnType<typeof fix
   await runner.send(f.executable, "synthetic turn", randomUUID(), runner.snapshot().revision);
   await expect.poll(() => runner.snapshot().status).toBe("idle");
 }
+
+describe("managed Auto after terminal handover", () => {
+  it.each([
+    [{ initializeRejected: true }, "claude-handover-initialize-unconfirmed", 0],
+    [{ initializeMode: "default" }, "claude-terminal-handover-permission-unconfirmed", 0],
+    [{ initializeMode: "auto" }, "claude-handover-settings-unconfirmed", 2],
+    [
+      { initializeMode: "auto", appliedModel: "another-model" },
+      "claude-terminal-handover-model-unconfirmed",
+      1,
+    ],
+  ] as const)("refuses %j before the dispatch claim", async (plan, reason, reads) => {
+    const f = fixture();
+    f.setPlan(plan);
+    const runner = runnerFor(f, {
+      terminalHandover: true,
+      permissionMode: "auto",
+      model: "fixture-model",
+    });
+    const claim = vi.fn();
+    await expect(runner.send(f.executable, "input", randomUUID(), 0, claim)).rejects.toThrow(
+      reason,
+    );
+    expect(claim).not.toHaveBeenCalled();
+    expect(f.frames().filter((frame) => frame.type === "user")).toEqual([]);
+    expect(f.frames().filter((frame) => frame.request?.subtype === "get_settings")).toHaveLength(
+      reads,
+    );
+  });
+
+  it.each([
+    [{ initializeMode: "auto", firstSettingsReadMissing: true }, 2],
+    [{ afterInitialize: [status("auto")] }, 1],
+  ] as const)(
+    "rechecks temporary missing evidence in the same runner with %j",
+    async (plan, reads) => {
+      const f = fixture();
+      f.setPlan({ ...plan, appliedModel: "fixture-model" });
+      const runner = runnerFor(f, {
+        terminalHandover: true,
+        permissionMode: "auto",
+        model: "fixture-model",
+      });
+      const claim = vi.fn();
+      await runner.send(f.executable, "input", randomUUID(), 0, claim);
+      await expect.poll(() => runner.snapshot().status).toBe("idle");
+      expect(claim).toHaveBeenCalledOnce();
+      expect(f.frames().filter((frame) => frame.args)).toHaveLength(1);
+      expect(f.frames().filter((frame) => frame.type === "user")).toHaveLength(1);
+      expect(f.frames().filter((frame) => frame.request?.subtype === "get_settings")).toHaveLength(
+        reads,
+      );
+    },
+  );
+});
 
 // Long or structured values get a short label so a failing run keeps readable titles.
 const malformed: Array<{ label: string; value: unknown }> = [

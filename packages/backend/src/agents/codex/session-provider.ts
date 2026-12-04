@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { withCodexWorkerContext } from "./worker-context";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -176,7 +177,7 @@ import {
   saveManagedSettingsReceipt,
 } from "../../managed-ledger";
 import { CodexLeadTurns } from "../../lead-turn-origin";
-import { codexStartedTask } from "./codex-worker-command";
+import { observeCodexStart } from "./codex-worker-command";
 import { CodexTitleThreads, codexUserMessageText } from "./codex-thread-title";
 import {
   CODEX_ACCOUNT_LIMIT_METHOD,
@@ -5984,11 +5985,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         persist,
         (value, result, current) => {
           if (leadAdoption && !verifiedLeadAdoption) return;
-          const task = codexStartedTask(value, current.nativeId);
-          if (task)
-            this.host.observeLane((observer) =>
-              observer.taskStarted?.(record.id, task.requestId, task.turnId),
-            );
+          observeCodexStart(this.host, this.#usageLimits, record.id, current.nativeId, value);
           const live = current.snapshot(this.host.runtimeBootId, session.connected);
           const envelope = isObject(value) ? value : {};
           const method = typeof envelope.method === "string" ? envelope.method : "";
@@ -6582,7 +6579,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           : await this.#managedLive(sessionId, controls, intent ?? "read");
       return this.#projectOwnerWait(
         sessionId,
-        this.#usageLimits.projectLive(sessionId, live),
+        this.#usageLimits.projectLive(
+          sessionId,
+          withCodexWorkerContext(live, this.#managedRunners.get(sessionId)),
+          true,
+        ),
         controls,
       );
     });

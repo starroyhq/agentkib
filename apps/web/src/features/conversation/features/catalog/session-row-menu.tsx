@@ -10,9 +10,13 @@ import { sessionCopyForSurface, sessionReason } from "../../session-copy";
 
 function DeleteDialog({ children, footer, ...props }: ComponentProps<typeof Dialog>) {
   return (
-    <Dialog {...props}>
+    <Dialog
+      {...props}
+      showCloseButton={false}
+      className="sm:max-w-lg [&>p]:-mt-2 [&>p]:p-0 [&>p]:text-sm"
+    >
       {children}
-      <div className="flex justify-end gap-2">{footer}</div>
+      <div className="flex flex-wrap justify-end gap-2 [&>button]:h-11">{footer}</div>
     </Dialog>
   );
 }

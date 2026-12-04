@@ -586,6 +586,29 @@ describe("session state v1", () => {
     },
   );
 
+  it.each([true, false])(
+    "shows host restart for a confirmed writer fence with fork permission %s",
+    (mayFork) => {
+      const input = facts({
+        surface: "remote",
+        managedWriter: "cleanup-unconfirmed",
+        turn: rawTurn("outcome-unknown"),
+        recovery: hints({ canFork: true, hostRestart: true }),
+        permitted: new Set(controls.filter((control) => mayFork || control !== "fork")),
+      });
+      const state = stateWithRecovery(input);
+      expect(state.controls.fork.state).toBe(mayFork ? "enabled" : "disabled");
+      expect(state.controls.send).toEqual({
+        state: "disabled",
+        reason: "writer-unconfirmed",
+        recoveries: [
+          ...(mayFork ? [{ kind: "action", action: "fork" }] : []),
+          { kind: "automatic", signal: "host-restart" },
+        ],
+      });
+    },
+  );
+
   it("classifies only known operations and determines lease direction from the operation", () => {
     const scope = { requestId: "request", side: "agentkib", phase: "dispatched" } as const;
     expect(classifySessionCommand("release", scope)).toMatchObject({

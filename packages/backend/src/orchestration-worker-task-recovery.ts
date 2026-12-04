@@ -6,7 +6,7 @@ import { workerReportPart } from "./worker-report-parts";
 
 type StartedTask = { requestId: string; turnId: string };
 
-const TASK_TERMINAL_PREFIX = "task-terminal:";
+export const TASK_TERMINAL_PREFIX = "task-terminal:";
 const TASK_UNKNOWN_PREFIX = "task-unknown:";
 export const workerTaskTerminalKey = (requestId: string) => `${TASK_TERMINAL_PREFIX}${requestId}`;
 export const workerTaskUnknownKey = (requestId: string) => `${TASK_UNKNOWN_PREFIX}${requestId}`;

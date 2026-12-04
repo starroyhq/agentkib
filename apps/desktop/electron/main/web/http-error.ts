@@ -1,3 +1,4 @@
+import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
 import { REMOTE_ERROR_CONTRACT, type RemoteErrorCode } from "@agentkib/runtime-protocol";
 import { RuntimeUnavailableError } from "../runtime-host";
 
@@ -16,6 +17,13 @@ export class HttpError extends Error {
     readonly reason?: RemoteErrorCode,
   ) {
     super(code);
+  }
+}
+
+export class WebAdmissionBusyError extends HttpError {
+  constructor(readonly lockHolder?: LocalRuntimeTraceLockHolder) {
+    const { code, http } = REMOTE_ERROR_CONTRACT.operationBusy;
+    super(http.status, code);
   }
 }
 

@@ -1097,6 +1097,41 @@ describe("Project Agent from a paired device", () => {
     expect(leadCalls()).toEqual([]);
   });
 
+  it("continues an authorized Worker in the caller's name and returns the send receipt", async () => {
+    await startService();
+    const paired = await phone();
+    const requestId = "b617e326-3733-4646-8081-fee66e83e13c";
+    const body = {
+      operation: "continue-worker",
+      sessionId: "claude-session",
+      worker: "codex-worker",
+      runtimeBootId: "boot",
+      turnId: "interrupted-turn",
+      requestId,
+      locale: "zh-CN",
+    };
+    const endpoint = "managed/project-agent";
+    expect(await (await phone("read")).api(endpoint, body)).toMatchObject({ status: 403 });
+    expect(await paired.api(endpoint, { ...body, worker: "unknown" })).toMatchObject({
+      status: 403,
+    });
+    expect(await paired.api(endpoint, { ...body, text: "arbitrary text" })).toMatchObject({
+      status: 400,
+    });
+    expect(leadCalls()).toHaveLength(0);
+    const receipt = { accepted: false, controlOutcome: outcomes.unknown, requestId };
+    managed.mockResolvedValueOnce(receipt);
+    expect(await paired.api(endpoint, body)).toEqual({ status: 200, data: receipt });
+    expect(leadCalls()).toEqual([
+      {
+        ...body,
+        operation: "lead-worker-continue",
+        deviceId: paired.id,
+        authorizedWorkspaceIds: ["first", "second"],
+      },
+    ]);
+  });
+
   it("changes its settings, and lets one worker go or stops its turn, in the device's name", async () => {
     await startService();
     const device = await phone();

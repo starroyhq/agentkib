@@ -111,9 +111,10 @@ export function createDesktopConversationAdapter(
     stream(sessionId, handlers) {
       const bridge = getBridge();
       const browserDocument = globalThis.document;
+      const desktopEvents = globalThis.window?.agentkibDesktop?.events;
       let closed = false;
-      let windowActive = true;
-      let observing = browserDocument?.visibilityState !== "hidden";
+      let observing =
+        !!desktopEvents?.onWindowActivity || browserDocument?.visibilityState !== "hidden";
       let pendingSubscribe: string | undefined;
       let subscriptionId: string | undefined;
       let cursor: string | undefined;
@@ -288,11 +289,12 @@ export function createDesktopConversationAdapter(
         }
         deliver(event);
       });
-      const syncActivity = () => {
-        const active = windowActive && browserDocument?.visibilityState !== "hidden";
+      // A native resume is not a transport failure. Back off only if the attempt fails.
+      const resumeObservation = desktopEvents?.onWindowActivity ? connect : scheduleReconnect;
+      const syncActivity = (active: boolean) => {
         if (closed || observing === active) return;
         observing = active;
-        if (active) scheduleReconnect();
+        if (active) void resumeObservation();
         else {
           clearTimeout(reconnect);
           reconnect = undefined;
@@ -302,14 +304,13 @@ export function createDesktopConversationAdapter(
           handlers.event("unavailable", "{}");
         }
       };
-      browserDocument?.addEventListener("visibilitychange", syncActivity);
-      const removeActivity = globalThis.window?.agentkibDesktop?.events.onWindowActivity?.(
-        (active) => {
-          windowActive = active;
-          syncActivity();
-        },
-      );
-      const removeStatus = globalThis.window?.agentkibDesktop?.events.onRuntimeStatus((status) => {
+      // macOS can report a covered, active window as hidden. The main process
+      // reports intentional pauses such as minimizing, hiding, and locking.
+      const syncVisibility = () => syncActivity(browserDocument?.visibilityState !== "hidden");
+      if (!desktopEvents?.onWindowActivity)
+        browserDocument?.addEventListener("visibilitychange", syncVisibility);
+      const removeActivity = desktopEvents?.onWindowActivity?.(syncActivity);
+      const removeStatus = desktopEvents?.onRuntimeStatus((status) => {
         const ready = status.state === "ready";
         if (closed || runtimeReady === ready) return;
         runtimeReady = ready;
@@ -334,7 +335,7 @@ export function createDesktopConversationAdapter(
       return () => {
         closed = true;
         clearTimeout(reconnect);
-        browserDocument?.removeEventListener("visibilitychange", syncActivity);
+        browserDocument?.removeEventListener("visibilitychange", syncVisibility);
         removeActivity?.();
         removeEvents();
         removeStatus?.();

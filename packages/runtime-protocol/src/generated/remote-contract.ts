@@ -27,6 +27,7 @@ export const REMOTE_VERSIONS = {
     readStateMarkVersion: 1,
     sessionStateVersion: 1,
     projectAgentAssignmentVersion: 1,
+    projectAgentTeamTemplateVersion: 1,
     taskSummaryVersion: 1,
     sendAdmissionVersion: 1,
     approvalRulesVersion: 1,
@@ -47,6 +48,7 @@ export const REMOTE_FEATURE_VERSIONS = {
   readStateMarkVersion: 1,
   sessionStateVersion: 1,
   projectAgentAssignmentVersion: 1,
+  projectAgentTeamTemplateVersion: 1,
   taskSummaryVersion: 1,
   sendAdmissionVersion: 1,
   approvalRulesVersion: 1,
@@ -74,6 +76,7 @@ export const REMOTE_CAPABILITIES = {
     sessionStateVersion: "sessionStateVersion",
     sessionStateProviders: "sessionStateProviders",
     projectAgentAssignmentVersion: "projectAgentAssignmentVersion",
+    projectAgentTeamTemplateVersion: "projectAgentTeamTemplateVersion",
     taskSummaryVersion: "taskSummaryVersion",
     sendAdmissionVersion: "sendAdmissionVersion",
     approvalRulesVersion: "approvalRulesVersion",
@@ -469,8 +472,658 @@ export const REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT = {
   assignSuccessOutcome: "accepted",
 } as const;
 
+export const REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT = {
+  overviewField: "team",
+  optional: true,
+  readOperation: "lead-team-template",
+  saveOperation: "lead-team-template-save",
+  coverOperation: "lead-team-template-cover",
+  readQueryOperation: "lead-team-template",
+  saveWireOperation: "team-template-save",
+  coverWireOperation: "team-template-cover",
+  assignmentField: "teamPosition",
+  roleIdField: "roleId",
+  positionIdField: "positionId",
+  limits: {
+    maxToolBytes: 4000,
+    maxTemplateBytes: 16384,
+  },
+  $defs: {
+    ProjectAgentTeamJudgment: {
+      type: "object",
+      additionalProperties: false,
+      required: ["id", "label"],
+      properties: {
+        id: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        label: {
+          type: "string",
+          minLength: 1,
+          maxLength: 80,
+        },
+      },
+    },
+    ProjectAgentTeamRole: {
+      type: "object",
+      additionalProperties: false,
+      required: ["roleId", "label", "description", "judgments"],
+      properties: {
+        roleId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        label: {
+          type: "string",
+          minLength: 1,
+          maxLength: 48,
+        },
+        description: {
+          type: "string",
+          minLength: 1,
+          maxLength: 280,
+        },
+        judgments: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamJudgment",
+          },
+          maxItems: 8,
+        },
+      },
+    },
+    ProjectAgentTeamSuggestion: {
+      type: "object",
+      additionalProperties: false,
+      required: ["agent"],
+      properties: {
+        agent: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        model: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+          description: "Omitted means native default.",
+        },
+        effort: {
+          type: "string",
+          minLength: 1,
+          maxLength: 32,
+        },
+      },
+    },
+    ProjectAgentTeamPosition: {
+      type: "object",
+      additionalProperties: false,
+      required: ["positionId", "roleId", "suggestion"],
+      properties: {
+        positionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        roleId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        suggestion: {
+          $ref: "#/$defs/ProjectAgentTeamSuggestion",
+        },
+        openingMessage: {
+          type: "string",
+          minLength: 1,
+          maxLength: 300,
+        },
+      },
+    },
+    ProjectAgentTeamTier: {
+      type: "object",
+      additionalProperties: false,
+      required: ["workers", "positions"],
+      properties: {
+        workers: {
+          type: "integer",
+          minimum: 2,
+          maximum: 8,
+        },
+        positions: {
+          type: "array",
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 64,
+            pattern: "^[a-z][a-z0-9-]*$",
+          },
+          maxItems: 8,
+        },
+      },
+    },
+    ProjectAgentTeamStage: {
+      type: "object",
+      additionalProperties: false,
+      required: ["roles"],
+      properties: {
+        roles: {
+          type: "array",
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 64,
+            pattern: "^[a-z][a-z0-9-]*$",
+          },
+          maxItems: 8,
+        },
+        userApproval: {
+          const: true,
+        },
+      },
+    },
+    ProjectAgentTeamRule: {
+      type: "object",
+      additionalProperties: false,
+      required: ["ruleId", "label", "stages"],
+      properties: {
+        ruleId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        label: {
+          type: "string",
+          minLength: 1,
+          maxLength: 80,
+        },
+        stages: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamStage",
+          },
+          maxItems: 10,
+        },
+      },
+    },
+    ProjectAgentTeamTemplate: {
+      type: "object",
+      additionalProperties: false,
+      required: ["templateId", "label", "roles", "positions", "tiers", "rules"],
+      properties: {
+        templateId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        label: {
+          type: "string",
+          minLength: 1,
+          maxLength: 80,
+        },
+        builtin: {
+          const: true,
+        },
+        leadSuggestion: {
+          $ref: "#/$defs/ProjectAgentTeamSuggestion",
+        },
+        roles: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamRole",
+          },
+          maxItems: 12,
+        },
+        positions: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamPosition",
+          },
+          maxItems: 8,
+        },
+        tiers: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamTier",
+          },
+          maxItems: 7,
+        },
+        rules: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamRule",
+          },
+          maxItems: 16,
+        },
+      },
+    },
+    ProjectAgentTeamBinding: {
+      type: "object",
+      additionalProperties: false,
+      required: ["positionId", "sessionId"],
+      properties: {
+        positionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        sessionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+        },
+      },
+    },
+    ProjectAgentTeamRosterEntry: {
+      type: "object",
+      additionalProperties: false,
+      required: ["positionId", "roleId", "status"],
+      properties: {
+        positionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        roleId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        status: {
+          type: "string",
+          enum: ["vacant", "assigned", "quota", "offline", "paused"],
+        },
+        sessionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+          description: "Omitted when there is no visible assignment.",
+        },
+        worker: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+        },
+        resetsAt: {
+          type: "integer",
+          minimum: 0,
+        },
+        temporaryCover: {
+          const: true,
+        },
+      },
+    },
+    ProjectAgentTeamResponsibility: {
+      type: "object",
+      additionalProperties: false,
+      required: ["roleId", "judgmentIds"],
+      properties: {
+        roleId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        judgmentIds: {
+          type: "array",
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 64,
+            pattern: "^[a-z][a-z0-9-]*$",
+          },
+          maxItems: 8,
+        },
+        workers: {
+          type: "array",
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 128,
+          },
+          maxItems: 8,
+        },
+      },
+    },
+    ProjectAgentTeamBoundary: {
+      type: "object",
+      additionalProperties: false,
+      required: ["delegate", "cover", "userReserved"],
+      properties: {
+        delegate: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamResponsibility",
+          },
+          maxItems: 12,
+        },
+        cover: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamResponsibility",
+          },
+          maxItems: 12,
+        },
+        userReserved: {
+          type: "array",
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 64,
+            pattern: "^[a-z][a-z0-9-]*$",
+          },
+          maxItems: 8,
+        },
+      },
+    },
+    ProjectAgentTeamOverview: {
+      type: "object",
+      additionalProperties: false,
+      required: ["revision", "teamRevision", "templateId", "positions"],
+      properties: {
+        revision: {
+          type: "integer",
+          minimum: 0,
+          description: "Shared workspace template revision.",
+        },
+        teamRevision: {
+          type: "integer",
+          minimum: 0,
+          description: "This lead's tier, positions and temporary cover revision.",
+        },
+        templateId: {
+          oneOf: [
+            {
+              type: "string",
+              minLength: 1,
+              maxLength: 64,
+              pattern: "^[a-z][a-z0-9-]*$",
+            },
+            {
+              const: null,
+            },
+          ],
+        },
+        tier: {
+          type: "integer",
+          minimum: 2,
+          maximum: 8,
+        },
+        positions: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamRosterEntry",
+          },
+          maxItems: 8,
+        },
+        boundary: {
+          $ref: "#/$defs/ProjectAgentTeamBoundary",
+        },
+      },
+    },
+    ProjectAgentTeamSuggestionView: {
+      type: "object",
+      additionalProperties: false,
+      required: ["templateId", "positionId", "status"],
+      properties: {
+        templateId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        positionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        status: {
+          type: "string",
+          enum: ["available", "agent-unregistered", "agent-unavailable", "model-unavailable"],
+        },
+      },
+    },
+    ProjectAgentTeamSettings: {
+      type: "object",
+      additionalProperties: false,
+      required: ["workspaceId", "team", "templates", "suggestions"],
+      properties: {
+        workspaceId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+        },
+        team: {
+          $ref: "#/$defs/ProjectAgentTeamOverview",
+        },
+        templates: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamTemplate",
+          },
+          maxItems: 16,
+        },
+        suggestions: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamSuggestionView",
+          },
+          maxItems: 128,
+        },
+      },
+    },
+    ProjectAgentTeamSaveInput: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "operation",
+        "sessionId",
+        "expectedRevision",
+        "expectedTeamRevision",
+        "templateId",
+      ],
+      properties: {
+        operation: {
+          const: "lead-team-template-save",
+        },
+        sessionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+        },
+        expectedRevision: {
+          type: "integer",
+          minimum: 0,
+        },
+        expectedTeamRevision: {
+          type: "integer",
+          minimum: 0,
+        },
+        templateId: {
+          oneOf: [
+            {
+              type: "string",
+              minLength: 1,
+              maxLength: 64,
+              pattern: "^[a-z][a-z0-9-]*$",
+            },
+            {
+              const: null,
+            },
+          ],
+        },
+        tier: {
+          type: "integer",
+          minimum: 2,
+          maximum: 8,
+        },
+        template: {
+          $ref: "#/$defs/ProjectAgentTeamTemplate",
+        },
+        confirmedRemovals: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamBinding",
+          },
+          maxItems: 8,
+        },
+      },
+    },
+    ProjectAgentTeamCoverInput: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "operation",
+        "sessionId",
+        "expectedRevision",
+        "expectedTeamRevision",
+        "positionId",
+        "workerSessionId",
+        "enabled",
+      ],
+      properties: {
+        operation: {
+          const: "lead-team-template-cover",
+        },
+        sessionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+        },
+        expectedRevision: {
+          type: "integer",
+          minimum: 0,
+        },
+        expectedTeamRevision: {
+          type: "integer",
+          minimum: 0,
+        },
+        positionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        workerSessionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+        },
+        enabled: {
+          type: "boolean",
+        },
+      },
+    },
+    ProjectAgentTeamPositionAssignment: {
+      type: "object",
+      additionalProperties: false,
+      required: ["positionId", "expectedRevision", "expectedTeamRevision"],
+      properties: {
+        positionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        expectedRevision: {
+          type: "integer",
+          minimum: 0,
+        },
+        expectedTeamRevision: {
+          type: "integer",
+          minimum: 0,
+        },
+        replaceSessionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+          description:
+            "Present only when replacing a confirmed occupant. workers must contain exactly one session.",
+        },
+      },
+    },
+  },
+} as const;
+
 export const REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT = {
   leadField: "lead",
+  continuation: {
+    operation: "continue-worker",
+    controlOperation: "lead-worker-continue",
+    workerField: "continuation",
+    optional: true,
+    requestFields: ["sessionId", "worker", "requestId", "turnId", "runtimeBootId", "locale"],
+    value: {
+      type: "object",
+      additionalProperties: false,
+      required: ["turnId", "runtimeBootId"],
+      properties: {
+        turnId: {
+          type: "string",
+        },
+        runtimeBootId: {
+          type: "string",
+        },
+      },
+    },
+  },
+  autoTurnWarning: {
+    field: "autoTurnWarning",
+    reason: "auto-turn-milestone",
+    runawayPauseReason: "auto-turn-runaway",
+    optional: true,
+    value: {
+      type: "object",
+      additionalProperties: false,
+      required: ["reason", "turns", "id"],
+      properties: {
+        reason: {
+          type: "string",
+          enum: ["auto-turn-milestone"],
+        },
+        turns: {
+          type: "integer",
+        },
+        id: {
+          type: "string",
+        },
+      },
+    },
+  },
+  reportWait: {
+    field: "reportWait",
+    optional: true,
+    value: {
+      type: "object",
+      additionalProperties: false,
+      required: ["count", "since"],
+      properties: {
+        count: {
+          type: "integer",
+          minimum: 1,
+        },
+        since: {
+          type: "integer",
+          minimum: 0,
+          description: "Earliest report eligibility in Unix epoch milliseconds.",
+        },
+      },
+    },
+  },
   noticeField: "notice",
   noticeOptional: true,
   notice: {
@@ -556,6 +1209,496 @@ export const REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT = {
       createdAt: {
         type: "string",
         description: "ISO 8601 creation time.",
+      },
+    },
+  },
+} as const;
+
+export const REMOTE_USER_TODO_CONTRACT = {
+  container: "taskSummary",
+  field: "userTodos",
+  optional: true,
+  operation: "user-todo",
+  tool: "worker_usertodo",
+  path: "/user-todo",
+  readMethod: "GET",
+  writeMethod: "POST",
+  schema: {
+    $defs: {
+      UserTodoKind: {
+        type: "string",
+        enum: ["decision", "authorize", "action", "forward"],
+      },
+      UserTodoOption: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "label"],
+        properties: {
+          id: {
+            type: "string",
+            minLength: 1,
+            maxLength: 64,
+          },
+          label: {
+            type: "string",
+            minLength: 1,
+            maxLength: 160,
+          },
+          detail: {
+            type: "string",
+            minLength: 1,
+            maxLength: 800,
+          },
+        },
+      },
+      UserTodoSource: {
+        type: "object",
+        additionalProperties: false,
+        required: ["state"],
+        properties: {
+          state: {
+            type: "string",
+            enum: ["active", "released", "deleted"],
+          },
+          sessionId: {
+            type: "string",
+            minLength: 1,
+            maxLength: 256,
+            description: "Present only when the source session is readable by the caller.",
+          },
+          turnId: {
+            type: "string",
+            minLength: 1,
+            maxLength: 256,
+            description: "Present only with the session ID.",
+          },
+          onBehalfOf: {
+            type: "object",
+            additionalProperties: false,
+            required: ["label"],
+            properties: {
+              label: {
+                type: "string",
+                minLength: 1,
+                maxLength: 160,
+              },
+              sessionId: {
+                type: "string",
+                minLength: 1,
+                maxLength: 256,
+                description: "Present only when the participant session is readable by the caller.",
+              },
+            },
+          },
+        },
+      },
+      UserTodoChoice: {
+        oneOf: [
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["optionId"],
+            properties: {
+              optionId: {
+                type: "string",
+                minLength: 1,
+                maxLength: 64,
+              },
+            },
+          },
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["text"],
+            properties: {
+              text: {
+                type: "string",
+                minLength: 1,
+                maxLength: 4000,
+              },
+            },
+          },
+        ],
+      },
+      UserTodoDelivery: {
+        type: "object",
+        additionalProperties: false,
+        required: ["state"],
+        properties: {
+          state: {
+            type: "string",
+            enum: ["pending", "accepted", "not-dispatched", "unknown", "skipped"],
+          },
+          reason: {
+            type: "string",
+          },
+          queued: {
+            type: "boolean",
+            description: "The reply was durably queued by the normal send path.",
+          },
+        },
+      },
+      UserTodoEntry: {
+        type: "object",
+        additionalProperties: false,
+        required: [
+          "id",
+          "workspaceId",
+          "number",
+          "revision",
+          "kind",
+          "title",
+          "body",
+          "urgency",
+          "source",
+          "state",
+          "deferred",
+          "createdAt",
+          "updatedAt",
+        ],
+        properties: {
+          id: {
+            type: "string",
+            format: "uuid",
+          },
+          workspaceId: {
+            type: "string",
+            minLength: 1,
+            maxLength: 256,
+          },
+          number: {
+            type: "integer",
+            minimum: 1,
+          },
+          revision: {
+            type: "integer",
+            minimum: 1,
+          },
+          kind: {
+            $ref: "#/$defs/UserTodoKind",
+          },
+          title: {
+            type: "string",
+            minLength: 1,
+            maxLength: 160,
+          },
+          body: {
+            type: "string",
+            minLength: 1,
+            maxLength: 4000,
+          },
+          leadNote: {
+            type: "string",
+            minLength: 1,
+            maxLength: 4000,
+          },
+          urgency: {
+            type: "string",
+            enum: ["normal", "blocking"],
+          },
+          blocks: {
+            type: "string",
+            minLength: 1,
+            maxLength: 400,
+          },
+          options: {
+            type: "array",
+            items: {
+              $ref: "#/$defs/UserTodoOption",
+            },
+            minItems: 2,
+            maxItems: 6,
+          },
+          recommended: {
+            type: "object",
+            additionalProperties: false,
+            required: ["optionId", "reason"],
+            properties: {
+              optionId: {
+                type: "string",
+                minLength: 1,
+                maxLength: 64,
+              },
+              reason: {
+                type: "string",
+                minLength: 1,
+                maxLength: 800,
+              },
+            },
+          },
+          source: {
+            $ref: "#/$defs/UserTodoSource",
+          },
+          state: {
+            type: "string",
+            enum: ["open", "chosen", "done", "withdrawn", "stale"],
+          },
+          deferred: {
+            type: "boolean",
+            description: "An open item kept for later. Excluded from the active count.",
+          },
+          choice: {
+            $ref: "#/$defs/UserTodoChoice",
+          },
+          delivery: {
+            $ref: "#/$defs/UserTodoDelivery",
+          },
+          closedBy: {
+            type: "string",
+            enum: ["user", "lead"],
+          },
+          createdAt: {
+            type: "string",
+            format: "date-time",
+          },
+          updatedAt: {
+            type: "string",
+            format: "date-time",
+          },
+          closedAt: {
+            type: "string",
+            format: "date-time",
+          },
+        },
+      },
+      UserTodoSummary: {
+        type: "object",
+        additionalProperties: false,
+        required: ["count", "entries"],
+        properties: {
+          count: {
+            type: "integer",
+            minimum: 0,
+            description: "Open, non-deferred items in the caller's authorized workspaces.",
+          },
+          entries: {
+            type: "array",
+            items: {
+              $ref: "#/$defs/UserTodoEntry",
+            },
+            description:
+              "Open items (including deferred) and chosen items. History is paginated separately.",
+          },
+        },
+      },
+      UserTodoChooseRequest: {
+        oneOf: [
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["action", "id", "revision", "requestId", "optionId"],
+            properties: {
+              action: {
+                const: "choose",
+              },
+              id: {
+                type: "string",
+                format: "uuid",
+              },
+              revision: {
+                type: "integer",
+                minimum: 1,
+              },
+              requestId: {
+                type: "string",
+                format: "uuid",
+              },
+              optionId: {
+                type: "string",
+                minLength: 1,
+                maxLength: 64,
+              },
+            },
+          },
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["action", "id", "revision", "requestId", "text"],
+            properties: {
+              action: {
+                const: "choose",
+              },
+              id: {
+                type: "string",
+                format: "uuid",
+              },
+              revision: {
+                type: "integer",
+                minimum: 1,
+              },
+              requestId: {
+                type: "string",
+                format: "uuid",
+              },
+              text: {
+                type: "string",
+                minLength: 1,
+                maxLength: 4000,
+              },
+            },
+          },
+        ],
+      },
+      UserTodoMutationRequest: {
+        oneOf: [
+          {
+            $ref: "#/$defs/UserTodoChooseRequest",
+          },
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["action", "id", "revision", "requestId"],
+            properties: {
+              action: {
+                type: "string",
+                enum: ["close", "reopen"],
+              },
+              id: {
+                type: "string",
+                format: "uuid",
+              },
+              revision: {
+                type: "integer",
+                minimum: 1,
+              },
+              requestId: {
+                type: "string",
+                format: "uuid",
+              },
+            },
+          },
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["action", "id", "revision", "requestId", "on"],
+            properties: {
+              action: {
+                const: "defer",
+              },
+              id: {
+                type: "string",
+                format: "uuid",
+              },
+              revision: {
+                type: "integer",
+                minimum: 1,
+              },
+              requestId: {
+                type: "string",
+                format: "uuid",
+              },
+              on: {
+                type: "boolean",
+              },
+            },
+          },
+        ],
+      },
+      UserTodoMutationResult: {
+        description:
+          "A successful mutation omits reason and error. A refused mutation includes reason. HTTP 409 also requires error with the same value.",
+        oneOf: [
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["accepted"],
+            properties: {
+              accepted: {
+                const: true,
+              },
+              todo: {
+                $ref: "#/$defs/UserTodoEntry",
+              },
+            },
+          },
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["accepted", "reason"],
+            properties: {
+              accepted: {
+                const: false,
+              },
+              todo: {
+                $ref: "#/$defs/UserTodoEntry",
+              },
+              reason: {
+                const: "todo-changed",
+              },
+              error: {
+                const: "todo-changed",
+                description: "Required in HTTP 409 responses. Omitted in IPC results.",
+              },
+            },
+          },
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["accepted", "reason"],
+            properties: {
+              accepted: {
+                const: false,
+              },
+              todo: {
+                $ref: "#/$defs/UserTodoEntry",
+              },
+              reason: {
+                const: "todo-already-resolved",
+              },
+              error: {
+                const: "todo-already-resolved",
+                description: "Required in HTTP 409 responses. Omitted in IPC results.",
+              },
+            },
+          },
+        ],
+      },
+      UserTodoHistoryQuery: {
+        type: "object",
+        additionalProperties: false,
+        required: ["workspaceId"],
+        properties: {
+          workspaceId: {
+            type: "string",
+            minLength: 1,
+            maxLength: 256,
+          },
+          kind: {
+            $ref: "#/$defs/UserTodoKind",
+          },
+          number: {
+            type: "integer",
+            minimum: 1,
+          },
+          cursor: {
+            type: "string",
+            minLength: 1,
+            maxLength: 1024,
+          },
+          limit: {
+            type: "integer",
+            minimum: 1,
+            maximum: 50,
+          },
+        },
+      },
+      UserTodoHistoryPage: {
+        type: "object",
+        additionalProperties: false,
+        required: ["entries"],
+        properties: {
+          entries: {
+            type: "array",
+            items: {
+              $ref: "#/$defs/UserTodoEntry",
+            },
+          },
+          nextCursor: {
+            type: "string",
+            minLength: 1,
+            maxLength: 1024,
+          },
+        },
       },
     },
   },
@@ -931,6 +2074,7 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
           "lease-change",
           "queue-change",
           "connection-change",
+          "host-restart",
         ],
       },
       SessionControlRecovery: {
@@ -1008,7 +2152,8 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
                 items: {
                   $ref: "#/$defs/SessionControlRecovery",
                 },
-                description: "Ordered recovery choices. The first entry is the primary outcome.",
+                description:
+                  "Ordered recovery choices. The first entry is the primary outcome. Readers skip future choices and may have no known choices.",
               },
               detail: {
                 type: "string",
@@ -2323,6 +3468,8 @@ export const REMOTE_ERROR_CODES = {
   claudeTerminalForegroundUnconfirmed: "claude-terminal-foreground-unconfirmed",
   claudeTerminalHandoverModelUnconfirmed: "claude-terminal-handover-model-unconfirmed",
   claudeTerminalHandoverNotResumed: "claude-terminal-handover-not-resumed",
+  claudeHandoverInitializeUnconfirmed: "claude-handover-initialize-unconfirmed",
+  claudeHandoverSettingsUnconfirmed: "claude-handover-settings-unconfirmed",
   claudeTerminalHandoverPermissionUnconfirmed: "claude-terminal-handover-permission-unconfirmed",
   claudeTerminalHandoverResumeUnconfirmed: "claude-terminal-handover-resume-unconfirmed",
   claudeTerminalHandoverUnavailable: "claude-terminal-handover-unavailable",
@@ -2666,6 +3813,9 @@ export const REMOTE_ERROR_CODES = {
   turnChanged: "turn-changed",
   turnEnded: "turn-ended",
   unpaired: "unpaired",
+  userTodoChanged: "todo-changed",
+  userTodoAlreadyResolved: "todo-already-resolved",
+  userTodoLimitReached: "todo-limit-reached",
   unsupportedCodexCliVersion: "unsupported-codex-cli-version",
   unsupportedEffort: "unsupported_effort",
   unsupportedEffortDetail: "unsupported-effort",
@@ -4000,6 +5150,30 @@ export const REMOTE_ERROR_CONTRACT = {
       kind: "result",
       field: "reason",
       reason: "claude-terminal-handover-not-resumed",
+    },
+  },
+  claudeHandoverInitializeUnconfirmed: {
+    code: "claude-handover-initialize-unconfirmed",
+    retry: "after-refresh",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "result",
+      field: "error",
+      reason: "claude-handover-initialize-unconfirmed",
+    },
+  },
+  claudeHandoverSettingsUnconfirmed: {
+    code: "claude-handover-settings-unconfirmed",
+    retry: "after-refresh",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "result",
+      field: "error",
+      reason: "claude-handover-settings-unconfirmed",
     },
   },
   claudeTerminalHandoverPermissionUnconfirmed: {
@@ -7687,6 +8861,44 @@ export const REMOTE_ERROR_CONTRACT = {
       kind: "none",
     },
   },
+  userTodoChanged: {
+    code: "todo-changed",
+    retry: "never",
+    http: {
+      status: 409,
+      body: "UserTodoMutationResult",
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "todo-changed",
+    },
+  },
+  userTodoAlreadyResolved: {
+    code: "todo-already-resolved",
+    retry: "never",
+    http: {
+      status: 409,
+      body: "UserTodoMutationResult",
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "todo-already-resolved",
+    },
+  },
+  userTodoLimitReached: {
+    code: "todo-limit-reached",
+    retry: "never",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "todo-limit-reached",
+    },
+  },
   unsupportedCodexCliVersion: {
     code: "unsupported-codex-cli-version",
     retry: "after-user-action",
@@ -8519,10 +9731,155 @@ export type WorkerRoleChange = {
   updatedAt: string;
 };
 
+export type ProjectAgentTeamJudgment = {
+  id: string;
+  label: string;
+};
+
+export type ProjectAgentTeamRole = {
+  roleId: string;
+  label: string;
+  description: string;
+  judgments: Array<ProjectAgentTeamJudgment>;
+};
+
+export type ProjectAgentTeamSuggestion = {
+  agent: string;
+  /** Omitted means native default. */
+  model?: string;
+  effort?: string;
+};
+
+export type ProjectAgentTeamPosition = {
+  positionId: string;
+  roleId: string;
+  suggestion: ProjectAgentTeamSuggestion;
+  openingMessage?: string;
+};
+
+export type ProjectAgentTeamTier = {
+  workers: number;
+  positions: Array<string>;
+};
+
+export type ProjectAgentTeamStage = {
+  roles: Array<string>;
+  userApproval?: true;
+};
+
+export type ProjectAgentTeamRule = {
+  ruleId: string;
+  label: string;
+  stages: Array<ProjectAgentTeamStage>;
+};
+
+export type ProjectAgentTeamTemplate = {
+  templateId: string;
+  label: string;
+  builtin?: true;
+  leadSuggestion?: ProjectAgentTeamSuggestion;
+  roles: Array<ProjectAgentTeamRole>;
+  positions: Array<ProjectAgentTeamPosition>;
+  tiers: Array<ProjectAgentTeamTier>;
+  rules: Array<ProjectAgentTeamRule>;
+};
+
+export type ProjectAgentTeamBinding = {
+  positionId: string;
+  sessionId: string;
+};
+
+export type ProjectAgentTeamRosterEntry = {
+  positionId: string;
+  roleId: string;
+  status: "vacant" | "assigned" | "quota" | "offline" | "paused";
+  /** Omitted when there is no visible assignment. */
+  sessionId?: string;
+  worker?: string;
+  resetsAt?: number;
+  temporaryCover?: true;
+};
+
+export type ProjectAgentTeamResponsibility = {
+  roleId: string;
+  judgmentIds: Array<string>;
+  workers?: Array<string>;
+};
+
+export type ProjectAgentTeamBoundary = {
+  delegate: Array<ProjectAgentTeamResponsibility>;
+  cover: Array<ProjectAgentTeamResponsibility>;
+  userReserved: Array<string>;
+};
+
+export type ProjectAgentTeamOverview = {
+  /** Shared workspace template revision. */
+  revision: number;
+  /** This lead's tier, positions and temporary cover revision. */
+  teamRevision: number;
+  templateId: string | null;
+  tier?: number;
+  positions: Array<ProjectAgentTeamRosterEntry>;
+  boundary?: ProjectAgentTeamBoundary;
+};
+
+export type ProjectAgentTeamSuggestionView = {
+  templateId: string;
+  positionId: string;
+  status: "available" | "agent-unregistered" | "agent-unavailable" | "model-unavailable";
+};
+
+export type ProjectAgentTeamSettings = {
+  workspaceId: string;
+  team: ProjectAgentTeamOverview;
+  templates: Array<ProjectAgentTeamTemplate>;
+  suggestions: Array<ProjectAgentTeamSuggestionView>;
+};
+
+export type ProjectAgentTeamSaveInput = {
+  operation: "lead-team-template-save";
+  sessionId: string;
+  expectedRevision: number;
+  expectedTeamRevision: number;
+  templateId: string | null;
+  tier?: number;
+  template?: ProjectAgentTeamTemplate;
+  confirmedRemovals?: Array<ProjectAgentTeamBinding>;
+};
+
+export type ProjectAgentTeamCoverInput = {
+  operation: "lead-team-template-cover";
+  sessionId: string;
+  expectedRevision: number;
+  expectedTeamRevision: number;
+  positionId: string;
+  workerSessionId: string;
+  enabled: boolean;
+};
+
+export type ProjectAgentTeamPositionAssignment = {
+  positionId: string;
+  expectedRevision: number;
+  expectedTeamRevision: number;
+  /** Present only when replacing a confirmed occupant. workers must contain exactly one session. */
+  replaceSessionId?: string;
+};
+
 export type ProjectAgentNotice = {
   text: string;
   /** Expiry as Unix epoch milliseconds. */
   expiresAt: number;
+};
+
+export type ProjectAgentWorkerContinuation = {
+  turnId: string;
+  runtimeBootId: string;
+};
+
+export type ProjectAgentAutoTurnWarning = {
+  reason: "auto-turn-milestone";
+  turns: number;
+  id: string;
 };
 
 export type ProjectAgentReviewSummary = {
@@ -8543,6 +9900,142 @@ export type ProjectAgentReviewSummary = {
   deliveryRefusalReason?: string;
   /** ISO 8601 creation time. */
   createdAt: string;
+};
+
+export type UserTodoKind = "decision" | "authorize" | "action" | "forward";
+
+export type UserTodoOption = {
+  id: string;
+  label: string;
+  detail?: string;
+};
+
+export type UserTodoSource = {
+  state: "active" | "released" | "deleted";
+  /** Present only when the source session is readable by the caller. */
+  sessionId?: string;
+  /** Present only with the session ID. */
+  turnId?: string;
+  onBehalfOf?: {
+    label: string;
+    /** Present only when the participant session is readable by the caller. */
+    sessionId?: string;
+  };
+};
+
+export type UserTodoChoice =
+  | {
+      optionId: string;
+    }
+  | {
+      text: string;
+    };
+
+export type UserTodoDelivery = {
+  state: "pending" | "accepted" | "not-dispatched" | "unknown" | "skipped";
+  reason?: string;
+  /** The reply was durably queued by the normal send path. */
+  queued?: boolean;
+};
+
+export type UserTodoEntry = {
+  id: string;
+  workspaceId: string;
+  number: number;
+  revision: number;
+  kind: UserTodoKind;
+  title: string;
+  body: string;
+  leadNote?: string;
+  urgency: "normal" | "blocking";
+  blocks?: string;
+  options?: Array<UserTodoOption>;
+  recommended?: {
+    optionId: string;
+    reason: string;
+  };
+  source: UserTodoSource;
+  state: "open" | "chosen" | "done" | "withdrawn" | "stale";
+  /** An open item kept for later. Excluded from the active count. */
+  deferred: boolean;
+  choice?: UserTodoChoice;
+  delivery?: UserTodoDelivery;
+  closedBy?: "user" | "lead";
+  createdAt: string;
+  updatedAt: string;
+  closedAt?: string;
+};
+
+export type UserTodoSummary = {
+  /** Open, non-deferred items in the caller's authorized workspaces. */
+  count: number;
+  /** Open items (including deferred) and chosen items. History is paginated separately. */
+  entries: Array<UserTodoEntry>;
+};
+
+export type UserTodoChooseRequest =
+  | {
+      action: "choose";
+      id: string;
+      revision: number;
+      requestId: string;
+      optionId: string;
+    }
+  | {
+      action: "choose";
+      id: string;
+      revision: number;
+      requestId: string;
+      text: string;
+    };
+
+export type UserTodoMutationRequest =
+  | UserTodoChooseRequest
+  | {
+      action: "close" | "reopen";
+      id: string;
+      revision: number;
+      requestId: string;
+    }
+  | {
+      action: "defer";
+      id: string;
+      revision: number;
+      requestId: string;
+      on: boolean;
+    };
+
+export type UserTodoMutationResult =
+  | {
+      accepted: true;
+      todo?: UserTodoEntry;
+    }
+  | {
+      accepted: false;
+      todo?: UserTodoEntry;
+      reason: "todo-changed";
+      /** Required in HTTP 409 responses. Omitted in IPC results. */
+      error?: "todo-changed";
+    }
+  | {
+      accepted: false;
+      todo?: UserTodoEntry;
+      reason: "todo-already-resolved";
+      /** Required in HTTP 409 responses. Omitted in IPC results. */
+      error?: "todo-already-resolved";
+    };
+
+export type UserTodoHistoryQuery = {
+  workspaceId: string;
+  kind?: UserTodoKind;
+  number?: number;
+  cursor?: string;
+  limit?: number;
+};
+
+export type UserTodoHistoryPage = {
+  entries: Array<UserTodoEntry>;
+  nextCursor?: string;
 };
 
 export type ConversationSentAttachment = {
@@ -8693,7 +10186,8 @@ export type SessionRecoverySignal =
   | "state-probe"
   | "lease-change"
   | "queue-change"
-  | "connection-change";
+  | "connection-change"
+  | "host-restart";
 
 export type SessionControlRecovery =
   | {
@@ -8715,7 +10209,7 @@ export type SessionControlAvailability =
   | {
       state: "disabled";
       reason: SessionControlReason;
-      /** Ordered recovery choices. The first entry is the primary outcome. */
+      /** Ordered recovery choices. The first entry is the primary outcome. Readers skip future choices and may have no known choices. */
       recoveries: Array<SessionControlRecovery>;
       /** Specific reason reported by the authority that declined the operation, such as a Project Agent role refusal. */
       detail?: string;
@@ -8826,7 +10320,27 @@ type SessionStateSchema = {
 const { schema } = REMOTE_SESSION_STATE_CONTRACT;
 const definitions: Readonly<Record<string, SessionStateSchema>> = schema.$defs;
 
-function matchesSessionStateSchema(schema: SessionStateSchema, value: unknown): boolean {
+function isUnknownSessionRecovery(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const fields = value as Record<string, unknown>;
+  const { kind } = fields;
+  if (!Object.hasOwn(fields, "kind") || typeof kind !== "string" || !kind.length) return false;
+  const { SessionControlRecovery, SessionRecoveryAction, SessionRecoverySignal } = schema.$defs;
+  if (!SessionControlRecovery.oneOf.some((variant) => variant.properties.kind.const === kind))
+    return true;
+  const field = kind === "action" ? "action" : kind === "automatic" ? "signal" : undefined;
+  if (!field || !Object.hasOwn(fields, field) || Object.keys(fields).length !== 2) return false;
+  const name = fields[field];
+  const known: readonly string[] =
+    kind === "action" ? SessionRecoveryAction.enum : SessionRecoverySignal.enum;
+  return typeof name === "string" && name.length > 0 && !known.includes(name);
+}
+
+function matchesSessionStateSchema(
+  schema: SessionStateSchema,
+  value: unknown,
+  recoveryList = false,
+): boolean {
   if (schema.$ref) {
     const definition = definitions[schema.$ref.slice("#/$defs/".length)];
     return definition !== undefined && matchesSessionStateSchema(definition, value);
@@ -8871,10 +10385,12 @@ function matchesSessionStateSchema(schema: SessionStateSchema, value: unknown): 
   if (array) {
     const { items, contains, minItems, maxItems, uniqueItems } = schema;
     if (minItems !== undefined && value.length < minItems) return false;
-    if (maxItems !== undefined && value.length > maxItems) return false;
-    if (uniqueItems && new Set(value).size !== value.length) return false;
-    if (items && !value.every((item) => matchesSessionStateSchema(items, item))) return false;
-    if (contains && !value.some((item) => matchesSessionStateSchema(contains, item))) return false;
+    // A disabled control must carry choices on the wire, even if this client knows none.
+    const known = recoveryList ? value.filter((entry) => !isUnknownSessionRecovery(entry)) : value;
+    if (maxItems !== undefined && known.length > maxItems) return false;
+    if (uniqueItems && new Set(known).size !== known.length) return false;
+    if (items && !known.every((item) => matchesSessionStateSchema(items, item))) return false;
+    if (contains && !known.some((item) => matchesSessionStateSchema(contains, item))) return false;
   }
   if (object) {
     if (schema.required?.some((key) => !Object.hasOwn(value, key))) return false;
@@ -8885,7 +10401,7 @@ function matchesSessionStateSchema(schema: SessionStateSchema, value: unknown): 
           : undefined;
       if (
         property
-          ? !matchesSessionStateSchema(property, entry)
+          ? !matchesSessionStateSchema(property, entry, key === "recoveries")
           : schema.additionalProperties === false
       )
         return false;
@@ -8900,10 +10416,17 @@ export function parseSessionState(value: unknown): SessionState | null {
   const state = value as SessionState;
   const targets: Partial<Record<SessionRecoveryAction, keyof SessionStateControls>> =
     REMOTE_SESSION_STATE_CONTRACT.recoveryActionControls;
-  for (const control of Object.values(state.controls)) {
+  let filteredControls: SessionStateControls | undefined;
+  for (const key of Object.keys(state.controls) as (keyof SessionStateControls)[]) {
+    const control = state.controls[key];
     if (control.state !== "disabled") continue;
+    const recoveries = control.recoveries.filter((entry) => !isUnknownSessionRecovery(entry));
+    if (recoveries.length !== control.recoveries.length) {
+      filteredControls ??= { ...state.controls };
+      filteredControls[key] = { ...control, recoveries };
+    }
     const seen = new Set<string>();
-    for (const recovery of control.recoveries) {
+    for (const recovery of recoveries) {
       const key =
         recovery.kind === "action"
           ? "action:" + recovery.action
@@ -8917,5 +10440,5 @@ export function parseSessionState(value: unknown): SessionState | null {
       if (target && state.controls[target].state !== "enabled") return null;
     }
   }
-  return state;
+  return filteredControls ? { ...state, controls: filteredControls } : state;
 }

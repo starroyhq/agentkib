@@ -91,11 +91,17 @@ const traceStages = [
 ] as const;
 
 export type LocalRuntimeTraceStage = (typeof traceStages)[number];
+export interface LocalRuntimeTraceLockHolder {
+  operation: string;
+  startedAt: number;
+}
+
 export type LocalRuntimeTraceResult = { stage: LocalRuntimeTraceStage } & (
   | { outcome: "completed" | "accepted"; reason?: never }
   | {
       outcome: "refused" | "failed" | "unknown" | "cancelled" | "partial";
       reason: RemoteErrorCode;
+      lockHolder?: LocalRuntimeTraceLockHolder;
     }
 );
 
@@ -360,6 +366,7 @@ const traceSessionOperations = new Set<string>([
 const traceWorkerWrites = new Set([
   "worker_send",
   "worker_notice",
+  "worker_usertodo",
   "worker_stop",
   "worker_restart",
   "worker_settings",
@@ -556,7 +563,16 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
       const result = projectResult(value);
       if (result) {
         delete base.session;
-        return { ...base, ...result };
+        const holder = object(value.lockHolder);
+        const lockHolder =
+          base.method === LOCAL_RUNTIME_TRACE_HOST_METHOD &&
+          result.reason === REMOTE_ERROR_CODES.operationBusy &&
+          isTraceHostOperation(holder?.operation) &&
+          counter(holder?.startedAt) &&
+          holder.startedAt <= MAX_TIME_MS
+            ? { operation: holder.operation, startedAt: holder.startedAt }
+            : undefined;
+        return { ...base, ...result, ...(lockHolder && { lockHolder }) };
       }
       if (value.stage !== undefined || value.outcome !== undefined || value.reason !== undefined)
         break;

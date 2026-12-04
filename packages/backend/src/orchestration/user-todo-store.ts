@@ -36,6 +36,7 @@ export type UserTodoReply = {
   deviceId: string;
   requestId: string;
   operation?: "send" | "queue-add";
+  targetSessionId?: string;
 };
 
 export type StoredUserTodo = Omit<UserTodoEntry, "source"> & {

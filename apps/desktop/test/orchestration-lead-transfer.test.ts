@@ -6,13 +6,23 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
-import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
+import {
+  claimManagedCommand,
+  finishManagedCommand,
+  openManagedLedger,
+} from "../../../packages/backend/src/managed-ledger";
 import {
   LeadRegistry,
   defaultLeadScope,
   type Lane,
   type Lead,
 } from "../../../packages/backend/src/orchestration-registry";
+import {
+  bindUserTodoReply,
+  mutateUserTodo,
+  reconcileUserTodoReplies,
+} from "../../../packages/backend/src/orchestration/user-todo-actions";
+import { UserTodoService } from "../../../packages/backend/src/orchestration/user-todo-service";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
 import { activationWorkTable } from "../../../packages/backend/src/sessions/provider-activation-work";
 
@@ -64,14 +74,17 @@ describe("Project Agent lead transfer", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  const input = (): ProjectAgentLeadTransferInput => ({
-    operation: "lead-transfer",
-    sessionId: source,
-    targetSessionId: target,
-    requestId: randomUUID(),
-    expectedRevision: registry.get(source)!.revision,
-    expectedLeadCreatedAt: createdAt,
-  });
+  const input = (sessionId = source): ProjectAgentLeadTransferInput => {
+    const current = registry.get(sessionId)!;
+    return {
+      operation: "lead-transfer",
+      sessionId,
+      targetSessionId: target,
+      requestId: randomUUID(),
+      expectedRevision: current.revision,
+      expectedLeadCreatedAt: current.createdAt,
+    };
+  };
   const context = (targetWorkspaceId = "workspace-a") => ({
     deviceId,
     sourceWorkspaceId: "workspace-a",
@@ -255,7 +268,12 @@ describe("Project Agent lead transfer", () => {
               : createdAt,
         });
         if (entry.id === "chosen")
-          expect(payload.reply).toEqual({ requestId: "todo-reply", operation: "send", deviceId });
+          expect(payload.reply).toEqual({
+            requestId: "todo-reply",
+            operation: "send",
+            deviceId,
+            targetSessionId: source,
+          });
       }
       expect(
         database.prepare("SELECT * FROM provider_activation_work ORDER BY kind").all(),
@@ -305,6 +323,139 @@ describe("Project Agent lead transfer", () => {
     database.exec("DROP TRIGGER fail_transfer");
     expect(registry.transfer(request, context()).accepted).toBe(true);
     expect(lead(target)?.lanes).toEqual([lane]);
+  });
+
+  function chooseUserTodo() {
+    const workspaceId = "workspace-a";
+    const service = new UserTodoService(root, {
+      session: () => ({ workspaceId }),
+      changed: () => {},
+    });
+    const todo = service.store.write((writes) =>
+      writes.create({
+        workspaceId,
+        origin: { leadSessionId: source, leadCreatedAt: createdAt },
+        kind: "decision",
+        title: "Choose a build",
+        body: "Choose a build for review",
+        urgency: "normal",
+        options: [
+          { id: "a", label: "Alpha" },
+          { id: "b", label: "Beta" },
+        ],
+      }),
+    );
+    const choice = (revision: number) => ({
+      id: todo.id,
+      requestId: randomUUID(),
+      action: "choose",
+      revision,
+      optionId: "a",
+    });
+    const dispatch = mutateUserTodo(
+      service,
+      choice(todo.revision),
+      [workspaceId],
+      deviceId,
+    ).dispatch!;
+    return { service, todo, dispatch, choice, workspaceId };
+  }
+
+  it.each([
+    ["send", true],
+    ["queue-add", true],
+    ["send", false],
+  ] as const)(
+    "settles a transferred todo against its original %s receipt (accepted=%s)",
+    (operation, accepted) => {
+      const { service, todo, dispatch, workspaceId } = chooseUserTodo();
+      expect(
+        bindUserTodoReply(service, workspaceId, todo.id, deviceId, dispatch.requestId, operation),
+      ).toBe(true);
+      claimManagedCommand(root, dispatch.requestId, source, "fixture", deviceId, { operation });
+      const first = registry.transfer(input(), context());
+      const second = registry.transfer(
+        {
+          ...input(first.targetSessionId),
+          targetSessionId: "lead-third",
+        },
+        context(),
+      );
+
+      const restarted = new UserTodoService(root, service.host);
+      reconcileUserTodoReplies(restarted);
+      expect(restarted.store.get(todo)).toMatchObject({
+        state: "chosen",
+        origin: { leadSessionId: second.targetSessionId, leadCreatedAt: second.createdAt },
+        delivery: { state: "unknown" },
+      });
+      finishManagedCommand(
+        root,
+        dispatch.requestId,
+        accepted
+          ? { accepted: true, controlOutcome: "accepted" }
+          : { accepted: false, controlOutcome: "not-dispatched", reason: "session-busy" },
+      );
+      reconcileUserTodoReplies(restarted);
+      expect(restarted.store.get(todo)).toMatchObject(
+        accepted
+          ? {
+              state: "done",
+              delivery: { state: "accepted", ...(operation === "queue-add" && { queued: true }) },
+            }
+          : { state: "open", delivery: { state: "not-dispatched", reason: "session-busy" } },
+      );
+      expect(restarted.store.get(todo)?.reply).toBeUndefined();
+    },
+  );
+
+  it("reopens a transferred choice before dispatch binding, so the old request cannot proceed", () => {
+    const { service, todo, dispatch, choice, workspaceId } = chooseUserTodo();
+    const result = registry.transfer(input(), context());
+    expect(
+      bindUserTodoReply(service, workspaceId, todo.id, deviceId, dispatch.requestId, "send"),
+    ).toBe(false);
+    const moved = service.store.get(todo)!;
+    expect(moved).toMatchObject({
+      state: "open",
+      origin: { leadSessionId: target, leadCreatedAt: result.createdAt },
+      delivery: { state: "not-dispatched", reason: "stale_state" },
+    });
+    expect(moved.reply).toBeUndefined();
+    expect(moved.choice).toBeUndefined();
+    expect(
+      mutateUserTodo(service, choice(moved.revision), [workspaceId], deviceId).dispatch,
+    ).toMatchObject({ sessionId: target });
+  });
+
+  it("refuses a transfer while the target is being deleted and leaves no receipt", () => {
+    const request = input();
+    const original = lead(source);
+    const release = registry.admitSessionDelete(target, true)!;
+    try {
+      expect(() => registry.transfer(request, context())).toThrow("session-busy");
+      expect(lead(source)).toEqual(original);
+      expect(lead(target)).toBeUndefined();
+      expect(readControlReceipt(root, { requestId: request.requestId, deviceId })).toMatchObject({
+        found: false,
+      });
+    } finally {
+      release();
+    }
+    expect(registry.transfer(request, context()).accepted).toBe(true);
+  });
+
+  it("rechecks authorization before replaying an accepted transfer", () => {
+    const request = input();
+    const result = registry.transfer(request, context());
+    const revoked = {
+      ...context(),
+      assertCurrent: () => {
+        throw new Error("workspace-not-authorized");
+      },
+    };
+    expect(() => registry.transfer(request, revoked)).toThrow("workspace-not-authorized");
+    expect(registry.transfer(request, context())).toEqual(result);
   });
 
   it("checks source version, current authorization and target membership before changing either side", () => {

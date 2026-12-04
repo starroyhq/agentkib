@@ -63,16 +63,38 @@ function moveLeadChildren(database: DatabaseSync, previous: Lead, next: Lead): v
       .prepare(`UPDATE orchestration_worker_reviews
       SET lead_id=?, record=json_set(record,'$.leadId',?) WHERE lead_id=?`)
       .run(next.sessionId, next.sessionId, previous.sessionId);
+  // Reopen choices that have not acquired a dispatch. Bound replies keep their original target.
   // Compatibility: A ledger without recorded user todos can still transfer a lead.
   if (tableExists(database, "user_todos"))
     database
-      .prepare(`UPDATE user_todos SET revision=revision+1,
-      record=json_set(record,'$.origin.leadSessionId',?,'$.origin.leadCreatedAt',?,'$.revision',revision+1)
-      WHERE state IN ('open','chosen')
-        AND json_extract(record,'$.origin.leadSessionId')=?
-        AND json_extract(record,'$.origin.leadCreatedAt')=?
-        AND json_extract(record,'$.origin.deleted') IS NULL`)
-      .run(next.sessionId, next.createdAt, previous.sessionId, previous.createdAt);
+      .prepare(`WITH moving AS MATERIALIZED (
+        SELECT id,
+          state='chosen' AND json_type(record,'$.reply')='object'
+            AND json_extract(record,'$.reply.operation') IS NULL AS unbound,
+          state='chosen' AND json_extract(record,'$.reply.operation') IS NOT NULL AS bound
+        FROM user_todos
+        WHERE state IN ('open','chosen')
+          AND json_extract(record,'$.origin.leadSessionId')=?
+          AND json_extract(record,'$.origin.leadCreatedAt')=?
+          AND json_extract(record,'$.origin.deleted') IS NULL
+      )
+      UPDATE user_todos SET revision=revision+1,
+        state=CASE WHEN moving.unbound THEN 'open' ELSE state END,
+        record=json_set(CASE
+          WHEN moving.unbound THEN json_remove(json_set(record,'$.state','open',
+            '$.delivery',json_object('state','not-dispatched','reason',?)),'$.choice','$.reply')
+          WHEN moving.bound THEN json_insert(record,'$.reply.targetSessionId',
+            json_extract(record,'$.origin.leadSessionId'))
+          ELSE record END,
+          '$.origin.leadSessionId',?,'$.origin.leadCreatedAt',?,'$.revision',revision+1)
+      FROM moving WHERE user_todos.id=moving.id`)
+      .run(
+        previous.sessionId,
+        previous.createdAt,
+        REMOTE_ERROR_CODES.staleState,
+        next.sessionId,
+        next.createdAt,
+      );
 
   if (hasActivationWork(database)) {
     database

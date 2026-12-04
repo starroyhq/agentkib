@@ -80,6 +80,7 @@ export async function verifyToolsOnlyLease(
     assertCurrent();
     if (promoted) {
       connection.leadOnly = undefined;
+      connection.returnedReports = true;
       publish();
     }
   } catch (error) {

@@ -4060,6 +4060,58 @@ describe.skipIf(process.platform === "win32")(
       expect(l.calls).toHaveLength(1);
     });
 
+    it("offers a waiting host report on the same connection after tools-only promotion", async () => {
+      const lead = terminalLead();
+      lead.setLeading(true);
+      let host: ClaudeHostStateStore;
+      let released = false;
+      const f = await fixture(
+        1000,
+        {
+          ...lead.lead,
+          canAttachBound: () => true,
+          ownedReportIds: (id) => host.ownedTerminalReportIds(id),
+          drainReturnedReports: (id, save) =>
+            released ? host.drainReturnedTerminalReports(id, save) : false,
+        },
+        undefined,
+        undefined,
+        "0.5.23",
+      );
+      host = new ClaudeHostStateStore(f.options.dataDir, f.options.bootId);
+      const verify = async (assertCurrent: () => void, upgrade: boolean) => {
+        assertCurrent();
+        return upgrade && released;
+      };
+      Object.assign(f.options, {
+        acquireTerminal: async (
+          _target: unknown,
+          _claim: ClaudeTerminalResumeClaim,
+          accept: (returned?: boolean, proof?: typeof verify) => void,
+        ) => accept(undefined, verify),
+      });
+      const id = f.target.sessionId;
+      const reportId = randomUUID();
+      const report = "Queued behind the dispatched report";
+      host.addReport(id, "desktop-local", report, reportId);
+
+      await f.reconnect();
+      expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([]);
+      expect(f.bridge.claimsExecution(id)).toBe(false);
+      expect(host.peek(id)?.work).toMatchObject([{ status: "pending" }]);
+
+      released = true;
+      const promoted = await leadPoll(f, { reportAckIds: [] });
+      expect(f.bridge.claimsExecution(id)).toBe(true);
+      expect(promoted.body.lead.reports).toEqual([{ id: reportId, text: report }]);
+      expect(host.peek(id)?.work).toEqual([]);
+      const ack = await leadPoll(f, {
+        reportAckIds: [reportId],
+        reportAckMessages: [{ reportId, messageId: randomUUID() }],
+      });
+      expect(ack.body.lead.reports).toEqual([]);
+    });
+
     it.each(["disconnect", "restart"])(
       "returns only unoffered tools-only reports after terminal %s",
       async (scenario) => {

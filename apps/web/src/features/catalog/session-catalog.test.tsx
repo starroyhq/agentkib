@@ -366,6 +366,20 @@ describe("git worktrees and program-started sessions", () => {
       checkout: { ...checkout, kind: "worktree" as const, name: "h1a" },
     },
   ];
+
+  it("keeps scan progress out of a usable catalog but shows scoped failures and unscoped limits", () => {
+    const props = { sessions, workspaces, selected: "", onSelect: vi.fn(), complete: false };
+    const progress = { workspaceId: "alpha", agent: "codex", progressOnly: true as const };
+    const failure = { workspaceId: "beta", agent: "claude-code" };
+    const notice = "会话目录未完整读取";
+    const view = render(<SessionCatalog {...props} incompleteSources={[progress]} />);
+    expect(screen.queryByText(notice)).toBeNull();
+    expect(screen.getByRole("button", { name: /Primary session/ })).toBeVisible();
+    view.rerender(<SessionCatalog {...props} incompleteSources={[progress, failure]} />);
+    expect(screen.getByText(notice)).toBeVisible();
+    view.rerender(<SessionCatalog {...props} />);
+    expect(screen.getByText(notice)).toBeVisible();
+  });
   const row = (
     id: string,
     workspace_id: string,

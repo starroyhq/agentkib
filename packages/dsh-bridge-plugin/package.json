@@ -1,13 +1,16 @@
 {
   "name": "agentkib-dsh-bridge",
-  "version": "0.8.9",
+  "version": "0.8.10",
   "private": true,
   "description": "Connects running DeepSeek Harness sessions to AgentKib on this computer.",
   "license": "Apache-2.0",
   "files": [
     "index.js",
     "bridge.js",
+    "idle-prompt.js",
+    "prompt-content.js",
     "quit-queue.js",
+    "queue-migration.js",
     "launcher-version.js",
     "history-import.js",
     "client.js",

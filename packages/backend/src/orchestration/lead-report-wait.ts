@@ -4,6 +4,18 @@ import type { Lead } from "../orchestration-registry";
 export type LeadReportWait = { count: number; since: number };
 
 export type ReportDeliveryTiming = LeadReportWait & { sourceLaneIds?: string[] };
+export type QueuedReportTiming = (
+  sessionId: string,
+  pending: ReadonlySet<string>,
+) => readonly ReportDeliveryTiming[];
+export type SendLeadReport = (
+  leadSessionId: string,
+  deviceId: string,
+  text: string,
+  canSend?: () => boolean,
+  reportId?: string,
+  timing?: ReportDeliveryTiming,
+) => boolean | Promise<boolean>;
 
 export const reportDeliveryTiming = (report: ReportDelivery): ReportDeliveryTiming | undefined => {
   const start = report.notBefore ?? report.batchDeadline ?? report.occurredAt;

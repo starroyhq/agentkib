@@ -1,4 +1,8 @@
-import { reportDeliveryTiming, type ReportDeliveryTiming } from "./orchestration/lead-report-wait";
+import {
+  reportDeliveryTiming,
+  type QueuedReportTiming,
+  type SendLeadReport,
+} from "./orchestration/lead-report-wait";
 import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
 import { leadOverview } from "./orchestration/lead-overview";
 import { dispatchContinuation } from "./orchestration/worker-continue";
@@ -17,7 +21,6 @@ import {
   reportAllowedWithoutProviderControl,
   restoreParkedProviderReports,
 } from "./sessions/provider-policy-work";
-import { localRuntimeSuspendedMs } from "./local-runtime-activity";
 import { LeadReportUsageLimit } from "./message-lead-reports";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -169,6 +172,7 @@ import {
   workerSettingsPatch,
 } from "./orchestration-worker-settings";
 import {
+  awakeMs,
   codexExternalTurn,
   dateField,
   elapsed,
@@ -313,10 +317,7 @@ export type LaneHost = {
   autoAdoptTerminalLead?(sessionId: string, canAdopt: () => boolean): Promise<boolean>;
   /** A managed Claude lead's own queue holds its reports. Read its limit only for attention. */
   managedLeadNeedsUser?(sessionId: string): boolean;
-  queuedReportTiming?(
-    sessionId: string,
-    pending: ReadonlySet<string>,
-  ): readonly ReportDeliveryTiming[];
+  queuedReportTiming?: QueuedReportTiming;
   /** The latest events of a session, oldest first. */
   events(sessionId: string, limit: number): Promise<Array<Record<string, unknown>>>;
   /** An indexed session's agent and workspace, or null. */
@@ -418,14 +419,7 @@ export class OrchestrationService {
      * Queues a report as a turn of the lead, sent once it is idle on behalf of `deviceId`;
      * returns whether it joined a report still waiting (`ClaudeManagedReadOwner.queueReport`).
      */
-    readonly sendReport: (
-      leadSessionId: string,
-      deviceId: string,
-      text: string,
-      canSend?: () => boolean,
-      reportId?: string,
-      timing?: ReportDeliveryTiming,
-    ) => boolean | Promise<boolean> = () => false,
+    readonly sendReport: SendLeadReport = () => false,
     /** Reports queued for a lead's next turn (`ClaudeManagedReadOwner.queuedReports`). */
     readonly queuedReports: (leadSessionId: string) => number = () => 0,
     /**
@@ -1339,16 +1333,17 @@ export class OrchestrationService {
     const offline = observeWorkerOutage(live, lastOffline, now, watch.terminal);
     if (offline) {
       const { since } = offline;
+      const offlineFor = awakeMs(now, since);
       watch.offline = offline;
       if (offline.reported && !lastOffline?.reported)
         add(
           `offline:${since}`,
-          `offline for ${elapsed(now - since)} (${offline.reason}).${
+          `offline for ${elapsed(offlineFor)} (${offline.reason}).${
             watch.offline.userOnly ? " Requires user action to reconnect or restore access." : ""
           }`,
           {
             kind: "offline",
-            durationMs: now - since,
+            durationMs: offlineFor,
             requiresUser: watch.offline.userOnly,
             reasonCode: offline.reason,
           },
@@ -1415,8 +1410,8 @@ export class OrchestrationService {
         if (observedStart === null) continue;
         const since = prior?.get(id) ?? Math.min(now, observedStart);
         started.set(id, since);
-        if (now - since - localRuntimeSuspendedMs(since) <= LONG_COMMAND_FACTOR * threshold)
-          continue;
+        const ran = awakeMs(now, since);
+        if (ran <= LONG_COMMAND_FACTOR * threshold) continue;
         const signature = createHash("sha256")
           .update(JSON.stringify([id, since]))
           .digest("hex")
@@ -1428,9 +1423,9 @@ export class OrchestrationService {
           laneId: lane.id,
           occurredAt: now,
           key,
-          text: workerReport(lane, `a command ran for at least ${elapsed(now - since)}.`),
+          text: workerReport(lane, `a command ran for at least ${elapsed(ran)}.`),
           reply: null,
-          meta: workerReportPart(lane, now, { kind: "long-command", durationMs: now - since }),
+          meta: workerReportPart(lane, now, { kind: "long-command", durationMs: ran }),
         });
       }
       watch.commands = { turnId, started };
@@ -1448,7 +1443,7 @@ export class OrchestrationService {
     const progress: WorkerProgress = { turnId, signal, since };
     watch.progress = progress;
     // Time the computer slept is not time without progress.
-    const duration = now - since - localRuntimeSuspendedMs(since);
+    const duration = awakeMs(now, since);
     if (duration <= threshold) return { watch, reports };
     const signature = createHash("sha256").update(signal).digest("hex").slice(0, 16);
     const key = `stall:${turnId}:${signature}`;
@@ -2046,10 +2041,6 @@ export class OrchestrationService {
       : null;
   }
 
-  #showsRecovery(lead: Lead): boolean {
-    return lead.paused && lead.reason === "usage-limit" && !this.#leadNeedsUser(lead.sessionId);
-  }
-
   notificationReportWait(sessionId: string, workspaceIds?: readonly string[]) {
     return this.#notifications.authorizedReportWait(sessionId, workspaceIds);
   }
@@ -2074,7 +2065,7 @@ export class OrchestrationService {
         eligibility: (lane, live) =>
           this.#workerEligibility(lane.sessionId, lane.agent, "dispatch", live),
         settings: (lane, live) => this.#settingsSummary(lane, live),
-        recovering: (lead) => this.#showsRecovery(lead),
+        leadLimitNeedsUser: (id) => this.#leadNeedsUser(id),
         reportWait: (lead, ids) => this.#notifications.reportWait(lead, ids),
         scope: (lead, id) => this.#effectiveScope(lead, id),
         reviews: (lead, ids) => this.#reviews.overview(lead, ids),
@@ -2338,7 +2329,7 @@ export class OrchestrationService {
       ...(offline
         ? {
             offline: {
-              durationMs: Math.max(0, now - (watch?.offline?.since ?? now)),
+              durationMs: awakeMs(now, watch?.offline?.since ?? now),
               reason: offline.reason,
             },
           }
@@ -2353,7 +2344,7 @@ export class OrchestrationService {
       workerCommands(observed)?.length === 0 &&
       progress.signal === progressSignal(observed, turnId)
         ? {
-            noProgressForMs: Math.max(0, now - progress.since),
+            noProgressForMs: awakeMs(now, progress.since),
           }
         : {}),
     };

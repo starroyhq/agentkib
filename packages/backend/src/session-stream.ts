@@ -33,6 +33,7 @@ import {
   type SessionCatalogChange,
 } from "./session-catalog-stream";
 import { invalidatesContent } from "./session-history-invalidation";
+import { openingInputId, readOpeningHistory } from "./session-stream-opening-history";
 
 const MAX_SUBSCRIPTIONS = 128;
 const MAX_REPLAY_EVENTS = 256;
@@ -112,6 +113,7 @@ interface Source {
 
 interface OpeningSource {
   readers: number;
+  inputId?: string;
   reconciliationLive?: Record<string, unknown>;
   capabilitiesChanged?: true;
   baseline?: SessionStreamEvent;
@@ -254,27 +256,30 @@ export class SessionStreamHub {
     const previousHistoryRevision = previousSource?.historyRevision;
     const scope = sessionId ? undefined : this.catalogScope?.();
     const opening = sessionId && !previousSource ? this.#beginOpening(key) : undefined;
-    let snapshot: Snapshot | undefined;
-    let seedError: unknown;
-    let valid: boolean;
+    let seed;
     try {
-      // A running catalog subscription maintains one baseline for all observers.
-      if (previousSource && !sessionId) snapshot = previousSource.snapshot;
-      else {
-        const reading = this.#readSnapshot(sessionId, previousSource, key);
-        snapshot = guard
-          ? await reading.catch((error: unknown) => {
+      seed = await readOpeningHistory(opening, async () => {
+        let seedError: unknown;
+        // A running catalog subscription maintains one baseline for all observers.
+        const read =
+          previousSource && !sessionId
+            ? Promise.resolve(previousSource.snapshot)
+            : this.#readSnapshot(sessionId, previousSource, key);
+        const snapshot = guard
+          ? await read.catch((error: unknown) => {
               seedError = error;
               return undefined;
             })
-          : await reading;
-      }
-      // The settlement can arrive while the scoped seed is being rechecked.
-      valid =
-        !guard || (!outsideWorkspace(guard, snapshot?.live) && (await this.#checkScope(guard)));
+          : await read;
+        const valid =
+          !guard || (!outsideWorkspace(guard, snapshot?.live) && (await this.#checkScope(guard)));
+        return { snapshot, seedError, valid };
+      });
     } finally {
       if (opening && --opening.readers === 0) this.#opening.delete(key);
     }
+    let { snapshot } = seed;
+    const { valid, seedError } = seed;
     if (this.#closed) throw new Error("session-stream-unavailable");
     if (!valid || pending?.moved || (guard && !this.#currentScope(guard)))
       return this.#terminatedSeed(sessionId);
@@ -620,6 +625,7 @@ export class SessionStreamHub {
     const observed = reconciliationOnly ? mergeReconciliationPhase(known, state, payload) : state;
     if (!observed) return;
     if (opening && !this.#sources.has(key)) {
+      if (type === "item-upsert") opening.inputId = openingInputId(payload) ?? opening.inputId;
       if (type === "state" && Object.hasOwn(state, "reconciliation"))
         opening.reconciliationLive = observed;
       if (

@@ -17,7 +17,7 @@ import {
   ANTIGRAVITY_ACP_DISABLED,
   canRetrySessionSource,
   parseSessionSourceReasons,
-  retainIncompleteSessionSource,
+  projectIncompleteSessionSources,
   sessionSourceReasonPattern,
 } from "./session-source-reasons";
 import { BackendTaskError } from "./task-executor";
@@ -69,6 +69,8 @@ export class SessionIndex {
   #classificationRetryAfter = new Map<string, number>();
   #reportedRecordIssues = new Set<string>();
   #changed?: ReturnType<typeof setTimeout>;
+  #fullSourceChange = false;
+  #scanCoverageObserved = false;
   #watch?: SessionCatalogWatch;
   #observations = new Map<SessionAgent, Set<string> | null>();
   #observing = false;
@@ -131,6 +133,8 @@ export class SessionIndex {
     this.#classificationRetryAfter.clear();
     if (this.#changed) clearTimeout(this.#changed);
     this.#changed = undefined;
+    this.#fullSourceChange = false;
+    this.#scanCoverageObserved = false;
   }
   generation(): bigint {
     return this.#epoch;
@@ -181,13 +185,9 @@ export class SessionIndex {
   complete(workspaceIds: readonly string[]): boolean {
     return this.incompleteSources(workspaceIds).length === 0;
   }
-  incompleteSources(
-    workspaceIds: readonly string[],
-  ): Array<{ workspaceId: string; agent: SessionAgent }> {
+  incompleteSources(workspaceIds: readonly string[]) {
     if (!this.enabled()) return [];
-    return this.catalogSources(workspaceIds).flatMap(({ workspaceId, agent, reasons }) =>
-      reasons?.some(retainIncompleteSessionSource) ? [{ workspaceId, agent }] : [],
-    );
+    return projectIncompleteSessionSources(this.catalogSources(workspaceIds));
   }
   /** Coverage of cached Provider reads, including sources that returned zero sessions. */
   catalogSources(workspaceIds: readonly string[]): Array<{
@@ -217,6 +217,8 @@ export class SessionIndex {
         if (refresh.next)
           for (const agent of this.#due(workspaceId, refresh.next)) refreshing.add(agent);
       }
+      if (refreshing.size || this.#classification.has(workspaceId))
+        this.#scanCoverageObserved = true;
       const issues = new Map<SessionAgent, string[]>();
       const addIssue = (agent: SessionAgent, issue: string) => {
         const reasons = issues.get(agent);
@@ -310,7 +312,12 @@ export class SessionIndex {
     );
     this.#refreshes.set(workspaceId, refresh);
     const release = () => {
-      if (this.#refreshes.get(workspaceId) === refresh) this.#refreshes.delete(workspaceId);
+      if (this.#refreshes.get(workspaceId) !== refresh) return;
+      this.#refreshes.delete(workspaceId);
+      if (this.#epoch !== epoch || this.#refreshes.size || !this.#scanCoverageObserved) return;
+      this.#scanCoverageObserved = false;
+      // A direct read may have seen the scan even when the stream's before and after snapshots match.
+      this.#sourceChanged();
     };
     void refresh.promise.then(release, release);
     return refresh.promise;
@@ -417,10 +424,14 @@ export class SessionIndex {
     if (!this.enabled()) throw new Error("index-disabled");
   }
   #sourceChanged(full = true) {
-    if (this.#changed || this.#closed) return;
+    if (this.#closed) return;
+    this.#fullSourceChange ||= full;
+    if (this.#changed) return;
     this.#changed = setTimeout(() => {
       this.#changed = undefined;
-      if (!this.#closed) (full ? this.sourceChanged : this.metadataChanged)();
+      const changed = this.#fullSourceChange ? this.sourceChanged : this.metadataChanged;
+      this.#fullSourceChange = false;
+      if (!this.#closed) changed();
     }, 50);
     this.#changed.unref?.();
   }

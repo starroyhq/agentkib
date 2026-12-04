@@ -452,28 +452,43 @@ describe("reader follows user intent across transcript and viewport layout", () 
     expect(state.control).not.toHaveBeenCalled();
   });
 
-  it("keeps the latest result above a growing sticky composer with a full-height viewport", () => {
+  it("keeps the latest result visible when a growing composer shrinks the transcript viewport", () => {
     const view = reader();
-    expect(view.viewport.style.scrollPaddingBottom).toBe("80px");
+    expect(view.viewport).not.toContainElement(view.container.querySelector(".reader-composer"));
     composerHeight = 200;
-    contentHeight = 1120;
+    viewportHeight = 280;
     resize();
-    expect(view.viewport.clientHeight).toBe(400);
     expect(view.viewport.scrollTop).toBe(720);
-    expect(view.viewport.style.scrollPaddingBottom).toBe("200px");
     expect(state.control).not.toHaveBeenCalled();
   });
 
-  it("preserves an older reading position when the sticky composer grows", () => {
+  it("preserves an older reading position while typing and new output arrives", () => {
+    state.access = {
+      status: "approved",
+      protocolVersion: 2,
+      experimentalEnabled: true,
+      device: { accessMode: "full", send: true, manage: true },
+    } as Session["access"];
+    state.client = {} as Session["client"];
     const view = reader();
     fireEvent.wheel(view.viewport, { deltaY: -200 });
     view.viewport.scrollTop = 200;
     fireEvent.scroll(view.viewport);
+
+    const editor = screen.getByRole("textbox", { name: state.t.message });
+    // Chromium can scroll an ancestor to reveal the caret in a sticky descendant.
+    expect(view.viewport).not.toContainElement(editor);
+    fireEvent.change(editor, { target: { value: "Draft\nSecond line" } });
+    expect(state.setMessage).toHaveBeenCalledWith("Draft\nSecond line");
     composerHeight = 200;
-    contentHeight = 1120;
+    viewportHeight = 280;
+    contentHeight = 1300;
+    reply();
+    view.update();
     resize();
-    expect(view.viewport.style.scrollPaddingBottom).toBe("200px");
     expect(view.viewport.scrollTop).toBe(200);
+    expect(screen.getByText("Native reply")).toBeVisible();
+    expect(screen.getByRole("button", { name: webLayoutCopy["en-US"].jumpToLatest })).toBeVisible();
   });
 
   it("preserves a deliberate upward read and resumes when returning to latest", () => {

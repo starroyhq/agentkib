@@ -3,7 +3,7 @@ import { isObject, type WorkerLimit } from "./orchestration-worker-state";
 import {
   leadReportWait,
   type LeadReportWait,
-  type ReportDeliveryTiming,
+  type QueuedReportTiming,
 } from "./orchestration/lead-report-wait";
 import { waitingItems } from "./worker-report-parts";
 
@@ -73,10 +73,7 @@ type NotificationSource = {
   managedLeadNeedsUser(sessionId: string): boolean | undefined;
   workerWatch(laneId: string): Watch | undefined;
   queuedReports(sessionId: string): number;
-  queuedReportTiming(
-    sessionId: string,
-    pending: ReadonlySet<string>,
-  ): readonly ReportDeliveryTiming[];
+  queuedReportTiming: QueuedReportTiming;
   readWorker(sessionId: string): Promise<Live | null>;
   changed(): void;
   closed(): boolean;

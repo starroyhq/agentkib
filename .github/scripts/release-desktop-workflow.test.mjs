@@ -225,11 +225,23 @@ test("publishing requires successful tests, verified platform packages and an un
   assert.match(named(publish, "Publish verified release").run, /--draft=false/);
 });
 
-test("stable GitHub publication triggers the same serialized COS mirror as manual backfill", async () => {
+test("a stable release can mirror after successful publication even when collectors are reused", () => {
   const caller = jobs["mirror-release"];
   assert.deepEqual(caller.needs, ["preflight", "publish-release"]);
-  assert.match(expression(caller.if), /needs\.publish-release\.result == 'success'/);
-  assert.match(expression(caller.if), /!contains\(needs\.preflight\.outputs\.app_version, '-'\)/);
+  assert.equal(
+    expression(caller.if),
+    [
+      "!cancelled()",
+      "github.repository == 'starroyhq/agentkib'",
+      ...caller.needs.map((job) => `needs.${job}.result == 'success'`),
+      "!contains(needs.preflight.outputs.app_version, '-')",
+      "!contains(needs.preflight.outputs.app_version, '+')",
+    ].join(" && "),
+  );
+});
+
+test("stable GitHub publication triggers the same serialized COS mirror as manual backfill", async () => {
+  const caller = jobs["mirror-release"];
   assert.equal(expression(caller.with.tag), "needs.preflight.outputs.release_tag");
   assert.deepEqual(caller.permissions, { contents: "read" });
 

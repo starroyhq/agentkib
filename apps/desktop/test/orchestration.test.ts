@@ -8,12 +8,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { turnReport } from "../../../packages/backend/src/orchestration-report-content";
 
 // Time the computer slept, as the runtime's heartbeat would report it; zero unless a test sets it.
-const sleep = vi.hoisted(() => ({ suspendedMs: (_since: number) => 0 }));
+const sleep = vi.hoisted(() => ({
+  /** Wall-clock [start, end] stretches the computer slept. */
+  intervals: [] as [number, number][],
+  suspendedMs(since: number, until = Infinity) {
+    return this.intervals.reduce(
+      (total, [start, end]) => total + Math.max(0, Math.min(end, until) - Math.max(start, since)),
+      0,
+    );
+  },
+}));
 vi.mock("../../../packages/backend/src/local-runtime-activity", async (importOriginal) => ({
   ...(await importOriginal<
     typeof import("../../../packages/backend/src/local-runtime-activity")
   >()),
-  localRuntimeSuspendedMs: (since: number) => sleep.suspendedMs(since),
+  localRuntimeSuspendedMs: (since: number, until?: number) => sleep.suspendedMs(since, until),
 }));
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
@@ -58,7 +67,10 @@ import {
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
 import { MAX_TEXT } from "../../../packages/backend/src/orchestration-tools";
-import { REVIEW_STALL_MS } from "../../../packages/backend/src/worker-review/model";
+import {
+  REVIEW_EXPIRY_MS,
+  REVIEW_STALL_MS,
+} from "../../../packages/backend/src/worker-review/model";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
 import { createWorkerReview } from "../../../packages/backend/src/worker-review/state";
 
@@ -466,6 +478,20 @@ it("scopes the lead's active review overview to both participants and reports wa
   expect(limited).not.toHaveProperty("reviews");
   expect(await overview(["w2"])).toBeNull();
 
+  orchestration.pause(LEAD, "user-paused");
+  await orchestration.catchUp();
+  expect((await overview(["w1", "w2"]))?.reviews).toMatchObject([{ exchange, status: "paused" }]);
+  orchestration.resume(LEAD, DEVICE);
+  await orchestration.catchUp();
+  await orchestration.catchUp();
+  expect((await overview(["w1", "w2"]))?.reviews).toMatchObject([
+    { exchange, status: "waiting-limit" },
+  ]);
+  expect(parse(await orchestration.call(LEAD, "worker_list", {})).reviews).toMatchObject([
+    { exchange, status: "participant-usage-limit" },
+  ]);
+  expect(calls).toHaveLength(0);
+
   await orchestration.update({ ...OWNER, scope: { maxAutoTurns: 5 } });
   orchestration.pause(LEAD, "auto-turn-limit");
   expect((await overview(["w1", "w2"]))?.reviews).toMatchObject([
@@ -705,6 +731,42 @@ it("uses the missing terminal task scan to close a bound review and report once"
   expect(send).toHaveBeenCalledOnce();
 });
 
+it("releases a dated quota hold without a native quota check", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  cleanups.push(() => vi.useRealTimers());
+  const resetsAt = Date.now() + 60_000;
+  const { lanes, lives, calls } = host({
+    managed: async () => true,
+    refreshWorkerUsageLimit: async () => undefined,
+  });
+  lives.set(WORKER, {
+    status: "idle",
+    sendEnabled: true,
+    usageLimit: { kind: "weekly", resetsAt, continueAt: null, manual: "off" },
+  });
+  const orchestration = service(lanes);
+  await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  const [reviewer, author] = orchestration.status(LEAD)!.lanes;
+  const { exchange } = parse(
+    await orchestration.call(LEAD, "worker_review", {
+      reviewer: reviewer!.name,
+      author: author!.name,
+      subject: "Expired quota",
+      text: "Please check the change.",
+    }),
+  );
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(0);
+  vi.setSystemTime(resetsAt + 1);
+  await orchestration.catchUp();
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ sessionId: WORKER });
+  expect((await orchestration.overview(LEAD, "w1", ["w1", "w2"]))?.reviews).toMatchObject([
+    { exchange, status: "reviewing" },
+  ]);
+});
+
 it.each([false, true])(
   "settles the actual quota-ending review turn (auto-continue: %s)",
   async (automatic) => {
@@ -732,7 +794,7 @@ it.each([false, true])(
       sendEnabled: true,
       usageLimit: {
         kind: "weekly",
-        resetsAt: now + 60_000,
+        resetsAt: automatic ? now + 60_000 : null,
         continueAt: automatic ? now + 90_000 : null,
         manual: automatic ? null : "off",
       },
@@ -741,13 +803,27 @@ it.each([false, true])(
     await orchestration.catchUp();
     expect(delivered).toHaveBeenCalledOnce();
     expect(delivered.mock.calls[0]?.[2]).toContain("usage limit (weekly)");
-    if (!automatic) {
-      expect(delivered.mock.calls[0]?.[2]).toContain(`Review ${exchange}: participant-limited`);
-      expect((await tool("worker_review", { exchange })).outcome).toBe("participant-limited");
-      return;
-    }
     expect((await tool("worker_review", { exchange })).status).toBe("participant-usage-limit");
     expect(calls).toHaveLength(1);
+    if (automatic) {
+      const unrelated = randomUUID();
+      lives.set(WORKER, { status: "running", turnId: unrelated, usageLimit: null });
+      await orchestration.catchUp();
+      expect((await tool("worker_review", { exchange })).status).toBe("participant-usage-limit");
+      const continued = randomUUID();
+      lives.set(WORKER, {
+        status: "running",
+        turnId: continued,
+        usageLimit: { kind: "weekly", resetsAt: now + 60_000, continueAt: null, manual: "stale" },
+      });
+      orchestration.workerTaskStarted(WORKER, randomUUID(), continued, undefined, true);
+      await orchestration.catchUp();
+      expect((await tool("worker_review", { exchange })).status).toBe("running");
+      expect((await orchestration.overview(LEAD, "w1", ["w1", "w2"]))?.reviews).toMatchObject([
+        { exchange, status: "reviewing" },
+      ]);
+      expect(calls).toHaveLength(1);
+    }
     lives.delete(WORKER);
     await orchestration.laneTurnEnded(
       WORKER,
@@ -761,6 +837,151 @@ it.each([false, true])(
     expect((await tool("worker_review", { exchange })).outcome).toBe("approved");
     expect(delivered).toHaveBeenCalledTimes(2);
     expect(calls).toHaveLength(1);
+  },
+);
+
+it.each([
+  ["still limited", { status: "idle", usageLimit: { kind: "weekly", resetsAt: null } }],
+  ["quota read pending", { status: "idle", usageLimit: null, usageLimitPending: true }],
+  ["no longer idle", { status: "running", turnId: "new-turn", usageLimit: null }],
+] as const)("rechecks the participant after a successful quota probe (%s)", async (_, observed) => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  cleanups.push(() => vi.useRealTimers());
+  const resetsAt = Date.now() + 60_000;
+  const refresh = vi.fn(async () => {
+    lives.set(WORKER, { sendEnabled: true, ...observed });
+    return true;
+  });
+  const { lanes, lives, calls } = host({
+    managed: async () => true,
+    refreshWorkerUsageLimit: refresh,
+  });
+  lives.set(WORKER, {
+    status: "idle",
+    sendEnabled: true,
+    usageLimit: { kind: "weekly", resetsAt, continueAt: null },
+  });
+  const orchestration = service(lanes);
+  await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  const [reviewer, author] = orchestration.status(LEAD)!.lanes;
+  const { exchange } = parse(
+    await orchestration.call(LEAD, "worker_review", {
+      reviewer: reviewer!.name,
+      author: author!.name,
+      subject: "Quota probe",
+      text: "Please check this change.",
+    }),
+  );
+  await orchestration.catchUp();
+  vi.setSystemTime(resetsAt);
+  await orchestration.catchUp();
+  expect(refresh).toHaveBeenCalledExactlyOnceWith(WORKER);
+  expect(calls).toHaveLength(0);
+  expect(parse(await orchestration.call(LEAD, "worker_review", { exchange }))).toMatchObject({
+    status: "participant-usage-limit",
+  });
+
+  lives.delete(WORKER);
+  orchestration.limitEnded(WORKER);
+  await vi.waitFor(() => expect(calls).toHaveLength(1), { timeout: 2000 });
+  expect(calls[0]).toMatchObject({ sessionId: WORKER, operation: "send" });
+});
+
+it.each(["reviewer", "author"] as const)(
+  "waits for either quota-held participant across restart and preserves order (%s)",
+  async (firstPosition) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const now = Date.now();
+    const root = directory();
+    const refresh = vi
+      .fn<NonNullable<LaneHost["refreshWorkerUsageLimit"]>>()
+      .mockResolvedValue(false);
+    const { lanes, lives, calls } = host({
+      managed: async () => true,
+      refreshWorkerUsageLimit: refresh,
+    });
+    const reports = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const resetsAt = now + REVIEW_EXPIRY_MS * 2;
+    const limit = { kind: "weekly", resetsAt, manual: "cancelled" };
+    const live = { sendEnabled: true, status: "idle", usageLimit: limit };
+    lives.set(WORKER, live);
+    const before = service(lanes, root, "before-quota-reset", reports);
+    await before.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    const [recipient, other] = before.status(LEAD)!.lanes;
+    const open = async (subject: string) =>
+      parse(
+        await before.call(LEAD, "worker_review", {
+          reviewer: (firstPosition === "reviewer" ? recipient : other)!.name,
+          author: (firstPosition === "author" ? recipient : other)!.name,
+          first: firstPosition,
+          subject,
+          text: "Complete this step.",
+        }),
+      ).exchange;
+    const first = await open("First exchange");
+    vi.setSystemTime(now + 1);
+    const second = await open("Second exchange");
+    await before.catchUp();
+    expect((await before.overview(LEAD, "w1", ["w1", "w2"]))?.reviews).toMatchObject([
+      { exchange: first, status: "waiting-limit" },
+      { exchange: second, status: "waiting-limit" },
+    ]);
+    expect(calls).toHaveLength(0);
+    expect(reports).toHaveBeenCalledOnce();
+    expect(reports.mock.calls[0]?.[2]).toContain("usage limit (weekly)");
+    expect(refresh).not.toHaveBeenCalled();
+    await before.close();
+
+    const after = service(lanes, root, "after-quota-reset", reports);
+    vi.setSystemTime(resetsAt + 1);
+    lives.set(WORKER, { ...live, usageLimit: null, usageLimitPending: true });
+    await after.catchUp();
+    expect(calls).toHaveLength(0);
+    expect(refresh).not.toHaveBeenCalled();
+    lives.set(WORKER, { ...live, status: "running" });
+    await after.catchUp();
+    expect(calls).toHaveLength(0);
+    expect(refresh).not.toHaveBeenCalled();
+    lives.set(WORKER, live);
+    await after.catchUp();
+    await after.catchUp();
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(WORKER);
+    expect(calls).toHaveLength(0);
+
+    refresh.mockImplementation(async () => {
+      lives.set(WORKER, { ...live, usageLimit: null });
+      return true;
+    });
+    vi.setSystemTime(resetsAt + 5 * 60_000);
+    after.invalidateDevice(DEVICE);
+    await after.catchUp();
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(calls).toHaveLength(0);
+    after.resume(LEAD, DEVICE);
+    await after.catchUp();
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.text).toContain(first);
+    const turnId = randomUUID();
+    after.workerTaskStarted(WORKER, String(calls[0]!.requestId), turnId);
+    const verdict =
+      firstPosition === "author"
+        ? { exchange: first, round: 0, result: "closed" }
+        : { exchange: first, round: 1, result: "closed" };
+    await after.laneTurnEnded(
+      WORKER,
+      turnId,
+      "completed",
+      500,
+      undefined,
+      `Done\n\n\`\`\`agentkib\n${JSON.stringify(verdict)}\n\`\`\``,
+    );
+    await after.catchUp();
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.text).toContain(second);
+    expect(reports).toHaveBeenCalledTimes(2);
+    expect(reports.mock.calls.some(([, , text]) => text.includes("closed after"))).toBe(true);
   },
 );
 
@@ -2999,9 +3220,9 @@ describe("Project Agent supervision", () => {
     expect(delivered).toEqual([]);
     const sleepStarted = now + 150_000;
     const sleepEnded = now + 220_000;
-    sleep.suspendedMs = (since) => Math.max(0, sleepEnded - Math.max(since, sleepStarted));
+    sleep.intervals = [[sleepStarted, sleepEnded]];
     cleanups.push(() => {
-      sleep.suspendedMs = () => 0;
+      sleep.intervals = [];
     });
     // Restart the confirmation period after a transient result.
     unavailable(null);
@@ -3010,8 +3231,7 @@ describe("Project Agent supervision", () => {
     await tick(235_000);
     const laterSleepStarted = now + 250_000;
     const laterSleepEnded = now + 320_000;
-    sleep.suspendedMs = (since) =>
-      Math.max(0, laterSleepEnded - Math.max(since, laterSleepStarted));
+    sleep.intervals = [[laterSleepStarted, laterSleepEnded]];
     unavailable(325_000);
     await tick(325_000);
     await tick(340_000);
@@ -3344,7 +3564,7 @@ describe("Project Agent supervision", () => {
       await tick(0);
       // Awake for 170 seconds, then asleep for two hours.
       await tick(170_000);
-      sleep.suspendedMs = (since) => (since <= now + 170_000 ? 7_200_000 : 0);
+      sleep.intervals = [[now + 170_000, now + 170_000 + 7_200_000]];
       await tick(170_000 + 7_200_000);
       expect(delivered).toEqual([]);
       // Awake again, the time before sleeping still counts: 170 s + 190 s passes the
@@ -3352,7 +3572,83 @@ describe("Project Agent supervision", () => {
       await tick(170_000 + 7_200_000 + 190_001);
       expect(delivered).toEqual([expect.stringContaining("may be stalled")]);
     } finally {
-      sleep.suspendedMs = () => 0;
+      sleep.intervals = [];
+    }
+  });
+
+  const EIGHT_HOURS = 8 * 3_600_000;
+  /** The computer sleeps eight hours right after [at]. */
+  const sleepAfter = (at: number) => {
+    sleep.intervals = [[now + at, now + at + EIGHT_HOURS]];
+  };
+
+  it("shows the Project Agent only the awake time without progress after eight hours asleep", async () => {
+    const { lives, tick, read, list } = await supervised({ scope: { stallMinutes: 3 } });
+    lives.set(WORKER, { status: "running", turnId: "asleep", workerProgress: "1", commands: [] });
+    try {
+      await tick(0);
+      await tick(100_000);
+      sleepAfter(100_000);
+      await tick(100_000 + EIGHT_HOURS + 20_000);
+      expect((await read()).noProgressForMs).toBe(120_000);
+      expect((await list()).noProgressForMs).toBe(120_000);
+    } finally {
+      sleep.intervals = [];
+    }
+  });
+
+  it("does not deduct a sleep that began after the Worker was observed", async () => {
+    const { lives, tick, read } = await supervised({ scope: { stallMinutes: 3 } });
+    lives.set(WORKER, { status: "running", turnId: "read", workerProgress: "1", commands: [] });
+    try {
+      await tick(0);
+      // The computer fell asleep while reading history, after this observation was taken.
+      sleep.intervals = [[now + 100_001, now + 100_001 + EIGHT_HOURS]];
+      await tick(100_000);
+      expect((await read()).noProgressForMs).toBe(100_000);
+    } finally {
+      sleep.intervals = [];
+    }
+  });
+
+  it("starts the offline grace after waking and reports only the awake offline time", async () => {
+    const { delivered, lives, tick, read } = await supervised();
+    lives.set(WORKER, { status: "disconnected", reason: "codex-disconnected" });
+    try {
+      await tick(0);
+      sleepAfter(0);
+      await tick(EIGHT_HOURS + 10_000);
+      expect(delivered).toEqual([]);
+      expect((await read()).offline).toMatchObject({ durationMs: 10_000 });
+      await tick(EIGHT_HOURS + 60_001);
+      expect(delivered).toEqual([expect.stringContaining("offline for 1m")]);
+    } finally {
+      sleep.intervals = [];
+    }
+  });
+
+  it("writes a long command's awake duration after eight hours asleep", async () => {
+    const { orchestration, delivered, lives, tick } = await supervised();
+    const live = {
+      executionMode: "codex-managed",
+      status: "running",
+      turnId: "working",
+      streamText: "",
+      commands: [{ id: "slept-tool", startedAt: now }],
+    };
+    lives.set(WORKER, live);
+    try {
+      await tick(0);
+      sleepAfter(0);
+      lives.set(WORKER, { ...live, revision: 25 });
+      await tick(EIGHT_HOURS + 1_200_001);
+      await tick(EIGHT_HOURS + 3_620_000);
+      lives.set(WORKER, { status: "idle" });
+      await tick(EIGHT_HOURS + 3_640_000);
+      await orchestration.laneTurnEnded(WORKER, "working", "completed");
+      expect(delivered).toEqual([expect.stringContaining("a command ran for at least 1h 00m.")]);
+    } finally {
+      sleep.intervals = [];
     }
   });
 
@@ -3962,6 +4258,54 @@ describe("Worker completion report identities", () => {
         vi.setSystemTime(now + 33_000);
         await orchestration.catchUp();
         expect(send).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
+  it.each([
+    ["20 seconds", 20_000],
+    ["eight hours", 8 * 3_600_000],
+  ])(
+    "counts the missing-terminal grace in awake time across a sleep of %s",
+    async (_label, asleep) => {
+      const { lanes, lives } = host({
+        managed: async () => true,
+        observe: async () => ({ status: "idle", usageLimit: null }),
+        endedTurns: async () => [],
+      });
+      const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+      const orchestration = service(lanes, directory(), "boot", send);
+      const sessionId = await assignWorker(orchestration, "claude-other");
+      const lane = orchestration.status(LEAD)!.lanes[0]!;
+      orchestration.registry.rememberWorkerTask(LEAD, lane.id, "started-task");
+      expect(orchestration.registry.taskStarted(sessionId, "started-task", "native-turn")).toBe(
+        true,
+      );
+      lives.set(sessionId, {
+        status: "idle",
+        runtimeBootId: "boot",
+        executionMode: "claude-managed",
+        turnId: null,
+      });
+      vi.useFakeTimers({ toFake: ["Date"] });
+      cleanups.push(() => vi.useRealTimers());
+      const start = Date.now();
+      try {
+        await orchestration.catchUp();
+        // Asleep right after the first sample; one second awake after waking.
+        sleep.intervals = [[start + 500, start + 500 + asleep]];
+        vi.setSystemTime(start + asleep + 1_000);
+        await orchestration.catchUp();
+        expect(send).not.toHaveBeenCalled();
+        vi.setSystemTime(start + asleep + 14_999);
+        await orchestration.catchUp();
+        expect(send).not.toHaveBeenCalled();
+        vi.setSystemTime(start + asleep + 15_000);
+        await orchestration.catchUp();
+        expect(send).toHaveBeenCalledOnce();
+        expect(send.mock.calls[0]?.[2]).toContain("turn ended: unknown");
+      } finally {
+        sleep.intervals = [];
       }
     },
   );

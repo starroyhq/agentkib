@@ -1594,6 +1594,7 @@ describe("WebAccessService loopback security boundary", () => {
     const workspaces = ["allowed", "private"].map((id) => ({ id, name: id, path: join(dir, id) }));
     const allowed = { workspaceId: "allowed", agent: "devin" };
     const hidden = { workspaceId: "private", agent: "antigravity" };
+    const progress = { workspaceId: "allowed", agent: "codex", progressOnly: true };
     const rawIssue = {
       ...allowed,
       reasons: [REMOTE_ERROR_CODES.devinSourceBusy, "refreshing", "/native/private-diagnostic"],
@@ -1604,7 +1605,7 @@ describe("WebAccessService loopback security boundary", () => {
       complete: false,
       workspaces,
       sessions: [],
-      incompleteSources: [allowed, hidden],
+      incompleteSources: [allowed, progress, { ...hidden, progressOnly: true }],
       sourceIssues: [rawIssue, hiddenIssue],
       taskSummarySourceCoverage: { sources: [rawIssue, hiddenIssue] },
     };
@@ -1613,7 +1614,7 @@ describe("WebAccessService loopback security boundary", () => {
     expect(visible.status).toBe(200);
     expect(visible.json()).toMatchObject({
       complete: false,
-      incompleteSources: [allowed],
+      incompleteSources: [allowed, progress],
       sourceIssues: [{ ...allowed, reasons: [REMOTE_ERROR_CODES.devinSourceBusy] }],
     });
     expect(visible.json()).not.toHaveProperty("taskSummarySourceCoverage");

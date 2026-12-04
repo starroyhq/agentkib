@@ -4113,6 +4113,64 @@ describe.skipIf(process.platform === "win32")(
       expect(ack.body.lead.reports).toEqual([]);
     });
 
+    it("returns a waiting host report under the same ID if the tools-only lease disconnects", async () => {
+      const lead = terminalLead();
+      lead.setLeading(true);
+      let host: ClaudeHostStateStore;
+      const f = await fixture(
+        1000,
+        {
+          ...lead.lead,
+          canAttachBound: () => true,
+          ownedReportIds: (id) => host.ownedTerminalReportIds(id),
+          drainReturnedReports: (id, save, toolsOnly) =>
+            !!toolsOnly && host.drainReturnedTerminalReports(id, save),
+          restoreManagedReports: ({ sessionId }, reports) =>
+            host.restoreTerminalReports(sessionId, "desktop-local", reports),
+        },
+        undefined,
+        undefined,
+        "0.5.23",
+      );
+      host = new ClaudeHostStateStore(f.options.dataDir, f.options.bootId);
+      Object.assign(f.options, {
+        acquireTerminal: async (
+          _target: unknown,
+          _claim: ClaudeTerminalResumeClaim,
+          accept: (returned?: boolean, verify?: () => Promise<boolean>) => void,
+        ) => accept(undefined, async () => false),
+      });
+      const id = f.target.sessionId;
+      const device = "desktop-local";
+      host.addReport(id, device, "Original dispatch awaiting confirmation", randomUUID());
+      const work = host.peek(id)!.work[0]!;
+      host.claim(id, work.id, device);
+      host.dispatched(id, work.id);
+      const dispatched = host.peek(id)!.work[0]!;
+      const waiting = { id: randomUUID(), text: "Waiting host report" };
+      host.addReport(id, device, waiting.text, waiting.id);
+
+      await f.reconnect();
+      const poll = await leadPoll(f, { reportAckIds: [], leadReportsPaused: true });
+      expect(poll.body.lead.reports).toEqual([]);
+      expect(f.bridge.claimsExecution(id)).toBe(false);
+      expect(f.bridge.queuedReports(id)).toBe(1);
+      expect(host.peek(id)?.work).toEqual([dispatched]);
+
+      expect(
+        (await f.events({ type: "invalidated", reason: "terminal-exit", revision: 1 })).status,
+      ).toBe(200);
+      expect(f.bridge.queuedReports(id)).toBe(0);
+      expect(host.peek(id)?.work).toEqual([
+        dispatched,
+        expect.objectContaining({
+          status: "pending",
+          workerReportIds: [waiting.id],
+          input: waiting.text,
+        }),
+      ]);
+    });
+
     it.each(["disconnect", "restart"])(
       "returns only unoffered tools-only reports after terminal %s",
       async (scenario) => {

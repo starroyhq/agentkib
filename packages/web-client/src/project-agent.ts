@@ -2,6 +2,10 @@ import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
+  REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT as TEAM,
+  type ProjectAgentTeamCoverInput,
+  type ProjectAgentTeamSaveInput,
+  type ProjectAgentTeamSettings,
   REMOTE_REQUEST_PATH,
 } from "@agentkib/runtime-protocol";
 import { ApiError } from "./api-error";
@@ -19,6 +23,12 @@ export type {
   ProjectAgentRoleAvailability,
   ProjectAgentRoleReason,
   ProjectAgentWorkerAction,
+  ProjectAgentTeamCoverInput,
+  ProjectAgentTeamOverview,
+  ProjectAgentTeamPositionAssignment,
+  ProjectAgentTeamSaveInput,
+  ProjectAgentTeamSettings,
+  ProjectAgentTeamTemplate,
   ProjectAgentWorkerEligibility,
   ProjectAgentWorkerContinuation,
   ProjectAgentAutoTurnWarning,
@@ -40,6 +50,7 @@ import type {
   ProjectAgentWorkerEligibility,
   ProjectAgentWorkerContinuation,
   ProjectAgentAutoTurnWarning,
+  ProjectAgentTeamOverview,
 } from "@agentkib/runtime-protocol";
 
 /** A session's part in delegation (docs/agents/project-agent.md). */
@@ -155,6 +166,43 @@ export function projectAgentAssignmentPath(sessionId?: string): string {
   return REMOTE_REQUEST_PATH.managedProjectAgent + "?" + query;
 }
 
+export function readProjectAgentTeam(
+  client: Pick<import("./index").WebClient, "request">,
+  sessionId: string,
+  signal?: AbortSignal,
+) {
+  const query = new URLSearchParams({ sessionId, operation: TEAM.readQueryOperation });
+  return client.request<ProjectAgentTeamSettings>(
+    `${REMOTE_REQUEST_PATH.managedProjectAgent}?${query}`,
+    undefined,
+    signal,
+  );
+}
+
+export function saveProjectAgentTeam(
+  client: Pick<import("./index").WebClient, "request">,
+  input: ProjectAgentTeamSaveInput,
+  signal?: AbortSignal,
+) {
+  return client.request<ProjectAgentTeamSettings>(
+    REMOTE_REQUEST_PATH.managedProjectAgent,
+    { ...input, operation: TEAM.saveWireOperation },
+    signal,
+  );
+}
+
+export function setProjectAgentTeamCover(
+  client: Pick<import("./index").WebClient, "request">,
+  input: ProjectAgentTeamCoverInput,
+  signal?: AbortSignal,
+) {
+  return client.request<ProjectAgentState>(
+    REMOTE_REQUEST_PATH.managedProjectAgent,
+    { ...input, operation: TEAM.coverWireOperation },
+    signal,
+  );
+}
+
 export async function verifyProjectAgentAssignment(
   result: Promise<ProjectAgentAssignWorkersResult>,
 ): Promise<ProjectAgentAssignWorkersResult> {
@@ -175,6 +223,7 @@ export interface ProjectAgentState {
   sessionId: string;
   /** Absent on older hosts and when no notice is active. */
   readonly notice?: ProjectAgentNotice;
+  team?: ProjectAgentTeamOverview;
   paused: boolean;
   /** The host will resume delegation once recovery completes. */
   recovering?: true;
@@ -198,6 +247,8 @@ export interface ProjectAgentState {
     eligibility?: ProjectAgentWorkerEligibility;
     title: string | null;
     role?: WorkerRole;
+    roleId?: string;
+    positionId?: string;
     lastReportAt: string | null;
     /** The host's current Worker model settings, when available. */
     settings?: WorkerModelSettings;

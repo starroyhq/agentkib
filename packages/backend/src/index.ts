@@ -61,6 +61,7 @@ import { mcpConnectionInfo, planMcpConnection, verifyMcpConnection } from "./mcp
 import { planNativeMcpMigration } from "./mcp-migration-plan";
 import { webDiff } from "./web-diff";
 import type { WebReadRequests } from "./web-read";
+import { dshLeadReports } from "./agents/dsh/dsh-host-queue";
 import { DshSessionProvider } from "./agents/dsh/session-provider";
 import {
   isSessionMethod,
@@ -880,6 +881,8 @@ export class TypeScriptBackend {
               return null;
             }
           },
+          queueObserved: (id) =>
+            void this.#withWebRead((owner) => owner.observeDshQueue(id)).catch(() => {}),
           sessionsChanged: (workspaceIds) => {
             // Write only the DSH listing; a full refresh would rescan every other source too.
             if (this.#store !== store || readPreferences(dataDir).session_index_enabled === false)
@@ -925,7 +928,12 @@ export class TypeScriptBackend {
           },
         });
         this.#dshBridge = dshBridge;
-        const dshProvider = new DshSessionProvider(dshBridge, this.#workerObserver.controlled);
+        const dshProvider = new DshSessionProvider(
+          dshBridge,
+          this.#workerObserver.controlled,
+          (value, delegated = false) =>
+            this.#withWebRead((owner) => owner.dshQueueRequest(value, delegated)),
+        );
         this.#dshSessionProvider = dshProvider;
         this.#sessions = new SessionReaders(
           store.sessions,
@@ -1010,9 +1018,7 @@ export class TypeScriptBackend {
         const codex = (sessionId: string) => this.#webRead?.codexLeadCapable(sessionId) === true;
         // A DSH session whose DSH gives a lead its tools (plugin 0.8.0), or one AgentKib can start.
         const dsh = (sessionId: string) => dshBridge.leadCapable(sessionId);
-        // A Devin session AgentKib runs over ACP; each turn is offered the worker tools.
         const devin = (sessionId: string) => this.#webRead?.devinLeadCapable(sessionId) === true;
-        // An Antigravity session AgentKib controls over ACP; its connection offers the tools.
         const antigravity = (sessionId: string) =>
           this.#webRead?.antigravityLeadCapable(sessionId) === true;
         this.#orchestration = new OrchestrationService(
@@ -1459,6 +1465,7 @@ export class TypeScriptBackend {
         );
         this.#historySearch.refresh();
         return Promise.all([
+          leadOwner.recordStartupWriterBoots(() => this.#store === store && !this.#stopping),
           this.#mcpHub.start(),
           this.#remoteAgent?.start(),
           this.#historySearch.enabled() ? undefined : this.#historySearch.clear(),
@@ -2525,23 +2532,10 @@ export class TypeScriptBackend {
       }>,
   });
 
-  /** Reports for DeepSeek Harness Project Agents, sent through the DSH bridge's own controls. */
-  #dshLeadReports = new MessageLeadReports({
-    dataDir: () => this.#dataDir,
-    receipt: leadReportReceiptReader(() => this.#dataDir),
-    live: async (sessionId) => {
-      if (!this.#dshBridge) throw new Error("dsh-bridge-unavailable");
-      return this.#dshBridge.live(sessionId, true);
-    },
-    control: async (value) => {
-      if (!this.#dshBridge) throw new Error("dsh-bridge-unavailable");
-      return (await this.#dshBridge.request(value)) as Record<string, unknown>;
-    },
-    queue: async (sessionId) =>
-      ((await this.#dshBridge?.request({ operation: "queue-list", sessionId })) ?? null) as {
-        data?: Array<Record<string, unknown>>;
-      } | null,
-  });
+  #dshLeadReports = dshLeadReports(
+    () => this.#dataDir,
+    () => this.#dshSessionProvider,
+  );
 
   /**
    * A control from a person's device. When the session is a lead's lane,
@@ -2600,7 +2594,7 @@ export class TypeScriptBackend {
     };
     const live: LaneHost["live"] = async (sessionId, intent) => {
       const bridge = dsh(sessionId);
-      if (bridge) return this.#dshSessionProvider.workerLive(sessionId);
+      if (bridge) return this.#withWebRead((owner) => owner.dshQueueLive(sessionId));
       const agent = session(sessionId)?.agent;
       if (agent === "codex")
         return this.#withWebRead((owner) =>
@@ -2728,7 +2722,8 @@ export class TypeScriptBackend {
           { source: { kind: "project-agent" } },
           () => {
             const bridge = dsh(sessionId);
-            if (bridge) return bridge.request(value);
+            if (bridge)
+              return this.#dshSessionProvider.orchestrationRequest({ ...value, sessionId }, true);
             if (session(sessionId)?.agent === "claude-code")
               return this.#claudeSessionProvider!.native(claudeWorkerControlInput(value));
             return this.#withWebRead((owner) =>
@@ -3498,7 +3493,11 @@ export class TypeScriptBackend {
             (owner.codexSessionProvider() as CodexSessionProvider).ownerWaitSchedule(params),
           );
         const agent = this.#store?.sessions.get(params.sessionId)?.agent;
-        if (agent === "devin" || agent === "antigravity")
+        if (
+          agent === "devin" ||
+          agent === "antigravity" ||
+          this.#dshBridge?.handles(params.sessionId)
+        )
           return this.#withWebRead((owner) => owner.serialSchedule(params));
       }
       if (params.operation === "schedule-invalidate") {

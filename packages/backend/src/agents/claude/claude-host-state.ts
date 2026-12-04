@@ -230,6 +230,7 @@ export type ClaudeHostWork = {
   status: "pending" | "claimed" | "dispatched" | "succeeded" | "failed" | "cancelled" | "unknown";
   input: unknown;
   requiresAttachments: boolean;
+  dshQueueMigration?: { requestId: string; cursor: number | null };
   createdAt: string;
   requiresUpgradeResume?: true;
   dispatchedAt?: number;
@@ -715,13 +716,14 @@ export class ClaudeHostStateStore {
     workspaceId: string,
     mutate: (state: ClaudeHostState, database: DatabaseSync) => Record<string, unknown>,
     resolveDispatched = false,
-    receipt?: { sessionId: string; executionMode: string },
+    receipt?: { sessionId: string; executionMode: string; runtimeBootId?: string },
   ): Record<string, unknown> {
     const requestId = value.requestId;
     if (typeof requestId !== "string" || !validClaudeDeviceId(value.deviceId))
       throw new Error("invalid-managed-control");
     const fingerprint = controlReceiptFingerprint(claudeCommandFingerprintInput(value));
     const receiptSessionId = receipt?.sessionId ?? sessionId;
+    const runtimeBootId = receipt?.runtimeBootId ?? this.bootId;
     const apply = (state: ClaudeHostState, database: DatabaseSync) => {
       const previous = replayControlReceiptInTransaction(
         database,
@@ -738,7 +740,7 @@ export class ClaudeHostStateStore {
         controlOutcome: "accepted",
         requestId,
         sessionId: receiptSessionId,
-        runtimeBootId: this.bootId,
+        runtimeBootId,
         ...(typeof value.publicInputHash === "string"
           ? { publicInputHash: value.publicInputHash }
           : {}),
@@ -754,7 +756,7 @@ export class ClaudeHostStateStore {
           operation: value.operation,
           workspaceId,
           executionMode: receipt?.executionMode ?? "claude-managed",
-          runtimeBootId: this.bootId,
+          runtimeBootId,
           ...(typeof value.publicInputHash === "string"
             ? { publicInputHash: value.publicInputHash }
             : {}),

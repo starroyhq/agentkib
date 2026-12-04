@@ -340,13 +340,13 @@ export async function authorizeScheduledWork(
     return { restrictNativePolicy: !svc.isFullAccess(current) };
   }
   const antigravity = session.agent === "antigravity";
-  const verified =
-    session.agent === "devin"
-      ? svc.options.verifiedDevinManaged
-      : antigravity
-        ? svc.options.verifiedAntigravityManaged &&
-          !svc.options.disabledSessionProviders?.antigravity
-        : svc.options.verifiedClaudeManaged;
+  const verified = {
+    devin: svc.options.verifiedDevinManaged,
+    antigravity:
+      svc.options.verifiedAntigravityManaged && !svc.options.disabledSessionProviders?.antigravity,
+    "deepseek-harness": svc.options.verifiedDshFollower,
+    claude: svc.options.verifiedClaudeManaged,
+  }[session.agent ?? "claude"];
   if (!work || !verified || !ownsScheduledDevice(svc, work.deviceId))
     throw new Error("scheduled-control-unavailable");
   const local = [svc.localDevice.id, CLAUDE_LOCAL_OWNER].includes(work.deviceId);

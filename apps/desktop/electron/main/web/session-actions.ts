@@ -335,7 +335,10 @@ async function readSessionActionReceipt(
     }
     control.priorUncertain = prior.status !== REMOTE_CONTROL_OUTCOMES.notDispatched;
     const reason = refusedReceiptReason(prior, requestId, sessionId);
-    if (operation === "queue-delete" && prior.executionMode === "claude-managed") {
+    if (
+      operation === "queue-delete" &&
+      (prior.executionMode === "claude-managed" || prior.executionMode === "claude-follower")
+    ) {
       const queueRefusal = queueActionRefusal(operation, prior.executionMode, reason);
       if (queueRefusal) throw queueRefusal;
     }

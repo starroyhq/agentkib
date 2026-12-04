@@ -1814,10 +1814,10 @@ describe("Claude host control boundary", () => {
     expect((await http(route)).body.features).not.toHaveProperty("writer-cleanup-restart");
   });
 
-  it.each(["missing-send", "allowed", "changed-writer", "claimed"] as const)(
+  it.each(["missing-send", "allowed", "changed-writer", "changed-route", "claimed"] as const)(
     "admits pending deletion from a locked Claude queue (%s)",
     async (scenario) => {
-      const send = scenario === "allowed" || scenario === "claimed";
+      const send = scenario === "allowed" || scenario === "changed-route" || scenario === "claimed";
       cookie = "";
       await pairBrowser({ send, advancedControl: true });
       const sessionId = "claude-session";
@@ -1849,7 +1849,10 @@ describe("Claude host control boundary", () => {
         if (params.operation === "queue-list") {
           return { data: [{ id: queuedSubmissionId, status: "pending" }] };
         }
-        if (params.operation === "queue-delete" && scenario === "claimed") {
+        if (
+          params.operation === "queue-delete" &&
+          (scenario === "claimed" || scenario === "changed-route")
+        ) {
           const ack = {
             accepted: false,
             completed: false,
@@ -1858,7 +1861,10 @@ describe("Claude host control boundary", () => {
             sessionId,
             runtimeBootId: live.runtimeBootId,
             error: "control-preflight-rejected",
-            reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail,
+            reason:
+              scenario === "claimed"
+                ? REMOTE_ERROR_CODES.queueItemUnavailableDetail
+                : REMOTE_ERROR_CODES.staleClaudeRevision,
           };
           receipts.set(requestId, {
             found: true,
@@ -1896,13 +1902,11 @@ describe("Claude host control boundary", () => {
         expectedRevision: revision,
       };
       const result = await http("/managed/action", action);
-      if (scenario === "changed-writer" || scenario === "claimed") {
-        expect(result).toMatchObject({
-          status: 409,
-          body: {
-            error: scenario === "claimed" ? REMOTE_ERROR_CODES.queueItemUnavailable : "stale_state",
-            controlOutcome: "not-dispatched",
-          },
+      if (scenario === "changed-writer" || scenario === "changed-route" || scenario === "claimed") {
+        expect(result.status).toBe(409);
+        expect(result.body).toEqual({
+          error: scenario === "claimed" ? REMOTE_ERROR_CODES.queueItemUnavailable : "stale_state",
+          controlOutcome: "not-dispatched",
         });
       } else expect(result.status).toBe(send ? 200 : 403);
       const dispatched = expect.objectContaining({ operation: "queue-delete", queuedSubmissionId });
@@ -1914,7 +1918,7 @@ describe("Claude host control boundary", () => {
             expectedClaudeQueueMode: "claude-managed",
           }),
         );
-        if (scenario === "claimed") {
+        if (scenario === "claimed" || scenario === "changed-route") {
           expect(await http("/managed/action", action)).toEqual(result);
           expect(
             runtime.mock.calls.filter(([value]) => dispatched.asymmetricMatch(value)),

@@ -275,7 +275,7 @@ export class WebReadRequests {
         started: (requestId) => this.#observeAcpTaskStart(sessionId, requestId, requestId),
         waiting: (turnId) =>
           this.#observeLane((observer) => observer.waiting(sessionId, turnId, "awaiting-approval")),
-        ended: (turnId, outcome, durationMs, replyText) =>
+        ended: (turnId, outcome, durationMs, replyText, endedAt) =>
           this.#observeLane((observer) =>
             observer.turnEnded(
               sessionId,
@@ -284,7 +284,7 @@ export class WebReadRequests {
               durationMs,
               undefined,
               replyText,
-              undefined,
+              endedAt,
               true,
             ),
           ),

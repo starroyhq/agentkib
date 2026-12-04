@@ -32,7 +32,7 @@ import {
 } from "../../acp-worker-report-prompt";
 import type { AcpPromptBlock } from "../../acp-prompt-attachments";
 import { sanitizeHandoffExport } from "../../session-handoff";
-import { antigravityAcpArgs } from "./antigravity-sessions";
+import { antigravityAcpArgs, boundAntigravityHistoryRecovery } from "./antigravity-sessions";
 import {
   createContextUsageGeneration,
   projectContextUsage,
@@ -73,7 +73,7 @@ type ReportableSend = {
 type AntigravityTurnObserver = {
   started?(requestId: string): void;
   waiting(turnId: string): void;
-  ended(turnId: string, outcome: string, durationMs: number, replyText: string | null): void;
+  ended(id: string, outcome: string, duration: number, reply: string | null, endedAt: number): void;
 };
 
 function acpIdText(value: AcpId): string {
@@ -744,6 +744,10 @@ export class AntigravityManagedRunner {
     if (!replay && changed) {
       this.#revision += 1;
       this.#publishSnapshot();
+      const recovery =
+        outcome !== undefined && this.#recoveringHistory && this.recoverHistory
+          ? this.#recoverNativeHistory(this.recoverHistory)
+          : undefined;
       const turn = this.#reportableTurn;
       const observer = this.observeTurn;
       if (turn) {
@@ -753,9 +757,10 @@ export class AntigravityManagedRunner {
           this.#reportableTurn = undefined;
           const durationMs = performance.now() - turn.startedAt;
           const replyText = Array.from(this.#messageText.values()).at(-1) ?? null;
-          const terminalOutcome = outcome;
+          const terminalOutcome = outcome,
+            endedAt = Date.now();
           const nativeUserMessage = turn.prompt?.match();
-          void turn.accepted.then((accepted) => {
+          void turn.accepted.then(async (accepted) => {
             if (!accepted) return;
             if (nativeUserMessage)
               turn.onNativeUserMessage?.(antigravityAcpReportProof(nativeUserMessage));
@@ -765,7 +770,9 @@ export class AntigravityManagedRunner {
                 turn_id: turn.requestId,
                 content: replyText,
               };
-            observer?.ended(turn.requestId, terminalOutcome, durationMs, replyText);
+            // A Lead can dispatch as soon as this report arrives.
+            await recovery;
+            observer?.ended(turn.requestId, terminalOutcome, durationMs, replyText, endedAt);
           });
         } else if (previousStatus !== "waiting-approval" && this.#status === "waiting-approval") {
           void turn.accepted.then((accepted) => {
@@ -774,14 +781,6 @@ export class AntigravityManagedRunner {
         }
       }
     }
-    if (
-      !replay &&
-      changed &&
-      event.type === "response" &&
-      event.method === "session/prompt" &&
-      this.#recoveringHistory
-    )
-      void this.#recoverNativeHistory();
   }
 
   #applyUpdate(update: JsonRecord, replay: boolean): void {
@@ -1053,9 +1052,9 @@ export class AntigravityManagedRunner {
     this.#status = "waiting-approval";
   }
 
-  async #recoverNativeHistory(): Promise<void> {
+  async #recoverNativeHistory(read: () => Promise<JsonRecord[] | undefined>): Promise<void> {
     try {
-      const items = await this.recoverHistory?.();
+      const items = await boundAntigravityHistoryRecovery(read);
       if (items) {
         let bytes = 0;
         for (const item of items) {

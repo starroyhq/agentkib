@@ -99,7 +99,8 @@ it("shows one local notification for a committed blocking todo from the Lead too
     expect(await add("normal")).toMatchObject({ accepted: true });
     await new Promise((resolve) => setImmediate(resolve));
     expect(mocks.show).not.toHaveBeenCalled();
-    expect(await add("blocking")).toMatchObject({ accepted: true });
+    const blocking = await add("blocking");
+    expect(blocking).toMatchObject({ accepted: true });
     expect(await add("blocking")).toMatchObject({ accepted: true });
     await vi.waitFor(() =>
       expect(mocks.show).toHaveBeenCalledExactlyOnceWith(
@@ -112,6 +113,24 @@ it("shows one local notification for a committed blocking todo from the Lead too
       ),
     );
     await expect(mocks.show.mock.results[0]?.value).resolves.toBe(true);
+    const readOpen = () =>
+      requestUserTodo(owner.userTodos, {
+        operation: "user-todo",
+        todoAction: "notification-open",
+        workspaces: ["workspace"],
+        input: { workspaceId: "workspace", leadSessionId: leadId, ids: [blocking.todo.id] },
+      });
+    expect(readOpen()).toEqual([blocking.todo.id]);
+    const withdrawn = await owner.call(leadId, "worker_usertodo", {
+      action: "withdraw",
+      id: blocking.todo.id,
+      revision: blocking.todo.revision,
+    });
+    expect(JSON.parse(withdrawn.text)).toMatchObject({
+      accepted: true,
+      todo: { state: "withdrawn" },
+    });
+    expect(readOpen()).toEqual([]);
   } finally {
     await notifications.stop();
     await owner.close();

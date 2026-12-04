@@ -103,6 +103,53 @@ describe("user todo conversation routes", () => {
       }),
     );
 
+  it("returns only blocking todo ids for the notification's Lead and authorized workspace", () => {
+    const workspaceId = session.workspace_id;
+    const otherWorkspace = "previous-workspace";
+    const create = (
+      workspace = workspaceId,
+      leadSessionId = session.id,
+      urgency: "normal" | "blocking" = "blocking",
+    ) =>
+      todos.store.write((writes) =>
+        writes.create({
+          workspaceId: workspace,
+          origin: { leadSessionId, leadCreatedAt: "2026-12-04T00:00:00Z" },
+          kind: "action",
+          title: "Check the build",
+          body: "Private fixture body.",
+          urgency,
+        }),
+      );
+    const deletedSource = create();
+    todos.sourceDeleted(session.id);
+    expect(todos.store.get(deletedSource)).toMatchObject({
+      state: "open",
+      origin: { deleted: true },
+    });
+    const blocking = create();
+    const normal = create(workspaceId, session.id, "normal");
+    const anotherLead = create(workspaceId, "another-lead");
+    const previousWorkspace = create(otherWorkspace);
+    const notificationOpen = (workspaceId: string, workspaces: string[], ids: string[]) =>
+      requestUserTodo(todos, {
+        operation: "user-todo",
+        todoAction: "notification-open",
+        workspaces,
+        input: { workspaceId, leadSessionId: session.id, ids },
+      });
+
+    expect(
+      notificationOpen(
+        workspaceId,
+        [workspaceId, otherWorkspace],
+        [blocking, normal, anotherLead, deletedSource, previousWorkspace].map(({ id }) => id),
+      ),
+    ).toEqual([blocking.id]);
+    expect(notificationOpen(workspaceId, [otherWorkspace], [blocking.id])).toEqual([]);
+    expect(notificationOpen(otherWorkspace, [otherWorkspace], [previousWorkspace.id])).toEqual([]);
+  });
+
   it.each(["send", "queue-add"])(
     "uses the ordinary %s route and archives a durable choice",
     async (operation) => {

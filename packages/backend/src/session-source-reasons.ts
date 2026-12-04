@@ -22,11 +22,14 @@ function isScanProgress(reason: string): boolean {
 export function projectIncompleteSessionSources(
   sources: ReadonlyArray<{ workspaceId: string; agent: string; reasons?: readonly string[] }>,
 ): IncompleteSessionSource[] {
-  return sources.flatMap(({ workspaceId, agent, reasons }) =>
-    reasons?.some((reason) => isScanProgress(reason) || canRetrySessionSource(reason))
-      ? [{ workspaceId, agent, ...(reasons.every(isScanProgress) && { progressOnly: true }) }]
-      : [],
-  );
+  return sources.flatMap(({ workspaceId, agent, reasons }) => {
+    if (!reasons?.some((reason) => isScanProgress(reason) || canRetrySessionSource(reason)))
+      return [];
+    const progressOnly =
+      reasons.every(isScanProgress) &&
+      reasons.some((reason) => reason === "refreshing" || reason === "classification-pending");
+    return [{ workspaceId, agent, ...(progressOnly && { progressOnly: true }) }];
+  });
 }
 
 export function parseSessionSourceReasons(detail: string | null): string[] {

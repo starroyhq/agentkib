@@ -735,6 +735,11 @@ describe("cached directory refresh", () => {
     expect(second).toBe(forced);
     await vi.waitFor(() => expect(list).toHaveBeenCalledWith("codex", "/fixture/project"));
     expect(list).toHaveBeenCalledTimes(1);
+    expect(f.index.incompleteSources(["other"])).toContainEqual({
+      workspaceId: "other",
+      agent: "codex",
+      progressOnly: true,
+    });
     waiting.resolve({ sessions: [], incomplete: false });
     await Promise.all([first, second, forced]);
     expect(list.mock.calls.map(([, workspace]) => workspace)).toEqual([
@@ -742,6 +747,37 @@ describe("cached directory refresh", () => {
       ...SESSION_AGENTS.map(() => "/fixture/other"),
     ]);
   });
+  it("keeps incomplete coverage visible after an interrupted first scan", async () => {
+    const started = deferred<void>();
+    const waiting = deferred<NativeListing>();
+    const list = vi.fn(async () => {
+      started.resolve();
+      return waiting.promise;
+    });
+    const f = fixture(list);
+    const running = f.index.refresh({ workspaceId: "workspace", force: true });
+    const rejected = expect(running).rejects.toThrow("session-index-stale");
+    const codex = { workspaceId: "workspace", agent: "codex" };
+    await started.promise;
+    expect(f.index.incompleteSources(["workspace"])).toContainEqual({
+      ...codex,
+      progressOnly: true,
+    });
+
+    f.index.forget([]);
+    waiting.resolve({ sessions: [native("codex", "discarded")], incomplete: false });
+    await rejected;
+
+    expect(f.index.complete(["workspace"])).toBe(false);
+    expect(f.index.catalogSources(["workspace"])).toContainEqual({
+      ...codex,
+      complete: false,
+      reasons: ["not-scanned"],
+    });
+    expect(f.index.incompleteSources(["workspace"])).toContainEqual(codex);
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
   it("retains one necessary forced follow-up when force arrives during a non-force pass", async () => {
     const first = deferred<NativeListing>();
     let codexReads = 0;

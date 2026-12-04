@@ -340,7 +340,7 @@ export function SessionDetail({
             <SessionIndexRail
               key={sessionId}
               entries={index.entries}
-              host={{ reader: viewportRef, layout, composerHeight, onNavigate: jumpFromIndex }}
+              host={{ reader: viewportRef, layout, onNavigate: jumpFromIndex }}
               locale={locale}
               earlierLabel={labels.earlier}
               loadingEarlier={!!history.loadingEarlier}

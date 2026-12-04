@@ -11,6 +11,8 @@ import reportFixture from "../../../../../../../../packages/runtime-protocol/tes
 
 const label = "Session index";
 let width: number;
+let readerHeight: number;
+let composerHeight: number;
 let finePointer: boolean;
 let reduceMotion: boolean;
 const observers = new Set<ResizeObserverCallback>();
@@ -19,6 +21,8 @@ const earlier = vi.fn();
 
 beforeEach(() => {
   width = 920;
+  readerHeight = 600;
+  composerHeight = 60;
   finePointer = true;
   reduceMotion = false;
   vi.stubGlobal(
@@ -42,12 +46,13 @@ beforeEach(() => {
     function (this: HTMLElement) {
       const anchor = this.dataset.turnAnchor;
       const top = anchor ? 100 + 120 * Math.max(0, anchors().indexOf(this)) : 0;
-      return new DOMRect(0, top, width, this.classList.contains("reader-composer") ? 60 : 600);
+      const height = this.classList.contains("reader-composer") ? composerHeight : readerHeight;
+      return new DOMRect(0, top, width, height);
     },
   );
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(
     function (this: HTMLElement) {
-      return this.classList.contains("session-index-list") ? 400 : 600;
+      return this.classList.contains("session-index-list") ? 400 : readerHeight;
     },
   );
   vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(5000);
@@ -174,6 +179,21 @@ describe("loaded session index", () => {
     expect(screen.queryByRole("navigation", { name: label })).toBeNull();
   });
 
+  it("keeps the index visible in a short reader above a tall composer", () => {
+    readerHeight = 300;
+    composerHeight = 220;
+    const { container, viewportRef } = detail(history);
+    expect(viewportRef.current).not.toContainElement(container.querySelector(".reader-composer"));
+    expect(screen.getByRole("navigation", { name: label })).toBeVisible();
+  });
+
+  it("uses the full reader height for the index with a separate composer", () => {
+    readerHeight = 600;
+    composerHeight = 150;
+    const { container } = detail(history, "web");
+    expect(container.querySelector(".session-index-layer")).toHaveStyle({ height: "600px" });
+  });
+
   it("indexes loaded user messages and the Worker report group, with bounded plain previews", () => {
     vi.useFakeTimers();
     const { container } = detail(history);
@@ -240,7 +260,6 @@ describe("loaded session index", () => {
               host={{
                 reader: { current: reader },
                 layout: "desktop",
-                composerHeight: 50,
                 onNavigate: vi.fn(),
               }}
               entries={entries}

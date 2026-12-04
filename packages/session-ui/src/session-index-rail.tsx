@@ -23,7 +23,6 @@ const indexLabels: Record<string, string> = {
 export type SessionIndexHost = {
   reader: RefObject<HTMLElement | null>;
   layout: "desktop" | "web";
-  composerHeight: number;
   onNavigate(): void;
 };
 
@@ -38,7 +37,7 @@ type SessionIndexRailProps = {
 
 export function SessionIndexRail(props: SessionIndexRailProps) {
   const { host, entries } = props;
-  const { reader, layout, composerHeight } = host;
+  const { reader, layout } = host;
   const [size, setSize] = useState({ width: 0, height: 0, eligible: false });
   useLayoutEffect(() => {
     const viewport = reader.current;
@@ -68,7 +67,7 @@ export function SessionIndexRail(props: SessionIndexRailProps) {
       pointer?.removeEventListener("change", measure);
     };
   }, [reader, layout]);
-  const height = Math.max(0, size.height - composerHeight);
+  const { height } = size;
   if (!size.eligible || size.width < 920 || entries.length < 3 || height <= 96) return null;
   return <VisibleIndex {...props} height={height} />;
 }

@@ -53,11 +53,15 @@ async function until(description, signal, probe, timeout = 15_000) {
   throw new Error("Timed out waiting for " + description);
 }
 
+function desktopReply(page, route, input) {
+  return page.evaluate(({ route, input }) => window.desktopConversation.request(route, input), {
+    route,
+    input,
+  });
+}
+
 async function desktop(page, route, input) {
-  const reply = await page.evaluate(
-    ({ route, input }) => window.desktopConversation.request(route, input),
-    { route, input },
-  );
+  const reply = await desktopReply(page, route, input);
   assert.equal(
     reply.status ?? reply.statusCode,
     200,
@@ -627,15 +631,34 @@ async function createManaged(page, workspaceId) {
 async function sendManaged(context, page, id, stage) {
   const message = "roundtrip-probe-" + stage;
   const { bootId } = await desktop(page, "/access");
-  const current = await live(page, id);
-  const sent = await desktop(page, "/send", {
-    agent: "claude-code",
-    sessionId: id,
-    requestId: randomUUID(),
-    bootId,
-    expectedRevision: current.revision,
-    text: message,
-  });
+  const sent = await until(
+    "ordinary session send admission at stage " + stage,
+    context.signal,
+    async () => {
+      const current = await live(page, id);
+      const reply = await desktopReply(page, "/send", {
+        agent: "claude-code",
+        sessionId: id,
+        requestId: randomUUID(),
+        bootId,
+        expectedRevision: current.revision,
+        text: message,
+      });
+      const status = reply.status ?? reply.statusCode;
+      // The old desktop can hold the shared admission slot while draining restored work.
+      // A definite pre-dispatch rejection is safe to try again. An unknown result is not.
+      if (
+        stage === 2 &&
+        status === 409 &&
+        reply.body?.error === "operation_busy" &&
+        reply.body.controlOutcome === "not-dispatched"
+      )
+        return undefined;
+      assert.equal(status, 200, "/send failed: " + reply.body?.error);
+      return reply.body;
+    },
+    5_000,
+  );
   assert(sent.accepted, "Real packaged backend refused a managed send: " + sent.reason);
   const delivered = await until("managed send settled", context.signal, async () => {
     const input = (await turnLog(trace(context))).filter(({ text }) => text === message);

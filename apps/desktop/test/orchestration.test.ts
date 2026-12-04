@@ -61,6 +61,7 @@ import { MAX_TEXT } from "../../../packages/backend/src/orchestration-tools";
 import { REVIEW_STALL_MS } from "../../../packages/backend/src/worker-review/model";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
 import { createWorkerReview } from "../../../packages/backend/src/worker-review/state";
+import { withSessionDeleteAdmission } from "../../../packages/backend/src/sessions/routing";
 
 // A lead (a Claude Code session AgentKib runs) directing lanes (Codex sessions AgentKib runs)
 // through its private tool endpoint. The Codex side is a stand-in that records what the
@@ -94,6 +95,25 @@ async function assignWorker(orchestration: OrchestrationService, worker = WORKER
   await orchestration.assignWorkers({ ...OWNER, workers: [worker] });
   return worker;
 }
+
+it("holds new role registrations through an admitted delete and releases on failure", async () => {
+  const { lanes } = host({ managed: async () => true });
+  const orchestration = service(lanes, undefined, undefined, undefined, () => true);
+  const pending = Promise.withResolvers<never>();
+  const deletion = withSessionDeleteAdmission(
+    orchestration.registry,
+    { operation: "delete", sessionId: WORKER },
+    true,
+    () => pending.promise,
+  );
+  expect(() => orchestration.designate({ ...OWNER, sessionId: WORKER })).toThrow("session-busy");
+  await expect(assignWorker(orchestration)).rejects.toThrow("session-busy");
+  expect(orchestration.status(LEAD)).toBeNull();
+  const failed = expect(deletion).rejects.toThrow("native-delete-failed");
+  pending.reject(new Error("native-delete-failed"));
+  await failed;
+  await expect(assignWorker(orchestration)).resolves.toBe(WORKER);
+});
 
 function host(overrides: Partial<LaneHost> = {}) {
   const calls: Array<Record<string, unknown>> = [];

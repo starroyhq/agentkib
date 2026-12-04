@@ -416,6 +416,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     let sessionNotifications: ((event: unknown) => void) | undefined;
     let scopeNotifications: ScopeStamp[];
     let sendAdmissionGate: ((request: Record<string, unknown>) => Promise<void>) | undefined;
+    let beforeDeleteRequest: (() => Promise<void>) | undefined;
     let useExactSendProof = false;
 
     async function rpc(method: string, params: unknown = {}): Promise<any> {
@@ -505,7 +506,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         claudeManagedRequest: (params) => rpc("claude.managed", params),
         managedRequest: (params) => rpc("codex.managed", params),
         ...(useSessionRequest && {
-          sessionRequest: (params) => rpc(RUNTIME_METHODS.sessionRequest, params),
+          sessionRequest: async (params) => {
+            if (params.host.request.operation === "delete") await beforeDeleteRequest?.();
+            return rpc(RUNTIME_METHODS.sessionRequest, params);
+          },
         }),
         receiptRequest: (params) => rpc("control.receipt", params),
         workspaceRequest: () => fetchWorkspaceScope(),
@@ -674,6 +678,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     }
     beforeEach(async () => {
       sendAdmissionGate = undefined;
+      beforeDeleteRequest = undefined;
       useExactSendProof = false;
       expectUnknownCleanup = false;
       sessionNotifications = undefined;
@@ -2703,6 +2708,52 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       ).not.toBe(item.requestId);
       expect(frames().filter((frame) => frame.type === "user")).toHaveLength(0);
     });
+
+    it.each(["lead", "worker"] as const)(
+      "refuses a paired organize-only delete when the session becomes a %s after the gateway check",
+      async (role) => {
+        await service.dispose();
+        await startService(true);
+        const access = await http("/access");
+        bootId = access.body.bootId;
+        csrf = access.body.csrfToken;
+        const sessionId = await create();
+        const other = await create();
+        if (role === "worker")
+          await awaitTurnResult(sessionId, async () => {
+            expect((await send(sessionId, "Make this Worker session writable")).status).toBe(200);
+          });
+        const browser = await http("/access", undefined, "");
+        cookie = browser.cookies![0]!.split(";")[0]!;
+        csrf = browser.body.csrfToken;
+        await approveLegacyBrowser(service, cookie, { organize: true, manage: false });
+        const requestId = randomUUID();
+        const native = vi.spyOn(ClaudeSessionProvider.prototype, "native");
+        const changeRole = () =>
+          rpc("claude.managed", {
+            operation: role === "lead" ? "lead-designate" : "lead-assign-workers",
+            sessionId: role === "lead" ? sessionId : other,
+            deviceId: "agentkib-local-owner",
+            ...(role === "worker" && { workers: [sessionId] }),
+          });
+        beforeDeleteRequest = vi.fn(changeRole);
+
+        const result = await action(sessionId, "delete", { requestId });
+        expect(beforeDeleteRequest).toHaveBeenCalledOnce();
+        expect(result).toMatchObject({
+          status: 403,
+          body: { error: "permission_denied", controlOutcome: "not-dispatched" },
+        });
+        expect(native.mock.calls.some(([request]) => request.operation === "delete")).toBe(false);
+        expect(await live(sessionId)).toMatchObject({ sessionId, status: "idle" });
+        const lead = new LeadRegistry(data, (await live(sessionId)).runtimeBootId).get(
+          role === "lead" ? sessionId : other,
+        );
+        expect(lead).not.toBeNull();
+        if (role === "worker")
+          expect(lead?.lanes.map((lane) => lane.sessionId)).toEqual([sessionId]);
+      },
+    );
 
     it("gives a lead session its lane tools, and only while it leads", async () => {
       const sessionId = await create();

@@ -762,7 +762,9 @@ async function dispatchSessionAction(
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
   if (body.bootId !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
   if (dispatch.historyScopeKey) await assertHistoryScope(svc, hash, dispatch.historyScopeKey);
-  const restrictCodexNativePolicy = !svc.isFullAccess(svc.grant(hash, permission));
+  const dispatchGrant = svc.grant(hash, permission);
+  const restrictCodexNativePolicy = !svc.isFullAccess(dispatchGrant);
+  const standaloneDelete = checkDeleteRole && !dispatchGrant.manage;
   if (requiresSend) svc.grant(hash, REMOTE_CAPABILITIES.device.send);
   if (dispatch.terminalAttachments) svc.grant(hash, REMOTE_CAPABILITIES.device.attachments);
   if (svc.requests.has(requestId)) {
@@ -783,7 +785,10 @@ async function dispatchSessionAction(
   svc.requestTraces.get(res)?.markDispatched();
   let settingsConfirmed = false;
   const release = releaseDispatch(svc, sessionId, !settingsControl);
-  const invoke = () => svc.requestSession(params, undefined, restrictCodexNativePolicy);
+  const invoke = () =>
+    svc.requestSession(params, undefined, restrictCodexNativePolicy, undefined, {
+      ...(standaloneDelete && { standaloneDelete: true }),
+    });
   const pending = Promise.resolve()
     .then(() =>
       (dispatch.terminalAttachments || operation === "handover-terminal") &&
@@ -837,6 +842,8 @@ async function dispatchSessionAction(
       if (dispatch.newlyPinnedDevice)
         await svc.attachmentStore.settle(dispatch.newlyPinnedDevice, sessionId, requestId);
       if (queueRefusal) throw queueRefusal;
+      if (operation === "delete" && reason === REMOTE_ERROR_CODES.permissionDenied)
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.permissionDenied);
       const settingsRefusal =
         result.completed === false ? settingsActionRefusal(operation, reason) : undefined;
       if (settingsRefusal) throw settingsRefusal;

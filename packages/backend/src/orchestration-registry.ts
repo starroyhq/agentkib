@@ -261,6 +261,8 @@ function retainReportedTurns(turns: string[], now: number): string[] {
 }
 
 export class LeadRegistry {
+  #deletingSessions = new Map<string, number>();
+
   constructor(
     readonly dataDir: string,
     readonly bootId: string,
@@ -271,6 +273,35 @@ export class LeadRegistry {
     const database = openManagedLedger(this.dataDir, true)!;
     database.exec(`${TABLE};${REPORT_KEYS_TABLE}${WORKER_TURN_SOURCES_TABLES}`);
     return database;
+  }
+
+  /** Keep a deletion admitted until its native work and role cleanup have settled. */
+  admitSessionDelete(sessionId: string, standaloneOnly: boolean): (() => void) | undefined {
+    if (standaloneOnly) {
+      try {
+        const database = this.#open();
+        try {
+          const isLead = database
+            .prepare("SELECT 1 FROM orchestration_leads WHERE session_id=?")
+            .get(sessionId);
+          if (isLead || this.#hasWorker(database, sessionId)) return;
+        } finally {
+          database.close();
+        }
+      } catch {
+        return;
+      }
+    }
+    this.#deletingSessions.set(sessionId, (this.#deletingSessions.get(sessionId) ?? 0) + 1);
+    return () => {
+      const remaining = (this.#deletingSessions.get(sessionId) ?? 1) - 1;
+      if (remaining === 0) this.#deletingSessions.delete(sessionId);
+      else this.#deletingSessions.set(sessionId, remaining);
+    };
+  }
+
+  #assertRoleAdmission(sessionId: string) {
+    if (this.#deletingSessions.has(sessionId)) throw new Error(REMOTE_ERROR_CODES.sessionBusy);
   }
 
   /**
@@ -845,6 +876,7 @@ export class LeadRegistry {
 
   create(lead: NewLead) {
     return this.#transaction(lead.sessionId, (current, database) => {
+      this.#assertRoleAdmission(lead.sessionId);
       if (current) throw new Error(REMOTE_ERROR_CODES.leadExists);
       if (this.#hasWorker(database, lead.sessionId))
         throw new Error(REMOTE_ERROR_CODES.sessionIsAWorker);
@@ -865,6 +897,7 @@ export class LeadRegistry {
     beforePersist?: () => void,
   ): { designated: boolean } {
     return this.#transaction(sessionId, (current, database, unsupportedLanes) => {
+      this.#assertRoleAdmission(sessionId);
       if (this.#hasWorker(database, sessionId))
         throw new Error(REMOTE_ERROR_CODES.sessionIsAWorker);
       let lead = current;
@@ -882,6 +915,7 @@ export class LeadRegistry {
       const sessions = new Set<string>();
       const hasLead = database.prepare("SELECT 1 FROM orchestration_leads WHERE session_id = ?");
       for (const lane of lanes) {
+        this.#assertRoleAdmission(lane.sessionId);
         if (lane.sessionId === sessionId || hasLead.get(lane.sessionId))
           throw new Error("session-is-a-project-agent");
         if (sessions.has(lane.sessionId) || this.#hasWorker(database, lane.sessionId))

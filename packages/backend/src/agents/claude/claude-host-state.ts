@@ -269,7 +269,7 @@ export type ClaudeHostState = {
   goal: ClaudeHostGoal | null;
   work: ClaudeHostWork[];
   settledRequests: string[];
-  /** Terminal import receipts preserve the original merge result across work history pruning. */
+  /** Only replays the original merge result for the same report ID. Work rows determine ownership. */
   terminalReportImports?: Record<string, TerminalReportImport>;
   /** The usage limit the last turn met, until a turn succeeds or the person sends something. */
   usageLimit?: UsageLimit | null;

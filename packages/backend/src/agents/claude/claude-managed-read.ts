@@ -5948,8 +5948,7 @@ export class ClaudeManagedReadOwner {
 
   drainReturnedReports(id: string, save: StoreReturnedTerminalReports, toolsOnly = false): boolean {
     const record = this.#load(id);
-    if (record && !record.released && !(toolsOnly && claudeOwnedWriterUnconfirmed(record)))
-      return false;
+    if (record && !record.released && !toolsOnly) return false;
     return this.#hostState.drainReturnedTerminalReports(id, save);
   }
 

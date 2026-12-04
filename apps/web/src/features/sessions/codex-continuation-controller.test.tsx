@@ -1,4 +1,12 @@
-import { act, cleanup, renderHook } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -10,6 +18,7 @@ import {
   type ResolvedHistoryReference,
 } from "@agentkib/web-client";
 import { useSessionController } from "@/features/conversation/web-session-controller";
+import { EmbeddedConversation } from "@/features/conversation/web-embedded-conversation";
 import {
   publishSessionInvalidation,
   subscribeSessionInvalidation,
@@ -130,6 +139,187 @@ async function open(host: ReturnType<typeof baseFixture>) {
   expect(view.result.current.capabilities?.features.fork?.available).toBe(true);
   return view;
 }
+
+it.each(["accepted", "refused", "interrupted-upload", "attachment-grant-revoked"] as const)(
+  "moves a locked draft only after a confirmed fork (%s)",
+  async (outcome) => {
+    const host = baseFixture(baseIdle("original", "claude-code"), "claude-code");
+    const access = await host.client.access();
+    vi.mocked(host.client.access).mockResolvedValue({
+      ...access,
+      device: { ...access.device!, attachments: true },
+    });
+    let interrupted: AbortSignal | undefined;
+    const upload = vi
+      .spyOn(host.client, "uploadAttachment")
+      .mockImplementation(async (id, file, _progress, signal) => {
+        if (outcome === "interrupted-upload" && id === "forked" && signal && !interrupted) {
+          interrupted = signal;
+          await new Promise<void>((_, reject) =>
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+          );
+        }
+        return {
+          id: `${id}-${file.name}`,
+          name: file.name,
+          mime: file.type,
+          size: file.size,
+          version: "1",
+        };
+      });
+    const capabilities = vi.mocked(host.client.sessionCapabilities);
+    const readCapabilities = capabilities.getMockImplementation()!;
+    capabilities.mockImplementation(async (id, agent, signal) => {
+      const caps = await readCapabilities(id, agent, signal);
+      const locked = host.liveById.get(id)?.status === "outcome-unknown";
+      return {
+        ...caps,
+        features: {
+          ...caps.features,
+          attachments: { available: true },
+          "writer-cleanup-restart": { available: locked },
+          "recovery-fork": { available: locked },
+        },
+      };
+    });
+    if (outcome === "refused")
+      host.request.mockRejectedValueOnce(new ApiError(403, "permission_denied", "not-dispatched"));
+    if (outcome === "accepted") {
+      const request = host.request.getMockImplementation()!;
+      host.request.mockImplementation(async (path, body) => {
+        if (path === "attachments/delete") throw new ApiError(409, "attachment_in_use");
+        return request(path, body);
+      });
+    }
+    const onSessionChange = vi.fn();
+    const conversation = (sessionId: string, refreshRevision = 0) => (
+      <EmbeddedConversation
+        client={host.client}
+        locale="en-US"
+        sessionId={sessionId}
+        refreshRevision={refreshRevision}
+        onSessionChange={onSessionChange}
+      />
+    );
+    const view = render(conversation("original"));
+    const editor = await screen.findByPlaceholderText("Continue this session…");
+    await waitFor(() => expect(screen.getByLabelText("Add attachments")).toBeEnabled());
+    fireEvent.change(editor, { target: { value: "  Unsent text  " } });
+    const file = new File(["draft contents"], "draft.txt", { type: "text/plain" });
+    fireEvent.paste(editor, { clipboardData: { files: [file] } });
+    await waitFor(() =>
+      expect(upload).toHaveBeenCalledWith(
+        "original",
+        file,
+        expect.any(Function),
+        expect.any(AbortSignal),
+      ),
+    );
+    if (outcome === "attachment-grant-revoked") {
+      vi.mocked(host.client.access).mockResolvedValue({
+        ...access,
+        device: { ...access.device!, attachments: false },
+      });
+      view.rerender(conversation("original", 1));
+      await waitFor(() => expect(screen.getByLabelText("Add attachments")).toBeDisabled());
+    }
+    host.liveById.set("original", {
+      ...baseIdle("original", "claude-code"),
+      status: "outcome-unknown",
+      sendEnabled: false,
+    });
+    view.rerender(conversation("original", 2));
+    fireEvent.click(await screen.findByRole("button", { name: "Fork session" }));
+    await waitFor(() =>
+      expect(host.request).toHaveBeenCalledWith(
+        "managed/action",
+        expect.objectContaining({ operation: "fork" }),
+      ),
+    );
+    if (outcome === "refused") {
+      fireEvent.click(await screen.findByRole("button", { name: "Draft saved" }));
+      const draft = screen.getByRole("dialog", { name: "Draft saved" });
+      expect(draft).toHaveTextContent("Unsent text");
+      expect(draft).toHaveTextContent("draft.txt");
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(host.request.mock.calls.map(([path]) => path)).toEqual(["managed/action"]);
+      return;
+    }
+    await waitFor(() => expect(onSessionChange).toHaveBeenCalledWith("forked"));
+    expect(await screen.findByPlaceholderText("Continue this session…")).toHaveValue(
+      "  Unsent text  ",
+    );
+    if (outcome === "attachment-grant-revoked") {
+      expect(screen.queryByRole("button", { name: "Remove attachment: draft.txt" })).toBeNull();
+      view.rerender(conversation("forked", 2));
+      host.liveById.set("original", baseIdle("original", "claude-code"));
+      view.rerender(conversation("original", 3));
+      await waitFor(() => {
+        expect(screen.getByPlaceholderText("Continue this session…")).toHaveValue("");
+        expect(screen.getByRole("button", { name: "Remove attachment: draft.txt" })).toBeVisible();
+      });
+      fireEvent.change(screen.getByPlaceholderText("Continue this session…"), {
+        target: { value: "Another draft" },
+      });
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(host.request.mock.calls.map(([path]) => path)).toEqual(["managed/action"]);
+      return;
+    }
+    await waitFor(() =>
+      expect(upload).toHaveBeenCalledWith(
+        "forked",
+        file,
+        expect.any(Function),
+        expect.any(AbortSignal),
+      ),
+    );
+    expect(await screen.findByPlaceholderText("Continue this session…")).toHaveValue(
+      "  Unsent text  ",
+    );
+    view.rerender(conversation("forked", 1));
+    if (outcome === "accepted") {
+      const branchEditor = await screen.findByPlaceholderText("Continue this session…");
+      await waitFor(() => expect(screen.getByLabelText("Add attachments")).toBeEnabled());
+      const ordinary = new File(["new contents"], "added-in-fork.txt", { type: "text/plain" });
+      fireEvent.paste(branchEditor, { clipboardData: { files: [ordinary] } });
+      expect(
+        await screen.findByRole("button", { name: "Remove attachment: added-in-fork.txt" }),
+      ).toBeVisible();
+    }
+    view.rerender(conversation("original", 1));
+    await screen.findByText("Writes locked · Restart computer");
+    view.rerender(conversation("forked", 1));
+    await waitFor(() => {
+      const branchEditor = screen.getByPlaceholderText("Continue this session…");
+      expect(branchEditor).toBeVisible();
+      expect(branchEditor).toHaveValue("  Unsent text  ");
+    });
+    expect(
+      await screen.findByRole("button", { name: "Remove attachment: draft.txt" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Remove attachment: added-in-fork.txt" }),
+    ).not.toBeInTheDocument();
+    if (outcome === "interrupted-upload") expect(interrupted?.aborted).toBe(true);
+    await waitFor(() =>
+      expect(upload.mock.calls.map(([id, file]) => [id, file.name])).toEqual([
+        ["original", "draft.txt"],
+        ["forked", "draft.txt"],
+        ["forked", outcome === "accepted" ? "added-in-fork.txt" : "draft.txt"],
+      ]),
+    );
+    expect(host.request.mock.calls.map(([path]) => path)).toEqual([
+      "managed/action",
+      "attachments/delete",
+    ]);
+    expect(host.request).toHaveBeenCalledWith("attachments/delete", {
+      sessionId: "original",
+      attachmentId: "original-draft.txt",
+      version: "1",
+    });
+  },
+);
 
 describe("stable capability observation", () => {
   it.each(["fork", "settings", "rename"] as const)(

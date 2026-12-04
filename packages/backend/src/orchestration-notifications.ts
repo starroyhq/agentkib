@@ -21,19 +21,20 @@ export type SessionRole =
 /** Marks catalog rows that are Project Agents or their Workers; the rest pass unchanged. */
 export function projectCatalogRoles(
   rows: unknown[],
-  orchestration?: { roles(): Map<string, SessionRole> },
+  orchestration?: { roles(hiddenAssignments: Set<string>): Map<string, SessionRole> },
 ): { sessions: unknown[]; orchestrationUnavailable?: true } {
   let roles: Map<string, SessionRole>;
+  const hiddenAssignments = new Set<string>();
   try {
     if (!orchestration) return { sessions: rows, orchestrationUnavailable: true };
-    roles = orchestration.roles();
+    roles = orchestration.roles(hiddenAssignments);
   } catch {
     // An unavailable delegation ledger does not prove that these sessions are unassigned.
     return { sessions: rows, orchestrationUnavailable: true };
   }
+  if (!roles.size && !hiddenAssignments.size) return { sessions: rows };
   const sessions = rows.map((session) => {
-    if (!roles.size || !session || typeof session !== "object" || Array.isArray(session))
-      return session;
+    if (!session || typeof session !== "object" || Array.isArray(session)) return session;
     const row = session as Record<string, unknown>;
     const ids = [
       row.id,
@@ -41,7 +42,10 @@ export function projectCatalogRoles(
       ...(Array.isArray(row.indexedSessionIds) ? row.indexedSessionIds : []),
     ].filter((id): id is string => typeof id === "string");
     const role = ids.map((id) => roles.get(id)).find(Boolean);
-    return role ? { ...row, orchestration: role } : row;
+    if (role) return { ...row, orchestration: role };
+    if (ids.some((id) => hiddenAssignments.has(id)))
+      return { ...row, orchestrationDeleteProtected: true };
+    return row;
   });
   return { sessions };
 }
@@ -132,7 +136,7 @@ export class OrchestrationNotifications {
     this.#preparing.clear();
   }
 
-  roles(): Map<string, SessionRole> {
+  roles(hiddenAssignments?: Set<string>): Map<string, SessionRole> {
     const source = this.source;
     const roles = new Map<string, SessionRole>();
     for (const lead of source.leads()) {
@@ -145,7 +149,12 @@ export class OrchestrationNotifications {
         reports: lead.pendingReports.length + (lead.reportDeliveries?.length ?? 0),
       };
       try {
-        if (!source.leadEnabled(lead.sessionId)) continue;
+        if (!source.leadEnabled(lead.sessionId)) {
+          // Persisted assignments still require management permission for deletion.
+          hiddenAssignments?.add(lead.sessionId);
+          for (const lane of lead.lanes) hiddenAssignments?.add(lane.sessionId);
+          continue;
+        }
         if (lead.paused && lead.reason === "usage-limit") {
           if (source.leadLimitNeedsUser(lead.sessionId)) role.requiresUser = true;
           else role.recovering = true;
@@ -165,7 +174,10 @@ export class OrchestrationNotifications {
       roles.set(lead.sessionId, role);
 
       for (const lane of lead.lanes) {
-        if (!source.workerEnabled(lane.agent)) continue;
+        if (!source.workerEnabled(lane.agent)) {
+          hiddenAssignments?.add(lane.sessionId);
+          continue;
+        }
         const worker: Extract<SessionRole, { role: "worker" }> = {
           role: "worker",
           leadId: lead.sessionId,

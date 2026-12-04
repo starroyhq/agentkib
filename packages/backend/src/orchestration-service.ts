@@ -67,6 +67,7 @@ import {
   orderUsageBacklog,
   queueHeldReports,
   recordReports,
+  ReportWakeTimers,
   reportFailure,
   sealReportBatch,
   traceReportDelivery,
@@ -118,6 +119,7 @@ import {
   type Lane,
   type LaneAgent,
   type Lead,
+  type LeadReleaseOptions,
   type LeadScope,
 } from "./orchestration-registry";
 import {
@@ -205,6 +207,8 @@ export type LaneTurnEnd = {
 };
 
 export type LaneEndedTurn = LaneTurnEnd & {
+  /** This native input UUID identifies the completion without a time match. */
+  exactNativeTurn?: true;
   /** Provisional time pairing. The assignment's native receipt can override this. */
   pairedNativeTurn?: LaneTurnEnd;
   /** An unverified history match for this scan, usable only to check for repeat delivery. */
@@ -385,7 +389,7 @@ export class OrchestrationService {
   #workerWatch = new Map<string, WorkerWatch>();
   #settingsReads = new WorkerSettingsReads();
   #workerSamples = new Map<string, { current: boolean }>();
-  #reportTimers = new Map<string, { at: number; timer: ReturnType<typeof setTimeout> }>();
+  #reportWake = new ReportWakeTimers((leadId) => this.#kickReports(leadId));
   #notifications: OrchestrationNotifications;
   #reportPumps = new Set<string>();
   #reservingReportTurn = new Set<string>();
@@ -469,7 +473,7 @@ export class OrchestrationService {
     try {
       for (const lead of this.registry.list()) {
         if (!lead.paused)
-          this.#scheduleReportWake(lead.sessionId, openReportBatch(lead)?.notBefore);
+          this.#reportWake.schedule(lead.sessionId, openReportBatch(lead)?.notBefore);
       }
     } catch {
       // Periodic catch-up retries after a startup ledger read failure.
@@ -719,12 +723,14 @@ export class OrchestrationService {
   }
 
   /** Ends the lead role; its lanes stay as ordinary sessions. */
-  async release(sessionId: string): Promise<boolean> {
-    const removed = this.registry.remove(sessionId);
+  async release(sessionId: string, options: LeadReleaseOptions = {}): Promise<boolean> {
+    const queueChanged = (id: string) => this.lanes.workerQueueChanged?.(id);
+    const removed = this.registry.remove(sessionId, { ...options, queueChanged });
+    if (options.expectedCreatedAt !== undefined && !removed) return false;
     this.#leadUsageHolds.delete(sessionId);
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);
-    this.#scheduleReportWake(sessionId);
+    this.#reportWake.schedule(sessionId);
     this.#notifications.remove(sessionId);
     await this.#endpoints.revoke(sessionId);
     return removed;
@@ -735,13 +741,17 @@ export class OrchestrationService {
    * no more, and its place under the limit is free again.
    */
   removeWorker(sessionId: string, worker: string, outcome = "removed"): void {
-    const laneId = this.registry.update(sessionId, (lead) => {
-      const index = lead.lanes.findIndex((lane) => lane.sessionId === worker);
-      if (index < 0) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
-      const [lane] = lead.lanes.splice(index, 1);
-      addLeadRecord(lead, "close", lane!.id, null, outcome);
-      return lane!.id;
-    });
+    const laneId = this.registry.update(
+      sessionId,
+      (lead) => {
+        const index = lead.lanes.findIndex((lane) => lane.sessionId === worker);
+        if (index < 0) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
+        const [lane] = lead.lanes.splice(index, 1);
+        addLeadRecord(lead, "close", lane!.id, null, outcome);
+        return lane!.id;
+      },
+      outcome === "session-deleted" ? worker : undefined,
+    );
     this.#interventions.delete(worker);
     this.#notifications.remove(sessionId, laneId);
     this.lanes.workerQueueChanged?.(worker);
@@ -794,14 +804,22 @@ export class OrchestrationService {
 
   /** AgentKib deleted a session: a worker it was is let go, and a lead it was ends. */
   async sessionGone(sessionId: string): Promise<void> {
-    const owner = this.registry.leadOfLane(sessionId);
-    if (owner)
-      try {
-        this.removeWorker(owner.lead.sessionId, sessionId, "session-deleted");
-      } catch {
-        /* Let go meanwhile. */
-      }
-    if (this.registry.get(sessionId)) await this.release(sessionId);
+    const started = performance.now();
+    try {
+      const owner = this.registry.leadOfLane(sessionId);
+      if (owner)
+        try {
+          this.removeWorker(owner.lead.sessionId, sessionId, "session-deleted");
+          return;
+        } catch {
+          /* Let go meanwhile. */
+        }
+      if (this.registry.get(sessionId)) await this.release(sessionId, { sessionDeleted: true });
+      else this.registry.forgetReleasedSession(sessionId);
+    } catch (error) {
+      traceWorkerFailure("worker-bookkeeping", started, REMOTE_ERROR_CODES.projectAgentFailed);
+      throw error;
+    }
   }
 
   pause(sessionId: string, reason = "user-paused", resumeOnMessage = false): Lead {
@@ -822,7 +840,7 @@ export class OrchestrationService {
       else delete lead.resumeOnMessage;
       return structuredClone(lead);
     });
-    this.#scheduleReportWake(sessionId);
+    this.#reportWake.schedule(sessionId);
     if (reason !== "usage-limit") {
       this.#leadUsageHolds.delete(sessionId);
       this.#readyUsageHolds.delete(sessionId);
@@ -1229,6 +1247,8 @@ export class OrchestrationService {
         missingTerminalSamples: this.#missingTerminalSamples,
         closed: () => this.#closed,
         restarting: (id) => this.#workerRestarts.has(id),
+        releaseDeletedLead: (id, expectedCreatedAt) =>
+          this.release(id, { expectedCreatedAt, sessionDeleted: true }),
         delegationChanged: () => this.delegationChanged(),
         enabledLead: (id) => this.#enabledLead(id),
         requireHistoryStart: (lane) => lane.agent === "devin",
@@ -1598,6 +1618,7 @@ export class OrchestrationService {
               report.turnKeys.slice(1),
               report.taskTurnId,
               report.pairedNativeTurnId,
+              report.historyTurnId,
             );
           if (turnKeys === null) continue;
           if (turnKeys?.some((key) => keys.has(lane, key))) {
@@ -1773,23 +1794,6 @@ export class OrchestrationService {
     );
   }
 
-  #scheduleReportWake(leadId: string, at?: number): void {
-    const previous = this.#reportTimers.get(leadId);
-    if (previous?.at === at) return;
-    clearTimeout(previous?.timer);
-    this.#reportTimers.delete(leadId);
-    if (at === undefined) return;
-    const timer = setTimeout(
-      () => {
-        this.#reportTimers.delete(leadId);
-        this.#kickReports(leadId);
-      },
-      Math.min(2_147_483_647, Math.max(0, at - Date.now())),
-    );
-    timer.unref();
-    this.#reportTimers.set(leadId, { at, timer });
-  }
-
   #kickReports(
     leadId: string,
     now = Date.now(),
@@ -1827,7 +1831,7 @@ export class OrchestrationService {
           });
           continue;
         }
-        this.#scheduleReportWake(leadId, open?.notBefore);
+        this.#reportWake.schedule(leadId, open?.notBefore);
         const pending = lead.reportDeliveries ?? [];
         const barrier = open ? pending.indexOf(open) : -1;
         const ready = barrier < 0 ? pending : pending.slice(0, barrier);
@@ -2014,8 +2018,8 @@ export class OrchestrationService {
     }
   }
 
-  roles() {
-    return this.#notifications.roles();
+  roles(hiddenAssignments?: Set<string>) {
+    return this.#notifications.roles(hiddenAssignments);
   }
 
   workerNotificationStatus(sessionIds: readonly string[], kind: WorkerNotificationKind) {
@@ -2134,8 +2138,7 @@ export class OrchestrationService {
     clearInterval(this.#catchUp);
     this.#workerWatch.clear();
     this.#workerSamples.clear();
-    for (const { timer } of this.#reportTimers.values()) clearTimeout(timer);
-    this.#reportTimers.clear();
+    this.#reportWake.clear();
     this.#notifications.clear();
     this.#endedUsageHolds.clear();
     await this.#endpoints.close();

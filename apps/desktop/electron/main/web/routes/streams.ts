@@ -24,6 +24,7 @@ import {
   type StreamTermination,
 } from "../stream-termination";
 import type { ConversationTaskSummary } from "@agentkib/web-client";
+import { readUserTodos } from "./user-todos";
 import { projectTaskSummary } from "../task-summary";
 import { catalogDeadline, type CatalogHttpProjection } from "../catalog-read";
 import {
@@ -67,6 +68,9 @@ export async function taskSummary(
   // A stream invalidation must observe a read started after that notification.
   const source = catalog ? catalog.result : await svc.runtime(catalogReadRequest("task-summary"));
   const access = await historyAccessScope(svc, hash, catalog?.workspaces);
+  const userTodos = await readUserTodos(svc, access.workspaces, source);
+  if (userTodos && access.token !== (await historyAccessScope(svc, hash)).token)
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
   const current = svc.grant(hash);
   if (boot !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
   if (readerScope !== svc.readerScope() || current !== device)
@@ -76,6 +80,7 @@ export async function taskSummary(
     access.workspaces,
     svc.isFullAccess(current) || svc.options.mode === "lan",
     JSON.stringify([access.token, readerScope]),
+    userTodos,
   );
 }
 

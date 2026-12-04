@@ -70,6 +70,7 @@ import {
 } from "../../../packages/backend/src/orchestration-service";
 import { MAX_TEXT } from "../../../packages/backend/src/orchestration-tools";
 import { retainReleasedWorkerTasks } from "../../../packages/backend/src/orchestration/released-worker-tasks";
+import { mutateUserTodo } from "../../../packages/backend/src/orchestration/user-todo-actions";
 import {
   REVIEW_EXPIRY_MS,
   REVIEW_STALL_MS,
@@ -306,23 +307,37 @@ describe("deleted Project Agent cleanup", () => {
     const before = f.start("boot-1");
     await assignWorker(before);
     const createdAt = before.registry.get(LEAD)!.createdAt;
+    const [open, archived] = before.userTodos.store.write((writes) => {
+      const fields = {
+        workspaceId: "w1",
+        kind: "action",
+        title: "Check the build",
+        body: "Review the signing log.",
+        urgency: "normal",
+      } as const;
+      const open = writes.create({
+        ...fields,
+        origin: { leadSessionId: LEAD, leadCreatedAt: createdAt },
+      });
+      const archived = writes.create({
+        ...fields,
+        origin: { leadSessionId: LEAD, leadCreatedAt: "2026-12-01T00:00:00Z" },
+      });
+      writes.update(archived, archived.revision, { state: "done", closedAt: archived.createdAt });
+      writes.create({
+        ...fields,
+        origin: { leadSessionId: "claude-other", leadCreatedAt: createdAt },
+      });
+      return [open, archived] as const;
+    });
     const database = openManagedLedger(f.root)!;
     try {
-      // P13's optional table already exists on upgraded hosts.
-      database.exec("CREATE TABLE user_todos(id TEXT PRIMARY KEY, record TEXT NOT NULL)");
-      const add = database.prepare("INSERT INTO user_todos VALUES(?, ?)");
-      for (const [id, leadSessionId, leadCreatedAt] of [
-        ["open", LEAD, createdAt],
-        ["archived", LEAD, "2026-12-01T00:00:00Z"],
-        ["other", "claude-other", createdAt],
-      ])
-        add.run(id, JSON.stringify({ origin: { leadSessionId, leadCreatedAt } }));
       f.rememberDeletion(true);
       await before.close();
 
       const resumed = f.start("boot-2");
       const marked = database.prepare(
-        "SELECT id FROM user_todos WHERE json_extract(record,'$.origin.deleted') ORDER BY id",
+        "SELECT id FROM user_todos WHERE json_extract(record,'$.origin.deleted') ORDER BY number",
       );
       database.exec(`CREATE TRIGGER fixture_fail_lead_removal
         BEFORE DELETE ON orchestration_leads BEGIN
@@ -335,7 +350,7 @@ describe("deleted Project Agent cleanup", () => {
       database.exec("DROP TRIGGER fixture_fail_lead_removal");
       await resumed.catchUp();
       expect(resumed.registry.get(LEAD)).toBeNull();
-      expect(marked.all()).toEqual([{ id: "archived" }, { id: "open" }]);
+      expect(marked.all()).toEqual([{ id: open.id }, { id: archived.id }]);
     } finally {
       database.close();
     }
@@ -8371,6 +8386,7 @@ describe("orchestration service", () => {
       "worker_stop",
       "worker_restart",
       "worker_notice",
+      "worker_usertodo",
     ]);
     expect(await orchestration.leadEndpoint(LEAD)).toMatchObject({
       url,
@@ -9313,5 +9329,213 @@ describe("a lead that waits for its usage limit to reset", () => {
     orchestration.pause(LEAD, "user-paused");
     orchestration.limitEnded(LEAD);
     expect(orchestration.registry.get(LEAD)).toMatchObject({ paused: true, reason: "user-paused" });
+  });
+});
+
+describe("Project Agent user todos", () => {
+  const decision = {
+    action: "add",
+    kind: "decision",
+    title: "Which build?",
+    body: "Pick the build to sign.",
+    options: [
+      { id: "a", label: "Alpha" },
+      { id: "b", label: "Beta" },
+    ],
+  };
+  const tool = async (owner: OrchestrationService, input: Record<string, unknown>) =>
+    parse(await owner.call(LEAD, "worker_usertodo", input));
+
+  it("refuses to add a todo when the lead device changes between lookup and write", async () => {
+    const { lanes } = host();
+    const owner = service(lanes);
+    owner.designate(OWNER);
+    const add = owner.userTodos.tool.bind(owner.userTodos);
+    const entry = vi.spyOn(owner.userTodos, "tool");
+    entry.mockImplementationOnce((lead, input) => {
+      expect(lead.deviceId).toBe(DEVICE);
+      owner.registry.update(LEAD, (current) => {
+        current.deviceId = "replacement-device";
+      });
+      return add(lead, input);
+    });
+    expect(await tool(owner, decision)).toMatchObject({
+      accepted: false,
+      reason: codes.delegationPaused,
+    });
+    expect(entry).toHaveBeenCalledOnce();
+    expect(owner.userTodos.summary(["w1"]).entries).toEqual([]);
+  });
+
+  it("refuses a todo after lead authorization changes", async () => {
+    const { lanes } = host();
+    const owner = service(lanes);
+    owner.designate(OWNER);
+    owner.pause(LEAD, "authorization-changed");
+    expect(await tool(owner, decision)).toMatchObject({
+      accepted: false,
+      reason: codes.delegationPaused,
+    });
+    expect(owner.userTodos.summary(["w1"]).entries).toEqual([]);
+  });
+
+  it("allows updating only the note after the user closes a todo", async () => {
+    const { lanes } = host();
+    const owner = service(lanes);
+    owner.designate(OWNER);
+    const title = "Check the build";
+    const body = "Review the signing log.";
+    const { todo } = await tool(owner, { action: "add", kind: "action", title, body });
+    const closed = mutateUserTodo(
+      owner.userTodos,
+      { action: "close", id: todo.id, revision: todo.revision, requestId: randomUUID() },
+      ["w1"],
+      DEVICE,
+    );
+    expect(closed).toMatchObject({ accepted: true, todo: { state: "done" } });
+    const update = { action: "update", id: todo.id, revision: closed.todo!.revision };
+    expect(await tool(owner, { ...update, title: "Overwrite the closed item" })).toMatchObject({
+      accepted: false,
+      reason: codes.userTodoAlreadyResolved,
+    });
+    expect(await tool(owner, { ...update, leadNote: "Verified the signing log." })).toMatchObject({
+      accepted: true,
+      todo: { state: "done", title, body, leadNote: "Verified the signing log." },
+    });
+  });
+
+  it("limits each lead generation to 50 unresolved todos", async () => {
+    const { lanes } = host();
+    const owner = service(lanes);
+    const lead = owner.designate(OWNER);
+    for (let number = 1; number <= 50; number++) {
+      expect(await tool(owner, { ...decision, title: `Choose build ${number}` })).toMatchObject({
+        accepted: true,
+        todo: { number },
+      });
+    }
+    expect(await tool(owner, { ...decision, title: "Choose build 51" })).toMatchObject({
+      accepted: false,
+      reason: codes.userTodoLimitReached,
+    });
+    expect((await tool(owner, { action: "list" })).entries).toHaveLength(50);
+    await owner.release(LEAD);
+    owner.registry.create({
+      ...OWNER,
+      createdAt: new Date(Date.parse(lead.createdAt) + 1000).toISOString(),
+      scope: lead.scope,
+      paused: false,
+      reason: null,
+    });
+    expect(await tool(owner, { ...decision, title: "Choose build 51" })).toMatchObject({
+      accepted: true,
+      todo: { number: 51 },
+    });
+    expect((await tool(owner, { action: "list" })).entries).toHaveLength(1);
+  });
+
+  it("deduplicates creation, keeps released items and hides them from the next lead generation", async () => {
+    const { lanes } = host();
+    const owner = service(lanes);
+    const lead = owner.designate(OWNER);
+    expect(owner.leadToolSpecs(LEAD)?.map(({ name }) => name)).toContain("worker_usertodo");
+    const { todo } = await tool(owner, decision);
+    expect(todo).toMatchObject({
+      number: 1,
+      revision: 1,
+      source: { state: "active", sessionId: LEAD },
+    });
+    expect((await tool(owner, decision)).todo.id).toBe(todo.id);
+    expect((await tool(owner, { action: "list" })).entries).toHaveLength(1);
+    expect(owner.userTodos.summary(["w2"]).entries).toEqual([]);
+
+    await owner.release(LEAD);
+    expect(owner.userTodos.summary(["w1"])).toMatchObject({
+      count: 1,
+      entries: [{ id: todo.id, source: { state: "released", sessionId: LEAD } }],
+    });
+    owner.registry.create({
+      ...OWNER,
+      createdAt: new Date(Date.parse(lead.createdAt) + 1000).toISOString(),
+      scope: lead.scope,
+      paused: false,
+      reason: null,
+    });
+    expect((await tool(owner, { action: "list" })).entries).toEqual([]);
+    expect(
+      await tool(owner, { action: "update", id: todo.id, revision: 1, title: "New title" }),
+    ).toMatchObject({ accepted: false, reason: codes.userTodoChanged });
+    await owner.sessionGone(LEAD);
+    expect(owner.userTodos.summary(["w1"]).entries[0]?.source).toEqual({ state: "deleted" });
+  });
+
+  it("closes a former lead's decision without delivery after its Worker session is deleted", async () => {
+    const nextLead = "claude-other";
+    const { lanes } = host({ managed: async () => true });
+    const owner = service(
+      lanes,
+      undefined,
+      undefined,
+      undefined,
+      (id) => id === LEAD || id === nextLead,
+    );
+    owner.designate(OWNER);
+    const { todo } = await tool(owner, decision);
+    await owner.release(LEAD);
+    await owner.assignWorkers({ ...OWNER, sessionId: nextLead, workers: [LEAD] });
+    expect(owner.registry.leadOfLane(LEAD)?.lead.sessionId).toBe(nextLead);
+    expect(owner.userTodos.summary(["w1"])).toMatchObject({
+      count: 1,
+      entries: [{ id: todo.id, source: { state: "released", sessionId: LEAD } }],
+    });
+
+    await owner.sessionGone(LEAD);
+    expect(owner.status(nextLead)?.lanes).toEqual([]);
+    expect(owner.userTodos.summary(["w1"])).toMatchObject({
+      count: 1,
+      entries: [{ id: todo.id, source: { state: "deleted" } }],
+    });
+
+    const chosen = mutateUserTodo(
+      owner.userTodos,
+      {
+        action: "choose",
+        id: todo.id,
+        revision: todo.revision,
+        requestId: randomUUID(),
+        optionId: "a",
+      },
+      ["w1"],
+      DEVICE,
+    );
+    expect(chosen).toMatchObject({
+      accepted: true,
+      todo: { state: "done", choice: { optionId: "a" }, delivery: { state: "skipped" } },
+    });
+    expect(chosen).not.toHaveProperty("dispatch");
+    expect(owner.userTodos.summary(["w1"])).toEqual({ count: 0, entries: [] });
+  });
+
+  it("allows an original edit, freezes a Worker's original content and permits lead notes", async () => {
+    const { lanes } = host();
+    const owner = service(lanes);
+    await assignWorker(owner);
+    const { todo: first } = await tool(owner, decision);
+    const update = { action: "update", id: first.id, revision: 1, body: "Changed question." };
+    expect(await tool(owner, update)).toMatchObject({ todo: { revision: 2, body: update.body } });
+    const worker = owner.status(LEAD)!.lanes[0]!.name;
+    const { todo: proxy } = await tool(owner, {
+      ...decision,
+      title: "Worker's decision",
+      onBehalfOf: { worker, label: "Reviewer" },
+    });
+    expect(proxy.source.onBehalfOf).toEqual({ label: "Reviewer", sessionId: WORKER });
+    expect(await tool(owner, { ...update, id: proxy.id })).toMatchObject({
+      accepted: false,
+      reason: codes.invalidInput,
+    });
+    expect(
+      await tool(owner, { action: "update", id: proxy.id, revision: 1, leadNote: "My note" }),
+    ).toMatchObject({ todo: { revision: 2, body: decision.body, leadNote: "My note" } });
   });
 });

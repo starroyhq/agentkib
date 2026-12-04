@@ -2895,6 +2895,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           "worker_stop",
           "worker_restart",
           "worker_notice",
+          "worker_usertodo",
         ],
         retiredTools: [
           { accepted: false, reason: "tool-not-offered", controlOutcome: "not-dispatched" },

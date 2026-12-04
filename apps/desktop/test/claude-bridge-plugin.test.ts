@@ -7,6 +7,7 @@ import {
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
   CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
   CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
+  CLAUDE_BRIDGE_USER_TODO_FEATURE,
 } from "@agentkib/runtime-protocol";
 import { describe, expect, it, vi } from "vitest";
 import { CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE } from "../../../packages/claude-bridge-plugin/hooks/lead-tools.js";
@@ -665,6 +666,7 @@ describe("Claude Code native session plugin as a Project Agent", () => {
               features.push(
                 CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
                 CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
+                CLAUDE_BRIDGE_USER_TODO_FEATURE,
               );
             if (options.hostResourcesFeature) features.push(CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE);
             return { ...response, text: JSON.stringify({ ...reply, features }) };
@@ -1157,14 +1159,14 @@ describe("Claude Code native session plugin as a Project Agent", () => {
     "registers and invokes new lead tools only when the host offers their features (%s)",
     async (reviewFeatures) => {
       const l = await leading({ reviewFeatures });
-      const names = ["worker_review", "worker_notice"];
+      const names = ["worker_review", "worker_notice", "worker_usertodo"];
       l.setLead({ tools: [tool, ...names.map((name) => ({ ...tool, name }))], reports: [] });
       await l.f.tick();
       expect(l.registered.map(({ name }) => name)).toEqual(
         reviewFeatures ? ["worker_list", ...names] : ["worker_list"],
       );
       for (const [index, name] of names.entries()) {
-        const flag = index === 0 ? "leadWorkerReview" : "leadWorkerNotice";
+        const flag = ["leadWorkerReview", "leadWorkerNotice", "leadUserTodo"][index]!;
         const call = l.call({ tool: `mcp__agentkib-bridge__${name}`, text: "Fixture" });
         if (reviewFeatures) {
           expect(l.polls().at(-1)).toHaveProperty(flag, true);

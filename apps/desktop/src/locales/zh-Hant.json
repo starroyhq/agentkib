@@ -929,7 +929,7 @@
   "home.quitWork.continue": "繼續",
   "home.quitWork.unknown": "結果未確認",
   "home.quitWork.journalUnavailable": "任務帳本無法使用",
-  "home.quitWork.queueUnconfirmed": "佇列結果未確認",
+  "home.quitWork.queueUnconfirmed": "結果未確認",
   "home.quitWork.ownerBusy": "對話使用中",
   "home.quitWork.runtimeOffline": "執行器無法使用",
   "home.quitWork.verificationUnavailable": "對話暫時無法核驗",

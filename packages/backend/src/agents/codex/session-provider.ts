@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { withCodexWorkerContext } from "./worker-context";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -6582,7 +6583,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           : await this.#managedLive(sessionId, controls, intent ?? "read");
       return this.#projectOwnerWait(
         sessionId,
-        this.#usageLimits.projectLive(sessionId, live),
+        this.#usageLimits.projectLive(
+          sessionId,
+          withCodexWorkerContext(live, this.#managedRunners.get(sessionId)),
+        ),
         controls,
       );
     });

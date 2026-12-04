@@ -130,11 +130,12 @@ it("recovers a timed-out macOS permission request on catalog activity without a 
     const payload = { sessionId: "session", todoId: "urgent", text: "Do not show this" };
     notice(PROJECT_AGENT_URGENT_TODO, payload);
     notice(PROJECT_AGENT_URGENT_TODO, payload);
+    await new Promise((resolve) => setImmediate(resolve));
     expect(mocks.show).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         sessionId: "session",
-        notificationKey: "todo:urgent",
-        body: "A task needs your decision",
+        notificationKey: "todo:session",
+        body: "To-dos · 1 blocking",
       }),
       expect.any(Function),
     );

@@ -10,7 +10,7 @@ import {
 import { notificationTitle } from "./notification-title";
 
 type Kind = "lead-unreachable" | "todo";
-type Notice = { key: string; sessionId: string; kind: Kind; posted?: true };
+type Notice = { key: string; sessionId: string; kind: Kind; todoCount?: number; posted?: true };
 type Options = {
   platform: Pick<ReturnType<typeof createDesktopNotificationPlatform>, "show" | "dismiss">;
   canDeliver(kind: Kind): boolean;
@@ -57,13 +57,15 @@ export class DesktopProjectAgentNotices {
 
   urgentTodo({ sessionId, todoId }: ProjectAgentUrgentTodo): void {
     if (this.#stopped) return;
-    const key = `todo:${todoId}`;
-    if (this.#todoSeen.has(key)) return;
+    const key = `todo:${sessionId}`;
+    if (this.#todoSeen.has(todoId)) return;
     // Keep a bounded history of notifications already admitted in this desktop process.
     if (this.#todoSeen.size >= 512) this.#todoSeen.delete(this.#todoSeen.values().next().value!);
-    this.#todoSeen.add(key);
-    this.#notices.set(key, { key, sessionId, kind: "todo" });
-    this.refresh();
+    this.#todoSeen.add(todoId);
+    const prior = this.#notices.get(key);
+    const todoCount = prior?.posted ? 1 : (prior?.todoCount ?? 0) + 1;
+    this.#notices.set(key, { key, sessionId, kind: "todo", todoCount });
+    queueMicrotask(() => this.refresh());
   }
 
   refresh(): void {
@@ -93,14 +95,17 @@ export class DesktopProjectAgentNotices {
       const body =
         wait && notice.kind === "lead-unreachable"
           ? `${copy.lead} · ${leadReportCopy[locale](wait.count)}`
-          : copy.todo;
+          : copy.todo(notice.todoCount ?? 1);
       this.#post.add(notice.key);
       void this.options.platform
         .show(
           {
             sessionId: session.id,
             notificationKey: notice.key,
-            title: notificationTitle(session),
+            title:
+              notice.kind === "todo" && session.workspaceName?.trim()
+                ? session.workspaceName.trim()
+                : notificationTitle(session),
             body,
             silent: this.options.silent(),
           },
@@ -115,8 +120,10 @@ export class DesktopProjectAgentNotices {
         .catch(() => undefined)
         .finally(() => {
           this.#post.delete(notice.key);
-          if (!notice.posted && this.#notices.get(notice.key) === notice && !this.#stopped)
-            this.#timer ??= setTimeout(() => this.refresh(), 15_000).unref();
+          const current = this.#notices.get(notice.key);
+          if (this.#stopped || !current) return;
+          if (current !== notice) this.refresh();
+          else if (!notice.posted) this.#timer ??= setTimeout(() => this.refresh(), 15_000).unref();
         });
     }
     this.#timer = Number.isFinite(next)

@@ -23,8 +23,8 @@ export const leadReportCopy = {
 };
 
 export const projectAgentNoticeCopy = {
-  "zh-CN": { lead: "主控不可达", todo: "有待办正挡着活" },
-  "zh-Hant": { lead: "主控無法連線", todo: "有待辦阻礙工作" },
-  "en-US": { lead: "Lead unreachable", todo: "A task needs your decision" },
-  "ja-JP": { lead: "主担当に接続できません", todo: "対応が必要なタスクがあります" },
+  "zh-CN": { lead: "主控不可达", todo: (count: number) => `待办 · ${count} 条正挡着活` },
+  "zh-Hant": { lead: "主控無法連線", todo: (count: number) => `待辦 · ${count} 條阻礙工作` },
+  "en-US": { lead: "Lead unreachable", todo: (count: number) => `To-dos · ${count} blocking` },
+  "ja-JP": { lead: "主担当に接続できません", todo: (count: number) => `対応が必要 · ${count} 件` },
 };

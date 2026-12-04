@@ -401,6 +401,7 @@ it("keeps Lead fault and urgent todo notices independent and dismisses a recover
     const todo = { sessionId: "session", todoId: "urgent-1" };
     notices.urgentTodo(todo);
     notices.urgentTodo(todo);
+    notices.urgentTodo({ ...todo, todoId: "urgent-2" });
     await new Promise((resolve) => setImmediate(resolve));
     notices.update([lead(3)]);
     expect(f.platform.show.mock.calls.map(([notice]) => notice)).toEqual([
@@ -408,7 +409,7 @@ it("keeps Lead fault and urgent todo notices independent and dismisses a recover
         notificationKey: "lead-unreachable:session",
         body: "主控不可达 · 2 条汇报待投",
       }),
-      expect.objectContaining({ notificationKey: "todo:urgent-1", body: "有待办正挡着活" }),
+      expect.objectContaining({ notificationKey: "todo:session", body: "待办 · 2 条正挡着活" }),
     ]);
     notices.update([lead(0)]);
     expect(f.platform.dismiss.mock.calls).toEqual([["lead-unreachable:session"]]);

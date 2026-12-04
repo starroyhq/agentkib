@@ -7,6 +7,7 @@ import {
   ApiError,
   applyConversationCatalogPatch,
   conversationCatalogPatch,
+  hasOnlyCatalogScanProgress,
   rememberConversationCatalogPatch,
   type ConversationCatalog,
   type ConversationCatalogPatch,
@@ -667,6 +668,7 @@ export function useConversationCatalog(enabled: boolean, indexEnabled = enabled)
     ready:
       !enabled || !indexEnabled || !bridge || (currentHost && catalogObservers > 0 && state.ready),
     complete: !enabled || !indexEnabled || !bridge || (currentHost && state.complete),
+    progressOnly: currentHost && hasOnlyCatalogScanProgress(state.incompleteSources),
     sourceIssues: enabled && indexEnabled && currentHost ? visible.issues : undefined,
   };
 }

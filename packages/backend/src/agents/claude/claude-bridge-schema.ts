@@ -182,6 +182,7 @@ export const bridgePollSchema = bridgeLeaseSchema.extend({
   leadWorkerSettings: z.literal(true).optional(),
   leadWorkerReview: z.literal(true).optional(),
   leadWorkerNotice: z.literal(true).optional(),
+  leadUserTodo: z.literal(true).optional(),
   /** Feature `lead-rate-limit-pause`: the terminal is holding Project Agent reports. */
   leadReportsPaused: z.boolean().optional(),
   /** Feature `lead-tools`: reports it has put in its outbox since the last poll. */

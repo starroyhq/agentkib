@@ -1,3 +1,4 @@
+import { requestUserTodo } from "./orchestration/user-todo-request";
 import { codexWorkspaceResume, withCodexWorkspaceResume } from "./agents/codex/workspace-resume";
 import { withPersonStop } from "./sessions/person-stop";
 import { Context } from "./context";
@@ -67,6 +68,7 @@ import {
   legacySessionFields,
   isDesktopWorkspaceResumePreview,
   readHostSessionRequest,
+  withSessionDeleteAdmission,
   readSessionRequest,
   requireHostSessionMethod,
   restrictSessionCommands,
@@ -281,7 +283,11 @@ import {
 } from "./migration";
 import { handleLeadOwnTurn } from "./lead-turn-origin";
 import { NativeMemoryOwner, nativeMemoryQuerySchema } from "./native-memory";
-import { NATIVE_MEMORY_CHANGED, QUIT_WORK_RESULTS_CHANGED } from "@agentkib/runtime-protocol";
+import {
+  NATIVE_MEMORY_CHANGED,
+  PROJECT_AGENT_URGENT_TODO,
+  QUIT_WORK_RESULTS_CHANGED,
+} from "@agentkib/runtime-protocol";
 import { SCHEDULE_CHANGED, schedulesMayBeReady } from "@agentkib/runtime-protocol";
 
 const directMethodSignal = new AbortController().signal;
@@ -1033,7 +1039,7 @@ export class TypeScriptBackend {
             devin(sessionId) ||
             antigravity(sessionId),
           async (sessionId, deviceId, text, ...admission) => {
-            const [canSend, reportId] = admission;
+            const [canSend, reportId, timing] = admission;
             if (
               this.#claudeBridge?.canQueueLeadReport(sessionId) === true &&
               (claudeExecution(sessionId) !== "agentkib" ||
@@ -1042,7 +1048,7 @@ export class TypeScriptBackend {
               if (canSend && !canSend())
                 throw new LeadReportNotDispatched("report-authorization-changed");
               const prior = readManagedClaudeReportReplay(dataDir, sessionId, reportId);
-              return prior ?? this.#claudeBridge.queueReport(sessionId, text, reportId);
+              return prior ?? this.#claudeBridge.queueReport(sessionId, text, reportId, timing);
             }
             // A quit report can arrive before the session catalog initializes the providers.
             if (
@@ -1054,10 +1060,10 @@ export class TypeScriptBackend {
                 throw new LeadReportNotDispatched("session-unavailable", { cause: error });
               });
             if (codex(sessionId) || devin(sessionId) || antigravity(sessionId))
-              return this.#codexLeadReports.send(sessionId, deviceId, text, ...admission);
+              return this.#codexLeadReports.send(sessionId, deviceId, text, canSend, reportId);
             // A DSH lead hears through the bridge, whether or not its DSH runs right now.
             if (dshBridge.handles(sessionId))
-              return this.#dshLeadReports.send(sessionId, deviceId, text, ...admission);
+              return this.#dshLeadReports.send(sessionId, deviceId, text, canSend, reportId);
             if (!leadOwner.hasManagedSession(sessionId))
               throw new LeadReportNotDispatched("session-unavailable");
             if (canSend && !canSend())
@@ -2691,6 +2697,9 @@ export class TypeScriptBackend {
           owner.request({ operation: "live", sessionId }),
         )) as Record<string, unknown>;
       },
+      queuedReportTiming: (id, pending) =>
+        this.#claudeBridge?.queuedReportTiming(id, pending) ?? [],
+      urgentTodo: (notice) => this.notify(PROJECT_AGENT_URGENT_TODO, notice),
       managedLeadNeedsUser: (sessionId) => {
         if (!this.#claudeManaged?.managedWorkspace(sessionId)) return false;
         const state = claudeHostState.peek(sessionId);
@@ -2849,7 +2858,12 @@ export class TypeScriptBackend {
       withCodexWorkspaceResume(host?.workspaceResume, () => {
         if (host && (hostOperation === "events" || hostOperation === "desktop-events"))
           return readSessionHistory(() => this.#requestHostSession(host));
-        return host ? this.#requestHostSession(host) : this.#requestTypedSession(params);
+        return withSessionDeleteAdmission(
+          this.#orchestration?.registry,
+          host?.request ?? params,
+          host?.standaloneDelete === true,
+          () => (host ? this.#requestHostSession(host) : this.#requestTypedSession(params)),
+        );
       });
     const dispatch = (check?: ScopeDispatchCheck) => {
       const run = withScopeDispatch(invoke, check);
@@ -2926,6 +2940,17 @@ export class TypeScriptBackend {
       if (!approvalAudit) throw new Error("invalid-approval-audit-source");
       return this.#recordExpiredApproval(input, approvalAudit);
     }
+    if (!target && params.operation === "notification-lead-report-wait") {
+      const input = parameters(
+        z.strictObject({
+          operation: z.literal("notification-lead-report-wait"),
+          sessionId: z.string().min(1).max(256),
+          workspaceIds: z.array(z.string().min(1).max(256)).optional(),
+        }),
+        params,
+      );
+      return this.#orchestration?.notificationReportWait(input.sessionId, input.workspaceIds);
+    }
     if (!target && params.operation === "notification-worker-status") {
       const input = parameters(
         z.strictObject({
@@ -2938,6 +2963,8 @@ export class TypeScriptBackend {
       if (!this.#orchestration) throw new Error(REMOTE_ERROR_CODES.orchestrationUnavailable);
       return this.#orchestration.workerNotificationStatus(input.sessionIds, input.kind);
     }
+    if (!target && params.operation === "user-todo")
+      return requestUserTodo(this.#orchestration?.userTodos, params);
     if (target === "claude-code") return this.#requestClaudeManaged(params);
     if (target === "codex") return this.#requestCodexSession(params, restrictCodexNativePolicy);
     if (params.operation === "provider-validate-control") {

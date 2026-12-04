@@ -457,6 +457,7 @@ function WorkspaceShell() {
               indexEnabled={indexEnabled}
               status={session.catalogStatus}
               complete={session.catalogMeta?.complete}
+              incompleteSources={session.catalogMeta?.incompleteSources}
               sourceIssues={session.catalogMeta?.sourceIssues}
               rowMenu={(row) => (
                 <SessionRowMenu

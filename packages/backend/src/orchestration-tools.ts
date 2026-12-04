@@ -11,7 +11,8 @@ export function workerToolReadOnly(name: string, input: Record<string, unknown>)
     ? !workerSettingsChanging(input) && !Object.hasOwn(input, "role")
     : name === "worker_list" ||
         name === "worker_read" ||
-        (name === "worker_review" && typeof input.exchange === "string" && input.cancel !== true);
+        (name === "worker_review" && typeof input.exchange === "string" && input.cancel !== true) ||
+        (name === "worker_usertodo" && input.action === "list");
 }
 
 export function terminalWorkerToolSpecs(

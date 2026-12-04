@@ -99,6 +99,26 @@ describe("deleting a session from its actions on the desktop", () => {
     );
   });
 
+  it("includes the Project Agent consequences in the inline confirmation description", () => {
+    prepare({ delete: { available: true } });
+    state.current = {
+      ...state.current!,
+      orchestration: { role: "lead", workers: 1, reports: 2, paused: false },
+    };
+    render(<SessionTools open />);
+    fireEvent.click(screen.getByRole("button", { name: copy.delete }));
+    const confirmation = screen.getByRole("group", { name: copy.deleteTitle });
+    expect(confirmation).toHaveAccessibleDescription(
+      `${copy.deleteCodexDetail} This also stops it from being a Project Agent. 1 worker returns to ordinary sessions (unstarted tasks are withdrawn), and 2 pending reports are discarded.`,
+    );
+    expect(
+      within(confirmation)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual([copy.deleteConfirm, copy.cancel]);
+    expect(state.runSessionAction).not.toHaveBeenCalled();
+  });
+
   it("stays on the session when nothing was deleted", async () => {
     prepare({ delete: { available: true } });
     vi.mocked(state.runSessionAction).mockResolvedValue(undefined);

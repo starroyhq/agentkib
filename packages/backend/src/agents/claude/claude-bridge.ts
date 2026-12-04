@@ -152,6 +152,7 @@ import {
   ClaudeBridgeReportStore,
   reconcileTerminalReports,
   recordTerminalReportMessages,
+  pendingTerminalReportTiming,
   type NativeTerminalReport,
   type QueuedReport,
 } from "./claude-bridge-reports";
@@ -2108,10 +2109,12 @@ export class ClaudeBridge {
     return this.#bindings.get(sessionId)?.target.workspaceId ?? null;
   }
 
-  /** Reports waiting for this terminal to take them. */
   queuedReports(sessionId: string): number {
     return this.#reportQueue(sessionId).length;
   }
+
+  queuedReportTiming = (id: string, pending: ReadonlySet<string>) =>
+    pendingTerminalReportTiming(this.#reportQueue(id), pending);
 
   reportReceipt(sessionId: string, reportId?: string): boolean | undefined {
     if (!reportId) return;
@@ -2119,16 +2122,11 @@ export class ClaudeBridge {
     return binding && this.#reportStore.receipts(binding.bindingId).get(reportId);
   }
 
-  /**
-   * Queues a report for a terminal Project Agent; its plugin takes it on its next poll and
-   * submits it as a turn once the terminal is idle. True when it joined one still waiting.
-   */
-  queueReport(sessionId: string, text: string, reportId?: string): boolean {
+  queueReport(sessionId: string, text: string, reportId?: string, timing?: QueuedReport["timing"]) {
     const row = this.#bindings.get(sessionId);
     if (!row || row.revoked) throw new LeadReportNotDispatched("session-unavailable");
-    const merged = this.#reportStore.push(row.bindingId, text, reportId, () =>
-      this.#ownedReports(sessionId),
-    );
+    const owned = () => this.#ownedReports(sessionId);
+    const merged = this.#reportStore.push(row.bindingId, text, reportId, owned, timing);
     const connection = this.#connections.get(sessionId);
     if (!connection?.leadReportsPaused) connection?.wake?.();
     return merged;

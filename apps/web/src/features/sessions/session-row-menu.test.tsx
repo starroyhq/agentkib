@@ -77,6 +77,78 @@ describe("a session row's menu in the browser", () => {
   });
 
   it.each([
+    [
+      "en-US",
+      { role: "lead", workers: 2, reports: 1, paused: false },
+      "This also stops it from being a Project Agent. 2 workers return to ordinary sessions (unstarted tasks are withdrawn), and 1 pending report is discarded.",
+    ],
+    [
+      "en-US",
+      { role: "lead", workers: 0, reports: 2, paused: false },
+      "This also stops it from being a Project Agent, and 2 pending reports are discarded.",
+    ],
+    [
+      "ja-JP",
+      { role: "lead", workers: 1, reports: 2, paused: false },
+      "プロジェクト Agent も解除され、ワーカー 1 件は通常の会話に戻ります（未実行のタスクは取り消されます）。未配信の報告 2 件は破棄されます。",
+    ],
+    [
+      "ja-JP",
+      { role: "lead", workers: 0, reports: 1, paused: false },
+      "プロジェクト Agent も解除され、未配信の報告 1 件は破棄されます。",
+    ],
+    [
+      "zh-CN",
+      { role: "lead", workers: 3, reports: 2, paused: false },
+      "同时取消项目 Agent，3 个 Worker 变回普通会话（未开跑的派活撤回），2 条待投汇报会丢弃。",
+    ],
+    [
+      "zh-Hant",
+      { role: "lead", workers: 1, reports: 0, paused: false },
+      "同時取消專案 Agent，1 個 Worker 變回一般對話（尚未執行的派工會撤回）。",
+    ],
+    [
+      "en-US",
+      { role: "lead", workers: 2, reportsUnavailable: true, paused: false },
+      "This also stops it from being a Project Agent.",
+    ],
+    ["zh-CN", { role: "lead", workers: 0, reports: 0, paused: false }, "同时取消项目 Agent。"],
+    ["zh-Hant", { role: "lead", workers: 5, paused: false }, "同時取消專案 Agent。"],
+    [
+      "en-US",
+      { role: "worker", leadId: "lead", name: "worker" },
+      "It is also removed from its Project Agent.",
+    ],
+  ] as const)(
+    "shows the %s deletion consequences for %j before submitting",
+    async (locale, orchestration, consequence) => {
+      const copy = sessionCopyForSurface(locale, "web");
+      vi.mocked(useSession).mockReturnValue({ ...context, locale } as unknown as ReturnType<
+        typeof useSession
+      >);
+      features({ delete: { available: true } });
+      render(<SessionRowMenu session={{ ...summary("codex"), orchestration }} />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: copy.rowMenu }));
+      });
+      fireEvent.click(await screen.findByRole("menuitem", { name: copy.delete }));
+      const dialog = await screen.findByRole("dialog", { name: copy.deleteTitle });
+      expect(dialog).toHaveTextContent(copy.deleteCodexDetail);
+      expect(within(dialog).getByText(consequence)).toBeVisible();
+      expect(dialog).toHaveAccessibleDescription(`${copy.deleteCodexDetail} ${consequence}`);
+      await waitFor(() =>
+        expect(within(dialog).getByRole("button", { name: copy.cancel })).toHaveFocus(),
+      );
+      expect(
+        within(dialog)
+          .getAllByRole("button")
+          .map((button) => button.textContent),
+      ).toEqual([copy.cancel, copy.deleteConfirm]);
+      expect(client.sessionAction).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
     {
       action: "rename",
       title: copy.rename,

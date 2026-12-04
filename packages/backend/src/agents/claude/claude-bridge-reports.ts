@@ -14,6 +14,7 @@ import {
 import path from "node:path";
 import { z } from "zod";
 import { bindWorkerReportMessage } from "../../worker-report-ledger";
+import type { ReportDeliveryTiming } from "../../orchestration/lead-report-wait";
 import { LeadReportNotDispatched } from "../../message-lead-reports";
 import {
   privateJson,
@@ -57,6 +58,13 @@ export const reportQueueSchema = z
       offered: z.literal(true).optional(),
       nativeReceipt: z.literal(true).optional(),
       mergedIds: z.array(uuid).max(MAX_MERGED_REPORT_IDS).optional(),
+      timing: z
+        .object({
+          count: z.number().int().positive(),
+          since: z.number().int().nonnegative(),
+          sourceLaneIds: z.array(uuid).optional(),
+        })
+        .optional(),
     }),
   )
   .max(MAX_QUEUED_REPORTS);
@@ -74,6 +82,27 @@ export type StoreReturnedTerminalReports = (reports: readonly ReturnedTerminalRe
   moved: ReadonlySet<ReturnedTerminalReport>;
   remaining: boolean;
 };
+
+function mergeReportTiming(previous: ReportDeliveryTiming | undefined, next: ReportDeliveryTiming) {
+  if (!previous) return next;
+  return {
+    count: previous.count + next.count,
+    since: Math.min(previous.since, next.since),
+    sourceLaneIds:
+      previous.sourceLaneIds?.length && next.sourceLaneIds?.length
+        ? [...new Set([...previous.sourceLaneIds, ...next.sourceLaneIds])]
+        : undefined,
+  };
+}
+
+export function pendingTerminalReportTiming(
+  queue: readonly QueuedReport[],
+  pending: ReadonlySet<string>,
+) {
+  return queue.flatMap(({ id, mergedIds, timing }) =>
+    timing && !pending.has(id) && !mergedIds?.some((member) => pending.has(member)) ? [timing] : [],
+  );
+}
 
 export class ClaudeBridgeReportStore {
   #queues = new Map<string, QueuedReport[]>();
@@ -183,6 +212,7 @@ export class ClaudeBridgeReportStore {
     text: string,
     reportId?: string,
     owned?: () => ReadonlySet<string>,
+    timing?: ReportDeliveryTiming,
   ): boolean {
     if (!fitsTerminalReport(text)) throw new LeadReportNotDispatched("report-too-long");
     if (reportId !== undefined && !uuid.safeParse(reportId).success)
@@ -211,12 +241,13 @@ export class ClaudeBridgeReportStore {
         queued[queued.length - 1] = {
           ...last,
           text: combined,
+          ...(timing && { timing: mergeReportTiming(last.timing, timing) }),
           ...(reportId ? { mergedIds: [...(last.mergedIds ?? []), reportId] } : {}),
         };
       } else {
         if (queued.length >= MAX_QUEUED_REPORTS)
           throw new LeadReportNotDispatched("report-queue-full");
-        queued.push({ id: reportId ?? randomUUID(), text });
+        queued.push({ id: reportId ?? randomUUID(), text, ...(timing && { timing }) });
       }
       this.saveQueue(bindingId, queued);
     } catch (error) {

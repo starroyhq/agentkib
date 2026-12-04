@@ -386,6 +386,7 @@ function useHub(active: boolean) {
     ...(controlled && controlledCatalog.sourceIssues !== undefined
       ? { sourceIssues: controlledCatalog.sourceIssues }
       : {}),
+    ...(controlled && controlledCatalog.progressOnly && { catalogProgressOnly: true }),
     ...((controlled ? controlledCatalog.complete : catalog.complete) !== undefined
       ? { catalogComplete: controlled ? controlledCatalog.complete : catalog.complete }
       : {}),

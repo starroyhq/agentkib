@@ -56,7 +56,7 @@ export {
 } from "@agentkib/runtime-protocol";
 export { sessionMessageFits, sessionMessageLimit };
 export { mergeCatalogSessions, isStaleCatalogRead, retryStaleCatalogRead } from "./catalog";
-export type { IncompleteSessionSource } from "./catalog";
+export { hasOnlyCatalogScanProgress, type IncompleteSessionSource } from "./catalog";
 export * from "./catalog-patch";
 export {
   claudeModelDisplayName,
@@ -333,7 +333,7 @@ export interface ConversationCatalog {
   /** False while one or more source scopes still need verification. Absent on older hosts. */
   complete?: boolean;
   /** Retain cached rows only for these scopes during partial/background refreshes. */
-  incompleteSources?: Array<{ workspaceId: string; agent: string }>;
+  incompleteSources?: import("./catalog").IncompleteSessionSource[];
   /** Registered failures for workspace sources visible to this device. */
   sourceIssues?: ConversationCatalogSourceIssue[];
   sessions: ConversationSessionSummary[];

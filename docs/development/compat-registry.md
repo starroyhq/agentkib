@@ -10,6 +10,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/runtime-protocol/src/session-catalog.ts` | `Compatibility: Absent scan hints keep the existing incomplete notice.` | 目录既有 `incompleteSources` 条目可增 `progressOnly: true`，仅影响可用目录的提示。旧客户端忽略该键，仍按旧规则保留目录行。旧宿主、真实失败和无范围截断均不提供该提示证据。 | 未提供该字段的受支持宿主，含 0.37.7；仍受支持的旧桌面、Web 和手机客户端。 | 受支持宿主均提供扫描覆盖提示后，重核无范围截断与缺键夹具，再评估旧宿主分支。 |
 | `packages/backend/src/orchestration-registry.ts` | `Compatibility: An old host applied its default limit as a hard pause.` | 升级后解除默认 25 轮留下的自动暂停，自设上限与人工暂停仍保留。新记录的轮次提醒、职责送达与最后派活信息是可选 JSON 键，旧宿主仍可读取。 | 0.37.6 及更早宿主写出的委派记录。 | 按 U45 保留至 0.38.0（含），且受支持的升级、回退来源都不会再留下默认轮次暂停。 |
 | `packages/backend/src/orchestration-registry.ts` | `Compatibility: Older hosts preserve the optional continuation claim in the lane JSON.` | `lane.continuationClaim` 是可选 JSON 键，与原任务表的续发来源在同一事务中查重并写入。旧记录缺键可读，0.37.6 读取和写回通道时保留该键，账本结构不变。 | 0.37.6 及更早宿主共用的委派记录和托管账本。 | 按 U45 保留至 0.38.0（含），再核对受支持的升级、降级及数据保留范围。 |
 | `packages/backend/src/agents/antigravity/antigravity-history.ts` | `A fallback starts a local snapshot. Keep its cursor bound to that source.` | ACP 历史不可读时，旧 ACP 会话 ID 仍可打开同工作区的 App／IDE 本地历史，旧游标保持原来源。 | 保存了原始 ACP 会话 ID 的索引及本地 App／IDE 记录。 | 受支持版本均采用统一会话键，且分页保存了读源和归属后，移除此跨来源兼容。 |

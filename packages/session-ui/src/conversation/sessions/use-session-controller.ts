@@ -169,8 +169,6 @@ import type {
 } from "./session-controller-types";
 export type { SessionOptions, SettingsNotice } from "./session-controller-types";
 
-type CatalogStatus = "loading" | "ready" | "error";
-
 export function useSessionController<Words extends ControllerWords>(
   {
     origin: legacyOrigin = "",
@@ -265,7 +263,7 @@ export function useSessionController<Words extends ControllerWords>(
     [sessions, setSessions] = useState<ConversationSessionSummary[]>([]),
     [excludedSessionIds, setExcludedSessionIds] = useState<ReadonlySet<string>>(new Set()),
     [catalogNotice, setCatalogNotice] = useState(false),
-    [catalogStatus, setCatalogStatus] = useState<CatalogStatus>("loading"),
+    [catalogStatus, setCatalogStatus] = useState<"loading" | "ready" | "error">("loading"),
     [catalogMeta, setCatalogMeta] = useState<Partial<ConversationCatalog>>({}),
     [workspaces, setWorkspaces] = useState<ConversationWorkspaceSummary[]>(),
     [selected, setSelected] = useState(""),
@@ -872,7 +870,8 @@ export function useSessionController<Words extends ControllerWords>(
       setIndexEnabled(true);
       catalogWorkspaceIds.current = new Set(catalog.workspaces?.map((workspace) => workspace.id));
       acceptCatalog(catalog.sessions, catalog, { updates });
-      setCatalogMeta({ complete: catalog.complete, sourceIssues: catalog.sourceIssues });
+      const { complete, incompleteSources, sourceIssues } = catalog;
+      setCatalogMeta({ complete, incompleteSources, sourceIssues });
       setWorkspaces(catalog.workspaces);
     },
     [client, clear, acceptCatalog, sessionImages],

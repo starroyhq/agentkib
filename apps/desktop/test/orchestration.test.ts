@@ -924,6 +924,42 @@ it("uses the missing terminal task scan to close a bound review and report once"
   expect(send).toHaveBeenCalledOnce();
 });
 
+it("releases a dated quota hold without a native quota check", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  cleanups.push(() => vi.useRealTimers());
+  const resetsAt = Date.now() + 60_000;
+  const { lanes, lives, calls } = host({
+    managed: async () => true,
+    refreshWorkerUsageLimit: async () => undefined,
+  });
+  lives.set(WORKER, {
+    status: "idle",
+    sendEnabled: true,
+    usageLimit: { kind: "weekly", resetsAt, continueAt: null, manual: "off" },
+  });
+  const orchestration = service(lanes);
+  await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  const [reviewer, author] = orchestration.status(LEAD)!.lanes;
+  const { exchange } = parse(
+    await orchestration.call(LEAD, "worker_review", {
+      reviewer: reviewer!.name,
+      author: author!.name,
+      subject: "Expired quota",
+      text: "Please check the change.",
+    }),
+  );
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(0);
+  vi.setSystemTime(resetsAt + 1);
+  await orchestration.catchUp();
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ sessionId: WORKER });
+  expect((await orchestration.overview(LEAD, "w1", ["w1", "w2"]))?.reviews).toMatchObject([
+    { exchange, status: "reviewing" },
+  ]);
+});
+
 it.each([false, true])(
   "settles the actual quota-ending review turn (auto-continue: %s)",
   async (automatic) => {
@@ -962,6 +998,21 @@ it.each([false, true])(
     expect(delivered.mock.calls[0]?.[2]).toContain("usage limit (weekly)");
     expect((await tool("worker_review", { exchange })).status).toBe("participant-usage-limit");
     expect(calls).toHaveLength(1);
+    if (automatic) {
+      const unrelated = randomUUID();
+      lives.set(WORKER, { status: "running", turnId: unrelated, usageLimit: null });
+      await orchestration.catchUp();
+      expect((await tool("worker_review", { exchange })).status).toBe("participant-usage-limit");
+      const continued = randomUUID();
+      lives.set(WORKER, { status: "running", turnId: continued, usageLimit: null });
+      orchestration.workerTaskStarted(WORKER, randomUUID(), continued, undefined, true);
+      await orchestration.catchUp();
+      expect((await tool("worker_review", { exchange })).status).toBe("running");
+      expect((await orchestration.overview(LEAD, "w1", ["w1", "w2"]))?.reviews).toMatchObject([
+        { exchange, status: "reviewing" },
+      ]);
+      expect(calls).toHaveLength(1);
+    }
     lives.delete(WORKER);
     await orchestration.laneTurnEnded(
       WORKER,
@@ -979,6 +1030,53 @@ it.each([false, true])(
     expect(calls).toHaveLength(1);
   },
 );
+
+it.each([
+  ["still limited", { status: "idle", usageLimit: { kind: "weekly", resetsAt: null } }],
+  ["quota read pending", { status: "idle", usageLimit: null, usageLimitPending: true }],
+  ["no longer idle", { status: "running", turnId: "new-turn", usageLimit: null }],
+] as const)("rechecks the participant after a successful quota probe (%s)", async (_, observed) => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  cleanups.push(() => vi.useRealTimers());
+  const resetsAt = Date.now() + 60_000;
+  const refresh = vi.fn(async () => {
+    lives.set(WORKER, { sendEnabled: true, ...observed });
+    return true;
+  });
+  const { lanes, lives, calls } = host({
+    managed: async () => true,
+    refreshWorkerUsageLimit: refresh,
+  });
+  lives.set(WORKER, {
+    status: "idle",
+    sendEnabled: true,
+    usageLimit: { kind: "weekly", resetsAt, continueAt: null },
+  });
+  const orchestration = service(lanes);
+  await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  const [reviewer, author] = orchestration.status(LEAD)!.lanes;
+  const { exchange } = parse(
+    await orchestration.call(LEAD, "worker_review", {
+      reviewer: reviewer!.name,
+      author: author!.name,
+      subject: "Quota probe",
+      text: "Please check this change.",
+    }),
+  );
+  await orchestration.catchUp();
+  vi.setSystemTime(resetsAt);
+  await orchestration.catchUp();
+  expect(refresh).toHaveBeenCalledExactlyOnceWith(WORKER);
+  expect(calls).toHaveLength(0);
+  expect(parse(await orchestration.call(LEAD, "worker_review", { exchange }))).toMatchObject({
+    status: "participant-usage-limit",
+  });
+
+  lives.delete(WORKER);
+  orchestration.limitEnded(WORKER);
+  await vi.waitFor(() => expect(calls).toHaveLength(1), { timeout: 2000 });
+  expect(calls[0]).toMatchObject({ sessionId: WORKER, operation: "send" });
+});
 
 it.each(["reviewer", "author"] as const)(
   "waits for either quota-held participant across restart and preserves order (%s)",

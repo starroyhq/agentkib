@@ -7540,6 +7540,36 @@ describe("a managed Codex turn that meets the usage limit", () => {
       })) as { features: Record<string, { available: boolean; reason?: string }> }
     ).features;
 
+  it("keeps the Worker on quota hold while the native account limit is being read", async () => {
+    const f = fixture();
+    const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+    const reading = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<ReturnType<typeof windows>>();
+    f.intercept((method) => {
+      if (method !== "account/rateLimits/read") return;
+      reading.resolve();
+      return reply.promise;
+    });
+    expect(await f.send()).toMatchObject({ accepted: true });
+    meetLimit(f);
+    try {
+      await reading.promise;
+      expect(await provider.workerLive(f.summary.id, false)).toMatchObject({
+        usageLimit: null,
+        usageLimitPending: true,
+      });
+    } finally {
+      reply.resolve(windows(Math.floor(Date.now() / 1000) + 86_400));
+    }
+    await vi.waitFor(async () =>
+      expect(await provider.workerLive(f.summary.id, false)).toMatchObject({
+        usageLimit: { kind: "five-hour" },
+      }),
+    );
+    expect(await provider.workerLive(f.summary.id, false)).not.toHaveProperty("usageLimitPending");
+    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+  });
+
   it("reports a weekly limit once after retiring and reading a Worker and denying delegated sends", async () => {
     vi.useFakeTimers();
     vi.spyOn(Math, "random").mockReturnValue(0);

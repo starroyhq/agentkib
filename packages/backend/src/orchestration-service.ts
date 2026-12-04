@@ -186,6 +186,7 @@ import {
   workerHostQueue,
   workerIsRunning,
   workerLimit,
+  workerLimitBlocksAfterProbe,
   workerMessageOperation,
   workerReason,
   workerStatus,
@@ -216,7 +217,13 @@ export type LaneEndedTurn = LaneTurnEnd & {
 };
 
 export interface WorkerObserver {
-  taskStarted?(sessionId: string, requestId: string, turnId?: string, updateTitle?: boolean): void;
+  taskStarted?(
+    sessionId: string,
+    requestId: string,
+    turnId?: string,
+    updateTitle?: boolean,
+    continuation?: boolean,
+  ): void;
   turnEnded(
     sessionId: string,
     turnId: string,
@@ -1215,10 +1222,13 @@ export class OrchestrationService {
     requestId: string,
     turnId?: string,
     updateTitle?: boolean,
+    continuation?: boolean,
   ): void {
-    if (!this.registry.taskStarted(sessionId, requestId, turnId, updateTitle)) return;
+    if (!this.registry.taskStarted(sessionId, requestId, turnId, updateTitle) && !continuation)
+      return;
     const owner = this.registry.leadOfLane(sessionId);
-    if (turnId && owner) this.#reviews.start(owner.lead.sessionId, owner.lane, requestId);
+    if (turnId && owner)
+      this.#reviews.start(owner.lead.sessionId, owner.lane, requestId, continuation);
     this.delegationChanged();
   }
 
@@ -2458,11 +2468,7 @@ export class OrchestrationService {
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       limit = workerLimit(live);
       queue = workerHostQueue(live);
-      if (
-        limit &&
-        quotaBlocksTask() &&
-        (refreshed !== undefined || limit.resetsAt === null || limit.resetsAt > Date.now())
-      )
+      if (limit && quotaBlocksTask() && workerLimitBlocksAfterProbe(limit, refreshed, Date.now()))
         return refuse("worker-usage-limited", {
           resetsAt: limit.resetsAt,
           continueAt: limit.continueAt,

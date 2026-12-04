@@ -14,16 +14,33 @@ runs:
       if: ${{ inputs.native == 'true' }}
       shell: bash
       run: |
-        # Bound stalled mirrors before they consume the entire quality job.
         apt_options=(
           -o Acquire::Retries=2
           -o Acquire::http::Timeout=20
           -o Acquire::https::Timeout=20
         )
-        sudo timeout --kill-after=10s 120s apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update
-        sudo timeout --kill-after=10s 180s apt-get "${apt_options[@]}" install -y --no-install-recommends \
-          build-essential pkg-config libssl-dev \
-          libgtk-3-dev
+        native_packages=(build-essential pkg-config libssl-dev libgtk-3-dev)
+
+        retry_acquisition() {
+          local phase="$1" status=0
+          shift
+          "$@" || status=$?
+          case "$status" in
+            124|137)
+              printf 'APT %s hit exit %s; retrying once.\n' "$phase" "$status" >&2
+              "$@"
+              ;;
+            *) return "$status" ;;
+          esac
+        }
+
+        retry_acquisition update sudo timeout --kill-after=10s 120s apt-get "${apt_options[@]}" \
+          -o APT::Update::Error-Mode=any update
+        # APT can reuse fetched archives on retry without interrupting dpkg.
+        retry_acquisition download sudo timeout --kill-after=10s 180s apt-get "${apt_options[@]}" \
+          install -y --no-install-recommends --download-only "${native_packages[@]}"
+        sudo timeout --kill-after=10s 180s apt-get \
+          install -y --no-install-recommends --no-download "${native_packages[@]}"
 
     - name: Setup pnpm
       uses: pnpm/action-setup@v6

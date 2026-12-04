@@ -33,9 +33,13 @@ import { reviewLeadPause, type ReviewParticipant, type WorkerReview } from "./mo
 import {
   createWorkerReview,
   finishWorkerReview,
+  holdForParticipantQuota,
   observeWorkerReviewEnd,
   observeWorkerReviewStart,
+  quotaHoldStartedAt,
 } from "./state";
+
+const QUOTA_PROBE_INTERVAL_MS = 60_000;
 
 const result = (value: unknown): EndpointResult => ({ text: JSON.stringify(value) });
 const participant = (lane: Lane): ReviewParticipant => ({
@@ -81,11 +85,13 @@ type WorkerReviewAccess = {
   readState(
     id: string,
   ): Promise<{ live: Record<string, unknown> | null; reason?: RemoteErrorCode }>;
+  refreshQuota?(id: string): Promise<boolean | undefined> | undefined;
   send(lead: Lead, worker: string, review: WorkerReview): Promise<EndpointResult>;
 };
 
 export class WorkerReviewRuntime {
   readonly pump: WorkerReviewDeliveryPump;
+  readonly #nextQuotaProbe = new Map<string, number>();
 
   constructor(
     private readonly registry: LeadRegistry,
@@ -171,7 +177,7 @@ export class WorkerReviewRuntime {
     if (!lead || !this.validAssignment(lead, review)) return { state: "removed" };
     const pause =
       lead.paused && lead.reason === "usage-limit" ? "lead-usage-limit" : reviewLeadPause(lead);
-    const ready = (status: string): ReviewPreflight => ({
+    const ready = (status: string): Extract<ReviewPreflight, { state: "ready" }> => ({
       state: "ready",
       busy: workerIsRunning(status),
       ...(status === "idle" && { idle: true }),
@@ -182,12 +188,40 @@ export class WorkerReviewRuntime {
     const { live, reason } = await this.options.readState(worker.sessionId);
     if (!live)
       return { state: "refused", reason: reason ?? REMOTE_ERROR_CODES.workerNotControllable };
+    const status = workerStatus(live);
     const limit = workerLimit(live);
-    if (limit)
-      return {
-        state: limit.continueAt != null && limit.manual == null ? "waiting-limit" : "limited",
-      };
-    return ready(workerStatus(live));
+    if (live.usageLimitPending === true) return { state: "waiting-limit" };
+    if (!limit) {
+      // Some providers omit the last quota reading while running or disconnected.
+      if (quotaHoldStartedAt(review) !== undefined && status !== "idle")
+        return { state: "waiting-limit" };
+      return ready(status);
+    }
+    const now = Date.now();
+    if (
+      status !== "idle" ||
+      limit.continueAt !== null ||
+      limit.resetsAt === null ||
+      limit.resetsAt > now ||
+      (this.#nextQuotaProbe.get(worker.sessionId) ?? 0) > now
+    )
+      return { state: "waiting-limit" };
+    const current = this.registry.get(review.leadId);
+    if (!current || !this.validAssignment(current, review)) return { state: "removed" };
+    const currentPause = reviewLeadPause(current);
+    if (currentPause) return { ...ready("paused"), pause: currentPause };
+    for (const [id, nextAt] of this.#nextQuotaProbe)
+      if (nextAt <= now) this.#nextQuotaProbe.delete(id);
+    this.#nextQuotaProbe.set(worker.sessionId, now + QUOTA_PROBE_INTERVAL_MS);
+    const refreshed = await this.options.refreshQuota?.(worker.sessionId)?.catch(() => false);
+    if (!refreshed) return { state: "waiting-limit" };
+    const { live: checked } = await this.options.readState(worker.sessionId);
+    return checked &&
+      checked.usageLimitPending !== true &&
+      !workerLimit(checked) &&
+      workerStatus(checked) === "idle"
+      ? ready("idle")
+      : { state: "waiting-limit" };
   }
 
   async #dispatchReview(review: WorkerReview, worker: ReviewParticipant): Promise<ReviewDispatch> {
@@ -398,24 +432,19 @@ export class WorkerReviewRuntime {
     leadId: string,
     lane: Lane,
     meta: WorkerReportPart | undefined,
-  ): { annotation: string; changed: true; suppress?: never } | undefined {
-    if (meta?.kind !== "usage-limit" || meta.autoContinueAt || !WorkerReviewLedger.exists(database))
-      return;
+  ): { changed: true; annotation?: never; suppress?: never } | undefined {
+    if (meta?.kind !== "usage-limit" || !WorkerReviewLedger.exists(database)) return;
     const ledger = new WorkerReviewLedger(database);
-    const reviews = ledger
-      .active(leadId)
-      .filter((review) => review.participants[review.waitingFor].laneId === lane.id);
-    const closed = reviews.filter((review) =>
-      ledger.replace(
-        review,
-        finishWorkerReview(review, "participant-limited", Date.now(), { ordinaryReport: true }),
-      ),
-    );
-    if (closed.length)
-      return {
-        annotation: `Review ${closed.map(({ exchange }) => exchange).join(", ")}: participant-limited`,
-        changed: true,
-      };
+    const now = Date.now();
+    let changed = false;
+    for (const review of ledger.active(leadId)) {
+      if (review.participants[review.waitingFor].laneId !== lane.id) continue;
+      const { status } = review.delivery;
+      if (status === "dispatching" || status === "unknown") continue;
+      const next = holdForParticipantQuota(review, now);
+      if (next !== review && ledger.replace(review, next)) changed = true;
+    }
+    return changed ? { changed: true } : undefined;
   }
 
   /** A forwarded request or a valid verdict from the pinned Worker can bind a turn. */
@@ -440,15 +469,12 @@ export class WorkerReviewRuntime {
     const review = attributed ?? (parsed && ledger.get(leadId, parsed.verdict.exchange));
     if (!review || review.finishedAt !== undefined) return;
     if (attributed && limited && review.participants[review.waitingFor].laneId === lane.id) {
-      if (review.hold !== "participant-usage-limit")
-        ledger.replace(review, {
-          ...review,
-          hold: "participant-usage-limit",
-          revision: review.revision + 1,
-        });
-      return sources.some(({ source }) => source === "worker-send")
-        ? undefined
-        : { suppress: true };
+      const next = holdForParticipantQuota(review, Date.now());
+      const changed = next !== review && ledger.replace(review, next);
+      return {
+        ...(changed && { changed: true }),
+        ...(!sources.some(({ source }) => source === "worker-send") && { suppress: true }),
+      };
     }
     const status =
       outcome === "completed" || outcome === "ended"

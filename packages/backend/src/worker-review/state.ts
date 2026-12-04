@@ -140,6 +140,33 @@ type FinishOptions = {
   ordinaryReport?: true;
 };
 
+export function quotaHoldStartedAt(review: WorkerReview): number | undefined {
+  // Compatibility: A quota hold can predate its persisted start time.
+  return (
+    review.quotaHeldAt ?? (review.hold === "participant-usage-limit" ? review.updatedAt : undefined)
+  );
+}
+
+export function holdForParticipantQuota(
+  review: WorkerReview,
+  now: number,
+  delivery = review.delivery,
+): WorkerReview {
+  if (
+    review.hold === "participant-usage-limit" &&
+    review.quotaHeldAt !== undefined &&
+    delivery === review.delivery
+  )
+    return review;
+  return {
+    ...review,
+    hold: "participant-usage-limit",
+    quotaHeldAt: quotaHoldStartedAt(review) ?? now,
+    delivery,
+    revision: review.revision + 1,
+  };
+}
+
 export function finishWorkerReview(
   review: WorkerReview,
   outcome: ReviewFinish,
@@ -176,6 +203,7 @@ export function finishWorkerReview(
     delivery: { ...review.delivery, text: "" },
     reviewText: undefined,
     hold: undefined,
+    quotaHeldAt: undefined,
     revision: review.revision + 1,
     updatedAt: now,
     finishedAt: now,
@@ -313,6 +341,8 @@ export function observeWorkerReviewEnd(
       waitingFor,
       round: nextRound,
       reviewText: undefined,
+      hold: review.hold === "participant-usage-limit" ? undefined : review.hold,
+      quotaHeldAt: undefined,
       ...messageFor(
         withHead,
         waitingFor,

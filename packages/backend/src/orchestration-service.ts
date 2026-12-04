@@ -432,6 +432,7 @@ export class OrchestrationService {
         enabledLead: (id) => this.#enabledLead(id),
         inAssignedWorkspace: (lane) => this.#inAssignedWorkspace(lane),
         readState: (id) => this.#readState(id, "send"),
+        refreshQuota: (id) => this.lanes.refreshWorkerUsageLimit?.(id),
         send: (lead, worker, review) =>
           this.#send(lead, { worker, mode: "queue", text: review.delivery.text }, review),
       },
@@ -859,8 +860,9 @@ export class OrchestrationService {
     return this.registry.get(sessionId)!;
   }
 
-  /** The lead's usage limit is over: release the hold and retry eligible reports. */
+  /** Release eligible reports and resume collaboration after a native quota update. */
   limitEnded(sessionId: string): Promise<void> | void {
+    if (this.registry.leadOfLane(sessionId)) this.#kickReviews();
     if (this.registry.get(sessionId)?.reason !== "usage-limit") {
       this.#releaseUsageHold(sessionId, Date.now());
       return;

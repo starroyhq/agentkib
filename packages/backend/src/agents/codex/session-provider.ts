@@ -6586,6 +6586,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         this.#usageLimits.projectLive(
           sessionId,
           withCodexWorkerContext(live, this.#managedRunners.get(sessionId)),
+          true,
         ),
         controls,
       );

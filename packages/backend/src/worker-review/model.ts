@@ -105,6 +105,8 @@ export type WorkerReview = {
   previousShortened?: true;
   delivery: ReviewDelivery;
   hold?: ReviewStopReason | "participant-usage-limit";
+  /** Start of the current step's quota hold, even if a user pause takes display precedence. */
+  quotaHeldAt?: number;
   finishedAt?: number;
   outcome?: ReviewFinish;
   /** Persisted with the closing transition. The report sink deduplicates by this ID. */

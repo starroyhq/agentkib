@@ -55,7 +55,7 @@ Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体
 | `worker_settings` | 只传 `worker` 可读取设置及 Provider 提供的选项。附带 `modelId`、`reasoningEffort` 或 `serviceTierId` 可修改空闲 Worker 的设置，会话模型按钮会显示同一份设置。单独传 `role: { label, description }` 可编辑职责，`role: null` 清除 |
 | `worker_stop` | 停止 Worker 当前这一轮。托管 Claude Code 的待发队列可继续运行 |
 | `worker_restart` | 恢复 AgentKib 自己运行的 Worker，可能中断当前轮次。各家的恢复能力见下文 |
-| `worker_review` | 在两名已指派 Worker 之间开启审查闭环。传入 `reviewer`、`author`、`subject` 和 `text`。可以用返回的 `exchange` 查看进度或加 `cancel: true` 停止后续派发 |
+| `worker_review` | 在两名已指派 Worker 之间开启协作闭环。传入两个应答位置 `reviewer`、`author`，以及 `subject` 和 `text`。可以用返回的 `exchange` 查看进度或加 `cancel: true` 停止后续派发 |
 | `worker_approve` | 只在允许代批时提供：对允许的审批“接受一次”或“拒绝” |
 | `worker_answer` | 只在允许代答时提供：回答 Worker 的提问卡片 |
 
@@ -93,15 +93,17 @@ Worker 写操作回执的 `controlOutcome` 区分 `accepted`、`not-dispatched` 
 
 用户指派已有的 **DeepSeek Harness 会话**作为 Worker 时，会话保留原有权限预设。发送、排队、加入当前轮次、停止和回答提问都走 DSH 插件的会话控制，与用户在 AgentKib 里操作 DSH 会话相同。用户直接操作该 Worker 时，项目 Agent 同样会收到汇报。
 
-## Worker 审查闭环
+## Worker 协作闭环
 
-闭环默认最多三轮。项目 Agent 创建时可把 `maxRounds` 设为 2，或用 `first: "author"` 先让作者准备、再请审查方检查。两个 Worker 固定在本次闭环。同一 Worker 同时只收到一条闭环消息，其他闭环按创建顺序等候。
+闭环默认最多三轮。项目 Agent 创建时可把 `maxRounds` 设为 2，或用 `first: "author"` 让这个位置的参与者先应答。两个位置可由任意已指派 Worker 担任，并在本次闭环期间固定。同一 Worker 同时只收到一条闭环消息，其他闭环按创建顺序等候。
 
-`worker_list` 提供进行中的闭环。正常的审查、修改和复审直接转给对方，项目 Agent 收到一次终报。如果同一轮也完成了项目 Agent 直接派的任务，该任务仍有普通汇报。已开启的闭环在主控到达自设上限后仍可走完。人工暂停、自动轮次过快或撤销授权时，宿主暂缓后续转发。
+`worker_list` 提供进行中的闭环。每次应答直接转给另一名参与者，项目 Agent 在闭环结束后收到汇报。如果同一轮也完成了项目 Agent 直接派的任务，该任务仍有普通汇报。已开启的闭环在主控到达自设上限后仍可走完。人工暂停、自动轮次过快或撤销授权时，宿主暂缓后续转发。
 
 闭环消息开始执行 30 分钟后，如果对应 Worker 已空闲、闭环当前没有暂停，而且仍没有收到回合结束或裁决，AgentKib 会按“没有裁决”收尾并发送一份汇报。等待审批或回答仍算忙。闭环从暂停恢复时，执行超时重新计时。
 
-桌面和配对网页的项目 Agent 面板显示进行中的审查、参与者和轮次，可从参与者或 Worker 汇报打开对应会话。主控发布的公告也在这个面板显示，长内容可以展开。公告有效期最长 24 小时，期间随新任务附送，不会单独启动一轮。兼容的 Claude Code 终端主控通过桥接插件 0.5.23 使用审查和公告工具。
+轮到的参与者撞到额度上限时，闭环显示“等额度”。恢复后，宿主按原顺序派发待发步骤，已送达的步骤等原轮续跑或参与者应答，结果未知的步骤继续核对原回执。等额度的时间不计入闭环无进展期限，参与者自己的续跑设置继续生效。
+
+桌面和配对网页的项目 Agent 面板显示进行中的闭环、参与者和轮次，可从参与者或 Worker 汇报打开对应会话。主控发布的公告也在这个面板显示，长内容可以展开。公告有效期最长 24 小时，期间随新任务附送，不会单独启动一轮。兼容的 Claude Code 终端主控通过桥接插件 0.5.23 使用闭环和公告工具。
 
 ## 代批和代答
 

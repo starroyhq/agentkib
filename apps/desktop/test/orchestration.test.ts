@@ -58,7 +58,10 @@ import {
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
 import { MAX_TEXT } from "../../../packages/backend/src/orchestration-tools";
-import { REVIEW_STALL_MS } from "../../../packages/backend/src/worker-review/model";
+import {
+  REVIEW_EXPIRY_MS,
+  REVIEW_STALL_MS,
+} from "../../../packages/backend/src/worker-review/model";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
 import { createWorkerReview } from "../../../packages/backend/src/worker-review/state";
 
@@ -713,7 +716,7 @@ it.each([false, true])(
       sendEnabled: true,
       usageLimit: {
         kind: "weekly",
-        resetsAt: now + 60_000,
+        resetsAt: automatic ? now + 60_000 : null,
         continueAt: automatic ? now + 90_000 : null,
         manual: automatic ? null : "off",
       },
@@ -722,11 +725,6 @@ it.each([false, true])(
     await orchestration.catchUp();
     expect(delivered).toHaveBeenCalledOnce();
     expect(delivered.mock.calls[0]?.[2]).toContain("usage limit (weekly)");
-    if (!automatic) {
-      expect(delivered.mock.calls[0]?.[2]).toContain(`Review ${exchange}: participant-limited`);
-      expect((await tool("worker_review", { exchange })).outcome).toBe("participant-limited");
-      return;
-    }
     expect((await tool("worker_review", { exchange })).status).toBe("participant-usage-limit");
     expect(calls).toHaveLength(1);
     lives.delete(WORKER);
@@ -742,6 +740,104 @@ it.each([false, true])(
     expect((await tool("worker_review", { exchange })).outcome).toBe("approved");
     expect(delivered).toHaveBeenCalledTimes(2);
     expect(calls).toHaveLength(1);
+  },
+);
+
+it.each(["reviewer", "author"] as const)(
+  "waits for either quota-held participant across restart and preserves order (%s)",
+  async (firstPosition) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const now = Date.now();
+    const root = directory();
+    const refresh = vi
+      .fn<NonNullable<LaneHost["refreshWorkerUsageLimit"]>>()
+      .mockResolvedValue(false);
+    const { lanes, lives, calls } = host({
+      managed: async () => true,
+      refreshWorkerUsageLimit: refresh,
+    });
+    const reports = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const resetsAt = now + REVIEW_EXPIRY_MS * 2;
+    const limit = { kind: "weekly", resetsAt, manual: "cancelled" };
+    const live = { sendEnabled: true, status: "idle", usageLimit: limit };
+    lives.set(WORKER, live);
+    const before = service(lanes, root, "before-quota-reset", reports);
+    await before.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    const [recipient, other] = before.status(LEAD)!.lanes;
+    const open = async (subject: string) =>
+      parse(
+        await before.call(LEAD, "worker_review", {
+          reviewer: (firstPosition === "reviewer" ? recipient : other)!.name,
+          author: (firstPosition === "author" ? recipient : other)!.name,
+          first: firstPosition,
+          subject,
+          text: "Complete this step.",
+        }),
+      ).exchange;
+    const first = await open("First exchange");
+    vi.setSystemTime(now + 1);
+    const second = await open("Second exchange");
+    await before.catchUp();
+    expect((await before.overview(LEAD, "w1", ["w1", "w2"]))?.reviews).toMatchObject([
+      { exchange: first, status: "waiting-limit" },
+      { exchange: second, status: "waiting-limit" },
+    ]);
+    expect(calls).toHaveLength(0);
+    expect(reports).toHaveBeenCalledOnce();
+    expect(reports.mock.calls[0]?.[2]).toContain("usage limit (weekly)");
+    expect(refresh).not.toHaveBeenCalled();
+    await before.close();
+
+    const after = service(lanes, root, "after-quota-reset", reports);
+    vi.setSystemTime(resetsAt + 1);
+    lives.set(WORKER, { ...live, usageLimit: null, usageLimitPending: true });
+    await after.catchUp();
+    expect(calls).toHaveLength(0);
+    expect(refresh).not.toHaveBeenCalled();
+    lives.set(WORKER, { ...live, status: "running" });
+    await after.catchUp();
+    expect(calls).toHaveLength(0);
+    expect(refresh).not.toHaveBeenCalled();
+    lives.set(WORKER, live);
+    await after.catchUp();
+    await after.catchUp();
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(WORKER);
+    expect(calls).toHaveLength(0);
+
+    refresh.mockImplementation(async () => {
+      lives.set(WORKER, { ...live, usageLimit: null });
+      return true;
+    });
+    vi.setSystemTime(resetsAt + 5 * 60_000);
+    after.invalidateDevice(DEVICE);
+    await after.catchUp();
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(calls).toHaveLength(0);
+    after.resume(LEAD, DEVICE);
+    await after.catchUp();
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.text).toContain(first);
+    const turnId = randomUUID();
+    after.workerTaskStarted(WORKER, String(calls[0]!.requestId), turnId);
+    const verdict =
+      firstPosition === "author"
+        ? { exchange: first, round: 0, result: "closed" }
+        : { exchange: first, round: 1, result: "closed" };
+    await after.laneTurnEnded(
+      WORKER,
+      turnId,
+      "completed",
+      500,
+      undefined,
+      `Done\n\n\`\`\`agentkib\n${JSON.stringify(verdict)}\n\`\`\``,
+    );
+    await after.catchUp();
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.text).toContain(second);
+    expect(reports).toHaveBeenCalledTimes(2);
+    expect(reports.mock.calls.some(([, , text]) => text.includes("closed after"))).toBe(true);
   },
 );
 

@@ -121,6 +121,13 @@ export function projectClaudeCapabilities(
     ...(device.send === true && Array.isArray(commands) ? { commands } : {}),
     features: Object.fromEntries(
       Object.entries(data.features ?? {}).map(([operation, feature]) => {
+        // Readers already passed session scope. The hint only describes the host's write lock.
+        if (
+          operation === "writer-cleanup-restart" &&
+          data.executionMode === "claude-managed" &&
+          access.controlsEnabled
+        )
+          return [operation, feature];
         const permission = roles[operation];
         const advanced = ![
           "send",

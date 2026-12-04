@@ -1679,7 +1679,7 @@ export class OrchestrationService {
             turnId && meta?.kind === "turn-ended"
               ? this.#reviews.observeEnd(
                   database,
-                  leadId,
+                  lead,
                   lane,
                   turnId,
                   sources,
@@ -1687,7 +1687,7 @@ export class OrchestrationService {
                   report.reviewReply,
                   report.reviewLimit,
                 )
-              : this.#reviews.observeLimit(database, leadId, lane, meta);
+              : this.#reviews.observeLimit(database, lead, lane, meta);
           reviewChanged ||= review?.changed === true;
           if (text === null || review?.suppress) continue;
           const content =

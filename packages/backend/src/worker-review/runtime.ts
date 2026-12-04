@@ -453,7 +453,7 @@ export class WorkerReviewRuntime {
 
   observeLimit(
     database: DatabaseSync,
-    leadId: string,
+    lead: Lead,
     lane: Lane,
     meta: WorkerReportPart | undefined,
   ): { changed: true; annotation?: never; suppress?: never } | undefined {
@@ -461,11 +461,11 @@ export class WorkerReviewRuntime {
     const ledger = new WorkerReviewLedger(database);
     const now = Date.now();
     let changed = false;
-    for (const review of ledger.active(leadId)) {
+    for (const review of ledger.active(lead.sessionId)) {
       if (review.participants[review.waitingFor].laneId !== lane.id) continue;
       const { status } = review.delivery;
       if (status === "dispatching" || status === "unknown") continue;
-      const next = holdForParticipantQuota(review, now);
+      const next = holdForParticipantQuota(review, now, review.delivery, reviewLeadPause(lead));
       if (next !== review && ledger.replace(review, next)) changed = true;
     }
     return changed ? { changed: true } : undefined;
@@ -474,7 +474,7 @@ export class WorkerReviewRuntime {
   /** A forwarded request or a valid verdict from the pinned Worker can bind a turn. */
   observeEnd(
     database: DatabaseSync,
-    leadId: string,
+    lead: Lead,
     lane: Lane,
     turnId: string,
     sources: readonly WorkerTaskSource[],
@@ -488,12 +488,17 @@ export class WorkerReviewRuntime {
     if ((!forwarded.length && !parsed) || !WorkerReviewLedger.exists(database)) return;
     const ledger = new WorkerReviewLedger(database);
     const attributed = forwarded.length
-      ? ledger.active(leadId).find((item) => forwarded.includes(item.delivery.requestId))
+      ? ledger.active(lead.sessionId).find((item) => forwarded.includes(item.delivery.requestId))
       : undefined;
-    const review = attributed ?? (parsed && ledger.get(leadId, parsed.verdict.exchange));
+    const review = attributed ?? (parsed && ledger.get(lead.sessionId, parsed.verdict.exchange));
     if (!review || review.finishedAt !== undefined) return;
     if (attributed && limited && review.participants[review.waitingFor].laneId === lane.id) {
-      const next = holdForParticipantQuota(review, Date.now());
+      const next = holdForParticipantQuota(
+        review,
+        Date.now(),
+        review.delivery,
+        reviewLeadPause(lead),
+      );
       const changed = next !== review && ledger.replace(review, next);
       return {
         ...(changed && { changed: true }),

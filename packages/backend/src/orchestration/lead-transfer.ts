@@ -7,6 +7,7 @@ import {
 import type { DatabaseSync } from "node:sqlite";
 import { beginManagedLedgerWrite } from "../managed-ledger";
 import type { Lane, Lead } from "../orchestration-registry";
+import { openReportBatch, sealReportBatch } from "../report-delivery";
 import {
   controlReceiptFingerprint,
   finishControlReceiptInTransaction,
@@ -180,6 +181,8 @@ export function commitLeadTransfer(
     if (isWorker(targetSessionId)) throw new Error(REMOTE_ERROR_CODES.sessionIsAWorker);
 
     const next = transferredLead(source, request, context);
+    const open = openReportBatch(next);
+    if (open) sealReportBatch(open);
     prepare?.(source, next, database);
     database
       .prepare("INSERT INTO orchestration_leads(session_id,record) VALUES(?,?)")

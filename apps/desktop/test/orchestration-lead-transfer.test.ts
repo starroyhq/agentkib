@@ -17,6 +17,7 @@ import {
   type Lane,
   type Lead,
 } from "../../../packages/backend/src/orchestration-registry";
+import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import {
   bindUserTodoReply,
   mutateUserTodo,
@@ -302,6 +303,11 @@ describe("Project Agent lead transfer", () => {
   );
 
   it("keeps the source and receipt unchanged on write failure, then can retry", () => {
+    registry.update(source, (record) => {
+      record.reportDeliveries = [
+        { reportId: "report-open", text: "Waiting to send", notBefore: Date.now() + 60_000 },
+      ];
+    });
     const request = input();
     const original = lead(source);
     database
@@ -323,6 +329,50 @@ describe("Project Agent lead transfer", () => {
     database.exec("DROP TRIGGER fail_transfer");
     expect(registry.transfer(request, context()).accepted).toBe(true);
     expect(lead(target)?.lanes).toEqual([lane]);
+  });
+
+  it("seals an open batch during transfer so the next lead can drain it before its deadline", async () => {
+    const reportId = randomUUID();
+    const deadline = Date.now() + 60_000;
+    registry.update(source, (record) => {
+      record.paused = false;
+      record.reason = null;
+      record.reportDeliveries = [
+        { reportId, text: "Completed before transfer", notBefore: deadline },
+      ];
+    });
+    const delivered = vi.fn(() => false);
+    const service = new OrchestrationService(
+      root,
+      bootId,
+      {
+        control: async () => ({}),
+        live: async () => ({}),
+        events: async () => [],
+        session: () => ({ agent: "claude", workspaceId: "workspace-a", title: null }),
+        workspaces: () => [{ id: "workspace-a", name: "Fixture" }],
+      },
+      () => true,
+      delivered,
+    );
+    try {
+      service.registry.transfer(input(), context());
+      expect(lead(target)?.reportDeliveries).toEqual([
+        { reportId, text: "Completed before transfer", batchDeadline: deadline },
+      ]);
+      service.terminalLeadAttached(target);
+      await expect.poll(() => lead(target)?.reportDeliveries).toEqual([]);
+      expect(delivered).toHaveBeenCalledExactlyOnceWith(
+        target,
+        deviceId,
+        "Completed before transfer",
+        expect.any(Function),
+        reportId,
+        expect.anything(),
+      );
+    } finally {
+      await service.close();
+    }
   });
 
   function chooseUserTodo() {
@@ -428,22 +478,28 @@ describe("Project Agent lead transfer", () => {
     ).toMatchObject({ sessionId: target });
   });
 
-  it("refuses a transfer while the target is being deleted and leaves no receipt", () => {
-    const request = input();
-    const original = lead(source);
-    const release = registry.admitSessionDelete(target, true)!;
-    try {
-      expect(() => registry.transfer(request, context())).toThrow("session-busy");
-      expect(lead(source)).toEqual(original);
-      expect(lead(target)).toBeUndefined();
-      expect(readControlReceipt(root, { requestId: request.requestId, deviceId })).toMatchObject({
-        found: false,
-      });
-    } finally {
-      release();
-    }
-    expect(registry.transfer(request, context()).accepted).toBe(true);
-  });
+  it.each(["source", "target"] as const)(
+    "refuses a transfer while the %s is being deleted and leaves no receipt",
+    (side) => {
+      const request = input();
+      const original = lead(source);
+      const release = registry.admitSessionDelete(
+        side === "source" ? source : target,
+        side === "target",
+      )!;
+      try {
+        expect(() => registry.transfer(request, context())).toThrow("session-busy");
+        expect(lead(source)).toEqual(original);
+        expect(lead(target)).toBeUndefined();
+        expect(readControlReceipt(root, { requestId: request.requestId, deviceId })).toMatchObject({
+          found: false,
+        });
+      } finally {
+        release();
+      }
+      expect(registry.transfer(request, context()).accepted).toBe(true);
+    },
+  );
 
   it("rechecks authorization before replaying an accepted transfer", () => {
     const request = input();

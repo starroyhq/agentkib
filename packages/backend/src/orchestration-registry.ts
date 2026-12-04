@@ -971,6 +971,7 @@ export class LeadRegistry {
     context: LeadTransferContext,
     prepare?: PrepareLeadTransfer,
   ) {
+    this.#assertRoleAdmission(request.sessionId);
     this.#assertRoleAdmission(request.targetSessionId);
     const database = this.#open();
     try {

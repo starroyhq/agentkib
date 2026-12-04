@@ -418,7 +418,7 @@ export function readClaudeRecord(file: string, id: string): ClaudeRecord | null 
   return parseClaudeRecord(JSON.parse(readFileSync(file, "utf8")), id);
 }
 
-export function listClaudeRecords(directory: string): ClaudeRecord[] {
+export function listClaudeRecordIds(directory: string): string[] {
   if (!existsSync(directory)) return [];
   verifyClaudeRecordDirectory(directory, false);
   const entries = readdirSync(directory, { withFileTypes: true }) as Array<{
@@ -427,12 +427,25 @@ export function listClaudeRecords(directory: string): ClaudeRecord[] {
     isSymbolicLink(): boolean;
   }>;
   if (entries.length > 20_000) throw new Error("Claude managed catalog exceeds limit");
-  return entries.flatMap((entry) => {
-    if (!entry.name.endsWith(".json") || entry.isSymbolicLink() || !entry.isFile()) return [];
-    const record = readClaudeRecord(
-      path.join(directory, entry.name),
-      path.basename(entry.name, ".json"),
-    );
+  return entries.flatMap((entry) =>
+    entry.name.endsWith(".json") && !entry.isSymbolicLink() && entry.isFile()
+      ? [path.basename(entry.name, ".json")]
+      : [],
+  );
+}
+
+export function listClaudeRecords(directory: string): ClaudeRecord[] {
+  return listClaudeRecordIds(directory).flatMap((id) => {
+    const record = readClaudeRecord(path.join(directory, `${id}.json`), id);
     return record ? [record] : [];
   });
+}
+
+/** Keep hosted SDK runs in the catalog, including returned terminal sessions with an SDK tail. */
+export function catalogManagedClaudeNativeIds(records: readonly ClaudeRecord[]): Set<string> {
+  return new Set(
+    records
+      .filter((record) => !record.released || !record.adopted || record.terminalHandover)
+      .map((record) => record.nativeId.toLowerCase()),
+  );
 }

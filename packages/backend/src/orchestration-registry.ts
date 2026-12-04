@@ -43,6 +43,7 @@ import {
   sameNativeReportTurn,
 } from "./orchestration/native-report-pairing";
 import type { LaneEndedTurn } from "./orchestration-service";
+import { markUserTodoSourceDeleted } from "./orchestration/deleted-leads";
 import type { WorkerNotice } from "./orchestration/worker-notice";
 import {
   compactHeldReports,
@@ -898,10 +899,13 @@ export class LeadRegistry {
     });
   }
 
-  remove(sessionId: string, expectedCreatedAt?: string): boolean {
-    return this.#transaction(sessionId, (lead) => {
-      if (expectedCreatedAt !== undefined && lead?.createdAt !== expectedCreatedAt)
-        return { lead, value: false };
+  remove(sessionId: string, deletedGeneration?: string): boolean {
+    return this.#transaction(sessionId, (lead, database) => {
+      if (deletedGeneration !== undefined) {
+        if (lead?.createdAt !== deletedGeneration) return { lead, value: false };
+        // Keep the deletion proof actionable if marking the sources or the release fails.
+        markUserTodoSourceDeleted(database, sessionId);
+      }
       return { lead: null, value: lead !== null };
     });
   }

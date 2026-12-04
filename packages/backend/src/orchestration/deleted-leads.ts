@@ -19,6 +19,20 @@ export function leadGenerationAtDelete(database: DatabaseSync, sessionId: string
 
 type LeadGeneration = { sessionId: string; createdAt: string };
 
+export function markUserTodoSourceDeleted(database: DatabaseSync, sessionId: string): boolean {
+  // Compatibility: A host that has not stored any user todos can recover the lead without this table.
+  if (
+    !database.prepare("SELECT 1 FROM sqlite_schema WHERE name='user_todos' AND type='table'").get()
+  )
+    return false;
+  return !!database
+    .prepare(`UPDATE user_todos
+      SET record=json_set(record,'$.origin.deleted',json('true'))
+      WHERE json_extract(record,'$.origin.leadSessionId')=?
+        AND json_extract(record,'$.origin.deleted') IS NULL`)
+    .run(sessionId).changes;
+}
+
 /** A directory miss alone may be due to indexing, a provider switch or unavailable storage. */
 export function resolvedLeadDeletions(database: DatabaseSync, candidates: LeadGeneration[]) {
   // Compatibility: Older delete receipts have no lead generation and cannot prove which role ended.

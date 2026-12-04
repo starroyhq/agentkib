@@ -203,6 +203,46 @@ describe("deleted Project Agent cleanup", () => {
     return { root, start, deleted, rememberDeletion, calls: base.calls };
   }
 
+  it("marks todo sources deleted when recovering a native delete before sessionGone", async () => {
+    const f = deletionFixture();
+    const before = f.start("boot-1");
+    await assignWorker(before);
+    const createdAt = before.registry.get(LEAD)!.createdAt;
+    const database = openManagedLedger(f.root)!;
+    try {
+      // P13's optional table already exists on upgraded hosts.
+      database.exec("CREATE TABLE user_todos(id TEXT PRIMARY KEY, record TEXT NOT NULL)");
+      const add = database.prepare("INSERT INTO user_todos VALUES(?, ?)");
+      for (const [id, leadSessionId, leadCreatedAt] of [
+        ["open", LEAD, createdAt],
+        ["archived", LEAD, "2026-12-01T00:00:00Z"],
+        ["other", "claude-other", createdAt],
+      ])
+        add.run(id, JSON.stringify({ origin: { leadSessionId, leadCreatedAt } }));
+      f.rememberDeletion(true);
+      await before.close();
+
+      const resumed = f.start("boot-2");
+      const marked = database.prepare(
+        "SELECT id FROM user_todos WHERE json_extract(record,'$.origin.deleted') ORDER BY id",
+      );
+      database.exec(`CREATE TRIGGER fixture_fail_lead_removal
+        BEFORE DELETE ON orchestration_leads BEGIN
+          SELECT RAISE(ABORT, 'fixture release failed');
+        END`);
+      await resumed.catchUp();
+      expect(resumed.registry.get(LEAD)).not.toBeNull();
+      expect(marked.all()).toEqual([]);
+
+      database.exec("DROP TRIGGER fixture_fail_lead_removal");
+      await resumed.catchUp();
+      expect(resumed.registry.get(LEAD)).toBeNull();
+      expect(marked.all()).toEqual([{ id: "archived" }, { id: "open" }]);
+    } finally {
+      database.close();
+    }
+  });
+
   it.each(["same boot", "after restart"])(
     "releases a deleted lead after a failed registry write (%s)",
     async (recovery) => {

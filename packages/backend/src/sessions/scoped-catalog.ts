@@ -169,7 +169,12 @@ function scopedSessionLinks(
   visiblePath: (location: unknown) => boolean,
 ) {
   // A catalog row proves its own registration. Native aliases require a separate identity check.
-  const { indexedSessionId: _alias, indexedSessionIds: _aliases, ...scoped } = row;
+  const {
+    indexedSessionId: _alias,
+    indexedSessionIds: _aliases,
+    orchestrationDeleteProtected: _deleteProtected,
+    ...scoped
+  } = row;
   for (const name of ["forked_from_session_id", "spawned_by_session_id"]) {
     const linked = scoped[name];
     if (typeof linked !== "string" || visibleIds.has(linked)) continue;

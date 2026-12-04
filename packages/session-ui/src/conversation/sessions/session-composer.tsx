@@ -95,7 +95,11 @@ import type {
 } from "./session-composer-controls";
 import { sessionCopyForSurface, sessionReason } from "./session-copy";
 import { composerLayoutCopy, composerSettingsStatus } from "./composer-layout-copy";
-import { continuationResources, type ContinuationComposerDraft } from "./continuation-draft";
+import {
+  continuationResources,
+  type ContinuationComposerDraft,
+  type MoveForkAttachments,
+} from "./continuation-draft";
 import { SessionSendQueue } from "./dsh-queue";
 import { takeNewSessionDraft } from "./new-session-draft";
 import { SessionReadOnly } from "./session-read-only";
@@ -120,6 +124,10 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     registerSendDraft?: ReturnType<typeof useSendDraftRegistration>["registerSendDraft"];
     keepRefusedSend?: ReturnType<typeof useRefusedSends>["keep"];
     checkContinuation?: () => unknown;
+    forkContinuation?: (
+      draft?: ContinuationComposerDraft,
+      moveAttachments?: MoveForkAttachments,
+    ) => Promise<string | undefined>;
     takeContinuationDraft?: (id: string) => ContinuationComposerDraft | undefined;
   };
 
@@ -155,7 +163,10 @@ export type SessionComposerProps = {
   connectionStatusInBanner?: boolean;
   connectionNoticeInToolbar?: boolean;
   writeLockLabel?: string;
-  renderWriteLock?: (draft?: WriterLockDraft) => ReactNode;
+  renderWriteLock?: (
+    draft?: WriterLockDraft,
+    fork?: () => Promise<string | undefined>,
+  ) => ReactNode;
   retryRef?: { current: (() => Promise<unknown> | void) | null };
   Controls: ComponentType<SessionComposerControlsProps>;
   TurnNotice: ComponentType<{
@@ -378,9 +389,11 @@ export function SessionComposer({
     legacyReads: isCodex && typeof client.sessionCapabilities !== "function",
   });
   const canUploadDraft = uploadPermission && !busy && !submitted && !sendOutcomePending;
+  const draftKey = (id: string, workspace: string | undefined) =>
+    JSON.stringify([id, workspace, access?.bootId, access?.device?.id]);
   const attachmentDraftKey =
     session.attachmentDrafts && current?.id === selected
-      ? JSON.stringify([selected, workspaceId, access?.bootId, access?.device?.id])
+      ? draftKey(selected, workspaceId)
       : undefined;
   const {
     uploads,
@@ -390,6 +403,7 @@ export function SessionComposer({
     retry: retryAttachment,
     keepUnavailable,
     clear: clearUploads,
+    moveToFork,
     restoreSubmitted,
     preview,
     setPreviewKey,
@@ -619,6 +633,7 @@ export function SessionComposer({
   });
   const ready =
     !draftReason &&
+    (!uploads.length || uploadPermission) &&
     uploads.every((item) => !!item.result) &&
     resources.every((item) => item.available);
   const readOnlyTerminalWait =
@@ -1067,31 +1082,8 @@ export function SessionComposer({
     <div
       ref={composerRoot}
       hidden={!!renderWriteLock}
-      className={
-        renderWriteLock ? "hidden" : "relative w-full max-w-3xl shrink-0 self-center space-y-2"
-      }
+      className={renderWriteLock ? "hidden" : "space-y-2"}
     >
-      {provider && !("controls" in provider) && (
-        <TurnNotice live={live} locale={locale} surface={surface} />
-      )}
-      {turnNotice && RegisteredTurnNotice && (
-        <RegisteredTurnNotice
-          key={selected}
-          reason={turnNotice.reason}
-          reasonCopy={(locale, code, surface) =>
-            sessionReason(locale, code, surface, platformCopy.unavailableReason)
-          }
-          locale={locale}
-          sessionId={surface === "desktop" ? selected : undefined}
-        />
-      )}
-      {queuePanel?.surface === "managed" && (
-        <SessionSendQueue
-          session={session}
-          key={JSON.stringify([selected, access?.bootId, access?.device?.id])}
-          agent={queuePanel.agent}
-        />
-      )}
       <SessionComposerInput
         editorContextKey={selected}
         onSubmit={() => {
@@ -1324,17 +1316,46 @@ export function SessionComposer({
   );
   // Hide the same mounted editor so attachments and the caret survive the write lock.
   return (
-    <>
-      {renderWriteLock?.({
-        text: composerValue,
-        items: [
-          ...uploads.map(({ name }) => name),
-          ...resources.map(({ name }) => name),
-          ...historyReferences.map(({ content }) => content),
-        ],
-      })}
+    <div className="relative w-full max-w-3xl shrink-0 self-center space-y-2">
+      {!renderWriteLock && provider && !("controls" in provider) && (
+        <TurnNotice live={live} locale={locale} surface={surface} />
+      )}
+      {!renderWriteLock && turnNotice && RegisteredTurnNotice && (
+        <RegisteredTurnNotice
+          key={selected}
+          reason={turnNotice.reason}
+          reasonCopy={(locale, code, surface) =>
+            sessionReason(locale, code, surface, platformCopy.unavailableReason)
+          }
+          locale={locale}
+          sessionId={surface === "desktop" ? selected : undefined}
+        />
+      )}
+      {queuePanel?.surface === "managed" && (
+        <SessionSendQueue
+          session={session}
+          key={JSON.stringify([selected, access?.bootId, access?.device?.id])}
+          agent={queuePanel.agent}
+          composerLocked={!!renderWriteLock}
+        />
+      )}
+      {renderWriteLock?.(
+        {
+          text: composerValue,
+          items: [
+            ...uploads.map(({ name }) => name),
+            ...resources.map(({ name }) => name),
+            ...historyReferences.map(({ content }) => content),
+          ],
+        },
+        session.forkContinuation &&
+          (() =>
+            session.forkContinuation!(undefined, (id, workspace) =>
+              moveToFork(draftKey(id, workspace)),
+            )),
+      )}
       {composer}
-    </>
+    </div>
   );
 }
 

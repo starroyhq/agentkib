@@ -23,7 +23,9 @@ import {
 } from "@agentkib/web-client";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import {
+  canDeleteLockedQueue,
   canReadSessionQueue,
+  lockedClaudeQueue,
   moveQueuedItemUp,
   queueActionGranted,
   queueItemPending,
@@ -59,9 +61,11 @@ type SendQueueSession = {
 export function SessionSendQueue({
   agent,
   session,
+  composerLocked = false,
 }: {
   agent: SessionQueuePanelAgent;
   session: SendQueueSession;
+  composerLocked?: boolean;
 }) {
   const {
     kind,
@@ -88,6 +92,7 @@ export function SessionSendQueue({
     live?.sessionId === selected ? live.executionMode : undefined,
   );
   const serial = panel?.serial === true;
+  const locked = composerLocked || (live?.sessionId === selected && lockedClaudeQueue(live));
   // An automatic queue can drain at a turn boundary without a local action.
   const automaticTurn = panel?.automatic && live?.sessionId === selected ? live.turnId : undefined;
   const queueList =
@@ -170,7 +175,9 @@ export function SessionSendQueue({
       !busy &&
       !operation &&
       online &&
-      controlReady &&
+      (locked
+        ? action === "delete" && canDeleteLockedQueue(live, capabilities, access)
+        : controlReady) &&
       readable &&
       !error &&
       queueActionGranted(panel, action, access) &&
@@ -190,7 +197,7 @@ export function SessionSendQueue({
     }
   }
   if (!readable) {
-    if (panel.automatic && !queueList) return null;
+    if (locked || (panel.automatic && !queueList)) return null;
     return (
       <div className="mx-4">
         <Button type="button" size="sm" variant="ghost" disabled>
@@ -199,16 +206,18 @@ export function SessionSendQueue({
       </div>
     );
   }
-  if (!queue?.data.length && !paused && !error) return null;
+  if (!queue?.data.length && (locked || (!paused && !error))) return null;
   return (
     // Opaque: the conversation scrolls behind the composer area.
-    <div className="mx-4 -mb-6 rounded-t-2xl border border-b-0 bg-card px-3 pt-1 pb-6 text-sm">
+    <div
+      className={`border bg-card px-3 pt-1 text-sm ${composerLocked ? "rounded-2xl pb-1" : "mx-4 -mb-6 rounded-t-2xl border-b-0 pb-6"}`}
+    >
       {error && (
         <p role="status" className="py-1 text-xs text-muted-foreground">
           {error}
         </p>
       )}
-      {paused && (
+      {paused && !locked && (
         <div className="flex min-h-9 items-center justify-between gap-2">
           <span role="status" className="min-w-0 text-xs text-muted-foreground">
             {agentCopy.queuePaused}
@@ -226,7 +235,7 @@ export function SessionSendQueue({
           )}
         </div>
       )}
-      {!paused && !!queue?.data.length && panel.actions.includes("pause") && (
+      {!locked && !paused && !!queue?.data.length && panel.actions.includes("pause") && (
         <div className="flex justify-end">
           <Button
             type="button"
@@ -255,7 +264,9 @@ export function SessionSendQueue({
           const canEdit = editableText && enabled("update");
           const canSave = canEdit && !!text.trim() && sessionMessageFits(text, limit);
           const canRemove =
-            removable && enabled("delete") && item.actions?.delete?.available !== false;
+            (locked ? item.status === "pending" : removable) &&
+            enabled("delete") &&
+            item.actions?.delete?.available !== false;
           const canSteer =
             pending &&
             enabled("steer") &&
@@ -265,13 +276,16 @@ export function SessionSendQueue({
           const reorderIndex = reorderable.findIndex((entry) => entry.id === item.id);
           const canMoveUp = reorderIndex > 0 && enabled("reorder");
           return (
-            <li key={item.id} className="flex min-h-10 min-w-0 items-center gap-1">
+            <li
+              key={item.id}
+              className={`flex min-h-10 min-w-0 items-center gap-1 ${locked && !canRemove ? "text-muted-foreground" : ""}`}
+            >
               <ListEnd
                 size={16}
                 aria-hidden="true"
                 className="mr-1 shrink-0 text-muted-foreground"
               />
-              {editing === item.id && editableText ? (
+              {!locked && editing === item.id && editableText ? (
                 <form
                   className="flex min-w-0 flex-1 items-center gap-2"
                   onSubmit={(event) => {
@@ -323,7 +337,7 @@ export function SessionSendQueue({
                     </span>
                   )}
 
-                  {(!panel.automatic || panel.actions.includes("steer")) && (
+                  {!locked && (!panel.automatic || panel.actions.includes("steer")) && (
                     <Button
                       type="button"
                       variant="ghost"
@@ -351,37 +365,41 @@ export function SessionSendQueue({
                     <Trash2 size={16} aria-hidden="true" />
                   </Button>
 
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 shrink-0 text-muted-foreground"
-                    aria-label={copy.queueUp}
-                    title={canMoveUp ? copy.queueUp : undefined}
-                    disabled={!canMoveUp}
-                    onClick={() =>
-                      canMoveUp &&
-                      void run("reorder", {
-                        queuedSubmissionIds: moveQueuedItemUp(reorderable, reorderIndex),
-                      })
-                    }
-                  >
-                    <ArrowUp size={16} aria-hidden="true" />
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 shrink-0 text-muted-foreground"
-                    aria-label={copy.queueEditItem}
-                    title={canEdit ? copy.queueEditItem : undefined}
-                    disabled={!canEdit}
-                    onClick={() =>
-                      canEdit && setEdit({ authority, id: item.id, text: item.text ?? "" })
-                    }
-                  >
-                    <Pencil size={16} aria-hidden="true" />
-                  </Button>
+                  {!locked && (
+                    <>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="size-8 shrink-0 text-muted-foreground"
+                        aria-label={copy.queueUp}
+                        title={canMoveUp ? copy.queueUp : undefined}
+                        disabled={!canMoveUp}
+                        onClick={() =>
+                          canMoveUp &&
+                          void run("reorder", {
+                            queuedSubmissionIds: moveQueuedItemUp(reorderable, reorderIndex),
+                          })
+                        }
+                      >
+                        <ArrowUp size={16} aria-hidden="true" />
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="size-8 shrink-0 text-muted-foreground"
+                        aria-label={copy.queueEditItem}
+                        title={canEdit ? copy.queueEditItem : undefined}
+                        disabled={!canEdit}
+                        onClick={() =>
+                          canEdit && setEdit({ authority, id: item.id, text: item.text ?? "" })
+                        }
+                      >
+                        <Pencil size={16} aria-hidden="true" />
+                      </Button>
+                    </>
+                  )}
                 </>
               )}
             </li>

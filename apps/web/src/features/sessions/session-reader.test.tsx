@@ -1,5 +1,5 @@
 import { SessionHeaderStatus, SessionSendQueue } from "@agentkib/session-ui";
-import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConversationEvent } from "@agentkib/web-client";
@@ -189,6 +189,87 @@ it.each([false, true])(
     expect(screen.queryByRole("textbox", { name: state.t.message })).not.toBeInTheDocument();
   },
 );
+
+it("keeps the queue visible outside the writer lock and lets only pending items be removed", async () => {
+  const statuses = ["pending", "claimed", "dispatched", "unknown"] as const;
+  const queue = statuses.map((status) => ({
+    id: status,
+    status,
+    text: `Queued ${status}`,
+    actions: { delete: { available: true } },
+  }));
+  const runSessionAction = vi.fn(async () => ({ accepted: true }));
+  state = {
+    ...state,
+    online: true,
+    controlReady: false,
+    message: "",
+    access: {
+      ...state.access!,
+      status: "approved",
+      experimentalEnabled: true,
+      device: {
+        id: "browser",
+        name: "Browser",
+        accessMode: "full",
+        send: true,
+        approve: false,
+        advancedControl: true,
+        manage: true,
+      },
+    },
+    current: { ...state.current!, agent: "claude-code" },
+    live: {
+      sessionId: "first",
+      executionMode: "claude-managed",
+      status: "outcome-unknown",
+      revision: 2,
+      sendEnabled: false,
+      approvals: [],
+      questions: [],
+    },
+    capabilities: {
+      sessionId: "first",
+      executionMode: "claude-managed",
+      status: "outcome-unknown",
+      features: {
+        "writer-cleanup-restart": { available: true },
+        "end-process": { available: true },
+        "queue-list": { available: true },
+        "queue-delete": { available: true },
+        "queue-reorder": { available: true },
+        "queue-update": { available: true },
+      },
+    },
+    runSessionAction,
+    client: {
+      sessionQueue: vi.fn(async () => ({ sessionId: "first", data: queue, paused: true })),
+    } as never,
+  };
+  render(<SessionReader />);
+  const lock = screen.getByText("写入锁定 · 需重启电脑").closest("[data-session-composer-lock]")!;
+  const list = await screen.findByRole("list");
+  expect(list).toBeVisible();
+  expect(lock).not.toContainElement(list);
+  expect(screen.queryByRole("textbox", { name: state.t.message })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "结束进程" })).not.toBeInTheDocument();
+  const rows = within(list).getAllByRole("listitem");
+  for (const [index, status] of statuses.entries()) {
+    const row = within(rows[index]!);
+    expect(row.getByText(`Queued ${status}`)).toBeVisible();
+    const remove = row.getByRole("button", { name: "移除" });
+    if (status === "pending") expect(remove).toBeEnabled();
+    else {
+      expect(remove).toBeDisabled();
+      expect(remove).not.toHaveAttribute("title");
+    }
+    expect(row.getAllByRole("button")).toEqual([remove]);
+  }
+  await act(async () => fireEvent.click(within(rows[0]!).getByRole("button", { name: "移除" })));
+  expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-delete", {
+    queuedSubmissionId: "pending",
+  });
+});
 
 function viewport(height = 1200) {
   const node = state.scroll.current!;

@@ -1,4 +1,4 @@
-import type { CatalogSourceReason } from "@agentkib/runtime-protocol";
+import type { CatalogSourceReason, UserTodoSummary } from "@agentkib/runtime-protocol";
 
 export type ConversationTaskKind =
   | "pendingApproval"
@@ -47,6 +47,8 @@ export interface ConversationTaskSummary {
   version: string;
   groups: Record<ConversationTaskKind, { count: number; entries: ConversationTaskEntry[] }>;
   coverage: ConversationTaskCoverage;
+  /** Compatibility: Older hosts omit user todos. */
+  userTodos?: UserTodoSummary;
 }
 
 /** Optional fields on global session-ready and catalog-invalidated events. */

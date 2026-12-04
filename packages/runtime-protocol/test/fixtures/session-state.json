@@ -423,5 +423,173 @@
         "projectAgentToolsReady": null
       }
     }
+  },
+  "writerCleanupHostRestartWithFork": {
+    "access": {
+      "status": "approved",
+      "sessionStateVersion": 1,
+      "sessionStateProviders": ["claude-code"]
+    },
+    "live": {
+      "status": "outcome-unknown",
+      "sendEnabled": false,
+      "state": {
+        "version": 1,
+        "revision": 46,
+        "execution": { "owner": "agentkib", "evidence": "live" },
+        "turn": {
+          "phase": "outcome-unknown",
+          "turnId": "opaque-turn-id",
+          "cause": "writer-unconfirmed"
+        },
+        "reconciliation": null,
+        "unknownCommands": {
+          "knowledge": "known",
+          "kinds": []
+        },
+        "controls": {
+          "send": {
+            "state": "disabled",
+            "reason": "writer-unconfirmed",
+            "recoveries": [
+              { "kind": "action", "action": "fork" },
+              { "kind": "automatic", "signal": "host-restart" }
+            ]
+          },
+          "stop": {
+            "state": "disabled",
+            "reason": "no-active-turn",
+            "recoveries": [{ "kind": "terminal" }]
+          },
+          "settings": {
+            "state": "disabled",
+            "reason": "writer-unconfirmed",
+            "recoveries": [
+              { "kind": "action", "action": "fork" },
+              { "kind": "automatic", "signal": "host-restart" }
+            ]
+          },
+          "assign": {
+            "state": "disabled",
+            "reason": "writer-unconfirmed",
+            "recoveries": [
+              { "kind": "action", "action": "fork" },
+              { "kind": "automatic", "signal": "host-restart" }
+            ]
+          },
+          "takeover": {
+            "state": "disabled",
+            "reason": "owned-by-agentkib",
+            "recoveries": [{ "kind": "terminal" }]
+          },
+          "steer": { "state": "hidden" },
+          "queue": { "state": "hidden" },
+          "handback": {
+            "state": "disabled",
+            "reason": "writer-unconfirmed",
+            "recoveries": [
+              { "kind": "action", "action": "fork" },
+              { "kind": "automatic", "signal": "host-restart" }
+            ]
+          },
+          "resumeQueue": { "state": "hidden" },
+          "report": { "state": "hidden" },
+          "approve": { "state": "hidden" },
+          "answer": { "state": "hidden" },
+          "endProcess": {
+            "state": "disabled",
+            "reason": "not-applicable",
+            "recoveries": [{ "kind": "terminal" }]
+          },
+          "fork": { "state": "enabled" }
+        },
+        "role": { "kind": "none" },
+        "read": { "status": "unknown", "canAcknowledge": false },
+        "lease": { "state": "pending", "reason": "writer-unconfirmed" },
+        "queue": { "state": "running", "reason": null },
+        "modelEntry": "agentkib",
+        "projectAgentToolsReady": null
+      }
+    }
+  },
+  "writerCleanupHostRestartOnly": {
+    "access": {
+      "status": "approved",
+      "sessionStateVersion": 1,
+      "sessionStateProviders": ["claude-code"]
+    },
+    "live": {
+      "status": "outcome-unknown",
+      "sendEnabled": false,
+      "state": {
+        "version": 1,
+        "revision": 46,
+        "execution": { "owner": "agentkib", "evidence": "live" },
+        "turn": {
+          "phase": "outcome-unknown",
+          "turnId": "opaque-turn-id",
+          "cause": "writer-unconfirmed"
+        },
+        "reconciliation": null,
+        "unknownCommands": {
+          "knowledge": "known",
+          "kinds": []
+        },
+        "controls": {
+          "send": {
+            "state": "disabled",
+            "reason": "writer-unconfirmed",
+            "recoveries": [{ "kind": "automatic", "signal": "host-restart" }]
+          },
+          "stop": {
+            "state": "disabled",
+            "reason": "no-active-turn",
+            "recoveries": [{ "kind": "terminal" }]
+          },
+          "settings": {
+            "state": "disabled",
+            "reason": "writer-unconfirmed",
+            "recoveries": [{ "kind": "automatic", "signal": "host-restart" }]
+          },
+          "assign": {
+            "state": "disabled",
+            "reason": "writer-unconfirmed",
+            "recoveries": [{ "kind": "automatic", "signal": "host-restart" }]
+          },
+          "takeover": {
+            "state": "disabled",
+            "reason": "owned-by-agentkib",
+            "recoveries": [{ "kind": "terminal" }]
+          },
+          "steer": { "state": "hidden" },
+          "queue": { "state": "hidden" },
+          "handback": {
+            "state": "disabled",
+            "reason": "writer-unconfirmed",
+            "recoveries": [{ "kind": "automatic", "signal": "host-restart" }]
+          },
+          "resumeQueue": { "state": "hidden" },
+          "report": { "state": "hidden" },
+          "approve": { "state": "hidden" },
+          "answer": { "state": "hidden" },
+          "endProcess": {
+            "state": "disabled",
+            "reason": "not-applicable",
+            "recoveries": [{ "kind": "terminal" }]
+          },
+          "fork": {
+            "state": "disabled",
+            "reason": "permission-denied",
+            "recoveries": [{ "kind": "terminal" }]
+          }
+        },
+        "role": { "kind": "none" },
+        "read": { "status": "unknown", "canAcknowledge": false },
+        "lease": { "state": "pending", "reason": "writer-unconfirmed" },
+        "queue": { "state": "running", "reason": null },
+        "modelEntry": "agentkib",
+        "projectAgentToolsReady": null
+      }
+    }
   }
 }

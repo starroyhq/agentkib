@@ -2003,8 +2003,8 @@ export class OrchestrationService {
     }
   }
 
-  roles() {
-    return this.#notifications.roles();
+  roles(hiddenAssignments?: Set<string>) {
+    return this.#notifications.roles(hiddenAssignments);
   }
 
   workerNotificationStatus(sessionIds: readonly string[], kind: WorkerNotificationKind) {

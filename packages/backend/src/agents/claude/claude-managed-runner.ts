@@ -61,6 +61,7 @@ import {
   UnixProcessGroup,
 } from "./claude-runner-spawn";
 import * as sendTrace from "./claude-send-trace";
+import { claudeHandoverAutoRefusal } from "./claude-handover-auto-proof";
 import {
   ClaudeUndispatchedError,
   claudeRunnerVersionNumber,
@@ -69,10 +70,10 @@ import {
   logClaudeRunnerDiagnostics,
 } from "./claude-runner-errors";
 import {
-  effortLevels,
   confirmedClaudeAppliedSettings,
   normalizeObservedPermissionMode,
   projectCommands,
+  readClaudeRunnerCatalog,
   shortString,
   validateRunnerSettings,
 } from "./claude-runner-options";
@@ -2208,10 +2209,20 @@ export class ClaudeManagedRunnerProcess {
   }
 
   async confirmsAutoPermission(): Promise<boolean> {
-    if (this.#observedPermissionMode !== "auto") return false;
-    const { applied } = await sendTrace.measureClaudeSendWait("getSettingsMs", () =>
-      this.#requestControl({ subtype: "get_settings" }, 4_000),
+    return (
+      this.#observedPermissionMode === "auto" &&
+      this.#confirmAppliedAuto(await this.#readAppliedSettings(4_000))
     );
+  }
+
+  async #readAppliedSettings(timeoutMs: number): Promise<unknown> {
+    const { applied } = await sendTrace.measureClaudeSendWait("getSettingsMs", () =>
+      this.#requestControl({ subtype: "get_settings" }, timeoutMs),
+    );
+    return applied;
+  }
+
+  #confirmAppliedAuto(applied: unknown): boolean {
     const confirmed = confirmedClaudeAppliedSettings(applied, this.#settings.model, this.#models);
     if (!confirmed || this.#observedPermissionMode !== "auto") return false;
     Object.assign(this.#effectiveSettings, confirmed);
@@ -2374,17 +2385,23 @@ export class ClaudeManagedRunnerProcess {
     if (this.options.catalogOnly) throw new Error("Claude catalog worker cannot send a turn");
     if (!this.#wroteUserMessage && this.#settings.permissionMode === "auto") {
       if (this.state.revision !== revision) throw new Error("stale Claude revision");
-      const confirmed = await this.prepare(executable)
-        .then(() => this.confirmsAutoPermission())
-        .catch(() => false);
-      if (!confirmed) {
+      const prepare = () => this.prepare(executable);
+      const refusal = this.options.terminalHandover
+        ? await claudeHandoverAutoRefusal(
+            prepare,
+            () => this.#observedPermissionMode,
+            (timeoutMs) => this.#readAppliedSettings(timeoutMs),
+            (applied) => this.#confirmAppliedAuto(applied),
+          )
+        : (await prepare()
+              .then(() => this.confirmsAutoPermission())
+              .catch(() => false))
+          ? null
+          : "unsupported-permission-mode";
+      if (refusal) {
         // Release the idle resume so a retry can read updated native settings.
         await this.shutdown().catch(() => undefined);
-        throw new ClaudeUndispatchedError(
-          this.options.terminalHandover
-            ? "claude-terminal-handover-permission-unconfirmed"
-            : "unsupported-permission-mode",
-        );
+        throw new ClaudeUndispatchedError(refusal);
       }
       revision = this.state.revision;
     }
@@ -3028,7 +3045,9 @@ export class ClaudeManagedRunnerProcess {
         if (!wasInitialized && this.state.initialized) {
           sendTrace.traceClaudeInitialized(child);
           const initialized = frame.response?.response;
-          inbound(() => this.#discoverOptions(initialized));
+          const catalog = inbound(() => readClaudeRunnerCatalog(initialized));
+          this.#models = catalog.models;
+          this.#commands = catalog.commands;
           // Newer CLIs report the current mode before the first user frame can be written.
           const mode = normalizeObservedPermissionMode(initialized?.current_permission_mode);
           if (mode !== null) this.#observePermission(mode);
@@ -3515,40 +3534,6 @@ export class ClaudeManagedRunnerProcess {
   #observePermission(mode: ClaudeObservedPermissionMode): void {
     this.#observedPermissionMode = mode;
     this.#effectiveSettings.permissionMode = isClaudePermissionMode(mode) ? mode : null;
-  }
-
-  #discoverOptions(value: unknown): void {
-    if (value !== undefined && !object(value))
-      throw new Error("invalid Claude initialization data");
-    const payload = object(value) ? value : {};
-    if (
-      payload.models !== undefined &&
-      (!Array.isArray(payload.models) || payload.models.length > 256)
-    )
-      throw new Error("invalid Claude model catalog");
-    this.#models = (payload.models ?? []).map((entry: unknown) => {
-      if (!object(entry) || !shortString(entry.value, 256) || !shortString(entry.displayName, 512))
-        throw new Error("invalid Claude model option");
-      if (entry.resolvedModel !== undefined && !shortString(entry.resolvedModel, 256))
-        throw new Error("invalid Claude resolved model");
-      const levels = entry.supportedEffortLevels;
-      if (
-        levels !== undefined &&
-        (!Array.isArray(levels) ||
-          levels.length > 5 ||
-          levels.some((level: unknown) => !effortLevels.includes(level as ClaudeEffort)))
-      )
-        throw new Error("invalid Claude model effort options");
-      return {
-        value: entry.value,
-        ...(entry.resolvedModel !== undefined ? { resolvedModel: entry.resolvedModel } : {}),
-        displayName: entry.displayName,
-        ...(entry.supportsAutoMode === true ? { supportsAutoMode: true as const } : {}),
-        ...(shortString(entry.description, 4096) ? { description: entry.description } : {}),
-        ...(levels ? { supportedEffortLevels: [...new Set(levels)] as ClaudeEffort[] } : {}),
-      };
-    });
-    this.#commands = projectCommands(payload.commands);
   }
 
   /**

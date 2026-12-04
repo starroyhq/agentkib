@@ -7,6 +7,7 @@ import { EventEmitter } from "node:events";
 import { LOCAL_RUNTIME_SCOPE_SHADOW } from "@agentkib/backend/local-runtime-ipc";
 import {
   createStdioTransport,
+  RuntimeTransportCancelledError,
   type RuntimeProcessFactory,
   type RuntimeTransport,
   type RuntimeTransportFactory,
@@ -25,7 +26,9 @@ const SHADOW_REPLY_TIMEOUT_MS = 4_000;
 
 export type RuntimeHostState = "starting" | "ready" | "restarting" | "failed" | "stopping";
 export type RuntimeStopReason = "application-update" | "user-quit";
-export type RuntimeStop = QuitWorkDecision | { reason: RuntimeStopReason };
+export type RuntimeStop =
+  | QuitWorkDecision
+  | { reason: RuntimeStopReason; allowUnconfirmed?: true; quitWork?: QuitWorkDecision };
 
 export interface RuntimeHostStatus {
   state: RuntimeHostState;
@@ -231,7 +234,10 @@ export class DesktopRuntimeHost extends EventEmitter {
       await exited;
     })();
     const shutdownTimeoutMs =
-      disposition && (!("reason" in disposition) || disposition.reason === "application-update")
+      disposition &&
+      (!("reason" in disposition) ||
+        disposition.quitWork ||
+        disposition.reason === "application-update")
         ? Math.max(this.#options.shutdownTimeoutMs, QUIT_WORK_SHUTDOWN_TIMEOUT_MS)
         : this.#options.shutdownTimeoutMs;
     await Promise.race([gracefulShutdown, delay(shutdownTimeoutMs)]);
@@ -424,7 +430,10 @@ export class DesktopRuntimeHost extends EventEmitter {
     this.#lastError = error;
 
     if (this.#state === "stopping" || this.#restartTimer) return;
-    if (this.#restartCount >= this.#options.maxRestarts) {
+    if (
+      error instanceof RuntimeTransportCancelledError ||
+      this.#restartCount >= this.#options.maxRestarts
+    ) {
       this.#setState("failed", error);
       this.#rejectReadiness(error);
       this.emit("crash-loop", error);

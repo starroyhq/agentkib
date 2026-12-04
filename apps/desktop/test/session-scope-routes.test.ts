@@ -154,6 +154,7 @@ const unscopedMachine = [
   "bridge-challenge",
   "bridge-disconnect",
   "bridge-plugin-auto-update",
+  "bridge-plugin-reload",
   "bridge-plugin-retry",
   "bridge-plugin-status",
   "bridge-status",

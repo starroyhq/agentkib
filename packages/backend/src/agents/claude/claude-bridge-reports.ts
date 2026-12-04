@@ -1,10 +1,24 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
+import { lstat } from "node:fs/promises";
+import { TextDecoder } from "node:util";
+import { messageText } from "../../session-events";
+import { sameClaudeTranscript } from "./claude-transcript-proof";
+import {
+  completeClaudeTail,
+  MAX_CLAUDE_TAIL_BYTES,
+  readVerifiedClaudeTail,
+} from "./claude-terminal-turn-evidence";
 import path from "node:path";
 import { z } from "zod";
 import { bindWorkerReportMessage } from "../../worker-report-ledger";
 import { LeadReportNotDispatched } from "../../message-lead-reports";
-import { privateJson, privatePath, readPrivateBridgeJson } from "./claude-bridge-files";
+import {
+  privateJson,
+  privatePath,
+  readPrivateBridgeJson,
+  type ClaudeBridgeTarget,
+} from "./claude-bridge-files";
 
 const uuid = z.string().uuid();
 
@@ -50,6 +64,8 @@ export const reportReceiptsSchema = z
 
 /** A report on its way into a terminal Project Agent’s outbox. */
 export type QueuedReport = z.infer<typeof reportQueueSchema>[number];
+
+export type NativeTerminalReport = { messageId: string; text?: string };
 
 export type ReturnedTerminalReport = { id: string; text: string; mergedIds?: readonly string[] };
 export type StoreReturnedTerminalReports = (reports: readonly ReturnedTerminalReport[]) => {
@@ -208,6 +224,72 @@ export class ClaudeBridgeReportStore {
     return merged;
   }
 
+  restoreUnoffered(
+    bindingId: string,
+    restore: (reports: readonly ReturnedTerminalReport[]) => boolean,
+    owned: () => ReadonlySet<string>,
+  ): void {
+    const queue = this.queue(bindingId, owned);
+    this.restore(
+      bindingId,
+      queue,
+      queue.filter(({ offered }) => !offered),
+      restore,
+    );
+  }
+
+  restore(
+    bindingId: string,
+    queue: QueuedReport[],
+    pending: readonly QueuedReport[],
+    restore: (reports: readonly ReturnedTerminalReport[]) => boolean,
+  ): void {
+    if (pending.length && restore(pending)) this.remove(bindingId, queue, pending);
+  }
+
+  makeAdoptable(bindingId: string, queue: QueuedReport[], pending: readonly QueuedReport[]): void {
+    if (!pending.length) return;
+    this.saveQueue(
+      bindingId,
+      queue.map((report) => {
+        if (!pending.includes(report)) return report;
+        const { offered: _offered, nativeReceipt: _nativeReceipt, ...waiting } = report;
+        return waiting;
+      }),
+    );
+  }
+
+  remove(bindingId: string, queue: QueuedReport[], reports: readonly QueuedReport[]): void {
+    const removed = new Set(reports.map(({ id }) => id));
+    this.saveQueue(
+      bindingId,
+      queue.filter(({ id }) => !removed.has(id)),
+    );
+  }
+
+  offer(
+    bindingId: string,
+    queue: QueuedReport[],
+    candidates: QueuedReport[],
+    nativeOffers?: Map<string, number>,
+  ): Array<{ id: string; text: string }> {
+    const now = Date.now();
+    const offered = candidates.filter(({ id }) => (nativeOffers?.get(id) ?? 0) <= now).slice(0, 4);
+    if (offered.some((report) => !report.offered)) {
+      const ids = new Set(offered.map(({ id }) => id));
+      this.saveQueue(
+        bindingId,
+        queue.map((report) =>
+          ids.has(report.id)
+            ? { ...report, offered: true, ...(nativeOffers && { nativeReceipt: true }) }
+            : report,
+        ),
+      );
+    }
+    for (const { id } of offered) nativeOffers?.set(id, now + NATIVE_REPORT_RETRY_MS);
+    return offered.map(({ id, text }) => ({ id, text }));
+  }
+
   forget(bindingId: string): void {
     this.#queues.delete(bindingId);
     this.#receipts.delete(bindingId);
@@ -268,20 +350,172 @@ export function recordTerminalReportMessages(
   dataDir: string,
   sessionId: string,
   acknowledged: readonly QueuedReport[],
-  nativeMessages?: ReadonlyMap<string, string>,
+  nativeMessages?: ReadonlyMap<string, NativeTerminalReport>,
 ): boolean {
   let historyChanged = false;
   for (const report of acknowledged) {
-    const messageId = report.nativeReceipt && nativeMessages?.get(report.id);
-    if (!messageId) continue;
+    const native = report.nativeReceipt && nativeMessages?.get(report.id);
+    if (!native) continue;
     bindWorkerReportMessage(
       dataDir,
       sessionId,
-      { type: "native-message", id: messageId },
+      { type: "native-message", id: native.messageId },
       [report.id, ...(report.mergedIds ?? [])],
-      `${report.text}\n\n[AgentKib report ID: ${report.id}]`,
+      native.text ?? terminalReportText(report.text, report.id),
     );
     historyChanged = true;
   }
   return historyChanged;
+}
+
+/** Match the marker used by the plugin's durable native outbox. A bounded tail proves presence only. */
+export async function readTerminalReportEvidence(
+  transcript: string,
+  nativeId: string,
+  reports: readonly QueuedReport[],
+) {
+  const markers = new Map(
+    reports
+      .filter(({ nativeReceipt }) => nativeReceipt)
+      .map(({ id, text }) => [id, terminalReportText(text, id)]),
+  );
+  if (!markers.size) return;
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const deadline = performance.now() + 500;
+  const checkBudget = () => {
+    if (performance.now() > deadline) throw new Error("claude-terminal-report-read-deadline");
+  };
+  return readVerifiedClaudeTail(
+    transcript,
+    async (log, version) => {
+      const delivered = new Map<string, NativeTerminalReport>();
+      const size = Number(version.size);
+      let complete = size > 0 && size <= MAX_CLAUDE_TAIL_BYTES;
+      let sawNativeInput = false;
+      for await (const line of completeClaudeTail(log, size, {
+        maxLineBytes: 512 * 1024,
+        checkBudget,
+      })) {
+        if (!line.length) continue;
+        const row = JSON.parse(decoder.decode(line));
+        if (!row || typeof row !== "object" || Array.isArray(row)) return;
+        if (row.isCompactSummary || row.subtype === "compact_boundary") complete = false;
+        if (
+          row.sessionId !== nativeId ||
+          row.type !== "user" ||
+          row.entrypoint === "sdk-cli" ||
+          row.isSidechain ||
+          row.isCompactSummary ||
+          row.isSynthetic ||
+          row.isMeta ||
+          row.message?.role !== "user" ||
+          !uuid.safeParse(row.uuid).success
+        )
+          continue;
+        const text = messageText(row.message.content);
+        if (text == null) continue;
+        sawNativeInput = true;
+        for (const match of text.matchAll(/\[AgentKib report ID: ([\da-f-]+)\]/gu)) {
+          const id = match[1]!;
+          const expected = markers.get(id);
+          if (expected === undefined) continue;
+          // A quoted or reformatted marker is neither a receipt nor evidence of absence.
+          if (expected !== text || delivered.has(id)) complete = false;
+          if (expected === text && !delivered.has(id))
+            delivered.set(id, { messageId: row.uuid, text });
+        }
+      }
+      return {
+        delivered,
+        absent: complete && sawNativeInput,
+        stillCurrent: async () =>
+          sameClaudeTranscript(version, await lstat(transcript, { bigint: true })),
+      };
+    },
+    checkBudget,
+  );
+}
+
+function terminalReportText(text: string, id: string) {
+  return `${text}\n\n[AgentKib report ID: ${id}]`;
+}
+
+function verifiedReportTranscript(read: () => string | void): string | undefined {
+  try {
+    return read() ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function reconcileTerminalReports(
+  store: ClaudeBridgeReportStore,
+  { bindingId, target }: { bindingId: string; target: ClaudeBridgeTarget },
+  options: {
+    owned: () => ReadonlySet<string>;
+    transcript: () => string | void;
+    verifyNoOwner: () => Promise<void>;
+    isCurrent: () => boolean;
+    restore?: (reports: readonly ReturnedTerminalReport[]) => boolean;
+    unconfirmed?: (ids: string[]) => void;
+    retire: (
+      queue: QueuedReport[],
+      reports: QueuedReport[],
+      messages: ReadonlyMap<string, NativeTerminalReport>,
+    ) => void;
+  },
+): Promise<void> {
+  const readQueue = () => store.queue(bindingId, options.owned);
+  let offered: QueuedReport[];
+  try {
+    offered = readQueue().filter((report) => report.offered);
+  } catch {
+    return;
+  }
+  if (!offered.length) return;
+  let ownershipChanged = false;
+  try {
+    const transcript = verifiedReportTranscript(options.transcript);
+    const proof = transcript
+      ? await readTerminalReportEvidence(transcript, target.nativeId, offered)
+      : undefined;
+    if (!proof || !options.isCurrent()) return;
+    ownershipChanged = true;
+    await options.verifyNoOwner();
+    ownershipChanged = false;
+    if (
+      verifiedReportTranscript(options.transcript) !== transcript ||
+      !(await proof.stillCurrent().catch(() => false)) ||
+      !options.isCurrent()
+    )
+      return;
+    try {
+      const current = readQueue();
+      const delivered = offered.filter(
+        (report) => current.includes(report) && proof.delivered.has(report.id),
+      );
+      options.retire(current, delivered, proof.delivered);
+      if (proof.absent) {
+        const queue = readQueue();
+        const pending = queue.filter(
+          (report) =>
+            report.nativeReceipt && offered.includes(report) && !proof.delivered.has(report.id),
+        );
+        if (options.restore) store.restore(bindingId, queue, pending, options.restore);
+        else store.makeAdoptable(bindingId, queue, pending);
+      }
+    } catch {
+      // Unsettled reports retain their bridge payload and original receipt.
+    }
+  } finally {
+    if (!ownershipChanged && options.isCurrent() && options.unconfirmed)
+      try {
+        const remaining = readQueue().filter(
+          (report) => report.offered && offered.includes(report),
+        );
+        if (remaining.length) options.unconfirmed(remaining.map(({ id }) => id));
+      } catch {
+        // Report history and reporting failures cannot grant permission to replay.
+      }
+  }
 }

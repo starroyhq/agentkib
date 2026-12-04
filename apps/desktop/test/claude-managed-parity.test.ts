@@ -1647,14 +1647,17 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect(returned).toBeUndefined();
           expect(foreground).toHaveBeenLastCalledWith(id, undefined, null, f.workspace, true);
           await expect(verify!(claim.assertAuthorized, true)).resolves.toBe(false);
+          const currentHost = new ClaudeHostStateStore(f.root, owner.bootId);
+          const inFlight = currentHost.read(id).work.filter(({ id }) => id === work.id);
+          expect(inFlight).toMatchObject([{ requestId: work.requestId, status: "unknown" }]);
           const transfer = vi.fn((reports) => ({ moved: new Set(reports), remaining: false }));
           expect(owner.drainReturnedReports(id, transfer, true)).toBe(false);
           expect(transfer).toHaveBeenCalledExactlyOnceWith([{ ...waiting, mergedIds: [] }]);
-          expect(host.peek(id)?.work).toEqual(stored?.work.filter(({ id }) => id === work.id));
+          expect(currentHost.peek(id)?.work).toEqual(inFlight);
           expect(owner.managedWorkspace(id)).toBe(source.target.workspaceId);
           expect(accept).toHaveBeenCalledOnce();
           if (scenario === "work only") {
-            host.complete(id, work.requestId, { success: true, usage: null });
+            currentHost.complete(id, work.requestId, { success: true, usage: null });
             await expect(verify!(claim.assertAuthorized, true)).resolves.toBe(true);
             expect(owner.managedWorkspace(id)).toBeNull();
           }

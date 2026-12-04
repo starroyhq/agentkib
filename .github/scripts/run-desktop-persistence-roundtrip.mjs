@@ -1020,6 +1020,10 @@ async function drive(context, result) {
         picked.lead?.workers.map(({ sessionId }) => sessionId).sort(),
         [fixture.worker, fixture.batchPeer].sort(),
       );
+    } else if (stage === 2) {
+      // The earlier downgrade connection accepted the batch. This lease needs
+      // its own tool handshake before it can dispatch the next Worker task.
+      assert.deepEqual(await bridge.reports(), [], "Downgrade reconnect reoffered the batch");
     }
     if (stage < 3) {
       const name = "ABC"[stage];

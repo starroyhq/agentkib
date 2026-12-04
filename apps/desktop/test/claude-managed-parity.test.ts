@@ -1565,6 +1565,93 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(readFileSync(f.transcript(id))).toEqual(before);
     });
 
+    it.each(["work only", "work and receipt", "competing lease", "claimed only"])(
+      "returns lead tools when a dispatched report alone blocks terminal handback (%s)",
+      async (scenario) => {
+        const f = handoverFixture();
+        const { id, source, owner: previous } = f;
+        const host = new ClaudeHostStateStore(f.root, previous.bootId);
+        await expect(
+          previous.adoptExitedTerminal(
+            id,
+            f.bridge,
+            () => "lead-owner",
+            () => true,
+          ),
+        ).resolves.toBe(true);
+        const work = host.read(id).work[0]!;
+        host.claim(id, work.id, work.deviceId);
+        if (scenario !== "claimed only") host.dispatched(id, work.id);
+        if (scenario === "work and receipt" || scenario === "competing lease") {
+          const lease = scenario === "competing lease";
+          claimManagedCommand(f.root, work.requestId, id, "former hosted report", work.deviceId, {
+            executionMode: "claude-managed",
+            operation: lease ? "release" : "send",
+            ...(lease ? {} : { workKind: "report" }),
+            workspaceId: source.target.workspaceId,
+            runtimeBootId: previous.bootId,
+          });
+          dispatchManagedCommand(f.root, work.requestId);
+        }
+        await previous.shutdown();
+        const owner = f.makeOwner(undefined, undefined, 60_000);
+        f.registerForeground();
+        const foreground = vi
+          .spyOn(ClaudeSessionOwnerProbe.prototype, "foregroundProcess")
+          .mockResolvedValue({ pid: process.pid, start: "Fri Nov 30 05:00:00 2099" });
+        const transcript = f.transcript(id);
+        const before = readFileSync(transcript, "utf8");
+        const stored = host.peek(id);
+        const receipt = () =>
+          readControlReceipt(f.root, { requestId: work.requestId, deviceId: work.deviceId });
+        const beforeReceipt = receipt();
+        const claim = {
+          source: "reconnect" as const,
+          bindingId: source.bindingId,
+          instanceId: randomUUID(),
+          assertAuthorized: vi.fn(),
+          allowLeadOnly: () => true,
+        };
+        const accept =
+          vi.fn<
+            (
+              returned?: boolean,
+              verify?: (current: () => void, upgrade: boolean) => Promise<boolean>,
+            ) => void
+          >();
+        const attach = () => owner.acquireNativeTerminal(source.target, claim, accept);
+
+        if (scenario === "competing lease") {
+          await expect(attach()).rejects.toThrow("held:lease-pending");
+          expect(accept).not.toHaveBeenCalled();
+        } else if (scenario === "claimed only") {
+          await expect(attach()).rejects.toThrow("held:input-pending");
+          expect(accept).not.toHaveBeenCalled();
+        } else {
+          await expect(attach()).resolves.toBeUndefined();
+          const [returned, verify] = accept.mock.calls[0]!;
+          expect(returned).toBeUndefined();
+          expect(foreground).toHaveBeenLastCalledWith(id, undefined, null, f.workspace, true);
+          await expect(verify!(claim.assertAuthorized, true)).resolves.toBe(false);
+          const transfer = vi.fn((reports) => ({ moved: new Set(reports), remaining: false }));
+          expect(owner.drainReturnedReports(id, transfer, true)).toBe(false);
+          expect(transfer).not.toHaveBeenCalled();
+          expect(owner.managedWorkspace(id)).toBe(source.target.workspaceId);
+          expect(accept).toHaveBeenCalledOnce();
+          if (scenario === "work only") {
+            expect(host.peek(id)).toEqual(stored);
+            host.complete(id, work.requestId, { success: true, usage: null });
+            await expect(verify!(claim.assertAuthorized, true)).resolves.toBe(true);
+            expect(owner.managedWorkspace(id)).toBeNull();
+          }
+        }
+        if (scenario !== "work only") expect(host.peek(id)).toEqual(stored);
+        expect(receipt()).toEqual(beforeReceipt);
+        expect(readFileSync(transcript, "utf8")).toBe(before);
+        expect(f.frames()).toEqual([]);
+      },
+    );
+
     it.each(["delivered", "not-dispatched"] as const)(
       "retries the tools-only handback without replaying the unresolved managed report (%s)",
       async (outcome) => {

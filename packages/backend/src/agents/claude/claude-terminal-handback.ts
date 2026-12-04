@@ -20,6 +20,22 @@ export function assertNewClaudeForeground(
   }
 }
 
+export class ClaudeHandbackDispatchPending extends Error {
+  constructor() {
+    super("held:input-pending");
+  }
+}
+
+export function claudeHandbackHasWork(state: ClaudeHostState | null): boolean {
+  return state?.work.some(({ status }) => status === "claimed" || status === "dispatched") === true;
+}
+
+export function assertClaudeHandbackWorkSettled(state: ClaudeHostState | null): void {
+  if (state?.work.some(({ status }) => status === "claimed")) throw new Error("held:input-pending");
+  if (state?.work.some(({ status }) => status === "dispatched"))
+    throw new ClaudeHandbackDispatchPending();
+}
+
 export function claudeReportsForTerminal(work: readonly ClaudeHostWork[]) {
   return work.flatMap((item) => {
     if (item.kind !== "report" || item.status !== "pending" || typeof item.input !== "string")

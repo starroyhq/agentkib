@@ -7,6 +7,38 @@ import type { SessionReaders } from "../../session-readers";
 import type { ClaudeBridgeTarget } from "./claude-bridge-files";
 import type { ClaudeRecord } from "./claude-managed-record";
 
+export async function discoverClaudeNativeBridgeTarget(
+  { store, sessions }: { store: BackendStore; sessions: SessionReaders },
+  id: string,
+  nativeId?: string,
+  activeWorkspace?: string,
+): Promise<ClaudeBridgeTarget> {
+  const indexed = store.sessions.get(id);
+  if (!indexed || indexed.agent !== "claude-code" || indexed.sidechain)
+    throw new Error("session-not-controllable");
+  if (nativeId && store.sessions.id("claude-code", nativeId) !== id)
+    throw new Error("unverified-session-identity");
+  const registeredWorkspace = canonicalize(store.workspacePath(indexed.workspace_id));
+  if (!nativeId) {
+    const listing = await sessions.list("claude-code", registeredWorkspace);
+    nativeId = listing.sessions.find(
+      (candidate) =>
+        store.sessions.id("claude-code", candidate.native_ref) === id && !candidate.sidechain,
+    )?.native_ref;
+  }
+  if (!nativeId) throw new Error("session-unavailable");
+  const sourceWorkspace = sessions.claudeControlWorkspace(nativeId, registeredWorkspace);
+  const workspace = activeWorkspace ?? sourceWorkspace;
+  sessions.verifiedClaudeBridgeTranscript(nativeId, sourceWorkspace, workspace);
+  return {
+    sessionId: id,
+    nativeId,
+    workspaceId: indexed.workspace_id,
+    workspace,
+    registeredWorkspace,
+  };
+}
+
 export function verifyClaudeNativeBridgeTarget(
   target: ClaudeBridgeTarget,
   forControl: boolean,

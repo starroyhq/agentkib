@@ -9,6 +9,10 @@ export type VerifyClaudeTerminalLead = (
   upgrade: boolean,
 ) => Promise<boolean>;
 
+export function mayAttachClaudeTerminalLead(claim: ClaudeTerminalResumeClaim): boolean {
+  return claim.source === "reconnect" && !!claim.bindingId && claim.allowLeadOnly?.() === true;
+}
+
 async function proveClaudeTerminalLead(
   probe: ClaudeSessionOwnerProbe,
   record: ClaudeRecord,

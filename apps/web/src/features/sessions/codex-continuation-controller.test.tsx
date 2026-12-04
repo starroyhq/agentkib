@@ -261,7 +261,7 @@ it.each(["accepted", "refused", "interrupted-upload", "attachment-grant-revoked"
       fireEvent.change(screen.getByPlaceholderText("Continue this session…"), {
         target: { value: "Another draft" },
       });
-      expect(screen.getByRole("button", { name: "Send", exact: true })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
       expect(upload).toHaveBeenCalledTimes(1);
       expect(host.request.mock.calls.map(([path]) => path)).toEqual(["managed/action"]);
       return;

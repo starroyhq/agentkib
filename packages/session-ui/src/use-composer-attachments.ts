@@ -116,10 +116,13 @@ export function useComposerAttachments({
     setPreviewKey(undefined);
   }, [releaseFiles, setUploads]);
 
+  const retainedPreview = useEffectEvent((item: RetainedAttachment) =>
+    granted && !item.failed ? attachmentPreview(item.file) : undefined,
+  );
   useLayoutEffect(() => {
     const retained = retainedKey ? retainedDrafts?.take(retainedKey) : undefined;
     const items = (retained?.items ?? []).map((item) => {
-      const previewUrl = item.failed ? undefined : attachmentPreview(item.file);
+      const previewUrl = retainedPreview(item);
       if (previewUrl) previewUrls.current.set(item.key, previewUrl);
       return { ...item, previewUrl };
     });
@@ -140,16 +143,32 @@ export function useComposerAttachments({
   }, [sessionId, authority, retainedDrafts, retainedKey, releaseFiles, setUploads]);
 
   useLayoutEffect(() => {
-    if (granted || !active.current.size) return;
-    const interrupted = active.current;
-    active.current = new Map();
-    for (const abort of interrupted.values()) abort.abort();
+    if (!draftItems.current.length) return;
+    if (granted) {
+      setUploads((items) =>
+        items.map((item) => {
+          if (item.previewUrl) return item;
+          const previewUrl = retainedPreview(item);
+          if (!previewUrl) return item;
+          previewUrls.current.set(item.key, previewUrl);
+          return { ...item, previewUrl };
+        }),
+      );
+      return;
+    }
+    // A grant change ends uploads and previews without losing the original draft bytes.
+    const interrupted = new Set(active.current.keys());
+    releaseFiles();
+    count.current = draftItems.current.length;
+    setPreviewKey(undefined);
     setUploads((items) =>
-      items.map((item) =>
-        interrupted.has(item.key) && !item.result ? { ...item, failed: true } : item,
-      ),
+      items.map((item) => ({
+        ...item,
+        previewUrl: undefined,
+        failed: item.failed || (interrupted.has(item.key) && !item.result),
+      })),
     );
-  }, [granted, setUploads]);
+  }, [granted, releaseFiles, setUploads]);
 
   const releasePreview = useCallback((key: string) => {
     const url = previewUrls.current.get(key);
@@ -305,10 +324,8 @@ export function useComposerAttachments({
     // Uploaded IDs are tied to the source session. Stage the original bytes under the branch.
     retainedDrafts.stageForFork(key, files);
     clear();
-    for (const { result } of items)
-      // The source upload is unreferenced after the move. The host prunes it
-      // if this cleanup request fails; the branch keeps its own local file.
-      if (result) void deleteUpload(result).catch(() => {});
+    // If cleanup fails, the host can prune the source upload and the branch keeps its local file.
+    for (const { result } of items) if (result) void deleteUpload(result).catch(() => {});
   }
 
   async function remove(item: ComposerAttachment) {

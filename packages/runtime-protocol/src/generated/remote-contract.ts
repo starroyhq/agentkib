@@ -28,6 +28,7 @@ export const REMOTE_VERSIONS = {
     sessionStateVersion: 1,
     projectAgentAssignmentVersion: 1,
     taskSummaryVersion: 1,
+    sendAdmissionVersion: 1,
     approvalRulesVersion: 1,
     approvalAuditVersion: 1,
     pushPolicyVersion: 2,
@@ -47,6 +48,7 @@ export const REMOTE_FEATURE_VERSIONS = {
   sessionStateVersion: 1,
   projectAgentAssignmentVersion: 1,
   taskSummaryVersion: 1,
+  sendAdmissionVersion: 1,
   approvalRulesVersion: 1,
   approvalAuditVersion: 1,
   pushPolicyVersion: 2,
@@ -73,6 +75,7 @@ export const REMOTE_CAPABILITIES = {
     sessionStateProviders: "sessionStateProviders",
     projectAgentAssignmentVersion: "projectAgentAssignmentVersion",
     taskSummaryVersion: "taskSummaryVersion",
+    sendAdmissionVersion: "sendAdmissionVersion",
     approvalRulesVersion: "approvalRulesVersion",
     approvalAuditVersion: "approvalAuditVersion",
     pushPolicyVersion: "pushPolicyVersion",
@@ -117,6 +120,8 @@ export const REMOTE_CAPABILITIES = {
     "catalog-read-caller",
     "session-scope-proof",
     "session-scope-http-refusals",
+    "claude-send-admission-v1",
+    "claude-send-admission-phases",
     "memory",
     "native-memory",
     "git",
@@ -157,6 +162,21 @@ export const REMOTE_CONVERSATION_EVENTS = {
     triggerField: "compaction_trigger",
     triggers: ["auto", "manual", "unknown"],
   },
+} as const;
+
+export const REMOTE_CONVERSATION_INPUT_CORRELATION = {
+  eventField: "clientUserMessageId",
+  receiptField: "nativeMessageId",
+  optional: true,
+  receiptNull: "stop-waiting-for-native-row",
+} as const;
+
+export const REMOTE_CONVERSATION_CLAUDE_UPDATES = {
+  eventField: "claude_update_summary",
+  query: "claudeUpdates",
+  queryValue: "1",
+  desktopSubscriptionArgument: true,
+  peerEventCapability: "claude-update-summary",
 } as const;
 
 export const REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT = {
@@ -447,6 +467,141 @@ export const REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT = {
   optionsOperation: "lead-assignment-options",
   assignOperation: "lead-assign-workers",
   assignSuccessOutcome: "accepted",
+} as const;
+
+export const REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT = {
+  leadField: "lead",
+  continuation: {
+    operation: "continue-worker",
+    controlOperation: "lead-worker-continue",
+    workerField: "continuation",
+    optional: true,
+    requestFields: ["sessionId", "worker", "requestId", "turnId", "runtimeBootId", "locale"],
+    value: {
+      type: "object",
+      additionalProperties: false,
+      required: ["turnId", "runtimeBootId"],
+      properties: {
+        turnId: {
+          type: "string",
+        },
+        runtimeBootId: {
+          type: "string",
+        },
+      },
+    },
+  },
+  autoTurnWarning: {
+    field: "autoTurnWarning",
+    reason: "auto-turn-milestone",
+    runawayPauseReason: "auto-turn-runaway",
+    optional: true,
+    value: {
+      type: "object",
+      additionalProperties: false,
+      required: ["reason", "turns", "id"],
+      properties: {
+        reason: {
+          type: "string",
+          enum: ["auto-turn-milestone"],
+        },
+        turns: {
+          type: "integer",
+        },
+        id: {
+          type: "string",
+        },
+      },
+    },
+  },
+  noticeField: "notice",
+  noticeOptional: true,
+  notice: {
+    type: "object",
+    additionalProperties: false,
+    required: ["text", "expiresAt"],
+    properties: {
+      text: {
+        type: "string",
+        minLength: 1,
+        maxLength: 300,
+      },
+      expiresAt: {
+        type: "integer",
+        minimum: 0,
+        description: "Expiry as Unix epoch milliseconds.",
+      },
+    },
+  },
+} as const;
+
+export const REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT = {
+  container: "lead",
+  field: "reviews",
+  optional: true,
+  schema: {
+    type: "object",
+    additionalProperties: false,
+    required: [
+      "exchange",
+      "subject",
+      "author",
+      "reviewer",
+      "round",
+      "maxRounds",
+      "waitingFor",
+      "status",
+      "createdAt",
+    ],
+    properties: {
+      exchange: {
+        type: "string",
+      },
+      subject: {
+        type: "string",
+      },
+      author: {
+        type: "string",
+      },
+      reviewer: {
+        type: "string",
+      },
+      authorSessionId: {
+        type: "string",
+        description:
+          "Author's session ID for navigation. Only included when both participants are visible to the caller.",
+      },
+      reviewerSessionId: {
+        type: "string",
+        description:
+          "Reviewer's session ID for navigation. Only included when both participants are visible to the caller.",
+      },
+      round: {
+        type: "integer",
+        description: "Review round. Zero before the initial submission.",
+      },
+      maxRounds: {
+        type: "integer",
+        enum: [2, 3],
+      },
+      waitingFor: {
+        type: "string",
+      },
+      status: {
+        type: "string",
+        enum: ["reviewing", "fixing", "waiting-limit", "paused"],
+      },
+      deliveryRefusalReason: {
+        type: "string",
+        description:
+          "Registered refusal code for the current pending delivery. May be awaiting automatic retry.",
+      },
+      createdAt: {
+        type: "string",
+        description: "ISO 8601 creation time.",
+      },
+    },
+  },
 } as const;
 
 export const REMOTE_SENT_ATTACHMENT_CONTRACT = {
@@ -2211,12 +2366,15 @@ export const REMOTE_ERROR_CODES = {
   claudeTerminalForegroundUnconfirmed: "claude-terminal-foreground-unconfirmed",
   claudeTerminalHandoverModelUnconfirmed: "claude-terminal-handover-model-unconfirmed",
   claudeTerminalHandoverNotResumed: "claude-terminal-handover-not-resumed",
+  claudeHandoverInitializeUnconfirmed: "claude-handover-initialize-unconfirmed",
+  claudeHandoverSettingsUnconfirmed: "claude-handover-settings-unconfirmed",
   claudeTerminalHandoverPermissionUnconfirmed: "claude-terminal-handover-permission-unconfirmed",
   claudeTerminalHandoverResumeUnconfirmed: "claude-terminal-handover-resume-unconfirmed",
   claudeTerminalHandoverUnavailable: "claude-terminal-handover-unavailable",
   claudeTerminalHandoverWorkspaceUnavailable: "claude-terminal-handover-workspace-unavailable",
   claudeTerminalReportOwnerUnavailable: "claude-terminal-report-owner-unavailable",
   claudeTerminalReportUnconfirmed: "claude-terminal-report-unconfirmed",
+  claudeTranscriptMissing: "claude-transcript-missing",
   clientLimit: "client_limit",
   codexCliUnavailable: "codex-cli-unavailable",
   codexCliVersionTooOld: "codex-cli-version-too-old",
@@ -2266,11 +2424,13 @@ export const REMOTE_ERROR_CODES = {
   backendClosing: "backend-closing",
   workerBusy: "worker-busy",
   workerQueuePaused: "worker-queue-paused",
+  workerRemoved: "worker-removed",
   workerCommandUnsupported: "worker-command-unsupported",
   workerTaskRegistrationFailed: "worker-task-registration-failed",
   workerControlRecordFailed: "worker-control-record-failed",
   workerFailed: "worker-failed",
   devinWorkspaceUntrusted: "devin-workspace-untrusted",
+  devinWorkspaceTrustUnverified: "devin-workspace-trust-unverified",
   dshAttachmentsUnavailable: "dsh-attachments-unavailable",
   dshCommandAttachments: "dsh-command-attachments",
   dshCommandFailed: "dsh-command-failed",
@@ -2524,6 +2684,12 @@ export const REMOTE_ERROR_CODES = {
   sourcePartial: "source-partial",
   sourceUnavailable: "source-unavailable",
   staleCursor: "stale_cursor",
+  sendAdmissionUnsettled: "send-admission-unsettled",
+  sendAdmissionRevisionUnavailable: "send-admission-revision-unavailable",
+  turnInterleaved: "turn-interleaved",
+  settingsChanged: "settings-changed",
+  bindingChanged: "binding-changed",
+  runtimeRestarted: "runtime-restarted",
   staleState: "stale_state",
   staleQueueOrder: "stale-queue-order",
   stateUnavailable: "state_unavailable",
@@ -3881,6 +4047,30 @@ export const REMOTE_ERROR_CONTRACT = {
       reason: "claude-terminal-handover-not-resumed",
     },
   },
+  claudeHandoverInitializeUnconfirmed: {
+    code: "claude-handover-initialize-unconfirmed",
+    retry: "after-refresh",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "result",
+      field: "error",
+      reason: "claude-handover-initialize-unconfirmed",
+    },
+  },
+  claudeHandoverSettingsUnconfirmed: {
+    code: "claude-handover-settings-unconfirmed",
+    retry: "after-refresh",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "result",
+      field: "error",
+      reason: "claude-handover-settings-unconfirmed",
+    },
+  },
   claudeTerminalHandoverPermissionUnconfirmed: {
     code: "claude-terminal-handover-permission-unconfirmed",
     retry: "after-user-action",
@@ -3951,6 +4141,18 @@ export const REMOTE_ERROR_CONTRACT = {
       kind: "result",
       field: "error",
       reason: "claude-terminal-report-unconfirmed",
+    },
+  },
+  claudeTranscriptMissing: {
+    code: "claude-transcript-missing",
+    retry: "after-refresh",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "claude-transcript-missing",
     },
   },
   clientLimit: {
@@ -4449,6 +4651,13 @@ export const REMOTE_ERROR_CONTRACT = {
       kind: "none",
     },
   },
+  workerRemoved: {
+    code: "worker-removed",
+    retry: "never",
+    ipc: {
+      kind: "none",
+    },
+  },
   workerCommandUnsupported: {
     code: "worker-command-unsupported",
     retry: "never",
@@ -4496,6 +4705,18 @@ export const REMOTE_ERROR_CONTRACT = {
       kind: "result",
       field: "reason",
       reason: "devin-workspace-untrusted",
+    },
+  },
+  devinWorkspaceTrustUnverified: {
+    code: "devin-workspace-trust-unverified",
+    retry: "after-user-action",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "devin-workspace-trust-unverified",
     },
   },
   dshAttachmentsUnavailable: {
@@ -7232,6 +7453,84 @@ export const REMOTE_ERROR_CONTRACT = {
       detail: "TRANSCRIPT_CURSOR_STALE",
     },
   },
+  sendAdmissionUnsettled: {
+    code: "send-admission-unsettled",
+    retry: "after-refresh",
+    http: {
+      status: 409,
+      reasonFor: "stale_state",
+    },
+    ipc: {
+      kind: "result",
+      field: "error",
+      reason: "send-admission-unsettled",
+    },
+  },
+  sendAdmissionRevisionUnavailable: {
+    code: "send-admission-revision-unavailable",
+    retry: "never",
+    http: {
+      status: 409,
+      reasonFor: "stale_state",
+    },
+    ipc: {
+      kind: "result",
+      field: "error",
+      reason: "send-admission-revision-unavailable",
+    },
+  },
+  turnInterleaved: {
+    code: "turn-interleaved",
+    retry: "never",
+    http: {
+      status: 409,
+      reasonFor: "stale_state",
+    },
+    ipc: {
+      kind: "result",
+      field: "error",
+      reason: "turn-interleaved",
+    },
+  },
+  settingsChanged: {
+    code: "settings-changed",
+    retry: "never",
+    http: {
+      status: 409,
+      reasonFor: "stale_state",
+    },
+    ipc: {
+      kind: "result",
+      field: "error",
+      reason: "settings-changed",
+    },
+  },
+  bindingChanged: {
+    code: "binding-changed",
+    retry: "never",
+    http: {
+      status: 409,
+      reasonFor: "stale_state",
+    },
+    ipc: {
+      kind: "result",
+      field: "error",
+      reason: "binding-changed",
+    },
+  },
+  runtimeRestarted: {
+    code: "runtime-restarted",
+    retry: "never",
+    http: {
+      status: 409,
+      reasonFor: "stale_state",
+    },
+    ipc: {
+      kind: "result",
+      field: "error",
+      reason: "runtime-restarted",
+    },
+  },
   staleState: {
     code: "stale_state",
     retry: "unclassified",
@@ -8287,6 +8586,43 @@ export type WorkerRoleChange = {
   updatedBy: "user" | "project-agent";
   /** ISO 8601 edit time. */
   updatedAt: string;
+};
+
+export type ProjectAgentNotice = {
+  text: string;
+  /** Expiry as Unix epoch milliseconds. */
+  expiresAt: number;
+};
+
+export type ProjectAgentWorkerContinuation = {
+  turnId: string;
+  runtimeBootId: string;
+};
+
+export type ProjectAgentAutoTurnWarning = {
+  reason: "auto-turn-milestone";
+  turns: number;
+  id: string;
+};
+
+export type ProjectAgentReviewSummary = {
+  exchange: string;
+  subject: string;
+  author: string;
+  reviewer: string;
+  /** Author's session ID for navigation. Only included when both participants are visible to the caller. */
+  authorSessionId?: string;
+  /** Reviewer's session ID for navigation. Only included when both participants are visible to the caller. */
+  reviewerSessionId?: string;
+  /** Review round. Zero before the initial submission. */
+  round: number;
+  maxRounds: 2 | 3;
+  waitingFor: string;
+  status: "reviewing" | "fixing" | "waiting-limit" | "paused";
+  /** Registered refusal code for the current pending delivery. May be awaiting automatic retry. */
+  deliveryRefusalReason?: string;
+  /** ISO 8601 creation time. */
+  createdAt: string;
 };
 
 export type ConversationSentAttachment = {

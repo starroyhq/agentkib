@@ -1,3 +1,4 @@
+import { verifiedAntigravityVersion } from "./agents/acp/native-launch";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import spawn from "cross-spawn";
@@ -27,6 +28,7 @@ type Spec = {
   npm?: string;
   github?: string;
   prefix?: string;
+  probe?: (executable: string) => Promise<string | undefined>;
 };
 type Installation = {
   id: string;
@@ -111,6 +113,7 @@ const SPECS: Spec[] = [
   {
     agent: "antigravity",
     command: "agy",
+    probe: verifiedAntigravityVersion,
     official: "https://antigravity.google/docs/cli/overview/",
   },
   {
@@ -334,7 +337,9 @@ export class AgentTools {
       const channel = this.#inferChannel(spec, executable, resolved);
       const managerChannel = this.#managerChannel(executable, resolved, channel);
       const manager = managerChannel ? resolveCommand(managerChannel) : null;
-      const version = await this.#probe(executable, manager ?? undefined).catch(() => undefined);
+      const version = await (
+        spec.probe ? spec.probe(executable) : this.#probe(executable, manager ?? undefined)
+      ).catch(() => undefined);
       const verifiedManager =
         manager && (await this.#ownsPackage(spec, channel, executable, resolved, manager))
           ? manager

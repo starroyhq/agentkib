@@ -1,5 +1,9 @@
-import { CLAUDE_COMMAND_REFUSALS, parseRemoteErrorCode } from "@agentkib/runtime-protocol";
-import { stableJson } from "../../sessions/control-admission";
+import {
+  CLAUDE_COMMAND_REFUSALS,
+  claudeInputUsesSlashCommand,
+  parseRemoteErrorCode,
+  REMOTE_ERROR_CODES,
+} from "@agentkib/runtime-protocol";
 import {
   controlReceiptFingerprint,
   finishControlReceiptInTransaction,
@@ -15,6 +19,7 @@ import { sessionCommandKind } from "../../sessions/session-state";
 import { claudeCommandFingerprintInput, validClaudeDeviceId } from "./claude-host-state";
 import { claudeManagedSessionIdPattern } from "./claude-managed-record";
 import { uuidPattern } from "./claude-quit-evidence";
+import { claudeNativeControlFingerprint } from "./claude-send-admission";
 
 export function claudeCommandKind(evidence: Record<string, unknown> | null) {
   const operation = evidence?.operation;
@@ -44,6 +49,27 @@ export function claudeHasPendingOwnership(
   return claudeOwnershipPending(readPendingManagedCommands(dataDir, sessionId), transferring);
 }
 
+export function claudeAcceptedReceipt(
+  sessionId: string,
+  requestId: string,
+  runtimeBootId: string,
+  publicInputHash?: string,
+  live?: Record<string, unknown>,
+  input?: unknown,
+) {
+  return {
+    accepted: true,
+    completed: false,
+    requestId,
+    sessionId,
+    runtimeBootId,
+    controlOutcome: "accepted",
+    ...(claudeInputUsesSlashCommand(input) ? { nativeMessageId: null } : {}),
+    ...(publicInputHash ? { publicInputHash } : {}),
+    ...(live ? { live } : {}),
+  };
+}
+
 export function claudeCommandRecorded(dataDir: string, requestId: string): boolean {
   const database = openManagedLedger(dataDir);
   if (!database) return false;
@@ -54,6 +80,22 @@ export function claudeCommandRecorded(dataDir: string, requestId: string): boole
   } finally {
     database.close();
   }
+}
+
+const sendPreflightDetails = new Set([
+  "stale-Claude-revision",
+  "session-busy",
+  "session-managed-by-another-runtime",
+  "session-already-bridged",
+  "claude-session-fingerprint-changed",
+  ...CLAUDE_COMMAND_REFUSALS,
+]);
+
+function sendPreflightRefusal(reason: string) {
+  return (
+    parseRemoteErrorCode(reason) ??
+    (sendPreflightDetails.has(reason) ? reason : REMOTE_ERROR_CODES.controlPreflightRejected)
+  );
 }
 
 /** Preserve the original request's receipt if a valid control is refused before dispatch. */
@@ -77,24 +119,7 @@ export function recordClaudeControlPreflightRefusal(
   ].some((name) => name === operation);
   if (
     !hostMutation &&
-    !["steer", "stop", "approve", "answer"].some((name) => name === operation) &&
-    (operation !== "send" ||
-      runtimeBootId !== bootId ||
-      ![
-        "claude-owner-busy",
-        "claude-background-session-running",
-        "claude-owner-check-unavailable",
-        "session-already-bridged",
-        "claude-bridge-registry-invalid",
-        "claude-terminal-handover-unavailable",
-        "claude-terminal-handover-workspace-unavailable",
-        "claude-terminal-handover-model-unconfirmed",
-        "claude-terminal-handover-permission-unconfirmed",
-        "claude-session-fingerprint-changed",
-        "claude-terminal-report-unconfirmed",
-        "claude-terminal-report-owner-unavailable",
-        ...CLAUDE_COMMAND_REFUSALS,
-      ].includes(reason))
+    !["send", "steer", "stop", "approve", "answer"].some((name) => name === operation)
   )
     return;
   if (
@@ -111,9 +136,8 @@ export function recordClaudeControlPreflightRefusal(
       (typeof publicInputHash !== "string" || !/^[a-f0-9]{64}$/.test(publicInputHash)))
   )
     return;
-  const { runtimeBootId: _boot, schedulePermitId: _permit, ...logical } = value;
   const fingerprint = controlReceiptFingerprint(
-    hostMutation ? claudeCommandFingerprintInput(value) : stableJson(logical),
+    hostMutation ? claudeCommandFingerprintInput(value) : claudeNativeControlFingerprint(value),
   );
   const result = {
     accepted: false,
@@ -123,10 +147,10 @@ export function recordClaudeControlPreflightRefusal(
     sessionId: id,
     runtimeBootId,
     error:
-      operation === "send"
-        ? reason
-        : runtimeBootId !== bootId
-          ? "stale-runtime-boot"
+      runtimeBootId !== bootId && reason !== "runtime-restarted"
+        ? "stale-runtime-boot"
+        : operation === "send"
+          ? sendPreflightRefusal(reason)
           : (parseRemoteErrorCode(reason) ??
             ([
               "session-runner-unavailable",

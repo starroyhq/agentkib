@@ -1,6 +1,8 @@
+import { statSync } from "node:fs";
 import { resolveCommand, resolveCommands } from "../../command-resolution";
-import type { Commands } from "../../commands";
+import { CommandTimeoutError, type Commands } from "../../commands";
 import { versionAtLeast } from "../../native-version";
+import { isTaskCancellation } from "../../task-executor";
 
 /** The oldest Claude Code managed sessions run. */
 export const CLAUDE_MANAGED_MINIMUM = "2.1.263";
@@ -37,23 +39,50 @@ export function isNewerThanVerified(value: string | null | undefined): boolean {
 }
 
 /**
- * Run `claude --version` and return its output (`X.Y.Z (Claude Code)`), or null when the CLI is
- * missing, fails, times out, prints too much, or prints something that is not a Claude Code
- * version. No minimum version is applied here: callers decide what a version allows.
+ * Observe the version of the PATH installation, without applying a minimum version.
  */
 export async function readClaudeVersion(
   commands: Commands,
   environment: NodeJS.ProcessEnv,
 ): Promise<string | null> {
   const executable = resolveCommand("claude", environment);
-  return executable ? claudeVersionOf(commands, executable, environment) : null;
+  return executable ? (await claudeVersionOf(commands, executable, environment)).version : null;
 }
+
+function executableIdentity(executable: string): string | null {
+  try {
+    const { dev, ino, size, mtimeNs, mode } = statSync(executable, { bigint: true });
+    return `${dev}:${ino}:${size}:${mtimeNs}:${mode}`;
+  } catch {
+    return null;
+  }
+}
+
+const verifiedVersions = new WeakMap<
+  Commands,
+  Map<string, { identity: string; version: string }>
+>();
+const transientSpawn = new Set(["EAGAIN", "EMFILE", "ENFILE", "ETIMEDOUT"]);
+
+type VersionObservation = { version: string | null; identity?: string; retryPending?: true };
 
 async function claudeVersionOf(
   commands: Commands,
   executable: string,
   environment: NodeJS.ProcessEnv,
-): Promise<string | null> {
+): Promise<VersionObservation> {
+  const verified = verifiedVersions.get(commands) ?? new Map();
+  verifiedVersions.set(commands, verified);
+  const identity = executableIdentity(executable);
+  const previous = verified.get(executable);
+  const defer = (): VersionObservation => {
+    const confirmed = verified.get(executable);
+    return confirmed &&
+      confirmed.identity === identity &&
+      executableIdentity(executable) === identity
+      ? { ...confirmed, retryPending: true }
+      : { version: null, retryPending: true };
+  };
   try {
     const output = await commands.run(executable, ["--version"], {
       env: environment,
@@ -62,11 +91,24 @@ async function claudeVersionOf(
       strictOutput: true,
       allowFailure: true,
     });
+    if (output.exitCode === null) return defer();
     const version = output.bytes.toString("utf8").trim();
-    return output.success && supportsClaudeVersion(version, "0.0.0") ? version : null;
-  } catch {
-    return null;
+    if (identity !== executableIdentity(executable)) return defer();
+    if (identity !== null && output.success && supportsClaudeVersion(version, "0.0.0")) {
+      if (!previous && verified.size >= 32) verified.delete(verified.keys().next().value!);
+      verified.set(executable, { identity, version });
+      return { version, identity };
+    }
+  } catch (error) {
+    if (
+      error instanceof CommandTimeoutError ||
+      isTaskCancellation(error) ||
+      transientSpawn.has((error as NodeJS.ErrnoException | null)?.code ?? "")
+    )
+      return defer();
   }
+  if (verified.get(executable) === previous) verified.delete(executable);
+  return { version: null };
 }
 
 export type ClaudeInstallation = {
@@ -75,6 +117,7 @@ export type ClaudeInstallation = {
   /** Its `X.Y.Z (Claude Code)` line. */
   version: string | null;
   reason: "claude-cli-unavailable" | "claude-cli-too-old" | null;
+  retryPending?: true;
 };
 
 /**
@@ -87,12 +130,88 @@ export async function readClaudeInstallation(
   environment: NodeJS.ProcessEnv,
   minimum = CLAUDE_MANAGED_MINIMUM,
 ): Promise<ClaudeInstallation> {
-  let old: ClaudeInstallation | undefined;
+  return (await observeClaudeInstallation(commands, environment, minimum)).installation;
+}
+
+type InstallationObservation = { installation: ClaudeInstallation; identity?: string };
+
+async function observeClaudeInstallation(
+  commands: Commands,
+  environment: NodeJS.ProcessEnv,
+  minimum: string,
+): Promise<InstallationObservation> {
+  let old: InstallationObservation | undefined;
+  let pending = false;
   for (const executable of resolveCommands("claude", environment)) {
-    const version = await claudeVersionOf(commands, executable, environment);
+    const { version, identity, retryPending } = await claudeVersionOf(
+      commands,
+      executable,
+      environment,
+    );
+    pending ||= retryPending === true;
     if (version === null) continue;
-    if (supportsClaudeVersion(version, minimum)) return { executable, version, reason: null };
-    old ??= { executable, version, reason: "claude-cli-too-old" };
+    const state = { executable, version, ...(retryPending && { retryPending }) };
+    if (supportsClaudeVersion(version, minimum))
+      return { installation: { ...state, reason: null }, identity };
+    old ??= { installation: { ...state, reason: "claude-cli-too-old" }, identity };
   }
-  return old ?? { executable: null, version: null, reason: "claude-cli-unavailable" };
+  return (
+    old ?? {
+      installation: {
+        executable: null,
+        version: null,
+        reason: "claude-cli-unavailable",
+        ...(pending && { retryPending: true }),
+      },
+    }
+  );
+}
+
+export class ClaudeInstallationObserver {
+  #flight?: Promise<string | null>;
+  #identity?: string;
+  current?: { at: number; value: string | null; installation: ClaudeInstallation };
+
+  get unavailableSample(): number | undefined {
+    const installation = this.current?.installation;
+    if (installation?.reason === "claude-cli-unavailable" && !installation.retryPending)
+      return this.current?.at;
+  }
+
+  /** Idle supervision only probes when a known installation changes or needs verification. */
+  recheck(commands: Commands, environment: NodeJS.ProcessEnv): Promise<string | null> | undefined {
+    const installation = this.current?.installation;
+    if (
+      installation &&
+      (installation.reason === "claude-cli-unavailable" ||
+        installation.retryPending ||
+        this.#identityChanged(installation))
+    )
+      return this.read(commands, environment);
+  }
+
+  #identityChanged(installation: ClaudeInstallation): boolean {
+    return (
+      installation.executable !== null &&
+      this.#identity !== executableIdentity(installation.executable)
+    );
+  }
+
+  read(commands: Commands, environment: NodeJS.ProcessEnv): Promise<string | null> {
+    const previous = this.current;
+    const ttl = previous?.installation.retryPending ? 5_000 : 30_000;
+    if (previous && Date.now() - previous.at < ttl && !this.#identityChanged(previous.installation))
+      return Promise.resolve(previous.value);
+    this.#flight ??= observeClaudeInstallation(commands, environment, CLAUDE_MANAGED_MINIMUM)
+      .then(({ installation, identity }) => {
+        const value = installation.reason === null ? installation.version : null;
+        this.#identity = identity;
+        this.current = { at: Date.now(), value, installation };
+        return value;
+      })
+      .finally(() => {
+        this.#flight = undefined;
+      });
+    return this.#flight;
+  }
 }

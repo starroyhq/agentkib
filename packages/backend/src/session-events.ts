@@ -23,11 +23,15 @@ export interface ConversationImage {
 }
 export interface ConversationEvent {
   id: string;
+  /** Verified request UUID when a native user message has a different row ID. */
+  clientUserMessageId?: string;
   block_identity?: ConversationBlockIdentity;
   kind: ConversationEventKind;
   compaction_trigger?: ConversationCompactionTrigger;
   turn_id?: string;
   message_phase?: "commentary" | "final_answer";
+  /** Completed Claude update that its native UI displays as a mid-turn summary. */
+  claude_update_summary?: true;
   timestamp: string | null;
   content: string | null;
   tool_name: string | null;

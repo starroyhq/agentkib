@@ -5,6 +5,9 @@ import {
   type ClaudeObservedPermissionMode,
 } from "./claude-managed-runner";
 
+import type { SessionReaders } from "../../session-readers";
+import type { ClaudeContinuationOptions } from "./claude-continuation-options";
+
 const TAIL_BYTES = 128 * 1024;
 const SETTINGS_TAIL_BYTES = 2 * 1024 * 1024;
 const EXTENDED_TAIL_BYTES = 4 * 1024 * 1024;
@@ -280,4 +283,43 @@ export function claudeTurnTokens(usage: Record<string, unknown> | null): number 
     total += Number(value);
   }
   return Number.isSafeInteger(total) ? total : null;
+}
+
+export function bindClaudeSavedTranscriptReads(
+  verify: SessionReaders["verifiedClaudeReadSource"],
+  retainedUsage: ClaudeContinuationOptions["retainedTerminalUsage"],
+) {
+  return {
+    observation(
+      id: string,
+      options: {
+        source?: ReturnType<SessionReaders["verifiedClaudeReadSource"]>;
+        searchEarlier?: boolean;
+      } = {},
+    ) {
+      try {
+        const source = options.source ?? verify(id);
+        const observation = readClaudeTranscriptObservation(
+          source.transcript,
+          source.nativeId,
+          options.searchEarlier,
+        );
+        const retained = retainedUsage?.(id, source, observation, () =>
+          readClaudeTranscriptObservation(source.transcript, source.nativeId, "terminal-usage"),
+        );
+        return retained ? { ...observation, usage: retained } : observation;
+      } catch {
+        return { usage: { available: false, state: "unavailable" as const }, model: undefined };
+      }
+    },
+    model(id: string) {
+      try {
+        const source = verify(id);
+        return readClaudeTranscriptModel(source.transcript, source.nativeId);
+      } catch {
+        // A missing display observation does not fail the settings read.
+        return undefined;
+      }
+    },
+  };
 }

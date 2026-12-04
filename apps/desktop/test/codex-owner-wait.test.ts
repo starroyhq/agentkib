@@ -328,8 +328,10 @@ describe("Codex owner wait", () => {
       restrictNativePolicy: false,
     };
     f.accept(remote);
+    f.changed.mockClear();
     await vi.advanceTimersByTimeAsync(2_000);
     expect(f.deliver).not.toHaveBeenCalled();
+    expect(f.changed).toHaveBeenCalledExactlyOnceWith(remote.request.sessionId);
     expect(f.ownerWait.scheduleList()).toMatchObject([
       {
         agent: "codex",

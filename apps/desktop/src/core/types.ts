@@ -1380,6 +1380,7 @@ export interface ConversationEvent {
   kind: ConversationEventKind;
   turn_id?: string;
   message_phase?: MessagePhase;
+  claude_update_summary?: import("@agentkib/web-client").ConversationEvent["claude_update_summary"];
   timestamp?: string;
   /** Present on compaction boundaries. Unknown means the native record did not report a trigger. */
   compaction_trigger?: ConversationCompactionTrigger;

@@ -3,16 +3,26 @@ import { McpReadWork } from "./mcp-read-work";
 import { SessionTransferReadWork } from "./session-transfer-read-work";
 import type { HandoffReadInput, HandoffReadKind, HandoffReadOutput } from "./handoff-read-tasks";
 import { BackendTaskError, BoundedTaskQueue } from "./task-executor";
+import type { CatalogObservationInput } from "./sessions/history-provider";
 
 type NativeRead = Extract<
   HandoffReadKind,
-  `devin-${string}` | "dsh-history" | "claude-catalog-transcripts"
+  | `devin-${string}`
+  | "dsh-history"
+  | "claude-catalog-transcripts"
+  | "codex-indexed-ref-hints"
+  | "read-state-transcript"
 >;
 
 /** Native reads share one bounded lane, separate from handoffs and search. */
 export class NativeHistoryWork {
   readonly #queue = new BoundedTaskQueue({ name: "Native history", timeoutMs: 15_000 });
   #worker: HandoffWork;
+  #catalogWorker?: HandoffWork;
+  readonly #catalogQueue = new BoundedTaskQueue({
+    name: "Codex catalog observation",
+    timeoutMs: 15_000,
+  });
   readonly mcpReads: McpReadWork;
   readonly sessionTransferReads: SessionTransferReadWork;
 
@@ -39,10 +49,20 @@ export class NativeHistoryWork {
     });
   }
 
+  observeCodexCatalog(input: CatalogObservationInput) {
+    return this.#catalogQueue.run((task) => {
+      if (!this.#catalogWorker || this.#catalogWorker.closed)
+        this.#catalogWorker = new HandoffWork({ filename: this.filename });
+      return this.#catalogWorker.read("codex-catalog-observation", input, task);
+    });
+  }
+
   async close() {
     this.#queue.stop();
+    this.#catalogQueue.stop();
     await Promise.all([
       this.#queue.drain().then(() => this.#worker.close()),
+      this.#catalogQueue.drain().then(() => this.#catalogWorker?.close()),
       this.mcpReads.close(),
       this.sessionTransferReads.close(),
     ]);

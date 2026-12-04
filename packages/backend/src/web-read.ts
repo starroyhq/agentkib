@@ -1,3 +1,7 @@
+import {
+  prepareCodexWorkspaceResume,
+  confirmCodexWorkspaceRoles,
+} from "./agents/codex/workspace-role-resume";
 import type { OrchestrationService } from "./orchestration-service";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -21,6 +25,8 @@ import {
 } from "./agents/codex/managed-session-catalog";
 import { CodexSessionProvider } from "./agents/codex/session-provider";
 import { DevinSessionProvider } from "./agents/devin/session-provider";
+import { DshHostQueue } from "./agents/dsh/dsh-host-queue";
+import type { ClaudeHostWork } from "./agents/claude/claude-host-state";
 import { DshSessionProvider } from "./agents/dsh/session-provider";
 import { assignmentReplyScope } from "./assignment-reply-scope";
 import { indexedSessionScopeEnabled as indexEnabled } from "./preferences";
@@ -52,6 +58,9 @@ import {
   type ManagedControlRequest,
 } from "./sessions/control-admission";
 import type { LaneObserver } from "./sessions/lane-observer";
+import { ProviderPolicy } from "./sessions/provider-policy";
+import { ProviderPolicyControl } from "./sessions/provider-policy-control";
+import { captureProviderWork, parkProviderWork } from "./sessions/provider-policy-work";
 import {
   createSessionProviders,
   getSessionProviderReader,
@@ -155,6 +164,7 @@ function unavailableClaudeProvider(): SessionProviders["claude-code"] {
 export class WebReadRequests {
   readonly #codex: CodexSessionProvider;
   readonly sessionProviders: SessionProviderRegistry;
+  readonly providerSettings: ProviderPolicyControl;
 
   codexSessionProvider(): CodexSessionProvider {
     return this.#codex;
@@ -180,6 +190,7 @@ export class WebReadRequests {
   #controlSessions = new Map<string, { count: number; observed: boolean }>();
   #laneObserver?: LaneObserver;
   readonly #serialQueue: SerialSessionQueue;
+  readonly #dshQueue?: DshHostQueue;
   #closing?: Promise<void>;
   #shuttingDown = false;
   #operations = new Set<Promise<unknown>>();
@@ -210,14 +221,16 @@ export class WebReadRequests {
     readonly sessionIndex?: SessionIndex,
     readonly catalogChanged?: () => void,
     private readonly claudeProvider = unavailableClaudeProvider(),
-    dshProvider = new DshSessionProvider(),
-    personControlled?: (sessionId: string, operation: string) => void,
+    private readonly dshProvider = new DshSessionProvider(),
+    personControlled?: (sessionId: string, operation: string, nativeDispatched?: boolean) => void,
     requestCodexSession?: (request: Record<string, unknown>) => Promise<unknown>,
     deferredCodex?: Pick<
       OrchestrationService,
       "checkDeferredCodexSend" | "deferredCodexSendResult"
-    >,
+    > &
+      Partial<Pick<OrchestrationService, "userDelegationPaused">>,
     private readonly readCatalogCheckouts: CatalogCheckoutRead = readCatalogCheckoutFacts,
+    private readonly providerPolicy = new ProviderPolicy(dataDir, environment),
   ) {
     this.#codex = new CodexSessionProvider({
       store,
@@ -236,6 +249,7 @@ export class WebReadRequests {
       observeLane: (notify) => this.#observeLane(notify),
       isShuttingDown: () => this.#shuttingDown,
       isClosing: () => this.#closing !== undefined,
+      userDelegationPaused: deferredCodex?.userDelegationPaused,
       assertOpen: () => this.#assertOpen(),
       runOperation: (run) => this.#runOperation(run),
       admitControl: (request, execute) =>
@@ -263,9 +277,19 @@ export class WebReadRequests {
           this.#observeLane((observer) => observer.waiting(sessionId, turnId, "awaiting-approval")),
         ended: (turnId, outcome, durationMs, replyText) =>
           this.#observeLane((observer) =>
-            observer.turnEnded(sessionId, turnId, outcome, durationMs, undefined, replyText),
+            observer.turnEnded(
+              sessionId,
+              turnId,
+              outcome,
+              durationMs,
+              undefined,
+              replyText,
+              undefined,
+              true,
+            ),
           ),
       }),
+      launchRevision: () => providerPolicy.launchRevision("antigravity"),
       admitControl: (request, execute) =>
         this.#managedControlAdmission(request, antigravityManagedControlSchema, execute),
       queue: (request) => this.managedQueueList(request),
@@ -290,11 +314,14 @@ export class WebReadRequests {
       recordResult: (target, result, options) => this.#resultObserver?.(target, result, options),
       taskStarted: (sessionId, requestId, turnId) =>
         this.#observeAcpTaskStart(sessionId, requestId, turnId),
-      turnEnded: (...args) => this.#observeLane((observer) => observer.turnEnded(...args)),
+      turnEnded: (...args) =>
+        this.#observeLane((observer) => observer.turnEnded(...args, undefined, true)),
       laneWaiting: (sessionId, turnId) =>
         this.#observeLane((observer) => observer.waiting(sessionId, turnId, "waiting-approval")),
-      isShuttingDown: () => this.#shuttingDown,
+      isShuttingDown: () => this.#shuttingDown || !providerPolicy.isEnabled("devin"),
+      launchRevision: () => providerPolicy.launchRevision("devin"),
       serialQueueTarget: (sessionId) => this.#serialQueueTarget(sessionId),
+      userDelegationPaused: deferredCodex?.userDelegationPaused,
       admitControl: (request, execute) =>
         this.#managedControlAdmission(request, managedControlSchema, execute),
       queue: (request) => this.managedQueueList(request),
@@ -306,18 +333,42 @@ export class WebReadRequests {
       personControlled,
       normalizeContextUsage,
     });
-    this.sessionProviders = createSessionProviders(this, dshProvider);
+    const session = (id: string) => store.sessions.get(id);
+    this.providerSettings = new ProviderPolicyControl(dataDir, providerPolicy, {
+      capture: (database, agent) => {
+        const active = new Map<string, string>();
+        const provider = agent === this.#devin.agent ? this.#devin : this.#antigravity;
+        // The iterator consults resident state only, including turns awaiting approval.
+        for (const _ of provider.runningSessionIds((id, turnId) => active.set(id, turnId))) {
+          // Consume the iterator to visit all resident turns.
+        }
+        return captureProviderWork(database, agent, session, active);
+      },
+      park: (database, agent) => parkProviderWork(database, agent, session),
+      committed: (agent, enabled) => {
+        if (!enabled) this.#serialQueue.withdrawProviderPermits(agent);
+        if (!enabled && agent === this.#devin.agent) this.#devin.parkUsageLimits();
+        catalogChanged?.();
+      },
+    });
+    this.sessionProviders = createSessionProviders(this, dshProvider, (id) =>
+      providerPolicy.isEnabled(id),
+    );
     this.#serialQueue = new SerialSessionQueue(
       dataDir,
       this.#bootId,
       (id) => this.#serialQueueTarget(id),
       (id) => this.#serialQueueLive(id),
-      (value, beforeDispatch) => this.#dispatchSerialQueue(value, beforeDispatch),
+      (value, beforeDispatch, restrictNativePolicy, item) =>
+        this.#dispatchSerialQueue(value, beforeDispatch, restrictNativePolicy, item),
       (id) =>
         this.publishConversationEvent?.(id, "invalidate", {
           domains: ["queue", "receipts", "capabilities"],
         }),
+      (id) => this.#serialQueueTarget(id, true),
     );
+    if (dshProvider.bridge)
+      this.#dshQueue = new DshHostQueue(this.#serialQueue, dshProvider.bridge);
   }
 
   close(): void {
@@ -334,6 +385,7 @@ export class WebReadRequests {
     this.#shuttingDown = true;
     this.#codex.stopTimers();
     this.#devin.beginShutdown();
+    this.#dshQueue?.close();
     this.#codex.closeDiscovery();
     return (this.#closing = this.#close());
   }
@@ -449,12 +501,29 @@ export class WebReadRequests {
     return this.#codex.adoptCodexLead(sessionId, workspaceId, remote, confirm);
   }
 
+  codexWorkspaceResumeRefusal(sessionId: string) {
+    return this.#codex.workspaceResumeRefusal(sessionId);
+  }
+
+  prepareCodexWorkspaceResume(params: Record<string, unknown>) {
+    return prepareCodexWorkspaceResume(this.#codex, params);
+  }
+
+  confirmCodexWorkspaceRoles(params: Record<string, unknown>, register: () => Promise<unknown>) {
+    return confirmCodexWorkspaceRoles(this.#codex, params, register);
+  }
+
   runnerHasLeadTools(sessionId: string): boolean | null {
     return this.#codex.runnerHasLeadTools(sessionId);
   }
 
   usageLimited(sessionId: string): boolean {
     return this.#codex.usageLimited(sessionId);
+  }
+
+  resumeDueUsageLimit(sessionId: string): void {
+    this.#codex.resumeDueUsageLimit(sessionId);
+    this.#devin.resumeDueUsageLimit(sessionId);
   }
 
   refreshWorkerUsageLimit(sessionId: string, agent: unknown) {
@@ -532,12 +601,21 @@ export class WebReadRequests {
     return this.#codex.managedResume(value, restrictNativePolicy);
   }
 
-  #serialQueueTarget(sessionId: string) {
+  #serialQueueTarget(sessionId: string, receiptsOnly = false) {
     const summary = this.store.sessions.get(sessionId);
+    const dsh = this.dshProvider.bridge?.queueIdentity(sessionId);
+    if (
+      dsh &&
+      (!summary ||
+        (!summary.archived && !summary.sidechain && summary.workspace_id === dsh.workspaceId)) &&
+      (receiptsOnly || this.providerPolicy.isEnabled("deepseek-harness"))
+    )
+      return { agent: this.dshProvider.agent, ...dsh } as const;
     if (
       !summary ||
       summary.archived ||
       summary.sidechain ||
+      (!receiptsOnly && !this.providerPolicy.isEnabled(summary.agent)) ||
       (summary.agent !== "devin" && summary.agent !== "antigravity")
     )
       return;
@@ -550,7 +628,9 @@ export class WebReadRequests {
   }
 
   async #serialQueueLive(sessionId: string): Promise<Record<string, unknown>> {
-    switch (this.#serialQueueTarget(sessionId)?.agent) {
+    const agent = this.#serialQueueTarget(sessionId)?.agent;
+    if (agent === this.dshProvider.agent && this.#dshQueue) return this.#dshQueue.live(sessionId);
+    switch (agent) {
       case "devin":
         return this.#devin.live(sessionId);
       case "antigravity":
@@ -560,14 +640,39 @@ export class WebReadRequests {
     }
   }
 
-  #dispatchSerialQueue(value: Record<string, unknown>, beforeDispatch: () => void) {
+  #dispatchSerialQueue(
+    value: Record<string, unknown>,
+    beforeDispatch: () => void,
+    restrictNativePolicy: boolean,
+    item: ClaudeHostWork,
+  ) {
     return this.#runOperation(() => {
       const target =
         typeof value.sessionId === "string" ? this.#serialQueueTarget(value.sessionId) : null;
       if (!target || value.operation !== "send") throw new Error("invalid-scheduled-operation");
-      if (target.agent === "antigravity") return this.#antigravity.control(value, beforeDispatch);
+      if (target.agent === "antigravity")
+        return this.#antigravity.control(value, beforeDispatch, restrictNativePolicy);
+      if (target.agent === this.dshProvider.agent && this.#dshQueue)
+        return this.#dshQueue.dispatch(value, beforeDispatch, item);
       return this.#devin.control(value, beforeDispatch);
     });
+  }
+
+  dshQueueRequest(value: Record<string, unknown> & { sessionId: string }, delegated: boolean) {
+    return this.#runOperation(() => {
+      if (!this.#dshQueue) throw new Error("session-unavailable");
+      return this.#dshQueue.request(value, delegated);
+    });
+  }
+
+  async dshQueueLive(sessionId: string) {
+    if (!this.#dshQueue) throw new Error("session-unavailable");
+    const live = await this.#dshQueue.live(sessionId);
+    return { ...live, workerRoleContextGeneration: live.connectionGeneration };
+  }
+
+  observeDshQueue(sessionId: string) {
+    this.#dshQueue?.observe(sessionId);
   }
 
   #observeAcpTaskStart(sessionId: string, requestId: string, turnId?: string) {
@@ -576,8 +681,8 @@ export class WebReadRequests {
     );
   }
 
-  serialScheduleList() {
-    return this.#runOperation(() => this.#serialQueue.scheduleList());
+  serialScheduleList(onSkipped?: () => void) {
+    return this.#runOperation(() => this.#serialQueue.scheduleList(onSkipped));
   }
 
   serialSchedule(request: Record<string, unknown>) {
@@ -667,10 +772,17 @@ export class WebReadRequests {
   /** A device lost access: AgentKib no longer continues in its name after a usage limit. */
   invalidateUsageLimitDevice(deviceId: string): void {
     this.#codex.invalidateUsageLimitDevice(deviceId);
-    this.#devin.invalidateUsageLimitDevice(deviceId);
+    this.#devin.parkUsageLimits(deviceId);
   }
 
-  managedControl(value: unknown, restrictNativePolicy = false) {
+  managedControl(
+    value: unknown,
+    restrictNativePolicy = false,
+    {
+      delegated = false,
+      beforeAcpDispatch,
+    }: { delegated?: boolean; beforeAcpDispatch?: () => void } = {},
+  ) {
     return this.#runOperation(() => {
       if (!isObject(value) || typeof value.sessionId !== "string")
         throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
@@ -678,6 +790,7 @@ export class WebReadRequests {
       if (!provider) throw new Error("unsupported-session-provider");
       if (provider === this.#antigravity && !this.#antigravity.acpEnabled)
         throw new Error(ANTIGRAVITY_ACP_DISABLED);
+      if (provider === this.dshProvider) return this.dshProvider.control(value);
       if (
         this.#serialQueueTarget(value.sessionId) &&
         [
@@ -689,9 +802,11 @@ export class WebReadRequests {
           "queue-resume",
         ].includes(String(value.operation))
       )
-        return this.#serialQueue.control(value);
+        return this.#serialQueue.control(value, delegated);
       if (value.operation === "settings" && "updateSettings" in provider)
         return provider.updateSettings(value);
+      if (provider === this.#antigravity)
+        return this.#antigravity.control(value, beforeAcpDispatch, restrictNativePolicy);
       return provider === this.#codex
         ? this.#codex.control(value, restrictNativePolicy)
         : provider.control(value);
@@ -1053,8 +1168,8 @@ export class WebReadRequests {
     return result;
   }
 
-  antigravityWorkerAvailable(sessionId: string) {
-    return this.#antigravity.workerAvailable(sessionId);
+  antigravityWorkerRefusal(sessionId: string) {
+    return this.#antigravity.workerRefusal(sessionId);
   }
 
   antigravityWorkerEvents(sessionId: string, limit: number) {

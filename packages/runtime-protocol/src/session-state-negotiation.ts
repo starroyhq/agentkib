@@ -54,3 +54,5 @@ export function negotiateSessionState(
   const state = parseSessionState(value);
   return state ? { kind: "v1", state } : { kind: "unavailable" };
 }
+/** Host-to-runtime only. The final dispatch carries the grant observed before waiting. */
+export type ClaudeSendPhase = "wait" | { grant: string };

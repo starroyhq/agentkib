@@ -25,18 +25,26 @@ async function withPlainRollout<T>(
 
 export function createCodexHistoryReader({
   codex,
+  nativeHistory,
   store,
   paging,
   imageScope,
+  codexRefHint,
   verifiedCodexControlDirectory,
   verifiedCodexSubagentParent,
 }: SessionHistoryContext): SessionHistoryProvider {
-  function indexedSource(id: string, workspace: string | null, collection?: SessionCollection) {
+  async function indexedSource(
+    id: string,
+    workspace: string | null,
+    collection?: SessionCollection,
+  ) {
     const matches = (nativeRef: string) => store.id("codex", nativeRef) === id;
+    const hint =
+      store.nativeRefHint?.(id) ?? codex.knownIndexedRef(id) ?? (await codexRefHint?.(id));
     const source = codex
       .list(workspace, {
         ...(collection === undefined ? {} : { collection }),
-        nativeRef: codex.knownIndexedRef(id),
+        nativeRef: hint,
         matches,
       })
       .sessions.find(
@@ -66,6 +74,18 @@ export function createCodexHistoryReader({
         incomplete: listing.incomplete,
       };
     },
+    observeCatalog: nativeHistory
+      ? (generation, workspaces, sweep) => {
+          const { HOME, USERPROFILE, TMPDIR, TEMP, TMP } = codex.environment;
+          const environment = { CODEX_HOME: codex.home(), HOME, USERPROFILE, TMPDIR, TEMP, TMP };
+          return nativeHistory.observeCodexCatalog({
+            generation: JSON.stringify([generation, environment, workspaces]),
+            environment,
+            workspaces,
+            sweep,
+          });
+        }
+      : undefined,
     listCollection(collection, matches) {
       const listing = codex.list(null, { collection, matches });
       return {
@@ -73,14 +93,14 @@ export function createCodexHistoryReader({
         incomplete: listing.incomplete,
       };
     },
-    resolve(id, workspace) {
-      const source = indexedSource(id, workspace);
+    async resolve(id, workspace) {
+      const source = await indexedSource(id, workspace);
       return source
         ? { native: withSessionDirectory(source), workspace, transcript: source.transcript }
         : undefined;
     },
-    resolveCollection(id, collection) {
-      const source = indexedSource(id, null, collection);
+    async resolveCollection(id, collection) {
+      const source = await indexedSource(id, null, collection);
       return source
         ? { native: source.session, workspace: source.cwd, transcript: source.transcript }
         : undefined;

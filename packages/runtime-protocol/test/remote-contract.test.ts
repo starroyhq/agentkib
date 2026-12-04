@@ -8,6 +8,7 @@ import {
   REMOTE_CONTRACT_VERSION,
   REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT,
   REMOTE_CONVERSATION_EVENTS,
+  REMOTE_CONVERSATION_INPUT_CORRELATION,
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
@@ -17,6 +18,8 @@ import {
   REMOTE_MANAGED_ACTION_OPERATIONS,
   REMOTE_NOTIFICATION_POLICY_CONTRACT,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
+  REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT,
+  REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT,
   REMOTE_READ_STATE_UPDATE_CONTRACT,
   REMOTE_RECEIPT_ROUTE,
   REMOTE_REQUEST_PATH,
@@ -33,6 +36,7 @@ import {
   SESSION_MESSAGE_LIMITS,
   parseSessionState,
   type ConversationBlockIdentity,
+  type ProjectAgentNotice,
   type RemoteErrorRetry,
   type SessionQuestionReplyFields,
   type SessionState,
@@ -45,7 +49,11 @@ import type {
   ProjectAgentAssignWorkersInput,
 } from "../src/project-agent-eligibility.ts";
 import type { SessionInteractionQuestion } from "../src/session-interactions.ts";
-import type { ConversationEventPage } from "../../web-client/src/conversation-event.ts";
+import type {
+  ConversationEvent,
+  ConversationEventPage,
+} from "../../web-client/src/conversation-event.ts";
+import type { ControlReceipt, ProjectAgentState } from "../../web-client/src/index.ts";
 
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
@@ -213,6 +221,49 @@ test("Worker role editing shares limits, authorship and activity fields across c
   assert.deepEqual(change.properties.roleLabel.type, ["string", "null"]);
 });
 
+test("Project Agent review overview keeps navigation IDs optional and exposes four display states", () => {
+  const { container, field, optional, schema } = REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT;
+  const rows = JSON.parse(
+    readFileSync(new URL("./fixtures/project-agent-reviews.json", import.meta.url), "utf8"),
+  ) as Record<"legacy" | "withoutParticipantIds" | "current", { lead: ProjectAgentState }>;
+  assert.equal(optional, true);
+  assert.equal(Object.hasOwn(rows.legacy[container], field), false);
+  const olderReview = rows.withoutParticipantIds[container][field]?.[0];
+  assert.ok(olderReview);
+  assert.deepEqual(Object.keys(olderReview).sort(), [...schema.required].sort());
+  assert.equal(schema.properties.authorSessionId.type, "string");
+  assert.equal(schema.properties.reviewerSessionId.type, "string");
+  assert.equal(schema.properties.deliveryRefusalReason.type, "string");
+  const current = rows.current[container];
+  const reviews = current[field];
+  assert.ok(reviews);
+  assert.deepEqual(
+    reviews.map(({ status }) => status),
+    schema.properties.status.enum,
+  );
+  for (const review of reviews) {
+    const keys = Object.keys(review);
+    assert.ok(schema.required.every((key) => keys.includes(key)));
+    assert.ok(keys.every((key) => Object.hasOwn(schema.properties, key)));
+    assert.equal(
+      current.workers.find(({ sessionId }) => sessionId === review.authorSessionId)?.name,
+      review.author,
+    );
+    assert.equal(
+      current.workers.find(({ sessionId }) => sessionId === review.reviewerSessionId)?.name,
+      review.reviewer,
+    );
+    assert.ok([review.author, review.reviewer].includes(review.waitingFor));
+    assert.ok(schema.properties.maxRounds.enum.includes(review.maxRounds));
+    assert.ok(Number.isFinite(Date.parse(review.createdAt)));
+  }
+  assert.equal(reviews[0]?.deliveryRefusalReason, undefined);
+  assert.equal(
+    reviews[3]?.deliveryRefusalReason,
+    REMOTE_ERROR_CODES.claudeTerminalHandoverPermissionUnconfirmed,
+  );
+});
+
 test("Claude body identity examples keep fields optional and preserve the legacy wire data", () => {
   type Example = {
     live: {
@@ -378,6 +429,13 @@ test("the shared info and access responses negotiate current and legacy hosts", 
     fixture.access.approved[REMOTE_CAPABILITIES.access.taskSummaryVersion],
     REMOTE_FEATURE_VERSIONS.taskSummaryVersion,
   );
+  const sendAdmission = REMOTE_CAPABILITIES.access.sendAdmissionVersion;
+  assert.equal(
+    fixture.access.approvedWithAnswerNotes[sendAdmission],
+    REMOTE_FEATURE_VERSIONS.sendAdmissionVersion,
+  );
+  assert.equal(fixture.access.approved[sendAdmission], undefined);
+  assert.equal(fixture.access.unpaired[sendAdmission], undefined);
   const notesCapability = REMOTE_CAPABILITIES.access.answerNotesVersion;
   assert.equal(
     fixture.access.approvedWithAnswerNotes[notesCapability],
@@ -394,6 +452,43 @@ test("approved hosts may advertise the shared UTF-8 message budget", () => {
   assert.equal(fixture.access.approved[key], undefined);
   assert.ok(Buffer.byteLength("长篇报告".repeat(50_000)) <= SESSION_MESSAGE_LIMITS.bytes);
   assert.ok(6 * SESSION_MESSAGE_LIMITS.bytes < SESSION_MESSAGE_LIMITS.requestBodyBytes);
+});
+
+test("Project Agent notice is an optional field on the existing lead overview", () => {
+  const {
+    leadField,
+    noticeField,
+    noticeOptional,
+    notice: schema,
+  } = REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT;
+  const { withNotice, beforeNoticeSupport } = fixture.projectAgentOverview;
+  const { [noticeField]: notice, ...lead }: { notice: ProjectAgentNotice } = withNotice[leadField];
+  assert.equal(noticeOptional, true);
+  assert.deepEqual({ ...withNotice, [leadField]: lead }, beforeNoticeSupport);
+  assert.deepEqual(Object.keys(notice).sort(), [...schema.required].sort());
+  assert.ok(notice.text.length > 0 && notice.text.length <= schema.properties.text.maxLength);
+  assert.ok(
+    Number.isSafeInteger(notice.expiresAt) &&
+      notice.expiresAt >= schema.properties.expiresAt.minimum,
+  );
+});
+
+test("Worker continuation is optional, and carries the exact turn and runtime boot", () => {
+  const { continuation } = REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT;
+  const { request, worker, disabled, oldHost, receipt } =
+    fixture.projectAgentOverview.withContinuation;
+  assert.equal(continuation.optional, true);
+  assert.equal(request.operation, continuation.operation);
+  const { operation: _operation, ...fields } = request;
+  assert.deepEqual(Object.keys(fields).sort(), [...continuation.requestFields].sort());
+  assert.deepEqual(worker[continuation.workerField], {
+    turnId: request.turnId,
+    runtimeBootId: request.runtimeBootId,
+  });
+  assert.equal(disabled[continuation.workerField], null);
+  assert.equal(Object.hasOwn(oldHost, continuation.workerField), false);
+  assert.equal(receipt.requestId, request.requestId);
+  assert.equal(receipt.controlOutcome, "accepted");
 });
 
 test("paired Worker assignment is an additive versioned operation on the existing route", () => {
@@ -453,6 +548,18 @@ test("paired Worker assignment is an additive versioned operation on the existin
       ({ assigned, reason }) => assigned && reason === REMOTE_ERROR_CODES.sessionIsAWorker,
     ),
   );
+  for (const error of [
+    REMOTE_ERROR_CONTRACT.devinWorkspaceUntrusted,
+    REMOTE_ERROR_CONTRACT.devinWorkspaceTrustUnverified,
+  ]) {
+    const reason = error.code;
+    const candidate = options.candidates.find((item) => item.reason === reason);
+    assert.equal(candidate?.agent, "devin");
+    assert.deepEqual(candidate?.eligibility?.availability, { available: false, reason });
+    assert.equal(candidate?.eligibility?.actions.send, false);
+    assert.equal(error.retry, "after-user-action");
+    assert.equal(error.http.status, 409);
+  }
 });
 
 test("manual read-state updates are optional and only advertised to approved readers", () => {
@@ -718,4 +825,29 @@ test("the compaction boundary examples use the generated timeline contract", () 
     }
   }
   assert.deepEqual(boundaries, triggers);
+});
+
+test("native input correlation distinguishes a matching row, retirement and missing evidence", () => {
+  type FoundReceipt = Extract<ControlReceipt, { found: true; sessionId: string }>;
+  const { managedInsertion, terminalReceipt, exitedWriterReceipt, pendingReceipt } = JSON.parse(
+    readFileSync(
+      new URL("./fixtures/conversation-input-correlation.json", import.meta.url),
+      "utf8",
+    ),
+  ) as {
+    managedInsertion: ConversationEvent;
+    terminalReceipt: FoundReceipt;
+    exitedWriterReceipt: FoundReceipt;
+    pendingReceipt: FoundReceipt;
+  };
+  const { eventField, receiptField, optional, receiptNull } = REMOTE_CONVERSATION_INPUT_CORRELATION;
+  assert.ok(optional);
+  assert.ok(managedInsertion[eventField]);
+  assert.notEqual(managedInsertion[eventField], managedInsertion.id);
+  assert.ok(terminalReceipt.ack?.[receiptField]);
+  assert.notEqual(terminalReceipt.ack?.[receiptField], terminalReceipt.requestId);
+  assert.equal(receiptNull, "stop-waiting-for-native-row");
+  assert.equal(exitedWriterReceipt.ack?.[receiptField], null);
+  assert.equal(exitedWriterReceipt.status, "unknown");
+  assert.equal(pendingReceipt.ack?.[receiptField], undefined);
 });

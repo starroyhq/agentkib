@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { claudeVisibleUpdate } from "./agents/claude/claude-visible-update";
 import {
   REMOTE_CONVERSATION_EVENTS,
   sessionProviderDeclaration,
@@ -31,7 +32,10 @@ import {
   claudeQuestionHistory,
   claudeQuestionHistoryResult,
 } from "./agents/claude/claude-question-history";
-import { claudeInsertedInput } from "./agents/claude/claude-inserted-input";
+import {
+  claudeInsertedInput,
+  claudeInsertedInputRequest,
+} from "./agents/claude/claude-inserted-input";
 import {
   nativeClaudeBlockIdentity,
   type ClaudeBlockSource,
@@ -330,8 +334,9 @@ function message(
   page: ConversationEvent[],
   id = `event-${offset}`,
   images: ConversationImage[] = [],
-  workerReportRequestId?: string,
+  provenance?: { workerReportRequestId?: string; clientUserMessageId?: string },
 ): void {
+  const { workerReportRequestId, clientUserMessageId } = provenance ?? {};
   // AgentKib's continue after a usage limit is an instruction to the model, not the person's
   // message; Claude Code does not show its own either.
   if (kind === "user-message" && isAutoContinueText(content)) return;
@@ -345,6 +350,7 @@ function message(
     duration_ms: null,
     attachment_count: Math.max(attachments, images.length),
     ...(images.length ? { images } : {}),
+    ...(clientUserMessageId ? { clientUserMessageId } : {}),
     ...(workerReportRequestId ? { worker_report_request_id: workerReportRequestId } : {}),
   };
   if (turn !== null) event.turn_id = turn;
@@ -855,6 +861,11 @@ function parseRecord(
   if (state.format === "claude-code") {
     if (row?.type === "attachment") {
       const text = messageText(claudeInsertedInput(row.attachment));
+      const id =
+        typeof row.uuid === "string" && claudeMessageIdPattern.test(row.uuid)
+          ? row.uuid
+          : undefined;
+      const source = id && claudeInsertedInputRequest(row);
       if (hasText(text))
         message(
           state,
@@ -867,9 +878,11 @@ function parseRecord(
           null,
           undefined,
           page,
-          typeof row.uuid === "string" && claudeMessageIdPattern.test(row.uuid)
-            ? row.uuid
-            : `event-${offset}`,
+          id,
+          undefined,
+          {
+            clientUserMessageId: source && claudeMessageIdPattern.test(source) ? source : undefined,
+          },
         );
       return;
     }
@@ -1056,32 +1069,47 @@ function parseRecord(
         : stopReason === "end_turn"
           ? "final_answer"
           : undefined;
+    const canShowUpdate =
+      row.type === "assistant" &&
+      row.message?.role === "assistant" &&
+      row.thinkingDisplay === "updates" &&
+      !row.isMeta &&
+      !row.isSidechain &&
+      !row.isVirtual &&
+      !row.isSynthetic &&
+      row.parent_tool_use_id == null &&
+      row.parentToolUseId == null &&
+      !synthetic;
     if (kind === "agent-message" && Array.isArray(content) && !claudeCommandMarkup(text ?? "")) {
       for (let index = content.length - 1; index >= 0; index--) {
         const block = content[index];
-        if (
-          !["text", "input_text", "output_text"].includes(block?.type) ||
-          typeof block.text !== "string"
-        )
-          continue;
-        if (!hasText(block.text) || claudeCommandMarkup(block.text)) continue;
+        const update = canShowUpdate ? claudeVisibleUpdate(block) : undefined;
+        const body =
+          update ??
+          (["text", "input_text", "output_text"].includes(block?.type) ? block.text : undefined);
+        if (typeof body !== "string" || !hasText(body) || claudeCommandMarkup(body)) continue;
         const pendingCount = state.pending.length;
         message(
           state,
           offset,
           kind,
           timestamp,
-          block.text,
+          body,
           0,
           true,
           null,
-          messagePhase,
+          update === undefined ? messagePhase : "commentary",
           page,
-          index === 0 ? messageId : `${messageId}:text:${index}`,
+          update === undefined
+            ? index === 0
+              ? messageId
+              : `${messageId}:text:${index}`
+            : `${messageId}:update:${index}`,
         );
         if (state.pending.length > pendingCount) {
           const event = state.pending.pop()!;
           if (synthetic) markCliOutput([event]);
+          if (update !== undefined) event.claude_update_summary = true;
           rowEvents.push({ index, event });
         }
       }
@@ -1137,7 +1165,7 @@ function parseRecord(
     ) {
       const first = [...rowEvents]
         .sort((a, b) => a.index - b.index)
-        .find(({ event }) => event.kind === kind);
+        .find(({ event }) => event.kind === kind && !event.claude_update_summary);
       if (first) {
         first.event.images = images;
         first.event.attachment_count = Math.max(first.event.attachment_count, attachments);
@@ -1160,7 +1188,7 @@ function parseRecord(
     // The file is read newest-first and the page is reversed before return.
     // Queue this row in reverse block order so text and tool items retain the
     // exact order of the native content array after that final reversal.
-    if (rowEvents.length === 1) {
+    if (rowEvents.length === 1 && !rowEvents[0]!.event.claude_update_summary) {
       const { event } = rowEvents[0]!;
       const identity = nativeClaudeBlockIdentity(
         state.claudeBlockSource,
@@ -1239,7 +1267,7 @@ function parseRecord(
         page,
         `event-${offset}`,
         images,
-        workerReportRequestId,
+        { workerReportRequestId },
       );
   } else if (row?.type === "response_item" && payload?.type === "message") {
     if (!["user", "assistant"].includes(payload.role)) return;
@@ -1274,7 +1302,7 @@ function parseRecord(
       page,
       `event-${offset}`,
       images,
-      workerReportRequestId,
+      { workerReportRequestId },
     );
   } else if (
     row?.type === "response_item" &&

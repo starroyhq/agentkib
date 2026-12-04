@@ -11,8 +11,13 @@ import {
 import path from "node:path";
 import { restrictRemotePath } from "./remote-tls";
 import { codexAttributionChanged } from "./scope-versions";
-import { beginSqliteWrite } from "./sqlite-lock-timing";
+import { beginSqliteWrite, sqliteLockFailure } from "./sqlite-lock-timing";
 import { projectCodexControlAck } from "./agents/codex/control-reasons";
+import { capturePersonStop } from "./sessions/person-stop";
+import {
+  addManagedReceiptRetention,
+  ageManagedReceipts,
+} from "./sessions/managed-receipt-retention";
 
 const resolutionListeners = new Map<string, Set<(requestId: string) => void>>();
 
@@ -43,7 +48,11 @@ export function beginManagedLedgerWrite(database: DatabaseSync): void {
 }
 
 /** Open and migrate the private durable Codex ledger using the native schema. */
-export function openManagedLedger(dataDir: string, create = false): DatabaseSync | null {
+export function openManagedLedger(
+  dataDir: string,
+  create = false,
+  busyTimeout = 3000,
+): DatabaseSync | null {
   const directory = path.join(dataDir, "codex-managed");
   const file = path.join(directory, "executions.sqlite");
   if (!existsSync(file) && !create) return null;
@@ -79,7 +88,7 @@ export function openManagedLedger(dataDir: string, create = false): DatabaseSync
 
   const database = new DatabaseSync(file);
   try {
-    database.exec("PRAGMA busy_timeout = 3000");
+    database.exec(`PRAGMA busy_timeout = ${busyTimeout}`);
     const journal = database.prepare("PRAGMA journal_mode").get() as { journal_mode: string };
     if (journal.journal_mode !== "wal") database.exec("PRAGMA journal_mode = WAL");
     const columns = commandColumns(database);
@@ -91,7 +100,7 @@ export function openManagedLedger(dataDir: string, create = false): DatabaseSync
     // Existing ledgers need no DDL or writer lock just to open a connection.
     if (
       tables.count === 3 &&
-      ["evidence", "device_id", "claim_version"].every((name) => columns.has(name))
+      ["evidence", "device_id", "claim_version", "prune_after"].every((name) => columns.has(name))
     )
       return database;
     beginManagedLedgerWrite(database);
@@ -110,6 +119,7 @@ export function openManagedLedger(dataDir: string, create = false): DatabaseSync
       database.exec(
         "ALTER TABLE managed_commands ADD COLUMN claim_version INTEGER NOT NULL DEFAULT 0",
       );
+    if (!migratedColumns.has("prune_after")) addManagedReceiptRetention(database);
     database.exec("COMMIT");
     return database;
   } catch (error) {
@@ -121,6 +131,33 @@ export function openManagedLedger(dataDir: string, create = false): DatabaseSync
     database.close();
     throw error;
   }
+}
+
+export function pruneManagedCommandReceipts(dataDir: string, now = Date.now()): number {
+  const database = openManagedLedger(dataDir, false, 0);
+  if (!database) return 0;
+  try {
+    return ageManagedReceipts(database, now);
+  } finally {
+    database.close();
+  }
+}
+
+export function startManagedCommandRetention(dataDir: string): () => void {
+  let warned = false;
+  const timer = setInterval(() => {
+    try {
+      pruneManagedCommandReceipts(dataDir);
+      warned = false;
+    } catch (error) {
+      // Maintenance yields to a foreground writer; the next tick revisits the batch.
+      if (sqliteLockFailure(error) || warned) return;
+      warned = true;
+      console.warn("AgentKib could not compact managed command receipts");
+    }
+  }, 60_000);
+  timer.unref();
+  return () => clearInterval(timer);
 }
 
 function commandColumns(database: DatabaseSync): Set<string> {
@@ -483,6 +520,21 @@ export function readManagedUsageLimit(
   }
 }
 
+export function listManagedUsageLimits(
+  dataDir: string,
+  agent: string,
+): Array<{ session_id: string; record: string; saved_at: number }> {
+  return (
+    withManagedLedgerReader(dataDir, (database) => {
+      if (!hasLedgerTable(database, "managed_usage_limits")) return [];
+      return database
+        .prepare(`SELECT session_id,record,saved_at FROM managed_usage_limits WHERE CASE WHEN json_valid(record)
+        THEN json_extract(record, '$.agent') = ? END`)
+        .all(agent) as Array<{ session_id: string; record: string; saved_at: number }>;
+    }) ?? []
+  );
+}
+
 // Read-only lookups also work before the evidence column has been added.
 const managedCommandReplaySql = "SELECT * FROM managed_commands WHERE request_id=?";
 
@@ -505,12 +557,16 @@ function projectedManagedResult(value: string, storedEvidence?: string | null) {
   return projectCodexControlAck(result, isObject(evidence) ? evidence.executionMode : undefined);
 }
 
-/** Return a completed receipt or a fail-closed result for any earlier claim. */
-export function replayManagedCommand(
+type ManagedCommandReplay =
+  | { settled: true; result: Record<string, unknown> }
+  | { settled: false; phase: string };
+
+/** Distinguish a stored receipt from a claim that has no result yet. */
+export function readManagedCommandReplay(
   dataDir: string,
   requestId: string,
   fingerprint: string,
-): Record<string, unknown> | null {
+): ManagedCommandReplay | null {
   const database = openManagedLedgerForRead(dataDir);
   if (!database) return null;
   try {
@@ -520,17 +576,30 @@ export function replayManagedCommand(
       | undefined;
     if (!row) return null;
     if (row.fingerprint !== fingerprint) throw new Error("request-id-reused-with-different-input");
-    if (row.result) return projectedManagedResult(row.result, row.evidence);
-    return {
-      accepted: false,
-      completed: false,
-      requestId,
-      controlOutcome: "unknown",
-      reason: row.phase === "prepared" ? "request-interrupted" : "control-outcome-unconfirmed",
-    };
+    return row.result
+      ? { settled: true, result: projectedManagedResult(row.result, row.evidence) }
+      : { settled: false, phase: row.phase };
   } finally {
     releaseManagedLedgerReader(database);
   }
+}
+
+/** Return a completed receipt or a fail-closed result for any earlier claim. */
+export function replayManagedCommand(
+  dataDir: string,
+  requestId: string,
+  fingerprint: string,
+): Record<string, unknown> | null {
+  const replay = readManagedCommandReplay(dataDir, requestId, fingerprint);
+  if (!replay) return null;
+  if (replay.settled) return replay.result;
+  return {
+    accepted: false,
+    completed: false,
+    requestId,
+    controlOutcome: "unknown",
+    reason: replay.phase === "prepared" ? "request-interrupted" : "control-outcome-unconfirmed",
+  };
 }
 
 export function prepareManagedCommandInTransaction(
@@ -672,6 +741,7 @@ export function dispatchManagedCommand(dataDir: string, requestId: string): void
   } finally {
     database.close();
   }
+  capturePersonStop(requestId)?.();
 }
 
 export function annotateManagedCommand(

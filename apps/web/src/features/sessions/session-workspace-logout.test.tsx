@@ -12,6 +12,7 @@ const layout = vi.hoisted(() => ({ mounts: 0, navigate: vi.fn() }));
 vi.mock("@tanstack/react-router", () => ({
   useLocation: ({ select }: { select: (value: { pathname: string }) => unknown }) =>
     select({ pathname: "/sessions/first" }),
+  useRouter: () => ({ state: { location: { pathname: "/sessions/first" } } }),
   useNavigate: () => layout.navigate,
   Outlet: () => {
     const session = useSession();

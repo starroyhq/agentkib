@@ -1,3 +1,4 @@
+import { SessionSendQueue } from "@agentkib/session-ui";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -56,6 +57,24 @@ function moveTo(top: number) {
   return node;
 }
 
+it("shows the host's temporary-directory status only on the matching Codex session", () => {
+  state.live = {
+    sessionId: "first",
+    revision: 4,
+    status: "idle",
+    executionMode: "codex-managed",
+    sendEnabled: false,
+    approvals: [],
+    workspaceResumeRestriction: "temporary-directory",
+  };
+  const view = render(<SessionReader />);
+  expect(screen.getByText("临时目录受限")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "在工作区内续接" })).not.toBeInTheDocument();
+  state.live = { ...state.live, sessionId: "second" };
+  view.rerender(<SessionReader />);
+  expect(screen.queryByText("临时目录受限")).not.toBeInTheDocument();
+});
+
 it("shows legacy tool details inline and leaves empty rows static", () => {
   const first: ConversationEvent = {
     id: "mcp-tool",
@@ -90,6 +109,159 @@ it("shows legacy tool details inline and leaves empty rows static", () => {
   expect(screen.getByText("预览已截断")).toBeVisible();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(screen.queryByText(/没有可显示的详情/)).not.toBeInTheDocument();
+});
+
+it.each([
+  { reason: "user-paused", reads: "pending", visible: true, resume: true },
+  { reason: "user-paused", reads: "empty", visible: false, resume: false },
+  { reason: "user-paused", reads: "failed", visible: true, resume: true },
+  { reason: "user-paused", reads: "denied", visible: false, resume: false },
+  {
+    reason: "scheduled-outcome-unknown",
+    reads: "skipped",
+    reconcile: true,
+    visible: false,
+    resume: false,
+  },
+  { reason: "scheduled-input-unconfirmed", reads: "pending", visible: true, resume: true },
+  { reason: "scheduled-input-unconfirmed", reads: "empty", visible: true, resume: true },
+  {
+    reason: "scheduled-input-unconfirmed",
+    reads: "skipped",
+    reconcile: true,
+    visible: false,
+    resume: false,
+  },
+  { reason: "usage-limit", reads: "skipped", visible: false, resume: false },
+])(
+  "uses queue evidence for $reason ($reads)",
+  async ({ reason, reads, reconcile, visible, resume }) => {
+    const queue = vi.fn(async () => {
+      if (reads === "failed") throw new Error("queue unavailable");
+      return { sessionId: "first", data: reads === "pending" ? [{ status: "pending" }] : [] };
+    });
+    const schedule = { paused: true, revision: 3, reason, requiresReconcile: reconcile };
+    state = {
+      ...state,
+      online: true,
+      controlReady: true,
+      access: {
+        ...state.access!,
+        status: "approved",
+        experimentalEnabled: true,
+        bootId: "boot",
+        device: { id: "device", advancedControl: reads !== "denied" },
+      },
+      current: { ...state.current!, agent: "claude-code" },
+      live: {
+        sessionId: "first",
+        executionMode: "claude-managed",
+        status: "idle",
+        approvals: [],
+        revision: 3,
+        schedule,
+        usageLimit: {
+          agent: "claude-code",
+          message: "",
+          kind: "weekly",
+          scope: null,
+          autoContinues: 0,
+          resetsAt: 1000,
+          continueAt: 2000,
+          manual: null,
+        },
+      },
+      capabilities: {
+        sessionId: "first",
+        features: { "queue-resume": { available: reads !== "denied" } },
+      },
+      client: { sessionQueue: queue },
+      runSessionAction: vi.fn(),
+    } as unknown as ReturnType<typeof useSession>;
+    await act(async () => {
+      render(<SessionReader />);
+    });
+    if (reads === "skipped" || reads === "denied") expect(queue).not.toHaveBeenCalled();
+    else expect(queue).toHaveBeenCalledWith("first", "claude-code", expect.any(AbortSignal));
+    const button = screen.queryByRole("button", { name: /^恢复$/ });
+    if (visible) {
+      expect(screen.getByText("排队已暂停")).toBeVisible();
+      if (resume) expect(button).toBeEnabled();
+      else expect(button).toBeDisabled();
+    } else {
+      expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+      expect(button).not.toBeInTheDocument();
+    }
+  },
+);
+
+it("previews the assigned task in the Web queue without its project notice", async () => {
+  const session = {
+    selected: "first",
+    locale: "en-US",
+    online: true,
+    controlReady: true,
+    busy: false,
+    access: {
+      status: "approved",
+      experimentalEnabled: true,
+      device: { id: "device", advancedControl: true, send: true },
+    },
+    live: { sessionId: "first" },
+    capabilities: { sessionId: "first", features: { "queue-list": { available: true } } },
+    client: {
+      sessionQueue: vi.fn(async () => ({
+        sessionId: "first",
+        data: [
+          {
+            id: "queued",
+            status: "pending",
+            text: "Project Agent notice:\nRelease status.\n\nTask from your Project Agent:\nRun tests.",
+          },
+        ],
+      })),
+    },
+  } as unknown as Parameters<typeof SessionSendQueue>[0]["session"];
+  render(<SessionSendQueue session={session} agent="devin" />);
+  expect(await screen.findByText("Run tests.")).toHaveAttribute("title", "Run tests.");
+  expect(screen.queryByText(/Release status/)).not.toBeInTheDocument();
+});
+
+it("resumes a retired uncertain send from the empty queue panel", async () => {
+  const queue = vi.fn(async () => ({
+    sessionId: "first",
+    paused: true,
+    requiresResume: true,
+    data: [],
+  }));
+  const runSessionAction = vi.fn(async () => ({ accepted: true }));
+  const session = {
+    selected: "first",
+    locale: "en-US",
+    online: true,
+    controlReady: true,
+    busy: false,
+    access: {
+      status: "approved",
+      experimentalEnabled: true,
+      device: { id: "device", advancedControl: true, send: true },
+    },
+    live: {
+      sessionId: "first",
+      schedule: { paused: true, reason: "scheduled-input-unconfirmed", revision: 3 },
+    },
+    capabilities: {
+      sessionId: "first",
+      features: { "queue-list": { available: true }, "queue-resume": { available: true } },
+    },
+    client: { sessionQueue: queue },
+    runSessionAction,
+  } as unknown as Parameters<typeof SessionSendQueue>[0]["session"];
+  render(<SessionSendQueue session={session} agent="devin" />);
+  const resume = await screen.findByRole("button", { name: "Resume" });
+  expect(resume).toBeEnabled();
+  await act(async () => fireEvent.click(resume));
+  expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", undefined);
 });
 
 describe("conversation reading position", () => {
@@ -326,6 +498,115 @@ describe("conversation reading position", () => {
       vi.useRealTimers();
     }
   });
+
+  it.each([false, true])(
+    "hands off the exact preview with a native turn id and optional batched reply (%s)",
+    (withReply) => {
+      const sent = {
+        requestId: "submission",
+        text: "/init",
+        afterEventId: "tail",
+        attachmentNames: ["screenshot.png"],
+      };
+      state.pendingMessagePreviews = [sent];
+      const view = render(<SessionReader />);
+      const user = () => view.container.querySelector('[data-event-id="submission"]');
+      const original = user();
+      expect(original).toBeInTheDocument();
+      expect(original).toHaveTextContent("screenshot.png");
+      const native = {
+        ...message(sent.requestId, sent.text),
+        kind: "user-message" as const,
+        turn_id: "new-native-turn",
+      };
+      state.page = {
+        events: [...state.page!.events, native, ...(withReply ? [message("reply", "Ready")] : [])],
+        warnings: [],
+      };
+      view.rerender(<SessionReader />);
+      expect(view.container.querySelectorAll('[data-event-id="submission"]')).toHaveLength(1);
+      expect(user()).toBe(original);
+      expect(user()).toHaveTextContent("/init");
+    },
+  );
+
+  it("keeps the same bubble while replacing a refused submission ID", () => {
+    const preview = {
+      requestId: "refused",
+      text: "Send once",
+      afterEventId: "tail",
+      sending: true,
+    };
+    state.pendingMessagePreviews = [preview];
+    const view = render(<SessionReader />);
+    const row = () => view.container.querySelector('[data-event-id="refused"]');
+    const mounted = row();
+    expect(mounted).toHaveTextContent("Send once");
+    state.pendingMessagePreviews = [
+      { ...preview, requestId: "retried", presentationId: "refused" },
+    ];
+    view.rerender(<SessionReader />);
+    expect(row()).toBe(mounted);
+    expect(screen.getAllByText("Send once")).toHaveLength(1);
+
+    state.page = {
+      warnings: [],
+      events: [
+        ...state.page!.events,
+        { ...message("retried", "Send once"), kind: "user-message", turn_id: "native" },
+      ],
+    };
+    view.rerender(<SessionReader />);
+    expect(row()).toBeNull();
+    expect(screen.getAllByText("Send once")).toHaveLength(1);
+  });
+
+  it.each(["input source", "receipt alias", "same UUID"] as const)(
+    "replaces an authoritative %s in place and anchors the next send",
+    (evidence) => {
+      const requestId = "request-a";
+      const nativeId = evidence === "same UUID" ? requestId : "native-a";
+      const first = {
+        requestId,
+        text: "Repeated",
+        afterEventId: "tail",
+        ...(evidence === "receipt alias" && { nativeMessageId: nativeId }),
+      };
+      const second = {
+        requestId: "request-b",
+        text: "Repeated",
+        afterEventId: "tail",
+        precedingRequestIds: [requestId],
+      };
+      state.pendingMessagePreviews = [first, second];
+      const view = render(<SessionReader />);
+      const original = view.container.querySelector('[data-message-role="user"]');
+      const base = state.page!.events;
+      const event = {
+        ...message(nativeId, "Repeated"),
+        kind: "user-message" as const,
+        turn_id: "new-turn",
+        ...(evidence === "input source" && { clientUserMessageId: requestId }),
+      };
+      const ids = () =>
+        [...view.container.querySelectorAll('[data-message-role="user"] [data-event-id]')].map(
+          (element) => element.getAttribute("data-event-id"),
+        );
+      state.page = { events: [...base, { ...event, ephemeral: true }], warnings: [] };
+      view.rerender(<SessionReader />);
+      expect(ids()).toEqual([requestId, "request-b"]);
+      state.page = { events: [...base, event, message("reply", " reply")], warnings: [] };
+      view.rerender(<SessionReader />);
+      expect(ids()).toEqual([nativeId, "request-b"]);
+      expect(view.container.querySelector('[data-message-role="user"]')).toBe(original);
+      state.page = { events: [], warnings: [] };
+      view.rerender(<SessionReader />);
+      expect(ids()).toEqual([requestId, "request-b"]);
+      state.page = { events: [...base, event], warnings: [] };
+      view.rerender(<SessionReader />);
+      expect(ids()).toEqual([nativeId, "request-b"]);
+    },
+  );
 
   it("keeps same-text submissions in send order and settles each receipt independently", () => {
     vi.useFakeTimers();

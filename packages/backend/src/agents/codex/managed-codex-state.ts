@@ -1,6 +1,8 @@
+import { projectItem } from "./managed-codex-item";
+import { tempWriteRefusal } from "./workspace-resume";
 import { isDeepStrictEqual } from "node:util";
 import { createContextUsageGeneration, projectContextUsage } from "../../context-usage";
-import { codexItemTool, type ToolContext } from "../../conversation-tools";
+import { type ToolContext } from "../../conversation-tools";
 import { compactionBoundaryEvent } from "../../session-compaction-boundary";
 import { TurnSummaryProjection } from "../../session-turn-summary";
 import { CODEX_TURN_START_REJECTED, codexErrorText, codexTurnErrorEvent } from "./codex-turn-error";
@@ -101,10 +103,17 @@ export class ManagedCodexState {
   /** The limit as the person sees it, and the continue armed for it (`usage-limit.ts`). */
   #usageLimit: UsageLimitView | null = null;
   #turnsStarted = 0;
+  #workspaceResumeRestriction = false;
   #lastTurnOutcome: NonNullable<ReturnType<typeof codexTurnMeta>>["outcome"] | undefined;
 
-  constructor(record: ManagedRecord, initialRevision = 0) {
+  constructor(
+    record: ManagedRecord,
+    initialRevision = 0,
+    private readonly resumedTmpdir?: string,
+  ) {
     this.#record = structuredClone(record);
+    this.#workspaceResumeRestriction =
+      record.snapshot?.workspaceResumeRestriction === "temporary-directory";
     this.#revision =
       Number.isSafeInteger(initialRevision) && initialRevision >= 0 ? initialRevision : 0;
     this.#mutationRevision = this.#revision;
@@ -202,6 +211,9 @@ export class ManagedCodexState {
       status: this.#status,
       activity: this.activity,
       revision: this.#revision,
+      ...(this.#workspaceResumeRestriction && {
+        workspaceResumeRestriction: "temporary-directory",
+      }),
       turnId: this.#turn,
       planProgress: this.#planProgress,
       sendEnabled: controls && healthy && this.#status === "idle" && this.activity === null,
@@ -297,6 +309,7 @@ export class ManagedCodexState {
         if (typeof turn.id === "string" && this.#closedTurns.has(turn.id))
           return { changed: false };
         if (turn.id !== this.#turn) {
+          this.#workspaceResumeRestriction = false;
           this.#planProgress = null;
           this.#workerCommands = new Map();
           this.#workerProgress = 0;
@@ -499,6 +512,14 @@ export class ManagedCodexState {
         if (params.item.type !== "userMessage") this.#retry = null;
         this.#items.set(id, structuredClone(params.item));
         if (method === "item/completed") {
+          const restricted =
+            this.resumedTmpdir !== undefined &&
+            tempWriteRefusal(
+              params.item,
+              typeof this.#record.cwd === "string" ? this.#record.cwd : this.#record.workspace,
+              this.resumedTmpdir,
+            );
+          if (restricted) this.#workspaceResumeRestriction = true;
           const event = projectItem(params.item, this.#turn, this.#toolContext());
           if (event) {
             if (event.kind === "tool-summary") {
@@ -514,7 +535,11 @@ export class ManagedCodexState {
             }
           }
           this.#mutationRevision = ++this.#revision;
-          return { changed: true, ...(event ? { event } : {}) };
+          return {
+            changed: true,
+            ...(event ? { event } : {}),
+            ...(restricted && { publishState: true }),
+          };
         }
         break;
       }
@@ -994,80 +1019,6 @@ function isAgentReply(event: JsonObject): event is JsonObject & { content: strin
     typeof event.content === "string" &&
     event.content.trim() !== ""
   );
-}
-
-function projectItem(
-  item: JsonObject,
-  turnId: string,
-  context: ToolContext = {},
-): JsonObject | undefined {
-  const id = typeof item.id === "string" ? item.id : null;
-  if (!id) throw new Error("invalid-item");
-  let kind: string;
-  let content = "";
-  switch (item.type) {
-    case "agentMessage":
-    case "plan":
-      kind = "agent-message";
-      content = typeof item.text === "string" ? item.text : "";
-      break;
-    case "userMessage":
-      kind = "user-message";
-      content = Array.isArray(item.content)
-        ? item.content
-            .filter(isObject)
-            .map((part) => (typeof part.text === "string" ? part.text : ""))
-            .join("\n")
-        : "";
-      break;
-    default: {
-      // Same normalizer as rollout history, so the history that replaces this
-      // turn's live rows shows them the same way.
-      const tool = codexItemTool(item, context);
-      if (!tool) return;
-      return {
-        id,
-        kind: "tool-summary",
-        turn_id: turnId,
-        timestamp: new Date().toISOString(),
-        content: "",
-        tool_name: tool.name,
-        tool_status: tool.status,
-        duration_ms: tool.durationMs,
-        attachment_count: 0,
-        truncated: false,
-        tool: tool.detail,
-      };
-    }
-  }
-  const truncated = Buffer.byteLength(content, "utf8") > 128 * 1024;
-  const boundedContent = [...content].slice(0, 32768).join("");
-  // app-server agent messages carry the same phase as rollout messages; without it
-  // a connected session groups commentary and tools differently from its history.
-  const phase =
-    item.type === "agentMessage" && (item.phase === "commentary" || item.phase === "final_answer")
-      ? item.phase
-      : undefined;
-  return {
-    id,
-    kind,
-    turn_id: turnId,
-    ...(phase ? { message_phase: phase } : {}),
-    timestamp: new Date().toISOString(),
-    content: boundedContent,
-    tool_name: null,
-    tool_status: null,
-    attachment_count: Array.isArray(item.content)
-      ? item.content.filter(
-          (part) =>
-            isObject(part) &&
-            ["image", "localImage", "input_image", "document", "input_file"].includes(
-              String(part.type),
-            ),
-        ).length
-      : 0,
-    truncated,
-  };
 }
 
 function projectApproval(

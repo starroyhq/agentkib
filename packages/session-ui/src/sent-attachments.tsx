@@ -1,4 +1,8 @@
-import type { ConversationSentAttachment } from "@agentkib/web-client";
+import {
+  ApiError,
+  REMOTE_ERROR_CONTRACT,
+  type ConversationSentAttachment,
+} from "@agentkib/web-client";
 import { RotateCw } from "lucide-react";
 import {
   useCallback,
@@ -164,6 +168,24 @@ function SentFileAttachmentCard({
   );
 }
 
+async function loadSentImage(load: MessageImageLoader, id: string, signal: AbortSignal) {
+  try {
+    return await load(id, signal);
+  } catch (error) {
+    const unavailable = REMOTE_ERROR_CONTRACT.imageUnavailable;
+    if (
+      !(error instanceof ApiError) ||
+      error.status !== unavailable.http.status ||
+      error.code !== unavailable.code
+    )
+      throw error;
+    // The native row can reach the reader before bytes for its new reference are readable.
+    await new Promise<void>((resolve) => setTimeout(resolve, 500));
+    signal.throwIfAborted();
+    return load(id, signal);
+  }
+}
+
 function SentImageAttachmentCard({
   attachment,
   imageId,
@@ -178,6 +200,10 @@ function SentImageAttachmentCard({
   renderPreview: (preview: MessageImagePreview) => ReactNode;
 }) {
   const container = useRef<HTMLLIElement>(null);
+  const readImage = useCallback<MessageImageLoader>(
+    (id, signal) => loadSentImage(load, id, signal),
+    [load],
+  );
   const cacheScope = messageImageScope(load);
   const scope = useMemo(() => ({ id: imageId, cacheScope }), [imageId, cacheScope]);
   const [visible, setVisible] = useState(
@@ -213,8 +239,10 @@ function SentImageAttachmentCard({
   if (current.phase === "error" && failed !== scope) setFailed(scope);
   if (current.phase === "ready" && failed === scope) setFailed(undefined);
   const error =
-    current.phase === "error" ||
-    (current.phase === "idle" && (failed === scope || attempted === scope));
+    !!load.retryAccess ||
+    (!load.awaitingAccess &&
+      (current.phase === "error" ||
+        (current.phase === "idle" && (failed === scope || attempted === scope))));
   const imageDecoded = current.phase === "ready" && decoded === current;
   const loading = active && !error && !imageDecoded;
   const showSkeleton = useDelayedBusy(loading);
@@ -234,9 +262,9 @@ function SentImageAttachmentCard({
   }, []);
 
   useEffect(() => {
-    if (!active || failed === scope) return;
-    return messageImageCache.acquire(scope.cacheScope, scope.id, load);
-  }, [active, failed, scope, load, retry]);
+    if (!active || load.awaitingAccess || failed === scope) return;
+    return messageImageCache.acquire(scope.cacheScope, scope.id, readImage);
+  }, [active, failed, scope, load.awaitingAccess, readImage, retry]);
 
   const cardState = error ? "retry" : imageDecoded ? "image" : "loading";
 
@@ -250,6 +278,7 @@ function SentImageAttachmentCard({
     >
       <button
         type="button"
+        disabled={load.awaitingAccess && !load.retryAccess}
         title={name}
         aria-label={`${error ? imageCopy.retry : imageCopy.preview}: ${name}`}
         aria-busy={loading || undefined}
@@ -260,12 +289,14 @@ function SentImageAttachmentCard({
             : "border-border/80 bg-muted/20 hover:border-foreground/30"
         }`}
         onClick={() => {
-          if (current.phase === "ready" && imageDecoded) {
+          if (load.retryAccess) {
+            load.retryAccess();
+          } else if (current.phase === "ready" && imageDecoded) {
             setPreviewScope({ scope, resource: current });
           } else if (error || current.phase === "idle") {
             setFailed(undefined);
             setRetry((value) => value + 1);
-            messageImageCache.retry(scope.cacheScope, scope.id, load);
+            messageImageCache.retry(scope.cacheScope, scope.id, readImage);
             setVisible(true);
           } else {
             setVisible(true);

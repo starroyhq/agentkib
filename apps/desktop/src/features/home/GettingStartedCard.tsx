@@ -1,7 +1,14 @@
 import { AgentMark } from "@agentkib/agent-identity";
-import { useDelayedBusy } from "@agentkib/session-ui";
+import { recommendHomeSessions } from "@agentkib/session-catalog";
+import {
+  homeSessionAction,
+  homeSessionCopy,
+  sessionContinuationCopy,
+  useDelayedBusy,
+} from "@agentkib/session-ui";
+import type { Access } from "@agentkib/web-client";
 import { ArrowRight, FolderGit2, Network, Smartphone, X } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { Button } from "@agentkib/ui/button";
 import { Card } from "@/components/ui/card";
 import { AGENT_LABELS } from "@/core/agents";
@@ -25,22 +32,15 @@ import {
   useOnboardingDismissedLocally,
 } from "./onboarding-preference";
 
-const RECENT_RESUME_LIMIT = 3;
-
-function sortByRecent(sessions: readonly ConversationSessionSummary[]) {
-  return [...sessions].sort((left, right) => {
-    const leftMs = left.updated_at ? Date.parse(left.updated_at) : 0;
-    const rightMs = right.updated_at ? Date.parse(right.updated_at) : 0;
-    return rightMs - leftMs;
-  });
-}
-
 export function GettingStartedCard({
   onboarding,
   workspaces,
   sessions = [],
   installations = [],
   installationsPending = false,
+  access,
+  answered,
+  platform = globalThis.document?.documentElement.dataset.platform,
   remoteConnected = false,
   onRuntimeChanged,
   additionsBusy = false,
@@ -58,6 +58,9 @@ export function GettingStartedCard({
   memories?: MemoryRecord[];
   installations?: AgentInstallation[];
   installationsPending?: boolean;
+  access?: Omit<Access, "bearerToken">;
+  answered?: ReadonlySet<string>;
+  platform?: string;
   remoteConnected?: boolean;
   onRuntimeChanged: (runtime: Awaited<ReturnType<typeof api.updateOnboarding>>) => void;
   additionsBusy?: boolean;
@@ -69,7 +72,9 @@ export function GettingStartedCard({
   onOpenRemote?: () => void;
   onOpenProjectAgent?: () => void;
 }) {
-  const { tr, formatRelativeTime, localizeMessage } = useI18n();
+  const { locale, tr, formatRelativeTime, localizeMessage } = useI18n();
+  const home = homeSessionCopy(locale);
+  const continuation = sessionContinuationCopy(locale);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [error, setError] = useState<{ reason: unknown }>();
@@ -81,10 +86,38 @@ export function GettingStartedCard({
     () => sessions.filter((session) => !session.archived && !session.sidechain),
     [sessions],
   );
-  const recentSessions = useMemo(
-    () => sortByRecent(visibleSessions).slice(0, RECENT_RESUME_LIMIT),
-    [visibleSessions],
+  const installationByAgent = useMemo(
+    () => new Map(installations.map(({ agent, installed }) => [agent, installed])),
+    [installations],
   );
+  const actionFor = useCallback(
+    (session: ConversationSessionSummary) =>
+      homeSessionAction(session, {
+        access,
+        platform,
+        installed: installationByAgent.get(session.agent),
+      }),
+    [access, installationByAgent, platform],
+  );
+  const { recommended, waiting, running } = useMemo(
+    () =>
+      recommendHomeSessions(
+        visibleSessions,
+        (session) => actionFor(session) === "continue",
+        answered,
+      ),
+    [visibleSessions, actionFor, answered],
+  );
+  const primarySession =
+    onResumeSession && recommended.find((session) => actionFor(session) === "continue");
+  const canStart =
+    !!onNewSession &&
+    (!access || access.device?.manage === true) &&
+    !!workspaces.length &&
+    installations.some(
+      ({ agent, installed }) =>
+        installed && homeSessionAction({ agent }, { access, platform }) !== "read-only",
+    );
   const workspaceNames = useMemo(
     () => new Map(workspaces.map((workspace) => [workspace.id, workspace.name])),
     [workspaces],
@@ -204,24 +237,24 @@ export function GettingStartedCard({
       </div>
 
       <Card className="overflow-hidden rounded-2xl border-border/80 bg-card shadow-xs">
-        {hasSessions ? (
+        {recommended.length ? (
           <>
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-5 py-3.5">
               <h3 className="text-sm font-semibold text-foreground">
-                {tr("onboarding.resumeRecent")}
+                {tr("onboarding.recommendedSessions")}
               </h3>
               <div className="flex items-center gap-2">
                 <Button
-                  variant="outline"
+                  variant={primarySession || canStart ? "outline" : "default"}
                   size="sm"
                   disabled={busy || additionsBusy}
                   onClick={() => void run(onAddRoot)}
                 >
                   {tr("onboarding.addFolder")}
                 </Button>
-                {onNewSession && (
+                {canStart && (
                   <Button
-                    variant="outline"
+                    variant={primarySession ? "outline" : "default"}
                     size="sm"
                     disabled={busy || additionsBusy}
                     onClick={startNewSession}
@@ -232,9 +265,20 @@ export function GettingStartedCard({
               </div>
             </div>
             <ul className="divide-y divide-border/55">
-              {recentSessions.map((session, index) => {
+              {recommended.map((session) => {
+                const action = actionFor(session);
+                const isPrimary = primarySession?.id === session.id;
+                const label =
+                  action === "continue" ? tr("onboarding.resumeSession") : home.openSession;
+                const state = waiting.includes(session)
+                  ? continuation.waiting
+                  : running.includes(session)
+                    ? home.running
+                    : undefined;
                 const title = displaySessionTitle(session.title, tr);
                 const meta = [
+                  state,
+                  action === "read-only" ? continuation.viewOnly : undefined,
                   AGENT_LABELS[session.agent],
                   workspaceNames.get(session.workspace_id),
                   session.updated_at ? formatRelativeTime(session.updated_at) : undefined,
@@ -255,17 +299,19 @@ export function GettingStartedCard({
                         )}
                       </div>
                     </div>
-                    <Button
-                      variant={index === 0 ? "default" : "outline"}
-                      size="sm"
-                      className="shrink-0"
-                      disabled={busy || additionsBusy}
-                      aria-label={`${tr("onboarding.resumeSession")}: ${title}`}
-                      onClick={() => resumeSession(session)}
-                    >
-                      <span>{tr("onboarding.resumeSession")}</span>
-                      {index === 0 && <ArrowRight size={14} aria-hidden="true" />}
-                    </Button>
+                    {onResumeSession && (
+                      <Button
+                        variant={isPrimary ? "default" : "outline"}
+                        size="sm"
+                        className="shrink-0"
+                        disabled={busy || additionsBusy}
+                        aria-label={`${label}: ${title}`}
+                        onClick={() => resumeSession(session)}
+                      >
+                        <span>{label}</span>
+                        {isPrimary && <ArrowRight size={14} aria-hidden="true" />}
+                      </Button>
+                    )}
                   </li>
                 );
               })}
@@ -299,13 +345,13 @@ export function GettingStartedCard({
                 </>
               ) : (
                 <>
-                  {onNewSession && (
+                  {canStart && (
                     <Button disabled={busy || additionsBusy} onClick={startNewSession}>
                       {tr("sessions.newConversation")}
                     </Button>
                   )}
                   <Button
-                    variant="outline"
+                    variant={canStart ? "outline" : "default"}
                     disabled={busy || additionsBusy}
                     onClick={() => void run(onAddRoot)}
                   >

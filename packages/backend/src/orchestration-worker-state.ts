@@ -1,9 +1,29 @@
+import { localRuntimeSuspendedMs } from "./local-runtime-activity";
+import type { LaneReport } from "./orchestration-report-content";
 import type { UsageLimitView } from "./usage-limit";
+
+/**
+ * Time awake between [since] and [now]: time the computer slept is neither waiting nor work.
+ * Offline, long-command, no-progress and missing-terminal timings all read the same sleep record.
+ */
+export function awakeMs(now: number, since: number): number {
+  return Math.max(0, now - since - localRuntimeSuspendedMs(since, now));
+}
 
 export const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
 export type WorkerLimit = Pick<UsageLimitView, "kind" | "resetsAt" | "continueAt" | "manual">;
+
+export type WorkerProgress = { turnId: string; signal: string; since: number; notice?: LaneReport };
+export type WorkerWatch = {
+  terminal: boolean;
+  offline?: WorkerOutage;
+  limit?: { value: WorkerLimit; key: string };
+  progress?: WorkerProgress;
+  commands?: { turnId: string; started: Map<string, number> };
+  longCommands?: Array<LaneReport & { key: string }>;
+};
 
 export function workerIsRunning(status: unknown): boolean {
   return (
@@ -19,18 +39,33 @@ export function workerMessageOperation(
   mode: "queue" | "steer",
   running: boolean,
   canWaitForOwner: boolean,
+  queue: ReturnType<typeof workerHostQueue>,
 ): "send" | "queue-add" | "steer" {
   if (canWaitForOwner) return "send";
   if (running) return mode === "steer" ? "steer" : "queue-add";
-  // A terminal can accept a queue entry while its outbox prevents a direct send.
   if (
     mode === "queue" &&
-    live.executionMode === "claude-follower" &&
-    live.sendEnabled !== true &&
-    live.queueEnabled === true
+    (queue?.canQueue === true ||
+      // A terminal can accept a queue entry while its outbox prevents a direct send.
+      (live.executionMode === "claude-follower" &&
+        live.sendEnabled !== true &&
+        live.queueEnabled === true))
   )
     return "queue-add";
   return "send";
+}
+
+export function workerHostQueue(live: Record<string, unknown> | null) {
+  const queue = live?.workerQueue;
+  if (!isObject(queue) || queue.paused !== true) return;
+  const { reason, requiresResume, canQueue } = queue;
+  if (
+    (reason !== "user" && reason !== "system" && reason !== "usage-limit") ||
+    typeof requiresResume !== "boolean" ||
+    typeof canQueue !== "boolean"
+  )
+    return;
+  return { paused: true, reason, requiresResume, canQueue } as const;
 }
 
 export function reasonCode(value: unknown): string | null {
@@ -175,6 +210,45 @@ export const ACCESS_REASONS = new Set([
   "dsh-session-controller-unavailable",
   "dsh-version-unsupported",
 ]);
+
+const OFFLINE_GRACE_MS = 60_000;
+
+export type WorkerOutage = {
+  since: number;
+  reason: string;
+  userOnly: boolean;
+  reported: boolean;
+  firstCliProbe?: number;
+};
+
+export function observeWorkerOutage(
+  live: Record<string, unknown> | null,
+  previous: WorkerOutage | undefined,
+  now: number,
+  terminal: boolean,
+): WorkerOutage | null {
+  const offline = offlineState(live);
+  if (!offline) return null;
+  const since = previous?.since ?? now;
+  let firstCliProbe: number | undefined;
+  let confirmed = awakeMs(now, since) > OFFLINE_GRACE_MS;
+  if (offline.reason === "claude-cli-unavailable") {
+    const sample = live?.cliUnavailableSample;
+    if (typeof sample === "number" && Number.isFinite(sample) && sample <= now) {
+      firstCliProbe = previous?.firstCliProbe ?? sample;
+      confirmed = awakeMs(sample, firstCliProbe) > OFFLINE_GRACE_MS;
+    } else {
+      confirmed = false;
+    }
+  }
+  return {
+    since,
+    ...offline,
+    userOnly: offline.userOnly || terminal || previous?.userOnly === true,
+    reported: previous?.reported === true || confirmed,
+    firstCliProbe,
+  };
+}
 
 export function offlineState(
   live: Record<string, unknown> | null,

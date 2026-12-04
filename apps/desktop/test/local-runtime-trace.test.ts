@@ -62,6 +62,45 @@ function rows(contents: string) {
     .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)));
 }
 
+it("projects ownership probe failures without native details", () => {
+  const row = {
+    v: 1,
+    at: 1,
+    kind: "claude-owner-probe",
+    reason: "registry-replaced",
+    temporary: true,
+    supplement: false,
+    durationMs: 20,
+  };
+  expect(
+    parseLocalRuntimeTraceRow({ ...row, pid: 12, path: "/private", error: "private" }),
+  ).toEqual(row);
+  expect(parseLocalRuntimeTraceRow({ ...row, reason: "private" })).toBeUndefined();
+  expect(parseLocalRuntimeTraceRow({ ...row, temporary: "true" })).toBeUndefined();
+});
+
+it("projects only the fixed Claude send timing fields", () => {
+  const row = {
+    v: 1,
+    at: 1,
+    kind: "claude-send-timing",
+    durationMs: 20,
+    ownershipMs: 3,
+    retireMs: 2,
+    transcriptMs: 1,
+    spawnMs: 2,
+    initializeMs: 5,
+    getSettingsMs: 2,
+    stdinMs: 1,
+    receiptMs: 2,
+    spawned: true,
+    retireReason: "settings-changed",
+  };
+  expect(parseLocalRuntimeTraceRow({ ...row, path: "private", requestId: "private" })).toEqual(row);
+  expect(parseLocalRuntimeTraceRow({ ...row, retireReason: "private" })).toBeUndefined();
+  expect(parseLocalRuntimeTraceRow({ ...row, stdinMs: Infinity })).toBeUndefined();
+});
+
 it.each(["schedule-list", "schedule-prepare", "schedule-dispatch", "schedule-recover"])(
   "records the scheduled operation %s without identifiers or content",
   async (operation) => {
@@ -80,6 +119,30 @@ it.each(["schedule-list", "schedule-prepare", "schedule-dispatch", "schedule-rec
     expect(rows(output)).toEqual([expect.objectContaining({ operation })]);
   },
 );
+
+it("exports only fixed review observations and counts", async () => {
+  const { files, trace } = await fixture();
+  trace.record({
+    kind: "worker-review",
+    observation: "duplicate",
+    count: 1,
+    exchange: "private-exchange",
+    subject: "private-subject",
+    text: "private-reply",
+  } as LocalRuntimeTraceEvent);
+  trace.record({
+    kind: "worker-review",
+    observation: "private-observation",
+    count: 1,
+  } as unknown as LocalRuntimeTraceEvent);
+  trace.record({ kind: "worker-review", observation: "late", count: -1 });
+  await trace.close();
+  const output = await readFile(files[0]!, "utf8");
+  expect(output).not.toContain("private-");
+  expect(rows(output)).toEqual([
+    { v: 1, at: expect.any(Number), kind: "worker-review", observation: "duplicate", count: 1 },
+  ]);
+});
 
 it("does not read the clock for catalog observation when diagnostics are inactive", () => {
   const now = vi.spyOn(performance, "now");

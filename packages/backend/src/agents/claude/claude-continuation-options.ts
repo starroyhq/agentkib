@@ -1,3 +1,4 @@
+import type { ClaudePermissionMode } from "@agentkib/runtime-protocol";
 import type { ClaudeBridge } from "./claude-bridge";
 import type { Commands } from "../../commands";
 import type { ClaudeTerminalHandoverCallbacks } from "./claude-lease-recovery";
@@ -9,6 +10,8 @@ export type ClaudeContinuationOptions = {
   /** Ownership checks still need to run after the backend's ordinary commands are stopped. */
   quitCommands?: () => Commands;
   quitContinuationPending?: (sessionId: string) => boolean;
+  /** Explicit user pause applies to scheduled work even outside an open conversation. */
+  userDelegationPaused?: (sessionId: string) => boolean;
   /** Whether the person lets managed sessions do background work; read when a worker starts. */
   backgroundTasks?: () => boolean;
   /**
@@ -22,6 +25,7 @@ export type ClaudeContinuationOptions = {
   selfTurn?: (sessionId: string) => boolean;
   isSessionObserved?: (sessionId: string) => boolean;
   isSessionBridged?: (sessionId: string, ignoreManagedReceipts?: boolean) => boolean;
+  reconcileTerminalReports?: ClaudeBridge["reconcileManagedReports"];
   terminalHandover?: ClaudeTerminalHandoverCallbacks;
   retainedTerminalUsage?: (
     sessionId: string,
@@ -30,6 +34,7 @@ export type ClaudeContinuationOptions = {
     readEarlier?: () => ClaudeTranscriptObservation,
   ) => ClaudeTranscriptObservation["usage"] | undefined;
   isCatalogObserved?: () => boolean;
+  isProjectAgentMember?: (sessionId: string) => boolean;
 };
 
 export type TerminalHandoverBridge = Pick<
@@ -39,8 +44,8 @@ export type TerminalHandoverBridge = Pick<
   | "requestTerminalExit"
   | "confirmRemoteTerminalExit"
   | "finishTerminalHandover"
->;
-export type StagedTerminalAdoption = {
-  bridge: NonNullable<ClaudeContinuationOptions["terminalHandover"]>;
-  bindingId: string;
-};
+> &
+  Partial<Pick<ClaudeBridge, "reconcileManagedReports">>;
+export type StagedTerminalAdoption =
+  | { bridge: NonNullable<ClaudeContinuationOptions["terminalHandover"]>; bindingId: string }
+  | { version: string; permissionMode: ClaudePermissionMode };

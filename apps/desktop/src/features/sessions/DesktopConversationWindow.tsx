@@ -1,5 +1,9 @@
 import { createTranscriptPageCache } from "@agentkib/conversation-state";
-import { createWarmSessionStreamPool, warmSessionAuthority } from "@agentkib/session-ui";
+import {
+  createComposerAttachmentDrafts,
+  createWarmSessionStreamPool,
+  warmSessionAuthority,
+} from "@agentkib/session-ui";
 import type { Access, ConversationEventPage, Live, WebClient } from "@agentkib/web-client";
 import {
   createContext,
@@ -24,7 +28,9 @@ function createWindowConversation() {
   const client = createDesktopConversationClient();
   const warmStreams = createDesktopWarmSessionStreamPool(client);
   const pageCache = createTranscriptPageCache<ConversationEventPage>();
-  const drafts = createTranscriptPageCache<{ text: string }>({ maxBytes: 512 * 1024 });
+  const attachmentDrafts = createComposerAttachmentDrafts();
+  // Keep unsent text until the user clears it or the window's scope changes.
+  const drafts = new Map<string, string>();
   const listeners = new Set<() => void>();
   const notify = () => {
     for (const listener of listeners) listener();
@@ -35,18 +41,21 @@ function createWindowConversation() {
     client,
     warmStreams,
     pageCache,
+    attachmentDrafts,
     streamEpoch: 0,
     revision: 0,
     getDraft(id: string) {
-      return drafts.peek(id)?.text ?? "";
+      return drafts.get(id) ?? "";
     },
     setDraft(id: string, text: string) {
-      if (text === (drafts.peek(id)?.text ?? "")) return;
-      drafts.set(id, { text });
+      if (text === (drafts.get(id) ?? "")) return;
+      if (text) drafts.set(id, text);
+      else drafts.delete(id);
       notify();
     },
     clearPresentation() {
       drafts.clear();
+      attachmentDrafts.clear();
       activeLive = undefined;
       notify();
     },

@@ -14,6 +14,7 @@ import { LoadingSkeleton } from "./loading-feedback";
 import { contextUsageCopyForSurface } from "./context-usage-copy";
 import type { ComposerModelLocale } from "./composer-model-copy";
 import { presentHistoryPageWarnings } from "./reason-code-presentation";
+import { CLAUDE_MISSING_HISTORY_WARNING } from "@agentkib/conversation-state";
 import { dshNativeStatusDisplay, sessionContinuationCopy } from "./session-continuation";
 import {
   runningTurnLabel,
@@ -57,6 +58,7 @@ export interface SessionDetailProps {
     liveContentVersion?: number;
     pending?: SessionTranscriptProps["pendingMessage"];
     pendingMessagePreviews?: SessionTranscriptProps["pendingMessagePreviews"];
+    sendPreviewCorrelation?: SessionTranscriptProps["sendPreviewCorrelation"];
     messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
     detailTurnId?: string;
     loadingEarlier?: boolean;
@@ -145,7 +147,7 @@ export function SessionDetail({
   useLayoutEffect(() => {
     const composer = composerRef.current;
     if (!composer) return;
-    // Reserve the sticky composer's visible height and keep the backing below its card.
+    // Keep the activity panel above the composer and align the backing with the card.
     function measure() {
       if (!composer) return;
       const bounds = composer.getBoundingClientRect();
@@ -235,7 +237,7 @@ export function SessionDetail({
   const composerArea = (
     <div
       ref={composerRef}
-      className="reader-composer sticky bottom-0 z-10 mt-auto shrink-0 px-3 pb-3 pt-2 md:px-6"
+      className="reader-composer relative z-10 shrink-0 px-3 pb-3 pt-2 md:px-6"
     >
       {awayFromBottom && (
         <div
@@ -274,6 +276,9 @@ export function SessionDetail({
   const warningAction = pageWarnings?.items.find(
     (item) => (item.action === "retry" || item.action === "refresh") && item.actionLabel,
   );
+  const onlyMissingHistory =
+    pageWarnings?.items.length === 1 &&
+    pageWarnings.items[0].code === CLAUDE_MISSING_HISTORY_WARNING;
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       {operations}
@@ -288,7 +293,6 @@ export function SessionDetail({
       )}
       <section
         className="reader-scroll relative min-h-0 flex flex-1 flex-col overflow-y-auto overscroll-contain pt-4 [scrollbar-gutter:stable]"
-        style={{ scrollPaddingBottom: composerHeight }}
         tabIndex={0}
         ref={viewportRef}
       >
@@ -302,7 +306,11 @@ export function SessionDetail({
         ) : (
           <div ref={contentRef} className="reader-content min-w-0 shrink-0 px-4 pb-2 md:px-8">
             {beforeTranscript}
-            {pageWarnings && pageWarnings.items.length > 0 && (
+            {onlyMissingHistory ? (
+              <p role="status" className="mx-auto max-w-3xl py-2 text-xs text-muted-foreground">
+                {pageWarnings.items[0].phrase}
+              </p>
+            ) : pageWarnings && pageWarnings.items.length > 0 ? (
               <aside
                 role={pageWarnings.suppressEmptyState ? "alert" : "status"}
                 data-history-warnings="true"
@@ -321,12 +329,13 @@ export function SessionDetail({
                   </button>
                 )}
               </aside>
-            )}
+            ) : null}
             <Transcript
               key={sessionId}
               events={page.events}
               pendingMessage={pending}
               pendingMessagePreviews={history.pendingMessagePreviews}
+              sendPreviewCorrelation={history.sendPreviewCorrelation}
               messageReceiptPhases={history.messageReceiptPhases}
               streamText={liveStreamText}
               streamTextTruncated={live?.streamTextTruncated}
@@ -388,8 +397,9 @@ export function SessionDetail({
             )}
           </div>
         )}
-        {composerArea}
       </section>
+      {/* A focused composer must not scroll the transcript when Chromium reveals its caret. */}
+      {composerArea}
     </div>
   );
 }

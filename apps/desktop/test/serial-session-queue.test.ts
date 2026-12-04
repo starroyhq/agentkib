@@ -1,15 +1,32 @@
 import { REMOTE_ERROR_CODES, sessionProviderDeclaration } from "@agentkib/runtime-protocol";
 import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
+import {
+  parkAntigravityActivationWork,
+  parkProviderWork,
+} from "../../../packages/backend/src/sessions/provider-policy-work";
+import {
+  claimManagedCommand,
+  dispatchManagedCommand,
+  finishManagedCommand,
+  readManagedUsageLimit,
+  saveManagedUsageLimit,
+} from "../../../packages/backend/src/managed-ledger";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
   SerialSessionQueue,
   type SerialQueueTarget,
 } from "../../../packages/backend/src/sessions/serial-session-queue";
+import {
+  DshHostQueue,
+  routeDshHostQueue,
+} from "../../../packages/backend/src/agents/dsh/dsh-host-queue";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -92,7 +109,373 @@ async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
   };
 }
 
-describe("host-scheduled text for Devin and Antigravity", () => {
+describe("host-scheduled inputs for providers with a serial queue", () => {
+  it("keeps DSH attachment references durable while withholding file paths from the queue view", async () => {
+    const f = await fixture("deepseek-harness");
+    const input = [
+      { type: "text", text: "with image" },
+      {
+        type: "image",
+        path: path.join(f.directory, "staged-image.png"),
+        name: "image.png",
+        sha256: "c".repeat(64),
+        size: 42,
+        mediaType: "image/png",
+      },
+    ];
+    const response = await f.control()("queue-add", { input });
+    expect(response).toMatchObject({ accepted: true });
+    const [queued] = f.queue.list(f.sessionId).data;
+    expect(queued).toMatchObject({
+      input: [{ type: "text", text: "with image" }, { type: "image" }],
+      hasAttachments: true,
+      actions: { update: { available: true } },
+    });
+    expect(queued?.input[1]).toEqual({ type: "image" });
+    await expect(
+      f.control()("queue-update", {
+        queuedSubmissionId: queued?.id,
+        text: "rewrite",
+      }),
+    ).resolves.toMatchObject({ accepted: true });
+    expect(f.queue.owns(f.sessionId, queued!.id)).toBe(true);
+    expect(f.queue.owns(f.sessionId, randomUUID())).toBe(false);
+
+    const restarted = f.open("boot-2");
+    await expect(restarted.scheduleList()).resolves.toEqual([
+      expect.objectContaining({ paused: true, next: null }),
+    ]);
+    await f.control(restarted)("queue-resume");
+    const next = await f.prepare(restarted);
+    await restarted.schedule(next);
+    expect(f.requests).toEqual([
+      expect.objectContaining({ input: [{ type: "text", text: "rewrite" }, input[1]] }),
+    ]);
+    expect(restarted.list(f.sessionId).data).toEqual([]);
+  });
+
+  it("returns a DSH native busy refusal to the head without taking later work", async () => {
+    const f = await fixture("deepseek-harness");
+    await f.control()("queue-add", { text: "first" });
+    await f.control()("queue-add", { text: "second" });
+    const first = await f.prepare();
+    f.send.mockImplementationOnce(async (_request, beforeNativeDispatch) => {
+      beforeNativeDispatch();
+      return { accepted: false, controlOutcome: "not-dispatched", reason: "dsh-idle-prompt-busy" };
+    });
+    await expect(f.queue.schedule(first)).resolves.toMatchObject({
+      reason: "dsh-idle-prompt-busy",
+    });
+    expect(f.queue.list(f.sessionId)).toMatchObject({
+      paused: false,
+      data: [{ id: first.itemId, text: "first" }, { text: "second" }],
+    });
+    const retry = await f.prepare();
+    expect(retry.itemId).toBe(first.itemId);
+    expect(retry.requestId).not.toBe(first.requestId);
+    await f.queue.schedule(retry);
+    await f.queue.schedule(await f.prepare());
+    expect(f.requests.map(({ text }) => text)).toEqual(["first", "second"]);
+  });
+
+  it("routes DSH queue edits by observed ID and refuses stale or ambiguous IDs", async () => {
+    const f = await fixture("deepseek-harness");
+    await f.control()("queue-add", { text: "host only" });
+    const [host] = f.queue.list(f.sessionId).data;
+    const nativeId = randomUUID();
+    const native = vi.fn(async () => ({ native: true }));
+    const ids = [nativeId];
+    const remove = (id: string, queueSource?: string) =>
+      routeDshHostQueue(
+        f.queue,
+        {
+          operation: "queue-delete",
+          sessionId: f.sessionId,
+          requestId: randomUUID(),
+          deviceId: "device-a",
+          experimentalEnabled: true,
+          expectedRevision: 4,
+          runtimeBootId: f.queue.bootId,
+          queuedSubmissionId: id,
+          ...(queueSource ? { queueSource } : {}),
+        },
+        async () => ({ data: ids.map((id) => ({ id })) }),
+        native,
+        false,
+      );
+
+    await expect(remove(nativeId)).resolves.toEqual({ native: true });
+    await expect(remove(randomUUID())).resolves.toMatchObject({ controlOutcome: "not-dispatched" });
+    ids.push(host!.id);
+    await expect(remove(host!.id)).resolves.toMatchObject({ controlOutcome: "not-dispatched" });
+    expect(native).toHaveBeenCalledTimes(1);
+    expect(f.queue.list(f.sessionId).data.map(({ id }) => id)).toEqual([host!.id]);
+    ids.pop();
+    await expect(remove(host!.id, "native")).resolves.toMatchObject({ accepted: true });
+    expect(native).toHaveBeenCalledTimes(1);
+    expect(f.queue.list(f.sessionId).data).toEqual([]);
+  });
+
+  it("keeps DSH host dispatch on a capable replacement and projects unsupported retained work as paused", async () => {
+    const f = await fixture("deepseek-harness");
+    const scope = f.queue.scope(f.sessionId)!;
+    f.queue.stateStore.update(scope.key, () => undefined);
+    const live = { status: "idle", sendEnabled: true, executionLocation: "agentkib" };
+    const native = vi.fn(async (request: Record<string, unknown>) => {
+      if (request.operation === "queue-list") return { data: [] };
+      if (request.operation === "capabilities") return { features: {} };
+      return { native: true };
+    });
+    const supportsIdlePrompt = vi.fn(() => false);
+    const dsh = new DshHostQueue(f.queue, {
+      live: () => live,
+      request: native,
+      queueMigrationConnection: () => undefined,
+      dispatchIdlePrompt: async () => ({}),
+      replayQueueSubmission: () => undefined,
+      supportsIdlePrompt,
+    });
+    const request = (operation: string) => ({
+      operation,
+      sessionId: f.sessionId,
+      requestId: randomUUID(),
+      deviceId: "device-a",
+      runtimeBootId: f.queue.bootId,
+      experimentalEnabled: true,
+      expectedRevision: 4,
+      text: "host input",
+    });
+    await expect(dsh.live(f.sessionId)).resolves.toEqual(live);
+    await expect(dsh.request(request("queue-add"))).resolves.toEqual({ native: true });
+
+    supportsIdlePrompt.mockReturnValue(true);
+    await expect(dsh.live(f.sessionId)).resolves.toMatchObject({
+      sendEnabled: true,
+      queueEnabled: true,
+    });
+    await expect(dsh.request(request("queue-add"))).resolves.toMatchObject({ accepted: true });
+    expect(f.queue.list(f.sessionId).data).toHaveLength(1);
+
+    supportsIdlePrompt.mockReturnValue(false);
+    await expect(dsh.live(f.sessionId)).resolves.toMatchObject({
+      sendEnabled: false,
+      queueEnabled: false,
+      workerQueue: { paused: true, reason: "system", requiresResume: true, canQueue: false },
+    });
+    await expect(dsh.request(request("queue-list"))).resolves.toMatchObject({
+      paused: true,
+      requiresResume: true,
+      data: [{ queueSource: "host", text: "host input" }],
+    });
+    await expect(dsh.request(request("queue-add"))).resolves.toMatchObject({
+      controlOutcome: "not-dispatched",
+    });
+    await expect(dsh.request(request("capabilities"))).resolves.toMatchObject({
+      features: {
+        "queue-add": { available: false },
+        "queue-resume": { available: false },
+        "queue-delete": { available: true },
+      },
+    });
+    const retained = f.queue.list(f.sessionId).data;
+    supportsIdlePrompt.mockReturnValue(true);
+    await expect(dsh.live(f.sessionId)).resolves.toMatchObject({
+      sendEnabled: true,
+      queueEnabled: true,
+    });
+    expect(f.queue.list(f.sessionId).data).toEqual(retained);
+    expect(retained).toHaveLength(1);
+  });
+
+  it("seals pre-upgrade Antigravity reservations before any scheduled dispatch and resumes the original pending work once", async () => {
+    const f = await fixture("antigravity");
+    const inputs = [
+      "Already accepted",
+      "Outcome unknown",
+      "First pending",
+      "Second pending",
+      "Confirmed refusal",
+    ];
+    for (const text of inputs) await f.control()("queue-add", { text });
+    const store = new ClaudeHostStateStore(f.directory, f.queue.bootId);
+    const [key] = store.keysWithPrefix("serial-session-queue:");
+    const work = store.peek(key!)!.work;
+    store.update(key!, (state) => {
+      state.work[0]!.status = "dispatched";
+      state.work[1]!.status = "unknown";
+      state.work[3]!.status = "claimed";
+      state.work[4]!.status = "dispatched";
+    });
+    for (const [index, result] of [
+      [0, { accepted: true }],
+      [1, { accepted: false, controlOutcome: "unknown" }],
+      [4, { accepted: false, controlOutcome: "not-dispatched" }],
+    ] as const) {
+      const { requestId, deviceId } = work[index]!;
+      claimManagedCommand(f.directory, requestId, f.sessionId, "0.37.4-fixture", deviceId, {
+        operation: "send",
+        executionMode: "antigravity-acp-managed",
+        workspaceId: "workspace",
+      });
+      dispatchManagedCommand(f.directory, requestId);
+      finishManagedCommand(f.directory, requestId, result);
+    }
+    const resetsAt = Date.now() - 1;
+    saveManagedUsageLimit(f.directory, f.sessionId, {
+      agent: "antigravity",
+      resetsAt,
+      continueAt: resetsAt,
+      autoContinues: 1,
+      deviceId: "device-a",
+    });
+    const isolate = () =>
+      parkAntigravityActivationWork(f.directory, () => ({
+        agent: "antigravity",
+        title: null,
+        workspace_id: "workspace",
+      }));
+    isolate();
+    const parked = store.peek(key!)!;
+    expect(parked).toMatchObject({ paused: true, reason: "user-paused" });
+    expect(parked.work.map(({ id }) => id)).toEqual(work.map(({ id }) => id));
+    expect(parked.work.slice(0, 4).map(({ requestId }) => requestId)).toEqual(
+      work.slice(0, 4).map(({ requestId }) => requestId),
+    );
+    expect(parked.work[4]!.requestId).not.toEqual(work[4]!.requestId);
+    expect(
+      readControlReceipt(f.directory, { requestId: work[4]!.requestId, deviceId: "device-a" }),
+    ).toMatchObject({ status: "not-dispatched" });
+    expect(parked.work).toMatchObject([
+      { status: "succeeded" },
+      { status: "cancelled", outcomeUnconfirmed: true },
+      { status: "pending", requiresUpgradeResume: true },
+      { status: "pending", requiresUpgradeResume: true },
+      { status: "pending", requiresUpgradeResume: true },
+    ]);
+    expect(readManagedUsageLimit(f.directory, f.sessionId)?.limit).toMatchObject({
+      resetsAt,
+      continueAt: null,
+      manual: "cancelled",
+      autoContinues: 1,
+      deviceId: "device-a",
+    });
+    isolate();
+    expect(store.peek(key!)).toEqual(parked);
+    const restarted = f.open("upgraded");
+    restarted.invalidate("device-a", true);
+    restarted.invalidate("device-a");
+    expect(await restarted.scheduleList()).toMatchObject([{ paused: true, next: null }]);
+    expect(f.send).not.toHaveBeenCalled();
+    await f.control(restarted)("queue-resume");
+    for (let index = 2; index < parked.work.length; index++) {
+      const request = await f.prepare(restarted);
+      expect(request).toMatchObject({
+        requestId: parked.work[index]!.requestId,
+        itemId: work[index]!.id,
+      });
+      expect(await restarted.schedule(request)).toMatchObject({ accepted: true });
+    }
+    isolate();
+    expect(await f.open("after-recovery").scheduleList()).toEqual([]);
+    expect(f.requests.map(({ text }) => text)).toEqual(inputs.slice(2));
+
+    await f.control(restarted)("queue-add", { text: "Added after activation" });
+    isolate();
+    expect(await restarted.scheduleList()).toMatchObject([
+      { paused: false, next: { kind: "queue" } },
+    ]);
+    // A downgraded writer does not know the side table when it admits new work.
+    store.update(key!, (state) => {
+      const item = state.work.find(({ status }) => status === "pending")!;
+      state.work.push({
+        ...item,
+        id: randomUUID(),
+        requestId: randomUUID(),
+        originRequestId: randomUUID(),
+        input: "Added while downgraded",
+      });
+    });
+    isolate();
+    expect(await f.open("upgraded-again").scheduleList()).toMatchObject([
+      { paused: true, next: null },
+    ]);
+    expect(f.requests.map(({ text }) => text)).toEqual(inputs.slice(2));
+  });
+  it("signals an active candidate that could not be read", async () => {
+    const f = await fixture();
+    await f.control()("queue-add", { text: "Keep waiting" });
+    f.live({ workspaceId: "temporarily-unavailable" });
+    const skipped = vi.fn();
+    expect(await f.queue.scheduleList(skipped)).toEqual([]);
+    expect(skipped).toHaveBeenCalledOnce();
+    f.live({ workspaceId: "workspace" });
+    expect(await f.queue.scheduleList()).toMatchObject([{ next: { kind: "queue" } }]);
+  });
+
+  it("withdraws a prepared permit at Provider disable and keeps the same submission pending", async () => {
+    const f = await fixture();
+    const request = await f.control()("queue-add", { text: "Keep waiting" });
+    expect(request).toMatchObject({ accepted: true });
+    const permit = await f.prepare();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    f.send.mockImplementationOnce(async (_request, beforeDispatch) => {
+      entered.resolve();
+      await release.promise;
+      beforeDispatch();
+      throw new Error("retired permit reached native dispatch");
+    });
+    const dispatched = f.queue.schedule(permit);
+    await entered.promise;
+    try {
+      const policy = new ProviderPolicy(f.directory, {});
+      policy.change("devin", false, (db) =>
+        parkProviderWork(db, "devin", () => ({
+          agent: "devin",
+          title: null,
+          workspace_id: "workspace",
+        })),
+      );
+      f.queue.withdrawProviderPermits("devin");
+      policy.change("devin", true, () => {});
+    } finally {
+      release.resolve();
+    }
+    expect(await dispatched).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "schedule-permit-unavailable",
+    });
+    expect(f.queue.list(f.sessionId)).toMatchObject({
+      paused: true,
+      reason: "user-paused",
+      data: [
+        { id: permit.itemId, requestId: permit.requestId, text: "Keep waiting", status: "pending" },
+      ],
+    });
+    expect(f.requests).toEqual([]);
+    await f.control()("queue-resume");
+    expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
+    expect(f.requests).toHaveLength(1);
+  });
+
+  it("filters 100 settled queues before projecting any sessions", async () => {
+    const f = await fixture();
+    const store = new ClaudeHostStateStore(f.directory, "boot");
+    const target = { agent: "devin", workspaceId: "workspace", nativeId: "native" } as const;
+    const identity = createHash("sha256")
+      .update(JSON.stringify(Object.values(target)))
+      .digest("hex");
+    for (let index = 0; index < 100; index++)
+      store.update(`serial-session-queue:${index}:${identity}`, () => undefined);
+    const resolve = vi.fn(() => target);
+    const live = vi.fn(async () => ({}));
+    const queues = new SerialSessionQueue(f.directory, "boot", resolve, live, f.send);
+    expect(await queues.scheduleList()).toEqual([]);
+    expect(resolve).not.toHaveBeenCalled();
+    expect(live).not.toHaveBeenCalled();
+  });
+
   it("maps a native start back to the original queue request after the send receipt", async () => {
     const f = await fixture();
     const requestId = randomUUID();
@@ -317,6 +700,7 @@ describe("host-scheduled text for Devin and Antigravity", () => {
     const restarted = f.open("replacement-boot");
     const after = restarted.list(f.sessionId);
     const restartedRevision = store.peek(stateKey!)!.revision;
+    expect(f.changed).toHaveBeenCalledTimes(changes + 1);
     expect(after.data).toMatchObject([
       { id: first!.id, status: "pending", text: "First" },
       { id: second!.id, status: "pending", text: "Second" },
@@ -342,7 +726,7 @@ describe("host-scheduled text for Devin and Antigravity", () => {
     }
     expect(restarted.list(f.sessionId)).toEqual(after);
     expect(store.peek(stateKey!)?.revision).toBe(restartedRevision);
-    expect(f.changed).toHaveBeenCalledTimes(changes);
+    expect(f.changed).toHaveBeenCalledTimes(changes + 1);
 
     for (const { operation, fields } of refusals)
       expect(await replay(operation, fields)).toMatchObject({ accepted: true });

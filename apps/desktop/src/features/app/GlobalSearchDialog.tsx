@@ -41,6 +41,7 @@ import {
 import { AssetDetails } from "@/features/catalog/AssetDetails";
 import type { CatalogAssetGroup } from "@/features/catalog/catalog";
 import { useSearchSessions } from "./useSearchSessions";
+import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provider-policy";
 import { useRemoteCatalogEntries } from "@/features/remote/remote-catalog-store";
 import { SEARCH_ASSET_LIMIT, useSearchAssets } from "./useSearchAssets";
 
@@ -125,13 +126,16 @@ export function GlobalSearchDialog({
     [workspaces, remote.workspaces],
   );
   const assets = useSearchAssets(query, open);
+  const disabled = useDisabledLocalSessionProviders(open);
   const loading = sessions.loading || assets.loading;
   const term = query.trim().toLocaleLowerCase();
   const matchingSessions = useMemo(
     () =>
       filterSessions(
         [
-          ...projectManagedSessionAliases(sessions.sessions, managedCatalog.sessions),
+          ...projectManagedSessionAliases(sessions.sessions, managedCatalog.sessions).filter(
+            ({ agent }) => !disabled.has(agent),
+          ),
           ...remote.sessions,
         ],
         sessionWorkspaces,
@@ -142,7 +146,15 @@ export function GlobalSearchDialog({
         },
         tr,
       ),
-    [sessions.sessions, managedCatalog.sessions, remote.sessions, sessionWorkspaces, term, tr],
+    [
+      disabled,
+      sessions.sessions,
+      managedCatalog.sessions,
+      remote.sessions,
+      sessionWorkspaces,
+      term,
+      tr,
+    ],
   );
   const close = () => onOpenChange(false);
   useEffect(() => {
@@ -222,13 +234,15 @@ export function GlobalSearchDialog({
     {
       id: "assets",
       title: tr("nav.assets"),
-      results: assets.assets.map((item) => ({
-        id: "asset:" + item.id,
-        label: item.name,
-        description: item.path,
-        icon: <FileCode2 size={18} />,
-        select: () => setAsset(item),
-      })),
+      results: assets.assets
+        .filter(({ agents }) => !agents.length || agents.some((agent) => !disabled.has(agent)))
+        .map((item) => ({
+          id: "asset:" + item.id,
+          label: item.name,
+          description: item.path,
+          icon: <FileCode2 size={18} />,
+          select: () => setAsset(item),
+        })),
     },
     {
       id: "pages",

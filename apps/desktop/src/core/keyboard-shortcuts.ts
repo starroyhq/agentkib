@@ -14,7 +14,8 @@ export type ShortcutId =
   | "history-back"
   | "history-forward"
   | "open-search"
-  | "open-help";
+  | "open-help"
+  | "new-session";
 
 export type ShortcutGroup = "navigation" | "actions";
 
@@ -75,6 +76,12 @@ export const shortcutDefinitions: readonly ShortcutDefinition[] = [
     group: "actions",
     shift: true,
     nativeMac: true,
+  },
+  {
+    id: "new-session",
+    key: "n",
+    labelKey: "sessions.newConversation",
+    group: "actions",
   },
   {
     id: "toggle-sidebar",

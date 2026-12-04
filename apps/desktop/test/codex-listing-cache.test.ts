@@ -1,4 +1,5 @@
 import {
+  accessSync,
   appendFileSync,
   chmodSync,
   lstatSync,
@@ -16,12 +17,18 @@ import path from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CodexCatalogObservation } from "../../../packages/backend/src/agents/codex/catalog-observation";
+import { applyNativeCatalogListing } from "../../../packages/backend/src/session-catalog-index";
+import { SessionStore } from "../../../packages/backend/src/session-store";
+import { migrateSharedSchema } from "../../../packages/backend/src/store-migrations";
+import { Sql } from "../../../packages/backend/src/sql";
 import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   return {
     ...actual,
+    accessSync: vi.fn(actual.accessSync),
     openSync: vi.fn(actual.openSync),
     lstatSync: vi.fn(actual.lstatSync),
     realpathSync: Object.assign(vi.fn(actual.realpathSync), {
@@ -55,9 +62,13 @@ function fixture(
     mkdirSync(directory, { recursive: true });
   const db = new DatabaseSync(path.join(codexHome, "state_1.sqlite"));
   db.exec(
-    "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, title TEXT, source TEXT, thread_source TEXT, parent_thread_id TEXT, forked_from_id TEXT)",
+    "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, title TEXT, source TEXT, thread_source TEXT, parent_thread_id TEXT, forked_from_id TEXT, updated_at INTEGER, archived INTEGER)",
   );
   const transcripts: string[] = [];
+  db.exec("BEGIN");
+  const insert = db.prepare(
+    "INSERT INTO threads (id, rollout_path, cwd, title, source, thread_source, parent_thread_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  );
   for (let n = 1; n <= count; n++) {
     const transcript = path.join(rolloutDir, `${id(n)}.jsonl`);
     const parent = options.parent?.(n) ?? null;
@@ -69,9 +80,7 @@ function fixture(
         payload: { id: id(n), cwd: workspace, source: "cli" },
       }) + "\n",
     );
-    db.prepare(
-      "INSERT INTO threads (id, rollout_path, cwd, title, source, thread_source, parent_thread_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    ).run(
+    insert.run(
       id(n),
       path.relative(codexHome, transcript),
       workspace,
@@ -82,10 +91,11 @@ function fixture(
     );
     transcripts.push(transcript);
   }
+  db.exec("COMMIT");
   db.close();
   const reader = new CodexSessions({ HOME: home, USERPROFILE: home, CODEX_HOME: codexHome });
   readers.push(reader);
-  return { reader, transcripts, workspace };
+  return { reader, transcripts, workspace, dbPath: path.join(codexHome, "state_1.sqlite") };
 }
 
 const opened = (files: string[]) =>
@@ -193,4 +203,176 @@ describe("Codex listing cache", () => {
         .length,
     ).toBeLessThanOrEqual(2);
   });
+});
+
+describe("Codex catalog observation", () => {
+  it("only probes and writes changed threads in a 6,105-thread catalog", () => {
+    const { reader, transcripts, workspace, dbPath } = fixture(6_105);
+    const observation = new CodexCatalogObservation(reader);
+    const input = {
+      generation: "fixture",
+      environment: reader.environment,
+      workspaces: [{ id: "workspace", root: workspace }],
+      sweep: false,
+    };
+    const db = new DatabaseSync(":memory:");
+    const nativeDb = new DatabaseSync(dbPath);
+    try {
+      migrateSharedSchema(db);
+      const sql = new Sql(db);
+      sql.run(
+        "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES (?,?,?,?,?)",
+        "workspace",
+        workspace,
+        "Example",
+        "healthy",
+        new Date().toISOString(),
+      );
+      const store = new SessionStore(sql, () => workspace);
+      const apply = (sweep = false) => {
+        const listing = observation.read({ ...input, sweep });
+        const result = applyNativeCatalogListing(
+          store,
+          "codex",
+          listing,
+          (rows) => rows,
+          listing.placement,
+        );
+        return { listing, result };
+      };
+      expect(apply().listing.sessions).toHaveLength(6_105);
+      expect(store.list("workspace")).toHaveLength(6_105);
+      const activity = vi.fn();
+      store.observeIndexActivity(new Set(["codex"]), activity);
+      const sync = vi.spyOn(store, "sync");
+      const sqlWrite = vi.spyOn(sql, "run");
+
+      vi.clearAllMocks();
+      expect(apply().result).toEqual({ changed: false, rowsChanged: false });
+      expect(sqlWrite).not.toHaveBeenCalled();
+      expect(activity).not.toHaveBeenCalled();
+      expect(lstatSync).not.toHaveBeenCalled();
+      expect(accessSync).not.toHaveBeenCalled();
+      expect(realpathSync.native).not.toHaveBeenCalled();
+
+      nativeDb.prepare("UPDATE threads SET updated_at=? WHERE id=?").run(1733000000, id(4));
+      expect(apply().result.rowsChanged).toBe(true);
+      expect(sync).toHaveBeenCalledTimes(1);
+      expect(sync.mock.calls[0]?.[2]).toMatchObject([{ native_ref: id(4) }]);
+      expect(activity).toHaveBeenCalledExactlyOnceWith([store.id("codex", id(4))]);
+      for (const probe of [accessSync, lstatSync, realpathSync.native]) {
+        expect(vi.mocked(probe).mock.calls.length).toBeLessThan(10);
+      }
+
+      const moved = path.join(workspace, "nested");
+      mkdirSync(moved);
+      sql.run(
+        "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES (?,?,?,?,?)",
+        "nested",
+        moved,
+        "Nested",
+        "healthy",
+        new Date().toISOString(),
+      );
+      input.workspaces.unshift({ id: "nested", root: moved });
+      // A registry change starts a fresh observation generation in the runtime.
+      const rebound = new CodexCatalogObservation(reader);
+      const applyRebound = (sweep = false) => {
+        const listing = rebound.read({ ...input, sweep });
+        return applyNativeCatalogListing(
+          store,
+          "codex",
+          listing,
+          (rows) => rows,
+          listing.placement,
+        );
+      };
+      applyRebound();
+      nativeDb.prepare("DELETE FROM threads WHERE id=?").run(id(1));
+      nativeDb.prepare("UPDATE threads SET archived=1 WHERE id=?").run(id(2));
+      nativeDb
+        .prepare("UPDATE threads SET cwd=?,parent_thread_id=? WHERE id=?")
+        .run(moved, id(2), id(3));
+      nativeDb
+        .prepare("UPDATE threads SET rollout_path=? WHERE id=?")
+        .run(path.join(workspace, "missing.jsonl"), id(5));
+      expect(applyRebound().rowsChanged).toBe(true);
+      expect(store.get(store.id("codex", id(1)))).toBeNull();
+      expect(store.get(store.id("codex", id(2)))?.archived).toBe(true);
+      expect(store.get(store.id("codex", id(3)))).toMatchObject({
+        workspace_id: "nested",
+        spawned_by_session_id: store.id("codex", id(2)),
+      });
+      expect(store.get(store.id("codex", id(5)))?.availability).toBe("metadata-only");
+
+      // Loss of the transcript with a completely unchanged native index row.
+      sync.mockClear();
+      activity.mockClear();
+      rmSync(transcripts[3]!);
+      expect(applyRebound().rowsChanged).toBe(false);
+      expect(reader.list(null, { nativeRef: id(4) }).sessions[0]?.session.availability).toBe(
+        "metadata-only",
+      );
+      expect(applyRebound(true).rowsChanged).toBe(true);
+      expect(store.get(store.id("codex", id(4)))?.availability).toBe("metadata-only");
+      expect(sync).toHaveBeenCalledTimes(1);
+      expect(sync.mock.calls[0]?.[2]).toMatchObject([{ native_ref: id(4) }]);
+      expect(activity).not.toHaveBeenCalled();
+    } finally {
+      nativeDb.close();
+      db.close();
+    }
+  });
+
+  it("rebaselines after the SQLite file is replaced or becomes incomplete", () => {
+    const { reader, dbPath } = fixture(1);
+    const observation = new CodexCatalogObservation(reader);
+    const input = {
+      generation: "fixture",
+      environment: reader.environment,
+      workspaces: [],
+      sweep: false,
+    };
+    const retired = dbPath + ".retired";
+    expect(observation.read(input).sessions).toHaveLength(1);
+    expect(observation.read(input).nativeRefs).toEqual([]);
+    renameSync(dbPath, retired);
+    const replacement = new DatabaseSync(dbPath);
+    try {
+      replacement.exec("CREATE TABLE threads (id TEXT)");
+      expect(observation.read(input)).toMatchObject({ incomplete: true, sessions: [] });
+    } finally {
+      replacement.close();
+    }
+    rmSync(dbPath);
+    renameSync(retired, dbPath);
+    const recovered = observation.read(input);
+    expect(recovered.nativeRefs).toBeUndefined();
+    expect(recovered.sessions).toHaveLength(1);
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "revalidates visibility after parent permissions change with no thread update",
+    () => {
+      const { reader, transcripts, workspace } = fixture(1, { rolloutSubdirectory: true });
+      const observation = new CodexCatalogObservation(reader);
+      const input = {
+        generation: "test",
+        environment: reader.environment,
+        workspaces: [{ id: "w", root: workspace }],
+        sweep: false,
+      };
+      expect(observation.read(input).sessions[0]?.availability).toBe("readable");
+      const parent = path.dirname(transcripts[0]!);
+      chmodSync(parent, 0o600);
+      try {
+        expect(observation.read(input).nativeRefs).toEqual([]);
+        expect(observation.read({ ...input, sweep: true }).sessions[0]?.availability).toBe(
+          "metadata-only",
+        );
+      } finally {
+        chmodSync(parent, 0o700);
+      }
+    },
+  );
 });

@@ -9,9 +9,11 @@ export * from "./generated/remote-contract";
 export * from "./remote-error";
 export * from "./agents";
 export * from "./session-providers";
+export * from "./provider-policy";
 export * from "./session-catalog";
 export * from "./session-state-negotiation";
 export * from "./session-message";
+export * from "./antigravity-permission-mode";
 export * from "./session-plan-progress";
 export * from "./session-interactions";
 export * from "./session-notification-interactions";
@@ -37,6 +39,7 @@ export * from "./notification-actions";
 export * from "./notification-policy";
 export * from "./scope-registry";
 export * from "./peer-payload";
+export * from "./claude-update-summary";
 export {
   SESSION_COLLECTIONS,
   sessionCollection,
@@ -50,6 +53,31 @@ export type ConversationCompactionTrigger =
 
 export const PROJECT_AGENT_MAX_WORKERS = 10;
 export const SESSION_EVENT_NOTIFICATION = "sessions.event" as const;
+export const SCHEDULE_CHANGED = "schedule.changed";
+export function schedulesMayBeReady(
+  type: string,
+  payload: Record<string, unknown>,
+  live?: Record<string, unknown>,
+): boolean {
+  return (
+    (type === "state" && (live ?? payload).status === "idle") ||
+    (type === "invalidate" && Array.isArray(payload.domains) && payload.domains.includes("queue"))
+  );
+}
+// The desktop bridge and local conversation routes use different IDs for the same owner.
+const localQueueDevices = new Set(["agentkib-local-owner", "desktop-local"]);
+
+export function queueEditIsCrossDevice(
+  editorDeviceId: string | undefined,
+  dispatchDeviceId: string,
+): boolean {
+  return (
+    editorDeviceId !== undefined &&
+    editorDeviceId !== dispatchDeviceId &&
+    !(localQueueDevices.has(editorDeviceId) && localQueueDevices.has(dispatchDeviceId))
+  );
+}
+
 export const RUNTIME_METHODS = {
   sessionsSubscribe: "sessions.subscribe",
   sessionsUnsubscribe: "sessions.unsubscribe",
@@ -81,6 +109,7 @@ export const RUNTIME_METHODS = {
   listWorkspaces: "workspaces.list",
   listAgentInstallations: "agents.listInstallations",
   agentToolsStatus: "agents.toolsStatus",
+  agentProviderPolicy: "agents.providerPolicy",
   agentToolExecute: "agents.toolExecute",
   searchCatalogAssets: "catalog.searchAssets",
   listSkillCatalog: "skills.listCatalog",

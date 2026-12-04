@@ -27,3 +27,22 @@ export function inbound<T>(read: () => T): T {
     throw new ClaudeProtocolError("claude-protocol-violation", errorMessage(error));
   }
 }
+
+export function claudeRunnerVersionNumber(cliVersion?: string): string | null {
+  return /^(\d+\.\d+\.\d+) \(Claude Code\)$/.exec(cliVersion ?? "")?.[1] ?? null;
+}
+
+export function logClaudeRunnerDiagnostics(
+  diagnostics: { takeNew(): Array<{ label: string; key: string }> },
+  cliVersion?: string,
+): void {
+  try {
+    const version = claudeRunnerVersionNumber(cliVersion);
+    for (const { label, key } of diagnostics.takeNew())
+      console.warn(
+        `Claude Code protocol: ${label} "${key}"${version ? ` (Claude Code ${version})` : ""}`,
+      );
+  } catch {
+    // A log line must never change what happens to the frame.
+  }
+}

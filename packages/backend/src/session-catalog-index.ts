@@ -6,11 +6,15 @@ import {
   SESSION_COLLECTIONS,
   type CatalogSourceReason,
 } from "@agentkib/runtime-protocol";
-import { withinIdentity } from "./files";
+import { withinIdentity, withinLexical } from "./files";
 import { pathIdentity } from "./paths";
 import type { SessionAgent } from "./session-readers";
-import type { SessionStore } from "./session-store";
-import type { NativeCatalogListing, NativeListing } from "./sessions/history-provider";
+import type { NativeSession, SessionStore } from "./session-store";
+import type {
+  CatalogObservationResult,
+  NativeCatalogListing,
+  NativeListing,
+} from "./sessions/history-provider";
 import { canRetrySessionSource } from "./session-source-reasons";
 import { timestamp } from "./timestamps";
 
@@ -45,28 +49,50 @@ export function applyNativeCatalogListing(
   agent: SessionAgent,
   listing: NativeCatalogListing,
   normalize: (sessions: NativeListing["sessions"]) => NativeListing["sessions"],
+  placement?: CatalogObservationResult["placement"],
 ): { changed: boolean; rowsChanged: boolean } {
-  const workspaces = store.sql
-    .rows("SELECT id,canonical_path FROM workspaces ORDER BY length(canonical_path) DESC,id")
-    .map((row) => ({ id: String(row.id), root: pathIdentity(String(row.canonical_path)) }));
-  const scopes = new Map<string, NativeListing["sessions"]>(workspaces.map(({ id }) => [id, []]));
+  const observationRoots = placement?.roots;
+  if (observationRoots && listing.nativeRefs?.length === 0)
+    return { changed: false, rowsChanged: false };
+  const workspaces =
+    observationRoots ??
+    store.sql
+      .rows("SELECT id,canonical_path FROM workspaces ORDER BY length(canonical_path) DESC,id")
+      .map((row) => ({ id: String(row.id), root: pathIdentity(String(row.canonical_path)) }));
+  const refsById =
+    listing.nativeRefs && new Map(listing.nativeRefs.map((ref) => [store.id(agent, ref), ref]));
+  const ids = refsById && [...refsById.keys()];
+  const scopes = new Map<string, NativeListing["sessions"]>(
+    (observationRoots && ids
+      ? store.catalogScopes(agent, ids)
+      : workspaces.map(({ id }) => id)
+    ).map((id) => [id, []]),
+  );
   const lookup = new Map(listing.sessions.map((row) => [row.native_ref, row.collection]));
   // Virtual Codex collections are separate from registered workspace ownership.
-  for (const workspace of new Set([...store.catalogCollections(agent), ...lookup.values()])) {
-    if (workspace) scopes.set(SESSION_COLLECTIONS[workspace], []);
-  }
-  const ids = listing.nativeRefs && new Set(listing.nativeRefs.map((ref) => store.id(agent, ref)));
+  if (!observationRoots)
+    for (const collection of store.catalogCollections(agent))
+      scopes.set(SESSION_COLLECTIONS[collection], []);
+  const owners = new Map<string, string | undefined>();
   const workspaceOwner = (cwd: string | null | undefined) => {
     if (!cwd || !path.isAbsolute(cwd)) return undefined;
-    const directory = pathIdentity(cwd);
-    return workspaces.find(({ root }) => withinIdentity(directory, root))?.id;
+    if (!owners.has(cwd)) {
+      const directory = placement?.directories.get(cwd) ?? pathIdentity(cwd);
+      owners.set(cwd, workspaces.find(({ root }) => withinIdentity(directory, root))?.id);
+    }
+    return owners.get(cwd);
   };
   for (const session of normalize(listing.sessions)) {
     const collection = lookup.get(session.native_ref);
     const owner = collection ? SESSION_COLLECTIONS[collection] : workspaceOwner(session.cwd);
-    if (owner) scopes.get(owner)?.push(session);
+    if (owner) {
+      const rows = scopes.get(owner);
+      if (rows) rows.push(session);
+      else scopes.set(owner, [session]);
+    }
   }
   const complete = !!ids || !listing.incomplete;
+  const selected = ids && new Set(ids);
   const sourceReasons = new Set<CatalogSourceReason>();
   const workspaceReasons = new Map<string, Set<CatalogSourceReason>>();
   for (const { code, cwd, scope } of listing.issues ?? []) {
@@ -81,12 +107,23 @@ export function applyNativeCatalogListing(
       workspaceReasons.set(workspace, reasons);
     }
   }
+  const scopedRows = (workspace: string) =>
+    store
+      .list(workspace, observationRoots ? ids : undefined)
+      .filter((row) => row.agent === agent && (!selected || selected.has(row.id)));
+  // A move can delete or upsert a row before we visit its other workspace.
+  // Compare both scopes with the state from before the first write in the batch.
+  const before = observationRoots
+    ? new Map([...scopes.keys()].map((workspace) => [workspace, scopedRows(workspace)]))
+    : undefined;
+  const previous =
+    before &&
+    new Map([...before.values()].flatMap((rows) => rows.map((row) => [row.id, row] as const)));
+
   let changed = false;
   let rowsChanged = false;
   for (const [workspace, sessions] of scopes) {
-    const current = store
-      .list(workspace)
-      .filter((row) => row.agent === agent && (!ids || ids.has(row.id)));
+    const current = before?.get(workspace) ?? scopedRows(workspace);
     const status = store.status(workspace).find((value) => value.agent === agent);
     const map = new Map(current.map((row) => [row.id, row]));
     const rows = listing.retainUnobservedTitles
@@ -98,22 +135,48 @@ export function applyNativeCatalogListing(
         })
       : sessions;
     const previousDirectories = store.directories(map.keys());
+    const changedRow = (session: NativeSession) => {
+      const row = catalogRow(store, session, workspace);
+      const directory = previousDirectories.get(row.id);
+      return (
+        !isDeepStrictEqual(row, map.get(row.id)) ||
+        (session.cwd ?? null) !== (directory?.cwd ?? null) ||
+        (session.git_origin_url ?? null) !== (directory?.git_origin_url ?? null)
+      );
+    };
+    const updates = observationRoots ? rows.filter(changedRow) : rows;
     const differs =
-      rows.some((session) => {
-        const row = catalogRow(store, session, workspace);
-        const directory = previousDirectories.get(row.id);
-        return (
-          !isDeepStrictEqual(row, map.get(row.id)) ||
-          (session.cwd ?? null) !== (directory?.cwd ?? null) ||
-          (session.git_origin_url ?? null) !== (directory?.git_origin_url ?? null)
-        );
-      }) ||
+      (observationRoots ? updates.length > 0 : rows.some(changedRow)) ||
       (complete && current.length !== rows.length);
     if (
       !listing.sourceFailed &&
       (differs || (!ids && !listing.incomplete && status?.error_detail))
     ) {
-      store.sync(workspace, agent, rows, complete, undefined, [], listing.nativeRefs);
+      const root = observationRoots?.find(({ id }) => id === workspace)?.root;
+      const nested = observationRoots
+        ?.filter(
+          ({ id, root: child }) =>
+            id !== workspace && root && child !== root && withinLexical(child, root),
+        )
+        .map(({ id }) => id);
+      let refs = listing.nativeRefs;
+      if (observationRoots && refsById) {
+        const kept = new Set(rows.map(({ native_ref }) => store.id(agent, native_ref)));
+        refs = [
+          ...updates.map(({ native_ref }) => native_ref),
+          ...current.filter(({ id }) => !kept.has(id)).map(({ id }) => refsById.get(id)!),
+        ];
+      }
+      store.sync(
+        workspace,
+        agent,
+        updates,
+        complete,
+        undefined,
+        [],
+        refs,
+        previous && { nestedWorkspaces: nested, previous },
+      );
       changed = true;
       rowsChanged ||= differs;
     }

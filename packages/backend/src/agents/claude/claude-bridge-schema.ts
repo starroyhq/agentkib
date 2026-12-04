@@ -3,6 +3,7 @@ import {
   claudeBridgeCompatibility,
   claudeBridgePluginCompatibility,
   missingClaudeBridgeCapabilities,
+  SESSION_MESSAGE_LIMITS,
 } from "@agentkib/runtime-protocol";
 import { safeTerminalSubagentTitle } from "../../../../claude-bridge-plugin/hooks/terminal-subagents.js";
 import { sanitizeHandoffExport, sanitizeSessionText } from "../../session-handoff";
@@ -179,6 +180,8 @@ export const bridgePollSchema = bridgeLeaseSchema.extend({
   leadTools: z.boolean().optional(),
   leadToolsRegistration: id.nullable().optional(),
   leadWorkerSettings: z.literal(true).optional(),
+  leadWorkerReview: z.literal(true).optional(),
+  leadWorkerNotice: z.literal(true).optional(),
   /** Feature `lead-rate-limit-pause`: the terminal is holding Project Agent reports. */
   leadReportsPaused: z.boolean().optional(),
   /** Feature `lead-tools`: reports it has put in its outbox since the last poll. */
@@ -205,4 +208,26 @@ export const bridgeResultSchema = bridgeLeaseSchema.extend({
   turnId: id.optional(),
   inputRequestId: id.optional(),
   messageId: id.optional(),
+});
+
+export const terminalAttachmentInputSchema = z.tuple([
+  z.strictObject({
+    type: z.literal("claude-terminal-attachments"),
+    cwd: z.string().min(1).max(4096),
+    text: z.string().max(SESSION_MESSAGE_LIMITS.bytes),
+  }),
+]);
+export const AUTO_STATE_LIMIT = 512;
+// Kept beside, not inside, bindings-v1.json so an older Runtime can still read its registry.
+export const autoStateSchema = z
+  .object({
+    version: z.literal(1),
+    disabledWorkspaces: z.array(z.string().min(1).max(256)).max(AUTO_STATE_LIMIT),
+    declined: z.array(id).max(AUTO_STATE_LIMIT),
+    autoBindings: z.array(id).max(64),
+  })
+  .strict();
+export const terminalExitModelsSchema = z.object({
+  version: z.literal(1),
+  models: z.array(z.tuple([id, z.string().min(1).max(128)])).max(64),
 });

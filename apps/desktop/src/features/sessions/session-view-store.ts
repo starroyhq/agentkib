@@ -164,8 +164,9 @@ export const useSessionViewStore = create<{
   sessionOrder: Record<string, string[]>;
   scrollTop: number;
   creatingConversation: boolean;
+  newSessionFocus: number;
   /** The session a new one was started from; the new one defaults to its workspace and Agent. */
-  creatingFrom?: { workspaceId: string; agent: string };
+  creatingFrom?: { workspaceId: string; agent: string; remote?: true };
   requestedPanel?: RequestedConversationPanel;
   historyContinuation?: HistoryContinuationRequest;
   requestHistoryContinuation: (request: HistoryContinuationRequest) => void;
@@ -177,7 +178,7 @@ export const useSessionViewStore = create<{
   unregisterTerminalEntry: (entry: TerminalEntryRegistration) => void;
   setCreatingConversation: (
     creating: boolean,
-    from?: { workspaceId: string; agent: string },
+    from?: { workspaceId: string; agent: string; remote?: true },
   ) => void;
   revealSession: (session: ConversationSessionSummary) => void;
   setAgent: (agent: AgentKind | "all") => void;
@@ -207,6 +208,7 @@ export const useSessionViewStore = create<{
   ...initialDirectoryOrder,
   scrollTop: 0,
   creatingConversation: false,
+  newSessionFocus: 0,
   requestHistoryContinuation: (historyContinuation) => set({ historyContinuation }),
   closeHistoryContinuation: (request) =>
     set((state) =>

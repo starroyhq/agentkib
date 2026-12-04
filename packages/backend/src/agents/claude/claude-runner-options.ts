@@ -1,4 +1,5 @@
 import {
+  claudeModelIdentity,
   isClaudePermissionMode,
   REMOTE_ERROR_CODES,
   type ClaudeCommandEntry,
@@ -6,6 +7,7 @@ import {
 import { object } from "./claude-managed-io";
 import type {
   ClaudeEffort,
+  ClaudeModelOption,
   ClaudeObservedPermissionMode,
   ClaudeRunnerEffectiveSettings,
 } from "./claude-managed-runner";
@@ -25,6 +27,22 @@ export const shortString = (value: unknown, max: number): value is string =>
   !Array.from(value).some(
     (character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
   );
+
+export function confirmedClaudeAppliedSettings(
+  applied: unknown,
+  expectedModel: string | null,
+  models: ClaudeModelOption[],
+): (Pick<ClaudeRunnerEffectiveSettings, "model"> & { effort?: ClaudeEffort }) | undefined {
+  if (!object(applied) || !shortString(applied.model, 256)) return;
+  const { model, effort } = applied;
+  if (
+    expectedModel &&
+    model !== expectedModel &&
+    claudeModelIdentity(models, expectedModel) !== model.trim().toLowerCase()
+  )
+    return;
+  return { model, ...(effortLevels.includes(effort) && { effort }) };
+}
 
 /**
  * Maps a `permissionMode` the CLI reported to the closed set AgentKib can show. The CLI's
@@ -73,4 +91,37 @@ export function projectCommands(value: unknown): ClaudeCommandEntry[] {
       ...(aliases.length ? { aliases } : {}),
     };
   });
+}
+
+export function readClaudeRunnerCatalog(value: unknown) {
+  if (value !== undefined && !object(value)) throw new Error("invalid Claude initialization data");
+  const payload = object(value) ? value : {};
+  if (
+    payload.models !== undefined &&
+    (!Array.isArray(payload.models) || payload.models.length > 256)
+  )
+    throw new Error("invalid Claude model catalog");
+  const models: ClaudeModelOption[] = (payload.models ?? []).map((entry: unknown) => {
+    if (!object(entry) || !shortString(entry.value, 256) || !shortString(entry.displayName, 512))
+      throw new Error("invalid Claude model option");
+    if (entry.resolvedModel !== undefined && !shortString(entry.resolvedModel, 256))
+      throw new Error("invalid Claude resolved model");
+    const levels = entry.supportedEffortLevels;
+    if (
+      levels !== undefined &&
+      (!Array.isArray(levels) ||
+        levels.length > 5 ||
+        levels.some((level: unknown) => !effortLevels.includes(level as ClaudeEffort)))
+    )
+      throw new Error("invalid Claude model effort options");
+    return {
+      value: entry.value,
+      ...(entry.resolvedModel !== undefined ? { resolvedModel: entry.resolvedModel } : {}),
+      displayName: entry.displayName,
+      ...(entry.supportsAutoMode === true ? { supportsAutoMode: true as const } : {}),
+      ...(shortString(entry.description, 4096) ? { description: entry.description } : {}),
+      ...(levels ? { supportedEffortLevels: [...new Set(levels)] as ClaudeEffort[] } : {}),
+    };
+  });
+  return { models, commands: projectCommands(payload.commands) };
 }

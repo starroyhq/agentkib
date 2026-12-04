@@ -5,7 +5,6 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRef, type ComponentProps } from "react";
 import type { SessionSettings } from "@agentkib/web-client";
-import { sessionCopy } from "../../session-copy";
 import { ComposerModelPicker, type ComposerModelPickerHandle } from "@agentkib/session-ui";
 import { composerModelCopy } from "@agentkib/session-ui";
 import { composerTerm } from "@agentkib/session-ui";
@@ -169,10 +168,15 @@ describe("composer model picker", () => {
 
     const popup = within(await openPicker());
     const effort = popup.getByRole("button", { name: `${copy.chooseEffort}: High` });
-    const tier = popup.getByRole("combobox", { name: copy.serviceTier });
+    const speed = popup.getByRole("button", { name: copy.speed });
+    await userEvent.setup().click(speed);
+    const tier = within(await screen.findByRole("menu", { name: copy.speed })).getByRole(
+      "menuitemradio",
+      { name: "Flex" },
+    );
     expect(effort).toBeDisabled();
     expect(effort).not.toHaveAttribute("title");
-    expect(tier).toBeDisabled();
+    expect(tier).toHaveAttribute("aria-disabled", "true");
     expect(tier).not.toHaveAttribute("title");
     fireEvent.click(effort);
     expect(props.onChange).not.toHaveBeenCalled();
@@ -333,6 +337,61 @@ describe("composer model picker", () => {
     expect(props.onChange).toHaveBeenCalledOnce();
   });
 
+  it("uses the host effort decision without writing back the displayed native model", async () => {
+    const native = settings();
+    native.current = { modelId: "opus", effort: "low" };
+    native.selected = {};
+    native.options.models = [
+      { id: "opus", name: "Opus", efforts: ["low", "high"], serviceTierIds: [] },
+      { id: "opus[1m]", name: "Opus 1M", efforts: ["low", "high"], serviceTierIds: [] },
+    ];
+    native.writable.effort = { available: false, reason: "native-model-unconfirmed" };
+    const { rerender } = render(
+      <ComposerModelPicker
+        {...props}
+        settings={native}
+        selection={native.current}
+        coalescedChanges
+      />,
+    );
+    const popup = await openPicker();
+    const slider = within(popup).getByRole("slider", { name: copy.chooseEffort });
+    expect(slider).toBeDisabled();
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(props.onChange).not.toHaveBeenCalled();
+
+    const selection = { modelId: "opus[1m]", effort: "low" };
+    rerender(
+      <ComposerModelPicker
+        {...props}
+        settings={native}
+        selection={selection}
+        coalescedChanges
+        showDraftSelection
+        explicitModelDraft
+      />,
+    );
+    expect(slider).toBeEnabled();
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(props.onChange).toHaveBeenCalledExactlyOnceWith({ effort: "high" });
+    vi.mocked(props.onChange).mockClear();
+
+    rerender(
+      <ComposerModelPicker
+        {...props}
+        settings={{
+          ...native,
+          selected: selection,
+          writable: { ...native.writable, effort: { available: true } },
+        }}
+        selection={selection}
+        coalescedChanges
+      />,
+    );
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(props.onChange).toHaveBeenCalledExactlyOnceWith({ effort: "high" });
+  });
+
   it("supports keyboard selection and Escape dismissal without an extra save", async () => {
     const user = userEvent.setup();
     render(<ComposerModelPicker {...props} />);
@@ -415,31 +474,94 @@ describe("composer model picker", () => {
     expect(fast).toHaveAttribute("aria-pressed", "true");
   });
 
-  it("preserves the advertised non-Fast tiers and can restore the standard tier", async () => {
-    props.settings!.options.serviceTiers.push(
-      { id: "flex", name: "Flex" },
+  it("offers Standard and Fast as a toggle when the catalog advertises both IDs", async () => {
+    const catalog = props.settings!;
+    catalog.options.models[0].serviceTierIds.unshift("standard");
+    catalog.options.serviceTiers.unshift({
+      id: "standard",
+      name: "Standard",
+      description: "Standard speed",
+    });
+    props.selection = { ...props.selection, serviceTierId: "fast" };
+    render(<ComposerModelPicker {...props} />);
+    const popup = within(await openPicker());
+
+    expect(popup.queryByRole("combobox")).not.toBeInTheDocument();
+    expect(popup.queryByRole("button", { name: copy.speed })).not.toBeInTheDocument();
+    const fast = popup.getByRole("button", { name: copy.fast });
+    expect(fast).toHaveAttribute("aria-pressed", "true");
+    await userEvent.setup().click(fast);
+    expect(props.onChange).toHaveBeenCalledExactlyOnceWith({ serviceTierId: "standard" });
+  });
+
+  it("lists native names and descriptions under the lightning button and checks the current tier", async () => {
+    const catalog = props.settings!;
+    catalog.options.serviceTiers = [
+      { id: "standard", name: "標準", description: "標準速度" },
+      { id: "fast", name: "快速", description: "1.5 倍速度，用量較高" },
+      {
+        id: "ultrafast",
+        name: "超高速",
+        description: "The fastest available responses for latency-sensitive work.",
+      },
       { id: "unavailable", name: "Unsupported on this model" },
-    );
-    props.settings!.options.models[0].serviceTierIds.push("flex");
+    ];
+    catalog.options.models[0].serviceTierIds = ["standard", "fast", "ultrafast"];
+    props.selection = { ...props.selection, serviceTierId: "fast" };
     const view = render(<ComposerModelPicker {...props} />);
-    const popup = await openPicker();
-    const tier = within(popup).getByRole("combobox", { name: sessionCopy["en-US"].serviceTier });
-    expect(within(tier).queryByRole("option", { name: "Unsupported on this model" })).toBeNull();
-    expect(within(popup).getByRole("button", { name: copy.fast })).toBeEnabled();
-    fireEvent.change(tier, { target: { value: "flex" } });
-    await waitFor(() =>
-      expect(props.onChange).toHaveBeenCalledExactlyOnceWith({ serviceTierId: "flex" }),
+    const popup = within(await openPicker());
+    const user = userEvent.setup();
+    const openSpeed = async () => {
+      await user.click(popup.getByRole("button", { name: copy.speed }));
+      return within(await screen.findByRole("menu", { name: copy.speed }));
+    };
+
+    expect(popup.queryByRole("combobox")).not.toBeInTheDocument();
+    const speeds = await openSpeed();
+    expect(speeds.getAllByRole("menuitemradio")).toHaveLength(3);
+    expect(speeds.getByRole("menuitemradio", { name: /標準/ })).toHaveTextContent("標準速度");
+    expect(speeds.getByRole("menuitemradio", { name: /快速/ })).toHaveAttribute(
+      "aria-checked",
+      "true",
     );
-    props.selection = { ...props.selection, serviceTierId: "flex" };
+    expect(speeds.getByRole("menuitemradio", { name: /快速/ })).toHaveTextContent(
+      "1.5 倍速度，用量較高",
+    );
+    const ultrafast = speeds.getByRole("menuitemradio", { name: /超高速/ });
+    expect(ultrafast).toHaveTextContent(
+      "The fastest available responses for latency-sensitive work.",
+    );
+    await user.click(ultrafast);
+    expect(props.onChange).toHaveBeenCalledExactlyOnceWith({ serviceTierId: "ultrafast" });
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+    props = { ...props, selection: { ...props.selection, serviceTierId: "ultrafast" } };
     view.rerender(<ComposerModelPicker {...props} />);
-    expect(tier).toHaveValue("flex");
-    fireEvent.change(tier, { target: { value: "" } });
-    await waitFor(() => expect(props.onChange).toHaveBeenLastCalledWith({ serviceTierId: null }));
-    props.settings!.writable.serviceTier = { available: false, reason: "session-busy" };
-    view.rerender(<ComposerModelPicker {...props} />);
-    expect(tier).toBeDisabled();
-    fireEvent.change(tier, { target: { value: "" } });
-    expect(props.onChange).toHaveBeenCalledTimes(2);
+    const current = await openSpeed();
+    expect(current.getByRole("menuitemradio", { name: /超高速/ })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBeVisible();
+    expect(popup.getByRole("button", { name: copy.speed })).toHaveFocus();
+    await user.click((await openSpeed()).getByRole("menuitemradio", { name: /標準/ }));
+    expect(props.onChange).toHaveBeenLastCalledWith({ serviceTierId: "standard" });
+  });
+
+  it("prefers the native display name over the Codex model ID in both picker views", async () => {
+    const catalog = props.settings!;
+    catalog.options.models[0].id = "gpt-6.2-sol";
+    catalog.options.models[0].name = "GPT-6.2 Sol";
+    props.selection = { ...props.selection, modelId: "gpt-6.2-sol" };
+    render(<ComposerModelPicker {...props} />);
+    const popup = within(await openPicker());
+    fireEvent.click(popup.getByRole("button", { name: `${copy.chooseModel}: GPT-6.2 Sol` }));
+    expect(screen.getByRole("button", { name: "GPT-6.2 Sol" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
   });
 
   it.each(["missing-global-tier", "missing-model-tier", "read-only-tier"])(

@@ -3,6 +3,7 @@ import { SESSION_HISTORY_LIMITS, SESSION_MESSAGE_LIMITS } from "@agentkib/runtim
 import { DatabaseSync } from "node:sqlite";
 import {
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -21,6 +22,10 @@ import {
   AntigravityHistory,
   antigravityLocalRef,
 } from "../../../packages/backend/src/agents/antigravity/antigravity-history";
+import {
+  AntigravityWriter,
+  antigravityWriterPresent,
+} from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import * as resolution from "../../../packages/backend/src/command-resolution";
 import { Commands } from "../../../packages/backend/src/commands";
@@ -111,6 +116,181 @@ function fixture() {
   });
   return { home, workspace, app, ide, file, db, store, add, chunk };
 }
+describe("Antigravity App ownership without a per-session lock", () => {
+  it("keeps App, IDE, external and detached ACP on the conservative side of process evidence", () => {
+    const own = (pid: number) => pid === 99;
+    expect(antigravityWriterPresent(`99 ${process.pid} /fixture/agy`, own)).toBe(false);
+    expect(antigravityWriterPresent("99 1 /fixture/agy", own)).toBe(true);
+    expect(antigravityWriterPresent("100 1 /fixture/agy_acp_server.par", own)).toBe(true);
+    expect(
+      antigravityWriterPresent(
+        "101 1 /fixture/Antigravity.app/Contents/Resources/bin/language_server",
+        own,
+      ),
+    ).toBe(true);
+    expect(
+      antigravityWriterPresent(
+        "102 1 /fixture/Antigravity IDE.app/Contents/MacOS/Antigravity",
+        own,
+      ),
+    ).toBe(true);
+    expect(antigravityWriterPresent("broken process snapshot", own)).toBeNull();
+    expect(antigravityWriterPresent("", own)).toBeNull();
+  });
+
+  it("exempts only a continuous chain to a registered CLI with the same executable", () => {
+    const own = (pid: number, executable: string) => pid === 99 && executable === "/fixture/agy";
+    const root = `99 ${process.pid} /fixture/agy`;
+    expect(
+      antigravityWriterPresent(`101 100 /fixture/agy\n100 99 /fixture/agy\n${root}`, own),
+    ).toBe(false);
+    for (const rows of [
+      `100 99 /bin/zsh\n101 100 /fixture/agy\n${root}`,
+      `100 1 /fixture/agy\n${root}`,
+      `${root}\n100 99 /other/agy`,
+      `${root}\n100 99 /fixture/agy_acp_server.par`,
+      `${root}\n100 101 /fixture/agy\n101 100 /fixture/agy`,
+      `99 ${process.pid} /other/agy`,
+    ]) {
+      expect(antigravityWriterPresent(rows, own)).toBe(true);
+    }
+    expect(antigravityWriterPresent(`${root}\n99 1 /fixture/agy`, own)).toBeNull();
+  });
+
+  it.runIf(process.platform !== "win32")(
+    "tracks CLI database and WAL identity without counting shared memory or following links",
+    () => {
+      const { home, store } = fixture();
+      const cli = path.join(home, ".gemini", "antigravity-cli", "conversations");
+      mkdirSync(cli, { recursive: true });
+      const db = path.join(cli, `${ID}.db`);
+      expect(store.trajectoryVersion(ID)).toEqual({ cli: null, appIde: null });
+      writeFileSync(db, "CLI content");
+      const baseline = store.trajectoryVersion(ID);
+      expect(baseline).toEqual({ cli: expect.any(String), appIde: null });
+      writeFileSync(`${db}-shm`, "Reader touch");
+      expect(store.trajectoryVersion(ID)).toEqual(baseline);
+      writeFileSync(`${db}-wal`, "Committed content");
+      expect(store.trajectoryVersion(ID).cli).not.toBe(baseline.cli);
+      expect(store.trajectoryVersion(ID, false)).toEqual({ cli: null, appIde: null });
+      rmSync(`${db}-wal`);
+      symlinkSync(db, `${db}-wal`);
+      expect(() => store.trajectoryVersion(ID)).toThrow("Unsafe Antigravity history file");
+      expect(store.trajectoryVersion(ID, false)).toEqual({ cli: null, appIde: null });
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "keeps local pages while occupied and switches to one workspace-scoped ACP replay after release",
+    async () => {
+      const f = fixture();
+      f.add();
+      f.chunk();
+      f.db.exec("BEGIN IMMEDIATE");
+      f.db.exec("UPDATE conversation_summaries SET title = 'In-flight App edit'");
+      const other = path.join(f.home, "other-workspace");
+      mkdirSync(other);
+      // The IDE's protobuf knows the same ID, but attributes it to a different workspace.
+      writeFileSync(path.join(f.ide, `conversations/${ID}.pb`), field(1, "foreign"));
+      writeFileSync(
+        path.join(f.ide, "agyhub_summaries_proto.pb"),
+        field(1, Buffer.concat([field(1, ID), field(2, summary(ID, other))])),
+      );
+      const log = path.join(f.home, "acp.log");
+      const script = path.join(f.home, "agy");
+      writeFileSync(
+        script,
+        `#!${process.execPath}
+const fs = require('node:fs');
+const readline = require('node:readline');
+const log = ${JSON.stringify(log)};
+const id = ${JSON.stringify(ID)};
+const cwd = ${JSON.stringify(f.workspace)};
+const other = ${JSON.stringify(other)};
+const send = (frame) => process.stdout.write(JSON.stringify({jsonrpc:'2.0', ...frame}) + '\\n');
+readline.createInterface({input:process.stdin}).on('line', (line) => {
+  const request = JSON.parse(line);
+  const reply = result => send({id:request.id, result});
+  const method = request.method;
+  fs.appendFileSync(log, method + '\\n');
+  if (method === 'initialize') reply({protocolVersion:1, agentInfo:{name:'Antigravity ACP Server',version:'1.5.14'}, agentCapabilities:{loadSession:true,sessionCapabilities:{list:{}}}});
+  if (method === 'session/list') reply({sessions:[{sessionId:id,cwd,title:'App thread'},{sessionId:id,cwd:other,title:'Other thread'}]});
+  if (method === 'session/load') {
+    const own = request.params.cwd === cwd;
+    for (const [sessionUpdate, text] of [['user_message_chunk', own ? '你好' : 'Foreign'], ['agent_message_chunk', own ? 'Replay answer' : 'Foreign reply']])
+      send({method:'session/update',params:{sessionId:id,update:{sessionUpdate,content:{type:'text',text}}}});
+    reply({});
+  }
+});
+`,
+        { mode: 0o700 },
+      );
+      const history = new AntigravityHistory({
+        HOME: f.home,
+        PATH: f.home,
+        AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1",
+        AGENTKIB_ANTIGRAVITY_ACP_BIN: script,
+      });
+      const probe = vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+      let present = true;
+      const original = Commands.prototype.run;
+      const ps = vi
+        .spyOn(Commands.prototype, "run")
+        .mockImplementation(function (this: Commands, program, args, options) {
+          if (program !== "/bin/ps") return original.call(this, program, args, options);
+          return Promise.resolve({
+            bytes: Buffer.from(
+              present
+                ? "10 1 /fixture/Antigravity.app/Contents/MacOS/Antigravity\n"
+                : "1 0 /fixture/launchd\n",
+            ),
+            success: true,
+            truncated: false,
+          });
+        });
+      try {
+        await expect(history.writer.refusal(true)).resolves.toBe("session-open-elsewhere");
+        await expect(history.list(f.workspace, (ref) => ref === ID)).resolves.toMatchObject({
+          sessions: [{ native_ref: ID }],
+          incomplete: true,
+        });
+        const local = await history.readEvents(ID, null, 2, f.workspace);
+        expect(local.events.map(({ content }) => content)).toEqual(["Second", "Done"]);
+        expect(local.next_cursor).toMatch(/^antigravity-local-v1-/);
+        expect(existsSync(log)).toBe(false);
+        await expect(history.readEvents(ID, null, 2, other)).resolves.toMatchObject({ events: [] });
+        expect(existsSync(log)).toBe(false);
+
+        present = false;
+        const continuing = await history.readEvents(ID, local.next_cursor, 2, f.workspace);
+        expect(continuing.events.map(({ content }) => content)).toEqual(["你好\n", "Reply\n"]);
+        f.db.exec("COMMIT");
+        await expect(history.readEvents(ID, local.next_cursor, 2, f.workspace)).rejects.toThrow(
+          "Invalid Antigravity local cursor",
+        );
+        const replay = await history.readEvents(ID, null, 20, f.workspace);
+        expect(replay.events.map(({ content }) => content)).toEqual(["你好", "Replay answer"]);
+        const directory = await history.list(f.workspace);
+        expect(directory.sessions.map(({ native_ref }) => native_ref)).toEqual([ID]);
+        expect(readFileSync(log, "utf8").match(/session\/load/g)).toHaveLength(1);
+        expect(readFileSync(log, "utf8")).not.toContain("session/prompt");
+      } finally {
+        await history.close();
+        ps.mockRestore();
+        probe.mockRestore();
+      }
+    },
+  );
+});
+
+vi.mock(
+  import("../../../packages/backend/src/agents/acp/native-launch"),
+  async (importOriginal) => {
+    const launch = await importOriginal();
+    return { ...launch, prepareAntigravityLaunch: launch.prepareDevinLaunch };
+  },
+);
+
 describe("offline Antigravity histories", () => {
   it("preserves indexed session identities and imports and indexes local text without ACP", async () => {
     const f = fixture();
@@ -415,10 +595,12 @@ describe("offline Antigravity histories", () => {
     }
     for (const id of [ID, SECOND])
       writeFileSync(path.join(f.ide, `conversations/${id}.pb`), Buffer.from([1]));
-    expect(f.store.list(f.workspace).records).toMatchObject([
+    const records = f.store.list(f.workspace).records;
+    expect(records).toMatchObject([
       { surface: "app", id: ID, availability: "readable" },
-      { surface: "ide", id: ID, availability: "metadata-only" },
+      { surface: "ide", id: ID, availability: "metadata-only", evidenceSurface: "app" },
     ]);
+    expect(records[0]).not.toHaveProperty("evidenceSurface");
   });
   it("keeps absent optional sources silent", () => {
     const f = fixture();

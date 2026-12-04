@@ -1,5 +1,6 @@
 import {
   PROJECT_AGENT_MAX_WORKERS,
+  REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES as codes,
   REMOTE_ERROR_CONTRACT as errors,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT as assignment,
@@ -10,6 +11,7 @@ import {
 import type { ProjectAgentState } from "@agentkib/web-client";
 import { RuntimeRequestError } from "../runtime-host";
 import { snapshotField } from "./catalog-stream";
+import type { disabledSessionProviderReader } from "./disabled-session-providers";
 import { HttpError } from "./http-error";
 import { projectAgentOperations } from "./project-agent-operations";
 import { projectAgentResponseError } from "./project-agent-response-error";
@@ -31,6 +33,7 @@ type ProjectAgentRequests = {
   scope: () => Promise<{ workspaces: string[]; token: string }>;
   catalog: () => Promise<unknown>;
   freshCatalog: () => Promise<unknown>;
+  readDisabledSessionProviders: ReturnType<typeof disabledSessionProviderReader>;
   replyScope: (ids: string[]) => Promise<unknown>;
   scopeAllows: (id: string, device: WebDevice) => boolean;
   accessIdentity: () => string;
@@ -73,6 +76,7 @@ function assignmentOptions(
   value: unknown,
   { rows, aliases, projectKey }: ReturnType<typeof assignmentProbe>,
   latest: ReturnType<typeof workerAssignmentProject>,
+  disabledProviders: Awaited<ReturnType<ProjectAgentRequests["readDisabledSessionProviders"]>>,
 ): ProjectAgentAssignmentOptions {
   if (latest.projectKey !== projectKey) throw HttpError.fromContract(errors.accessChanged);
   const result = value as Partial<ProjectAgentAssignmentOptions> | undefined;
@@ -89,14 +93,20 @@ function assignmentOptions(
     result.candidates.map((candidate) => [candidate.sessionId, candidate]),
   );
   const reason = parseRemoteErrorCode(result.reason);
-  const workspaces = new Map(latest.candidates.map(({ id, workspace_id }) => [id, workspace_id]));
+  const currentRows = new Map(latest.candidates.map((row) => [row.id, row]));
+  const disabled = new Set(
+    Object.entries(disabledProviders ?? {})
+      .filter(([, reason]) => reason === codes.sessionUnavailable)
+      .map(([agent]) => agent),
+  );
   return {
     capable: result.capable,
     remaining: result.remaining,
     ...(reason && { reason }),
     eligibility: result.eligibility,
     candidates: rows.flatMap(({ id, workspace_id }) => {
-      if (workspaces.get(id) !== workspace_id) return [];
+      const row = currentRows.get(id);
+      if (!row || row.workspace_id !== workspace_id || disabled.has(row.agent)) return [];
       const current = candidates.get(id);
       if (!current) return [];
       // Old assignments may still use the native index ID for this conversation.
@@ -115,6 +125,7 @@ function assignmentOptions(
       return [
         {
           sessionId: id,
+          agent: row.agent,
           reason:
             view.reason === null
               ? null
@@ -179,7 +190,10 @@ async function finishAssignmentReply(
   } = admission;
   const accessChanged = () => HttpError.fromContract(errors.accessChanged);
   checkIdentity();
-  const latest = await deps.freshCatalog().catch(() => {
+  const [latest, disabledProviders] = await Promise.all([
+    deps.freshCatalog(),
+    outcome.ok && probe && !deps.local ? deps.readDisabledSessionProviders() : undefined,
+  ]).catch(() => {
     throw accessChanged();
   });
   const visible = assignmentCatalog(latest, workspaces);
@@ -251,6 +265,7 @@ async function finishAssignmentReply(
       outcome.value,
       probe,
       workerAssignmentProject(verifiedCatalog, sessionId, workspaces),
+      disabledProviders,
     );
   if (
     !view ||
@@ -359,11 +374,14 @@ export async function requestProjectAgent(
 ) {
   const listing = body.operation === assignment.optionsOperation;
   const assigning = body.operation === assignment.assignOperation;
-  const fields = listing
-    ? ["sessionId", "operation"]
-    : assigning
-      ? ["sessionId", "operation", "workers"]
-      : ["sessionId", "operation", "scope", "worker", "role"];
+  const continuing = body.operation === "continue-worker";
+  const fields = continuing
+    ? ["sessionId", "operation", "worker", "requestId", "runtimeBootId", "turnId", "locale"]
+    : listing
+      ? ["sessionId", "operation"]
+      : assigning
+        ? ["sessionId", "operation", "workers"]
+        : ["sessionId", "operation", "scope", "worker", "role"];
   if (Object.keys(body).some((key) => !fields.includes(key)))
     throw HttpError.fromContract(errors.invalidInput);
   const sessionId = deps.field(body.sessionId);
@@ -429,6 +447,53 @@ export async function requestProjectAgent(
     deps.grant("approve");
   }
 
+  if (continuing) {
+    const access = deps.accessIdentity();
+    const { workspaces, token } = await deps.scope();
+    const target = await deps.worker(worker!);
+    if (!workspaces.includes(session.workspace_id) || !workspaces.includes(target.workspace_id))
+      throw HttpError.fromContract(errors.workspaceNotAuthorized);
+    const currentScope = await deps.scope();
+    if (
+      authorizedDevice().id !== device.id ||
+      deps.accessIdentity() !== access ||
+      currentScope.token !== token
+    )
+      throw HttpError.fromContract(errors.accessChanged);
+    const requestId = deps.field(body.requestId, 128);
+    const receipt = await deps.request({
+      operation: spec.backend,
+      sessionId,
+      deviceId: device.id,
+      worker,
+      requestId,
+      runtimeBootId: deps.field(body.runtimeBootId, 256),
+      turnId: deps.field(body.turnId, 256),
+      locale: body.locale === undefined ? undefined : deps.field(body.locale, 24),
+      authorizedWorkspaceIds: workspaces,
+    });
+    const outcome = snapshotField(receipt, "controlOutcome");
+    if (
+      snapshotField(receipt, "requestId") !== requestId ||
+      (outcome !== "accepted" &&
+        outcome !== REMOTE_CONTROL_OUTCOMES.notDispatched &&
+        outcome !== REMOTE_CONTROL_OUTCOMES.unknown)
+    ) {
+      return {
+        accepted: false,
+        requestId,
+        controlOutcome: REMOTE_CONTROL_OUTCOMES.unknown,
+        reason: codes.controlOutcomeUnconfirmed,
+      };
+    }
+    const reason = parseRemoteErrorCode(snapshotField(receipt, "reason"));
+    return {
+      accepted: outcome === "accepted",
+      requestId,
+      controlOutcome: outcome,
+      ...(reason && { reason }),
+    };
+  }
   const result = await deps
     .request({
       operation: spec.backend,
@@ -438,6 +503,7 @@ export async function requestProjectAgent(
       ...(authorizedWorkspaceIds && { authorizedWorkspaceIds }),
       ...(worker && { worker }),
       ...(editingRole && { role: body.role }),
+      ...(operation === "pause" && body.resumeOnMessage === true && { resumeOnMessage: true }),
     })
     .catch((error: unknown) => {
       const { status, code, reason } = projectAgentResponseError(error, editingRole);
@@ -450,5 +516,6 @@ export async function requestProjectAgent(
   )
     throw HttpError.fromContract(errors.accessChanged);
   if (deps.grant().id !== device.id) throw HttpError.fromContract(errors.accessEnded);
-  return projectAgentView(result);
+  const view = projectAgentView(result);
+  return method === "GET" ? { ...view, hostNow: Date.now() } : view;
 }

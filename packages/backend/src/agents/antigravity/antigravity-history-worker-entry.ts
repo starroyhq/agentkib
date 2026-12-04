@@ -5,9 +5,10 @@ import type {
 } from "./antigravity-history-worker";
 import { AntigravityLocalHistory } from "./antigravity-local-history";
 
-if (!parentPort || typeof workerData !== "string") throw new Error("Invalid history worker");
+const environment = workerData as { HOME?: unknown };
+if (!parentPort || typeof environment?.HOME !== "string") throw new Error("Invalid history worker");
 const port = parentPort;
-const history = new AntigravityLocalHistory({ HOME: workerData });
+const history = new AntigravityLocalHistory({ HOME: environment.HOME });
 port.on("message", (input: AntigravityHistoryRequest) => {
   const send = (reply: AntigravityHistoryReply) => port.postMessage(reply);
   void (

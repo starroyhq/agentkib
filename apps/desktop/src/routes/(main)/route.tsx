@@ -1,5 +1,5 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import { type CSSProperties } from "react";
+import { useState, type CSSProperties } from "react";
 import {
   createFileRoute,
   Outlet,
@@ -38,6 +38,7 @@ function MainLayout() {
   const locationKey = useLocation({ select: (location) => location.href });
   const search = useSearch({ strict: false }) as AppSearch;
   const sidebarCollapsed = useAppStore((state) => state.sidebarCollapsed);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const favoriteWorkspaceIds = useAppStore((state) => state.favoriteWorkspaceIds);
   const workspaceState = useWorkspaceStore();
   const sidebarWidth = useSidebarWidthStore();
@@ -80,6 +81,7 @@ function MainLayout() {
   const sidebar = (
     <AppSidebar
       searchOpen={searchOpen}
+      mobileDrawer={{ open: mobileDrawerOpen, setOpen: setMobileDrawerOpen }}
       active={isWorkspace ? "workspaces" : active}
       collapsed={sidebarCollapsed}
       entries={entries}
@@ -122,7 +124,11 @@ function MainLayout() {
     : active === "home"
       ? [tr("nav.home")]
       : [tr(entries.find((entry) => entry.id === active)?.label ?? "nav.home")];
-  const toolbar = isSessions ? <SessionWindowToolbar /> : <AppToolbar breadcrumb={breadcrumb} />;
+  const toolbar = isSessions ? (
+    <SessionWindowToolbar sidebarVisible={canResize ? !sidebarCollapsed : mobileDrawerOpen} />
+  ) : (
+    <AppToolbar breadcrumb={breadcrumb} />
+  );
   const shellClassName = cn(
     "group app-shell !grid !h-full !w-full !min-h-0 !overflow-hidden",
     sidebarCollapsed && "app-shell-sidebar-collapsed",

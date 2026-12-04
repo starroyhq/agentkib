@@ -53,12 +53,14 @@ import { readCheckout } from "./git-checkouts";
 import { isReparseOrSymlink } from "./native-files";
 import {
   withSessionDirectory,
+  type CatalogWorkspace,
   type DshSessionSource,
   type NativeListing,
   type SessionHistoryContext,
   type SessionHistoryProvider,
 } from "./sessions/history-provider";
 import { getSessionProviderReader } from "./sessions/providers";
+import { readClaudeSourceInScope } from "./sessions/claude-read-scope";
 
 export type { DshSessionSource, NativeListing } from "./sessions/history-provider";
 
@@ -152,7 +154,8 @@ export class SessionReaders {
   #subagentCandidates = new Map<string, { at: number; candidates: CodexSubagentSource[] }>();
   #history = new Map<string, SessionHistoryProvider>();
   constructor(
-    readonly store: Pick<SessionStore, "get" | "id" | "workspacePath" | "identitySalt">,
+    readonly store: Pick<SessionStore, "get" | "id" | "workspacePath" | "identitySalt"> &
+      Partial<Pick<SessionStore, "nativeRefHint">>,
     commands: Commands,
     readonly env: NodeJS.ProcessEnv,
     readonly cursorBridge: Pick<CursorBridge, "profiles">,
@@ -181,6 +184,7 @@ export class SessionReaders {
       paging: this.#paging,
       imageScope: (native, workspace) => this.#imageScope(native, workspace),
       resolveSession: (sessionId) => this.resolve(sessionId),
+      codexRefHint: (id) => this.#coldCodexRef(id),
       verifiedCodexControlDirectory: (nativeRef) => this.verifiedCodexControlDirectory(nativeRef),
       verifiedCodexSubagentParent: (sessionId, nativeId, workspace) =>
         this.verifiedCodexSubagentParent(sessionId, nativeId, workspace),
@@ -195,6 +199,39 @@ export class SessionReaders {
       if (reader) this.#history.set(agent, reader.history(context));
     }
   }
+  #codexRefLoad?: { home: string; pending: Promise<Map<string, string> | undefined> };
+
+  async #coldCodexRef(id: string) {
+    if (!this.nativeHistory) return;
+    const home = this.#codex.home();
+    if (this.#codexRefLoad?.home !== home) {
+      const pending = this.nativeHistory.read("codex-indexed-ref-hints", [
+        home,
+        this.store.identitySalt(),
+      ]);
+      this.#codexRefLoad = { home, pending };
+    }
+    const load = this.#codexRefLoad;
+    try {
+      return (await load.pending)?.get(id);
+    } catch {
+      if (this.#codexRefLoad === load) this.#codexRefLoad = undefined;
+    }
+  }
+
+  catalogSweepAgents() {
+    return SESSION_AGENTS.filter((agent) => this.#history.get(agent)?.observeCatalog);
+  }
+  /** Only the display observer can reuse raw thread metadata. */
+  observeCatalog(
+    agent: SessionAgent,
+    generation: string,
+    workspaces: CatalogWorkspace[],
+    sweep: boolean,
+  ) {
+    return this.#history.get(agent)?.observeCatalog?.(generation, workspaces, sweep);
+  }
+
   catalogListing(agent: SessionAgent, paths?: readonly string[]) {
     return this.#history.get(agent)?.catalogListing?.(paths);
   }
@@ -323,6 +360,10 @@ export class SessionReaders {
   codexThreadWritten(nativeRef: string): boolean {
     return this.#codex.writtenThreadIds([nativeRef]).has(nativeRef.toLowerCase());
   }
+  get antigravityWriter() {
+    return this.#antigravity.writer;
+  }
+
   antigravityControlExecutable(): string {
     return this.#antigravity.controlExecutable();
   }
@@ -363,7 +404,12 @@ export class SessionReaders {
     return this.#antigravity.readHandoff(nativeRef);
   }
   verifiedClaudeControlTarget(nativeRef: string, workspace: string): string {
-    return this.#verifiedClaudeControlSource(nativeRef, workspace).transcript;
+    const source = this.#claude.targetedSource(nativeRef, null);
+    const share =
+      source && !source.session.sidechain
+        ? { current: { sessions: [source], incomplete: false } }
+        : undefined;
+    return this.#verifiedClaudeControlSource(nativeRef, workspace, share).transcript;
   }
 
   /** A first managed turn can be visible before there is any transcript to verify. */
@@ -514,12 +560,26 @@ export class SessionReaders {
   }
   /** Read-only resolution checks the indexed identity without parsing or hashing its history. */
   verifiedClaudeReadSource(id: string) {
+    return readClaudeSourceInScope(this, id, () => this.#locateClaudeReadSource(id));
+  }
+
+  #locateClaudeReadSource(id: string) {
     const summary = this.store.get(id);
     if (!summary) throw new Error("session-unavailable");
     if (summary.agent !== "claude-code" || summary.sidechain)
       throw new Error("session-not-controllable");
     const root = canonicalize(this.store.workspacePath(summary.workspace_id));
-    const listing = this.#claude.list(root);
+    const hint = this.store.nativeRefHint?.(id);
+    const target = this.#claude.targetedSource(
+      hint ?? ((nativeRef) => this.store.id("claude-code", nativeRef) === id),
+      root,
+    );
+    // A sidechain in the transcript can contradict the index. Use the
+    // established verifier in that case to preserve the specific refusal.
+    const listing =
+      target && !target.session.sidechain
+        ? { sessions: [target], incomplete: false }
+        : this.#claude.list(root);
     const source = listing.sessions.find(
       (candidate) => this.store.id("claude-code", candidate.session.native_ref) === id,
     );
@@ -749,16 +809,28 @@ export class SessionReaders {
       throw new Error("Conversation provider is unavailable");
     const collection = sessionCollection(summary.workspace_id);
     const reader = this.#history.get(agent);
+    const verifyIndexedBinding = (workspace?: string) => {
+      const current = this.store.get(id);
+      if (
+        !current ||
+        current.agent !== agent ||
+        current.workspace_id !== summary.workspace_id ||
+        (workspace !== undefined && this.store.workspacePath(current.workspace_id) !== workspace)
+      )
+        throw new Error("Conversation metadata is no longer available");
+    };
     if (collection) {
       if (!reader?.resolveCollection) throw new Error("Conversation provider is unavailable");
-      const source = reader.resolveCollection(id, collection);
+      const source = await reader.resolveCollection(id, collection);
+      verifyIndexedBinding();
       if (!source) throw new Error("Conversation transcript is no longer available");
       return { summary, ...source };
     }
     const workspace = this.store.workspacePath(summary.workspace_id);
     if (reader?.resolve) {
       // Resolve ownership and the transcript together for each request.
-      const source = reader.resolve(id, workspace);
+      const source = await reader.resolve(id, workspace);
+      verifyIndexedBinding(workspace);
       if (!source) throw new Error("Conversation transcript is no longer available");
       return { summary, ...source };
     }
@@ -768,6 +840,7 @@ export class SessionReaders {
       workspace,
       agent === "antigravity" ? { matches } : undefined,
     );
+    verifyIndexedBinding(workspace);
     const native = listing.sessions.find((candidate) => matches(candidate.native_ref));
     if (!native)
       throw new Error(
@@ -777,6 +850,42 @@ export class SessionReaders {
       );
     return { summary, native, workspace };
   }
+  /** Read a verified local transcript without retaining a client history cursor. */
+  async workerEvidenceEvents(
+    target: {
+      provider: SessionAgent;
+      nativeId: string;
+      workspace: string;
+      transcript: string | null;
+    },
+    limit: number,
+  ) {
+    if (!target.transcript || !this.#history.has(target.provider)) return [];
+    const native: NativeSession = {
+      native_ref: target.nativeId,
+      agent: target.provider,
+      title: null,
+      created_at: null,
+      updated_at: null,
+      message_count: null,
+      git_branch: null,
+      archived: false,
+      sidechain: false,
+      availability: "readable",
+      origin: "interactive",
+      cwd: target.workspace,
+    };
+    const page = await this.#readEvents(
+      native,
+      target.workspace,
+      null,
+      limit,
+      target.transcript,
+      false,
+    );
+    return page.events;
+  }
+
   /** `retainCursor` false keeps no cursor; see [SessionPaging.read]. */
   async events(value: unknown): Promise<ConversationEventPage> {
     const { sessionId, cursor, limit, retainCursor } = parameters(

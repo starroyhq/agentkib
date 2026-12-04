@@ -11,11 +11,13 @@ import type { LaneHost } from "../orchestration-service";
 import { parameters } from "../rpc";
 import type { WebReadRequests } from "../web-read";
 import type { ClaudeBridge } from "./claude/claude-bridge";
-import { claudeExecutionSource } from "./claude/claude-execution";
+import { claudeExecutionSource, projectClaudeWorkerTerminalLive } from "./claude/claude-execution";
 import type { ClaudeManagedReadOwner } from "./claude/claude-managed-read";
 import type { ClaudeSessionProvider } from "./claude/session-provider";
 import type { DevinSessionProvider } from "./devin/session-provider";
 import type { DshBridge } from "./dsh/dsh-bridge";
+
+export type ProviderRolePurpose = "assign" | "dispatch";
 
 export interface ProviderRoleFacts {
   executionSide: ProjectAgentExecutionSide;
@@ -51,6 +53,7 @@ type RoleProviders = {
     | "hasRunningNativeTerminal"
     | "projectAgentToolsReady"
     | "projectAgentControlRefusal"
+    | "idleSendRefusal"
     | "externalTurn"
   >;
   bridge?: () => ClaudeBridge | undefined;
@@ -64,6 +67,7 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
     id: string,
     role: "lead" | "worker",
     live?: Record<string, unknown> | null,
+    purpose: ProviderRolePurpose = "assign",
   ): Promise<ProviderRoleFacts> => {
     const lead = role === "lead";
     const agent = sources.session(id)?.agent;
@@ -81,7 +85,11 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
         const managed = sources.claude;
         const executionSide = claudeExecutionSource(id, managed, bridge);
         if (bridge && executionSide === "terminal") {
-          const snapshot = live?.executionMode === "claude-follower" ? live : bridge.live(id, true);
+          const bridgeLive =
+            live?.executionMode === "claude-follower" ? live : bridge.live(id, true);
+          const snapshot = lead
+            ? bridgeLive
+            : projectClaudeWorkerTerminalLive(bridge, id, bridgeLive);
           const reason =
             snapshot.status === "outcome-unknown"
               ? codes.controlOutcomeUnconfirmed
@@ -119,22 +127,22 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
             toolsReady: managed.projectAgentToolsReady(id),
           };
         }
-        if (bridge?.handles(id)) {
-          const observedRefusal =
-            !lead && live?.workerTerminalDisconnected === true
-              ? projectAgentRoleReason(live.reason)
-              : undefined;
-          return refused(
-            (await managed?.projectAgentControlRefusal(id)) ??
-              observedRefusal ??
-              (lead ? codes.leadClaudeTerminalDisconnected : codes.workerTerminalDisconnected),
-          );
+        if (!lead && managed) {
+          const reason = live
+            ? live.sendEnabled === true
+              ? null
+              : (live.reason ?? codes.workerNotControllable)
+            : await managed.idleSendRefusal(id);
+          return reason === null
+            ? { executionSide: null }
+            : refused(projectAgentRoleReason(reason) ?? codes.workerNotControllable);
         }
-        if (await managed?.hasRunningNativeTerminal(id, !lead))
-          return {
-            executionSide: "terminal",
-            reason: lead ? codes.leadClaudeTerminalDisconnected : codes.workerTerminalDisconnected,
-          };
+        if (bridge?.handles(id))
+          return refused(
+            (await managed?.projectAgentControlRefusal(id)) ?? codes.leadClaudeTerminalDisconnected,
+          );
+        if (await managed?.hasRunningNativeTerminal(id))
+          return { executionSide: "terminal", reason: codes.leadClaudeTerminalDisconnected };
         return refused(lead ? codes.leadNotControllable : codes.workerNotControllable);
       }
       case "deepseek-harness": {
@@ -152,9 +160,13 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
       }
       case "devin": {
         const reason = await sources.web((owner) =>
-          (owner.devinSessionProvider() as DevinSessionProvider).projectAgentRefusal(id),
+          (owner.devinSessionProvider() as DevinSessionProvider).projectAgentRefusal(id, purpose),
         );
-        return { executionSide: "agentkib", reason, toolsReady: null };
+        return {
+          executionSide: reason === codes.sessionOpenElsewhere ? "external" : "agentkib",
+          reason,
+          toolsReady: null,
+        };
       }
       case "codex":
         return sources.web(async (owner) => {
@@ -169,6 +181,8 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
             };
           }
           const managed = owner.codexLeadCapable(id);
+          const resumeRefusal =
+            managed || live ? undefined : await owner.codexWorkspaceResumeRefusal(id);
           return {
             executionSide:
               live?.executionLocation === "external"
@@ -177,21 +191,27 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
                   ? "agentkib"
                   : "external",
             reason:
-              live?.status === "outcome-unknown" ? codes.controlOutcomeUnconfirmed : undefined,
+              live?.status === "outcome-unknown"
+                ? codes.controlOutcomeUnconfirmed
+                : projectAgentRoleReason(resumeRefusal),
             toolsReady: managed ? owner.runnerHasLeadTools(id) : false,
           };
         });
       case "antigravity":
-        return sources.web(async (owner) => ({
-          executionSide: "agentkib",
-          reason: (
-            lead ? owner.antigravityLeadCapable(id) : await owner.antigravityWorkerAvailable(id)
-          )
-            ? undefined
-            : lead
-              ? codes.leadNotControllable
-              : codes.workerNotControllable,
-        }));
+        return sources.web(async (owner) => {
+          if (lead)
+            return {
+              executionSide: "agentkib",
+              reason: owner.antigravityLeadCapable(id) ? undefined : codes.leadNotControllable,
+            };
+          const reason = await owner.antigravityWorkerRefusal(id);
+          return {
+            executionSide: reason === codes.sessionOpenElsewhere ? "external" : "agentkib",
+            reason: reason
+              ? (projectAgentRoleReason(reason) ?? codes.workerNotControllable)
+              : undefined,
+          };
+        });
       default:
         return refused(lead ? codes.leadNotControllable : codes.workerAgentUnsupported);
     }

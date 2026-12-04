@@ -86,3 +86,33 @@ export function safeSocket(path) {
     new TextEncoder().encode(path).length <= 100
   );
 }
+
+// Compatibility: Older hosts do not mark managed processes.
+export function isManagedChild($, state) {
+  // Host environment is fixed for the native process, across /clear and /resume.
+  return (state.managedChild ??= (async () => {
+    try {
+      // The native validator requires the environment name to be a literal.
+      return (await $.env.get("AGENTKIB_CLAUDE_MANAGED")) === "1";
+    } catch {
+      return false;
+    }
+  })());
+}
+
+// Compatibility: A missing credential can use v1 automatic pairing.
+export async function savedCredentialMissing($, path) {
+  if (!safeAbsolute(path)) return false;
+  try {
+    return (await $.fs.exists(path)) === false;
+  } catch {
+    return false;
+  }
+}
+
+export async function savedCredentialStillMissing($, nativeId, path) {
+  return (
+    (await $.store.get(`credentialPath:${nativeId}`)) === path &&
+    (await savedCredentialMissing($, path))
+  );
+}

@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
+import { CLAUDE_SEND_ADMISSION_PHASES, WEB_ADMISSION_RELEASED } from "./claude-dispatch";
 import { REMOTE_CAPABILITIES, REMOTE_FEATURE_VERSIONS } from "@agentkib/runtime-protocol";
 import {
   createWebControlState,
@@ -37,6 +38,13 @@ type ResponseBody = {
 };
 
 const fixtures: (() => Promise<void>)[] = [];
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 afterEach(async () => {
   try {
     for (const cleanup of fixtures.splice(0).reverse()) await cleanup();
@@ -52,6 +60,8 @@ async function fixture({
   verifiedClaudeManaged = true,
   claudeFollowerMode = false,
   claudeLive,
+  onSendWait,
+  onDispatch,
   claudeQueueRefusal,
 }: {
   lan?: boolean;
@@ -65,7 +75,13 @@ async function fixture({
     executionLocation?: "agentkib" | "external" | null;
     ownershipReason?: string | null;
     queueAppendScope?: string;
+    sendAdmissionVersion?: number;
+    sendClaimSequence?: number;
+    stopEnabled?: boolean;
+    turnId?: string;
   };
+  onSendWait?: (input: HostSessionRequest["host"]["request"]) => Promise<void>;
+  onDispatch?: (input: HostSessionRequest["host"]["request"]) => Promise<void> | undefined;
   claudeQueueRefusal?: "correlated" | "wrong-runtime";
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agentkib-admission-"));
@@ -103,6 +119,12 @@ async function fixture({
     dataDir: root,
     staticDir: root,
     sharedControl,
+    ...(onSendWait && {
+      scopeRuntime: () => ({
+        boot: "fixture-runtime",
+        capabilities: [CLAUDE_SEND_ADMISSION_PHASES],
+      }),
+    }),
     supportsCatalogScope: true,
     workspaceRequest: async () => workspaces,
     verifiedCodex: true,
@@ -127,13 +149,24 @@ async function fixture({
     },
     sessionRequest: async ({ host }) => {
       const input = host.request;
+      if (host.claudeSendPhase === "wait") {
+        await onSendWait?.(input);
+        return { ready: true, grant: "0:0" };
+      }
       if (input.operation === "catalog") return { sessions, workspaces };
       if (input.operation === "catalog-scope")
         return { handled: true, session: sessions.find(({ id }) => id === input.sessionId) };
+      if (input.operation === "background-tasks") return { enabled: false };
       if (input.operation === "provider-validate-control")
         return validateEmbeddedControl(input.call as HostControlValidationCall);
       const session = sessions.find(({ id }) => id === input.sessionId);
       if (!session) throw new Error("unknown-fixture-session");
+      if (input.operation === "events")
+        return { events: [{ id: "fixture-event", kind: "user-message", content: "Fixture" }] };
+      if (input.operation === "settings-state") return { current: { model: "fixture-model" } };
+      if (input.operation === "usage") return {};
+      if (input.operation === "read-state") return { version: "fixture-version" };
+      if (input.operation === "read-state-update") return { version: "fixture-updated" };
       if (input.operation === "capabilities")
         return {
           executionMode: session.executionMode,
@@ -167,9 +200,12 @@ async function fixture({
             ...claudeLive,
           }),
         };
-      if (!["queue-add", "queue-delete", "send", "compact"].includes(String(input.operation)))
+      if (
+        !["queue-add", "queue-delete", "send", "stop", "compact"].includes(String(input.operation))
+      )
         throw new Error("unexpected-fixture-operation");
       hostDispatches.push(host);
+      await onDispatch?.(input);
       if (
         session.executionMode === "claude-managed" &&
         input.operation === "queue-add" &&
@@ -321,8 +357,8 @@ async function fixture({
       control(
         provider: ProviderCase,
         workspaceId: string,
-        operation: "queue-add" | "queue-delete" | "send" | "compact" = "queue-add",
-        path = operation === "send" ? "/send" : "/managed/action",
+        operation: "queue-add" | "queue-delete" | "send" | "stop" | "compact" = "queue-add",
+        path = operation === "send" || operation === "stop" ? `/${operation}` : "/managed/action",
         extra: Record<string, unknown> = {},
       ) {
         return http(path, {
@@ -360,6 +396,160 @@ async function fixture({
 }
 
 describe("host session-control admission by provider and device", () => {
+  it("does not dispatch a semantic send if the paired device is revoked during the wait", async () => {
+    const started = deferred();
+    const finish = deferred();
+    const host = await fixture({
+      claudeLive: { sendAdmissionVersion: 1 },
+      onSendWait: () => {
+        started.resolve();
+        return finish.promise;
+      },
+    });
+    const device = await host.device("full");
+    const pending = device.control(providers[1], "allowed", "send");
+    try {
+      await Promise.race([
+        started.promise,
+        pending.then(() => {
+          throw new Error("Send did not wait");
+        }),
+      ]);
+      await host.service.request({ operation: "revoke", id: device.id });
+      finish.resolve();
+      expect(await pending).toMatchObject({
+        status: 401,
+        body: { error: "access_ended", controlOutcome: "not-dispatched" },
+      });
+      expect(host.dispatched).toEqual([]);
+      expect(host.sharedControl.active.size).toBe(0);
+    } finally {
+      finish.resolve();
+      await pending;
+    }
+  });
+
+  it.each(["desktop", "paired", "deadline"] as const)(
+    "releases only the shared slot while a semantic send waits (%s)",
+    async (source) => {
+      const waiting = deferred();
+      const finishSend = deferred();
+      const otherSending = deferred();
+      const finishOtherSend = deferred();
+      const originalDispatching = deferred();
+      const finishOriginalDispatch = deferred();
+      const host = await fixture({
+        // Reconciliation can publish v1 without a sendClaimSequence.
+        claudeLive: {
+          sendAdmissionVersion: 1,
+          ...(source === "paired" && { sendClaimSequence: 0 }),
+          stopEnabled: true,
+          turnId: "fixture-turn",
+        },
+        onSendWait() {
+          waiting.resolve();
+          return finishSend.promise;
+        },
+        onDispatch(input) {
+          if (input.operation === "send") {
+            if (input.sessionId === "claude-code:allowed") {
+              originalDispatching.resolve();
+              return finishOriginalDispatch.promise;
+            }
+            otherSending.resolve();
+            return finishOtherSend.promise;
+          }
+        },
+      });
+      const firstDevice = await host.device("restricted");
+      const secondDevice = await host.device("full");
+      const first =
+        source === "desktop"
+          ? host.service.localClaude({
+              operation: "send",
+              sessionId: "claude-code:allowed",
+              requestId: randomUUID(),
+              expectedRevision: 4,
+              text: "Desktop fixture message",
+            })
+          : firstDevice.control(providers[1], "allowed", "send");
+      let second: ReturnType<typeof secondDevice.control> | undefined;
+      try {
+        await Promise.race([
+          waiting.promise,
+          first.then(() => {
+            throw new Error("The original send finished before entering the runtime");
+          }),
+        ]);
+        expect(host.sharedControl.admission).toBe(false);
+        expect(host.sharedControl.active.has("claude-code:allowed")).toBe(true);
+        expect(await firstDevice.control(providers[1], "allowed", "send")).toMatchObject({
+          status: 409,
+          body: { error: "operation_busy" },
+        });
+        expect(
+          await secondDevice.control(providers[1], "other", "stop", undefined, {
+            turnId: "fixture-turn",
+          }),
+        ).toMatchObject({ status: 200, body: { accepted: true } });
+        second = secondDevice.control(providers[0], "allowed", "send");
+        await Promise.race([
+          otherSending.promise,
+          second.then(() => {
+            throw new Error("The other device could not enter the runtime");
+          }),
+        ]);
+        expect(host.sharedControl.admission).toBe(true);
+        finishSend.resolve();
+        if (source === "deadline") {
+          expect(await first).toMatchObject({
+            status: 409,
+            body: {
+              error: "stale_state",
+              reason: "send-admission-unsettled",
+              controlOutcome: "not-dispatched",
+            },
+          });
+          expect(host.dispatched).toHaveLength(2);
+          expect(host.sharedControl.active.has("claude-code:allowed")).toBe(false);
+        } else {
+          await vi.waitFor(() =>
+            expect(host.sharedControl.events.listenerCount(WEB_ADMISSION_RELEASED)).toBe(1),
+          );
+          expect(host.dispatched).toHaveLength(2);
+          expect(host.sharedControl.active.has("claude-code:allowed")).toBe(true);
+        }
+        expect(host.sharedControl.admission).toBe(true);
+        finishOtherSend.resolve();
+        expect(await second).toMatchObject({ status: 200, body: { accepted: true } });
+        if (source !== "deadline") {
+          await Promise.race([
+            originalDispatching.promise,
+            first.then(() => {
+              throw new Error("The original send completed without reaching terminal dispatch");
+            }),
+          ]);
+          expect(host.sharedControl.admission).toBe(true);
+          expect(host.hostDispatches[2]?.claudeSendPhase).toEqual({ grant: "0:0" });
+          finishOriginalDispatch.resolve();
+          expect(await first).toMatchObject(
+            source === "desktop" ? { accepted: true } : { status: 200, body: { accepted: true } },
+          );
+        }
+        expect(host.sharedControl.admission).toBe(false);
+        expect(host.dispatched.slice(0, 2)).toMatchObject([
+          { operation: "stop", sessionId: "claude-code:other", deviceId: secondDevice.id },
+          { operation: "send", sessionId: "codex:allowed", deviceId: secondDevice.id },
+        ]);
+      } finally {
+        finishSend.resolve();
+        finishOtherSend.resolve();
+        finishOriginalDispatch.resolve();
+        await Promise.allSettled([first, second]);
+      }
+    },
+  );
+
   it("accepts a 200,000-character Claude queue append with its original text", async () => {
     const host = await fixture();
     const device = await host.device("restricted");
@@ -519,28 +709,95 @@ describe("host session-control admission by provider and device", () => {
     },
   );
 
-  it("keeps authorized capability reads available during control admission", async () => {
-    const host = await fixture();
-    const device = await host.device("restricted");
-    host.sharedControl.admission = true;
+  it("serves authorized reads while a send owns admission", async () => {
+    const sending = deferred();
+    const finish = deferred();
+    const host = await fixture({
+      onDispatch(input) {
+        if (input.operation === "send") {
+          sending.resolve();
+          return finish.promise;
+        }
+      },
+    });
+    const device = await host.device("full");
+    const restricted = await host.device("restricted");
+    const pending = device.control(providers[0], "allowed", "send");
     try {
+      await Promise.race([
+        sending.promise,
+        pending.then(() => {
+          throw new Error("The send settled before entering the runtime");
+        }),
+      ]);
+      expect(host.sharedControl.admission).toBe(true);
       expect(
-        await device.http("/managed/capabilities?sessionId=claude-code:allowed"),
+        await restricted.http("/managed/capabilities?sessionId=claude-code:allowed"),
       ).toMatchObject({
         status: 200,
         body: { executionMode: "claude-managed", features: { "queue-add": { available: true } } },
       });
-      expect(await device.http("/managed/capabilities?sessionId=claude-code:other")).toMatchObject({
+      expect(
+        await restricted.http("/managed/capabilities?sessionId=claude-code:other"),
+      ).toMatchObject({ status: 403, body: { error: "workspace_not_authorized" } });
+      expect(await restricted.http("/catalog")).toMatchObject({
+        status: 200,
+        body: { workspaces: [{ id: "allowed" }] },
+      });
+      expect(await restricted.http("/events?sessionId=claude-code:allowed")).toMatchObject({
+        status: 200,
+        body: { events: [{ id: "fixture-event" }] },
+      });
+      expect(await restricted.http("/events?sessionId=claude-code:other")).toMatchObject({
         status: 403,
-        body: { error: "workspace_not_authorized" },
       });
-      expect(await device.http("/catalog")).toMatchObject({
+      expect(await device.http("/managed/settings?sessionId=claude-code:allowed")).toMatchObject({
+        status: 200,
+        body: { current: { modelId: "fixture-model" } },
+      });
+      expect(await device.http("/read-state?sessionId=claude-code:allowed")).toMatchObject({
+        status: 200,
+        body: { version: "fixture-version" },
+      });
+      expect(
+        await device.http("/read-state", {
+          sessionId: "claude-code:allowed",
+          expectedVersion: "fixture-version",
+          seenResultId: null,
+        }),
+      ).toMatchObject({ status: 200, body: { version: "fixture-updated" } });
+      expect(
+        await host.service.localClaude({ operation: "events", sessionId: "claude-code:allowed" }),
+      ).toMatchObject({ events: [{ id: "fixture-event" }] });
+      expect(await host.service.localClaude({ operation: "background-tasks" })).toEqual({
+        enabled: false,
+      });
+      await expect(
+        host.service.localClaude({ operation: "background-tasks", enabled: true }),
+      ).rejects.toThrow("operation_busy");
+      expect(
+        await device.http("/managed/action", {
+          operation: "inspect",
+          sessionId: "claude-code:allowed",
+        }),
+      ).toMatchObject({ status: 409, body: { error: "operation_busy" } });
+      expect(
+        await device.http("/managed/project-agent", {
+          operation: "designate",
+          sessionId: "claude-code:allowed",
+          scope: {},
+        }),
+      ).toMatchObject({ status: 409, body: { error: "operation_busy" } });
+      expect(await device.control(providers[0], "allowed", "send")).toMatchObject({
         status: 409,
-        body: { error: "operation_busy" },
+        body: { controlOutcome: "not-dispatched" },
       });
+      expect(host.dispatched).toHaveLength(1);
     } finally {
-      host.sharedControl.admission = false;
+      finish.resolve();
+      await pending;
     }
+    expect(await pending).toMatchObject({ status: 200, body: { accepted: true } });
   });
 
   it.each([true, false])(

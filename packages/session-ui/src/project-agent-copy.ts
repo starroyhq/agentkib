@@ -27,6 +27,14 @@ export type ProjectAgentCopy = {
   pause: string;
   resume: string;
   pausedBadge: string;
+  reviewsTitle: string;
+  reviewStatus: Record<"reviewing" | "fixing" | "waiting-limit", string>;
+  reviewParticipantBadge: string;
+  noticeTitle: string;
+  noticeHoursMinutes: (hours: number, minutes: number) => string;
+  noticeHours: (hours: number) => string;
+  noticeMinutes: (minutes: number) => string;
+  noticeEndingSoon: string;
   release: string;
   releaseConfirm: string;
   /** Changing what an existing Project Agent may do: the setup form again. */
@@ -37,9 +45,7 @@ export type ProjectAgentCopy = {
   removeWorker: string;
   removeConfirm: (name: string) => string;
   reported: (time: string) => string;
-  toolsReady: string;
   toolsNotReady: string;
-  toolsUnknown: string;
   executionTerminal: string;
   executionExternal: string;
   roleEdit: string;
@@ -91,6 +97,14 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     pause: "暂停委派",
     resume: "恢复委派",
     pausedBadge: "已暂停",
+    reviewsTitle: "审查闭环",
+    reviewStatus: { reviewing: "审查中", fixing: "修改中", "waiting-limit": "等额度" },
+    reviewParticipantBadge: "审查闭环",
+    noticeTitle: "当前公告",
+    noticeHoursMinutes: (hours, minutes) => `剩余 ${hours} 小时 ${minutes} 分`,
+    noticeHours: (hours) => `剩余 ${hours} 小时`,
+    noticeMinutes: (minutes) => `剩余 ${minutes} 分`,
+    noticeEndingSoon: "即将到期",
     release: "不再作为项目 Agent",
     releaseConfirm: "确定不再作为项目 Agent？Worker 会话会保留为普通会话。",
     edit: "修改设定…",
@@ -100,9 +114,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     removeConfirm: (name) =>
       `移出 ${name}？它的会话保留为普通会话，不再向项目 Agent 汇报，也不再占名额。`,
     reported: (time) => `${time} 汇报`,
-    toolsReady: "工具已就绪",
     toolsNotReady: "工具未就绪",
-    toolsUnknown: "工具待确认",
     executionTerminal: "终端",
     executionExternal: "外部",
     roleEdit: "职责",
@@ -176,6 +188,14 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     pause: "暫停委派",
     resume: "恢復委派",
     pausedBadge: "已暫停",
+    reviewsTitle: "審查閉環",
+    reviewStatus: { reviewing: "審查中", fixing: "修改中", "waiting-limit": "等額度" },
+    reviewParticipantBadge: "審查閉環",
+    noticeTitle: "目前公告",
+    noticeHoursMinutes: (hours, minutes) => `剩餘 ${hours} 小時 ${minutes} 分`,
+    noticeHours: (hours) => `剩餘 ${hours} 小時`,
+    noticeMinutes: (minutes) => `剩餘 ${minutes} 分`,
+    noticeEndingSoon: "即將到期",
     release: "不再作為專案 Agent",
     releaseConfirm: "確定不再作為專案 Agent？Worker 對話會保留為一般對話。",
     edit: "修改設定…",
@@ -185,9 +205,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     removeConfirm: (name) =>
       `移出 ${name}？它的對話保留為一般對話，不再向專案 Agent 回報，也不再佔名額。`,
     reported: (time) => `${time} 回報`,
-    toolsReady: "工具已就緒",
     toolsNotReady: "工具未就緒",
-    toolsUnknown: "工具待確認",
     executionTerminal: "終端",
     executionExternal: "外部",
     roleEdit: "職責",
@@ -263,6 +281,14 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     pause: "委任を一時停止",
     resume: "委任を再開",
     pausedBadge: "一時停止中",
+    reviewsTitle: "レビューループ",
+    reviewStatus: { reviewing: "レビュー中", fixing: "修正中", "waiting-limit": "上限待ち" },
+    reviewParticipantBadge: "レビューループ",
+    noticeTitle: "現在の連絡",
+    noticeHoursMinutes: (hours, minutes) => `残り ${hours}時間${minutes}分`,
+    noticeHours: (hours) => `残り ${hours}時間`,
+    noticeMinutes: (minutes) => `残り ${minutes}分`,
+    noticeEndingSoon: "まもなく終了",
     release: "プロジェクト Agent をやめる",
     releaseConfirm: "プロジェクト Agent をやめますか？ワーカーの会話は通常の会話として残ります。",
     edit: "設定を変更…",
@@ -272,9 +298,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     removeConfirm: (name) =>
       `${name} を外しますか？会話は通常の会話として残り、プロジェクト Agent に報告しなくなります。枠も空きます。`,
     reported: (time) => `${time}に報告`,
-    toolsReady: "ツール準備完了",
     toolsNotReady: "ツール未準備",
-    toolsUnknown: "ツール未確認",
     executionTerminal: "ターミナル",
     executionExternal: "外部",
     roleEdit: "役割",
@@ -349,6 +373,14 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     pause: "Pause delegation",
     resume: "Resume delegation",
     pausedBadge: "Paused",
+    reviewsTitle: "Review loops",
+    reviewStatus: { reviewing: "Reviewing", fixing: "Fixing", "waiting-limit": "Waiting on limit" },
+    reviewParticipantBadge: "In review",
+    noticeTitle: "Current notice",
+    noticeHoursMinutes: (hours, minutes) => `${hours}h ${minutes}m left`,
+    noticeHours: (hours) => `${hours}h left`,
+    noticeMinutes: (minutes) => `${minutes}m left`,
+    noticeEndingSoon: "Ending soon",
     release: "Stop being a Project Agent",
     releaseConfirm: "Stop being a Project Agent? The workers stay as ordinary sessions.",
     edit: "Change settings…",
@@ -358,9 +390,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     removeConfirm: (name) =>
       `Remove ${name} from this Project Agent? Its session stays as an ordinary session, it no longer reports here, and its place is free.`,
     reported: (time) => `reported ${time}`,
-    toolsReady: "Tools ready",
     toolsNotReady: "Tools not ready",
-    toolsUnknown: "Tools unconfirmed",
     executionTerminal: "Terminal",
     executionExternal: "External",
     roleEdit: "Role",

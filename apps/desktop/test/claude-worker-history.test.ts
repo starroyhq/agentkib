@@ -7,6 +7,8 @@ import {
   claudeWorkerHistoryTurns,
   claudeWorkerUnobservedTurns,
 } from "../../../packages/backend/src/agents/claude/claude-worker-turns";
+import { preferNativeReceiptPairs } from "../../../packages/backend/src/orchestration/native-report-pairing";
+import type { LaneEndedTurn } from "../../../packages/backend/src/orchestration-service";
 
 it("recovers bounded, confirmed parent turns and does not duplicate live completions", () => {
   const root = mkdtempSync(path.join(tmpdir(), "agentkib-claude-worker-history-"));
@@ -79,20 +81,43 @@ it("recovers bounded, confirmed parent turns and does not duplicate live complet
         endedAt: secondEnd,
       },
     ]);
-    expect(
-      claudeWorkerUnobservedTurns(turns, [
-        {
-          turnId: randomUUID(),
-          outcome: "completed",
-          startedAt: null,
-          endedAt: "2026-01-01T10:00:59.900Z",
-        },
-      ]),
-    ).toEqual([turns[1]]);
+    const bridgeWithoutStart = {
+      turnId: randomUUID(),
+      outcome: "completed",
+      startedAt: null,
+      endedAt: "2026-01-01T10:00:59.900Z",
+    };
+    expect(claudeWorkerUnobservedTurns(turns, [bridgeWithoutStart])).toMatchObject([
+      { turnId: bridgeWithoutStart.turnId, startedAt: previous, pairedNativeTurn: turns[0] },
+      turns[1],
+    ]);
     expect(claudeWorkerUnobservedTurns(turns, [{ ...turns[1]!, endedAt: thirdEnd }])).toEqual([
       turns[0],
     ]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+it("matches one native end per bridge end and reassigns the provisional pair when a receipt wins", () => {
+  const at = (offset: number) => new Date(1_800_000_000_000 + offset).toISOString();
+  const ended = (turnId: string, offset: number): LaneEndedTurn => ({
+    turnId,
+    startedAt: at(offset - 4_000),
+    endedAt: at(offset),
+    outcome: "completed",
+    replyText: "Identical results",
+  });
+  const nativeA = { ...ended("claude-history:A", 20_000), taskTurnId: "prompt-A" };
+  const nativeB = { ...ended("claude-history:B", 20_002), taskTurnId: "prompt-B" };
+  const liveA = ended("bridge-A", 20_000);
+  const rest = claudeWorkerUnobservedTurns([nativeA, nativeB], [liveA]);
+  expect(liveA.pairedNativeTurn).toMatchObject({ turnId: nativeA.turnId });
+  expect(rest).toEqual([nativeB]);
+
+  const rematched = preferNativeReceiptPairs([liveA, ...rest], new Map([["prompt-A", "bridge-C"]]));
+  expect(rematched).toMatchObject([
+    { turnId: liveA.turnId, pairedNativeTurn: { turnId: nativeB.turnId } },
+    { turnId: nativeA.turnId, taskTurnId: "prompt-A" },
+  ]);
 });

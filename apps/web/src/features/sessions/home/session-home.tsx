@@ -6,14 +6,13 @@ import {
   catalogCopy,
   formatSessionTime,
   hasSessionPinning,
+  homeSessionAction,
   HomeSessionList,
   useDelayedBusy,
 } from "@agentkib/session-ui";
 import type { Access, ConversationSessionSummary } from "@agentkib/web-client";
 import { SessionRowMenu } from "@/features/conversation/features/catalog/session-row-menu";
 import { useSession } from "@/features/conversation/web-session-context";
-import { NewSessionComposer } from "../new-session/new-session-composer";
-import { useOpenWhenListed } from "../new-session/use-open-when-listed";
 import { useHomeAttention } from "./home-attention";
 import { HomeInteraction } from "./home-interaction";
 import { useMediaQuery } from "./use-media-query";
@@ -32,20 +31,19 @@ export function canStartSessions(access: Omit<Access, "bearerToken"> | undefined
 export const HomeViewContext = createContext<{ showAll: () => void }>({ showAll: () => {} });
 
 /**
- * This browser's home: on a wide screen the new-session composer, then what needs the person,
+ * This browser's home shows what needs the person,
  * unread results and running turns (the directory beside it lists everything else); at phone
  * width the same groups with the three most recent sessions. While the connection is lost the
  * last lists stay readable, and answering and starting sessions wait.
  */
 export function SessionHome() {
-  const { t, locale, sessions, workspaces, access, indexEnabled, catalogStatus, choose, error } =
+  const { t, locale, sessions, workspaces, indexEnabled, catalogStatus, choose, error, access } =
     useSession();
   const attention = useHomeAttention();
   const { showAll } = use(HomeViewContext);
   // The directory sits beside a wide home and says what the home would repeat.
   const wide = useMediaQuery("(min-width: 768px)", true);
   const navigate = useNavigate();
-  const openWhenListed = useOpenWhenListed();
   const [expanded, setExpanded] = useState<string>();
   const offline = !!error;
   const labels = useMemo(
@@ -63,6 +61,7 @@ export function SessionHome() {
       labels.get(session.id) ??
       workspaces?.find((workspace) => workspace.id === session.workspace_id)?.name,
     time: session.updated_at ? formatSessionTime(session.updated_at, locale) : undefined,
+    viewOnly: homeSessionAction(session, { access: offline ? undefined : access }) === "read-only",
   });
   const workspacePath = (session: ConversationSessionSummary) =>
     workspaces?.find((workspace) => workspace.id === session.workspace_id)?.path;
@@ -70,9 +69,6 @@ export function SessionHome() {
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto grid w-full max-w-3xl content-start gap-5 px-4 pt-4 pb-8 md:px-8 md:pt-8">
-        {wide && canStartSessions(access) && (
-          <NewSessionComposer onCreated={openWhenListed} disabled={offline} />
-        )}
         {!indexEnabled ? (
           !wide && (
             <p className="rounded-xl border bg-card px-5 py-4 text-sm text-muted-foreground">

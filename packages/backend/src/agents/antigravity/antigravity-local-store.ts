@@ -20,6 +20,7 @@ import { pathIdentity } from "../../paths";
 import { timestamp } from "../../timestamps";
 
 export type AntigravityLocalSurface = "app" | "ide";
+export type AntigravityTrajectoryVersion = { cli: string | null; appIde: string | null };
 export interface AntigravityLocalRecord {
   surface: AntigravityLocalSurface;
   id: string;
@@ -29,6 +30,8 @@ export interface AntigravityLocalRecord {
   updated_at: string | null;
   message_count: number | null;
   availability: "readable" | "metadata-only";
+  /** The other surface whose summary proved this record's workspace (an App migration). */
+  evidenceSurface?: AntigravityLocalSurface;
 }
 const MAX_METADATA = 2 * 1024 * 1024;
 const MAX_TOTAL = 32 * 1024 * 1024;
@@ -153,10 +156,10 @@ function protoMetadata(data: Buffer, expectedId?: string): Metadata {
     workspaces,
   };
 }
-function safeRoot(home: string, surface: AntigravityLocalSurface): string | null {
+function safeRoot(home: string, surface: AntigravityLocalSurface | "cli"): string | null {
   const base = realpathSync(home);
   const gemini = path.join(base, ".gemini"),
-    root = path.join(gemini, directory(surface));
+    root = path.join(gemini, surface === "cli" ? "antigravity-cli" : directory(surface));
   for (const entry of [gemini, root]) {
     try {
       const info = lstatSync(entry);
@@ -322,6 +325,28 @@ export class AntigravityLocalStore {
   #home() {
     return this.env.HOME ?? this.env.USERPROFILE ?? homedir();
   }
+  /** Stat only. SQLite's shared-memory sidecar is also touched by readers. */
+  trajectoryVersion(id: string, includeCli = true): AntigravityTrajectoryVersion {
+    if (!UUID.test(id)) throw new Error("session-unavailable");
+    const stem = `conversations/${id.toLowerCase()}`;
+    const identity = (root: string | null, relative: string) => {
+      const file = root && safeFile(root, relative, Infinity);
+      if (!file) return null;
+      const stat = lstatSync(file, { bigint: true });
+      if (!stat.isFile()) throw new Error("session-unavailable");
+      return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    };
+    const cliRoot = includeCli ? safeRoot(this.#home(), "cli") : null;
+    const database = identity(cliRoot, `${stem}.db`);
+    const wal = identity(cliRoot, `${stem}.db-wal`);
+    if (wal && !database) throw new Error("session-unavailable");
+    const app = identity(safeRoot(this.#home(), "app"), `${stem}.pb`);
+    const ide = identity(safeRoot(this.#home(), "ide"), `${stem}.pb`);
+    return {
+      cli: database && JSON.stringify([database, wal]),
+      appIde: app || ide ? JSON.stringify([app, ide]) : null,
+    };
+  }
   list(
     workspace?: string,
     onlyId?: string,
@@ -445,12 +470,16 @@ export class AntigravityLocalStore {
     for (const [surface, root] of roots) {
       const own = summaries.get(surface);
       const candidates = new Map(own?.records.map((value) => [value.id, value]));
+      const borrowed = new Map<string, AntigravityLocalSurface>();
       // App migrations retain IDs; only recover the other surface's known identity when its
       // trajectory also exists here. Extra orphan trajectories are never assigned a workspace.
       for (const [other, { records }] of summaries)
         if (other !== surface)
           for (const record of records)
-            if (!candidates.has(record.id)) candidates.set(record.id, record);
+            if (!candidates.has(record.id)) {
+              candidates.set(record.id, record);
+              borrowed.set(record.id, other);
+            }
       let source: ReturnType<typeof openDatabase> = null;
       let readableEntry: ReturnType<DatabaseSync["prepare"]> | undefined;
       try {
@@ -494,6 +523,7 @@ export class AntigravityLocalStore {
               surface,
               workspace: directory,
               availability: readable ? "readable" : "metadata-only",
+              ...(borrowed.has(candidate.id) && { evidenceSurface: borrowed.get(candidate.id) }),
             });
           }
         }

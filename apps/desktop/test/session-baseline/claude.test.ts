@@ -4,7 +4,9 @@ import { rmSync, watch } from "node:fs";
 import { join } from "node:path";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { ClaudeAutomaticReconciliation } from "../../../../packages/backend/src/agents/claude/claude-automatic-reconciliation";
 import { ClaudeManagedRunnerProcess } from "../../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { claudeNativeControlFingerprint } from "../../../../packages/backend/src/agents/claude/claude-send-admission";
 import { Commands } from "../../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../../packages/backend/src/control-receipt";
 import {
@@ -12,6 +14,7 @@ import {
   dispatchManagedCommand,
   finishManagedCommand,
 } from "../../../../packages/backend/src/managed-ledger";
+import { controlReceiptFingerprint } from "../../../../packages/backend/src/sessions/control-receipts";
 import { createFakeClaude } from "../fixtures/claude-fake-cli";
 import { startBackend, startHost } from "./harness";
 
@@ -352,9 +355,66 @@ describe.skipIf(process.platform === "win32")(
       expect(userFrames()).toHaveLength(1);
     });
 
+    it("serializes duplicate sends while the first request is prepared but not dispatched", async () => {
+      cli.setPlan({ noResult: true });
+      const sessionId = await create();
+      // The repeated request still carries the cursor from before the original claim.
+      const request = { ...(await receiptRequest(sessionId)), sendClaimSequence: 0 };
+      const prepared = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const send = ClaudeManagedRunnerProcess.prototype.send;
+      const recorded = vi
+        .spyOn(ClaudeManagedRunnerProcess.prototype, "send")
+        .mockImplementationOnce(async function (...args) {
+          prepared.resolve();
+          await release.promise;
+          return send.apply(this, args);
+        });
+      const first = submit(request);
+      let duplicate: Promise<unknown> | undefined;
+      try {
+        await Promise.race([
+          prepared.promise,
+          first.then(() => {
+            throw new Error("send completed before reaching the dispatch barrier");
+          }),
+        ]);
+        expect(
+          readControlReceipt(dataDir(), {
+            requestId: request.requestId,
+            deviceId: request.deviceId,
+          }),
+        ).toMatchObject({ found: true, status: "unknown", ack: null });
+        expect(userFrames()).toHaveLength(0);
+        duplicate = submit(request);
+        void duplicate.catch(() => undefined);
+      } finally {
+        release.resolve();
+        await first;
+      }
+      const ack = await first;
+      expect(ack).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      await expect(duplicate).resolves.toEqual(ack);
+      await expect(findReceipt(request.requestId)).resolves.toMatchObject({
+        found: true,
+        status: "accepted",
+        ack,
+      });
+      expect(recorded).toHaveBeenCalledTimes(1);
+      expect(await waitForUserFrames(1)).toMatchObject([
+        { uuid: request.requestId, message: { role: "user", content: request.text } },
+      ]);
+    });
+
     it("replays send and host queue acknowledgments after reboot with a fresh boot ID", async () => {
       const sessionId = await create();
       const send = await receiptRequest(sessionId);
+      const { sendAdmission } = (await submit({
+        operation: "live",
+        sessionId,
+        experimentalEnabled: true,
+      })) as Body;
+      expect(sendAdmission).toMatch(/^[a-f0-9]{64}$/);
       const sent = await submit(send);
       await expect.poll(() => live(sessionId)).toMatchObject({ status: "idle" });
       const queue = await receiptRequest(sessionId, "queue-add");
@@ -373,8 +433,29 @@ describe.skipIf(process.platform === "win32")(
       const { runtimeBootId } = await live(sessionId);
       expect(runtimeBootId).toBeTypeOf("string");
       expect(runtimeBootId).not.toBe(send.runtimeBootId);
-      await expect(submit(send)).rejects.toThrow("invalid-managed-control");
+      await expect(submit(send)).resolves.toEqual(sent);
       await expect(submit({ ...send, runtimeBootId })).resolves.toEqual(sent);
+      for (const { input, error } of [
+        { input: { ...send, requestId: randomUUID() }, error: "runtime-restarted" },
+        {
+          input: { ...send, requestId: randomUUID(), sendAdmission },
+          error: "stale-runtime-boot",
+        },
+      ]) {
+        const refusal = await submit(input);
+        expect(refusal).toMatchObject({
+          requestId: input.requestId,
+          accepted: false,
+          completed: false,
+          controlOutcome: "not-dispatched",
+          error,
+        });
+        await expect(findReceipt(input.requestId)).resolves.toMatchObject({
+          found: true,
+          status: "not-dispatched",
+          ack: refusal,
+        });
+      }
       await expect(submit({ ...queue, runtimeBootId })).resolves.toEqual(queued);
       await expect(
         Promise.all([send, queue].map(({ requestId }) => findReceipt(requestId))),
@@ -384,6 +465,75 @@ describe.skipIf(process.platform === "win32")(
         status: 200,
         body: { data: [{ text: queue.text, status: "pending" }] },
       });
+    });
+
+    it("replays an interrupted prepared send after reboot without dispatching it", async () => {
+      const sessionId = await create();
+      const request = await receiptRequest(sessionId);
+      const send = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send");
+      // Persist the state a crash leaves after claiming the request and before native dispatch.
+      expect(
+        claimManagedCommand(
+          dataDir(),
+          request.requestId,
+          sessionId,
+          controlReceiptFingerprint(claudeNativeControlFingerprint(request)),
+          request.deviceId,
+          {
+            operation: "send",
+            workspaceId: "workspace",
+            runtimeBootId: request.runtimeBootId,
+            expectedRevision: request.expectedRevision,
+            executionMode,
+          },
+        ),
+      ).toBeNull();
+
+      await backend!.close();
+      backend = undefined;
+      // Keep background discovery from settling the row ahead of the first replay.
+      vi.spyOn(ClaudeAutomaticReconciliation.prototype, "start").mockImplementationOnce(() => {});
+      await openRuntime(true);
+
+      const interrupted = {
+        accepted: false,
+        completed: false,
+        requestId: request.requestId,
+        controlOutcome: "unknown",
+        reason: "request-interrupted",
+      };
+      await expect(submit(request)).resolves.toEqual(interrupted);
+      expect(
+        readControlReceipt(dataDir(), {
+          requestId: request.requestId,
+          deviceId: request.deviceId,
+        }),
+      ).toMatchObject({
+        found: true,
+        operation: "send",
+        runtimeBootId: request.runtimeBootId,
+        status: "unknown",
+        ack: null,
+      });
+
+      // A live read can now prove the earlier boot's prepared send was never dispatched.
+      const { runtimeBootId } = await live(sessionId);
+      expect(runtimeBootId).toBeTypeOf("string");
+      expect(runtimeBootId).not.toBe(request.runtimeBootId);
+      const settled = {
+        ...interrupted,
+        sessionId,
+        controlOutcome: "not-dispatched",
+        recovery: "orphaned-claude-command",
+      };
+      await expect(submit({ ...request, runtimeBootId })).resolves.toEqual(settled);
+      await expect(findReceipt(request.requestId)).resolves.toMatchObject({
+        found: true,
+        status: "not-dispatched",
+        ack: settled,
+      });
+      expect(send).not.toHaveBeenCalled();
+      expect(userFrames()).toEqual([]);
     });
 
     it.each([

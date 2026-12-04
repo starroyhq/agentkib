@@ -84,6 +84,7 @@
     "approvedWithAnswerNotes": {
       "status": "approved",
       "answerNotesVersion": 1,
+      "sendAdmissionVersion": 1,
       "protocolVersion": 2,
       "readStateVersion": 1,
       "pendingInteractions": {
@@ -102,6 +103,71 @@
       "experimentalEnabled": true
     }
   },
+  "projectAgentOverview": {
+    "withContinuation": {
+      "request": {
+        "operation": "continue-worker",
+        "sessionId": "example-lead",
+        "worker": "example-worker",
+        "requestId": "b617e326-3733-4646-8081-fee66e83e13c",
+        "turnId": "interrupted-turn",
+        "runtimeBootId": "example-boot",
+        "locale": "zh-CN"
+      },
+      "worker": {
+        "sessionId": "example-worker",
+        "status": "idle",
+        "continuation": { "turnId": "interrupted-turn", "runtimeBootId": "example-boot" }
+      },
+      "disabled": { "sessionId": "example-worker", "status": "running", "continuation": null },
+      "oldHost": { "sessionId": "example-worker", "status": "idle" },
+      "receipt": {
+        "accepted": true,
+        "requestId": "b617e326-3733-4646-8081-fee66e83e13c",
+        "controlOutcome": "accepted"
+      }
+    },
+    "withNotice": {
+      "capable": true,
+      "lead": {
+        "sessionId": "example-lead",
+        "paused": false,
+        "reason": null,
+        "scope": {
+          "workspaceIds": ["example-workspace"],
+          "policies": [],
+          "maxLanes": 10,
+          "maxAutoTurns": 3
+        },
+        "autoTurns": 0,
+        "pendingReports": 0,
+        "workers": [],
+        "roleChanges": [],
+        "notice": {
+          "text": "Run the relevant tests before handing off.",
+          "expiresAt": 1796241600000
+        }
+      }
+    },
+    "beforeNoticeSupport": {
+      "capable": true,
+      "lead": {
+        "sessionId": "example-lead",
+        "paused": false,
+        "reason": null,
+        "scope": {
+          "workspaceIds": ["example-workspace"],
+          "policies": [],
+          "maxLanes": 10,
+          "maxAutoTurns": 3
+        },
+        "autoTurns": 0,
+        "pendingReports": 0,
+        "workers": [],
+        "roleChanges": []
+      }
+    }
+  },
   "projectAgentAssignment": {
     "optionsQuery": {
       "operation": "lead-assignment-options",
@@ -118,6 +184,7 @@
       "candidates": [
         {
           "sessionId": "example-new-worker",
+          "agent": "codex",
           "reason": null,
           "eligibility": {
             "executionSide": "agentkib",
@@ -127,6 +194,7 @@
         },
         {
           "sessionId": "example-disconnected-worker",
+          "agent": "claude-code",
           "reason": "worker-terminal-disconnected",
           "eligibility": {
             "executionSide": "terminal",
@@ -135,7 +203,28 @@
           }
         },
         {
+          "sessionId": "example-devin-untrusted",
+          "agent": "devin",
+          "reason": "devin-workspace-untrusted",
+          "eligibility": {
+            "executionSide": "agentkib",
+            "availability": { "available": false, "reason": "devin-workspace-untrusted" },
+            "actions": { "send": false, "stop": false }
+          }
+        },
+        {
+          "sessionId": "example-devin-trust-unverified",
+          "agent": "devin",
+          "reason": "devin-workspace-trust-unverified",
+          "eligibility": {
+            "executionSide": "agentkib",
+            "availability": { "available": false, "reason": "devin-workspace-trust-unverified" },
+            "actions": { "send": false, "stop": false }
+          }
+        },
+        {
           "sessionId": "example-assigned-worker",
+          "agent": "codex",
           "reason": "session-is-a-worker",
           "assigned": true
         }
@@ -235,6 +324,8 @@
     "platformUnsupported": "never",
     "claudeTerminalExitRefused": "after-refresh",
     "claudeTerminalForegroundUnconfirmed": "after-refresh",
+    "claudeHandoverInitializeUnconfirmed": "after-refresh",
+    "claudeHandoverSettingsUnconfirmed": "after-refresh",
     "claudeTerminalHandoverModelUnconfirmed": "after-refresh",
     "claudeTerminalHandoverPermissionUnconfirmed": "after-user-action",
     "claudeOwnerBusy": "after-user-action",
@@ -250,6 +341,7 @@
     "runtimeUnavailable": "after-backoff",
     "claudeTerminalHandoverWorkspaceUnavailable": "after-user-action",
     "claudeTerminalReportUnconfirmed": "reconcile-only",
+    "claudeTranscriptMissing": "after-refresh",
     "controlOutcomeUnconfirmed": "reconcile-only",
     "outcomeUnknown": "reconcile-only",
     "interactionNoLongerPending": "after-refresh",
@@ -1481,6 +1573,36 @@
         }
       }
     },
+    "claudeHandoverInitializeUnconfirmed": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "claude-handover-initialize-unconfirmed"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "claude-handover-initialize-unconfirmed"
+        }
+      }
+    },
+    "claudeHandoverSettingsUnconfirmed": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "claude-handover-settings-unconfirmed"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "claude-handover-settings-unconfirmed"
+        }
+      }
+    },
     "claudeTerminalHandoverModelUnconfirmed": {
       "http": {
         "status": 409,
@@ -1598,6 +1720,21 @@
         "id": "example",
         "result": {
           "error": "claude-terminal-report-unconfirmed"
+        }
+      }
+    },
+    "claudeTranscriptMissing": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "claude-transcript-missing"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "reason": "claude-transcript-missing"
         }
       }
     },
@@ -2066,6 +2203,7 @@
       }
     },
     "workerQueuePaused": {},
+    "workerRemoved": {},
     "workerCommandUnsupported": {
       "http": {
         "status": 409,
@@ -2103,6 +2241,21 @@
         "id": "example",
         "result": {
           "reason": "devin-workspace-untrusted"
+        }
+      }
+    },
+    "devinWorkspaceTrustUnverified": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "devin-workspace-trust-unverified"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "reason": "devin-workspace-trust-unverified"
         }
       }
     },
@@ -5091,6 +5244,102 @@
           "data": {
             "detail": "TRANSCRIPT_CURSOR_STALE"
           }
+        }
+      }
+    },
+    "sendAdmissionUnsettled": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "send-admission-unsettled"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "send-admission-unsettled"
+        }
+      }
+    },
+    "sendAdmissionRevisionUnavailable": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "send-admission-revision-unavailable"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "send-admission-revision-unavailable"
+        }
+      }
+    },
+    "turnInterleaved": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "turn-interleaved"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "turn-interleaved"
+        }
+      }
+    },
+    "settingsChanged": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "settings-changed"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "settings-changed"
+        }
+      }
+    },
+    "bindingChanged": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "binding-changed"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "binding-changed"
+        }
+      }
+    },
+    "runtimeRestarted": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "stale_state",
+          "reason": "runtime-restarted"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "runtime-restarted"
         }
       }
     },

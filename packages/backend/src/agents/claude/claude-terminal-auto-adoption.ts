@@ -40,12 +40,68 @@ export function installReturnedClaudeTerminal(
   }
 }
 
+type AdoptionConnection = Pick<ClaudeTerminalHandoverSource, "bindingId" | "lastLeaseId"> & {
+  pending: number;
+  refused: boolean;
+};
+
+export function claudeTakeoverPending(live: Record<string, unknown>): Record<string, unknown> {
+  return { ...live, status: "starting", sendEnabled: false };
+}
+
+/** A refusal only suppresses pending projection for the same terminal connection. */
+export class ClaudeTerminalAdoptionState {
+  readonly #connections = new Map<string, AdoptionConnection>();
+
+  #connection(id: string, { bindingId, lastLeaseId }: ClaudeTerminalHandoverSource) {
+    const current = this.#connections.get(id);
+    if (current?.bindingId === bindingId && current.lastLeaseId === lastLeaseId) return current;
+    const next = { bindingId, lastLeaseId, pending: 0, refused: false };
+    this.#connections.set(id, next);
+    return next;
+  }
+
+  noteRefusal(id: string, source: ClaudeTerminalHandoverSource | undefined): void {
+    if (source) this.#connection(id, source).refused = true;
+  }
+
+  pending(id: string, live: Record<string, unknown>): boolean {
+    const connection = this.#connections.get(id);
+    return (
+      !!connection &&
+      connection.pending > 0 &&
+      !connection.refused &&
+      live.executionLocation !== "agentkib" &&
+      !(object(live.execution) && live.execution.owner === "agentkib") &&
+      live.status === "idle" &&
+      live.sendEnabled === true
+    );
+  }
+
+  async track(id: string, source: ClaudeTerminalHandoverSource, take: () => Promise<boolean>) {
+    const connection = this.#connection(id, source);
+    connection.pending++;
+    let adopted = false;
+    try {
+      adopted = await take();
+      return adopted;
+    } finally {
+      connection.pending--;
+      if (!adopted) connection.refused = true;
+      else if (connection.pending === 0 && this.#connections.get(id) === connection)
+        this.#connections.delete(id);
+    }
+  }
+}
+
 export async function adoptExitedClaudeTerminal(options: {
   sessionId: string;
   runtimeBootId: string;
+  projection: ClaudeTerminalAdoptionState;
   canAdopt: () => boolean;
   record: () => ClaudeRecord | null;
   source: () => ClaudeTerminalHandoverSource | undefined;
+  canRecoverReports?: boolean;
   returnRefusal: (record: ClaudeRecord | null) => string | undefined;
   live: () => Promise<unknown>;
   adopt: (value: Record<string, unknown>, bindingId: string) => Promise<unknown>;
@@ -62,36 +118,48 @@ export async function adoptExitedClaudeTerminal(options: {
   try {
     if (!options.canAdopt()) {
       source = options.source();
+      options.projection.noteRefusal(options.sessionId, source);
       return refuse("report-authorization-changed");
     }
     const record = options.record();
     if (record && !record.released) return false;
     source = options.source();
     if (!source) return refuse("claude-terminal-handover-unavailable");
-    const refusal = source.reason ?? options.returnRefusal(record);
-    if (refusal) return refuse(refusal);
-    const live = await options.live();
-    if (!object(live) || live.sendEnabled !== true)
-      return refuse(object(live) && typeof live.reason === "string" ? live.reason : "session-busy");
-    if (!options.canAdopt()) return refuse("report-authorization-changed");
-    const result = await options.adopt(
-      {
-        operation: "adopt-terminal",
-        sessionId: options.sessionId,
-        requestId: randomUUID(),
-        deviceId: "agentkib-local-owner",
-        runtimeBootId: options.runtimeBootId,
-        expectedRevision: live.revision,
-        experimentalEnabled: true,
-      },
-      source.bindingId,
-    );
-    if (object(result) && result.accepted === true) return true;
-    return refuse(
-      object(result) && typeof result.reason === "string"
-        ? result.reason
-        : "claude-terminal-handover-unavailable",
-    );
+    const reason = source.reason;
+    const canRecover =
+      options.canRecoverReports && reason === codes.claudeTerminalReportUnconfirmed;
+    const refusal = (canRecover ? null : reason) ?? options.returnRefusal(record);
+    if (refusal) {
+      options.projection.noteRefusal(options.sessionId, source);
+      return refuse(refusal);
+    }
+    const { bindingId } = source;
+    return await options.projection.track(options.sessionId, source, async () => {
+      const live = await options.live();
+      if (!object(live) || live.sendEnabled !== true)
+        return refuse(
+          object(live) && typeof live.reason === "string" ? live.reason : "session-busy",
+        );
+      if (!options.canAdopt()) return refuse("report-authorization-changed");
+      const result = await options.adopt(
+        {
+          operation: "adopt-terminal",
+          sessionId: options.sessionId,
+          requestId: randomUUID(),
+          deviceId: "agentkib-local-owner",
+          runtimeBootId: options.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+        },
+        bindingId,
+      );
+      if (object(result) && result.accepted === true) return true;
+      return refuse(
+        object(result) && typeof result.reason === "string"
+          ? result.reason
+          : "claude-terminal-handover-unavailable",
+      );
+    });
   } catch (error) {
     return refuse(error instanceof Error ? error.message : "claude-terminal-handover-unavailable");
   }

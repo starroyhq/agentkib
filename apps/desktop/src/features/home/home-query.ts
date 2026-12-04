@@ -1,7 +1,7 @@
 import { useEffect } from "react";
-import { useContext } from "react";
-import { QueryClient, QueryClientContext, notifyManager, useQuery } from "@tanstack/react-query";
+import { notifyManager, useQuery } from "@tanstack/react-query";
 import { api } from "@/core/api";
+import { queryDefaults, useOptionalQueryClient } from "@/core/query-client";
 import { busyReadQueryOptions } from "@/core/read-query";
 import { desktopApi } from "@/core/desktop";
 import type { ContextDoctorReport, ContextDoctorSummary, RefreshJobStatus } from "@/core/types";
@@ -9,23 +9,7 @@ import type { ContextDoctorReport, ContextDoctorSummary, RefreshJobStatus } from
 // React batches subscription updates; publish Query state without an extra timer.
 notifyManager.setScheduler((callback) => callback());
 
-export const queryDefaults = {
-  retry: false,
-  refetchOnWindowFocus: false,
-  refetchOnReconnect: false,
-  // Desktop queries use Electron IPC, which must keep running while the
-  // browser-style online manager reports an offline state.
-  networkMode: "always" as const,
-  staleTime: 30_000,
-};
-
-const fallbackQueryClient = new QueryClient({
-  defaultOptions: { queries: { ...queryDefaults } },
-});
-
-export function useOptionalQueryClient() {
-  return useContext(QueryClientContext) ?? fallbackQueryClient;
-}
+export { queryDefaults, useOptionalQueryClient } from "@/core/query-client";
 
 export const homeKeys = {
   all: ["home"] as const,
@@ -115,12 +99,13 @@ export function useHomeDoctorSummaries(workspaceIds: string[]) {
   );
 }
 
-export function useHomeInstallations() {
+export function useHomeInstallations(enabled = true) {
   const queryClient = useOptionalQueryClient();
   return useQuery(
     {
       ...queryDefaults,
       queryKey: homeKeys.installations(),
+      enabled,
       queryFn: () => api.agentInstallations(),
     },
     queryClient,

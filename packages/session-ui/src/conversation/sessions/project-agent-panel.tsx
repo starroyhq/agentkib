@@ -8,7 +8,11 @@ import {
   type WorkerRoleInput,
 } from "@agentkib/web-client";
 import { LoaderCircle } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  isWorkspaceResumeRefusal,
+  type WorkspaceResumeTickets,
+} from "../../agents/codex/workspace-resume";
 import { useDelayedBusy } from "../../delayed-busy";
 import {
   projectAgentCopy,
@@ -25,6 +29,12 @@ import {
 } from "../../project-agent-reasons";
 import { useSessionPlatform } from "../../session-platform";
 import { OperationCopy, OperationGroup, OperationRow, TOUCH_TARGET } from "./operation-layout";
+import { ProjectAgentNoticeRow, type ProjectAgentNoticeClock } from "./project-agent-notice";
+import {
+  ProjectAgentReviewLoops,
+  projectReviewLoops,
+  WorkerReviewBadge,
+} from "./project-agent-review-loops";
 import { WorkerRoleEditor } from "./worker-role-editor";
 
 type ProjectAgentCommand = Parameters<WebClient["manageProjectAgent"]>[0];
@@ -32,6 +42,10 @@ type ProjectAgentCommand = Parameters<WebClient["manageProjectAgent"]>[0];
 export type ProjectAgentPanelClient = {
   projectAgent(sessionId: string): Promise<unknown>;
   manageProjectAgent(command: ProjectAgentCommand): Promise<unknown>;
+  designateWithWorkspaceResume?(
+    command: ProjectAgentCommand,
+    tickets: WorkspaceResumeTickets,
+  ): Promise<unknown>;
 };
 
 function projectAgentOf(value: unknown): ProjectAgent | null | undefined {
@@ -144,25 +158,9 @@ function LeadStatusBadges({
   copy: ProjectAgentCopy;
   eligibility?: ProjectAgentLeadEligibility;
 }) {
-  if (!eligibility) return null;
-  const toolsState =
-    eligibility.toolsReady === true
-      ? {
-          attr: "ready",
-          label: copy.toolsReady,
-          tone: "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-        }
-      : eligibility.toolsReady === false
-        ? {
-            attr: "not-ready",
-            label: copy.toolsNotReady,
-            tone: "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300",
-          }
-        : {
-            attr: "unknown",
-            label: copy.toolsUnknown,
-            tone: "border-border/70 bg-muted/60 text-muted-foreground",
-          };
+  // Ready or unconfirmed tools need nothing from the person (U68, U137): only a gap shows.
+  const toolsNotReady = eligibility?.toolsReady === false;
+  if (!eligibility || (eligibility.availability.available && !toolsNotReady)) return null;
   return (
     <div className="mt-1 flex flex-wrap items-center gap-1.5">
       {!eligibility.availability.available && (
@@ -173,12 +171,14 @@ function LeadStatusBadges({
           {projectAgentReasonPhrase(locale, eligibility.availability.reason)}
         </span>
       )}
-      <span
-        data-lead-tools-ready={toolsState.attr}
-        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium leading-4 ${toolsState.tone}`}
-      >
-        {toolsState.label}
-      </span>
+      {toolsNotReady && (
+        <span
+          data-lead-tools-ready="not-ready"
+          className="inline-flex items-center rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium leading-4 text-amber-800 dark:text-amber-300"
+        >
+          {copy.toolsNotReady}
+        </span>
+      )}
     </div>
   );
 }
@@ -304,6 +304,7 @@ export function ProjectAgentPanel({
 }) {
   const {
     kind,
+    desktop: desktopOperations,
     components: { Button, Input, NativeCheckbox },
   } = useSessionPlatform();
   const desktop = kind === "desktop";
@@ -313,6 +314,7 @@ export function ProjectAgentPanel({
     : `${TOUCH_TARGET} text-muted-foreground`;
   const text = projectAgentCopy(locale);
   const [agent, setAgent] = useState<ProjectAgent | null>();
+  const [noticeClock, setNoticeClock] = useState<ProjectAgentNoticeClock>();
   const [leadEligibility, setLeadEligibility] = useState<ProjectAgentLeadEligibility>();
   // Whether the host lets this session lead; older hosts do not say, and it is offered.
   const [capable, setCapable] = useState(true);
@@ -349,47 +351,86 @@ export function ProjectAgentPanel({
     }
   }, []);
 
-  const refreshStatus = useCallback(() => {
-    if (!selected) return;
-    void client.projectAgent(selected).then(applyStatus, () => undefined);
-  }, [selected, client, applyStatus]);
+  const confirmWorkspaceResume = desktopOperations?.confirmWorkspaceResume;
+  const full = device?.accessMode === "full";
+  const mayLead = full && !!device?.send && !!device.manage && !!device.advancedControl;
+  const leadUnavailableReason =
+    leadEligibility && !leadEligibility.availability.available
+      ? leadEligibility.availability.reason
+      : undefined;
+  const designateWithResume =
+    !!confirmWorkspaceResume &&
+    !!client.designateWithWorkspaceResume &&
+    isWorkspaceResumeRefusal(leadUnavailableReason);
+  const canConfirmDesignation = useRef(false);
+  useLayoutEffect(() => {
+    canConfirmDesignation.current =
+      !!selected && !providerDisabled && mayLead && designateWithResume;
+    return () => {
+      canConfirmDesignation.current = false;
+    };
+  }, [selected, providerDisabled, mayLead, designateWithResume]);
 
-  /** Resolves to whether the host did it; a refusal stays on screen with its reason. */
-  const run = useCallback(
-    (params: Omit<ProjectAgentCommand, "sessionId">): Promise<boolean> => {
-      if (!selected) return Promise.resolve(false);
-      setBusyOperation(params.operation);
-      setFailure(null);
-      return client
-        .manageProjectAgent({ ...params, sessionId: selected })
-        .then(
-          (value) => {
-            applyStatus(value);
-            return true;
-          },
-          (error: unknown) => {
-            const parsed = extractProjectAgentFailure(error, locale);
-            setFailure(parsed);
-            if (parsed.outcomeUnknown) refreshStatus();
-            return false;
-          },
-        )
-        .finally(() => setBusyOperation(undefined));
-    },
-    [selected, locale, client, applyStatus, refreshStatus],
-  );
-
-  useEffect(() => {
-    if (!selected) return;
-    let live = true;
-    const read = () =>
+  const refreshStatus = useCallback(
+    (isCurrent: () => boolean = () => true) => {
+      if (!selected) return;
       void client.projectAgent(selected).then(
         (value) => {
-          if (!live) return;
+          if (!isCurrent()) return;
+          const hostTime =
+            value && typeof value === "object" && "hostNow" in value ? value.hostNow : undefined;
+          setNoticeClock(
+            typeof hostTime === "number" && Number.isFinite(hostTime)
+              ? { hostTime, receivedAt: performance.now() }
+              : undefined,
+          );
           applyStatus(value);
         },
         () => undefined,
       );
+    },
+    [selected, client, applyStatus],
+  );
+
+  /** Resolves to whether the host did it; a refusal stays on screen with its reason. */
+  async function run(params: Omit<ProjectAgentCommand, "sessionId">): Promise<boolean> {
+    if (!selected) return false;
+    setBusyOperation(params.operation);
+    setFailure(null);
+    const command = { ...params, sessionId: selected };
+    try {
+      if (
+        params.operation === "designate" &&
+        designateWithResume &&
+        confirmWorkspaceResume &&
+        client.designateWithWorkspaceResume
+      ) {
+        const tickets = await confirmWorkspaceResume(
+          { ...command, operation: "lead-designate" },
+          [{ id: selected }],
+          locale,
+          () => canConfirmDesignation.current,
+        );
+        if (!tickets || !canConfirmDesignation.current) return false;
+        applyStatus(await client.designateWithWorkspaceResume(command, tickets));
+      } else {
+        applyStatus(await client.manageProjectAgent(command));
+      }
+      return true;
+    } catch (error) {
+      const parsed = extractProjectAgentFailure(error, locale);
+      setFailure(parsed);
+      if (parsed.outcomeUnknown) refreshStatus();
+      return false;
+    } finally {
+      setBusyOperation(undefined);
+    }
+  }
+
+  useEffect(() => {
+    if (!selected) return;
+    let live = true;
+    const read = () => refreshStatus(() => live);
     read();
     // Workers change on their own; the panel is open only for a while.
     const timer = setInterval(read, 5_000);
@@ -397,18 +438,13 @@ export function ProjectAgentPanel({
       live = false;
       clearInterval(timer);
     };
-  }, [selected, client, applyStatus]);
+  }, [selected, refreshStatus]);
 
   // Desktop only mounts this panel for a user with local manage access.
-  const full = device?.accessMode === "full";
-  const mayLead = full && !!device?.send && !!device.manage && !!device.advancedControl;
   const leadAvailable = leadEligibility ? leadEligibility.availability.available : capable;
-  const leadUnavailableReason =
-    leadEligibility && !leadEligibility.availability.available
-      ? leadEligibility.availability.reason
-      : undefined;
-  const designateBlocked = !mayLead || !leadAvailable;
-  if (agent === undefined || !selected || (desktop && agent === null)) return null;
+  const designateBlocked = !mayLead || (!leadAvailable && !designateWithResume);
+  if (agent === undefined || !selected || (desktop && agent === null && !designateWithResume))
+    return null;
   const mayApprove = desktop || !!device?.approve;
   // Changing settings or resuming delegation takes the same permissions as setting it up.
   const mayTakeOver = desktop || (mayLead && (!agent?.scope.approvals?.length || mayApprove));
@@ -592,7 +628,7 @@ export function ProjectAgentPanel({
     return (
       <OperationGroup title={text.title}>
         <OperationRow className="flex-wrap">
-          {!providerDisabled && !designateBlocked && (
+          {!providerDisabled && !designateBlocked && !designateWithResume && (
             <OperationCopy className="basis-64">
               {text.hint}
               <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
@@ -641,6 +677,7 @@ export function ProjectAgentPanel({
   const mayStop = desktop || (full && !!device?.send);
   const workerNames = new Map(agent.workers.map((worker) => [worker.sessionId, worker.name]));
   const roleChanges = agent.roleChanges ? [...agent.roleChanges].reverse() : [];
+  const { loops, workerBadges } = projectReviewLoops(agent);
 
   return (
     <OperationGroup title={text.title}>
@@ -662,6 +699,10 @@ export function ProjectAgentPanel({
           {!recovering && !agent.workers.length && <p>{text.none}</p>}
         </OperationCopy>
       </OperationRow>
+      {agent.notice && (
+        <ProjectAgentNoticeRow notice={agent.notice} copy={text} clock={noticeClock} />
+      )}
+      <ProjectAgentReviewLoops loops={loops} copy={text} choose={choose} />
       {!mayTakeOver && (
         <StallThreshold
           label={text.stallMinutes}
@@ -669,6 +710,7 @@ export function ProjectAgentPanel({
         />
       )}
       {agent.workers.map((worker) => {
+        const reviewBadge = workerBadges.get(worker.sessionId);
         const stopAction =
           worker.eligibility?.actions && "stop" in worker.eligibility.actions
             ? worker.eligibility.actions.stop
@@ -737,6 +779,7 @@ export function ProjectAgentPanel({
                     {executionBadge}
                   </span>
                 )}
+                {reviewBadge && <WorkerReviewBadge badge={reviewBadge} copy={text} />}
                 {workerUnavailable && (
                   <span
                     data-worker-availability-reason=""

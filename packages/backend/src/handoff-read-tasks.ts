@@ -24,9 +24,15 @@ import {
 import { SessionReaders } from "./session-readers";
 import { sessionIdentity, type NativeSession, type SessionStore } from "./session-store";
 import type { DocumentOptions, SessionDocument } from "./session-model";
+import type {
+  CatalogObservationInput,
+  CatalogObservationResult,
+} from "./sessions/history-provider";
+import { sessionCatalogReadTasks } from "./sessions/providers";
 import { DevinSessions } from "./agents/devin/devin-sessions";
 import { readVerifiedDshHistory } from "./agents/dsh/dsh-local-readers";
 import { catalogClaudeTranscripts } from "./agents/claude/claude-sessions";
+import { readHistorySlice } from "./read-state-history";
 import { readCatalogCheckoutFacts } from "./git-checkouts";
 import { executeMcpCatalogRead } from "./mcp-read-worker-task";
 import { listNativeImportsAt } from "./session-native-imports";
@@ -79,6 +85,12 @@ type Tasks = DevinTasks & {
   "catalog-checkouts": [
     Parameters<typeof readCatalogCheckoutFacts>[0],
     ReturnType<typeof readCatalogCheckoutFacts>,
+  ];
+  "codex-catalog-observation": [CatalogObservationInput, CatalogObservationResult];
+  "codex-indexed-ref-hints": [[home: string, salt: string], Map<string, string>];
+  "read-state-transcript": [
+    Parameters<typeof readHistorySlice>,
+    ReturnType<typeof readHistorySlice>,
   ];
   "claude-catalog-transcripts": [
     Parameters<typeof catalogClaudeTranscripts>,
@@ -206,6 +218,18 @@ export async function executeHandoffRead<K extends HandoffReadKind>(
       break;
     case "catalog-checkouts":
       value = readCatalogCheckoutFacts(input as Tasks["catalog-checkouts"][0]);
+      break;
+    case "codex-catalog-observation": {
+      value = sessionCatalogReadTasks.observeCodex(input as CatalogObservationInput);
+      break;
+    }
+    case "codex-indexed-ref-hints": {
+      const [home, salt] = input as Tasks["codex-indexed-ref-hints"][0];
+      value = sessionCatalogReadTasks.codexIndexedRefHints(home, salt);
+      break;
+    }
+    case "read-state-transcript":
+      value = readHistorySlice(...(input as Tasks["read-state-transcript"][0]));
       break;
     case "claude-catalog-transcripts":
       value = catalogClaudeTranscripts(...(input as Tasks["claude-catalog-transcripts"][0]));

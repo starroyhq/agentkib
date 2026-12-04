@@ -97,6 +97,7 @@ export function SessionCatalog({
   onExecutionChange,
   readContext,
   reviewLane = true,
+  onAgentFilterChange,
 }: {
   readContext?: object;
   /** The unread results above the directory; off where the page beside it already lists them. */
@@ -105,6 +106,7 @@ export function SessionCatalog({
   workspaces?: ConversationWorkspaceSummary[];
   selected: string;
   onSelect: (id: string) => void;
+  onAgentFilterChange?: (agent: string) => void;
   historySearch?: ReactNode;
   onRetry?: () => void;
   locale?: Locale;
@@ -123,7 +125,7 @@ export function SessionCatalog({
   const t = dictionaries[locale],
     c = catalogCopyForSurface(locale, "web");
   const [query, setQuery] = useState("");
-  const [agent, setAgent] = useState("all");
+  const [agentChoice, setAgent] = useState("all");
   const [filter, setFilter] = useState<"current" | "archived" | "metadata" | "all">("current");
   const [optionsOpen, setOptionsOpen] = useState(false);
   const optionsId = useId();
@@ -139,6 +141,10 @@ export function SessionCatalog({
     });
   const w = worktreeCopy[locale];
   const visibleSessions = sessions.filter((s) => isSessionListed(s, { execution }));
+  const agents = [...new Set(visibleSessions.map((s) => s.agent))];
+  const agent =
+    agents.length >= 2 && agents.some((item) => item === agentChoice) ? agentChoice : "all";
+  if (agentChoice !== agent && status === "ready" && complete !== false) setAgent(agent);
   const filtered = filterSessions(
     sessions,
     workspaces ?? [],
@@ -161,9 +167,6 @@ export function SessionCatalog({
       position.current = sessionScrollPosition(element, positionScope);
     });
   }, [positionScope]);
-  const agents = [
-    ...new Set([...visibleSessions.map((s) => s.agent), ...(agent === "all" ? [] : [agent])]),
-  ];
   const catalogIssueItems = (() => {
     const items: Array<{ key: string; phrase: string; action: ReasonCodeActionKind }> = [];
     const seen = new Set<string>();
@@ -235,17 +238,25 @@ export function SessionCatalog({
         hidden={!optionsOpen}
         className="mx-4 mb-3 space-y-2 border-b pb-3 text-xs text-muted-foreground [&>label]:flex [&>label]:items-center [&>label]:justify-between [&>label]:gap-2 [&_select]:max-w-40 [&_select]:text-xs"
       >
-        <label>
-          {c.agent}
-          <NativeSelect value={agent} onChange={(e) => setAgent(e.target.value)}>
-            <option value="all">{c.allAgents}</option>
-            {agents.map((a) => (
-              <option key={a} value={a}>
-                {agentName(a)}
-              </option>
-            ))}
-          </NativeSelect>
-        </label>
+        {agents.length >= 2 && (
+          <label>
+            {c.agent}
+            <NativeSelect
+              value={agent}
+              onChange={(event) => {
+                setAgent(event.target.value);
+                onAgentFilterChange?.(event.target.value);
+              }}
+            >
+              <option value="all">{c.allAgents}</option>
+              {agents.map((a) => (
+                <option key={a} value={a}>
+                  {agentName(a)}
+                </option>
+              ))}
+            </NativeSelect>
+          </label>
+        )}
         <label>
           {c.records}
           <NativeSelect value={filter} onChange={(e) => setFilter(e.target.value as typeof filter)}>
@@ -436,8 +447,8 @@ export function SessionCatalog({
                             >
                               <Button
                                 variant="ghost"
-                                className={`h-auto min-h-11 min-w-0 flex-1 justify-start gap-2.5 rounded-lg py-2.5 pr-3 text-left [&>strong]:min-w-0 [&>strong]:flex-1 [&>strong]:truncate [&>strong]:text-[13px] [&>strong]:font-normal ${nested ? "pl-2.5" : "pl-3"} ${s.id === selected ? "selected bg-[var(--selection-bg,var(--accent))] text-[var(--selection-fg,var(--accent-foreground))] shadow-xs ring-1 ring-border" : "text-muted-foreground"}`}
-                                aria-label={`${description}${runtime?.dot ? ` · ${runtime.label}` : ""}`}
+                                className={`h-auto min-h-11 min-w-0 flex-1 justify-start gap-2.5 rounded-lg py-2.5 pr-3 text-left ${nested ? "pl-2.5" : "pl-3"} ${s.id === selected ? "selected bg-[var(--selection-bg,var(--accent))] text-[var(--selection-fg,var(--accent-foreground))] shadow-xs ring-1 ring-border" : "text-muted-foreground"}`}
+                                aria-label={`${description}${runtime?.dot || runtime?.inlineLabel ? ` · ${runtime.label}` : ""}`}
                                 title={description}
                                 aria-current={s.id === selected ? "page" : undefined}
                                 disabled={s.availability !== "readable"}
@@ -445,7 +456,16 @@ export function SessionCatalog({
                                 aria-keyshortcuts={rowMenu ? "Shift+F10 ContextMenu" : undefined}
                               >
                                 <AgentMark agent={s.agent} />
-                                <strong>{title}</strong>
+                                <span className="grid min-w-0 flex-1">
+                                  <strong className="truncate text-[13px] font-normal">
+                                    {title}
+                                  </strong>
+                                  {runtime?.inlineLabel && (
+                                    <small className="whitespace-normal text-xs text-muted-foreground">
+                                      {runtime.inlineLabel}
+                                    </small>
+                                  )}
+                                </span>
                                 {s.pinned === true && <SessionPinnedMark locale={locale} />}
                                 {runtime?.dot && (
                                   <SessionContinuationDot

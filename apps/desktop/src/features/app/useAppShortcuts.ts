@@ -48,6 +48,7 @@ export function useAppShortcuts({
       const platform = currentAppPlatform();
       const definition = shortcutDefinitions.find(
         (candidate) =>
+          candidate.id !== "new-session" &&
           shouldHandleInFrontend(candidate, platform) &&
           matchesShortcut(event, candidate, platform),
       );

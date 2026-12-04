@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
+  queueEditIsCrossDevice,
   type RemoteErrorCode,
 } from "@agentkib/runtime-protocol";
 import { z } from "zod";
@@ -11,11 +12,21 @@ import {
   type ClaudeHostState,
   type ClaudeHostWork,
 } from "../agents/claude/claude-host-state";
+import {
+  active as isPendingWork,
+  activeWorkStatuses,
+} from "../agents/claude/claude-schedule-recovery";
+import { withManagedLedgerReader } from "../managed-ledger";
+import { recordActivationQueueItem } from "./provider-activation-work";
+import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-delegation";
+import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "./worker-queue-withdrawal";
+import { replaceQueueText, serialQueueInput, serialQueuePreview } from "./serial-queue-input";
 
 export type SerialQueueTarget = {
-  agent: "devin" | "antigravity";
+  agent: "devin" | "antigravity" | "deepseek-harness";
   workspaceId: string;
   nativeId: string;
+  runtimeBootId?: string;
 };
 
 type QueueScope = SerialQueueTarget & { sessionId: string; key: string };
@@ -28,10 +39,13 @@ type Permit = {
   sending?: boolean;
 };
 
-const KEY_PREFIX = "serial-session-queue:";
 const executionModes: Record<SerialQueueTarget["agent"], string> = {
   devin: "devin-print",
   antigravity: "antigravity-acp-managed",
+  "deepseek-harness": "dsh-follower",
+};
+const structuredQueueOptions: Partial<Record<SerialQueueTarget["agent"], { busy: string }>> = {
+  "deepseek-harness": { busy: "dsh-idle-prompt-busy" },
 };
 const operations = [
   "queue-add",
@@ -67,6 +81,9 @@ const controlRequest = z
       .string()
       .max(64 * 1024)
       .optional(),
+    input: z.array(z.unknown()).min(1).max(32).optional(),
+    historyInputHash: z.string().max(256).optional(),
+    historyReferences: z.array(z.unknown()).max(32).optional(),
     queuedSubmissionId: z.uuid().optional(),
     queuedSubmissionIds: z.array(z.uuid()).max(100).optional(),
     publicInputHash: z.string().max(256).optional(),
@@ -86,6 +103,7 @@ const scheduleRequest = z.discriminatedUnion("operation", [
     ...scheduleTarget,
     operation: z.literal("schedule-dispatch"),
     permitId: z.uuid(),
+    restrictNativePolicy: z.boolean().optional(),
   }),
   z.strictObject({
     ...identifiers,
@@ -93,19 +111,31 @@ const scheduleRequest = z.discriminatedUnion("operation", [
     reason: z.string().max(256).optional(),
   }),
 ]);
-const isPendingWork = (item: ClaudeHostWork) =>
-  ["pending", "claimed", "dispatched", "unknown"].includes(item.status);
+function activeSerialQueueKeys(dataDir: string): string[] {
+  return (
+    withManagedLedgerReader(dataDir, (db) => {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='claude_host_states'").get())
+        return [];
+      return db
+        .prepare(`
+      SELECT session_id FROM claude_host_states
+      WHERE session_id >= ? AND session_id < ?
+        AND CASE WHEN json_valid(record) THEN EXISTS (
+          SELECT 1 FROM json_each(record, '$.work') AS item
+          WHERE CASE WHEN item.type = 'object'
+            THEN json_extract(item.value, '$.status') IN (${activeWorkStatuses.map(() => "?").join(",")})
+          END
+        ) END`)
+        .all(SERIAL_QUEUE_PREFIX, `${SERIAL_QUEUE_PREFIX}\uffff`, ...activeWorkStatuses)
+        .map(({ session_id }) => String(session_id));
+    }) ?? []
+  );
+}
 const ready = (live: State) =>
   live.status === "idle" &&
   live.sendEnabled === true &&
   live.activity !== "compacting" &&
   !live.usageLimit;
-
-function textOf(value: unknown): string {
-  if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value, "utf8") > 64 * 1024)
-    throw new Error("invalid-text");
-  return value;
-}
 
 function submission(item: ClaudeHostWork) {
   return {
@@ -116,7 +146,7 @@ function submission(item: ClaudeHostWork) {
   };
 }
 
-/** Host-scheduled text for providers that run one turn at a time without a native queue. */
+/** Durable inputs taken one at a time by a provider's guarded send. */
 export class SerialSessionQueue {
   #store: ClaudeHostStateStore;
   #permits = new Map<string, Permit>();
@@ -129,23 +159,33 @@ export class SerialSessionQueue {
     private readonly send: (
       request: Record<string, unknown>,
       beforeNativeDispatch: () => void,
+      restrictNativePolicy: boolean,
+      item: ClaudeHostWork,
     ) => Promise<unknown>,
     private readonly changed?: (sessionId: string) => void,
+    private readonly receiptTarget = target,
   ) {
-    this.#store = new ClaudeHostStateStore(dataDir, bootId, { requireQueueConfirmation: true });
+    this.#store = new ClaudeHostStateStore(dataDir, bootId, {
+      requireQueueConfirmation: true,
+      scheduleChanged: (key) =>
+        this.changed?.(key.slice(SERIAL_QUEUE_PREFIX.length, key.lastIndexOf(":"))),
+    });
   }
 
-  #scope(sessionId: string): QueueScope | undefined {
-    const target = this.target(sessionId);
+  get stateStore() {
+    return this.#store;
+  }
+
+  scope(sessionId: string, target = this.target(sessionId)): QueueScope | undefined {
     if (!target || !target.workspaceId || !target.nativeId) return;
     const identity = createHash("sha256")
       .update(JSON.stringify([target.agent, target.workspaceId, target.nativeId]))
       .digest("hex");
-    return { ...target, sessionId, key: `${KEY_PREFIX}${sessionId}:${identity}` };
+    return { ...target, sessionId, key: `${SERIAL_QUEUE_PREFIX}${sessionId}:${identity}` };
   }
 
   #requireScope(sessionId: string): QueueScope {
-    const scope = this.#scope(sessionId);
+    const scope = this.scope(sessionId);
     if (!scope) throw new Error("session-unavailable");
     return scope;
   }
@@ -156,7 +196,8 @@ export class SerialSessionQueue {
   }
 
   observeTaskStart(sessionId: string, requestId: string, notify: (id: string) => void) {
-    const scope = this.#scope(sessionId);
+    const target = this.receiptTarget(sessionId);
+    const scope = target && this.scope(sessionId, target);
     if (!scope) {
       notify(requestId);
       return;
@@ -164,29 +205,40 @@ export class SerialSessionQueue {
     this.#store.observeTaskStart(scope.key, requestId, (_key, origin) => notify(origin));
   }
 
-  #scopes(): QueueScope[] {
-    return this.#store.keysWithPrefix(KEY_PREFIX).flatMap((key) => {
-      const scope = this.#scope(key.slice(KEY_PREFIX.length, key.lastIndexOf(":")));
+  withdrawProviderPermits(agent: SerialQueueTarget["agent"]): void {
+    // The policy transaction has already returned each unissued claim to pending.
+    for (const [id, permit] of this.#permits)
+      if (permit.scope.agent === agent) this.#permits.delete(id);
+  }
+
+  #scopes(keys = this.#store.keysWithPrefix(SERIAL_QUEUE_PREFIX)): QueueScope[] {
+    return keys.flatMap((key) => {
+      const scope = this.scope(key.slice(SERIAL_QUEUE_PREFIX.length, key.lastIndexOf(":")));
       return scope?.key === key ? [scope] : [];
     });
   }
 
   #assertLive(scope: QueueScope, live: State, expectedRevision?: number): void {
     if (
-      this.#scope(scope.sessionId)?.key !== scope.key ||
+      this.scope(scope.sessionId)?.key !== scope.key ||
       live.sessionId !== scope.sessionId ||
       live.workspaceId !== scope.workspaceId
     )
       throw new Error("session-workspace-mismatch");
     if (
-      live.runtimeBootId !== this.bootId ||
+      live.runtimeBootId !== (scope.runtimeBootId ?? this.bootId) ||
       (expectedRevision !== undefined && expectedRevision !== live.revision)
     )
       throw new Error("stale-or-disabled-control");
   }
 
+  owns(sessionId: string, itemId: string): boolean {
+    const scope = this.scope(sessionId);
+    return !!scope && this.#store.peek(scope.key)?.work.some(({ id }) => id === itemId) === true;
+  }
+
   features(sessionId: string, live: State, experimentalEnabled: boolean) {
-    const scope = this.#scope(sessionId);
+    const scope = this.scope(sessionId);
     const readable = !!scope && live.status !== "unsupported";
     const writable = readable && experimentalEnabled;
     const state = scope && this.#state(scope);
@@ -224,12 +276,12 @@ export class SerialSessionQueue {
         .slice(0, Math.min(100, Math.max(1, limit)))
         .map((item) => ({
           ...submission(item),
-          hasAttachments: false,
-          text: item.input,
-          input: [{ type: "text" as const, text: item.input }],
+          hasAttachments: item.requiresAttachments,
+          ...serialQueuePreview(item.input),
           actions: {
             update:
-              item.status === "pending"
+              item.status === "pending" &&
+              (!item.requiresAttachments || structuredQueueOptions[scope.agent])
                 ? { available: true }
                 : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
             delete:
@@ -241,25 +293,41 @@ export class SerialSessionQueue {
     };
   }
 
-  async control(value: unknown): Promise<Record<string, unknown>> {
+  async control(value: unknown, delegated = false): Promise<Record<string, unknown>> {
     const request = controlRequest.parse(value);
-    if (request.runtimeBootId !== this.bootId) throw new Error("stale-or-disabled-control");
     const scope = this.#requireScope(request.sessionId);
+    if (request.runtimeBootId !== (scope.runtimeBootId ?? this.bootId))
+      throw new Error("stale-or-disabled-control");
+    const structured = structuredQueueOptions[scope.agent] !== undefined;
+    if (!structured && (request.input || request.historyReferences || request.historyInputHash))
+      throw new Error("invalid-queue-input");
     const live = await this.live(scope.sessionId);
-    if (this.#scope(scope.sessionId)?.key !== scope.key)
+    if (this.scope(scope.sessionId)?.key !== scope.key)
       throw new Error("session-workspace-mismatch");
     let mutated = false;
     const result = this.#store.command(
       scope.key,
       { ...request, serialQueueTarget: scope.key },
       scope.workspaceId,
-      (state) => {
+      (state, database) => {
         this.#assertLive(scope, live, request.expectedRevision);
         if (live.status === "unsupported") throw new Error("queue-unavailable");
+        if (
+          request.operation === "queue-add" &&
+          delegated &&
+          !registeredClaudeTaskAllowed(
+            database,
+            scope.sessionId,
+            request.requestId,
+            request.deviceId,
+          )
+        )
+          return refusal(REMOTE_ERROR_CODES.delegationPaused);
         mutated = true;
         if (request.operation === "queue-add") {
           if (state.work.filter(isPendingWork).length >= 100)
             return refusal(REMOTE_ERROR_CODES.queueLimit);
+          const input = serialQueueInput(request.input, request.text, structured);
           const item: ClaudeHostWork = {
             id: randomUUID(),
             requestId: randomUUID(),
@@ -268,13 +336,14 @@ export class SerialSessionQueue {
             originDeviceId: request.deviceId,
             kind: "queue",
             status: "pending",
-            input: textOf(request.text),
+            input,
             createdAt: new Date().toISOString(),
-            requiresAttachments: false,
+            requiresAttachments: Array.isArray(input),
             report: null,
             usage: null,
           };
           state.work.push(item);
+          recordActivationQueueItem(database, scope, item);
           return { completed: false, queuedSubmission: submission(item) };
         }
         if (request.operation === "queue-pause") {
@@ -288,6 +357,8 @@ export class SerialSessionQueue {
             throw new Error("control-outcome-unconfirmed");
           state.paused = false;
           state.reason = null;
+          delete state.queueResumeRequired;
+          for (const item of state.work) delete item.requiresUpgradeResume;
           return {};
         }
         if (request.operation === "queue-reorder") {
@@ -315,23 +386,37 @@ export class SerialSessionQueue {
             !(item.status === "unknown" && request.operation === "queue-delete"))
         )
           return refusal(REMOTE_ERROR_CODES.queueItemUnavailableDetail);
-        if (item.originRequestId) state.settledRequests.push(item.originRequestId);
-        state.settledRequests = state.settledRequests.slice(-200);
+        if (item.originRequestId && (request.operation === "queue-delete" || !structured)) {
+          state.settledRequests.push(item.originRequestId);
+          state.settledRequests = state.settledRequests.slice(-200);
+        }
         if (request.operation === "queue-delete") {
           state.work = state.work.filter((work) => work !== item);
           return {};
         }
-        item.input = textOf(request.text);
-        item.originRequestId = request.requestId;
+        if (!structured && (item.requiresAttachments || request.input))
+          return refusal(REMOTE_ERROR_CODES.queueAttachmentsEditUnsupported);
+        if (item.requiresAttachments && !request.input) {
+          item.input = replaceQueueText(item.input, request.text);
+        } else {
+          item.input = serialQueueInput(request.input, request.text, structured);
+          item.requiresAttachments =
+            Array.isArray(item.input) && item.input.some(({ type }) => type !== "text");
+        }
+        if (!structured) item.originRequestId = request.requestId;
+        item.editedByDeviceId = request.deviceId;
+        recordActivationQueueItem(database, scope, item);
         return { completed: false, queuedSubmission: submission(item) };
       },
       false,
-      { sessionId: scope.sessionId, executionMode: executionModes[scope.agent] },
+      {
+        sessionId: scope.sessionId,
+        executionMode: executionModes[scope.agent],
+        runtimeBootId: request.runtimeBootId,
+      },
     );
-    if (mutated && result.accepted === true) {
-      if (request.operation === "queue-pause") this.#releasePermits(scope);
-      this.changed?.(scope.sessionId);
-    }
+    if (mutated && request.operation === "queue-pause" && result.accepted === true)
+      this.#releasePermits(scope);
     return result;
   }
 
@@ -348,7 +433,12 @@ export class SerialSessionQueue {
 
   #releasePermits(scope: QueueScope, deviceId?: string): void {
     for (const [id, permit] of this.#permits)
-      if (permit.scope.key === scope.key && (!deviceId || permit.item.deviceId === deviceId))
+      if (
+        permit.scope.key === scope.key &&
+        (!deviceId ||
+          permit.item.deviceId === deviceId ||
+          permit.item.editedByDeviceId === deviceId)
+      )
         this.#releasePermit(id, permit);
   }
 
@@ -361,19 +451,18 @@ export class SerialSessionQueue {
         scope.key,
         quitting ? "restart-confirmation-required" : "authorization-changed",
       );
-      this.changed?.(scope.sessionId);
     }
   }
 
-  async scheduleList() {
+  async scheduleList(onSkipped?: () => void) {
     for (const [id, permit] of this.#permits) {
       if (permit.expiresAt >= Date.now()) continue;
       this.#releasePermit(id, permit);
     }
     const sessions = [];
-    for (const scope of this.#scopes()) {
-      if (!this.#state(scope)?.work.some(isPendingWork)) continue;
+    for (const scope of this.#scopes(activeSerialQueueKeys(this.#store.dataDir))) {
       try {
+        if (!this.#state(scope)?.work.some(isPendingWork)) continue;
         const live = await this.live(scope.sessionId);
         this.#assertLive(scope, live);
         const next = ready(live) ? this.#store.next(scope.key) : null;
@@ -382,22 +471,25 @@ export class SerialSessionQueue {
           sessionId: scope.sessionId,
           agent: scope.agent,
           workspaceId: scope.workspaceId,
-          runtimeBootId: this.bootId,
+          runtimeBootId: scope.runtimeBootId ?? this.bootId,
           revision: live.revision,
           paused: state?.paused ?? false,
+          pending: state?.work.some(isPendingWork) ?? false,
           next: next
             ? {
                 itemId: next.id,
                 requestId: next.requestId,
                 deviceId: next.deviceId,
                 originDeviceId: next.originDeviceId,
+                editedByDeviceId: next.editedByDeviceId,
                 kind: "queue" as const,
-                requiresAttachments: false,
+                requiresAttachments: next.requiresAttachments,
               }
             : null,
         });
       } catch {
         // A stale or unavailable provider cannot authorize dispatch.
+        onSkipped?.();
       }
     }
     return sessions;
@@ -405,8 +497,9 @@ export class SerialSessionQueue {
 
   async schedule(value: unknown): Promise<Record<string, unknown>> {
     const request = scheduleRequest.parse(value);
-    if (request.runtimeBootId !== this.bootId) throw new Error("invalid-schedule-request");
     const scope = this.#requireScope(request.sessionId);
+    if (request.runtimeBootId !== (scope.runtimeBootId ?? this.bootId))
+      throw new Error("invalid-schedule-request");
     if (request.operation === "schedule-pause") {
       if (
         this.#state(scope)?.work.some(
@@ -415,7 +508,6 @@ export class SerialSessionQueue {
       ) {
         this.#releasePermits(scope);
         this.#store.pause(scope.key, request.reason ?? "authorization-ended");
-        this.changed?.(scope.sessionId);
       }
       return { accepted: true, completed: true };
     }
@@ -435,7 +527,7 @@ export class SerialSessionQueue {
         accepted: true,
         permitId,
         expectedRevision: request.expectedRevision,
-        runtimeBootId: this.bootId,
+        runtimeBootId: request.runtimeBootId,
         expiresAt,
       };
     }
@@ -458,7 +550,7 @@ export class SerialSessionQueue {
       if (
         this.#permits.get(request.permitId) !== permit ||
         permit.expiresAt < Date.now() ||
-        this.#scope(scope.sessionId)?.key !== scope.key
+        this.scope(scope.sessionId)?.key !== scope.key
       )
         throw new Error("schedule-permit-unavailable");
       this.#store.dispatched(scope.key, permit.item.id);
@@ -473,12 +565,18 @@ export class SerialSessionQueue {
           sessionId: scope.sessionId,
           requestId: request.requestId,
           deviceId: request.deviceId,
-          runtimeBootId: this.bootId,
+          runtimeBootId: request.runtimeBootId,
           expectedRevision: request.expectedRevision,
           experimentalEnabled: true,
-          text: permit.item.input,
+          ...(typeof permit.item.input === "string"
+            ? { text: permit.item.input }
+            : { input: permit.item.input }),
         },
         beforeNativeDispatch,
+        // An edit by a different device cannot inherit the queue owner's full access.
+        request.restrictNativePolicy !== false ||
+          queueEditIsCrossDevice(permit.item.editedByDeviceId, request.deviceId),
+        permit.item,
       );
       result = response && typeof response === "object" ? (response as State) : {};
     } catch {
@@ -497,16 +595,30 @@ export class SerialSessionQueue {
         reason: "schedule-permit-unavailable",
       };
     this.#permits.delete(request.permitId);
+    if (
+      !dispatched &&
+      this.#store
+        .peek(scope.key)
+        ?.work.some(
+          ({ requestId, withdrawnBy }) =>
+            requestId === permit.item.requestId && withdrawnBy === REMOTE_ERROR_CODES.workerRemoved,
+        )
+    )
+      return refusal(REMOTE_ERROR_CODES.workerRemoved);
     if (!dispatched || result.controlOutcome === "not-dispatched") {
       const unknown = result.accepted === true || result.controlOutcome === "unknown";
+      const busy = structuredQueueOptions[scope.agent]?.busy;
+      const retry = !unknown && busy !== undefined && result.reason === busy;
       this.#store.update(scope.key, (state) => {
         const item = state.work.find(({ requestId }) => requestId === permit.item.requestId);
         if (item && ["claimed", "dispatched"].includes(item.status)) {
           item.status = unknown ? "unknown" : "pending";
           if (item.status === "pending") item.requestId = randomUUID();
         }
-        state.paused = true;
-        state.reason = unknown ? "control-outcome-unconfirmed" : "scheduled-dispatch-refused";
+        if (!retry) {
+          state.paused = true;
+          state.reason = unknown ? "control-outcome-unconfirmed" : "scheduled-dispatch-refused";
+        }
       });
       if (result.accepted === true)
         result = {
@@ -521,7 +633,6 @@ export class SerialSessionQueue {
         unknown: result.accepted !== true,
       });
     }
-    this.changed?.(scope.sessionId);
     return result;
   }
 }

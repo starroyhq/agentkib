@@ -3,6 +3,8 @@ import {
   isPeerResponseDeclaration,
   isPeerCatalogVersion,
   peerResponseCapabilities,
+  REMOTE_CONVERSATION_CLAUDE_UPDATES,
+  withoutClaudeUpdateSummaries,
   projectCatalogSourceIssues,
   sessionHistoryReadReason,
   REMOTE_ERROR_CODES,
@@ -1115,7 +1117,7 @@ export class RemoteAgent {
             if (previous !== catalogVersion())
               throw new RemotePeerScopeError(REMOTE_ERROR_CODES.catalogStaleDetail);
           });
-          this.readStates?.touchCatalogObservation?.();
+          this.readStates?.touchCatalogObservation?.(peerId);
           this.#touchDevice(peerId);
           return { notModified: true, catalogVersion: previous };
         }
@@ -1155,7 +1157,7 @@ export class RemoteAgent {
           this.#recordCatalogCheckout(revision, input, facts, checkedAt)
             ? catalogVersion()
             : undefined;
-        if (version) this.readStates?.touchCatalogObservation?.(catalog.sessions);
+        this.readStates?.touchCatalogObservation?.(peerId, projected.sessions);
         return {
           ...projected,
           complete: !projected.incompleteSources?.length,
@@ -1382,10 +1384,12 @@ export class RemoteAgent {
           ...(checkout && { checkout }),
         };
       }),
-      sessions: (this.readStates?.project(sessions, "local") ?? sessions).map((row, index) => {
-        const worktree = facts?.sessions[index];
-        return worktree ? { ...row, worktree } : row;
-      }),
+      sessions: (this.readStates?.project(sessions, "local", null) ?? sessions).map(
+        (row, index) => {
+          const worktree = facts?.sessions[index];
+          return worktree ? { ...row, worktree } : row;
+        },
+      ),
     };
     return { catalog, input, facts, checkedAt, ownershipComplete };
   }
@@ -1424,10 +1428,14 @@ export class RemoteAgent {
       throw new Error("limit");
     const params = { sessionId, cursor: request.cursor ?? null, limit: request.limit };
     const { eventKinds } = peerResponseCapabilities(request.accepts);
+    const updates =
+      isPeerResponseDeclaration(request.accepts) &&
+      request.accepts.eventKinds.includes(REMOTE_CONVERSATION_CLAUDE_UPDATES.peerEventCapability);
     return async () => {
       const page = await this.readers.events(params);
       // Keep the underlying page cursor and warnings even when no rows survive.
-      return { ...page, events: page.events.filter(({ kind }) => eventKinds.has(kind)) };
+      const supported = { ...page, events: page.events.filter(({ kind }) => eventKinds.has(kind)) };
+      return updates ? supported : withoutClaudeUpdateSummaries(supported);
     };
   }
   #touchDevice(id: string) {

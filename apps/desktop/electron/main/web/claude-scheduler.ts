@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_CONTROL_OUTCOMES,
+  REMOTE_ERROR_CODES,
+  REMOTE_ERROR_CONTRACT,
+} from "@agentkib/runtime-protocol";
 import type { DelegationAuthorizationSource } from "@agentkib/backend/local-runtime-trace";
+import { RuntimeRequestError } from "../runtime-host";
+import { snapshotField } from "./catalog-stream";
 import { CLAUDE_LOCAL_OWNER } from "./local-claude";
 
 export type ScheduleInvalidationSource =
@@ -13,6 +19,13 @@ function scheduleInvalidationRequest(deviceId: string, source: ScheduleInvalidat
     deviceId,
     ...(source === "application-quit" ? { quitting: true } : { authorizationSource: source }),
   };
+}
+
+function isStalePrepare(error: unknown): boolean {
+  return error instanceof RuntimeRequestError
+    ? error.code === REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode &&
+        snapshotField(error.data, "detail") === "stale-schedule-item"
+    : error instanceof Error && error.message === "stale-schedule-item";
 }
 
 const localScheduleDevice = (deviceId: string) =>
@@ -32,11 +45,13 @@ export async function invalidateHostSchedule(
 export interface ClaudeScheduledSession {
   sessionId: string;
   /** Absent on the existing Claude host path. */
-  agent?: "devin" | "antigravity" | "codex";
+  agent?: "devin" | "antigravity" | "codex" | "deepseek-harness";
   workspaceId: string;
   runtimeBootId: string;
   revision: number;
   paused: boolean;
+  /** Durable work can be waiting behind a running turn and have no dispatchable next item. */
+  pending?: boolean;
   ownershipBlocked?: boolean;
   /**
    * When a continue armed after a usage limit is due (ms since the epoch). The backend resumes
@@ -48,6 +63,7 @@ export interface ClaudeScheduledSession {
     requestId: string;
     deviceId: string;
     originDeviceId?: string;
+    editedByDeviceId?: string;
     kind: "queue" | "goal" | "report" | "continue";
     requiresAttachments?: boolean;
   };
@@ -67,6 +83,9 @@ type ScheduleRetry = { key: string; deviceId: string; delay: number; retryAt: nu
 const CLAUDE_SCHEDULE_REQUEST_MS = 20_000;
 const SCHEDULE_RETRY_INITIAL_MS = 5_000;
 const SCHEDULE_RETRY_MAX_MS = 120_000;
+const ACTIVE_SCAN_MS = 1_000;
+const IDLE_SCAN_MS = 30_000;
+const MIN_SCAN_INTERVAL_MS = 250;
 
 function scheduleRetryKey(session: ClaudeScheduledSession): string {
   // Recovery can rotate requestId and claim/release changes the live revision.
@@ -99,9 +118,13 @@ export class ClaudeHostScheduler {
   private retries = new Map<string, ScheduleRetry>();
   private changedDevices = new Set<string | undefined>();
   private releasedSessions = new Set<string>();
-  private timer?: ReturnType<typeof setInterval>;
+  private timer?: ReturnType<typeof setTimeout>;
   private flight?: Promise<void>;
   private sharedRuntimePrimary?: boolean;
+  private wakeRequested = false;
+  private lastScanStarted = -Infinity;
+  private hasPendingWork = false;
+  private nextQuotaAt = Infinity;
 
   constructor(
     private readonly invoke: (input: unknown) => Promise<unknown>,
@@ -109,20 +132,20 @@ export class ClaudeHostScheduler {
   ) {}
 
   setSharedRuntimePrimary(primary: boolean): void {
+    const promoted = primary && this.sharedRuntimePrimary === false;
     this.sharedRuntimePrimary = primary;
+    if (promoted) this.wake();
   }
 
   register(authority: ClaudeScheduleAuthority) {
     this.authorities.add(authority);
-    if (!this.timer) {
-      this.timer = setInterval(() => void this.tick(), 1000);
-      this.timer.unref();
-    }
+    if (!this.timer && !this.flight) this.arm(ACTIVE_SCAN_MS);
     return () => {
       this.authorities.delete(authority);
       if (!this.authorities.size) {
-        clearInterval(this.timer);
+        clearTimeout(this.timer);
         this.timer = undefined;
+        this.wakeRequested = false;
       }
     };
   }
@@ -130,13 +153,37 @@ export class ClaudeHostScheduler {
   authorizationChanged(deviceId?: string): void {
     if (!this.authorities.size) return;
     this.changedDevices.add(deviceId);
-    void this.tick();
+    this.wake();
   }
 
   sessionReleased(sessionId: string): void {
     if (!this.authorities.size) return;
     this.releasedSessions.add(sessionId);
-    void this.tick();
+    this.wake();
+  }
+
+  wake(): void {
+    if (!this.authorities.size || this.wakeRequested) return;
+    if (this.flight) {
+      this.wakeRequested = true;
+      return;
+    }
+    if (performance.now() < this.lastScanStarted + MIN_SCAN_INTERVAL_MS) {
+      this.wakeRequested = true;
+      this.arm(0);
+    } else void this.tick();
+  }
+
+  private arm(delay: number): void {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(
+      () => {
+        this.timer = undefined;
+        void this.tick();
+      },
+      Math.max(delay, Math.ceil(this.lastScanStarted + MIN_SCAN_INTERVAL_MS - performance.now())),
+    );
+    this.timer.unref();
   }
 
   private applyRetryChanges(): void {
@@ -204,14 +251,35 @@ export class ClaudeHostScheduler {
     for (const [deviceId, inFlight] of this.pendingPairingEnds)
       if (!inFlight) void this.notifyPairingEnd(deviceId);
     if (this.flight) return this.flight;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.wakeRequested = false;
+    this.lastScanStarted = performance.now();
+    const started = Date.now();
     this.flight = this.run()
       .catch(() => {
-        // Runtime disconnection retains durable work; the replacement backend starts paused.
+        // A failed scan cannot establish that the queue is empty.
+        this.hasPendingWork = true;
       })
       .finally(() => {
         this.flight = undefined;
-        if (this.authorities.size && (this.changedDevices.size || this.releasedSessions.size))
-          void this.tick();
+        if (!this.authorities.size) return;
+        if (this.wakeRequested) {
+          this.wakeRequested = false;
+          this.wake();
+          return;
+        }
+        const interval =
+          this.hasPendingWork || this.pendingRecoveries.size || this.pendingPairingEnds.size
+            ? ACTIVE_SCAN_MS
+            : IDLE_SCAN_MS;
+        const now = Date.now();
+        this.arm(
+          Math.min(
+            Math.max(0, started + interval - now),
+            Math.max(ACTIVE_SCAN_MS, this.nextQuotaAt - now),
+          ),
+        );
       });
     return this.flight;
   }
@@ -295,14 +363,25 @@ export class ClaudeHostScheduler {
       ...(this.serialOnly ? { serialOnly: true } : {}),
     })) as {
       sessions?: ClaudeScheduledSession[];
+      skipped?: boolean;
+      serialQueueUnavailable?: boolean;
     };
-    if (!Array.isArray(result?.sessions)) return;
+    if (!Array.isArray(result?.sessions)) throw new Error("schedule-list-unavailable");
+    this.hasPendingWork = result.skipped === true || result.serialQueueUnavailable === true;
+    this.nextQuotaAt = Infinity;
     const reported = new Set(result.sessions.map(({ sessionId }) => sessionId));
     for (const id of this.retries.keys()) if (!reported.has(id)) this.retries.delete(id);
     for (const [id, session] of this.sessions)
       if (session.agent === "codex" && !reported.has(id)) this.sessions.delete(id);
     for (const session of result.sessions) {
       if (this.serialOnly && session.agent === undefined) continue;
+      this.hasPendingWork ||= session.pending === true || session.next !== null;
+      if (
+        this.sharedRuntimePrimary !== false &&
+        session.paused &&
+        typeof session.continueAt === "number"
+      )
+        this.nextQuotaAt = Math.min(this.nextQuotaAt, session.continueAt);
       const previous = this.sessions.get(session.sessionId);
       if (
         previous?.ownershipBlocked !== session.ownershipBlocked ||
@@ -332,10 +411,12 @@ export class ClaudeHostScheduler {
       }
       const work = session.next;
       const claude = session.agent === undefined;
+      const codex = session.agent === "codex";
+      const serial = !claude && !codex;
       const invalidation = this.invalidations.get(work.deviceId);
       // While the pairing-end RPC is outstanding, skip that device and service other queues.
       if (this.pendingPairingEnds.has(work.deviceId)) continue;
-      if (session.agent === "codex" && invalidation?.source === "application-quit") continue;
+      if (codex && invalidation?.source === "application-quit") continue;
       const authority = [...this.authorities].find((entry) =>
         entry.owns(work.deviceId, session.agent),
       );
@@ -375,7 +456,11 @@ export class ClaudeHostScheduler {
           requestId: work.requestId,
           expectedRevision: session.revision,
           runtimeBootId: session.runtimeBootId,
-        })) as Record<string, unknown>;
+        }).catch((error: unknown) => {
+          // The next scan can pick the new head when an item disappeared before claim.
+          if (serial && isStalePrepare(error)) return;
+          throw error;
+        })) as Record<string, unknown> | undefined;
         if (prepared?.accepted !== true || typeof prepared.permitId !== "string") {
           if (claude) this.deferRetry(session);
           continue;
@@ -404,7 +489,7 @@ export class ClaudeHostScheduler {
           expectedRevision: prepared.expectedRevision,
           runtimeBootId: prepared.runtimeBootId,
           permitId: prepared.permitId,
-          ...(session.agent === "codex" && {
+          ...((session.agent === "codex" || verified) && {
             restrictNativePolicy: verified?.restrictNativePolicy !== false,
           }),
         });
@@ -412,6 +497,14 @@ export class ClaudeHostScheduler {
           | Record<string, unknown>
           | undefined;
         if (outcome?.accepted !== true) {
+          if (
+            serial &&
+            outcome?.accepted === false &&
+            outcome.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched &&
+            (outcome.reason === REMOTE_ERROR_CODES.workerRemoved ||
+              outcome.reason === "dsh-idle-prompt-busy")
+          )
+            continue;
           if (recovery) recoverDispatch(recovery);
           else if (authorityIsCurrent())
             await this.pause(session, "scheduled-dispatch-unconfirmed");

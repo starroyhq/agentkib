@@ -415,8 +415,9 @@ function projectQueue(raw: unknown): SessionProviderResults["queue-list"] {
           input.data.some(
             (entry) => entry.type !== "text" || entry.text?.startsWith("User attached file "),
           ));
-      if (!hasAttachments) return item;
-      // The host refuses text edits on queued input with attachments for every provider.
+      if (!hasAttachments || (item.queueSource === "host" && item.actions?.update?.available))
+        return item;
+      // Native queues give no editing guarantee for attached input.
       return {
         ...item,
         actions: {
@@ -539,7 +540,10 @@ class SessionProviderAdapter implements TypedSessionProvider {
 export class SessionProviderRegistry {
   readonly #providers: SessionProviders;
 
-  constructor(providers: SessionProviders) {
+  constructor(
+    providers: SessionProviders,
+    private readonly enabled: (agent: LiveSessionAgent) => boolean = () => true,
+  ) {
     this.#providers = providers;
   }
 
@@ -552,7 +556,11 @@ export class SessionProviderRegistry {
   }
 
   get(agent: unknown) {
-    return agent === "antigravity" ? this.#providers.antigravity : this.creatable(agent);
+    return agent === "antigravity"
+      ? this.enabled(agent)
+        ? this.#providers.antigravity
+        : undefined
+      : this.creatable(agent);
   }
 
   typed(agent: unknown, execute?: ExecuteSessionRequest): TypedSessionProvider | undefined {
@@ -563,7 +571,9 @@ export class SessionProviderRegistry {
   }
 
   creatable(agent: unknown) {
-    return isSessionProviderAgent(agent) ? this.#providers[agent] : undefined;
+    return isSessionProviderAgent(agent) && this.enabled(agent)
+      ? this.#providers[agent]
+      : undefined;
   }
 
   require(agent: unknown) {

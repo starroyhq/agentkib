@@ -4,6 +4,8 @@ import type {
   McpBatchConnectionRequest,
   McpImportApplyRequest,
   McpImportRequest,
+  McpInvalidEntryTarget,
+  McpRemoveRequest,
   McpSaveRequest,
   McpToolPolicyRule,
 } from "@agentkib/runtime-protocol";
@@ -52,6 +54,8 @@ const DOCTOR_SUMMARY_BATCH_LIMIT = 100;
 
 export const api = {
   claudeRequest: (request: Record<string, unknown>) => desktopApi().claude.request(request),
+  previewWorkspaceResume: (sessionId: string, intent: Record<string, unknown>) =>
+    desktopApi().claude.request({ operation: "codex-workspace-resume-preview", sessionId, intent }),
   remoteRequest: <T extends RemoteRequest>(request: T) => desktopApi().remote.request(request),
   scan: (project: string) => desktopApi().workspace.scan(project),
   manifest: async (project: string) => {
@@ -116,8 +120,10 @@ export const api = {
     desktopApi().updates.install(version, onEvent),
   mcpManagementState: (request: { project?: string }) => desktopApi().mcp.managementState(request),
   saveMcpConfiguration: (request: McpSaveRequest) => desktopApi().mcp.saveConfiguration(request),
-  removeMcpConfiguration: (request: { project?: string; revision: string; id: string }) =>
+  removeMcpConfiguration: (request: McpRemoveRequest) =>
     desktopApi().mcp.removeConfiguration(request),
+  openMcpConfiguration: (request: McpInvalidEntryTarget) =>
+    desktopApi().mcp.openConfiguration(request),
   previewMcpImport: (request: McpImportRequest) => desktopApi().mcp.previewImport(request),
   applyMcpImport: (request: McpImportApplyRequest) => desktopApi().mcp.applyImport(request),
   checkMcpConnections: (request: McpBatchConnectionRequest) =>

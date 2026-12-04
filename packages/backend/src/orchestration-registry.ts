@@ -1,5 +1,8 @@
+import type { ProjectAgentAutoTurnWarning } from "@agentkib/runtime-protocol";
+import type { WorkerRoleDelivery } from "./orchestration/worker-role-delivery";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { activationReportKeys, recordActivationReports } from "./sessions/provider-activation-work";
 import {
   REMOTE_ERROR_CODES,
   PROJECT_AGENT_MAX_WORKERS,
@@ -8,6 +11,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import {
   beginManagedLedgerWrite,
+  notifyManagedCommandResolution,
   openManagedLedger,
   withManagedLedgerReader,
 } from "./managed-ledger";
@@ -20,15 +24,26 @@ import {
 import {
   bindWorkerTaskStart,
   discardUnstartedWorkerTask,
+  expandWorkerHistoryTurns,
+  hasUnsettledWorkerContinuationClaim,
+  hasWorkerContinuationTask,
   hasWorkerTasksTable,
   pendingWorkerTaskRequestIds,
   readWorkerTurnSources,
   rememberWorkerTask,
   removeWorkerTurnSources,
+  workerTurnsByNativeReceipt,
   WORKER_TURN_SOURCES_TABLES,
   type WorkerTaskSource,
 } from "./orchestration-turn-sources";
 import { readUnreportedStartedTasks } from "./orchestration-worker-task-recovery";
+import { withdrawWorkerQueue } from "./sessions/worker-queue-withdrawal";
+import {
+  preferNativeReceiptPairs,
+  sameNativeReportTurn,
+} from "./orchestration/native-report-pairing";
+import type { LaneEndedTurn } from "./orchestration-service";
+import type { WorkerNotice } from "./orchestration/worker-notice";
 import {
   compactHeldReports,
   reportRetryDelay,
@@ -118,6 +133,10 @@ export type Lane = {
   title: string | null;
   pendingTaskTitles?: Array<{ requestId: string; title: string }>;
   role?: WorkerRole;
+  roleDelivery?: WorkerRoleDelivery;
+  latestTaskStart?: { requestId: string; turnId: string; bootId: string; startedAt: number };
+  // Compatibility: Older hosts preserve the optional continuation claim in the lane JSON.
+  continuationClaim?: { previousRequestId: string; requestId: string };
   createdAt: string;
   /** Bounded recent event keys for supervision. Durable report identity is stored separately. */
   reportedTurns: string[];
@@ -137,6 +156,7 @@ export type LeadRecord = {
     | "report-delivery"
     | "worker-role"
     | "pause"
+    | "warning"
     | "resume"
     /** A worker removed by the user or when its session is deleted. */
     | "close"
@@ -146,6 +166,7 @@ export type LeadRecord = {
   requestId: string | null;
   outcome: string;
   reportFailure?: ReportFailure;
+  previousTaskRequestId?: string;
   roleChange?: WorkerRoleChange;
 };
 
@@ -168,8 +189,13 @@ export type Lead = {
   revision: number;
   paused: boolean;
   reason: string | null;
+  /** A person's next message resumes the pause created by Stop. */
+  resumeOnMessage?: true;
   scope: LeadScope;
+  notice?: WorkerNotice;
   autoTurns: number;
+  recentAutoTurns?: number[];
+  autoTurnWarning?: ProjectAgentAutoTurnWarning;
   lanes: Lane[];
   records: LeadRecord[];
   reportKeysImported?: true;
@@ -181,6 +207,8 @@ export type Lead = {
   /** A recovery batch may have reached the provider if the host stopped before its reply. */
   deliveringReports?: string[];
   reportDeliveries?: ReportDelivery[];
+  /** Existing reports parked by a Provider switch, released by explicit delegation resume. */
+  providerParkedReports?: ReportDelivery[];
   /** Unconfirmed pre-ID deliveries, retained without replaying unkeyed native sends. */
   legacyUnconfirmedReports?: string[];
   /** Quit status survives a restart and has its own delivery rules. */
@@ -189,7 +217,14 @@ export type Lead = {
 
 type NewLead = Omit<
   Lead,
-  "version" | "bootId" | "revision" | "records" | "lanes" | "autoTurns" | "pendingReports"
+  | "version"
+  | "bootId"
+  | "revision"
+  | "records"
+  | "lanes"
+  | "notice"
+  | "autoTurns"
+  | "pendingReports"
 >;
 
 const TABLE =
@@ -229,6 +264,7 @@ export class LeadRegistry {
   constructor(
     readonly dataDir: string,
     readonly bootId: string,
+    private readonly recordsActivationWork = false,
   ) {}
 
   #open() {
@@ -255,14 +291,24 @@ export class LeadRegistry {
         .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
         .get(sessionId) as { record: string } | undefined;
       const stored = row ? this.#readRecord(row.record) : null;
-      const laneIds = stored?.lead.lanes.map(({ id }) => id) ?? [];
+      const previousReports =
+        this.recordsActivationWork && stored ? activationReportKeys(stored.lead) : undefined;
+      const previousLanes = stored?.lead.lanes.slice() ?? [];
+      const settled: string[] = [];
       if (stored) importReportKeys(database, stored.lead);
       const { lead, value } = fn(stored?.lead ?? null, database, stored?.unsupportedLanes ?? []);
       if (lead === null) {
-        if (row)
+        if (row) {
+          for (const lane of previousLanes) {
+            for (const task of withdrawWorkerQueue(database, sessionId, lane, {})) {
+              settled.push(task.origin);
+              if (task.attempt) settled.push(task.attempt);
+            }
+          }
           database.prepare("DELETE FROM orchestration_leads WHERE session_id=?").run(sessionId);
+        }
       } else {
-        lead.records = lead.records.slice(-MAX_RECORDS);
+        if (this.recordsActivationWork) recordActivationReports(database, lead, previousReports);
         lead.pendingReports ??= [];
         if (lead.reason !== "usage-limit" && !lead.reportRetryable && !lead.deliveringReports)
           compactHeldReports(lead, MAX_PENDING_REPORTS);
@@ -271,9 +317,18 @@ export class LeadRegistry {
         const now = Date.now();
         for (const lane of lead.lanes)
           lane.reportedTurns = retainReportedTurns(lane.reportedTurns, now);
-        const removedLanes = laneIds.filter((id) => !lead.lanes.some((lane) => lane.id === id));
+        const removedLanes = previousLanes.filter(
+          ({ id }) => !lead.lanes.some((lane) => lane.id === id),
+        );
         if (removedLanes.length) {
-          const removed = JSON.stringify(removedLanes);
+          for (const lane of removedLanes) {
+            for (const task of withdrawWorkerQueue(database, sessionId, lane)) {
+              addLeadRecord(lead, "send", lane.id, task.origin, "not-dispatched");
+              settled.push(task.origin);
+              if (task.attempt) settled.push(task.attempt);
+            }
+          }
+          const removed = JSON.stringify(removedLanes.map(({ id }) => id));
           database
             .prepare(
               "DELETE FROM orchestration_report_keys WHERE lead_id=? AND lane_id IN (SELECT value FROM json_each(?))",
@@ -281,6 +336,7 @@ export class LeadRegistry {
             .run(sessionId, removed);
           removeWorkerTurnSources(database, sessionId, removed);
         }
+        lead.records = lead.records.slice(-MAX_RECORDS);
         database
           .prepare(
             "INSERT INTO orchestration_leads(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
@@ -294,6 +350,7 @@ export class LeadRegistry {
           );
       }
       database.exec("COMMIT");
+      for (const id of settled) notifyManagedCommandResolution(this.dataDir, id);
       return value;
     } catch (error) {
       try {
@@ -332,6 +389,18 @@ export class LeadRegistry {
       unsupportedLanes.push(lane);
     }
     this.#restarted(lead);
+    if (!lead.paused) delete lead.resumeOnMessage;
+    // Compatibility: An old host applied its default limit as a hard pause.
+    if (
+      lead.paused &&
+      lead.reason === "auto-turn-limit" &&
+      lead.scope.maxAutoTurns === LEAD_DEFAULTS.maxAutoTurns
+    ) {
+      lead.paused = false;
+      lead.reason = null;
+      addLeadRecord(lead, "resume", null, null, "default-auto-turn-limit-removed");
+      lead.revision++;
+    }
     migrateReportDelivery(lead);
     return { lead, unsupportedLanes };
   }
@@ -351,6 +420,27 @@ export class LeadRegistry {
 
   get(sessionId: string): Lead | null {
     return this.#transaction(sessionId, (lead) => ({ lead, value: lead && structuredClone(lead) }));
+  }
+
+  userDelegationPaused(sessionId: string): boolean {
+    return this.pauseReason(sessionId) === "user-paused";
+  }
+
+  /** Null means an active lead, undefined means this session has no lead record. */
+  pauseReason(sessionId: string): string | null | undefined {
+    return withManagedLedgerReader(this.dataDir, (db) => {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='orchestration_leads'").get()) return;
+      const row = db
+        .prepare(`
+        SELECT CASE WHEN json_extract(record, '$.paused')
+          AND NOT (json_extract(record, '$.reason') IS 'auto-turn-limit'
+            AND json_extract(record, '$.scope.maxAutoTurns') IS ${LEAD_DEFAULTS.maxAutoTurns})
+          THEN coalesce(json_extract(record, '$.reason'), 'paused') END AS reason
+        FROM orchestration_leads WHERE session_id=?
+      `)
+        .get(sessionId) as { reason: string | null } | undefined;
+      return row;
+    })?.reason;
   }
 
   /** Every lead, with any restart migration projected without writing it back. */
@@ -393,11 +483,16 @@ export class LeadRegistry {
     requestId: string,
     title?: string,
     source: WorkerTaskSource["source"] = "worker-send",
+    roleDelivery?: WorkerRoleDelivery,
   ): void {
     this.#transaction(leadId, (lead, database) => {
       const lane = lead?.lanes.find(({ id }) => id === laneId);
       if (!lead || !lane) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
       rememberWorkerTask(database, leadId, laneId, requestId, source);
+      if (source === "worker-send") {
+        if (roleDelivery) lane.roleDelivery = roleDelivery;
+        else delete lane.roleDelivery;
+      }
       if (title) {
         lane.pendingTaskTitles = [...(lane.pendingTaskTitles ?? []), { requestId, title }].slice(
           -MAX_PENDING_TASK_TITLES,
@@ -405,6 +500,35 @@ export class LeadRegistry {
         lead.revision++;
       }
       return { lead, value: undefined };
+    });
+  }
+
+  claimWorkerContinuation(
+    leadId: string,
+    laneId: string,
+    requestId: string,
+    turnId: string,
+  ): boolean {
+    return this.#transaction(leadId, (lead, database) => {
+      const lane = lead?.lanes.find(({ id }) => id === laneId);
+      if (
+        !lead ||
+        !lane ||
+        lead.paused ||
+        (lane.latestTaskStart && lane.latestTaskStart.turnId !== turnId)
+      )
+        return { lead, value: false };
+      const previous = readWorkerTurnSources(database, leadId, laneId, turnId).at(-1);
+      if (!previous) return { lead, value: false };
+      if (hasUnsettledWorkerContinuationClaim(database, leadId, lane, previous.requestId))
+        return { lead, value: false };
+      if (!rememberWorkerTask(database, leadId, laneId, requestId, "user-continue"))
+        return { lead, value: false };
+      lane.continuationClaim = { previousRequestId: previous.requestId, requestId };
+      addLeadRecord(lead, "send", laneId, requestId, "user-continue");
+      lead.records.at(-1)!.previousTaskRequestId = previous.requestId;
+      lead.revision++;
+      return { lead, value: true };
     });
   }
 
@@ -432,12 +556,43 @@ export class LeadRegistry {
       const bound = turnId
         ? bindWorkerTaskStart(database, lead.sessionId, lane.id, requestId, turnId)
         : false;
+      if (bound && turnId) {
+        if (updateTitle)
+          lane.latestTaskStart = { requestId, turnId, bootId: this.bootId, startedAt: Date.now() };
+        if (lane.roleDelivery?.requestId === requestId) lane.roleDelivery.confirmed = true;
+      }
       if (!task) return { lead, value: bound };
       if (updateTitle) lane.title = task.title;
       discardWorkerTaskTitle(lead, lane.id, requestId);
       lead.revision++;
       return { lead, value: true };
     });
+  }
+
+  hasStartedWorkerTask(leadId: string, laneId: string): boolean {
+    return (
+      withManagedLedgerReader(
+        this.dataDir,
+        (database) =>
+          hasWorkerTasksTable(database) &&
+          database
+            .prepare(
+              "SELECT 1 FROM orchestration_worker_tasks WHERE lead_id=? AND lane_id=? AND turn_id IS NOT NULL LIMIT 1",
+            )
+            .get(leadId, laneId) !== undefined,
+      ) === true
+    );
+  }
+
+  hasWorkerContinuation(leadId: string, laneId: string, requestId: string): boolean {
+    return (
+      withManagedLedgerReader(
+        this.dataDir,
+        (database) =>
+          hasWorkerTasksTable(database) &&
+          hasWorkerContinuationTask(database, leadId, laneId, requestId),
+      ) === true
+    );
   }
 
   pendingWorkerTaskRequestIds(leadId: string, laneId: string): string[] {
@@ -471,14 +626,72 @@ export class LeadRegistry {
     );
   }
 
+  workerHistoryTurnIds(leadId: string, lane: Lane, turns: readonly LaneEndedTurn[]): Set<string> {
+    const turnIds = new Set(
+      turns.flatMap(({ turnId, reportTurnIds }) => [turnId, ...(reportTurnIds ?? [])]),
+    );
+    const promptIds = turns.flatMap(({ taskTurnId }) => (taskTurnId ? [taskTurnId] : []));
+    for (const promptId of promptIds) turnIds.add(promptId);
+    if (turnIds.size > 0)
+      withManagedLedgerReader(this.dataDir, (database) => {
+        if (hasWorkerTasksTable(database))
+          expandWorkerHistoryTurns(database, leadId, lane, turnIds, promptIds);
+      });
+    return turnIds;
+  }
+
+  /** A verified dispatch takes precedence over a provisional time match. */
+  workerReportHistory(leadId: string, lane: Lane, turns: LaneEndedTurn[]): LaneEndedTurn[] {
+    const promptIds = turns.flatMap(({ pairedNativeTurn, taskTurnId }) => {
+      const prompt = pairedNativeTurn?.taskTurnId ?? taskTurnId;
+      return prompt ? [prompt] : [];
+    });
+    const receipts = promptIds.length
+      ? withManagedLedgerReader(this.dataDir, (database) =>
+          hasWorkerTasksTable(database)
+            ? workerTurnsByNativeReceipt(database, leadId, lane, promptIds)
+            : undefined,
+        )
+      : undefined;
+    const confirmed = receipts?.size ? preferNativeReceiptPairs(turns, receipts) : turns;
+    return confirmed.map(({ pairedNativeTurn, ...turn }) => {
+      // A time match can keep two candidates together in this scan, but cannot
+      // reserve the other candidate's report keys, task origin or native reply.
+      const proven =
+        pairedNativeTurn &&
+        (sameNativeReportTurn(pairedNativeTurn, turn) ||
+          (!!pairedNativeTurn.taskTurnId &&
+            receipts?.get(pairedNativeTurn.taskTurnId) === turn.turnId))
+          ? pairedNativeTurn
+          : undefined;
+      const prompt = proven?.taskTurnId ?? turn.taskTurnId;
+      const receipt = prompt ? receipts?.get(prompt) : undefined;
+      if (!proven) {
+        const aliases = [receipt, prompt].filter((id): id is string => !!id);
+        return {
+          ...turn,
+          provisionalNativeTurn: pairedNativeTurn,
+          ...(aliases.length && { reportTurnIds: aliases }),
+        };
+      }
+      return {
+        ...turn,
+        pairedNativeTurn: proven,
+        historyTurnId: turn.historyTurnId ?? proven.historyTurnId,
+        taskTurnId: prompt,
+        reportTurnIds: [proven.turnId, ...(prompt ? [prompt] : [])],
+      };
+    });
+  }
+
   /** Reserve the event keys in the same write as holding or enqueuing their reports. */
   updateReports<T>(
     sessionId: string,
-    fn: (lead: Lead, keys: ReturnType<typeof reportKeyWriter>) => T,
+    fn: (lead: Lead, keys: ReturnType<typeof reportKeyWriter>, database: DatabaseSync) => T,
   ): T {
     return this.#transaction(sessionId, (lead, database) => {
       if (!lead) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
-      const value = fn(lead, reportKeyWriter(database, sessionId));
+      const value = fn(lead, reportKeyWriter(database, sessionId), database);
       lead.revision++;
       return { lead, value };
     });

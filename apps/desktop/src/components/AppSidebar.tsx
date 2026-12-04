@@ -90,12 +90,15 @@ export function AppSidebar(props: {
   changeCount?: number;
   onWorkspaceNavigate?: (page: Page) => void;
   secondary?: ReactNode;
+  mobileDrawer?: { open: boolean; setOpen: (open: boolean) => void };
 }) {
   const { t: tr } = useTranslation();
   const { active, context, collapsed } = props;
   const showWorkspaceLoading = useDelayedBusy(Boolean(props.workspacesPending));
   const hasPanel = ["workspaces", "sessions", "agents", "catalog", "settings"].includes(active);
-  const [mobileOpen, setMobileOpen] = useState(false);
+  const [localMobileOpen, setLocalMobileOpen] = useState(false);
+  const mobileOpen = props.mobileDrawer?.open ?? localMobileOpen;
+  const setMobileOpen = props.mobileDrawer?.setOpen ?? setLocalMobileOpen;
   const [remoteOpen, setRemoteOpen] = useState(false);
   const sidebarId = useId();
   const panelId = useId();
@@ -109,7 +112,7 @@ export function AppSidebar(props: {
 
   useEffect(() => {
     if (props.searchOpen || active === "settings") setMobileOpen(false);
-  }, [active, props.searchOpen]);
+  }, [active, props.searchOpen, setMobileOpen]);
   useEffect(() => {
     if (
       props.activeWorkspaceId &&
@@ -125,7 +128,7 @@ export function AppSidebar(props: {
     };
     desktop.addEventListener("change", closeOnDesktop);
     return () => desktop.removeEventListener("change", closeOnDesktop);
-  }, []);
+  }, [setMobileOpen]);
 
   useEffect(() => {
     const aside = asideRef.current;
@@ -138,7 +141,7 @@ export function AppSidebar(props: {
     };
     aside?.addEventListener("click", closeAfterSelection);
     return () => aside?.removeEventListener("click", closeAfterSelection);
-  }, []);
+  }, [setMobileOpen]);
 
   useEffect(() => {
     if (!mobileOpen) return;
@@ -173,7 +176,7 @@ export function AppSidebar(props: {
       window.removeEventListener("keydown", handleKeyDown);
       previousFocus?.focus();
     };
-  }, [mobileOpen]);
+  }, [mobileOpen, setMobileOpen]);
 
   const expandPanel = () => {
     setSidebarCollapsed(false);

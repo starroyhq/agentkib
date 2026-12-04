@@ -2,14 +2,13 @@ import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { within } from "../../files";
 import { readManagedRecord } from "../../managed-ledger";
 import { canonicalize, pathIdentity } from "../../paths";
-import { observeReadHistory } from "../../read-state-history";
 import {
   emptyReadState,
   type ReadStateProvider,
   type ReadStateProviderContext,
   type ReadStateTarget,
 } from "../../sessions/read-state-provider";
-import { codexExecutable } from "./codex-executable";
+import { cachedCodexReadExecutable, codexExecutable } from "./codex-executable";
 import { CodexReadStateObserver } from "./codex-read-state";
 import { codexRollouts } from "./codex-rollout-files";
 import { hasManagedCatalogWorkspace, managedRecordSchema } from "./managed-session-catalog";
@@ -74,11 +73,11 @@ export const codexReadStateProvider: ReadStateProvider = {
     },
   },
   readTranscript: (transcript) => codexRollouts.plain(transcript),
-  observeTranscript: (ledger, key, file) => observeReadHistory(ledger, key, "codex", file),
+  transcriptProvider: "codex",
   native: {
     source: "codex-native",
-    executable: codexExecutable,
+    executable: cachedCodexReadExecutable,
     observe: (environment, changed, activeTurn) =>
-      new CodexReadStateObserver(environment, changed, undefined, activeTurn),
+      new CodexReadStateObserver(environment, changed, undefined, activeTurn, codexExecutable),
   },
 };

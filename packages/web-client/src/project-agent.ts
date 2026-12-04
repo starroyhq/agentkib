@@ -14,10 +14,14 @@ export {
 export type {
   ProjectAgentExecutionSide,
   ProjectAgentLeadEligibility,
+  ProjectAgentNotice,
+  ProjectAgentReviewSummary,
   ProjectAgentRoleAvailability,
   ProjectAgentRoleReason,
   ProjectAgentWorkerAction,
   ProjectAgentWorkerEligibility,
+  ProjectAgentWorkerContinuation,
+  ProjectAgentAutoTurnWarning,
   RemoteErrorCode,
   RemoteErrorRetry,
   WorkerRole,
@@ -31,7 +35,11 @@ import type {
   WorkerRoleChange,
   WorkerRoleInput,
   ProjectAgentLeadEligibility,
+  ProjectAgentNotice,
+  ProjectAgentReviewSummary,
   ProjectAgentWorkerEligibility,
+  ProjectAgentWorkerContinuation,
+  ProjectAgentAutoTurnWarning,
 } from "@agentkib/runtime-protocol";
 
 /** A session's part in delegation (docs/agents/project-agent.md). */
@@ -48,6 +56,7 @@ export type SessionOrchestration =
       reports?: number;
       /** The host could not verify pending report counts. */
       reportsUnavailable?: true;
+      autoTurnWarning?: ProjectAgentAutoTurnWarning;
       /** Delegation requires the user's attention. */
       requiresUser?: true;
     }
@@ -89,6 +98,33 @@ export interface ManageProjectAgentInput {
   role?: WorkerRoleInput | null;
 }
 
+export interface ContinueProjectAgentWorkerInput extends ProjectAgentWorkerContinuation {
+  operation: "continue-worker";
+  sessionId: string;
+  worker: string;
+  requestId: string;
+  locale?: string;
+}
+
+export interface ContinueProjectAgentWorkerResult {
+  accepted: boolean;
+  requestId: string;
+  controlOutcome: "accepted" | "not-dispatched" | "unknown";
+  reason?: RemoteErrorCode;
+}
+
+export function continueProjectAgentWorker(
+  client: Pick<import("./index").WebClient, "request">,
+  body: ContinueProjectAgentWorkerInput,
+  signal?: AbortSignal,
+) {
+  return client.request<ContinueProjectAgentWorkerResult>(
+    REMOTE_REQUEST_PATH.managedProjectAgent,
+    body,
+    signal,
+  );
+}
+
 export interface WorkerModelSettings {
   model: { id: string; label: string } | null;
   reasoningEffort: string | null;
@@ -98,6 +134,8 @@ export interface WorkerModelSettings {
 }
 
 export interface ProjectAgentStatus {
+  /** Host Unix time in milliseconds at the end of an overview read. */
+  hostNow?: number;
   lead: ProjectAgentState | null;
   capable?: boolean;
   eligibility?: ProjectAgentLeadEligibility;
@@ -135,14 +173,19 @@ export async function verifyProjectAgentAssignment(
 
 export interface ProjectAgentState {
   sessionId: string;
+  /** Absent on older hosts and when no notice is active. */
+  readonly notice?: ProjectAgentNotice;
   paused: boolean;
   /** The host will resume delegation once recovery completes. */
   recovering?: true;
   reason: string | null;
   scope: ProjectAgentScope;
   pendingReports: number;
+  autoTurnWarning?: ProjectAgentAutoTurnWarning;
   /** Worker role edits, oldest first. Absent on hosts without role editing. */
   roleChanges?: WorkerRoleChange[];
+  /** Active reviews whose participants are both visible to this client. */
+  reviews?: ProjectAgentReviewSummary[];
   workers: Array<{
     name: string;
     sessionId: string;
@@ -150,6 +193,8 @@ export interface ProjectAgentState {
     stateReason?: RemoteErrorCode;
     /** Whether a turn runs that the person can stop from the panel; absent on older hosts. */
     stopEnabled?: boolean;
+    /** Absent for unsupported Workers. Null means supported and currently disabled. */
+    continuation?: ProjectAgentWorkerContinuation | null;
     eligibility?: ProjectAgentWorkerEligibility;
     title: string | null;
     role?: WorkerRole;

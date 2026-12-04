@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
+import { WebClient } from "@agentkib/web-client";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,6 +13,7 @@ import type {
   WorkspaceSummary,
 } from "@/core/types";
 import { GlobalHome } from "./GlobalHome";
+import type { HomeReplies } from "./home-replies";
 import { resetOnboardingPreferenceForTest } from "./onboarding-preference";
 
 const workspace = {
@@ -52,6 +54,7 @@ function homeProps() {
     sessions: {
       state: "ready" as const,
       sessions: [] as ConversationSessionSummary[],
+      replies: undefined as HomeReplies | undefined,
       onOpen: vi.fn(),
       onShowAll: vi.fn(),
       onEnableIndex: vi.fn().mockResolvedValue(undefined),
@@ -101,6 +104,22 @@ describe("GlobalHome", () => {
   it("shows First-Minute Resume view when onboarding is active with discovered sessions and exits to daily home on resume", () => {
     const props = homeProps();
     props.sessions.sessions = [sampleSession];
+    props.sessions.replies = {
+      client: new WebClient(undefined, { type: "same-origin" }),
+      access: {
+        status: "approved",
+        protocolVersion: 2,
+        experimentalEnabled: true,
+        bootId: "boot",
+        csrfToken: "",
+        device: { id: "local", name: "Desktop", send: true, approve: true },
+      },
+      unconfirmed: new Set<string>(),
+      answered: new Set<string>(),
+      reply: vi.fn(),
+      stop: vi.fn(),
+      markAnswered: vi.fn(),
+    };
     const runtime = { onboarding } as RuntimeInfo;
     const view = render(
       <GlobalHome

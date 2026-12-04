@@ -70,7 +70,9 @@ function remoteAssignmentWorkspaces(
   const { optionsOperation, assignOperation } = REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT;
   if (
     deviceId === PROJECT_AGENT_LOCAL_OWNER ||
-    (params.operation !== optionsOperation && params.operation !== assignOperation)
+    (params.operation !== optionsOperation &&
+      params.operation !== assignOperation &&
+      params.operation !== "lead-worker-continue")
   )
     return;
   if (params.authorizedWorkspaceIds === undefined)
@@ -150,7 +152,8 @@ export async function scopedProjectAgentRequest<T>(
     const sessionId = projectAgentId(params.sessionId);
     const deviceId = projectAgentId(params.deviceId);
     const assignmentWorkspaces = remoteAssignmentWorkspaces(params, deviceId);
-    if (assigning) tracked = admissions.track(deviceId);
+    if (assigning || (assignmentWorkspaces && params.operation === "lead-worker-continue"))
+      tracked = admissions.track(deviceId);
     return await run({
       sessionId,
       deviceId,

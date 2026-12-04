@@ -1,3 +1,11 @@
+import {
+  antigravityAdoptNativeMode,
+  antigravityConfigOptionsOf,
+  antigravityModeUpdate,
+  antigravityOptionChoices,
+  antigravitySettingsInOrder,
+} from "./antigravity-config-options";
+import { prepareAntigravityControlLaunch } from "../acp/native-launch";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
 import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
@@ -89,21 +97,19 @@ function isRecord(value: unknown): value is JsonRecord {
 
 /** Owns one verified native Antigravity ACP session and publishes bounded live projections. */
 export type AntigravityAttachOptions = {
+  launchRevision?(): number | undefined;
+  beforeAttach?(): Promise<void>;
+  beforeConfigure?(sessionId: string): Promise<void>;
   /** The Project Agent MCP tools registered for this session, if any. */
   leadTools?: LeadToolRegistration;
   /** Start a new session with `session/new` instead of resuming one. */
   create?: boolean;
   /** ACP option values the session should run with, set before its next turn. */
   config?: Record<string, string>;
+  confirmSettings?: boolean;
+  onIdle?(): void;
+  onNativeMode?(mode: string): void;
 };
-
-/** The ACP options (`configOptions`) a session response or update carries. */
-export function configOptionsOf(value: unknown): JsonRecord[] | undefined {
-  if (!isRecord(value) || !Array.isArray(value.configOptions)) return undefined;
-  return value.configOptions.filter(
-    (option): option is JsonRecord => isRecord(option) && typeof option.id === "string",
-  );
-}
 
 /** Why Antigravity could not run a turn, in the reason codes clients explain. */
 export function antigravityTurnFailure(message: string): string {
@@ -119,13 +125,16 @@ export class AntigravityManagedRunner {
   #cli = false;
   /** The session's own ACP options (model, thought level, mode), as Antigravity last told. */
   #configOptions: JsonRecord[] = [];
+  #confirmedConfig: readonly JsonRecord[] = [];
+  #expectedSettings?: Record<string, string>;
+  #onIdle?: () => void;
+  #onNativeMode?: (mode: string) => void;
+  #settingOptions = false;
   /** Requests whose answers a caller awaits while the event pump reads them. */
   #pendingResponses = new Map<
     string,
     { resolve(value: unknown): void; reject(error: Error): void }
   >();
-  /** Fully qualified MCP names this connection offered from the Project Agent endpoint. */
-  readonly #leadToolNames = new Set<string>();
   #status = "idle";
   #revision = 0;
   #turnId: string | null = null;
@@ -171,7 +180,7 @@ export class AntigravityManagedRunner {
       payload: JsonRecord,
       live: JsonRecord,
     ) => void,
-    private readonly recoverHistory?: () => Promise<JsonRecord[]>,
+    private readonly recoverHistory?: () => Promise<JsonRecord[] | undefined>,
     private readonly observeTurn?: AntigravityTurnObserver,
   ) {}
 
@@ -193,10 +202,16 @@ export class AntigravityManagedRunner {
     )
       throw new Error("invalid Antigravity session target");
     const deadline = performance.now() + ATTACH_TIMEOUT_MS;
-    const client = AcpClient.spawn(executable, antigravityAcpArgs(executable), workspace, env, {
-      timeout: ATTACH_TIMEOUT_MS,
-      version: "0.15.1",
-    });
+    const client = AcpClient.spawn(
+      await prepareAntigravityControlLaunch(executable, options.launchRevision),
+      antigravityAcpArgs(executable),
+      workspace,
+      env,
+      {
+        timeout: ATTACH_TIMEOUT_MS,
+        version: "0.15.1",
+      },
+    );
     const runner = new AntigravityManagedRunner(
       client,
       sessionId,
@@ -220,6 +235,7 @@ export class AntigravityManagedRunner {
         ? [{ type: "http", name: leadTools.serverName, url: leadTools.url, headers: [] }]
         : [];
       let attached: unknown;
+      await options.beforeAttach?.();
       if (options.create) {
         attached = await runner.#waitForResponse(
           await client.newSession(workspace, mcpServers),
@@ -241,17 +257,21 @@ export class AntigravityManagedRunner {
             : await client.loadSession(sessionId, workspace, mcpServers);
         attached = await runner.#waitForResponse(attach, method, deadline);
       }
-      runner.#configOptions = configOptionsOf(attached) ?? [];
-      if (leadTools) {
-        for (const toolName of leadTools.toolNames)
-          runner.#leadToolNames.add(`mcp_${leadTools.serverName}_${toolName}`);
-      }
-      // The person's choices apply before the next message: Antigravity keeps a session's model
-      // and mode, but a resumed session starts again at the default thought level.
-      let confirmedMode = runner.option("mode");
-      for (const [id, value] of Object.entries(options.config ?? {})) {
+      await options.beforeConfigure?.(runner.sessionId);
+      runner.#readConfig(attached);
+      // A new ACP process can report defaults after loading an existing session.
+      const settings = options.confirmSettings
+        ? runner.#attachmentSettings(options.config)
+        : (options.config ?? {});
+      for (const [id, value] of antigravitySettingsInOrder(settings)) {
         const verify = options.create && id === "mode";
-        if ((verify ? confirmedMode : runner.option(id)) === value) continue;
+        const restore = options.confirmSettings && !options.create && options.config?.[id];
+        if (!restore && runner.option(id) === value) continue;
+        if (
+          verify &&
+          !antigravityOptionChoices(runner.#configOptions, id).some(({ id }) => id === value)
+        )
+          throw new Error("create-permission-unconfirmed");
         let changed: unknown;
         try {
           changed = await runner.#waitForResponse(
@@ -263,12 +283,16 @@ export class AntigravityManagedRunner {
           if (verify) throw new Error("create-permission-unconfirmed", { cause: error });
           throw error;
         }
-        const config = configOptionsOf(changed);
-        runner.#configOptions = config ?? runner.#configOptions;
-        // An option change can reset other settings. Do not verify mode from the cached options.
-        confirmedMode = config ? runner.option("mode") : undefined;
-        if (verify && confirmedMode !== value) throw new Error("create-permission-unconfirmed");
+        runner.#readConfig(changed);
+        if (verify && runner.option("mode") !== value)
+          throw new Error("create-permission-unconfirmed");
       }
+      if (options.confirmSettings) {
+        runner.#verifySettings(settings);
+        runner.#expectedSettings = settings;
+      }
+      runner.#onIdle = options.onIdle;
+      runner.#onNativeMode = options.onNativeMode;
       // Attachment replays native history. It establishes the baseline, not a live turn.
       runner.#items.clear();
       runner.#messageText.clear();
@@ -289,6 +313,10 @@ export class AntigravityManagedRunner {
 
   get connected(): boolean {
     return !this.#closed && this.client.compatibility !== null;
+  }
+
+  get policyActiveTurn(): string | null {
+    return this.#reportableTurn?.requestId ?? this.#turnId;
   }
 
   get running(): boolean {
@@ -317,8 +345,32 @@ export class AntigravityManagedRunner {
   }
 
   option(id: string): string | undefined {
-    const value = this.#configOptions.find((option) => option.id === id)?.currentValue;
-    return typeof value === "string" ? value : undefined;
+    const value = this.#confirmedConfig.find((option) => option.id === id)?.currentValue;
+    return typeof value === "string" && value ? value : undefined;
+  }
+
+  #readConfig(result: unknown): void {
+    const config = antigravityConfigOptionsOf(result);
+    this.#configOptions = config ?? this.#configOptions;
+    // A settings change can reset other choices. A previous catalog cannot confirm any value.
+    this.#confirmedConfig = config ?? [];
+  }
+
+  #attachmentSettings(config?: Record<string, string>): Record<string, string> {
+    const model = config?.model ?? this.option("model");
+    const mode = config?.mode ?? this.option("mode");
+    if (!model || !mode) throw new AcpUndispatchedError("session-unavailable");
+    return { model, mode, ...config };
+  }
+
+  #verifySettings(expected: Record<string, string>): void {
+    if (Object.entries(expected).every(([id, value]) => this.option(id) === value)) return;
+    this.close();
+    throw new AcpUndispatchedError("session-unavailable");
+  }
+
+  get confirmedSettings(): Readonly<Record<string, string>> {
+    return this.#expectedSettings ?? {};
   }
 
   /** Sets the session's own ACP options while no turn runs; the next turn uses them. */
@@ -330,18 +382,27 @@ export class AntigravityManagedRunner {
     this.#checkRevision(expectedRevision);
     if (this.#status !== "idle" || this.#turnId !== null || this.#recoveringHistory)
       throw new Error("session-busy");
-    const pending = Object.entries(changes).filter(([id, value]) => this.option(id) !== value);
-    if (!pending.length) return;
+    const expected = { ...this.#expectedSettings, ...changes };
+    if (Object.entries(expected).every(([id, value]) => this.option(id) === value)) {
+      if (this.#expectedSettings) this.#expectedSettings = expected;
+      return;
+    }
     beforeDispatch?.();
+    this.#settingOptions = true;
     try {
-      for (const [id, value] of pending) {
+      for (const [id, value] of antigravitySettingsInOrder(expected)) {
+        if (this.option(id) === value) continue;
+        this.#confirmedConfig = [];
         const request = await this.client.setConfigOption(this.sessionId, id, value);
         const result = await new Promise<unknown>((resolve, reject) =>
           this.#pendingResponses.set(acpIdText(request), { resolve, reject }),
         );
-        this.#configOptions = configOptionsOf(result) ?? this.#configOptions;
+        this.#readConfig(result);
       }
+      this.#verifySettings(expected);
+      if (this.#expectedSettings) this.#expectedSettings = expected;
     } finally {
+      this.#settingOptions = false;
       this.#revision += 1;
       this.#publishSnapshot();
     }
@@ -501,15 +562,19 @@ export class AntigravityManagedRunner {
     )
       throw new Error("stale Antigravity turn");
     try {
-      beforeDispatch?.();
-      await this.client.cancel(this.sessionId);
-      this.#cancellingAt = Date.now();
+      await this.client.cancel(this.sessionId, () => {
+        if (this.#turnId !== turnId || this.#cancellingAt !== null)
+          throw new AcpUndispatchedError("session-not-running");
+        beforeDispatch?.();
+        this.#cancellingAt = Date.now();
+      });
+      if (this.#turnId !== turnId) return;
       this.#approvals.clear();
       this.#status = "running";
       this.#revision += 1;
       this.#publishSnapshot();
     } catch (error) {
-      this.#fail(error);
+      if (!(error instanceof AcpUndispatchedError)) this.#fail(error);
       throw error;
     }
   }
@@ -530,14 +595,22 @@ export class AntigravityManagedRunner {
     if (!permission.availableDecisions.includes(optionId))
       throw new Error("Antigravity approval option is unavailable");
     try {
-      beforeDispatch?.();
-      await this.client.respondPermission(permission.id, optionId);
+      await this.client.respondPermission(permission.id, optionId, () => {
+        if (
+          this.#turnId !== turnId ||
+          this.#cancellingAt !== null ||
+          this.#approvals.get(requestId) !== permission
+        )
+          throw new AcpUndispatchedError("approval-not-waiting");
+        beforeDispatch?.();
+      });
+      if (this.#turnId !== turnId) return;
       this.#approvals.delete(requestId);
       this.#status = this.#approvals.size ? "waiting-approval" : "running";
       this.#revision += 1;
       this.#publishSnapshot();
     } catch (error) {
-      this.#fail(error);
+      if (!(error instanceof AcpUndispatchedError)) this.#fail(error);
       throw error;
     }
   }
@@ -662,6 +735,7 @@ export class AntigravityManagedRunner {
       this.#cancellingAt = null;
       this.#approvals.clear();
       this.#historySyncPending = true;
+      if (!replay) this.#onIdle?.();
       this.#recoveringHistory = Boolean(
         this.recoverHistory && this.client.compatibility?.loadSession,
       );
@@ -718,8 +792,13 @@ export class AntigravityManagedRunner {
       turn.prompt.observe(update);
       turn.nativeStart(turn.prompt.match());
     }
-    if (update.sessionUpdate === "config_option_update") {
-      this.#configOptions = configOptionsOf(update) ?? this.#configOptions;
+    if (["config_option_update", "current_mode_update"].includes(String(update.sessionUpdate))) {
+      if (update.sessionUpdate === "config_option_update") this.#readConfig(update);
+      else
+        this.#confirmedConfig = antigravityModeUpdate(this.#confirmedConfig, update.currentModeId);
+      // Explicit writes must be confirmed by their own response, not a notification.
+      if (!replay && !this.#settingOptions)
+        antigravityAdoptNativeMode(this.#expectedSettings, this.option("mode"), this.#onNativeMode);
       return;
     }
     const wasCompacting = this.#liveCompactionIds.size > 0;
@@ -741,7 +820,7 @@ export class AntigravityManagedRunner {
       }
       return;
     }
-    if (["current_model_update", "config_option_update"].includes(String(update.sessionUpdate))) {
+    if (update.sessionUpdate === "current_model_update") {
       this.#awaitingOrdinaryContext = true;
       this.#usage = {
         ...this.#usage,
@@ -911,16 +990,7 @@ export class AntigravityManagedRunner {
     )
       throw new Error("reused or excessive ACP permission request");
     this.#seenPermissions.add(key);
-    // Designating the session a Project Agent is the person's permission for its worker tools.
-    const lead = request.options.find((option) => option.kind === "allow_once");
-    if (
-      lead &&
-      typeof request.toolCall.name === "string" &&
-      this.#leadToolNames.has(request.toolCall.name)
-    ) {
-      void this.client.respondPermission(id, lead.optionId).catch((error) => this.#fail(error));
-      return;
-    }
+    // The tool name in ACP permission frames does not establish the originating MCP endpoint.
     if (
       !request.options.length ||
       new Set(request.options.map((option) => option.optionId)).size !== request.options.length

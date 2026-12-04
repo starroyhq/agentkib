@@ -43,7 +43,7 @@ const live = (sessionId = "first", revision = 1): Live => ({
   questions: [],
 });
 
-async function fixture() {
+async function fixture(execution = false) {
   const streams = new Map<string, SessionStreamHandlers>();
   const closeStream = vi.fn<(id: string) => void>();
   const bridge: ConversationClientBridge = {
@@ -68,6 +68,7 @@ async function fixture() {
                   agent: "claude-code",
                   workspace_id: "workspace",
                   availability: "readable",
+                  ...(execution && id === "first" && { origin: "execution" }),
                   archived: false,
                   sidechain: false,
                 })),
@@ -90,7 +91,7 @@ async function fixture() {
   };
   const client = new WebClient(undefined, { type: "same-origin" }, bridge);
   const view = renderHook(() => useSessionController({ client, embedded: true }));
-  await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
+  await waitFor(() => expect(view.result.current.sessions).toHaveLength(execution ? 1 : 2));
   const emit = (
     seq: number,
     type = "snapshot",
@@ -124,6 +125,18 @@ async function fixture() {
 }
 
 describe("independent history display", () => {
+  it("keeps the selected execution detail when the directory hides its row", async () => {
+    const host = await fixture(true);
+    act(() => host.result.current.setShowExecution(true));
+    await act(async () => host.result.current.choose("first"));
+    host.emit(0);
+    act(() => host.result.current.setShowExecution(false));
+    expect(host.result.current.selected).toBe("first");
+    expect(host.result.current.current?.id).toBe("first");
+    expect(host.result.current.page?.events[0].content).toBe("first history");
+    expect(host.closeStream).not.toHaveBeenCalledWith("first");
+  });
+
   it("keeps cached history readable and transport offline when an HTTP refresh succeeds", async () => {
     const host = await fixture();
     await act(async () => host.result.current.choose("first"));

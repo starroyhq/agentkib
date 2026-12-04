@@ -109,7 +109,7 @@ function setup(
       ((sessionId: string, accept?: (live: Live) => boolean) => Promise<void>) | undefined
     >(undefined);
     const streamReady = useRef(false);
-    const controlReconciliationPending = useRef(false);
+    const controlReconciliationPending = useRef<AbortController>(undefined);
     const nativeCoverage = useRef<NativeCoverage>({
       items: [] as ConversationEventPage["events"],
       authoritativeTurnIds: [] as string[],
@@ -1320,6 +1320,23 @@ describe("native conversation event delivery", () => {
     });
     expect(view.result.current.ready).toBe(true);
   });
+  it("keeps the control fence when readiness arrives after a failed reconciliation", async () => {
+    const view = setup();
+    view.emit(0, "snapshot", { live: initial });
+    expect(view.result.current.ready).toBe(true);
+    const failure = new Error("live read failed");
+    vi.mocked(view.client.live).mockRejectedValueOnce(failure);
+    await act(async () => {
+      view.handlers[0].event("control-changed", JSON.stringify({ sessionId: "s" }));
+    });
+    expect(view.fail).toHaveBeenCalledExactlyOnceWith(failure, 0);
+    act(() => view.handlers[0].event("session-ready", JSON.stringify({ cursor: "c0" })));
+    expect(view.result.current.ready).toBe(false);
+    view.emit(1, "text-delta", { itemId: "reply", text: "continued", offset: 0 });
+    expect(view.result.current.ready).toBe(false);
+    view.emit(2, "snapshot", { live: initial });
+    expect(view.result.current.ready).toBe(true);
+  });
   it.each(["desktop", "web"] as const)(
     "rejects a mismatched live response during %s control reconciliation",
     async (surface) => {
@@ -1362,6 +1379,36 @@ describe("native conversation event delivery", () => {
       expect(view.result.current.online).toBe(true);
       expect(view.result.current.ready).toBe(false);
       expect(view.result.current.live).toMatchObject(initial);
+    },
+  );
+
+  it.each(["desktop", "web"] as const)(
+    "keeps the %s control fence when the settings read takes over and fails",
+    async (surface) => {
+      const view = setup(undefined, undefined, surface);
+      view.emit(0, "snapshot", { live: initial });
+      let finishOldRead!: (live: Live) => void;
+      vi.mocked(view.client.live)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finishOldRead = resolve;
+            }),
+        )
+        .mockRejectedValueOnce(new ApiError(503, "session-state-unavailable"));
+      act(() => view.handlers[0].event("control-changed", JSON.stringify({ sessionId: "s" })));
+      expect(view.result.current.ready).toBe(false);
+
+      await act(async () => view.result.current.readSettingsControls.current?.("s", () => true));
+      expect(view.fail).not.toHaveBeenCalled();
+      expect(view.result.current.online).toBe(true);
+      await act(async () => finishOldRead(initial));
+      act(() => view.handlers[0].event("session-ready", JSON.stringify({ cursor: "c0" })));
+      expect(view.result.current.ready).toBe(false);
+      view.emit(1, "text-delta", { itemId: "reply", text: "continued", offset: 0 });
+      expect(view.result.current.ready).toBe(false);
+      view.emit(2, "snapshot", { live: initial });
+      expect(view.result.current.ready).toBe(true);
     },
   );
 

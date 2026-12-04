@@ -10,7 +10,10 @@ import {
   type ResolvedHistoryReference,
 } from "@agentkib/web-client";
 import { useSessionController } from "@/features/conversation/web-session-controller";
-import { publishSessionInvalidation } from "@agentkib/conversation-state";
+import {
+  publishSessionInvalidation,
+  subscribeSessionInvalidation,
+} from "@agentkib/conversation-state";
 import { sessionDisplayState } from "@/features/conversation/web-session-display";
 import { pendingScope, readPending, rememberPending } from "@agentkib/session-ui";
 
@@ -894,6 +897,65 @@ describe("Codex queued send receipts", () => {
     sendEnabled: false,
   });
 
+  it("allows the queue reader to reload as soon as the host accepts an append", async () => {
+    const host = baseFixture(ownerTurn("original"), "codex");
+    const access = await host.client.access();
+    vi.mocked(host.client.access).mockResolvedValue({
+      ...access,
+      device: { ...access.device!, advancedControl: true },
+    });
+    vi.mocked(host.client.sessionCapabilities).mockResolvedValue({
+      sessionId: "original",
+      status: "running",
+      executionMode: "codex-managed",
+      features: {
+        fork: { available: true },
+        "queue-list": { available: true },
+        "queue-add": { available: true },
+      },
+    });
+    const { result } = await open(host);
+    const readQueue = vi.spyOn(host.client, "sessionQueue").mockResolvedValue({
+      sessionId: "original",
+      data: [{ id: "queued", text: "Next task" }],
+    });
+    const stop = subscribeSessionInvalidation(host.client, (id, domains) => {
+      if (id === "original" && domains.includes("queue"))
+        void host.client.sessionQueue(id, "codex");
+    });
+    try {
+      let accept!: (result: { accepted: true }) => void;
+      host.request.mockImplementationOnce(() => new Promise((resolve) => (accept = resolve)));
+      let append!: Promise<unknown>;
+      await act(async () => {
+        append = result.current.runSessionAction("queue-add", { text: "Next task" });
+      });
+      expect(host.request).toHaveBeenCalledExactlyOnceWith(
+        "managed/action",
+        expect.objectContaining({
+          operation: "queue-add",
+          sessionId: "original",
+          text: "Next task",
+        }),
+      );
+      expect(readQueue).not.toHaveBeenCalled();
+
+      let finishRefresh!: (result: typeof access) => void;
+      vi.mocked(host.client.access).mockImplementationOnce(
+        () => new Promise((resolve) => (finishRefresh = resolve)),
+      );
+      await act(async () => accept({ accepted: true }));
+      expect(result.current.busy).toBe(true);
+      expect(readQueue).toHaveBeenCalledExactlyOnceWith("original", "codex");
+      await act(async () => {
+        finishRefresh(access);
+        await append;
+      });
+    } finally {
+      stop();
+    }
+  });
+
   it.each([{ status: "waiting-for-owner" }, { reason: "codex-waiting-for-owner" }])(
     "accepts a waiting message without following the owner's turn (%j)",
     async (ack) => {
@@ -997,7 +1059,7 @@ describe.each(["codex", "claude-code"] as const)(
     const occupied = (id: string) => baseOccupied(id, agent);
     const fixture = (initial = idle("original")) => baseFixture(initial, agent);
     const ownerReason = agent === "codex" ? "codex-owner-busy" : "claude-owner-busy";
-    it("shows the pending first message while the host starts and clears it only after acceptance", async () => {
+    it("shows the first message while the host starts and detaches the managed Claude draft", async () => {
       const host = fixture();
       const { result } = await open(host);
       await act(async () => result.current.setMessage("First continued message"));
@@ -1016,7 +1078,8 @@ describe.each(["codex", "claude-code"] as const)(
         sessionId: "original",
         text: "First continued message",
       });
-      expect(result.current.message).toBe("First continued message");
+      const detaches = host.liveById.get("original")?.executionMode === "claude-managed";
+      expect(result.current.message).toBe(detaches ? "" : "First continued message");
       expect(result.current.canSend).toBe(false);
       expect(readPending(host.scope)).toEqual([
         expect.objectContaining({ sessionId: "original", kind: "send" }),

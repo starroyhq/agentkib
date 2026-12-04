@@ -13,7 +13,7 @@ export type AntigravityHistoryReply = { value: unknown } | { error: string };
 
 const IDLE_MS = 30_000;
 
-/** Keep synchronous native SQLite and whole daemon snapshot parsing off the runtime loop. */
+/** Keep synchronous local SQLite and protobuf work off the runtime loop. */
 export class AntigravityHistoryWorker {
   readonly #queue = new BoundedTaskQueue({
     name: "Antigravity history",
@@ -57,7 +57,8 @@ export class AntigravityHistoryWorker {
       await this.#terminating;
       task.checkpoint();
       const worker =
-        this.#worker ?? (this.#worker = new Worker(this.#filename!, { workerData: this.#home }));
+        this.#worker ??
+        (this.#worker = new Worker(this.#filename!, { workerData: { HOME: this.#home } }));
       worker.ref();
       try {
         return await new Promise<HistoryResult<K>>((resolve, reject) => {

@@ -224,3 +224,42 @@ test("publishing requires successful tests, verified platform packages and an un
   assert.match(named(publish, "Verify uploaded release assets").run, /diff -u/);
   assert.match(named(publish, "Publish verified release").run, /--draft=false/);
 });
+
+test("a stable release can mirror after successful publication even when collectors are reused", () => {
+  const caller = jobs["mirror-release"];
+  assert.deepEqual(caller.needs, ["preflight", "publish-release"]);
+  assert.equal(
+    expression(caller.if),
+    [
+      "!cancelled()",
+      "github.repository == 'starroyhq/agentkib'",
+      ...caller.needs.map((job) => `needs.${job}.result == 'success'`),
+      "!contains(needs.preflight.outputs.app_version, '-')",
+      "!contains(needs.preflight.outputs.app_version, '+')",
+    ].join(" && "),
+  );
+});
+
+test("stable GitHub publication triggers the same serialized COS mirror as manual backfill", async () => {
+  const caller = jobs["mirror-release"];
+  assert.equal(expression(caller.with.tag), "needs.preflight.outputs.release_tag");
+  assert.deepEqual(caller.permissions, { contents: "read" });
+
+  const mirror = parseDocument(await readFile(new URL(`../../${caller.uses}`, import.meta.url), "utf8"));
+  assert.deepEqual(mirror.errors, []);
+  const workflow = mirror.toJS();
+  assert.deepEqual(workflow.on.workflow_call.inputs.tag, { required: true, type: "string" });
+  assert.equal(workflow.on.workflow_dispatch.inputs.tag.required, true);
+  assert.deepEqual(workflow.concurrency, {
+    group: "desktop-cos-publish",
+    "cancel-in-progress": false,
+    queue: "max",
+  });
+  assert.deepEqual(workflow.permissions, { contents: "read" });
+  assert.deepEqual(Object.keys(caller.secrets).sort(), Object.keys(workflow.on.workflow_call.secrets).sort());
+  assert.equal(expression(workflow.jobs.upload.strategy.matrix.option), "fromJSON(needs.preflight.outputs.options)");
+  assert.equal(workflow.jobs.upload.strategy["fail-fast"], false);
+  assert.deepEqual(workflow.jobs.promote.needs, ["preflight", "upload"]);
+  assert.equal(expression(workflow.jobs.promote.if), "needs.upload.result == 'success'");
+  assert.equal(workflow.jobs.upload.env.DESKTOP_MANIFEST, workflow.jobs.promote.env.DESKTOP_MANIFEST);
+});

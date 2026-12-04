@@ -118,7 +118,7 @@ function setup(initial: ConversationEvent[]) {
     warmNavigation: { current: {} },
     liveValue: { current: undefined },
     streamReady: { current: false },
-    controlReconciliationPending: { current: false },
+    controlReconciliationPending: { current: undefined },
     nativeCoverage,
     streamEpoch: 0,
     liveDelivery: { current: 0 },

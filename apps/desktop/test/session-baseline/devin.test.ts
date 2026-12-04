@@ -26,7 +26,7 @@ import { DevinSessions } from "../../../../packages/backend/src/agents/devin/dev
 import { BackendStore } from "../../../../packages/backend/src/store";
 import { startBackend, startHost } from "./harness";
 
-// Models and login use the native CLI commands. An ACP turn records the session it starts or
+// Version, models and login use the native CLI commands. An ACP turn records the session it starts or
 // loads, the options set on it and its prompt, and starts a synthetic SQLite session on the first
 // turn. It stays running until the test releases or cancels it.
 const syntheticDevin = String.raw`
@@ -35,7 +35,10 @@ const { DatabaseSync } = require("node:sqlite");
 const { basename } = require("node:path");
 const args = process.argv.slice(2);
 const log = (call) => appendFileSync(process.env.FIXTURE_LOG, JSON.stringify(call) + "\n");
-if (args[0] === "auth") {
+if (args.length === 1 && args[0] === "--version") {
+  log({ args });
+  console.log("devin 3000.14.30833 (a165b2eb0a68)");
+} else if (args[0] === "auth") {
   log({ args });
   console.log("Logged in as fixture");
 } else if (args[0] === "models") {
@@ -133,6 +136,7 @@ const requestIds = {
   approve: "10000000-0000-4000-8000-000000000008",
   answer: "10000000-0000-4000-8000-000000000009",
 };
+const version = { args: ["--version"] };
 const auth = { args: ["auth", "status"] };
 const modelQuery = { args: ["models", "list", "--format", "json"] };
 const cleanups: (() => void | Promise<void>)[] = [];
@@ -419,7 +423,7 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
       ]),
     );
     expect(f.calls.filter(({ method }) => method === "control.receipt")).toEqual([]);
-    expect(f.runtimeCalls()).toEqual([modelQuery]);
+    expect(f.runtimeCalls()).toEqual([modelQuery, version, auth]);
   });
 
   it("creates only with a first prompt and exposes the new session ID in its HTTP receipt", async () => {
@@ -503,6 +507,7 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
       });
     // The receipt confirms dispatch. The fixture writes its prompt log before completing the turn.
     expect(f.runtimeCalls()).toEqual([
+      version,
       auth,
       modelQuery,
       {
@@ -600,7 +605,7 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
         writable: { model: { available: true }, permissionMode: { available: true } },
       },
     });
-    expect(f.runtimeCalls()).toEqual([modelQuery]);
+    expect(f.runtimeCalls()).toEqual([version, auth, modelQuery]);
     expect(await f.live()).toEqual({ status: 200, body: liveBody(sessionId, runtimeBootId, 1) });
 
     const text = "Resume the Devin fixture";
@@ -618,6 +623,8 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
       acceptedReceipt(sendAck, "send", requestIds.send, sessionId, runtimeBootId, 1),
     );
     const runtimeCalls = [
+      version,
+      auth,
       modelQuery,
       auth,
       {
@@ -793,8 +800,17 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
       text: "Keep the turn active for unsupported controls",
     });
     expect(activeTurn).toMatchObject({ status: 200, body: { accepted: true } });
-    await expect.poll(f.runtimeCalls).toHaveLength(2);
-    const runtimeCalls = f.runtimeCalls();
+    const runtimeCalls = [
+      version,
+      auth,
+      {
+        cwd: "<workspace>",
+        acp: ["session/load", existing],
+        config: {},
+        prompt: "Keep the turn active for unsupported controls",
+      },
+    ];
+    await expect.poll(f.runtimeCalls).toEqual(runtimeCalls);
     const running = await f.live();
     const { runtimeBootId } = running.body;
     const turnId = running.body.turnId as string;

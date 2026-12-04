@@ -20,12 +20,18 @@ export interface ConversationImageData {
 }
 export interface ConversationEvent {
   id: string;
+  /** Verified request UUID when a native user message has a different row ID.
+   * Compatibility: Older hosts omit input correlation.
+   */
+  clientUserMessageId?: string;
   block_identity?: ConversationBlockIdentity | null;
   /** Native protocols without item identity may expose a temporary live overlay. */
   ephemeral?: boolean;
   kind: ConversationEventKind;
   turn_id?: string | null;
   message_phase?: "commentary" | "final_answer" | null;
+  /** Completed Claude update that its native UI displays as a mid-turn summary. */
+  claude_update_summary?: true;
   timestamp?: string;
   /** Present on compaction boundaries. Unknown means the native record did not report a trigger. */
   compaction_trigger?: ConversationCompactionTrigger;

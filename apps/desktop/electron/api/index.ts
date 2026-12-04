@@ -4,6 +4,8 @@ import type {
   NativeMemoryQuery,
   NativeMemorySnapshot,
   NativeMemoryDetail,
+  ProviderPolicyRequest,
+  ProviderPolicyReply,
   InterruptedQuitWork,
   QuitWorkDecision,
   QuitWorkEntry,
@@ -19,7 +21,9 @@ import type {
   McpImportPreview,
   McpImportReport,
   McpImportRequest,
+  McpInvalidEntryTarget,
   McpManagementState,
+  McpRemoveRequest,
   McpSaveRequest,
   McpToolPolicyRule,
   McpToolPolicySnapshot,
@@ -160,6 +164,7 @@ export interface DesktopConversationApi {
     sessionId: string,
     afterCursor?: string,
     requestId?: string,
+    claudeUpdates?: boolean,
   ): Promise<SessionSubscription>;
   cancelSubscribe(requestId: string): Promise<void>;
   acknowledge(subscriptionId: string, cursor: string): Promise<void>;
@@ -189,6 +194,7 @@ export interface ClaudeBridgeStatus {
   reason?: string;
   pluginDirectory: string;
   installInstructions: string;
+  pluginReload?: import("@agentkib/runtime-protocol").ClaudeBridgePluginReloadStatus;
   /** Automatic pairing for new sessions in this session's workspace; on by default. */
   autoConnect?: { available: boolean; enabled: boolean; declined?: boolean };
 }
@@ -328,11 +334,8 @@ export interface DesktopApi {
 
     managementState(request: { project?: string }): Promise<McpManagementState>;
     saveConfiguration(request: McpSaveRequest): Promise<McpManagementState>;
-    removeConfiguration(request: {
-      project?: string;
-      revision: string;
-      id: string;
-    }): Promise<McpManagementState>;
+    removeConfiguration(request: McpRemoveRequest): Promise<McpManagementState>;
+    openConfiguration(request: McpInvalidEntryTarget): Promise<void>;
     previewImport(request: McpImportRequest): Promise<McpImportPreview>;
     applyImport(request: McpImportApplyRequest): Promise<McpImportReport>;
     checkConnections(request: McpBatchConnectionRequest): Promise<McpBatchConnectionCheck>;
@@ -491,6 +494,7 @@ export interface DesktopApi {
     resumeInterruptedQuitWork(id: string): Promise<QuitWorkResult>;
     workspaces(): Promise<WorkspaceSummary[]>;
     agentInstallations(): Promise<AgentInstallation[]>;
+    providerPolicy(request: ProviderPolicyRequest): Promise<ProviderPolicyReply>;
     agentTools(force?: boolean): Promise<AgentToolSnapshot>;
     executeAgentTool(agent: AgentKind, actionId: string): Promise<AgentToolExecutionResult>;
     catalogAssets(input: {

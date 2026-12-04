@@ -2,6 +2,7 @@ import type { ChildProcess } from "node:child_process";
 import { nativeBindings } from "./native-files";
 
 type Identity = { pid: number; seconds: bigint; micros: bigint };
+export type MacOwnedExitEvidence = Array<[pid: number, seconds: string, micros: string]>;
 type ProcessInfo = { identity: Identity; parent: number; status: number };
 const BSD_INFO_SIZE = 136;
 const MAX_PROCESSES = 4096;
@@ -70,6 +71,35 @@ function alive(identity: Identity): boolean {
   return current !== null && sameIdentity(current.identity, identity) && current.status !== SZOMB;
 }
 
+/** Only the captured kill set can be rechecked, including after the host restarts. */
+export function macOwnedExitConfirmed(value: unknown): boolean {
+  if (
+    process.platform !== "darwin" ||
+    !Array.isArray(value) ||
+    !value.length ||
+    value.length > MAX_PROCESSES
+  )
+    return false;
+  const seen = new Set<number>();
+  return value.every((row) => {
+    if (!Array.isArray(row) || row.length !== 3) return false;
+    const [pid, seconds, micros] = row;
+    if (
+      !Number.isInteger(pid) ||
+      pid < 2 ||
+      pid > 0x7fffffff ||
+      seen.has(pid) ||
+      typeof seconds !== "string" ||
+      !/^[1-9][0-9]{0,19}$/.test(seconds) ||
+      typeof micros !== "string" ||
+      !/^[0-9]{1,6}$/.test(micros)
+    )
+      return false;
+    seen.add(pid);
+    return !alive({ pid, seconds: BigInt(seconds), micros: BigInt(micros) });
+  });
+}
+
 function children(pid: number): number[] {
   const native = procApi();
   let capacity = 32;
@@ -103,6 +133,7 @@ function signal(identity: Identity, name: NodeJS.Signals): void {
 export class MacOwnedProcessTree {
   readonly #root: Identity;
   readonly #known = new Map<number, Identity>();
+  #exitEvidence?: MacOwnedExitEvidence;
 
   private constructor(root: Identity) {
     this.#root = root;
@@ -155,23 +186,32 @@ export class MacOwnedProcessTree {
 
   async terminate(child: ChildProcess): Promise<void> {
     let failure: unknown;
-    try {
-      this.#freeze();
-    } catch (error) {
-      failure = error;
-    }
-    for (const identity of this.#known.values()) {
-      if (identity.pid === this.#root.pid) continue;
+    if (!this.#exitEvidence) {
       try {
-        signal(identity, "SIGKILL");
+        this.#freeze();
+      } catch (error) {
+        failure = error;
+      }
+      for (const identity of this.#known.values()) {
+        if (identity.pid === this.#root.pid) continue;
+        try {
+          signal(identity, "SIGKILL");
+        } catch (error) {
+          failure ??= error;
+        }
+      }
+      try {
+        signal(this.#root, "SIGKILL");
       } catch (error) {
         failure ??= error;
       }
-    }
-    try {
-      signal(this.#root, "SIGKILL");
-    } catch (error) {
-      failure ??= error;
+      // Incomplete capture or a failed signal never supplies a proof for a later reader.
+      if (failure === undefined)
+        this.#exitEvidence = [...this.#known.values()].map(({ pid, seconds, micros }) => [
+          pid,
+          String(seconds),
+          String(micros),
+        ]);
     }
     try {
       await this.#confirmExit(child, Date.now() + 2000);
@@ -179,6 +219,10 @@ export class MacOwnedProcessTree {
       failure ??= error;
     }
     if (failure) throw failure;
+  }
+
+  exitEvidence(): MacOwnedExitEvidence | undefined {
+    return this.#exitEvidence;
   }
 
   #freeze(): void {

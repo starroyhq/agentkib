@@ -29,6 +29,7 @@
       "sessionStateVersion": 1,
       "projectAgentAssignmentVersion": 1,
       "taskSummaryVersion": 1,
+      "sendAdmissionVersion": 1,
       "approvalRulesVersion": 1,
       "approvalAuditVersion": 1,
       "pushPolicyVersion": 2,
@@ -45,6 +46,102 @@
     "optionsOperation": "lead-assignment-options",
     "assignOperation": "lead-assign-workers",
     "assignSuccessOutcome": "accepted"
+  },
+  "projectAgentOverview": {
+    "leadField": "lead",
+    "continuation": {
+      "operation": "continue-worker",
+      "controlOperation": "lead-worker-continue",
+      "workerField": "continuation",
+      "optional": true,
+      "requestFields": ["sessionId", "worker", "requestId", "turnId", "runtimeBootId", "locale"],
+      "value": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["turnId", "runtimeBootId"],
+        "properties": {
+          "turnId": { "type": "string" },
+          "runtimeBootId": { "type": "string" }
+        }
+      }
+    },
+    "autoTurnWarning": {
+      "field": "autoTurnWarning",
+      "reason": "auto-turn-milestone",
+      "runawayPauseReason": "auto-turn-runaway",
+      "optional": true,
+      "value": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["reason", "turns", "id"],
+        "properties": {
+          "reason": { "type": "string", "enum": ["auto-turn-milestone"] },
+          "turns": { "type": "integer" },
+          "id": { "type": "string" }
+        }
+      }
+    },
+    "noticeField": "notice",
+    "noticeOptional": true,
+    "notice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text", "expiresAt"],
+      "properties": {
+        "text": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "expiresAt": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Expiry as Unix epoch milliseconds."
+        }
+      }
+    }
+  },
+  "projectAgentReviews": {
+    "container": "lead",
+    "field": "reviews",
+    "optional": true,
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "exchange",
+        "subject",
+        "author",
+        "reviewer",
+        "round",
+        "maxRounds",
+        "waitingFor",
+        "status",
+        "createdAt"
+      ],
+      "properties": {
+        "exchange": { "type": "string" },
+        "subject": { "type": "string" },
+        "author": { "type": "string" },
+        "reviewer": { "type": "string" },
+        "authorSessionId": {
+          "type": "string",
+          "description": "Author's session ID for navigation. Only included when both participants are visible to the caller."
+        },
+        "reviewerSessionId": {
+          "type": "string",
+          "description": "Reviewer's session ID for navigation. Only included when both participants are visible to the caller."
+        },
+        "round": {
+          "type": "integer",
+          "description": "Review round. Zero before the initial submission."
+        },
+        "maxRounds": { "type": "integer", "enum": [2, 3] },
+        "waitingFor": { "type": "string" },
+        "status": { "type": "string", "enum": ["reviewing", "fixing", "waiting-limit", "paused"] },
+        "deliveryRefusalReason": {
+          "type": "string",
+          "description": "Registered refusal code for the current pending delivery. May be awaiting automatic retry."
+        },
+        "createdAt": { "type": "string", "description": "ISO 8601 creation time." }
+      }
+    }
   },
   "notificationPolicy": {
     "legacyVersion": 1,
@@ -1482,6 +1579,7 @@
       "sessionStateProviders": "sessionStateProviders",
       "projectAgentAssignmentVersion": "projectAgentAssignmentVersion",
       "taskSummaryVersion": "taskSummaryVersion",
+      "sendAdmissionVersion": "sendAdmissionVersion",
       "approvalRulesVersion": "approvalRulesVersion",
       "approvalAuditVersion": "approvalAuditVersion",
       "pushPolicyVersion": "pushPolicyVersion",
@@ -1526,6 +1624,8 @@
       "catalog-read-caller",
       "session-scope-proof",
       "session-scope-http-refusals",
+      "claude-send-admission-v1",
+      "claude-send-admission-phases",
       "memory",
       "native-memory",
       "git",
@@ -1541,6 +1641,19 @@
       "workspace-storage",
       "quota-collection"
     ]
+  },
+  "conversationClaudeUpdates": {
+    "eventField": "claude_update_summary",
+    "query": "claudeUpdates",
+    "queryValue": "1",
+    "desktopSubscriptionArgument": true,
+    "peerEventCapability": "claude-update-summary"
+  },
+  "conversationInputCorrelation": {
+    "eventField": "clientUserMessageId",
+    "receiptField": "nativeMessageId",
+    "optional": true,
+    "receiptNull": "stop-waiting-for-native-row"
   },
   "conversationEvents": {
     "userMessage": {
@@ -3448,6 +3561,30 @@
         "reason": "claude-terminal-handover-not-resumed"
       }
     },
+    "claudeHandoverInitializeUnconfirmed": {
+      "code": "claude-handover-initialize-unconfirmed",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "claude-handover-initialize-unconfirmed"
+      }
+    },
+    "claudeHandoverSettingsUnconfirmed": {
+      "code": "claude-handover-settings-unconfirmed",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "claude-handover-settings-unconfirmed"
+      }
+    },
     "claudeTerminalHandoverPermissionUnconfirmed": {
       "code": "claude-terminal-handover-permission-unconfirmed",
       "retry": "after-user-action",
@@ -3518,6 +3655,18 @@
         "kind": "result",
         "field": "error",
         "reason": "claude-terminal-report-unconfirmed"
+      }
+    },
+    "claudeTranscriptMissing": {
+      "code": "claude-transcript-missing",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "claude-transcript-missing"
       }
     },
     "clientLimit": {
@@ -4010,6 +4159,13 @@
         "kind": "none"
       }
     },
+    "workerRemoved": {
+      "code": "worker-removed",
+      "retry": "never",
+      "ipc": {
+        "kind": "none"
+      }
+    },
     "workerCommandUnsupported": {
       "code": "worker-command-unsupported",
       "retry": "never",
@@ -4057,6 +4213,18 @@
         "kind": "result",
         "field": "reason",
         "reason": "devin-workspace-untrusted"
+      }
+    },
+    "devinWorkspaceTrustUnverified": {
+      "code": "devin-workspace-trust-unverified",
+      "retry": "after-user-action",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "devin-workspace-trust-unverified"
       }
     },
     "dshAttachmentsUnavailable": {
@@ -6764,6 +6932,84 @@
         "kind": "rpc",
         "rpcCode": -32000,
         "detail": "TRANSCRIPT_CURSOR_STALE"
+      }
+    },
+    "sendAdmissionUnsettled": {
+      "code": "send-admission-unsettled",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state"
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "send-admission-unsettled"
+      }
+    },
+    "sendAdmissionRevisionUnavailable": {
+      "code": "send-admission-revision-unavailable",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state"
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "send-admission-revision-unavailable"
+      }
+    },
+    "turnInterleaved": {
+      "code": "turn-interleaved",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state"
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "turn-interleaved"
+      }
+    },
+    "settingsChanged": {
+      "code": "settings-changed",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state"
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "settings-changed"
+      }
+    },
+    "bindingChanged": {
+      "code": "binding-changed",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state"
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "binding-changed"
+      }
+    },
+    "runtimeRestarted": {
+      "code": "runtime-restarted",
+      "retry": "never",
+      "http": {
+        "status": 409,
+        "reasonFor": "stale_state"
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "runtime-restarted"
       }
     },
     "staleState": {

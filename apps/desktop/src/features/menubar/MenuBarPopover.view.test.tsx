@@ -9,13 +9,18 @@ import { initializeI18n, tr } from "@/core/i18n";
 import type { ConversationSessionSummary, QuotaSnapshot } from "@/core/types";
 import type { ManagedOptions } from "@agentkib/web-client";
 import { MenuBarPopover } from "./MenuBarPopover";
+import { desktopNewSessionDraft } from "@/features/sessions/new-session/desktop-new-session-draft";
+import type { useNewSession } from "@/features/sessions/new-session/use-new-session";
 
 const state = vi.hoisted(() => ({
   indexEnabled: true,
   sessions: [] as ConversationSessionSummary[],
   snapshot: undefined as QuotaSnapshot | undefined,
   options: { available: true, workspaces: [] } as ManagedOptions,
-  create: vi.fn(async () => "new-session"),
+  create: vi.fn(async (...[, accepted]: Parameters<ReturnType<typeof useNewSession>["create"]>) => {
+    await accepted?.("new-session", true);
+    return "new-session";
+  }),
 }));
 
 vi.mock("./use-popover", () => ({
@@ -105,6 +110,12 @@ describe("menu bar popover", () => {
     for (const fn of Object.values(shell)) fn.mockClear();
     Object.assign(window.agentkibDesktop as object, { shell });
     localStorage.clear();
+    desktopNewSessionDraft.update(() => ({
+      text: "",
+      files: [],
+      additions: undefined,
+      target: undefined,
+    }));
   });
   afterEach(cleanup);
 
@@ -128,7 +139,12 @@ describe("menu bar popover", () => {
     const input = screen.getByRole("textbox", { name: /New session/ });
     fireEvent.change(input, { target: { value: "  Fix the login timeout  " } });
     fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(state.create).toHaveBeenCalledWith({ workspaceId: "workspace" }));
+    await waitFor(() =>
+      expect(state.create).toHaveBeenCalledExactlyOnceWith(
+        { workspaceId: "workspace" },
+        expect.any(Function),
+      ),
+    );
     await waitFor(() =>
       expect(shell.openMain).toHaveBeenCalledWith({
         page: "sessions",
@@ -150,11 +166,14 @@ describe("menu bar popover", () => {
     fireEvent.change(input, { target: { value: "  Fix the login timeout  " } });
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
-      expect(state.create).toHaveBeenCalledExactlyOnceWith({
-        agent: "devin",
-        workspaceId: "workspace",
-        prompt: "Fix the login timeout",
-      }),
+      expect(state.create).toHaveBeenCalledExactlyOnceWith(
+        {
+          agent: "devin",
+          workspaceId: "workspace",
+          prompt: "Fix the login timeout",
+        },
+        expect.any(Function),
+      ),
     );
     expect(shell.openMain).toHaveBeenCalledExactlyOnceWith({
       page: "sessions",
@@ -174,10 +193,13 @@ describe("menu bar popover", () => {
     fireEvent.change(input, { target: { value: "Fix the login timeout" } });
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
-      expect(state.create).toHaveBeenCalledExactlyOnceWith({
-        agent: "claude-code",
-        workspaceId: "workspace",
-      }),
+      expect(state.create).toHaveBeenCalledExactlyOnceWith(
+        {
+          agent: "claude-code",
+          workspaceId: "workspace",
+        },
+        expect.any(Function),
+      ),
     );
     expect(shell.openMain).toHaveBeenCalledExactlyOnceWith({
       page: "sessions",
@@ -200,11 +222,14 @@ describe("menu bar popover", () => {
     fireEvent.click(await screen.findByRole("menuitem", { name: /^Read Only/ }));
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
-      expect(state.create).toHaveBeenCalledExactlyOnceWith({
-        agent: "deepseek-harness",
-        policyId: "read-only",
-        workspaceId: "workspace",
-      }),
+      expect(state.create).toHaveBeenCalledExactlyOnceWith(
+        {
+          agent: "deepseek-harness",
+          policyId: "read-only",
+          workspaceId: "workspace",
+        },
+        expect.any(Function),
+      ),
     );
     expect(shell.openMain).toHaveBeenCalledExactlyOnceWith({
       page: "sessions",

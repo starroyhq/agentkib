@@ -10,6 +10,7 @@ import {
   type LocalRuntimeTraceStage,
 } from "./local-runtime-trace";
 import type { Lead } from "./orchestration-registry";
+import { workerTurnCompleted } from "./worker-turn-reply";
 import { LeadReportNotDispatched, LeadReportUsageLimit } from "./message-lead-reports";
 
 const failureCodes = [
@@ -99,34 +100,98 @@ export type ReportDelivery = {
   parts?: ReportPart[];
   quitLaneId?: string;
   sourceLaneIds?: string[];
+  /** Compatibility: Older hosts ignore the optional delivery deadline and send the batch immediately. */
+  notBefore?: number;
   attempted?: true;
   attempts?: number;
   retryAt?: number;
   failure?: ReportFailure;
 };
 
-export function recordReports(lead: Lead, reportId: string, parts: ReportPart[], held: boolean) {
-  if (!parts.length) return;
-  if (lead.reason === "usage-limit") {
-    const deliveries = (lead.reportDeliveries ??= []);
-    for (const part of parts) deliveries.push(deliveryOf(part));
-    return;
-  }
-  const text = joinReports(
-    parts.map((part) => part.text),
-    (index) => !!parts[index]?.urgent,
+const REPORT_WINDOW_MS = 60_000;
+type SealReport = (report: ReportDelivery) => void;
+
+function reportIsUrgent(part: ReportPart): boolean {
+  return (
+    part.urgent ??
+    !(part.meta?.kind === "turn-ended" && workerTurnCompleted(part.meta.outcome ?? ""))
   );
-  if (held) {
+}
+
+export function openReportBatch(lead: Lead): ReportDelivery | undefined {
+  return lead.reportDeliveries?.find(
+    ({ notBefore, attempted }) => Number.isFinite(notBefore) && !attempted,
+  );
+}
+
+export function sealReportBatch(report: ReportDelivery, seal?: SealReport): void {
+  delete report.notBefore;
+  seal?.(report);
+}
+
+export function recordReports(
+  lead: Lead,
+  reportId: string,
+  parts: ReportPart[],
+  held: boolean,
+  now = Date.now(),
+  seal?: SealReport,
+): (string | null)[] {
+  if (!parts.length) return [];
+  if (held || lead.reason === "usage-limit") {
     (lead.pendingReportParts ??= lead.pendingReports.map(() => null)).push(parts);
-    lead.pendingReports.push(text);
-  } else
-    (lead.reportDeliveries ??= []).push({
-      reportId,
-      text,
-      occurredAt: parts[0]?.occurredAt,
-      parts,
-      sourceLaneIds: [...new Set(parts.flatMap(({ sourceLaneIds }) => sourceLaneIds ?? []))],
-    });
+    lead.pendingReports.push(
+      joinReports(
+        parts.map(({ text }) => text),
+        (index) => reportIsUrgent(parts[index]!),
+      ),
+    );
+    return parts.map(() => null);
+  }
+
+  const deliveries = (lead.reportDeliveries ??= []);
+  const singleWorker = lead.lanes.length <= 1;
+  const delay = !singleWorker && !parts.some(reportIsUrgent);
+  let batch = openReportBatch(lead);
+  if (batch?.notBefore !== undefined && (batch !== deliveries.at(-1) || batch.notBefore <= now)) {
+    sealReportBatch(batch, seal);
+    batch = undefined;
+  }
+  let nextId = reportId;
+  const ids = parts.map((part) => {
+    if (batch && !canAppendReportPart(batch, part.text)) {
+      sealReportBatch(batch, seal);
+      batch = undefined;
+    }
+    if (batch) {
+      appendReportPart(batch, part);
+    } else {
+      // These reports are already due for a single Worker. Record that choice
+      // so a later assignment change cannot reopen a batch from a timing window.
+      batch = deliveryOf(singleWorker ? { ...part, urgent: true } : part, nextId);
+      nextId = randomUUID();
+      if (delay) batch.notBefore = now + REPORT_WINDOW_MS;
+      deliveries.push(batch);
+    }
+    return batch.reportId;
+  });
+  if (!delay && batch) sealReportBatch(batch, seal);
+  return ids;
+}
+
+export function canAppendReportPart(report: ReportDelivery, text: string): boolean {
+  const current = report.parts?.map((part) => part.text).join("\n\n") ?? report.text;
+  return fitsReportBatch(current, text);
+}
+
+export function appendReportPart(report: ReportDelivery, part: ReportPart) {
+  const parts = [...(report.parts ?? [reportPart(report)]), part];
+  parts.sort((left, right) => (left.occurredAt ?? 0) - (right.occurredAt ?? 0));
+  const [first] = parts;
+  report.parts = parts;
+  report.text = parts.map(({ text }) => text).join("\n\n");
+  report.occurredAt = first?.occurredAt;
+  report.sourceLaneIds = [...new Set(parts.flatMap(({ sourceLaneIds }) => sourceLaneIds ?? []))];
 }
 
 /** Never include an exception's text in the orchestration journal. */
@@ -300,43 +365,51 @@ export function takeHeldReports(lead: Lead): ReportDelivery[] {
 }
 
 export function orderUsageBacklog(lead: Lead, canMerge: (entry: ReportDelivery) => boolean): void {
-  const deliveries = lead.reportDeliveries;
-  if (!deliveries?.length) return;
-  const unpacked = deliveries.flatMap((delivery): ReportDelivery[] => {
-    if (delivery.quitLaneId || delivery.attempted || (delivery.parts?.length ?? 0) < 2)
-      return [delivery];
-    return delivery.parts!.map((part, index) =>
-      deliveryOf(part, index === 0 ? delivery.reportId : undefined),
-    );
-  });
-  // Older records lack timestamps. Keep their existing order and any potentially
-  // submitted payload ahead of work which is known to have never been dispatched.
+  if (!lead.pendingReports.length) return;
+  const deliveries = lead.reportDeliveries ?? [];
+  const settled = new Set(deliveries.filter((report) => !mergeableQuotaRefusal(report)));
+  const held = takeHeldReports(lead).flatMap((delivery) =>
+    delivery.parts?.length ? delivery.parts.map((part) => deliveryOf(part)) : [delivery],
+  );
+  // Previously sealed batches keep their identity, including batches already offered to a bridge.
+  // Sort newly released parts around those batches without reopening any existing payload.
   const time = (report: ReportDelivery) =>
     report.attempted ? Number.MIN_SAFE_INTEGER : (report.occurredAt ?? Number.MIN_SAFE_INTEGER);
-  unpacked.sort((a, b) => time(a) - time(b));
+  const ordered = [...deliveries, ...held].sort((a, b) => time(a) - time(b));
   const batches: ReportDelivery[] = [];
-  for (const entry of unpacked) {
+  for (const entry of ordered) {
     const last = batches.at(-1);
     if (
       last &&
-      !last.attempted &&
-      !entry.attempted &&
-      !last.quitLaneId &&
-      !entry.quitLaneId &&
+      !settled.has(last) &&
+      !settled.has(entry) &&
       canMerge(last) &&
       canMerge(entry) &&
-      fitsReportBatch(last.text, entry.text)
+      canAppendReportPart(last, entry.text)
     ) {
-      last.parts = [...(last.parts ?? [reportPart(last)]), ...(entry.parts ?? [reportPart(entry)])];
-      last.text += `\n\n${entry.text}`;
-      last.sourceLaneIds = [
-        ...new Set([...(last.sourceLaneIds ?? []), ...(entry.sourceLaneIds ?? [])]),
-      ];
+      appendReportPart(last, entry.parts?.[0] ?? reportPart(entry));
+      for (const record of lead.records) {
+        if (record.kind === "report" && record.requestId === entry.reportId)
+          record.requestId = last.reportId;
+      }
     } else {
       batches.push(entry);
     }
   }
   lead.reportDeliveries = batches;
+}
+
+// Immediate singleton notices never entered a timing window. If quota was detected
+// before an attempt, retain their existing release path with the unsent quota backlog.
+function mergeableQuotaRefusal(report: ReportDelivery): boolean {
+  const parts = report.parts;
+  return (
+    !report.attempted &&
+    !report.quitLaneId &&
+    report.failure?.code === "usage-limit" &&
+    parts?.length === 1 &&
+    reportIsUrgent(parts[0]!)
+  );
 }
 
 function reportPart({ text, occurredAt, sourceLaneIds }: ReportDelivery): ReportPart {

@@ -18,8 +18,9 @@ import {
   workerLimit,
   workerStatus,
 } from "../orchestration-worker-state";
+import type { reportKeyWriter } from "../orchestration-report-keys";
 import type { WorkerTaskSource } from "../orchestration-turn-sources";
-import { recordReports } from "../report-delivery";
+import { recordReports, type ReportDelivery } from "../report-delivery";
 import { workerReportPart } from "../worker-report-parts";
 import {
   WorkerReviewDeliveryPump,
@@ -99,6 +100,12 @@ export class WorkerReviewRuntime {
     private readonly registry: LeadRegistry,
     private readonly options: WorkerReviewAccess,
     kickReports: (leadId: string) => void,
+    appendLiveDetails: (
+      lead: Lead,
+      keys: ReturnType<typeof reportKeyWriter>,
+      report: ReportDelivery,
+    ) => void,
+    sortAvailableUsageReports: (lead: Lead) => void,
   ) {
     this.pump = new WorkerReviewDeliveryPump(
       {
@@ -122,7 +129,7 @@ export class WorkerReviewRuntime {
             if (!keys.rememberDurable({ id: "worker-review" }, key)) return;
             const occurredAt = review.finishedAt ?? Date.now();
             const removed = review.outcome === "participant-removed";
-            recordReports(
+            const [batchId] = recordReports(
               lead,
               report.id,
               [
@@ -146,8 +153,11 @@ export class WorkerReviewRuntime {
                 },
               ],
               lead.paused,
+              Date.now(),
+              (batch) => appendLiveDetails(lead, keys, batch),
             );
-            addLeadRecord(lead, "report", lane?.id ?? null, report.id, key);
+            addLeadRecord(lead, "report", lane?.id ?? null, batchId ?? null, key);
+            sortAvailableUsageReports(lead);
           });
           kickReports(review.leadId);
         },
@@ -188,6 +198,10 @@ export class WorkerReviewRuntime {
     });
     if (pause && pause !== "lead-usage-limit") return ready("paused");
     const { live, reason } = await this.options.readState(worker.sessionId);
+    const current = this.registry.get(review.leadId);
+    if (!current || !this.validAssignment(current, review)) return { state: "removed" };
+    const currentPause = reviewLeadPause(current);
+    if (currentPause) return { ...ready("paused"), pause: currentPause };
     if (!live)
       return { state: "refused", reason: reason ?? REMOTE_ERROR_CODES.workerNotControllable };
     const status = workerStatus(live);
@@ -208,10 +222,6 @@ export class WorkerReviewRuntime {
       (this.#nextQuotaProbe.get(worker.sessionId) ?? 0) > now
     )
       return { state: "waiting-limit" };
-    const current = this.registry.get(review.leadId);
-    if (!current || !this.validAssignment(current, review)) return { state: "removed" };
-    const currentPause = reviewLeadPause(current);
-    if (currentPause) return { ...ready("paused"), pause: currentPause };
     for (const [id, nextAt] of this.#nextQuotaProbe)
       if (nextAt <= now) this.#nextQuotaProbe.delete(id);
     this.#nextQuotaProbe.set(worker.sessionId, now + QUOTA_PROBE_INTERVAL_MS);
@@ -341,17 +351,6 @@ export class WorkerReviewRuntime {
     );
   }
 
-  needsImmediateReport(
-    database: DatabaseSync,
-    sources: () => readonly WorkerTaskSource[],
-    parsed?: WorkerReviewReply,
-  ): boolean {
-    return (
-      WorkerReviewLedger.exists(database) &&
-      (parsed !== undefined || sources().some(({ source }) => source === "host-forwarded"))
-    );
-  }
-
   tool(
     lead: Lead,
     input: Record<string, unknown>,
@@ -431,7 +430,7 @@ export class WorkerReviewRuntime {
 
   observeLimit(
     database: DatabaseSync,
-    leadId: string,
+    lead: Lead,
     lane: Lane,
     meta: WorkerReportPart | undefined,
   ): { changed: true; annotation?: never; suppress?: never } | undefined {
@@ -439,11 +438,11 @@ export class WorkerReviewRuntime {
     const ledger = new WorkerReviewLedger(database);
     const now = Date.now();
     let changed = false;
-    for (const review of ledger.active(leadId)) {
+    for (const review of ledger.active(lead.sessionId)) {
       if (review.participants[review.waitingFor].laneId !== lane.id) continue;
       const { status } = review.delivery;
       if (status === "dispatching" || status === "unknown") continue;
-      const next = holdForParticipantQuota(review, now);
+      const next = holdForParticipantQuota(review, now, undefined, reviewLeadPause(lead));
       if (next !== review && ledger.replace(review, next)) changed = true;
     }
     return changed ? { changed: true } : undefined;
@@ -452,7 +451,7 @@ export class WorkerReviewRuntime {
   /** A forwarded request or a valid verdict from the pinned Worker can bind a turn. */
   observeEnd(
     database: DatabaseSync,
-    leadId: string,
+    lead: Lead,
     lane: Lane,
     turnId: string,
     sources: readonly WorkerTaskSource[],
@@ -466,12 +465,12 @@ export class WorkerReviewRuntime {
     if ((!forwarded.length && !parsed) || !WorkerReviewLedger.exists(database)) return;
     const ledger = new WorkerReviewLedger(database);
     const attributed = forwarded.length
-      ? ledger.active(leadId).find((item) => forwarded.includes(item.delivery.requestId))
+      ? ledger.active(lead.sessionId).find((item) => forwarded.includes(item.delivery.requestId))
       : undefined;
-    const review = attributed ?? (parsed && ledger.get(leadId, parsed.verdict.exchange));
+    const review = attributed ?? (parsed && ledger.get(lead.sessionId, parsed.verdict.exchange));
     if (!review || review.finishedAt !== undefined) return;
     if (attributed && limited && review.participants[review.waitingFor].laneId === lane.id) {
-      const next = holdForParticipantQuota(review, Date.now());
+      const next = holdForParticipantQuota(review, Date.now(), undefined, reviewLeadPause(lead));
       const changed = next !== review && ledger.replace(review, next);
       return {
         ...(changed && { changed: true }),

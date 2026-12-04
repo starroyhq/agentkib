@@ -15,6 +15,7 @@ import type {
   ReviewParticipant,
   ReviewRequest,
   ReviewRole,
+  ReviewStopReason,
   WorkerReview,
 } from "./model";
 
@@ -151,16 +152,14 @@ export function holdForParticipantQuota(
   review: WorkerReview,
   now: number,
   delivery = review.delivery,
+  paused?: ReviewStopReason,
 ): WorkerReview {
-  if (
-    review.hold === "participant-usage-limit" &&
-    review.quotaHeldAt !== undefined &&
-    delivery === review.delivery
-  )
+  const hold = paused ?? review.hold ?? "participant-usage-limit";
+  if (review.hold === hold && review.quotaHeldAt !== undefined && delivery === review.delivery)
     return review;
   return {
     ...review,
-    hold: "participant-usage-limit",
+    hold,
     quotaHeldAt: quotaHoldStartedAt(review) ?? now,
     delivery,
     revision: review.revision + 1,

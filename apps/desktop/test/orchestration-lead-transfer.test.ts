@@ -481,6 +481,105 @@ describe("Project Agent lead transfer", () => {
     expect(adapter.check.mock.calls.every((args) => args[3] === false)).toBe(true);
   });
 
+  it("checks manage and send and requires organize only for delete preflight", async () => {
+    const transfers = new LeadReportTransfers(
+      registry,
+      { queued: async () => [], check: async () => "clear" },
+      vi.fn(),
+    );
+    const pumps = new LeadReportPumps();
+    const request = input();
+    const grants = new Set<string>(["manage"]);
+    const authority = {
+      deviceId: "initiating-device",
+      allowedWorkspaces: ["workspace-a", "workspace-b"],
+      hasGrant: (value: string) => grants.has(value),
+      assertCurrent: vi.fn(),
+    };
+    const readDeleteCapability = vi.fn(async () => ({ available: false, reason: "session-busy" }));
+    const probeTarget = vi.fn(async () => ({ workspaceId: "workspace-b", assertCurrent: vi.fn() }));
+    const handoff = {
+      authority,
+      sourceWorkspaceId: "workspace-a",
+      targetWorkspaceId: "workspace-b",
+      currentWorkspace: (id: string) => (id === source ? "workspace-a" : "workspace-b"),
+      probeTarget,
+    };
+    const transfer = (extra = {}) =>
+      transfers.handoff(
+        pumps,
+        request,
+        { ...handoff, ...extra },
+        briefEvidence,
+        vi.fn(),
+        () => true,
+      );
+    await expect(transfer()).rejects.toThrow("session_control_not_allowed");
+    grants.add("send");
+    await expect(transfer({ readDeleteCapability })).rejects.toThrow("session_control_not_allowed");
+    expect(readDeleteCapability).not.toHaveBeenCalled();
+    grants.add("organize");
+    await expect(transfer({ readDeleteCapability })).rejects.toThrow("session-busy");
+    expect(probeTarget).not.toHaveBeenCalled();
+    expect(lead(source)).toBeDefined();
+    grants.delete("organize");
+    const result = await transfer();
+    expect(result).toMatchObject({
+      replayed: false,
+      result: { accepted: true, targetSessionId: target },
+    });
+    expect(lead(target)?.deviceId).toBe(deviceId);
+    expect(lead(target)?.scope).toEqual(defaultLeadScope(["workspace-a"]));
+    // Lost response after the source was removed. No target probe or new write.
+    await expect(transfer()).resolves.toEqual({ ...result, replayed: true });
+    expect(probeTarget).toHaveBeenCalledOnce();
+    expect(lead(target)?.reportDeliveries).toHaveLength(1);
+    expect(registry.transferredLeadTarget(source, (id) => id === target)).toBe(target);
+    expect(registry.transferredLeadTarget(source, () => false)).toBeNull();
+    expect(registry.missingLeadToolReason(source)).toBe("lead-transferred");
+  });
+
+  it("checks the source, target and every assigned workspace and rechecks grants at commit", async () => {
+    const check = vi.fn(async () => "clear" as const);
+    const transfers = new LeadReportTransfers(registry, { queued: async () => [], check }, vi.fn());
+    const grants = new Set<string>(["manage", "send"]);
+    const authority = {
+      deviceId,
+      allowedWorkspaces: ["workspace-b"],
+      hasGrant: (value: string) => grants.has(value),
+      assertCurrent: vi.fn(),
+    };
+    const probeTarget = vi.fn(async () => ({
+      workspaceId: "workspace-b",
+      assertCurrent: () => {
+        grants.delete("send");
+      },
+    }));
+    const handoff = {
+      authority,
+      sourceWorkspaceId: "workspace-a",
+      targetWorkspaceId: "workspace-b",
+      currentWorkspace: (id: string) => (id === source ? "workspace-a" : "workspace-b"),
+      probeTarget,
+    };
+    const transfer = () =>
+      transfers.handoff(
+        new LeadReportPumps(),
+        input(),
+        handoff,
+        briefEvidence,
+        vi.fn(),
+        () => true,
+      );
+    await expect(transfer()).rejects.toThrow("workspace_not_authorized");
+    expect(probeTarget).not.toHaveBeenCalled();
+    authority.allowedWorkspaces.push("workspace-a");
+    await expect(transfer()).rejects.toThrow("session_control_not_allowed");
+    expect(lead(source)).toBeDefined();
+    expect(lead(target)).toBeUndefined();
+    expect(check).not.toHaveBeenCalled();
+  });
+
   it("starts with a sealed, stable briefing before ordinary and quit reports after quota sorting", () => {
     const previous = lead(source)!;
     const request = input();

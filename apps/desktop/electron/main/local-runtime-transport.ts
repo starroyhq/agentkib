@@ -1,10 +1,15 @@
 import {
   LOCAL_RUNTIME_IDENTITY,
+  LOCAL_RUNTIME_REPLACEMENT_QUIT,
   localRuntimeKeyGeneration,
   localRuntimeLeaseBusy,
   openLocalRuntime,
   tryAcquireLocalRuntimeLaunchLease,
   type LocalRuntimeIdentity,
+  type LocalRuntimePresence,
+  type LocalRuntimeReplacementQuitBlockedReason,
+  type LocalRuntimeReplacementQuitReply,
+  type LocalRuntimeReplacementQuitRequest,
 } from "@agentkib/backend/local-runtime-ipc";
 import { activatePackagedWindowsRuntime } from "@agentkib/backend/windows-store-process";
 import { spawn } from "node:child_process";
@@ -12,18 +17,29 @@ import { EventEmitter, once } from "node:events";
 import type { Socket } from "node:net";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import type { RuntimeTransport, RuntimeTransportOptions } from "./runtime-transport";
+import type { QuitWorkPreview } from "@agentkib/runtime-protocol";
+import {
+  RuntimeTransportCancelledError,
+  type RuntimeTransport,
+  type RuntimeTransportOptions,
+} from "./runtime-transport";
 
 const ATTACH_TIMEOUT_MS = 18_000;
 const HANDOFF_TIMEOUT_MS = 60_000;
 const IDENTITY_TIMEOUT_MS = 3_000;
 const RETRY_MS = 120;
+const REPLACEMENT_RETRY_DELAYS_MS = [1_000, 2_000, 3_000];
+const REPLACEMENT_RETRY_WINDOW_MS = 8_000; // Six seconds of backoff plus the host's two-second admission check.
 
 interface LocalRuntimeTransportConfig {
   root: string;
   dataDir: string;
   electronPath: string;
   spawnProcess?: typeof spawn;
+  confirmReplacement?: (
+    preview: QuitWorkPreview,
+    signal: AbortSignal,
+  ) => Promise<{ resume: boolean } | undefined>;
 }
 
 export function createLocalRuntimeTransport(
@@ -38,55 +54,136 @@ function canStartAfter(error: unknown): boolean {
   return code === "ENOENT" || code === "ECONNREFUSED";
 }
 
-async function identifyRuntime(
+async function probeRuntime<T>(
   socket: Socket,
   signal: AbortSignal,
-  requesterVersion: string,
-): Promise<string | undefined> {
+  method: string,
+  params: unknown,
+) {
+  signal.throwIfAborted();
   const lines = createInterface({ input: socket, crlfDelay: Infinity });
-  const disconnected = new AbortController();
-  const onClose = () => disconnected.abort();
-  socket.once("close", onClose);
   try {
-    const id = "local-runtime-identity";
+    const id = method === LOCAL_RUNTIME_IDENTITY ? "local-runtime-identity" : method;
     const replyLine = once(lines, "line", {
-      signal: AbortSignal.any([
-        signal,
-        disconnected.signal,
-        AbortSignal.timeout(IDENTITY_TIMEOUT_MS),
-      ]),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(IDENTITY_TIMEOUT_MS)]),
     });
-    socket.write(
-      `${JSON.stringify({
-        jsonrpc: "2.0",
-        id,
-        method: LOCAL_RUNTIME_IDENTITY,
-        params: { requesterVersion },
-      })}\n`,
-    );
+    socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
     const [line] = await replyLine;
     const reply = JSON.parse(line) as {
       jsonrpc?: unknown;
       id?: unknown;
-      result?: LocalRuntimeIdentity;
+      result?: T;
       error?: { code?: unknown; message?: unknown };
     } | null;
     if (reply?.jsonrpc !== "2.0" || reply.id !== id)
-      throw new Error("Invalid local runtime identity response");
-    if (typeof reply.result?.version === "string" && reply.result.version && !reply.error)
-      return reply.result.version;
-    // Published services reject unadmitted requests. A legacy handshake would join the
-    // service and discard the previous desktop's pending quit decision.
-    if (
-      reply.error?.code === -32001 &&
-      reply.error.message === "Local runtime is unavailable for this client"
-    )
-      return undefined;
-    throw new Error("Invalid local runtime identity response");
+      throw new Error("Invalid local runtime response");
+    return reply;
   } finally {
-    socket.off("close", onClose);
     lines.close();
   }
+}
+
+async function identifyRuntime(
+  socket: Socket,
+  signal: AbortSignal,
+  requesterVersion: string,
+): Promise<LocalRuntimeIdentity | undefined> {
+  const reply = await probeRuntime<LocalRuntimeIdentity>(socket, signal, LOCAL_RUNTIME_IDENTITY, {
+    requesterVersion,
+  });
+  if (!reply.error && typeof reply.result?.version === "string" && reply.result.version)
+    return reply.result;
+  // Published services reject unadmitted requests. A legacy handshake would join the
+  // service and discard the previous desktop's pending quit decision.
+  if (
+    reply.error?.code === -32001 &&
+    reply.error.message === "Local runtime is unavailable for this client"
+  )
+    return undefined;
+  throw new Error("Invalid local runtime identity response");
+}
+
+async function requestRuntimeReplacement(
+  socket: Socket,
+  signal: AbortSignal,
+  requesterVersion: string,
+  confirm: NonNullable<LocalRuntimeTransportConfig["confirmReplacement"]>,
+  expiresAt: number,
+): Promise<boolean> {
+  let retryUntil: number | undefined;
+  const retrySignal = () => {
+    if (retryUntil === undefined) return signal;
+    const remaining = Math.ceil(retryUntil - performance.now());
+    return remaining > 0
+      ? AbortSignal.any([signal, AbortSignal.timeout(remaining)])
+      : AbortSignal.abort();
+  };
+  const request = async (params: LocalRuntimeReplacementQuitRequest) => {
+    const reply = await probeRuntime<LocalRuntimeReplacementQuitReply>(
+      socket,
+      retrySignal(),
+      LOCAL_RUNTIME_REPLACEMENT_QUIT,
+      params,
+    );
+    if (!reply.error && reply.result) return reply.result;
+    throw new Error("Invalid local runtime replacement response");
+  };
+  let retries = 0;
+  let confirmedPreview = false;
+  const waitForRetry = async (reason: LocalRuntimeReplacementQuitBlockedReason | undefined) => {
+    if (reason === "desktops") return false;
+    if (reason === "expired") expiresAt = 0;
+    const wait = REPLACEMENT_RETRY_DELAYS_MS[retries++];
+    if (wait === undefined) return false;
+    retryUntil ??= performance.now() + REPLACEMENT_RETRY_WINDOW_MS;
+    if (performance.now() + wait >= retryUntil) return false;
+    await delay(wait, undefined, { signal: retrySignal() });
+    return true;
+  };
+  while (!signal.aborted) {
+    if (Date.now() >= expiresAt) {
+      if ((await identifyRuntime(socket, retrySignal(), requesterVersion))?.replacementQuit !== 1)
+        return false;
+      expiresAt = Date.now() + HANDOFF_TIMEOUT_MS;
+    }
+    const prepared = await request({ action: "prepare" });
+    if (prepared.status === "closing") return true;
+    if (prepared.status === "blocked") {
+      if (!(await waitForRetry(prepared.reason))) return false;
+      continue;
+    }
+    if (
+      prepared.status !== "preview" ||
+      !prepared.preview?.ticket ||
+      !Array.isArray(prepared.preview.work)
+    )
+      throw new Error("Invalid local runtime replacement preview");
+    const { preview } = prepared;
+    const decidingSince = performance.now();
+    // Even identical display rows can describe a different native queue.
+    const needsConfirmation = confirmedPreview || preview.work.length > 0 || !!preview.reason;
+    const decision = needsConfirmation ? await confirm(preview, signal) : { resume: false };
+    if (retryUntil !== undefined) retryUntil += performance.now() - decidingSince;
+    if (signal.aborted) return false;
+    if (!decision) throw new RuntimeTransportCancelledError();
+    if (needsConfirmation) confirmedPreview = true;
+    if (Date.now() >= expiresAt) {
+      // The person may take longer than the daemon's replacement lease to decide.
+      // Re-identify and show a fresh preview before any confirmation is sent.
+      continue;
+    }
+    const reply = await request({
+      action: "confirm",
+      ticket: preview.ticket,
+      resume: decision.resume,
+    });
+    if (reply.status === "closing") return true;
+    if (reply.status !== "blocked")
+      throw new Error("Invalid local runtime replacement confirmation");
+    // The same ticket cannot be replayed if the list or presence changed.
+    if (!(await waitForRetry(reply.reason))) return false;
+  }
+  return false;
 }
 
 /** The desktop owns this connection. The shared service is responsible for its own lifetime. */
@@ -135,16 +232,37 @@ class LocalRuntimeTransport extends EventEmitter implements RuntimeTransport {
           continue;
         }
         const { socket, generation } = connection;
+        const disconnected = new AbortController();
+        const onClose = () => disconnected.abort();
+        socket.once("close", onClose);
+        const probeSignal = AbortSignal.any([signal, disconnected.signal]);
         try {
-          if ((await identifyRuntime(socket, signal, version)) === version && !signal.aborted) {
+          const identity = await identifyRuntime(socket, probeSignal, version);
+          if (identity?.version === version && !probeSignal.aborted) {
             this.#connect(socket);
             return;
           }
+          if (!waitingForHandoff) expiresAt = Date.now() + HANDOFF_TIMEOUT_MS;
+          waitingForHandoff = true;
+          // Compatibility: Hosts without replacementQuit only support waiting for the lease.
+          if (identity?.replacementQuit === 1 && config.confirmReplacement) {
+            const closing = await requestRuntimeReplacement(
+              socket,
+              probeSignal,
+              version,
+              config.confirmReplacement,
+              expiresAt,
+            ).catch((error: unknown) => {
+              if (error instanceof RuntimeTransportCancelledError) throw error;
+              // A lost reply doesn't authorize another confirm. Wait for the lease as before.
+              return false;
+            });
+            if (closing) expiresAt = Date.now() + HANDOFF_TIMEOUT_MS;
+          }
         } finally {
+          socket.off("close", onClose);
           if (this.#socket !== socket) socket.destroy();
         }
-        if (!waitingForHandoff) expiresAt = Date.now() + HANDOFF_TIMEOUT_MS;
-        waitingForHandoff = true;
         // Do not reconnect to the old endpoint while it drains. Even an unadmitted socket
         // would reset the idle timer on published services.
         while (localRuntimeLeaseBusy(config.root)) {
@@ -232,4 +350,16 @@ class LocalRuntimeTransport extends EventEmitter implements RuntimeTransport {
     this.#abort.abort();
     this.emit("exit", null, null);
   }
+}
+export function isRuntimePresence(value: unknown): value is LocalRuntimePresence {
+  return (
+    value != null &&
+    typeof value === "object" &&
+    "primary" in value &&
+    typeof value.primary === "boolean" &&
+    "peers" in value &&
+    typeof value.peers === "number" &&
+    Number.isSafeInteger(value.peers) &&
+    value.peers >= 0
+  );
 }

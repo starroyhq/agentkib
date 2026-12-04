@@ -51,9 +51,10 @@ import {
 import { RuntimeRouter } from "./runtime-router";
 import { resolveRuntimeLoginShell } from "./runtime-login-shell";
 import { resolveDesktopRuntimeProfile } from "./application-data-dir";
-import { createLocalRuntimeTransport } from "./local-runtime-transport";
+import { createLocalRuntimeTransport, isRuntimePresence } from "./local-runtime-transport";
 import { createUtilityTransport } from "./utility-runtime-transport";
 import {
+  hrtimeMs,
   LOCAL_RUNTIME_PRESENCE,
   LOCAL_RUNTIME_PRESENCE_CHANGED,
   type LocalRuntimePresence,
@@ -88,6 +89,8 @@ import { SkillSyncCoordinator } from "./skill-sync-coordinator";
 import { StartupBenchmark } from "./startup-benchmark";
 import { showStartupFailure } from "./startup-failure";
 import { firstCloseDecision } from "./close-behavior";
+import { normalizeSystemLocale } from "./native-shell-copy";
+import { createNativeQuitConfirmation, quitWithoutRenderer } from "./native-quit-confirmation";
 import { createQuitGuard } from "./quit-guard";
 import { registerUpdateIpc } from "./app-updates";
 import { allowLocalPreviewFraming } from "./live-preview-frames";
@@ -143,7 +146,6 @@ let traySessions: TraySessionWatcher | undefined;
 let sessionNotifications: ReturnType<typeof createSessionNotifications> | undefined;
 let viewingSession: string | null = null;
 let notificationLocale: SupportedLocale = "en-US";
-/** This computer's sessions, for the menu bar counts and the quit confirmation. */
 let sessionSource: TraySessionSource | undefined;
 let refreshCoordinator: ElectronRefreshCoordinator | undefined;
 let skillSyncCoordinator: SkillSyncCoordinator | undefined;
@@ -179,13 +181,11 @@ const { handle, forward } = createIpcRegistrar({ assertTrustedRenderer, runtime:
 const costObservation = new CostObservation(requireRuntime);
 const nativeMemoryObservation = new NativeMemoryObservation(requireRuntime);
 
+const confirmNativeQuit = createNativeQuitConfirmation(
+  () => notificationLocale,
+  (options) => dialog.showMessageBox(options),
+);
 const quitGuard = createQuitGuard({
-  approveQuit: () => {
-    void approveDesktopQuit(undefined, true, true).catch(() => {
-      pendingQuitRequest = undefined;
-      process.stderr.write("AgentKib quit was deferred because work could not be verified.\n");
-    });
-  },
   onTimeout: () =>
     process.stderr.write("AgentKib renderer did not acknowledge the quit request.\n"),
 });
@@ -369,6 +369,14 @@ async function startApplication(): Promise<void> {
             root: shared.root,
             dataDir: profile.dataDir,
             electronPath: process.execPath,
+            confirmReplacement: async (preview, signal) => {
+              const decision = await confirmNativeQuit(preview, signal);
+              if (!decision && !signal.aborted && !applicationInitialized) {
+                quitApproved = true;
+                app.quit();
+              }
+              return decision;
+            },
           })
       : createUtilityTransport,
     environment: { ...loginShell.environment, ...runtimeEnvironment(shared, webDataDir) },
@@ -660,21 +668,16 @@ async function startApplication(): Promise<void> {
   const updatePowerActivity = () => {
     observeVisibleWorker();
     const paused = systemSuspended || screenLocked;
-    costObservation.setActive(
-      !paused && Boolean(mainWindow?.isVisible() && !mainWindow?.isMinimized()),
-    );
-    nativeMemoryObservation.setActive(
-      !paused && Boolean(mainWindow?.isVisible() && !mainWindow?.isMinimized()),
-    );
+    const active = !paused && Boolean(mainWindow?.isVisible() && !mainWindow?.isMinimized());
+    costObservation.setActive(active);
+    nativeMemoryObservation.setActive(active);
     refreshCoordinator?.setSuspended(paused);
     skillSyncCoordinator?.setSuspended(paused);
-    sendRendererEvent(
-      "agentkib:window-activity",
-      !paused && Boolean(mainWindow?.isVisible() && !mainWindow?.isMinimized()),
-    );
+    sendRendererEvent("agentkib:window-activity", active);
     if (!paused) void lanWebAccess?.checkLanAddress();
   };
   powerMonitor.on("suspend", () => {
+    typescriptHost.notifyPower("suspend", hrtimeMs());
     systemSuspended = true;
     void webAccess?.suspendRelay();
     updatePowerActivity();
@@ -684,6 +687,7 @@ async function startApplication(): Promise<void> {
     updatePowerActivity();
   });
   powerMonitor.on("resume", () => {
+    typescriptHost.notifyPower("resume", hrtimeMs());
     systemSuspended = false;
     sharedControl.claudeScheduler?.wake();
     void webAccess?.resumeRelay();
@@ -802,6 +806,7 @@ function showMainWindow(): void {
 }
 
 function requestRendererQuitGuard(): void {
+  if (confirmNativeQuit.isOpen()) return;
   if (quitWorkPreparing || (pendingQuitRequest?.ticket && !rendererUnresponsive)) {
     showMainWindow();
     return;
@@ -820,6 +825,19 @@ function requestRendererQuitGuard(): void {
             pendingQuitRequest = request;
             window.webContents.send("agentkib:quit-requested", request);
           },
+        },
+        () => {
+          pendingQuitRequest = undefined;
+          void quitWithoutRenderer(
+            request,
+            quitWork,
+            confirmNativeQuit,
+            (decision, allowUnconfirmed) => approveDesktopQuit(decision, true, allowUnconfirmed),
+          ).catch(() =>
+            process.stderr.write(
+              "AgentKib quit was deferred because work could not be verified.\n",
+            ),
+          );
         },
       );
     })
@@ -860,19 +878,6 @@ async function approveDesktopQuit(
     quitAllowsUnconfirmed = false;
     if (release) await release();
   }
-}
-
-function isRuntimePresence(value: unknown): value is LocalRuntimePresence {
-  return (
-    value != null &&
-    typeof value === "object" &&
-    "primary" in value &&
-    typeof value.primary === "boolean" &&
-    "peers" in value &&
-    typeof value.peers === "number" &&
-    Number.isSafeInteger(value.peers) &&
-    value.peers >= 0
-  );
 }
 
 function applyRuntimeClientRole(): void {
@@ -1622,14 +1627,6 @@ function applyApplicationIcon(preference: "white" | "black"): void {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.setIcon(image);
 }
 
-function normalizeSystemLocale(locale: string | undefined): SupportedLocale {
-  const normalized = locale?.replaceAll("_", "-").toLowerCase() ?? "";
-  if (/^(zh|yue)-(hant|tw|hk|mo)(-|$)/.test(normalized)) return "zh-Hant";
-  if (/^zh-(hans|cn|sg)(-|$)/.test(normalized) || normalized === "zh") return "zh-CN";
-  if (normalized === "ja" || normalized.startsWith("ja-")) return "ja-JP";
-  return "en-US";
-}
-
 async function handleStartupFailure(error: unknown): Promise<void> {
   if (startupBenchmark.enabled) {
     const message = error instanceof Error ? error.message : String(error);
@@ -1637,7 +1634,7 @@ async function handleStartupFailure(error: unknown): Promise<void> {
     app.exit(1);
     return;
   }
-  await showStartupFailure(error);
+  if (!shutdownStarted) await showStartupFailure(error);
 }
 
 function isAccountStatusRequest(input: unknown): boolean {

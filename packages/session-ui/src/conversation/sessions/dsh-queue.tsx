@@ -65,7 +65,7 @@ export function SessionSendQueue({
 }) {
   const {
     kind,
-    components: { Button, Input },
+    components: { Button, Textarea },
   } = useSessionPlatform();
   const {
     selected,
@@ -226,21 +226,42 @@ export function SessionSendQueue({
           )}
         </div>
       )}
+      {!paused && !!queue?.data.length && panel.actions.includes("pause") && (
+        <div className="flex justify-end">
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-7 gap-1.5 text-muted-foreground"
+            disabled={!enabled("pause")}
+            onClick={() => void run("pause")}
+          >
+            <Pause size={14} aria-hidden="true" />
+            {agentCopy.pauseQueue}
+          </Button>
+        </div>
+      )}
       <ul aria-label={copy.queue} className="empty:hidden">
-        {queue?.data.map((item, index) => {
+        {queue?.data.map((item) => {
           const pending = queueItemPending(item, panel);
           const preview = queueItemPreview(item.text);
-          const editable = (!serial && !panel.automatic) || pending;
-          const removable =
-            editable ||
-            (item.status === "unknown" && (!panel.automatic || item.actions?.delete?.available));
+          const editable = pending || (!panel.strictItemActions && !serial && !panel.automatic);
+          const removable = panel.strictItemActions
+            ? (item.actions?.delete?.available ?? pending)
+            : editable ||
+              (item.status === "unknown" && (!panel.automatic || item.actions?.delete?.available));
           const editableText =
             editable && !item.hasAttachments && item.actions?.update?.available !== false;
           const canEdit = editableText && enabled("update");
           const canSave = canEdit && !!text.trim() && sessionMessageFits(text, limit);
           const canRemove =
             removable && enabled("delete") && item.actions?.delete?.available !== false;
-          const canSteer = pending && enabled("steer") && item.actions?.steer?.available !== false;
+          const canSteer =
+            pending &&
+            enabled("steer") &&
+            (panel.strictItemActions
+              ? item.actions?.steer?.available === true
+              : item.actions?.steer?.available !== false);
           const reorderIndex = reorderable.findIndex((entry) => entry.id === item.id);
           const canMoveUp = reorderIndex > 0 && enabled("reorder");
           return (
@@ -258,9 +279,9 @@ export function SessionSendQueue({
                     if (canSave) void run("update", { queuedSubmissionId: item.id, text });
                   }}
                 >
-                  <Input
+                  <Textarea
                     aria-label={copy.text}
-                    className="h-8 min-w-0 flex-1"
+                    className="max-h-40 min-w-0 flex-1 resize-y overflow-y-auto"
                     value={text}
                     autoFocus
                     onChange={(event) =>
@@ -362,20 +383,6 @@ export function SessionSendQueue({
                     <Pencil size={16} aria-hidden="true" />
                   </Button>
                 </>
-              )}
-              {index === 0 && !paused && panel.actions.includes("pause") && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  className="size-8 shrink-0 text-muted-foreground"
-                  aria-label={agentCopy.pauseQueue}
-                  title={enabled("pause") ? agentCopy.pauseQueue : undefined}
-                  disabled={!enabled("pause")}
-                  onClick={() => void run("pause")}
-                >
-                  <Pause size={16} aria-hidden="true" />
-                </Button>
               )}
             </li>
           );

@@ -260,15 +260,18 @@ describe("Codex composer", () => {
       expect(within(queue).queryByRole("button", { name: copy.queueSteerItem })).toBeNull();
 
       fireEvent.click(within(queue).getByRole("button", { name: copy.queueEditItem }));
+      const revised = "revised\nsecond line";
       fireEvent.change(within(queue).getByRole("textbox", { name: copy.text }), {
-        target: { value: "revised" },
+        target: { value: revised },
       });
       fireEvent.click(within(queue).getByRole("button", { name: copy.queueSave }));
       expect(state.runSessionAction).toHaveBeenCalledWith("queue-update", {
         queuedSubmissionId: "queued",
-        text: "revised",
+        text: revised,
       });
-      expect(await within(queue).findByText("revised")).toBeVisible();
+      expect(
+        await within(queue).findByTitle(revised, { normalizer: (title) => title }),
+      ).toBeVisible();
       fireEvent.click(within(queue).getByRole("button", { name: copy.queueDelete }));
       expect(state.runSessionAction).toHaveBeenCalledWith("queue-delete", {
         queuedSubmissionId: "queued",

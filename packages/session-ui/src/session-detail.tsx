@@ -147,7 +147,7 @@ export function SessionDetail({
   useLayoutEffect(() => {
     const composer = composerRef.current;
     if (!composer) return;
-    // Reserve the sticky composer's visible height and keep the backing below its card.
+    // Keep the activity panel above the composer and align the backing with the card.
     function measure() {
       if (!composer) return;
       const bounds = composer.getBoundingClientRect();
@@ -237,7 +237,7 @@ export function SessionDetail({
   const composerArea = (
     <div
       ref={composerRef}
-      className="reader-composer sticky bottom-0 z-10 mt-auto shrink-0 px-3 pb-3 pt-2 md:px-6"
+      className="reader-composer relative z-10 shrink-0 px-3 pb-3 pt-2 md:px-6"
     >
       {awayFromBottom && (
         <div
@@ -293,7 +293,6 @@ export function SessionDetail({
       )}
       <section
         className="reader-scroll relative min-h-0 flex flex-1 flex-col overflow-y-auto overscroll-contain pt-4 [scrollbar-gutter:stable]"
-        style={{ scrollPaddingBottom: composerHeight }}
         tabIndex={0}
         ref={viewportRef}
       >
@@ -398,8 +397,9 @@ export function SessionDetail({
             )}
           </div>
         )}
-        {composerArea}
       </section>
+      {/* A focused composer must not scroll the transcript when Chromium reveals its caret. */}
+      {composerArea}
     </div>
   );
 }

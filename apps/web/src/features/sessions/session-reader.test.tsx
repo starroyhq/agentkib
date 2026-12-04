@@ -1,4 +1,4 @@
-import { SessionSendQueue } from "@agentkib/session-ui";
+import { SessionHeaderStatus, SessionSendQueue } from "@agentkib/session-ui";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +9,7 @@ import { useSession } from "@/features/conversation/web-session-context";
 import { webLayoutCopy } from "@agentkib/session-ui";
 import { claudeConnectionReason } from "@agentkib/session-ui";
 import { sessionReason } from "@/features/conversation/session-copy";
+import { sessionDisplayState } from "@/features/conversation/web-session-display";
 
 vi.mock("@/features/conversation/web-session-context", () => ({
   useSession: vi.fn(),
@@ -39,6 +40,155 @@ beforeEach(() => {
   vi.mocked(useSession).mockImplementation(() => state);
 });
 afterEach(cleanup);
+
+it("replaces the Web composer during a verified restart and restores text and attachments", async () => {
+  state = {
+    ...state,
+    online: true,
+    controlReady: true,
+    busy: false,
+    canSend: true,
+    canStop: false,
+    message: "Saved draft",
+    setMessage: vi.fn(),
+    control: vi.fn(),
+    client: {
+      uploadAttachment: vi.fn(async (_: string, file: File) => ({
+        id: "staged-file",
+        name: file.name,
+        mime: file.type,
+        size: file.size,
+        version: "1",
+      })),
+    } as never,
+    capabilities: {
+      sessionId: "first",
+      executionMode: "claude-managed",
+      status: "idle",
+      features: { attachments: { available: true } },
+    },
+    current: { ...state.current!, agent: "claude-code" },
+    access: {
+      ...state.access!,
+      status: "approved",
+      experimentalEnabled: true,
+      device: {
+        id: "browser",
+        name: "Browser",
+        accessMode: "full",
+        send: true,
+        approve: false,
+        attachments: true,
+      },
+    },
+    live: {
+      sessionId: "first",
+      executionMode: "claude-managed",
+      status: "idle",
+      revision: 1,
+      sendEnabled: true,
+      approvals: [],
+    },
+  };
+  const view = render(<SessionReader />);
+  const editor = screen.getByRole("textbox", { name: state.t.message });
+  expect(editor).toHaveValue("Saved draft");
+  const attachment = new File(["notes"], "notes.txt", { type: "text/plain" });
+  fireEvent.paste(editor, { clipboardData: { files: [attachment] } });
+  const staged = await screen.findByRole("button", { name: "移除附件: notes.txt" });
+  (editor as HTMLTextAreaElement).setSelectionRange(1, 4);
+  state.live = { ...state.live!, status: "outcome-unknown", revision: 2, sendEnabled: false };
+  state.capabilities = {
+    sessionId: "first",
+    executionMode: "claude-managed",
+    status: "outcome-unknown",
+    features: { ...state.capabilities?.features, "writer-cleanup-restart": { available: true } },
+  };
+  view.rerender(<SessionReader />);
+  const lock = screen.getByText("写入锁定 · 需重启电脑");
+  expect(lock.closest("[data-session-composer-lock]")).toBeVisible();
+  expect(lock.closest(".reader-composer")).not.toBeNull();
+  expect(editor).not.toBeVisible();
+  expect(screen.queryByRole("textbox", { name: state.t.message })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "草稿已保留" }));
+  const draftPreview = screen.getByRole("dialog", { name: "草稿已保留" });
+  expect(draftPreview).toHaveTextContent("Saved draft");
+  expect(draftPreview).toHaveTextContent("notes.txt");
+  expect(staged).not.toBeVisible();
+
+  // The live snapshot can clear the lock before the capabilities refresh arrives.
+  state.live = { ...state.live, status: "idle", revision: 3, sendEnabled: true };
+  view.rerender(<SessionReader />);
+  expect(screen.queryByText("写入锁定 · 需重启电脑")).not.toBeInTheDocument();
+  expect(screen.getByRole("textbox", { name: state.t.message })).toBe(editor);
+  expect(editor).toHaveValue("Saved draft");
+  expect(editor).toHaveProperty("selectionStart", 1);
+  expect(editor).toHaveProperty("selectionEnd", 4);
+  expect(staged).toBeVisible();
+  expect(screen.queryByRole("dialog", { name: "草稿已保留" })).not.toBeInTheDocument();
+});
+
+it.each([false, true])(
+  "keeps a device without send permission read-only during a write lock (advanced control: %s)",
+  (advancedControl) => {
+    state = {
+      ...state,
+      online: true,
+      controlReady: true,
+      busy: false,
+      canSend: false,
+      message: "",
+      client: {} as ReturnType<typeof useSession>["client"],
+      access: {
+        ...state.access!,
+        status: "approved",
+        experimentalEnabled: true,
+        device: {
+          id: "browser",
+          name: "Browser",
+          accessMode: "full",
+          send: false,
+          approve: false,
+          advancedControl,
+        },
+      },
+      current: { ...state.current!, agent: "claude-code" },
+      live: {
+        sessionId: "first",
+        executionMode: "claude-managed",
+        status: "outcome-unknown",
+        revision: 2,
+        sendEnabled: false,
+        approvals: [],
+      },
+      capabilities: {
+        sessionId: "first",
+        executionMode: "claude-managed",
+        status: "outcome-unknown",
+        features: { "writer-cleanup-restart": { available: true } },
+      },
+    };
+    render(
+      <>
+        <header>
+          <SessionHeaderStatus
+            locale={state.locale}
+            reconnecting={false}
+            status={sessionDisplayState(state, "web")}
+          />
+        </header>
+        <SessionReader />
+      </>,
+    );
+    expect(screen.getByText("仅可查看").closest(".reader-composer")).toBeVisible();
+    expect(screen.getByRole("banner")).toHaveTextContent("需重启电脑");
+    expect(screen.getAllByText("需重启电脑")).toHaveLength(1);
+    expect(document.querySelector("[data-session-composer-lock]")).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: state.t.message })).not.toBeInTheDocument();
+  },
+);
 
 function viewport(height = 1200) {
   const node = state.scroll.current!;

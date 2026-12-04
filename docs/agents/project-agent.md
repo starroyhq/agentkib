@@ -91,6 +91,8 @@ Worker 写操作回执的 `controlOutcome` 区分 `accepted`、`not-dispatched` 
 
 **终端里的项目 Agent**：AgentKib 的连接插件用 Claude Code 的 `$.tool.register` 注册这些工具，名称是 `mcp__agentkib-bridge__worker_*`，调用经插件的本地连接交给 AgentKib 执行（2.1.301、2.1.323 实测）。插件没有 MCP 说明可用，守则放在 `worker_list` 的描述开头。设为项目 Agent 本身就是授权：会话当项目 Agent 期间，插件把这些工具默认的“询问”改为允许，和由 AgentKib 运行时一样不逐次审批；用户自己的规则、钩子、设置或组织策略要求询问或拒绝的，照它们办，插件不改这些规则。委派暂停或恢复时，终端里显示一行说明。连接协议见[终端连接](claude-code-terminal.md)。
 
+Claude 主控的旧托管写入仍待核对，或旧托管进程已退出、只有已派发的宿主待办挡住交还时，可以从已配对的终端接回同一会话。AgentKib 核实终端是唯一写入者后，先把主控工具和从未递出的 Worker 汇报交给终端，旧托管工具端点随即失效。已派发的待办按原请求号继续核对，核对完成后才恢复正常交还。如果终端在这之前断开，尚未递给终端的汇报按原汇报 ID 还回 AgentKib。
+
 用户指派已有的 **DeepSeek Harness 会话**作为 Worker 时，会话保留原有权限预设。发送、排队、加入当前轮次、停止和回答提问都走 DSH 插件的会话控制，与用户在 AgentKib 里操作 DSH 会话相同。用户直接操作该 Worker 时，项目 Agent 同样会收到汇报。
 
 ## Worker 审查闭环

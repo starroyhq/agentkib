@@ -9,7 +9,12 @@ import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
 import type { LaneEndedTurn, LaneHost } from "../orchestration-service";
 import { traceWorkerFailure, workerToolReason } from "../orchestration-tool-results";
 import { recoverWorkerRestartLeases } from "../orchestration-worker-restart-recovery";
-import { observedTurn, workerStatus, type WorkerWatch } from "../orchestration-worker-state";
+import {
+  awakeMs,
+  observedTurn,
+  workerStatus,
+  type WorkerWatch,
+} from "../orchestration-worker-state";
 import {
   canRecoverWorkerTaskTerminal,
   interruptedTaskReports,
@@ -255,7 +260,7 @@ export async function scanWorkers(
               const key = `${lane.id}:${missingTerminalTask}`;
               const since = previousSamples.get(key) ?? checkedAt;
               scan.missingTerminalSamples.set(key, since);
-              return checkedAt - since >= CATCH_UP_GRACE_MS;
+              return awakeMs(checkedAt, since) >= CATCH_UP_GRACE_MS;
             }),
             now,
           );

@@ -177,6 +177,27 @@ test("shared live examples preserve the legacy payload and opt into a closed ses
   });
 });
 
+test("skips future recovery choices without hiding the state or enabling a control", () => {
+  const samples = JSON.parse(
+    readFileSync(
+      new URL("./fixtures/session-state-future-recoveries.json", import.meta.url),
+      "utf8",
+    ),
+  ) as Record<string, { send: object; expected: object[] }>;
+  const worker = parseSessionState(sessionStateSamples.managedWorker.live.state)!;
+  for (const [name, { send, expected }] of Object.entries(samples)) {
+    const input = { ...worker, controls: { ...worker.controls, send } };
+    const snapshot = structuredClone(input);
+    const parsed = parseSessionState(input);
+    assert.deepEqual(
+      parsed,
+      { ...worker, controls: { ...worker.controls, send: { ...send, recoveries: expected } } },
+      name,
+    );
+    assert.deepEqual(input, snapshot, name);
+  }
+});
+
 test("rejects malformed session state combinations from the shared TS and Dart fixtures", () => {
   const invalid = JSON.parse(
     readFileSync(new URL("./fixtures/session-state-invalid.json", import.meta.url), "utf8"),

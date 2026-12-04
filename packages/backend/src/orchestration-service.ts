@@ -1,3 +1,4 @@
+import { reportDeliveryTiming, type ReportDeliveryTiming } from "./orchestration/lead-report-wait";
 import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
 import { leadOverview } from "./orchestration/lead-overview";
 import { dispatchContinuation } from "./orchestration/worker-continue";
@@ -305,6 +306,10 @@ export type LaneHost = {
   autoAdoptTerminalLead?(sessionId: string, canAdopt: () => boolean): Promise<boolean>;
   /** A managed Claude lead's own queue holds its reports. Read its limit only for attention. */
   managedLeadNeedsUser?(sessionId: string): boolean;
+  queuedReportTiming?(
+    sessionId: string,
+    pending: ReadonlySet<string>,
+  ): readonly ReportDeliveryTiming[];
   /** The latest events of a session, oldest first. */
   events(sessionId: string, limit: number): Promise<Array<Record<string, unknown>>>;
   /** An indexed session's agent and workspace, or null. */
@@ -412,6 +417,7 @@ export class OrchestrationService {
       text: string,
       canSend?: () => boolean,
       reportId?: string,
+      timing?: ReportDeliveryTiming,
     ) => boolean | Promise<boolean> = () => false,
     /** Reports queued for a lead's next turn (`ClaudeManagedReadOwner.queuedReports`). */
     readonly queuedReports: (leadSessionId: string) => number = () => 0,
@@ -445,6 +451,8 @@ export class OrchestrationService {
     );
     this.#notifications = new OrchestrationNotifications({
       leads: () => this.registry.list(),
+      lead: (id) => this.registry.get(id),
+      workspace: (id) => this.lanes.session(id)?.workspaceId,
       leadEnabled: (id) => this.#enabledLead(id),
       workerEnabled: (agent) => this.#enabledProvider(agent),
       inAssignedWorkspace: (lane, live) => this.#inAssignedWorkspace(lane, live),
@@ -453,6 +461,7 @@ export class OrchestrationService {
       managedLeadNeedsUser: (id) => this.lanes.managedLeadNeedsUser?.(id),
       workerWatch: (id) => this.#workerWatch.get(id),
       queuedReports: (id) => this.queuedReports(id),
+      queuedReportTiming: (id, pending) => this.lanes.queuedReportTiming?.(id, pending) ?? [],
       readWorker: (id) => this.#state(id),
       changed: () => this.delegationChanged(),
       closed: () => this.#closed,
@@ -1931,12 +1940,14 @@ export class OrchestrationService {
             });
           if (!report.quitLaneId) this.#reservingReportTurn.add(leadId);
           rememberWorkerReport(this.registry.dataDir, leadId, report);
+          const timing = reportDeliveryTiming(report);
           const result = this.sendReport(
             leadId,
             lead.deviceId,
             report.text,
             canSend,
             report.reportId,
+            ...(timing ? ([timing] as const) : []),
           );
           const merged = typeof result === "boolean" ? result : await result;
           const stillAssigned = this.registry.get(leadId)?.createdAt === lead.createdAt;
@@ -1987,6 +1998,8 @@ export class OrchestrationService {
   ): void {
     if (this.registry.get(lead.sessionId)?.createdAt !== lead.createdAt) return;
     this.registry.delayReportDelivery(lead.sessionId, report.reportId, now, failure);
+    if (report.failure?.code !== failure.code || report.failure.resumeWhen !== failure.resumeWhen)
+      this.delegationChanged();
     traceReportDelivery(started, failure);
   }
 
@@ -2027,6 +2040,10 @@ export class OrchestrationService {
     return lead.paused && lead.reason === "usage-limit" && !this.#leadNeedsUser(lead.sessionId);
   }
 
+  notificationReportWait(sessionId: string, workspaceIds?: readonly string[]) {
+    return this.#notifications.authorizedReportWait(sessionId, workspaceIds);
+  }
+
   /**
    * The lead as the desktop shows it: its scope and state, and each worker's live status;
    * no report text leaves the registry.
@@ -2048,6 +2065,7 @@ export class OrchestrationService {
           this.#workerEligibility(lane.sessionId, lane.agent, "dispatch", live),
         settings: (lane, live) => this.#settingsSummary(lane, live),
         recovering: (lead) => this.#showsRecovery(lead),
+        reportWait: (lead, ids) => this.#notifications.reportWait(lead, ids),
         scope: (lead, id) => this.#effectiveScope(lead, id),
         reviews: (lead, ids) => this.#reviews.overview(lead, ids),
       },

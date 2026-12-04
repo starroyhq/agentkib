@@ -3,6 +3,7 @@ import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
 import type { LaneHost } from "../orchestration-service";
 import { workerStatus } from "../orchestration-worker-state";
 import { pendingReportCount } from "../report-delivery";
+import type { LeadReportWait } from "./lead-report-wait";
 import { workerContinuation } from "./worker-continue";
 import { workerNoticeView } from "./worker-notice";
 
@@ -15,6 +16,7 @@ type OverviewSource = {
   eligibility(lane: Lane, live: Live): Promise<unknown>;
   settings(lane: Lane, live: Live): Promise<unknown>;
   recovering(lead: Lead): boolean;
+  reportWait(lead: Lead, visibleLaneIds?: ReadonlySet<string>): LeadReportWait | undefined;
   scope(lead: Lead, workspaceId?: string): unknown;
   reviews(lead: Lead, workers: ReadonlySet<string>): object;
 };
@@ -94,8 +96,10 @@ export async function leadOverview(
       },
     ];
   });
+  const reportWait = enabled && source.reportWait(current, authorized ? visibleIds : undefined);
   return {
     sessionId,
+    ...(reportWait && { reportWait }),
     // Keep dormant assignments accessible for removal from the project panel.
     paused: !enabled || current.paused,
     reason: enabled ? current.reason : ANTIGRAVITY_ACP_DISABLED,

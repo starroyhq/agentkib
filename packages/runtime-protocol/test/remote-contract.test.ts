@@ -851,3 +851,9 @@ test("native input correlation distinguishes a matching row, retirement and miss
   assert.equal(exitedWriterReceipt.status, "unknown");
   assert.equal(pendingReceipt.ack?.[receiptField], undefined);
 });
+
+test("uses an optional count and eligibility timestamp for blocked Lead reports", () => {
+  const { withReportWait, beforeReportWait } = fixture.projectAgentOverview;
+  assert.deepEqual(withReportWait.lead.reportWait, { count: 2, since: 1796370000000 });
+  assert.equal("reportWait" in beforeReportWait.lead, false);
+});

@@ -1,5 +1,10 @@
 import type { Lane, Lead } from "./orchestration-registry";
 import { isObject, type WorkerLimit } from "./orchestration-worker-state";
+import {
+  leadReportWait,
+  type LeadReportWait,
+  type ReportDeliveryTiming,
+} from "./orchestration/lead-report-wait";
 import { waitingItems } from "./worker-report-parts";
 
 /** A session's part in delegation, as session lists show it. */
@@ -12,6 +17,7 @@ export type SessionRole =
       /** Reports on their way into the lead's next turn. */
       reports: number;
       reportsUnavailable?: true;
+      reportWait?: LeadReportWait;
       requiresUser?: true;
       recovering?: true;
       autoTurnWarning?: Lead["autoTurnWarning"];
@@ -57,6 +63,8 @@ type Watch = {
 
 type NotificationSource = {
   leads(): Lead[];
+  lead(id: string): Lead | null;
+  workspace(id: string): string | null | undefined;
   leadEnabled(sessionId: string): boolean;
   workerEnabled(agent: Lane["agent"]): boolean;
   inAssignedWorkspace(lane: Lane, live?: Live): boolean;
@@ -65,6 +73,10 @@ type NotificationSource = {
   managedLeadNeedsUser(sessionId: string): boolean | undefined;
   workerWatch(laneId: string): Watch | undefined;
   queuedReports(sessionId: string): number;
+  queuedReportTiming(
+    sessionId: string,
+    pending: ReadonlySet<string>,
+  ): readonly ReportDeliveryTiming[];
   readWorker(sessionId: string): Promise<Live | null>;
   changed(): void;
   closed(): boolean;
@@ -150,7 +162,10 @@ export class OrchestrationNotifications {
           if (source.leadLimitNeedsUser(lead.sessionId)) role.requiresUser = true;
           else role.recovering = true;
         }
-        if (source.managedLeadNeedsUser(lead.sessionId)) role.requiresUser = true;
+        const managedBlocked = source.managedLeadNeedsUser(lead.sessionId);
+        if (managedBlocked) role.requiresUser = true;
+        const wait = this.reportWait(lead);
+        if (wait) role.reportWait = wait;
       } catch {
         // Failed supervision reads do not erase persisted assignments.
       }
@@ -186,6 +201,44 @@ export class OrchestrationNotifications {
       }
     }
     return roles;
+  }
+
+  authorizedReportWait(sessionId: string, workspaceIds?: readonly string[]) {
+    const lead = this.source.lead(sessionId);
+    if (!lead || !this.source.leadEnabled(sessionId)) return;
+    if (!workspaceIds) return this.reportWait(lead);
+    const workspace = this.source.workspace(sessionId);
+    if (!workspace || !workspaceIds.includes(workspace)) return;
+    const visible = new Set(
+      lead.lanes
+        .filter(
+          (lane) =>
+            workspaceIds.includes(lane.workspaceId) && this.source.inAssignedWorkspace(lane),
+        )
+        .map(({ id }) => id),
+    );
+    return this.reportWait(lead, visible);
+  }
+
+  reportWait(lead: Lead, visibleLaneIds?: ReadonlySet<string>): LeadReportWait | undefined {
+    try {
+      return leadReportWait(
+        lead,
+        {
+          reachable: () => this.source.leadReachable(lead.sessionId),
+          manualQuota: () => this.source.leadLimitNeedsUser(lead.sessionId),
+          terminalWait: () =>
+            this.source.queuedReportTiming(
+              lead.sessionId,
+              new Set(lead.reportDeliveries?.map(({ reportId }) => reportId)),
+            ),
+        },
+        visibleLaneIds,
+      );
+    } catch {
+      // An unreadable report queue cannot establish that the Lead needs attention.
+      return undefined;
+    }
   }
 
   /** Resolve scheduled notifications using the current assignments, independent of catalog hints. */

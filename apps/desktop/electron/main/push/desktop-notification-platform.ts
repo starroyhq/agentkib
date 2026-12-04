@@ -5,7 +5,13 @@ import { app, Notification, shell } from "electron";
 import type { DesktopNotificationPermission } from "@agentkib/runtime-protocol";
 import type * as Koffi from "koffi";
 
-type SessionNotice = { sessionId: string; title: string; body: string; silent: boolean };
+type SessionNotice = {
+  sessionId: string;
+  title: string;
+  body: string;
+  silent: boolean;
+  notificationKey?: string;
+};
 type Card = {
   notification: Notification;
   posted: Promise<boolean>;
@@ -105,12 +111,15 @@ export function createDesktopNotificationPlatform(onClick: (sessionId: string) =
         );
       else if (windows) await shell.openExternal("ms-settings:notifications");
     },
-    async show({ sessionId, title, body, silent }: SessionNotice, canShow = () => true) {
+    async show(
+      { sessionId, title, body, silent, notificationKey = sessionId }: SessionNotice,
+      canShow = () => true,
+    ) {
       if (closed || !supported || (center && (await status()) !== "authorized")) return false;
-      if (cards.has(sessionId)) await dismiss(sessionId);
-      if (closed || cards.has(sessionId) || !canShow()) return false;
+      if (cards.has(notificationKey)) await dismiss(notificationKey);
+      if (closed || cards.has(notificationKey) || !canShow()) return false;
       const notification = new Notification({
-        id: notificationId(sessionId),
+        id: notificationId(notificationKey),
         groupId,
         title,
         body,
@@ -121,7 +130,7 @@ export function createDesktopNotificationPlatform(onClick: (sessionId: string) =
         resolve = complete;
       });
       const card: Card = { notification, posted, displayed: false };
-      cards.set(sessionId, card);
+      cards.set(notificationKey, card);
       const finish = (shown: boolean) => {
         clearTimeout(timer);
         resolve(shown);
@@ -134,13 +143,13 @@ export function createDesktopNotificationPlatform(onClick: (sessionId: string) =
       });
       notification.once("failed", () => finish(false));
       notification.once("click", () => {
-        if (closed || card.removal || cards.get(sessionId) !== card) return;
-        void dismiss(sessionId);
+        if (closed || card.removal || cards.get(notificationKey) !== card) return;
+        void dismiss(notificationKey);
         onClick(sessionId);
       });
       notification.show();
       const shown = await posted;
-      if (!shown) await dismiss(sessionId);
+      if (!shown) await dismiss(notificationKey);
       return shown && !card.removal;
     },
     dismiss,

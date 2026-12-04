@@ -23,7 +23,7 @@
 | `runtime` | `claude-bridge/broker.lock`                       | `claude-bridge.ts`                                         | 进程互斥租约，按实际 PID 与锁回收协议处理。                                                    |
 | `runtime` | `claude-bridge/terminal-exit-models-v1.json`      | `claude-bridge.ts`                                         | 旧版忽略附加观察字段。失败仅影响显示。                                                         |
 | `runtime` | `claude-bridge/context-usage-v1.json`             | `claude-bridge.ts`                                         | 旧版忽略附加观察字段。失败只影响上下文用量提示。                                               |
-| `runtime` | `claude-bridge/lead-reports/{uuid}.json`          | `claude-bridge-reports.ts`                                 | 按绑定的待发汇报，限制数组与字段大小，失败影响该账号绑定。迁移须通过旧版写回再导入。           |
+| `runtime` | `claude-bridge/lead-reports/{uuid}.json`          | `claude-bridge-reports.ts`                                 | 按绑定的待发汇报，限制数组与字段大小，失败影响该账号绑定。迁移须通过旧版写回再导入。可选的 `timing` 记汇报数、起算时间和来源范围。旧版照常投递，重写时可能丢失提醒计时。 |
 | `runtime` | `claude-bridge/lead-report-receipts/{uuid}.json`  | `claude-bridge-reports.ts`                                 | 终端收据按绑定保存。字段兼容失败影响同绑定汇报去重。                                           |
 | `runtime` | `claude-bridge/plugin-updates/**`                 | `claude-bridge-plugin-update.ts`                           | 下载和安装的版本化临时工作目录，可重建。                                                       |
 | `runtime` | `claude-managed/{session-id}.json`                | `claude-managed-record.ts`、`claude-managed-read.ts`       | 旧读取保留未知键，已知类型和部分枚举严格。坏记录可能影响托管列表。旧接管重建会移除部分新字段。 |
@@ -78,9 +78,9 @@
 | -------------------------------------------------------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | `managed_commands` | `managed-ledger.ts`、`sessions/managed-receipt-retention.ts` | 新增可空列 `prune_after` 及两个触发器，为结清回执登记期限，旧版写入同样生效。结清 7 天后裁剪大载荷，旧版仍可读取墓碑中的原请求号和结论。未知阶段可能让旧版持续认为回执未结清。 |
 | `claude_host_states` | `claude-host-state.ts` | 行版本、队列结构和修订号有约束。v1 队列项的可选 `editedByDeviceId` 记录最后编辑者，`deviceId` 与 `originDeviceId` 保留原归属。旧版照常读写 v1，忽略多出的字段。未知队列种类或阶段可能永远不派发。 |
-| `orchestration_leads`                                                                  | `orchestration-registry.ts`                                    | 行版本严格，一个坏版本可能影响全部委派。未知 Agent 条目可保留。                      |
+| `orchestration_leads`                                                                  | `orchestration-registry.ts`                                    | 行版本严格，一个坏版本可能影响全部委派。未知 Agent 条目可保留。合批封口后可选的 `batchDeadline` 只记录原窗口截止时间，供汇报超时提醒计时，旧版忽略。 |
 | `orchestration_report_keys`                                                            | `orchestration-report-keys.ts`                                 | 以原报告与轮次标识做去重。改变键格式会令旧版找不到早期记录。                         |
-| `claude_terminal_report_queues`、`claude_report_admissions`、`claude_report_handbacks` | `claude-report-delivery-ledger.ts`、`claude-bridge-reports.ts` | 新增表。0.37.2 只读每绑定的旧 JSON；再次升级要接收旧版写下的报表并按标识去重。       |
+| `claude_terminal_report_queues`、`claude_report_admissions`、`claude_report_handbacks` | `claude-report-delivery-ledger.ts`、`claude-bridge-reports.ts` | 新增表。0.37.2 只读每绑定的旧 JSON；再次升级要接收旧版写下的报表并按标识去重。可选的 `timing` 记汇报数、起算时间和来源范围。旧版照常投递，重写时可能丢失提醒计时。 |
 | `conversation_read_*`、`claude_turn_meta`                                              | `read-state-ledger.ts`、`managed-ledger.ts`                    | 可补表和列，主要影响已读、终态和用时统计。                                           |
 | `worker_report_*`                                                                      | `managed-ledger.ts`、`orchestration-service.ts`                | 可补表和列，主要影响报告卡和回放。                                                   |
 | `managed_sessions`                                                                     | `agents/codex/managed-records.ts`                              | 未知键按现有 schema 丢弃，未知枚举可能仅该会话不可用。                               |

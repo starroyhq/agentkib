@@ -3,7 +3,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HomeSession } from "@agentkib/session-catalog";
-import type { DesktopNotificationPermission } from "@agentkib/runtime-protocol";
+import {
+  PROJECT_AGENT_URGENT_TODO,
+  type DesktopNotificationPermission,
+} from "@agentkib/runtime-protocol";
 import type { IpcMainInvokeEvent } from "electron";
 import { expect, it, vi } from "vitest";
 import type { TrustedIpcHandler } from "../ipc/registrar";
@@ -120,6 +123,21 @@ it("recovers a timed-out macOS permission request on catalog activity without a 
       expect.any(Function),
     );
     expect(mocks.requestPermission).toHaveBeenCalledOnce();
+
+    mocks.show.mockClear();
+    const notice = runtime.on.mock.calls.find(([method]) => method === "notification")?.[1];
+    expect(notice).toBeTypeOf("function");
+    const payload = { sessionId: "session", todoId: "urgent", text: "Do not show this" };
+    notice(PROJECT_AGENT_URGENT_TODO, payload);
+    notice(PROJECT_AGENT_URGENT_TODO, payload);
+    expect(mocks.show).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        sessionId: "session",
+        notificationKey: "todo:urgent",
+        body: "A task needs your decision",
+      }),
+      expect.any(Function),
+    );
   } finally {
     await notifications.stop();
     await rm(directory, { recursive: true, force: true });

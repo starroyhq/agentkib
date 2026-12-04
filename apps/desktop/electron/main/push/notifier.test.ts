@@ -1807,3 +1807,40 @@ describe("push Live Activity", () => {
     expect(test.take()).toEqual([]);
   });
 });
+
+it("holds an overdue Lead report while present, then sends one redacted alert per fault", async () => {
+  const h = harness();
+  h.context.present = true;
+  const lead = { ...session("lead", "idle", "Release Lead"), notificationTitle: "Release Lead" };
+  const since = h.now() + MINUTE;
+  const blocked = (count: number): HomeSession => ({
+    ...lead,
+    orchestration: { role: "lead", reportWait: { since, count } },
+  });
+  h.notifier.update([blocked(2)]);
+  h.advance(11 * MINUTE - 1);
+  h.notifier.refresh();
+  expect(h.sent).toEqual([]);
+  h.advance(1);
+  h.notifier.refresh();
+  expect(h.sent).toEqual([]);
+  h.notifier.update([lead]);
+  h.context.present = false;
+  h.notifier.refresh();
+  await settle();
+  expect(h.sent).toEqual([]);
+  h.notifier.update([blocked(2)]);
+  await settle();
+  expect(h.take().map(alertOf)).toEqual([
+    expect.objectContaining({
+      kind: "lead-unreachable",
+      title: "Release Lead",
+      summary: "2 reports pending",
+    }),
+  ]);
+  h.notifier.update([blocked(3)]);
+  h.notifier.refresh();
+  await settle();
+  expect(h.take()).toEqual([]);
+  await h.notifier.stop();
+});

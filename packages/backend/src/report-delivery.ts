@@ -102,6 +102,8 @@ export type ReportDelivery = {
   sourceLaneIds?: string[];
   /** Compatibility: Older hosts ignore the optional delivery deadline and send the batch immediately. */
   notBefore?: number;
+  /** Original batching deadline, retained after sealing for overdue report notifications. */
+  batchDeadline?: number;
   attempted?: true;
   attempts?: number;
   retryAt?: number;
@@ -125,6 +127,7 @@ export function openReportBatch(lead: Lead): ReportDelivery | undefined {
 }
 
 export function sealReportBatch(report: ReportDelivery, seal?: SealReport): void {
+  if (report.notBefore !== undefined) report.batchDeadline = report.notBefore;
   delete report.notBefore;
   seal?.(report);
 }

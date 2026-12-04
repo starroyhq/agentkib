@@ -1,0 +1,55 @@
+import type { ReportDelivery } from "../report-delivery";
+import type { Lead } from "../orchestration-registry";
+
+export type LeadReportWait = { count: number; since: number };
+
+export type ReportDeliveryTiming = LeadReportWait & { sourceLaneIds?: string[] };
+
+export const reportDeliveryTiming = (report: ReportDelivery): ReportDeliveryTiming | undefined => {
+  const start = report.notBefore ?? report.batchDeadline ?? report.occurredAt;
+  if (typeof start !== "number" || !Number.isFinite(start)) return;
+  return { since: start, count: report.parts?.length || 1, sourceLaneIds: report.sourceLaneIds };
+};
+
+export function leadReportWait(
+  lead: Lead,
+  availability: {
+    reachable(): boolean;
+    manualQuota(): boolean;
+    terminalWait(): readonly ReportDeliveryTiming[];
+  },
+  visibleLaneIds?: ReadonlySet<string>,
+): LeadReportWait | undefined {
+  if (lead.paused && lead.reason !== "usage-limit") return;
+  const visible = (ids?: readonly string[]) =>
+    !visibleLaneIds || (ids?.length && ids.every((id) => visibleLaneIds.has(id)));
+  const reports =
+    lead.reportDeliveries?.filter(
+      (entry) => entry.failure?.code !== "legacy-outcome-unknown" && visible(entry.sourceLaneIds),
+    ) ?? [];
+  const manualQuota = lead.reason === "usage-limit" && availability.manualQuota();
+  if (lead.reason === "usage-limit" && !manualQuota) return;
+  const unreachable = !availability.reachable();
+  let count = 0;
+  let since = Infinity;
+  const add = (timing: ReportDeliveryTiming | undefined) => {
+    if (!timing || !visible(timing.sourceLaneIds)) return;
+    since = Math.min(since, timing.since);
+    count += timing.count;
+  };
+  for (const report of reports)
+    if (
+      unreachable ||
+      manualQuota ||
+      report.failure?.code === "session-unavailable" ||
+      (report.failure?.code === "usage-limit" && report.failure.resumeWhen === "user")
+    )
+      add(reportDeliveryTiming(report));
+  if (manualQuota)
+    for (const parts of lead.pendingReportParts ?? [])
+      for (const part of parts ?? [])
+        if (typeof part.occurredAt === "number" && Number.isFinite(part.occurredAt))
+          add({ count: 1, since: part.occurredAt, sourceLaneIds: part.sourceLaneIds });
+  if (unreachable || manualQuota) for (const timing of availability.terminalWait()) add(timing);
+  return count ? { count, since } : undefined;
+}

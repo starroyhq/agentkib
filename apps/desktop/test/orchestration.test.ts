@@ -1,5 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { parkAntigravityActivationWork } from "../../../packages/backend/src/sessions/provider-policy-work";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -17,6 +24,10 @@ vi.mock("../../../packages/backend/src/local-runtime-activity", async (importOri
 }));
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
+import {
+  ClaudeBridgeReportStore,
+  pendingTerminalReportTiming,
+} from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
 import type { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import {
@@ -222,6 +233,72 @@ it("persists a fixed Lead report window and its dedupe keys before the first del
   expect(text).not.toContain("Replay");
   await after.catchUp();
   expect(send).toHaveBeenCalledOnce();
+});
+
+it("keeps the batching deadline when a report is sealed for an unreachable Lead", async () => {
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const root = directory();
+  const { lanes } = host({ managed: async () => true });
+  let reachable = true;
+  const deliver = vi.fn<OrchestrationService["sendReport"]>().mockImplementation(() => {
+    throw new LeadReportNotDispatched("session-unavailable");
+  });
+  const hostService = service(lanes, root, "report-timeout", deliver, () => reachable);
+  await hostService.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  await hostService.laneTurnEnded(WORKER, "first", "completed", 1_000, undefined, "Private report");
+  const deadline = now + 60_000;
+  reachable = false;
+  expect(hostService.notificationReportWait(LEAD)).toEqual({ count: 1, since: deadline });
+  now = deadline;
+  await hostService.catchUp();
+  expect(deliver).toHaveBeenCalledOnce();
+  expect(hostService.registry.get(LEAD)?.reportDeliveries?.[0]).toMatchObject({
+    batchDeadline: deadline,
+  });
+  expect(hostService.notificationReportWait(LEAD)).toEqual({ count: 1, since: deadline });
+  expect(hostService.notificationReportWait(LEAD, ["other-workspace"])).toBeUndefined();
+  hostService.pause(LEAD, "user-paused");
+  expect(hostService.notificationReportWait(LEAD)).toBeUndefined();
+});
+
+it("reads the original eligibility time from a reopened terminal report queue", async () => {
+  const root = realpathSync(directory());
+  const binding = randomUUID();
+  const id = randomUUID();
+  const another = randomUUID();
+  const source = randomUUID();
+  const { lanes } = host({
+    managed: async () => true,
+    queuedReportTiming: (_lead, pending) =>
+      pendingTerminalReportTiming(new ClaudeBridgeReportStore(root).queue(binding), pending),
+  });
+  let reachable = true;
+  const hostService = service(
+    lanes,
+    root,
+    "terminal-timeout",
+    () => false,
+    () => reachable,
+  );
+  await hostService.assignWorkers({ ...OWNER, workers: [WORKER] });
+  const store = new ClaudeBridgeReportStore(root);
+  store.push(binding, "Private first", id, undefined, {
+    count: 2,
+    since: 1000,
+    sourceLaneIds: [source],
+  });
+  store.push(binding, "Private second", another, undefined, {
+    count: 1,
+    since: 2000,
+    sourceLaneIds: [source],
+  });
+  expect(hostService.notificationReportWait(LEAD)).toBeUndefined();
+  reachable = false;
+  expect(hostService.notificationReportWait(LEAD)).toEqual({ count: 3, since: 1000 });
+  expect(hostService.notificationReportWait(LEAD, ["w1"])).toBeUndefined();
+  store.acknowledge(binding, store.queue(binding));
+  expect(hostService.notificationReportWait(LEAD)).toBeUndefined();
 });
 
 it("joins an urgent report to the open batch and freezes the attempted payload", async () => {
@@ -2375,9 +2452,11 @@ describe("Project Agent worker notice", () => {
       finish.resolve();
     }
     await reply;
-    await expect.poll(() => orchestration.registry.get(LEAD)?.records).toEqual(
-      expect.arrayContaining([expect.objectContaining({ kind: "send", outcome: "accepted" })]),
-    );
+    await expect
+      .poll(() => orchestration.registry.get(LEAD)?.records)
+      .toEqual(
+        expect.arrayContaining([expect.objectContaining({ kind: "send", outcome: "accepted" })]),
+      );
     expect(send).toHaveBeenCalledOnce();
   });
 

@@ -78,7 +78,7 @@ export const CLAUDE_BRIDGE_PATHS = {
  * - `lead-worker-settings`: the plugin confirms `leadWorkerSettings: true` in its command
  *   poll before the host offers `worker_settings` or accepts a call to it.
  * - `lead-worker-review`: opt-in for `worker_review` via `leadWorkerReview` on the same lease.
- * - `lead-worker-notice`: reserved opt-in for `worker_notice` via `leadWorkerNotice`.
+ * - `lead-worker-notice`: the plugin opts into `worker_notice` via `leadWorkerNotice`.
  *   Hosts advertise it once they provide the tool.
  * - `lead-host-resources`: a `worker_list` call can include `leadHostResources: true` to
  *   request the host's resource snapshot.
@@ -115,6 +115,7 @@ export const CLAUDE_BRIDGE_FEATURES = [
   "lead-rate-limit-pause",
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
   CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
+  CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
   CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
 ] as const;
 

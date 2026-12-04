@@ -33,6 +33,7 @@ import {
   CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
   CLAUDE_BRIDGE_PATHS,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
+  CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
   CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
 } from "@agentkib/runtime-protocol";
@@ -3892,13 +3893,19 @@ describe.skipIf(process.platform === "win32")(
       expect((await leadPoll(f, { reportAckIds: [id] })).body.lead.reports).toEqual([]);
     });
 
-    it("offers only assigned-worker tools and refuses retired calls through the bridge", async () => {
+    it("negotiates worker_notice with plugin 0.5.23 and refuses unoffered tools", async () => {
       const lead = projectAgentFixture("indexed-session", "workspace");
       cleanups.push(lead.close);
-      const f = await fixture(1000, {
-        tools: (id) => lead.service.leadToolSpecs(id),
-        call: (id, name, input) => lead.service.call(id, name, input),
-      });
+      const f = await fixture(
+        1000,
+        {
+          tools: (id) => lead.service.leadToolSpecs(id, { workerNotice: true }),
+          call: (id, name, input) => lead.service.call(id, name, input),
+        },
+        undefined,
+        undefined,
+        "0.5.23",
+      );
       const offered = (await leadPoll(f)).body;
       expect(offered.lead.tools.map(({ name }: { name: string }) => name)).toEqual([
         "worker_list",
@@ -3919,6 +3926,17 @@ describe.skipIf(process.platform === "win32")(
       expect(
         (await f.post("/v1/lead-call", { name: "worker_review", input: {} })).body,
       ).toMatchObject({ error: "bridge-request-rejected" });
+      expect(f.connection.features).toContain(CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE);
+      const notice = (await leadPoll(f, { leadWorkerNotice: true, leadToolsRegistration: null }))
+        .body.lead;
+      expect(notice.tools.map(({ name }: { name: string }) => name)).toContain("worker_notice");
+      await leadPoll(f, {
+        leadWorkerNotice: true,
+        leadToolsRegistration: notice.toolsRegistrationId,
+      });
+      expect(f.bridge.leadToolsReady(f.target.sessionId)).toBe(true);
+      const call = await f.post("/v1/lead-call", { name: "worker_notice", input: { text: null } });
+      expect(JSON.parse(call.body.text)).toEqual({ accepted: true, notice: null });
     });
 
     it("names the feature and gives a lead its tools, its reports and its calls", async () => {
@@ -3941,6 +3959,7 @@ describe.skipIf(process.platform === "win32")(
         "lead-rate-limit-pause",
         CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
         CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
+        CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
         CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
       ]);
       expect(f.bridge.leadCapable(f.target.sessionId)).toBe(false);

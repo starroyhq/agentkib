@@ -493,6 +493,18 @@ async function queueOnDisk(context, bindingId) {
   }
 }
 
+function pendingReportBatch(context, fixture) {
+  const db = new DatabaseSync(ledger(context), { readOnly: true });
+  try {
+    const row = db
+      .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+      .get(fixture.lead);
+    return JSON.parse(row.record).reportDeliveries?.find(({ text }) => text.includes(marker("B")));
+  } finally {
+    db.close();
+  }
+}
+
 async function sendAndHoldWorker(context, page, fixture, bridge, name) {
   const hold = fixtureFile(context, "hold-" + name);
   await writeFile(hold, "1", { mode: 0o600 });
@@ -515,6 +527,14 @@ async function sendAndHoldWorker(context, page, fixture, bridge, name) {
     "durable Worker report " + name,
     context.signal,
     async () => {
+      if (name === "B") {
+        const batch = pendingReportBatch(context, fixture);
+        if (!batch) return undefined;
+        assert(Number.isFinite(batch.notBefore) && batch.notBefore > Date.now());
+        assert(!batch.attempted, "Candidate already attempted to send the report batch");
+        fixture.batchDeadline = batch.notBefore;
+        return { id: batch.reportId };
+      }
       const queues = await queueOnDisk(context, fixture.binding.id);
       const items = [...queues.legacy, ...queues.sqlite].filter(({ text }) =>
         text.includes(marker(name)),
@@ -530,24 +550,31 @@ async function sendAndHoldWorker(context, page, fixture, bridge, name) {
   );
 }
 
-async function receive(context, fixture, bridge, names) {
+async function receive(context, fixture, bridge, names, before = null) {
   const expected = names.map((name) => fixture.reports[name]).sort();
-  const entries = await until("all expected terminal reports", context.signal, async () => {
-    const items = await bridge.reports();
-    if (!items.length) return null;
-    fixture.lastOffers = items.map(({ id, text }) => ({
-      id,
-      markers: ["A", "B", "C"].filter((name) => text.includes(marker(name))),
-      probe: /roundtrip-probe-[0-3]/.test(text),
-    }));
-    assert.deepEqual(
-      unique(items.map(({ id }) => id)),
-      expected,
-      "Report was duplicated or lost across the version change",
-    );
-    assert.equal(items.length, expected.length);
-    return items;
-  });
+  const entries = await until(
+    "all expected terminal reports",
+    context.signal,
+    async () => {
+      const items = await bridge.reports();
+      if (before !== null)
+        assert(Date.now() < before, "The old host did not offer the batch before notBefore");
+      if (!items.length) return null;
+      fixture.lastOffers = items.map(({ id, text }) => ({
+        id,
+        markers: ["A", "B", "C"].filter((name) => text.includes(marker(name))),
+        probe: /roundtrip-probe-[0-3]/.test(text),
+      }));
+      assert.deepEqual(
+        unique(items.map(({ id }) => id)),
+        expected,
+        "Report was duplicated or lost across the version change",
+      );
+      assert.equal(items.length, expected.length);
+      return items;
+    },
+    before === null ? undefined : before - Date.now(),
+  );
   for (const item of entries) {
     const name = names.find((name) => fixture.reports[name] === item.id);
     assert.deepEqual(
@@ -750,6 +777,15 @@ function hostState(context, id, edit) {
 
 // Pin rare states on an old, real session only after its writer has stopped.
 async function finishStage({ stage, prepared: fixture, ...context }) {
+  if (stage === 2) {
+    // The candidate has exited. The older host must read the still-open batch from disk.
+    const batch = pendingReportBatch(context, fixture);
+    assert.equal(batch?.reportId, fixture.reports.B);
+    assert.equal(batch.notBefore, fixture.batchDeadline);
+    assert(!batch.attempted && Date.now() < batch.notBefore);
+    const { legacy, sqlite } = await queueOnDisk(context, fixture.binding.id);
+    assert(!legacy.concat(sqlite).some(({ id }) => id === batch.reportId));
+  }
   if (stage !== 0) return;
   const work = (kind, status) => ({
     kind,
@@ -874,6 +910,13 @@ async function drive(context, result) {
     fixture.bootIds.push(boot);
     const stats = { stage, version: runtime.app_version, managed: false, connected: false };
     result.stages.push(stats);
+    let bridge;
+    if (stage === 2) {
+      bridge = await terminalBridge(context, fixture, page);
+      await receive(context, fixture, bridge, ["B"], fixture.batchDeadline);
+      stats.openBatchDelivered = true;
+      await local(page, fixture.lead, "lead-worker-remove", { worker: fixture.batchPeer });
+    }
     stats.readOnlyDevices = await verifyPairings(context, fixture);
     assert.deepEqual(await notificationState(page), fixture.notification);
     if (stage === 1) {
@@ -910,7 +953,7 @@ async function drive(context, result) {
     fixture.ordinaryNativeId ??= ordinaryNativeId;
     assert.equal(ordinaryNativeId, fixture.ordinaryNativeId);
     stats.managed = true;
-    const bridge = await terminalBridge(context, fixture, page);
+    bridge ??= await terminalBridge(context, fixture, page);
     if (stage === 0) await local(page, fixture.lead, "bridge-auto-connect", { enabled: false });
     assert.equal((await local(page, fixture.lead, "bridge-status")).autoConnect.enabled, false);
     stats.connected = true;
@@ -933,8 +976,17 @@ async function drive(context, result) {
         "Project Agent assignment was lost across versions",
       );
     }
-    if (stage === 1) await receive(context, fixture, bridge, ["A"]);
-    if (stage === 2) await receive(context, fixture, bridge, ["B"]);
+    if (stage === 1) {
+      await receive(context, fixture, bridge, ["A"]);
+      fixture.batchPeer = await createManaged(page, fixture.workspaceId);
+      const picked = await local(page, fixture.lead, "lead-assign-workers", {
+        workers: [fixture.batchPeer],
+      });
+      assert.deepEqual(
+        picked.lead?.workers.map(({ sessionId }) => sessionId).sort(),
+        [fixture.worker, fixture.batchPeer].sort(),
+      );
+    }
     if (stage < 3) {
       const name = "ABC"[stage];
       // Report A must come from the old version. Stage 1 writes B and stage 2 writes C.

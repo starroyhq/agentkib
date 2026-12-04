@@ -13,6 +13,7 @@ import type {
   NativeQuotaWindow,
 } from "../../native-quota";
 import { timestamp } from "../../timestamps";
+import { CLAUDE_CONFIG_DIR_VARIABLE } from "./claude-config";
 
 const READ_TIMEOUT_MS = 15_000;
 const CLI_ARGS = [
@@ -57,7 +58,7 @@ const nativeEnvironmentKeys = new Set([
   "XDG_DATA_HOME",
   "XDG_CACHE_HOME",
   "XDG_RUNTIME_DIR",
-  "CLAUDE_CONFIG_DIR",
+  CLAUDE_CONFIG_DIR_VARIABLE,
   "HTTP_PROXY",
   "HTTPS_PROXY",
   "NO_PROXY",

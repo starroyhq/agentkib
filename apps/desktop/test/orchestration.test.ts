@@ -1145,6 +1145,78 @@ it.each([false, true])(
   },
 );
 
+it.each(["author", "reviewer", "both"] as const)(
+  "keeps a finished review report in the open batch after removal of %s",
+  async (removed) => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { lanes, calls } = host({ managed: async () => true });
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const orchestration = service(lanes, directory(), "boot-1", send);
+    const author = "codex-branch";
+    await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, author] });
+    const [reviewer, writer] = orchestration.status(LEAD)!.lanes;
+    const { exchange } = parse(
+      await orchestration.call(LEAD, "worker_review", {
+        reviewer: reviewer!.name,
+        author: writer!.name,
+        first: "author",
+        subject: "Release review",
+        text: "Prepare the change.",
+        reviewText: "Review the change.",
+      }),
+    );
+    await orchestration.catchUp();
+    const complete = async (index: number, sessionId: string, round: number, result: string) => {
+      const turnId = randomUUID();
+      expect(calls[index]).toMatchObject({ sessionId, operation: "send" });
+      orchestration.workerTaskStarted(sessionId, String(calls[index]!.requestId), turnId);
+      const resultBlock = JSON.stringify({ exchange, round, result, head: "release-head" });
+      await orchestration.laneTurnEnded(
+        sessionId,
+        turnId,
+        "completed",
+        1_000,
+        undefined,
+        `Done\n\n\`\`\`agentkib\n${resultBlock}\n\`\`\``,
+      );
+      await orchestration.catchUp();
+    };
+    await complete(0, author, 0, "ready");
+    await complete(1, WORKER, 1, "approve");
+    const original = orchestration.registry.get(LEAD)!.reportDeliveries![0]!;
+    expect(original).toMatchObject({
+      notBefore: now + 60_000,
+      text: expect.stringContaining("approved after 1 round"),
+      sourceLaneIds: [writer!.id, reviewer!.id],
+    });
+    expect(send).not.toHaveBeenCalled();
+
+    if (removed !== "reviewer") orchestration.removeWorker(LEAD, author);
+    if (removed !== "author") await orchestration.sessionGone(WORKER);
+    const sourceLaneIds = { author: [reviewer!.id], reviewer: [writer!.id], both: [] }[removed];
+    expect(orchestration.registry.get(LEAD)?.reportDeliveries).toMatchObject([
+      {
+        reportId: original.reportId,
+        notBefore: original.notBefore,
+        text: original.text,
+        sourceLaneIds,
+        parts: [{ sourceLaneIds }],
+      },
+    ]);
+    now = original.notBefore! - 1;
+    await orchestration.catchUp();
+    expect(send).not.toHaveBeenCalled();
+    now++;
+    await orchestration.catchUp();
+    await orchestration.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[2]).toBe(original.text);
+    expect(send.mock.calls[0]?.[4]).toBe(original.reportId);
+    expect(orchestration.registry.get(LEAD)?.reportDeliveries).toEqual([]);
+  },
+);
+
 it("dispatches an oversized review brief with the full notice and role", async () => {
   const { lanes, calls } = host({ managed: async () => true });
   const delivered = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);

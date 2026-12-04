@@ -233,10 +233,18 @@ export function removeUnattemptedReportParts(
   lead.reportDeliveries = lead.reportDeliveries.filter((report) => {
     // Attempts keep their original receipt payload. Opaque reports have no safe part boundary.
     if (report.attempted || report.quitLaneId || !report.parts?.length) return true;
-    const parts = report.parts.filter(
-      ({ sourceLaneIds }) => !sourceLaneIds?.some((id) => removedLaneIds.has(id)),
-    );
-    if (parts.length === report.parts.length) return true;
+    const originalParts = report.parts;
+    const parts = originalParts.flatMap((part) => {
+      const remainingLanes = part.sourceLaneIds?.filter((id) => !removedLaneIds.has(id));
+      if (remainingLanes?.length === part.sourceLaneIds?.length) return [part];
+      // A completed exchange is the Lead's result, even after its participants leave.
+      return part.meta?.meta?.reviewExchange ? [{ ...part, sourceLaneIds: remainingLanes }] : [];
+    });
+    if (
+      parts.length === originalParts.length &&
+      parts.every((part, i) => part === originalParts[i])
+    )
+      return true;
     if (!parts.length) return false;
     setReportParts(
       report,

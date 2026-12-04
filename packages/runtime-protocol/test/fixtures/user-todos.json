@@ -323,6 +323,7 @@
     },
     "stale": {
       "accepted": false,
+      "error": "todo-changed",
       "reason": "todo-changed",
       "todo": {
         "id": "43f7a631-5866-49f5-8e91-a7f000000001",
@@ -460,6 +461,7 @@
     },
     "alreadyResolved": {
       "accepted": false,
+      "error": "todo-already-resolved",
       "reason": "todo-already-resolved",
       "todo": {
         "id": "43f7a631-5866-49f5-8e91-a7f000000001",
@@ -569,6 +571,16 @@
         }
       ],
       "nextCursor": "fixture-next-page"
+    }
+  },
+  "http": {
+    "stale": {
+      "status": 409,
+      "body": {
+        "accepted": false,
+        "error": "todo-changed",
+        "reason": "todo-changed"
+      }
     }
   }
 }

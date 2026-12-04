@@ -226,6 +226,7 @@ test("user todos extend the optional task summary without changing the previous 
       "accepted" | "stale" | "sourceDeleted" | "notDispatched" | "alreadyResolved",
       UserTodoMutationResult
     >;
+    http: { stale: { status: number; body: UserTodoMutationResult } };
     history: { page: UserTodoHistoryPage };
   };
   assert.equal(optional, true);
@@ -253,9 +254,39 @@ test("user todos extend the optional task summary without changing the previous 
     "optionId" in samples.actions.chooseOption && !("text" in samples.actions.chooseOption),
   );
   assert.equal(samples.actions.defer.action, "defer");
-  assert.equal(samples.results.stale.reason, REMOTE_ERROR_CODES.userTodoChanged);
+  const { stale, sourceDeleted, notDispatched, alreadyResolved } = samples.results;
+  assert.equal(stale.accepted, false);
+  assert.equal(stale.reason, REMOTE_ERROR_CODES.userTodoChanged);
+  assert.equal(stale.error, stale.reason);
+  assert.deepEqual(samples.http.stale, fixture.errors.userTodoChanged.http);
+  for (const result of Object.values(samples.results))
+    assert.ok(
+      matchesBodySchema(result, schema.$defs.UserTodoMutationResult),
+      JSON.stringify(result),
+    );
+  assert.ok(
+    matchesBodySchema(
+      { accepted: false, reason: stale.reason },
+      schema.$defs.UserTodoMutationResult,
+    ),
+  );
+  assert.ok(
+    !matchesBodySchema({ accepted: true, error: stale.error }, schema.$defs.UserTodoMutationResult),
+  );
+  assert.ok(!matchesBodySchema({ accepted: false }, schema.$defs.UserTodoMutationResult));
+  assert.ok(
+    !matchesBodySchema(
+      { ...stale, error: REMOTE_ERROR_CODES.userTodoAlreadyResolved },
+      schema.$defs.UserTodoMutationResult,
+    ),
+  );
+  assert.ok(
+    !matchesBodySchema(
+      { ...stale, reason: REMOTE_ERROR_CODES.userTodoLimitReached },
+      schema.$defs.UserTodoMutationResult,
+    ),
+  );
   assert.equal(samples.results.accepted.todo?.delivery?.queued, true);
-  const { sourceDeleted, notDispatched, alreadyResolved } = samples.results;
   assert.equal(sourceDeleted.accepted, true);
   assert.equal(sourceDeleted.todo?.state, "done");
   assert.equal(sourceDeleted.todo?.source.state, "deleted");
@@ -271,6 +302,7 @@ test("user todos extend the optional task summary without changing the previous 
   });
   assert.equal(alreadyResolved.accepted, false);
   assert.equal(alreadyResolved.reason, REMOTE_ERROR_CODES.userTodoAlreadyResolved);
+  assert.equal(alreadyResolved.error, alreadyResolved.reason);
   assert.deepEqual(alreadyResolved.todo, samples.results.accepted.todo);
   assert.deepEqual(samples.history.page.entries, [samples.results.accepted.todo]);
   assert.equal(samples.history.page.nextCursor, "fixture-next-page");
@@ -689,6 +721,95 @@ function assertIpc(shape: IpcShape, sample: unknown, code: string) {
   }
 }
 
+type BodySchema = {
+  $ref?: string;
+  oneOf?: readonly BodySchema[];
+  const?: unknown;
+  enum?: readonly unknown[];
+  type?: string;
+  required?: readonly string[];
+  properties?: Readonly<Record<string, BodySchema>>;
+  additionalProperties?: boolean;
+  items?: BodySchema;
+  minItems?: number;
+  maxItems?: number;
+  minLength?: number;
+  maxLength?: number;
+  minimum?: number;
+  format?: string;
+};
+
+const httpBodySchemas: Readonly<Record<string, BodySchema>> =
+  REMOTE_USER_TODO_CONTRACT.schema.$defs;
+
+function matchesBodySchema(value: unknown, schema: BodySchema): boolean {
+  if (schema.$ref) {
+    const name = schema.$ref.slice("#/$defs/".length);
+    assert.ok(
+      schema.$ref.startsWith("#/$defs/") && Object.hasOwn(httpBodySchemas, name),
+      schema.$ref,
+    );
+    return matchesBodySchema(value, httpBodySchemas[name]!);
+  }
+  if (schema.oneOf)
+    return schema.oneOf.filter((variant) => matchesBodySchema(value, variant)).length === 1;
+  if (Object.hasOwn(schema, "const")) return Object.is(value, schema.const);
+  if (schema.enum) return schema.enum.includes(value);
+  if (schema.type === "object") {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    if (!schema.required?.every((key) => Object.hasOwn(value, key))) return false;
+    return Object.entries(value).every(([key, field]) => {
+      const property = schema.properties?.[key];
+      return property ? matchesBodySchema(field, property) : schema.additionalProperties !== false;
+    });
+  }
+  if (schema.type === "array") {
+    assert.ok(schema.items);
+    return (
+      Array.isArray(value) &&
+      value.length >= (schema.minItems ?? 0) &&
+      value.length <= (schema.maxItems ?? Infinity) &&
+      value.every((item) => matchesBodySchema(item, schema.items!))
+    );
+  }
+  if (schema.type === "integer")
+    return (
+      typeof value === "number" && Number.isInteger(value) && value >= (schema.minimum ?? -Infinity)
+    );
+  if (schema.type === "boolean") return typeof value === "boolean";
+  if (schema.type === "string") {
+    if (typeof value !== "string") return false;
+    if (schema.format === "uuid" && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value))
+      return false;
+    if (schema.format === "date-time" && !Number.isFinite(Date.parse(value))) return false;
+    const length = [...value].length;
+    return length >= (schema.minLength ?? 0) && length <= (schema.maxLength ?? Infinity);
+  }
+  throw new Error(`Unsupported HTTP body schema: ${schema.type}`);
+}
+
+function assertErrorHttp(
+  http: { status: number; reasonFor?: string; body?: string },
+  sample: { status: number; body: Record<string, unknown> },
+  code: string,
+) {
+  if (!http.body) {
+    assert.deepEqual(
+      sample,
+      {
+        status: http.status,
+        body: http.reasonFor ? { error: http.reasonFor, reason: code } : { error: code },
+      },
+      code,
+    );
+    return;
+  }
+  assert.deepEqual(sample, { status: http.status, body: sample.body }, code);
+  assert.equal(sample.body.error, http.reasonFor ?? code, code);
+  assert.ok(Object.hasOwn(httpBodySchemas, http.body), http.body);
+  assert.ok(matchesBodySchema(sample.body, httpBodySchemas[http.body]!), code);
+}
+
 test("every error has a shared response example for its HTTP and IPC representations", () => {
   const codes = Object.values(REMOTE_ERROR_CODES);
   assert.equal(new Set(codes).size, codes.length);
@@ -700,14 +821,7 @@ test("every error has a shared response example for its HTTP and IPC representat
     if ("http" in error) {
       const primaryCode = "reasonFor" in error.http ? error.http.reasonFor : undefined;
       if (primaryCode) assert.ok(codes.includes(primaryCode), key);
-      assert.deepEqual(
-        sample.http,
-        {
-          status: error.http.status,
-          body: primaryCode ? { error: primaryCode, reason: error.code } : { error: error.code },
-        },
-        key,
-      );
+      assertErrorHttp(error.http, sample.http, error.code);
       const overrides = "overrides" in error.http ? error.http.overrides : undefined;
       assert.deepEqual(sample.httpStatusOverrides, overrides, key);
       const additional = "additional" in error.http ? error.http.additional : {};
@@ -750,13 +864,7 @@ test("shared retry examples exercise every policy without changing response bodi
     const sample = fixture.errors[name];
     assert.equal(contract.retry, retry, name);
     if ("http" in contract) {
-      const http = contract.http;
-      assert.deepEqual(
-        sample.http.body,
-        "reasonFor" in http
-          ? { error: http.reasonFor, reason: contract.code }
-          : { error: contract.code },
-      );
+      assertErrorHttp(contract.http, sample.http, contract.code);
     } else {
       assert.equal(sample.http, undefined, name);
     }

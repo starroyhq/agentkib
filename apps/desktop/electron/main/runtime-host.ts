@@ -7,6 +7,7 @@ import { EventEmitter } from "node:events";
 import { LOCAL_RUNTIME_SCOPE_SHADOW } from "@agentkib/backend/local-runtime-ipc";
 import {
   createStdioTransport,
+  RuntimeTransportCancelledError,
   type RuntimeProcessFactory,
   type RuntimeTransport,
   type RuntimeTransportFactory,
@@ -429,7 +430,10 @@ export class DesktopRuntimeHost extends EventEmitter {
     this.#lastError = error;
 
     if (this.#state === "stopping" || this.#restartTimer) return;
-    if (this.#restartCount >= this.#options.maxRestarts) {
+    if (
+      error instanceof RuntimeTransportCancelledError ||
+      this.#restartCount >= this.#options.maxRestarts
+    ) {
       this.#setState("failed", error);
       this.#rejectReadiness(error);
       this.emit("crash-loop", error);

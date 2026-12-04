@@ -332,9 +332,19 @@ describe.skipIf(process.platform === "win32")("Claude session ownership probe", 
       start: procStart,
     });
     expect(await f.probe.foregroundProcess(nativeId, undefined, 200, "/other")).toBeUndefined();
+    await expect(f.probe.foregroundProcess(nativeId, undefined, null, cwd, true)).rejects.toThrow(
+      "claude-owner-busy",
+    );
+    expect(await f.probe.foregroundProcess(nativeId, undefined, 200, cwd, true)).toEqual({
+      pid: 300,
+      start: procStart,
+    });
     f.process(301);
     f.record(301, { cwd });
     expect(await f.probe.foregroundProcess(nativeId, undefined, 200, cwd)).toBeUndefined();
+    await expect(f.probe.foregroundProcess(nativeId, undefined, 200, cwd, true)).rejects.toThrow(
+      "claude-owner-busy",
+    );
   });
   it("requires a verified foreground process for handover and detects disappearance or PID reuse", async () => {
     const f = fixture();

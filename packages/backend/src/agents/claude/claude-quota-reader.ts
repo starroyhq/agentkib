@@ -30,7 +30,7 @@ const CLI_ARGS = [
   "--tools",
   "",
   "--settings",
-  '{"disableAllHooks":true}',
+  '{"disableAllHooks":true,"autoMemoryEnabled":false}',
 ];
 
 // Use the CLI's own signed-in profile. Inherited API credentials, runner settings and
@@ -122,9 +122,10 @@ function projectQuota(
 ): Pick<NativeQuotaSample, "windows" | "extraUsage"> | undefined {
   const limits = record(report.rate_limits);
   const rows = limits?.limits;
-  const windows = Array.isArray(rows)
-    ? rows.map(quotaWindow).filter((row) => row !== undefined)
-    : [];
+  // The CLI can retain the last extra usage when it fails to fetch limits.
+  if (!Array.isArray(rows)) return;
+  const windows = rows.map(quotaWindow).filter((row) => row !== undefined);
+  if (rows.length > 0 && windows.length === 0) return;
   const extra = record(limits?.extra_usage);
   const extraUsage =
     typeof extra?.is_enabled === "boolean"
@@ -134,7 +135,6 @@ function projectQuota(
           currency: text(extra.currency) ?? null,
         }
       : undefined;
-  if (!windows.length && !(Array.isArray(rows) && rows.length === 0) && !extraUsage) return;
   return { windows, ...(extraUsage && { extraUsage }) };
 }
 

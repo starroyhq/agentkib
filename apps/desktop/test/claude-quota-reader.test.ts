@@ -163,7 +163,7 @@ describe("Claude native quota", () => {
         "--tools",
         "",
         "--settings",
-        '{"disableAllHooks":true}',
+        '{"disableAllHooks":true,"autoMemoryEnabled":false}',
       ],
     });
     expect(String(spawn?.cwd)).not.toBe(cli.root);
@@ -217,6 +217,18 @@ describe("Claude native quota", () => {
         windows: [],
         extraUsage: { spent: 125, limit: 900, currency: "USD" },
       },
+    });
+  });
+
+  it("refuses a stale snapshot with no limits even when it includes extra usage", async () => {
+    const cli = fixture({
+      report: {
+        rate_limits: { limits: null, extra_usage: report.rate_limits.extra_usage },
+      },
+    });
+    await expect(cli.read(new AbortController().signal)).resolves.toEqual({
+      state: "unavailable",
+      reason: "read-failed",
     });
   });
 

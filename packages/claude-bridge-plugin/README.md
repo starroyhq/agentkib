@@ -1,7 +1,7 @@
 # AgentKib Claude Code session bridge
 
 First-party local Mods plugin for Claude Code **2.1.301 or later**, using AgentKib
-bridge plugin **0.5.25**. It connects AgentKib's existing chat interface to the
+bridge plugin **0.5.26**. It connects AgentKib's existing chat interface to the
 terminal's original execution process. It never starts a replacement Claude
 process, resumes another UUID, calls a model itself, or changes the user's
 permission rules.
@@ -107,7 +107,9 @@ refusal when a handback is blocked.
   reload, the report's ID in the native user message and its following assistant
   message can recover the receipt. With `lead-report-message-ids`, the plugin
   also sends the UUID stamped by the engine on its user message, so AgentKib can
-  display the structured delivery on that history entry. An unconfirmed native submission remains
+  display the structured delivery on that history entry. Since 0.5.26, with the
+  negotiated first-frame capability, it binds the UUID before the append so the
+  card appears in the first history page. An unconfirmed native submission remains
   available for reconciliation, and later reports can proceed. Older Runtimes
   still use the intake acknowledgment before submitting a report. While the session leads,
   the tools run without asking: the plugin answers the engine's default ask for them

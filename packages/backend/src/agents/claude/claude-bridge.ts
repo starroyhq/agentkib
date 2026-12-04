@@ -147,6 +147,7 @@ import type { ContextUsage } from "../../context-usage";
 import type { ClaudeObservedPermissionMode } from "./claude-managed-runner";
 import type { WorkerObserver } from "../../orchestration-service";
 import {
+  bindOfferedTerminalReportMessage,
   canOfferTerminalReport,
   ClaudeBridgeReportStore,
   reconcileTerminalReports,
@@ -2242,10 +2243,7 @@ export class ClaudeBridge {
         reply(403, { error: "bridge-request-rejected" });
         return;
       }
-      if (this.#closed) {
-        reply(409, { error: "bridge-lease-expired" });
-        return;
-      }
+      if (this.#closed) return reply(409, { error: "bridge-lease-expired" });
       let bytes = 0;
       const chunks: Buffer[] = [];
       for await (const raw of request) {
@@ -2257,10 +2255,7 @@ export class ClaudeBridge {
         }
         chunks.push(chunk);
       }
-      if (this.#closed) {
-        reply(409, { error: "bridge-lease-expired" });
-        return;
-      }
+      if (this.#closed) return reply(409, { error: "bridge-lease-expired" });
       const value: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       if (request.url === CLAUDE_BRIDGE_PATHS.pair) {
         const ticket = z.object({ ticket: z.string().regex(/^[a-f0-9]{64}$/) }).parse(value).ticket;
@@ -2534,10 +2529,7 @@ export class ClaudeBridge {
         return;
       }
       const connection = this.#connections.get(row.target.sessionId);
-      if (!connection) {
-        reply(409, { error: "bridge-lease-expired" });
-        return;
-      }
+      if (!connection) return reply(409, { error: "bridge-lease-expired" });
       if (
         !("leaseId" in value) ||
         value.leaseId !== connection.leaseId ||
@@ -2547,10 +2539,8 @@ export class ClaudeBridge {
         value.cwd !== row.target.workspace ||
         !("instanceId" in value) ||
         value.instanceId !== connection.instanceId
-      ) {
-        reply(410, { error: "stale-bridge-lease" });
-        return;
-      }
+      )
+        return reply(410, { error: "stale-bridge-lease" });
       try {
         if (!connection.leadOnly) this.options.validate(row.target, false, row.bindingId);
         else if (request.url !== CLAUDE_BRIDGE_PATHS.events) {
@@ -2570,6 +2560,16 @@ export class ClaudeBridge {
         return;
       }
       connection.lastSeen = Date.now();
+      if (request.url === CLAUDE_BRIDGE_PATHS.reportMessage)
+        return reply(200, {
+          bound: bindOfferedTerminalReportMessage(
+            this.options.dataDir,
+            row.target.sessionId,
+            connection,
+            value,
+            () => this.#reportQueue(row.target.sessionId),
+          ),
+        });
       if (request.url === CLAUDE_BRIDGE_PATHS.events) {
         const input = bridgeEventsSchema.parse(value);
         if (

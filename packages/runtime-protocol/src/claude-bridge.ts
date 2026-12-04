@@ -4,6 +4,7 @@ import {
   CLAUDE_BRIDGE_COMPATIBILITY,
   CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
   CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE,
+  CLAUDE_BRIDGE_REPORT_FIRST_FRAME_FEATURE,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
 } from "../../claude-bridge-plugin/hooks/compatibility.js";
 import {
@@ -30,6 +31,7 @@ export {
   CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
   CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE,
+  CLAUDE_BRIDGE_REPORT_FIRST_FRAME_FEATURE,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
   CLAUDE_BRIDGE_MANAGED_ENV,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
@@ -60,6 +62,7 @@ export const CLAUDE_BRIDGE_PATHS = {
   events: "/v1/events",
   commands: "/v1/commands",
   results: "/v1/results",
+  reportMessage: "/v1/report-message",
   /** A Project Agent's worker tool call (feature `lead-tools`). */
   leadCall: "/v1/lead-call",
 } as const;
@@ -79,6 +82,8 @@ export const CLAUDE_BRIDGE_PATHS = {
  *   An offered report stays at the host until the terminal confirms native submission by ID.
  * - `lead-report-message-ids`: confirmed reports can also provide the native user message UUID
  *   in `reportAckMessages`. Reports without a verified UUID still use `reportAckIds`.
+ * - `lead-report-first-frame`: the offered report and its native row can be bound before append.
+ *   This is a presentation binding. Native delivery is still confirmed by the command poll.
  * - `lead-worker-settings`: the plugin confirms `leadWorkerSettings: true` in its command
  *   poll before the host offers `worker_settings` or accepts a call to it.
  * - `lead-worker-review`: opt-in for `worker_review` via `leadWorkerReview` on the same lease.
@@ -108,6 +113,7 @@ export const CLAUDE_BRIDGE_FEATURES = [
   CLAUDE_BRIDGE_LEAD_TOOLS_REGISTRATION_FEATURE,
   "lead-report-acks",
   "lead-report-message-ids",
+  CLAUDE_BRIDGE_REPORT_FIRST_FRAME_FEATURE,
   "open-model-picker",
   CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE,
   "terminal-subagents",
@@ -132,6 +138,7 @@ const PROJECT_AGENT_FEATURES: ReadonlySet<string> = new Set([
   CLAUDE_BRIDGE_LEAD_TOOLS_REGISTRATION_FEATURE,
   "lead-report-acks",
   "lead-report-message-ids",
+  CLAUDE_BRIDGE_REPORT_FIRST_FRAME_FEATURE,
   "lead-rate-limit-pause",
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
   CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
@@ -147,7 +154,9 @@ export function claudeBridgeFeatures(
   return CLAUDE_BRIDGE_FEATURES.filter(
     (feature) =>
       (projectAgent || !PROJECT_AGENT_FEATURES.has(feature)) &&
-      ((feature !== "input-message-ids" && feature !== CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE) ||
+      ((feature !== "input-message-ids" &&
+        feature !== CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE &&
+        feature !== CLAUDE_BRIDGE_REPORT_FIRST_FRAME_FEATURE) ||
         clientFeatures?.includes(feature) === true),
   );
 }

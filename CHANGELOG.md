@@ -10,7 +10,7 @@
 - Desktop and paired Web show the outgoing queue above the composer in managed Claude Code sessions. Queue previews show the actual Worker task, editing preserves line breaks, and **Pause queue** is separate from individual message actions. The managed Codex queue control stays in place when temporarily unavailable, and a queued Codex input appears before its tool calls and reply.
 - Desktop and paired Web question cards show recommended choices and progress while you answer. Answered cards open as summaries and can be expanded to review the choices. You can also retry loading a sent image when its read check fails.
 - The desktop Worker assignment dialog updates eligibility while open and preserves other selections. Devin checks its own workspace trust list after a restart. Antigravity sessions that can only be read are labelled **View only**.
-- Desktop lists keep the selected detail while you search, filter, or page. On desktop and paired Web, typing while reading earlier messages keeps the visible text in place. A usable session directory stays visible during a scan without a failure notice. Incomplete coverage still shows a notice after a scan stops.
+- Desktop lists keep the selected detail while you search, filter, or page. On desktop and paired Web, typing while reading earlier messages keeps the visible text in place. Scan progress alone no longer shows a failure notice when the session directory is usable. The app still reports read failures or incomplete coverage after a scan stops.
 - A covered desktop window keeps its conversation stream, and a paused stream resubscribes as soon as the window returns. On macOS, system sleep no longer counts toward Worker offline or no-progress timers.
 - Compatible DeepSeek Harness sessions keep messages queued from AgentKib in its outgoing queue. When quitting or switching to a newer host would interrupt DeepSeek Harness messages still waiting in its own queue, AgentKib asks before continuing.
 - Computer linking, host registration, and recovery of interrupted work use consistent status wording when the outcome is unconfirmed.
@@ -23,7 +23,7 @@
 - 托管 Claude Code 的输入框上方可在桌面和配对网页查看待发队列。队列预览显示 Worker 的任务正文，编辑保留换行，「暂停队列」与单项操作分开。托管 Codex 的队列暂不可用时，入口保留在原位，排队输入会显示在同一轮的工具调用和回复之前。
 - 桌面和配对网页的提问卡作答时显示推荐选项和进度。已答卡默认显示摘要，展开可查看选项。已发送图片读取核验失败后也可以重新加载。
 - 桌面指派弹窗打开时会更新 Worker 资格，并保留其他勾选。重启后仍会检查 Devin 自己的工作区信任清单。只读 Antigravity 会话显示「仅可查看」。
-- 在桌面列表搜索、筛选或翻页时保留当前详情。在桌面和配对网页上翻阅读时，输入草稿不会移动可见正文。目录可用时，扫描期间保留列表并收起失败提示；扫描停止后覆盖仍不完整时会提示。
+- 在桌面列表搜索、筛选或翻页时保留当前详情。在桌面和配对网页上翻阅读时，输入草稿不会移动可见正文。目录可用时，扫描进度本身不再触发失败提示。读取失败或扫描停止后覆盖仍不完整时，应用仍会提示。
 - 桌面窗口被遮挡时保持会话连接，回到窗口后立即恢复已暂停的会话流。macOS 系统睡眠不计入 Worker 的离线和无进展时长。
 - 兼容的 DeepSeek Harness 会话可将从 AgentKib 加入的消息留在 AgentKib 的待发队列。退出或切换到新版后台会中断 DeepSeek Harness 自己的待发消息时，AgentKib 会先询问。
 - 电脑绑定、宿主登记和退出后恢复任务等场景统一了「结果未确认」相关状态用词。
@@ -36,7 +36,7 @@
 - 桌面與配對網頁可在受管理的 Claude Code 輸入框上方查看待發佇列。預覽顯示 Worker 的任務本文，編輯保留換行，「暫停佇列」與個別操作分開。受管理的 Codex 佇列暫時無法使用時，入口仍留在原處，排入佇列的輸入會顯示在同一回合的工具呼叫和回覆之前。
 - 桌面與配對網頁的提問卡在作答時顯示推薦選項和進度。已答卡預設顯示摘要，可展開查看選項。已傳送的圖片讀取驗證失敗後也能重新載入。
 - 桌面指派視窗開啟時會更新 Worker 資格，並保留其他勾選。重新啟動後仍會檢查 Devin 自己的工作區信任清單。唯讀的 Antigravity 對話會顯示「僅可查看」。
-- 在桌面清單搜尋、篩選或換頁時會保留選取的詳細資料。在桌面與配對網頁往上閱讀時，輸入草稿不會移動可見的本文。目錄可用時，掃描期間會保留清單並收起失敗提示；掃描停止後涵蓋範圍仍不完整時會顯示提示。
+- 在桌面清單搜尋、篩選或換頁時會保留選取的詳細資料。在桌面與配對網頁往上閱讀時，輸入草稿不會移動可見的本文。目錄可用時，掃描進度本身不再觸發失敗提示。讀取失敗或掃描停止後涵蓋範圍仍不完整時，應用程式仍會顯示提示。
 - 桌面視窗被遮住時保持對話連線，回到視窗後立即恢復已暫停的對話串流。macOS 系統睡眠不計入 Worker 的離線和無進展時間。
 - 相容的 DeepSeek Harness 對話可將從 AgentKib 加入的訊息保留在 AgentKib 的待發佇列。結束或切換至較新的主機會中斷 DeepSeek Harness 自己的待發訊息時，AgentKib 會先詢問。
 - 電腦綁定、主機登記與結束後繼續任務等情況統一了「結果未確認」相關狀態用語。
@@ -49,7 +49,7 @@
 - デスクトップとペアリング済みの Web では、管理下の Claude Code の入力欄の上に送信待ちのキューを表示します。プレビューには Worker のタスク本文が表示され、編集しても改行が保持されます。「キューを一時停止」は個別の操作から分かれました。管理下の Codex のキューは一時的に使えない場合も同じ位置に表示され、キューから送られた入力は同じターンのツール呼び出しと回答より前に並びます。
 - デスクトップとペアリング済みの Web では、質問への回答中におすすめの選択肢と進捗が表示されます。回答済みカードは要約で表示され、展開すると選択肢を確認できます。送信済み画像の読み取り確認に失敗した場合は再試行できます。
 - デスクトップの Worker 割り当て画面は、開いたままでも候補の状態を更新し、ほかの選択を保持します。再起動後も Devin 自身のワークスペース信頼リストを確認します。閲覧のみの Antigravity セッションには「閲覧のみ」と表示します。
-- デスクトップの一覧で検索、絞り込み、ページ移動をしても、選択した詳細は保持されます。デスクトップやペアリング済みの Web で過去のメッセージを読みながら下書きを入力しても、表示中の本文は動きません。利用可能なセッション一覧はスキャン中も表示され、読み取り失敗の通知は出ません。スキャン終了後も対象範囲の読み込みが不完全な場合は通知します。
+- デスクトップの一覧で検索、絞り込み、ページ移動をしても、選択した詳細は保持されます。デスクトップやペアリング済みの Web で過去のメッセージを読みながら下書きを入力しても、表示中の本文は動きません。セッション一覧が利用可能な場合、スキャンの進捗だけで読み取り失敗は表示されません。読み取りに失敗した場合やスキャン停止後も読み込みが不完全な場合は、引き続き通知します。
 - デスクトップのウィンドウが覆われてもセッションの接続を維持し、ウィンドウに戻ると一時停止していたストリームをすぐに再開します。macOS のスリープ時間は Worker のオフライン時間や進捗がない時間に含めません。
 - 対応する DeepSeek Harness セッションでは、AgentKib からキューに入れたメッセージは AgentKib に残ります。終了や新しいホストへの切り替えで DeepSeek Harness 側の送信待ちのメッセージが中断される場合は、先に確認を表示します。
 - パソコンの関連付け、ホストの登録、終了時に中断した作業の再開で、結果が未確認の場合の表示を統一しました。

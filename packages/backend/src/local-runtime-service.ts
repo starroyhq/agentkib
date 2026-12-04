@@ -18,7 +18,11 @@ import {
   finishCatalogReadStage,
   startCatalogReadStage,
 } from "./catalog-read-trace";
-import { startLocalRuntimeDiagnostics } from "./local-runtime-activity";
+import {
+  isLocalRuntimePower,
+  localRuntimePowerReply,
+  startLocalRuntimeDiagnostics,
+} from "./local-runtime-activity";
 import type { LocalRuntimeRequestObservation } from "./local-runtime-request-result";
 import {
   assertPrivateRuntimePath,
@@ -629,6 +633,12 @@ export async function serveLocalRuntime(
         const reply = failure(null, -32700, "Parse error");
         diagnostics.activity.begin("other")?.(reply, "not-dispatched");
         writeFrame(client, reply);
+        return;
+      }
+      // A desktop client forwards the system's sleep and wake; this runtime then trusts only those.
+      if (isLocalRuntimePower(value)) {
+        if (admitted(client))
+          writeFrame(client, localRuntimePowerReply(value, diagnostics.activity));
         return;
       }
       if (isLocalRuntimeScopeShadow(value)) {

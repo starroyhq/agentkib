@@ -12,6 +12,7 @@ import {
 import {
   createWorkerReview,
   finishWorkerReview,
+  holdForParticipantQuota,
   observeWorkerReviewEnd,
   observeWorkerReviewStart,
   reviewRequestId,
@@ -397,13 +398,193 @@ describe("Worker review delivery", () => {
     expect(f.options.dispatch).not.toHaveBeenCalled();
   });
 
-  it("does not infer that an unresolved request was unsent when a review expires", async () => {
+  it("keeps an accepted queued review through a weekly hold without dispatching it again", async () => {
+    const f = fixture();
+    await f.start().run();
+    const originalRequest = f.current().delivery.requestId;
+    f.advance(REVIEW_STALL_MS / 2);
+    f.options.preflight.mockResolvedValue({ state: "waiting-limit" });
+    await f.start().run();
+    f.advance(REVIEW_EXPIRY_MS * 7);
+    // A failed live read is not recovery evidence.
+    f.options.preflight.mockResolvedValue({ state: "refused", reason: "worker-state-unavailable" });
+    await f.start().run();
+    expect(f.current()).toMatchObject({
+      hold: "participant-usage-limit",
+      delivery: { requestId: originalRequest, status: "queued" },
+    });
+    expect(f.options.report).not.toHaveBeenCalled();
+    f.options.preflight.mockResolvedValue({ state: "ready", busy: false, idle: true });
+    await f.start().run();
+    expect(f.current().delivery.status).toBe("queued");
+    expect(f.current().hold).toBeUndefined();
+    expect(f.current().finishedAt).toBeUndefined();
+    f.advance(REVIEW_STALL_MS / 2);
+    await f.start().run();
+    expect(f.current().outcome).toBe("not-started");
+    expect(f.options.dispatch).toHaveBeenCalledTimes(1);
+    expect(f.options.report).toHaveBeenCalledOnce();
+  });
+
+  it("preserves a pending step and its earlier refusal time through a legacy quota hold", async () => {
+    const review = firstReview();
+    const heldAt = now + REVIEW_STALL_MS / 2;
+    review.updatedAt = heldAt;
+    review.hold = "participant-usage-limit";
+    review.delivery.refusedAt = now;
+    const f = fixture(review);
+    const pump = f.start();
+    f.advance(REVIEW_EXPIRY_MS * 2);
+    f.options.preflight.mockResolvedValue({ state: "refused", reason: "worker-state-unavailable" });
+    await pump.run();
+    expect(f.current()).toEqual(review);
+    expect(f.options.dispatch).not.toHaveBeenCalled();
+    expect(f.options.report).not.toHaveBeenCalled();
+
+    const releaseAt = f.advance(1);
+    f.options.preflight.mockResolvedValue({ state: "ready", busy: false, idle: true });
+    await pump.run();
+    expect(f.current()).toMatchObject({
+      delivery: {
+        status: "queued",
+        requestId: review.delivery.requestId,
+      },
+    });
+    expect(f.current().hold).toBeUndefined();
+    expect(f.current().quotaHeldAt).toBeUndefined();
+    expect(f.options.dispatch).toHaveBeenCalledOnce();
+    expect(f.options.dispatch.mock.calls[0]?.[0].delivery.refusedAt).toBe(
+      releaseAt - (heldAt - now),
+    );
+  });
+
+  it("settles only the quota hold when a queued step starts under a user pause", () => {
+    const initial = firstReview();
+    const review: WorkerReview = {
+      ...initial,
+      hold: "user-paused",
+      quotaHeldAt: now,
+      delivery: { ...initial.delivery, status: "queued" },
+    };
+    expect(observeWorkerReviewStart(review, reviewer.laneId, "different-request", now + 1)).toBe(
+      review,
+    );
+    const running = observeWorkerReviewStart(
+      review,
+      reviewer.laneId,
+      review.delivery.requestId,
+      now + 1,
+    );
+    expect(running).toMatchObject({
+      hold: "user-paused",
+      delivery: { status: "running", requestId: review.delivery.requestId, runningAt: now + 1 },
+    });
+    expect(running.quotaHeldAt).toBeUndefined();
+  });
+
+  it("shows the same quota wait after a user pauses and resumes", async () => {
+    const f = fixture();
+    const pump = f.start();
+    f.options.preflight.mockResolvedValue({ state: "waiting-limit" });
+    await pump.run();
+    const initialHold = f.current().quotaHeldAt;
+    expect(initialHold).toBe(now);
+
+    f.advance(1000);
+    f.options.preflight.mockResolvedValue({ state: "ready", busy: false, pause: "user-paused" });
+    await pump.run();
+    expect(f.current()).toMatchObject({ hold: "user-paused", quotaHeldAt: initialHold });
+
+    const held = f.current();
+    expect(
+      holdForParticipantQuota(
+        held,
+        now + 1001,
+        { ...held.delivery, nextAt: now + 1002 },
+        "user-paused",
+      ),
+    ).toMatchObject({ hold: "user-paused", quotaHeldAt: initialHold });
+
+    f.advance(REVIEW_EXPIRY_MS * 2);
+    f.options.preflight.mockResolvedValue({ state: "waiting-limit" });
+    await pump.run();
+    expect(f.current()).toMatchObject({
+      hold: "participant-usage-limit",
+      quotaHeldAt: initialHold,
+    });
+    expect(f.options.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("clears a participant's quota hold when a verdict advances the exchange", async () => {
+    const initial = firstReview();
+    const f = fixture(
+      observeWorkerReviewStart(
+        { ...initial, delivery: { ...initial.delivery, status: "queued" } },
+        reviewer.laneId,
+        initial.delivery.requestId,
+        now,
+      ),
+    );
+    const pump = f.start();
+    f.options.preflight.mockResolvedValue({ state: "waiting-limit" });
+    await pump.run();
+    expect(f.current()).toMatchObject({ hold: "participant-usage-limit", quotaHeldAt: now });
+    f.complete("completed-turn", { result: "changes", count: 1 });
+    expect(f.current()).toMatchObject({ waitingFor: "author", delivery: { status: "pending" } });
+    expect(f.current().hold).toBeUndefined();
+    expect(f.current().quotaHeldAt).toBeUndefined();
+    f.options.preflight.mockResolvedValue({ state: "ready", busy: false, idle: true });
+    await pump.run();
+    expect(f.options.dispatch.mock.calls[0]?.[1]).toEqual(author);
+  });
+
+  it.each([false, true])(
+    "suspends an explicit last-moment limit refusal and respects the receipt (verified: %s)",
+    async (verified) => {
+      const review = firstReview();
+      const f = fixture(review);
+      f.options.dispatch.mockResolvedValueOnce({
+        outcome: "not-dispatched",
+        reason: "worker-usage-limited",
+      });
+      if (verified) {
+        f.options.readReceipt.mockResolvedValue({
+          status: "not-dispatched",
+          reason: "worker-usage-limited",
+        });
+      }
+      await f.start().run();
+      expect(f.current()).toMatchObject({
+        hold: "participant-usage-limit",
+        delivery: { status: "pending", attempt: verified ? 1 : 0 },
+      });
+      const retry = f.current().delivery.requestId;
+      expect(retry).toBe(
+        verified ? reviewRequestId(review, "reviewer", 1, 1) : review.delivery.requestId,
+      );
+      f.advance(REVIEW_EXPIRY_MS * 2);
+      f.options.preflight.mockResolvedValue({ state: "waiting-limit" });
+      await f.start().run();
+      expect(f.options.dispatch).toHaveBeenCalledTimes(1);
+      expect(f.options.report).not.toHaveBeenCalled();
+      f.options.preflight.mockResolvedValue({ state: "ready", busy: false, idle: true });
+      await f.start().run();
+      expect(f.options.dispatch.mock.calls[1]?.[0].delivery.requestId).toBe(retry);
+      expect(f.current().delivery.status).toBe("queued");
+    },
+  );
+
+  it("settles an unknown receipt on its original deadline even during a quota hold", async () => {
     const initial = firstReview();
     initial.delivery.status = "dispatching";
+    initial.hold = "participant-usage-limit";
+    initial.quotaHeldAt = now;
     const f = fixture(initial);
-    f.advance(REVIEW_EXPIRY_MS);
+    f.advance(REVIEW_STALL_MS);
     await f.start().run();
     expect(f.current().outcome).toBe("delivery-unconfirmed");
+    expect(f.options.readReceipt).toHaveBeenCalledExactlyOnceWith(initial, reviewer);
+    expect(f.options.preflight).not.toHaveBeenCalled();
     expect(f.options.dispatch).not.toHaveBeenCalled();
   });
 

@@ -229,5 +229,7 @@ it("prevents the resizable conversation wrapper from adding a second vertical sc
   const view = reader();
   const panel = view.container.querySelector<HTMLElement>('[id="conversation"]');
   expect(panel?.firstElementChild).toHaveClass("overflow-hidden!");
-  expect(view.viewport.querySelector(".reader-composer")).toBeInTheDocument();
+  const composer = view.container.querySelector<HTMLElement>(".reader-composer");
+  expect(composer).toBeInTheDocument();
+  expect(view.viewport).not.toContainElement(composer);
 });

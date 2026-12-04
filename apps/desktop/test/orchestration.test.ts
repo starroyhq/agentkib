@@ -682,6 +682,20 @@ it("scopes the lead's active review overview to both participants and reports wa
   expect(limited).not.toHaveProperty("reviews");
   expect(await overview(["w2"])).toBeNull();
 
+  orchestration.pause(LEAD, "user-paused");
+  await orchestration.catchUp();
+  expect((await overview(["w1", "w2"]))?.reviews).toMatchObject([{ exchange, status: "paused" }]);
+  orchestration.resume(LEAD, DEVICE);
+  await orchestration.catchUp();
+  await orchestration.catchUp();
+  expect((await overview(["w1", "w2"]))?.reviews).toMatchObject([
+    { exchange, status: "waiting-limit" },
+  ]);
+  expect(parse(await orchestration.call(LEAD, "worker_list", {})).reviews).toMatchObject([
+    { exchange, status: "participant-usage-limit" },
+  ]);
+  expect(calls).toHaveLength(0);
+
   await orchestration.update({ ...OWNER, scope: { maxAutoTurns: 5 } });
   orchestration.pause(LEAD, "auto-turn-limit");
   expect((await overview(["w1", "w2"]))?.reviews).toMatchObject([
@@ -1013,7 +1027,11 @@ it.each([false, true])(
       await orchestration.catchUp();
       expect((await tool("worker_review", { exchange })).status).toBe("participant-usage-limit");
       const continued = randomUUID();
-      lives.set(WORKER, { status: "running", turnId: continued, usageLimit: null });
+      lives.set(WORKER, {
+        status: "running",
+        turnId: continued,
+        usageLimit: { kind: "weekly", resetsAt: now + 60_000, continueAt: null, manual: "stale" },
+      });
       orchestration.workerTaskStarted(WORKER, randomUUID(), continued, undefined, true);
       await orchestration.catchUp();
       expect((await tool("worker_review", { exchange })).status).toBe("running");

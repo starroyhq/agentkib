@@ -19,6 +19,7 @@ import {
   REMOTE_NOTIFICATION_POLICY_CONTRACT,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
   REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT,
+  REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT,
   REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT,
   REMOTE_READ_STATE_UPDATE_CONTRACT,
   REMOTE_RECEIPT_ROUTE,
@@ -59,6 +60,40 @@ const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
 );
 
+const teamFixture = JSON.parse(
+  readFileSync(new URL("./fixtures/project-agent-team-template.json", import.meta.url), "utf8"),
+);
+
+test("team templates negotiate independently from existing Worker assignment", () => {
+  const contract = REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT;
+  const key = REMOTE_CAPABILITIES.access.projectAgentTeamTemplateVersion;
+  assert.ok(contract.optional);
+  assert.equal(
+    teamFixture.capableHost[key],
+    REMOTE_FEATURE_VERSIONS.projectAgentTeamTemplateVersion,
+  );
+  assert.equal(Object.hasOwn(teamFixture.oldHost.access, key), false);
+  const { [contract.overviewField]: team, ...lead } = teamFixture.freeOverview.lead;
+  assert.deepEqual(lead, teamFixture.oldHost.overview.lead);
+  assert.deepEqual(team, { revision: 0, teamRevision: 0, templateId: null, positions: [] });
+  assert.equal(teamFixture.readQuery.operation, contract.readOperation);
+  for (const input of [teamFixture.assignExisting, teamFixture.assignNewSession]) {
+    assert.equal(input.operation, REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT.assignOperation);
+    assert.equal(input.workers.length, 1);
+    assert.equal(input[contract.assignmentField].positionId, "pos-qa");
+    assert.equal(Object.hasOwn(input, "model"), false);
+  }
+  assert.equal(teamFixture.saveTier.operation, contract.saveOperation);
+  assert.equal(teamFixture.setCover.operation, contract.coverOperation);
+  assert.ok(
+    teamFixture.saveTier.confirmedRemovals.every(({ sessionId, positionId }) =>
+      teamFixture.configuredOverview.lead.team.positions.some(
+        (position) => position.sessionId === sessionId && position.positionId === positionId,
+      ),
+    ),
+  );
+});
+
 test("peer history uses shared message, page and controller cache budgets", () => {
   assert.equal(SESSION_MESSAGE_LIMITS.bytes, 640 * 1024);
   assert.equal(SESSION_HISTORY_LIMITS.pageBytes, 2 * 1024 * 1024);
@@ -78,7 +113,9 @@ const sessionStateSamples = JSON.parse(
   | "unconfirmedSettings"
   | "terminalWaitingForSendAck"
   | "workspaceMismatchWithFork"
-  | "writerCleanupUnconfirmed",
+  | "writerCleanupUnconfirmed"
+  | "writerCleanupHostRestartWithFork"
+  | "writerCleanupHostRestartOnly",
   SessionStateSample
 >;
 
@@ -140,6 +177,42 @@ test("shared live examples preserve the legacy payload and opt into a closed ses
       { kind: "action", action: "fork" },
     ],
   });
+  for (const [sample, mayFork] of [
+    [samples.writerCleanupHostRestartWithFork, true],
+    [samples.writerCleanupHostRestartOnly, false],
+  ] as const) {
+    const state = parseSessionState(sample.live.state)!;
+    assert.deepEqual(state.controls.send, {
+      state: "disabled",
+      reason: "writer-unconfirmed",
+      recoveries: [
+        ...(mayFork ? [{ kind: "action", action: "fork" }] : []),
+        { kind: "automatic", signal: "host-restart" },
+      ],
+    });
+    assert.equal(state.controls.fork.state, mayFork ? "enabled" : "disabled");
+  }
+});
+
+test("skips future recovery choices without hiding the state or enabling a control", () => {
+  const samples = JSON.parse(
+    readFileSync(
+      new URL("./fixtures/session-state-future-recoveries.json", import.meta.url),
+      "utf8",
+    ),
+  ) as Record<string, { send: object; expected: object[] }>;
+  const worker = parseSessionState(sessionStateSamples.managedWorker.live.state)!;
+  for (const [name, { send, expected }] of Object.entries(samples)) {
+    const input = { ...worker, controls: { ...worker.controls, send } };
+    const snapshot = structuredClone(input);
+    const parsed = parseSessionState(input);
+    assert.deepEqual(
+      parsed,
+      { ...worker, controls: { ...worker.controls, send: { ...send, recoveries: expected } } },
+      name,
+    );
+    assert.deepEqual(input, snapshot, name);
+  }
 });
 
 test("rejects malformed session state combinations from the shared TS and Dart fixtures", () => {

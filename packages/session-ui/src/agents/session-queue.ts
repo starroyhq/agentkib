@@ -94,6 +94,25 @@ export function queueAccessGranted(access?: Access | null) {
   return access?.status === "approved" && access.device?.advancedControl === true;
 }
 
+export function lockedClaudeQueue(live?: Live) {
+  return live?.executionMode === "claude-managed" && live.status === "outcome-unknown";
+}
+
+export function canDeleteLockedQueue(
+  live?: Live,
+  capabilities?: SessionCapabilities,
+  access?: Access | null,
+) {
+  return (
+    lockedClaudeQueue(live) &&
+    !live?.ownershipReason &&
+    capabilities?.sessionId === live?.sessionId &&
+    capabilities?.features["queue-delete"]?.available === true &&
+    queueAccessGranted(access) &&
+    access?.device?.send === true
+  );
+}
+
 export function queueActionGranted(
   panel: SessionQueuePanel | undefined,
   action: SessionQueueAction,

@@ -12,6 +12,7 @@ import {
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
   CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
   CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
+  CLAUDE_BRIDGE_USER_TODO_FEATURE,
   OPTIONAL_LEAD_TOOLS,
 } from "../../claude-bridge-plugin/hooks/lead-tools.js";
 export {
@@ -20,6 +21,7 @@ export {
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
   CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
   CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
+  CLAUDE_BRIDGE_USER_TODO_FEATURE,
   OPTIONAL_LEAD_TOOLS,
 };
 export {
@@ -80,6 +82,7 @@ export const CLAUDE_BRIDGE_PATHS = {
  * - `lead-worker-settings`: the plugin confirms `leadWorkerSettings: true` in its command
  *   poll before the host offers `worker_settings` or accepts a call to it.
  * - `lead-worker-review`: opt-in for `worker_review` via `leadWorkerReview` on the same lease.
+ * - `lead-user-todo`: the plugin opts into `worker_usertodo` via `leadUserTodo`.
  * - `lead-worker-notice`: the plugin opts into `worker_notice` via `leadWorkerNotice`.
  *   Hosts advertise it once they provide the tool.
  * - `lead-host-resources`: a `worker_list` call can include `leadHostResources: true` to
@@ -120,6 +123,7 @@ export const CLAUDE_BRIDGE_FEATURES = [
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
   CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
   CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
+  CLAUDE_BRIDGE_USER_TODO_FEATURE,
   CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
 ] as const;
 
@@ -132,6 +136,7 @@ const PROJECT_AGENT_FEATURES: ReadonlySet<string> = new Set([
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
   CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
   CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
+  CLAUDE_BRIDGE_USER_TODO_FEATURE,
   CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
 ]);
 
@@ -417,6 +422,7 @@ export interface ClaudeBridgeCommandsRequest extends ClaudeBridgeLease {
   leadWorkerSettings?: true;
   leadWorkerReview?: true;
   leadWorkerNotice?: true;
+  leadUserTodo?: true;
 }
 
 export interface ClaudeBridgeCommandsResponse {

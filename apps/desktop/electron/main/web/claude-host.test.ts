@@ -105,7 +105,9 @@ describe("Claude host control boundary", () => {
     });
   }
   async function pairBrowser(
-    grants: Partial<Pick<WebDevice, "send" | "approve" | "manage" | "attachments">>,
+    grants: Partial<
+      Pick<WebDevice, "send" | "approve" | "manage" | "attachments" | "advancedControl">
+    >,
   ) {
     const access = await http("/access");
     cookie = access.cookies![0].split(";")[0];
@@ -1811,6 +1813,120 @@ describe("Claude host control boundary", () => {
     managed.mockResolvedValue(capabilities({}));
     expect((await http(route)).body.features).not.toHaveProperty("writer-cleanup-restart");
   });
+
+  it.each(["missing-send", "allowed", "changed-writer", "changed-route", "claimed"] as const)(
+    "admits pending deletion from a locked Claude queue (%s)",
+    async (scenario) => {
+      const send = scenario === "allowed" || scenario === "changed-route" || scenario === "claimed";
+      cookie = "";
+      await pairBrowser({ send, advancedControl: true });
+      const sessionId = "claude-session";
+      const live = {
+        sessionId,
+        workspaceId: "workspace",
+        runtimeBootId: "runtime-one",
+        executionMode: "claude-managed",
+        status: "outcome-unknown",
+        sendEnabled: false,
+        revision,
+      };
+      const features = {
+        "queue-list": { available: true },
+        "queue-delete": { available: true },
+      };
+      const original = runtime.getMockImplementation()!;
+      const requestId = randomUUID();
+      const queuedSubmissionId = "pending-only";
+      const request = async (value: unknown) => {
+        const params = value as { operation?: string; publicInputHash?: string };
+        if (params.operation === "live") return live;
+        if (params.operation === "capabilities")
+          return {
+            ...live,
+            features,
+            ...(scenario === "changed-writer" && { executionMode: "claude-follower" }),
+          };
+        if (params.operation === "queue-list") {
+          return { data: [{ id: queuedSubmissionId, status: "pending" }] };
+        }
+        if (
+          params.operation === "queue-delete" &&
+          (scenario === "claimed" || scenario === "changed-route")
+        ) {
+          const ack = {
+            accepted: false,
+            completed: false,
+            controlOutcome: "not-dispatched",
+            requestId,
+            sessionId,
+            runtimeBootId: live.runtimeBootId,
+            error: "control-preflight-rejected",
+            reason:
+              scenario === "claimed"
+                ? REMOTE_ERROR_CODES.queueItemUnavailableDetail
+                : REMOTE_ERROR_CODES.staleClaudeRevision,
+          };
+          receipts.set(requestId, {
+            found: true,
+            requestId,
+            sessionId,
+            runtimeBootId: live.runtimeBootId,
+            executionMode: live.executionMode,
+            status: "not-dispatched",
+            operation: "queue-delete",
+            publicInputHash: params.publicInputHash,
+            ack,
+          });
+          return ack;
+        }
+        return original(value);
+      };
+      runtime.mockImplementation(request);
+      managed.mockImplementation(request);
+      if (scenario !== "changed-writer")
+        expect(
+          await http(`/managed/capabilities?agent=claude-code&sessionId=${sessionId}`),
+        ).toMatchObject({
+          status: 200,
+          body: {
+            features: { "queue-list": { available: true }, "queue-delete": { available: send } },
+          },
+        });
+      const action = {
+        agent: "claude-code",
+        operation: "queue-delete",
+        sessionId,
+        requestId,
+        queuedSubmissionId,
+        bootId,
+        expectedRevision: revision,
+      };
+      const result = await http("/managed/action", action);
+      if (scenario === "changed-writer" || scenario === "changed-route" || scenario === "claimed") {
+        expect(result.status).toBe(409);
+        expect(result.body).toEqual({
+          error: scenario === "claimed" ? REMOTE_ERROR_CODES.queueItemUnavailable : "stale_state",
+          controlOutcome: "not-dispatched",
+        });
+      } else expect(result.status).toBe(send ? 200 : 403);
+      const dispatched = expect.objectContaining({ operation: "queue-delete", queuedSubmissionId });
+      if (send) {
+        expect(runtime).toHaveBeenCalledWith(
+          expect.objectContaining({
+            operation: "queue-delete",
+            queuedSubmissionId,
+            expectedClaudeQueueMode: "claude-managed",
+          }),
+        );
+        if (scenario === "claimed" || scenario === "changed-route") {
+          expect(await http("/managed/action", action)).toEqual(result);
+          expect(
+            runtime.mock.calls.filter(([value]) => dispatched.asymmetricMatch(value)),
+          ).toHaveLength(1);
+        }
+      } else expect(runtime).not.toHaveBeenCalledWith(dispatched);
+    },
+  );
 
   it("projects Claude capabilities through actual device roles and LAN transport restrictions", async () => {
     const features = Object.fromEntries(

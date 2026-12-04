@@ -1501,6 +1501,7 @@ describe("a Codex Project Agent's thread", () => {
       "worker_stop",
       "worker_restart",
       "worker_notice",
+      "worker_usertodo",
     ]);
     // Released while its turn runs: the thread starts again once the turn ends.
     enabled = false;

@@ -171,7 +171,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     },
   );
 
-  it("offers End process inside the restart lock when the host permits it", async () => {
+  it("keeps End process out of the restart lock even with conflicting capabilities", () => {
     const managedAction = vi.fn(async () => ({ reconciled: true }));
     const view = render(
       <SessionUnavailableSlot
@@ -198,16 +198,11 @@ describe("SessionUnavailableSlot (Slot B)", () => {
         refresh={vi.fn()}
       />,
     );
-    const button = screen.getByRole("button", { name: "End process" });
     const lock = view.container.querySelector("[data-session-composer-lock]");
     expect(lock).toBeVisible();
-    expect(lock).toContainElement(button);
-    expect(button).toBeEnabled();
-    await act(async () => fireEvent.click(button));
-    expect(managedAction).toHaveBeenCalledExactlyOnceWith(
-      "reconcile",
-      expect.objectContaining({ endOwnedProcess: true, expectedRevision: 7 }),
-    );
+    expect(screen.getByText("Writes locked · Restart Mac")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "End process" })).not.toBeInTheDocument();
+    expect(managedAction).not.toHaveBeenCalled();
   });
 
   it("only offers permitted recovery actions in the restart card", async () => {

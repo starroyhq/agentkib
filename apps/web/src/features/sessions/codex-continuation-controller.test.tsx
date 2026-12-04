@@ -29,6 +29,7 @@ import { pendingScope, readPending, rememberPending } from "@agentkib/session-ui
 vi.mock("../../../../../packages/session-ui/src/conversation/preferences/use-appearance", () => ({
   useAppearance: () => {},
 }));
+const streamFixture = vi.hoisted(() => ({ ready: true }));
 vi.mock("../../../../../packages/session-ui/src/conversation/sessions/use-session-live", () => ({
   useSessionLive: ({
     selected,
@@ -42,8 +43,8 @@ vi.mock("../../../../../packages/session-ui/src/conversation/sessions/use-sessio
     setControlReady: (ready: boolean) => void;
   }) => {
     useEffect(() => {
-      streamReady.current = !!selected;
-      setControlReady(!!selected && !refreshRequired.current);
+      streamReady.current = !!selected && streamFixture.ready;
+      setControlReady(streamReady.current && !refreshRequired.current);
     }, [selected, streamReady, refreshRequired, setControlReady]);
   },
 }));
@@ -139,6 +140,46 @@ async function open(host: ReturnType<typeof baseFixture>) {
   expect(view.result.current.capabilities?.features.fork?.available).toBe(true);
   return view;
 }
+
+it("dispatches locked queue deletion while an earlier write is still being reconciled", async () => {
+  streamFixture.ready = false;
+  const live: Live = {
+    ...baseIdle("original", "claude-code"),
+    status: "outcome-unknown",
+    sendEnabled: false,
+  };
+  const host = baseFixture(live, "claude-code");
+  const access = await host.client.access();
+  vi.mocked(host.client.access).mockResolvedValue({
+    ...access,
+    device: { ...access.device!, advancedControl: true },
+  });
+  const requestId = crypto.randomUUID();
+  rememberPending(host.scope, { requestId, sessionId: "original", kind: "release" });
+  vi.mocked(host.client.sessionCapabilities).mockResolvedValue({
+    sessionId: "original",
+    executionMode: "claude-managed",
+    status: "outcome-unknown",
+    features: { fork: { available: true }, "queue-delete": { available: true } },
+  });
+  const { result } = await open(host);
+  expect(result.current.controlReady).toBe(false);
+
+  await act(async () =>
+    result.current.runSessionAction("queue-delete", { queuedSubmissionId: "pending-item" }),
+  );
+  expect(host.request).toHaveBeenCalledExactlyOnceWith(
+    "managed/action",
+    expect.objectContaining({
+      agent: "claude-code",
+      operation: "queue-delete",
+      sessionId: "original",
+      queuedSubmissionId: "pending-item",
+      expectedRevision: live.revision,
+    }),
+  );
+  expect(readPending(host.scope)).toEqual([expect.objectContaining({ requestId })]);
+});
 
 it.each(["accepted", "refused", "interrupted-upload", "attachment-grant-revoked"] as const)(
   "moves a locked draft only after a confirmed fork (%s)",
@@ -672,7 +713,10 @@ describe("stable capability observation", () => {
   });
 });
 
-beforeEach(() => sessionStorage.clear());
+beforeEach(() => {
+  streamFixture.ready = true;
+  sessionStorage.clear();
+});
 afterEach(() => {
   cleanup();
   vi.useRealTimers();

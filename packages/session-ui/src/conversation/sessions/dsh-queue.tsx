@@ -230,17 +230,23 @@ export function SessionSendQueue({
         {queue?.data.map((item, index) => {
           const pending = queueItemPending(item, panel);
           const preview = queueItemPreview(item.text);
-          const editable = (!serial && !panel.automatic) || pending;
-          const removable =
-            editable ||
-            (item.status === "unknown" && (!panel.automatic || item.actions?.delete?.available));
+          const editable = pending || (!panel.strictItemActions && !serial && !panel.automatic);
+          const removable = panel.strictItemActions
+            ? (item.actions?.delete?.available ?? pending)
+            : editable ||
+              (item.status === "unknown" && (!panel.automatic || item.actions?.delete?.available));
           const editableText =
             editable && !item.hasAttachments && item.actions?.update?.available !== false;
           const canEdit = editableText && enabled("update");
           const canSave = canEdit && !!text.trim() && sessionMessageFits(text, limit);
           const canRemove =
             removable && enabled("delete") && item.actions?.delete?.available !== false;
-          const canSteer = pending && enabled("steer") && item.actions?.steer?.available !== false;
+          const canSteer =
+            pending &&
+            enabled("steer") &&
+            (panel.strictItemActions
+              ? item.actions?.steer?.available === true
+              : item.actions?.steer?.available !== false);
           const reorderIndex = reorderable.findIndex((entry) => entry.id === item.id);
           const canMoveUp = reorderIndex > 0 && enabled("reorder");
           return (

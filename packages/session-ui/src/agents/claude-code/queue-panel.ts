@@ -7,6 +7,7 @@ export const claudeCodeQueuePanel = {
   inlineExecutionMode: "claude-managed",
   serial: false,
   pendingWithoutStatus: false,
+  strictItemActions: true,
   legacyRead: "features",
   runningSteer: true,
   title: (locale) => sessionAgentCopy[locale].queue,

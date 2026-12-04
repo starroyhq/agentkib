@@ -258,7 +258,12 @@ function createHost({
         state.queue.requiresResume = false;
       }
       if (body.operation === "goal-resume") state.goal.goal.status = "active";
-      if (body.operation === "queue-update") state.queue.data[0]!.text = String(body.text);
+      if (body.operation === "queue-update") {
+        const item = state.queue.data.find(({ id }) => id === body.queuedSubmissionId);
+        if (item) item.text = String(body.text);
+      }
+      if (body.operation === "queue-delete")
+        state.queue.data = state.queue.data.filter(({ id }) => id !== body.queuedSubmissionId);
       return Response.json({
         accepted: true,
         sessionId: "session",
@@ -1684,9 +1689,10 @@ describe("Claude Remote parity", () => {
     const host = createHost();
     await openSession();
     fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
-    await screen.findByText("Queued follow-up");
+    const actions = within(await screen.findByRole("dialog", { name: "会话操作" }));
+    await actions.findByText("Queued follow-up");
     expect(host.state.mutations).toHaveLength(0);
-    fireEvent.click(screen.getByRole("button", { name: "恢复" }));
+    fireEvent.click(actions.getByRole("button", { name: "恢复" }));
     await waitFor(() =>
       expect(host.state.mutations[0]).toMatchObject({
         operation: "queue-resume",
@@ -1694,12 +1700,12 @@ describe("Claude Remote parity", () => {
         agent: "claude-code",
       }),
     );
-    await screen.findByRole("button", { name: "暂停队列" });
-    const edits = screen.getAllByRole("button", { name: copy.queueUpdate });
+    await actions.findByRole("button", { name: "暂停队列" });
+    const edits = actions.getAllByRole("button", { name: copy.queueUpdate });
     await waitFor(() => expect(edits[0]).toBeEnabled());
     fireEvent.click(edits[0]!);
-    const input = screen.getByLabelText(copy.text);
-    const save = screen.getAllByRole("button", { name: copy.queueUpdate })[0]!;
+    const input = actions.getByLabelText(copy.text);
+    const save = actions.getAllByRole("button", { name: copy.queueUpdate })[0]!;
     const oversized = "中".repeat(Math.floor(sessionMessageLimit(undefined) / 3) + 1);
     fireEvent.change(input, { target: { value: oversized } });
     expect(input).toHaveValue(oversized);
@@ -1717,44 +1723,85 @@ describe("Claude Remote parity", () => {
         text: "Revised follow-up",
       }),
     );
-    await screen.findByText("Revised follow-up");
+    await actions.findByText("Revised follow-up");
   });
 
-  it("joins the current turn with the selected queued item only when the host allows it", async () => {
+  it("edits and removes the selected pending row from the inline queue", async () => {
     const host = createHost();
-    host.state.features["queue-steer"] = available;
-    host.state.live = {
-      ...host.state.live,
-      status: "running",
-      sendEnabled: false,
-      turnId: "native-turn",
-    };
-    host.state.queue.paused = false;
-    host.state.queue.requiresResume = false;
-    host.state.queue.data[0]!.actions = { steer: available };
     await openSession();
-    fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
-    const queued = await screen.findByText("Queued follow-up");
-    const [join, unverified] = within(queued.closest("section")!).getAllByRole("button", {
-      name: copy.queueSteerItem,
+    const queue = within(await screen.findByRole("list", { name: copy.queue }));
+    const first = await queue.findByText("Queued follow-up");
+    const target = within((await queue.findByText("Later work")).closest("li")!);
+    const edit = target.getByRole("button", { name: copy.queueEditItem });
+    await waitFor(() => expect(edit).toBeEnabled());
+    fireEvent.click(edit);
+    fireEvent.change(target.getByLabelText(copy.text), { target: { value: "Edited later work" } });
+    fireEvent.click(target.getByRole("button", { name: copy.queueSave }));
+    expect(await target.findByText("Edited later work")).toBeVisible();
+    expect(host.state.mutations[0]).toMatchObject({
+      operation: "queue-update",
+      queuedSubmissionId: "queued-2",
+      text: "Edited later work",
     });
-    await waitFor(() => expect(join).toBeEnabled());
-    expect(unverified).toBeDisabled();
-    fireEvent.click(join!);
-    await waitFor(() =>
-      expect(host.state.mutations[0]).toMatchObject({
-        path: "managed/action",
-        operation: "queue-steer",
-        agent: "claude-code",
-        queuedSubmissionId: "queued-1",
-        expectedRevision: 1,
-      }),
-    );
+    const remove = target.getByRole("button", { name: copy.queueDelete });
+    await waitFor(() => expect(remove).toBeEnabled());
+    fireEvent.click(remove);
+    await waitFor(() => expect(queue.queryByText("Edited later work")).not.toBeInTheDocument());
+    expect(host.state.mutations[1]).toMatchObject({
+      operation: "queue-delete",
+      queuedSubmissionId: "queued-2",
+    });
+    expect(first).toBeVisible();
   });
 
-  it.each(["claimed", "dispatched", "unknown"] as const)(
-    "keeps %s entries immutable and reorders only pending entries",
-    async (status) => {
+  it.each(["inline", "operations"] as const)(
+    "joins the current turn with the selected queued item only when the host allows it (%s)",
+    async (surface) => {
+      const host = createHost();
+      host.state.features["queue-steer"] = available;
+      host.state.live = {
+        ...host.state.live,
+        status: "running",
+        sendEnabled: false,
+        turnId: "native-turn",
+      };
+      host.state.queue.paused = false;
+      host.state.queue.requiresResume = false;
+      host.state.queue.data[0]!.actions = { steer: available };
+      await openSession();
+      if (surface === "operations")
+        fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
+      const queue = within(
+        surface === "inline"
+          ? await screen.findByRole("list", { name: copy.queue })
+          : await screen.findByRole("dialog", { name: "会话操作" }),
+      );
+      await queue.findByText("Queued follow-up");
+      const [join, unverified] = queue.getAllByRole("button", {
+        name: copy.queueSteerItem,
+      });
+      await waitFor(() => expect(join).toBeEnabled());
+      expect(unverified).toBeDisabled();
+      fireEvent.click(join!);
+      await waitFor(() =>
+        expect(host.state.mutations[0]).toMatchObject({
+          path: "managed/action",
+          operation: "queue-steer",
+          agent: "claude-code",
+          queuedSubmissionId: "queued-1",
+          expectedRevision: 1,
+        }),
+      );
+    },
+  );
+
+  it.each(
+    (["claimed", "dispatched", "unknown"] as const).flatMap((status) =>
+      (["inline", "operations"] as const).map((surface) => ({ status, surface })),
+    ),
+  )(
+    "keeps $status entries immutable and reorders only pending entries ($surface)",
+    async ({ status, surface }) => {
       const host = createHost();
       host.state.live = {
         ...host.state.live,
@@ -1774,10 +1821,18 @@ describe("Claude Remote parity", () => {
         ],
       };
       await openSession();
-      fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
-      await screen.findByText("Active work");
-      const edits = screen.getAllByRole("button", { name: copy.queueUpdate });
-      const deletes = screen.getAllByRole("button", { name: copy.queueDelete });
+      if (surface === "operations")
+        fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
+      const queue = within(
+        surface === "inline"
+          ? await screen.findByRole("list", { name: copy.queue })
+          : await screen.findByRole("dialog", { name: "会话操作" }),
+      );
+      await queue.findByText("Active work");
+      const edits = queue.getAllByRole("button", {
+        name: surface === "inline" ? copy.queueEditItem : copy.queueUpdate,
+      });
+      const deletes = queue.getAllByRole("button", { name: copy.queueDelete });
       expect(edits[0]).toBeDisabled();
       expect(deletes[0]).toBeDisabled();
       await waitFor(() => expect(edits[1]).toBeEnabled());
@@ -1785,8 +1840,8 @@ describe("Claude Remote parity", () => {
       fireEvent.click(edits[0]!);
       fireEvent.click(deletes[0]!);
       expect(host.state.mutations).toHaveLength(0);
-      expect(screen.queryByLabelText(copy.text)).not.toBeInTheDocument();
-      const [active, first, reorder] = screen.getAllByRole("button", { name: copy.queueUp });
+      expect(queue.queryByLabelText(copy.text)).not.toBeInTheDocument();
+      const [active, first, reorder] = queue.getAllByRole("button", { name: copy.queueUp });
       expect(active).toBeDisabled();
       expect(first).toBeDisabled();
       expect(first).not.toHaveAttribute("title");

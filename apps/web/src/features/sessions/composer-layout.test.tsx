@@ -127,6 +127,65 @@ afterEach(() => {
   vi.useRealTimers();
 });
 describe("responsive composer behavior", () => {
+  it("uses placeholders until the first capability and settings reads settle", async () => {
+    const offered = state.capabilities;
+    state.capabilities = undefined;
+    state.capabilitiesLoading = true;
+    state.usageEpoch = "fixture";
+    let resolveSettings!: (settings: SessionSettings) => void;
+    vi.mocked(state.client.sessionSettings).mockReturnValue(
+      new Promise((resolve) => {
+        resolveSettings = resolve;
+      }),
+    );
+    const view = render(<SessionComposer />);
+    const placeholder = (name: "model" | "permission" | "usage") =>
+      view.container.querySelector(`[data-composer-loading="${name}"]`);
+    expect(placeholder("model")).toBeVisible();
+    expect(placeholder("permission")).toBeVisible();
+    expect(placeholder("usage")).toBeVisible();
+    expect(screen.getByRole("textbox")).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "模型设置" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: "上下文用量" })).not.toBeInTheDocument();
+    expect(state.client.sessionSettings).not.toHaveBeenCalled();
+
+    state.capabilities = offered;
+    state.capabilitiesLoading = false;
+    view.rerender(<SessionComposer />);
+    await waitFor(() => expect(state.client.sessionSettings).toHaveBeenCalled());
+    expect(placeholder("model")).toBeVisible();
+    expect(placeholder("usage")).toBeVisible();
+    const value = settings();
+    value.usage = { available: true, usedTokens: 40, contextWindow: 100 };
+    await act(async () => resolveSettings(value));
+    expect(screen.getByRole("button", { name: /Test Model s/ })).toBeEnabled();
+    expect(screen.getByRole("img", { name: "上下文用量" })).toHaveAttribute(
+      "aria-description",
+      expect.stringContaining("40%"),
+    );
+    expect(placeholder("model")).not.toBeInTheDocument();
+    expect(placeholder("permission")).not.toBeInTheDocument();
+    expect(placeholder("usage")).not.toBeInTheDocument();
+  });
+
+  it("keeps explicitly unavailable settings and usage as unavailable", async () => {
+    state.capabilities!.features = {
+      "settings-state": { available: false, reason: "permission_denied" },
+    };
+    state.live = {
+      ...state.live!,
+      usage: { available: false, reason: "permission_denied" },
+    };
+    const { container } = render(<SessionComposer />);
+    await act(async () => {});
+    expect(screen.getByRole("button", { name: "模型设置" })).toBeDisabled();
+    expect(screen.getByRole("img", { name: "上下文用量" })).toHaveAttribute(
+      "aria-description",
+      "—",
+    );
+    expect(container.querySelector("[data-composer-loading]")).not.toBeInTheDocument();
+  });
+
   it("keeps a running DSH preset writable after a fresh host settings read", async () => {
     state.locale = "en-US";
     state.t = dictionaries["en-US"];

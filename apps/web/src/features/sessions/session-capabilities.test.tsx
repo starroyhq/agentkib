@@ -5,10 +5,12 @@ import { useSessionCapabilities } from "@agentkib/session-ui";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((finish) => {
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((finish, fail) => {
     resolve = finish;
+    reject = fail;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 const capabilities: SessionCapabilities = {
   sessionId: "source",
@@ -62,6 +64,7 @@ describe("capability read lifetime", () => {
     const pending = host.result.current.verifyCapabilities();
     expect(host.result.current.verifyCapabilities()).toBe(pending);
     expect(host.read).toHaveBeenCalledOnce();
+    expect(host.result.current.capabilityView.capabilitiesLoading).toBe(true);
     await act(async () => {
       host.first.resolve(capabilities);
       await pending;
@@ -69,7 +72,10 @@ describe("capability read lifetime", () => {
     const fresh = host.result.current.verifyCapabilities();
     expect(fresh).not.toBe(pending);
     expect(host.read).toHaveBeenCalledTimes(2);
-    expect(host.result.current.capabilities).toEqual(capabilities);
+    expect(host.result.current.capabilityView).toEqual({
+      capabilities,
+      capabilitiesLoading: false,
+    });
     expect(host.result.current.verifyCapabilities()).toBe(fresh);
     await act(async () => {
       host.second.resolve(capabilities);
@@ -84,7 +90,24 @@ describe("capability read lifetime", () => {
       host.first.resolve({ ...capabilities, executionMode: "codex-follower" });
       expect(await pending).toBeUndefined();
     });
-    expect(host.result.current.capabilities).toBeUndefined();
+    expect(host.result.current.capabilityView).toEqual({
+      capabilities: undefined,
+      capabilitiesLoading: false,
+    });
+  });
+
+  it("ends the initial loading state when capability reading fails", async () => {
+    const host = fixture();
+    const pending = host.result.current.verifyCapabilities();
+    expect(host.result.current.capabilityView.capabilitiesLoading).toBe(true);
+    await act(async () => {
+      host.first.reject(new Error("read failed"));
+      await pending;
+    });
+    expect(host.result.current.capabilityView).toEqual({
+      capabilities: undefined,
+      capabilitiesLoading: false,
+    });
   });
 
   it("does not let a late aborted read clear a newer read with the same key", async () => {
@@ -104,6 +127,6 @@ describe("capability read lifetime", () => {
       host.second.resolve(capabilities);
       await current;
     });
-    expect(host.result.current.capabilities).toEqual(capabilities);
+    expect(host.result.current.capabilityView.capabilities).toEqual(capabilities);
   });
 });

@@ -14,9 +14,11 @@ export function useComposerSettingsReadback(
   const observed = useRef(observation);
   observed.current = observation;
   const [failure, setFailure] = useState<FailedRead>();
+  const [pending, setPending] = useState<FailedRead>();
   const read = useCallback(
     async (load: () => Promise<SessionSettings>, current: () => boolean) => {
       const start = { generation: generation.current, observation: observed.current };
+      setPending(start);
       try {
         const value = await load();
         if (current()) setFailure(undefined);
@@ -24,12 +26,15 @@ export function useComposerSettingsReadback(
       } catch (error) {
         if (current()) setFailure(modelReadDenied(error) ? undefined : start);
         throw error;
+      } finally {
+        setPending((active) => (active === start ? undefined : active));
       }
     },
     [generation],
   );
   return {
     read,
+    reading: pending?.generation === generation.current,
     retry:
       observation !== undefined &&
       failure?.generation === generation.current &&

@@ -67,12 +67,13 @@ function todoFailureCode(error: unknown) {
   return parseRemoteErrorCode(detail);
 }
 
+function todoErrorContract(code: unknown) {
+  return Object.values(REMOTE_ERROR_CONTRACT).find((candidate) => candidate.code === code);
+}
+
 function finishUserTodoError(error: unknown): never {
   if (error instanceof HttpError) throw error;
-  const code = todoFailureCode(error);
-  const contract = Object.values(REMOTE_ERROR_CONTRACT).find(
-    (candidate) => candidate.code === code,
-  );
+  const contract = todoErrorContract(todoFailureCode(error));
   if (contract && "http" in contract) throw HttpError.fromContract(contract);
   throw error;
 }
@@ -197,9 +198,16 @@ async function writeUserTodo(svc: WebAccessService, context: PostRouteContext) {
   if (access.token !== (await historyAccessScope(svc, hash)).token)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
   verify();
-  return svc.json(
-    res,
-    result.accepted ? 200 : REMOTE_ERROR_CONTRACT.userTodoChanged.http.status,
-    result,
-  );
+  if (result.accepted) return svc.json(res, 200, result);
+  const { reason, todo } = result;
+  const failure = todoErrorContract(reason);
+  if (!failure || !("http" in failure)) throw new Error(reason);
+  if (!("body" in failure.http) || failure.http.body !== "UserTodoMutationResult")
+    throw HttpError.fromContract(failure);
+  return svc.json(res, failure.http.status, {
+    accepted: false,
+    error: reason,
+    reason,
+    ...(todo && { todo }),
+  });
 }

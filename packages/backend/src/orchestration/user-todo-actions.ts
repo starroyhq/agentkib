@@ -22,7 +22,9 @@ export type UserTodoDispatch = {
   text: string;
 };
 type ActionResponse = UserTodoMutationResult & { dispatch?: UserTodoDispatch };
-type RecordedAction = { accepted: boolean; reason?: string };
+type RecordedAction =
+  | { accepted: true }
+  | Pick<Extract<UserTodoMutationResult, { accepted: false }>, "accepted" | "reason">;
 
 function choiceText(todo: StoredUserTodo) {
   const choice = todo.choice!;
@@ -58,6 +60,8 @@ export function mutateUserTodo(
       result = { accepted: false, reason: REMOTE_ERROR_CODES.userTodoAlreadyResolved };
     else if (todo.revision !== input.revision)
       result = { accepted: false, reason: REMOTE_ERROR_CODES.userTodoChanged };
+    else if (input.action === "defer" && todo.state !== "open")
+      result = { accepted: false, reason: REMOTE_ERROR_CODES.userTodoAlreadyResolved };
     else {
       let patch: Partial<StoredUserTodo>;
       if (input.action === "choose") {
@@ -91,7 +95,6 @@ export function mutateUserTodo(
           };
         }
       } else if (input.action === "defer") {
-        if (todo.state !== "open") throw new Error(REMOTE_ERROR_CODES.userTodoAlreadyResolved);
         patch = { deferred: input.on };
       } else {
         if (
@@ -130,9 +133,8 @@ export function mutateUserTodo(
   if (changed) service.host.changed();
   const latest = service.store.get(found);
   return {
-    accepted: result.accepted,
+    ...result,
     ...(latest && { todo: service.entry(latest, workspaces) }),
-    ...(result.reason && { reason: result.reason }),
     ...(dispatch && { dispatch }),
   };
 }

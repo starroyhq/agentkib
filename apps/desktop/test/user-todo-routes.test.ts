@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { REMOTE_ERROR_CODES, type UserTodoMutationResult } from "@agentkib/runtime-protocol";
+import { decodeApiError } from "@agentkib/web-client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   claimManagedCommand,
@@ -82,24 +84,27 @@ describe("user todo conversation routes", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  const decision = () =>
+    todos.store.write((writes) =>
+      writes.create({
+        workspaceId: "workspace",
+        origin: { leadSessionId: session.id, leadCreatedAt: "2026-12-04T00:00:00Z" },
+        kind: "decision",
+        title: "Deployment",
+        body: "Pick an option.",
+        urgency: "normal",
+        options: [
+          { id: "a", label: "Alpha" },
+          { id: "b", label: "Beta" },
+        ],
+      }),
+    );
+
   it.each(["send", "queue-add"])(
     "uses the ordinary %s route and archives a durable choice",
     async (operation) => {
       busy = operation === "queue-add";
-      const todo = todos.store.write((writes) =>
-        writes.create({
-          workspaceId: "workspace",
-          origin: { leadSessionId: session.id, leadCreatedAt: "2026-12-04T00:00:00Z" },
-          kind: "decision",
-          title: "Deployment",
-          body: "Pick an option.",
-          urgency: "normal",
-          options: [
-            { id: "a", label: "Alpha" },
-            { id: "b", label: "Beta" },
-          ],
-        }),
-      );
+      const todo = decision();
       const input = {
         action: "choose",
         id: todo.id,
@@ -135,14 +140,35 @@ describe("user todo conversation routes", () => {
         }),
       ]);
       expect(response.body).not.toHaveProperty("dispatch");
+      expect(response.body).not.toHaveProperty("error");
+      expect(response.body).not.toHaveProperty("reason");
       expect(await web.localRequest("/user-todo", input)).toEqual(response);
+      const resolved = (response.body as UserTodoMutationResult).todo!;
+      const code = REMOTE_ERROR_CODES.userTodoAlreadyResolved;
+      for (const conflict of [
+        { ...input, requestId: randomUUID() },
+        {
+          action: "defer",
+          id: todo.id,
+          revision: resolved.revision,
+          requestId: randomUUID(),
+          on: true,
+        },
+      ]) {
+        const rejected = await web.localRequest("/user-todo", conflict);
+        expect(rejected.status).toBe(409);
+        expect(rejected.body).toEqual({
+          accepted: false,
+          error: code,
+          reason: code,
+          todo: resolved,
+        });
+        expect(decodeApiError(rejected.status, rejected.body)).toMatchObject({
+          code,
+          reason: code,
+        });
+      }
       expect(received).toHaveLength(1);
-      expect(
-        await web.localRequest("/user-todo", { ...input, requestId: randomUUID() }),
-      ).toMatchObject({
-        status: 409,
-        body: { accepted: false, reason: "todo-already-resolved" },
-      });
       expect(await web.localRequest("/user-todo?workspaceId=workspace")).toMatchObject({
         status: 200,
         body: { entries: [{ id: todo.id, state: "done" }] },
@@ -152,4 +178,31 @@ describe("user todo conversation routes", () => {
       });
     },
   );
+
+  it("returns the same authorized projection on a stale revision as in the task summary", async () => {
+    const todo = decision();
+    todos.store.write((writes) => writes.update(todo, todo.revision, { title: "Updated title" }));
+    const input = {
+      action: "choose",
+      id: todo.id,
+      revision: todo.revision,
+      requestId: randomUUID(),
+      optionId: "a",
+    };
+    const rejected = await web.localRequest("/user-todo", input);
+    const code = REMOTE_ERROR_CODES.userTodoChanged;
+    const summary = await web.localRequest("catalog?taskSummary=1");
+    expect(summary.status).toBe(200);
+    const body = summary.body as { taskSummary: { userTodos: { entries: unknown[] } } };
+    const current = body.taskSummary.userTodos.entries[0];
+    expect(current).toMatchObject({
+      id: todo.id,
+      title: "Updated title",
+      revision: todo.revision + 1,
+    });
+    expect(rejected.status).toBe(409);
+    expect(rejected.body).toEqual({ accepted: false, error: code, reason: code, todo: current });
+    expect(decodeApiError(rejected.status, rejected.body)).toMatchObject({ code, reason: code });
+    expect(received).toEqual([]);
+  });
 });

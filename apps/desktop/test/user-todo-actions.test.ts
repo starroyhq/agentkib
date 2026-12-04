@@ -74,9 +74,17 @@ describe("user todo choices", () => {
       });
       expect(dispatch.requestId).not.toBe(input.requestId);
       expect(mutateUserTodo(service, input, workspaces, device).dispatch).toBeUndefined();
-      expect(
-        mutateUserTodo(service, { ...input, requestId: randomUUID() }, workspaces, "other"),
-      ).toMatchObject({ accepted: false, reason: "todo-already-resolved" });
+      const rejected = mutateUserTodo(
+        service,
+        { ...input, requestId: randomUUID() },
+        workspaces,
+        "other",
+      );
+      expect(rejected).toEqual({
+        accepted: false,
+        reason: codes.userTodoAlreadyResolved,
+        todo: service.entry(service.store.get(todo)!, workspaces),
+      });
       expect(
         bindUserTodoReply(service, workspaceId, todo.id, device, dispatch.requestId, operation),
       ).toBe(true);

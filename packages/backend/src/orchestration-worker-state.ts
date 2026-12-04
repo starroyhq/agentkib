@@ -81,6 +81,15 @@ export function workerLimit(live: Record<string, unknown> | null): WorkerLimit |
   };
 }
 
+/** Only a provider without a quota probe may fall back to the announced reset. */
+export function workerLimitBlocksAfterProbe(
+  limit: WorkerLimit,
+  refreshed: boolean | undefined,
+  now: number,
+): boolean {
+  return refreshed !== undefined || limit.resetsAt === null || limit.resetsAt > now;
+}
+
 /** A dated Claude hold with no scheduled continuation stops blocking delegation at reset. */
 export function visibleWorkerLimit(
   live: Record<string, unknown> | null,

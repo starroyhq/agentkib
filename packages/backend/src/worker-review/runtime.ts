@@ -16,6 +16,7 @@ import {
   isObject,
   workerIsRunning,
   workerLimit,
+  workerLimitBlocksAfterProbe,
   workerStatus,
 } from "../orchestration-worker-state";
 import type { WorkerTaskSource } from "../orchestration-turn-sources";
@@ -193,6 +194,15 @@ export class WorkerReviewRuntime {
     const status = workerStatus(live);
     const limit = workerLimit(live);
     if (live.usageLimitPending === true) return { state: "waiting-limit" };
+    // A correlated start already settled the hold. A provider may retain the old
+    // quota marker until that turn ends. A running delivery cannot be sent again.
+    if (
+      review.delivery.status === "running" &&
+      review.quotaHeldAt === undefined &&
+      review.hold !== "participant-usage-limit" &&
+      workerIsRunning(status)
+    )
+      return ready(status);
     if (!limit) {
       // Some providers omit the last quota reading while running or disconnected.
       if (quotaHoldStartedAt(review) !== undefined && status !== "idle")
@@ -216,7 +226,11 @@ export class WorkerReviewRuntime {
       if (nextAt <= now) this.#nextQuotaProbe.delete(id);
     this.#nextQuotaProbe.set(worker.sessionId, now + QUOTA_PROBE_INTERVAL_MS);
     const refreshed = await this.options.refreshQuota?.(worker.sessionId)?.catch(() => false);
-    if (!refreshed) return { state: "waiting-limit" };
+    if (refreshed === undefined) this.#nextQuotaProbe.delete(worker.sessionId);
+    if (refreshed !== true)
+      return workerLimitBlocksAfterProbe(limit, refreshed, now)
+        ? { state: "waiting-limit" }
+        : ready("idle");
     const { live: checked } = await this.options.readState(worker.sessionId);
     return checked &&
       checked.usageLimitPending !== true &&
@@ -403,12 +417,20 @@ export class WorkerReviewRuntime {
       : workerRefusal("worker-action-failed");
   }
 
-  start(leadId: string, lane: Lane, requestId: string): void {
+  start(leadId: string, lane: Lane, requestId: string, continuation?: boolean): void {
     const review = this.#read((ledger) =>
-      ledger.active(leadId).find((item) => item.delivery.requestId === requestId),
+      ledger
+        .active(leadId)
+        .find((item) =>
+          continuation
+            ? item.participants[item.waitingFor].laneId === lane.id &&
+              item.delivery.status === "running" &&
+              quotaHoldStartedAt(item) !== undefined
+            : item.delivery.requestId === requestId,
+        ),
     );
     if (!review) return;
-    const next = observeWorkerReviewStart(review, lane.id, requestId, Date.now());
+    const next = observeWorkerReviewStart(review, lane.id, requestId, Date.now(), continuation);
     if (next !== review) this.#write((ledger) => ledger.replace(review, next));
   }
 

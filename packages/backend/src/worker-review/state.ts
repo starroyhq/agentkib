@@ -152,15 +152,10 @@ export function holdForParticipantQuota(
   now: number,
   delivery = review.delivery,
 ): WorkerReview {
-  if (
-    review.hold === "participant-usage-limit" &&
-    review.quotaHeldAt !== undefined &&
-    delivery === review.delivery
-  )
-    return review;
+  if (review.quotaHeldAt !== undefined && delivery === review.delivery) return review;
   return {
     ...review,
-    hold: "participant-usage-limit",
+    hold: review.hold ?? "participant-usage-limit",
     quotaHeldAt: quotaHoldStartedAt(review) ?? now,
     delivery,
     revision: review.revision + 1,
@@ -217,19 +212,24 @@ export function observeWorkerReviewStart(
   laneId: string,
   requestId: string,
   now: number,
+  continuation = false,
 ): WorkerReview {
   if (
     review.finishedAt !== undefined ||
     review.participants[review.waitingFor].laneId !== laneId ||
-    review.delivery.requestId !== requestId ||
-    review.delivery.status === "pending" ||
-    review.delivery.status === "running"
+    (continuation
+      ? review.delivery.status !== "running" || quotaHoldStartedAt(review) === undefined
+      : review.delivery.requestId !== requestId ||
+        review.delivery.status === "pending" ||
+        review.delivery.status === "running")
   )
     return review;
   return {
     ...review,
     revision: review.revision + 1,
     updatedAt: now,
+    hold: review.hold === "participant-usage-limit" ? undefined : review.hold,
+    quotaHeldAt: undefined,
     delivery: { ...review.delivery, status: "running", runningAt: now, text: "" },
   };
 }

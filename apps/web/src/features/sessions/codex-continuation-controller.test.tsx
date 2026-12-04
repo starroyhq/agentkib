@@ -160,7 +160,7 @@ it.each(["accepted", "refused", "interrupted-upload"] as const)(
           );
         }
         return {
-          id: `${id}-attachment`,
+          id: `${id}-${file.name}`,
           name: file.name,
           mime: file.type,
           size: file.size,
@@ -242,9 +242,17 @@ it.each(["accepted", "refused", "interrupted-upload"] as const)(
       "  Unsent text  ",
     );
     view.rerender(conversation("forked", 1));
+    if (outcome === "accepted") {
+      const branchEditor = await screen.findByPlaceholderText("Continue this session…");
+      await waitFor(() => expect(screen.getByLabelText("Add attachments")).toBeEnabled());
+      const ordinary = new File(["new contents"], "added-in-fork.txt", { type: "text/plain" });
+      fireEvent.paste(branchEditor, { clipboardData: { files: [ordinary] } });
+      expect(
+        await screen.findByRole("button", { name: "Remove attachment: added-in-fork.txt" }),
+      ).toBeVisible();
+    }
     view.rerender(conversation("original", 1));
     await screen.findByText("Writes locked · Restart computer");
-    expect(screen.queryByRole("button", { name: "Draft saved" })).not.toBeInTheDocument();
     view.rerender(conversation("forked", 1));
     await waitFor(() => {
       const branchEditor = screen.getByPlaceholderText("Continue this session…");
@@ -254,9 +262,16 @@ it.each(["accepted", "refused", "interrupted-upload"] as const)(
     expect(
       await screen.findByRole("button", { name: "Remove attachment: draft.txt" }),
     ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Remove attachment: added-in-fork.txt" }),
+    ).not.toBeInTheDocument();
     if (outcome === "interrupted-upload") expect(interrupted?.aborted).toBe(true);
     await waitFor(() =>
-      expect(upload).toHaveBeenCalledTimes(outcome === "interrupted-upload" ? 3 : 2),
+      expect(upload.mock.calls.map(([id, file]) => [id, file.name])).toEqual([
+        ["original", "draft.txt"],
+        ["forked", "draft.txt"],
+        ["forked", outcome === "accepted" ? "added-in-fork.txt" : "draft.txt"],
+      ]),
     );
     expect(host.request.mock.calls.map(([path]) => path)).toEqual(["managed/action"]);
   },

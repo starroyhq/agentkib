@@ -1687,6 +1687,8 @@ describe("Claude Remote parity", () => {
 
   it("keeps recovered queues paused until an explicit resume and edits the queued item by ID", async () => {
     const host = createHost();
+    const envelope = "Project Agent notice:\nRelease note\n\nTask from your Project Agent:\n";
+    host.state.queue.data[0]!.text = envelope + "Queued follow-up";
     await openSession();
     fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
     const actions = within(await screen.findByRole("dialog", { name: "会话操作" }));
@@ -1713,17 +1715,21 @@ describe("Claude Remote parity", () => {
     fireEvent.click(save);
     expect(host.state.mutations).toHaveLength(1);
     expect(input).toHaveValue(oversized);
-    fireEvent.change(input, { target: { value: "Revised follow-up" } });
+    const revised = envelope + "Revised follow-up\nKeep both lines.";
+    fireEvent.change(input, { target: { value: revised } });
     expect(save).toBeEnabled();
     fireEvent.click(save);
     await waitFor(() =>
       expect(host.state.mutations[1]).toMatchObject({
         operation: "queue-update",
         queuedSubmissionId: "queued-1",
-        text: "Revised follow-up",
+        text: revised,
       }),
     );
-    await actions.findByText("Revised follow-up");
+    expect(
+      await actions.findByText("Revised follow-up Keep both lines.", { selector: "p" }),
+    ).toBeVisible();
+    expect(actions.queryByText(/Release note/)).not.toBeInTheDocument();
   });
 
   it("edits and removes the selected pending row from the inline queue", async () => {
@@ -1735,18 +1741,23 @@ describe("Claude Remote parity", () => {
     const edit = target.getByRole("button", { name: copy.queueEditItem });
     await waitFor(() => expect(edit).toBeEnabled());
     fireEvent.click(edit);
-    fireEvent.change(target.getByLabelText(copy.text), { target: { value: "Edited later work" } });
+    const revised = "Edited later work\nKeep both lines.";
+    fireEvent.change(target.getByLabelText(copy.text), { target: { value: revised } });
     fireEvent.click(target.getByRole("button", { name: copy.queueSave }));
-    expect(await target.findByText("Edited later work")).toBeVisible();
+    expect(
+      await target.findByText("Edited later work Keep both lines.", { selector: "span" }),
+    ).toBeVisible();
     expect(host.state.mutations[0]).toMatchObject({
       operation: "queue-update",
       queuedSubmissionId: "queued-2",
-      text: "Edited later work",
+      text: revised,
     });
     const remove = target.getByRole("button", { name: copy.queueDelete });
     await waitFor(() => expect(remove).toBeEnabled());
     fireEvent.click(remove);
-    await waitFor(() => expect(queue.queryByText("Edited later work")).not.toBeInTheDocument());
+    await waitFor(() =>
+      expect(queue.queryByText("Edited later work Keep both lines.")).not.toBeInTheDocument(),
+    );
     expect(host.state.mutations[1]).toMatchObject({
       operation: "queue-delete",
       queuedSubmissionId: "queued-2",

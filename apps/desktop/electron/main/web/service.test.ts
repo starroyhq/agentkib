@@ -3219,6 +3219,35 @@ describe("WebAccessService loopback security boundary", () => {
     }
   });
 
+  it("lets a read-only pairing read its todo archive and keeps its writes out of the runtime", async () => {
+    await bootstrap();
+    await pair();
+    const todoCalls: Record<string, unknown>[] = [];
+    runtime.mockImplementation(async (value) => {
+      const input = value as Record<string, unknown>;
+      if (input.operation === "catalog")
+        return { workspaces: [{ id: "workspace", name: "Workspace", path: dir }], sessions: [] };
+      if (input.operation === "user-todo") {
+        todoCalls.push(input);
+        return { entries: [] };
+      }
+      return {};
+    });
+    expect((await http("/api/web/v1/user-todo?workspaceId=workspace")).status).toBe(200);
+    expect((await http("/api/web/v1/user-todo?workspaceId=other")).status).toBe(403);
+    expect(
+      (
+        await http("/api/web/v1/user-todo", {
+          method: "POST",
+          body: { action: "close", id: randomUUID(), revision: 1, requestId: randomUUID() },
+        })
+      ).status,
+    ).toBe(403);
+    expect(todoCalls).toEqual([
+      expect.objectContaining({ todoAction: "history", workspaces: ["workspace"] }),
+    ]);
+  });
+
   it("wakes global receipt reconciliation without disclosing the changed session", async () => {
     await bootstrap();
     await pair();

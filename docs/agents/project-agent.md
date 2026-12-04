@@ -56,10 +56,13 @@ Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体
 | `worker_stop` | 停止 Worker 当前这一轮。托管 Claude Code 的待发队列可继续运行 |
 | `worker_restart` | 恢复 AgentKib 自己运行的 Worker，可能中断当前轮次。各家的恢复能力见下文 |
 | `worker_review` | 在两名已指派 Worker 之间开启协作闭环。传入两个应答位置 `reviewer`、`author`，以及 `subject` 和 `text`。可以用返回的 `exchange` 查看进度或加 `cancel: true` 停止后续派发 |
+| `worker_usertodo` | 给用户添加、更新、撤回或列出工作区待办。拍板或授权提供 2–6 个选项，用户也可以填写自己的答案。 |
 | `worker_approve` | 只在允许代批时提供：对允许的审批“接受一次”或“拒绝” |
 | `worker_answer` | 只在允许代答时提供：回答 Worker 的提问卡片 |
 
 `worker_review` 的 `head` 支持完整的 Git 提交哈希和 7 至 39 位的短哈希。Worker 回传完整哈希时，宿主用它核对登记的短前缀。
+
+待办在项目 Agent 解除后保留。用户作出决定后，AgentKib 以该设备身份回写原会话，空闲时直接发送，能排队时先入队。发送或入队已受理就关单。回执未知时显示待确认，由宿主核对原请求。来源会话已删除时只记录选择。Claude Code 终端里的项目 Agent 使用桥接插件 0.5.25 或更高版本时，可以在支持该工具的宿主上使用。
 
 **Worker 职责**由用户或项目 Agent 设置，包括简短标签和职责说明。AgentKib 记录修改者和时间。每次派发、排队或加入当前轮次都会带上派发时的职责，汇报带上记录汇报时的标签。职责与当前任务标题分开，派工、停止和审批继续沿用既有权限。
 

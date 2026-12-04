@@ -1,3 +1,4 @@
+import { requestUserTodo } from "./orchestration/user-todo-request";
 import { codexWorkspaceResume, withCodexWorkspaceResume } from "./agents/codex/workspace-resume";
 import { withPersonStop } from "./sessions/person-stop";
 import { Context } from "./context";
@@ -2944,6 +2945,8 @@ export class TypeScriptBackend {
       if (!this.#orchestration) throw new Error(REMOTE_ERROR_CODES.orchestrationUnavailable);
       return this.#orchestration.workerNotificationStatus(input.sessionIds, input.kind);
     }
+    if (!target && params.operation === "user-todo")
+      return requestUserTodo(this.#orchestration?.userTodos, params);
     if (target === "claude-code") return this.#requestClaudeManaged(params);
     if (target === "codex") return this.#requestCodexSession(params, restrictCodexNativePolicy);
     if (params.operation === "provider-validate-control") {

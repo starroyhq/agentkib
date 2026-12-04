@@ -51,6 +51,7 @@ export function requireHostSessionMethod(method: SessionMethod, operation: unkno
     (operation === "approval-audit-list" ||
       operation === "approval-audit-expired" ||
       operation === "notification-worker-status" ||
+      operation === "user-todo" ||
       operation === "observe-worker" ||
       operation === "codex-workspace-resume-preview")
   )

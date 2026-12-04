@@ -41,7 +41,10 @@ import { useSessionDetailReadState } from "../../session-detail-read-state";
 import { SessionInteractionDock } from "../../session-interaction-dock";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
 import { hostAdmitsManagedSend } from "../../agents/session-turn-controls";
-import { claudeComposerWriteLock } from "../../agents/claude-code/session-reconcile";
+import {
+  claudeComposerWriteLock,
+  writerCleanupRestartRequired,
+} from "../../agents/claude-code/session-reconcile";
 import { ComposerPrimaryStatus } from "../../session-composer-input";
 import { useSessionPlatform } from "../../session-platform";
 import { resolveSessionProvider } from "../../session-provider";
@@ -52,6 +55,7 @@ import { validHistoryMessage } from "../history/history-reference-model";
 import { webLayoutCopy } from "./web-layout-copy";
 import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-outcome-action";
 import { isSessionInputControl } from "./pending-controls";
+import type { SessionComposerProps } from "./session-composer";
 import {
   isSessionCodexFollowUnavailable,
   latestSessionSchedule,
@@ -130,12 +134,16 @@ type SessionReaderProps = {
   onOpenSession?: SessionTranscriptProps["onOpenSession"];
   Transcript?: ComponentType<SessionTranscriptProps>;
   Operations: ComponentType<{ open: boolean; onOpenChange: (open: boolean) => void }>;
-  Composer: ComponentType<{
-    connectionStatusInBanner: boolean;
-    connectionNoticeInToolbar?: boolean;
-    writeLockLabel?: string;
-    retryRef?: { current: (() => Promise<unknown> | void) | null };
-  }>;
+  Composer: ComponentType<
+    Pick<
+      SessionComposerProps,
+      | "connectionStatusInBanner"
+      | "connectionNoticeInToolbar"
+      | "writeLockLabel"
+      | "retryRef"
+      | "renderWriteLock"
+    >
+  >;
   ContextUsage: ComponentType<ReaderContextUsageProps>;
 };
 
@@ -284,6 +292,16 @@ export function SessionReader({
   };
   const delegationPaused = isDelegationPaused(current);
   const composerSurface = sessionComposerSurface(current, access);
+  const writerRestart = writerCleanupRestartRequired(
+    selected,
+    access,
+    selectedLive,
+    session.capabilities,
+  );
+  const readOnlyDuringRestart =
+    writerRestart && !access.device?.send ? (
+      <SessionDetailReadOnlyFooter message={t.readOnly} />
+    ) : undefined;
   const writeLockLabel = claudeComposerWriteLock(
     selected,
     access,
@@ -360,6 +378,33 @@ export function SessionReader({
     const phase = messageReceiptPhases.get(requestId);
     if (phase) messageReceiptPhases.set(nativeId, phase);
   }
+  const unavailableSlot: NonNullable<SessionComposerProps["renderWriteLock"]> = (draft) => (
+    <SessionUnavailableSlot
+      draft={draft}
+      sessionId={selected}
+      access={access}
+      live={selectedLive}
+      capabilities={session.capabilities}
+      client={client}
+      online={online}
+      controlReady={session.controlReady}
+      hasPendingQueue={queueEvidence?.probe === queueProbe ? queueEvidence?.present : undefined}
+      busy={busy}
+      locale={locale}
+      notice={notice}
+      noticeReason={noticeReason}
+      actionUnavailableReason={session.actionUnavailableReason}
+      notDispatchedText={slotNotDispatchedText}
+      notDispatchedActionKind={slotNotDispatchedIsSend ? "send" : "control"}
+      showNotDispatched={slotNotDispatched}
+      onRetrySend={retryNotDispatched}
+      blocksOutcome={session.blocksOutcome}
+      revision={selectedLive?.revision}
+      fork={session.forkContinuation}
+      refresh={() => session.refresh(true, true)}
+      runSessionAction={session.runSessionAction}
+    />
+  );
   return (
     <ArtifactWorkspace
       browser={
@@ -461,38 +506,17 @@ export function SessionReader({
         }
         composer={
           <div className="relative flex flex-col gap-2">
-            <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 flex flex-col gap-2 empty:hidden [&>*]:pointer-events-auto">
-              <SessionUnavailableSlot
-                sessionId={selected}
-                access={access}
-                live={selectedLive}
-                capabilities={session.capabilities}
-                client={client}
-                online={online}
-                controlReady={session.controlReady}
-                hasPendingQueue={
-                  queueEvidence?.probe === queueProbe ? queueEvidence?.present : undefined
-                }
-                busy={busy}
-                locale={locale}
-                notice={notice}
-                noticeReason={noticeReason}
-                actionUnavailableReason={session.actionUnavailableReason}
-                notDispatchedText={slotNotDispatchedText}
-                notDispatchedActionKind={slotNotDispatchedIsSend ? "send" : "control"}
-                showNotDispatched={slotNotDispatched}
-                onRetrySend={retryNotDispatched}
-                blocksOutcome={session.blocksOutcome}
-                revision={selectedLive?.revision}
-                fork={session.forkContinuation}
-                refresh={() => session.refresh(true, true)}
-                runSessionAction={session.runSessionAction}
-              />
-            </div>
+            {!writerRestart && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 flex flex-col gap-2 empty:hidden [&>*]:pointer-events-auto">
+                {unavailableSlot()}
+              </div>
+            )}
             <SessionDetailComposerNotices
               agent={current?.agent}
               accessMode={access.device?.accessMode}
-              banner={composerBanner && !session.pendingSend ? banner?.body : undefined}
+              banner={
+                !writerRestart && composerBanner && !session.pendingSend ? banner?.body : undefined
+              }
               interactions={
                 <SessionInteractionDock
                   session={session}
@@ -504,13 +528,15 @@ export function SessionReader({
               }
               live={selectedLive}
               notice={
-                turnStartError
-                  ? "notDispatched"
-                  : codexFollowUnavailable && notice === "notDispatched"
-                    ? undefined
-                    : slotNotDispatched || notice === "uncertain"
+                writerRestart
+                  ? undefined
+                  : turnStartError
+                    ? "notDispatched"
+                    : codexFollowUnavailable && notice === "notDispatched"
                       ? undefined
-                      : notice
+                      : slotNotDispatched || notice === "uncertain"
+                        ? undefined
+                        : notice
               }
               noticeSource={session.noticeSource}
               noticeReason={turnStartError?.reason ?? noticeReason}
@@ -532,9 +558,16 @@ export function SessionReader({
                 connectionStatusInBanner={!!banner && !composerBanner}
                 connectionNoticeInToolbar={connectionNoticeInToolbar}
                 writeLockLabel={writeLockLabel}
+                renderWriteLock={
+                  writerRestart
+                    ? (draft) => readOnlyDuringRestart ?? unavailableSlot(draft)
+                    : undefined
+                }
                 retryRef={retrySendRef}
                 key={selected}
               />
+            ) : writerRestart ? (
+              (readOnlyDuringRestart ?? unavailableSlot())
             ) : composerSurface === "basic" ? (
               <BasicSessionComposer
                 key={selected}

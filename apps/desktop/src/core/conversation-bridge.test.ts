@@ -358,7 +358,6 @@ describe("desktop conversation bridge", () => {
     await vi.advanceTimersByTimeAsync(5000);
     expect(bridge.subscribe).not.toHaveBeenCalled();
     activity(true);
-    await vi.advanceTimersByTimeAsync(1000);
     expect(bridge.subscribe).toHaveBeenCalledOnce();
     stop();
   });
@@ -393,8 +392,8 @@ describe("desktop conversation bridge", () => {
     expect(bridge.subscribe).toHaveBeenCalledOnce();
 
     activity(true);
-    await vi.advanceTimersByTimeAsync(1000);
     expect(bridge.subscribe).toHaveBeenLastCalledWith("session", "cursor-1");
+    await flushAcknowledgements();
     expect(handlers.open).toHaveBeenCalledTimes(2);
     activity(false);
     expect(bridge.unsubscribe).toHaveBeenCalledTimes(2);
@@ -402,6 +401,38 @@ describe("desktop conversation bridge", () => {
     expect(bridge.subscribe).toHaveBeenCalledTimes(2);
     stop();
     expect(removeActivity).toHaveBeenCalledOnce();
+  });
+
+  it("uses the usual backoff if the immediate native resume fails", async () => {
+    vi.useFakeTimers();
+    const native = window.agentkibDesktop!;
+    let activity!: (active: boolean) => void;
+    vi.stubGlobal("agentkibDesktop", {
+      ...native,
+      events: {
+        ...native.events,
+        onWindowActivity(listener: typeof activity) {
+          activity = listener;
+          listener(false);
+          return () => {};
+        },
+      },
+    });
+    const { bridge } = bridgeFixture();
+    vi.mocked(bridge.subscribe).mockRejectedValueOnce(new Error("runtime unavailable"));
+    const handlers = { event: vi.fn(), open: vi.fn(), error: vi.fn() };
+    const stop = createDesktopConversationAdapter(() => bridge).stream("session", handlers);
+
+    activity(true);
+    expect(bridge.subscribe).toHaveBeenCalledOnce();
+    await flushAcknowledgements();
+    expect(handlers.error).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(499);
+    expect(bridge.subscribe).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(bridge.subscribe).toHaveBeenCalledTimes(2);
+    expect(handlers.open).toHaveBeenCalledOnce();
+    stop();
   });
 
   it("coalesces applied bootstrap and buffered events into one cumulative acknowledgement", async () => {

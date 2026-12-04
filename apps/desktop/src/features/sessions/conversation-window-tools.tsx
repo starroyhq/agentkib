@@ -8,6 +8,7 @@ import {
   requestReadStateRefresh,
   resolveSessionProvider,
   SessionActivityButton,
+  SessionWriterRestartBadge,
   sessionConnectionPanels,
   sessionTurnStatusLabel,
   useSessionPlatform,
@@ -90,6 +91,7 @@ export function ConversationWindowTools({
   }, [selected]);
   const status = sessionDisplayState(session);
   const reconnecting = session.streamReconnecting && !session.error;
+  const restart = reconnecting ? undefined : status.writerRestart;
   const turnLabel =
     session.online && !reconnecting && session.live?.sessionId === selected
       ? sessionTurnStatusLabel(locale, session.live)
@@ -110,7 +112,7 @@ export function ConversationWindowTools({
     current?.id === selected &&
     managedAgentOf(current.agent) &&
     slots.status &&
-    (label || reconnecting)
+    (restart || label || reconnecting)
   );
   useLayoutEffect(() => {
     onStatusInToolbarChange(statusInToolbar);
@@ -156,7 +158,10 @@ export function ConversationWindowTools({
             slots.files,
           )
         : null}
-      {slots.status && statusInToolbar && label
+      {slots.status &&
+        restart &&
+        createPortal(<SessionWriterRestartBadge label={restart} />, slots.status)}
+      {slots.status && statusInToolbar && label && !restart
         ? createPortal(
             <Popover.Root
               key={selected}

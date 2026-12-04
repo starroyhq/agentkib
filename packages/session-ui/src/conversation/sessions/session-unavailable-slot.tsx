@@ -12,8 +12,10 @@ import type { InteractionLocale } from "../../interaction-model";
 import {
   ClaudeSessionReconcile,
   isWriterUnconfirmed,
+  writerCleanupRestartRequired,
   writerRecoveryActions,
 } from "../../agents/claude-code/session-reconcile";
+import type { WriterLockDraft } from "../../agents/claude-code/writer-lock-draft";
 import { isCodexFollowerUnavailable } from "../../agents/session-turn-controls";
 import { SessionStatusSlot, type SessionStatusSlotAction } from "../../session-status-slot";
 
@@ -117,6 +119,7 @@ export function isSessionCodexFollowUnavailable({
  * follow mode and operations known to be unsent. Receipt progress belongs to message rows.
  */
 export function SessionUnavailableSlot({
+  draft,
   sessionId,
   access,
   live,
@@ -140,6 +143,7 @@ export function SessionUnavailableSlot({
   refresh,
   runSessionAction,
 }: {
+  draft?: WriterLockDraft;
   sessionId: string;
   access: Access;
   live?: Live;
@@ -257,6 +261,7 @@ export function SessionUnavailableSlot({
 
   const writerRecovery = () => (
     <ClaudeSessionReconcile
+      draft={draft}
       key={JSON.stringify([sessionId, access.bootId, access.device?.id])}
       sessionId={sessionId}
       access={access}
@@ -270,6 +275,9 @@ export function SessionUnavailableSlot({
       refresh={refresh}
     />
   );
+
+  if (writerCleanupRestartRequired(sessionId, access, selectedLive, capabilities))
+    return writerRecovery();
 
   if (canResume || (queuePaused && resuming)) {
     const resumeFailed = canResume && resumeFailedRevision === scheduleScope;

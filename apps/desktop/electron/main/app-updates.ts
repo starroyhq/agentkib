@@ -10,6 +10,7 @@ export function registerUpdateIpc(
   handle: IpcRegistrar["handle"],
   isDevelopmentApp: boolean,
   updatesManagedByStore: boolean,
+  admitShutdown?: () => Promise<void | (() => Promise<void>)>,
 ): void {
   if (isDevelopmentApp || updatesManagedByStore) {
     handle("agentkib:updates:check", () => undefined);
@@ -23,6 +24,13 @@ export function registerUpdateIpc(
     return;
   }
   let pendingUpdateVersion: string | undefined;
+  let cancelShutdown: (() => Promise<void>) | undefined;
+  async function releaseShutdown() {
+    const cancel = cancelShutdown;
+    cancelShutdown = undefined;
+    await cancel?.();
+  }
+  autoUpdater.on("error", () => void releaseShutdown().catch(() => undefined));
   configureUpdateChannel(autoUpdater, process.platform, process.arch);
   autoUpdater.autoDownload = false;
   autoUpdater.autoInstallOnAppQuit = false;
@@ -64,12 +72,22 @@ export function registerUpdateIpc(
       });
     };
     autoUpdater.on("download-progress", onProgress);
+    let cancelThisInstall: (() => Promise<void>) | undefined;
     try {
       event.sender.send(progressChannel, { event: "started", data: {} });
       await autoUpdater.downloadUpdate();
+      const admitted = await admitShutdown?.();
+      if (admitted) {
+        cancelShutdown = admitted;
+        cancelThisInstall = admitted;
+      }
       event.sender.send(progressChannel, { event: "finished" });
-      pendingUpdateVersion = undefined;
       autoUpdater.quitAndInstall();
+      pendingUpdateVersion = undefined;
+    } catch (error) {
+      if (cancelThisInstall && cancelShutdown === cancelThisInstall)
+        await releaseShutdown().catch(() => undefined);
+      throw error;
     } finally {
       autoUpdater.removeListener("download-progress", onProgress);
     }

@@ -800,15 +800,15 @@ export class OrchestrationService {
 
   /** AgentKib deleted a session: a worker it was is let go, and a lead it was ends. */
   async sessionGone(sessionId: string): Promise<void> {
-    const owner = this.registry.leadOfLane(sessionId);
-    if (owner)
-      try {
-        this.removeWorker(owner.lead.sessionId, sessionId, "session-deleted");
-        return;
-      } catch {
-        /* Let go meanwhile. */
-      }
     try {
+      const owner = this.registry.leadOfLane(sessionId);
+      if (owner)
+        try {
+          this.removeWorker(owner.lead.sessionId, sessionId, "session-deleted");
+          return;
+        } catch {
+          /* Let go meanwhile. */
+        }
       if (this.registry.get(sessionId)) await this.release(sessionId, true);
       else this.registry.forgetReleasedSession(sessionId);
     } finally {

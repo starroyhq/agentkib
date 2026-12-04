@@ -9198,6 +9198,53 @@ describe("Project Agent user todos", () => {
     expect(owner.userTodos.summary(["w1"]).entries[0]?.source).toEqual({ state: "deleted" });
   });
 
+  it("closes a former lead's decision without delivery after its Worker session is deleted", async () => {
+    const nextLead = "claude-other";
+    const { lanes } = host({ managed: async () => true });
+    const owner = service(
+      lanes,
+      undefined,
+      undefined,
+      undefined,
+      (id) => id === LEAD || id === nextLead,
+    );
+    owner.designate(OWNER);
+    const { todo } = await tool(owner, decision);
+    await owner.release(LEAD);
+    await owner.assignWorkers({ ...OWNER, sessionId: nextLead, workers: [LEAD] });
+    expect(owner.registry.leadOfLane(LEAD)?.lead.sessionId).toBe(nextLead);
+    expect(owner.userTodos.summary(["w1"])).toMatchObject({
+      count: 1,
+      entries: [{ id: todo.id, source: { state: "released", sessionId: LEAD } }],
+    });
+
+    await owner.sessionGone(LEAD);
+    expect(owner.status(nextLead)?.lanes).toEqual([]);
+    expect(owner.userTodos.summary(["w1"])).toMatchObject({
+      count: 1,
+      entries: [{ id: todo.id, source: { state: "deleted" } }],
+    });
+
+    const chosen = mutateUserTodo(
+      owner.userTodos,
+      {
+        action: "choose",
+        id: todo.id,
+        revision: todo.revision,
+        requestId: randomUUID(),
+        optionId: "a",
+      },
+      ["w1"],
+      DEVICE,
+    );
+    expect(chosen).toMatchObject({
+      accepted: true,
+      todo: { state: "done", choice: { optionId: "a" }, delivery: { state: "skipped" } },
+    });
+    expect(chosen).not.toHaveProperty("dispatch");
+    expect(owner.userTodos.summary(["w1"])).toEqual({ count: 0, entries: [] });
+  });
+
   it("allows an original edit, freezes a Worker's original content and permits lead notes", async () => {
     const { lanes } = host();
     const owner = service(lanes);

@@ -1,4 +1,5 @@
 import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
+import { LeadReportPumps } from "./orchestration/lead-report-pumps";
 import { leadOverview } from "./orchestration/lead-overview";
 import { dispatchContinuation } from "./orchestration/worker-continue";
 import type { ConversationReadState } from "@agentkib/runtime-protocol";
@@ -63,6 +64,7 @@ import type { HostResourceSummary } from "./host-resource-summary";
 import {
   leadStatusReportTexts,
   orderUsageBacklog,
+  nextLeadReport,
   queueHeldReports,
   recordReports,
   reportFailure,
@@ -376,7 +378,7 @@ export class OrchestrationService {
   #workerSamples = new Map<string, { current: boolean }>();
   #completions = new Map<string, { until: number; reports: LaneReport[] }>();
   #notifications: OrchestrationNotifications;
-  #reportPumps = new Set<string>();
+  #reportPumps = new LeadReportPumps();
   #reservingReportTurn = new Set<string>();
   #readyUsageHolds = new Map<string, boolean>();
   #endedUsageHolds = new Set<string>();
@@ -1776,12 +1778,12 @@ export class OrchestrationService {
     allowManualUsage = false,
     usageReady = false,
   ): void {
-    if (this.#closed || this.#reportPumps.has(leadId) || !this.#enabledLead(leadId)) return;
+    if (this.#closed || this.#reportPumps.busy(leadId) || !this.#enabledLead(leadId)) return;
     const lead = this.registry.get(leadId);
     if (!lead || lead.reason === "authorization-changed") return;
     if (!lead.reportDeliveries?.some((report) => this.#enabledReport(lead, report)))
       return this.#finishUsageHold(leadId);
-    this.#reportPumps.add(leadId);
+    this.#reportPumps.start(leadId);
     void this.#drainReports(leadId, now, allowManualUsage, usageReady).catch(() => undefined);
   }
 
@@ -1792,7 +1794,7 @@ export class OrchestrationService {
     usageReady: boolean,
   ): Promise<void> {
     try {
-      while (!this.#closed) {
+      while (!this.#closed && !this.#reportPumps.transferring(leadId)) {
         if (!this.#enabledLead(leadId)) return;
         const lead = this.registry.get(leadId);
         if (!lead || lead.reason === "authorization-changed" || lead.reason === "user-paused")
@@ -1815,9 +1817,7 @@ export class OrchestrationService {
           ((entry.retryAt ?? 0) <= Math.max(now, Date.now()) ||
             ((usageReady || this.#readyUsageHolds.has(leadId)) &&
               entry.failure?.code === "usage-limit"));
-        const report =
-          lead.reportDeliveries?.find((entry) => entry.quitLaneId && due(entry)) ??
-          (canUseHeldReport(lead) ? lead.reportDeliveries?.find(due) : undefined);
+        const report = nextLeadReport(lead.reportDeliveries, due, canUseHeldReport(lead));
         if (!report) return this.#finishUsageHold(leadId);
         const started = performance.now();
         const allowed = (current: Lead) =>
@@ -1951,7 +1951,7 @@ export class OrchestrationService {
         }
       }
     } finally {
-      this.#reportPumps.delete(leadId);
+      this.#reportPumps.finish(leadId);
     }
   }
 

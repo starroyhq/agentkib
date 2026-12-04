@@ -10,6 +10,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/backend/src/report-delivery.ts` | `Compatibility: Older hosts ignore the briefing marker and send it in queue order.` | 交接简报沿用现有报告队列和请求号，新增可选的简报标记，保留已封口的顺序。 | 移交前版本的报告队列和新版移交后读回的账本。 | 主机停用旧报告队列且兼容往返已验。 |
 | `packages/backend/src/orchestration/lead-transfer.ts` | `Compatibility: Older ledgers may omit the review table.` | 闭环表只在首次使用时创建。缺表的主控也可以移交。 | 尚未使用闭环的账本。 | 所有受支持的账本均在移交前初始化闭环表。 |
 | `packages/backend/src/orchestration/lead-transfer.ts` | `Compatibility: A ledger without recorded user todos can still transfer a lead.` | 待办表只在首次写入时创建。缺表时照常移交。 | P13 之前的账本和尚未写待办的账本。 | 所有受支持的账本均在移交前初始化待办表。 |
 | `packages/backend/src/orchestration-registry.ts` | `Compatibility: An old host applied its default limit as a hard pause.` | 升级后解除默认 25 轮留下的自动暂停，自设上限与人工暂停仍保留。新记录的轮次提醒、职责送达与最后派活信息是可选 JSON 键，旧宿主仍可读取。 | 0.37.6 及更早宿主写出的委派记录。 | 按 U45 保留至 0.38.0（含），且受支持的升级、回退来源都不会再留下默认轮次暂停。 |

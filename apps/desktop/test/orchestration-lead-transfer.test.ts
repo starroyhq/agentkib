@@ -15,6 +15,9 @@ import {
 } from "../../../packages/backend/src/orchestration-registry";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
 import { activationWorkTable } from "../../../packages/backend/src/sessions/provider-activation-work";
+import { LeadReportPumps } from "../../../packages/backend/src/orchestration/lead-report-pumps";
+import { prependLeadTransferBriefing } from "../../../packages/backend/src/orchestration/lead-transfer-briefing";
+import { nextLeadReport, orderUsageBacklog } from "../../../packages/backend/src/report-delivery";
 
 describe("Project Agent lead transfer", () => {
   const source = "lead-source";
@@ -352,4 +355,59 @@ describe("Project Agent lead transfer", () => {
       found: false,
     });
   });
+
+  it("starts with a sealed, stable briefing before ordinary and quit reports after quota sorting", () => {
+    const previous = lead(source)!;
+    const request = input();
+    const result = registry.transfer(request, context(), (original, next) => {
+      next.reportDeliveries = [
+        { reportId: "regular", text: "Waiting", occurredAt: 9 },
+        { reportId: "quit", text: "Quit", quitLaneId: lane.id, occurredAt: 8 },
+      ];
+      const evidence = {
+        cutoffAt: 10,
+        tasks: [
+          { text: "Task before fork", at: 9 },
+          { text: "Task after fork", at: 11 },
+        ],
+        reviews: [{ text: "Review in progress" }],
+        pendingReports: 2,
+        unconfirmedReports: [],
+        todos: [{ text: "Decision accepted" }],
+      };
+      prependLeadTransferBriefing(next, request.requestId, original, evidence);
+      const briefing = next.reportDeliveries[0]!;
+      prependLeadTransferBriefing(next, request.requestId, original, evidence);
+      orderUsageBacklog(next, () => true);
+      expect(next.reportDeliveries[0]).toEqual(briefing);
+      expect(next.reportDeliveries).toHaveLength(3);
+      expect(briefing.kind).toBe("lead-briefing");
+      expect(briefing.text).toContain("Task after fork");
+      expect(briefing.text).not.toContain("Task before fork");
+      expect(briefing.text).toContain("Decision accepted");
+      expect(nextLeadReport(next.reportDeliveries, () => true, true)).toEqual(briefing);
+      expect(
+        nextLeadReport(next.reportDeliveries, ({ kind }) => kind !== "lead-briefing", true),
+      ).toBeUndefined();
+    });
+    expect(registry.transfer(request, context(), vi.fn())).toEqual(result);
+    expect(lead(target)?.lanes).toEqual(previous.lanes);
+  });
+});
+
+it("lets the current report attempt settle while fencing both sessions from new attempts", async () => {
+  const pumps = new LeadReportPumps();
+  pumps.start("source");
+  const proceed = vi.fn();
+  const work = pumps.quiesce("source", "target", proceed);
+  expect(pumps.transferring("source")).toBe(true);
+  expect(pumps.busy("target")).toBe(true);
+  expect(pumps.busy("unrelated")).toBe(false);
+  await expect(pumps.quiesce("target", "other", vi.fn())).rejects.toThrow("operation_busy");
+  expect(proceed).not.toHaveBeenCalled();
+  pumps.finish("source");
+  await work;
+  expect(proceed).toHaveBeenCalledOnce();
+  expect(pumps.busy("source")).toBe(false);
+  expect(pumps.busy("target")).toBe(false);
 });

@@ -94,6 +94,8 @@ export type ReportPart = {
 export type ReportDelivery = {
   reportId: string;
   text: string;
+  /** Compatibility: Older hosts ignore the briefing marker and send it in queue order. */
+  kind?: "lead-briefing";
   occurredAt?: number;
   /** Unattempted parts can be interleaved with native completions discovered during a hold. */
   parts?: ReportPart[];
@@ -303,6 +305,7 @@ export function orderUsageBacklog(lead: Lead, canMerge: (entry: ReportDelivery) 
   const deliveries = lead.reportDeliveries;
   if (!deliveries?.length) return;
   const unpacked = deliveries.flatMap((delivery): ReportDelivery[] => {
+    if (delivery.kind === "lead-briefing") return [];
     if (delivery.quitLaneId || delivery.attempted || (delivery.parts?.length ?? 0) < 2)
       return [delivery];
     return delivery.parts!.map((part, index) =>
@@ -336,7 +339,23 @@ export function orderUsageBacklog(lead: Lead, canMerge: (entry: ReportDelivery) 
       batches.push(entry);
     }
   }
-  lead.reportDeliveries = batches;
+  lead.reportDeliveries = [
+    ...deliveries.filter(({ kind }) => kind === "lead-briefing"),
+    ...batches,
+  ];
+}
+
+export function nextLeadReport(
+  deliveries: readonly ReportDelivery[] | undefined,
+  due: (report: ReportDelivery) => boolean,
+  allowRegular: boolean,
+): ReportDelivery | undefined {
+  const briefing = deliveries?.find(({ kind }) => kind === "lead-briefing");
+  if (briefing) return allowRegular && due(briefing) ? briefing : undefined;
+  return (
+    deliveries?.find((report) => report.quitLaneId && due(report)) ??
+    (allowRegular ? deliveries?.find(due) : undefined)
+  );
 }
 
 function reportPart({ text, occurredAt, sourceLaneIds }: ReportDelivery): ReportPart {

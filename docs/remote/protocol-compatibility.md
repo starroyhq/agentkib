@@ -107,6 +107,14 @@ Claude 的原生用户行可带 `clientUserMessageId`（原请求 UUID），历�
 
 Claude 托管 Worker 的实时 `schedule.workerQueueRequiresResume` 说明宿主是否需要用户处理才能接收新的排队派工。字段缺失时客户端沿用旧宿主的暂停显示。可自动恢复的暂停仍可接收派工，等待原有调度条件成立后发送。需要用户处理时，宿主在入队事务里返回 `controlOutcome: "not-dispatched"` 与 `reason: "worker-queue-paused"`。人可以保留和编辑自己的排队内容。原生已收到或仍在核对的请求沿用原回执。
 
+## 给用户的待办
+
+支持待办的宿主在任务汇总的 `taskSummary` 下附带 `userTodos`。缺字段时隐藏入口，空列表表示功能可用。现有六个 `groups` 原样解析。待办列表含 `open` 和 `chosen`，`count` 只包括未暂缓的 `open` 条目。来源导航 ID 仅在设备有对应读取权限时提供。
+
+配对 Web 用 `POST /api/web/v1/user-todo` 提交 `choose / close / reopen / defer`，每次带条目 `id`、`revision` 和新的 UUID `requestId`。选择提交 `optionId` 或自定义 `text`，暂不决定用 `defer` 的 `on`。返回当前条目时，以 `delivery.state` 分辨持久受理、明确未派发和结果未知。版本过期回 `todo-changed`，另一设备已选回 `todo-already-resolved`。结果未知时用原请求号核对。
+
+已结档案用 `GET /api/web/v1/user-todo`，带 `workspaceId`，可传 `kind`、`number`、`limit` 和上一页的 `nextCursor`（请求参数 `cursor`）。设备仅能读取已获授权的条目。[共享样例](../../packages/runtime-protocol/test/fixtures/user-todos.json)
+
 ## Worker 汇报事件
 
 `ConversationEvent.worker_reports` 是投递账本提供的可选字段。`reportId` 标识整次投递，`parts` 保存其中各条汇报，`omittedDetails` 表示合批时有内容超过投递上限。每条汇报包含 Worker 会话与名称、Agent、事件种类、实际发生时间和是否需要用户处理。用时以毫秒计，`reply` 是 Worker 的 Markdown 回复，`waitingItems` 提供等待事项的结构化预览。

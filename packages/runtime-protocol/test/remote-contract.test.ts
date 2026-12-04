@@ -20,6 +20,7 @@ import {
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
   REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT,
   REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT,
+  REMOTE_USER_TODO_CONTRACT,
   REMOTE_READ_STATE_UPDATE_CONTRACT,
   REMOTE_RECEIPT_ROUTE,
   REMOTE_REQUEST_PATH,
@@ -40,6 +41,9 @@ import {
   type RemoteErrorRetry,
   type SessionQuestionReplyFields,
   type SessionState,
+  type UserTodoHistoryPage,
+  type UserTodoMutationRequest,
+  type UserTodoMutationResult,
   type WorkerReportView,
 } from "../src/generated/remote-contract.ts";
 import { checkRemoteErrorRetry } from "../scripts/check-remote-error-retry.mjs";
@@ -54,6 +58,7 @@ import type {
   ConversationEventPage,
 } from "../../web-client/src/conversation-event.ts";
 import type { ControlReceipt, ProjectAgentState } from "../../web-client/src/index.ts";
+import type { ConversationTaskSummary } from "../../web-client/src/task-summary.ts";
 
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
@@ -209,6 +214,46 @@ test("shared event examples cover the optional Worker report contract", () => {
   assert.equal(withRole?.workerRoleLabel, "Validation");
   assert.ok(!WorkerReportPart.required.some((key: string) => key === "workerRoleLabel"));
   assert.equal(WorkerReportPart.properties.workerRoleLabel.type, "string");
+});
+
+test("user todos extend the optional task summary without changing the previous groups", () => {
+  const { field, container, optional, operation, tool, schema } = REMOTE_USER_TODO_CONTRACT;
+  const samples = JSON.parse(
+    readFileSync(new URL("./fixtures/user-todos.json", import.meta.url), "utf8"),
+  ) as Record<"legacy" | "empty" | "current", { taskSummary: ConversationTaskSummary }> & {
+    actions: Record<"chooseOption" | "chooseText" | "defer", UserTodoMutationRequest>;
+    results: Record<"accepted" | "stale", UserTodoMutationResult>;
+    history: { page: UserTodoHistoryPage };
+  };
+  assert.equal(optional, true);
+  assert.equal(operation, "user-todo");
+  assert.equal(tool, "worker_usertodo");
+  assert.match(tool, /^worker_[a-z]{1,16}$/);
+  assert.equal(Object.hasOwn(samples.legacy[container], field), false);
+  assert.deepEqual(samples.empty[container][field], { count: 0, entries: [] });
+  const current = samples.current[container];
+  assert.deepEqual(current.groups, samples.legacy[container].groups);
+  const todos = current[field]!;
+  assert.deepEqual(
+    todos.entries.map(({ kind }) => kind),
+    schema.$defs.UserTodoKind.enum,
+  );
+  assert.equal(
+    todos.count,
+    todos.entries.filter(({ state, deferred }) => state === "open" && !deferred).length,
+  );
+  assert.equal(todos.entries[1]?.delivery?.state, "unknown");
+  assert.equal(todos.entries[1]?.source.sessionId, undefined);
+  assert.equal(samples.actions.chooseText.action, "choose");
+  assert.ok("text" in samples.actions.chooseText && !("optionId" in samples.actions.chooseText));
+  assert.ok(
+    "optionId" in samples.actions.chooseOption && !("text" in samples.actions.chooseOption),
+  );
+  assert.equal(samples.actions.defer.action, "defer");
+  assert.equal(samples.results.stale.reason, REMOTE_ERROR_CODES.userTodoChanged);
+  assert.equal(samples.results.accepted.todo?.delivery?.queued, true);
+  assert.deepEqual(samples.history.page.entries, [samples.results.accepted.todo]);
+  assert.equal(samples.history.page.nextCursor, "fixture-next-page");
 });
 
 test("Worker role editing shares limits, authorship and activity fields across clients", () => {

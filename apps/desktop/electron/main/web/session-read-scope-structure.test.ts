@@ -65,10 +65,10 @@ function conjunctions(node: Node): Node[] {
   return [node];
 }
 
-const service = parse("service.ts");
+const projection = parse("session-projection.ts");
 const capabilityHandler = matchingNodes(
-  service,
-  (node) => node.type === "MethodDefinition" && node.key?.name === "readSessionCapabilities",
+  projection,
+  (node) => node.type === "FunctionDeclaration" && node.id?.name === "readSessionCapabilities",
 )[0];
 
 it("exempts exactly two allowlist GETs from the scoped capability response", () => {
@@ -85,7 +85,7 @@ it("exempts exactly two allowlist GETs from the scoped capability response", () 
   expect(exemptions).toEqual(capabilityExceptions);
 
   const selector = (node: Node) => callsTo(node, "preservesCapabilityResponse", "sessionReads");
-  const selected = matchingNodes(service, selector);
+  const selected = matchingNodes(projection, selector);
   expect(selected).toHaveLength(1);
   const pending = matchingNodes(
     capabilityHandler,
@@ -97,7 +97,7 @@ it("exempts exactly two allowlist GETs from the scoped capability response", () 
     (node) =>
       node.type === "UnaryExpression" && node.operator === "!" && node.argument === selected[0],
   );
-  const scopedAt = gate.findIndex((node) => callsTo(node, "scopedSessionRead", "this"));
+  const scopedAt = gate.findIndex((node) => callsTo(node, "scopedSessionRead", "svc"));
   expect(bypassAt).toBeGreaterThanOrEqual(0);
   expect(scopedAt).toBeGreaterThan(bypassAt);
 });
@@ -117,10 +117,13 @@ it("selects the capability route without a backend lookup and keeps old lookups 
     capabilityHandler,
     (node) => node.type === "IfStatement" && node.test?.name === "scoped",
   );
-  const authorization = matchingNodes(capabilityHandler, (node) =>
-    ["catalogSession", "lanCodexScopeAllowed", "workspaceAllowed"].some((name) =>
-      callsTo(node, name, "this"),
-    ),
+  const authorization = matchingNodes(
+    capabilityHandler,
+    (node) =>
+      ["catalogSession", "workspaceAllowed"].some((name) => callsTo(node, name, "svc")) ||
+      (node.type === "CallExpression" &&
+        node.callee?.name === "lanCodexScopeAllowed" &&
+        node.arguments?.[0]?.name === "svc"),
   );
   expect(scopedBranch).toHaveLength(1);
   expect(authorization.length).toBeGreaterThan(0);

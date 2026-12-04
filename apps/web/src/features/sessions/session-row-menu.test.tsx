@@ -135,6 +135,10 @@ describe("a session row's menu in the browser", () => {
       const dialog = await screen.findByRole("dialog", { name: copy.deleteTitle });
       expect(dialog).toHaveTextContent(copy.deleteCodexDetail);
       expect(within(dialog).getByText(consequence)).toBeVisible();
+      expect(dialog).toHaveAccessibleDescription(`${copy.deleteCodexDetail} ${consequence}`);
+      await waitFor(() =>
+        expect(within(dialog).getByRole("button", { name: copy.cancel })).toHaveFocus(),
+      );
       expect(
         within(dialog)
           .getAllByRole("button")

@@ -73,17 +73,17 @@ export function SessionDeleteImpact({
 }) {
   if (!orchestration) return null;
   return (
-    <p
+    <span
       id={id}
       className={
         inline
-          ? "text-xs font-semibold leading-5 text-foreground"
+          ? "block text-xs font-semibold leading-5 text-foreground"
           : orchestration.role === "lead"
-            ? "rounded-lg border border-[#dc2626]/[0.22] bg-[#fef2f2] px-3 py-2 text-sm leading-5 text-[#991b1b] dark:border-[#ef4444]/[0.22] dark:bg-[#ef4444]/[0.12] dark:text-[#fca5a5]"
-            : "rounded-lg border bg-muted px-3 py-2 text-sm leading-5 text-foreground"
+            ? "mt-4 block rounded-lg border border-[#dc2626]/[0.22] bg-[#fef2f2] px-3 py-2 text-left text-sm leading-5 text-[#991b1b] dark:border-[#ef4444]/[0.22] dark:bg-[#ef4444]/[0.12] dark:text-[#fca5a5]"
+            : "mt-4 block rounded-lg border bg-muted px-3 py-2 text-left text-sm leading-5 text-foreground"
       }
     >
       {deleteImpact(orchestration, locale)}
-    </p>
+    </span>
   );
 }

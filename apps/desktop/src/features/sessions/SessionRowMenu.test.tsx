@@ -483,11 +483,10 @@ describe("a session row's menu on the desktop", () => {
     });
     fireEvent.click(await screen.findByRole("menuitem", { name: copy.delete }));
     const dialog = await screen.findByRole("alertdialog");
-    expect(
-      within(dialog).getByText(
-        "This also stops it from being a Project Agent, and 2 pending reports are discarded.",
-      ),
-    ).toBeVisible();
+    const consequence =
+      "This also stops it from being a Project Agent, and 2 pending reports are discarded.";
+    expect(within(dialog).getByText(consequence)).toBeVisible();
+    expect(dialog).toHaveAccessibleDescription(`${copy.deleteClaudeDetail} ${consequence}`);
     expect(
       within(dialog)
         .getAllByRole("button")

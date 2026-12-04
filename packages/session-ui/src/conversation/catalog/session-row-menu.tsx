@@ -288,6 +288,9 @@ export function SessionManagementRowMenu({
   const triggerId = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
+  // When opening the confirmation, the menu must hand focus to Cancel.
+  const deleteCancel = useRef<HTMLButtonElement>(null);
+  const openingDelete = useRef(false);
   const [open, setOpen] = useState(false);
   const [pointerAnchor, setPointerAnchor] = useState<{ x: number; y: number }>();
   const [features, setFeatures] = useState<SessionManagementFeatures>();
@@ -570,7 +573,12 @@ export function SessionManagementRowMenu({
     </p>
   );
   const cancel = (
-    <Button type="button" variant="outline" onClick={close}>
+    <Button
+      ref={dialog === "delete" ? deleteCancel : undefined}
+      type="button"
+      variant="outline"
+      onClick={close}
+    >
       {copy.cancel}
     </Button>
   );
@@ -591,6 +599,7 @@ export function SessionManagementRowMenu({
           if (value) {
             setPointerAnchor(undefined);
             returnFocus.current = null;
+            openingDelete.current = false;
           } else {
             // What the host offers can change between openings; keep confirmed capability registration.
             setFeatures(undefined);
@@ -619,7 +628,9 @@ export function SessionManagementRowMenu({
           }
           align={pointerAnchor ? "start" : "end"}
           sideOffset={pointerAnchor ? 0 : undefined}
-          finalFocus={() => returnFocus.current ?? true}
+          finalFocus={() =>
+            openingDelete.current ? (deleteCancel.current ?? false) : (returnFocus.current ?? true)
+          }
           onKeyDown={(event) => {
             if (
               event.defaultPrevented ||
@@ -751,6 +762,7 @@ export function SessionManagementRowMenu({
                 disabled={unavailable("delete")}
                 variant="destructive"
                 onClick={() => {
+                  openingDelete.current = true;
                   setFailure("");
                   setDialog("delete");
                 }}
@@ -810,7 +822,16 @@ export function SessionManagementRowMenu({
       {dialog === "delete" && (
         <DeleteDialog
           title={copy.deleteTitle}
-          description={deleteDescription}
+          description={
+            session.orchestration ? (
+              <>
+                <span className="block">{deleteDescription}</span>{" "}
+                <SessionDeleteImpact orchestration={session.orchestration} locale={locale} />
+              </>
+            ) : (
+              deleteDescription
+            )
+          }
           closeLabel={copy.close}
           onClose={close}
           footer={
@@ -828,7 +849,6 @@ export function SessionManagementRowMenu({
             </>
           }
         >
-          <SessionDeleteImpact orchestration={session.orchestration} locale={locale} />
           {error}
         </DeleteDialog>
       )}

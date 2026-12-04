@@ -5,6 +5,7 @@ import {
   Dialog as DialogRoot,
   DialogClose,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
 } from "@agentkib/ui/dialog";
@@ -84,9 +85,7 @@ export function Dialog({
           )}
         </DialogHeader>
         {description && (
-          <p className="min-w-0 px-4 pt-1 text-xs wrap-anywhere text-muted-foreground">
-            {description}
-          </p>
+          <DialogDescription className="px-4 pt-1 text-xs">{description}</DialogDescription>
         )}
         <div
           className={cn(

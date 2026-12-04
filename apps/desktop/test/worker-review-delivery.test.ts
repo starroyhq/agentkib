@@ -12,6 +12,7 @@ import {
 import {
   createWorkerReview,
   finishWorkerReview,
+  holdForParticipantQuota,
   observeWorkerReviewEnd,
   observeWorkerReviewStart,
   reviewRequestId,
@@ -423,6 +424,103 @@ describe("Worker review delivery", () => {
     expect(f.current().outcome).toBe("not-started");
     expect(f.options.dispatch).toHaveBeenCalledTimes(1);
     expect(f.options.report).toHaveBeenCalledOnce();
+  });
+
+  it("preserves a pending step and its earlier refusal time through a legacy quota hold", async () => {
+    const review = firstReview();
+    const heldAt = now + REVIEW_STALL_MS / 2;
+    review.updatedAt = heldAt;
+    review.hold = "participant-usage-limit";
+    review.delivery.refusedAt = now;
+    const f = fixture(review);
+    const pump = f.start();
+    f.advance(REVIEW_EXPIRY_MS * 2);
+    f.options.preflight.mockResolvedValue({ state: "refused", reason: "worker-state-unavailable" });
+    await pump.run();
+    expect(f.current()).toEqual(review);
+    expect(f.options.dispatch).not.toHaveBeenCalled();
+    expect(f.options.report).not.toHaveBeenCalled();
+
+    const releaseAt = f.advance(1);
+    f.options.preflight.mockResolvedValue({ state: "ready", busy: false, idle: true });
+    await pump.run();
+    expect(f.current()).toMatchObject({
+      delivery: {
+        status: "queued",
+        requestId: review.delivery.requestId,
+      },
+    });
+    expect(f.current().hold).toBeUndefined();
+    expect(f.current().quotaHeldAt).toBeUndefined();
+    expect(f.options.dispatch).toHaveBeenCalledOnce();
+    expect(f.options.dispatch.mock.calls[0]?.[0].delivery.refusedAt).toBe(
+      releaseAt - (heldAt - now),
+    );
+  });
+
+  it("settles only the quota hold when a queued step starts under a user pause", () => {
+    const initial = firstReview();
+    const review: WorkerReview = {
+      ...initial,
+      hold: "user-paused",
+      quotaHeldAt: now,
+      delivery: { ...initial.delivery, status: "queued" },
+    };
+    expect(observeWorkerReviewStart(review, reviewer.laneId, "different-request", now + 1)).toBe(
+      review,
+    );
+    const running = observeWorkerReviewStart(
+      review,
+      reviewer.laneId,
+      review.delivery.requestId,
+      now + 1,
+    );
+    expect(running).toMatchObject({
+      hold: "user-paused",
+      delivery: { status: "running", requestId: review.delivery.requestId, runningAt: now + 1 },
+    });
+    expect(running.quotaHeldAt).toBeUndefined();
+  });
+
+  it("keeps the earliest quota hold while showing a user pause", async () => {
+    const f = fixture();
+    const pump = f.start();
+    f.options.preflight.mockResolvedValue({ state: "ready", busy: false, pause: "user-paused" });
+    await pump.run();
+    const initialHold = f.advance(1000);
+    f.options.preflight.mockResolvedValue({ state: "waiting-limit" });
+    await pump.run();
+    f.advance(REVIEW_EXPIRY_MS * 2);
+    await pump.run();
+    expect(f.current()).toMatchObject({ hold: "user-paused", quotaHeldAt: initialHold });
+    const held = f.current();
+    expect(
+      holdForParticipantQuota(held, initialHold + 1, { ...held.delivery, nextAt: initialHold + 2 }),
+    ).toMatchObject({ hold: "user-paused", quotaHeldAt: initialHold });
+    expect(f.options.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("clears a participant's quota hold when a verdict advances the exchange", async () => {
+    const initial = firstReview();
+    const f = fixture(
+      observeWorkerReviewStart(
+        { ...initial, delivery: { ...initial.delivery, status: "queued" } },
+        reviewer.laneId,
+        initial.delivery.requestId,
+        now,
+      ),
+    );
+    const pump = f.start();
+    f.options.preflight.mockResolvedValue({ state: "waiting-limit" });
+    await pump.run();
+    expect(f.current()).toMatchObject({ hold: "participant-usage-limit", quotaHeldAt: now });
+    f.complete("completed-turn", { result: "changes", count: 1 });
+    expect(f.current()).toMatchObject({ waitingFor: "author", delivery: { status: "pending" } });
+    expect(f.current().hold).toBeUndefined();
+    expect(f.current().quotaHeldAt).toBeUndefined();
+    f.options.preflight.mockResolvedValue({ state: "ready", busy: false, idle: true });
+    await pump.run();
+    expect(f.options.dispatch.mock.calls[0]?.[1]).toEqual(author);
   });
 
   it.each([false, true])(

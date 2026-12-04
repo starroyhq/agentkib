@@ -8,7 +8,12 @@
     "apps/desktop/electron/main/web/devin-host.test.ts": 2,
     "apps/desktop/electron/main/web/host-admission.test.ts": 5,
     "apps/desktop/electron/main/web/local-claude.ts": 2,
-    "apps/desktop/electron/main/web/service.ts": 54,
+    "apps/desktop/electron/main/web/local-desktop.ts": 5,
+    "apps/desktop/electron/main/web/routes/device.ts": 2,
+    "apps/desktop/electron/main/web/routes/session-reads.ts": 1,
+    "apps/desktop/electron/main/web/session-actions.ts": 18,
+    "apps/desktop/electron/main/web/session-history.ts": 11,
+    "apps/desktop/electron/main/web/session-projection.ts": 8,
     "apps/desktop/src/features/mcp/McpConnectionCard.test.tsx": 4,
     "apps/desktop/src/features/mcp/McpConnectionCard.tsx": 1,
     "apps/desktop/src/features/mcp/McpImportPanel.tsx": 1,
@@ -171,7 +176,6 @@
   "large": {
     "apps/desktop/electron/main/index.ts": 1651,
     "apps/desktop/electron/main/web/relay/manager.ts": 1851,
-    "apps/desktop/electron/main/web/service.ts": 9458,
     "apps/desktop/scripts/verify-codex-shared-server.mjs": 1589,
     "apps/desktop/src/core/types.ts": 1567,
     "apps/desktop/src/features/remote/WebAccessSettings.tsx": 2201,
@@ -303,12 +307,9 @@
       "identifier: seedLegacyPending": 2
     },
     "apps/desktop/electron/main/web/service.ts": {
-      "comment: Large task snapshots remain readable independently of the legacy directory size.": 1,
       "comment: Legacy hosted clients check this before authentication or any reads.": 1,
-      "identifier: REMOTE_LEGACY_CODEX": 6,
-      "identifier: fallback": 3,
-      "identifier: incompatibleProtocol": 4,
-      "identifier: legacyCodex": 17,
+      "identifier: REMOTE_LEGACY_CODEX": 5,
+      "identifier: legacyCodex": 3,
       "identifier: legacyOperation": 3
     },
     "apps/desktop/electron/main/web/session-images.test.ts": {

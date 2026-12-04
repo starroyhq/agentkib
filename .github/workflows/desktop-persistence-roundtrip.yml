@@ -94,9 +94,9 @@ jobs:
       - name: Setup quality environment
         uses: ./.github/actions/setup-quality
 
-      - name: Test persistence inventory
+      - name: Test persistence acceptance helpers
         timeout-minutes: 2
-        run: node --test .github/scripts/desktop-persistence-inventory.test.mjs
+        run: node --test .github/scripts/desktop-persistence-*.test.mjs
 
       - name: Download and verify the previous stable application
         timeout-minutes: 5

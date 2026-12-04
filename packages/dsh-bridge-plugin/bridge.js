@@ -2,13 +2,26 @@
 // pending interactions to every AgentKib Runtime it can discover, and runs their commands
 // through DSH's own session services. It never rewrites the log or starts another executor.
 import { createHash, randomUUID } from "node:crypto";
-import { constants, readFileSync } from "node:fs";
-import { open } from "node:fs/promises";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { DSH_BRIDGE_COMPATIBILITY } from "./compatibility.js";
+import { readDshVersion } from "./launcher-version.js";
 import { BridgeHttpError, callLeadTool, discover, discoveryRoots, post } from "./client.js";
 import { DSH_COMMAND_LINE, DSH_HIDDEN_COMMANDS, dshCommandRefusal } from "./commands.js";
+import { quitQueueSnapshot } from "./quit-queue.js";
+import {
+  checkQueueMigration,
+  cutQueueMigration,
+  pendingQueueMigrationRequests,
+  readQueueMigration,
+  supportsQueueMigration,
+} from "./queue-migration.js";
+import { attachmentRefusal, IMAGE_TYPES, promptContent } from "./prompt-content.js";
+import {
+  createIdlePromptPermits,
+  idlePromptRecorded,
+  startIdlePrompt,
+  supportsIdlePrompt,
+} from "./idle-prompt.js";
 import {
   historyImportServices,
   historyImportWorkspace,
@@ -33,7 +46,7 @@ import {
   queueItems,
   questionItems,
   quitInterruptionId,
-  sessionSummary,
+  sessionListing,
   subagentEntry,
 } from "./projection.js";
 
@@ -41,6 +54,7 @@ export const DSH_BRIDGE_PATHS = Object.freeze({
   register: "/v1/register",
   report: "/v1/report",
   poll: "/v1/poll",
+  idleAdmission: "/v1/idle-admission",
   result: "/v1/result",
   /** A Project Agent's worker tool call (service `leadTools`). */
   leadCall: "/v1/lead-call",
@@ -59,11 +73,8 @@ const HISTORY_PAGE_BYTES = 1536 * 1024;
 const DOCUMENT_PAGE_BYTES = 3 * 1024 * 1024;
 const MAX_PRESETS = 32;
 const APPROVAL_OUTCOMES = new Set(["allowed-once", "rejected"]);
-// AgentKib's upload limit. DSH applies its own image limits when it takes the prompt.
-const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 // A bridge message carries at most 8 MiB; DSH stores images at about 4 MiB.
 const MAX_IMAGE_READ_CHARS = 7 * 1024 * 1024;
-const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 // A slash command answers within this time or keeps running (a compaction calls the model); its
 // outcome is in the session's history either way. AgentKib's Host answers no reads while it
 // waits for a control, so the wait stays short; DSH's own commands answer in milliseconds.
@@ -80,101 +91,6 @@ const SETTINGS_EVENTS = new Set([
   "plan/mode",
   "command/done",
 ]);
-
-/**
- * One image for a prompt, read from the AgentKib attachment file. The file must still hold the
- * exact bytes AgentKib checked; otherwise the prompt fails before DSH sees it.
- */
-async function attachedImage(part) {
-  if (
-    typeof part?.path !== "string" ||
-    !path.isAbsolute(part.path) ||
-    typeof part.sha256 !== "string" ||
-    !/^[a-f0-9]{64}$/.test(part.sha256) ||
-    !Number.isSafeInteger(part.size) ||
-    part.size < 1 ||
-    part.size > MAX_ATTACHMENT_BYTES ||
-    !IMAGE_TYPES.has(part.mediaType)
-  )
-    throw new Error("invalid-prompt");
-  let handle;
-  let data;
-  try {
-    handle = await open(part.path, constants.O_RDONLY | constants.O_NOFOLLOW);
-    const info = await handle.stat();
-    if (!info.isFile() || info.size !== part.size) throw new Error("attachment-changed");
-    data = await handle.readFile();
-  } catch (error) {
-    throw new Error(
-      error?.message === "attachment-changed" ? "attachment-changed" : "attachment-unavailable",
-    );
-  } finally {
-    await handle?.close();
-  }
-  if (data.length !== part.size || createHash("sha256").update(data).digest("hex") !== part.sha256)
-    throw new Error("attachment-changed");
-  return {
-    type: "image",
-    mediaType: part.mediaType,
-    data: data.toString("base64"),
-    ...(typeof part.name === "string" && part.name ? { name: part.name } : {}),
-  };
-}
-
-/** DSH's prompt content, with each image's bytes in place of AgentKib's file reference. */
-async function promptContent(content) {
-  if (!Array.isArray(content) || !content.length || content.length > 32)
-    throw new Error("invalid-prompt");
-  const parts = [];
-  for (const part of content) {
-    if (part?.type === "text" && typeof part.text === "string")
-      parts.push({ type: "text", text: part.text });
-    else if (part?.type === "image") parts.push(await attachedImage(part));
-    else throw new Error("invalid-prompt");
-  }
-  return parts;
-}
-
-/** DSH refuses an image it cannot take: a model without image input, or one over its limits. */
-function attachmentRefusal(error) {
-  if (error?.code !== "session/attachment-invalid") return error;
-  return new Error(
-    error.details?.reason === "MODEL_DOES_NOT_SUPPORT_IMAGES"
-      ? "model-images-unsupported"
-      : "attachment-invalid",
-  );
-}
-
-const DSH_PACKAGE = /^@deepseek-ai\/dsh(-desktop-host)?$/;
-
-/**
- * Best effort: the launcher package next to the running entry point names the release
- * (npm CLI: `@deepseek-ai/dsh`; DSH Desktop: `@deepseek-ai/dsh-desktop-host`). The plugin can
- * still connect without it, because every operation is also gated by the services it reports.
- */
-export function readDshVersion(entry = process.argv[1]) {
-  const require = createRequire(import.meta.url);
-  try {
-    const version = require("@deepseek-ai/dsh/package.json")?.version;
-    if (typeof version === "string") return version;
-  } catch {
-    // Not resolvable from this installation.
-  }
-  if (typeof entry === "string" && path.isAbsolute(entry))
-    for (let directory = path.dirname(entry), depth = 0; depth < 8; depth++) {
-      try {
-        const manifest = JSON.parse(readFileSync(path.join(directory, "package.json"), "utf8"));
-        if (DSH_PACKAGE.test(manifest?.name) && typeof manifest.version === "string")
-          return manifest.version;
-      } catch {
-        // Keep walking up.
-      }
-      const parent = path.dirname(directory);
-      if (parent === directory) break;
-      directory = parent;
-    }
-  return "unknown";
-}
 
 const sleep = (ms, signal) =>
   new Promise((resolve) => {
@@ -223,7 +139,7 @@ export function createBridge(ctx, options = {}) {
   /** The list goes out once even when empty, so AgentKib knows DSH has listed its sessions. */
   let listedOnce = false;
   let interactionsVersion = 0;
-  let summaries = [];
+  let sessionList = { sessions: [], sideSessions: [] };
   let listing = null;
   let listQueued = false;
   let lastList = 0;
@@ -686,31 +602,25 @@ export function createBridge(ctx, options = {}) {
     if (typeof controller?.list === "function") {
       try {
         const value = await controller.list({}, lifetime.signal);
-        return (value?.items ?? [])
-          .map((item) => sessionSummary(item, archived, pinned))
-          .filter(Boolean);
+        return sessionListing(value?.items ?? [], archived, pinned);
       } catch {
         // Fall back to the persistence corpus below.
       }
     }
     const query = service("sessionQuery");
     const records = (await query?.listSessions?.(lifetime.signal)) ?? [];
-    return records
-      .map((record) =>
-        sessionSummary(
-          {
-            sessionId: record?.header?.id,
-            cwd: record?.header?.cwd,
-            updatedAt: record?.header?.createdAt,
-            agentAvailable: record?.live === true,
-            parentSessionId: record?.header?.parentSession,
-            origin: record?.header?.origin,
-          },
-          archived,
-          pinned,
-        ),
-      )
-      .filter(Boolean);
+    return sessionListing(
+      records.map((record) => ({
+        sessionId: record?.header?.id,
+        cwd: record?.header?.cwd,
+        updatedAt: record?.header?.createdAt,
+        agentAvailable: record?.live === true,
+        parentSessionId: record?.header?.parentSession,
+        origin: record?.header?.origin,
+      })),
+      archived,
+      pinned,
+    );
   }
   /**
    * The session's chosen model, read as DSH's own model picker reads it: the next selection of
@@ -871,9 +781,9 @@ export function createBridge(ctx, options = {}) {
       listing = readList();
       try {
         const next = await listing;
-        if (!listedOnce || JSON.stringify(next) !== JSON.stringify(summaries)) {
+        if (!listedOnce || JSON.stringify(next) !== JSON.stringify(sessionList)) {
           listedOnce = true;
-          summaries = next;
+          sessionList = next;
           listVersion = bump();
           schedule();
         }
@@ -1347,20 +1257,25 @@ export function createBridge(ctx, options = {}) {
     if (refusal) throw new Error(refusal);
     return { command: name, ...(await runCommand(agent, String(command.requestId), line)) };
   }
-  async function present({ sessionId, requestId }) {
+  async function present({ sessionId, requestId, idlePrompt, source }) {
     const command = commandRequests.get(String(requestId));
     if (command) return { present: true, live: true, inFlight: !command.done };
     const inFlight = promptsInFlight.has(String(requestId));
     const agent = service("agents")?.get?.(String(sessionId));
-    const matches = (message) => isHumanMessage(message) && message.source?.rpcId === requestId;
+    const matches = (message) =>
+      isHumanMessage(message) &&
+      message.source?.rpcId === (source?.requestId ?? requestId) &&
+      (!source || message.id === source.messageId);
     if (agent && [...(agent.inbox?.nextTurn ?? []), ...(agent.inbox?.nextStep ?? [])].some(matches))
       return { present: true, live: true, inFlight };
     const query = service("sessionQuery");
     const observation = await query.observeSession(String(sessionId), { projectionMode: "none" });
     try {
       return {
-        present: observation.events.some(
-          (event) => event?.type === "user/message" && matches(event.data),
+        present: observation.events.some((event) =>
+          idlePrompt === true
+            ? idlePromptRecorded(event, requestId, source)
+            : event?.type === "user/message" && matches(event.data),
         ),
         live: !!agent,
         inFlight,
@@ -1438,6 +1353,33 @@ export function createBridge(ctx, options = {}) {
         return canQuitWork() ? interruptForQuit(command) : null;
       case "quit-continue":
         return canQuitWork() ? continueAfterQuit(command) : { outcome: "skipped" };
+      case "idle-prompt-revoke":
+        return host.idlePermits?.revoke(command.permit) ?? { status: "revoked" };
+      case "idle-prompt": {
+        if (!host.idlePermits || !supportsIdlePrompt(service))
+          return { status: "not-dispatched", reason: "dsh-idle-prompt-unavailable" };
+        const token = host.token;
+        return startIdlePrompt(command, {
+          service,
+          permits: host.idlePermits,
+          resolveAgent: agentFor,
+          readContent: (parts) => promptContent(parts, true, command.source?.reclaimed === true),
+          authorize: async () => {
+            if (host.token !== token || host.closed || lifetime.signal.aborted) return false;
+            const result = await post(
+              host.socketPath,
+              DSH_BRIDGE_PATHS.idleAdmission,
+              {
+                token,
+                commandId: command.commandId,
+                permit: command.permit,
+              },
+              { timeoutMs: 2_000, signal: lifetime.signal },
+            ).catch(() => null);
+            return result?.authorized === true;
+          },
+        });
+      }
       case "prompt": {
         const requestId = String(command.requestId);
         const controller = needController();
@@ -1502,6 +1444,19 @@ export function createBridge(ctx, options = {}) {
                 : { kind: "remove" },
         });
       }
+      case "queue-migration-read":
+      case "queue-migration-requests":
+      case "queue-migration-check":
+      case "queue-migration-cut":
+        if (!supportsQueueMigration(service, dshVersion))
+          throw new Error("queue-migration-unavailable");
+        if (command.type === "queue-migration-requests")
+          return pendingQueueMigrationRequests(service, command);
+        if (command.type === "queue-migration-read") return readQueueMigration(service, command);
+        if (command.type === "queue-migration-check") return checkQueueMigration(service, command);
+        return cutQueueMigration(service, command, () =>
+          host.closed || !host.token ? null : host.generation,
+        );
       case "cancel-turn": {
         if (!canCancelTurn()) throw new Error("dsh-stop-unavailable");
         const { sessionId, turn } = command;
@@ -1736,7 +1691,7 @@ export function createBridge(ctx, options = {}) {
           .slice(-MAX_SUBAGENTS)
           .map(subagentEntry)
           .filter(Boolean);
-        const rows = new Map(summaries.map((row) => [row.sessionId, row]));
+        const rows = new Map(sessionList.sessions.map((row) => [row.sessionId, row]));
         return {
           agents: await Promise.all(
             entries.map(async (entry) => {
@@ -1873,6 +1828,8 @@ export function createBridge(ctx, options = {}) {
       sessionQuery: typeof query?.observeSession === "function",
       turnScopedCancel: canCancelTurn(),
       quitWork: canQuitWork(),
+      idlePrompt: supportsIdlePrompt(service),
+      queueMigration: supportsQueueMigration(service, dshVersion),
       contextUsage: projects && typeof service("tokenMeter")?.contextPressure === "function",
       approvals: true,
       questions: typeof service("userQuestions")?.ask === "function",
@@ -1903,7 +1860,10 @@ export function createBridge(ctx, options = {}) {
     const at = version;
     // Services can finish starting after registration, so every report restates them.
     const body = { token: host.token, services: services() };
-    if (listVersion > since) body.sessions = summaries;
+    if (listVersion > since) {
+      body.sessions = sessionList.sessions;
+      if (sessionList.sideSessions.length) body.sideSessions = sessionList.sideSessions;
+    }
     if (commandsVersion > since) body.commands = commandCatalog;
     const sessionCommands = [...agentCommands]
       .filter(([, known]) => known.version > since)
@@ -1976,10 +1936,23 @@ export function createBridge(ctx, options = {}) {
       { signal: lifetime.signal },
     );
     host.token = String(reply.token);
+    host.generation = typeof reply.generation === "string" ? reply.generation : null;
     host.acked = 0;
     host.error = null;
     lastContact = Date.now();
   }
+  let activeHostCommands = 0;
+  async function runHostCommand(host, command) {
+    if (command?.type === "quit-queues")
+      return managed && activeHostCommands === 0 ? quitQueueSnapshot(service("agents")) : null;
+    activeHostCommands++;
+    try {
+      return await run(host, command);
+    } finally {
+      activeHostCommands--;
+    }
+  }
+
   async function hostLoop(host) {
     let backoff = 500;
     while (!lifetime.signal.aborted && !host.closed) {
@@ -1989,12 +1962,14 @@ export function createBridge(ctx, options = {}) {
           backoff = 500;
           void send(host);
         }
+        const token = host.token;
         const reply = await post(
           host.socketPath,
           DSH_BRIDGE_PATHS.poll,
-          { token: host.token },
+          { token },
           { timeoutMs: 35_000, signal: lifetime.signal },
         );
+        if (host.closed || host.token !== token || lifetime.signal.aborted) continue;
         host.failures = 0;
         lastContact = Date.now();
         if (Date.now() - host.lastReport > HEARTBEAT_MS) void send(host);
@@ -2007,7 +1982,7 @@ export function createBridge(ctx, options = {}) {
               result = {
                 commandId: command.commandId,
                 ok: true,
-                value: (await run(host, command)) ?? null,
+                value: (await runHostCommand(host, command)) ?? null,
               };
             } catch (error) {
               result = {
@@ -2020,7 +1995,7 @@ export function createBridge(ctx, options = {}) {
               await post(
                 host.socketPath,
                 DSH_BRIDGE_PATHS.result,
-                { token: host.token, ...result },
+                { token, ...result },
                 { signal: lifetime.signal },
               );
             } catch {
@@ -2064,11 +2039,17 @@ export function createBridge(ctx, options = {}) {
           const host = {
             ...found,
             token: null,
+            generation: null,
             acked: 0,
             lastReport: 0,
             watch: new Set(),
             closed: false,
           };
+          host.idlePermits = createIdlePromptPermits(() =>
+            host.token && !host.closed && !exiting && !lifetime.signal.aborted
+              ? host.generation
+              : null,
+          );
           hosts.set(found.socketPath, host);
           void hostLoop(host);
         }
@@ -2139,7 +2120,7 @@ export function createBridge(ctx, options = {}) {
     hosts,
     states,
     interactions,
-    summaries: () => summaries,
+    summaries: () => sessionList.sessions,
     run: (command) => run({ acked: 0 }, command),
     close() {
       lifetime.abort();

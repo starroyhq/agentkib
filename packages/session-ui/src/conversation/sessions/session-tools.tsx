@@ -23,6 +23,7 @@ import {
   moveQueuedItemUp,
   queueActionGranted,
   queueItemPending,
+  queueItemPreview,
   registeredSessionQueue,
   reorderableQueueItems,
 } from "../../agents/session-queue";
@@ -92,6 +93,7 @@ export function SessionTools({
     components: {
       Button,
       Input,
+      Textarea,
       SessionDialog,
       Disclosure,
       DisclosureSummary,
@@ -607,7 +609,9 @@ export function SessionTools({
                   (editing !== item.id || (!!text.trim() && sessionMessageFits(text, limit)));
                 return (
                   <OperationRow key={item.id} className="block space-y-2">
-                    <p className="whitespace-pre-wrap break-words">{item.text || item.id}</p>
+                    <p className="whitespace-pre-wrap break-words">
+                      {queueItemPreview(item.text) || item.id}
+                    </p>
                     {item.reason ? (
                       <span role="status" className="text-xs text-muted-foreground">
                         {explainReason(item.reason).text}
@@ -623,8 +627,9 @@ export function SessionTools({
                       <p className="text-xs text-muted-foreground">{copy.queueAttachments}</p>
                     )}
                     {editing === item.id && editable && (
-                      <Input
+                      <Textarea
                         aria-label={copy.text}
+                        className="max-h-40 resize-y overflow-y-auto"
                         value={text}
                         onChange={(e) =>
                           setQueueEdit({

@@ -130,6 +130,17 @@ export function queueItemPending(item: SessionQueueItem, panel: SessionQueuePane
   return item.status === "pending" || (item.status === undefined && panel.pendingWithoutStatus);
 }
 
+const workerTaskSeparator = "\n\nTask from your Project Agent:\n";
+
+/** Queue readers receive the existing Worker message envelope as plain text. */
+export function queueItemPreview(text?: string) {
+  if (!text?.startsWith("Project Agent notice:\n") && !text?.startsWith('Worker role: "'))
+    return text;
+  const task = text.indexOf(workerTaskSeparator);
+  if (task < 0) return text;
+  return text.slice(task + workerTaskSeparator.length).trimStart() || text;
+}
+
 export function reorderableQueueItems(
   items: readonly SessionQueueItem[] | undefined,
   panel: SessionQueuePanel,

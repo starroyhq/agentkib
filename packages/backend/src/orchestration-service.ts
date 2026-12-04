@@ -1,3 +1,4 @@
+import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
 import { leadOverview } from "./orchestration/lead-overview";
 import { dispatchContinuation } from "./orchestration/worker-continue";
 import type { ConversationReadState } from "@agentkib/runtime-protocol";
@@ -15,7 +16,6 @@ import {
   reportAllowedWithoutProviderControl,
   restoreParkedProviderReports,
 } from "./sessions/provider-policy-work";
-import { localRuntimeSuspendedMs } from "./local-runtime-activity";
 import { LeadReportUsageLimit } from "./message-lead-reports";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -98,7 +98,6 @@ import {
   type WorkerReportDetails,
 } from "./worker-report-parts";
 import {
-  openLeadEndpoint,
   type EndpointResult,
   type EndpointTool,
   type LeadEndpoint,
@@ -164,6 +163,7 @@ import {
   workerSettingsPatch,
 } from "./orchestration-worker-settings";
 import {
+  awakeMs,
   codexExternalTurn,
   dateField,
   elapsed,
@@ -264,6 +264,7 @@ export type DeferredCodexSendResult =
  * The existing session controls and reads. Calls about a Worker go to its assigned provider.
  */
 export type LaneHost = {
+  terminalLeadOwnsEndpoint?(id: string): boolean;
   resumeDueUsageLimit?(sessionId: string): void;
   workerQueueChanged?(sessionId: string): void;
   antigravityAcpEnabled?: boolean;
@@ -368,9 +369,7 @@ export class OrchestrationService {
   readonly registry: LeadRegistry;
   #reviews: WorkerReviewRuntime;
   readonly assignmentAdmissions = new ActiveAssignmentAdmissions();
-  #endpoints = new Map<string, Promise<LeadEndpoint>>();
-  /** Endpoints of leads whose tools changed, still used by the CLI that runs (`update`). */
-  #retiredEndpoints = new Map<string, Array<Promise<LeadEndpoint>>>();
+  #endpoints = new LeadEndpointRegistry();
   #interventions = new Map<string, number>();
   #workerWatch = new Map<string, WorkerWatch>();
   #settingsReads = new WorkerSettingsReads();
@@ -668,15 +667,7 @@ export class OrchestrationService {
     });
     // The next CLI of this lead gets an endpoint that offers the new tools and says so in its
     // instructions; the one running now keeps its endpoint until then (`leadTools`).
-    if (toolsChanged) {
-      const endpoint = this.#endpoints.get(input.sessionId);
-      this.#endpoints.delete(input.sessionId);
-      if (endpoint)
-        this.#retiredEndpoints.set(input.sessionId, [
-          ...(this.#retiredEndpoints.get(input.sessionId) ?? []),
-          endpoint,
-        ]);
-    }
+    if (toolsChanged) this.#endpoints.retire(input.sessionId);
     return toolsChanged;
   }
 
@@ -714,13 +705,7 @@ export class OrchestrationService {
     this.#endedUsageHolds.delete(sessionId);
     this.#completions.delete(sessionId);
     this.#notifications.remove(sessionId);
-    const endpoint = this.#endpoints.get(sessionId);
-    this.#endpoints.delete(sessionId);
-    await Promise.all(
-      [endpoint, ...this.#closeRetired(sessionId)].map((value) =>
-        value?.then((open) => open.close()).catch(() => undefined),
-      ),
-    );
+    await this.#endpoints.revoke(sessionId);
     return removed;
   }
 
@@ -1318,16 +1303,17 @@ export class OrchestrationService {
     const offline = observeWorkerOutage(live, lastOffline, now, watch.terminal);
     if (offline) {
       const { since } = offline;
+      const offlineFor = awakeMs(now, since);
       watch.offline = offline;
       if (offline.reported && !lastOffline?.reported)
         add(
           `offline:${since}`,
-          `offline for ${elapsed(now - since)} (${offline.reason}).${
+          `offline for ${elapsed(offlineFor)} (${offline.reason}).${
             watch.offline.userOnly ? " Requires user action to reconnect or restore access." : ""
           }`,
           {
             kind: "offline",
-            durationMs: now - since,
+            durationMs: offlineFor,
             requiresUser: watch.offline.userOnly,
             reasonCode: offline.reason,
           },
@@ -1394,8 +1380,8 @@ export class OrchestrationService {
         if (observedStart === null) continue;
         const since = prior?.get(id) ?? Math.min(now, observedStart);
         started.set(id, since);
-        if (now - since - localRuntimeSuspendedMs(since) <= LONG_COMMAND_FACTOR * threshold)
-          continue;
+        const ran = awakeMs(now, since);
+        if (ran <= LONG_COMMAND_FACTOR * threshold) continue;
         const signature = createHash("sha256")
           .update(JSON.stringify([id, since]))
           .digest("hex")
@@ -1407,9 +1393,9 @@ export class OrchestrationService {
           laneId: lane.id,
           occurredAt: now,
           key,
-          text: workerReport(lane, `a command ran for at least ${elapsed(now - since)}.`),
+          text: workerReport(lane, `a command ran for at least ${elapsed(ran)}.`),
           reply: null,
-          meta: workerReportPart(lane, now, { kind: "long-command", durationMs: now - since }),
+          meta: workerReportPart(lane, now, { kind: "long-command", durationMs: ran }),
         });
       }
       watch.commands = { turnId, started };
@@ -1427,7 +1413,7 @@ export class OrchestrationService {
     const progress: WorkerProgress = { turnId, signal, since };
     watch.progress = progress;
     // Time the computer slept is not time without progress.
-    const duration = now - since - localRuntimeSuspendedMs(since);
+    const duration = awakeMs(now, since);
     if (duration <= threshold) return { watch, reports };
     const signature = createHash("sha256").update(signal).digest("hex").slice(0, 16);
     const key = `stall:${turnId}:${signature}`;
@@ -2055,11 +2041,14 @@ export class OrchestrationService {
    */
   leadToolSpecs(
     sessionId: string,
+    { workerNotice = false }: { workerNotice?: boolean } = {},
   ): Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> | null {
     if (!this.#enabledLead(sessionId)) return null;
     const lead = this.registry.get(sessionId);
     if (!lead) return null;
-    return terminalWorkerToolSpecs(this.tools(lead.scope), lead.scope);
+    const tools = this.tools(lead.scope);
+    if (workerNotice) tools.push(workerNotices.workerNoticeTool);
+    return terminalWorkerToolSpecs(tools, lead.scope);
   }
 
   /**
@@ -2070,32 +2059,41 @@ export class OrchestrationService {
     return (await this.leadEndpoint(sessionId))?.mcpConfig ?? null;
   }
 
-  /** Opens or reuses the endpoint with the tool registration for the current lead scope. */
-  async leadEndpoint(sessionId: string): Promise<LeadEndpoint | null> {
-    if (this.#closed || !this.#enabledLead(sessionId) || !this.registry.get(sessionId)) return null;
-    let endpoint = this.#endpoints.get(sessionId);
-    if (!endpoint) {
-      // A CLI that asks starts with these tools; the one an older endpoint served is retired.
-      for (const retired of this.#closeRetired(sessionId))
-        void retired.then((open) => open.close()).catch(() => undefined);
-      const { scope } = this.registry.get(sessionId)!;
-      endpoint = openLeadEndpoint({
-        serverName: SERVER_NAME,
-        instructions: leadInstructions(scope),
-        tools: [...this.tools(scope), workerNotices.workerNoticeTool],
-        call: (name, input) => this.call(sessionId, name, input),
-      });
-      this.#endpoints.set(sessionId, endpoint);
-      endpoint.catch(() => this.#endpoints.delete(sessionId));
-    }
-    return endpoint;
+  canAttachTerminalLead(id: string, workspaceId: string): boolean {
+    if (
+      this.#closed ||
+      !this.#enabledLead(id) ||
+      this.lanes.session(id)?.workspaceId !== workspaceId
+    )
+      return false;
+    const pause = this.registry.pauseReason(id);
+    return pause !== undefined && pause !== "authorization-changed";
   }
 
-  /** Takes a lead's retired endpoints off the books, for the caller to close. */
-  #closeRetired(sessionId: string): Array<Promise<LeadEndpoint>> {
-    const retired = this.#retiredEndpoints.get(sessionId) ?? [];
-    this.#retiredEndpoints.delete(sessionId);
-    return retired;
+  terminalLeadAttached(id: string): void {
+    void this.#endpoints.revoke(id);
+    void Promise.resolve()
+      .then(() => this.#kickReports(id))
+      .catch(() => undefined);
+  }
+
+  /** Opens or reuses the endpoint with the tool registration for the current lead scope. */
+  async leadEndpoint(sessionId: string): Promise<LeadEndpoint | null> {
+    if (
+      this.#closed ||
+      this.lanes.terminalLeadOwnsEndpoint?.(sessionId) ||
+      !this.#enabledLead(sessionId)
+    )
+      return null;
+    const lead = this.registry.get(sessionId);
+    if (!lead) return null;
+    const { scope } = lead;
+    return this.#endpoints.open(sessionId, () => ({
+      serverName: SERVER_NAME,
+      instructions: leadInstructions(scope),
+      tools: [...this.tools(scope), workerNotices.workerNoticeTool],
+      call: (name, input) => this.call(sessionId, name, input),
+    }));
   }
 
   async close(): Promise<void> {
@@ -2106,20 +2104,12 @@ export class OrchestrationService {
     } finally {
       this.#closed = true;
       clearInterval(this.#catchUp);
-      const endpoints = [
-        ...this.#endpoints.values(),
-        ...[...this.#retiredEndpoints.values()].flat(),
-      ];
-      this.#endpoints.clear();
-      this.#retiredEndpoints.clear();
       this.#workerWatch.clear();
       this.#workerSamples.clear();
       this.#completions.clear();
       this.#notifications.clear();
       this.#endedUsageHolds.clear();
-      await Promise.all(
-        endpoints.map((endpoint) => endpoint.then((value) => value.close()).catch(() => undefined)),
-      );
+      await this.#endpoints.close();
     }
   }
 
@@ -2303,7 +2293,7 @@ export class OrchestrationService {
       ...(offline
         ? {
             offline: {
-              durationMs: Math.max(0, now - (watch?.offline?.since ?? now)),
+              durationMs: awakeMs(now, watch?.offline?.since ?? now),
               reason: offline.reason,
             },
           }
@@ -2318,7 +2308,7 @@ export class OrchestrationService {
       workerCommands(observed)?.length === 0 &&
       progress.signal === progressSignal(observed, turnId)
         ? {
-            noProgressForMs: Math.max(0, now - progress.since),
+            noProgressForMs: awakeMs(now, progress.since),
           }
         : {}),
     };

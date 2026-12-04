@@ -198,16 +198,20 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
           };
         });
       case "antigravity":
-        return sources.web(async (owner) => ({
-          executionSide: "agentkib",
-          reason: (
-            lead ? owner.antigravityLeadCapable(id) : await owner.antigravityWorkerAvailable(id)
-          )
-            ? undefined
-            : lead
-              ? codes.leadNotControllable
-              : codes.workerNotControllable,
-        }));
+        return sources.web(async (owner) => {
+          if (lead)
+            return {
+              executionSide: "agentkib",
+              reason: owner.antigravityLeadCapable(id) ? undefined : codes.leadNotControllable,
+            };
+          const reason = await owner.antigravityWorkerRefusal(id);
+          return {
+            executionSide: reason === codes.sessionOpenElsewhere ? "external" : "agentkib",
+            reason: reason
+              ? (projectAgentRoleReason(reason) ?? codes.workerNotControllable)
+              : undefined,
+          };
+        });
       default:
         return refused(lead ? codes.leadNotControllable : codes.workerAgentUnsupported);
     }

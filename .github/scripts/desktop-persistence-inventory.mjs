@@ -40,6 +40,9 @@ const chromiumFiles = new Set([
   "declarative_performance_observer.db-journal",
 ]);
 
+// Chromium's macOS atomic replacement writes a sibling via mkstemp. It can remain after exit.
+const chromiumNetworkTemporary = /^\.ai\.agentkib\.Network Persistent State\.[a-zA-Z0-9]{6}$/u;
+
 function matchPath(pattern) {
   const directory = pattern.endsWith("/**");
   const value = directory ? pattern.slice(0, -3) : pattern;
@@ -102,7 +105,12 @@ async function countRegistered(root, scope, rules) {
     const directory = pending.pop();
     for (const entry of await readdir(path.join(root, directory), { withFileTypes: true })) {
       if (scope === "profile" && directory === "") {
-        if (entry.isDirectory() ? chromiumCaches.has(entry.name) : chromiumFiles.has(entry.name)) {
+        if (
+          entry.isDirectory()
+            ? chromiumCaches.has(entry.name)
+            : chromiumFiles.has(entry.name) ||
+              (entry.isFile() && chromiumNetworkTemporary.test(entry.name))
+        ) {
           result.engineEntries++;
           continue;
         }

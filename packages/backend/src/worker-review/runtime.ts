@@ -29,7 +29,7 @@ import {
 } from "./delivery";
 import { WorkerReviewLedger } from "./ledger";
 import type { WorkerReviewReply } from "./messages";
-import type { ReviewParticipant, ReviewStopReason, WorkerReview } from "./model";
+import { reviewLeadPause, type ReviewParticipant, type WorkerReview } from "./model";
 import {
   createWorkerReview,
   finishWorkerReview,
@@ -46,6 +46,17 @@ const participant = (lane: Lane): ReviewParticipant => ({
   agent: lane.agent,
 });
 const participantLabel = (worker: ReviewParticipant) => worker.label ?? worker.laneId;
+function refusalReason(review: WorkerReview) {
+  const reason = review.delivery.refusalReason;
+  if (review.outcome === "delivery-failed") return workerToolReason(reason);
+  if (
+    reason !== REMOTE_ERROR_CODES.workerRunning &&
+    review.delivery.status === "pending" &&
+    !review.hold &&
+    !review.outcome
+  )
+    return workerToolReason(reason);
+}
 const reviewInfo = (review: WorkerReview) => ({
   exchange: review.exchange,
   subject: review.subject,
@@ -56,21 +67,13 @@ const reviewInfo = (review: WorkerReview) => ({
   waitingFor: participantLabel(review.participants[review.waitingFor]),
   createdAt: new Date(review.createdAt).toISOString(),
 });
-const view = (review: WorkerReview) => ({
-  ...reviewInfo(review),
-  status: review.outcome ?? review.hold ?? review.delivery.status,
-});
-
-function reviewLeadPause(lead: Lead): ReviewStopReason | undefined {
-  if (!lead.paused || lead.reason === "usage-limit") return;
-  const { reason } = lead;
-  if (
-    reason === "user-paused" ||
-    reason === "authorization-changed" ||
-    reason === "auto-turn-limit"
-  )
-    return reason;
-  return "lead-paused";
+function view(review: WorkerReview) {
+  const deliveryRefusalReason = refusalReason(review);
+  return {
+    ...reviewInfo(review),
+    status: review.outcome ?? review.hold ?? review.delivery.status,
+    ...(deliveryRefusalReason && { deliveryRefusalReason }),
+  };
 }
 
 type WorkerReviewAccess = {
@@ -246,7 +249,10 @@ export class WorkerReviewRuntime {
     if (receipt.status === "not-dispatched")
       return {
         status: "not-dispatched",
-        reason: typeof ack?.reason === "string" ? ack.reason : "worker-action-failed",
+        reason:
+          workerToolReason(ack?.error) ??
+          workerToolReason(ack?.reason) ??
+          REMOTE_ERROR_CODES.workerActionFailed,
       };
     return { status: ack?.recovery === "orphaned-claude-command" ? "unconfirmed" : "pending" };
   }
@@ -266,10 +272,11 @@ export class WorkerReviewRuntime {
         const { author, reviewer } = review.participants;
         if (!visibleLanes.has(author.laneId) || !visibleLanes.has(reviewer.laneId)) return [];
         const hold = pause ?? review.hold;
+        const deliveryRefusalReason = hold ? undefined : refusalReason(review);
         const status =
           hold === "participant-usage-limit"
             ? "waiting-limit"
-            : hold
+            : hold || deliveryRefusalReason
               ? "paused"
               : review.waitingFor === "author"
                 ? "fixing"
@@ -280,6 +287,7 @@ export class WorkerReviewRuntime {
             authorSessionId: author.sessionId,
             reviewerSessionId: reviewer.sessionId,
             status,
+            ...(deliveryRefusalReason && { deliveryRefusalReason }),
           },
         ];
       }),

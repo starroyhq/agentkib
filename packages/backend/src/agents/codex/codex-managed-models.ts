@@ -9,7 +9,7 @@ export type ManagedModelOption = {
   defaultServiceTier: string | null;
   efforts: string[];
   serviceTiers: string[];
-  serviceTierOptions?: { id: string; name?: string }[];
+  serviceTierOptions?: { id: string; name?: string; description?: string }[];
 };
 
 export function projectWorkerModelCatalog(models?: ManagedModelOption[]) {
@@ -29,7 +29,13 @@ export function projectManagedModels(value: unknown): ManagedModelOption[] {
       const tiers = Array.isArray(row.serviceTiers)
         ? row.serviceTiers.slice(0, 16).flatMap((tier: unknown) => {
             if (!isObject(tier) || typeof tier.id !== "string" || !tier.id) return [];
-            return [{ id: tier.id, ...(typeof tier.name === "string" ? { name: tier.name } : {}) }];
+            return [
+              {
+                id: tier.id,
+                ...(typeof tier.name === "string" ? { name: tier.name } : {}),
+                ...(typeof tier.description === "string" ? { description: tier.description } : {}),
+              },
+            ];
           })
         : [];
       return {

@@ -665,9 +665,10 @@ export class WebReadRequests {
     });
   }
 
-  dshQueueLive(sessionId: string) {
+  async dshQueueLive(sessionId: string) {
     if (!this.#dshQueue) throw new Error("session-unavailable");
-    return this.#dshQueue.live(sessionId);
+    const live = await this.#dshQueue.live(sessionId);
+    return { ...live, workerRoleContextGeneration: live.connectionGeneration };
   }
 
   observeDshQueue(sessionId: string) {
@@ -1167,8 +1168,8 @@ export class WebReadRequests {
     return result;
   }
 
-  antigravityWorkerAvailable(sessionId: string) {
-    return this.#antigravity.workerAvailable(sessionId);
+  antigravityWorkerRefusal(sessionId: string) {
+    return this.#antigravity.workerRefusal(sessionId);
   }
 
   antigravityWorkerEvents(sessionId: string, limit: number) {

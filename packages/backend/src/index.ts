@@ -75,7 +75,8 @@ import {
   isScopedSessionRead,
   isWebSessionViewRead,
 } from "./sessions/routing";
-import { QuitWork, quitWorkDecisionSchema, quitWorkPrepareSchema } from "./sessions/quit-work";
+import { QuitWork, quitWorkDecisionSchema } from "./sessions/quit-work";
+import { handleQuitWorkRoute, isQuitWorkRoute } from "./sessions/quit-work-routes";
 import { quitWorkSessions, resolveQuitWorkReceipt } from "./sessions/quit-work-sources";
 import { SessionApprovalAuditStore } from "./sessions/approval-audit";
 import {
@@ -1164,7 +1165,8 @@ export class TypeScriptBackend {
           }),
           // A connected terminal session may be a Project Agent (docs/agents/project-agent.md).
           lead: {
-            tools: (sessionId) => this.#orchestration?.leadToolSpecs(sessionId) ?? null,
+            tools: (sessionId) =>
+              this.#orchestration?.leadToolSpecs(sessionId, { workerNotice: true }) ?? null,
             call: async (sessionId, name, input, hostResources = false) => {
               if (!this.#orchestration)
                 return workerToolTransportFailure(
@@ -1518,26 +1520,7 @@ export class TypeScriptBackend {
       return scheduled
         ? this.#methodScheduler.run(method, registration, params)
         : registration.handler(params, directMethodSignal);
-    if (method === RUNTIME_METHODS.quitWorkPrepare) {
-      const { admission, cancelAdmission } = parameters(quitWorkPrepareSchema, params);
-      if (cancelAdmission) return this.cancelQuitAdmission();
-      if (admission) {
-        const { ticket, reserve, allowUnconfirmed } = admission;
-        return this.admitQuit(ticket, reserve, allowUnconfirmed).then((allowed) => ({ allowed }));
-      }
-      return this.#quitWork!.prepare();
-    }
-    if (method === RUNTIME_METHODS.quitWorkList) {
-      const { includeTerminalResults } = parameters(
-        z.object({ includeTerminalResults: z.boolean().optional() }).strict(),
-        params,
-      );
-      return this.#quitWork!.list(includeTerminalResults);
-    }
-    if (method === RUNTIME_METHODS.quitWorkResume) {
-      const { id } = parameters(z.object({ id: z.uuid() }).strict(), params);
-      return this.#quitWork!.resume(id);
-    }
+    if (isQuitWorkRoute(method)) return handleQuitWorkRoute(method, params, this.#quitWork!, this);
     if (method === RUNTIME_METHODS.nativeMemoryList)
       return this.#nativeMemory!.snapshot(parameters(nativeMemoryQuerySchema, params));
     if (method === RUNTIME_METHODS.nativeMemorySearch)
@@ -2503,6 +2486,14 @@ export class TypeScriptBackend {
       case "lead-worker-remove":
         orchestration.removeWorker(sessionId, projectAgentId(params.worker));
         break;
+      case "lead-worker-continue":
+        return orchestration.continueWorker(
+          sessionId,
+          projectAgentId(params.worker),
+          deviceId,
+          params,
+          (id) => assertAssignmentWorkspace(scope, id),
+        );
       case "lead-worker-stop": {
         const worker = projectAgentId(params.worker);
         const result = await orchestration.stopWorker(sessionId, worker, deviceId);
@@ -2850,6 +2841,12 @@ export class TypeScriptBackend {
         web: (read) => this.#withWebRead(read),
         antigravityEnabled: antigravityAcpEnabled(this.environment),
       }),
+      continuationResult: async (id) => this.#readStates?.workerContinuationResult(id),
+      workerEvidenceEvents: async (id, limit) =>
+        (await (dsh(id)?.workerEvidenceEvents(id, limit) ??
+          this.#readStates?.workerEvidenceEvents(id, limit))) ?? [],
+      personSend: async (request) =>
+        this.#requestWebSession(request, { restrictCodexNativePolicy: true }),
       endedTurns: async (sessionId) => {
         const bridge = dsh(sessionId);
         if (bridge) return bridge.endedTurns(sessionId);
@@ -3571,7 +3568,6 @@ export class TypeScriptBackend {
         return await this.#requestLead(params).catch((error) => {
           throw projectAgentRpcRefusal(error, String(params.operation));
         });
-      // The desktop's local management channel also reports the DeepSeek Harness connection.
       if (params.operation === "dsh-bridge-status") {
         if (!this.#dshBridge) throw new Error("dsh-bridge-unavailable");
         return this.#dshBridge.management(params);
@@ -3597,6 +3593,7 @@ export class TypeScriptBackend {
           "bridge-disconnect",
           "bridge-auto-connect",
           "bridge-plugin-retry",
+          "bridge-plugin-reload",
           "bridge-plugin-status",
           "bridge-plugin-auto-update",
         ].includes(operation)

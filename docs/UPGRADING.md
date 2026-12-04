@@ -41,6 +41,23 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0377"></a>
+
+### Updating to 0.37.7
+
+If a managed Claude Code conversation on macOS is stuck on **Write locked**:
+
+1. Update to 0.37.7 and open the affected conversation once in AgentKib on that Mac.
+2. Restart the same Mac, then reopen the conversation. This lets AgentKib verify that the previous writer exited. Pending writes still have to settle before the lock can clear.
+
+Use the AgentKib data directory and `~/.claude` on a single Mac. Keep them local to that Mac for this procedure and avoid sharing either directory between Macs. Sleep, logging out, and restarting AgentKib do not count as a Mac restart.
+
+<a id="updating-to-0376"></a>
+
+### Updating to 0.37.6
+
+Use the normal update path from 0.37.5. If you need to go back to 0.37.5, let active turns and pending Worker reports settle, quit AgentKib, and back up its application data before installing the verified older package. The previous version can put a terminal Claude Code reply after a newer reply when loaded history overlaps live updates.
+
 <a id="updating-to-0375"></a>
 
 ### Updating to 0.37.5
@@ -139,6 +156,23 @@ AgentKib v0.3.1 是首个包含应用内更新器的版本。从 v0.3.0 或更�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0377"></a>
+
+### 更新至 0.37.7
+
+如果 macOS 上的托管 Claude Code 会话卡在「写入锁定」：
+
+1. 升至 0.37.7，在这台 Mac 的 AgentKib 里先打开一次原会话。
+2. 重启同一台 Mac，再打开原会话。AgentKib 会核对旧写入进程是否已经退出。尚未结清的写入仍须结清后才能解锁。
+
+前提是 AgentKib 数据目录和 `~/.claude` 都只在一台 Mac 上使用。请将这两个目录保留在本机，避免在多台 Mac 之间共享。睡眠、注销和重启 AgentKib 都不能代替重启 Mac。
+
+<a id="更新至-0376"></a>
+
+### 更新至 0.37.6
+
+从 0.37.5 按常规方式更新。如需回退到 0.37.5，请先等当前轮次和待发的 Worker 汇报结清，退出 AgentKib，备份应用数据后再安装已核验的旧版。旧版在已加载历史与实时更新重叠时，可能把较早的 Claude Code 终端回复显示在较新的回复之后。
 
 <a id="更新至-0375"></a>
 

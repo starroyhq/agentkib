@@ -4,6 +4,8 @@ import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import {
   ProjectAgentPanel,
   SessionPlatformProvider,
+  validateWorkerRoleDraft,
+  workerRolePresets,
   type ProjectAgentPanelClient,
   type SessionPlatform,
 } from "@agentkib/session-ui";
@@ -397,6 +399,8 @@ const claudeWorkerRefusals = [
       codes.workerTerminalDisconnected,
       codes.claudeTerminalHandoverUnavailable,
       codes.claudeTerminalHandoverPermissionUnconfirmed,
+      codes.claudeHandoverInitializeUnconfirmed,
+      codes.claudeHandoverSettingsUnconfirmed,
       codes.claudeTerminalHandoverModelUnconfirmed,
       codes.claudeTerminalHandoverWorkspaceUnavailable,
       codes.claudeTerminalReportOwnerUnavailable,
@@ -806,6 +810,9 @@ describe("Project Agent panel on desktop", () => {
     expect(screen.getByRole("button", { name: "Backend Engineer" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "QA Engineer" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Release Engineer" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Code Reviewer" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Product Manager" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "UI/UX Designer" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Frontend Engineer" }));
     const labelInput = screen.getByLabelText(/Label/);
@@ -872,6 +879,31 @@ describe("Project Agent panel on desktop", () => {
     });
     expect(screen.getByText("You cleared api's role")).toBeInTheDocument();
   });
+});
+
+it.each([
+  ["zh-CN", "代码审查工程师", "产品经理", "UI/UX 设计师"],
+  ["zh-Hant", "程式碼審查工程師", "產品經理", "UI/UX 設計師"],
+  ["en-US", "Code Reviewer", "Product Manager", "UI/UX Designer"],
+  ["ja-JP", "コードレビュアー", "プロダクトマネージャー", "UI/UX デザイナー"],
+])("includes eight valid Worker role presets for %s", (locale, ...labels) => {
+  const presets = workerRolePresets(locale);
+  expect(presets.map(({ id }) => id)).toEqual([
+    "architect",
+    "frontend",
+    "backend",
+    "qa",
+    "release",
+    "reviewer",
+    "product",
+    "designer",
+  ]);
+  expect(presets.slice(5).map(({ label }) => label)).toEqual(labels);
+  for (const { label, description } of presets)
+    expect(validateWorkerRoleDraft(label, description)).toEqual({
+      valid: true,
+      input: { label, description },
+    });
 });
 
 describe("Project Agent panel on Web", () => {

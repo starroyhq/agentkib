@@ -1,7 +1,11 @@
 export type MessageImageLoader = ((
   imageId: string,
   signal: AbortSignal,
-) => Promise<{ mimeType: string; base64: string }>) & { cacheScope?: string };
+) => Promise<{ mimeType: string; base64: string }>) & {
+  cacheScope?: string;
+  awaitingAccess?: boolean;
+  retryAccess?: () => void;
+};
 
 export type MessageImageSnapshot =
   | { readonly phase: "idle" | "loading" | "error" }

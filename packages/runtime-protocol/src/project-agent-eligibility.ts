@@ -37,6 +37,8 @@ export interface ProjectAgentLeadEligibility {
 /** A visible session in the lead's execution project. */
 export interface ProjectAgentAssignmentCandidate {
   sessionId: string;
+  /** Provider from the host's catalog row. Older hosts may omit it. */
+  agent?: string;
   reason: ProjectAgentRoleReason | null;
   assigned?: true;
   eligibility?: ProjectAgentWorkerEligibility;

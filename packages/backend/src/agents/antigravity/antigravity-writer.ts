@@ -9,24 +9,42 @@ export function antigravityWriterPresent(
   listing: string,
   owned = isOwnedAcpProcess,
 ): boolean | null {
-  const rows = listing.trim().split("\n");
-  let present = false;
-  for (const line of rows) {
+  const cli = /^(?:agy|agy_acp_server(?:\.par|\.exe)?)$/i;
+  const rows = new Map<number, { parent: number; executable: string }>();
+  for (const line of listing.trim().split("\n")) {
     const row = /^\s*(\d+)\s+(\d+)\s+(\S.*?)\s*$/.exec(line);
     if (!row) return null;
-    const command = row[3]!;
-    const name = path.basename(command);
-    if (/\/(?:Antigravity(?: IDE)?|Antigravity Editor)\.app\/Contents\//i.test(command))
-      present = true;
-    else if (/^(?:antigravity(?: ide| editor)?(?: helper.*)?|agy-desktop-.+)$/i.test(name))
-      present = true;
-    else if (
-      /^(?:agy|agy_acp_server(?:\.par|\.exe)?)$/i.test(name) &&
-      !(Number(row[2]) === process.pid && owned(Number(row[1])))
-    )
-      present = true;
+    const pid = Number(row[1]);
+    const parent = Number(row[2]);
+    if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(parent) || rows.has(pid)) return null;
+    rows.set(pid, { parent, executable: row[3]! });
   }
-  return present;
+
+  // Walk back to a registered child through only CLI processes with the same executable.
+  const trusted = new Set<number>();
+  for (const [pid, { executable }] of rows) {
+    const name = path.basename(executable);
+    if (/\/(?:Antigravity(?: IDE)?|Antigravity Editor)\.app\/Contents\//i.test(executable))
+      return true;
+    if (/^(?:antigravity(?: ide| editor)?(?: helper.*)?|agy-desktop-.+)$/i.test(name)) return true;
+    if (!cli.test(name)) continue;
+    if (!path.isAbsolute(executable)) return true;
+    const ancestry = new Set<number>();
+    let ancestor = pid;
+    while (true) {
+      const processRow = rows.get(ancestor);
+      if (ancestry.has(ancestor) || processRow?.executable !== executable) return true;
+      if (trusted.has(ancestor)) break;
+      ancestry.add(ancestor);
+      if (processRow.parent === process.pid) {
+        if (!owned(ancestor, executable)) return true;
+        break;
+      }
+      ancestor = processRow.parent;
+    }
+    for (const verified of ancestry) trusted.add(verified);
+  }
+  return false;
 }
 
 export class AntigravityWriter {
@@ -36,10 +54,6 @@ export class AntigravityWriter {
 
   static supported(): boolean {
     return process.platform === "darwin";
-  }
-
-  get lastClear(): boolean {
-    return this.#cached?.reason === null;
   }
 
   close() {

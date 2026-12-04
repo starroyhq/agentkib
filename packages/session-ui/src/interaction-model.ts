@@ -13,6 +13,12 @@ export { fillCopy } from "./interaction-text";
 
 export type InteractionLocale = "zh-CN" | "zh-Hant" | "en-US" | "ja-JP";
 
+/** Only recognized final markers are display metadata. Callers still submit the original label. */
+export function splitRecommendedOptionLabel(label: string) {
+  const match = /\s*(?:\((?:推荐|推薦|推奨|Recommended)\)|（(?:推荐|推薦|推奨)）)$/u.exec(label);
+  return match?.index ? { label: label.slice(0, match.index), recommended: true } : { label };
+}
+
 /** The fields of an approval the card reads; web-client's `Approval` satisfies it. */
 export interface InteractionApproval {
   requestId: string | number;
@@ -64,6 +70,8 @@ const copy = {
     waitingAnswer: "有问题待回答",
     answeredQuestion: "问题已回答",
     question: "问题",
+    recommended: "推荐",
+    multiSelectTag: "多选",
     details: "详情",
     collapse: "收起",
     expand: "展开",
@@ -140,6 +148,8 @@ const copy = {
     waitingAnswer: "有問題待回答",
     answeredQuestion: "問題已回答",
     question: "問題",
+    recommended: "推薦",
+    multiSelectTag: "多選",
     details: "詳細資料",
     collapse: "收合",
     expand: "展開",
@@ -216,6 +226,8 @@ const copy = {
     waitingAnswer: "Question waiting",
     answeredQuestion: "Question answered",
     question: "Question",
+    recommended: "Recommended",
+    multiSelectTag: "Multi-select",
     details: "Details",
     collapse: "Collapse",
     expand: "Expand",
@@ -293,6 +305,8 @@ const copy = {
     waitingAnswer: "回答待ちの質問",
     answeredQuestion: "回答済みの質問",
     question: "質問",
+    recommended: "推奨",
+    multiSelectTag: "複数選択",
     details: "詳細",
     collapse: "折りたたむ",
     expand: "展開",

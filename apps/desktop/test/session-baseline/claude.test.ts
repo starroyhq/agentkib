@@ -4,7 +4,9 @@ import { rmSync, watch } from "node:fs";
 import { join } from "node:path";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { ClaudeAutomaticReconciliation } from "../../../../packages/backend/src/agents/claude/claude-automatic-reconciliation";
 import { ClaudeManagedRunnerProcess } from "../../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { claudeNativeControlFingerprint } from "../../../../packages/backend/src/agents/claude/claude-send-admission";
 import { Commands } from "../../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../../packages/backend/src/control-receipt";
 import {
@@ -12,6 +14,7 @@ import {
   dispatchManagedCommand,
   finishManagedCommand,
 } from "../../../../packages/backend/src/managed-ledger";
+import { controlReceiptFingerprint } from "../../../../packages/backend/src/sessions/control-receipts";
 import { createFakeClaude } from "../fixtures/claude-fake-cli";
 import { startBackend, startHost } from "./harness";
 
@@ -462,6 +465,75 @@ describe.skipIf(process.platform === "win32")(
         status: 200,
         body: { data: [{ text: queue.text, status: "pending" }] },
       });
+    });
+
+    it("replays an interrupted prepared send after reboot without dispatching it", async () => {
+      const sessionId = await create();
+      const request = await receiptRequest(sessionId);
+      const send = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send");
+      // Persist the state a crash leaves after claiming the request and before native dispatch.
+      expect(
+        claimManagedCommand(
+          dataDir(),
+          request.requestId,
+          sessionId,
+          controlReceiptFingerprint(claudeNativeControlFingerprint(request)),
+          request.deviceId,
+          {
+            operation: "send",
+            workspaceId: "workspace",
+            runtimeBootId: request.runtimeBootId,
+            expectedRevision: request.expectedRevision,
+            executionMode,
+          },
+        ),
+      ).toBeNull();
+
+      await backend!.close();
+      backend = undefined;
+      // Keep background discovery from settling the row ahead of the first replay.
+      vi.spyOn(ClaudeAutomaticReconciliation.prototype, "start").mockImplementationOnce(() => {});
+      await openRuntime(true);
+
+      const interrupted = {
+        accepted: false,
+        completed: false,
+        requestId: request.requestId,
+        controlOutcome: "unknown",
+        reason: "request-interrupted",
+      };
+      await expect(submit(request)).resolves.toEqual(interrupted);
+      expect(
+        readControlReceipt(dataDir(), {
+          requestId: request.requestId,
+          deviceId: request.deviceId,
+        }),
+      ).toMatchObject({
+        found: true,
+        operation: "send",
+        runtimeBootId: request.runtimeBootId,
+        status: "unknown",
+        ack: null,
+      });
+
+      // A live read can now prove the earlier boot's prepared send was never dispatched.
+      const { runtimeBootId } = await live(sessionId);
+      expect(runtimeBootId).toBeTypeOf("string");
+      expect(runtimeBootId).not.toBe(request.runtimeBootId);
+      const settled = {
+        ...interrupted,
+        sessionId,
+        controlOutcome: "not-dispatched",
+        recovery: "orphaned-claude-command",
+      };
+      await expect(submit({ ...request, runtimeBootId })).resolves.toEqual(settled);
+      await expect(findReceipt(request.requestId)).resolves.toMatchObject({
+        found: true,
+        status: "not-dispatched",
+        ack: settled,
+      });
+      expect(send).not.toHaveBeenCalled();
+      expect(userFrames()).toEqual([]);
     });
 
     it.each([

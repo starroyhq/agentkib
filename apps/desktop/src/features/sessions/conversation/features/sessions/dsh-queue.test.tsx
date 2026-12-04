@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, screen } from "@testing-library/react";
+import { cleanup, fireEvent, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -56,6 +56,27 @@ beforeEach(() => {
   });
 });
 afterEach(cleanup);
+
+it("previews a queued Worker task without the project notice and edits the full message", async () => {
+  const text =
+    'Project Agent notice:\nRelease notice\n\nA second paragraph.\n\nWorker role: "Reviewer"\nReview changes.\n\nTask from your Project Agent:\nRun the queue tests.';
+  state = session(state.capabilities!.features, [
+    { id: "assigned", status: "pending", text },
+    { id: "manual", status: "pending", text: "Project Agent notice:\nAn ordinary draft." },
+  ]);
+  render(<SessionSendQueue session={state} agent="deepseek-harness" />);
+  const [assigned, manual] = await screen.findAllByRole("listitem");
+  expect(within(assigned!).getByText("Run the queue tests.")).toHaveAttribute(
+    "title",
+    "Run the queue tests.",
+  );
+  expect(assigned).not.toHaveTextContent("Release notice");
+  expect(manual).toHaveTextContent("An ordinary draft.");
+  await userEvent.click(within(assigned!).getByRole("button", { name: "Edit message" }));
+  expect(within(assigned!).getByRole("textbox", { name: "Message text" })).toHaveValue(
+    text.replaceAll("\n", ""),
+  );
+});
 
 it("loads and edits the Antigravity queue through the managed session routes only", async () => {
   const client = new WebClient();
@@ -119,7 +140,10 @@ it.each(["devin", "antigravity"] as const)(
     } as unknown as Session;
     const read = vi.mocked(state.client.sessionQueue);
     render(<SessionSendQueue session={state} agent={agent} />);
-    await screen.findByText("run the tests next");
+    const list = await screen.findByRole("list", { name: "Queued messages" });
+    expect(list).toHaveTextContent("run the tests next");
+    expect(screen.queryByText("Queued messages")).not.toBeInTheDocument();
+    expect(within(list).getByRole("button", { name: "Pause queue" })).toBeEnabled();
     expect(read).toHaveBeenCalledWith("session", agent, expect.any(AbortSignal));
     expect(screen.getAllByRole("button", { name: /Steer/ })[0]).toBeDisabled();
     expect(screen.getAllByRole("button", { name: "Remove" })[1]).toBeDisabled();
@@ -294,12 +318,28 @@ it.each([false, true])(
   },
 );
 
+it.each([
+  ["zh-CN", "待发队列"],
+  ["zh-Hant", "待發佇列"],
+  ["en-US", "Queued messages"],
+  ["ja-JP", "送信待ちキュー"],
+] as const)("names the Codex queue without a visible heading in %s", async (locale, label) => {
+  state.locale = locale;
+  state.live = { ...state.live!, executionMode: "codex-managed" };
+  render(<SessionSendQueue session={state} agent="codex" />);
+  const list = await screen.findByRole("list", { name: label });
+  expect(within(list).getByRole("listitem")).toHaveTextContent("run the tests next");
+  expect(screen.queryByText(label)).not.toBeInTheDocument();
+});
+
 describe("DSH queued messages above the composer", () => {
   it("lists what waits for the next turn, steers one in or withdraws it", async () => {
     const user = userEvent.setup();
     render(<SessionSendQueue session={state} agent="deepseek-harness" />);
     const list = await screen.findByRole("list", { name: "Queued messages" });
     expect(list).toHaveTextContent("run the tests next");
+    expect(screen.queryByText("Queued messages")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Pause queue" })).not.toBeInTheDocument();
     expect(state.client.sessionQueue).toHaveBeenCalledWith(
       "session",
       "deepseek-harness",

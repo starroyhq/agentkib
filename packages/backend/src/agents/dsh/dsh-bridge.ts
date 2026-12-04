@@ -60,8 +60,8 @@ import {
   idleAdmissionSchema,
   idlePromptReply,
 } from "./dsh-idle-admission";
-import { dshTurnOutcome, nativeTurn, turnIdOf } from "./dsh-turn-id";
-import { dshQueueView, queuedFor, queueEditRefusal } from "./dsh-queue-view";
+import { nativeTurn, turnIdOf } from "./dsh-turn-id";
+import { controlView, dshQueueView, queuedFor, queueEditRefusal } from "./dsh-queue-view";
 import { dshNativeQueueContent, dshPromptContentSchema } from "../../sessions/serial-queue-input";
 import { queueMigrationWire } from "./dsh-queue-migration-wire";
 import { acquirePortableFileLease } from "../../managed-session-lock";
@@ -84,6 +84,7 @@ import type { DshLocalTurnCheckpoint } from "./dsh-local-history";
 import type { DshWriterStatus } from "./dsh-writer";
 import type { DshHistoryImportBridge, DshHistoryImportContext } from "./history-import";
 import { pathIdentity } from "../../paths";
+import { workerRefusal } from "../../orchestration-tool-results";
 import type { UsageLimitView } from "../../usage-limit";
 import { sanitizeSessionText } from "../../session-handoff";
 import type { DocumentSource } from "../../session-document-providers";
@@ -93,6 +94,7 @@ import { decodedSessionImage, sessionImageResult } from "../../session-images";
 import type { DocumentOptions, SessionDocument } from "../../session-model";
 import type { NativeSession } from "../../session-store";
 import { dshTurnOrigin, type LeadTurnOrigin } from "../../lead-turn-origin";
+import { dshTurnOutcome } from "./dsh-turn-outcome";
 import { projectContextUsage, type ContextUsage } from "../../context-usage";
 import type { QuitWorkNativeQueue } from "../../sessions/quit-work";
 import { DshQuitAdmission, DshQuitQueueSampling, readDshQuitQueue } from "./dsh-quit-queue";
@@ -669,20 +671,6 @@ const preflightReason = (error: unknown) =>
     : error instanceof Error
       ? error.message
       : "control-unavailable";
-/** What a control is decided on; streamed text and the history cursor are progress. */
-const controlView = (state: DshBridgeSessionState | null | undefined) =>
-  state
-    ? {
-        live: state.live,
-        status: state.status,
-        turn: state.turn,
-        queue: state.queue,
-        pending: state.pending,
-        activity: state.activity ?? null,
-        // A goal changed in DSH's own window makes the goal controls read it again.
-        goal: state.goal ?? null,
-      }
-    : null;
 const iso = (time: number | null) =>
   typeof time === "number" && Number.isFinite(time) ? new Date(time).toISOString() : null;
 
@@ -1376,6 +1364,14 @@ export class DshBridge {
   }
 
   // ---- history ----------------------------------------------------------------------------
+
+  async workerEvidenceEvents(sessionId: string, limit: number) {
+    const nativeId = this.nativeId(sessionId);
+    const row = nativeId ? this.#catalog.get(nativeId) : undefined;
+    if (!nativeId || !row) return [];
+    const page = await this.options.localHistory?.(nativeId, row.cwd, undefined, limit);
+    return page ? dshConversationEvents(page.records) : [];
+  }
 
   /** One page, newest first in paging order; each page is chronological. */
   async events(
@@ -4928,7 +4924,10 @@ export class DshBridge {
           )
             throw new BridgeHttpError(403, "not-a-project-agent");
           runtime.lastSeen = Date.now();
-          const answer = await lead.call(id, call.name, call.input);
+          const answer =
+            call.name === "worker_notice" && !lead.tools(id)?.some(({ name }) => name === call.name)
+              ? workerRefusal(REMOTE_ERROR_CODES.toolNotOffered)
+              : await lead.call(id, call.name, call.input);
           reply(200, { text: answer.text, isError: answer.isError === true });
           return;
         }

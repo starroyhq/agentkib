@@ -342,7 +342,7 @@ export function useSessionController<Words extends ControllerWords>(
   const setLive = useCallback(
     (value: SetStateAction<Live | undefined>, display?: Live, observationOnly = false) => {
       let next = typeof value === "function" ? value(liveValue.current) : value;
-      sessionImages.noteSessionImageBoot(client, next?.runtimeBootId);
+      sessionImages.noteSessionImageBoot(client, next?.runtimeBootId, "session");
       if (!next) entryNotice.current = undefined;
       else {
         if (entryNotice.current?.sessionId !== next.sessionId)
@@ -572,7 +572,7 @@ export function useSessionController<Words extends ControllerWords>(
   const resourceDraft = useSessionResourceDraft(client, access, selected, current?.workspace_id);
   const { settleResources } = resourceDraft;
   const {
-    detachedOutcomeDraft,
+    projection: detachedOutcomeProjection,
     drafts: outcomeDrafts,
     latestInput,
     detach: detachOutcomeDraft,
@@ -581,7 +581,7 @@ export function useSessionController<Words extends ControllerWords>(
     prune: pruneOutcomeDrafts,
     reset: resetOutcomeDrafts,
   } = useOutcomeDrafts(
-    messageValue,
+    { selected, messageValue },
     historyReferencesValue,
     setMessage,
     setHistoryReferences,
@@ -1707,7 +1707,7 @@ export function useSessionController<Words extends ControllerWords>(
           publishSessionInvalidation(client, "", ["receipts"]);
       },
       onAdvanced: (bootId) => {
-        sessionImages.noteSessionImageBoot(client, bootId);
+        sessionImages.noteSessionImageBoot(client, bootId, "catalog");
         wakeDeferredRefresh();
       },
       onInvalidated: (domains) => publishSessionInvalidation(client, "", domains),
@@ -2127,8 +2127,7 @@ export function useSessionController<Words extends ControllerWords>(
   });
   useEffect(() => {
     if (!live || live.sessionId !== selected) return;
-    // A retained stream may still deliver after its catalog entry disappears.
-    // It cannot recreate a badge outside the current readable directory.
+    // Late events from retained streams must not restore badges for unreadable sessions.
     if (readableSessionIds.current.has(selected))
       setPendingSessions((previous) => ({
         ...previous,
@@ -2565,6 +2564,7 @@ export function useSessionController<Words extends ControllerWords>(
       );
       finishPending();
       if (queueAppend ? !stillCurrent() : generation.current !== g) return;
+      if (action.startsWith("queue-")) publishSessionInvalidation(client, id, ["queue"]);
       retryAction.clear();
       setNotice("accepted", undefined, action);
       if (["steer", "queue-add"].includes(action)) {
@@ -2825,6 +2825,7 @@ export function useSessionController<Words extends ControllerWords>(
     historyReferences,
     setHistoryReferences,
     resourceDraft,
+    attachmentDrafts: retention?.attachmentDrafts,
     addHistoryReference,
     usageEpoch,
     settingsObservation,
@@ -2854,7 +2855,7 @@ export function useSessionController<Words extends ControllerWords>(
     ),
     selectedOutcomes,
     interactionOutcome,
-    detachedOutcomeDraft,
+    ...detachedOutcomeProjection,
     canContinueOutcome,
     continueOutcome,
     blocksOutcome: (action: PendingControl["kind"]) => blocksOutcome(selected, action),

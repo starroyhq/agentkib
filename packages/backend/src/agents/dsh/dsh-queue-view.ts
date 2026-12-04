@@ -45,3 +45,18 @@ export function dshQueueView(revision: unknown, state: DshBridgeSessionState | n
     nextCursor: null,
   };
 }
+
+/** What a control is decided on; streamed text and the history cursor are progress. */
+export const controlView = (state: DshBridgeSessionState | null | undefined) =>
+  state
+    ? {
+        live: state.live,
+        status: state.status,
+        turn: state.turn,
+        queue: state.queue,
+        pending: state.pending,
+        activity: state.activity ?? null,
+        // A goal changed in DSH's own window makes the goal controls read it again.
+        goal: state.goal ?? null,
+      }
+    : null;

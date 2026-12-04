@@ -2,6 +2,7 @@ import {
   isLiveSessionAgent,
   sessionProviderDeclaration,
   type Access,
+  type Live,
   type LiveSessionAgent,
   type SessionCapabilities,
   type SessionProviderDeclaration,
@@ -19,6 +20,7 @@ export type QueuePanelDescriptor = {
   connection?: NonNullable<SessionProviderDeclaration["connection"]>["kind"];
   match?: SessionQueueAction;
   surface: "operations" | "managed" | "basic";
+  inlineExecutionMode?: Live["executionMode"];
   serial: boolean;
   pendingWithoutStatus: boolean;
   legacyRead?: "approved" | "features";
@@ -48,6 +50,7 @@ export function registeredRunningSteer(provider?: SessionProviderDeclaration) {
 export function registeredSessionQueue(
   agent: string | undefined,
   provider = sessionProviderDeclaration(agent),
+  executionMode?: Live["executionMode"],
 ): SessionQueuePanel | undefined {
   if (!isLiveSessionAgent(agent) || !provider) return;
   const actions = provider.queue?.actions;
@@ -57,7 +60,13 @@ export function registeredSessionQueue(
       entry.connection === provider.connection?.kind &&
       (!entry.match || actions.includes(entry.match)),
   );
-  if (panel) return { ...panel, agent, actions };
+  if (panel) {
+    const surface =
+      panel.inlineExecutionMode && panel.inlineExecutionMode === executionMode
+        ? "managed"
+        : panel.surface;
+    return { ...panel, surface, agent, actions };
+  }
   if (provider.operations.execution || !actions.includes("pause") || !actions.includes("resume"))
     return;
   return {
@@ -73,8 +82,9 @@ export function registeredSessionQueue(
 export function sessionQueuePanel(
   agent: string | undefined,
   provider?: SessionProviderDeclaration,
+  executionMode?: Live["executionMode"],
 ) {
-  const panel = registeredSessionQueue(agent, provider);
+  const panel = registeredSessionQueue(agent, provider, executionMode);
   return panel?.surface === "operations" ? undefined : panel;
 }
 
@@ -118,6 +128,17 @@ export function canReadSessionQueue(
 
 export function queueItemPending(item: SessionQueueItem, panel: SessionQueuePanel) {
   return item.status === "pending" || (item.status === undefined && panel.pendingWithoutStatus);
+}
+
+const workerTaskSeparator = "\n\nTask from your Project Agent:\n";
+
+/** Queue readers receive the existing Worker message envelope as plain text. */
+export function queueItemPreview(text?: string) {
+  if (!text?.startsWith("Project Agent notice:\n") && !text?.startsWith('Worker role: "'))
+    return text;
+  const task = text.indexOf(workerTaskSeparator);
+  if (task < 0) return text;
+  return text.slice(task + workerTaskSeparator.length).trimStart() || text;
 }
 
 export function reorderableQueueItems(

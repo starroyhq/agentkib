@@ -29,7 +29,12 @@ import {
   type UsageLimitHit,
 } from "../../usage-limit";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
-import { firstClaudeQueueWork, pausedClaudeWorkerItems } from "./claude-worker-delegation";
+import {
+  claudeQueuedReviewAllowed,
+  firstClaudeQueueWork,
+  pausedClaudeWorkerItems,
+} from "./claude-worker-delegation";
+import type { ClaudeReviewClaim } from "./claude-review-delegation";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
 import {
   active,
@@ -234,7 +239,10 @@ export type ClaudeHostWork = {
   deviceId: string;
   originDeviceId: string;
   originRequestId?: string;
-  withdrawnBy?: "worker-removed";
+  // Compatibility: Older Claude queues have no Worker review claim.
+  /** Immutable host-forwarded origin, kept even when a queue edit changes originRequestId. */
+  workerReview?: ClaudeReviewClaim;
+  withdrawnBy?: "worker-removed" | "delegation-paused";
   // Legacy queue readers accept this optional field on version 1 records.
   editedByDeviceId?: string;
   outcomeUnconfirmed?: true;
@@ -300,6 +308,7 @@ export function canSteerClaudeQueueItem(
   return (
     item.kind === "queue" &&
     item.status === "pending" &&
+    !item.workerReview &&
     !item.requiresAttachments &&
     !item.requiresUpgradeResume &&
     typeof item.input === "string" &&
@@ -1003,6 +1012,8 @@ export class ClaudeHostStateStore {
     this.update(sessionId, (state, database) => {
       const item = state.work.find((work) => work.id === itemId);
       if (item?.withdrawnBy) throw new ClaudeUndispatchedError(item.withdrawnBy);
+      if (item && !claudeQueuedReviewAllowed(database, sessionId, item))
+        throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.delegationPaused);
       if (
         !item ||
         item.status !== "claimed" ||

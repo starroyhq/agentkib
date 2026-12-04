@@ -6344,12 +6344,12 @@ describe("DeepSeek Harness sessions as Project Agents", () => {
       const discovery = JSON.parse(
         readFileSync(path.join(f.agentkibHome, "dsh-bridge", "discovery-v1.json"), "utf8"),
       );
-      for (const name of ["worker_open", "worker_close"]) {
+      for (const name of ["worker_open", "worker_close", "worker_notice"]) {
         const result = await post(discovery.socketPath, DSH_BRIDGE_PATHS.leadCall, {
           token,
           sessionId: "session-a",
           name,
-          input: {},
+          input: name === "worker_notice" ? { text: null } : {},
         });
         expect(JSON.parse(result.text)).toEqual({
           accepted: false,

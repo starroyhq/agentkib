@@ -200,7 +200,7 @@ test("tightening lowers existing budgets, removes resolved files, and never acce
   assert.throws(() => validateBaseline({ ...old, large: { [app]: 0 } }), /Invalid/);
 });
 
-test("CLI uses the trusted Git tree for adoption and blocks raised limits or removed registry rows", (t) => {
+function gitFixture(t) {
   const root = mkdtempSync(join(tmpdir(), "arch-guard-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const git = (...args) =>
@@ -227,11 +227,23 @@ test("CLI uses the trusted Git tree for adoption and blocks raised limits or rem
   };
   git("init", "-q");
   mkdirSync(join(root, "apps/desktop/src"), { recursive: true });
-  write(app, 'check(é === "devin");');
-  const initial = commit();
   mkdirSync(join(root, "scripts"));
   mkdirSync(join(root, "docs/development"), { recursive: true });
   write(registry, table(""));
+  return {
+    lint,
+    write,
+    writeBaseline,
+    commit,
+    registry,
+    readBaseline: () => JSON.parse(readFileSync(join(root, baselineFile), "utf8")),
+  };
+}
+
+test("CLI uses the trusted Git tree for adoption and blocks raised limits or removed registry rows", (t) => {
+  const { lint, write, writeBaseline, commit, registry, readBaseline } = gitFixture(t);
+  write(app, 'check(é === "devin");');
+  const initial = commit();
   writeBaseline({ ...empty, agent: { [app]: 2 } });
   assert.match(lint("--base", initial).stderr, /baseline grew/);
   writeBaseline({ ...empty, agent: { [app]: 1 } });
@@ -246,13 +258,108 @@ test("CLI uses the trusted Git tree for adoption and blocks raised limits or rem
   write(registry, table(record(app, "legacyMode")));
   const tightened = lint("--tighten", "--base", admitted);
   assert.equal(tightened.status, 0, tightened.stderr);
-  assert.deepEqual(JSON.parse(readFileSync(join(root, baselineFile), "utf8")), empty);
+  assert.deepEqual(readBaseline(), empty);
   const shrunk = commit();
   writeBaseline({ ...empty, agent: { [app]: 1 } });
   assert.match(lint("--base", shrunk).stderr, /baseline grew/);
   writeBaseline(empty);
   write(registry, table(""));
   assert.match(lint("--base", shrunk).stderr, /register identifier: legacyMode/);
+});
+
+const moved = "apps/desktop/src/session-tools.ts";
+const comparison = 'if (agent === "codex") dispatch();';
+const marker = "// Fallback for older clients.";
+const markerBudget = { ["comment: " + marker.slice(3)]: 1 };
+
+test("new files can receive Agent and compatibility budgets actually released by source files", (t) => {
+  const { lint, write, writeBaseline, commit, registry, readBaseline } = gitFixture(t);
+  write(app, comparison + "\n" + marker);
+  writeBaseline({ ...empty, agent: { [app]: 1 }, compatibility: { [app]: markerBudget } });
+  write(registry, table(record(app, marker.slice(3))));
+  const base = commit();
+
+  write(app, "");
+  write(moved, comparison + "\n" + marker);
+  const movedBudget = {
+    ...empty,
+    agent: { [moved]: 1 },
+    compatibility: { [moved]: markerBudget },
+  };
+  writeBaseline(movedBudget);
+  assert.match(lint("--base", base).stderr, /session-tools.ts:2: register comment/);
+  write(registry, table(record(moved, marker.slice(3))));
+  const check = lint("--base", base, "--tighten");
+  assert.equal(check.status, 0, check.stderr);
+  assert.deepEqual(readBaseline(), movedBudget);
+});
+
+test("new files cannot receive more counts than the base contained", (t) => {
+  const { lint, write, writeBaseline, commit } = gitFixture(t);
+  write(app, comparison);
+  writeBaseline({ ...empty, agent: { [app]: 1 } });
+  const base = commit();
+  write(app, "");
+  write(moved, comparison.repeat(2));
+  writeBaseline({ ...empty, agent: { [moved]: 2 } });
+  assert.match(lint("--base", base).stderr, /claim 2 agent counts, but originals released only 1/);
+
+  write(moved, marker);
+  writeBaseline({ ...empty, compatibility: { [moved]: markerBudget } });
+  assert.match(
+    lint("--base", base).stderr,
+    /claim 1 compatibility counts, but originals released only 0/,
+  );
+});
+
+test("a transfer cannot borrow spare ceiling from another existing file", (t) => {
+  const { lint, write, writeBaseline, commit, registry } = gitFixture(t);
+  const other = "apps/desktop/src/existing.ts";
+  write(app, comparison + "\n" + marker);
+  write(other, "");
+  writeBaseline({
+    ...empty,
+    agent: { [app]: 1, [other]: 1 },
+    compatibility: { [app]: markerBudget, [other]: markerBudget },
+  });
+  write(registry, table(record(app, marker.slice(3)) + record(other, marker.slice(3))));
+  const base = commit();
+  write(app, "");
+  write(other, comparison + "\n" + marker);
+  write(moved, 'if (agent === "devin") dispatch();');
+  writeBaseline({ ...empty, agent: { [other]: 1, [moved]: 1 } });
+  assert.match(lint("--base", base).stderr, /claim 1 agent counts, but originals released only 0/);
+
+  write(moved, marker);
+  writeBaseline({
+    ...empty,
+    agent: { [other]: 1 },
+    compatibility: { [other]: markerBudget, [moved]: markerBudget },
+  });
+  write(registry, table(record(other, marker.slice(3)) + record(moved, marker.slice(3))));
+  assert.match(
+    lint("--base", base).stderr,
+    /claim 1 compatibility counts, but originals released only 0/,
+  );
+});
+
+test("spare ceilings and previously existing files do not qualify as transfers", (t) => {
+  const { lint, write, writeBaseline, commit } = gitFixture(t);
+  const other = "apps/desktop/src/existing.ts";
+  write(other, "");
+  write(app, comparison);
+  writeBaseline({ ...empty, agent: { [app]: 2 } });
+  const base = commit();
+
+  write(moved, comparison);
+  writeBaseline({ ...empty, agent: { [app]: 1, [moved]: 1 } });
+  assert.match(lint("--base", base).stderr, /claim 1 agent counts, but originals released only 0/);
+
+  write(app, "");
+  write(moved, "");
+  write(other, comparison);
+  writeBaseline({ ...empty, agent: { [other]: 1 } });
+  assert.match(lint("--base", base).stderr, /baseline grew compared with the base commit/);
 });
 
 test("forbids duplicate UI primitives across packages/ui, desktop, and web while allowing tests", () => {

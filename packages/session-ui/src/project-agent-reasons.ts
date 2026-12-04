@@ -77,7 +77,7 @@ const plannedRetryOverrides: Record<string, ProjectAgentRetryPolicy> = {
 const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
   "zh-CN": {
     unknown: "操作未完成",
-    "antigravity-acp-disabled": "已停用",
+    "antigravity-acp-disabled": "仅可查看",
     "lead-not-controllable": "不可控制",
     "worker-not-controllable": "不可控制",
     "lead-requires-managed-claude": "不可控制",
@@ -166,7 +166,7 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
   },
   "zh-Hant": {
     unknown: "操作未完成",
-    "antigravity-acp-disabled": "已停用",
+    "antigravity-acp-disabled": "僅可查看",
     "lead-not-controllable": "不可控制",
     "worker-not-controllable": "不可控制",
     "lead-requires-managed-claude": "不可控制",
@@ -255,7 +255,7 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
   },
   "en-US": {
     unknown: "Action did not complete",
-    "antigravity-acp-disabled": "Disabled",
+    "antigravity-acp-disabled": "View only",
     "lead-not-controllable": "Not controllable",
     "worker-not-controllable": "Not controllable",
     "lead-requires-managed-claude": "Not controllable",
@@ -344,7 +344,7 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
   },
   "ja-JP": {
     unknown: "操作を完了できませんでした",
-    "antigravity-acp-disabled": "無効",
+    "antigravity-acp-disabled": "閲覧のみ",
     "lead-not-controllable": "制御不可",
     "worker-not-controllable": "制御不可",
     "lead-requires-managed-claude": "制御不可",
@@ -440,6 +440,11 @@ const knownReasonTokens = [...new Set([...contractRetry.keys(), ...Object.keys(p
 function normalizeReasonKey(code: string | undefined): string | undefined {
   if (!code) return undefined;
   if (code.startsWith("native-policy-")) return "native-policy-mismatch";
+  if (
+    code === "claude-handover-initialize-unconfirmed" ||
+    code === "claude-handover-settings-unconfirmed"
+  )
+    return "claude-terminal-handover-permission-unconfirmed";
   return code;
 }
 

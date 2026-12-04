@@ -446,6 +446,24 @@ export class ConversationReadStates {
     }
   }
 
+  async workerContinuationResult(id: string): Promise<ConversationReadState | undefined> {
+    const { key } = await this.#resolve(id);
+    const state = this.ledger.get(key, "observer");
+    if (state.freshness === "current") return state;
+    return this.ledger.nativeSnapshot(key)?.state;
+  }
+
+  async workerEvidenceEvents(id: string, limit: number) {
+    const target = await this.#resolve(id);
+    const events = await this.sessions.workerEvidenceEvents(target, limit);
+    const current = await this.#resolve(id);
+    return current.key === target.key &&
+      current.transcript === target.transcript &&
+      current.workspace === target.workspace
+      ? events
+      : [];
+  }
+
   async get(
     id: string,
     scope: string,

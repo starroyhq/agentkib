@@ -5,6 +5,7 @@ import {
   ListEnd,
   ListPlus,
   Paperclip,
+  Pause,
   Pencil,
   Trash2,
 } from "lucide-react";
@@ -26,6 +27,7 @@ import {
   moveQueuedItemUp,
   queueActionGranted,
   queueItemPending,
+  queueItemPreview,
   reorderableQueueItems,
   sessionQueuePanel,
   type SessionQueuePanelAgent,
@@ -88,9 +90,11 @@ export function SessionSendQueue({
   const serial = panel?.serial === true;
   // An automatic queue can drain at a turn boundary without a local action.
   const automaticTurn = panel?.automatic && live?.sessionId === selected ? live.turnId : undefined;
+  const queueList =
+    capabilities?.sessionId === selected ? capabilities.features["queue-list"] : undefined;
   const readable =
     canReadSessionQueue(panel, selected, capabilities, access) &&
-    (!panel?.automatic || capabilities?.features["queue-list"]?.available === true);
+    (!panel?.automatic || queueList?.available === true);
   const scope = JSON.stringify([selected, agent, access?.bootId, access?.device?.id]);
   const authority = useMemo(() => ({ client, scope, readable }), [client, scope, readable]);
   const [snapshot, setSnapshot] = useState<{
@@ -159,7 +163,6 @@ export function SessionSendQueue({
         !live.schedule.requiresReconcile)) &&
     live?.schedule?.reason !== "released" &&
     live?.state?.lease.reason !== "takeover-unconfirmed";
-  const pauseAction = paused ? "resume" : "pause";
   const reorderable = reorderableQueueItems(queue?.data, panel);
   const enabled = (action: QueueControl) =>
     !!(
@@ -187,7 +190,7 @@ export function SessionSendQueue({
     }
   }
   if (!readable) {
-    if (panel.automatic) return null;
+    if (panel.automatic && !queueList) return null;
     return (
       <div className="mx-4">
         <Button type="button" size="sm" variant="ghost" disabled>
@@ -205,31 +208,28 @@ export function SessionSendQueue({
           {error}
         </p>
       )}
-      {(paused || serial || !!queue?.data.length) && (
+      {paused && (
         <div className="flex min-h-9 items-center justify-between gap-2">
-          <span className="min-w-0 text-xs text-muted-foreground">
-            {paused
-              ? agentCopy.queuePaused
-              : queue?.data.length === 0
-                ? copy.queueEmpty
-                : copy.queue}
+          <span role="status" className="min-w-0 text-xs text-muted-foreground">
+            {agentCopy.queuePaused}
           </span>
-          {(!panel.automatic || panel.actions.includes(pauseAction)) && (
+          {panel.actions.includes("resume") && (
             <Button
               type="button"
               size="sm"
               variant="ghost"
-              disabled={!queue || !enabled(pauseAction)}
-              onClick={() => queue && void run(pauseAction)}
+              disabled={!enabled("resume")}
+              onClick={() => void run("resume")}
             >
-              {paused ? agentCopy.resumeQueue : agentCopy.pauseQueue}
+              {agentCopy.resumeQueue}
             </Button>
           )}
         </div>
       )}
       <ul aria-label={copy.queue} className="empty:hidden">
-        {queue?.data.map((item) => {
+        {queue?.data.map((item, index) => {
           const pending = queueItemPending(item, panel);
+          const preview = queueItemPreview(item.text);
           const editable = (!serial && !panel.automatic) || pending;
           const removable =
             editable ||
@@ -290,8 +290,8 @@ export function SessionSendQueue({
                       <Paperclip size={14} role="img" aria-label={copy.queueAttachments} />
                     </span>
                   )}
-                  <span className="min-w-0 flex-1 truncate" title={item.text}>
-                    {item.text || (item.hasAttachments ? "" : item.id)}
+                  <span className="min-w-0 flex-1 truncate" title={preview}>
+                    {preview || (item.hasAttachments ? "" : item.id)}
                   </span>
                   {item.status === "unknown" && (
                     <span
@@ -362,6 +362,20 @@ export function SessionSendQueue({
                     <Pencil size={16} aria-hidden="true" />
                   </Button>
                 </>
+              )}
+              {index === 0 && !paused && panel.actions.includes("pause") && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="size-8 shrink-0 text-muted-foreground"
+                  aria-label={agentCopy.pauseQueue}
+                  title={enabled("pause") ? agentCopy.pauseQueue : undefined}
+                  disabled={!enabled("pause")}
+                  onClick={() => void run("pause")}
+                >
+                  <Pause size={16} aria-hidden="true" />
+                </Button>
               )}
             </li>
           );

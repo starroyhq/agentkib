@@ -54,3 +54,22 @@ describe("catalog additional Agent labels", () => {
     },
   );
 });
+
+describe("catalog detail and list actions (U167)", () => {
+  it("keeps the open asset on the right when a search filters it out of the list", async () => {
+    await initializeI18n("en-US");
+    const { fireEvent } = await import("@testing-library/react");
+    const alpha = { ...asset, id: "alpha", name: "Alpha rules", path: "/fixture/alpha.md" };
+    const beta = { ...asset, id: "beta", name: "Beta rules", path: "/fixture/beta.md" };
+    render(<AssetCatalogPage assets={[alpha, beta]} workspaces={[]} onOpen={vi.fn()} />);
+    fireEvent.click(screen.getAllByText("Beta rules")[0]!);
+    expect(screen.getByRole("heading", { name: "Beta rules" })).toBeVisible();
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "Search Instructions, Skills, MCP, Hooks…" }),
+      {
+        target: { value: "Alpha" },
+      },
+    );
+    expect(screen.getByRole("heading", { name: "Beta rules" })).toBeVisible();
+  });
+});

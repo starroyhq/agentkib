@@ -9,7 +9,7 @@ import {
 import type { ClaudeBridge, ClaudeTerminalHandoverSource } from "./claude-bridge";
 import { isClaudeTerminalInputReceipt } from "./claude-bridge-input-receipts";
 import type { ClaudeRecord } from "./claude-managed-record";
-import { claudeOwnedWriterUnconfirmed } from "./claude-reconciliation-state";
+import { claudeOwnedWriterUnconfirmed } from "./claude-writer-cleanup";
 import type { ClaudeSessionOwnerProbe } from "./claude-session-owner";
 import { assertNewClaudeForeground } from "./claude-terminal-handback";
 import {

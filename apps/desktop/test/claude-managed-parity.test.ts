@@ -1413,6 +1413,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             expect(saved.scope).not.toBe(oldProof.scope);
             expect(saved).not.toHaveProperty("identities");
           }
+          const features = (await first.capabilities(id, true)).features;
+          if (scenario === "stale proof from another Mac")
+            expect(features).not.toHaveProperty("writer-cleanup-restart");
+          else expect(features).toMatchObject({ "writer-cleanup-restart": { available: true } });
+          expect((await first.capabilities(id, false)).features).not.toHaveProperty(
+            "writer-cleanup-restart",
+          );
           await first.shutdown();
           if (scenario !== "same boot")
             system.mockReturnValue({
@@ -1430,6 +1437,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           if (scenario === "new boot" || scenario === "stale proof")
             await expect(reconnect(next)).resolves.toBeUndefined();
           else await expect(reconnect(next)).rejects.toThrow("held:writer-unconfirmed");
+          if (scenario !== "same boot")
+            expect((await next.capabilities(id, true)).features).not.toHaveProperty(
+              "writer-cleanup-restart",
+            );
         }
         const saved = JSON.parse(readFileSync(file, "utf8"));
         if (["captured tree", "new boot", "stale proof"].includes(scenario)) {

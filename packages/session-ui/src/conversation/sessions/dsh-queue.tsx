@@ -65,7 +65,7 @@ export function SessionSendQueue({
 }) {
   const {
     kind,
-    components: { Button, Input },
+    components: { Button, Textarea },
   } = useSessionPlatform();
   const {
     selected,
@@ -258,9 +258,9 @@ export function SessionSendQueue({
                     if (canSave) void run("update", { queuedSubmissionId: item.id, text });
                   }}
                 >
-                  <Input
+                  <Textarea
                     aria-label={copy.text}
-                    className="h-8 min-w-0 flex-1"
+                    className="max-h-40 min-w-0 flex-1 resize-y overflow-y-auto"
                     value={text}
                     autoFocus
                     onChange={(event) =>

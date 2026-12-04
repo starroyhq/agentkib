@@ -57,7 +57,8 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-it("previews a queued Worker task without the project notice and edits the full message", async () => {
+it("previews a queued Worker task without the project notice and saves its edited multiline message", async () => {
+  const user = userEvent.setup();
   const text =
     'Project Agent notice:\nRelease notice\n\nA second paragraph.\n\nWorker role: "Reviewer"\nReview changes.\n\nTask from your Project Agent:\nRun the queue tests.';
   state = session(state.capabilities!.features, [
@@ -72,10 +73,17 @@ it("previews a queued Worker task without the project notice and edits the full 
   );
   expect(assigned).not.toHaveTextContent("Release notice");
   expect(manual).toHaveTextContent("An ordinary draft.");
-  await userEvent.click(within(assigned!).getByRole("button", { name: "Edit message" }));
-  expect(within(assigned!).getByRole("textbox", { name: "Message text" })).toHaveValue(
-    text.replaceAll("\n", ""),
-  );
+  await user.click(within(assigned!).getByRole("button", { name: "Edit message" }));
+  const editor = within(assigned!).getByRole("textbox", { name: "Message text" });
+  await user.type(editor, "!", {
+    initialSelectionStart: text.length,
+    initialSelectionEnd: text.length,
+  });
+  await user.click(within(assigned!).getByRole("button", { name: "Save" }));
+  expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-update", {
+    queuedSubmissionId: "assigned",
+    text: text + "!",
+  });
 });
 
 it("loads and edits the Antigravity queue through the managed session routes only", async () => {

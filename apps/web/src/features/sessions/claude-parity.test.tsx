@@ -1682,6 +1682,8 @@ describe("Claude Remote parity", () => {
 
   it("keeps recovered queues paused until an explicit resume and edits the queued item by ID", async () => {
     const host = createHost();
+    const envelope = "Project Agent notice:\nRelease note\n\nTask from your Project Agent:\n";
+    host.state.queue.data[0]!.text = envelope + "Queued follow-up";
     await openSession();
     fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
     await screen.findByText("Queued follow-up");
@@ -1707,17 +1709,19 @@ describe("Claude Remote parity", () => {
     fireEvent.click(save);
     expect(host.state.mutations).toHaveLength(1);
     expect(input).toHaveValue(oversized);
-    fireEvent.change(input, { target: { value: "Revised follow-up" } });
+    const revised = envelope + "Revised follow-up\nKeep both lines.";
+    fireEvent.change(input, { target: { value: revised } });
     expect(save).toBeEnabled();
     fireEvent.click(save);
     await waitFor(() =>
       expect(host.state.mutations[1]).toMatchObject({
         operation: "queue-update",
         queuedSubmissionId: "queued-1",
-        text: "Revised follow-up",
+        text: revised,
       }),
     );
-    await screen.findByText("Revised follow-up");
+    expect(await screen.findByText("Revised follow-up Keep both lines.")).toBeVisible();
+    expect(screen.queryByText(/Release note/)).not.toBeInTheDocument();
   });
 
   it("joins the current turn with the selected queued item only when the host allows it", async () => {

@@ -1208,7 +1208,7 @@ abstract final class AgentKibRemoteContract {
                   "items": {
                     "\$ref": "#/\$defs/SessionControlRecovery",
                   },
-                  "description": "Ordered recovery choices. The first entry is the primary outcome.",
+                  "description": "Ordered recovery choices. The first entry is the primary outcome. Readers skip future choices and may have no known choices.",
                 },
                 "detail": {
                   "type": "string",
@@ -9139,7 +9139,7 @@ final class SessionControlDisabled extends SessionControlAvailability {
     return SessionControlDisabled(
       reason: SessionControlReason.fromJson(fields["reason"]),
       recoveries: List<SessionControlRecovery>.unmodifiable(
-        (fields["recoveries"] as List<Object?>).map((item) => SessionControlRecovery.fromJson(item)),
+        (fields["recoveries"] as List<Object?>).where((item) => !_isUnknownSessionRecovery(item)).map((item) => SessionControlRecovery.fromJson(item)),
       ),
       detail: fields["detail"] == null ? null : fields["detail"] as String,
     );
@@ -9426,6 +9426,21 @@ String _sessionStateString(Object? value, List<String> allowed) {
   throw FormatException("Invalid session state enum value", value);
 }
 
+bool _isUnknownSessionRecovery(Object? value) {
+  if (value is! Map<String, Object?>) return false;
+  final kind = value["kind"];
+  if (kind is! String || kind.isEmpty) return false;
+  if (!const ["action", "automatic", "terminal"].contains(kind)) return true;
+  if (value.length != 2) return false;
+  return switch ((kind, value["action"], value["signal"])) {
+    ("action", String name, _) when name.isNotEmpty =>
+        !SessionRecoveryAction.values.any((entry) => entry.value == name),
+    ("automatic", _, String name) when name.isNotEmpty =>
+        !SessionRecoverySignal.values.any((entry) => entry.value == name),
+    _ => false,
+  };
+}
+
 void _checkSessionStateContract(Map<String, Object?> fields) {
   final contract = AgentKibRemoteContract.remoteSessionStateContract;
   final schema = contract["schema"] as Map<String, Object?>;
@@ -9438,7 +9453,7 @@ void _checkSessionStateContract(Map<String, Object?> fields) {
   for (final control in controls.values.cast<Map<String, Object?>>()) {
     if (control["state"] != "disabled") continue;
     final seen = <(Object?, Object?)>{};
-    final recoveries = (control["recoveries"] as List<Object?>).cast<Map<String, Object?>>();
+    final recoveries = (control["recoveries"] as List<Object?>).where((entry) => !_isUnknownSessionRecovery(entry)).cast<Map<String, Object?>>();
     for (final recovery in recoveries) {
       final kind = recovery["kind"];
       final key = (kind, kind == "action" ? recovery["action"] : recovery["signal"]);
@@ -9458,10 +9473,11 @@ void _checkSessionStateContract(Map<String, Object?> fields) {
 bool _matchesSessionStateSchema(
   Map<String, Object?> schema,
   Object? value,
-  Map<String, Object?> definitions,
-) {
-  bool matches(Object? rule, Object? entry) => rule is Map<String, Object?> &&
-      _matchesSessionStateSchema(rule, entry, definitions);
+  Map<String, Object?> definitions, {
+  bool recoveryList = false,
+}) {
+  bool matches(Object? rule, Object? entry, {bool recoveryList = false}) => rule is Map<String, Object?> &&
+      _matchesSessionStateSchema(rule, entry, definitions, recoveryList: recoveryList);
   final reference = schema[r"$ref"];
   if (reference is String) {
     return matches(definitions[reference.split("/").last], value);
@@ -9505,12 +9521,14 @@ bool _matchesSessionStateSchema(
     final minItems = schema["minItems"];
     final maxItems = schema["maxItems"];
     if (minItems is int && value.length < minItems) return false;
-    if (maxItems is int && value.length > maxItems) return false;
-    if (schema["uniqueItems"] == true && value.toSet().length != value.length) return false;
+    // The wire list must be nonempty even when every choice is unknown to this client.
+    final known = recoveryList ? value.where((entry) => !_isUnknownSessionRecovery(entry)).toList() : value;
+    if (maxItems is int && known.length > maxItems) return false;
+    if (schema["uniqueItems"] == true && known.toSet().length != known.length) return false;
     final items = schema["items"];
-    if (items != null && !value.every((entry) => matches(items, entry))) return false;
+    if (items != null && !known.every((entry) => matches(items, entry))) return false;
     final contains = schema["contains"];
-    if (contains != null && !value.any((entry) => matches(contains, entry))) return false;
+    if (contains != null && !known.any((entry) => matches(contains, entry))) return false;
   }
   if (value is Map<String, Object?>) {
     final requiredFields = schema["required"];
@@ -9518,7 +9536,7 @@ bool _matchesSessionStateSchema(
     final properties = schema["properties"];
     for (final entry in value.entries) {
       final property = properties is Map<String, Object?> ? properties[entry.key] : null;
-      if (property != null ? !matches(property, entry.value) :
+      if (property != null ? !matches(property, entry.value, recoveryList: entry.key == "recoveries") :
           schema["additionalProperties"] == false) {
         return false;
       }

@@ -1051,7 +1051,8 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
                 items: {
                   $ref: "#/$defs/SessionControlRecovery",
                 },
-                description: "Ordered recovery choices. The first entry is the primary outcome.",
+                description:
+                  "Ordered recovery choices. The first entry is the primary outcome. Readers skip future choices and may have no known choices.",
               },
               detail: {
                 type: "string",
@@ -8795,7 +8796,7 @@ export type SessionControlAvailability =
   | {
       state: "disabled";
       reason: SessionControlReason;
-      /** Ordered recovery choices. The first entry is the primary outcome. */
+      /** Ordered recovery choices. The first entry is the primary outcome. Readers skip future choices and may have no known choices. */
       recoveries: Array<SessionControlRecovery>;
       /** Specific reason reported by the authority that declined the operation, such as a Project Agent role refusal. */
       detail?: string;
@@ -8906,7 +8907,27 @@ type SessionStateSchema = {
 const { schema } = REMOTE_SESSION_STATE_CONTRACT;
 const definitions: Readonly<Record<string, SessionStateSchema>> = schema.$defs;
 
-function matchesSessionStateSchema(schema: SessionStateSchema, value: unknown): boolean {
+function isUnknownSessionRecovery(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const fields = value as Record<string, unknown>;
+  const { kind } = fields;
+  if (!Object.hasOwn(fields, "kind") || typeof kind !== "string" || !kind.length) return false;
+  const { SessionControlRecovery, SessionRecoveryAction, SessionRecoverySignal } = schema.$defs;
+  if (!SessionControlRecovery.oneOf.some((variant) => variant.properties.kind.const === kind))
+    return true;
+  const field = kind === "action" ? "action" : kind === "automatic" ? "signal" : undefined;
+  if (!field || !Object.hasOwn(fields, field) || Object.keys(fields).length !== 2) return false;
+  const name = fields[field];
+  const known: readonly string[] =
+    kind === "action" ? SessionRecoveryAction.enum : SessionRecoverySignal.enum;
+  return typeof name === "string" && name.length > 0 && !known.includes(name);
+}
+
+function matchesSessionStateSchema(
+  schema: SessionStateSchema,
+  value: unknown,
+  recoveryList = false,
+): boolean {
   if (schema.$ref) {
     const definition = definitions[schema.$ref.slice("#/$defs/".length)];
     return definition !== undefined && matchesSessionStateSchema(definition, value);
@@ -8951,10 +8972,12 @@ function matchesSessionStateSchema(schema: SessionStateSchema, value: unknown): 
   if (array) {
     const { items, contains, minItems, maxItems, uniqueItems } = schema;
     if (minItems !== undefined && value.length < minItems) return false;
-    if (maxItems !== undefined && value.length > maxItems) return false;
-    if (uniqueItems && new Set(value).size !== value.length) return false;
-    if (items && !value.every((item) => matchesSessionStateSchema(items, item))) return false;
-    if (contains && !value.some((item) => matchesSessionStateSchema(contains, item))) return false;
+    // A disabled control must carry choices on the wire, even if this client knows none.
+    const known = recoveryList ? value.filter((entry) => !isUnknownSessionRecovery(entry)) : value;
+    if (maxItems !== undefined && known.length > maxItems) return false;
+    if (uniqueItems && new Set(known).size !== known.length) return false;
+    if (items && !known.every((item) => matchesSessionStateSchema(items, item))) return false;
+    if (contains && !known.some((item) => matchesSessionStateSchema(contains, item))) return false;
   }
   if (object) {
     if (schema.required?.some((key) => !Object.hasOwn(value, key))) return false;
@@ -8965,7 +8988,7 @@ function matchesSessionStateSchema(schema: SessionStateSchema, value: unknown): 
           : undefined;
       if (
         property
-          ? !matchesSessionStateSchema(property, entry)
+          ? !matchesSessionStateSchema(property, entry, key === "recoveries")
           : schema.additionalProperties === false
       )
         return false;
@@ -8980,10 +9003,17 @@ export function parseSessionState(value: unknown): SessionState | null {
   const state = value as SessionState;
   const targets: Partial<Record<SessionRecoveryAction, keyof SessionStateControls>> =
     REMOTE_SESSION_STATE_CONTRACT.recoveryActionControls;
-  for (const control of Object.values(state.controls)) {
+  let filteredControls: SessionStateControls | undefined;
+  for (const key of Object.keys(state.controls) as (keyof SessionStateControls)[]) {
+    const control = state.controls[key];
     if (control.state !== "disabled") continue;
+    const recoveries = control.recoveries.filter((entry) => !isUnknownSessionRecovery(entry));
+    if (recoveries.length !== control.recoveries.length) {
+      filteredControls ??= { ...state.controls };
+      filteredControls[key] = { ...control, recoveries };
+    }
     const seen = new Set<string>();
-    for (const recovery of control.recoveries) {
+    for (const recovery of recoveries) {
       const key =
         recovery.kind === "action"
           ? "action:" + recovery.action
@@ -8997,5 +9027,5 @@ export function parseSessionState(value: unknown): SessionState | null {
       if (target && state.controls[target].state !== "enabled") return null;
     }
   }
-  return state;
+  return filteredControls ? { ...state, controls: filteredControls } : state;
 }

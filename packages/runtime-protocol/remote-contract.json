@@ -803,7 +803,7 @@
                   "items": {
                     "$ref": "#/$defs/SessionControlRecovery"
                   },
-                  "description": "Ordered recovery choices. The first entry is the primary outcome."
+                  "description": "Ordered recovery choices. The first entry is the primary outcome. Readers skip future choices and may have no known choices."
                 },
                 "detail": {
                   "type": "string",

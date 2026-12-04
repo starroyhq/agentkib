@@ -23,6 +23,16 @@ export const reportDeliveryTiming = (report: ReportDelivery): ReportDeliveryTimi
   return { since: start, count: report.parts?.length || 1, sourceLaneIds: report.sourceLaneIds };
 };
 
+export function leadReportDeliveryArgs(
+  sessionId: string,
+  deviceId: string,
+  report: ReportDelivery,
+  canSend: () => boolean,
+): Parameters<SendLeadReport> {
+  const timing = reportDeliveryTiming(report);
+  return [sessionId, deviceId, report.text, canSend, report.reportId, ...(timing ? [timing] : [])];
+}
+
 export function leadReportWait(
   lead: Lead,
   availability: {

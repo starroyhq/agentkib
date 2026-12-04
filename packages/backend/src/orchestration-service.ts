@@ -1,5 +1,5 @@
 import {
-  reportDeliveryTiming,
+  leadReportDeliveryArgs,
   type QueuedReportTiming,
   type SendLeadReport,
 } from "./orchestration/lead-report-wait";
@@ -722,8 +722,9 @@ export class OrchestrationService {
   }
 
   /** Ends the lead role; its lanes stay as ordinary sessions. */
-  async release(sessionId: string): Promise<boolean> {
-    const removed = this.registry.remove(sessionId);
+  async release(sessionId: string, sessionDeleted = false): Promise<boolean> {
+    const notify = (id: string) => this.lanes.workerQueueChanged?.(id);
+    const removed = this.registry.remove(sessionId, notify, sessionDeleted);
     this.#leadUsageHolds.delete(sessionId);
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);
@@ -738,13 +739,17 @@ export class OrchestrationService {
    * no more, and its place under the limit is free again.
    */
   removeWorker(sessionId: string, worker: string, outcome = "removed"): void {
-    const laneId = this.registry.update(sessionId, (lead) => {
-      const index = lead.lanes.findIndex((lane) => lane.sessionId === worker);
-      if (index < 0) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
-      const [lane] = lead.lanes.splice(index, 1);
-      addLeadRecord(lead, "close", lane!.id, null, outcome);
-      return lane!.id;
-    });
+    const laneId = this.registry.update(
+      sessionId,
+      (lead) => {
+        const index = lead.lanes.findIndex((lane) => lane.sessionId === worker);
+        if (index < 0) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
+        const [lane] = lead.lanes.splice(index, 1);
+        addLeadRecord(lead, "close", lane!.id, null, outcome);
+        return lane!.id;
+      },
+      outcome === "session-deleted" ? worker : undefined,
+    );
     this.#interventions.delete(worker);
     this.#notifications.remove(sessionId, laneId);
     this.lanes.workerQueueChanged?.(worker);
@@ -801,10 +806,12 @@ export class OrchestrationService {
     if (owner)
       try {
         this.removeWorker(owner.lead.sessionId, sessionId, "session-deleted");
+        return;
       } catch {
         /* Let go meanwhile. */
       }
-    if (this.registry.get(sessionId)) await this.release(sessionId);
+    if (this.registry.get(sessionId)) await this.release(sessionId, true);
+    else this.registry.forgetReleasedSession(sessionId);
   }
 
   pause(sessionId: string, reason = "user-paused", resumeOnMessage = false): Lead {
@@ -1601,6 +1608,7 @@ export class OrchestrationService {
               report.turnKeys.slice(1),
               report.taskTurnId,
               report.pairedNativeTurnId,
+              report.historyTurnId,
             );
           if (turnKeys === null) continue;
           if (turnKeys?.some((key) => keys.has(lane, key))) {
@@ -1945,14 +1953,8 @@ export class OrchestrationService {
             });
           if (!report.quitLaneId) this.#reservingReportTurn.add(leadId);
           rememberWorkerReport(this.registry.dataDir, leadId, report);
-          const timing = reportDeliveryTiming(report);
           const result = this.sendReport(
-            leadId,
-            lead.deviceId,
-            report.text,
-            canSend,
-            report.reportId,
-            ...(timing ? ([timing] as const) : []),
+            ...leadReportDeliveryArgs(leadId, lead.deviceId, report, canSend),
           );
           const merged = typeof result === "boolean" ? result : await result;
           const stillAssigned = this.registry.get(leadId)?.createdAt === lead.createdAt;

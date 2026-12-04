@@ -24,6 +24,7 @@ export function sessionDeleteRequiresManage(
     return true;
   const row = sessions.find((item) => snapshotField(item, "id") === sessionId);
   if (snapshotField(row, "workspace_id") !== workspaceId) return true;
+  if (snapshotField(row, "orchestrationDeleteProtected") === true) return true;
   const role = snapshotField(snapshotField(row, "orchestration"), "role");
   return role === "lead" || role === "worker";
 }

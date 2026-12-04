@@ -78,7 +78,7 @@
 | -------------------------------------------------------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | `managed_commands` | `managed-ledger.ts`、`sessions/managed-receipt-retention.ts` | 新增可空列 `prune_after` 及两个触发器，为结清回执登记期限，旧版写入同样生效。结清 7 天后裁剪大载荷，旧版仍可读取墓碑中的原请求号和结论。未知阶段可能让旧版持续认为回执未结清。 |
 | `claude_host_states` | `claude-host-state.ts` | 行版本、队列结构和修订号有约束。v1 队列项的可选 `editedByDeviceId` 记录最后编辑者，`deviceId` 与 `originDeviceId` 保留原归属。旧版照常读写 v1，忽略多出的字段。未知队列种类或阶段可能永远不派发。 |
-| `dsh_queue_migrations` | `agents/dsh/dsh-queue-migration.ts` | 每个串行队列作用域和原请求一行。保存剪除的意图、暂存正文和原生附件证据。剪除核实后和队列生效在同一事务提交，退役后保留原请求号。旧宿主忽略该表，DSH 的宿主待发在再次升级时暂停等恢复。 |
+| `dsh_queue_migrations` | `agents/dsh/dsh-queue-migration.ts` | 每个串行队列作用域和原请求一行。保存剪除的意图、暂存正文和原生附件证据。剪除核实后和队列生效在同一事务提交，退役后保留原请求号。可选的 `unknownSince` 记首次无法核实剪除的时间，重启后继续计时；旧记录从首次无法核实计起。旧宿主忽略该表，DSH 的宿主待发在再次升级时暂停等恢复。 |
 | `orchestration_leads`                                                                  | `orchestration-registry.ts`                                    | 行版本严格，一个坏版本可能影响全部委派。未知 Agent 条目可保留。                      |
 | `orchestration_report_keys`                                                            | `orchestration-report-keys.ts`                                 | 以原报告与轮次标识做去重。改变键格式会令旧版找不到早期记录。                         |
 | `claude_terminal_report_queues`、`claude_report_admissions`、`claude_report_handbacks` | `claude-report-delivery-ledger.ts`、`claude-bridge-reports.ts` | 新增表。0.37.2 只读每绑定的旧 JSON；再次升级要接收旧版写下的报表并按标识去重。       |

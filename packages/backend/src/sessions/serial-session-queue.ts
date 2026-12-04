@@ -44,8 +44,13 @@ const executionModes: Record<SerialQueueTarget["agent"], string> = {
   antigravity: "antigravity-acp-managed",
   "deepseek-harness": "dsh-follower",
 };
-const structuredQueueOptions: Partial<Record<SerialQueueTarget["agent"], { busy: string }>> = {
-  "deepseek-harness": { busy: "dsh-idle-prompt-busy" },
+const structuredQueueOptions: Partial<
+  Record<SerialQueueTarget["agent"], { busy: string; nativeQueueEmpty: (live: State) => boolean }>
+> = {
+  "deepseek-harness": {
+    busy: "dsh-idle-prompt-busy",
+    nativeQueueEmpty: (live) => live.queuedCount === 0,
+  },
 };
 const operations = [
   "queue-add",
@@ -131,6 +136,9 @@ function activeSerialQueueKeys(dataDir: string): string[] {
     }) ?? []
   );
 }
+const nativeQueueEmpty = (scope: QueueScope, live: State) =>
+  structuredQueueOptions[scope.agent]?.nativeQueueEmpty(live) ?? true;
+
 const ready = (live: State) =>
   live.status === "idle" &&
   live.sendEnabled === true &&
@@ -465,7 +473,8 @@ export class SerialSessionQueue {
         if (!this.#state(scope)?.work.some(isPendingWork)) continue;
         const live = await this.live(scope.sessionId);
         this.#assertLive(scope, live);
-        const next = ready(live) ? this.#store.next(scope.key) : null;
+        const next =
+          ready(live) && nativeQueueEmpty(scope, live) ? this.#store.next(scope.key) : null;
         const state = this.#state(scope);
         sessions.push({
           sessionId: scope.sessionId,
@@ -515,6 +524,7 @@ export class SerialSessionQueue {
     this.#assertLive(scope, live, request.expectedRevision);
     if (!ready(live)) throw new Error("session-busy");
     if (request.operation === "schedule-prepare") {
+      if (!nativeQueueEmpty(scope, live)) return refusal(REMOTE_ERROR_CODES.workerBusy);
       const item = this.#store.claim(scope.key, request.itemId, request.deviceId);
       if (item.requestId !== request.requestId) {
         this.#store.releaseClaim(scope.key, item.id);
@@ -620,6 +630,7 @@ export class SerialSessionQueue {
           state.reason = unknown ? "control-outcome-unconfirmed" : "scheduled-dispatch-refused";
         }
       });
+      if (retry) return refusal(REMOTE_ERROR_CODES.workerBusy);
       if (result.accepted === true)
         result = {
           accepted: false,

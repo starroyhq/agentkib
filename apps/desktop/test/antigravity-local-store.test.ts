@@ -138,6 +138,48 @@ describe("Antigravity App ownership without a per-session lock", () => {
     expect(antigravityWriterPresent("", own)).toBeNull();
   });
 
+  it("exempts only a continuous chain to a registered CLI with the same executable", () => {
+    const own = (pid: number, executable: string) => pid === 99 && executable === "/fixture/agy";
+    const root = `99 ${process.pid} /fixture/agy`;
+    expect(
+      antigravityWriterPresent(`101 100 /fixture/agy\n100 99 /fixture/agy\n${root}`, own),
+    ).toBe(false);
+    for (const rows of [
+      `100 99 /bin/zsh\n101 100 /fixture/agy\n${root}`,
+      `100 1 /fixture/agy\n${root}`,
+      `${root}\n100 99 /other/agy`,
+      `${root}\n100 99 /fixture/agy_acp_server.par`,
+      `${root}\n100 101 /fixture/agy\n101 100 /fixture/agy`,
+      `99 ${process.pid} /other/agy`,
+    ]) {
+      expect(antigravityWriterPresent(rows, own)).toBe(true);
+    }
+    expect(antigravityWriterPresent(`${root}\n99 1 /fixture/agy`, own)).toBeNull();
+  });
+
+  it.runIf(process.platform !== "win32")(
+    "tracks CLI database and WAL identity without counting shared memory or following links",
+    () => {
+      const { home, store } = fixture();
+      const cli = path.join(home, ".gemini", "antigravity-cli", "conversations");
+      mkdirSync(cli, { recursive: true });
+      const db = path.join(cli, `${ID}.db`);
+      expect(store.trajectoryVersion(ID)).toEqual({ cli: null, appIde: null });
+      writeFileSync(db, "CLI content");
+      const baseline = store.trajectoryVersion(ID);
+      expect(baseline).toEqual({ cli: expect.any(String), appIde: null });
+      writeFileSync(`${db}-shm`, "Reader touch");
+      expect(store.trajectoryVersion(ID)).toEqual(baseline);
+      writeFileSync(`${db}-wal`, "Committed content");
+      expect(store.trajectoryVersion(ID).cli).not.toBe(baseline.cli);
+      expect(store.trajectoryVersion(ID, false)).toEqual({ cli: null, appIde: null });
+      rmSync(`${db}-wal`);
+      symlinkSync(db, `${db}-wal`);
+      expect(() => store.trajectoryVersion(ID)).toThrow("Unsafe Antigravity history file");
+      expect(store.trajectoryVersion(ID, false)).toEqual({ cli: null, appIde: null });
+    },
+  );
+
   it.runIf(process.platform !== "win32")(
     "keeps local pages while occupied and switches to one workspace-scoped ACP replay after release",
     async () => {

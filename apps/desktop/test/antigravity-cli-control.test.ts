@@ -189,7 +189,10 @@ const settle = async (check: () => boolean) => {
 
 beforeEach(() => {
   vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
-  vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue("fixture");
+  vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue({
+    cli: "fixture",
+    appIde: null,
+  });
 });
 afterEach(() => vi.restoreAllMocks());
 

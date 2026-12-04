@@ -929,7 +929,7 @@
   "home.quitWork.continue": "Continue",
   "home.quitWork.unknown": "Outcome unconfirmed",
   "home.quitWork.journalUnavailable": "Task journal unavailable",
-  "home.quitWork.queueUnconfirmed": "Queue outcome unconfirmed",
+  "home.quitWork.queueUnconfirmed": "Outcome unconfirmed",
   "home.quitWork.ownerBusy": "Session in use",
   "home.quitWork.runtimeOffline": "Runner unavailable",
   "home.quitWork.verificationUnavailable": "Session verification unavailable",

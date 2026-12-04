@@ -49,6 +49,12 @@ Antigravity App 和 IDE 的可读历史、AgentKib 以前创建且能在本地�
 - 加载项目根 `.agents/plugins/*`、全局 `~/.gemini/config/plugins/*` 以及 CLI 暂存目录 `~/.gemini/antigravity-cli/plugins/*` 中通过 `plugin.json` 校验的插件规则。CLI 插件按官方自动发现语义默认启用，并尊重已验证的配置覆盖和 manifest 默认禁用值；无法解析的显式状态会失败关闭并告警。名称冲突或带有无法可靠解释的 `rules.json` 时同样排除并告警。
 - 原生 MCP 迁移会保留无法转换的配置：带静态 OAuth 客户端配置或显式 SSE 传输的服务不会标为可自动迁移；未声明传输的远程服务仍需通过迁移前连接探测。
 
+## CLI 写入验收范围
+
+写入仍保持停用。首轮验收覆盖 AgentKib 通过 ACP 新建的 CLI 会话，以及只在 CLI 存储中有可核验记录的会话。它们可作为 Worker。App／IDE 会话、同时出现在两类存储中的会话保持只读。担任项目 Agent 的路径留待单独验收。
+
+发送前宿主会核对 App／IDE 进程和 CLI 空闲时的文件身份。已登记的 CLI 子进程须有完整的同路径进程链。进程检查依赖启动名，无法识别改名的外部 `agy` 副本。空闲记录有变化时先重新加载再发送。每次加载均按 AgentKib 记录恢复模型和权限档位，加载和主动改设置均核对 CLI 回读值。运行器也会保存 CLI 自己报告的权限档位变化，供下次加载使用。
+
 ## ACP 兼容实现（默认停用）
 
 以下记录描述停用前的实现。ACP 1.5.14 的历史验收见 [`qa/antigravity-cli-2026-11-23.md`](../../qa/antigravity-cli-2026-11-23.md)。

@@ -14,6 +14,7 @@ import {
   type ProjectAgentRecoveryKind,
 } from "@agentkib/session-ui";
 import {
+  REMOTE_ERROR_CODES,
   sessionProviderDeclaration,
   type ProjectAgentLeadEligibility,
   type ProjectAgentWorkerEligibility,
@@ -267,14 +268,28 @@ function WorkerAssignmentDialog({
   const candidateKey = JSON.stringify(
     candidateRows.flatMap(({ row, aliases }) => [row.id, ...aliases]).sort(),
   );
-  const requestKey = JSON.stringify([session.id, candidateKey, revision]);
+  // A confirmation stays bound to the session, candidates and revision it was shown for.
+  const scopeKey = JSON.stringify([session.id, candidateKey, revision]);
   const requestScope = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
-    requestScope.current = requestKey;
+    requestScope.current = scopeKey;
     return () => {
       requestScope.current = undefined;
     };
-  }, [requestKey]);
+  }, [scopeKey]);
+  // A candidate's eligibility follows its live state (a terminal exits, another client takes the
+  // session). Re-read when that changes, keeping the rows, scroll position and choices in place.
+  const candidateStateKey = JSON.stringify(
+    candidateRows.map(({ row }) => [
+      row.id,
+      row.availability,
+      row.archived ?? false,
+      row.continuation?.status ?? null,
+      row.continuation?.executionLocation ?? null,
+      row.orchestration?.role ?? null,
+    ]),
+  );
+  const requestKey = JSON.stringify([scopeKey, candidateStateKey]);
   const currentResponse = response?.key === requestKey ? response : undefined;
   const result = currentResponse?.value;
   const options = result ?? previous;
@@ -373,7 +388,7 @@ function WorkerAssignmentDialog({
       : [];
     setActionFailure(null);
     setBusy(true);
-    const stillCurrent = () => requestScope.current === requestKey;
+    const stillCurrent = () => requestScope.current === scopeKey;
     let sent = false;
     try {
       const command = { ...params, sessionId: session.id };
@@ -501,6 +516,15 @@ function WorkerAssignmentDialog({
       )
       .map(({ row }) => row.id),
   );
+  // A chosen candidate that stopped being eligible is unchosen once a fresh read says so.
+  const eligibleKey = result ? [...eligible].sort().join("\n") : undefined;
+  useEffect(() => {
+    if (eligibleKey === undefined) return;
+    const still = new Set(eligibleKey ? eligibleKey.split("\n") : []);
+    setSelected((ids) =>
+      ids.every((id) => still.has(id)) ? ids : ids.filter((id) => still.has(id)),
+    );
+  }, [eligibleKey]);
   const workers =
     active && !paused
       ? selected.filter((id) => eligible.has(id)).slice(0, options?.remaining ?? 0)
@@ -709,8 +733,13 @@ function WorkerAssignmentDialog({
                       !leadAvailable ||
                       paused ||
                       (!checked && remaining === 0));
-                  const statusWord = candidateReason
-                    ? projectAgentReasonPhrase(locale, candidateReason)
+                  const statusReason =
+                    candidateReason === REMOTE_ERROR_CODES.devinWorkspaceUntrusted ||
+                    candidateReason === REMOTE_ERROR_CODES.devinWorkspaceTrustUnverified
+                      ? REMOTE_ERROR_CODES.workerNotControllable
+                      : candidateReason;
+                  const statusWord = statusReason
+                    ? projectAgentReasonPhrase(locale, statusReason)
                     : null;
                   const detail = row.worktree ? worktreeLabel(row.worktree, tr) : null;
                   return (

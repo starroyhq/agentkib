@@ -195,6 +195,38 @@ it.each([
   },
 );
 
+it("previews the assigned task in the Web queue without its project notice", async () => {
+  const session = {
+    selected: "first",
+    locale: "en-US",
+    online: true,
+    controlReady: true,
+    busy: false,
+    access: {
+      status: "approved",
+      experimentalEnabled: true,
+      device: { id: "device", advancedControl: true, send: true },
+    },
+    live: { sessionId: "first" },
+    capabilities: { sessionId: "first", features: { "queue-list": { available: true } } },
+    client: {
+      sessionQueue: vi.fn(async () => ({
+        sessionId: "first",
+        data: [
+          {
+            id: "queued",
+            status: "pending",
+            text: "Project Agent notice:\nRelease status.\n\nTask from your Project Agent:\nRun tests.",
+          },
+        ],
+      })),
+    },
+  } as unknown as Parameters<typeof SessionSendQueue>[0]["session"];
+  render(<SessionSendQueue session={session} agent="devin" />);
+  expect(await screen.findByText("Run tests.")).toHaveAttribute("title", "Run tests.");
+  expect(screen.queryByText(/Release status/)).not.toBeInTheDocument();
+});
+
 it("resumes a retired uncertain send from the empty queue panel", async () => {
   const queue = vi.fn(async () => ({
     sessionId: "first",

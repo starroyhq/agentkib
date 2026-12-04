@@ -890,12 +890,10 @@ describe("original Claude terminal over Web", () => {
       const card = await screen.findByRole("region", {
         name: status === "pending" ? "有问题待回答" : "问题已回答",
       });
-      expect(within(card).getByRole("heading", { name: "显示模式 · 选哪种布局？" })).toBeVisible();
-      expect(within(card).getByText("留出更多空间")).toBeVisible();
-      const choice = within(card).getByRole("button", { name: "紧凑" });
-      expect(choice).toBeDisabled();
-      expect(choice).toHaveAttribute("aria-pressed", status === "answered" ? "true" : "false");
       if (status === "pending") {
+        const choice = within(card).getByRole("button", { name: "紧凑" });
+        expect(choice).toBeDisabled();
+        expect(choice).toHaveAttribute("aria-pressed", "false");
         const customInput = within(card).getByRole("textbox");
         expect(customInput).toBeDisabled();
         expect(customInput).toHaveAttribute("tabindex", "-1");
@@ -903,9 +901,20 @@ describe("original Claude terminal over Web", () => {
         expect(send).toBeDisabled();
         expect(send).toHaveAttribute("tabindex", "-1");
       } else {
+        const disclosure = within(card).getByRole("button", { name: /问题已回答.*紧凑/ });
+        expect(disclosure).toHaveAttribute("aria-expanded", "false");
+        expect(within(card).queryByText("留出更多空间")).not.toBeInTheDocument();
+        expect(within(card).queryByText("宽松")).not.toBeInTheDocument();
+        fireEvent.click(disclosure);
+        expect(disclosure).toHaveAttribute("aria-expanded", "true");
+        expect(within(card).getByText("紧凑").closest("li")).toHaveAttribute("data-selected");
+        expect(within(card).getByText("宽松").closest("li")).not.toHaveAttribute("data-selected");
         expect(within(card).queryByRole("textbox")).not.toBeInTheDocument();
         expect(within(card).queryByRole("button", { name: "发送" })).not.toBeInTheDocument();
       }
+      expect(within(card).getByText("显示模式")).toBeVisible();
+      expect(within(card).getByRole("heading", { name: "选哪种布局？" })).toBeVisible();
+      expect(within(card).getByText("留出更多空间")).toBeVisible();
       expect(screen.queryByText("等待回答")).not.toBeInTheDocument();
       expect(screen.queryByText(/请(?:在|查看)终端/)).not.toBeInTheDocument();
       expect(screen.getAllByText("选哪种布局？", { exact: false })).toHaveLength(1);

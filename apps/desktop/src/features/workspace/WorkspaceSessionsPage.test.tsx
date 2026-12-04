@@ -740,7 +740,10 @@ describe("WorkspaceSessionsPage", () => {
       await screen.findByText(`${label} conversation`);
       fireEvent.click(screen.getByRole("button", { name: "Agent filter" }));
       fireEvent.click(await screen.findByRole("menuitem", { name: label }));
-      await waitFor(() => expect(screen.queryByText("Cached continuation")).toBeNull());
+      // The filter changes the list only; the open session stays on the right (U167).
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: /Cached continuation/ })).toBeNull(),
+      );
       expect(screen.getAllByText(`${label} conversation`).length).toBeGreaterThan(0);
       fireEvent.click(screen.getByRole("button", { name: "Agent filter" }));
       fireEvent.click(await screen.findByRole("menuitem", { name: "All Agents" }));
@@ -813,6 +816,33 @@ describe("WorkspaceSessionsPage", () => {
       expect(screen.getByRole("heading", { name: "Cached continuation" })).toBeVisible();
       expect(screen.getByPlaceholderText("Search session titles")).toHaveValue("");
     });
+  });
+
+  it("keeps the open session on the right while a search filters it out of the list (U167)", async () => {
+    const other = { ...cachedSession, id: "other-session", title: "Other continuation" };
+    vi.mocked(api.workspaceSessions).mockResolvedValue([cachedSession, other]);
+    vi.mocked(api.refreshWorkspaceSessions).mockResolvedValue([cachedSession, other]);
+    render(
+      <WorkspaceSessionsPage
+        workspace={workspace}
+        enabled
+        targetAgents={["claude-code"]}
+        onRuntimeChanged={vi.fn()}
+        onHandoffPlanned={vi.fn()}
+        onMcpConnectionPlanned={vi.fn()}
+      />,
+    );
+    fireEvent.click((await screen.findByText("Other continuation")).closest("button")!);
+    expect(await screen.findByRole("heading", { name: "Other continuation" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Search session titles" }));
+    fireEvent.change(screen.getByPlaceholderText("Search session titles"), {
+      target: { value: "Cached" },
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /Other continuation/ })).toBeNull(),
+    );
+    expect(screen.getByRole("heading", { name: "Other continuation" })).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "Cached continuation" })).toBeNull();
   });
 
   it("does not expose internal context wrappers as titles", async () => {

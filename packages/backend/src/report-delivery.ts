@@ -234,8 +234,10 @@ export function removeUnattemptedReportParts(
 ): void {
   if (!lead.reportDeliveries?.length) return;
   lead.reportDeliveries = lead.reportDeliveries.filter((report) => {
-    // Attempts keep their original receipt payload. Opaque reports have no safe part boundary.
-    if (report.attempted || report.quitLaneId || !report.parts?.length) return true;
+    // Attempts keep their original receipt payload. An opaque body cannot be split safely.
+    if (report.attempted || report.quitLaneId) return true;
+    const removedSource = report.sourceLaneIds?.some((id) => removedLaneIds.has(id));
+    if (!report.parts?.length) return !removedSource;
     const originalParts = report.parts;
     const parts = originalParts.flatMap((part) => {
       const remainingLanes = part.sourceLaneIds?.filter((id) => !removedLaneIds.has(id));
@@ -244,6 +246,7 @@ export function removeUnattemptedReportParts(
       return part.meta?.meta?.reviewExchange ? [{ ...part, sourceLaneIds: remainingLanes }] : [];
     });
     if (
+      !removedSource &&
       parts.length === originalParts.length &&
       parts.every((part, i) => part === originalParts[i])
     )

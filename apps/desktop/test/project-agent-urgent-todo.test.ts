@@ -32,10 +32,17 @@ vi.mock("../electron/main/push/notifier", () => ({
   },
 }));
 
-it("shows one local notification for a committed blocking todo from the Lead tool", async () => {
+it.each(["create", "upgrade"] as const)(
+  "shows one local notification for a committed blocking todo (%s)",
+  verifyBlockingTodo,
+);
+
+async function verifyBlockingTodo(operation: "create" | "upgrade") {
   const directory = await mkdtemp(join(tmpdir(), "agentkib-test-urgent-todo-"));
   const policy = new NotificationPolicyStore(directory);
   const runtime = new EventEmitter() as RuntimeHost;
+  const events = vi.fn();
+  runtime.on("notification", events);
   const leadId = "indexed-lead";
   const owner = new OrchestrationService(
     directory,
@@ -96,12 +103,25 @@ it("shows one local notification for a committed blocking todo from the Lead too
           })
         ).text,
       );
-    expect(await add("normal")).toMatchObject({ accepted: true });
+    const normal = await add("normal");
+    expect(normal).toMatchObject({ accepted: true });
     await new Promise((resolve) => setImmediate(resolve));
     expect(mocks.show).not.toHaveBeenCalled();
-    const blocking = await add("blocking");
+    const update = async (todo: { id: string; revision: number }, urgency: "normal" | "blocking") =>
+      JSON.parse(
+        (
+          await owner.call(leadId, "worker_usertodo", {
+            action: "update",
+            id: todo.id,
+            revision: todo.revision,
+            urgency,
+          })
+        ).text,
+      );
+    const blocking =
+      operation === "create" ? await add("blocking") : await update(normal.todo, "blocking");
     expect(blocking).toMatchObject({ accepted: true });
-    expect(await add("blocking")).toMatchObject({ accepted: true });
+    if (operation === "create") expect(await add("blocking")).toMatchObject({ accepted: true });
     await vi.waitFor(() =>
       expect(mocks.show).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({
@@ -113,6 +133,19 @@ it("shows one local notification for a committed blocking todo from the Lead too
       ),
     );
     await expect(mocks.show.mock.results[0]?.value).resolves.toBe(true);
+    const lowered = await update(blocking.todo, "normal");
+    const raised = await update(lowered.todo, "blocking");
+    expect(raised.todo).toMatchObject({ urgency: "blocking" });
+    expect(raised.todo).not.toHaveProperty("blockingNoticeIssued");
+    expect(
+      owner.userTodos.store.get({ id: blocking.todo.id, workspaceId: "workspace" }),
+    ).toMatchObject({
+      blockingNoticeIssued: true,
+    });
+    expect(events).toHaveBeenCalledExactlyOnceWith(PROJECT_AGENT_URGENT_TODO, {
+      sessionId: leadId,
+      todoId: blocking.todo.id,
+    });
     const readOpen = () =>
       requestUserTodo(owner.userTodos, {
         operation: "user-todo",
@@ -124,7 +157,7 @@ it("shows one local notification for a committed blocking todo from the Lead too
     const withdrawn = await owner.call(leadId, "worker_usertodo", {
       action: "withdraw",
       id: blocking.todo.id,
-      revision: blocking.todo.revision,
+      revision: raised.todo.revision,
     });
     expect(JSON.parse(withdrawn.text)).toMatchObject({
       accepted: true,
@@ -136,4 +169,4 @@ it("shows one local notification for a committed blocking todo from the Lead too
     await owner.close();
     await rm(directory, { recursive: true, force: true });
   }
-});
+}

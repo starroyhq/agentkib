@@ -763,6 +763,16 @@ export class LeadRegistry {
     );
   }
 
+  pruneDepartedReportSources(lead: Lead, report: ReportDelivery): boolean {
+    if (report.attempted) return false;
+    const departed = new Set(
+      report.sourceLaneIds?.filter((id) => !lead.lanes.some((lane) => lane.id === id)),
+    );
+    if (!departed.size) return false;
+    this.update(lead.sessionId, (current) => removeUnattemptedReportParts(current, departed));
+    return true;
+  }
+
   delayReportDelivery(sessionId: string, reportId: string, now: number, failure: ReportFailure) {
     this.update(sessionId, (lead) => {
       const waiting = lead.reportDeliveries?.find((entry) => entry.reportId === reportId);

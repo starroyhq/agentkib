@@ -1,3 +1,4 @@
+import { QUIT_ADMISSION_TIMEOUT_MS } from "../../local-runtime-ipc";
 import { REMOTE_ERROR_CODES as roleCodes } from "@agentkib/runtime-protocol";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -5,13 +6,10 @@ import {
   chmodSync,
   existsSync,
   lstatSync,
-  mkdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   rmdirSync,
-  writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -22,11 +20,10 @@ import {
   DSH_BRIDGE_PATHS,
   DSH_BRIDGE_PLUGIN_VERSION,
   DSH_BRIDGE_PROTOCOL,
+  type DshIdlePromptSource,
   dshBridgeCompatibility,
   dshBridgePluginCompatibility,
   sessionMessageFits,
-  sessionProviderDeclaration,
-  type ConversationQuestionnaire,
   type DshBridgeAgentPreset,
   type DshBridgeCommand,
   type DshBridgeCommandEntry,
@@ -37,7 +34,6 @@ import {
   type DshBridgeInteraction,
   type DshBridgeLead,
   type DshBridgePromptPart,
-  type DshBridgeQueueItem,
   type DshBridgeServices,
   type DshBridgeSessionState,
   type DshBridgeSessionSummary,
@@ -58,6 +54,16 @@ import {
   matchesDshQuitEvidence,
   quitEvidenceSchema,
 } from "./dsh-quit-evidence";
+import {
+  readIdlePromptSource,
+  DshIdleAdmission,
+  idleAdmissionSchema,
+  idlePromptReply,
+} from "./dsh-idle-admission";
+import { nativeTurn, turnIdOf } from "./dsh-turn-id";
+import { controlView, dshQueueView, queuedFor, queueEditRefusal } from "./dsh-queue-view";
+import { dshNativeQueueContent, dshPromptContentSchema } from "../../sessions/serial-queue-input";
+import { queueMigrationWire } from "./dsh-queue-migration-wire";
 import { acquirePortableFileLease } from "../../managed-session-lock";
 import {
   finishManagedCommand,
@@ -67,12 +73,12 @@ import {
 } from "../../managed-ledger";
 import { admitControlReceipt } from "../../sessions/control-receipts";
 import {
-  DSH_IMAGE_TYPES,
   documentPageSchema,
   dshSessionDocument,
   historyImageSchema,
   type DshDocumentImage,
 } from "./dsh-document";
+import { privateJson, privatePath } from "./dsh-private-files";
 import type { DshManagedRuntime } from "./dsh-managed-runtime";
 import type { DshLocalTurnCheckpoint } from "./dsh-local-history";
 import type { DshWriterStatus } from "./dsh-writer";
@@ -83,13 +89,26 @@ import type { UsageLimitView } from "../../usage-limit";
 import { sanitizeSessionText } from "../../session-handoff";
 import type { DocumentSource } from "../../session-document-providers";
 import type { ConversationEvent, ConversationEventPage } from "../../session-events";
-import { truncateUtf8 } from "../../session-event-values";
+import { historyQuestionnaire } from "./dsh-history-questions";
 import { decodedSessionImage, sessionImageResult } from "../../session-images";
 import type { DocumentOptions, SessionDocument } from "../../session-model";
 import type { NativeSession } from "../../session-store";
 import { dshTurnOrigin, type LeadTurnOrigin } from "../../lead-turn-origin";
 import { dshTurnOutcome } from "./dsh-turn-outcome";
 import { projectContextUsage, type ContextUsage } from "../../context-usage";
+import type { QuitWorkNativeQueue } from "../../sessions/quit-work";
+import { DshQuitAdmission, DshQuitQueueSampling, readDshQuitQueue } from "./dsh-quit-queue";
+import {
+  createSelectionSchema,
+  matchesSelection,
+  modelChoices,
+  modelId,
+  modelsSchema,
+  parseModelId,
+  selectionSchema,
+  type DshCreateSelection,
+  type DshModels,
+} from "./dsh-models";
 
 const MAX_BODY = 8 * 1024 * 1024;
 const OFFLINE_MS = 45_000;
@@ -128,6 +147,7 @@ const LOCAL_TURN_FRESH_MS = 30 * 60_000;
 const LOCAL_TURN_RETRY_GRACE_MS = 10_000;
 const CATALOG_LIMIT = 4096;
 const CURSOR_PREFIX = "dsh-v1:";
+export { dshTurnOutcome };
 export const DSH_EXECUTION_MODE = "dsh-follower";
 const LOCAL_OWNER = "agentkib-local-owner";
 /** The device a handoff's DSH session is recorded under; it is started on this computer. */
@@ -181,96 +201,6 @@ const summarySchema = z
     pinned: z.boolean().optional(),
   })
   .strip();
-const modelPartSchema = z.string().min(1).max(128);
-const selectionSchema = z
-  .object({
-    provider: modelPartSchema,
-    model: modelPartSchema,
-    reasoningEffort: modelPartSchema.nullable(),
-  })
-  .strip();
-const createSelectionSchema = selectionSchema.extend({
-  reasoningEffort: z.string().min(1).max(32).optional(),
-});
-const modelsSchema = z
-  .object({
-    models: z
-      .array(
-        z
-          .object({
-            provider: modelPartSchema,
-            providerName: z.string().max(128),
-            model: modelPartSchema,
-            name: z.string().max(256),
-            efforts: z
-              .array(z.object({ id: modelPartSchema, name: z.string().max(128) }).strip())
-              .max(16),
-            defaultEffort: modelPartSchema.nullable(),
-          })
-          .strip(),
-      )
-      .max(64),
-    default: selectionSchema.nullable(),
-    selected: selectionSchema.nullable(),
-  })
-  .strip();
-type DshModels = z.infer<typeof modelsSchema>;
-type DshModelSelection = NonNullable<DshModels["selected"]>;
-type DshCreateSelection = NonNullable<
-  Extract<DshBridgeCommand, { type: "create" }>["modelSelection"]
->;
-/**
- * One DSH model as a single picker ID. Both parts are URI-encoded, so a "/" inside a provider or
- * model name cannot be mistaken for the separator.
- */
-const modelId = (provider: string, model: string) =>
-  `${encodeURIComponent(provider)}/${encodeURIComponent(model)}`;
-function parseModelId(value: unknown): { provider: string; model: string } | null {
-  if (typeof value !== "string") return null;
-  const index = value.indexOf("/");
-  if (index <= 0 || index === value.length - 1) return null;
-  try {
-    return {
-      provider: decodeURIComponent(value.slice(0, index)),
-      model: decodeURIComponent(value.slice(index + 1)),
-    };
-  } catch {
-    return null;
-  }
-}
-function modelChoices(catalog: DshModels, forCreate = false) {
-  const names = new Map<string, number>();
-  for (const model of catalog.models) names.set(model.name, (names.get(model.name) ?? 0) + 1);
-  return catalog.models.flatMap((model) => {
-    const id = modelId(model.provider, model.model);
-    if (forCreate && id.length > 128) return [];
-    const efforts = model.efforts
-      .map((effort) => effort.id)
-      .filter((effort) => !forCreate || effort.length <= 32);
-    return [
-      {
-        id,
-        name:
-          (names.get(model.name) ?? 0) > 1 ? `${model.name} · ${model.providerName}` : model.name,
-        group: model.providerName,
-        efforts,
-        ...(model.defaultEffort && (!forCreate || efforts.includes(model.defaultEffort))
-          ? { defaultEffort: model.defaultEffort }
-          : {}),
-      },
-    ];
-  });
-}
-function matchesSelection(
-  recorded: DshModels["selected"],
-  expected: DshCreateSelection | DshModelSelection,
-) {
-  return (
-    recorded?.provider === expected.provider &&
-    recorded.model === expected.model &&
-    recorded.reasoningEffort === (expected.reasoningEffort ?? null)
-  );
-}
 const createAckSchema = z.object({
   sessionId: nativeIdSchema,
   selected: selectionSchema.optional(),
@@ -446,6 +376,8 @@ const servicesSchema = z
     sessionQuery: z.boolean(),
     turnScopedCancel: z.boolean().optional(),
     quitWork: z.boolean().optional(),
+    idlePrompt: z.boolean().optional(),
+    queueMigration: z.boolean().optional(),
     contextUsage: z.boolean().optional(),
     approvals: z.boolean(),
     questions: z.boolean(),
@@ -482,6 +414,10 @@ const reportSchema = z
     token: z.string().regex(/^[a-f0-9]{64}$/),
     services: servicesSchema.optional(),
     sessions: z.array(summarySchema).max(CATALOG_LIMIT).optional(),
+    sideSessions: z
+      .array(summarySchema.pick({ sessionId: true, cwd: true }))
+      .max(CATALOG_LIMIT)
+      .optional(),
     states: z.array(stateSchema).max(512).optional(),
     interactions: z.array(interactionSchema).max(64).optional(),
     historyChanged: z.array(nativeIdSchema).max(512).optional(),
@@ -518,93 +454,6 @@ const resultSchema = z
     error: z.string().max(256).optional(),
   })
   .strip();
-/** A message with attachments, as the Host's attachment store builds it for DSH. */
-const promptContentSchema = z
-  .array(
-    z.union([
-      z.object({ type: z.literal("text"), text: z.string().refine(sessionMessageFits) }).strict(),
-      z
-        .object({
-          type: z.literal("image"),
-          path: z
-            .string()
-            .min(1)
-            .max(4096)
-            .refine((value) => path.isAbsolute(value)),
-          sha256: z.string().regex(/^[a-f0-9]{64}$/),
-          size: z
-            .number()
-            .int()
-            .positive()
-            .max(25 * 1024 * 1024),
-          mediaType: z.enum(DSH_IMAGE_TYPES),
-          name: z.string().min(1).max(255),
-        })
-        .strict(),
-    ]),
-  )
-  .min(1)
-  .max(32);
-const historyQuestionText = z.string().max(16 * 1024);
-const historyQuestionsSchema = z
-  .array(
-    z.object({
-      id: z.string().min(1).max(128),
-      question: historyQuestionText,
-      header: historyQuestionText.optional(),
-      multiSelect: z.boolean(),
-      options: z
-        .array(
-          z.object({
-            label: historyQuestionText,
-            description: historyQuestionText.optional(),
-          }),
-        )
-        .max(20),
-      answer: z.object({
-        selected: z.array(historyQuestionText).max(20),
-        custom: historyQuestionText.optional(),
-      }),
-    }),
-  )
-  .min(1)
-  .max(8);
-
-function displayQuestionText(value: string, maxBytes: number): string {
-  const { content, truncated } = truncateUtf8(sanitizeSessionText(value, { value: 0 }), maxBytes);
-  return truncated ? `${content}…` : content;
-}
-
-/** Old plugins omit this projection. A malformed projection cannot hide the ordinary tool row. */
-function historyQuestionnaire(value: unknown): ConversationQuestionnaire | undefined {
-  if (value === undefined || !sessionProviderDeclaration("deepseek-harness")?.history.questionnaire)
-    return;
-  const result = historyQuestionsSchema.safeParse(value);
-  if (!result.success) return;
-  return {
-    status: "answered",
-    questions: result.data.map((question) => ({
-      id: question.id,
-      question: displayQuestionText(question.question, 4096),
-      ...(question.header !== undefined
-        ? { header: displayQuestionText(question.header, 8192) }
-        : {}),
-      multiSelect: question.multiSelect,
-      options: question.options.map((option) => ({
-        label: displayQuestionText(option.label, 1024),
-        ...(option.description !== undefined
-          ? { description: displayQuestionText(option.description, 8192) }
-          : {}),
-      })),
-      answer: {
-        selected: question.answer.selected.map((label) => displayQuestionText(label, 1024)),
-        ...(question.answer.custom !== undefined
-          ? { custom: displayQuestionText(question.answer.custom, 8192) }
-          : {}),
-      },
-    })),
-  };
-}
 /** Pages of one conversation read for a handoff or search: at most 64 pages of 3 MiB. */
 const DOCUMENT_PAGE_LIMIT = 64;
 /** Images a handoff document carries inline; the rest are named as left in DSH. */
@@ -671,7 +520,9 @@ type CommandWaiter = {
   settle(result: { ok: boolean; value?: unknown; error?: string; outcome?: "timeout" }): void;
   timer: ReturnType<typeof setTimeout>;
   onDelivered?: () => void;
+  idle?: DshIdleAdmission;
 };
+const commandIssued = (waiter: CommandWaiter) => waiter.idle?.issued ?? waiter.delivered;
 type Runtime = {
   token: string;
   runtimeId: string;
@@ -732,6 +583,7 @@ export interface DshBridgeOptions {
   ): Promise<DshLocalTurnCheckpoint | null>;
   /** DSH sessions or the runtimes serving them changed in these workspaces; refresh listings. */
   sessionsChanged(workspaceIds: string[]): void;
+  queueObserved?(sessionId: string): void;
   publish(
     sessionId: string,
     type: SessionStreamEvent["type"],
@@ -780,33 +632,6 @@ export interface DshBridgeOptions {
 const dshRefusal = (error: string | undefined) =>
   error === "session/writer-held" ? "dsh-session-in-use" : error;
 
-function privatePath(value: string, directory = false): void {
-  if (!path.isAbsolute(value) || path.normalize(value) !== value)
-    throw new Error("unsafe-dsh-bridge-path");
-  for (let current = value; ; current = path.dirname(current)) {
-    if (existsSync(current) && lstatSync(current).isSymbolicLink())
-      throw new Error("unsafe-dsh-bridge-path");
-    if (path.dirname(current) === current) break;
-  }
-  if (directory) {
-    mkdirSync(value, { recursive: true, mode: 0o700 });
-    const stat = lstatSync(value);
-    if (!stat.isDirectory() || (process.getuid && stat.uid !== process.getuid()))
-      throw new Error("unsafe-dsh-bridge-owner");
-    chmodSync(value, 0o700);
-  }
-}
-function privateJson(file: string, value: unknown): void {
-  privatePath(path.dirname(file), true);
-  privatePath(file);
-  const temporary = `${file}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(temporary, JSON.stringify(value), { flag: "wx", mode: 0o600 });
-    renameSync(temporary, file);
-  } finally {
-    rmSync(temporary, { force: true });
-  }
-}
 function stable(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
   if (value && typeof value === "object")
@@ -827,27 +652,6 @@ const canonical = (value: string) => {
 };
 const within = (child: string, parent: string) =>
   child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`);
-const turnIdOf = (turn: number | null | undefined) =>
-  typeof turn === "number" ? `dsh-turn-${turn}` : null;
-const nativeTurn = (turnId: unknown) => {
-  if (typeof turnId !== "string" || !/^dsh-turn-[1-9]\d*$/.test(turnId)) return null;
-  const number = Number(turnId.slice("dsh-turn-".length));
-  return Number.isSafeInteger(number) ? number : null;
-};
-/** Messages waiting for the next turn. Steering is already part of the running turn. */
-const queuedFor = (state: DshBridgeSessionState | null | undefined) =>
-  (state?.queue ?? []).filter((item) => item.placement === "queued");
-const attachedFileNote = (line: string) => line.startsWith("User attached file ");
-function queueEditRefusal(item: DshBridgeQueueItem) {
-  if (
-    item.hasAttachments === true ||
-    item.images > 0 ||
-    item.text.split("\n").some(attachedFileNote)
-  )
-    return "queue_attachments_edit_unsupported";
-  // Earlier plugins omitted native file blocks from the preview.
-  return item.hasAttachments === false ? null : "dsh-queue-edit-unverified";
-}
 /**
  * Why DSH's goal service refused a change. It checks the goal's own revision, so a goal changed
  * meanwhile in DSH's window is refused rather than overwritten.
@@ -867,20 +671,6 @@ const preflightReason = (error: unknown) =>
     : error instanceof Error
       ? error.message
       : "control-unavailable";
-/** What a control is decided on; streamed text and the history cursor are progress. */
-const controlView = (state: DshBridgeSessionState | null | undefined) =>
-  state
-    ? {
-        live: state.live,
-        status: state.status,
-        turn: state.turn,
-        queue: state.queue,
-        pending: state.pending,
-        activity: state.activity ?? null,
-        // A goal changed in DSH's own window makes the goal controls read it again.
-        goal: state.goal ?? null,
-      }
-    : null;
 const iso = (time: number | null) =>
   typeof time === "number" && Number.isFinite(time) ? new Date(time).toISOString() : null;
 
@@ -1050,6 +840,7 @@ export class DshBridge {
   readonly root: string;
   #runtimes = new Map<string, Runtime>();
   #catalog = new Map<string, CatalogRow>();
+  #sideSessions = new Set<string>();
   #localTurns = new Map<
     string,
     { cwd: string; snapshot: DshLocalTurnCheckpoint; running: boolean; checkedAt: number }
@@ -1095,9 +886,10 @@ export class DshBridge {
   #reconciling = new Set<string>();
   /** A background DSH starting for a control, history read or new session; later ones join it. */
   #managedStart?: Promise<Runtime>;
-  /** Since when the background DSH has had nothing to do. */
+  readonly #quitAdmission = new DshQuitAdmission();
+  #idleReview?: Promise<void>;
+  readonly #queueSampling = new DshQuitQueueSampling();
   #idleSince: number | null = null;
-  /** When a command last went to the background DSH. */
   #managedTouched = 0;
   /** The background DSH being stopped; it may not register again while it exits. */
   #managedStopping: number | null = null;
@@ -1155,7 +947,7 @@ export class DshBridge {
     this.#timer.unref();
     if (options.managed) {
       this.#managedTimer = setInterval(
-        () => void this.#reviewManaged(),
+        () => void this.#reviewManaged().catch(() => undefined),
         options.managed.reviewMs ?? 5_000,
       );
       this.#managedTimer.unref();
@@ -1384,7 +1176,7 @@ export class DshBridge {
    */
   #startable(): boolean {
     const managed = this.options.managed;
-    if (!managed || this.#closed || !this.supported) return false;
+    if (!managed || this.#closed || this.#quitAdmission.reserved || !this.supported) return false;
     if (this.#online().some((runtime) => runtime.services.sessionController)) return false;
     return this.#managedAvailability().available;
   }
@@ -1400,10 +1192,6 @@ export class DshBridge {
     return "dsh-runtime-offline";
   }
   /**
-   * The background DSH, started if needed, once its plugin has registered and listed sessions.
-   * Rejects with the reason as the message.
-   */
-  /**
    * The background DSH can take requests once its plugin has reported and DSH's session service
    * is up. Its session list may come later: an empty one is not reported by older plugins.
    */
@@ -1416,7 +1204,13 @@ export class DshBridge {
       (pid === undefined || runtime.pid === pid)
     );
   }
-  #ensureManaged(): Promise<Runtime> {
+  async #ensureManaged(): Promise<Runtime> {
+    if (this.#idleReview) {
+      this.#managedTouched = Date.now();
+      await this.#idleReview;
+    }
+    if (this.#closed || this.#quitAdmission.reserved)
+      return Promise.reject(new Error("control-unavailable"));
     const running = this.#managedRuntime();
     if (this.#managedReady(running)) return Promise.resolve(running);
     const managed = this.options.managed;
@@ -1450,13 +1244,13 @@ export class DshBridge {
   managedExited(pid: number): void {
     this.#availability = undefined;
     this.#idleSince = null;
+    this.#queueSampling.reset();
     for (const runtime of [...this.#runtimes.values()])
       if (runtime.managed && runtime.pid === pid) this.#drop(runtime);
   }
-  /** Something still runs or waits in the background DSH, so it keeps running. */
   #managedBusy(runtime: Runtime): boolean {
     const settle = this.options.managed?.settleMs ?? MANAGED_SETTLE_MS;
-    if (Date.now() - this.#managedTouched < settle) return true;
+    if (this.#quitAdmission.reserved || Date.now() - this.#managedTouched < settle) return true;
     if (runtime.interactions.size || runtime.commands.size) return true;
     if ([...this.#inflight.values()].some((item) => item.runtime === runtime.token)) return true;
     for (const state of runtime.states.values())
@@ -1464,10 +1258,6 @@ export class DshBridge {
         return true;
     return false;
   }
-  /**
-   * Stops the background DSH once it has had nothing to do for a while, or as soon as it is idle
-   * when the user's own DSH connects. DSH keeps a session it resumed until it exits.
-   */
   async #reviewManaged(): Promise<void> {
     const managed = this.options.managed;
     const runtime = this.#managedRuntime();
@@ -1477,9 +1267,11 @@ export class DshBridge {
     }
     if (this.#managedBusy(runtime)) {
       this.#idleSince = null;
+      this.#queueSampling.reset();
       return;
     }
     const now = Date.now();
+    if (!this.#queueSampling.ready(now)) return;
     this.#idleSince ??= now;
     this.#reviewing = true;
     try {
@@ -1491,21 +1283,44 @@ export class DshBridge {
         : (await managed.runtime.desktopRunning())
           ? (managed.desktopIdleMs ?? MANAGED_DESKTOP_IDLE_MS)
           : (managed.idleMs ?? MANAGED_IDLE_MS);
-      if (now - this.#idleSince >= limit && !this.#managedBusy(runtime)) {
+      if (now - this.#idleSince < limit || this.#managedBusy(runtime)) return;
+      const sample = await this.quitQueue();
+      if (sample?.length !== 0) {
+        this.#queueSampling.defer(now, managed.reviewMs ?? 5_000);
+        return;
+      }
+      if (this.#managedRuntime() !== runtime || this.#managedBusy(runtime)) return;
+      let release!: () => void;
+      this.#idleReview = new Promise((resolve) => {
+        release = resolve;
+      });
+      const touched = this.#managedTouched;
+      try {
+        const current = await this.quitQueue();
+        if (
+          current?.length !== 0 ||
+          this.#managedRuntime() !== runtime ||
+          this.#managedBusy(runtime) ||
+          touched !== this.#managedTouched
+        )
+          return;
         this.#idleSince = null;
-        // Nothing new goes to it from here on, and it may not come back while it exits.
         this.#managedStopping = runtime.pid;
         this.#drop(runtime);
-        try {
-          await managed.runtime.stop();
-        } finally {
-          this.#managedStopping = null;
-        }
+      } finally {
+        this.#idleReview = undefined;
+        release();
+      }
+      try {
+        await managed.runtime.stop();
+      } finally {
+        this.#managedStopping = null;
       }
     } finally {
       this.#reviewing = false;
     }
   }
+
   /**
    * Sessions whose working directory lies in this registered workspace. Subagents stay out.
    * A DSH session keeps its history while DSH is closed, so it stays readable; its live state
@@ -2042,7 +1857,7 @@ export class DshBridge {
       clearTimeout(waiter.timer);
       waiter.settle({
         ok: false,
-        error: waiter.delivered ? "unknown" : "not-dispatched",
+        error: commandIssued(waiter) ? "unknown" : "not-dispatched",
         outcome: "timeout",
       });
     }
@@ -2068,6 +1883,7 @@ export class DshBridge {
     const revised = new Set<string>();
     const historyChanged = new Set(report.historyChanged ?? []);
     const refreshContext = new Set(historyChanged);
+    const removedWorkspaces = new Set<string>();
     let listChanged = false;
     if (report.services) {
       if (report.services.contextUsage !== runtime.services.contextUsage)
@@ -2090,7 +1906,10 @@ export class DshBridge {
         runtime.leadsChanged = true;
         runtime.waiting?.();
       }
-      if (report.services.turnScopedCancel !== runtime.services.turnScopedCancel) {
+      if (
+        report.services.turnScopedCancel !== runtime.services.turnScopedCancel ||
+        report.services.idlePrompt !== runtime.services.idlePrompt
+      ) {
         for (const id of runtime.states.keys()) {
           changed.add(id);
           revised.add(id);
@@ -2109,7 +1928,28 @@ export class DshBridge {
       changed.add(entry.sessionId);
     }
     if (report.sessions) {
-      const next = new Map(report.sessions.map((row) => [row.sessionId, row]));
+      // Legacy plugin releases cached side conversations as roots. An absent row may just be offline.
+      for (const { sessionId, cwd } of report.sideSessions ?? []) {
+        this.#sideSessions.add(JSON.stringify([sessionId, cwd]));
+        if (this.#sideSessions.size > CATALOG_LIMIT)
+          this.#sideSessions.delete(this.#sideSessions.values().next().value!);
+        if (this.#catalog.get(sessionId)?.cwd !== cwd) continue;
+        const workspace = this.options.workspaceFor(cwd);
+        if (workspace) removedWorkspaces.add(workspace.id);
+        this.#catalog.delete(sessionId);
+        this.#cwds.delete(sessionId);
+        this.#ids.delete(this.options.sessionId(sessionId));
+        listChanged = true;
+      }
+      const next = new Map(
+        report.sessions
+          .filter(
+            (row) =>
+              this.#sideSessions.size === 0 ||
+              !this.#sideSessions.has(JSON.stringify([row.sessionId, row.cwd])),
+          )
+          .map((row) => [row.sessionId, row]),
+      );
       for (const id of new Set([...runtime.summaries.keys(), ...next.keys()])) {
         const before = runtime.summaries.get(id);
         const after = next.get(id);
@@ -2119,7 +1959,7 @@ export class DshBridge {
       }
       runtime.summaries = next;
       runtime.listedAt = Date.now();
-      for (const row of report.sessions) {
+      for (const row of next.values()) {
         const previous = this.#catalog.get(row.sessionId);
         const pinned = row.pinned ?? previous?.pinned;
         const cached: CatalogRow = {
@@ -2145,11 +1985,14 @@ export class DshBridge {
       for (const id of changed) if (!this.#contextCurrent.has(id)) refreshContext.add(id);
     }
     const queueChanged = new Set<string>();
+    const queueObserved = new Set<string>();
     for (const state of report.states ?? []) {
       const previous = runtime.states.get(state.sessionId);
       if (stable(previous) === stable(state)) continue;
       if (stable(queuedFor(previous)) !== stable(queuedFor(state)))
         queueChanged.add(state.sessionId);
+      if (state.live && (!previous?.live || state.status !== previous.status))
+        queueObserved.add(state.sessionId);
       if (stable(controlView(previous)) !== stable(controlView(state)))
         revised.add(state.sessionId);
       runtime.states.set(state.sessionId, state);
@@ -2161,6 +2004,7 @@ export class DshBridge {
       if (previous?.status === "running" || previous?.activity === "compacting")
         refreshContext.add(state.sessionId);
     }
+    if (runtime.managed && queueChanged.size) this.#queueSampling.reset();
     if (report.interactions) {
       const next = new Map(
         report.interactions.map((item) => [item.id, item as DshBridgeInteraction]),
@@ -2196,28 +2040,41 @@ export class DshBridge {
       if (this.#contextObserved.has(id)) this.#readContextUsage(id, true);
     // Every report, heartbeats included, is a chance to settle what is still unconfirmed.
     for (const nativeId of this.#unknownSessions) this.#autoReconcile(nativeId);
-    if (listChanged)
-      this.options.sessionsChanged(
-        this.#workspaceIds(changed.size ? changed : runtime.summaries.keys()),
-      );
+    if (listChanged) {
+      const workspaces = this.#workspaceIds(changed.size ? changed : runtime.summaries.keys());
+      this.options.sessionsChanged([...new Set([...workspaces, ...removedWorkspaces])]);
+    }
+    if (runtime.services.queueMigration && runtime.services.idlePrompt)
+      for (const id of new Set([...queueObserved, ...queueChanged]))
+        this.options.queueObserved?.(this.options.sessionId(id));
     return [...runtime.summaries.keys()].filter((id) => {
       const row = this.#catalog.get(id);
       return !!row && row.origin !== "subagent" && !!this.options.workspaceFor(row.cwd);
     });
   }
 
-  #command(
+  async #command(
     runtime: Runtime,
     command: Command,
     timeoutMs = this.options.commandTimeoutMs ?? 12_000,
     onDelivered?: () => void,
+    idle?: DshIdleAdmission,
   ): Promise<{ ok: boolean; value?: unknown; error?: string; outcome?: "timeout" }> {
-    if (runtime.managed) this.#managedTouched = Date.now();
+    if (runtime.managed && command.type !== "quit-queues") {
+      this.#managedTouched = Date.now();
+      if (this.#idleReview) await this.#idleReview;
+    }
+    if (
+      !this.#runtimes.has(runtime.token) ||
+      this.#quitAdmission.blocks(command.type, runtime.managed)
+    )
+      return { ok: false, error: "not-dispatched" };
     return new Promise((resolve) => {
       const waiter: CommandWaiter = {
         command,
         delivered: false,
         onDelivered,
+        idle,
         settle: (result) => {
           runtime.commands.delete(command.commandId);
           resolve(result);
@@ -2227,7 +2084,7 @@ export class DshBridge {
           if (index >= 0) runtime.queue.splice(index, 1);
           waiter.settle({
             ok: false,
-            error: waiter.delivered ? "unknown" : "not-dispatched",
+            error: commandIssued(waiter) ? "unknown" : "not-dispatched",
             outcome: "timeout",
           });
         }, timeoutMs),
@@ -2238,7 +2095,6 @@ export class DshBridge {
       runtime.waiting?.();
     });
   }
-
   #quitWorkTarget(id: string) {
     const nativeId = this.#ids.get(id);
     const row = nativeId ? this.#catalog.get(nativeId) : null;
@@ -2254,6 +2110,55 @@ export class DshBridge {
     )
       return null;
     return { nativeId, cwd: row.cwd };
+  }
+
+  async quitQueue(timeoutMs = QUIT_ADMISSION_TIMEOUT_MS): Promise<QuitWorkNativeQueue | null> {
+    if (this.#managedStart) return null;
+    const pid = this.options.managed?.runtime.pid;
+    if (pid == null) return [];
+    const runtime = this.#managedRuntime();
+    if (runtime?.pid !== pid) return null;
+    const result = await this.#command(
+      runtime,
+      { commandId: randomUUID(), type: "quit-queues" },
+      timeoutMs,
+    );
+    if (
+      !result.ok ||
+      this.#managedRuntime() !== runtime ||
+      this.options.managed?.runtime.pid !== pid
+    )
+      return null;
+    return readDshQuitQueue(result.value, runtime.token, (id) => ({
+      sessionId: this.options.sessionId(id),
+      title: this.#catalog.get(id)?.title ?? "",
+    }));
+  }
+
+  async admitQuit(
+    confirmed: QuitWorkNativeQueue | null,
+    reserve = false,
+    allowUnconfirmed = false,
+    verified?: (queue: QuitWorkNativeQueue | null) => void,
+  ): Promise<boolean> {
+    return (
+      !this.#closed &&
+      this.#quitAdmission.check(
+        (timeout) => (this.#closed ? Promise.resolve(null) : this.quitQueue(timeout)),
+        this.#idleReview,
+        confirmed,
+        reserve,
+        allowUnconfirmed,
+        verified,
+      )
+    );
+  }
+
+  beginShutdown(): void {
+    this.#quitAdmission.beginShutdown();
+  }
+  cancelQuitAdmission(): void {
+    this.#quitAdmission.cancel();
   }
 
   #quitWorkRuntime(nativeId: string) {
@@ -2750,6 +2655,59 @@ export class DshBridge {
     this.#control(value, id, nativeId),
   );
 
+  replayQueueSubmission(request: Record<string, unknown>) {
+    const { queueSource: _source, runtimeBootId: _boot, ...value } = request;
+    return admitControlReceipt(this.options.dataDir, uuid.parse(value.requestId), stable(value))
+      .previous;
+  }
+
+  dispatchIdlePrompt(
+    value: Record<string, unknown>,
+    beforeDispatch: () => void,
+    source?: DshIdlePromptSource,
+  ) {
+    const { id, nativeId } = this.#sessionScope(value);
+    if (value.operation !== "send") throw new Error("invalid-scheduled-operation");
+    return this.#control(value, id, nativeId, beforeDispatch, source);
+  }
+
+  queueIdentity(id: string) {
+    const nativeId = this.#ids.get(id);
+    const row = nativeId && this.#catalog.get(nativeId);
+    if (!row || row.archived || row.origin === "subagent") return;
+    const workspaceId = this.options.workspaceFor(row.cwd)?.id;
+    if (workspaceId) return { nativeId: row.id, workspaceId, runtimeBootId: this.options.bootId };
+  }
+
+  supportsIdlePrompt(id: string): boolean {
+    const nativeId = this.#ids.get(id);
+    const services = nativeId ? this.#state(nativeId).runtime?.services : undefined;
+    return services?.sessionController === true && services.idlePrompt === true;
+  }
+
+  queueMigrationConnection(id: string) {
+    const scope = this.queueIdentity(id);
+    if (!scope) return;
+    const { nativeId: sessionId, workspaceId } = scope;
+    const row = this.#catalog.get(sessionId)!;
+    const runtime = this.#controlRuntime(sessionId, true);
+    if (!runtime?.services.queueMigration || !runtime.services.idlePrompt) return;
+    const connection = queueMigrationWire(runtime.activityScope, async (input) => {
+      const current = this.#catalog.get(sessionId);
+      if (
+        !current ||
+        current.archived ||
+        current.cwd !== row.cwd ||
+        this.options.workspaceFor(current.cwd)?.id !== workspaceId ||
+        this.#controlRuntime(sessionId, true) !== runtime
+      )
+        return null;
+      const reply = await this.#command(runtime, { ...input, commandId: randomUUID(), sessionId });
+      return reply.ok ? reply.value : null;
+    });
+    return { nativeId: sessionId, workspaceId, connection };
+  }
+
   /** Select by the original operation and pass the request through for native receipt validation. */
   readonly sessionOperations: ReadonlyMap<string, DshSessionOperation> = new Map([
     [
@@ -2855,38 +2813,7 @@ export class DshBridge {
     throw new Error("operation-unavailable");
   }
   #queueList(id: string, nativeId: string): Record<string, unknown> {
-    const live = this.live(id, false);
-    const { state } = this.#state(nativeId);
-    return {
-      available: true,
-      revision: live.revision,
-      paused: false,
-      requiresResume: false,
-      reason: null,
-      data: queuedFor(state).map((item) => {
-        const lines = item.text.split("\n");
-        const editRefusal = queueEditRefusal(item);
-        return {
-          id: item.id,
-          kind: "queue",
-          // The request that queued it, when AgentKib did (a Project Agent's reports merge by it).
-          ...(item.rpcId ? { clientUserMessageId: item.rpcId } : {}),
-          input: [
-            { type: "text", text: lines.filter((line) => !attachedFileNote(line)).join("\n") },
-            ...lines.filter(attachedFileNote).map((text) => ({ type: "text", text })),
-            ...Array.from({ length: item.images }, () => ({ type: "image" })),
-          ],
-          ...(editRefusal === "queue_attachments_edit_unsupported" ? { hasAttachments: true } : {}),
-          ...(editRefusal
-            ? { actions: { update: { available: false, reason: editRefusal } } }
-            : {}),
-          status: "pending",
-          createdAt: null,
-          requiresAttachments: false,
-        };
-      }),
-      nextCursor: null,
-    };
+    return dshQueueView(this.live(id, false).revision, this.#state(nativeId).state);
   }
   /**
    * The Project Agents for a DSH's poll reply, with their tools; always the whole list, so a
@@ -3798,14 +3725,13 @@ export class DshBridge {
     const settle = (
       operation: string,
       requestId: string,
-      outcome: "accepted" | "not-dispatched",
+      outcome: "accepted" | "not-dispatched" | "unknown",
       reason?: string,
     ) => {
-      finishManagedCommand(
-        this.options.dataDir,
-        requestId,
-        this.#result(id, requestId, outcome, reason),
-      );
+      finishManagedCommand(this.options.dataDir, requestId, {
+        ...this.#result(id, requestId, outcome, reason),
+        ...(outcome === "unknown" ? { recovery: "orphaned-dsh-idle-prompt" } : {}),
+      });
       this.#unknownSince.delete(requestId);
       updates.add(operation === "settings" ? "settings" : "history");
     };
@@ -3852,13 +3778,19 @@ export class DshBridge {
           type: "verify",
           sessionId: nativeId,
           requestId: command.requestId,
+          ...(evidence.idlePrompt === true && {
+            idlePrompt: true,
+            source: readIdlePromptSource(evidence.idleSource),
+          }),
         });
         const found = result.ok
           ? (result.value as { present?: boolean; inFlight?: boolean } | null)
           : null;
         if (found?.present === true) settle(operation, command.requestId, "accepted");
-        else if (found?.present === false && found.inFlight !== true && overdue)
-          settle(operation, command.requestId, "not-dispatched", "dsh-message-not-recorded");
+        else if (found?.present === false && found.inFlight !== true && overdue) {
+          if (evidence.idlePrompt === true) settle(operation, command.requestId, "unknown");
+          else settle(operation, command.requestId, "not-dispatched", "dsh-message-not-recorded");
+        }
         continue;
       }
       if (operation === "stop") {
@@ -4039,10 +3971,9 @@ export class DshBridge {
   }
   /** Revoked device authorization also fences commands not yet delivered to the plugin. */
   invalidate(deviceId?: string, sessionId?: string): void {
-    void deviceId;
     for (const runtime of this.#runtimes.values())
       for (const waiter of runtime.commands.values()) {
-        if (waiter.delivered) continue;
+        if (waiter.command.type === "idle-prompt-revoke") continue;
         const command = waiter.command as { sessionId?: string };
         if (
           sessionId &&
@@ -4050,6 +3981,17 @@ export class DshBridge {
           this.options.sessionId(command.sessionId) !== sessionId
         )
           continue;
+        if (waiter.idle) {
+          if (deviceId && waiter.idle.deviceId !== deviceId) continue;
+          const permit = waiter.idle.revoke();
+          if (waiter.delivered)
+            void this.#command(runtime, {
+              commandId: randomUUID(),
+              type: "idle-prompt-revoke",
+              permit,
+            });
+          if (waiter.idle.issued) continue;
+        } else if (waiter.delivered) continue;
         const index = runtime.queue.indexOf(waiter.command);
         if (index >= 0) runtime.queue.splice(index, 1);
         clearTimeout(waiter.timer);
@@ -4083,6 +4025,8 @@ export class DshBridge {
     value: Record<string, unknown>,
     id: string,
     nativeId: string,
+    beforeIdleDispatch?: () => void,
+    idleSource?: DshIdlePromptSource,
   ): Promise<Record<string, unknown>> {
     const allowed = new Set([
       "operation",
@@ -4180,7 +4124,7 @@ export class DshBridge {
       // A message with attachments arrives as content the Host's attachment store built.
       const content = (): DshBridgePromptPart[] => {
         if (!Array.isArray(value.input)) return [{ type: "text", text: text() }];
-        const parts = promptContentSchema.parse(value.input);
+        const parts = dshPromptContentSchema.parse(value.input);
         if (!parts.some((part) => part.type === "image" || part.text.trim()))
           throw new Error("invalid-text-input");
         if (parts.some((part) => part.type === "image") && runtime.services.images !== true)
@@ -4206,7 +4150,27 @@ export class DshBridge {
       switch (value.operation) {
         case "send":
           if (live.sendEnabled !== true) throw new Error("session-busy");
-          command = message("queue");
+          if (!beforeIdleDispatch) {
+            command = message("queue");
+            break;
+          }
+          if (runtime.services.idlePrompt !== true) throw new Error("dsh-idle-prompt-unavailable");
+          command = {
+            commandId,
+            type: "idle-prompt",
+            sessionId: nativeId,
+            requestId,
+            permit: {
+              id: randomUUID(),
+              generation: runtime.activityScope,
+              expiresAt: Date.now() + 12_000,
+            },
+            source: idleSource,
+            content:
+              idleSource?.reclaimed && Array.isArray(value.input)
+                ? (dshNativeQueueContent.safeParse(value.input).data ?? content())
+                : content(),
+          };
           break;
         case "queue-add":
           if (live.queueEnabled !== true) throw new Error("session-busy");
@@ -4515,6 +4479,7 @@ export class DshBridge {
       expectedRevision: revision,
       turnId: value.turnId ?? null,
       executionMode: DSH_EXECUTION_MODE,
+      ...(command.type === "idle-prompt" ? { idlePrompt: true, idleSource: command.source } : {}),
       ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
       ...(value.historyInputHash ? { historyInputHash: value.historyInputHash } : {}),
       // What an unconfirmed control acted on, for settling it from the state later.
@@ -4542,7 +4507,31 @@ export class DshBridge {
     this.#touch(nativeId);
     this.#publish(nativeId);
     try {
-      let result = await this.#command(runtime, command, undefined, receipt.dispatch);
+      const idle =
+        command.type === "idle-prompt" && beforeIdleDispatch
+          ? new DshIdleAdmission(deviceId, command, () => {
+              const row = this.#catalog.get(nativeId);
+              if (
+                this.#closed ||
+                this.#quitAdmission.reserved ||
+                this.#controlRuntime(nativeId) !== runtime ||
+                !row ||
+                row.archived ||
+                this.options.workspaceFor(row.cwd)?.id !== live.workspaceId
+              )
+                throw new Error("not-dispatched");
+              beforeIdleDispatch();
+              receipt.dispatch();
+            })
+          : undefined;
+      let result = await this.#command(
+        runtime,
+        command,
+        undefined,
+        idle ? undefined : receipt.dispatch,
+        idle,
+      );
+      if (idle) result = idlePromptReply(idle.issued, result.ok ? result.value : null);
       // A command a person typed ran once DSH matched it; its answer is in the session's
       // history, as in DSH's own window. One AgentKib runs for its own control must succeed.
       const typed = ["send", "steer", "queue-add"].includes(String(value.operation));
@@ -4824,11 +4813,12 @@ export class DshBridge {
           // The DSH this AgentKib started is known by its process, not by what the plugin says.
           const managed =
             this.options.managed !== undefined && this.options.managed.runtime.pid === hello.pid;
+          const generation = randomUUID();
           if (managed) this.options.managed!.runtime.started();
           this.#runtimes.set(token, {
             token,
             runtimeId: hello.runtimeId,
-            activityScope: randomUUID(),
+            activityScope: generation,
             dshVersion:
               dshBridgeCompatibility(hello.dshVersion) === "invalid" ? "unknown" : hello.dshVersion,
             pluginVersion: hello.pluginVersion,
@@ -4848,7 +4838,7 @@ export class DshBridge {
             queue: [],
             commands: new Map(),
           });
-          reply(200, { token, bootId: this.options.bootId });
+          reply(200, { token, bootId: this.options.bootId, generation });
           // Listings refresh their marks once a runtime can serve and continue these sessions.
           if (first) this.options.sessionsChanged(this.#workspaceIds(this.#catalog.keys()));
           return;
@@ -4941,6 +4931,17 @@ export class DshBridge {
           reply(200, { text: answer.text, isError: answer.isError === true });
           return;
         }
+        case DSH_BRIDGE_PATHS.idleAdmission: {
+          const { token, commandId, permit } = idleAdmissionSchema.parse(value);
+          const runtime = this.#runtimeFor(token);
+          const waiter = runtime.commands.get(commandId);
+          const authorized =
+            !response.destroyed &&
+            waiter?.delivered === true &&
+            waiter.idle?.authorize(permit) === true;
+          reply(200, { authorized });
+          return;
+        }
         case DSH_BRIDGE_PATHS.result: {
           const result = resultSchema.parse(value);
           const runtime = this.#runtimeFor(result.token);
@@ -4970,6 +4971,7 @@ export class DshBridge {
     this.#closed = true;
     clearInterval(this.#timer);
     clearInterval(this.#managedTimer);
+    this.beginShutdown();
     if (this.#contextSaveTimer) this.#saveContextReadings();
     // The DSH this AgentKib started goes with it; a turn still running there is recorded by DSH
     // as interrupted. The user was told before quitting.

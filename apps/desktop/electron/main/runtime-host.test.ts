@@ -272,6 +272,19 @@ describe("DesktopRuntimeHost", () => {
     await expect(host.request("echo", { recovered: true })).resolves.toEqual({ recovered: true });
   });
 
+  it("forwards sleep and wake with only the event and its monotonic time, never before readiness", async () => {
+    const host = createHost(() => "ready", 0);
+    host.notifyPower("suspend", 1);
+    await host.start();
+    const writes = vi.spyOn(children[0].stdin, "write");
+    host.notifyPower("resume", 1234.5);
+    await vi.waitFor(() => expect(writes).toHaveBeenCalledTimes(1));
+    const frame = JSON.parse(String(writes.mock.calls[0]![0]));
+    expect(frame).toMatchObject({ jsonrpc: "2.0", method: "localRuntime.power" });
+    expect(frame.params).toStrictEqual({ event: "resume", monotonicMs: 1234.5 });
+    expect(host.status).toMatchObject({ state: "ready", restartCount: 0 });
+  });
+
   it("forgets a discarded shadow reply and ignores it if it arrives late", async () => {
     const host = createHost(() => "hold-shadow", 0);
     await host.start();

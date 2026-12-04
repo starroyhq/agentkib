@@ -620,7 +620,7 @@ async function prepareSessionAction(
     if (!target || (target.status !== undefined && !removable.includes(target.status)))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueItemUnavailable);
     if (operation === "queue-update") {
-      if (queueEntryHasAttachments(target))
+      if (queueEntryHasAttachments(target) && target.actions?.update?.available !== true)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueAttachmentsEditUnsupported);
       if (target.actions?.update?.available === false)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueItemUnavailable);

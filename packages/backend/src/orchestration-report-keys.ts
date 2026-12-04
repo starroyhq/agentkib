@@ -1,3 +1,4 @@
+import { isReleasedWorkerTurn } from "./orchestration/released-worker-tasks";
 import type { DatabaseSync } from "node:sqlite";
 import type { Lane, Lead } from "./orchestration-registry";
 import type { LaneReport } from "./orchestration-report-content";
@@ -42,7 +43,14 @@ export function reportKeyWriter(database: DatabaseSync, leadId: string) {
       aliases: readonly string[],
       nativePrompt?: string,
       pairedNativeTurnId?: string,
+      historyTurnId?: string,
     ) {
+      const identities = [
+        key,
+        ...aliases,
+        ...[nativePrompt, historyTurnId].filter((id): id is string => !!id),
+      ];
+      if (isReleasedWorkerTurn(database, lane.sessionId, identities)) return null;
       if (nativePrompt) {
         const live = workerTurnsByNativeReceipt(database, leadId, lane, [nativePrompt]).get(
           nativePrompt,

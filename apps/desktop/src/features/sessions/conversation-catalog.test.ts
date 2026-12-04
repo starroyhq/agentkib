@@ -1038,12 +1038,31 @@ describe("desktop conversation catalog", () => {
     vi.mocked(bridge.request).mockResolvedValue(
       snapshot([], {
         complete: false,
-        incompleteSources: [{ workspaceId: "workspace", agent: "codex" }],
+        incompleteSources: [{ workspaceId: "workspace", agent: "codex", progressOnly: true }],
       }),
     );
     const view = renderHook(() => useConversationCatalog(true, true));
     await waitFor(() => expect(view.result.current.refreshing).toBe(false));
     expect(view.result.current).toMatchObject({ sessions: [], usable: false, ready: false });
+  });
+
+  it("clears partial metadata on a settlement invalidation with the same directory rows", async () => {
+    const { bridge, emit } = fixture();
+    vi.mocked(bridge.request).mockResolvedValue(
+      snapshot(["existing"], {
+        complete: false,
+        incompleteSources: [{ workspaceId: "workspace", agent: "codex", progressOnly: true }],
+      }),
+    );
+    const view = renderHook(() => useConversationCatalog(true));
+    await waitFor(() => expect(view.result.current.progressOnly).toBe(true));
+    const rows = view.result.current.sessions;
+    vi.useFakeTimers();
+    vi.mocked(bridge.request).mockResolvedValue(snapshot(["existing"], { complete: true }));
+    act(() => emit(catalogInvalidation(1)));
+    await advanceTime(3_000);
+    expect(view.result.current).toMatchObject({ complete: true, progressOnly: false });
+    expect(view.result.current.sessions).toBe(rows);
   });
 
   it("keeps record identity across reorder and coalesces a burst of directory invalidations", async () => {

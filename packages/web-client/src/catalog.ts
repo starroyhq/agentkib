@@ -1,9 +1,10 @@
 import { preserveNewerCatalogActivity, type CatalogActivityRow } from "./catalog-patch";
+import type { IncompleteSessionSource } from "@agentkib/runtime-protocol";
 
-export interface IncompleteSessionSource {
-  workspaceId: string;
-  agent: string;
-}
+export {
+  hasOnlyCatalogScanProgress,
+  type IncompleteSessionSource,
+} from "@agentkib/runtime-protocol";
 
 interface CatalogIdentity extends CatalogActivityRow {
   agent: string;

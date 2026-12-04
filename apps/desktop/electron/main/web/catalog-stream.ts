@@ -123,7 +123,13 @@ export function projectCatalogReadScope(
       return typeof workspaceId === "string" &&
         visible.has(workspaceId) &&
         typeof agent === "string"
-        ? [{ workspaceId, agent }]
+        ? [
+            {
+              workspaceId,
+              agent,
+              ...(snapshotField(entry, "progressOnly") === true && { progressOnly: true }),
+            },
+          ]
         : [];
     });
     projection.incompleteSources = incompleteSources;

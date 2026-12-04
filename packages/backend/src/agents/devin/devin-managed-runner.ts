@@ -31,9 +31,15 @@ export { devinChildEnvironment } from "./devin-role-login";
 export function devinWorkerPromptObserver(
   host: {
     dataDir: string;
-    taskStarted?(sessionId: string, requestId: string, turnId?: string): void;
+    taskStarted?(
+      sessionId: string,
+      requestId: string,
+      turnId?: string,
+      continuation?: boolean,
+    ): void;
   },
   { sessionId, requestId }: { sessionId: string; requestId: string },
+  continuation?: boolean,
 ) {
   return {
     onNativeUserMessage: (messageId: string) =>
@@ -42,7 +48,8 @@ export function devinWorkerPromptObserver(
         // Same identity as the native history projection of chat_message.message_id.
         id: `devin-${messageId}`,
       }),
-    onTaskStarted: (turnId: string) => host.taskStarted?.(sessionId, requestId, turnId),
+    onTaskStarted: (turnId: string) =>
+      host.taskStarted?.(sessionId, requestId, turnId, ...(continuation ? [true] : [])),
   };
 }
 

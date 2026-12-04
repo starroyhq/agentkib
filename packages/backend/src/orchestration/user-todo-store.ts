@@ -6,6 +6,7 @@ import {
   openManagedLedger,
   withManagedLedgerReader,
 } from "../managed-ledger";
+import { markUserTodoSourceDeleted } from "./deleted-leads";
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS user_todos (
@@ -284,15 +285,7 @@ export class UserTodoStore {
         .get(sessionId),
     );
     if (!hasSource) return false;
-    return this.write(
-      (_writes, database) =>
-        !!database
-          .prepare(`UPDATE user_todos
-      SET record=json_set(record,'$.origin.deleted',json('true'))
-      WHERE json_extract(record,'$.origin.leadSessionId')=?
-        AND json_extract(record,'$.origin.deleted') IS NULL`)
-          .run(sessionId).changes,
-    );
+    return this.write((_writes, database) => markUserTodoSourceDeleted(database, sessionId));
   }
 
   #read<T>(read: (database: DatabaseSync) => T): T | undefined {

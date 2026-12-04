@@ -2,6 +2,7 @@ import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
 import { reconcileUserTodoReplies } from "./orchestration/user-todo-actions";
 import { userTodoTool } from "./orchestration/user-todo-input";
 import { UserTodoService } from "./orchestration/user-todo-service";
+import { completeSessionDeletion } from "./orchestration/session-deletion";
 import { leadOverview } from "./orchestration/lead-overview";
 import { dispatchContinuation } from "./orchestration/worker-continue";
 import type { ConversationReadState } from "@agentkib/runtime-protocol";
@@ -117,6 +118,7 @@ import {
   type Lane,
   type LaneAgent,
   type Lead,
+  type LeadReleaseOptions,
   type LeadScope,
 } from "./orchestration-registry";
 import {
@@ -720,9 +722,10 @@ export class OrchestrationService {
   }
 
   /** Ends the lead role; its lanes stay as ordinary sessions. */
-  async release(sessionId: string, sessionDeleted = false): Promise<boolean> {
-    const notify = (id: string) => this.lanes.workerQueueChanged?.(id);
-    const removed = this.registry.remove(sessionId, notify, sessionDeleted);
+  async release(sessionId: string, options: LeadReleaseOptions = {}): Promise<boolean> {
+    const queueChanged = (id: string) => this.lanes.workerQueueChanged?.(id);
+    const removed = this.registry.remove(sessionId, { ...options, queueChanged });
+    if (options.expectedCreatedAt !== undefined && !removed) return false;
     this.#leadUsageHolds.delete(sessionId);
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);
@@ -800,20 +803,7 @@ export class OrchestrationService {
 
   /** AgentKib deleted a session: a worker it was is let go, and a lead it was ends. */
   async sessionGone(sessionId: string): Promise<void> {
-    try {
-      const owner = this.registry.leadOfLane(sessionId);
-      if (owner)
-        try {
-          this.removeWorker(owner.lead.sessionId, sessionId, "session-deleted");
-          return;
-        } catch {
-          /* Let go meanwhile. */
-        }
-      if (this.registry.get(sessionId)) await this.release(sessionId, true);
-      else this.registry.forgetReleasedSession(sessionId);
-    } finally {
-      this.userTodos.sourceDeleted(sessionId);
-    }
+    return completeSessionDeletion(this, sessionId);
   }
 
   pause(sessionId: string, reason = "user-paused", resumeOnMessage = false): Lead {
@@ -1234,6 +1224,8 @@ export class OrchestrationService {
         missingTerminalSamples: this.#missingTerminalSamples,
         closed: () => this.#closed,
         restarting: (id) => this.#workerRestarts.has(id),
+        releaseDeletedLead: (id, expectedCreatedAt) =>
+          this.release(id, { expectedCreatedAt, sessionDeleted: true }),
         delegationChanged: () => this.delegationChanged(),
         enabledLead: (id) => this.#enabledLead(id),
         requireHistoryStart: (lane) => lane.agent === "devin",

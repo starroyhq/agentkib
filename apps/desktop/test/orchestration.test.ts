@@ -15,7 +15,10 @@ vi.mock("../../../packages/backend/src/local-runtime-activity", async (importOri
   >()),
   localRuntimeSuspendedMs: (since: number) => sleep.suspendedMs(since),
 }));
-import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES as codes,
+  REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT as team,
+} from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import type { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
@@ -166,6 +169,284 @@ function service(
 }
 
 const parse = (result: { text: string }) => JSON.parse(result.text);
+
+describe("Project Agent team templates", () => {
+  const otherLead = "claude-other";
+  const templateId = "software-development";
+  const nativeOptions = new Map([
+    ["codex", [{ id: "native-default", efforts: ["high"] }]],
+    ["claude-code", [{ id: "sonnet", efforts: [] }]],
+  ]);
+  const options = vi.fn(async (agent: string) => ({
+    available: true,
+    defaults: { model: "native-default" },
+    models: nativeOptions.get(agent),
+  }));
+  const teamRequest = (
+    subject: OrchestrationService,
+    operation: string,
+    value?: Record<string, unknown>,
+    sessionId = LEAD,
+    assignmentWorkspaces?: string[],
+  ) =>
+    subject.teamRequest(
+      { sessionId, deviceId: DEVICE, assignmentWorkspaces },
+      "w1",
+      { operation, team: value },
+      options,
+    );
+  const save = (subject: OrchestrationService, value: Record<string, unknown>, sessionId = LEAD) =>
+    teamRequest(subject, team.saveOperation, value, sessionId);
+  const position = (
+    positionId: string,
+    expectedRevision: number,
+    expectedTeamRevision: number,
+    replaceSessionId?: string,
+  ) => ({
+    positionId,
+    expectedRevision,
+    expectedTeamRevision,
+    ...(replaceSessionId && { replaceSessionId }),
+  });
+
+  it("shares the template, persists independent tiers, and never reshuffles surviving seats", async () => {
+    const root = directory();
+    const { lanes, calls } = host();
+    const enabled = (id: string) => id === LEAD || id === otherLead;
+    const subject = service(lanes, root, "one", undefined, enabled);
+    subject.designate(OWNER);
+    subject.designate({ ...OWNER, sessionId: otherLead });
+    expect(await teamRequest(subject, team.readOperation)).toMatchObject({
+      team: { templateId: null, revision: 0, teamRevision: 0, positions: [] },
+      suggestions: expect.arrayContaining([
+        { templateId, positionId: "pos-review", status: "available" },
+        { templateId, positionId: "pos-arch", status: "model-unavailable" },
+      ]),
+    });
+    await save(subject, { templateId, tier: 4, expectedRevision: 0, expectedTeamRevision: 0 });
+    await save(
+      subject,
+      { templateId, tier: 2, expectedRevision: 1, expectedTeamRevision: 0 },
+      otherLead,
+    );
+    await subject.assignWorkers({
+      ...OWNER,
+      workers: [WORKER],
+      teamPosition: position("pos-dev-1", 1, 1),
+    });
+    await subject.assignWorkers({
+      ...OWNER,
+      workers: ["codex-branch"],
+      teamPosition: position("pos-arch", 1, 2),
+    });
+    const before = subject.status(LEAD)!.lanes.map(({ id, sessionId }) => ({ id, sessionId }));
+    await expect(
+      save(subject, { templateId, tier: 2, expectedRevision: 1, expectedTeamRevision: 3 }),
+    ).rejects.toThrow(codes.staleState);
+    await expect(
+      save(subject, {
+        templateId,
+        tier: 2,
+        expectedRevision: 1,
+        expectedTeamRevision: 3,
+        confirmedRemovals: [{ positionId: "pos-arch", sessionId: WORKER }],
+      }),
+    ).rejects.toThrow(codes.staleState);
+    expect(subject.status(LEAD)!.lanes.map(({ id, sessionId }) => ({ id, sessionId }))).toEqual(
+      before,
+    );
+    await save(subject, {
+      templateId,
+      tier: 2,
+      expectedRevision: 1,
+      expectedTeamRevision: 3,
+      confirmedRemovals: [{ positionId: "pos-arch", sessionId: "codex-branch" }],
+    });
+    await save(
+      subject,
+      { templateId, tier: 3, expectedRevision: 1, expectedTeamRevision: 1 },
+      otherLead,
+    );
+    await subject.close();
+    const next = service(lanes, root, "two", undefined, enabled);
+    expect(await next.overview(LEAD)).toMatchObject({
+      team: {
+        templateId,
+        tier: 2,
+        positions: [
+          { positionId: "pos-dev-1", sessionId: WORKER, worker: "worker-1" },
+          { positionId: "pos-review", status: "vacant" },
+        ],
+      },
+      workers: [{ sessionId: WORKER, roleId: "backend" }],
+    });
+    expect(await next.overview(otherLead)).toMatchObject({ team: { templateId, tier: 3 } });
+    expect(next.registry.leadOfLane("codex-branch")).toBeNull();
+    expect(calls).toEqual([]);
+  });
+
+  it("makes roles and boundaries advisory, fences Worker role writes, and checks replacement identity", async () => {
+    const { lanes, calls } = host();
+    const subject = service(lanes);
+    subject.designate(OWNER);
+    await save(subject, { templateId, tier: 2, expectedRevision: 0, expectedTeamRevision: 0 });
+    await subject.assignWorkers({
+      ...OWNER,
+      workers: [WORKER],
+      teamPosition: position("pos-dev-1", 1, 1),
+    });
+    await expect(
+      subject.assignWorkers({
+        ...OWNER,
+        workers: ["codex-branch"],
+        teamPosition: position("pos-dev-1", 1, 2),
+      }),
+    ).rejects.toThrow(codes.staleState);
+    await subject.assignWorkers({
+      ...OWNER,
+      workers: ["codex-branch"],
+      teamPosition: position("pos-dev-1", 1, 2, WORKER),
+    });
+    const list = parse(await subject.call(LEAD, "worker_list", {}));
+    expect(list.team).toMatchObject({
+      templateId,
+      delegate: expect.arrayContaining([{ role: "frontend", workers: ["worker-2"] }]),
+    });
+    expect(Buffer.byteLength(JSON.stringify(list.team))).toBeLessThanOrEqual(4000);
+    expect(list.team.positions[0]).not.toHaveProperty("suggestion");
+    expect(
+      parse(await subject.call(LEAD, "worker_settings", { worker: "worker-2", role: null })),
+    ).toMatchObject({ accepted: false, reason: codes.permissionDenied });
+    expect(calls).toEqual([]);
+    expect(
+      parse(
+        await subject.call(LEAD, "worker_send", { worker: "worker-2", text: "Implement this" }),
+      ),
+    ).toMatchObject({ accepted: true });
+    expect(calls).toHaveLength(1);
+    expect(JSON.stringify(calls[0])).toContain("Backend engineer");
+    expect(JSON.stringify(calls[0])).toContain("Implement this");
+    await save(subject, { templateId: null, expectedRevision: 1, expectedTeamRevision: 3 });
+    expect(parse(await subject.call(LEAD, "worker_list", {}))).not.toHaveProperty("team");
+    expect(
+      parse(await subject.call(LEAD, "worker_settings", { worker: "worker-2", role: null })),
+    ).toMatchObject({ accepted: true });
+  });
+
+  it("keeps judgment with an exhausted Worker until the user grants cover and removes it on recovery", async () => {
+    const { lanes, lives } = host();
+    const subject = service(lanes);
+    subject.designate(OWNER);
+    await save(subject, { templateId, tier: 2, expectedRevision: 0, expectedTeamRevision: 0 });
+    await subject.assignWorkers({
+      ...OWNER,
+      workers: [WORKER],
+      teamPosition: position("pos-dev-1", 1, 1),
+    });
+    const cover = {
+      positionId: "pos-dev-1",
+      workerSessionId: WORKER,
+      expectedRevision: 1,
+      expectedTeamRevision: 2,
+      enabled: true,
+    };
+    await expect(teamRequest(subject, team.coverOperation, cover)).rejects.toThrow(
+      codes.staleState,
+    );
+    const resetsAt = Date.now() + 100_000;
+    lives.set(WORKER, { status: "idle", usageLimit: { resetsAt, kind: "rate" } });
+    const waiting = parse(await subject.call(LEAD, "worker_list", {}));
+    expect(waiting.team.positions[0]).toMatchObject({ status: "quota" });
+    expect(waiting.team.delegate).toContainEqual({ role: "backend", workers: ["worker-1"] });
+    expect(await teamRequest(subject, team.coverOperation, cover)).toMatchObject({
+      team: {
+        positions: expect.arrayContaining([
+          {
+            positionId: "pos-dev-1",
+            roleId: "backend",
+            sessionId: WORKER,
+            worker: "worker-1",
+            status: "quota",
+            resetsAt,
+            temporaryCover: true,
+          },
+        ]),
+      },
+    });
+    expect(parse(await subject.call(LEAD, "worker_list", {})).team.cover).toContain("backend");
+    lives.delete(WORKER);
+    await subject.catchUp();
+    lives.set(WORKER, { status: "idle", usageLimit: { resetsAt, kind: "rate" } });
+    const next = parse(await subject.call(LEAD, "worker_list", {})).team;
+    expect(next.positions[0]).not.toHaveProperty("temporaryCover");
+    expect(next.delegate).toContainEqual({ role: "backend", workers: ["worker-1"] });
+  });
+
+  it("keeps shared saves behind workspace scope and refuses stale or invalid custom definitions", async () => {
+    const { lanes } = host();
+    const subject = service(lanes);
+    subject.designate(OWNER);
+    await save(subject, { templateId, tier: 2, expectedRevision: 0, expectedTeamRevision: 0 });
+    await subject.assignWorkers({
+      ...OWNER,
+      workers: ["codex-branch"],
+      teamPosition: position("pos-dev-1", 1, 1),
+    });
+    await expect(
+      teamRequest(
+        subject,
+        team.saveOperation,
+        {
+          templateId: null,
+          expectedRevision: 1,
+          expectedTeamRevision: 2,
+        },
+        LEAD,
+        ["w1"],
+      ),
+    ).rejects.toThrow(codes.workspaceNotAuthorized);
+    const read = await teamRequest(subject, team.readOperation, undefined, LEAD, ["w1"]);
+    expect(read).toMatchObject({
+      team: { positions: [{ positionId: "pos-review", status: "vacant" }] },
+    });
+    expect(read).not.toHaveProperty("team.boundary");
+    const definition = {
+      templateId: "pair",
+      label: "Pair",
+      roles: [
+        { roleId: "writer", label: "Writer", description: "Write the change", judgments: [] },
+      ],
+      positions: ["first", "second"].map((positionId) => ({
+        positionId,
+        roleId: "writer",
+        suggestion: { agent: "new-agent" },
+      })),
+      tiers: [{ workers: 2, positions: ["first", "second"] }],
+      rules: [],
+    };
+    const input = {
+      templateId: "pair",
+      tier: 2,
+      expectedRevision: 1,
+      expectedTeamRevision: 2,
+      template: definition,
+      confirmedRemovals: [{ positionId: "pos-dev-1", sessionId: "codex-branch" }],
+    };
+    await expect(
+      save(subject, {
+        ...input,
+        template: { ...definition, tiers: [{ workers: 2, positions: ["second", "second"] }] },
+      }),
+    ).rejects.toThrow(codes.invalidLeadRequest);
+    expect(await save(subject, input)).toMatchObject({
+      team: { templateId: "pair", revision: 2 },
+      suggestions: expect.arrayContaining([
+        { templateId: "pair", positionId: "first", status: "agent-unregistered" },
+      ]),
+    });
+    await expect(save(subject, input)).rejects.toThrow(codes.staleState);
+  });
+});
 
 it.each(["missing", "legacy", "codex-managed", "devin-print", "antigravity-acp"] as const)(
   "releases a Worker after restart without replaying the original review (%s)",

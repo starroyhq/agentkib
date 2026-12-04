@@ -1,4 +1,7 @@
-import { assignmentProjectKeys } from "@agentkib/runtime-protocol";
+import {
+  assignmentProjectKeys,
+  type ProjectAgentTeamPositionAssignment,
+} from "@agentkib/runtime-protocol";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { managedRecordInWorkspace } from "./agents/codex/managed-records";
@@ -16,6 +19,7 @@ export type AssignWorkersInput = {
   deviceId: string;
   workspaceId: string;
   workers: string[];
+  teamPosition?: ProjectAgentTeamPositionAssignment;
   authorizedWorkspaceIds?: readonly string[];
   assignmentProject?: AssignmentProject;
   mayDelegateApprovals?: boolean;

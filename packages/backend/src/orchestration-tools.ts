@@ -60,7 +60,7 @@ export function workerTools(scope: Pick<LeadScope, "approvals" | "answers">): En
       name: "worker_list",
       readOnly: true,
       description:
-        "List assigned workers with their agent, state, model settings, role, task and latest report. The result includes the current project notice when active and says whether delegation is paused and may include host resources. A paused host queue reports reason user, system or usage-limit, and whether it requires the user to resume it.",
+        "List assigned workers with their agent, state, model settings, role, task and latest report. The result includes the current project notice when active and says whether delegation is paused and may include host resources. A paused host queue reports reason user, system or usage-limit, and whether it requires the user to resume it. If a team template is active, use its current rules and responsibility boundaries.",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
     },
     {

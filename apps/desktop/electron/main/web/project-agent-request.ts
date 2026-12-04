@@ -5,6 +5,7 @@ import {
   REMOTE_ERROR_CONTRACT as errors,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT as assignment,
   REMOTE_WORKER_ROLE_CONTRACT,
+  REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT as teamTemplate,
   parseRemoteErrorCode,
   type ProjectAgentAssignmentOptions,
 } from "@agentkib/runtime-protocol";
@@ -270,7 +271,10 @@ async function finishAssignmentReply(
   if (
     !view ||
     view.lead?.scope?.workspaceIds.some((id) => !allowed.has(id)) ||
-    view.lead?.workers.some(({ sessionId }) => !verified.workspaceById.has(sessionId))
+    view.lead?.workers.some(({ sessionId }) => !verified.workspaceById.has(sessionId)) ||
+    view.lead?.team?.positions.some(
+      ({ sessionId }) => sessionId && !verified.workspaceById.has(sessionId),
+    )
   )
     throw accessChanged();
   const assigned = new Set(view.lead?.workers.map(({ sessionId }) => sessionId));
@@ -288,6 +292,7 @@ async function requestAssignment(
   operation: typeof assignment.optionsOperation | typeof assignment.assignOperation,
   selected: unknown,
   authorizedDevice: () => WebDevice,
+  position?: unknown,
 ) {
   const context: AssignmentContext = { sessionId };
   let identity: string | undefined;
@@ -305,6 +310,8 @@ async function requestAssignment(
       operation === assignment.assignOperation
         ? assignmentWorkers(selected, deps.field)
         : undefined;
+    if (position !== undefined && workers?.length !== 1)
+      throw HttpError.fromContract(errors.invalidInput);
     context.workers = workers;
     const device = authorizedDevice();
     identity = deps.accessIdentity();
@@ -356,6 +363,7 @@ async function requestAssignment(
           workers: approvedWorkers,
         },
         mayDelegateApprovals: device.approve === true,
+        ...(position !== undefined && { teamPosition: position }),
       }),
       ...(context.probe && { candidateIds: context.probe.ids }),
     });
@@ -366,12 +374,70 @@ async function requestAssignment(
   return finishAssignmentReply(deps, context, outcome, checkIdentity);
 }
 
+async function requestTeamTemplate(
+  deps: ProjectAgentRequests,
+  method: "GET" | "POST",
+  body: Record<string, unknown>,
+  operation: string,
+) {
+  const read = operation === teamTemplate.readQueryOperation;
+  if (read !== (method === "GET")) throw HttpError.fromContract(errors.invalidOperation);
+  const { sessionId: rawId, operation: _, ...team } = body;
+  const sessionId = deps.field(rawId);
+  if (read && Object.keys(team).length) throw HttpError.fromContract(errors.invalidInput);
+  const device = read ? deps.grant() : deps.fullAccess();
+  if (!read)
+    for (const grant of ["send", "manage", "advancedControl", "settings"] as const)
+      deps.grant(grant);
+  const identity = deps.accessIdentity();
+  const { workspaces, token } = await deps.scope();
+  const session = await deps.session(sessionId);
+  if (!workspaces.includes(session.workspace_id))
+    throw HttpError.fromContract(errors.workspaceNotAuthorized);
+  const backend = read
+    ? teamTemplate.readOperation
+    : operation === teamTemplate.saveWireOperation
+      ? teamTemplate.saveOperation
+      : teamTemplate.coverOperation;
+  const verifyAccess = async () => {
+    if (
+      (await deps.session(sessionId)).workspace_id !== session.workspace_id ||
+      (await deps.scope()).token !== token ||
+      deps.accessIdentity() !== identity
+    )
+      throw HttpError.fromContract(errors.accessChanged);
+  };
+  await verifyAccess();
+  const result = await deps
+    .request({
+      operation: backend,
+      sessionId,
+      deviceId: device.id,
+      authorizedWorkspaceIds: workspaces,
+      team,
+    })
+    .catch(async (error: unknown) => {
+      await verifyAccess();
+      throw assignmentRefusal(error);
+    });
+  await verifyAccess();
+  if (!result || typeof result !== "object" || Array.isArray(result))
+    throw HttpError.fromContract(errors.projectAgentFailed);
+  return result as Record<string, unknown>;
+}
+
 /** Paired reads are scoped by the current grants; assignment uses the same grants as settings. */
 export async function requestProjectAgent(
   method: "GET" | "POST",
   body: Record<string, unknown>,
   deps: ProjectAgentRequests,
 ) {
+  if (
+    body.operation === teamTemplate.readQueryOperation ||
+    body.operation === teamTemplate.saveWireOperation ||
+    body.operation === teamTemplate.coverWireOperation
+  )
+    return requestTeamTemplate(deps, method, body, body.operation);
   const listing = body.operation === assignment.optionsOperation;
   const assigning = body.operation === assignment.assignOperation;
   const continuing = body.operation === "continue-worker";
@@ -380,7 +446,7 @@ export async function requestProjectAgent(
     : listing
       ? ["sessionId", "operation"]
       : assigning
-        ? ["sessionId", "operation", "workers"]
+        ? ["sessionId", "operation", "workers", "teamPosition"]
         : ["sessionId", "operation", "scope", "worker", "role"];
   if (Object.keys(body).some((key) => !fields.includes(key)))
     throw HttpError.fromContract(errors.invalidInput);
@@ -410,6 +476,7 @@ export async function requestProjectAgent(
       assigning ? assignment.assignOperation : assignment.optionsOperation,
       body.workers,
       authorizedDevice,
+      body.teamPosition,
     );
 
   const device = authorizedDevice();

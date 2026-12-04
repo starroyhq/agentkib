@@ -1462,14 +1462,15 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     };
   }
 
-  /**
-   * What a new Devin session can start with. Without a CLI login the list is empty and Devin's
-   * configured default applies; the login is explained only when a session is started.
-   */
-  async options(): Promise<Record<string, unknown>> {
+  async options({ forTeamTemplate }: { forTeamTemplate?: true } = {}) {
     const environment = devinChildEnvironment({ ...process.env, ...this.host.environment });
     const executable = devinExecutable(environment);
     if (!executable) return { available: false, reason: "devin-cli-unavailable" };
+    if (
+      forTeamTemplate &&
+      !(await this.#roleReadiness.canSuggest(executable, environment, this.host.launchRevision))
+    )
+      return { available: false };
     return {
       available: true,
       messageTextLimitBytes: DEVIN_MAX_PROMPT_BYTES,

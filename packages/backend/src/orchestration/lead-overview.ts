@@ -5,6 +5,9 @@ import { workerStatus } from "../orchestration-worker-state";
 import { pendingReportCount } from "../report-delivery";
 import { workerContinuation } from "./worker-continue";
 import { workerNoticeView } from "./worker-notice";
+import { clearRecoveredTeamCover } from "./team-template/runtime";
+import { readTeamWorkspace } from "./team-template/store";
+import { projectTeam, teamPosition, teamRole, type TeamObservation } from "./team-template/view";
 
 type Live = Record<string, unknown> | null;
 
@@ -16,6 +19,7 @@ type OverviewSource = {
   settings(lane: Lane, live: Live): Promise<unknown>;
   recovering(lead: Lead): boolean;
   scope(lead: Lead, workspaceId?: string): unknown;
+  teamObservation(lane: Lane, live: Live): TeamObservation;
   reviews(lead: Lead, workers: ReadonlySet<string>): object;
 };
 
@@ -75,21 +79,35 @@ export async function leadOverview(
       };
     }),
   );
-  const current = authorized ? registry.get(sessionId) : lead;
+  const observations = new Map(
+    rows.flatMap((row) =>
+      row ? [[row.lane.id, source.teamObservation(row.lane, row.live)] as const] : [],
+    ),
+  );
+  clearRecoveredTeamCover(registry, lead, observations);
+  const current =
+    authorized || lead.lanes.some((lane) => lane.temporaryTeamCover !== undefined)
+      ? registry.get(sessionId)
+      : lead;
   if (!current || current.createdAt !== lead.createdAt || !canReadLead()) return null;
+  const workspace = resolveWorkspace();
+  const template = workspace ? readTeamWorkspace(registry.dataDir, workspace) : undefined;
   const currentLanes = new Map(current.lanes.map((lane) => [lane.id, lane]));
   const visibleIds = new Set<string>();
   const visible = rows.flatMap((row) => {
     const lane = row && currentLanes.get(row.lane.id);
     if (!row || !lane || (authorized && !source.matchesWorkspace(lane, row.live))) return [];
     visibleIds.add(lane.id);
+    const position = template && teamPosition(template, current, lane.positionId);
+    const role = template ? teamRole(template, current, lane) : lane.role;
     return [
       {
         lane,
         view: {
           ...row.view,
           ...(current.paused && row.view.continuation && { continuation: null }),
-          ...(lane.role && { role: lane.role }),
+          ...(role && { role }),
+          ...(position && { positionId: position.positionId, roleId: position.roleId }),
         },
       },
     ];
@@ -106,6 +124,9 @@ export async function leadOverview(
     autoTurns: current.autoTurns,
     ...(current.autoTurnWarning && { autoTurnWarning: current.autoTurnWarning }),
     ...workerNoticeView(current.notice),
+    ...(template && {
+      team: projectTeam(template, current, observations, authorized ? visibleIds : undefined),
+    }),
     pendingReports: pendingReportCount(current, authorized ? visibleIds : undefined),
     workers: visible.map(({ view }) => view),
     ...(enabled && source.reviews(current, visibleIds)),

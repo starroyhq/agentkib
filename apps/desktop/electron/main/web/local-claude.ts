@@ -13,6 +13,7 @@ import { liveMessageLimitBytes } from "./conversation-transport";
 import {
   PROJECT_AGENT_MAX_WORKERS,
   REMOTE_WORKER_ROLE_CONTRACT,
+  REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT as teamTemplate,
   REMOTE_ERROR_CODES,
   projectAgentRoleReason,
   sessionMessageFits,
@@ -23,6 +24,7 @@ import { assertAssignmentWorkers, workerAssignmentProject } from "./worker-assig
 export const CLAUDE_LOCAL_OWNER = "agentkib-local-owner";
 const OWNER = CLAUDE_LOCAL_OWNER;
 const localClaudeReads = new Set([
+  teamTemplate.readOperation,
   "lead-assignment-options",
   "lead-status",
   "options",
@@ -75,7 +77,13 @@ async function assignLocalWorkers(deps: LocalClaudeDependencies, input: Record<s
   const workers = assignmentWorkers(input.workers);
   const project = workerAssignmentProject(await deps.runtime({ operation: "catalog" }), sessionId);
   assertAssignmentWorkers(project, workers);
-  return deps.managed({ operation: "lead-assign-workers", sessionId, workers, deviceId: OWNER });
+  return deps.managed({
+    operation: "lead-assign-workers",
+    sessionId,
+    workers,
+    deviceId: OWNER,
+    ...(Object.hasOwn(input, "teamPosition") && { teamPosition: input.teamPosition }),
+  });
 }
 
 function assignmentCandidateIds(value: unknown): string[] {
@@ -199,6 +207,14 @@ async function localClaudeRequestInner(
     });
   }
   if (operation === "lead-assign-workers") return assignLocalWorkers(deps, input);
+  if (
+    operation === teamTemplate.readOperation ||
+    operation === teamTemplate.saveOperation ||
+    operation === teamTemplate.coverOperation
+  ) {
+    const { operation, sessionId, ...team } = input;
+    return deps.managed({ operation, sessionId: field(sessionId), deviceId: OWNER, team });
+  }
   if (operation === "options") return deps.managed({ operation });
   // The DeepSeek Harness connection status is per computer.
   if (operation === "dsh-bridge-status") return deps.managed({ operation, deviceId: OWNER });

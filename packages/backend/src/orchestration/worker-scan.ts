@@ -14,6 +14,8 @@ import {
   canRecoverWorkerTaskTerminal,
   interruptedTaskReports,
 } from "../orchestration-worker-task-recovery";
+import { clearRecoveredTeamCover } from "./team-template/runtime";
+import { teamAvailabilityRecovered, type TeamObservation } from "./team-template/view";
 
 /** How often to check workers and catch up on unreported turns. */
 export const CATCH_UP_MS = 20_000;
@@ -236,6 +238,23 @@ export async function scanWorkers(
         }
         scan.watch.set(lane.id, check.watch);
         reports.push(...check.reports);
+      }
+      if (lead.lanes.some(({ temporaryTeamCover }) => temporaryTeamCover !== undefined)) {
+        const samples = new Map<string, TeamObservation>();
+        for (const { lane, live, sample } of observations) {
+          if (
+            lane.temporaryTeamCover === undefined ||
+            !allowed.has(lane.id) ||
+            !sample.current ||
+            !teamAvailabilityRecovered({ live })
+          )
+            continue;
+          const current = await scan.state(lane.sessionId);
+          if (scan.closed()) return;
+          if (sample.current && scan.inAssignedWorkspace(lane, current))
+            samples.set(lane.id, { live: current });
+        }
+        clearRecoveredTeamCover(scan.registry, lead, samples);
       }
       scan.report(
         lead.sessionId,

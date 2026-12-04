@@ -1,3 +1,4 @@
+import { isTeamTemplateOperation } from "./orchestration/team-template/schema";
 import { codexWorkspaceResume, withCodexWorkspaceResume } from "./agents/codex/workspace-resume";
 import { withPersonStop } from "./sessions/person-stop";
 import { Context } from "./context";
@@ -118,6 +119,8 @@ import {
   authorizedLeadWorkspaces,
   assignmentOptionsInput,
   assignedWorkersInput,
+  designateFromRequest,
+  confirmCodexLeadForRequest,
   scopedProjectAgentRequest,
   type ProjectAgentRequestScope,
   projectAgentId,
@@ -2386,8 +2389,9 @@ export class TypeScriptBackend {
     const agent = this.#store?.sessions.get(sessionId)?.agent;
     if (agent === undefined || agent === "codex" || agent === "devin" || agent === "antigravity")
       await this.#withWebRead(() => undefined);
+    const team = isTeamTemplateOperation(operation);
     const codex =
-      operation === "lead-status" || operation === "lead-assignment-options"
+      team || operation === "lead-status" || operation === "lead-assignment-options"
         ? undefined
         : await this.#webRead?.codexLeadReadiness(sessionId);
     const workspaceId =
@@ -2398,21 +2402,26 @@ export class TypeScriptBackend {
       this.#webRead?.managedWorkspace(sessionId) ??
       undefined;
     assertAssignmentWorkspace(scope, workspaceId);
+    if (team) {
+      const result = await orchestration.teamRequest(scope, workspaceId, params, (agent, id) =>
+        this.#withWebRead((owner) =>
+          owner.sessionProviderOptions(agent, { workspaceId: id }, true),
+        ),
+      );
+      if (operation !== "lead-team-template") this.#catalogChanged("orchestration");
+      return result;
+    }
     if (
       agent === "antigravity" &&
       antigravityAcpEnabled(this.environment) &&
       (operation === "lead-designate" || operation === "lead-assign-workers")
     )
       await this.#webRead?.prepareAntigravityLead(sessionId);
-    const confirmCodex = async <T>(workspaceId: string, confirm: () => T) =>
-      codex?.requiresAdoption
-        ? this.#webRead!.adoptCodexLead(
-            sessionId,
-            workspaceId,
-            deviceId !== PROJECT_AGENT_LOCAL_OWNER,
-            confirm,
-          )
-        : confirm();
+    const confirmCodex = confirmCodexLeadForRequest(
+      () => this.#webRead,
+      scope,
+      codex?.requiresAdoption,
+    );
     let toolsChanged = false;
     switch (operation) {
       case "lead-status":
@@ -2432,21 +2441,9 @@ export class TypeScriptBackend {
         toolsChanged = result.designated;
         break;
       }
-      case "lead-designate": {
-        const { availability } = await orchestration.leadEligibility(sessionId, workspaceId);
-        if (!availability.available) throw new Error(availability.reason);
-        if (!workspaceId) throw new Error(REMOTE_ERROR_CODES.sessionWorkspaceUnavailable);
-        const scope = params.scope && typeof params.scope === "object" ? params.scope : undefined;
-        await confirmCodex(workspaceId, () =>
-          orchestration.designate({
-            sessionId,
-            deviceId,
-            workspaceId,
-            scope: scope as Parameters<OrchestrationService["designate"]>[0]["scope"],
-          }),
-        );
+      case "lead-designate":
+        await designateFromRequest(orchestration, scope, workspaceId, params, confirmCodex);
         break;
-      }
       case "lead-release":
         await orchestration.release(sessionId);
         break;

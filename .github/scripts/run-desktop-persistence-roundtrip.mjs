@@ -910,12 +910,12 @@ async function drive(context, result) {
     fixture.bootIds.push(boot);
     const stats = { stage, version: runtime.app_version, managed: false, connected: false };
     result.stages.push(stats);
-    let bridge;
     if (stage === 2) {
-      bridge = await terminalBridge(context, fixture, page);
-      await receive(context, fixture, bridge, ["B"], fixture.batchDeadline);
+      const downgradeBridge = await terminalBridge(context, fixture, page);
+      await receive(context, fixture, downgradeBridge, ["B"], fixture.batchDeadline);
+      await downgradeBridge.close();
+      assert(!(await local(page, fixture.lead, "bridge-status")).connected);
       stats.openBatchDelivered = true;
-      await local(page, fixture.lead, "lead-worker-remove", { worker: fixture.batchPeer });
     }
     stats.readOnlyDevices = await verifyPairings(context, fixture);
     assert.deepEqual(await notificationState(page), fixture.notification);
@@ -953,7 +953,7 @@ async function drive(context, result) {
     fixture.ordinaryNativeId ??= ordinaryNativeId;
     assert.equal(ordinaryNativeId, fixture.ordinaryNativeId);
     stats.managed = true;
-    bridge ??= await terminalBridge(context, fixture, page);
+    const bridge = await terminalBridge(context, fixture, page);
     if (stage === 0) await local(page, fixture.lead, "bridge-auto-connect", { enabled: false });
     assert.equal((await local(page, fixture.lead, "bridge-status")).autoConnect.enabled, false);
     stats.connected = true;

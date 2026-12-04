@@ -162,6 +162,7 @@ export function requestSessionThroughHost(
   {
     target,
     restrictCodexNativePolicy,
+    requireIndependentDelete,
     approvalAudit,
     workspaceResume,
     claudeSendPhase,
@@ -180,6 +181,7 @@ export function requestSessionThroughHost(
       ...(catalogProof === true && { catalogProof: true }),
       ...(target ? { target } : {}),
       ...(restrictCodexNativePolicy ? { restrictCodexNativePolicy: true } : {}),
+      ...(requireIndependentDelete ? { requireIndependentDelete } : {}),
       ...(approvalAudit ? { approvalAudit } : {}),
       ...(workspaceResume ? { workspaceResume } : {}),
       ...(claudeSendPhase ? { claudeSendPhase } : {}),

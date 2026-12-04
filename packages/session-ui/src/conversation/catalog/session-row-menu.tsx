@@ -1,3 +1,4 @@
+import { SessionDeleteImpact } from "../sessions/session-delete-impact";
 import { useKeepWindowedSessionRow } from "../../windowed-session-rows";
 import { useEffect, useId, useRef, useState, type ComponentType, type ReactNode } from "react";
 import {
@@ -823,6 +824,7 @@ export function SessionManagementRowMenu({
             </>
           }
         >
+          <SessionDeleteImpact orchestration={session.orchestration} locale={locale} />
           {error}
         </DeleteDialog>
       )}

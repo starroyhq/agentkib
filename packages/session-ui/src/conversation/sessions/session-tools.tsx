@@ -1,3 +1,4 @@
+import { SessionDeleteImpact } from "./session-delete-impact";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import {
   ApiError,
@@ -483,7 +484,11 @@ export function SessionTools({
                 <div
                   role="group"
                   aria-labelledby="session-delete-title"
-                  aria-describedby="session-delete-detail"
+                  aria-describedby={
+                    current?.orchestration
+                      ? "session-delete-detail session-delete-impact"
+                      : "session-delete-detail"
+                  }
                   className="grid gap-2"
                 >
                   <p id="session-delete-title" className="font-medium">
@@ -492,6 +497,12 @@ export function SessionTools({
                   <p id="session-delete-detail" className="text-xs leading-5 text-muted-foreground">
                     {isClaude ? copy.deleteClaudeDetail : copy.deleteCodexDetail}
                   </p>
+                  <SessionDeleteImpact
+                    id="session-delete-impact"
+                    orchestration={current?.orchestration}
+                    locale={locale}
+                    inline
+                  />
                   <div className="flex flex-wrap gap-2">
                     <Button
                       type="button"

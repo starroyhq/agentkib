@@ -242,6 +242,7 @@ export type HostSessionRequest = {
     terminalDisplay?: true;
     claudeSendPhase?: ClaudeSendPhase;
     restrictCodexNativePolicy?: true;
+    requireIndependentDelete?: true;
     workspaceResume?: ReturnType<typeof workspaceResumeConfirmation>;
     approvalAudit?: SessionApprovalAuditContext;
     scope?: SessionScopeClaim;

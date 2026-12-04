@@ -77,6 +77,30 @@ describe("a session row's menu in the browser", () => {
   });
 
   it.each([
+    [
+      { role: "lead", workers: 2, reports: 1, paused: false },
+      /2 workers return.*1 pending report is discarded/,
+    ],
+    [
+      { role: "lead", workers: 2, reportsUnavailable: true, paused: false },
+      /^This also stops it from being a Project Agent\.$/,
+    ],
+    [{ role: "worker", leadId: "lead", name: "worker" }, /removed from its Project Agent/],
+  ] as const)(
+    "shows the deletion consequences for %j before submitting",
+    async (orchestration, consequence) => {
+      features({ delete: { available: true } });
+      render(<SessionRowMenu session={{ ...summary("codex"), orchestration }} />);
+      await act(async () => openMenu());
+      fireEvent.click(await screen.findByRole("menuitem", { name: copy.delete }));
+      const dialog = await screen.findByRole("dialog", { name: copy.deleteTitle });
+      expect(dialog).toHaveTextContent(copy.deleteCodexDetail);
+      expect(within(dialog).getByText(consequence)).toBeVisible();
+      expect(client.sessionAction).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
     {
       action: "rename",
       title: copy.rename,

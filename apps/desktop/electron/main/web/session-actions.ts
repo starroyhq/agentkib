@@ -1,3 +1,4 @@
+import { verifyRemoteDeleteScope } from "./session-delete-scope";
 import {
   antigravityPermissionRequiresFullAccess,
   isAntigravityPermissionMode,
@@ -754,6 +755,8 @@ async function dispatchSessionAction(
   const restrictCodexNativePolicy = !svc.isFullAccess(svc.grant(hash, permission));
   if (requiresSend) svc.grant(hash, REMOTE_CAPABILITIES.device.send);
   if (dispatch.terminalAttachments) svc.grant(hash, REMOTE_CAPABILITIES.device.attachments);
+  const requireIndependentDelete =
+    operation === "delete" && (await verifyRemoteDeleteScope(svc, hash, sessionId));
   if (svc.requests.has(requestId)) {
     control.priorUncertain = true;
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
@@ -772,7 +775,14 @@ async function dispatchSessionAction(
   svc.requestTraces.get(res)?.markDispatched();
   let settingsConfirmed = false;
   const release = releaseDispatch(svc, sessionId, !settingsControl);
-  const invoke = () => svc.requestSession(params, undefined, restrictCodexNativePolicy);
+  const invoke = () =>
+    svc.requestSession(
+      params,
+      undefined,
+      restrictCodexNativePolicy,
+      undefined,
+      requireIndependentDelete ? { requireIndependentDelete: true } : undefined,
+    );
   const pending = Promise.resolve()
     .then(() =>
       (dispatch.terminalAttachments || operation === "handover-terminal") &&
@@ -826,6 +836,8 @@ async function dispatchSessionAction(
       if (dispatch.newlyPinnedDevice)
         await svc.attachmentStore.settle(dispatch.newlyPinnedDevice, sessionId, requestId);
       if (queueRefusal) throw queueRefusal;
+      if (operation === "delete" && reason === REMOTE_ERROR_CODES.permissionDenied)
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.permissionDenied);
       const settingsRefusal =
         result.completed === false ? settingsActionRefusal(operation, reason) : undefined;
       if (settingsRefusal) throw settingsRefusal;

@@ -47,6 +47,7 @@ import {
   canDeleteOwnerWait,
   codexPermission,
   isCodexMode,
+  sessionDeleteRequiresManage,
   type QueueEntry,
 } from "./session-capability-projection";
 import {
@@ -742,13 +743,23 @@ async function dispatchSessionAction(
     settingsControl,
   } = admission;
   const current = svc.grant(hash, permission);
+  const checkDeleteRole = operation === "delete" && hash !== "desktop-local";
+  const deleteGrant = checkDeleteRole ? svc.grantStamp(hash) : undefined;
   const scopeAllowed =
     params.ownerWaitOnly === true
       ? (await queueScope(svc, sessionId, hash)) === workspaceId
       : await svc.workspaceAllowed(workspaceId, current);
   if (!scopeAllowed) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+  if (checkDeleteRole && !svc.grant(hash, permission).manage) {
+    // Assignments can change during preflight. Do not reuse a catalog read from the menu.
+    const catalog = await svc.runtime({ operation: "catalog", assignmentScopeCheck: true });
+    if (sessionDeleteRequiresManage(catalog, sessionId, workspaceId))
+      svc.grant(hash, REMOTE_CAPABILITIES.device.manage);
+  }
   if (svc.grant(hash, permission).id !== admission.device.id)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+  if (deleteGrant !== undefined && deleteGrant !== svc.grantStamp(hash))
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
   if (body.bootId !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
   if (dispatch.historyScopeKey) await assertHistoryScope(svc, hash, dispatch.historyScopeKey);
   const restrictCodexNativePolicy = !svc.isFullAccess(svc.grant(hash, permission));

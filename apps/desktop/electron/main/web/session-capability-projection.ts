@@ -4,11 +4,28 @@ import {
   serialQueueRequiresSend,
 } from "@agentkib/backend/session-control-validation";
 import type { WebDevice } from "./service";
+import { snapshotField } from "./catalog-stream";
 
 interface CapabilityProjectionAccess {
   lan: boolean;
   controlsEnabled: boolean;
   fullAccess: boolean;
+  deleteRestricted?: boolean;
+}
+
+/** Absence of role evidence only permits deletion with both grants. */
+export function sessionDeleteRequiresManage(
+  catalog: unknown,
+  sessionId: string,
+  workspaceId: string,
+) {
+  const sessions = snapshotField(catalog, "sessions");
+  if (!Array.isArray(sessions) || snapshotField(catalog, "orchestrationUnavailable") === true)
+    return true;
+  const row = sessions.find((item) => snapshotField(item, "id") === sessionId);
+  if (snapshotField(row, "workspace_id") !== workspaceId) return true;
+  const role = snapshotField(snapshotField(row, "orchestration"), "role");
+  return role === "lead" || role === "worker";
 }
 
 export type QueueEntry = {
@@ -156,6 +173,7 @@ export function projectClaudeCapabilities(
         const allowed =
           permission &&
           device[permission] === true &&
+          (operation !== "delete" || !access.deleteRestricted) &&
           (!isSerialQueueMode(data.executionMode) ||
             !serialQueueRequiresSend(operation) ||
             device.send === true) &&
@@ -210,6 +228,7 @@ export function projectCodexCapabilities(
         isCodexMode(data.executionMode) &&
         (operation === "usage" || access.controlsEnabled) &&
         device[permission] === true &&
+        (operation !== "delete" || !access.deleteRestricted) &&
         (!fullOnly || access.fullAccess) &&
         (operation !== "fork" || device.organize === true) &&
         (!access.lan || operation === "send" || lanWaitFeature) &&

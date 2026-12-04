@@ -425,6 +425,33 @@ describe("DSH queue migration journal", () => {
     });
   });
 
+  it("makes persistently unknown cuts visible and paused at the deadline after restart", async () => {
+    const f = journal();
+    f.admit();
+    f.migration.prepare(f.target, f.copy);
+    f.migration.claimCut(f.target, f.copy);
+    const connection = {
+      pendingRequests: async () => [],
+      presence: vi.fn(async () => "unknown"),
+      copy: vi.fn(),
+      cut: vi.fn(),
+    };
+    await expect(migrateDshQueue(f.migration, f.target, connection)).resolves.toBe(false);
+    f.advance(599_999);
+    const { reopened, journal: next } = f.restart();
+    await expect(migrateDshQueue(next, f.target, connection)).resolves.toBe(false);
+    expect(reopened.peek(f.target.key)?.work ?? []).toEqual([]);
+    f.advance(1);
+    await expect(migrateDshQueue(next, f.target, connection)).resolves.toBe(true);
+    expect(reopened.peek(f.target.key)).toMatchObject({
+      paused: true,
+      queueResumeRequired: true,
+      reason: unconfirmedQueuePause,
+      work: [{ status: "pending", originRequestId: f.copy.requestId }],
+    });
+    expect(connection.cut).not.toHaveBeenCalled();
+  });
+
   it("ships the cut only for a host-owned request with a durable copy and intent", async () => {
     const f = journal();
     f.admit();
@@ -457,7 +484,7 @@ describe("DSH queue migration journal", () => {
     ]);
   });
 
-  it.each(["changed", "unknown"] as const)(
+  it.each(["changed", "absent", "unknown"] as const)(
     "keeps native work followed by the reclaimed suffix when a middle cut is %s",
     async (failure) => {
       const f = journal();
@@ -479,15 +506,16 @@ describe("DSH queue migration journal", () => {
           original.filter(({ requestId }) => requestIds.includes(requestId)),
         cut: vi.fn(async ({ requestId }) => {
           if (fail && requestId === middle) {
-            if (failure === "unknown") pending.splice(pending.indexOf(requestId), 1);
-            return { status: failure };
+            if (failure !== "changed") pending.splice(pending.indexOf(requestId), 1);
+            return { status: failure === "changed" ? "changed" : "unknown" };
           }
           const at = pending.indexOf(requestId);
           expect(at).toBeGreaterThanOrEqual(0);
           pending.splice(at, 1);
           return { status: "removed", cursor: cursor++ };
         }),
-        presence: async (requestId: string) => (pending.includes(requestId) ? "queued" : "absent"),
+        presence: async (requestId: string) =>
+          pending.includes(requestId) ? "queued" : failure === "unknown" ? "unknown" : "absent",
       };
       const hostIds = (store: ClaudeHostStateStore) =>
         (store.peek(f.target.key)?.work ?? []).map(({ originRequestId }) => originRequestId);
@@ -499,16 +527,16 @@ describe("DSH queue migration journal", () => {
 
       const { reopened, journal: next } = f.restart();
       fail = false;
-      if (failure === "unknown") {
+      if (failure !== "changed") {
         await expect(migrateDshQueue(next, f.target, connection)).resolves.toBe(false);
         expect(pending).toEqual(ids.slice(0, 1));
         expect(hostIds(reopened)).toEqual([ids[2]]);
-        f.advance(10_000);
+        f.advance(failure === "unknown" ? 600_000 : 10_000);
       }
       await expect(migrateDshQueue(next, f.target, connection)).resolves.toBe(true);
       expect(pending).toEqual([]);
       expect(hostIds(reopened)).toEqual(ids);
-      if (failure === "unknown")
+      if (failure !== "changed")
         expect(reopened.peek(f.target.key)).toMatchObject({
           paused: true,
           reason: unconfirmedQueuePause,

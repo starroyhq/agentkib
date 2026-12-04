@@ -1094,38 +1094,39 @@ describe("shared Claude host scheduler", () => {
     },
   );
 
-  it("checks the DSH queue head again after the native inbox reports busy", async () => {
+  it("backs off a definitely unsent serial queue item while retaining the same head", async () => {
     useScheduleClock();
     const f = fixture("deepseek-harness");
     const invoke = f.invoke.getMockImplementation()!;
-    let attempts = 0;
+    let refusals = 0;
     f.invoke.mockImplementation(async (input) => {
-      if ((input as { operation: string }).operation === "schedule-dispatch" && attempts++ === 0) {
-        f.session.next!.requestId = "second-attempt";
+      if ((input as { operation: string }).operation === "schedule-dispatch" && refusals < 2) {
+        f.session.next!.requestId = `attempt-${++refusals}`;
         return {
           accepted: false,
           controlOutcome: "not-dispatched",
-          reason: "dsh-idle-prompt-busy",
+          reason: "worker-busy",
         };
       }
       return invoke(input);
     });
+    const sends = () =>
+      f.invoke.mock.calls
+        .map(([input]) => input as Record<string, unknown>)
+        .filter(({ operation }) => operation === "schedule-dispatch");
     await f.scheduler.tick();
-    await f.scheduler.tick();
-    expect(f.operations()).toEqual([
-      "schedule-list",
-      "schedule-prepare",
-      "schedule-dispatch",
-      "schedule-list",
-      "schedule-prepare",
-      "schedule-dispatch",
-    ]);
-    const sends = f.invoke.mock.calls
-      .map(([input]) => input as Record<string, unknown>)
-      .filter(({ operation }) => operation === "schedule-dispatch");
-    expect(sends).toMatchObject([
+    for (const [index, delay] of [5_000, 10_000].entries()) {
+      vi.setSystemTime(Date.now() + delay - 1);
+      await f.scheduler.tick();
+      expect(sends()).toHaveLength(index + 1);
+      vi.setSystemTime(Date.now() + 1);
+      await f.scheduler.tick();
+      expect(sends()).toHaveLength(index + 2);
+    }
+    expect(sends()).toMatchObject([
       { itemId: "work", requestId: "request" },
-      { itemId: "work", requestId: "second-attempt" },
+      { itemId: "work", requestId: "attempt-1" },
+      { itemId: "work", requestId: "attempt-2" },
     ]);
   });
 

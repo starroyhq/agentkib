@@ -1630,7 +1630,11 @@ describe("DeepSeek Harness bridge", () => {
       expect(dsh.ctx.sessionController.updateQueue).toHaveBeenCalledOnce();
       expect(agent.inbox.nextTurn).toEqual([]);
 
-      const live = await web({ operation: "live", experimentalEnabled: true });
+      const live = await vi.waitFor(async () => {
+        const state = await web({ operation: "live", experimentalEnabled: true });
+        expect(state).toMatchObject({ queuedCount: 0 });
+        return state;
+      });
       const edited = await web({
         operation: "queue-update",
         requestId: randomUUID(),

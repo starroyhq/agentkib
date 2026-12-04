@@ -10,7 +10,6 @@ import { selectWorkerTurnReply, workerTurnCompleted } from "./worker-turn-reply"
 
 export const MAX_REPLY = 4_000;
 /** One fixed window per Project Agent, starting with the first completion. */
-const COMPLETION_WINDOW_MS = 60_000;
 
 export const WORKER_CAPABILITIES = {
   codex: { name: "Codex", requiresReachability: false },
@@ -39,7 +38,6 @@ export type LaneReport = {
   reviewReply?: WorkerReviewReply;
   reviewLimit?: true;
   meta?: WorkerReportPart;
-  coalesceUntil?: number;
   residentTerminal?: true;
 };
 
@@ -177,7 +175,6 @@ export async function turnReport(
       durationMs: durationMs ?? undefined,
       ...body?.human,
     }),
-    ...(completed ? { coalesceUntil: endedAt + COMPLETION_WINDOW_MS } : {}),
   };
 }
 

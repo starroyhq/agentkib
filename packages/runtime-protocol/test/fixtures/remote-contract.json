@@ -104,6 +104,10 @@
     }
   },
   "projectAgentOverview": {
+    "withReportWait": {
+      "lead": { "sessionId": "example-lead", "reportWait": { "count": 2, "since": 1796370000000 } }
+    },
+    "beforeReportWait": { "lead": { "sessionId": "example-lead" } },
     "withContinuation": {
       "request": {
         "operation": "continue-worker",

@@ -383,6 +383,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         ),
         expect.any(Function),
         expect.stringMatching(/^[a-f0-9-]{36}$/),
+        {
+          count: 1,
+          since: expect.any(Number),
+          sourceLaneIds: [service.status(leadId)!.lanes[0]!.id],
+        },
       );
       expect(published.filter(({ payload }) => payload.turn_meta)).toMatchObject([
         { type: "item-upsert", payload: { id: reply, turn_meta: { duration_ms: 2750 } } },

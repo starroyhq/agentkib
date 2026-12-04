@@ -857,6 +857,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       });
     }
     const endedAt = Date.now();
+    const laneId = orchestration.status(leadId)!.lanes[0]!.id;
     await f.events({
       type: "turn-complete",
       turnId,
@@ -872,6 +873,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       expect.stringContaining("Synthetic terminal reply"),
       expect.any(Function),
       expect.stringMatching(/^[0-9a-f-]{36}$/),
+      { count: 1, since: endedAt, sourceLaneIds: [laneId] },
     );
     expect(await call("worker_read")).toMatchObject({
       status: "idle",
@@ -893,6 +895,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       expect.stringContaining("sent it a message directly"),
       expect.any(Function),
       expect.stringMatching(/^[0-9a-f-]{36}$/),
+      { count: 1, since: expect.any(Number), sourceLaneIds: [laneId] },
     );
     await expect
       .poll(() =>
@@ -926,6 +929,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       expect.stringContaining("turn ended: cancelled"),
       expect.any(Function),
       expect.stringMatching(/^[0-9a-f-]{36}$/),
+      { count: 1, since: expect.any(Number), sourceLaneIds: [laneId] },
     );
   });
 

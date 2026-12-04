@@ -27,6 +27,7 @@ import {
   CLAUDE_BRIDGE_PLUGIN_VERSION,
   CLAUDE_BRIDGE_PROTOCOL,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
+  PROJECT_AGENT_URGENT_TODO,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
   REMOTE_FEATURE_VERSIONS,
@@ -305,6 +306,16 @@ const finish = async () => {
       const results = await Promise.all(['worker_list','worker_open','worker_close'].map(async (name,index) =>
         JSON.parse((await request(3+index,'tools/call',{name,arguments:{}})).content[0].text)));
       log({workerTools:menu.tools.map(tool=>tool.name),workers:results[0],retiredTools:results.slice(1)});
+      if (m.includes('todo-fixture')) {
+        const todos = [];
+        for (const urgency of ['normal','blocking']) {
+          const result = await request(6+todos.length,'tools/call',{name:'worker_usertodo',arguments:{
+            action:'add',kind:'action',title:'Fixture '+urgency,body:'Private fixture',urgency,
+          }});
+          todos.push(JSON.parse(result.content[0].text));
+        }
+        log({todos});
+      }
     } else {
     const result = await fetch(server.url,{method:'POST',headers,body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'report_goal_step',arguments:{reportId:crypto.randomUUID(),outcome:m.includes('continue')?'continue':'complete',summary:'Synthetic verified work',evidence:['offline fixture assertion'],remainingWork:m.includes('continue')?['next fixture step']:[]}}})});
     const text = await result.text(); log({report:JSON.parse(text)});
@@ -415,6 +426,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     let expectUnknownCleanup: boolean;
     let sessionNotifications: ((event: unknown) => void) | undefined;
     let scopeNotifications: ScopeStamp[];
+    let urgentTodoNotifications: unknown[];
     let sendAdmissionGate: ((request: Record<string, unknown>) => Promise<void>) | undefined;
     let beforeDeleteRequest: (() => Promise<void>) | undefined;
     let useExactSendProof = false;
@@ -482,6 +494,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         (method, params) => {
           if (method === "sessions.event") sessionNotifications?.(params);
           if (method === SCOPE_CHANGED_NOTIFICATION) scopeNotifications.push(params as ScopeStamp);
+          if (method === PROJECT_AGENT_URGENT_TODO) urgentTodoNotifications.push(params);
         },
         undefined,
         checkoutWorkerFilename,
@@ -760,6 +773,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       port = (listener.address() as { port: number }).port;
       await new Promise<void>((resolve) => listener.close(() => resolve()));
       scopeNotifications = [];
+      urgentTodoNotifications = [];
       fetchWorkspaceScope = async () => [
         { id: "workspace", name: "Offline workspace", path: workspace },
       ];
@@ -2949,6 +2963,24 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(launches().at(-1)!.args).not.toContain("--mcp-config");
       expect(launches().at(-1)!.args).not.toContain("--allowedTools");
       expect(await role()).toBeUndefined();
+    });
+
+    it("publishes only the committed blocking todo through the Local Runtime", async () => {
+      const sessionId = await create();
+      await rpc("claude.managed", {
+        operation: "lead-designate",
+        sessionId,
+        deviceId: "desktop-local",
+      });
+      writeFileSync(modeFile, "todo-fixture");
+      expect((await send(sessionId)).status).toBe(200);
+      await idle(sessionId);
+      const results = frames().find(({ todos }) => todos)?.todos;
+      expect(results).toMatchObject([
+        { accepted: true, todo: { urgency: "normal" } },
+        { accepted: true, todo: { urgency: "blocking" } },
+      ]);
+      expect(urgentTodoNotifications).toEqual([{ sessionId, todoId: results[1].todo.id }]);
     });
 
     it.skipIf(process.platform !== "darwin")(

@@ -105,6 +105,61 @@ describe("user todo ledger", () => {
     expect(store.write((writes) => writes.create(input("workspace"))).number).toBe(1);
   });
 
+  it("keeps decisions and authorizations past 90 days and trims the oldest close above 500", () => {
+    const workspaceId = "workspace";
+    const older = "2026-01-01T00:00:00.000Z";
+    const closedAt = "2026-01-02T00:00:00.000Z";
+    const now = new Date("2026-05-01T00:00:00.000Z");
+    const archive = () =>
+      store.history(workspaceId, undefined, undefined, Number.MAX_SAFE_INTEGER, 501);
+    const kept = store.write((writes) => {
+      const items = Array.from({ length: 500 }, (_, index) => {
+        const item = writes.create(
+          { ...input(workspaceId), kind: index % 2 ? "authorize" : "decision" },
+          older,
+        );
+        return writes.update(item, item.revision, { state: "done", closedAt }, closedAt)!;
+      });
+      writes.prune(workspaceId, now);
+      return items;
+    });
+    expect(archive().map(({ id }) => id)).toEqual(kept.map(({ id }) => id).reverse());
+
+    const expired = store.write((writes) => {
+      const item = writes.create({ ...input(workspaceId), kind: "authorize" }, older);
+      const closed = writes.update(item, item.revision, { state: "done", closedAt: older }, older)!;
+      writes.prune(workspaceId, now);
+      return closed;
+    });
+    expect(expired.number).toBe(501);
+    expect(store.get(expired)).toBeUndefined();
+    expect(store.find(expired.id, [workspaceId])).toBeUndefined();
+    expect(archive()).toHaveLength(500);
+    expect(archive().at(-1)?.id).toBe(kept[0]?.id);
+    expect(
+      new UserTodoStore(root).write((writes) => writes.create(input(workspaceId))).number,
+    ).toBe(502);
+  });
+
+  it("uses the stale timestamp for entries without closedAt at the 90-day boundary", () => {
+    const workspaceId = "workspace";
+    const atCutoff = "2026-01-01T00:00:00.000Z";
+    const pastCutoff = "2025-12-31T23:59:59.999Z";
+    const [recent, expired] = store.write((writes) => {
+      const entries = [atCutoff, pastCutoff].map((at) => {
+        const item = writes.create(input(workspaceId), pastCutoff);
+        return writes.update(item, item.revision, { state: "stale" }, at)!;
+      });
+      writes.prune(workspaceId, new Date("2026-04-01T00:00:00.000Z"));
+      return entries;
+    });
+    expect(store.get(recent!)).toBeDefined();
+    expect(store.get(expired!)).toBeUndefined();
+    expect(store.history(workspaceId, undefined, undefined, Number.MAX_SAFE_INTEGER, 10)).toEqual([
+      recent,
+    ]);
+  });
+
   it.each(["send", "queue-add"] as const)(
     "only recognizes a durable receipt for the exact %s, session and device",
     (operation) => {

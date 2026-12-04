@@ -67,6 +67,7 @@ import {
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
 import { MAX_TEXT } from "../../../packages/backend/src/orchestration-tools";
+import { mutateUserTodo } from "../../../packages/backend/src/orchestration/user-todo-actions";
 import {
   REVIEW_EXPIRY_MS,
   REVIEW_STALL_MS,
@@ -8615,6 +8616,94 @@ describe("Project Agent user todos", () => {
   };
   const tool = async (owner: OrchestrationService, input: Record<string, unknown>) =>
     parse(await owner.call(LEAD, "worker_usertodo", input));
+
+  it("refuses to add a todo when the lead device changes between lookup and write", async () => {
+    const { lanes } = host();
+    const owner = service(lanes);
+    owner.designate(OWNER);
+    const add = owner.userTodos.tool.bind(owner.userTodos);
+    const entry = vi.spyOn(owner.userTodos, "tool");
+    entry.mockImplementationOnce((lead, input) => {
+      expect(lead.deviceId).toBe(DEVICE);
+      owner.registry.update(LEAD, (current) => {
+        current.deviceId = "replacement-device";
+      });
+      return add(lead, input);
+    });
+    expect(await tool(owner, decision)).toMatchObject({
+      accepted: false,
+      reason: codes.delegationPaused,
+    });
+    expect(entry).toHaveBeenCalledOnce();
+    expect(owner.userTodos.summary(["w1"]).entries).toEqual([]);
+  });
+
+  it("refuses a todo after lead authorization changes", async () => {
+    const { lanes } = host();
+    const owner = service(lanes);
+    owner.designate(OWNER);
+    owner.pause(LEAD, "authorization-changed");
+    expect(await tool(owner, decision)).toMatchObject({
+      accepted: false,
+      reason: codes.delegationPaused,
+    });
+    expect(owner.userTodos.summary(["w1"]).entries).toEqual([]);
+  });
+
+  it("allows updating only the note after the user closes a todo", async () => {
+    const { lanes } = host();
+    const owner = service(lanes);
+    owner.designate(OWNER);
+    const title = "Check the build";
+    const body = "Review the signing log.";
+    const { todo } = await tool(owner, { action: "add", kind: "action", title, body });
+    const closed = mutateUserTodo(
+      owner.userTodos,
+      { action: "close", id: todo.id, revision: todo.revision, requestId: randomUUID() },
+      ["w1"],
+      DEVICE,
+    );
+    expect(closed).toMatchObject({ accepted: true, todo: { state: "done" } });
+    const update = { action: "update", id: todo.id, revision: closed.todo!.revision };
+    expect(await tool(owner, { ...update, title: "Overwrite the closed item" })).toMatchObject({
+      accepted: false,
+      reason: codes.userTodoAlreadyResolved,
+    });
+    expect(await tool(owner, { ...update, leadNote: "Verified the signing log." })).toMatchObject({
+      accepted: true,
+      todo: { state: "done", title, body, leadNote: "Verified the signing log." },
+    });
+  });
+
+  it("limits each lead generation to 50 unresolved todos", async () => {
+    const { lanes } = host();
+    const owner = service(lanes);
+    const lead = owner.designate(OWNER);
+    for (let number = 1; number <= 50; number++) {
+      expect(await tool(owner, { ...decision, title: `Choose build ${number}` })).toMatchObject({
+        accepted: true,
+        todo: { number },
+      });
+    }
+    expect(await tool(owner, { ...decision, title: "Choose build 51" })).toMatchObject({
+      accepted: false,
+      reason: codes.userTodoLimitReached,
+    });
+    expect((await tool(owner, { action: "list" })).entries).toHaveLength(50);
+    await owner.release(LEAD);
+    owner.registry.create({
+      ...OWNER,
+      createdAt: new Date(Date.parse(lead.createdAt) + 1000).toISOString(),
+      scope: lead.scope,
+      paused: false,
+      reason: null,
+    });
+    expect(await tool(owner, { ...decision, title: "Choose build 51" })).toMatchObject({
+      accepted: true,
+      todo: { number: 51 },
+    });
+    expect((await tool(owner, { action: "list" })).entries).toHaveLength(1);
+  });
 
   it("deduplicates creation, keeps released items and hides them from the next lead generation", async () => {
     const { lanes } = host();

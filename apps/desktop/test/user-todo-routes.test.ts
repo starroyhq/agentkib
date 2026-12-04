@@ -20,12 +20,14 @@ describe("user todo conversation routes", () => {
   let web: WebAccessService;
   let received: Record<string, unknown>[];
   let busy: boolean;
+  let loseReply: boolean;
   let session: { id: string; workspace_id: string; agent: string };
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), "agentkib-todo-route-"));
     received = [];
     busy = false;
+    loseReply = false;
     session = { id: "lead", workspace_id: "workspace", agent: "codex" };
     const workspace = { id: "workspace", path: root, name: "Workspace" };
     todos = new UserTodoService(root, {
@@ -64,6 +66,7 @@ describe("user todo conversation routes", () => {
           case "queue-add":
           case "send": {
             received.push(request);
+            if (loseReply) throw new Error("fixture lost the reply after dispatch");
             const id = String(request.requestId);
             claimManagedCommand(root, id, session.id, "fixture", String(request.deviceId), {
               operation: request.operation,
@@ -175,6 +178,54 @@ describe("user todo conversation routes", () => {
       });
       expect(await web.localRequest("/user-todo?workspaceId=unregistered")).toMatchObject({
         status: 403,
+      });
+    },
+  );
+
+  it.each(["send", "queue-add"] as const)(
+    "keeps a choice pending reconciliation after the admitted %s loses its reply",
+    async (operation) => {
+      busy = operation === "queue-add";
+      loseReply = true;
+      const todo = decision();
+      const input = {
+        action: "choose",
+        id: todo.id,
+        revision: todo.revision,
+        requestId: randomUUID(),
+        optionId: "a",
+      };
+      const first = await web.localRequest("/user-todo", input);
+      expect(first).toMatchObject({
+        status: 200,
+        body: {
+          accepted: true,
+          todo: { id: todo.id, state: "chosen", delivery: { state: "unknown" } },
+        },
+      });
+      expect(await web.localRequest("/user-todo", input)).toEqual(first);
+      const chosen = (first.body as UserTodoMutationResult).todo!;
+      expect(
+        await web.localRequest("/user-todo", {
+          ...input,
+          revision: chosen.revision,
+          requestId: randomUUID(),
+          optionId: "b",
+        }),
+      ).toMatchObject({
+        status: 409,
+        body: {
+          accepted: false,
+          error: REMOTE_ERROR_CODES.userTodoAlreadyResolved,
+          reason: REMOTE_ERROR_CODES.userTodoAlreadyResolved,
+          todo: chosen,
+        },
+      });
+      expect(received).toEqual([expect.objectContaining({ operation, sessionId: session.id })]);
+      expect(todos.store.get(todo)).toMatchObject({
+        state: "chosen",
+        delivery: { state: "unknown" },
+        reply: { operation, requestId: received[0]?.requestId },
       });
     },
   );

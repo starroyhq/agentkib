@@ -25,22 +25,25 @@ const workspaces = [workspaceId];
 describe("user todo choices", () => {
   let root: string;
   let service: UserTodoService;
-  const make = (kind: "action" | "decision" = "decision") =>
+  const make = (kind: "action" | "decision" = "decision", createdAt?: string) =>
     service.store.write((writes) =>
-      writes.create({
-        workspaceId,
-        kind,
-        origin: { leadSessionId, leadCreatedAt: "2026-12-04T01:00:00Z" },
-        title: "Check",
-        body: "Pick a build.",
-        urgency: "normal",
-        ...(kind === "decision" && {
-          options: [
-            { id: "a", label: "Alpha" },
-            { id: "b", label: "Beta" },
-          ],
-        }),
-      }),
+      writes.create(
+        {
+          workspaceId,
+          kind,
+          origin: { leadSessionId, leadCreatedAt: "2026-12-04T01:00:00Z" },
+          title: "Check",
+          body: "Pick a build.",
+          urgency: "normal",
+          ...(kind === "decision" && {
+            options: [
+              { id: "a", label: "Alpha" },
+              { id: "b", label: "Beta" },
+            ],
+          }),
+        },
+        createdAt,
+      ),
     );
   beforeEach(() => {
     root = mkdtempSync(path.join(tmpdir(), "agentkib-todo-choose-"));
@@ -216,7 +219,63 @@ describe("user todo choices", () => {
     expect(retry.dispatch?.requestId).not.toBe(first.dispatch?.requestId);
   });
 
-  it("binds the archive cursor to its workspace and filter, preserving highest numbers after pruning", () => {
+  it("keeps a newly closed older action at the 200-item archive limit", () => {
+    const now = Date.now();
+    const old = make("action", new Date(now - 2 * 86_400_000).toISOString());
+    const yesterday = new Date(now - 86_400_000).toISOString();
+    const seeded = service.store.write((writes) =>
+      Array.from({ length: 200 }, () => {
+        const item = writes.create(
+          {
+            workspaceId,
+            kind: "action",
+            origin: old.origin,
+            title: "Another action",
+            body: "An already closed action.",
+            urgency: "normal",
+          },
+          yesterday,
+        );
+        return writes.update(
+          item,
+          item.revision,
+          { state: "done", closedAt: yesterday },
+          yesterday,
+        )!;
+      }),
+    );
+    const archive = () =>
+      service.store.history(workspaceId, undefined, undefined, Number.MAX_SAFE_INTEGER, 201);
+    expect(archive()).toHaveLength(200);
+    const closed = mutateUserTodo(
+      service,
+      { action: "close", id: old.id, revision: old.revision, requestId: randomUUID() },
+      workspaces,
+      device,
+    );
+    expect(closed).toMatchObject({
+      accepted: true,
+      todo: { id: old.id, number: 1, state: "done" },
+    });
+    expect(archive()).toHaveLength(200);
+    expect(service.store.get(seeded[0]!)).toBeUndefined();
+    expect(service.store.get(seeded.at(-1)!)).toBeDefined();
+    expect(
+      mutateUserTodo(
+        service,
+        {
+          action: "reopen",
+          id: old.id,
+          revision: closed.todo!.revision,
+          requestId: randomUUID(),
+        },
+        workspaces,
+        device,
+      ),
+    ).toMatchObject({ accepted: true, todo: { id: old.id, state: "open" } });
+  });
+
+  it("binds archive cursors to their scope and never reuses numbers after expiry", () => {
     function close() {
       const todo = make("action");
       mutateUserTodo(
@@ -239,9 +298,8 @@ describe("user todo choices", () => {
     ).toThrow("invalid_input");
     expect(() => service.history({ workspaceId }, [])).toThrow(codes.workspaceNotAuthorized);
     service.store.write((writes) => writes.prune(workspaceId, new Date("2100-01-01")));
-    expect(service.history({ workspaceId }, workspaces).entries.map(({ id }) => id)).toEqual([
-      second.id,
-    ]);
+    expect(service.history({ workspaceId }, workspaces).entries).toEqual([]);
+    expect(service.store.find(second.id, workspaces)).toBeUndefined();
     expect(make().number).toBe(3);
   });
 });

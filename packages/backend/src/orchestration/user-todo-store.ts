@@ -72,7 +72,7 @@ const decode = ({ record }: Row): StoredUserTodo => JSON.parse(record) as Stored
 
 function readTodo(database: DatabaseSync, { workspaceId, id }: UserTodoKey) {
   const row = database
-    .prepare("SELECT record FROM user_todos WHERE workspace_id=? AND id=?")
+    .prepare("SELECT record FROM user_todos WHERE workspace_id=? AND id=? AND state <> 'pruned'")
     .get(workspaceId, id) as Row | undefined;
   return row && decode(row);
 }
@@ -96,23 +96,29 @@ export class UserTodoWrites {
   }
 
   prune(workspaceId: string, now: Date): void {
-    // Keep the highest number as the allocation watermark even if that row is past retention.
     const cutoff = new Date(now.getTime() - 90 * 24 * 60 * 60_000).toISOString();
     this.database
-      .prepare(`WITH archive AS (
-      SELECT id, number, json_extract(record,'$.closedAt') AS closed,
-        json_extract(record,'$.kind') IN ('decision','authorize') AS decision,
-        row_number() OVER (
-          PARTITION BY json_extract(record,'$.kind') IN ('decision','authorize')
-          ORDER BY number DESC
-        ) AS position
+      .prepare(`WITH closed AS (
+      SELECT id, number, COALESCE(json_extract(record,'$.closedAt'), json_extract(record,'$.updatedAt')) AS closed_at,
+        json_extract(record,'$.kind') IN ('decision','authorize') AS decision
       FROM user_todos WHERE workspace_id=? AND state IN ('done','withdrawn','stale')
+    ), archive AS (
+      SELECT id, closed_at, decision,
+        row_number() OVER (
+          PARTITION BY decision ORDER BY closed_at DESC, number DESC
+        ) AS position
+      FROM closed
     )
-    DELETE FROM user_todos WHERE id IN (
-      SELECT id FROM archive WHERE number < (SELECT max(number) FROM user_todos WHERE workspace_id=?)
-        AND ((decision AND position > 500) OR (NOT decision AND (position > 200 OR closed < ?)))
+    UPDATE user_todos SET state='pruned', record='{}' WHERE id IN (
+      SELECT id FROM archive WHERE (decision AND position > 500)
+        OR (NOT decision AND (position > 200 OR closed_at < ?))
     )`)
-      .run(workspaceId, workspaceId, cutoff);
+      .run(workspaceId, cutoff);
+    // If the highest number was pruned, retain its number with the content erased.
+    this.database
+      .prepare(`DELETE FROM user_todos WHERE workspace_id=? AND state='pruned'
+        AND number < (SELECT max(number) FROM user_todos WHERE workspace_id=?)`)
+      .run(workspaceId, workspaceId);
   }
 
   create(input: NewUserTodo, now = new Date().toISOString()): StoredUserTodo {
@@ -233,7 +239,7 @@ export class UserTodoStore {
   find(id: string, workspaces: readonly string[]): StoredUserTodo | undefined {
     return this.#read((database) => {
       const row = database
-        .prepare(`SELECT record FROM user_todos WHERE id=?
+        .prepare(`SELECT record FROM user_todos WHERE id=? AND state <> 'pruned'
         AND workspace_id IN (SELECT value FROM json_each(?))`)
         .get(id, JSON.stringify(workspaces)) as Row | undefined;
       return row && decode(row);

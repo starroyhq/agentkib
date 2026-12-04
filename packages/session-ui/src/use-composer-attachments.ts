@@ -9,6 +9,7 @@ type ComposerAttachment = {
   result?: UploadedAttachment;
   failed?: boolean;
   fromFork?: boolean;
+  keptAfterFork?: boolean;
   pendingUpload?: boolean;
   previewUrl?: string;
 };
@@ -40,7 +41,9 @@ export function createComposerAttachmentDrafts({ forkOnly = false } = {}) {
         items,
         save(items: RetainedAttachment[]) {
           if (openedAt !== revision) return;
-          const retained = forkOnly ? items.filter((item) => item.fromFork) : items;
+          const retained = forkOnly
+            ? items.filter((item) => item.fromFork || item.keptAfterFork)
+            : items;
           if (retained.length) drafts.set(key, retained);
         },
       };
@@ -114,7 +117,7 @@ export function useComposerAttachments({
   }, [releaseFiles, setUploads]);
 
   useLayoutEffect(() => {
-    const retained = granted && retainedKey ? retainedDrafts?.take(retainedKey) : undefined;
+    const retained = retainedKey ? retainedDrafts?.take(retainedKey) : undefined;
     const items = (retained?.items ?? []).map((item) => {
       const previewUrl = item.failed ? undefined : attachmentPreview(item.file);
       if (previewUrl) previewUrls.current.set(item.key, previewUrl);
@@ -134,7 +137,19 @@ export function useComposerAttachments({
       );
       releaseFiles();
     };
-  }, [sessionId, authority, granted, retainedDrafts, retainedKey, releaseFiles, setUploads]);
+  }, [sessionId, authority, retainedDrafts, retainedKey, releaseFiles, setUploads]);
+
+  useLayoutEffect(() => {
+    if (granted || !active.current.size) return;
+    const interrupted = active.current;
+    active.current = new Map();
+    for (const abort of interrupted.values()) abort.abort();
+    setUploads((items) =>
+      items.map((item) =>
+        interrupted.has(item.key) && !item.result ? { ...item, failed: true } : item,
+      ),
+    );
+  }, [granted, setUploads]);
 
   const releasePreview = useCallback((key: string) => {
     const url = previewUrls.current.get(key);
@@ -217,6 +232,7 @@ export function useComposerAttachments({
       file,
       percent: 0,
       fromFork: previous?.fromFork,
+      keptAfterFork: previous?.keptAfterFork,
       pendingUpload: previous?.pendingUpload,
       previewUrl,
     };
@@ -268,15 +284,31 @@ export function useComposerAttachments({
     if (canUpload) uploadForkFiles();
   }, [retainedKey, canUpload]);
 
+  function deleteUpload(result: UploadedAttachment) {
+    return client.request("attachments/delete", {
+      sessionId,
+      attachmentId: result.id,
+      version: result.version,
+    });
+  }
+
   function moveToFork(key: string) {
-    if (!draftItems.current.length) return true;
-    const files = draftItems.current.flatMap(({ file }) => (file ? [file] : []));
-    if (!granted || !retainedDrafts || !retainedKey || files.length !== draftItems.current.length)
-      return false;
+    const items = draftItems.current;
+    if (!items.length) return;
+    const files = items.flatMap(({ file }) => (file ? [file] : []));
+    if (!granted || !retainedDrafts || !retainedKey || files.length !== items.length) {
+      // Web normally drops ordinary attachments on navigation. Keep the ones
+      // that could not move with this draft under their original session key.
+      setUploads(items.map((item) => ({ ...item, keptAfterFork: true })));
+      return;
+    }
     // Uploaded IDs are tied to the source session. Stage the original bytes under the branch.
     retainedDrafts.stageForFork(key, files);
     clear();
-    return true;
+    for (const { result } of items)
+      // The source upload is unreferenced after the move. The host prunes it
+      // if this cleanup request fails; the branch keeps its own local file.
+      if (result) void deleteUpload(result).catch(() => {});
   }
 
   async function remove(item: ComposerAttachment) {
@@ -286,13 +318,9 @@ export function useComposerAttachments({
     releasePreview(item.key);
     count.current = Math.max(0, count.current - 1);
     setUploads((items) => items.filter((entry) => entry.key !== item.key));
-    if (item.result) {
+    if (item.result && granted) {
       try {
-        await client.request("attachments/delete", {
-          sessionId,
-          attachmentId: item.result.id,
-          version: item.result.version,
-        });
+        await deleteUpload(item.result);
       } catch {
         if (requestGeneration === generation.current) onError(copy.error);
       }

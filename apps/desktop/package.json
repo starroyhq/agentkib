@@ -86,7 +86,7 @@
     "@vitejs/plugin-react": "^6.1.2",
     "cross-env": "^10.1.0",
     "dmg-builder": "26.17.0",
-    "electron": "^44.9.1",
+    "electron": "^44.12.1",
     "electron-builder": "^26.17.0",
     "electron-builder-squirrel-windows": "26.17.0",
     "electron-vite": "^6.0.0",

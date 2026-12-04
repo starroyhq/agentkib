@@ -1604,6 +1604,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           });
           dispatchManagedCommand(f.root, work.requestId);
         }
+        const waiting = { id: randomUUID(), text: "Worker report queued behind the old dispatch" };
+        const canAttach = scenario === "work only" || scenario === "work and receipt";
+        if (canAttach) host.addReport(id, work.deviceId, waiting.text, waiting.id);
         await previous.shutdown();
         const owner = f.makeOwner(undefined, undefined, 60_000);
         f.registerForeground();
@@ -1646,17 +1649,17 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           await expect(verify!(claim.assertAuthorized, true)).resolves.toBe(false);
           const transfer = vi.fn((reports) => ({ moved: new Set(reports), remaining: false }));
           expect(owner.drainReturnedReports(id, transfer, true)).toBe(false);
-          expect(transfer).not.toHaveBeenCalled();
+          expect(transfer).toHaveBeenCalledExactlyOnceWith([{ ...waiting, mergedIds: [] }]);
+          expect(host.peek(id)?.work).toEqual(stored?.work.filter(({ id }) => id === work.id));
           expect(owner.managedWorkspace(id)).toBe(source.target.workspaceId);
           expect(accept).toHaveBeenCalledOnce();
           if (scenario === "work only") {
-            expect(host.peek(id)).toEqual(stored);
             host.complete(id, work.requestId, { success: true, usage: null });
             await expect(verify!(claim.assertAuthorized, true)).resolves.toBe(true);
             expect(owner.managedWorkspace(id)).toBeNull();
           }
         }
-        if (scenario !== "work only") expect(host.peek(id)).toEqual(stored);
+        if (!canAttach) expect(host.peek(id)).toEqual(stored);
         expect(receipt()).toEqual(beforeReceipt);
         expect(readFileSync(transcript, "utf8")).toBe(before);
         expect(f.frames()).toEqual([]);
@@ -2313,7 +2316,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         const bridge = { ...f.bridge, reconcileManagedReports: reconcile };
         const success = scenario === "verified";
         await expect(
-          f.owner.adoptExitedTerminal(f.id, bridge, () => "lead-owner", () => true),
+          f.owner.adoptExitedTerminal(
+            f.id,
+            bridge,
+            () => "lead-owner",
+            () => true,
+          ),
         ).resolves.toBe(success);
         expect(reconcile).toHaveBeenCalledExactlyOnceWith(f.id, expect.any(Function), true);
         expect(f.owner.queuedReports(f.id)).toBe(success ? 1 : 0);

@@ -1,3 +1,10 @@
+import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
+import type { LeadTransferContext } from "./orchestration/lead-transfer";
+import type { LeadReportTransferAdapter } from "./orchestration/lead-report-transfer-types";
+import { LeadReportTransfers } from "./orchestration/lead-report-transfer";
+import type { BriefingEvidence } from "./orchestration/lead-transfer-briefing";
+import { leadReportDispatchOptions } from "./orchestration/lead-report-identities";
+import type { LeadReportOptions } from "./report-delivery";
 import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
 import { LeadReportPumps } from "./orchestration/lead-report-pumps";
 import { leadOverview } from "./orchestration/lead-overview";
@@ -17,7 +24,7 @@ import {
   reportAllowedWithoutProviderControl,
   restoreParkedProviderReports,
 } from "./sessions/provider-policy-work";
-import { LeadReportUsageLimit } from "./message-lead-reports";
+import { LeadReportUsageLimit, leadReportUsageHold } from "./message-lead-reports";
 import { createHash, randomUUID } from "node:crypto";
 import {
   REMOTE_ERROR_CODES,
@@ -63,7 +70,7 @@ import type { HostResourceSummary } from "./host-resource-summary";
 import {
   leadStatusReportTexts,
   orderUsageBacklog,
-  nextLeadReport,
+  selectLeadReportForDispatch,
   queueHeldReports,
   recordReports,
   reportFailure,
@@ -266,6 +273,8 @@ export type DeferredCodexSendResult =
  * The existing session controls and reads. Calls about a Worker go to its assigned provider.
  */
 export type LaneHost = {
+  reportTransfer?: LeadReportTransferAdapter;
+  leadTransferred?(source: string, target: string): void;
   terminalLeadOwnsEndpoint?(id: string): boolean;
   resumeDueUsageLimit?(sessionId: string): void;
   workerQueueChanged?(sessionId: string): void;
@@ -379,6 +388,7 @@ export class OrchestrationService {
   #completions = new Map<string, { until: number; reports: LaneReport[] }>();
   #notifications: OrchestrationNotifications;
   #reportPumps = new LeadReportPumps();
+  #reportTransfers?: LeadReportTransfers;
   #reservingReportTurn = new Set<string>();
   #readyUsageHolds = new Map<string, boolean>();
   #endedUsageHolds = new Set<string>();
@@ -410,6 +420,7 @@ export class OrchestrationService {
       text: string,
       canSend?: () => boolean,
       reportId?: string,
+      options?: LeadReportOptions,
     ) => boolean | Promise<boolean> = () => false,
     /** Reports queued for a lead's next turn (`ClaudeManagedReadOwner.queuedReports`). */
     readonly queuedReports: (leadSessionId: string) => number = () => 0,
@@ -426,6 +437,10 @@ export class OrchestrationService {
     ) => boolean = () => false,
   ) {
     this.registry = new LeadRegistry(dataDir, bootId, lanes.antigravityAcpEnabled === true);
+    if (lanes.reportTransfer)
+      this.#reportTransfers = new LeadReportTransfers(this.registry, lanes.reportTransfer, (id) =>
+        this.#kickReports(id),
+      );
     this.#reviews = new WorkerReviewRuntime(
       this.registry,
       {
@@ -699,16 +714,50 @@ export class OrchestrationService {
     });
   }
 
+  acceptsTransferredReports(...args: Parameters<LeadReportTransfers["acceptsReturned"]>) {
+    return this.#reportTransfers?.acceptsReturned(...args) === true;
+  }
+
+  /** Internal staging only. The public transfer route still requires separate approval. */
+  async transferLeadReports(
+    request: ProjectAgentLeadTransferInput,
+    context: LeadTransferContext,
+    evidence: BriefingEvidence,
+  ) {
+    const reports = this.#reportTransfers;
+    if (!reports) throw new Error(REMOTE_ERROR_CODES.orchestrationUnavailable);
+    const { sessionId, targetSessionId } = request;
+    const result = await reports.transfer(
+      this.#reportPumps,
+      request,
+      context,
+      evidence,
+      () => this.#reportBatch(sessionId, [], Date.now(), true),
+      (lead, entry) => this.#enabledReport(lead, entry),
+    );
+    if (!this.registry.get(sessionId)) await this.#clearLeadState(sessionId);
+    this.lanes.leadTransferred?.(sessionId, targetSessionId);
+    this.delegationChanged();
+    this.#kickReports(targetSessionId);
+    const target = this.registry.get(targetSessionId);
+    if (target) void reports.recheck(target).catch(() => undefined);
+    return result;
+  }
+
   /** Ends the lead role; its lanes stay as ordinary sessions. */
   async release(sessionId: string): Promise<boolean> {
     const removed = this.registry.remove(sessionId);
+    await this.#clearLeadState(sessionId);
+    return removed;
+  }
+
+  async #clearLeadState(sessionId: string) {
     this.#leadUsageHolds.delete(sessionId);
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);
     this.#completions.delete(sessionId);
     this.#notifications.remove(sessionId);
     await this.#endpoints.revoke(sessionId);
-    return removed;
   }
 
   /**
@@ -863,6 +912,7 @@ export class OrchestrationService {
 
   async #checkReportRecovery(sessionId: string): Promise<void> {
     const current = this.registry.get(sessionId);
+    if (current) void this.#reportTransfers?.recheck(current).catch(() => undefined);
     if (current?.reason !== "usage-limit") return;
     if (this.#endedUsageHolds.delete(sessionId)) {
       this.#releaseUsageHold(sessionId, Date.now());
@@ -1798,36 +1848,29 @@ export class OrchestrationService {
       while (!this.#closed && !this.#reportPumps.transferring(leadId)) {
         if (!this.#enabledLead(leadId)) return;
         const lead = this.registry.get(leadId);
-        if (!lead || lead.reason === "authorization-changed" || lead.reason === "user-paused")
-          return;
+        if (!lead || lead.reason === "authorization-changed") return;
         const canUseHeldReport = (current: Lead) =>
           !current.paused ||
           (current.reason === "usage-limit" && this.#readyUsageHolds.has(leadId));
-        // A native turn can complete before the continuation dispatch returns.
-        // Give the upgrade report priority without waiting on an unresolved receipt.
-        const waitingForUpgradeReport = (entry: ReportDelivery) =>
-          !entry.quitLaneId &&
-          lead.lanes.some(
-            (lane) =>
-              entry.sourceLaneIds?.includes(lane.id) &&
-              this.isUpgradeDispatching(lane.sessionId, { leadId, laneId: lane.id }),
-          );
-        const due = (entry: ReportDelivery) =>
-          this.#enabledReport(lead, entry) &&
-          !waitingForUpgradeReport(entry) &&
-          ((entry.retryAt ?? 0) <= Math.max(now, Date.now()) ||
-            ((usageReady || this.#readyUsageHolds.has(leadId)) &&
-              entry.failure?.code === "usage-limit"));
-        const report = nextLeadReport(lead.reportDeliveries, due, canUseHeldReport(lead));
+        const report = selectLeadReportForDispatch(lead, {
+          now: Math.max(now, Date.now()),
+          usageReady: usageReady || this.#readyUsageHolds.has(leadId),
+          regular: canUseHeldReport(lead),
+          enabled: (entry) => this.#enabledReport(lead, entry),
+          upgrading: (lane) =>
+            this.isUpgradeDispatching(lane.sessionId, { leadId, laneId: lane.id }),
+        });
         if (!report) return this.#finishUsageHold(leadId);
         const started = performance.now();
+        const briefing = report.kind === "lead-briefing";
         const allowed = (current: Lead) =>
-          report.quitLaneId
+          briefing ||
+          (report.quitLaneId
             ? current.reason !== "user-paused" &&
               current.lanes.some(
                 (lane) => lane.id === report.quitLaneId && this.#inAssignedWorkspace(lane),
               )
-            : canUseHeldReport(current) && this.#assignedReport(current, report);
+            : canUseHeldReport(current) && this.#assignedReport(current, report));
         if (!allowed(lead)) {
           if (!report.quitLaneId) {
             this.#delayReport(lead, report, now, started, {
@@ -1843,12 +1886,17 @@ export class OrchestrationService {
           });
           continue;
         }
-        const turnBlock = !report.quitLaneId && leadAutoTurnBlock(lead);
+        const turnBlock = !briefing && !report.quitLaneId && leadAutoTurnBlock(lead);
         if (turnBlock) {
           this.pause(leadId, turnBlock);
           this.delegationChanged();
           return;
         }
+        const usageHold = () =>
+          leadReportUsageHold(
+            this.leadLimited(leadId),
+            allowManualUsage || this.#readyUsageHolds.get(leadId),
+          );
         const canSend = () => {
           const current = this.registry.get(leadId);
           if (
@@ -1862,29 +1910,17 @@ export class OrchestrationService {
             !this.#enabledReport(current, report)
           )
             return false;
-          const limited = this.leadLimited(leadId);
-          if (
-            limited &&
-            (limited !== "manual-resume" ||
-              !(allowManualUsage || this.#readyUsageHolds.get(leadId)))
-          )
-            throw new LeadReportUsageLimit(
-              "usage-limit",
-              limited === "manual-resume" ? "user" : "native-reset",
-            );
+          const hold = usageHold();
+          if (hold) throw hold;
           return true;
         };
         try {
-          const limited = this.leadLimited(leadId);
-          if (
-            limited &&
-            (limited !== "manual-resume" ||
-              !(allowManualUsage || this.#readyUsageHolds.get(leadId)))
-          ) {
+          const hold = usageHold();
+          if (hold) {
             this.#readyUsageHolds.delete(leadId);
-            const needsUser = limited === "manual-resume";
-            const resumeWhen = needsUser ? "user" : "native-reset";
-            const failure = reportFailure(new LeadReportUsageLimit("usage-limit", resumeWhen));
+            const resumeWhen = hold.resumeWhen;
+            const needsUser = resumeWhen === "user";
+            const failure = reportFailure(hold);
             this.#delayReport(lead, report, now, started, failure);
             // This is the lead's configured usage hold, not a report delivery failure.
             if (!lead.paused && !report.quitLaneId) {
@@ -1915,6 +1951,7 @@ export class OrchestrationService {
             report.text,
             canSend,
             report.reportId,
+            ...leadReportDispatchOptions(this.registry.dataDir, lead, report),
           );
           const merged = typeof result === "boolean" ? result : await result;
           const stillAssigned = this.registry.get(leadId)?.createdAt === lead.createdAt;

@@ -1,3 +1,4 @@
+import { leadReportTransferAdapter } from "./orchestration/lead-report-transfer-adapter";
 import { codexWorkspaceResume, withCodexWorkspaceResume } from "./agents/codex/workspace-resume";
 import { withPersonStop } from "./sessions/person-stop";
 import { Context } from "./context";
@@ -106,10 +107,8 @@ import {
   observeOpenedWorker,
   projectAgentRoleAdapters,
 } from "./agents/project-agent-role-adapters";
-import {
-  ClaudeHostStateStore,
-  readManagedClaudeReportReplay,
-} from "./agents/claude/claude-host-state";
+import { ClaudeHostStateStore } from "./agents/claude/claude-host-state";
+import { readManagedClaudeReportReplay } from "./agents/claude/claude-lead-report-transfer";
 import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-input";
 import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";
@@ -237,6 +236,7 @@ import {
   LeadReportNotDispatched,
   MessageLeadReports,
   leadReportReceiptReader,
+  leadReportTransferReceiptReader,
 } from "./message-lead-reports";
 import { SessionSentAttachments } from "./session-sent-attachments";
 import { usageLimitAutoContinue, usageLimitView } from "./usage-limit";
@@ -1033,7 +1033,7 @@ export class TypeScriptBackend {
             devin(sessionId) ||
             antigravity(sessionId),
           async (sessionId, deviceId, text, ...admission) => {
-            const [canSend, reportId] = admission;
+            const [canSend, reportId, reportOptions] = admission;
             if (
               this.#claudeBridge?.canQueueLeadReport(sessionId) === true &&
               (claudeExecution(sessionId) !== "agentkib" ||
@@ -1041,8 +1041,15 @@ export class TypeScriptBackend {
             ) {
               if (canSend && !canSend())
                 throw new LeadReportNotDispatched("report-authorization-changed");
-              const prior = readManagedClaudeReportReplay(dataDir, sessionId, reportId);
-              return prior ?? this.#claudeBridge.queueReport(sessionId, text, reportId);
+              const prior = readManagedClaudeReportReplay(
+                dataDir,
+                sessionId,
+                reportId,
+                reportOptions?.requestId,
+              );
+              return (
+                prior ?? this.#claudeBridge.queueReport(sessionId, text, reportId, reportOptions)
+              );
             }
             // A quit report can arrive before the session catalog initializes the providers.
             if (
@@ -1063,7 +1070,9 @@ export class TypeScriptBackend {
             if (canSend && !canSend())
               throw new LeadReportNotDispatched("report-authorization-changed");
             const prior = this.#claudeBridge?.reportReceipt(sessionId, reportId);
-            return prior ?? leadOwner.queueReport(sessionId, deviceId, text, reportId);
+            return (
+              prior ?? leadOwner.queueReport(sessionId, deviceId, text, reportId, reportOptions)
+            );
           },
           (sessionId) =>
             leadOwner.queuedReports(sessionId) +
@@ -2517,6 +2526,7 @@ export class TypeScriptBackend {
   #codexLeadReports = new MessageLeadReports({
     dataDir: () => this.#dataDir,
     receipt: leadReportReceiptReader(() => this.#dataDir),
+    transferReceipt: leadReportTransferReceiptReader(() => this.#dataDir),
     live: (sessionId) =>
       this.#withWebRead((owner) =>
         owner.request({ operation: "live", sessionId, experimentalEnabled: true }),
@@ -2615,6 +2625,22 @@ export class TypeScriptBackend {
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
       terminalLeadOwnsEndpoint: (id) => this.#claudeBridge?.holdsLeadEndpoint(id) === true,
+      reportTransfer: leadReportTransferAdapter((id) => {
+        const provider = sessionProviderDeclaration(session(id)?.agent);
+        if (
+          this.#claudeManaged &&
+          (provider?.connection?.kind === "terminal-bridge" || this.#claudeBridge?.handles(id))
+        )
+          return { kind: "claude", bridge: this.#claudeBridge, managed: this.#claudeManaged };
+        if (dsh(id) || provider?.connection?.kind === "plugin-bridge")
+          return { kind: "message", reports: this.#dshLeadReports };
+        if (provider?.projectAgent?.lead)
+          return { kind: "message", reports: this.#codexLeadReports };
+      }),
+      leadTransferred: (source, target) => {
+        this.#claudeBridge?.leadChanged(source);
+        this.#claudeBridge?.leadChanged(target);
+      },
       resumeDueUsageLimit: (id) => {
         this.#webRead?.resumeDueUsageLimit(id);
         this.#claudeBridge?.leadChanged(id);

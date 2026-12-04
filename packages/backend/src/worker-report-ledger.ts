@@ -47,12 +47,12 @@ export function rememberWorkerReport(
   sessionId: string,
   delivery: ReportDelivery,
 ): void {
-  const parts = delivery.parts;
-  if (!parts?.length || parts.some(({ meta }) => !meta)) return;
+  const parts = delivery.parts?.every(({ meta }) => meta) ? delivery.parts : undefined;
+  // The request proof is needed for transfer even when there is no structured report card.
   const view: WorkerReportView = {
     reportId: delivery.reportId,
-    parts: parts.map(({ meta }) => meta!),
-    ...(parts.map(({ text }) => text).join("\n\n") !== delivery.text
+    parts: parts?.map(({ meta }) => meta!) ?? [],
+    ...(parts?.map(({ text }) => text).join("\n\n") !== delivery.text
       ? { omittedDetails: true }
       : {}),
   };
@@ -104,7 +104,7 @@ export function appendWorkerReportMessage(
   sessionId: string,
   requestId: string,
   previous: string,
-  reportId: string,
+  reportIds: readonly string[],
   text: string,
 ): void {
   write(dataDir, (database) => {
@@ -119,7 +119,7 @@ export function appendWorkerReportMessage(
       database,
       sessionId,
       { type: "request", id: requestId },
-      [...ids, reportId],
+      [...ids, ...reportIds],
       text,
     );
   });
@@ -154,6 +154,65 @@ export function anchorWorkerReportMessage(
           )
           .run(proof.type, proof.id, sessionId, requestId).changes,
     ),
+  );
+}
+
+export function readWorkerReportMessageIds(
+  dataDir: string,
+  sessionId: string,
+  requestId: string,
+  text: string,
+): string[] | undefined {
+  try {
+    return (
+      withManagedLedgerReader(dataDir, (database) => {
+        const row = database
+          .prepare(
+            "SELECT report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=? AND fingerprint=?",
+          )
+          .get(sessionId, requestId, fingerprint(text));
+        return typeof row?.report_ids === "string"
+          ? (JSON.parse(row.report_ids) as string[])
+          : undefined;
+      }) ?? undefined
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+export function transferWorkerReportViews(
+  database: DatabaseSync,
+  source: string,
+  target: string,
+  report: ReportDelivery,
+  ids: readonly string[],
+  requestId: string,
+): void {
+  database.exec(TABLES);
+  const copy = database.prepare(
+    "INSERT OR IGNORE INTO worker_report_deliveries SELECT ?,report_id,view FROM worker_report_deliveries WHERE session_id=? AND report_id=?",
+  );
+  const emptyView = database.prepare(
+    "INSERT OR IGNORE INTO worker_report_deliveries VALUES(?,?,?)",
+  );
+  for (const id of ids) {
+    copy.run(target, source, id);
+    emptyView.run(
+      target,
+      id,
+      JSON.stringify({
+        reportId: id,
+        parts: id === report.reportId ? (report.parts ?? []).flatMap(({ meta }) => meta ?? []) : [],
+      }),
+    );
+  }
+  bindWorkerReportMessageInTransaction(
+    database,
+    target,
+    { type: "request", id: requestId },
+    ids,
+    report.text,
   );
 }
 

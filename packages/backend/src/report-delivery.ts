@@ -1,3 +1,4 @@
+import type { LeadReportTarget } from "./orchestration/lead-report-transfer-types";
 import { randomUUID } from "node:crypto";
 import {
   REMOTE_ERROR_CODES,
@@ -91,6 +92,12 @@ export type ReportPart = {
   meta?: WorkerReportPart;
 };
 
+export type LeadReportOptions = {
+  independent?: true;
+  requestId?: string;
+  reportIds?: readonly string[];
+};
+
 export type ReportDelivery = {
   reportId: string;
   text: string;
@@ -102,6 +109,8 @@ export type ReportDelivery = {
   quitLaneId?: string;
   sourceLaneIds?: string[];
   attempted?: true;
+  // Compatibility: Older hosts cannot check a transferred report against its original target.
+  verifyTarget?: LeadReportTarget & { reportIds?: readonly string[] };
   attempts?: number;
   retryAt?: number;
   failure?: ReportFailure;
@@ -261,6 +270,8 @@ export function queueHeldReports(lead: Lead, enabled: (delivery: ReportPart) => 
     !waiting ||
     waiting.quitLaneId ||
     waiting.attempted ||
+    waiting.verifyTarget ||
+    waiting.kind === "lead-briefing" ||
     waiting.failure?.code !== "usage-limit" ||
     !enabled(waiting)
   )
@@ -305,7 +316,7 @@ export function orderUsageBacklog(lead: Lead, canMerge: (entry: ReportDelivery) 
   const deliveries = lead.reportDeliveries;
   if (!deliveries?.length) return;
   const unpacked = deliveries.flatMap((delivery): ReportDelivery[] => {
-    if (delivery.kind === "lead-briefing") return [];
+    if (delivery.kind === "lead-briefing" || delivery.verifyTarget) return [];
     if (delivery.quitLaneId || delivery.attempted || (delivery.parts?.length ?? 0) < 2)
       return [delivery];
     return delivery.parts!.map((part, index) =>
@@ -340,7 +351,7 @@ export function orderUsageBacklog(lead: Lead, canMerge: (entry: ReportDelivery) 
     }
   }
   lead.reportDeliveries = [
-    ...deliveries.filter(({ kind }) => kind === "lead-briefing"),
+    ...deliveries.filter(({ kind, verifyTarget }) => kind === "lead-briefing" || verifyTarget),
     ...batches,
   ];
 }
@@ -350,12 +361,38 @@ export function nextLeadReport(
   due: (report: ReportDelivery) => boolean,
   allowRegular: boolean,
 ): ReportDelivery | undefined {
-  const briefing = deliveries?.find(({ kind }) => kind === "lead-briefing");
-  if (briefing) return allowRegular && due(briefing) ? briefing : undefined;
-  return (
-    deliveries?.find((report) => report.quitLaneId && due(report)) ??
-    (allowRegular ? deliveries?.find(due) : undefined)
+  const briefing = deliveries?.find(
+    ({ kind, verifyTarget }) => kind === "lead-briefing" && !verifyTarget,
   );
+  if (briefing) return due(briefing) ? briefing : undefined;
+  const ready = (report: ReportDelivery) => !report.verifyTarget && due(report);
+  return (
+    deliveries?.find((report) => report.quitLaneId && ready(report)) ??
+    (allowRegular ? deliveries?.find(ready) : undefined)
+  );
+}
+
+export function selectLeadReportForDispatch(
+  lead: Lead,
+  options: {
+    now: number;
+    usageReady: boolean;
+    regular: boolean;
+    enabled: (report: ReportDelivery) => boolean;
+    upgrading: (lane: Lead["lanes"][number]) => boolean;
+  },
+) {
+  const due = (entry: ReportDelivery) =>
+    (lead.reason !== "user-paused" || entry.kind === "lead-briefing") &&
+    options.enabled(entry) &&
+    // Let a Worker report its upgrade exit before any later ordinary completion.
+    (entry.quitLaneId ||
+      !lead.lanes.some(
+        (lane) => entry.sourceLaneIds?.includes(lane.id) && options.upgrading(lane),
+      )) &&
+    ((entry.retryAt ?? 0) <= options.now ||
+      (options.usageReady && entry.failure?.code === "usage-limit"));
+  return nextLeadReport(lead.reportDeliveries, (entry) => !!due(entry), options.regular);
 }
 
 function reportPart({ text, occurredAt, sourceLaneIds }: ReportDelivery): ReportPart {

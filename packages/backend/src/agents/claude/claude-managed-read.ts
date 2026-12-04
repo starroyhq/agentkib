@@ -9,6 +9,7 @@ import {
   mayAttachClaudeTerminalLead,
   type VerifyClaudeTerminalLead,
 } from "./claude-terminal-lead";
+import type { LeadReportBatch } from "../../orchestration/lead-report-transfer-types";
 import type { ClaudeSendPhase } from "@agentkib/runtime-protocol";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import {
@@ -4855,12 +4856,19 @@ export class ClaudeManagedReadOwner {
    * idle, after the person's own queued messages (`ClaudeHostStateStore.addReport`).
    */
   /** Returns whether it joined a report still waiting, so that no new turn is needed. */
-  queueReport(id: string, deviceId: string, text: string, reportId?: string): boolean {
+  queueReport(...args: Parameters<ClaudeHostStateStore["addReport"]>): boolean {
+    const [id] = args;
     const record = sessionIdPattern.test(id) ? this.#load(id) : null;
     if (!record || this.#missingHistory.confirmed(record))
       throw new LeadReportNotDispatched("session-unavailable");
-    return this.#hostState.addReport(id, deviceId, text, reportId);
+    return this.#hostState.addReport(...args);
   }
+
+  readonly reportTransferBinding = (id: string) => ({
+    queued: () => this.#hostState.transferQueuedReports(id),
+    check: (reportId: string, requestId: string, withdraw: boolean, batch: LeadReportBatch) =>
+      this.#hostState.checkTransferredReport(id, reportId, requestId, withdraw, batch),
+  });
 
   /** Reports waiting to start a turn of this session, or starting it now (read only). */
   queuedReports(id: string): number {

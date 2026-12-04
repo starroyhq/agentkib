@@ -3,7 +3,7 @@ import type { Lead } from "../orchestration-registry";
 import { truncateUtf8 } from "../session-event-values";
 
 type BriefingRecord = { text: string; at?: number };
-type BriefingEvidence = {
+export type BriefingEvidence = {
   tasks: readonly BriefingRecord[];
   reviews: readonly BriefingRecord[];
   pendingReports: number;

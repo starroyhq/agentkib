@@ -7,6 +7,7 @@ import {
   type ClaudeTerminalHandoverSource,
   type ClaudeTerminalExitSource,
 } from "./claude-bridge-connection";
+import type { LeadReportBatch } from "../../orchestration/lead-report-transfer-types";
 import type { VerifyClaudeTerminalLead } from "./claude-terminal-lead";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -147,7 +148,7 @@ import type { ContextUsage } from "../../context-usage";
 import type { ClaudeObservedPermissionMode } from "./claude-managed-runner";
 import type { WorkerObserver } from "../../orchestration-service";
 import {
-  canOfferTerminalReport,
+  terminalReportCandidates,
   ClaudeBridgeReportStore,
   reconcileTerminalReports,
   recordTerminalReportMessages,
@@ -608,15 +609,11 @@ export class ClaudeBridge {
   }
 
   #restoreUnofferedReports(row: Binding): void {
-    try {
-      this.#reportStore.restoreUnoffered(
-        row.bindingId,
-        (reports) => this.options.lead?.restoreManagedReports?.(row.target, reports) === true,
-        () => this.#ownedReports(row.target.sessionId),
-      );
-    } catch {
-      // The bridge copy stays available when the hosted transaction cannot commit.
-    }
+    this.#reportStore.restoreUnoffered(
+      row.bindingId,
+      (reports) => this.options.lead?.restoreManagedReports?.(row.target, reports) === true,
+      () => this.#ownedReports(row.target.sessionId),
+    );
   }
 
   reconcileManagedReports(
@@ -2112,6 +2109,17 @@ export class ClaudeBridge {
     return this.#reportQueue(sessionId).length;
   }
 
+  reportTransferBinding(sessionId: string) {
+    const row = this.#bindings.get(sessionId);
+    return (
+      row && {
+        queued: () => this.#reportStore.transferQueued(row.bindingId),
+        check: (id: string, withdraw: boolean, batch: LeadReportBatch) =>
+          this.#reportStore.checkTransfer(row.bindingId, id, withdraw, batch),
+      }
+    );
+  }
+
   reportReceipt(sessionId: string, reportId?: string): boolean | undefined {
     if (!reportId) return;
     const binding = this.#bindings.get(sessionId);
@@ -2122,11 +2130,20 @@ export class ClaudeBridge {
    * Queues a report for a terminal Project Agent; its plugin takes it on its next poll and
    * submits it as a turn once the terminal is idle. True when it joined one still waiting.
    */
-  queueReport(sessionId: string, text: string, reportId?: string): boolean {
+  queueReport(
+    sessionId: string,
+    text: string,
+    reportId?: string,
+    options?: Parameters<ClaudeBridgeReportStore["push"]>[4],
+  ): boolean {
     const row = this.#bindings.get(sessionId);
     if (!row || row.revoked) throw new LeadReportNotDispatched("session-unavailable");
-    const merged = this.#reportStore.push(row.bindingId, text, reportId, () =>
-      this.#ownedReports(sessionId),
+    const merged = this.#reportStore.push(
+      row.bindingId,
+      text,
+      reportId,
+      () => this.#ownedReports(sessionId),
+      options,
     );
     const connection = this.#connections.get(sessionId);
     if (!connection?.leadReportsPaused) connection?.wake?.();
@@ -2240,29 +2257,18 @@ export class ClaudeBridge {
         request.method !== "POST" ||
         request.headers.host !== "localhost" ||
         request.headers.origin
-      ) {
-        reply(403, { error: "bridge-request-rejected" });
-        return;
-      }
-      if (this.#closed) {
-        reply(409, { error: "bridge-lease-expired" });
-        return;
-      }
+      )
+        return reply(403, { error: "bridge-request-rejected" });
+      if (this.#closed) return reply(409, { error: "bridge-lease-expired" });
       let bytes = 0;
       const chunks: Buffer[] = [];
       for await (const raw of request) {
         const chunk = Buffer.from(raw);
         bytes += chunk.length;
-        if (bytes > MAX_BODY) {
-          reply(413, { error: "bridge-body-too-large" });
-          return;
-        }
+        if (bytes > MAX_BODY) return reply(413, { error: "bridge-body-too-large" });
         chunks.push(chunk);
       }
-      if (this.#closed) {
-        reply(409, { error: "bridge-lease-expired" });
-        return;
-      }
+      if (this.#closed) return reply(409, { error: "bridge-lease-expired" });
       const value: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       if (request.url === CLAUDE_BRIDGE_PATHS.pair) {
         const ticket = z.object({ ticket: z.string().regex(/^[a-f0-9]{64}$/) }).parse(value).ticket;
@@ -2441,10 +2447,7 @@ export class ClaudeBridge {
         reply(401, { error: "bridge-authorization-required" });
         return;
       }
-      if (row.revoked) {
-        reply(410, { error: "bridge-binding-revoked" });
-        return;
-      }
+      if (row.revoked) return reply(410, { error: "bridge-binding-revoked" });
       if (request.url === CLAUDE_BRIDGE_PATHS.reconnect) {
         if ("connectionError" in value) {
           if (
@@ -2536,10 +2539,7 @@ export class ClaudeBridge {
         return;
       }
       const connection = this.#connections.get(row.target.sessionId);
-      if (!connection) {
-        reply(409, { error: "bridge-lease-expired" });
-        return;
-      }
+      if (!connection) return reply(409, { error: "bridge-lease-expired" });
       if (
         !("leaseId" in value) ||
         value.leaseId !== connection.leaseId ||
@@ -2549,10 +2549,8 @@ export class ClaudeBridge {
         value.cwd !== row.target.workspace ||
         !("instanceId" in value) ||
         value.instanceId !== connection.instanceId
-      ) {
-        reply(410, { error: "stale-bridge-lease" });
-        return;
-      }
+      )
+        return reply(410, { error: "stale-bridge-lease" });
       try {
         if (!connection.leadOnly) this.options.validate(row.target, false, row.bindingId);
         else if (request.url !== CLAUDE_BRIDGE_PATHS.events) {
@@ -2643,21 +2641,20 @@ export class ClaudeBridge {
               ),
             !!connection.leadOnly,
           );
-        const reportCandidates = () =>
-          (connection.leadReportsRecovery ? [] : this.#reportQueue(sessionId)).filter((report) =>
-            report.offered
-              ? (report.nativeReceipt === true) === nativeReceipts
-              : canOfferTerminalReport(report.text, nativeReceipts),
+        const reportCandidates = (reason: string | null) =>
+          terminalReportCandidates(
+            connection.leadReportsRecovery ? [] : this.#reportQueue(sessionId),
+            nativeReceipts,
+            reason,
+            !!connection.leadOnly,
           );
         const pauseReason = () => {
           try {
             return this.options.lead?.paused?.(sessionId) ?? null;
           } catch {
-            return "user-paused";
+            return "authorization-changed";
           }
         };
-        const reportsPaused = (reason: string | null) =>
-          reason === "user-paused" || (!!connection.leadOnly && reason !== null);
         // What a terminal Project Agent needs: its tools, and the reports for it to queue.
         const lead = (stopping = false) => {
           if (!connection.leadTools || !this.options.lead) return {};
@@ -2671,12 +2668,12 @@ export class ClaudeBridge {
               ({ evidence }) => evidence?.operation === "handover-terminal",
             );
           const reports =
-            stopping || connection.leadReportsPaused || reportsPaused(paused) || handover
+            stopping || connection.leadReportsPaused || handover
               ? []
               : this.#reportStore.offer(
                   row.bindingId,
                   this.#reportQueue(sessionId),
-                  reportCandidates(),
+                  reportCandidates(paused),
                   nativeOffers,
                 );
           return { lead: { tools, reports, paused, toolsRegistrationId } };
@@ -2701,9 +2698,9 @@ export class ClaudeBridge {
           }
           const now = Date.now();
           const nextReportAt =
-            connection.leadReportsPaused || !connection.leadTools || reportsPaused(pauseReason())
+            connection.leadReportsPaused || !connection.leadTools
               ? Infinity
-              : nextReportOfferAt(reportCandidates(), nativeOffers, now);
+              : nextReportOfferAt(reportCandidates(pauseReason()), nativeOffers, now);
           const waitMs = firstLeadPoll
             ? 0
             : Math.min(input.waitMs, Math.max(0, nextReportAt - now));

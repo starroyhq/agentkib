@@ -17,7 +17,20 @@ import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/
 import { activationWorkTable } from "../../../packages/backend/src/sessions/provider-activation-work";
 import { LeadReportPumps } from "../../../packages/backend/src/orchestration/lead-report-pumps";
 import { prependLeadTransferBriefing } from "../../../packages/backend/src/orchestration/lead-transfer-briefing";
-import { nextLeadReport, orderUsageBacklog } from "../../../packages/backend/src/report-delivery";
+import { LeadReportTransfers } from "../../../packages/backend/src/orchestration/lead-report-transfer";
+import {
+  leadReportDispatchOptions,
+  leadReportRequestId,
+} from "../../../packages/backend/src/orchestration/lead-report-identities";
+import type {
+  LeadReportTransferAdapter,
+  LeadReportTransferState,
+} from "../../../packages/backend/src/orchestration/lead-report-transfer-types";
+import {
+  nextLeadReport,
+  orderUsageBacklog,
+  selectLeadReportForDispatch,
+} from "../../../packages/backend/src/report-delivery";
 
 describe("Project Agent lead transfer", () => {
   const source = "lead-source";
@@ -356,6 +369,118 @@ describe("Project Agent lead transfer", () => {
     });
   });
 
+  const briefEvidence = {
+    tasks: [],
+    reviews: [],
+    pendingReports: 0,
+    unconfirmedReports: [],
+    todos: [],
+  };
+
+  it("fences whole batches before old-side withdrawal and rechecks the original target after restart", async () => {
+    const group = { id: "report-1", text: "Combined", mergedIds: ["report-2"] };
+    const uncertain = { id: "report-3", text: "Unconfirmed" };
+    const delivered = { id: "report-4", text: "Already sent" };
+    let state: LeadReportTransferState = "withdrawable";
+    const verify = vi.fn<LeadReportTransferAdapter["check"]>(
+      async (original, id, device, withdraw) => {
+        expect(original).toMatchObject({ sessionId: source, requestId: id });
+        expect(device).toBe(deviceId);
+        if (id === delivered.id) return "delivered";
+        if (id === uncertain.id) return "unknown";
+        if (!withdraw) return state;
+        expect(lead(source)).toBeUndefined();
+        expect(
+          lead(target)?.reportDeliveries?.find(({ reportId }) => reportId === group.id),
+        ).toMatchObject({
+          verifyTarget: {
+            sessionId: source,
+            requestId: group.id,
+            reportIds: [group.id, "report-2"],
+          },
+        });
+        state = "clear";
+        // Simulate losing the result after the withdrawal committed at the old target.
+        return "unknown";
+      },
+    );
+    const adapter = { queued: async () => [group, uncertain, delivered], check: verify };
+    const transfers = new LeadReportTransfers(registry, adapter, vi.fn());
+    const request = input();
+    const seal = () =>
+      registry.update(source, (current) => {
+        current.reportDeliveries = [{ reportId: "sealed", text: "Last coalesced report" }];
+      });
+    expect(
+      (
+        await transfers.transfer(
+          new LeadReportPumps(),
+          request,
+          context(),
+          briefEvidence,
+          seal,
+          () => true,
+        )
+      ).accepted,
+    ).toBe(true);
+    expect(verify.mock.calls.some((args) => args[3])).toBe(false);
+    expect(lead(target)?.reportDeliveries?.map(({ reportId, kind }) => kind ?? reportId)).toEqual([
+      "lead-briefing",
+      "sealed",
+      group.id,
+      uncertain.id,
+    ]);
+    await transfers.recheck(lead(target)!);
+    const restarted = new LeadReportTransfers(
+      new LeadRegistry(root, "after-restart"),
+      adapter,
+      vi.fn(),
+    );
+    await restarted.recheck(lead(target)!);
+    const next = lead(target)!;
+    const moved = next.reportDeliveries!.find(({ reportId }) => reportId === group.id)!;
+    expect(moved.verifyTarget).toBeUndefined();
+    expect(
+      next.reportDeliveries!.find(({ reportId }) => reportId === uncertain.id)?.verifyTarget,
+    ).toMatchObject({ sessionId: source, requestId: uncertain.id });
+    const derived = leadReportRequestId(group.id, next);
+    expect(derived).not.toBe(group.id);
+    expect(leadReportDispatchOptions(root, next, moved)).toEqual([
+      { requestId: derived, reportIds: [group.id, "report-2"] },
+    ]);
+    expect(verify.mock.calls.filter((args) => args[3])).toHaveLength(1);
+    expect(
+      await restarted.transfer(
+        new LeadReportPumps(),
+        request,
+        context(),
+        briefEvidence,
+        vi.fn(),
+        () => true,
+      ),
+    ).toMatchObject({ requestId: request.requestId, targetSessionId: target });
+  });
+
+  it("leaves the provider queue untouched when authorization changes before commit", async () => {
+    const report = { id: "waiting", text: "Keep in old queue" };
+    const adapter = {
+      queued: async () => [report],
+      check: vi.fn<LeadReportTransferAdapter["check"]>(async () => "withdrawable"),
+    };
+    const transfers = new LeadReportTransfers(registry, adapter, vi.fn());
+    const denied = context();
+    const seal = () =>
+      denied.assertCurrent.mockImplementation(() => {
+        throw new Error("workspace-not-authorized");
+      });
+    await expect(
+      transfers.transfer(new LeadReportPumps(), input(), denied, briefEvidence, seal, () => true),
+    ).rejects.toThrow("workspace-not-authorized");
+    expect(lead(source)).toBeDefined();
+    expect(lead(target)).toBeUndefined();
+    expect(adapter.check.mock.calls.every((args) => args[3] === false)).toBe(true);
+  });
+
   it("starts with a sealed, stable briefing before ordinary and quit reports after quota sorting", () => {
     const previous = lead(source)!;
     const request = input();
@@ -386,6 +511,17 @@ describe("Project Agent lead transfer", () => {
       expect(briefing.text).not.toContain("Task before fork");
       expect(briefing.text).toContain("Decision accepted");
       expect(nextLeadReport(next.reportDeliveries, () => true, true)).toEqual(briefing);
+      const due = {
+        now: 10,
+        usageReady: false,
+        regular: false,
+        enabled: () => true,
+        upgrading: () => false,
+      };
+      expect(selectLeadReportForDispatch(next, due)).toBe(briefing);
+      briefing.retryAt = 11;
+      expect(selectLeadReportForDispatch(next, { ...due, regular: true })).toBeUndefined();
+      expect(selectLeadReportForDispatch(next, { ...due, now: 11 })).toBe(briefing);
       expect(
         nextLeadReport(next.reportDeliveries, ({ kind }) => kind !== "lead-briefing", true),
       ).toBeUndefined();

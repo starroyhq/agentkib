@@ -119,6 +119,7 @@ export function commitLeadTransfer(
   context: LeadTransferContext,
   isWorker: (id: string) => boolean,
   prepare?: PrepareLeadTransfer,
+  sealedRevision?: number,
 ): ProjectAgentLeadTransferResult {
   const {
     operation,
@@ -153,7 +154,10 @@ export function commitLeadTransfer(
     }
     const source = readStoredLead(database, sessionId);
     if (!source) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
-    if (source.createdAt !== expectedLeadCreatedAt || source.revision !== expectedRevision)
+    if (
+      source.createdAt !== expectedLeadCreatedAt ||
+      source.revision !== (sealedRevision ?? expectedRevision)
+    )
       throw new Error(REMOTE_ERROR_CODES.staleState);
     if (readStoredLead(database, targetSessionId))
       throw new Error(REMOTE_ERROR_CODES.sessionIsAProjectAgent);

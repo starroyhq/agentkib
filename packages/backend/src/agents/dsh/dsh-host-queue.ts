@@ -5,7 +5,11 @@ import {
 } from "@agentkib/runtime-protocol";
 import type { SerialSessionQueue } from "../../sessions/serial-session-queue";
 import type { ClaudeHostWork } from "../claude/claude-host-state";
-import { MessageLeadReports, leadReportReceiptReader } from "../../message-lead-reports";
+import {
+  MessageLeadReports,
+  leadReportReceiptReader,
+  leadReportTransferReceiptReader,
+} from "../../message-lead-reports";
 import type { DshSessionProvider } from "./session-provider";
 import type { DshBridge } from "./dsh-bridge";
 import { DshQueueMigration, migrateDshQueue } from "./dsh-queue-migration";
@@ -250,6 +254,7 @@ export function dshLeadReports(
   return new MessageLeadReports({
     dataDir,
     receipt: leadReportReceiptReader(dataDir),
+    transferReceipt: leadReportTransferReceiptReader(dataDir),
     live: async (id) => {
       const bridge = provider().bridge;
       if (!bridge) throw new Error("dsh-bridge-unavailable");

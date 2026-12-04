@@ -1935,6 +1935,41 @@ describe("Claude scheduler pause recovery", () => {
     expect(store.next(sessionId)).toEqual(report);
   });
 
+  it("keeps a briefing independent and only withdraws the verified pending batch", async () => {
+    const { sessionId, store } = await fixture();
+    const earlier = randomUUID();
+    const briefing = randomUUID();
+    const later = randomUUID();
+    const alias = randomUUID();
+    const derived = randomUUID();
+    expect(store.addReport(sessionId, "device-a", "Earlier", earlier)).toBe(false);
+    expect(
+      store.addReport(sessionId, "device-a", "Briefing", briefing, {
+        independent: true,
+        requestId: derived,
+      }),
+    ).toBe(false);
+    expect(store.addReport(sessionId, "device-a", "Later", later)).toBe(false);
+    const beforeMerge = store.transferQueuedReports(sessionId)[2]!;
+    expect(store.addReport(sessionId, "device-a", "Alias", alias)).toBe(true);
+    const batches = store.transferQueuedReports(sessionId);
+    expect(batches.map(({ text, independent }) => [text, independent === true])).toEqual([
+      ["Earlier", false],
+      ["Briefing", true],
+      ["Later\n\nAlias", false],
+    ]);
+    expect(store.checkTransferredReport(sessionId, later, later, true, beforeMerge)).toBe(
+      "unknown",
+    );
+    const merged = batches[2]!;
+    expect(store.checkTransferredReport(sessionId, later, later, false, merged)).toBe(
+      "withdrawable",
+    );
+    expect(store.checkTransferredReport(sessionId, later, later, true, merged)).toBe("clear");
+    expect(store.checkTransferredReport(sessionId, later, later, false, merged)).toBe("clear");
+    expect(store.transferQueuedReports(sessionId)).toEqual(batches.slice(0, 2));
+  });
+
   it("continues after a previously unknown report is proved delivered without sending it again", async () => {
     const { directory, sessionId, store } = await fixture();
     const first = queued({ kind: "report" });

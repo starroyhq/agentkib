@@ -194,6 +194,8 @@ export type Lead = {
   deviceId: string;
   bootId: string;
   createdAt: string;
+  previousLeadSessionId?: string;
+  transferredAt?: string;
   revision: number;
   paused: boolean;
   reason: string | null;
@@ -910,6 +912,7 @@ export class LeadRegistry {
     request: ProjectAgentLeadTransferInput,
     context: LeadTransferContext,
     prepare?: PrepareLeadTransfer,
+    sealedRevision?: number,
   ) {
     const database = this.#open();
     try {
@@ -919,6 +922,7 @@ export class LeadRegistry {
         context,
         (id) => this.#hasWorker(database, id),
         prepare,
+        sealedRevision,
       );
     } finally {
       database.close();

@@ -43,7 +43,9 @@ export function claudeProjectAgentBridge(
       claudeOwner.drainReturnedReports(sessionId, save, toolsOnly),
     restoreManagedReports: (target, reports) => {
       const lead = current()?.status(target.sessionId);
-      return !!lead && claudeOwner.restoreTerminalReports(target, lead.deviceId, reports);
+      return lead
+        ? claudeOwner.restoreTerminalReports(target, lead.deviceId, reports)
+        : current()?.acceptsTransferredReports(target.sessionId, reports) === true;
     },
     reportUnconfirmed: (sessionId, reportIds) => {
       const registry = current()?.registry;

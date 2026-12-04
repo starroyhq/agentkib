@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { OPTIONAL_LEAD_TOOLS, type ClaudeBridgeCommandsRequest } from "@agentkib/runtime-protocol";
-import type { StoreReturnedTerminalReports } from "./claude-bridge-reports";
+import type { ClaudeBridgeTarget } from "./claude-bridge-files";
+import type { ReturnedTerminalReport, StoreReturnedTerminalReports } from "./claude-bridge-reports";
 
 /** A Project Agent in a terminal (docs/agents/project-agent.md); `orchestration-service.ts`. */
 export interface BridgeLead {
@@ -25,9 +26,20 @@ export interface BridgeLead {
   selfTurn?(sessionId: string): { stopAs: string } | null;
   /** Why its delegation is paused, or null; the terminal tells the person. */
   paused?(sessionId: string): string | null;
+  reportUnconfirmed?(sessionId: string, reportIds: readonly string[]): void;
   reportPauseChanged?(sessionId: string, paused: boolean): void | Promise<void>;
   ownedReportIds?(sessionId: string): ReadonlySet<string>;
-  drainReturnedReports?(sessionId: string, save: StoreReturnedTerminalReports): boolean;
+  drainReturnedReports?(
+    sessionId: string,
+    save: StoreReturnedTerminalReports,
+    toolsOnly: boolean,
+  ): boolean;
+  restoreManagedReports?(
+    target: ClaudeBridgeTarget,
+    reports: readonly ReturnedTerminalReport[],
+  ): boolean;
+  canAttachBound?(target: ClaudeBridgeTarget): boolean;
+  endpointAttached?(sessionId: string): void;
 }
 
 export function offeredLeadTools(

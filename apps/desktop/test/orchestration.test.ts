@@ -2000,6 +2000,69 @@ describe("Project Agent worker notice", () => {
     expect(calls).toEqual([]);
   });
 
+  it("revokes an opening hosted endpoint when the verified terminal takes the lead", async () => {
+    let terminal = false;
+    const { lanes } = host({ terminalLeadOwnsEndpoint: (id) => terminal && id === LEAD });
+    const orchestration = service(lanes);
+    await assignWorker(orchestration);
+    expect(orchestration.canAttachTerminalLead(LEAD, "w1")).toBe(true);
+    expect(orchestration.canAttachTerminalLead(LEAD, "w2")).toBe(false);
+    const previous = (await orchestration.leadEndpoint(LEAD))!;
+    const client = new Client({ name: "old-hosted-lead", version: "1.0.0" });
+    cleanups.push(() => client.close());
+    await client.connect(new StreamableHTTPClientTransport(new URL(previous.url)));
+    const opening = orchestration.leadEndpoint(LEAD);
+    terminal = true;
+    orchestration.terminalLeadAttached(LEAD);
+    await expect(opening).resolves.toBeNull();
+    await expect(orchestration.leadEndpoint(LEAD)).resolves.toBeNull();
+    await expect(client.callTool({ name: "worker_send", arguments: {} })).rejects.toThrow();
+    expect(parse(await orchestration.call(LEAD, "worker_list", {}))).toMatchObject({
+      workers: expect.arrayContaining([expect.objectContaining({ worker: "worker-1" })]),
+    });
+
+    terminal = false;
+    const replacement = await orchestration.leadEndpoint(LEAD);
+    expect(replacement?.url).toBeDefined();
+    expect(replacement?.url).not.toBe(previous.url);
+    expect(orchestration.pause(LEAD, "authorization-changed")).toBeDefined();
+    expect(orchestration.canAttachTerminalLead(LEAD, "w1")).toBe(false);
+  });
+
+  it("lets a hosted tool call already admitted finish after the terminal takes over", async () => {
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    let terminal = false;
+    const send = vi.fn(async () => {
+      started.resolve();
+      await finish.promise;
+      return { accepted: true, controlOutcome: "accepted" };
+    });
+    const { lanes } = host({ control: send, terminalLeadOwnsEndpoint: () => terminal });
+    const orchestration = service(lanes);
+    await assignWorker(orchestration);
+    const endpoint = (await orchestration.leadEndpoint(LEAD))!;
+    const client = new Client({ name: "hosted-lead", version: "1.0.0" });
+    cleanups.push(() => client.close());
+    await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url)));
+    const task = { name: "worker_send", arguments: { worker: "worker-1", text: "Task" } };
+    const reply = client.callTool(task).catch(() => undefined);
+    try {
+      await started.promise;
+      terminal = true;
+      orchestration.terminalLeadAttached(LEAD);
+      await expect(orchestration.leadEndpoint(LEAD)).resolves.toBeNull();
+      await expect(client.callTool(task)).rejects.toThrow();
+    } finally {
+      finish.resolve();
+    }
+    await reply;
+    await expect.poll(() => orchestration.registry.get(LEAD)?.records).toEqual(
+      expect.arrayContaining([expect.objectContaining({ kind: "send", outcome: "accepted" })]),
+    );
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it("offers the host notice to managed leads and only to Claude terminal leads", async () => {
     const { lanes } = host();
     const orchestration = service(lanes);

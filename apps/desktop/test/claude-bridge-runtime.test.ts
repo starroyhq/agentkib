@@ -139,6 +139,52 @@ it("waits for an already opened Claude Worker before checking where to send", as
   expect(native).toHaveBeenCalledTimes(2);
 });
 
+it("keeps a Web terminal queue deletion on the approved route when the writer changes", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "ak-claude-delete-route-"));
+  onTestFinished(() => rmSync(dataDir, { recursive: true, force: true }));
+  const bootId = "queue-route-fixture";
+  const managed = vi.fn().mockResolvedValue({ accepted: true });
+  const terminal = vi.fn().mockResolvedValue({ accepted: true });
+  const provider = new ClaudeSessionProvider(
+    {
+      dataDir,
+      bootId,
+      sessionOperations: new Map([["queue-delete", managed]]),
+    } as unknown as ClaudeManagedReadOwner,
+    {
+      sessionOperations: new Map([["queue-delete", terminal]]),
+    } as unknown as ClaudeBridge,
+    (_value, result) => result,
+    () => undefined,
+  );
+  const executionSource = vi.spyOn(provider, "executionSource").mockReturnValue("agentkib");
+  const request = {
+    operation: "queue-delete",
+    sessionId: randomUUID(),
+    requestId: randomUUID(),
+    deviceId: "browser-device-a",
+    runtimeBootId: bootId,
+    expectedRevision: 4,
+    experimentalEnabled: true,
+    queuedSubmissionId: randomUUID(),
+  };
+  const expectedClaudeQueueMode = "claude-follower";
+  await expect(provider.native({ ...request, expectedClaudeQueueMode })).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    error: REMOTE_ERROR_CODES.staleClaudeRevision,
+  });
+  expect(managed).not.toHaveBeenCalled();
+  expect(terminal).not.toHaveBeenCalled();
+
+  executionSource.mockReturnValue("terminal");
+  const sameRoute = { ...request, requestId: randomUUID() };
+  await expect(provider.native({ ...sameRoute, expectedClaudeQueueMode })).resolves.toEqual({
+    accepted: true,
+  });
+  expect(terminal).toHaveBeenCalledExactlyOnceWith(sameRoute);
+});
+
 it("advertises direct-send-only review delivery for a terminal Worker", async () => {
   const provider = new ClaudeSessionProvider(
     { sessionOperations: new Map() } as unknown as ClaudeManagedReadOwner,

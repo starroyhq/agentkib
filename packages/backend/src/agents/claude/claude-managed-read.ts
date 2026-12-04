@@ -2064,6 +2064,8 @@ export class ClaudeManagedReadOwner {
               : "control-preflight-rejected",
           ...((value.operation === "queue-add" || value.operation === "settings") &&
             reason === REMOTE_ERROR_CODES.staleClaudeRevision && { reason }),
+          ...(value.operation === "queue-delete" &&
+            reason === REMOTE_ERROR_CODES.queueItemUnavailableDetail && { reason }),
           ...(error instanceof ClaudeUndispatchedError &&
             reason === REMOTE_ERROR_CODES.authorizationChanged && { reason }),
         }));
@@ -2160,7 +2162,14 @@ export class ClaudeManagedReadOwner {
       !this.#starting.has(id) &&
       live.activity !== "compacting" &&
       claudeReconcileBlockReason(record) === "claude-owner-check-unavailable";
-    if (!recoveryFork && claudeHasPendingOwnership(this.dataDir, id))
+    const queueDelete = operation === "queue-delete";
+    if (queueDelete && live.ownershipReason) throw new Error(String(live.ownershipReason));
+    if (
+      !queueDelete &&
+      !recoveryFork &&
+      (claudeHasPendingOwnership(this.dataDir, id) ||
+        (operation.startsWith("queue-") && live.status === "outcome-unknown"))
+    )
       throw new Error("control-outcome-unconfirmed");
     assertClaudeHostRevision(value, record.workspaceId, live);
     if (
@@ -6124,9 +6133,9 @@ export class ClaudeManagedReadOwner {
     const continuable = !live.ownershipReason && live.status !== "outcome-unknown";
     const host = owned ? this.#observedHostState(id) : null;
     const schedule = host && claudeScheduleView(host);
-    const writable = version && controls && owned && continuable;
-    const idleTurn = writable && live.status === "idle" && live.activity !== "compacting";
-    const idle = idleTurn && !live.ownershipReason;
+    const ownedControls = version && controls && owned && !live.ownershipReason;
+    const writable = ownedControls && live.status !== "outcome-unknown";
+    const idle = writable && live.status === "idle" && live.activity !== "compacting";
     const recoveryFork =
       !checking &&
       version &&
@@ -6153,11 +6162,7 @@ export class ClaudeManagedReadOwner {
     const map: Record<string, boolean> = {
       send: version && controls && continuable && live.sendEnabled === true,
       stop: writable && live.stopEnabled === true,
-      steer:
-        writable &&
-        !live.ownershipReason &&
-        live.status === "running" &&
-        live.activity !== "compacting",
+      steer: writable && live.status === "running" && live.activity !== "compacting",
       approve:
         writable &&
         !live.ownershipReason &&
@@ -6171,7 +6176,7 @@ export class ClaudeManagedReadOwner {
       attachments: (writable || inactiveDraft) && live.activity !== "compacting",
       files: true,
       release:
-        (idleTurn ||
+        (idle ||
           (version &&
             controls &&
             returnToTerminal &&
@@ -6194,11 +6199,13 @@ export class ClaudeManagedReadOwner {
       "queue-update": writable,
       "queue-steer":
         writable &&
-        !live.ownershipReason &&
         live.status === "running" &&
         live.activity !== "compacting" &&
         this.#runners.get(id)?.hasWorker === true,
-      "queue-delete": writable,
+      "queue-delete":
+        ownedControls &&
+        (writable ||
+          host?.work.some((item) => item.kind === "queue" && item.status === "pending") === true),
       "queue-reorder": writable,
       "queue-resume": idle && host !== null && canResumeClaudeScheduleQueue(host),
       "queue-pause": writable && (host?.paused !== true || host.reason === "cancelled"),

@@ -319,6 +319,19 @@ function serialQueueTransactionReason(operation: string, executionMode: unknown,
 
 export function queueActionRefusal(operation: string, executionMode: unknown, reason: unknown) {
   if (
+    operation === "queue-delete" &&
+    (executionMode === "claude-managed" || executionMode === "claude-follower")
+  ) {
+    // Keep the detailed refusal in the receipt. Queue deletion uses the public HTTP error codes.
+    if (reason === REMOTE_ERROR_CODES.staleClaudeRevision)
+      return HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
+    if (
+      executionMode === "claude-managed" &&
+      reason === REMOTE_ERROR_CODES.queueItemUnavailableDetail
+    )
+      return HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueItemUnavailable);
+  }
+  if (
     operation === "queue-add" &&
     executionMode === "claude-managed" &&
     reason === REMOTE_ERROR_CODES.staleClaudeRevision

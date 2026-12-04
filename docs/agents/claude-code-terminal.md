@@ -16,6 +16,8 @@ AgentKib 确认用户范围的版本就绪后，用 Claude Code CLI 移除之前
 
 设置和连接面板都显示安装范围、版本和失败原因。自动安装失败时提供手动安装命令，连接面板也可以重试自动操作。
 
+已连接终端使用较旧插件时，连接状态可提示「插件待重载」。支持原地重载的插件可以在会话空闲后选择「重载插件」。较旧插件可复制 `/reload-plugins`，在原终端执行。`/reload-plugins` 会让所有已安装插件的更新一起生效。重载成功以新版插件在同一会话连接并确认工具为准。
+
 也可在 Claude Code 的 `/plugin` 中打开“Marketplaces”，选择 `agentkib-local` 并开启自动更新。Claude Code 可能使用已安装的缓存副本，版本号相同时仍会保留该副本。重新构建到其他目录也不会更新已登记的插件来源。 [Claude Code 更新插件](https://code.claude.com/docs/en/plugins/install#keep-plugins-updated) · [插件缓存与版本](https://code.claude.com/docs/en/plugins/loading#versions-and-updates)
 
 ### 自动连接（默认开启）
@@ -124,6 +126,8 @@ Claude Code 2.1.331 的插件提交接口只接收文本。主机复用原有附
 ## 交给 AgentKib 继续
 
 退出终端里的 Claude Code 后，发送下一条消息即可自动接管。桌面端也可以在「连接终端」面板选择「在 AgentKib 中继续」。AgentKib 核实原写入者已经释放会话，再沿用相同的原生会话 ID、工作目录、模型和权限模式。项目 Agent 的身份、Worker、委派状态和待发送的汇报继续关联同一条会话。
+
+终端已领取但尚未确认的 Worker 汇报，只有在终端进程已退出、绑定未变，且原生转录中独占一行的汇报号与汇报全文吻合，或在相同条件下确认完整转录里没有该号时，才解除这项接管限制，证据不足则保留待核并拒绝接管。
 
 接管完成后，即使后台 CLI 因空闲退出，这条会话仍使用托管模型和权限设置，也可以被指派为 Worker。历史连接凭据会保留。释放托管后，用 `claude --resume` 恢复原生会话，插件仍可用原凭据连接。
 

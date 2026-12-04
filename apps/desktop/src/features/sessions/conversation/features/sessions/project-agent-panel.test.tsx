@@ -399,6 +399,8 @@ const claudeWorkerRefusals = [
       codes.workerTerminalDisconnected,
       codes.claudeTerminalHandoverUnavailable,
       codes.claudeTerminalHandoverPermissionUnconfirmed,
+      codes.claudeHandoverInitializeUnconfirmed,
+      codes.claudeHandoverSettingsUnconfirmed,
       codes.claudeTerminalHandoverModelUnconfirmed,
       codes.claudeTerminalHandoverWorkspaceUnavailable,
       codes.claudeTerminalReportOwnerUnavailable,

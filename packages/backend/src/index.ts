@@ -75,6 +75,7 @@ import {
   isWebSessionViewRead,
 } from "./sessions/routing";
 import { QuitWork, quitWorkDecisionSchema } from "./sessions/quit-work";
+import { handleQuitWorkRoute, isQuitWorkRoute } from "./sessions/quit-work-routes";
 import { quitWorkSessions, resolveQuitWorkReceipt } from "./sessions/quit-work-sources";
 import { SessionApprovalAuditStore } from "./sessions/approval-audit";
 import {
@@ -112,6 +113,7 @@ import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-in
 import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
+import { claudeProjectAgentBridge } from "./agents/claude/claude-project-agent-bridge";
 import { workerObserver } from "./orchestration-worker-observer";
 import {
   assertAssignmentWorkspace,
@@ -369,6 +371,7 @@ export class TypeScriptBackend {
   /** Cancel producers before draining RPC requests; keep their stores open until they settle. */
   cancelPendingOperations(): void {
     this.#stopping = true;
+    this.#dshBridge?.beginShutdown();
     this.#stopManagedCommandRetention?.();
     this.#stopManagedCommandRetention = undefined;
     this.#methodScheduler.stop();
@@ -385,19 +388,27 @@ export class TypeScriptBackend {
     this.#mcp?.close();
   }
 
-  /** A desktop has opened this runtime. Recover at most once in its lifetime. */
   activateQuitWork(): void {
     if (!this.#stopping) this.#quitWork?.start();
   }
 
   async prepareUpgradeQuitWork(): Promise<QuitWorkDecision | undefined> {
-    try {
-      const preview = await this.#quitWork?.prepare();
-      return preview?.work.length ? { ticket: preview.ticket, resume: true } : undefined;
-    } catch {
-      console.error("AgentKib could not prepare interrupted work before an upgrade");
-      return undefined;
-    }
+    this.#dshBridge?.beginShutdown();
+    return this.#quitWork?.prepareUpgrade();
+  }
+  admitQuit(ticket?: string, reserve = false, allowUnconfirmed = false): Promise<boolean> {
+    return (
+      this.#quitWork?.admitQuit(
+        (queue, verify) =>
+          this.#dshBridge?.admitQuit(queue, reserve, allowUnconfirmed, verify) ??
+          Promise.resolve(true),
+        ticket,
+      ) ?? Promise.resolve(true)
+    );
+  }
+  cancelQuitAdmission(): null {
+    this.#dshBridge?.cancelQuitAdmission();
+    return null;
   }
   close(): Promise<void> {
     return this.closeAsync();
@@ -672,8 +683,8 @@ export class TypeScriptBackend {
       return runtimeHandshake(params, this.environment, this.#scope.boot);
     if (method === RUNTIME_METHODS.shutdown) {
       const decision = quitWorkDecisionSchema.safeParse(params.quitWork).data;
-      if (!decision && params.reason === "application-update")
-        return this.prepareUpgradeQuitWork()
+      if (params.reason === "application-update")
+        return (decision ? Promise.resolve(decision) : this.prepareUpgradeQuitWork())
           .then((prepared) => this.closeAsync(prepared, true))
           .then(() => null);
       return this.closeAsync(decision).then(() => null);
@@ -971,6 +982,8 @@ export class TypeScriptBackend {
                 this.#claudeBridge?.blocksManagedResume(sessionId, ignoreManagedReceipts) ?? false
               );
             },
+            reconcileTerminalReports: (...args) =>
+              this.#claudeBridge?.reconcileManagedReports(...args),
             terminalHandover: claudeTerminalHandoverCallbacks(
               () => this.#claudeBridge,
               (sessionId) => this.#orchestration?.status(sessionId)?.deviceId,
@@ -1014,8 +1027,9 @@ export class TypeScriptBackend {
           async (sessionId, deviceId, text, ...admission) => {
             const [canSend, reportId] = admission;
             if (
-              claudeExecution(sessionId) !== "agentkib" &&
-              this.#claudeBridge?.canQueueLeadReport(sessionId) === true
+              this.#claudeBridge?.canQueueLeadReport(sessionId) === true &&
+              (claudeExecution(sessionId) !== "agentkib" ||
+                this.#claudeBridge.holdsLeadEndpoint(sessionId))
             ) {
               if (canSend && !canSend())
                 throw new LeadReportNotDispatched("report-authorization-changed");
@@ -1143,44 +1157,7 @@ export class TypeScriptBackend {
               pluginDirectory: claudePluginDirectory,
             }),
           }),
-          // A connected terminal session may be a Project Agent (docs/agents/project-agent.md).
-          lead: {
-            tools: (sessionId) => this.#orchestration?.leadToolSpecs(sessionId) ?? null,
-            call: async (sessionId, name, input, hostResources = false) => {
-              if (!this.#orchestration)
-                return workerToolTransportFailure(
-                  name,
-                  input,
-                  performance.now(),
-                  "not-dispatched",
-                  REMOTE_ERROR_CODES.orchestrationUnavailable,
-                );
-              return this.#orchestration.call(sessionId, name, input, { hostResources });
-            },
-            userSpoke: (sessionId) => {
-              if (this.#orchestration?.status(sessionId)) this.#orchestration.userSpoke(sessionId);
-            },
-            // Its own turns count toward the limit and can stop as the device that set the lead up.
-            selfTurn: (sessionId) => {
-              const lead = this.#orchestration?.status(sessionId);
-              if (!lead) return null;
-              return this.#orchestration!.leadSelfTurn(sessionId)
-                ? null
-                : { stopAs: lead.deviceId };
-            },
-            paused: (sessionId) => this.#orchestration?.leadPauseReason(sessionId) ?? null,
-            ownedReportIds: (sessionId) => claudeOwner.ownedTerminalReportIds(sessionId),
-            drainReturnedReports: (sessionId, save) =>
-              claudeOwner.drainReturnedReports(sessionId, save),
-            reportPauseChanged: (sessionId, paused) => {
-              const orchestration = this.#orchestration;
-              const lead = orchestration?.status(sessionId);
-              if (!orchestration || !lead) return;
-              if (paused && !lead.paused) orchestration.pause(sessionId, "usage-limit");
-              else if (!paused && lead.reason === "usage-limit")
-                return orchestration.limitEnded(sessionId);
-            },
-          },
+          lead: claudeProjectAgentBridge(claudeOwner, () => this.#orchestration),
           target: (id, nativeId, activeWorkspace, acquiring) =>
             claudeOwner.nativeBridgeTarget(id, nativeId, activeWorkspace, acquiring),
           acquireTerminal: (target, claim, accept) =>
@@ -1296,6 +1273,7 @@ export class TypeScriptBackend {
           observeReceipts: (listener) => observeManagedCommandResolutions(dataDir, listener),
           resultsChanged: () => this.notify(QUIT_WORK_RESULTS_CHANGED, {}),
           sessions: () => this.#quitWorkSessions(),
+          nativeQueue: () => dshBridge.quitQueue(),
           manualCandidates: () => claudeOwner.manualQuitCandidates(),
           resumeByDefault: () => readPreferences(dataDir).resume_after_quit !== false,
           candidate: ({ sessionId, agent }, note) =>
@@ -1499,21 +1477,7 @@ export class TypeScriptBackend {
       return scheduled
         ? this.#methodScheduler.run(method, registration, params)
         : registration.handler(params, directMethodSignal);
-    if (method === RUNTIME_METHODS.quitWorkPrepare) {
-      parameters(z.object({}).strict(), params);
-      return this.#quitWork!.prepare();
-    }
-    if (method === RUNTIME_METHODS.quitWorkList) {
-      const { includeTerminalResults } = parameters(
-        z.object({ includeTerminalResults: z.boolean().optional() }).strict(),
-        params,
-      );
-      return this.#quitWork!.list(includeTerminalResults);
-    }
-    if (method === RUNTIME_METHODS.quitWorkResume) {
-      const { id } = parameters(z.object({ id: z.uuid() }).strict(), params);
-      return this.#quitWork!.resume(id);
-    }
+    if (isQuitWorkRoute(method)) return handleQuitWorkRoute(method, params, this.#quitWork!, this);
     if (method === RUNTIME_METHODS.nativeMemoryList)
       return this.#nativeMemory!.snapshot(parameters(nativeMemoryQuerySchema, params));
     if (method === RUNTIME_METHODS.nativeMemorySearch)
@@ -2479,6 +2443,14 @@ export class TypeScriptBackend {
       case "lead-worker-remove":
         orchestration.removeWorker(sessionId, projectAgentId(params.worker));
         break;
+      case "lead-worker-continue":
+        return orchestration.continueWorker(
+          sessionId,
+          projectAgentId(params.worker),
+          deviceId,
+          params,
+          (id) => assertAssignmentWorkspace(scope, id),
+        );
       case "lead-worker-stop": {
         const worker = projectAgentId(params.worker);
         const result = await orchestration.stopWorker(sessionId, worker, deviceId);
@@ -2626,7 +2598,7 @@ export class TypeScriptBackend {
     };
     const live: LaneHost["live"] = async (sessionId, intent) => {
       const bridge = dsh(sessionId);
-      if (bridge) return bridge.live(sessionId, true);
+      if (bridge) return this.#dshSessionProvider.workerLive(sessionId);
       const agent = session(sessionId)?.agent;
       if (agent === "codex")
         return this.#withWebRead((owner) =>
@@ -2647,6 +2619,7 @@ export class TypeScriptBackend {
     const claudeLimit = (sessionId: string) =>
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
+      terminalLeadOwnsEndpoint: (id) => this.#claudeBridge?.holdsLeadEndpoint(id) === true,
       resumeDueUsageLimit: (id) => {
         this.#webRead?.resumeDueUsageLimit(id);
         this.#claudeBridge?.leadChanged(id);
@@ -2838,6 +2811,12 @@ export class TypeScriptBackend {
         web: (read) => this.#withWebRead(read),
         antigravityEnabled: antigravityAcpEnabled(this.environment),
       }),
+      continuationResult: async (id) => this.#readStates?.workerContinuationResult(id),
+      workerEvidenceEvents: async (id, limit) =>
+        (await (dsh(id)?.workerEvidenceEvents(id, limit) ??
+          this.#readStates?.workerEvidenceEvents(id, limit))) ?? [],
+      personSend: async (request) =>
+        this.#requestWebSession(request, { restrictCodexNativePolicy: true }),
       endedTurns: async (sessionId) => {
         const bridge = dsh(sessionId);
         if (bridge) return bridge.endedTurns(sessionId);
@@ -3555,7 +3534,6 @@ export class TypeScriptBackend {
         return await this.#requestLead(params).catch((error) => {
           throw projectAgentRpcRefusal(error, String(params.operation));
         });
-      // The desktop's local management channel also reports the DeepSeek Harness connection.
       if (params.operation === "dsh-bridge-status") {
         if (!this.#dshBridge) throw new Error("dsh-bridge-unavailable");
         return this.#dshBridge.management(params);
@@ -3581,6 +3559,7 @@ export class TypeScriptBackend {
           "bridge-disconnect",
           "bridge-auto-connect",
           "bridge-plugin-retry",
+          "bridge-plugin-reload",
           "bridge-plugin-status",
           "bridge-plugin-auto-update",
         ].includes(operation)

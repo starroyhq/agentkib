@@ -147,9 +147,9 @@ export function readAcpProcessStart(pid: number): Promise<string | null> {
 
 const ownedAcpProcesses = new Map<number, ChildProcess>();
 
-export function isOwnedAcpProcess(pid: number): boolean {
+export function isOwnedAcpProcess(pid: number, executable: string): boolean {
   const child = ownedAcpProcesses.get(pid);
-  return child !== undefined && child.exitCode === null && child.signalCode === null;
+  return child?.spawnfile === executable && child.exitCode === null && child.signalCode === null;
 }
 
 export function spawnVerifiedAcp(

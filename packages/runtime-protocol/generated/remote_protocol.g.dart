@@ -535,6 +535,65 @@ abstract final class AgentKibRemoteContract {
 
   static const remoteProjectAgentOverviewContract = {
     "leadField": "lead",
+    "continuation": {
+      "operation": "continue-worker",
+      "controlOperation": "lead-worker-continue",
+      "workerField": "continuation",
+      "optional": true,
+      "requestFields": [
+        "sessionId",
+        "worker",
+        "requestId",
+        "turnId",
+        "runtimeBootId",
+        "locale",
+      ],
+      "value": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "turnId",
+          "runtimeBootId",
+        ],
+        "properties": {
+          "turnId": {
+            "type": "string",
+          },
+          "runtimeBootId": {
+            "type": "string",
+          },
+        },
+      },
+    },
+    "autoTurnWarning": {
+      "field": "autoTurnWarning",
+      "reason": "auto-turn-milestone",
+      "runawayPauseReason": "auto-turn-runaway",
+      "optional": true,
+      "value": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "reason",
+          "turns",
+          "id",
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "enum": [
+              "auto-turn-milestone",
+            ],
+          },
+          "turns": {
+            "type": "integer",
+          },
+          "id": {
+            "type": "string",
+          },
+        },
+      },
+    },
     "noticeField": "notice",
     "noticeOptional": true,
     "notice": {
@@ -2530,6 +2589,8 @@ abstract final class AgentKibRemoteContract {
     "claudeTerminalForegroundUnconfirmed": "claude-terminal-foreground-unconfirmed",
     "claudeTerminalHandoverModelUnconfirmed": "claude-terminal-handover-model-unconfirmed",
     "claudeTerminalHandoverNotResumed": "claude-terminal-handover-not-resumed",
+    "claudeHandoverInitializeUnconfirmed": "claude-handover-initialize-unconfirmed",
+    "claudeHandoverSettingsUnconfirmed": "claude-handover-settings-unconfirmed",
     "claudeTerminalHandoverPermissionUnconfirmed": "claude-terminal-handover-permission-unconfirmed",
     "claudeTerminalHandoverResumeUnconfirmed": "claude-terminal-handover-resume-unconfirmed",
     "claudeTerminalHandoverUnavailable": "claude-terminal-handover-unavailable",
@@ -2592,6 +2653,7 @@ abstract final class AgentKibRemoteContract {
     "workerControlRecordFailed": "worker-control-record-failed",
     "workerFailed": "worker-failed",
     "devinWorkspaceUntrusted": "devin-workspace-untrusted",
+    "devinWorkspaceTrustUnverified": "devin-workspace-trust-unverified",
     "dshAttachmentsUnavailable": "dsh-attachments-unavailable",
     "dshCommandAttachments": "dsh-command-attachments",
     "dshCommandFailed": "dsh-command-failed",
@@ -4208,6 +4270,30 @@ abstract final class AgentKibRemoteContract {
         "reason": "claude-terminal-handover-not-resumed",
       },
     },
+    "claudeHandoverInitializeUnconfirmed": {
+      "code": "claude-handover-initialize-unconfirmed",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "claude-handover-initialize-unconfirmed",
+      },
+    },
+    "claudeHandoverSettingsUnconfirmed": {
+      "code": "claude-handover-settings-unconfirmed",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "claude-handover-settings-unconfirmed",
+      },
+    },
     "claudeTerminalHandoverPermissionUnconfirmed": {
       "code": "claude-terminal-handover-permission-unconfirmed",
       "retry": "after-user-action",
@@ -4842,6 +4928,18 @@ abstract final class AgentKibRemoteContract {
         "kind": "result",
         "field": "reason",
         "reason": "devin-workspace-untrusted",
+      },
+    },
+    "devinWorkspaceTrustUnverified": {
+      "code": "devin-workspace-trust-unverified",
+      "retry": "after-user-action",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "devin-workspace-trust-unverified",
       },
     },
     "dshAttachmentsUnavailable": {

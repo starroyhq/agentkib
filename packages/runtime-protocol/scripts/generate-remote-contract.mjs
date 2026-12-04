@@ -167,6 +167,8 @@ const tsTypes =
     WorkerRole: contract.workerRole.view,
     WorkerRoleChange: contract.workerRole.change,
     ProjectAgentNotice: contract.projectAgentOverview.notice,
+    ProjectAgentWorkerContinuation: contract.projectAgentOverview.continuation.value,
+    ProjectAgentAutoTurnWarning: contract.projectAgentOverview.autoTurnWarning.value,
     ProjectAgentReviewSummary: contract.projectAgentReviews.schema,
     ...contract.sentAttachment.schema.$defs,
     SessionQuestionOption: contract.sessionQuestion.option,

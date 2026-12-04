@@ -120,7 +120,11 @@ describe("local Antigravity sessions remain browse-only", () => {
           expectedRevision: 0,
           experimentalEnabled: true,
         }),
-      ).rejects.toThrow("session-read-only");
+      ).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "session-read-only",
+      });
       expect(f.executable).not.toHaveBeenCalled();
       expect(f.connect).not.toHaveBeenCalled();
       expect(readUnknownManagedCommands(f.root, f.id)).toEqual([]);
@@ -130,7 +134,10 @@ describe("local Antigravity sessions remain browse-only", () => {
   it("blocks Antigravity master switch requests before resolving the session or CLI", async () => {
     const f = fixture("synthetic-acp-session");
     vi.spyOn(f.writer, "refusal").mockResolvedValue(null);
-    vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue("synthetic");
+    vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue({
+      cli: "synthetic",
+      appIde: null,
+    });
     expect(
       f.web.providerSettings.request({
         action: "change",
@@ -155,7 +162,10 @@ describe("local Antigravity sessions remain browse-only", () => {
   it("reads ACP state and usage without connecting, then prepares execution only for send", async () => {
     const f = fixture("synthetic-acp-session");
     vi.spyOn(f.writer, "refusal").mockResolvedValue(null);
-    vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue("synthetic");
+    vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue({
+      cli: "synthetic",
+      appIde: null,
+    });
     const capabilities = (await f.web.managedQuery({
       operation: "capabilities",
       sessionId: f.id,
@@ -182,60 +192,87 @@ describe("local Antigravity sessions remain browse-only", () => {
         experimentalEnabled: true,
         text: "Continue",
       }),
-    ).rejects.toThrow("synthetic-acp-connect");
+    ).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "synthetic-acp-connect",
+    });
     expect(f.connect).toHaveBeenCalledOnce();
     expect(readUnknownManagedCommands(f.root, f.id)).toEqual([]);
   });
 
-  it("refuses a write when the App opens or the record changes during ACP attach", async () => {
-    const nativeId = "12345678-1234-1234-1234-123456789abc";
-    const f = fixture(nativeId);
-    const root = path.join(f.root, ".gemini", "antigravity", "conversations");
-    mkdirSync(root, { recursive: true });
-    const file = path.join(root, `${nativeId}.pb`);
-    const observed = vi.spyOn(f.writer, "refusal").mockResolvedValue(null);
-    await expect(
-      f.web.request({ operation: "live", sessionId: f.id, experimentalEnabled: true }),
-    ).resolves.toMatchObject({
-      status: "unsupported",
-      sendEnabled: false,
-      reason: "session-unavailable",
-    });
-    writeFileSync(file, Buffer.from([10, 1, 45]));
-    const live = (await f.web.request({
-      operation: "live",
-      sessionId: f.id,
-      experimentalEnabled: true,
-    })) as { runtimeBootId: string; revision: number };
-    const send = () =>
-      f.web.managedControl({
-        operation: "send",
-        sessionId: f.id,
-        requestId: randomUUID(),
-        runtimeBootId: live.runtimeBootId,
-        expectedRevision: live.revision,
-        experimentalEnabled: true,
-        text: "Must stay in AgentKib",
+  it.each(["app", "ide"])(
+    "blocks %s-only and dual records even if ACP lists the raw UUID",
+    async (surface) => {
+      const nativeId = "12345678-1234-1234-1234-123456789abc";
+      const f = fixture(nativeId);
+      const root = path.join(
+        f.root,
+        ".gemini",
+        surface === "app" ? "antigravity" : "antigravity-ide",
+      );
+      mkdirSync(path.join(root, "conversations"), { recursive: true });
+      writeFileSync(path.join(root, "conversations", `${nativeId}.pb`), "App/IDE history");
+      vi.spyOn(f.writer, "refusal").mockResolvedValue(null);
+      const live = () =>
+        f.web.request({ operation: "live", sessionId: f.id, experimentalEnabled: true });
+      await expect(live()).resolves.toMatchObject({
+        status: "unsupported",
+        reason: "session-read-only",
       });
-    for (const kind of ["record", "process"]) {
-      observed.mockResolvedValue(null);
+      const cli = path.join(f.root, ".gemini", "antigravity-cli", "conversations");
+      mkdirSync(cli, { recursive: true });
+      writeFileSync(path.join(cli, `${nativeId}.db`), "CLI history");
+      await expect(live()).resolves.toMatchObject({
+        status: "unsupported",
+        reason: "session-read-only",
+      });
+      expect(f.executable).not.toHaveBeenCalled();
+      expect(f.connect).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["record", "process"])(
+    "refuses native settings and prompt when %s evidence changes during attach",
+    async (kind) => {
+      const nativeId = "12345678-1234-1234-1234-123456789abc";
+      const f = fixture(nativeId);
+      const cli = path.join(f.root, ".gemini", "antigravity-cli", "conversations");
+      mkdirSync(cli, { recursive: true });
+      writeFileSync(path.join(cli, `${nativeId}.db`), "CLI history");
+      const observed = vi.spyOn(f.writer, "refusal").mockResolvedValue(null);
+      const live = (await f.web.request({
+        operation: "live",
+        sessionId: f.id,
+        experimentalEnabled: true,
+      })) as { runtimeBootId: string; revision: number };
+      expect(live).toMatchObject({ status: "idle", sendEnabled: true });
       f.connect.mockImplementationOnce(async (...args) => {
-        if (kind === "record") writeFileSync(file, Buffer.from([10, 2, 45, 46]));
-        else observed.mockResolvedValue("session-open-elsewhere");
-        await args[8]!.beforeConfigure!();
+        if (kind === "record") {
+          const root = path.join(f.root, ".gemini", "antigravity", "conversations");
+          mkdirSync(root, { recursive: true });
+          writeFileSync(path.join(root, `${nativeId}.pb`), "App history");
+        } else observed.mockResolvedValue("session-open-elsewhere");
+        await args[8]!.beforeConfigure!(nativeId);
         throw new Error("ACP must not configure or prompt after ownership changed");
       });
-      await expect(send()).rejects.toThrow("session-open-elsewhere");
+      await expect(
+        f.web.managedControl({
+          operation: "send",
+          sessionId: f.id,
+          requestId: randomUUID(),
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          text: "Must stay in AgentKib",
+        }),
+      ).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: kind === "record" ? "session-read-only" : "session-open-elsewhere",
+      });
       expect(readUnknownManagedCommands(f.root, f.id)).toEqual([]);
-    }
-    await expect(
-      f.web.request({ operation: "live", sessionId: f.id, experimentalEnabled: true }),
-    ).resolves.toMatchObject({
-      status: "unsupported",
-      sendEnabled: false,
-      reason: "session-open-elsewhere",
-    });
-    await expect(send()).rejects.toThrow("session-open-elsewhere");
-    expect(f.connect).toHaveBeenCalledTimes(2);
-  });
+      expect(f.connect).toHaveBeenCalledOnce();
+    },
+  );
 });

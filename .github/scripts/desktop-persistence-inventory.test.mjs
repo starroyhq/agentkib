@@ -34,6 +34,23 @@ test("accepts registered filenames, exact dynamic IDs, and fixed Chromium famili
   });
 });
 
+test("counts only the Chromium network atomic-write file at the profile root", async (t) => {
+  const roots = await fixture(t);
+  const temporary = ".ai.agentkib.Network Persistent State.X2nae4";
+  await file(roots.profileDir, temporary);
+  assert.deepEqual((await verifyDesktopPersistenceInventory(roots)).profile, {
+    files: 0,
+    opaqueDirectories: 0,
+    engineEntries: 1,
+  });
+  await file(roots.profileDir, "web/" + temporary);
+  await assert.rejects(verifyDesktopPersistenceInventory(roots), /web\/\.ai\.agentkib/);
+  await rm(path.join(roots.profileDir, "web"), { recursive: true });
+  await rm(path.join(roots.profileDir, temporary));
+  await symlink(path.join(roots.profileDir, "missing"), path.join(roots.profileDir, temporary));
+  await assert.rejects(verifyDesktopPersistenceInventory(roots), /Network Persistent State/);
+});
+
 test("rejects a new file in the registered profile web family", async (t) => {
   const roots = await fixture(t);
   await file(roots.profileDir, "web/new-state.json");

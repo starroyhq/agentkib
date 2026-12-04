@@ -4,8 +4,10 @@ import type { QueuePanelDescriptor } from "../session-queue";
 export const claudeCodeQueuePanel = {
   connection: "terminal-bridge",
   surface: "operations",
+  inlineExecutionMode: "claude-managed",
   serial: false,
   pendingWithoutStatus: false,
+  strictItemActions: true,
   legacyRead: "features",
   runningSteer: true,
   title: (locale) => sessionAgentCopy[locale].queue,

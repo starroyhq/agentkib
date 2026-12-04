@@ -67,13 +67,25 @@ function withinQuietHours(hours: NonNullable<NotificationPolicy["quietHours"]>, 
   return start < end ? time >= start && time < end : time >= start || time < end;
 }
 
+function notificationCategory(kind: PushAlertKind): NotificationCategory {
+  switch (kind) {
+    case "verify":
+    case "delegation":
+    case "lead-unreachable":
+    case "todo":
+      return "question";
+    default:
+      return kind;
+  }
+}
+
 export function notificationDelivery(
   policy: NotificationPolicy,
   kind: PushAlertKind,
   present: boolean,
   at: number,
 ): NotificationDelivery {
-  const category = kind === "verify" || kind === "delegation" ? "question" : kind;
+  const category = notificationCategory(kind);
   if (!policy.enabled || !policy.categories[category]) return "drop";
   if (
     (policy.onlyAway && present) ||
@@ -129,12 +141,12 @@ export class NotificationPolicyStore {
     return true;
   }
 
-  desktopDelivery(kind: NotificationCategory, at = Date.now()): boolean {
+  desktopDelivery(kind: PushAlertKind, at = Date.now()): boolean {
     const { categories, quietHours } = this.#policy;
     return (
       this.#desktopEnabled &&
       this.#sharedPolicyReadable &&
-      categories[kind] &&
+      categories[notificationCategory(kind)] &&
       (!quietHours || !withinQuietHours(quietHours, at))
     );
   }

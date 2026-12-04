@@ -16,6 +16,7 @@ import { RuntimeRequestError } from "../../runtime-host";
 import { catalogReadRequest, snapshotField } from "../catalog-stream";
 import type { PushSendInput, PushSendResult } from "../relay/manager";
 import { pushPublicKey } from "../../push/envelope";
+import { LEAD_REPORT_TIMEOUT_MS, leadReportCopy } from "../../push/lead-report-wait";
 import type { PushAlertContext, PushAlertKind, PushTarget } from "../../push/notifier";
 import { projectNotificationActivity, type NotificationActivitySession } from "../../push/activity";
 import {
@@ -150,6 +151,17 @@ export async function notificationAlertContext(
     (svc.isFullAccess(device) || svc.config.allowedWorkspaceIds?.includes(workspaceId) === true);
   if (!isCurrent()) return;
   const context = { isCurrent };
+  if (kind === "lead-unreachable") {
+    const wait = (await svc
+      .runtime({
+        operation: "notification-lead-report-wait",
+        sessionId: session.indexedSessionId ?? session.id,
+        ...(svc.isFullAccess(device) ? {} : { workspaceIds: svc.config.allowedWorkspaceIds ?? [] }),
+      })
+      .catch(() => undefined)) as { count: number; since: number } | undefined;
+    if (!isCurrent() || !wait?.count || Date.now() < wait.since + LEAD_REPORT_TIMEOUT_MS) return;
+    return { ...context, summary: leadReportCopy["en-US"](wait.count) };
+  }
   if (
     credential.push.approvalActions !== 1 ||
     (kind !== "approval" && kind !== "question") ||

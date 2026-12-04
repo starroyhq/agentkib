@@ -172,6 +172,7 @@ import {
   matchSessionRead,
 } from "./routes/session-reads";
 import { taskSummary, handleStreams } from "./routes/streams";
+import { matchUserTodoRead, matchUserTodoWrite } from "./routes/user-todos";
 import { matchControlPreflight, matchManagedAction, handleControlPost } from "./routes/controls";
 
 export { HOSTED_ORIGIN, isPrivateIPv4, type WebConfig } from "./web-access-config";
@@ -393,7 +394,10 @@ export class WebAccessService {
     target?: SessionTarget,
     restrictCodexNativePolicy = false,
     approvalAudit?: SessionApprovalAuditContext,
-    controls: Pick<HostSessionRequest["host"], "claudeSendPhase" | "workspaceResume"> = {},
+    controls: Pick<
+      HostSessionRequest["host"],
+      "claudeSendPhase" | "workspaceResume" | "standaloneDelete"
+    > = {},
   ): Promise<unknown> => {
     if (this.options.sessionRequest)
       return requestSessionThroughHost(this.options.sessionRequest, params, {
@@ -1357,6 +1361,7 @@ export class WebAccessService {
       const context = { ...route, body, legacyOperation };
       // Each matcher claims its branch synchronously, before the handler can suspend.
       const match =
+        matchUserTodoWrite(this, context) ??
         matchControlPreflight(this, context) ??
         matchDeviceSessionWrite(this, context) ??
         matchHistoryPost(this, context) ??
@@ -1369,6 +1374,7 @@ export class WebAccessService {
     this.grant(hash);
     shadowSessionRead(this, res, path, url, hash, legacyCodex);
     const match =
+      matchUserTodoRead(this, route) ??
       matchNotificationRead(this, route) ??
       matchApprovalRead(this, route) ??
       matchReadState(this, route) ??

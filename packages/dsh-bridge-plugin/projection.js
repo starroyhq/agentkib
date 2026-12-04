@@ -458,6 +458,8 @@ const titleOf = (projections) => {
  */
 export function sessionSummary(item, archived, pinned) {
   if (!item || typeof item.sessionId !== "string" || typeof item.cwd !== "string") return null;
+  // DSH keeps side conversations under their source session, outside the main session list.
+  if (item.origin === "side") return null;
   return {
     sessionId: item.sessionId,
     cwd: item.cwd,
@@ -471,6 +473,30 @@ export function sessionSummary(item, archived, pinned) {
     archived: archived?.has(item.sessionId) === true,
     ...(pinned ? { pinned: pinned.has(item.sessionId) } : {}),
   };
+}
+
+export function sessionListing(items, archived, pinned) {
+  const sessions = [];
+  const sideSessions = [];
+  for (const item of items) {
+    if (item?.origin === "side") {
+      const { sessionId, cwd } = item;
+      if (
+        typeof sessionId === "string" &&
+        sessionId.length > 0 &&
+        sessionId.length <= 256 &&
+        typeof cwd === "string" &&
+        cwd.length > 0 &&
+        cwd.length <= 4096 &&
+        sideSessions.length < 4096
+      )
+        sideSessions.push({ sessionId, cwd });
+      continue;
+    }
+    const summary = sessionSummary(item, archived, pinned);
+    if (summary) sessions.push(summary);
+  }
+  return { sessions, sideSessions };
 }
 
 const ID_LIMIT = 128;

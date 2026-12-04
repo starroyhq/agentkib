@@ -14,6 +14,7 @@ import { codexAttributionChanged } from "./scope-versions";
 import { beginSqliteWrite, sqliteLockFailure } from "./sqlite-lock-timing";
 import { projectCodexControlAck } from "./agents/codex/control-reasons";
 import { capturePersonStop } from "./sessions/person-stop";
+import { leadGenerationAtDelete } from "./orchestration/deleted-leads";
 import {
   addManagedReceiptRetention,
   ageManagedReceipts,
@@ -610,11 +611,21 @@ export function prepareManagedCommandInTransaction(
   deviceId: string | null,
   evidence: Record<string, unknown>,
 ): void {
+  const leadCreatedAt =
+    evidence.operation === "delete" ? leadGenerationAtDelete(database, sessionId) : undefined;
   database
     .prepare(
       "INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,result,device_id,evidence,claim_version) VALUES(?,?,?,'prepared',NULL,?,?,1)",
     )
-    .run(requestId, sessionId, fingerprint, deviceId ?? "", JSON.stringify(evidence));
+    .run(
+      requestId,
+      sessionId,
+      fingerprint,
+      deviceId ?? "",
+      JSON.stringify(
+        leadCreatedAt ? { ...evidence, projectAgentLeadCreatedAt: leadCreatedAt } : evidence,
+      ),
+    );
 }
 
 /** Claim a command atomically before any external side effect can be dispatched. */

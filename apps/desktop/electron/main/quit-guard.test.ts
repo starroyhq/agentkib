@@ -86,4 +86,19 @@ describe("createQuitGuard", () => {
     expect(window.sendQuitRequest).toHaveBeenCalledOnce();
     expect(window.show).toHaveBeenCalledTimes(2);
   });
+
+  it("uses the confirmation captured with the renderer request on timeout or crash", () => {
+    const first = vi.fn();
+    const other = vi.fn();
+    const approveQuit = vi.fn();
+    const guard = createQuitGuard({ approveQuit });
+    const window = fakeWindow();
+    guard.request(window, first);
+    guard.request(window, other);
+    vi.advanceTimersByTime(QUIT_ACKNOWLEDGEMENT_TIMEOUT_MS);
+    guard.rendererUnavailable();
+    expect(first).toHaveBeenCalledOnce();
+    expect(other).not.toHaveBeenCalled();
+    expect(approveQuit).not.toHaveBeenCalled();
+  });
 });

@@ -123,7 +123,13 @@ export function projectCatalogReadScope(
       return typeof workspaceId === "string" &&
         visible.has(workspaceId) &&
         typeof agent === "string"
-        ? [{ workspaceId, agent }]
+        ? [
+            {
+              workspaceId,
+              agent,
+              ...(snapshotField(entry, "progressOnly") === true && { progressOnly: true }),
+            },
+          ]
         : [];
     });
     projection.incompleteSources = incompleteSources;
@@ -137,10 +143,14 @@ function projectRemoteRow<T>(session: T): T {
   const agent = snapshotField(session, "agent");
   if (typeof agent !== "string") return session;
   const registration = sessionProviderDeclaration(agent);
+  const { orchestrationDeleteProtected: _deleteProtected, ...row } = session as Record<
+    string,
+    unknown
+  >;
   return {
-    ...session,
+    ...row,
     projectAgent: registration?.projectAgent ?? { lead: false, worker: false },
-  };
+  } as T;
 }
 
 /** Remote clients share Provider declarations and never receive auxiliary sessions. */

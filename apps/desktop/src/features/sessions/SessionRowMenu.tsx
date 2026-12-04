@@ -81,13 +81,15 @@ function DeleteDialog({
 }: ComponentProps<typeof SessionDialog>) {
   return (
     <AlertDialog open onOpenChange={(open) => !open && onClose()}>
-      <AlertDialogContent>
+      <AlertDialogContent className="w-[calc(100%-2rem)] rounded-2xl p-6 shadow-xl data-[size=default]:sm:max-w-lg">
         <AlertDialogHeader>
-          <AlertDialogTitle>{title}</AlertDialogTitle>
+          <AlertDialogTitle className="text-lg font-semibold">{title}</AlertDialogTitle>
           <AlertDialogDescription>{description}</AlertDialogDescription>
         </AlertDialogHeader>
         {children}
-        <AlertDialogFooter>{footer}</AlertDialogFooter>
+        <AlertDialogFooter className="m-0 flex-row justify-end border-0 bg-transparent p-0">
+          {footer}
+        </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
   );

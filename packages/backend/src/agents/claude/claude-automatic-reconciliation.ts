@@ -41,6 +41,7 @@ type Reconcile = (id: string, finalize: boolean) => Promise<boolean>;
 /** Verify unresolved receipts independently from reading or scheduling the session. */
 export class ClaudeAutomaticReconciliation {
   #pending = new Map<string, Pending>();
+  #startupWriters = new Set<string>();
   #reconcile?: Reconcile;
   #discover?: () => Iterable<string>;
   #discoveryAt = Infinity;
@@ -60,11 +61,19 @@ export class ClaudeAutomaticReconciliation {
     this.#arm();
   }
 
+  discoverStartupWriters(ids: readonly string[]): void {
+    if (this.#stopped || !ids.length) return;
+    for (const id of ids) this.#startupWriters.add(id);
+    this.#discoveryAt = Date.now();
+    this.#arm();
+  }
+
   async stop(): Promise<void> {
     this.#stopped = true;
     clearTimeout(this.#timer);
     this.#timer = undefined;
     this.#pending.clear();
+    this.#startupWriters.clear();
     this.#discover = undefined;
     this.#reconcile = undefined;
     await this.#running;
@@ -92,6 +101,7 @@ export class ClaudeAutomaticReconciliation {
   }
 
   forget(id: string): void {
+    this.#startupWriters.delete(id);
     if (this.#pending.delete(id)) this.#arm();
   }
 
@@ -140,13 +150,14 @@ export class ClaudeAutomaticReconciliation {
     const reconcile = this.#reconcile;
     if (!reconcile || this.#running) return;
     const now = Date.now();
-    if (this.#discover && this.#discoveryAt <= now) {
-      this.#discoveryAt = now + DISCOVERY_INTERVAL_MS;
+    if (this.#discoveryAt <= now) {
+      this.#discoveryAt =
+        this.#discover || this.#startupWriters.size ? now + DISCOVERY_INTERVAL_MS : Infinity;
       try {
         if (this.#pending.size === MAX_PENDING_SESSIONS)
-          this.#probeOverflow(this.#discover(), reconcile, now);
+          this.#probeOverflow(this.#discoverSessions(), reconcile, now);
         else
-          for (const id of this.#discover()) {
+          for (const id of this.#discoverSessions()) {
             this.#remember(id, now);
             if (this.#pending.size >= MAX_PENDING_SESSIONS) break;
           }
@@ -162,6 +173,11 @@ export class ClaudeAutomaticReconciliation {
       }
     }
     this.#arm();
+  }
+
+  *#discoverSessions(): Iterable<string> {
+    yield* this.#discover?.() ?? [];
+    yield* this.#startupWriters;
   }
 
   #probeOverflow(ids: Iterable<string>, reconcile: Reconcile, now: number): void {
@@ -188,6 +204,7 @@ export class ClaudeAutomaticReconciliation {
     void this.#probe(
       () => !this.#stopped && reconcile(id, finalize),
       (settled) => {
+        if (settled) this.#startupWriters.delete(id);
         this.#overflow = { id, finalizeAt: settled || finalize ? undefined : finalizeAt };
       },
     );
@@ -205,7 +222,7 @@ export class ClaudeAutomaticReconciliation {
       () =>
         this.#pending.get(id) === pending && reconcile(id, pending.attempts >= retryDelays.length),
       (settled) => {
-        if (settled && this.#pending.get(id) === pending) this.#pending.delete(id);
+        if (settled && this.#pending.get(id) === pending) this.forget(id);
       },
     );
   }

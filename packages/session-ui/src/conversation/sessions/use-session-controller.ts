@@ -56,7 +56,13 @@ import {
   type SettingsFeedback,
 } from "../../session-control-receipts";
 import { dshNativeStatusDisplay } from "../../session-continuation";
-import { type ContinuationComposerDraft, type ContinuationDraft } from "./continuation-draft";
+import {
+  useContinuationDraft,
+  useForkNavigation,
+  type ContinuationComposerDraft,
+  type MoveForkAttachments,
+} from "./continuation-draft";
+import { createComposerAttachmentDrafts } from "../../use-composer-attachments";
 import { isDraftBoundControl, useRetryableSessionAction } from "./use-retryable-session-action";
 import { historyMessageText, historyReferenceDraft } from "../history/history-reference-model";
 import {
@@ -206,6 +212,10 @@ export function useSessionController<Words extends ControllerWords>(
   const { kind: surface, retention: platformRetention } = usePlatform(client);
   const desktop = surface === "desktop";
   const { warmStreams, window: retention } = platformRetention.useSessionRetention(client);
+  const [localAttachmentDrafts] = useState(() =>
+    createComposerAttachmentDrafts({ forkOnly: true }),
+  );
+  const movedText = useRef(new Map<string, string>());
   const verifiedWindowRevision = useRef<number | undefined>(undefined);
   const selectedWindowRevision = useRef<number | undefined>(undefined);
   const canRetainPage = useCallback(
@@ -299,6 +309,7 @@ export function useSessionController<Words extends ControllerWords>(
     (text: string) => {
       const id = selection.current;
       if (id && canRetainPage()) retention?.setDraft(id, text);
+      if (movedText.current.has(id)) movedText.current.set(id, text);
       publishMessage(text);
       setConnectionNotice((prev) => {
         if (prev.notice !== "notDispatched" || !isDraftBoundControl(prev.source)) return prev;
@@ -485,26 +496,6 @@ export function useSessionController<Words extends ControllerWords>(
     { sessionId: string; requestId: string; turnId?: string; observedActive: boolean } | undefined
   >(undefined);
   const [pendingSessions, setPendingSessions] = useState<Record<string, boolean>>({});
-  const continuationDraft = useRef<
-    | {
-        sessionId: string;
-        generation: number;
-        draft: ContinuationDraft;
-      }
-    | undefined
-  >(undefined);
-  const takeContinuationDraft = useCallback((sessionId: string) => {
-    const pending = continuationDraft.current;
-    if (
-      !pending ||
-      pending.sessionId !== sessionId ||
-      selection.current !== sessionId ||
-      pending.generation !== generation.current
-    )
-      return;
-    continuationDraft.current = undefined;
-    return pending.draft;
-  }, []);
   const continuationCheck = useRef({
     sessionId: "",
     generation: -1,
@@ -516,6 +507,7 @@ export function useSessionController<Words extends ControllerWords>(
     accessRef = useRef<Access | undefined>(undefined),
     scroll = useRef<HTMLElement>(null),
     mutating = useRef<SessionMutation>(false);
+  const { continuationDraft, takeContinuationDraft } = useContinuationDraft(selection, generation);
   const earlierAnchor = useRef<{ scope: EarlierHistoryFlight; restore: () => void }>(undefined);
   useLayoutEffect(() => {
     const anchor = earlierAnchor.current;
@@ -523,35 +515,15 @@ export function useSessionController<Words extends ControllerWords>(
     anchor?.restore();
   }, [page, selected]);
   const imageRequestVersion = useCallback(() => generation.current, []);
-  const forkNavigation = useRef<ForkNavigation | undefined>(undefined);
-  const cancelForkNavigation = useCallback(() => {
-    forkNavigation.current?.resolve(undefined);
-    forkNavigation.current = undefined;
-  }, []);
-  const observeForkNavigation = useCallback(() => {
-    const intent = forkNavigation.current;
-    if (!intent) return;
-    if (
-      intent.sourceId !== selection.current ||
-      intent.generation !== generation.current ||
-      intent.accessBinding !== capabilityAccessBinding(accessRef.current) ||
-      (intent.runtimeBootId !== undefined &&
-        intent.runtimeBootId !== liveValue.current?.runtimeBootId)
-    ) {
-      cancelForkNavigation();
-      return;
-    }
-    if (intent.childId && excludedIds.current.has(intent.childId)) intent.resolve(undefined);
-    else if (
-      intent.childId &&
-      catalogSessions.current.some(
-        (session) => session.id === intent.childId && session.availability === "readable",
-      )
-    )
-      intent.resolve(intent.childId);
-  }, [cancelForkNavigation]);
-  useEffect(observeForkNavigation, [live?.runtimeBootId, observeForkNavigation]);
-  useEffect(() => cancelForkNavigation, [cancelForkNavigation]);
+  const { forkNavigation, cancelForkNavigation, observeForkNavigation } = useForkNavigation({
+    selection,
+    generation,
+    accessRef,
+    liveValue,
+    runtimeBootId: live?.runtimeBootId,
+    catalogSessions,
+    excludedIds,
+  });
   const {
     read: readInteractionOutcome,
     record: recordInteractionOutcome,
@@ -690,6 +662,8 @@ export function useSessionController<Words extends ControllerWords>(
   const clear = useCallback(() => {
     warmStreams.clear();
     retention?.clearPresentation();
+    localAttachmentDrafts.clear();
+    movedText.current.clear();
     warmNavigation.current.resume = undefined;
     cancelForkNavigation();
     generation.current++;
@@ -746,9 +720,11 @@ export function useSessionController<Words extends ControllerWords>(
     setOnline,
     clearCapabilities,
     cancelForkNavigation,
+    continuationDraft,
     warmStreams,
     pageCache,
     retention,
+    localAttachmentDrafts,
     desktop,
     setControlReady,
     resetOutcomeDrafts,
@@ -795,6 +771,7 @@ export function useSessionController<Words extends ControllerWords>(
     setOnline,
     clearCapabilities,
     cancelForkNavigation,
+    continuationDraft,
     parkSelectedSession,
     desktop,
     setControlReady,
@@ -1211,6 +1188,7 @@ export function useSessionController<Words extends ControllerWords>(
       setNotice,
       setMessage,
       observeForkNavigation,
+      forkNavigation,
       awaitsReceiptResponse,
       setControlReady,
       recordInteractionOutcome,
@@ -1885,7 +1863,7 @@ export function useSessionController<Words extends ControllerWords>(
     readSettingsControls,
   });
   const choose = useCallback(
-    async (id: string, initialDraft?: string) => {
+    async (id: string, initialDraft?: string | ((workspaceId: string) => string | undefined)) => {
       if (selection.current === id) return;
       const record = catalogSessions.current.find((session) => session.id === id);
       if (isHiddenSelection(record, showExecutionValue.current, excludedIds.current.has(id))) {
@@ -1894,6 +1872,8 @@ export function useSessionController<Words extends ControllerWords>(
         return;
       }
       if (record?.availability !== "readable") return;
+      const draft =
+        typeof initialDraft === "function" ? initialDraft(record.workspace_id) : initialDraft;
       parkSelectedSession(id);
       warmNavigation.current.resume = undefined;
       cancelForkNavigation();
@@ -1924,7 +1904,11 @@ export function useSessionController<Words extends ControllerWords>(
       const restored = restoredDrafts.current.get(id);
       restoredDrafts.current.delete(id);
       setMessage(
-        initialDraft ?? restored ?? (canRetainPage() ? retention?.getDraft(id) : undefined) ?? "",
+        draft ??
+          restored ??
+          (canRetainPage() ? retention?.getDraft(id) : undefined) ??
+          movedText.current.get(id) ??
+          "",
       );
       setPendingSend(undefined);
       setHistoryReferences([]);
@@ -2049,6 +2033,7 @@ export function useSessionController<Words extends ControllerWords>(
       setOnline,
       leaveSession,
       cancelForkNavigation,
+      continuationDraft,
       parkSelectedSession,
       pageCache,
       canRetainPage,
@@ -2709,7 +2694,10 @@ export function useSessionController<Words extends ControllerWords>(
     const timer = setInterval(() => void checkContinuation(), 4000);
     return () => clearInterval(timer);
   }, [online, selected, live?.sessionId, live?.ownershipReason, live?.reason, checkContinuation]);
-  async function forkContinuation(composerDraft?: ContinuationComposerDraft) {
+  async function forkContinuation(
+    composerDraft?: ContinuationComposerDraft,
+    moveAttachments?: MoveForkAttachments,
+  ) {
     const id = selected,
       g = generation.current,
       draft = message;
@@ -2763,7 +2751,18 @@ export function useSessionController<Words extends ControllerWords>(
         return;
       // Selection starts bounded reads; navigation need not wait for them. Their
       // selected generation still protects eventual history/live completion.
-      void choose(childId, draft);
+      void choose(
+        childId,
+        moveAttachments
+          ? (workspaceId) => {
+              if (!moveAttachments(childId, workspaceId)) return;
+              const text = messageValue.current;
+              setMessage("");
+              if (!retention) movedText.current.set(childId, text);
+              return text;
+            }
+          : draft,
+      );
       const targetGeneration = generation.current;
       if (selection.current !== childId || targetGeneration === g) return;
       continuationDraft.current = {
@@ -2824,7 +2823,7 @@ export function useSessionController<Words extends ControllerWords>(
     historyReferences,
     setHistoryReferences,
     resourceDraft,
-    attachmentDrafts: retention?.attachmentDrafts,
+    attachmentDrafts: retention?.attachmentDrafts ?? localAttachmentDrafts,
     addHistoryReference,
     usageEpoch,
     settingsObservation,

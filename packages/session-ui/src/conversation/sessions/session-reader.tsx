@@ -97,7 +97,7 @@ type ReaderSession = ReadState["session"] &
     retryNotDispatchedAction?: () => Promise<unknown>;
     blocksOutcome?: (action: SessionAction) => boolean;
     refresh: SessionRefresh;
-    forkContinuation?: () => Promise<unknown>;
+    forkContinuation?: SessionComposerProps["session"]["forkContinuation"];
     liveContentVersion?: number;
     historySearchOpen: boolean;
     pendingSend?: NonNullable<History["pending"]> & { sessionId: string };
@@ -378,7 +378,7 @@ export function SessionReader({
     const phase = messageReceiptPhases.get(requestId);
     if (phase) messageReceiptPhases.set(nativeId, phase);
   }
-  const unavailableSlot: NonNullable<SessionComposerProps["renderWriteLock"]> = (draft) => (
+  const unavailableSlot: NonNullable<SessionComposerProps["renderWriteLock"]> = (draft, fork) => (
     <SessionUnavailableSlot
       draft={draft}
       sessionId={selected}
@@ -400,7 +400,14 @@ export function SessionReader({
       onRetrySend={retryNotDispatched}
       blocksOutcome={session.blocksOutcome}
       revision={selectedLive?.revision}
-      fork={session.forkContinuation}
+      fork={
+        fork
+          ? async () => {
+              const child = await fork();
+              if (child) onOpenSession?.(child);
+            }
+          : session.forkContinuation
+      }
       refresh={() => session.refresh(true, true)}
       runSessionAction={session.runSessionAction}
     />
@@ -560,7 +567,7 @@ export function SessionReader({
                 writeLockLabel={writeLockLabel}
                 renderWriteLock={
                   writerRestart
-                    ? (draft) => readOnlyDuringRestart ?? unavailableSlot(draft)
+                    ? (draft, fork) => readOnlyDuringRestart ?? unavailableSlot(draft, fork)
                     : undefined
                 }
                 retryRef={retrySendRef}

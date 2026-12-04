@@ -854,6 +854,76 @@ describe("Antigravity A3 over isolated ACP", () => {
     },
   );
 
+  it.each(["attaching", "after native write"] as const)(
+    "shares the result of an identical replay %s",
+    async (phase) => {
+      const f = await fixture();
+      const run = f.makeRuntime("concurrent-replay");
+      const live = await run.live(f.workerId);
+      const request = {
+        operation: "send",
+        sessionId: f.workerId,
+        requestId: randomUUID(),
+        deviceId,
+        experimentalEnabled: true,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        text: "Send exactly once",
+      };
+      const waiting = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      if (phase === "attaching") {
+        f.beforeResolve(async (id) => {
+          if (id !== f.workerId || !f.peers.length) return;
+          f.beforeResolve(undefined);
+          const advanced = run.waitLive(id, (view) => view.revision === Number(live.revision) + 1);
+          f.peer("test-worker").update({
+            sessionUpdate: "available_commands_update",
+            availableCommands: [],
+          });
+          await advanced;
+          waiting.resolve();
+          await release.promise;
+        });
+      } else {
+        const nativePrompt = AntigravityAcp.prototype.prompt;
+        vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementationOnce(async function (
+          this: AntigravityAcp,
+          ...args
+        ) {
+          const id = await nativePrompt.apply(this, args);
+          waiting.resolve();
+          await release.promise;
+          return id;
+        });
+      }
+
+      const first = run.control(request);
+      await waiting.promise;
+      const replay = run.control({ ...request });
+      const conflict = run.control({ ...request, text: "Conflicting input" });
+      try {
+        if (phase === "attaching")
+          expect(receipt(f.root, request.requestId)).toMatchObject({ found: false });
+        else expect(receipt(f.root, request.requestId)).toMatchObject({ status: "unknown" });
+      } finally {
+        release.resolve();
+      }
+      const [original, repeated] = await Promise.all([
+        first,
+        replay,
+        expect(conflict).rejects.toThrow("request-id-reused-with-different-input"),
+      ]);
+      expect(original).toMatchObject({ accepted: true, requestId: request.requestId });
+      expect(repeated).toEqual(original);
+      expect(f.peers).toHaveLength(1);
+      const lane = f.peer("test-worker");
+      expect(lane.prompts().map(promptText)).toEqual([request.text]);
+      expect(receipt(f.root, request.requestId)).toMatchObject({ status: "accepted" });
+      lane.finish(lane.prompts()[0]!.id);
+    },
+  );
+
   it("does not adopt another control's revision after opening a Worker attachment", async () => {
     const f = await fixture(true);
     const run = f.makeRuntime("competing-setting");

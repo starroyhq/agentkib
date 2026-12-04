@@ -44,6 +44,7 @@ import {
   type antigravityManagedControlSchema,
   type ApplyManagedControl,
 } from "../../sessions/control-admission";
+import { controlReceiptFingerprint } from "../../sessions/control-receipts";
 import { legacySessionFields } from "../../sessions/routing";
 import { validateAntigravityControl } from "../../sessions/validate/antigravity";
 import type { BackendStore } from "../../store";
@@ -173,6 +174,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   #runners = new Map<string, AntigravityRunnerRecord>();
   #retiredRevisions = new Map<string, number>();
   #runnerFlights = new Map<string, Promise<AntigravityRunnerRecord>>();
+  #controlFlights = new Map<string, { fingerprint: string; result: Promise<unknown> }>();
   #options: { at: number; choices: Promise<Record<string, unknown>> } | undefined;
   #attachmentProbe?: {
     executable: string;
@@ -276,14 +278,34 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     return this.host.queue(request);
   }
 
-  control(
+  async control(
     value: Record<string, unknown>,
     beforeNativeDispatch?: () => void,
     restrictNativePolicy = false,
   ) {
-    return this.host.admitControl(value, (request, fingerprint) =>
-      this.#executeControl(request, fingerprint, beforeNativeDispatch, restrictNativePolicy),
-    );
+    const admit = () =>
+      this.host.admitControl(value, (request, fingerprint) =>
+        this.#executeControl(request, fingerprint, beforeNativeDispatch, restrictNativePolicy),
+      );
+    const { requestId } = value;
+    if (typeof requestId !== "string") return admit();
+    const fingerprint = controlReceiptFingerprint(stableJson(value));
+    const existing = this.#controlFlights.get(requestId);
+    if (existing) {
+      if (existing.fingerprint !== fingerprint)
+        throw new Error("request-id-reused-with-different-input");
+      return existing.result;
+    }
+
+    // Reserve before reading the durable receipt. The first call can still be attaching or
+    // have an issued receipt that cannot yet tell a replay the result of this native write.
+    const result = Promise.resolve().then(admit);
+    this.#controlFlights.set(requestId, { fingerprint, result });
+    try {
+      return await result;
+    } finally {
+      this.#controlFlights.delete(requestId);
+    }
   }
 
   updateSettings(value: Record<string, unknown>) {
@@ -1141,6 +1163,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     return { record, live, opened, revision: live.revision };
   }
 
+  // Keep user controls on this path so a new attachment can distinguish another control's
+  // revision from the revisions produced by startup alone.
   async #executeControl(
     request: AntigravityControl,
     fingerprint: string,

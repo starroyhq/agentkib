@@ -1189,6 +1189,11 @@ describe("desktop embedded conversation", () => {
       await waitFor(() =>
         expect(bridge.upload).toHaveBeenNthCalledWith(2, { ...attachment, sessionId: branch }),
       );
+      expect(bridge.request).toHaveBeenCalledWith("attachments/delete", {
+        sessionId: source,
+        attachmentId: `attachment-${source}`,
+        version: "1",
+      });
 
       view.rerender(conversation(source));
       await screen.findByRole("button", { name: "Fork session" });

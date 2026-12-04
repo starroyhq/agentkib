@@ -165,6 +165,7 @@ export function requestSessionThroughHost(
     approvalAudit,
     workspaceResume,
     claudeSendPhase,
+    standaloneDelete,
   }: Omit<HostSessionRequest["host"], "request" | "restrictCodexNativePolicy"> & {
     restrictCodexNativePolicy: boolean;
   },
@@ -183,6 +184,7 @@ export function requestSessionThroughHost(
       ...(approvalAudit ? { approvalAudit } : {}),
       ...(workspaceResume ? { workspaceResume } : {}),
       ...(claudeSendPhase ? { claudeSendPhase } : {}),
+      ...(standaloneDelete ? { standaloneDelete } : {}),
     },
   });
 }

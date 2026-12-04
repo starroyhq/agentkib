@@ -140,7 +140,7 @@ async function open(host: ReturnType<typeof baseFixture>) {
   return view;
 }
 
-it.each(["accepted", "refused", "interrupted-upload"] as const)(
+it.each(["accepted", "refused", "interrupted-upload", "attachment-grant-revoked"] as const)(
   "moves a locked draft only after a confirmed fork (%s)",
   async (outcome) => {
     const host = baseFixture(baseIdle("original", "claude-code"), "claude-code");
@@ -184,6 +184,13 @@ it.each(["accepted", "refused", "interrupted-upload"] as const)(
     });
     if (outcome === "refused")
       host.request.mockRejectedValueOnce(new ApiError(403, "permission_denied", "not-dispatched"));
+    if (outcome === "accepted") {
+      const request = host.request.getMockImplementation()!;
+      host.request.mockImplementation(async (path, body) => {
+        if (path === "attachments/delete") throw new ApiError(409, "attachment_in_use");
+        return request(path, body);
+      });
+    }
     const onSessionChange = vi.fn();
     const conversation = (sessionId: string, refreshRevision = 0) => (
       <EmbeddedConversation
@@ -208,12 +215,20 @@ it.each(["accepted", "refused", "interrupted-upload"] as const)(
         expect.any(AbortSignal),
       ),
     );
+    if (outcome === "attachment-grant-revoked") {
+      vi.mocked(host.client.access).mockResolvedValue({
+        ...access,
+        device: { ...access.device!, attachments: false },
+      });
+      view.rerender(conversation("original", 1));
+      await waitFor(() => expect(screen.getByLabelText("Add attachments")).toBeDisabled());
+    }
     host.liveById.set("original", {
       ...baseIdle("original", "claude-code"),
       status: "outcome-unknown",
       sendEnabled: false,
     });
-    view.rerender(conversation("original", 1));
+    view.rerender(conversation("original", 2));
     fireEvent.click(await screen.findByRole("button", { name: "Fork session" }));
     await waitFor(() =>
       expect(host.request).toHaveBeenCalledWith(
@@ -227,9 +242,30 @@ it.each(["accepted", "refused", "interrupted-upload"] as const)(
       expect(draft).toHaveTextContent("Unsent text");
       expect(draft).toHaveTextContent("draft.txt");
       expect(upload).toHaveBeenCalledTimes(1);
+      expect(host.request.mock.calls.map(([path]) => path)).toEqual(["managed/action"]);
       return;
     }
     await waitFor(() => expect(onSessionChange).toHaveBeenCalledWith("forked"));
+    expect(await screen.findByPlaceholderText("Continue this session…")).toHaveValue(
+      "  Unsent text  ",
+    );
+    if (outcome === "attachment-grant-revoked") {
+      expect(screen.queryByRole("button", { name: "Remove attachment: draft.txt" })).toBeNull();
+      view.rerender(conversation("forked", 2));
+      host.liveById.set("original", baseIdle("original", "claude-code"));
+      view.rerender(conversation("original", 3));
+      await waitFor(() => {
+        expect(screen.getByPlaceholderText("Continue this session…")).toHaveValue("");
+        expect(screen.getByRole("button", { name: "Remove attachment: draft.txt" })).toBeVisible();
+      });
+      fireEvent.change(screen.getByPlaceholderText("Continue this session…"), {
+        target: { value: "Another draft" },
+      });
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(host.request.mock.calls.map(([path]) => path)).toEqual(["managed/action"]);
+      return;
+    }
     await waitFor(() =>
       expect(upload).toHaveBeenCalledWith(
         "forked",
@@ -273,7 +309,15 @@ it.each(["accepted", "refused", "interrupted-upload"] as const)(
         ["forked", outcome === "accepted" ? "added-in-fork.txt" : "draft.txt"],
       ]),
     );
-    expect(host.request.mock.calls.map(([path]) => path)).toEqual(["managed/action"]);
+    expect(host.request.mock.calls.map(([path]) => path)).toEqual([
+      "managed/action",
+      "attachments/delete",
+    ]);
+    expect(host.request).toHaveBeenCalledWith("attachments/delete", {
+      sessionId: "original",
+      attachmentId: "original-draft.txt",
+      version: "1",
+    });
   },
 );
 

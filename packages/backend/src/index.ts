@@ -68,6 +68,7 @@ import {
   legacySessionFields,
   isDesktopWorkspaceResumePreview,
   readHostSessionRequest,
+  withSessionDeleteAdmission,
   readSessionRequest,
   requireHostSessionMethod,
   restrictSessionCommands,
@@ -2850,7 +2851,12 @@ export class TypeScriptBackend {
       withCodexWorkspaceResume(host?.workspaceResume, () => {
         if (host && (hostOperation === "events" || hostOperation === "desktop-events"))
           return readSessionHistory(() => this.#requestHostSession(host));
-        return host ? this.#requestHostSession(host) : this.#requestTypedSession(params);
+        return withSessionDeleteAdmission(
+          this.#orchestration?.registry,
+          host?.request ?? params,
+          host?.standaloneDelete === true,
+          () => (host ? this.#requestHostSession(host) : this.#requestTypedSession(params)),
+        );
       });
     const dispatch = (check?: ScopeDispatchCheck) => {
       const run = withScopeDispatch(invoke, check);

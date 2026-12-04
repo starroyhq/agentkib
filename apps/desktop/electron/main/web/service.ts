@@ -394,7 +394,10 @@ export class WebAccessService {
     target?: SessionTarget,
     restrictCodexNativePolicy = false,
     approvalAudit?: SessionApprovalAuditContext,
-    controls: Pick<HostSessionRequest["host"], "claudeSendPhase" | "workspaceResume"> = {},
+    controls: Pick<
+      HostSessionRequest["host"],
+      "claudeSendPhase" | "workspaceResume" | "standaloneDelete"
+    > = {},
   ): Promise<unknown> => {
     if (this.options.sessionRequest)
       return requestSessionThroughHost(this.options.sessionRequest, params, {

@@ -17,7 +17,7 @@ export type ContinuationComposerDraft = {
 export type ContinuationDraft = ContinuationComposerDraft & {
   historyReferences: ResolvedHistoryReference[];
 };
-export type MoveForkAttachments = (sessionId: string, workspaceId: string) => boolean;
+export type MoveForkAttachments = (sessionId: string, workspaceId: string) => void;
 
 export function useForkNavigation({
   selection,

@@ -133,8 +133,10 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
 
   beforeEach(async () => {
     vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
-    vi.spyOn(AntigravityWriter.prototype, "lastClear", "get").mockReturnValue(true);
-    vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue("fixture");
+    vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue({
+      cli: "fixture",
+      appIde: null,
+    });
     root = await realpath(await mkdtemp(join(tmpdir(), "ak-baseline-acp-")));
     workspace = join(root, "workspace");
     const data = join(root, "backend");
@@ -417,21 +419,26 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         expect(settings).toMatchObject({
           status: 200,
           body: {
-            current: { permissionMode: "auto" },
-            selected: { permissionMode: "auto" },
+            current: { permissionMode: "plan" },
+            selected: { permissionMode: "plan" },
             writable: { permissionMode: allowed },
           },
         });
         expect(await host.desktop(settingsPath)).toMatchObject({
           status: 200,
           body: {
-            current: { permissionMode: "auto" },
+            current: { permissionMode: "plan" },
             writable: { permissionMode: allowed },
           },
         });
-        expect(acp.frames.some((frame) => frame.method === "session/set_config_option")).toBe(
-          false,
-        );
+        expect(
+          acp.frames
+            .filter((frame) => frame.method === "session/set_config_option")
+            .map(({ params }) => [params?.configId, params?.value]),
+        ).toEqual([
+          ["model", "flash"],
+          ["mode", "plan"],
+        ]);
       }
     }
   });

@@ -371,43 +371,62 @@ it("projects a reconciled Claude refusal to the review query and scoped overview
   expect(await read()).not.toHaveProperty("deliveryRefusalReason");
 });
 
-it("waits for an idle Claude terminal recipient without placing a review in its native outbox", async () => {
-  let now = Date.now();
-  vi.spyOn(Date, "now").mockImplementation(() => now);
-  const { lanes, lives, calls } = host({ managed: async () => true });
-  const orchestration = service(lanes);
-  await orchestration.assignWorkers({ ...OWNER, workers: ["claude-other", "codex-branch"] });
-  const [reviewer, author] = orchestration.status(LEAD)!.lanes;
-  const terminal = {
-    workerReviewSendOnly: true,
-    queueEnabled: true,
-    revision: 3,
-    runtimeBootId: "boot",
-  };
-  lives.set("claude-other", { ...terminal, status: "running", sendEnabled: false });
-  const { exchange } = parse(
-    await orchestration.call(LEAD, "worker_review", {
-      reviewer: reviewer!.name,
-      author: author!.name,
-      subject: "Check the terminal",
-      text: "Review this fixture.",
-    }),
-  );
-  await orchestration.catchUp();
-  const waiting = parse(await orchestration.call(LEAD, "worker_review", { exchange }));
-  expect(waiting).toMatchObject({ status: "pending" });
-  expect(waiting).not.toHaveProperty("deliveryRefusalReason");
-  const overview = await orchestration.overview(LEAD, "w1", ["w1", "w2"]);
-  expect(overview?.reviews).toMatchObject([{ exchange, status: "reviewing" }]);
-  expect((overview?.reviews as object[])[0]).not.toHaveProperty("deliveryRefusalReason");
-  expect(calls).toEqual([]);
-  lives.set("claude-other", { ...terminal, status: "idle", sendEnabled: true });
-  now += 20_000;
-  await orchestration.catchUp();
-  expect(calls).toEqual([
-    expect.objectContaining({ kind: "control", operation: "send", sessionId: "claude-other" }),
-  ]);
-});
+it.each(["becomes idle", "stays busy"] as const)(
+  "waits for an idle Claude terminal recipient that %s",
+  async (scenario) => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { lanes, lives, calls } = host({ managed: async () => true });
+    const orchestration = service(lanes);
+    await orchestration.assignWorkers({ ...OWNER, workers: ["claude-other", "codex-branch"] });
+    const [reviewer, author] = orchestration.status(LEAD)!.lanes;
+    const terminal = {
+      workerReviewSendOnly: true,
+      queueEnabled: true,
+      revision: 3,
+      runtimeBootId: "boot",
+    };
+    lives.set("claude-other", { ...terminal, status: "running", sendEnabled: false });
+    const { exchange } = parse(
+      await orchestration.call(LEAD, "worker_review", {
+        reviewer: reviewer!.name,
+        author: author!.name,
+        subject: "Check the terminal",
+        text: "Review this fixture.",
+      }),
+    );
+    await orchestration.catchUp();
+    const waiting = parse(await orchestration.call(LEAD, "worker_review", { exchange }));
+    expect(waiting).toMatchObject({ status: "pending" });
+    expect(waiting).not.toHaveProperty("deliveryRefusalReason");
+    const overview = await orchestration.overview(LEAD, "w1", ["w1", "w2"]);
+    expect(overview?.reviews).toMatchObject([{ exchange, status: "reviewing" }]);
+    expect((overview?.reviews as object[])[0]).not.toHaveProperty("deliveryRefusalReason");
+    expect(calls).toEqual([]);
+    if (scenario === "stays busy") {
+      now += REVIEW_STALL_MS - 1;
+      await orchestration.catchUp();
+      const stillWaiting = parse(await orchestration.call(LEAD, "worker_review", { exchange }));
+      expect(stillWaiting).toMatchObject({ status: "pending" });
+      expect(stillWaiting).not.toHaveProperty("deliveryRefusalReason");
+      now++;
+      await orchestration.catchUp();
+      expect(parse(await orchestration.call(LEAD, "worker_review", { exchange }))).toMatchObject({
+        status: "delivery-failed",
+        deliveryRefusalReason: codes.workerRunning,
+      });
+      expect(calls).toEqual([]);
+      return;
+    }
+
+    lives.set("claude-other", { ...terminal, status: "idle", sendEnabled: true });
+    now += 20_000;
+    await orchestration.catchUp();
+    expect(calls).toEqual([
+      expect.objectContaining({ kind: "control", operation: "send", sessionId: "claude-other" }),
+    ]);
+  },
+);
 
 it("scopes the lead's active review overview to both participants and reports waiting states", async () => {
   const { lanes, lives, calls } = host({ managed: async () => true });
@@ -1433,6 +1452,98 @@ describe("Worker roles", () => {
   });
 
   it.each([
+    "not-dispatched",
+    "unknown",
+    "accepted",
+    "wrong-session",
+    "wrong-operation",
+    "implicit",
+  ] as const)(
+    "only releases an unknown continuation after its exact refused receipt (%s)",
+    async (settlement) => {
+      const root = directory();
+      const requestId = randomUUID();
+      const deviceId = "person-device";
+      const personSend = vi
+        .fn<LaneHost["control"]>()
+        .mockImplementationOnce(async () => {
+          claimManagedCommand(
+            root,
+            requestId,
+            settlement === "wrong-session" ? "other-session" : WORKER,
+            "fixture-fingerprint",
+            deviceId,
+            { operation: settlement === "wrong-operation" ? "steer" : "send" },
+          );
+          return { accepted: false, controlOutcome: "unknown" };
+        })
+        .mockResolvedValue({ accepted: true, controlOutcome: "accepted" });
+      const { lanes, calls, lives } = host({
+        personSend,
+        continuationResult: async () => ({
+          source: "agentkib",
+          freshness: "current",
+          status: "read",
+          version: "native",
+          latestResult: {
+            id: "result",
+            turnId: "interrupted",
+            itemId: null,
+            outcome: "failed",
+            completedAt: null,
+          },
+          firstUnread: null,
+        }),
+      });
+      const before = service(lanes, root, "old-host");
+      await assignWorker(before);
+      lives.set(WORKER, { ...(await lanes.live(WORKER)), workerContinuationSupported: true });
+      await before.call(LEAD, "worker_send", { ...worker, text: "Previous task" });
+      before.workerTaskStarted(WORKER, String(calls.at(-1)!.requestId), "interrupted");
+      const run = (orchestration: OrchestrationService, id: string, device = deviceId) =>
+        orchestration.continueWorker(
+          LEAD,
+          WORKER,
+          device,
+          {
+            requestId: id,
+            turnId: "interrupted",
+            runtimeBootId: "boot",
+          },
+          () => {},
+        );
+      expect(await run(before, requestId)).toMatchObject({ controlOutcome: "unknown" });
+      expect(await run(before, randomUUID())).toMatchObject({ controlOutcome: "not-dispatched" });
+      await before.close();
+
+      const outcome =
+        settlement === "unknown" || settlement === "accepted" ? settlement : "not-dispatched";
+      finishManagedCommand(root, requestId, {
+        requestId,
+        sessionId: settlement === "wrong-session" ? "other-session" : WORKER,
+        accepted: outcome === "accepted",
+        completed: false,
+        ...(settlement === "implicit" ? {} : { controlOutcome: outcome }),
+      });
+      const after = service(lanes, root, "new-host");
+      const released = settlement === "not-dispatched";
+      expect(await run(after, randomUUID(), "another-device")).toMatchObject({
+        accepted: released,
+        controlOutcome: released ? "accepted" : "not-dispatched",
+      });
+      if (released) {
+        expect(await run(after, requestId)).toMatchObject({
+          requestId,
+          accepted: false,
+          controlOutcome: "not-dispatched",
+        });
+        expect(await run(after, randomUUID())).toMatchObject({ controlOutcome: "not-dispatched" });
+      }
+      expect(personSend).toHaveBeenCalledTimes(released ? 2 : 1);
+    },
+  );
+
+  it.each([
     { agent: "claude-code", sessionId: "claude-other", devices: [DEVICE, DEVICE] },
     { agent: "codex", sessionId: WORKER, devices: [DEVICE, "phone"] },
   ])(
@@ -1898,13 +2009,79 @@ describe("Project Agent worker notice", () => {
     expect(calls).toEqual([]);
   });
 
-  it("offers the host tool to a managed lead without changing the terminal plugin offer", async () => {
+  it("revokes an opening hosted endpoint when the verified terminal takes the lead", async () => {
+    let terminal = false;
+    const { lanes } = host({ terminalLeadOwnsEndpoint: (id) => terminal && id === LEAD });
+    const orchestration = service(lanes);
+    await assignWorker(orchestration);
+    expect(orchestration.canAttachTerminalLead(LEAD, "w1")).toBe(true);
+    expect(orchestration.canAttachTerminalLead(LEAD, "w2")).toBe(false);
+    const previous = (await orchestration.leadEndpoint(LEAD))!;
+    const client = new Client({ name: "old-hosted-lead", version: "1.0.0" });
+    cleanups.push(() => client.close());
+    await client.connect(new StreamableHTTPClientTransport(new URL(previous.url)));
+    const opening = orchestration.leadEndpoint(LEAD);
+    terminal = true;
+    orchestration.terminalLeadAttached(LEAD);
+    await expect(opening).resolves.toBeNull();
+    await expect(orchestration.leadEndpoint(LEAD)).resolves.toBeNull();
+    await expect(client.callTool({ name: "worker_send", arguments: {} })).rejects.toThrow();
+    expect(parse(await orchestration.call(LEAD, "worker_list", {}))).toMatchObject({
+      workers: expect.arrayContaining([expect.objectContaining({ worker: "worker-1" })]),
+    });
+
+    terminal = false;
+    const replacement = await orchestration.leadEndpoint(LEAD);
+    expect(replacement?.url).toBeDefined();
+    expect(replacement?.url).not.toBe(previous.url);
+    expect(orchestration.pause(LEAD, "authorization-changed")).toBeDefined();
+    expect(orchestration.canAttachTerminalLead(LEAD, "w1")).toBe(false);
+  });
+
+  it("lets a hosted tool call already admitted finish after the terminal takes over", async () => {
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    let terminal = false;
+    const send = vi.fn(async () => {
+      started.resolve();
+      await finish.promise;
+      return { accepted: true, controlOutcome: "accepted" };
+    });
+    const { lanes } = host({ control: send, terminalLeadOwnsEndpoint: () => terminal });
+    const orchestration = service(lanes);
+    await assignWorker(orchestration);
+    const endpoint = (await orchestration.leadEndpoint(LEAD))!;
+    const client = new Client({ name: "hosted-lead", version: "1.0.0" });
+    cleanups.push(() => client.close());
+    await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url)));
+    const task = { name: "worker_send", arguments: { worker: "worker-1", text: "Task" } };
+    const reply = client.callTool(task).catch(() => undefined);
+    try {
+      await started.promise;
+      terminal = true;
+      orchestration.terminalLeadAttached(LEAD);
+      await expect(orchestration.leadEndpoint(LEAD)).resolves.toBeNull();
+      await expect(client.callTool(task)).rejects.toThrow();
+    } finally {
+      finish.resolve();
+    }
+    await reply;
+    await expect.poll(() => orchestration.registry.get(LEAD)?.records).toEqual(
+      expect.arrayContaining([expect.objectContaining({ kind: "send", outcome: "accepted" })]),
+    );
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("offers the host notice to managed leads and only to Claude terminal leads", async () => {
     const { lanes } = host();
     const orchestration = service(lanes);
     await assignWorker(orchestration);
     expect(orchestration.leadToolSpecs(LEAD)?.map(({ name }) => name)).not.toContain(
       "worker_notice",
     );
+    expect(
+      orchestration.leadToolSpecs(LEAD, { workerNotice: true })?.map(({ name }) => name),
+    ).toContain("worker_notice");
 
     const endpoint = (await orchestration.leadEndpoint(LEAD))!;
     const client = new Client({ name: "notice-client", version: "1.0.0" });

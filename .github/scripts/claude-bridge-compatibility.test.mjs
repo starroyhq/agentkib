@@ -11,6 +11,7 @@ import {
   pluginTestSummary,
   requestedVersion,
   sandboxPolicy,
+  SANDBOX_STARTUP_TIMEOUT_MS,
   verifySandboxBoundaries,
 } from "./claude-bridge-compatibility.mjs";
 import { CLAUDE_BRIDGE_COMPATIBILITY } from "../../packages/claude-bridge-plugin/hooks/compatibility.js";
@@ -236,7 +237,11 @@ test(
               : {},
           ),
         );
-        verifySandboxBoundaries(profile, { env: environment, cwd: root, timeout: 5000 }, bridge);
+        verifySandboxBoundaries(
+          profile,
+          { env: environment, cwd: root, timeout: SANDBOX_STARTUP_TIMEOUT_MS },
+          bridge,
+        );
       }
     } finally {
       await rm(root, { recursive: true, force: true });

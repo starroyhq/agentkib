@@ -8,6 +8,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -42,6 +43,12 @@ import type { LeadRegistry } from "../../../packages/backend/src/orchestration-r
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import type { ContextUsage } from "../../../packages/backend/src/context-usage";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
+import {
+  DshQuitAdmission,
+  DshQuitQueueSampling,
+} from "../../../packages/backend/src/agents/dsh/dsh-quit-queue";
+import { QUIT_ADMISSION_LEASE_MS } from "../../../packages/backend/src/local-runtime-ipc";
+import { QuitWork } from "../../../packages/backend/src/sessions/quit-work";
 import { withSessionActivities } from "../../../packages/backend/src/session-activities";
 import { SessionApprovalAuditStore } from "../../../packages/backend/src/sessions/approval-audit";
 import {
@@ -58,6 +65,7 @@ import {
   managedHost,
 } from "../../../packages/dsh-bridge-plugin/bridge.js";
 import { post } from "../../../packages/dsh-bridge-plugin/client.js";
+import { readDshVersion } from "../../../packages/dsh-bridge-plugin/launcher-version.js";
 import * as dshClient from "../../../packages/dsh-bridge-plugin/client.js";
 import { projectAgentFixture } from "./fixtures/project-agent";
 import {
@@ -92,6 +100,7 @@ function fakeDsh(cwd: string, attachmentByReference = false) {
       updatedAt: number;
       selection?: unknown;
       parentSessionId?: string;
+      origin?: "subagent" | "side";
     }
   >();
   // Goals as DSH's goal service keeps them: every change names the goal's current revision.
@@ -221,8 +230,14 @@ function fakeDsh(cwd: string, attachmentByReference = false) {
         };
       },
       async listSessions() {
-        return [...sessions.keys()].map((id) => ({
-          header: { id, cwd, createdAt: 1 },
+        return [...sessions.entries()].map(([id, session]) => ({
+          header: {
+            id,
+            cwd,
+            createdAt: 1,
+            parentSession: session.parentSessionId,
+            origin: session.origin,
+          },
           live: true,
         }));
       },
@@ -264,9 +279,8 @@ function fakeDsh(cwd: string, attachmentByReference = false) {
             agentAvailable: true,
             blank: false,
             projections: { kind: "sequenced", asOfSeq: 0, values: { title: session.title } },
-            ...(session.parentSessionId
-              ? { parentSessionId: session.parentSessionId, origin: "subagent" }
-              : {}),
+            ...(session.parentSessionId ? { parentSessionId: session.parentSessionId } : {}),
+            ...(session.origin ? { origin: session.origin } : {}),
           })),
         };
       },
@@ -661,7 +675,12 @@ function fakeDsh(cwd: string, attachmentByReference = false) {
     };
     return agent;
   };
-  const create = (id: string, title: string, parentSessionId?: string) => {
+  const create = (
+    id: string,
+    title: string,
+    parentSessionId?: string,
+    origin: "subagent" | "side" = "subagent",
+  ) => {
     const agent = newAgent(id);
     sessions.set(id, {
       events: [],
@@ -669,7 +688,7 @@ function fakeDsh(cwd: string, attachmentByReference = false) {
       title,
       updatedAt: Date.now(),
       selection: undefined,
-      ...(parentSessionId ? { parentSessionId } : {}),
+      ...(parentSessionId ? { parentSessionId, origin } : {}),
     });
     emit("agent/created", { agent, source: "startup" });
     return agent;
@@ -800,6 +819,7 @@ async function fixture({
   reconcileGiveUpMs = 300,
   waitForWatch = true,
   onSessionsChanged,
+  cachedSessionIds = [],
 }: {
   supportsCreateModelSelection?: boolean;
   supportsPins?: boolean;
@@ -810,11 +830,30 @@ async function fixture({
   reconcileGiveUpMs?: number;
   waitForWatch?: boolean;
   onSessionsChanged?: DshBridgeOptions["sessionsChanged"];
+  cachedSessionIds?: string[];
 } = {}) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-dsh-test-")));
   const workspace = path.join(root, "workspace");
   const agentkibHome = path.join(root, "agentkib-home");
   mkdirSync(workspace);
+  if (cachedSessionIds.length) {
+    const directory = path.join(root, "data", "dsh-bridge");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(
+      path.join(directory, "sessions-v1.json"),
+      JSON.stringify({
+        version: 1,
+        sessions: cachedSessionIds.map((id) => ({
+          id,
+          cwd: workspace,
+          title: null,
+          updatedAt: 1,
+          parentSessionId: null,
+          origin: null,
+        })),
+      }),
+    );
+  }
   const publish = vi.fn();
   const changed: string[][] = [];
   const listed = Promise.withResolvers<void>();
@@ -1276,6 +1315,127 @@ describe("DeepSeek Harness bridge", () => {
     expect(f.changed.flat()).toContain("workspace");
   });
 
+  it.skipIf(process.platform === "win32")(
+    "reads DSH 0.2.3-alpha.3 from the npm CLI symlink target",
+    () => {
+      const root = mkdtempSync(path.join(tmpdir(), "ak-dsh-bin-"));
+      cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+      const modules = path.join(root, "node_modules");
+      const launcher = path.join(modules, "@deepseek-ai", "dsh");
+      mkdirSync(path.join(launcher, "lib"), { recursive: true });
+      mkdirSync(path.join(modules, ".bin"));
+      writeFileSync(
+        path.join(launcher, "package.json"),
+        JSON.stringify({ name: "@deepseek-ai/dsh", version: "0.2.3-alpha.3" }),
+      );
+      writeFileSync(path.join(launcher, "lib", "bin.js"), "");
+      const entry = path.join(modules, ".bin", "dsh");
+      symlinkSync("../@deepseek-ai/dsh/lib/bin.js", entry);
+
+      expect(readDshVersion(entry)).toBe("0.2.3-alpha.3");
+    },
+  );
+
+  it.each(["controller", "query"] as const)(
+    "lists ordinary DSH 0.2.3-alpha.3 sessions without exposing side conversations via %s",
+    async (source) => {
+      const catalog = new EventEmitter();
+      const f = await fixture({
+        dshVersion: "0.2.3-alpha.3",
+        onSessionsChanged: (ids) => catalog.emit("changed", ids),
+      });
+      const controller = f.dsh.ctx.sessionController;
+      if (source === "query") {
+        vi.spyOn(controller, "list").mockRejectedValue(new Error("list unavailable"));
+      }
+
+      const changed = once(catalog, "changed", { signal: AbortSignal.timeout(3_000) });
+      // Both rows are published in the same refresh. The top-level blank flag and optional
+      // title projection cover a summary without sessionListMetadata.
+      f.dsh.create("session-side", "Side conversation", "session-a", "side");
+      f.dsh.create("session-b", "Another root");
+      await changed;
+      const sessions = f.bridge.list(f.workspace).sessions;
+      expect(sessions.map((session) => session.native_ref).sort()).toEqual([
+        "session-a",
+        "session-b",
+      ]);
+      if (source === "controller") {
+        expect(sessions.find((session) => session.native_ref === "session-b")?.title).toBe(
+          "Another root",
+        );
+      }
+      expect(f.bridge.handles("ak-session-side")).toBe(false);
+      expect(f.dsh.prompts).toEqual([]);
+    },
+  );
+
+  it("removes only a positively identified side conversation from the old DSH cache", async () => {
+    const catalog = new EventEmitter();
+    const f = await fixture({
+      dshVersion: "0.2.3-alpha.3",
+      cachedSessionIds: ["session-side", "session-offline"],
+      onSessionsChanged: (ids) => catalog.emit("changed", ids),
+    });
+    expect(f.bridge.handles("ak-session-side")).toBe(true);
+
+    const changed = once(catalog, "changed", { signal: AbortSignal.timeout(3_000) });
+    f.dsh.create("session-side", "Native side conversation", "session-a", "side");
+    await expect(changed).resolves.toEqual([["workspace"]]);
+    expect(f.bridge.handles("ak-session-side")).toBe(false);
+    expect(
+      f.bridge
+        .list(f.workspace)
+        .sessions.map((row) => row.native_ref)
+        .sort(),
+    ).toEqual(["session-a", "session-offline"]);
+    expect(f.dsh.sessions.get("session-side")?.origin).toBe("side");
+    expect(f.dsh.prompts).toEqual([]);
+
+    // Another DSH runtime may still be reporting through an older plugin.
+    const discovery = JSON.parse(
+      readFileSync(path.join(f.agentkibHome, "dsh-bridge", "discovery-v1.json"), "utf8"),
+    );
+    const { token } = await post(discovery.socketPath, DSH_BRIDGE_PATHS.register, {
+      key: discovery.key,
+      protocol: 1,
+      pluginVersion: "0.8.8",
+      dshVersion: "0.2.3-alpha.3",
+      runtimeId: randomUUID(),
+      pid: process.pid,
+      services: { sessionController: true, sessionQuery: true, approvals: false, questions: false },
+    });
+    const notifications = f.changed.length;
+    await expect(
+      post(discovery.socketPath, DSH_BRIDGE_PATHS.report, {
+        token,
+        sessions: [
+          {
+            sessionId: "session-side",
+            cwd: f.workspace,
+            title: "Formerly misclassified",
+            updatedAt: 1,
+            running: false,
+            live: false,
+            blank: false,
+            parentSessionId: "session-a",
+            origin: null,
+          },
+        ],
+      }),
+    ).resolves.toEqual({ watch: [] });
+    expect(f.bridge.handles("ak-session-side")).toBe(false);
+    expect(f.changed).toHaveLength(notifications);
+
+    f.plugin.close();
+    await f.bridge.close();
+    const cache = JSON.parse(readFileSync(path.join(f.bridge.root, "sessions-v1.json"), "utf8"));
+    expect(cache.sessions.map((row: { id: string }) => row.id).sort()).toEqual([
+      "session-a",
+      "session-offline",
+    ]);
+  });
+
   it("projects native DSH catalog changes and waiting state without a session index refresh", async () => {
     const completed = new EventEmitter();
     const f = await fixture({
@@ -1326,6 +1486,62 @@ describe("DeepSeek Harness bridge", () => {
     const answer = { answers: [{ id: "q1", selected: ["Yes"] }] };
     f.dsh.nativeAnswers[0]!.resolve(answer);
     await expect(question).resolves.toEqual(answer);
+  });
+
+  it("uses the native fork, slash commands and timed questions on DSH 0.2.3-alpha.3", async () => {
+    const f = await fixture({ dshVersion: "0.2.3-alpha.3" });
+    const nativeFork = vi.spyOn(f.dsh.ctx.sessionController, "fork");
+    expect(await f.control("fork")).toMatchObject({
+      accepted: true,
+      completed: true,
+      sessionId: "ak-session-a-fork",
+    });
+    expect(nativeFork.mock.calls).toEqual([[{ sessionId: "session-a" }]]);
+    expect(f.bridge.handles("ak-session-a-fork")).toBe(true);
+
+    expect(f.bridge.capabilities("ak-session-a", true).commands).toContainEqual({
+      name: "plan",
+      description: "Enter or leave plan mode",
+      argumentHint: "[off|message]",
+    });
+    expect(await f.control("send", { text: "/plan" })).toMatchObject({ accepted: true });
+    expect(f.dsh.executed).toEqual(["/plan"]);
+    const history = await f.bridge.events("session-a", null, 50);
+    expect(history.events.map((event) => [event.kind, event.content])).toEqual([
+      ["user-message", "/plan"],
+      ["agent-message", "Plan mode on. Use /plan off to leave."],
+    ]);
+    expect(f.dsh.prompts).toEqual([]);
+
+    const waiting = Promise.withResolvers<void>();
+    f.publish.mockImplementation((id, type, payload) => {
+      if (id === "ak-session-a" && type === "state" && payload.status === "waiting-input")
+        waiting.resolve();
+    });
+    const agent = f.dsh.sessions.get("session-a")!.agent;
+    const pending = f.dsh.ctx.waterfall(
+      { scoped: agent },
+      "user-questions/request",
+      {
+        agent,
+        wait: { callId: "alpha-question", timed: true },
+        questions: [{ id: "q1", question: "Continue?", options: [{ label: "Yes" }] }],
+      },
+      () => Promise.reject(new Error("no answerer")),
+    );
+    await waiting.promise;
+    const liveQuestion = f.bridge.live("ak-session-a", true).questions as Array<{
+      requestId: string;
+      turnId: string;
+    }>;
+    expect(liveQuestion).toMatchObject([{ questions: [{ id: "q1", question: "Continue?" }] }]);
+    const { requestId, turnId } = liveQuestion[0]!;
+    await expect(
+      f.control("answer", { turnId, questionId: requestId, answers: { q1: ["Yes"] } }),
+    ).resolves.toMatchObject({ accepted: true });
+    await expect(pending).resolves.toEqual({ answers: [{ id: "q1", selected: ["Yes"] }] });
+    expect(f.dsh.nativeAnswers[0]!.request.signal.aborted).toBe(true);
+    expect(f.dsh.prompts).toEqual([]);
   });
 
   it("takes a plugin of another release and leaves off what it does not report", async () => {
@@ -4337,9 +4553,8 @@ async function managedFixture(
         plugin: createBridge(dsh.ctx, {
           ...pluginOptions,
           pid,
-          ...(options.quitWork
-            ? { managed: { home: agentkibHome }, stdin: new PassThrough() }
-            : {}),
+          managed: { home: agentkibHome },
+          stdin: new PassThrough(),
         }),
       };
       return pid;
@@ -4797,6 +5012,219 @@ describe("DeepSeek Harness started in the background", () => {
 });
 
 describe("DeepSeek Harness quit work", () => {
+  it("expires the reservation and releases a denied or cancelled admission", async () => {
+    vi.useFakeTimers();
+    try {
+      const admission = new DshQuitAdmission();
+      const read = async () => [];
+      expect(await admission.check(read, undefined, [], true, false)).toBe(true);
+      await vi.advanceTimersByTimeAsync(QUIT_ADMISSION_LEASE_MS - 1);
+      expect(admission.reserved).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(admission.reserved).toBe(false);
+      const pending = Promise.withResolvers<null>();
+      const checking = admission.check(() => pending.promise, undefined, null, true, false);
+      admission.cancel();
+      expect(await admission.check(read, undefined, [], true, false)).toBe(true);
+      pending.resolve(null);
+      expect(await checking).toBe(false);
+      expect(admission.reserved).toBe(true);
+      admission.cancel();
+      expect(await admission.check(async () => null, undefined, [], true, false)).toBe(false);
+      expect(admission.reserved).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps rejecting new DSH work when shutdown outlasts the quit lease", async () => {
+    const f = await managedFixture();
+    expect(await f.send("Start the managed DSH")).toMatchObject({ controlOutcome: "accepted" });
+    f.dsh.finishTurn("session-a", "done");
+    const queue = vi.spyOn(f.bridge, "quitQueue").mockResolvedValue([]);
+    vi.useFakeTimers();
+    try {
+      expect(await f.bridge.admitQuit([], true)).toBe(true);
+      f.bridge.beginShutdown();
+      await vi.advanceTimersByTimeAsync(QUIT_ADMISSION_LEASE_MS + 1);
+      f.bridge.cancelQuitAdmission();
+    } finally {
+      vi.useRealTimers();
+      queue.mockRestore();
+    }
+    expect(f.stops).toHaveLength(0);
+    await expect(f.send("Do not send while finishing shutdown")).resolves.toMatchObject({
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.dsh.prompts).toHaveLength(1);
+  });
+
+  it("backs off native queue sampling and resets it when work changes", () => {
+    const sampling = new DshQuitQueueSampling();
+    let now = 0;
+    for (const ms of [5_000, 10_000, 20_000, 60_000, 60_000]) {
+      expect(sampling.ready(now)).toBe(true);
+      sampling.defer(now, 5_000);
+      expect(sampling.ready(now + ms - 1)).toBe(false);
+      now += ms;
+    }
+    sampling.defer(now, 5_000);
+    sampling.reset();
+    expect(sampling.ready(now)).toBe(true);
+  });
+
+  it("sends during an unfenced first sample and waits behind the empty-queue recheck", async () => {
+    const f = await managedFixture({ idleMs: 0 });
+    const first = Promise.withResolvers<void>();
+    const finishFirst = Promise.withResolvers<Awaited<ReturnType<DshBridge["quitQueue"]>>>();
+    const second = Promise.withResolvers<void>();
+    const finishSecond = Promise.withResolvers<Awaited<ReturnType<DshBridge["quitQueue"]>>>();
+    expect(await f.send("start background DSH")).toMatchObject({ controlOutcome: "accepted" });
+    const probe = vi.spyOn(f.bridge, "quitQueue").mockImplementationOnce(() => {
+      first.resolve();
+      return finishFirst.promise;
+    });
+    try {
+      f.dsh.finishTurn("session-a", "done");
+      await first.promise;
+      expect(await f.send("send during first sample")).toMatchObject({
+        controlOutcome: "accepted",
+      });
+      probe.mockResolvedValueOnce([]).mockImplementationOnce(() => {
+        second.resolve();
+        return finishSecond.promise;
+      });
+      finishFirst.resolve([]);
+      f.dsh.finishTurn("session-a", "done");
+      await second.promise;
+      const started = vi.spyOn(Date, "now");
+      const command = f.send("wait for the recheck");
+      // It reaches the bridge before the recheck finishes, without reaching native prompt.
+      await until(() => started.mock.calls.length > 0);
+      expect(f.dsh.prompts).toHaveLength(2);
+      finishSecond.resolve([]);
+      await expect(command).resolves.toMatchObject({ controlOutcome: "accepted" });
+      expect(f.dsh.prompts).toHaveLength(3);
+      expect(f.stops).toHaveLength(0);
+    } finally {
+      finishFirst.resolve(null);
+      finishSecond.resolve(null);
+    }
+  });
+
+  it("does not review or stop DSH started by the user", async () => {
+    const f = await managedFixture();
+    const external = f.userDsh();
+    cleanups.push(() => external.close());
+    const agent = f.dsh.sessions.get("session-a")!.agent;
+    agent.inbox.nextStep = [{ id: "external-pending" }];
+    await until(() => f.bridge.live("ak-session-a", true).cliVersion !== undefined);
+    await expect(f.bridge.quitQueue()).resolves.toEqual([]);
+    await expect(f.bridge.admitQuit([], true)).resolves.toBe(true);
+    await f.bridge.close();
+    expect(f.stops).toHaveLength(0);
+    expect(agent.inbox.nextStep).toEqual([{ id: "external-pending" }]);
+  });
+
+  it("warns about idle native work and requires fresh confirmation if its identity changes", async () => {
+    const f = await managedFixture();
+    expect(await f.send("start background DSH")).toMatchObject({ controlOutcome: "accepted" });
+    const agent = f.dsh.sessions.get("session-a")!.agent;
+    agent.inbox.nextTurn = [{ id: "queued-first" }];
+    f.dsh.finishTurn("session-a", "done");
+    const interrupt = vi.fn();
+    const work = new QuitWork(f.root, {
+      sessions: async () => [],
+      nativeQueue: () => f.bridge.quitQueue(),
+      resumeByDefault: () => true,
+      candidate: vi.fn(),
+      assignment: vi.fn(),
+      interrupt,
+      check: vi.fn(),
+      dispatch: vi.fn(),
+      receipt: vi.fn(),
+      report: vi.fn(),
+    });
+    const first = await work.prepare();
+    expect(first.work).toEqual([
+      expect.objectContaining({
+        agent: "deepseek-harness",
+        resumable: false,
+        reason: "quit-work-queue-unconfirmed",
+      }),
+    ]);
+    await expect(f.bridge.admitQuit(work.confirmedQueue())).resolves.toBe(false);
+    agent.inbox.nextTurn = [{ id: "queued-replacement" }];
+    await expect(f.bridge.admitQuit(work.confirmedQueue(first.ticket))).resolves.toBe(false);
+    expect(f.stops).toHaveLength(0);
+    const second = await work.prepare();
+    expect(work.confirmedQueue(second.ticket)).toEqual([
+      expect.objectContaining({ sessionId: "ak-session-a", count: 1 }),
+    ]);
+    expect(work.confirmedQueue(second.ticket)).not.toEqual(work.confirmedQueue(first.ticket));
+    await expect(f.bridge.admitQuit(work.confirmedQueue(second.ticket), true)).resolves.toBe(true);
+    await expect(f.send("too late to dispatch")).resolves.toMatchObject({
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.dsh.prompts).toHaveLength(1);
+    await work.stop({ ticket: second.ticket, resume: true });
+    expect(interrupt).not.toHaveBeenCalled();
+    await f.bridge.close();
+    expect(f.stops).toHaveLength(1);
+  });
+
+  it("defers idle reaping and upgrade while the owned native queue is occupied or unreadable", async () => {
+    const f = await managedFixture({ idleMs: 0 });
+    expect(await f.send("start background DSH")).toMatchObject({ controlOutcome: "accepted" });
+    const agent = f.dsh.sessions.get("session-a")!.agent;
+    const readInbox = vi.fn(() => ({ nextTurn: [{ id: "pending" }], nextStep: [] }));
+    Object.defineProperty(agent, "inbox", { configurable: true, get: readInbox });
+    f.dsh.finishTurn("session-a", "done");
+    await expect(f.bridge.admitQuit([])).resolves.toBe(false);
+    const first = readInbox.mock.calls.length;
+    await until(() => readInbox.mock.calls.length > first);
+    expect(f.stops).toHaveLength(0);
+    const list = f.dsh.ctx.agents.list;
+    f.dsh.ctx.agents.list = () => undefined;
+    await expect(f.bridge.quitQueue()).resolves.toBeNull();
+    await expect(f.bridge.admitQuit([])).resolves.toBe(false);
+    expect(f.stops).toHaveLength(0);
+    f.dsh.ctx.agents.list = list;
+    readInbox.mockReturnValue({ nextTurn: [], nextStep: [] });
+    await until(() => f.stops.length === 1, 3000);
+  });
+
+  it("lets a user-confirmed unreadable queue quit while protecting known new work", async () => {
+    const f = await managedFixture();
+    expect(await f.send("start background DSH")).toMatchObject({ controlOutcome: "accepted" });
+    const agent = f.dsh.sessions.get("session-a")!.agent;
+    f.dsh.finishTurn("session-a", "done");
+    const work = new QuitWork(f.root, {
+      sessions: async () => [],
+      nativeQueue: () => f.bridge.quitQueue(),
+      resumeByDefault: () => false,
+      candidate: vi.fn(),
+      assignment: vi.fn(),
+      interrupt: vi.fn(),
+      check: vi.fn(),
+      dispatch: vi.fn(),
+      receipt: vi.fn(),
+      report: vi.fn(),
+    });
+    const known = await work.prepare();
+    const list = f.dsh.ctx.agents.list;
+    f.dsh.ctx.agents.list = () => undefined;
+    await expect(f.bridge.admitQuit(work.confirmedQueue(known.ticket))).resolves.toBe(false);
+    const unknown = await work.prepare();
+    expect(unknown.reason).toBe("quit-work-queue-unconfirmed");
+    await expect(f.bridge.admitQuit(work.confirmedQueue(unknown.ticket))).resolves.toBe(true);
+
+    f.dsh.ctx.agents.list = list;
+    agent.inbox.nextTurn = [{ id: "now-visible" }];
+    await expect(f.bridge.admitQuit(work.confirmedQueue(unknown.ticket))).resolves.toBe(false);
+    expect(f.stops).toHaveLength(0);
+  });
+
   const scenarios = [
     "same settings",
     "settings changed during restore",
@@ -5311,12 +5739,12 @@ describe("DeepSeek Harness sessions as Project Agents", () => {
       const discovery = JSON.parse(
         readFileSync(path.join(f.agentkibHome, "dsh-bridge", "discovery-v1.json"), "utf8"),
       );
-      for (const name of ["worker_open", "worker_close"]) {
+      for (const name of ["worker_open", "worker_close", "worker_notice"]) {
         const result = await post(discovery.socketPath, DSH_BRIDGE_PATHS.leadCall, {
           token,
           sessionId: "session-a",
           name,
-          input: {},
+          input: name === "worker_notice" ? { text: null } : {},
         });
         expect(JSON.parse(result.text)).toEqual({
           accepted: false,

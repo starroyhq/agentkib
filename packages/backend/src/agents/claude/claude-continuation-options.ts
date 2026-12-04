@@ -25,6 +25,7 @@ export type ClaudeContinuationOptions = {
   selfTurn?: (sessionId: string) => boolean;
   isSessionObserved?: (sessionId: string) => boolean;
   isSessionBridged?: (sessionId: string, ignoreManagedReceipts?: boolean) => boolean;
+  reconcileTerminalReports?: ClaudeBridge["reconcileManagedReports"];
   terminalHandover?: ClaudeTerminalHandoverCallbacks;
   retainedTerminalUsage?: (
     sessionId: string,
@@ -43,7 +44,8 @@ export type TerminalHandoverBridge = Pick<
   | "requestTerminalExit"
   | "confirmRemoteTerminalExit"
   | "finishTerminalHandover"
->;
+> &
+  Partial<Pick<ClaudeBridge, "reconcileManagedReports">>;
 export type StagedTerminalAdoption =
   | { bridge: NonNullable<ClaudeContinuationOptions["terminalHandover"]>; bindingId: string }
   | { version: string; permissionMode: ClaudePermissionMode };

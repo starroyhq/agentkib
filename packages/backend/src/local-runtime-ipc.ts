@@ -14,6 +14,9 @@ import { acquirePortableFileLease, existingFileLeaseBusy } from "./managed-sessi
 import { isReparseOrSymlink } from "./native-files";
 
 export const LOCAL_RUNTIME_IDENTITY = "localRuntime.identity";
+export const LOCAL_RUNTIME_REPLACEMENT_QUIT = "localRuntime.replacementQuit";
+export const QUIT_ADMISSION_TIMEOUT_MS = 2_000;
+export const QUIT_ADMISSION_LEASE_MS = 10_000;
 export const LOCAL_RUNTIME_PRESENCE = "localRuntime.presence";
 export const LOCAL_RUNTIME_PRESENCE_CHANGED = "localRuntime.presenceChanged";
 /** A diagnostic-only method for the authenticated desktop runtime transport. */
@@ -27,7 +30,15 @@ export const LOCAL_RUNTIME_POWER = "localRuntime.power";
 export function hrtimeMs(): number {
   return Number(process.hrtime.bigint() / 1_000n) / 1_000;
 }
-export type LocalRuntimeIdentity = { version: string };
+export type LocalRuntimeIdentity = { version: string; replacementQuit?: 1 };
+export type LocalRuntimeReplacementQuitRequest =
+  | { action: "prepare" }
+  | ({ action: "confirm" } & import("@agentkib/runtime-protocol").QuitWorkDecision);
+export type LocalRuntimeReplacementQuitBlockedReason = "busy" | "desktops" | "expired" | "changed";
+export type LocalRuntimeReplacementQuitReply =
+  | { status: "preview"; preview: import("@agentkib/runtime-protocol").QuitWorkPreview }
+  | { status: "blocked"; reason: LocalRuntimeReplacementQuitBlockedReason }
+  | { status: "closing" };
 export type LocalRuntimePresence = { peers: number; primary: boolean };
 
 const AUTH_TIMEOUT_MS = 3000;

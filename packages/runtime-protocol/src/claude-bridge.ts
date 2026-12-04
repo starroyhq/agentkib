@@ -3,6 +3,7 @@ export const CLAUDE_BRIDGE_PROTOCOL = 1 as const;
 import {
   CLAUDE_BRIDGE_COMPATIBILITY,
   CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
+  CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
 } from "../../claude-bridge-plugin/hooks/compatibility.js";
 import {
@@ -26,6 +27,7 @@ export {
   CLAUDE_BRIDGE_LEASE_REFUSALS,
   CLAUDE_BRIDGE_LEASE_REFUSALS_FEATURE,
   CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
+  CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
   CLAUDE_BRIDGE_MANAGED_ENV,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
@@ -78,7 +80,7 @@ export const CLAUDE_BRIDGE_PATHS = {
  * - `lead-worker-settings`: the plugin confirms `leadWorkerSettings: true` in its command
  *   poll before the host offers `worker_settings` or accepts a call to it.
  * - `lead-worker-review`: opt-in for `worker_review` via `leadWorkerReview` on the same lease.
- * - `lead-worker-notice`: reserved opt-in for `worker_notice` via `leadWorkerNotice`.
+ * - `lead-worker-notice`: the plugin opts into `worker_notice` via `leadWorkerNotice`.
  *   Hosts advertise it once they provide the tool.
  * - `lead-host-resources`: a `worker_list` call can include `leadHostResources: true` to
  *   request the host's resource snapshot.
@@ -90,6 +92,7 @@ export const CLAUDE_BRIDGE_PATHS = {
  * - `terminal-attachments`: a plugin may accept text containing links to attachments in its workspace.
  * - `terminal-long-messages`: Runtime and plugin both confirm the expanded prompt byte limit.
  * - `terminal-handover`: a foreground plugin may invoke the native exit command when requested.
+ * - `reload-plugins`: an idle foreground lease may invoke the native reload command on request.
  * - `terminal-steer-started`: a native append with a message UUID can confirm a Worker's
  *   input joined its existing turn, independently of the command's queue receipt.
  * - `terminal-transcript-history`: the host gets durable history from the transcript and live tools
@@ -103,6 +106,7 @@ export const CLAUDE_BRIDGE_FEATURES = [
   "lead-report-acks",
   "lead-report-message-ids",
   "open-model-picker",
+  CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE,
   "terminal-subagents",
   "terminal-worker-activity",
   "terminal-approval-observation",
@@ -115,6 +119,7 @@ export const CLAUDE_BRIDGE_FEATURES = [
   "lead-rate-limit-pause",
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
   CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
+  CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
   CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
 ] as const;
 
@@ -137,7 +142,8 @@ export function claudeBridgeFeatures(
   return CLAUDE_BRIDGE_FEATURES.filter(
     (feature) =>
       (projectAgent || !PROJECT_AGENT_FEATURES.has(feature)) &&
-      (feature !== "input-message-ids" || clientFeatures?.includes(feature) === true),
+      ((feature !== "input-message-ids" && feature !== CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE) ||
+        clientFeatures?.includes(feature) === true),
   );
 }
 
@@ -415,7 +421,17 @@ export interface ClaudeBridgeCommandsRequest extends ClaudeBridgeLease {
 
 export interface ClaudeBridgeCommandsResponse {
   commands: ClaudeBridgeCommand[];
+  /** At most one offer, on the original idle lease. A new instance proves completion. */
+  reloadPlugins?: { commandId: string; expectedRevision: number };
 }
+
+export type ClaudeBridgePluginReloadStatus = {
+  activeVersion: string;
+  installedVersion: string;
+  state: "pending" | "reloading" | "unconfirmed";
+  action?: "reload" | "copy-command";
+  enabled: boolean;
+};
 
 export interface ClaudeBridgeResultRequest extends ClaudeBridgeLease {
   commandId: string;

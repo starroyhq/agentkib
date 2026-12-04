@@ -329,6 +329,7 @@ export type DshBridgeCommand = { commandId: string } & (
     }
   | { type: "cancel-turn"; sessionId: string; turn: number }
   | { type: "verify-turn-end"; sessionId: string; turn: number }
+  | { type: "quit-queues" }
   | { type: "quit-candidate"; sessionId: string }
   | { type: "quit-interrupt"; sessionId: string; turn: number; interruptionId: string }
   | {

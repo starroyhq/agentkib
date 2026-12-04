@@ -4,7 +4,6 @@ import { macOwnedExitConfirmed } from "../../mac-owned-process-tree";
 import { settledClaudeSnapshot } from "./claude-execution";
 import type { ClaudeRecord } from "./claude-managed-record";
 import type { ClaudeManagedRunnerProcess } from "./claude-managed-runner";
-import { claudeOwnedWriterUnconfirmed } from "./claude-reconciliation-state";
 
 export type ClaudeCleanupRunner = Pick<
   ClaudeManagedRunnerProcess,
@@ -40,6 +39,11 @@ function cleanupScope(record: ClaudeRecord): string {
       ]),
     )
     .digest("hex");
+}
+
+export function claudeOwnedWriterUnconfirmed(record: ClaudeRecord | null): boolean {
+  const reason = record?.snapshot.reason;
+  return typeof reason === "string" && reason.startsWith("Claude process cleanup unconfirmed");
 }
 
 type CleanupProof = {
@@ -92,6 +96,18 @@ function previousTreeExited(proof: CleanupProof | undefined, system: MacBootIden
   return (
     macOwnedExitConfirmed(proof.identities) ||
     (system !== undefined && systemRestarted(proof.system, system))
+  );
+}
+
+export function claudeWriterCleanupNeedsMachineRestart(record: ClaudeRecord | null): boolean {
+  if (!record || record.released || !claudeOwnedWriterUnconfirmed(record)) return false;
+  const proof = capturedCleanup(record);
+  if (!proof?.system || proof.identities !== undefined) return false;
+  const system = macBootIdentity();
+  return (
+    system !== undefined &&
+    proof.system.machine === system.machine &&
+    proof.system.boot === system.boot
   );
 }
 

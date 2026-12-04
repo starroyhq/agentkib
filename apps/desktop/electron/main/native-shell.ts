@@ -15,10 +15,6 @@ import {
   type Rectangle,
   type WebContents,
 } from "electron";
-import enUS from "../../src/locales/en-US.json";
-import jaJP from "../../src/locales/ja-JP.json";
-import zhCN from "../../src/locales/zh-CN.json";
-import zhHant from "../../src/locales/zh-Hant.json";
 import type { AppMenuCommand, AppNavigationRequest, SupportedLocale } from "../../src/core/types";
 import {
   RUNNING_FRAMES,
@@ -30,6 +26,7 @@ import {
   type TrayBitmap,
   type TrayColor,
 } from "./tray-icon-images";
+import { translateNativeShell } from "./native-shell-copy";
 import { IDLE_TRAY_STATUS, type TraySessionStatus } from "./tray-sessions";
 
 const POPOVER_WIDTH = 360;
@@ -44,13 +41,6 @@ const STILL_FRAME = 1;
 /** Windows icons are colour; the running arc and the waiting dot get the mark's blue and a badge red. */
 const WINDOWS_ARC: TrayColor = { r: 59, g: 108, b: 246 };
 const WINDOWS_DOT: TrayColor = { r: 239, g: 68, b: 68 };
-
-const messages: Record<SupportedLocale, Record<string, string>> = {
-  "en-US": enUS,
-  "ja-JP": jaJP,
-  "zh-CN": zhCN,
-  "zh-Hant": zhHant,
-};
 
 interface NativeShellOptions {
   mainWindow(): BrowserWindow | undefined;
@@ -561,11 +551,7 @@ export class ElectronNativeShell {
   }
 
   #tr(key: string, params: Record<string, string | number> = {}): string {
-    const template = messages[this.#locale][key] ?? messages["en-US"][key] ?? key;
-    return Object.entries(params).reduce(
-      (value, [name, replacement]) => value.replaceAll(`{{${name}}}`, String(replacement)),
-      template,
-    );
+    return translateNativeShell(this.#locale, key, params);
   }
 }
 

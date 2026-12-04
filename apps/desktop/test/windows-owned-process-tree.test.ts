@@ -1,12 +1,112 @@
 // @vitest-environment node
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { CodexAppServerSession } from "../../../packages/backend/src/agents/codex/codex-app-server";
+import { McpStdioTransport } from "../../../packages/backend/src/mcp-stdio-transport";
 import { nativeBindings } from "../../../packages/backend/src/native-files";
 import {
   windowsProcessTree,
   type WindowsProcessTree,
 } from "../../../packages/backend/src/native-process";
+
+const argvFixture = `
+  require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+    const { id } = JSON.parse(line);
+    if (id === undefined) return;
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0", id, result: { cwd: process.cwd(), args: process.argv.slice(2) },
+    }) + "\\n");
+  });
+`;
+
+function makeLaunchFixture() {
+  const cwd = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib launch fixture ")));
+  const windows = process.platform === "win32";
+  const script = path.join(cwd, "fixture server.cjs");
+  const wrapper = path.join(cwd, windows ? "fixture launcher.cmd" : "fixture launcher");
+  writeFileSync(script, argvFixture);
+  writeFileSync(
+    wrapper,
+    windows
+      ? '@echo off\r\n"%AK_FIXTURE_NODE%" "%AK_FIXTURE_SCRIPT%" %*\r\n'
+      : '#!/bin/sh\nexec "$AK_FIXTURE_NODE" "$AK_FIXTURE_SCRIPT" "$@"\n',
+    { mode: 0o755 },
+  );
+  const { SystemRoot, PATH } = process.env;
+  return {
+    cwd,
+    script,
+    wrapper,
+    env: {
+      ...(SystemRoot ? { SystemRoot } : {}),
+      ...(PATH ? { PATH } : {}),
+      AK_FIXTURE_NODE: process.execPath,
+      AK_FIXTURE_SCRIPT: script,
+    },
+    cleanup: () => rmSync(cwd, { recursive: true, force: true }),
+  };
+}
+
+describe("Agent and MCP process launch with spaces in paths", () => {
+  it("opens a Codex app-server via the installed command shape", async () => {
+    const fixture = makeLaunchFixture();
+    try {
+      const session = await CodexAppServerSession.start(
+        fixture.wrapper,
+        fixture.cwd,
+        fixture.cwd,
+        fixture.env,
+      );
+      try {
+        expect(await session.request("thread/list", {})).toEqual({
+          cwd: fixture.cwd,
+          args: ["app-server", "--stdio"],
+        });
+      } finally {
+        await session.close();
+      }
+      expect(session.closed).toBe(true);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it.each(["launcher", "executable"] as const)(
+    "round-trips MCP arguments through the %s",
+    async (kind) => {
+      const fixture = makeLaunchFixture();
+      const args = ["--workspace", fixture.cwd];
+      if (kind === "executable") args.push("--label", 'local "fixture"');
+      const transport = new McpStdioTransport({
+        command: kind === "launcher" ? fixture.wrapper : process.execPath,
+        args: kind === "launcher" ? args : [fixture.script, ...args],
+        env: fixture.env,
+        cwd: fixture.cwd,
+      });
+      try {
+        await transport.start();
+        const reply = Promise.withResolvers<unknown>();
+        const deadline = AbortSignal.timeout(4000);
+        deadline.addEventListener("abort", () => reply.reject(deadline.reason), { once: true });
+        transport.onmessage = reply.resolve;
+        transport.onerror = reply.reject;
+        await transport.send({ jsonrpc: "2.0", id: 1, method: "initialize" });
+        expect(await reply.promise).toEqual({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { cwd: fixture.cwd, args },
+        });
+      } finally {
+        await transport.close();
+        fixture.cleanup();
+      }
+    },
+  );
+});
 
 const gatedLauncher = `
   process.once("message", () => {

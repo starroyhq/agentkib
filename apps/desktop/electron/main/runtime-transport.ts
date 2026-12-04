@@ -14,6 +14,12 @@ export interface RuntimeTransportOptions {
   environment: NodeJS.ProcessEnv;
 }
 
+export class RuntimeTransportCancelledError extends Error {
+  constructor() {
+    super("AgentKib runtime replacement was cancelled");
+  }
+}
+
 /** One independently terminable process. Both transports use the same host lifecycle. */
 export interface RuntimeTransport extends EventEmitter {
   readonly hasExited: boolean;

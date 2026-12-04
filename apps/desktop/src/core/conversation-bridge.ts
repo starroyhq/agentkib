@@ -289,10 +289,12 @@ export function createDesktopConversationAdapter(
         }
         deliver(event);
       });
+      // A native resume is not a transport failure. Back off only if the attempt fails.
+      const resumeObservation = desktopEvents?.onWindowActivity ? connect : scheduleReconnect;
       const syncActivity = (active: boolean) => {
         if (closed || observing === active) return;
         observing = active;
-        if (active) scheduleReconnect();
+        if (active) void resumeObservation();
         else {
           clearTimeout(reconnect);
           reconnect = undefined;

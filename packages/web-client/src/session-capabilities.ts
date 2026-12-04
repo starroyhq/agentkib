@@ -30,6 +30,7 @@ export interface SessionCapabilities {
       | "reconcile"
       | "end-process"
       | "recovery-fork"
+      | "writer-cleanup-restart"
       | "release"
       | "settings-state"
       | "goal"

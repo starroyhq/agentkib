@@ -32,6 +32,7 @@ abstract final class AgentKibRemoteContract {
       "readStateMarkVersion": 1,
       "sessionStateVersion": 1,
       "projectAgentAssignmentVersion": 1,
+      "projectAgentTeamTemplateVersion": 1,
       "taskSummaryVersion": 1,
       "sendAdmissionVersion": 1,
       "approvalRulesVersion": 1,
@@ -52,6 +53,7 @@ abstract final class AgentKibRemoteContract {
     "readStateMarkVersion": 1,
     "sessionStateVersion": 1,
     "projectAgentAssignmentVersion": 1,
+    "projectAgentTeamTemplateVersion": 1,
     "taskSummaryVersion": 1,
     "sendAdmissionVersion": 1,
     "approvalRulesVersion": 1,
@@ -79,6 +81,7 @@ abstract final class AgentKibRemoteContract {
       "sessionStateVersion": "sessionStateVersion",
       "sessionStateProviders": "sessionStateProviders",
       "projectAgentAssignmentVersion": "projectAgentAssignmentVersion",
+      "projectAgentTeamTemplateVersion": "projectAgentTeamTemplateVersion",
       "taskSummaryVersion": "taskSummaryVersion",
       "sendAdmissionVersion": "sendAdmissionVersion",
       "approvalRulesVersion": "approvalRulesVersion",
@@ -531,6 +534,665 @@ abstract final class AgentKibRemoteContract {
     "optionsOperation": "lead-assignment-options",
     "assignOperation": "lead-assign-workers",
     "assignSuccessOutcome": "accepted",
+  };
+
+  static const remoteProjectAgentTeamTemplateContract = {
+    "overviewField": "team",
+    "optional": true,
+    "readOperation": "lead-team-template",
+    "saveOperation": "lead-team-template-save",
+    "coverOperation": "lead-team-template-cover",
+    "readQueryOperation": "lead-team-template",
+    "saveWireOperation": "team-template-save",
+    "coverWireOperation": "team-template-cover",
+    "assignmentField": "teamPosition",
+    "roleIdField": "roleId",
+    "positionIdField": "positionId",
+    "limits": {
+      "maxToolBytes": 4000,
+      "maxTemplateBytes": 16384,
+    },
+    "\$defs": {
+      "ProjectAgentTeamJudgment": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "label",
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+          },
+        },
+      },
+      "ProjectAgentTeamRole": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "roleId",
+          "label",
+          "description",
+          "judgments",
+        ],
+        "properties": {
+          "roleId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 48,
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 280,
+          },
+          "judgments": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamJudgment",
+            },
+            "maxItems": 8,
+          },
+        },
+      },
+      "ProjectAgentTeamSuggestion": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "agent",
+        ],
+        "properties": {
+          "agent": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Omitted means native default.",
+          },
+          "effort": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+          },
+        },
+      },
+      "ProjectAgentTeamPosition": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "positionId",
+          "roleId",
+          "suggestion",
+        ],
+        "properties": {
+          "positionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "roleId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "suggestion": {
+            "\$ref": "#/\$defs/ProjectAgentTeamSuggestion",
+          },
+          "openingMessage": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+          },
+        },
+      },
+      "ProjectAgentTeamTier": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "workers",
+          "positions",
+        ],
+        "properties": {
+          "workers": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 8,
+          },
+          "positions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9-]*\$",
+            },
+            "maxItems": 8,
+          },
+        },
+      },
+      "ProjectAgentTeamStage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "roles",
+        ],
+        "properties": {
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9-]*\$",
+            },
+            "maxItems": 8,
+          },
+          "userApproval": {
+            "const": true,
+          },
+        },
+      },
+      "ProjectAgentTeamRule": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ruleId",
+          "label",
+          "stages",
+        ],
+        "properties": {
+          "ruleId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+          },
+          "stages": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamStage",
+            },
+            "maxItems": 10,
+          },
+        },
+      },
+      "ProjectAgentTeamTemplate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "templateId",
+          "label",
+          "roles",
+          "positions",
+          "tiers",
+          "rules",
+        ],
+        "properties": {
+          "templateId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+          },
+          "builtin": {
+            "const": true,
+          },
+          "leadSuggestion": {
+            "\$ref": "#/\$defs/ProjectAgentTeamSuggestion",
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamRole",
+            },
+            "maxItems": 12,
+          },
+          "positions": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamPosition",
+            },
+            "maxItems": 8,
+          },
+          "tiers": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamTier",
+            },
+            "maxItems": 7,
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamRule",
+            },
+            "maxItems": 16,
+          },
+        },
+      },
+      "ProjectAgentTeamBinding": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "positionId",
+          "sessionId",
+        ],
+        "properties": {
+          "positionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "sessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+          },
+        },
+      },
+      "ProjectAgentTeamRosterEntry": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "positionId",
+          "roleId",
+          "status",
+        ],
+        "properties": {
+          "positionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "roleId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "vacant",
+              "assigned",
+              "quota",
+              "offline",
+              "paused",
+            ],
+          },
+          "sessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Omitted when there is no visible assignment.",
+          },
+          "worker": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+          },
+          "resetsAt": {
+            "type": "integer",
+            "minimum": 0,
+          },
+          "temporaryCover": {
+            "const": true,
+          },
+        },
+      },
+      "ProjectAgentTeamResponsibility": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "roleId",
+          "judgmentIds",
+        ],
+        "properties": {
+          "roleId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "judgmentIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9-]*\$",
+            },
+            "maxItems": 8,
+          },
+          "workers": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+            },
+            "maxItems": 8,
+          },
+        },
+      },
+      "ProjectAgentTeamBoundary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "delegate",
+          "cover",
+          "userReserved",
+        ],
+        "properties": {
+          "delegate": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamResponsibility",
+            },
+            "maxItems": 12,
+          },
+          "cover": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamResponsibility",
+            },
+            "maxItems": 12,
+          },
+          "userReserved": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9-]*\$",
+            },
+            "maxItems": 8,
+          },
+        },
+      },
+      "ProjectAgentTeamOverview": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "teamRevision",
+          "templateId",
+          "positions",
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Shared workspace template revision.",
+          },
+          "teamRevision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "This lead's tier, positions and temporary cover revision.",
+          },
+          "templateId": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[a-z][a-z0-9-]*\$",
+              },
+              {
+                "const": null,
+              },
+            ],
+          },
+          "tier": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 8,
+          },
+          "positions": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamRosterEntry",
+            },
+            "maxItems": 8,
+          },
+          "boundary": {
+            "\$ref": "#/\$defs/ProjectAgentTeamBoundary",
+          },
+        },
+      },
+      "ProjectAgentTeamSuggestionView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "templateId",
+          "positionId",
+          "status",
+        ],
+        "properties": {
+          "templateId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "positionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "available",
+              "agent-unregistered",
+              "agent-unavailable",
+              "model-unavailable",
+            ],
+          },
+        },
+      },
+      "ProjectAgentTeamSettings": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "workspaceId",
+          "team",
+          "templates",
+          "suggestions",
+        ],
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+          },
+          "team": {
+            "\$ref": "#/\$defs/ProjectAgentTeamOverview",
+          },
+          "templates": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamTemplate",
+            },
+            "maxItems": 16,
+          },
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamSuggestionView",
+            },
+            "maxItems": 128,
+          },
+        },
+      },
+      "ProjectAgentTeamSaveInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation",
+          "sessionId",
+          "expectedRevision",
+          "expectedTeamRevision",
+          "templateId",
+        ],
+        "properties": {
+          "operation": {
+            "const": "lead-team-template-save",
+          },
+          "sessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0,
+          },
+          "expectedTeamRevision": {
+            "type": "integer",
+            "minimum": 0,
+          },
+          "templateId": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[a-z][a-z0-9-]*\$",
+              },
+              {
+                "const": null,
+              },
+            ],
+          },
+          "tier": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 8,
+          },
+          "template": {
+            "\$ref": "#/\$defs/ProjectAgentTeamTemplate",
+          },
+          "confirmedRemovals": {
+            "type": "array",
+            "items": {
+              "\$ref": "#/\$defs/ProjectAgentTeamBinding",
+            },
+            "maxItems": 8,
+          },
+        },
+      },
+      "ProjectAgentTeamCoverInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation",
+          "sessionId",
+          "expectedRevision",
+          "expectedTeamRevision",
+          "positionId",
+          "workerSessionId",
+          "enabled",
+        ],
+        "properties": {
+          "operation": {
+            "const": "lead-team-template-cover",
+          },
+          "sessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0,
+          },
+          "expectedTeamRevision": {
+            "type": "integer",
+            "minimum": 0,
+          },
+          "positionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "workerSessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+          },
+          "enabled": {
+            "type": "boolean",
+          },
+        },
+      },
+      "ProjectAgentTeamPositionAssignment": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "positionId",
+          "expectedRevision",
+          "expectedTeamRevision",
+        ],
+        "properties": {
+          "positionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9-]*\$",
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0,
+          },
+          "expectedTeamRevision": {
+            "type": "integer",
+            "minimum": 0,
+          },
+          "replaceSessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Present only when replacing a confirmed occupant. workers must contain exactly one session.",
+          },
+        },
+      },
+    },
   };
 
   static const remoteProjectAgentOverviewContract = {
@@ -1689,6 +2351,7 @@ abstract final class AgentKibRemoteContract {
             "lease-change",
             "queue-change",
             "connection-change",
+            "host-restart",
           ],
         },
         "SessionControlRecovery": {
@@ -1780,7 +2443,7 @@ abstract final class AgentKibRemoteContract {
                   "items": {
                     "\$ref": "#/\$defs/SessionControlRecovery",
                   },
-                  "description": "Ordered recovery choices. The first entry is the primary outcome.",
+                  "description": "Ordered recovery choices. The first entry is the primary outcome. Readers skip future choices and may have no known choices.",
                 },
                 "detail": {
                   "type": "string",
@@ -9607,7 +10270,8 @@ enum SessionRecoverySignal {
   stateProbe("state-probe"),
   leaseChange("lease-change"),
   queueChange("queue-change"),
-  connectionChange("connection-change");
+  connectionChange("connection-change"),
+  hostRestart("host-restart");
 
   const SessionRecoverySignal(this.value);
 
@@ -9752,7 +10416,7 @@ final class SessionControlDisabled extends SessionControlAvailability {
     return SessionControlDisabled(
       reason: SessionControlReason.fromJson(fields["reason"]),
       recoveries: List<SessionControlRecovery>.unmodifiable(
-        (fields["recoveries"] as List<Object?>).map((item) => SessionControlRecovery.fromJson(item)),
+        (fields["recoveries"] as List<Object?>).where((item) => !_isUnknownSessionRecovery(item)).map((item) => SessionControlRecovery.fromJson(item)),
       ),
       detail: fields["detail"] == null ? null : fields["detail"] as String,
     );
@@ -10039,6 +10703,21 @@ String _sessionStateString(Object? value, List<String> allowed) {
   throw FormatException("Invalid session state enum value", value);
 }
 
+bool _isUnknownSessionRecovery(Object? value) {
+  if (value is! Map<String, Object?>) return false;
+  final kind = value["kind"];
+  if (kind is! String || kind.isEmpty) return false;
+  if (!const ["action", "automatic", "terminal"].contains(kind)) return true;
+  if (value.length != 2) return false;
+  return switch ((kind, value["action"], value["signal"])) {
+    ("action", String name, _) when name.isNotEmpty =>
+        !SessionRecoveryAction.values.any((entry) => entry.value == name),
+    ("automatic", _, String name) when name.isNotEmpty =>
+        !SessionRecoverySignal.values.any((entry) => entry.value == name),
+    _ => false,
+  };
+}
+
 void _checkSessionStateContract(Map<String, Object?> fields) {
   final contract = AgentKibRemoteContract.remoteSessionStateContract;
   final schema = contract["schema"] as Map<String, Object?>;
@@ -10051,7 +10730,7 @@ void _checkSessionStateContract(Map<String, Object?> fields) {
   for (final control in controls.values.cast<Map<String, Object?>>()) {
     if (control["state"] != "disabled") continue;
     final seen = <(Object?, Object?)>{};
-    final recoveries = (control["recoveries"] as List<Object?>).cast<Map<String, Object?>>();
+    final recoveries = (control["recoveries"] as List<Object?>).where((entry) => !_isUnknownSessionRecovery(entry)).cast<Map<String, Object?>>();
     for (final recovery in recoveries) {
       final kind = recovery["kind"];
       final key = (kind, kind == "action" ? recovery["action"] : recovery["signal"]);
@@ -10071,10 +10750,11 @@ void _checkSessionStateContract(Map<String, Object?> fields) {
 bool _matchesSessionStateSchema(
   Map<String, Object?> schema,
   Object? value,
-  Map<String, Object?> definitions,
-) {
-  bool matches(Object? rule, Object? entry) => rule is Map<String, Object?> &&
-      _matchesSessionStateSchema(rule, entry, definitions);
+  Map<String, Object?> definitions, {
+  bool recoveryList = false,
+}) {
+  bool matches(Object? rule, Object? entry, {bool recoveryList = false}) => rule is Map<String, Object?> &&
+      _matchesSessionStateSchema(rule, entry, definitions, recoveryList: recoveryList);
   final reference = schema[r"$ref"];
   if (reference is String) {
     return matches(definitions[reference.split("/").last], value);
@@ -10118,12 +10798,14 @@ bool _matchesSessionStateSchema(
     final minItems = schema["minItems"];
     final maxItems = schema["maxItems"];
     if (minItems is int && value.length < minItems) return false;
-    if (maxItems is int && value.length > maxItems) return false;
-    if (schema["uniqueItems"] == true && value.toSet().length != value.length) return false;
+    // The wire list must be nonempty even when every choice is unknown to this client.
+    final known = recoveryList ? value.where((entry) => !_isUnknownSessionRecovery(entry)).toList() : value;
+    if (maxItems is int && known.length > maxItems) return false;
+    if (schema["uniqueItems"] == true && known.toSet().length != known.length) return false;
     final items = schema["items"];
-    if (items != null && !value.every((entry) => matches(items, entry))) return false;
+    if (items != null && !known.every((entry) => matches(items, entry))) return false;
     final contains = schema["contains"];
-    if (contains != null && !value.any((entry) => matches(contains, entry))) return false;
+    if (contains != null && !known.any((entry) => matches(contains, entry))) return false;
   }
   if (value is Map<String, Object?>) {
     final requiredFields = schema["required"];
@@ -10131,7 +10813,7 @@ bool _matchesSessionStateSchema(
     final properties = schema["properties"];
     for (final entry in value.entries) {
       final property = properties is Map<String, Object?> ? properties[entry.key] : null;
-      if (property != null ? !matches(property, entry.value) :
+      if (property != null ? !matches(property, entry.value, recoveryList: entry.key == "recoveries") :
           schema["additionalProperties"] == false) {
         return false;
       }

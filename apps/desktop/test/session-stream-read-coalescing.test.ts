@@ -60,6 +60,87 @@ afterEach(() => {
 });
 
 describe("session stream snapshot reads", () => {
+  it.each(["history", "scope validation", "input in first page"])(
+    "keeps a delivered queued Codex input before its tools and reply during %s",
+    async (phase) => {
+      const sessionId = "managed-codex";
+      const live = {
+        sessionId,
+        executionMode: "codex-managed",
+        status: "running",
+        turnId: "queued-turn",
+      };
+      const row = (
+        id: string,
+        kind: ConversationEvent["kind"],
+        turn_id: string,
+      ): ConversationEvent => ({
+        id,
+        kind,
+        turn_id,
+        content: id,
+        attachment_count: 0,
+        truncated: false,
+      });
+      const prior = row("prior-answer", "agent-message", "prior-turn");
+      const input = row("native-queued-input-id", "user-message", live.turnId);
+      const tool = row("native-tool-id", "tool-summary", live.turnId);
+      const reply = row("native-answer-id", "agent-message", live.turnId);
+      const opening = deferred<Snapshot>();
+      const read = vi
+        .fn(async (): Promise<Snapshot> => ({
+          live,
+          items: [prior, input],
+          completeItems: true,
+        }))
+        .mockReturnValueOnce(opening.promise);
+      const { hub, notify } = createHub(read);
+      const page = {
+        live,
+        items: phase === "input in first page" ? [prior, input] : [prior],
+        completeItems: true,
+      };
+      const admission = deferred<boolean>();
+      const checking = deferred<void>();
+      const check = vi
+        .fn(async () => true)
+        .mockImplementationOnce(() => {
+          checking.resolve();
+          return admission.promise;
+        });
+      const scope = { workspaceId: "workspace", check, current: () => true };
+      const starting = hub.subscribe(
+        sessionId,
+        undefined,
+        phase === "scope validation" ? scope : undefined,
+      );
+      if (phase === "scope validation") {
+        opening.resolve(page);
+        await checking.promise;
+      }
+      // Codex commits and publishes the input before the subscription source is installed.
+      hub.publish(sessionId, "item-upsert", { ...input }, live);
+      opening.resolve(page);
+      admission.resolve(true);
+      const subscription = await starting;
+      expect(read).toHaveBeenCalledTimes(phase === "input in first page" ? 1 : 2);
+      hub.publish(sessionId, "item-upsert", { ...tool }, live);
+      hub.publish(sessionId, "item-upsert", { ...reply }, live);
+
+      const client = createConversationStore(sessionId);
+      for (const event of [...subscription.events, ...notify.mock.calls.map(([event]) => event)])
+        client.dispatch(event);
+      const items = client.getSnapshot().items;
+      const merged = mergeNativeCoverage([prior, input], {
+        items,
+        authoritativeTurnIds: [],
+        removedTurnIds: [],
+      });
+      expect(merged.map(({ id }) => id)).toEqual([prior.id, input.id, tool.id, reply.id]);
+      expect(items.map(({ id }) => id)).toEqual([prior.id, input.id, tool.id, reply.id]);
+    },
+  );
+
   it("keeps an unproved delta relative to its original wire item for older clients", async () => {
     vi.useFakeTimers();
     const sessionId = "session";

@@ -6,12 +6,13 @@
 
 - `execution` 描述写入归属及证据。断开的桥接、保留的绑定和未知的原生进程各有不同含义。确认没有写入者才用 `none`。校验失败用 `unknown`。托管 runner 回收后，已核验的托管归属仍可为 `agentkib`。旧归属中的 `native-app` 在 v1 归为 `external`。
 - `lease` 单独记录写入权为 `none`、`held`、`returned` 或 `pending`。在途的接管或交还命令与 `takeover-unconfirmed` 或 `handback-unconfirmed` 一一对应。清理未确认与写入争用也可以使租约进入待核对。优先显示租约命令，其次显示清理未确认，再显示争用。
+- 当宿主核实同一台 Mac 重启后能自动解除写入围栏时，`writer-unconfirmed` 带 `automatic("host-restart")`。本设备可分叉时，先列 `action("fork")`，再列重启信号。接线时沿用旧能力 `writer-cleanup-restart` 的宿主证据判断。
 - `turn` 描述原生轮次，`cause` 记录结果未确认的依据。等待审批和提问分别使用 `awaiting-approval` 和 `awaiting-answer`。原生完成后可为 `idle`，旧插件补发结束事件前，普通发送仍可因 `awaiting-send-ack` 暂停。发送和停止分别等自己的写入路径就绪，只有确定更新会送达时才声明 `control-readiness` 自动恢复。
 - `queue` 独立记录队列的运行、暂停和原因。手动暂停可显式恢复。系统暂停随事由的观察结果更新，已核实事由消失后恢复运行。
 - `controls` 分别给出普通发送、插话、排队、停止、设置、指派、接管、交还、恢复队列、送达汇报、审批和作答。Provider 未声明的操作使用 `hidden`，远端的交还操作也隐藏。已声明但当前权限不足的操作使用 `disabled`。接管可用须由原生准入核实，包括写入租约、在途输入、已投递的汇报及原生控件占用。设备权限和工作区范围仍在入口重新核验。结果未知不改变控件的可用性。
 - `controls.assign` 是候选会话自身的准入结论。角色未知时暂停指派，已是项目 Agent、已是 Worker 或 Provider 拒绝时保留原有 `detail` 原因。执行指派时仍须核验负责人、候选会话及工作区组合。`projectAgentToolsReady` 单独描述主控工具是否就绪。
 - `modelEntry` 决定模型入口。`agentkib` 使用应用内设置，`terminal` 要求本机终端仍连接且原生菜单可用，`display-only` 只展示当前值。操作的具体可用性仍使用 `controls`。
-- 被禁用的操作带有固定原因及有序的 `recoveries`。可执行的解决操作和自动更新使用各自的字段。终态使用封闭的原因集合，恢复事件缺失会产生诊断。`state-unknown` 通过 `state-probe` 重新探测。回执结清使用 `receipt-reconciled`，租约变化使用 `lease-change`。恢复项不包含手动核对或重试。
+- 被禁用的操作带有固定原因及有序的 `recoveries`。可执行的解决操作和自动更新使用各自的字段。终态使用封闭的原因集合，恢复事件缺失会产生诊断。客户端跳过不认识的恢复项，已知项保留原顺序。全部跳过时仍保留禁用状态和原因。`state-unknown` 通过 `state-probe` 重新探测。回执结清使用 `receipt-reconciled`，租约变化使用 `lease-change`。恢复项不包含手动核对或重试。
 
 宿主分批裁剪结清超过 7 天的控制回执中的大载荷和实时快照。请求号、指纹、设备及会话绑定、结论和核验所需的字段继续保留，迟到重放仍返回原结论。缺少结清时间的存量行从升级后清理器首次检查该行起保留 7 天，未结清或结果未知的载荷继续保留。客户端需要当前实时状态时重新读取会话。
 - 编排登记或已读读取失败时分别使用 `role.kind: "unknown"`、`read.status: "unknown"`。状态无需携带命令 ID、原生路径、原始回执或设备授权材料。

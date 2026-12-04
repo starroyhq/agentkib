@@ -2,13 +2,14 @@
 // pending interactions to every AgentKib Runtime it can discover, and runs their commands
 // through DSH's own session services. It never rewrites the log or starts another executor.
 import { createHash, randomUUID } from "node:crypto";
-import { constants, readFileSync } from "node:fs";
+import { constants } from "node:fs";
 import { open } from "node:fs/promises";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { DSH_BRIDGE_COMPATIBILITY } from "./compatibility.js";
+import { readDshVersion } from "./launcher-version.js";
 import { BridgeHttpError, callLeadTool, discover, discoveryRoots, post } from "./client.js";
 import { DSH_COMMAND_LINE, DSH_HIDDEN_COMMANDS, dshCommandRefusal } from "./commands.js";
+import { quitQueueSnapshot } from "./quit-queue.js";
 import {
   historyImportServices,
   historyImportWorkspace,
@@ -33,7 +34,7 @@ import {
   queueItems,
   questionItems,
   quitInterruptionId,
-  sessionSummary,
+  sessionListing,
   subagentEntry,
 } from "./projection.js";
 
@@ -145,37 +146,6 @@ function attachmentRefusal(error) {
   );
 }
 
-const DSH_PACKAGE = /^@deepseek-ai\/dsh(-desktop-host)?$/;
-
-/**
- * Best effort: the launcher package next to the running entry point names the release
- * (npm CLI: `@deepseek-ai/dsh`; DSH Desktop: `@deepseek-ai/dsh-desktop-host`). The plugin can
- * still connect without it, because every operation is also gated by the services it reports.
- */
-export function readDshVersion(entry = process.argv[1]) {
-  const require = createRequire(import.meta.url);
-  try {
-    const version = require("@deepseek-ai/dsh/package.json")?.version;
-    if (typeof version === "string") return version;
-  } catch {
-    // Not resolvable from this installation.
-  }
-  if (typeof entry === "string" && path.isAbsolute(entry))
-    for (let directory = path.dirname(entry), depth = 0; depth < 8; depth++) {
-      try {
-        const manifest = JSON.parse(readFileSync(path.join(directory, "package.json"), "utf8"));
-        if (DSH_PACKAGE.test(manifest?.name) && typeof manifest.version === "string")
-          return manifest.version;
-      } catch {
-        // Keep walking up.
-      }
-      const parent = path.dirname(directory);
-      if (parent === directory) break;
-      directory = parent;
-    }
-  return "unknown";
-}
-
 const sleep = (ms, signal) =>
   new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
@@ -223,7 +193,7 @@ export function createBridge(ctx, options = {}) {
   /** The list goes out once even when empty, so AgentKib knows DSH has listed its sessions. */
   let listedOnce = false;
   let interactionsVersion = 0;
-  let summaries = [];
+  let sessionList = { sessions: [], sideSessions: [] };
   let listing = null;
   let listQueued = false;
   let lastList = 0;
@@ -686,31 +656,25 @@ export function createBridge(ctx, options = {}) {
     if (typeof controller?.list === "function") {
       try {
         const value = await controller.list({}, lifetime.signal);
-        return (value?.items ?? [])
-          .map((item) => sessionSummary(item, archived, pinned))
-          .filter(Boolean);
+        return sessionListing(value?.items ?? [], archived, pinned);
       } catch {
         // Fall back to the persistence corpus below.
       }
     }
     const query = service("sessionQuery");
     const records = (await query?.listSessions?.(lifetime.signal)) ?? [];
-    return records
-      .map((record) =>
-        sessionSummary(
-          {
-            sessionId: record?.header?.id,
-            cwd: record?.header?.cwd,
-            updatedAt: record?.header?.createdAt,
-            agentAvailable: record?.live === true,
-            parentSessionId: record?.header?.parentSession,
-            origin: record?.header?.origin,
-          },
-          archived,
-          pinned,
-        ),
-      )
-      .filter(Boolean);
+    return sessionListing(
+      records.map((record) => ({
+        sessionId: record?.header?.id,
+        cwd: record?.header?.cwd,
+        updatedAt: record?.header?.createdAt,
+        agentAvailable: record?.live === true,
+        parentSessionId: record?.header?.parentSession,
+        origin: record?.header?.origin,
+      })),
+      archived,
+      pinned,
+    );
   }
   /**
    * The session's chosen model, read as DSH's own model picker reads it: the next selection of
@@ -871,9 +835,9 @@ export function createBridge(ctx, options = {}) {
       listing = readList();
       try {
         const next = await listing;
-        if (!listedOnce || JSON.stringify(next) !== JSON.stringify(summaries)) {
+        if (!listedOnce || JSON.stringify(next) !== JSON.stringify(sessionList)) {
           listedOnce = true;
-          summaries = next;
+          sessionList = next;
           listVersion = bump();
           schedule();
         }
@@ -1736,7 +1700,7 @@ export function createBridge(ctx, options = {}) {
           .slice(-MAX_SUBAGENTS)
           .map(subagentEntry)
           .filter(Boolean);
-        const rows = new Map(summaries.map((row) => [row.sessionId, row]));
+        const rows = new Map(sessionList.sessions.map((row) => [row.sessionId, row]));
         return {
           agents: await Promise.all(
             entries.map(async (entry) => {
@@ -1903,7 +1867,10 @@ export function createBridge(ctx, options = {}) {
     const at = version;
     // Services can finish starting after registration, so every report restates them.
     const body = { token: host.token, services: services() };
-    if (listVersion > since) body.sessions = summaries;
+    if (listVersion > since) {
+      body.sessions = sessionList.sessions;
+      if (sessionList.sideSessions.length) body.sideSessions = sessionList.sideSessions;
+    }
     if (commandsVersion > since) body.commands = commandCatalog;
     const sessionCommands = [...agentCommands]
       .filter(([, known]) => known.version > since)
@@ -1980,6 +1947,18 @@ export function createBridge(ctx, options = {}) {
     host.error = null;
     lastContact = Date.now();
   }
+  let activeHostCommands = 0;
+  async function runHostCommand(host, command) {
+    if (command?.type === "quit-queues")
+      return managed && activeHostCommands === 0 ? quitQueueSnapshot(service("agents")) : null;
+    activeHostCommands++;
+    try {
+      return await run(host, command);
+    } finally {
+      activeHostCommands--;
+    }
+  }
+
   async function hostLoop(host) {
     let backoff = 500;
     while (!lifetime.signal.aborted && !host.closed) {
@@ -2007,7 +1986,7 @@ export function createBridge(ctx, options = {}) {
               result = {
                 commandId: command.commandId,
                 ok: true,
-                value: (await run(host, command)) ?? null,
+                value: (await runHostCommand(host, command)) ?? null,
               };
             } catch (error) {
               result = {
@@ -2139,7 +2118,7 @@ export function createBridge(ctx, options = {}) {
     hosts,
     states,
     interactions,
-    summaries: () => summaries,
+    summaries: () => sessionList.sessions,
     run: (command) => run({ acked: 0 }, command),
     close() {
       lifetime.abort();

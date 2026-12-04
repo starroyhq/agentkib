@@ -75,6 +75,7 @@ import {
   isWebSessionViewRead,
 } from "./sessions/routing";
 import { QuitWork, quitWorkDecisionSchema } from "./sessions/quit-work";
+import { handleQuitWorkRoute, isQuitWorkRoute } from "./sessions/quit-work-routes";
 import { quitWorkSessions, resolveQuitWorkReceipt } from "./sessions/quit-work-sources";
 import { SessionApprovalAuditStore } from "./sessions/approval-audit";
 import {
@@ -369,6 +370,7 @@ export class TypeScriptBackend {
   /** Cancel producers before draining RPC requests; keep their stores open until they settle. */
   cancelPendingOperations(): void {
     this.#stopping = true;
+    this.#dshBridge?.beginShutdown();
     this.#stopManagedCommandRetention?.();
     this.#stopManagedCommandRetention = undefined;
     this.#methodScheduler.stop();
@@ -385,19 +387,27 @@ export class TypeScriptBackend {
     this.#mcp?.close();
   }
 
-  /** A desktop has opened this runtime. Recover at most once in its lifetime. */
   activateQuitWork(): void {
     if (!this.#stopping) this.#quitWork?.start();
   }
 
   async prepareUpgradeQuitWork(): Promise<QuitWorkDecision | undefined> {
-    try {
-      const preview = await this.#quitWork?.prepare();
-      return preview?.work.length ? { ticket: preview.ticket, resume: true } : undefined;
-    } catch {
-      console.error("AgentKib could not prepare interrupted work before an upgrade");
-      return undefined;
-    }
+    this.#dshBridge?.beginShutdown();
+    return this.#quitWork?.prepareUpgrade();
+  }
+  admitQuit(ticket?: string, reserve = false, allowUnconfirmed = false): Promise<boolean> {
+    return (
+      this.#quitWork?.admitQuit(
+        (queue, verify) =>
+          this.#dshBridge?.admitQuit(queue, reserve, allowUnconfirmed, verify) ??
+          Promise.resolve(true),
+        ticket,
+      ) ?? Promise.resolve(true)
+    );
+  }
+  cancelQuitAdmission(): null {
+    this.#dshBridge?.cancelQuitAdmission();
+    return null;
   }
   close(): Promise<void> {
     return this.closeAsync();
@@ -672,8 +682,8 @@ export class TypeScriptBackend {
       return runtimeHandshake(params, this.environment, this.#scope.boot);
     if (method === RUNTIME_METHODS.shutdown) {
       const decision = quitWorkDecisionSchema.safeParse(params.quitWork).data;
-      if (!decision && params.reason === "application-update")
-        return this.prepareUpgradeQuitWork()
+      if (params.reason === "application-update")
+        return (decision ? Promise.resolve(decision) : this.prepareUpgradeQuitWork())
           .then((prepared) => this.closeAsync(prepared, true))
           .then(() => null);
       return this.closeAsync(decision).then(() => null);
@@ -1299,6 +1309,7 @@ export class TypeScriptBackend {
           observeReceipts: (listener) => observeManagedCommandResolutions(dataDir, listener),
           resultsChanged: () => this.notify(QUIT_WORK_RESULTS_CHANGED, {}),
           sessions: () => this.#quitWorkSessions(),
+          nativeQueue: () => dshBridge.quitQueue(),
           manualCandidates: () => claudeOwner.manualQuitCandidates(),
           resumeByDefault: () => readPreferences(dataDir).resume_after_quit !== false,
           candidate: ({ sessionId, agent }, note) =>
@@ -1501,21 +1512,7 @@ export class TypeScriptBackend {
       return scheduled
         ? this.#methodScheduler.run(method, registration, params)
         : registration.handler(params, directMethodSignal);
-    if (method === RUNTIME_METHODS.quitWorkPrepare) {
-      parameters(z.object({}).strict(), params);
-      return this.#quitWork!.prepare();
-    }
-    if (method === RUNTIME_METHODS.quitWorkList) {
-      const { includeTerminalResults } = parameters(
-        z.object({ includeTerminalResults: z.boolean().optional() }).strict(),
-        params,
-      );
-      return this.#quitWork!.list(includeTerminalResults);
-    }
-    if (method === RUNTIME_METHODS.quitWorkResume) {
-      const { id } = parameters(z.object({ id: z.uuid() }).strict(), params);
-      return this.#quitWork!.resume(id);
-    }
+    if (isQuitWorkRoute(method)) return handleQuitWorkRoute(method, params, this.#quitWork!, this);
     if (method === RUNTIME_METHODS.nativeMemoryList)
       return this.#nativeMemory!.snapshot(parameters(nativeMemoryQuerySchema, params));
     if (method === RUNTIME_METHODS.nativeMemorySearch)

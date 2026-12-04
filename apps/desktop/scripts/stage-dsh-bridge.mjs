@@ -11,6 +11,8 @@ const entries = [
   "cordis.patch.yml",
   "index.js",
   "bridge.js",
+  "quit-queue.js",
+  "launcher-version.js",
   "history-import.js",
   "client.js",
   "projection.js",

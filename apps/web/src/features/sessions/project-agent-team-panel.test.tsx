@@ -3,10 +3,9 @@ import { cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConversationSessionSummary, ProjectAgentTeamSettings } from "@agentkib/web-client";
 import { render } from "@/features/conversation/web-reader-test-utils";
-import { ProjectAgentPanel } from "@agentkib/session-ui";
+import { ProjectAgentPanel, type NewTeamWorkerComposerProps } from "@agentkib/session-ui";
 import {
   ProjectAgentTeamPanel,
-  type RenderNewTeamWorker,
   type ProjectAgentTeamClient,
 } from "../../../../../packages/session-ui/src/conversation/sessions/project-agent-team-panel";
 import fixture from "../../../../../packages/runtime-protocol/test/fixtures/project-agent-team-template.json";
@@ -173,7 +172,7 @@ describe("project agent team template", () => {
         },
       ],
     });
-    const renderNewWorker = vi.fn<RenderNewTeamWorker>((input) => (
+    const renderNewWorker = vi.fn((input: NewTeamWorkerComposerProps) => (
       <button
         type="button"
         onClick={() => void input.onCreated(fixture.assignNewSession.workers[0])}
@@ -195,7 +194,7 @@ describe("project agent team template", () => {
 
   it("requires an explicit choice before creating with an unavailable suggestion", async () => {
     const { client, props } = setup();
-    const renderNewWorker = vi.fn<RenderNewTeamWorker>(() => null);
+    const renderNewWorker = vi.fn((_input: NewTeamWorkerComposerProps) => null);
     render(<ProjectAgentTeamPanel {...props} renderNewWorker={renderNewWorker} />);
     expect(await screen.findByRole("button", { name: "新建" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "建议配置" }));

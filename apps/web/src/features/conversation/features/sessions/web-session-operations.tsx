@@ -5,7 +5,7 @@ import {
   saveProjectAgentTeam,
   setProjectAgentTeamCover,
 } from "@agentkib/web-client";
-import type { ProjectAgentPanelClient } from "@agentkib/session-ui";
+import type { NewTeamWorkerComposerProps, ProjectAgentPanelClient } from "@agentkib/session-ui";
 import { SessionTools as SharedSessionTools, type SessionToolsProps } from "@agentkib/session-ui";
 import { useSessionNavigate } from "../../web-session-navigation";
 import { SessionOperations } from "@agentkib/session-ui";
@@ -43,19 +43,29 @@ export function WebSessionOperations({
       session={session}
       projectAgentClient={client}
       agentName={agentName}
-      renderNewTeamWorker={({ target, draftStore, model, effort, onCreated }) => (
-        <NewSessionComposer
-          initial={target}
-          draftStore={draftStore}
-          initialModel={{ ...target, model, effort }}
-          onCreated={onCreated}
-          autoFocus
-        />
-      )}
+      renderNewTeamWorker={NewWebTeamWorker}
       onOpenProjectAgentSession={(sessionId) =>
         navigate({ to: "/sessions/$sessionId", params: { sessionId } })
       }
       ExecutionControls={SessionTools}
+    />
+  );
+}
+
+function NewWebTeamWorker({
+  target,
+  draftStore,
+  model,
+  effort,
+  onCreated,
+}: NewTeamWorkerComposerProps) {
+  return (
+    <NewSessionComposer
+      initial={target}
+      draftStore={draftStore}
+      initialModel={{ ...target, model, effort }}
+      onCreated={onCreated}
+      autoFocus
     />
   );
 }

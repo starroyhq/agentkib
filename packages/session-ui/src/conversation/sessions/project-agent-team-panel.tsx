@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ComponentType } from "react";
 import {
   type Access,
   type ConversationSessionSummary,
@@ -42,13 +42,15 @@ export type ProjectAgentTeamClient = {
   assign(input: ProjectAgentAssignWorkersInput): Promise<unknown>;
 };
 
-export type RenderNewTeamWorker = (props: {
+export type NewTeamWorkerComposerProps = {
   target: NewSessionTarget;
   draftStore: NewSessionDraftStore;
   model?: string;
   effort?: string;
   onCreated(id: string): Promise<NewSessionOpenResult>;
-}) => ReactNode;
+};
+
+export type RenderNewTeamWorker = ComponentType<NewTeamWorkerComposerProps>;
 
 type TeamConfigDraft = {
   templateId: string | null;
@@ -846,7 +848,7 @@ function NewTeamWorker({
   target,
   role,
   base,
-  render,
+  render: Composer,
   locale,
   editable,
   onClose,
@@ -944,15 +946,15 @@ function NewTeamWorker({
       className="md:max-w-2xl"
       bodyClassName="space-y-3"
     >
-      {!createdId &&
-        editable &&
-        render({
-          target,
-          draftStore: store,
-          model: position.suggestion.model,
-          effort: position.suggestion.effort,
-          onCreated: assign,
-        })}
+      {!createdId && editable && (
+        <Composer
+          target={target}
+          draftStore={store}
+          model={position.suggestion.model}
+          effort={position.suggestion.effort}
+          onCreated={assign}
+        />
+      )}
       {error && (
         <>
           <p role="alert" className="text-sm text-destructive-text">

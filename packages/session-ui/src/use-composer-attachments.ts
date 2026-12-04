@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import type { UploadedAttachment, WebClient } from "@agentkib/web-client";
 
 type ComposerAttachment = {
@@ -8,6 +8,7 @@ type ComposerAttachment = {
   percent: number;
   result?: UploadedAttachment;
   failed?: boolean;
+  pendingUpload?: boolean;
   previewUrl?: string;
 };
 
@@ -17,6 +18,18 @@ export function createComposerAttachmentDrafts() {
   const drafts = new Map<string, RetainedAttachment[]>();
   let revision = 0;
   return {
+    stageForFork(key: string, files: File[]) {
+      drafts.set(
+        key,
+        files.map((file) => ({
+          key: crypto.randomUUID(),
+          name: file.name,
+          file,
+          percent: 0,
+          pendingUpload: true,
+        })),
+      );
+    },
     take(key: string) {
       const openedAt = revision;
       const items = drafts.get(key) ?? [];
@@ -112,7 +125,7 @@ export function useComposerAttachments({
       retained?.save(
         draftItems.current.map(({ previewUrl: _preview, ...item }) => ({
           ...item,
-          failed: !item.result,
+          failed: !item.result && !item.pendingUpload,
         })),
       );
       releaseFiles();
@@ -229,6 +242,25 @@ export function useComposerAttachments({
       });
   }
 
+  const uploadForkFiles = useEffectEvent(() => {
+    for (const item of draftItems.current)
+      if (item.pendingUpload && item.file) upload(item.key, item.file, true);
+  });
+  useEffect(() => {
+    if (canUpload) uploadForkFiles();
+  }, [retainedKey, canUpload]);
+
+  function moveToFork(key: string) {
+    if (!draftItems.current.length) return true;
+    const files = draftItems.current.flatMap(({ file }) => (file ? [file] : []));
+    if (!granted || !retainedDrafts || !retainedKey || files.length !== draftItems.current.length)
+      return false;
+    // Uploaded IDs are tied to the source session. Stage the original bytes under the branch.
+    retainedDrafts.stageForFork(key, files);
+    clear();
+    return true;
+  }
+
   async function remove(item: ComposerAttachment) {
     const requestGeneration = generation.current;
     active.current.get(item.key)?.abort();
@@ -268,6 +300,7 @@ export function useComposerAttachments({
     keepUnavailable,
     clear,
     restoreSubmitted,
+    moveToFork,
     preview,
     setPreviewKey,
     unavailablePreview,

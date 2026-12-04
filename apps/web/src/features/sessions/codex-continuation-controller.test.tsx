@@ -1,4 +1,12 @@
-import { act, cleanup, renderHook } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -10,6 +18,7 @@ import {
   type ResolvedHistoryReference,
 } from "@agentkib/web-client";
 import { useSessionController } from "@/features/conversation/web-session-controller";
+import { EmbeddedConversation } from "@/features/conversation/web-embedded-conversation";
 import {
   publishSessionInvalidation,
   subscribeSessionInvalidation,
@@ -130,6 +139,116 @@ async function open(host: ReturnType<typeof baseFixture>) {
   expect(view.result.current.capabilities?.features.fork?.available).toBe(true);
   return view;
 }
+
+it.each([true, false])(
+  "moves a locked draft only after a confirmed fork (%s)",
+  async (accepted) => {
+    const host = baseFixture(baseIdle("original", "claude-code"), "claude-code");
+    const access = await host.client.access();
+    vi.mocked(host.client.access).mockResolvedValue({
+      ...access,
+      device: { ...access.device!, attachments: true },
+    });
+    const upload = vi
+      .spyOn(host.client, "uploadAttachment")
+      .mockImplementation(async (id, file) => ({
+        id: `${id}-attachment`,
+        name: file.name,
+        mime: file.type,
+        size: file.size,
+        version: "1",
+      }));
+    const capabilities = vi.mocked(host.client.sessionCapabilities);
+    const readCapabilities = capabilities.getMockImplementation()!;
+    capabilities.mockImplementation(async (id, agent, signal) => {
+      const caps = await readCapabilities(id, agent, signal);
+      const locked = host.liveById.get(id)?.status === "outcome-unknown";
+      return {
+        ...caps,
+        features: {
+          ...caps.features,
+          attachments: { available: true },
+          "writer-cleanup-restart": { available: locked },
+          "recovery-fork": { available: locked },
+        },
+      };
+    });
+    if (!accepted)
+      host.request.mockRejectedValueOnce(new ApiError(403, "permission_denied", "not-dispatched"));
+    const onSessionChange = vi.fn();
+    const conversation = (sessionId: string, refreshRevision = 0) => (
+      <EmbeddedConversation
+        client={host.client}
+        locale="en-US"
+        sessionId={sessionId}
+        refreshRevision={refreshRevision}
+        onSessionChange={onSessionChange}
+      />
+    );
+    const view = render(conversation("original"));
+    const editor = await screen.findByPlaceholderText("Continue this session…");
+    await waitFor(() => expect(screen.getByLabelText("Add attachments")).toBeEnabled());
+    fireEvent.change(editor, { target: { value: "  Unsent text  " } });
+    const file = new File(["draft contents"], "draft.txt", { type: "text/plain" });
+    fireEvent.paste(editor, { clipboardData: { files: [file] } });
+    await waitFor(() =>
+      expect(upload).toHaveBeenCalledWith(
+        "original",
+        file,
+        expect.any(Function),
+        expect.any(AbortSignal),
+      ),
+    );
+    host.liveById.set("original", {
+      ...baseIdle("original", "claude-code"),
+      status: "outcome-unknown",
+      sendEnabled: false,
+    });
+    view.rerender(conversation("original", 1));
+    fireEvent.click(await screen.findByRole("button", { name: "Fork session" }));
+    await waitFor(() =>
+      expect(host.request).toHaveBeenCalledWith(
+        "managed/action",
+        expect.objectContaining({ operation: "fork" }),
+      ),
+    );
+    if (!accepted) {
+      fireEvent.click(await screen.findByRole("button", { name: "Draft saved" }));
+      const draft = screen.getByRole("dialog", { name: "Draft saved" });
+      expect(draft).toHaveTextContent("Unsent text");
+      expect(draft).toHaveTextContent("draft.txt");
+      expect(upload).toHaveBeenCalledTimes(1);
+      return;
+    }
+    await waitFor(() => expect(onSessionChange).toHaveBeenCalledWith("forked"));
+    await waitFor(() =>
+      expect(upload).toHaveBeenCalledWith(
+        "forked",
+        file,
+        expect.any(Function),
+        expect.any(AbortSignal),
+      ),
+    );
+    expect(await screen.findByPlaceholderText("Continue this session…")).toHaveValue(
+      "  Unsent text  ",
+    );
+    view.rerender(conversation("forked", 1));
+    view.rerender(conversation("original", 1));
+    await screen.findByText("Writes locked · Restart computer");
+    expect(screen.queryByRole("button", { name: "Draft saved" })).not.toBeInTheDocument();
+    view.rerender(conversation("forked", 1));
+    await waitFor(() => {
+      const branchEditor = screen.getByPlaceholderText("Continue this session…");
+      expect(branchEditor).toBeVisible();
+      expect(branchEditor).toHaveValue("  Unsent text  ");
+    });
+    expect(
+      await screen.findByRole("button", { name: "Remove attachment: draft.txt" }),
+    ).toBeVisible();
+    expect(upload).toHaveBeenCalledTimes(2);
+    expect(host.request.mock.calls.map(([path]) => path)).toEqual(["managed/action"]);
+  },
+);
 
 describe("stable capability observation", () => {
   it.each(["fork", "settings", "rename"] as const)(

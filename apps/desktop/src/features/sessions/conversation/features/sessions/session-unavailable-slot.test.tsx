@@ -96,6 +96,94 @@ const baseCaps = (overrides: Partial<SessionCapabilities> = {}): SessionCapabili
 });
 
 describe("SessionUnavailableSlot (Slot B)", () => {
+  it.each([
+    ["zh-CN", "写入锁定 · 需重启 Mac"],
+    ["zh-Hant", "寫入鎖定 · 需重啟 Mac"],
+    ["ja-JP", "書き込みロック中 · Mac を再起動"],
+    ["en-US", "Writes locked · Restart Mac"],
+  ] as const)(
+    "shows the host-confirmed restart at the composer position in %s",
+    (locale, label) => {
+      const live = baseLive({
+        status: "outcome-unknown",
+        sendEnabled: false,
+        reason: "Claude process cleanup unconfirmed",
+      });
+      const capabilities = baseCaps({
+        features: {
+          "writer-cleanup-restart": { available: true },
+        },
+      });
+      const props = {
+        sessionId: "s-1",
+        access: baseAccess,
+        client: {} as WebClient,
+        online: true,
+        controlReady: true,
+        busy: false,
+        locale,
+        refresh: vi.fn(),
+      };
+      const view = render(
+        <SessionUnavailableSlot
+          {...props}
+          live={live}
+          capabilities={capabilities}
+          showNotDispatched
+          onRetrySend={vi.fn()}
+        />,
+      );
+      expect(screen.getByText(label)).toBeVisible();
+      expect(view.container.querySelector("[data-session-composer-lock]")).toBeVisible();
+      expect(screen.queryByRole("button")).not.toBeInTheDocument();
+      view.rerender(<SessionUnavailableSlot {...props} live={live} capabilities={baseCaps()} />);
+      expect(screen.queryByText(label)).not.toBeInTheDocument();
+    },
+  );
+
+  it("only offers permitted recovery actions in the restart card", async () => {
+    const fork = vi.fn(async () => undefined);
+    const live = baseLive({
+      status: "outcome-unknown",
+      sendEnabled: false,
+      state: baseSessionState(),
+    });
+    const capabilities = baseCaps({
+      features: {
+        "writer-cleanup-restart": { available: true },
+        "end-process": { available: false },
+        "recovery-fork": { available: true },
+      },
+    });
+    const props = {
+      sessionId: "s-1",
+      client: {} as WebClient,
+      live,
+      capabilities,
+      online: true,
+      controlReady: true,
+      busy: false,
+      locale: "en-US" as const,
+      fork,
+      refresh: vi.fn(),
+    };
+    const view = render(<SessionUnavailableSlot {...props} access={baseAccess} />);
+    const forkButton = screen.getByRole("button", { name: "Fork session" });
+    expect(forkButton).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "End process" })).not.toBeInTheDocument();
+    await act(async () => fireEvent.click(forkButton));
+    expect(fork).toHaveBeenCalledOnce();
+
+    view.rerender(
+      <SessionUnavailableSlot
+        {...props}
+        access={{ ...baseAccess, device: { ...baseAccess.device!, manage: false } }}
+      />,
+    );
+    expect(screen.getByText("Writes locked · Restart Mac")).toBeVisible();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  });
+
   it("keeps unresolved input and unavailable resume out of the composer slot", async () => {
     const managedAction = vi.fn(async () => ({ reconciled: true }));
     const refresh = vi.fn(async () => undefined);

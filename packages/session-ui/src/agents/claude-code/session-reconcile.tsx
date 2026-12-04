@@ -6,7 +6,10 @@ import {
 } from "@agentkib/web-client";
 import { useEffect, useRef, useState } from "react";
 import type { InteractionLocale } from "../../interaction-model";
+import { useSessionPlatform } from "../../session-platform";
 import { SessionStatusSlot, type SessionStatusSlotAction } from "../../session-status-slot";
+import type { SessionSurface } from "../../session-surface-copy";
+import { WriterLockDraftChip, type WriterLockDraft } from "./writer-lock-draft";
 
 const recoveryCopy = {
   "zh-CN": {
@@ -14,38 +17,73 @@ const recoveryCopy = {
     takeover: "接管确认中",
     handback: "交还确认中",
     writeLocked: "写入锁定",
+    restartMac: "需重启 Mac",
+    restartComputer: "需重启电脑",
     backgroundProcess: "后台进程",
     endProcess: "结束进程",
     fork: "另开分叉继续",
+    lockFork: "建立分支",
   },
   "zh-Hant": {
     occupied: "佔用中",
     takeover: "接管確認中",
     handback: "交還確認中",
     writeLocked: "寫入鎖定",
+    restartMac: "需重啟 Mac",
+    restartComputer: "需重啟電腦",
     backgroundProcess: "背景程序",
     endProcess: "結束程序",
     fork: "另開分支繼續",
+    lockFork: "建立分支",
   },
   "en-US": {
     occupied: "In use",
     takeover: "Confirming takeover",
     handback: "Confirming return",
     writeLocked: "Writes locked",
+    restartMac: "Restart Mac",
+    restartComputer: "Restart computer",
     backgroundProcess: "Background process",
     endProcess: "End process",
     fork: "Fork & continue",
+    lockFork: "Fork session",
   },
   "ja-JP": {
     occupied: "使用中",
     takeover: "引き継ぎ確認中",
     handback: "返却確認中",
     writeLocked: "書き込みロック中",
+    restartMac: "Mac を再起動",
+    restartComputer: "コンピューターを再起動",
     backgroundProcess: "バックグラウンドプロセス",
     endProcess: "プロセスを終了",
     fork: "分岐して続ける",
+    lockFork: "分岐を作成",
   },
 } satisfies Record<InteractionLocale, Record<string, string>>;
+
+export function writerCleanupRestartRequired(
+  sessionId: string,
+  access?: Access | null,
+  live?: Live | null,
+  capabilities?: SessionCapabilities,
+) {
+  return (
+    access?.status === "approved" &&
+    live?.sessionId === sessionId &&
+    live.executionMode === "claude-managed" &&
+    live.status === "outcome-unknown" &&
+    live.sendEnabled === false &&
+    (!live.state?.lease || live.state.lease.reason === "writer-unconfirmed") &&
+    capabilities?.sessionId === sessionId &&
+    capabilities.features["writer-cleanup-restart"]?.available === true
+  );
+}
+
+export function writerCleanupRestartLabel(locale: InteractionLocale, surface: SessionSurface) {
+  const copy = recoveryCopy[locale];
+  return surface === "desktop" ? copy.restartMac : copy.restartComputer;
+}
 
 function executionLeaseReason(execution: unknown): string | undefined {
   if (!execution || typeof execution !== "object" || !("lease" in execution)) return undefined;
@@ -151,6 +189,7 @@ export type ClaudePausedQueueStatus = {
 };
 
 export function ClaudeSessionReconcile({
+  draft,
   sessionId,
   access,
   live,
@@ -163,6 +202,7 @@ export function ClaudeSessionReconcile({
   refresh,
   pausedQueue,
 }: {
+  draft?: WriterLockDraft;
   sessionId: string;
   access: Access;
   live?: Live;
@@ -175,6 +215,7 @@ export function ClaudeSessionReconcile({
   refresh: () => Promise<void>;
   pausedQueue?: ClaudePausedQueueStatus;
 }) {
+  const { kind } = useSessionPlatform();
   const [checking, setChecking] = useState(false);
   const pending = useRef(false);
   const mounted = useRef(false);
@@ -191,7 +232,9 @@ export function ClaudeSessionReconcile({
     revision,
     fork !== undefined,
   );
-  if ((!canEnd && !canFork) || !isWriterUnconfirmed(live, capabilities, sessionId)) return null;
+  const restart = writerCleanupRestartRequired(sessionId, access, live, capabilities);
+  if (!restart && ((!canEnd && !canFork) || !isWriterUnconfirmed(live, capabilities, sessionId)))
+    return null;
   const recovery = recoveryCopy[locale];
 
   async function endOwnedProcess() {
@@ -220,20 +263,21 @@ export function ClaudeSessionReconcile({
     }
   }
 
-  const actions: SessionStatusSlotAction[] = [
-    {
+  const actions: SessionStatusSlotAction[] = [];
+  if (!restart || canEnd) {
+    actions.push({
       id: "end-process",
       label: recovery.endProcess,
       variant: "outline",
       disabled: !canEnd || busy || checking,
       busy: checking,
       onClick: () => void endOwnedProcess(),
-    },
-  ];
-  if (hasRecoveryForkFeature) {
+    });
+  }
+  if (restart ? canFork : hasRecoveryForkFeature) {
     actions.push({
       id: "recovery-fork",
-      label: recovery.fork,
+      label: restart ? recovery.lockFork : recovery.fork,
       variant: "outline",
       disabled: !canFork || busy || checking,
       onClick: () => void fork?.(),
@@ -244,9 +288,15 @@ export function ClaudeSessionReconcile({
   return (
     <SessionStatusSlot
       slot="B"
+      composerLock={restart}
       tone="red"
-      label={recovery.occupied}
-      scope={pausedQueue?.label ?? recovery.backgroundProcess}
+      label={
+        restart
+          ? `${recovery.writeLocked} · ${writerCleanupRestartLabel(locale, kind)}`
+          : recovery.occupied
+      }
+      scope={restart ? undefined : (pausedQueue?.label ?? recovery.backgroundProcess)}
+      accessory={restart && draft && <WriterLockDraftChip draft={draft} locale={locale} />}
       busy={checking}
       actions={actions}
     />

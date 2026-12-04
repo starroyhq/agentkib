@@ -19,6 +19,7 @@ import {
   REMOTE_NOTIFICATION_POLICY_CONTRACT,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
   REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT,
+  REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT,
   REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT,
   REMOTE_READ_STATE_UPDATE_CONTRACT,
   REMOTE_RECEIPT_ROUTE,
@@ -58,6 +59,40 @@ import type { ControlReceipt, ProjectAgentState } from "../../web-client/src/ind
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
 );
+
+const teamFixture = JSON.parse(
+  readFileSync(new URL("./fixtures/project-agent-team-template.json", import.meta.url), "utf8"),
+);
+
+test("team templates negotiate independently from existing Worker assignment", () => {
+  const contract = REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT;
+  const key = REMOTE_CAPABILITIES.access.projectAgentTeamTemplateVersion;
+  assert.ok(contract.optional);
+  assert.equal(
+    teamFixture.capableHost[key],
+    REMOTE_FEATURE_VERSIONS.projectAgentTeamTemplateVersion,
+  );
+  assert.equal(Object.hasOwn(teamFixture.oldHost.access, key), false);
+  const { [contract.overviewField]: team, ...lead } = teamFixture.freeOverview.lead;
+  assert.deepEqual(lead, teamFixture.oldHost.overview.lead);
+  assert.deepEqual(team, { revision: 0, teamRevision: 0, templateId: null, positions: [] });
+  assert.equal(teamFixture.readQuery.operation, contract.readOperation);
+  for (const input of [teamFixture.assignExisting, teamFixture.assignNewSession]) {
+    assert.equal(input.operation, REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT.assignOperation);
+    assert.equal(input.workers.length, 1);
+    assert.equal(input[contract.assignmentField].positionId, "pos-qa");
+    assert.equal(Object.hasOwn(input, "model"), false);
+  }
+  assert.equal(teamFixture.saveTier.operation, contract.saveOperation);
+  assert.equal(teamFixture.setCover.operation, contract.coverOperation);
+  assert.ok(
+    teamFixture.saveTier.confirmedRemovals.every(({ sessionId, positionId }) =>
+      teamFixture.configuredOverview.lead.team.positions.some(
+        (position) => position.sessionId === sessionId && position.positionId === positionId,
+      ),
+    ),
+  );
+});
 
 test("peer history uses shared message, page and controller cache budgets", () => {
   assert.equal(SESSION_MESSAGE_LIMITS.bytes, 640 * 1024);

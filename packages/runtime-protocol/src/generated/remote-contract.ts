@@ -27,6 +27,7 @@ export const REMOTE_VERSIONS = {
     readStateMarkVersion: 1,
     sessionStateVersion: 1,
     projectAgentAssignmentVersion: 1,
+    projectAgentTeamTemplateVersion: 1,
     taskSummaryVersion: 1,
     sendAdmissionVersion: 1,
     approvalRulesVersion: 1,
@@ -47,6 +48,7 @@ export const REMOTE_FEATURE_VERSIONS = {
   readStateMarkVersion: 1,
   sessionStateVersion: 1,
   projectAgentAssignmentVersion: 1,
+  projectAgentTeamTemplateVersion: 1,
   taskSummaryVersion: 1,
   sendAdmissionVersion: 1,
   approvalRulesVersion: 1,
@@ -74,6 +76,7 @@ export const REMOTE_CAPABILITIES = {
     sessionStateVersion: "sessionStateVersion",
     sessionStateProviders: "sessionStateProviders",
     projectAgentAssignmentVersion: "projectAgentAssignmentVersion",
+    projectAgentTeamTemplateVersion: "projectAgentTeamTemplateVersion",
     taskSummaryVersion: "taskSummaryVersion",
     sendAdmissionVersion: "sendAdmissionVersion",
     approvalRulesVersion: "approvalRulesVersion",
@@ -467,6 +470,593 @@ export const REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT = {
   optionsOperation: "lead-assignment-options",
   assignOperation: "lead-assign-workers",
   assignSuccessOutcome: "accepted",
+} as const;
+
+export const REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT = {
+  overviewField: "team",
+  optional: true,
+  readOperation: "lead-team-template",
+  saveOperation: "lead-team-template-save",
+  coverOperation: "lead-team-template-cover",
+  readQueryOperation: "lead-team-template",
+  saveWireOperation: "team-template-save",
+  coverWireOperation: "team-template-cover",
+  assignmentField: "teamPosition",
+  roleIdField: "roleId",
+  positionIdField: "positionId",
+  limits: {
+    maxToolBytes: 4000,
+    maxTemplateBytes: 16384,
+  },
+  $defs: {
+    ProjectAgentTeamJudgment: {
+      type: "object",
+      additionalProperties: false,
+      required: ["id", "label"],
+      properties: {
+        id: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        label: {
+          type: "string",
+          minLength: 1,
+          maxLength: 80,
+        },
+      },
+    },
+    ProjectAgentTeamRole: {
+      type: "object",
+      additionalProperties: false,
+      required: ["roleId", "label", "description", "judgments"],
+      properties: {
+        roleId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        label: {
+          type: "string",
+          minLength: 1,
+          maxLength: 48,
+        },
+        description: {
+          type: "string",
+          minLength: 1,
+          maxLength: 280,
+        },
+        judgments: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamJudgment",
+          },
+          maxItems: 8,
+        },
+      },
+    },
+    ProjectAgentTeamSuggestion: {
+      type: "object",
+      additionalProperties: false,
+      required: ["agent"],
+      properties: {
+        agent: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        model: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+          description: "Omitted means native default.",
+        },
+        effort: {
+          type: "string",
+          minLength: 1,
+          maxLength: 32,
+        },
+      },
+    },
+    ProjectAgentTeamPosition: {
+      type: "object",
+      additionalProperties: false,
+      required: ["positionId", "roleId", "suggestion"],
+      properties: {
+        positionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        roleId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        suggestion: {
+          $ref: "#/$defs/ProjectAgentTeamSuggestion",
+        },
+        openingMessage: {
+          type: "string",
+          minLength: 1,
+          maxLength: 300,
+        },
+      },
+    },
+    ProjectAgentTeamTier: {
+      type: "object",
+      additionalProperties: false,
+      required: ["workers", "positions"],
+      properties: {
+        workers: {
+          type: "integer",
+          minimum: 2,
+          maximum: 8,
+        },
+        positions: {
+          type: "array",
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 64,
+            pattern: "^[a-z][a-z0-9-]*$",
+          },
+          maxItems: 8,
+        },
+      },
+    },
+    ProjectAgentTeamStage: {
+      type: "object",
+      additionalProperties: false,
+      required: ["roles"],
+      properties: {
+        roles: {
+          type: "array",
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 64,
+            pattern: "^[a-z][a-z0-9-]*$",
+          },
+          maxItems: 8,
+        },
+        userApproval: {
+          const: true,
+        },
+      },
+    },
+    ProjectAgentTeamRule: {
+      type: "object",
+      additionalProperties: false,
+      required: ["ruleId", "label", "stages"],
+      properties: {
+        ruleId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        label: {
+          type: "string",
+          minLength: 1,
+          maxLength: 80,
+        },
+        stages: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamStage",
+          },
+          maxItems: 10,
+        },
+      },
+    },
+    ProjectAgentTeamTemplate: {
+      type: "object",
+      additionalProperties: false,
+      required: ["templateId", "label", "roles", "positions", "tiers", "rules"],
+      properties: {
+        templateId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        label: {
+          type: "string",
+          minLength: 1,
+          maxLength: 80,
+        },
+        builtin: {
+          const: true,
+        },
+        leadSuggestion: {
+          $ref: "#/$defs/ProjectAgentTeamSuggestion",
+        },
+        roles: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamRole",
+          },
+          maxItems: 12,
+        },
+        positions: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamPosition",
+          },
+          maxItems: 8,
+        },
+        tiers: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamTier",
+          },
+          maxItems: 7,
+        },
+        rules: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamRule",
+          },
+          maxItems: 16,
+        },
+      },
+    },
+    ProjectAgentTeamBinding: {
+      type: "object",
+      additionalProperties: false,
+      required: ["positionId", "sessionId"],
+      properties: {
+        positionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        sessionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+        },
+      },
+    },
+    ProjectAgentTeamRosterEntry: {
+      type: "object",
+      additionalProperties: false,
+      required: ["positionId", "roleId", "status"],
+      properties: {
+        positionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        roleId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        status: {
+          type: "string",
+          enum: ["vacant", "assigned", "quota", "offline", "paused"],
+        },
+        sessionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+          description: "Omitted when there is no visible assignment.",
+        },
+        worker: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+        },
+        resetsAt: {
+          type: "integer",
+          minimum: 0,
+        },
+        temporaryCover: {
+          const: true,
+        },
+      },
+    },
+    ProjectAgentTeamResponsibility: {
+      type: "object",
+      additionalProperties: false,
+      required: ["roleId", "judgmentIds"],
+      properties: {
+        roleId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        judgmentIds: {
+          type: "array",
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 64,
+            pattern: "^[a-z][a-z0-9-]*$",
+          },
+          maxItems: 8,
+        },
+        workers: {
+          type: "array",
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 128,
+          },
+          maxItems: 8,
+        },
+      },
+    },
+    ProjectAgentTeamBoundary: {
+      type: "object",
+      additionalProperties: false,
+      required: ["delegate", "cover", "userReserved"],
+      properties: {
+        delegate: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamResponsibility",
+          },
+          maxItems: 12,
+        },
+        cover: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamResponsibility",
+          },
+          maxItems: 12,
+        },
+        userReserved: {
+          type: "array",
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 64,
+            pattern: "^[a-z][a-z0-9-]*$",
+          },
+          maxItems: 8,
+        },
+      },
+    },
+    ProjectAgentTeamOverview: {
+      type: "object",
+      additionalProperties: false,
+      required: ["revision", "teamRevision", "templateId", "positions"],
+      properties: {
+        revision: {
+          type: "integer",
+          minimum: 0,
+          description: "Shared workspace template revision.",
+        },
+        teamRevision: {
+          type: "integer",
+          minimum: 0,
+          description: "This lead's tier, positions and temporary cover revision.",
+        },
+        templateId: {
+          oneOf: [
+            {
+              type: "string",
+              minLength: 1,
+              maxLength: 64,
+              pattern: "^[a-z][a-z0-9-]*$",
+            },
+            {
+              const: null,
+            },
+          ],
+        },
+        tier: {
+          type: "integer",
+          minimum: 2,
+          maximum: 8,
+        },
+        positions: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamRosterEntry",
+          },
+          maxItems: 8,
+        },
+        boundary: {
+          $ref: "#/$defs/ProjectAgentTeamBoundary",
+        },
+      },
+    },
+    ProjectAgentTeamSuggestionView: {
+      type: "object",
+      additionalProperties: false,
+      required: ["templateId", "positionId", "status"],
+      properties: {
+        templateId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        positionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        status: {
+          type: "string",
+          enum: ["available", "agent-unregistered", "agent-unavailable", "model-unavailable"],
+        },
+      },
+    },
+    ProjectAgentTeamSettings: {
+      type: "object",
+      additionalProperties: false,
+      required: ["workspaceId", "team", "templates", "suggestions"],
+      properties: {
+        workspaceId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+        },
+        team: {
+          $ref: "#/$defs/ProjectAgentTeamOverview",
+        },
+        templates: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamTemplate",
+          },
+          maxItems: 16,
+        },
+        suggestions: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamSuggestionView",
+          },
+          maxItems: 128,
+        },
+      },
+    },
+    ProjectAgentTeamSaveInput: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "operation",
+        "sessionId",
+        "expectedRevision",
+        "expectedTeamRevision",
+        "templateId",
+      ],
+      properties: {
+        operation: {
+          const: "lead-team-template-save",
+        },
+        sessionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+        },
+        expectedRevision: {
+          type: "integer",
+          minimum: 0,
+        },
+        expectedTeamRevision: {
+          type: "integer",
+          minimum: 0,
+        },
+        templateId: {
+          oneOf: [
+            {
+              type: "string",
+              minLength: 1,
+              maxLength: 64,
+              pattern: "^[a-z][a-z0-9-]*$",
+            },
+            {
+              const: null,
+            },
+          ],
+        },
+        tier: {
+          type: "integer",
+          minimum: 2,
+          maximum: 8,
+        },
+        template: {
+          $ref: "#/$defs/ProjectAgentTeamTemplate",
+        },
+        confirmedRemovals: {
+          type: "array",
+          items: {
+            $ref: "#/$defs/ProjectAgentTeamBinding",
+          },
+          maxItems: 8,
+        },
+      },
+    },
+    ProjectAgentTeamCoverInput: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "operation",
+        "sessionId",
+        "expectedRevision",
+        "expectedTeamRevision",
+        "positionId",
+        "workerSessionId",
+        "enabled",
+      ],
+      properties: {
+        operation: {
+          const: "lead-team-template-cover",
+        },
+        sessionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+        },
+        expectedRevision: {
+          type: "integer",
+          minimum: 0,
+        },
+        expectedTeamRevision: {
+          type: "integer",
+          minimum: 0,
+        },
+        positionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        workerSessionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+        },
+        enabled: {
+          type: "boolean",
+        },
+      },
+    },
+    ProjectAgentTeamPositionAssignment: {
+      type: "object",
+      additionalProperties: false,
+      required: ["positionId", "expectedRevision", "expectedTeamRevision"],
+      properties: {
+        positionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          pattern: "^[a-z][a-z0-9-]*$",
+        },
+        expectedRevision: {
+          type: "integer",
+          minimum: 0,
+        },
+        expectedTeamRevision: {
+          type: "integer",
+          minimum: 0,
+        },
+        replaceSessionId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+          description:
+            "Present only when replacing a confirmed occupant. workers must contain exactly one session.",
+        },
+      },
+    },
+  },
 } as const;
 
 export const REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT = {
@@ -8586,6 +9176,140 @@ export type WorkerRoleChange = {
   updatedBy: "user" | "project-agent";
   /** ISO 8601 edit time. */
   updatedAt: string;
+};
+
+export type ProjectAgentTeamJudgment = {
+  id: string;
+  label: string;
+};
+
+export type ProjectAgentTeamRole = {
+  roleId: string;
+  label: string;
+  description: string;
+  judgments: Array<ProjectAgentTeamJudgment>;
+};
+
+export type ProjectAgentTeamSuggestion = {
+  agent: string;
+  /** Omitted means native default. */
+  model?: string;
+  effort?: string;
+};
+
+export type ProjectAgentTeamPosition = {
+  positionId: string;
+  roleId: string;
+  suggestion: ProjectAgentTeamSuggestion;
+  openingMessage?: string;
+};
+
+export type ProjectAgentTeamTier = {
+  workers: number;
+  positions: Array<string>;
+};
+
+export type ProjectAgentTeamStage = {
+  roles: Array<string>;
+  userApproval?: true;
+};
+
+export type ProjectAgentTeamRule = {
+  ruleId: string;
+  label: string;
+  stages: Array<ProjectAgentTeamStage>;
+};
+
+export type ProjectAgentTeamTemplate = {
+  templateId: string;
+  label: string;
+  builtin?: true;
+  leadSuggestion?: ProjectAgentTeamSuggestion;
+  roles: Array<ProjectAgentTeamRole>;
+  positions: Array<ProjectAgentTeamPosition>;
+  tiers: Array<ProjectAgentTeamTier>;
+  rules: Array<ProjectAgentTeamRule>;
+};
+
+export type ProjectAgentTeamBinding = {
+  positionId: string;
+  sessionId: string;
+};
+
+export type ProjectAgentTeamRosterEntry = {
+  positionId: string;
+  roleId: string;
+  status: "vacant" | "assigned" | "quota" | "offline" | "paused";
+  /** Omitted when there is no visible assignment. */
+  sessionId?: string;
+  worker?: string;
+  resetsAt?: number;
+  temporaryCover?: true;
+};
+
+export type ProjectAgentTeamResponsibility = {
+  roleId: string;
+  judgmentIds: Array<string>;
+  workers?: Array<string>;
+};
+
+export type ProjectAgentTeamBoundary = {
+  delegate: Array<ProjectAgentTeamResponsibility>;
+  cover: Array<ProjectAgentTeamResponsibility>;
+  userReserved: Array<string>;
+};
+
+export type ProjectAgentTeamOverview = {
+  /** Shared workspace template revision. */
+  revision: number;
+  /** This lead's tier, positions and temporary cover revision. */
+  teamRevision: number;
+  templateId: string | null;
+  tier?: number;
+  positions: Array<ProjectAgentTeamRosterEntry>;
+  boundary?: ProjectAgentTeamBoundary;
+};
+
+export type ProjectAgentTeamSuggestionView = {
+  templateId: string;
+  positionId: string;
+  status: "available" | "agent-unregistered" | "agent-unavailable" | "model-unavailable";
+};
+
+export type ProjectAgentTeamSettings = {
+  workspaceId: string;
+  team: ProjectAgentTeamOverview;
+  templates: Array<ProjectAgentTeamTemplate>;
+  suggestions: Array<ProjectAgentTeamSuggestionView>;
+};
+
+export type ProjectAgentTeamSaveInput = {
+  operation: "lead-team-template-save";
+  sessionId: string;
+  expectedRevision: number;
+  expectedTeamRevision: number;
+  templateId: string | null;
+  tier?: number;
+  template?: ProjectAgentTeamTemplate;
+  confirmedRemovals?: Array<ProjectAgentTeamBinding>;
+};
+
+export type ProjectAgentTeamCoverInput = {
+  operation: "lead-team-template-cover";
+  sessionId: string;
+  expectedRevision: number;
+  expectedTeamRevision: number;
+  positionId: string;
+  workerSessionId: string;
+  enabled: boolean;
+};
+
+export type ProjectAgentTeamPositionAssignment = {
+  positionId: string;
+  expectedRevision: number;
+  expectedTeamRevision: number;
+  /** Present only when replacing a confirmed occupant. workers must contain exactly one session. */
+  replaceSessionId?: string;
 };
 
 export type ProjectAgentNotice = {

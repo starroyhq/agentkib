@@ -319,12 +319,14 @@ export function WorkspaceSessionsPage({
   const selectedSources = selected
     ? sessionSourceDetails(selected, visibleSessions, tr, formatDateTime)
     : [];
+  // List actions only change the list (U167): a selection filtered out of it stays on the right;
+  // it is replaced only once the session itself is gone.
   useEffect(() => {
     if (initialSessionId && consumedInitialSession.current !== initialSessionId) return;
-    if (selectedId && filtered.some((session) => session.id === selectedId)) return;
+    if (selectedId && visibleSessions.some((session) => session.id === selectedId)) return;
     setSelectedId(filtered[0]?.id);
     setShowDetail(false);
-  }, [filtered, selectedId, initialSessionId]);
+  }, [filtered, visibleSessions, selectedId, initialSessionId]);
 
   useEffect(() => {
     if (!initialSessionId || consumedInitialSession.current === initialSessionId) return;

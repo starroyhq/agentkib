@@ -2428,6 +2428,7 @@ export const REMOTE_ERROR_CODES = {
   workerControlRecordFailed: "worker-control-record-failed",
   workerFailed: "worker-failed",
   devinWorkspaceUntrusted: "devin-workspace-untrusted",
+  devinWorkspaceTrustUnverified: "devin-workspace-trust-unverified",
   dshAttachmentsUnavailable: "dsh-attachments-unavailable",
   dshCommandAttachments: "dsh-command-attachments",
   dshCommandFailed: "dsh-command-failed",
@@ -4678,6 +4679,18 @@ export const REMOTE_ERROR_CONTRACT = {
       kind: "result",
       field: "reason",
       reason: "devin-workspace-untrusted",
+    },
+  },
+  devinWorkspaceTrustUnverified: {
+    code: "devin-workspace-trust-unverified",
+    retry: "after-user-action",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "devin-workspace-trust-unverified",
     },
   },
   dshAttachmentsUnavailable: {

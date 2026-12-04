@@ -148,7 +148,6 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
   }
   const reserve = mutation && !stopDuringClaudeSend(svc.active, operation, sessionId);
   if (reserve && (svc.admission || (sessionId && svc.active.has(sessionId)))) {
-    const holder = svc.admissionHolder ?? (sessionId ? svc.active.get(sessionId) : undefined);
     const trace =
       svc.options.traceRequest && new WebRequestTrace(operation, svc.options.traceRequest);
     const control = { priorUncertain: true };
@@ -170,7 +169,7 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
       error: svc.admission ? REMOTE_ERROR_CODES.operationBusy : REMOTE_ERROR_CODES.outcomeUnknown,
     };
     if (reply.error === REMOTE_ERROR_CODES.operationBusy)
-      trace?.respond(409, reply, false, undefined, holder);
+      trace?.respond(409, reply, false, undefined, svc.admissionHolder);
     return reply;
   }
   const slot = reserve ? reserveTurnAdmission(svc, operation, sessionId) : undefined;

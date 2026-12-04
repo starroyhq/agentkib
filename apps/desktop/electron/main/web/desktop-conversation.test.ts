@@ -179,6 +179,81 @@ describe("trusted desktop conversation routes", () => {
     expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "catalog" }));
   });
 
+  it.each([
+    ["the global holder changes", true],
+    ["a global lock joins the session lock", false],
+  ] as const)(
+    "traces the current Claude admission holder when %s during receipt lookup",
+    async (_scenario, hadGlobalHolder) => {
+      await service.shutdown();
+      let notifyLookup!: () => void;
+      const lookup = new Promise<void>((resolve) => {
+        notifyLookup = resolve;
+      });
+      let finishLookup!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        finishLookup = resolve;
+      });
+      const receiptRequest = vi
+        .fn(async ({ requestId }: { requestId: string }) => {
+          notifyLookup();
+          await pending;
+          return { found: false, requestId };
+        })
+        .mockImplementationOnce(async ({ requestId }) => ({ found: false, requestId }));
+      service = new WebAccessService({
+        dataDir: directory,
+        staticDir: directory,
+        runtimeRequest: runtime,
+        claudeManagedRequest: managed,
+        receiptRequest,
+        traceRequest,
+        sharedControl: createWebControlState(),
+      });
+      await service.initialize();
+      const sessionId = "s";
+      const requestId = randomUUID();
+      service.active.set(sessionId, { operation: "send", startedAt: 1 });
+      if (hadGlobalHolder) service.setAdmissionHolder({ operation: "settings", startedAt: 2 });
+
+      const refused = service.localClaude({
+        operation: "send",
+        sessionId,
+        requestId,
+        text: "hello",
+      });
+      try {
+        expect(await Promise.race([lookup.then(() => "lookup"), refused])).toBe("lookup");
+        const owner = { operation: "schedule-dispatch", startedAt: 3 };
+        service.setAdmissionHolder();
+        service.setAdmissionHolder(owner);
+        finishLookup();
+
+        expect(await refused).toEqual({
+          accepted: false,
+          completed: false,
+          requestId,
+          controlOutcome: "not-dispatched",
+          error: "operation_busy",
+        });
+        expect(traceRequest).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            operation: "send",
+            stage: "host-admission",
+            reason: "operation_busy",
+            lockHolder: owner,
+          }),
+        );
+        expect(managed).not.toHaveBeenCalled();
+      } finally {
+        finishLookup();
+        await refused;
+        service.active.delete(sessionId);
+        service.setAdmissionHolder();
+      }
+    },
+  );
+
   it("serves a verified desktop history page without reading the directory", async () => {
     const page = { events: [{ id: "message" }], next_cursor: "older", warnings: [] };
     runtime.mockResolvedValueOnce({ handled: true, page });

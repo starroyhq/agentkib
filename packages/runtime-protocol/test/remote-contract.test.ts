@@ -260,6 +260,7 @@ test("user todos extend the optional task summary without changing the previous 
   assert.equal(sourceDeleted.todo?.state, "done");
   assert.equal(sourceDeleted.todo?.source.state, "deleted");
   assert.equal(sourceDeleted.todo?.source.sessionId, undefined);
+  assert.equal(sourceDeleted.todo?.source.turnId, undefined);
   assert.deepEqual(sourceDeleted.todo?.delivery, { state: "skipped" });
   assert.equal(notDispatched.accepted, true);
   assert.equal(notDispatched.todo?.state, "open");

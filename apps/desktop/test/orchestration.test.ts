@@ -362,43 +362,62 @@ it("projects a reconciled Claude refusal to the review query and scoped overview
   expect(await read()).not.toHaveProperty("deliveryRefusalReason");
 });
 
-it("waits for an idle Claude terminal recipient without placing a review in its native outbox", async () => {
-  let now = Date.now();
-  vi.spyOn(Date, "now").mockImplementation(() => now);
-  const { lanes, lives, calls } = host({ managed: async () => true });
-  const orchestration = service(lanes);
-  await orchestration.assignWorkers({ ...OWNER, workers: ["claude-other", "codex-branch"] });
-  const [reviewer, author] = orchestration.status(LEAD)!.lanes;
-  const terminal = {
-    workerReviewSendOnly: true,
-    queueEnabled: true,
-    revision: 3,
-    runtimeBootId: "boot",
-  };
-  lives.set("claude-other", { ...terminal, status: "running", sendEnabled: false });
-  const { exchange } = parse(
-    await orchestration.call(LEAD, "worker_review", {
-      reviewer: reviewer!.name,
-      author: author!.name,
-      subject: "Check the terminal",
-      text: "Review this fixture.",
-    }),
-  );
-  await orchestration.catchUp();
-  const waiting = parse(await orchestration.call(LEAD, "worker_review", { exchange }));
-  expect(waiting).toMatchObject({ status: "pending" });
-  expect(waiting).not.toHaveProperty("deliveryRefusalReason");
-  const overview = await orchestration.overview(LEAD, "w1", ["w1", "w2"]);
-  expect(overview?.reviews).toMatchObject([{ exchange, status: "reviewing" }]);
-  expect((overview?.reviews as object[])[0]).not.toHaveProperty("deliveryRefusalReason");
-  expect(calls).toEqual([]);
-  lives.set("claude-other", { ...terminal, status: "idle", sendEnabled: true });
-  now += 20_000;
-  await orchestration.catchUp();
-  expect(calls).toEqual([
-    expect.objectContaining({ kind: "control", operation: "send", sessionId: "claude-other" }),
-  ]);
-});
+it.each(["becomes idle", "stays busy"] as const)(
+  "waits for an idle Claude terminal recipient that %s",
+  async (scenario) => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { lanes, lives, calls } = host({ managed: async () => true });
+    const orchestration = service(lanes);
+    await orchestration.assignWorkers({ ...OWNER, workers: ["claude-other", "codex-branch"] });
+    const [reviewer, author] = orchestration.status(LEAD)!.lanes;
+    const terminal = {
+      workerReviewSendOnly: true,
+      queueEnabled: true,
+      revision: 3,
+      runtimeBootId: "boot",
+    };
+    lives.set("claude-other", { ...terminal, status: "running", sendEnabled: false });
+    const { exchange } = parse(
+      await orchestration.call(LEAD, "worker_review", {
+        reviewer: reviewer!.name,
+        author: author!.name,
+        subject: "Check the terminal",
+        text: "Review this fixture.",
+      }),
+    );
+    await orchestration.catchUp();
+    const waiting = parse(await orchestration.call(LEAD, "worker_review", { exchange }));
+    expect(waiting).toMatchObject({ status: "pending" });
+    expect(waiting).not.toHaveProperty("deliveryRefusalReason");
+    const overview = await orchestration.overview(LEAD, "w1", ["w1", "w2"]);
+    expect(overview?.reviews).toMatchObject([{ exchange, status: "reviewing" }]);
+    expect((overview?.reviews as object[])[0]).not.toHaveProperty("deliveryRefusalReason");
+    expect(calls).toEqual([]);
+    if (scenario === "stays busy") {
+      now += REVIEW_STALL_MS - 1;
+      await orchestration.catchUp();
+      const stillWaiting = parse(await orchestration.call(LEAD, "worker_review", { exchange }));
+      expect(stillWaiting).toMatchObject({ status: "pending" });
+      expect(stillWaiting).not.toHaveProperty("deliveryRefusalReason");
+      now++;
+      await orchestration.catchUp();
+      expect(parse(await orchestration.call(LEAD, "worker_review", { exchange }))).toMatchObject({
+        status: "delivery-failed",
+        deliveryRefusalReason: codes.workerRunning,
+      });
+      expect(calls).toEqual([]);
+      return;
+    }
+
+    lives.set("claude-other", { ...terminal, status: "idle", sendEnabled: true });
+    now += 20_000;
+    await orchestration.catchUp();
+    expect(calls).toEqual([
+      expect.objectContaining({ kind: "control", operation: "send", sessionId: "claude-other" }),
+    ]);
+  },
+);
 
 it("scopes the lead's active review overview to both participants and reports waiting states", async () => {
   const { lanes, lives, calls } = host({ managed: async () => true });
@@ -1422,6 +1441,98 @@ describe("Worker roles", () => {
       ),
     ).toEqual([{ requestId: "b617e326-3733-4646-8081-fee66e83e13c", source: "user-continue" }]);
   });
+
+  it.each([
+    "not-dispatched",
+    "unknown",
+    "accepted",
+    "wrong-session",
+    "wrong-operation",
+    "implicit",
+  ] as const)(
+    "only releases an unknown continuation after its exact refused receipt (%s)",
+    async (settlement) => {
+      const root = directory();
+      const requestId = randomUUID();
+      const deviceId = "person-device";
+      const personSend = vi
+        .fn<LaneHost["control"]>()
+        .mockImplementationOnce(async () => {
+          claimManagedCommand(
+            root,
+            requestId,
+            settlement === "wrong-session" ? "other-session" : WORKER,
+            "fixture-fingerprint",
+            deviceId,
+            { operation: settlement === "wrong-operation" ? "steer" : "send" },
+          );
+          return { accepted: false, controlOutcome: "unknown" };
+        })
+        .mockResolvedValue({ accepted: true, controlOutcome: "accepted" });
+      const { lanes, calls, lives } = host({
+        personSend,
+        continuationResult: async () => ({
+          source: "agentkib",
+          freshness: "current",
+          status: "read",
+          version: "native",
+          latestResult: {
+            id: "result",
+            turnId: "interrupted",
+            itemId: null,
+            outcome: "failed",
+            completedAt: null,
+          },
+          firstUnread: null,
+        }),
+      });
+      const before = service(lanes, root, "old-host");
+      await assignWorker(before);
+      lives.set(WORKER, { ...(await lanes.live(WORKER)), workerContinuationSupported: true });
+      await before.call(LEAD, "worker_send", { ...worker, text: "Previous task" });
+      before.workerTaskStarted(WORKER, String(calls.at(-1)!.requestId), "interrupted");
+      const run = (orchestration: OrchestrationService, id: string, device = deviceId) =>
+        orchestration.continueWorker(
+          LEAD,
+          WORKER,
+          device,
+          {
+            requestId: id,
+            turnId: "interrupted",
+            runtimeBootId: "boot",
+          },
+          () => {},
+        );
+      expect(await run(before, requestId)).toMatchObject({ controlOutcome: "unknown" });
+      expect(await run(before, randomUUID())).toMatchObject({ controlOutcome: "not-dispatched" });
+      await before.close();
+
+      const outcome =
+        settlement === "unknown" || settlement === "accepted" ? settlement : "not-dispatched";
+      finishManagedCommand(root, requestId, {
+        requestId,
+        sessionId: settlement === "wrong-session" ? "other-session" : WORKER,
+        accepted: outcome === "accepted",
+        completed: false,
+        ...(settlement === "implicit" ? {} : { controlOutcome: outcome }),
+      });
+      const after = service(lanes, root, "new-host");
+      const released = settlement === "not-dispatched";
+      expect(await run(after, randomUUID(), "another-device")).toMatchObject({
+        accepted: released,
+        controlOutcome: released ? "accepted" : "not-dispatched",
+      });
+      if (released) {
+        expect(await run(after, requestId)).toMatchObject({
+          requestId,
+          accepted: false,
+          controlOutcome: "not-dispatched",
+        });
+        expect(await run(after, randomUUID())).toMatchObject({ controlOutcome: "not-dispatched" });
+      }
+      expect(personSend).toHaveBeenCalledTimes(released ? 2 : 1);
+    },
+  );
 
   it.each([
     { agent: "claude-code", sessionId: "claude-other", devices: [DEVICE, DEVICE] },

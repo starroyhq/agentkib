@@ -1,0 +1,445 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { crc32 } from "node:zlib";
+
+import {
+  appImageRuntime,
+  binaryInfo,
+  checkChecksums,
+  checkTree,
+  checkUpdaterMetadata,
+  createContext,
+  describeAsset,
+  exitStatus,
+  findSevenZipArchives,
+  parseCodesignDisplay,
+  releaseContext,
+  rpmHeader,
+  verifyCandidate,
+} from "./verify-desktop-candidate.mjs";
+
+const arm64 = 0x0100000c;
+const x86_64 = 0x01000007;
+
+function machO(cpu) {
+  const head = Buffer.alloc(64);
+  head.writeUInt32LE(0xfeedfacf, 0);
+  head.writeUInt32LE(cpu, 4);
+  return head;
+}
+
+function fatMachO(cpus) {
+  const head = Buffer.alloc(8 + cpus.length * 20);
+  head.writeUInt32BE(0xcafebabe, 0);
+  head.writeUInt32BE(cpus.length, 4);
+  cpus.forEach((cpu, index) => head.writeUInt32BE(cpu, 8 + index * 20));
+  return head;
+}
+
+function elf(machine, { sectionTable = 0, entrySize = 64, entries = 0 } = {}) {
+  const head = Buffer.alloc(64);
+  head.writeUInt32BE(0x7f454c46, 0);
+  head[4] = 2;
+  head[5] = 1;
+  head.writeUInt16LE(machine, 18);
+  head.writeBigUInt64LE(BigInt(sectionTable), 0x28);
+  head.writeUInt16LE(entrySize, 0x3a);
+  head.writeUInt16LE(entries, 0x3c);
+  return head;
+}
+
+function pe(machine, { wide = true, signed = false } = {}) {
+  const head = Buffer.alloc(512);
+  head.write("MZ", 0, "latin1");
+  head.writeUInt32LE(0x80, 0x3c);
+  head.writeUInt32BE(0x50450000, 0x80);
+  head.writeUInt16LE(machine, 0x84);
+  head.writeUInt16LE(wide ? 0x20b : 0x10b, 0x98);
+  const directories = 0x98 + (wide ? 112 : 96);
+  head.writeUInt32LE(16, directories - 4);
+  if (signed) {
+    head.writeUInt32LE(0x400, directories + 32);
+    head.writeUInt32LE(0x100, directories + 36);
+  }
+  return head;
+}
+
+function sevenZipStart(nextOffset, nextSize) {
+  const header = Buffer.alloc(32);
+  Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0, 4]).copy(header);
+  header.writeBigUInt64LE(BigInt(nextOffset), 12);
+  header.writeBigUInt64LE(BigInt(nextSize), 20);
+  header.writeUInt32LE(crc32(header.subarray(12, 32)), 8);
+  return header;
+}
+
+function rpm(arch, signatureTags = []) {
+  const header = (entries) => {
+    const store = Buffer.concat(entries.map((entry) => entry.data));
+    const index = Buffer.alloc(entries.length * 16);
+    let offset = 0;
+    entries.forEach((entry, position) => {
+      index.writeUInt32BE(entry.tag, position * 16);
+      index.writeUInt32BE(entry.type, position * 16 + 4);
+      index.writeUInt32BE(offset, position * 16 + 8);
+      index.writeUInt32BE(1, position * 16 + 12);
+      offset += entry.data.length;
+    });
+    const intro = Buffer.alloc(16);
+    intro.writeUInt32BE(0x8eade801, 0);
+    intro.writeUInt32BE(entries.length, 8);
+    intro.writeUInt32BE(store.length, 12);
+    return Buffer.concat([intro, index, store]);
+  };
+  const lead = Buffer.alloc(96);
+  lead.writeUInt32BE(0xedabeedb, 0);
+  const signature = header([
+    { tag: 1000, type: 4, data: Buffer.alloc(4) },
+    ...signatureTags.map((tag) => ({ tag, type: 7, data: Buffer.alloc(8) })),
+  ]);
+  const padding = Buffer.alloc((8 - ((lead.length + signature.length) % 8)) % 8);
+  const main = header([
+    { tag: 1000, type: 6, data: Buffer.from("agentkib\0") },
+    { tag: 1022, type: 6, data: Buffer.from(`${arch}\0`) },
+  ]);
+  return Buffer.concat([lead, signature, padding, main]);
+}
+
+function scratch(t) {
+  const dir = mkdtempSync(path.join(tmpdir(), "agentkib-candidate-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function write(file, content) {
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, content);
+}
+
+function withChecksum(dir, name, content) {
+  write(path.join(dir, name), content);
+  const digest = createHash("sha256").update(content).digest("hex");
+  write(path.join(dir, `${name}.sha256`), `${digest}  ${name}\n`);
+}
+
+const status = (results, asset, check) =>
+  results
+    .filter((entry) => entry.asset === asset && entry.check === check)
+    .map((entry) => entry.status);
+
+test("reads platform, architecture and kind from release asset names", () => {
+  const cases = {
+    "AgentKib_1.0.0_macos-arm64.dmg": ["macos", "arm64", "dmg"],
+    "AgentKib_1.0.0_macos-x64.zip": ["macos", "x64", "zip"],
+    "AgentKib_1.0.0_windows-arm64.exe": ["windows", "arm64", "exe"],
+    "AgentKib_1.0.0_windows-store-x64.msix": ["windows", "x64", "msix"],
+    "AgentKib_1.0.0_linux-amd64.deb": ["linux", "x64", "deb"],
+    "AgentKib_1.0.0_linux-x86_64.rpm": ["linux", "x64", "rpm"],
+    "AgentKib_1.0.0-rc.1_linux-arm64.AppImage": ["linux", "arm64", "AppImage"],
+  };
+  for (const [name, [platform, arch, kind]] of Object.entries(cases)) {
+    assert.deepEqual(
+      (({ platform, arch, kind }) => ({ platform, arch, kind }))(describeAsset(name)),
+      { platform, arch, kind },
+      name,
+    );
+  }
+  assert.equal(describeAsset("AgentKib_1.0.0-rc.1_linux-arm64.AppImage").version, "1.0.0-rc.1");
+  assert.equal(describeAsset("AgentKib_1.0.0_windows-ia32.exe"), undefined);
+  assert.equal(describeAsset("AgentKib_1.0.0_macos-arm64.dmg.blockmap"), undefined);
+});
+
+test("identifies Mach-O, ELF and PE architectures from file headers", () => {
+  assert.deepEqual(binaryInfo(machO(arm64)), { format: "mach-o", archs: ["arm64"] });
+  assert.deepEqual(binaryInfo(fatMachO([x86_64, arm64])).archs, ["x64", "arm64"]);
+  const javaClass = Buffer.alloc(4096);
+  javaClass.writeUInt32BE(0xcafebabe, 0);
+  javaClass.writeUInt32BE(0x00000034, 4);
+  assert.equal(binaryInfo(javaClass), undefined);
+  assert.deepEqual(binaryInfo(elf(62)), { format: "elf", archs: ["x64"] });
+  assert.deepEqual(binaryInfo(elf(183)).archs, ["arm64"]);
+  assert.deepEqual(binaryInfo(pe(0x8664)), { format: "pe", archs: ["x64"], signed: false });
+  assert.equal(binaryInfo(pe(0xaa64, { signed: true })).signed, true);
+  assert.deepEqual(binaryInfo(pe(0x14c, { wide: false, signed: true })), {
+    format: "pe",
+    archs: ["x86"],
+    signed: true,
+  });
+  assert.equal(binaryInfo(Buffer.from("#!/bin/sh\necho AgentKib\n")), undefined);
+});
+
+test("flags binaries of another architecture or format and names allowed helpers", (t) => {
+  const dir = scratch(t);
+  write(path.join(dir, "AgentKib.exe"), pe(0x8664));
+  write(path.join(dir, "resources", "elevate.exe"), pe(0x14c, { wide: false }));
+  write(path.join(dir, "resources", "notes.txt"), "not a binary");
+  const allowed = { [path.join("resources", "elevate.exe")]: "x86" };
+  assert.deepEqual(checkTree(dir, "pe", "x64", allowed), {
+    count: 2,
+    offenders: [],
+    exceptions: ["resources/elevate.exe x86"],
+  });
+  write(path.join(dir, "ffmpeg.dll"), pe(0xaa64));
+  write(path.join(dir, "resources", "bin", "frpc"), elf(62));
+  const tree = checkTree(dir, "pe", "x64", allowed);
+  assert.equal(tree.count, 3);
+  assert.deepEqual(tree.offenders.sort(), [
+    "ffmpeg.dll: arm64",
+    `${path.join("resources", "bin", "frpc")}: elf`,
+  ]);
+  assert.equal(checkTree(dir, "pe", "x64").offenders.length, 3);
+});
+
+test("checks each package against its SHA-256 file", async (t) => {
+  const dir = scratch(t);
+  withChecksum(dir, "AgentKib_1.0.0_linux-amd64.deb", "deb");
+  withChecksum(dir, "AgentKib_1.0.0_linux-x86_64.rpm", "rpm");
+  write(path.join(dir, "AgentKib_1.0.0_linux-x86_64.rpm"), "tampered");
+  write(path.join(dir, "AgentKib_1.0.0_linux-arm64.deb"), "deb");
+  withChecksum(dir, "AgentKib_1.0.0_macos-x64.zip", "zip");
+  write(
+    path.join(dir, "AgentKib_1.0.0_macos-x64.zip.sha256"),
+    `${createHash("sha256").update("zip").digest("hex")}  AgentKib_1.0.0_macos-arm64.zip\n`,
+  );
+  write(path.join(dir, "AgentKib_1.0.0_windows-x64.exe.sha256"), `${"0".repeat(64)}  x\n`);
+  const results = await checkChecksums(dir, readdirSync(dir).sort());
+  assert.deepEqual(status(results, "AgentKib_1.0.0_linux-amd64.deb", "sha256"), ["pass"]);
+  assert.deepEqual(status(results, "AgentKib_1.0.0_linux-x86_64.rpm", "sha256"), ["fail"]);
+  assert.deepEqual(status(results, "AgentKib_1.0.0_linux-arm64.deb", "sha256"), ["fail"]);
+  assert.deepEqual(status(results, "AgentKib_1.0.0_macos-x64.zip", "sha256"), ["fail"]);
+  assert.deepEqual(status(results, "AgentKib_1.0.0_windows-x64.exe", "sha256"), ["info"]);
+});
+
+test("checks updater metadata sizes and SHA-512 values", async (t) => {
+  const dir = scratch(t);
+  const exe = Buffer.from("installer");
+  const sha512 = createHash("sha512").update(exe).digest("base64");
+  write(path.join(dir, "AgentKib_1.0.0_windows-x64.exe"), exe);
+  const metadata = (size, extra = "") => `version: 1.0.0
+files:
+  - url: AgentKib_1.0.0_windows-x64.exe
+    sha512: ${sha512}
+    size: ${size}${extra}
+path: AgentKib_1.0.0_windows-x64.exe
+sha512: ${sha512}
+releaseDate: '2026-12-04T00:00:00.000Z'
+`;
+  write(path.join(dir, "x64.yml"), metadata(exe.length));
+  write(
+    path.join(dir, "arm64.yml"),
+    metadata(
+      exe.length + 1,
+      "\n  - url: AgentKib_1.0.0_windows-arm64.exe\n    sha512: x\n    size: 1",
+    ),
+  );
+  const names = readdirSync(dir);
+  const good = await checkUpdaterMetadata(dir, "x64.yml", names);
+  assert.equal(good.version, "1.0.0");
+  assert.deepEqual(
+    good.results.map((entry) => entry.status),
+    ["pass"],
+  );
+  const bad = await checkUpdaterMetadata(dir, "arm64.yml", names);
+  assert.deepEqual(
+    bad.results.map((entry) => [entry.asset, entry.status]),
+    [
+      ["AgentKib_1.0.0_windows-x64.exe", "fail"],
+      ["AgentKib_1.0.0_windows-arm64.exe", "info"],
+    ],
+  );
+  write(path.join(dir, "x64.yml"), metadata(exe.length).replace(/^path: .*$/m, "path: other.exe"));
+  const stray = await checkUpdaterMetadata(dir, "x64.yml", names);
+  assert.deepEqual(stray.results.at(-1), {
+    asset: "x64.yml",
+    check: "sha512",
+    status: "fail",
+    detail: "path other.exe does not match a listed file",
+  });
+});
+
+test("finds the embedded 7-Zip archive by its checked start header", (t) => {
+  const dir = scratch(t);
+  const file = path.join(dir, "installer.exe");
+  const decoy = Buffer.from(sevenZipStart(0, 0));
+  decoy.writeUInt32LE(0, 8);
+  // Straddles the 8 MiB read window.
+  const offset = (8 << 20) - 3;
+  const content = Buffer.alloc(offset + 32 + 100);
+  pe(0x14c, { wide: false }).copy(content);
+  decoy.copy(content, 1024);
+  sevenZipStart(90, 10).copy(content, offset);
+  writeFileSync(file, content);
+  assert.deepEqual(findSevenZipArchives(file), [{ offset, length: 132 }]);
+});
+
+test("reads the RPM architecture and signature tags", (t) => {
+  const dir = scratch(t);
+  const file = path.join(dir, "package.rpm");
+  writeFileSync(file, rpm("x86_64"));
+  assert.deepEqual(rpmHeader(file), { arch: "x86_64", signed: false });
+  writeFileSync(file, rpm("aarch64", [268]));
+  assert.deepEqual(rpmHeader(file), { arch: "aarch64", signed: true });
+  writeFileSync(file, Buffer.alloc(200));
+  assert.equal(rpmHeader(file), undefined);
+});
+
+test("locates the AppImage SquashFS after the runtime section table", () => {
+  const head = elf(183, { sectionTable: 0x30000, entrySize: 64, entries: 30 });
+  assert.deepEqual(appImageRuntime(head), { arch: "arm64", squashfsOffset: 0x30000 + 64 * 30 });
+  assert.equal(appImageRuntime(pe(0x8664)), undefined);
+});
+
+const codesignDisplay = `Executable=/Volumes/AgentKib/AgentKib.app/Contents/MacOS/AgentKib
+Identifier=ai.agentkib
+Format=app bundle with Mach-O thin (arm64)
+CodeDirectory v=20500 size=631 flags=0x10000(runtime) hashes=9+7 location=embedded
+Authority=Developer ID Application: Example Maintainer (TEAM123456)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+Timestamp=Dec 4, 2026 at 01:55:57
+Notarization Ticket=stapled
+TeamIdentifier=TEAM123456
+`;
+
+test("parses the signing identity from codesign output", () => {
+  assert.deepEqual(parseCodesignDisplay(codesignDisplay), {
+    identifier: "ai.agentkib",
+    authorities: [
+      "Developer ID Application: Example Maintainer (TEAM123456)",
+      "Developer ID Certification Authority",
+      "Apple Root CA",
+    ],
+    teamId: "TEAM123456",
+    timestamp: "Dec 4, 2026 at 01:55:57",
+    ticket: "stapled",
+    runtime: true,
+  });
+  assert.equal(parseCodesignDisplay(codesignDisplay.replace("(runtime)", "(none)")).runtime, false);
+});
+
+function macCandidate(
+  t,
+  { assessment = "source=Notarized Developer ID", display = codesignDisplay } = {},
+) {
+  const dir = scratch(t);
+  const temp = scratch(t);
+  withChecksum(dir, "AgentKib_1.0.0_macos-arm64.dmg", "disk image");
+  const calls = [];
+  const run = async (command, args) => {
+    calls.push([command, args[0]]);
+    const reply = (status, stdout = "", stderr = "") => ({
+      status,
+      stdout,
+      stderr,
+      missing: false,
+    });
+    if (command === "hdiutil" && args[0] === "attach") {
+      const mount = args[args.indexOf("-mountpoint") + 1];
+      write(path.join(mount, "AgentKib.app", "Contents", "MacOS", "AgentKib"), machO(arm64));
+      write(
+        path.join(mount, "AgentKib.app", "Contents", "Frameworks", "Helper"),
+        fatMachO([x86_64, arm64]),
+      );
+      return reply(0);
+    }
+    if (command === "codesign" && args.includes("--display")) return reply(0, "", display);
+    if (command === "codesign" && args.at(-1).endsWith(".dmg")) {
+      return reply(1, "", `${args.at(-1)}: code object is not signed at all`);
+    }
+    if (command === "spctl") return reply(0, "", `${args.at(-1)}: accepted\n${assessment}\n`);
+    return reply(0);
+  };
+  return { dir, temp, run, calls };
+}
+
+test("verifies a signed, notarized macOS disk image", async (t) => {
+  const { dir, temp, run, calls } = macCandidate(t);
+  const context = createContext({ dir, temp, run, host: "darwin", appId: "ai.agentkib" });
+  const results = await verifyCandidate(context);
+  await releaseContext(context);
+  const name = "AgentKib_1.0.0_macos-arm64.dmg";
+  for (const check of ["sha256", "arch", "signature", "notarization"]) {
+    assert.deepEqual(status(results, name, check), ["pass"], check);
+  }
+  assert.deepEqual(status(results, `${name} (disk image)`, "signature"), ["info"]);
+  assert.equal(exitStatus(results), 0);
+  assert.deepEqual(
+    calls.map(([command, first]) => `${command} ${first}`),
+    [
+      "codesign --verify",
+      "hdiutil attach",
+      "codesign --verify",
+      "codesign --display",
+      "xcrun stapler",
+      "spctl --assess",
+    ],
+  );
+  assert.deepEqual(readdirSync(temp), []);
+});
+
+test("rejects a macOS app without notarization or with another team", async (t) => {
+  const name = "AgentKib_1.0.0_macos-arm64.dmg";
+  const unnotarized = macCandidate(t, { assessment: "source=Developer ID" });
+  const first = createContext({ ...unnotarized, host: "darwin", appId: "ai.agentkib" });
+  const results = await verifyCandidate(first);
+  await releaseContext(first);
+  assert.deepEqual(status(results, name, "notarization"), ["fail"]);
+  assert.match(
+    results.find((entry) => entry.check === "notarization").detail,
+    /source: Developer ID/,
+  );
+
+  const other = macCandidate(t);
+  const second = createContext({ ...other, host: "darwin", teamId: "OTHERTEAM1" });
+  const team = await verifyCandidate(second);
+  await releaseContext(second);
+  assert.deepEqual(status(team, name, "signature"), ["fail"]);
+  assert.equal(exitStatus(team), 1);
+});
+
+test("reports checks that need another host or tool as skipped", async (t) => {
+  const dir = scratch(t);
+  const temp = scratch(t);
+  withChecksum(dir, "AgentKib_1.0.0_macos-arm64.zip", "zip");
+  withChecksum(dir, "AgentKib_1.0.0_windows-x64.exe", pe(0x14c, { wide: false }));
+  const run = async () => ({ status: null, stdout: "", stderr: "not found", missing: true });
+  const context = createContext({ dir, temp, run, host: "linux" });
+  const results = await verifyCandidate(context);
+  await releaseContext(context);
+  assert.deepEqual(status(results, "AgentKib_1.0.0_macos-arm64.zip", "notarization"), ["skip"]);
+  assert.deepEqual(status(results, "AgentKib_1.0.0_windows-x64.exe", "signature"), ["info"]);
+  assert.deepEqual(status(results, "AgentKib_1.0.0_windows-x64.exe", "arch"), ["skip"]);
+  assert.equal(exitStatus(results), 2);
+});
+
+test("stops at the next step once interrupted and still removes its scratch space", async (t) => {
+  const { dir, temp, run } = macCandidate(t);
+  const context = createContext({ dir, temp, run, host: "darwin" });
+  context.controller.abort(new Error("Interrupted by SIGINT"));
+  const names = readdirSync(dir);
+  const { signal } = context.controller;
+  await assert.rejects(checkChecksums(dir, names, { signal }), /Interrupted by SIGINT/);
+  await assert.rejects(verifyCandidate(context), /Interrupted by SIGINT/);
+  await releaseContext(context);
+  assert.deepEqual(readdirSync(temp), []);
+});
+
+test("fails names and versions that do not belong to one candidate", async (t) => {
+  const dir = scratch(t);
+  const temp = scratch(t);
+  withChecksum(dir, "AgentKib_1.0.0_linux-x86_64.rpm", rpm("x86_64"));
+  withChecksum(dir, "AgentKib_1.0.1_linux-arm64.rpm", rpm("aarch64"));
+  withChecksum(dir, "AgentKib_1.0.0_linux-ppc64le.rpm", "rpm");
+  const run = async () => ({ status: null, stdout: "", stderr: "", missing: true });
+  const context = createContext({ dir, temp, run, host: "linux", version: "1.0.0" });
+  const results = await verifyCandidate(context);
+  await releaseContext(context);
+  assert.deepEqual(status(results, "AgentKib_1.0.0_linux-ppc64le.rpm", "name"), ["fail"]);
+  assert.match(results.find((entry) => entry.check === "version").detail, /AgentKib_1\.0\.1/);
+  assert.deepEqual(status(results, "AgentKib_1.0.0_linux-x86_64.rpm", "arch"), ["skip"]);
+  assert.equal(exitStatus(results), 1);
+});

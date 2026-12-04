@@ -66,11 +66,11 @@
   --index-ink: 13%;
 }
 
-[data-theme="dark"] .session-index-line {
+:where(.dark, [data-theme="dark"]) .session-index-line {
   --index-ink: 23%;
 }
 
-[data-theme="dark"] .session-index-line[data-kind="report"] {
+:where(.dark, [data-theme="dark"]) .session-index-line[data-kind="report"] {
   --index-ink: 15%;
 }
 
@@ -88,7 +88,8 @@
   --index-ink: 42%;
 }
 
-[data-theme="dark"] .session-index-line:is([data-distance="1"], [data-distance="2"]) {
+:where(.dark, [data-theme="dark"])
+  .session-index-line:is([data-distance="1"], [data-distance="2"]) {
   --index-ink: 50%;
 }
 

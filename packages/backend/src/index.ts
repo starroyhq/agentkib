@@ -1017,9 +1017,7 @@ export class TypeScriptBackend {
         const codex = (sessionId: string) => this.#webRead?.codexLeadCapable(sessionId) === true;
         // A DSH session whose DSH gives a lead its tools (plugin 0.8.0), or one AgentKib can start.
         const dsh = (sessionId: string) => dshBridge.leadCapable(sessionId);
-        // A Devin session AgentKib runs over ACP; each turn is offered the worker tools.
         const devin = (sessionId: string) => this.#webRead?.devinLeadCapable(sessionId) === true;
-        // An Antigravity session AgentKib controls over ACP; its connection offers the tools.
         const antigravity = (sessionId: string) =>
           this.#webRead?.antigravityLeadCapable(sessionId) === true;
         this.#orchestration = new OrchestrationService(
@@ -1466,6 +1464,7 @@ export class TypeScriptBackend {
         );
         this.#historySearch.refresh();
         return Promise.all([
+          leadOwner.recordStartupWriterBoots(() => this.#store === store && !this.#stopping),
           this.#mcpHub.start(),
           this.#remoteAgent?.start(),
           this.#historySearch.enabled() ? undefined : this.#historySearch.clear(),

@@ -97,6 +97,7 @@ import {
   canObserveClaudeWriterCleanup,
   claudeOwnedWriterUnconfirmed,
   recordClaudeWriterCleanup,
+  recordStartupClaudeWriterBoots,
   recoverClaudeWriterCleanup,
 } from "./claude-writer-cleanup";
 import {
@@ -118,6 +119,7 @@ import {
   claudeManagedSessionIdPattern as sessionIdPattern,
   claudeRecordScope,
   listClaudeRecords,
+  catalogManagedClaudeNativeIds,
   readClaudeRecord,
   verifyClaudeRecordDirectory,
   writeClaudeRecord,
@@ -553,6 +555,11 @@ export class ClaudeManagedReadOwner {
       });
     }, interval);
     this.#maintenanceTimer.unref();
+  }
+
+  async recordStartupWriterBoots(active: () => boolean): Promise<void> {
+    const recovery = await recordStartupClaudeWriterBoots(this.dataDir, active);
+    this.#automaticReconciliation.discoverStartupWriters(recovery);
   }
 
   close(): void {
@@ -4906,17 +4913,8 @@ export class ClaudeManagedReadOwner {
     };
   }
 
-  /**
-   * Native IDs this catalog lists. They run with `--print`, so Claude Code records them as
-   * `sdk-cli`; the index keeps them as conversations instead of hiding them like other SDK runs.
-   * A returned terminal session may still have an SDK tail even though it is interactive.
-   */
   managedNativeIds(): Set<string> {
-    return new Set(
-      this.#listRecords()
-        .filter((record) => !record.released || !record.adopted || record.terminalHandover)
-        .map((record) => record.nativeId.toLowerCase()),
-    );
+    return catalogManagedClaudeNativeIds(this.#listRecords());
   }
 
   #directory(): string {
@@ -5950,8 +5948,7 @@ export class ClaudeManagedReadOwner {
 
   drainReturnedReports(id: string, save: StoreReturnedTerminalReports, toolsOnly = false): boolean {
     const record = this.#load(id);
-    if (record && !record.released && !(toolsOnly && claudeOwnedWriterUnconfirmed(record)))
-      return false;
+    if (record && !record.released && !toolsOnly) return false;
     return this.#hostState.drainReturnedTerminalReports(id, save);
   }
 

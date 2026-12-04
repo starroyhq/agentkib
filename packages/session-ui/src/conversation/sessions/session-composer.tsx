@@ -18,6 +18,7 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
+import type { WriterLockDraft } from "../../agents/claude-code/writer-lock-draft";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
 import {
   composerPanelShortcut,
@@ -154,6 +155,7 @@ export type SessionComposerProps = {
   connectionStatusInBanner?: boolean;
   connectionNoticeInToolbar?: boolean;
   writeLockLabel?: string;
+  renderWriteLock?: (draft?: WriterLockDraft) => ReactNode;
   retryRef?: { current: (() => Promise<unknown> | void) | null };
   Controls: ComponentType<SessionComposerControlsProps>;
   TurnNotice: ComponentType<{
@@ -175,6 +177,7 @@ export function SessionComposer({
   connectionStatusInBanner = false,
   connectionNoticeInToolbar = false,
   writeLockLabel,
+  renderWriteLock,
   retryRef,
   Controls,
   TurnNotice,
@@ -1041,6 +1044,7 @@ export function SessionComposer({
     </>
   );
   if (
+    !renderWriteLock &&
     resume?.loadResumeCommand &&
     display.continuation === "view-only" &&
     !workspaceResume &&
@@ -1059,8 +1063,14 @@ export function SessionComposer({
       />
     );
   }
-  return (
-    <div ref={composerRoot} className="relative w-full max-w-3xl shrink-0 self-center space-y-2">
+  const composer = (
+    <div
+      ref={composerRoot}
+      hidden={!!renderWriteLock}
+      className={
+        renderWriteLock ? "hidden" : "relative w-full max-w-3xl shrink-0 self-center space-y-2"
+      }
+    >
       {provider && !("controls" in provider) && (
         <TurnNotice live={live} locale={locale} surface={surface} />
       )}
@@ -1311,6 +1321,20 @@ export function SessionComposer({
         {/* A reason with nothing to do is not shown: the disabled controls say enough (U16). */}
       </div>
     </div>
+  );
+  // Hide the same mounted editor so attachments and the caret survive the write lock.
+  return (
+    <>
+      {renderWriteLock?.({
+        text: composerValue,
+        items: [
+          ...uploads.map(({ name }) => name),
+          ...resources.map(({ name }) => name),
+          ...historyReferences.map(({ content }) => content),
+        ],
+      })}
+      {composer}
+    </>
   );
 }
 

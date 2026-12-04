@@ -25,6 +25,8 @@ export type QueuePanelDescriptor = {
   pendingWithoutStatus: boolean;
   legacyRead?: "approved" | "features";
   automatic?: boolean;
+  /** Apply the same item-level action gates as the operations queue. */
+  strictItemActions?: true;
   runningSteer?: boolean;
   title?(locale: InteractionLocale): string;
 };

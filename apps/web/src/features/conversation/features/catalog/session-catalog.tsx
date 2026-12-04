@@ -44,10 +44,12 @@ import {
   groupWorkersUnderLeads,
   isSessionListed,
 } from "@agentkib/session-catalog";
-import type {
-  ConversationCatalogSourceIssue,
-  ConversationSessionSummary,
-  ConversationWorkspaceSummary,
+import {
+  hasOnlyCatalogScanProgress,
+  type ConversationCatalogSourceIssue,
+  type ConversationSessionSummary,
+  type ConversationWorkspaceSummary,
+  type IncompleteSessionSource,
 } from "@agentkib/web-client";
 import { dictionaries, type Locale } from "../../i18n";
 
@@ -91,6 +93,7 @@ export function SessionCatalog({
   pendingSessions = {},
   status = "ready",
   complete,
+  incompleteSources,
   sourceIssues,
   rowMenu,
   execution = false,
@@ -114,6 +117,7 @@ export function SessionCatalog({
   pendingSessions?: Record<string, boolean>;
   status?: CatalogStatus;
   complete?: boolean;
+  incompleteSources?: IncompleteSessionSource[];
   sourceIssues?: ConversationCatalogSourceIssue[];
   /** Per-row management (rename, archive, delete); rendered beside the row, never inside it. */
   rowMenu?: (session: ConversationSessionSummary) => ReactNode;
@@ -186,7 +190,10 @@ export function SessionCatalog({
     return items;
   })();
   const incompleteWithoutIssues =
-    status === "ready" && complete === false && !catalogIssueItems.length;
+    status === "ready" &&
+    complete === false &&
+    !hasOnlyCatalogScanProgress(incompleteSources) &&
+    !catalogIssueItems.length;
   const catalogNoticeAction: ReasonCodeActionKind = incompleteWithoutIssues
     ? "refresh"
     : catalogIssueItems.some((item) => item.action === "retry")

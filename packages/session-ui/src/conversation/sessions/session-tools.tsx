@@ -94,6 +94,7 @@ export function SessionTools({
     components: {
       Button,
       Input,
+      Textarea,
       SessionDialog,
       Disclosure,
       DisclosureSummary,
@@ -637,8 +638,9 @@ export function SessionTools({
                       <p className="text-xs text-muted-foreground">{copy.queueAttachments}</p>
                     )}
                     {editing === item.id && editable && (
-                      <Input
+                      <Textarea
                         aria-label={copy.text}
+                        className="max-h-40 resize-y overflow-y-auto"
                         value={text}
                         onChange={(e) =>
                           setQueueEdit({

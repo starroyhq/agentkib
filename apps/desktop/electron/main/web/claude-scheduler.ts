@@ -45,7 +45,7 @@ export async function invalidateHostSchedule(
 export interface ClaudeScheduledSession {
   sessionId: string;
   /** Absent on the existing Claude host path. */
-  agent?: "devin" | "antigravity" | "codex";
+  agent?: "devin" | "antigravity" | "codex" | "deepseek-harness";
   workspaceId: string;
   runtimeBootId: string;
   revision: number;
@@ -501,7 +501,8 @@ export class ClaudeHostScheduler {
             serial &&
             outcome?.accepted === false &&
             outcome.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched &&
-            outcome.reason === REMOTE_ERROR_CODES.workerRemoved
+            (outcome.reason === REMOTE_ERROR_CODES.workerRemoved ||
+              outcome.reason === "dsh-idle-prompt-busy")
           )
             continue;
           if (recovery) recoverDispatch(recovery);

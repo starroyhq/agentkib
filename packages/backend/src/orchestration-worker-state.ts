@@ -2,6 +2,14 @@ import { localRuntimeSuspendedMs } from "./local-runtime-activity";
 import type { LaneReport } from "./orchestration-report-content";
 import type { UsageLimitView } from "./usage-limit";
 
+/**
+ * Time awake between [since] and [now]: time the computer slept is neither waiting nor work.
+ * Offline, long-command, no-progress and missing-terminal timings all read the same sleep record.
+ */
+export function awakeMs(now: number, since: number): number {
+  return Math.max(0, now - since - localRuntimeSuspendedMs(since, now));
+}
+
 export const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -222,11 +230,6 @@ export type WorkerOutage = {
   firstCliProbe?: number;
 };
 
-function awakeElapsed(start: number, end: number): number {
-  const suspended = localRuntimeSuspendedMs(start) - localRuntimeSuspendedMs(end);
-  return end - start - suspended;
-}
-
 export function observeWorkerOutage(
   live: Record<string, unknown> | null,
   previous: WorkerOutage | undefined,
@@ -237,12 +240,12 @@ export function observeWorkerOutage(
   if (!offline) return null;
   const since = previous?.since ?? now;
   let firstCliProbe: number | undefined;
-  let confirmed = awakeElapsed(since, now) > OFFLINE_GRACE_MS;
+  let confirmed = awakeMs(now, since) > OFFLINE_GRACE_MS;
   if (offline.reason === "claude-cli-unavailable") {
     const sample = live?.cliUnavailableSample;
     if (typeof sample === "number" && Number.isFinite(sample) && sample <= now) {
       firstCliProbe = previous?.firstCliProbe ?? sample;
-      confirmed = awakeElapsed(firstCliProbe, sample) > OFFLINE_GRACE_MS;
+      confirmed = awakeMs(sample, firstCliProbe) > OFFLINE_GRACE_MS;
     } else {
       confirmed = false;
     }

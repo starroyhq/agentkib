@@ -63,7 +63,13 @@ describe("trusted Claude owner boundary", () => {
     }
     expect(deps.managed).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "send" }));
   });
-  it.each(["bridge-status", "bridge-challenge", "bridge-disconnect", "bridge-plugin-retry"])(
+  it.each([
+    "bridge-status",
+    "bridge-challenge",
+    "bridge-disconnect",
+    "bridge-plugin-retry",
+    "bridge-plugin-reload",
+  ])(
     "keeps %s on the local owner boundary and ignores caller paths and credentials",
     async (operation) => {
       await localClaudeRequest(deps, {

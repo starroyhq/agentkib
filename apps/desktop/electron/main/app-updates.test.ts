@@ -20,7 +20,11 @@ const updater = vi.hoisted(() => ({
 vi.mock("electron", () => ({ app: { getVersion: () => "1.0.0" } }));
 vi.mock("electron-updater", () => ({ autoUpdater: updater }));
 
-function setup(updatesManagedByStore: boolean, development = false) {
+function setup(
+  updatesManagedByStore: boolean,
+  development = false,
+  admitShutdown?: () => Promise<void | (() => Promise<void>)>,
+) {
   const handlers = new Map<string, TrustedIpcHandler>();
   const send = vi.fn();
   const event = { sender: { send } } as unknown as IpcMainInvokeEvent;
@@ -28,6 +32,7 @@ function setup(updatesManagedByStore: boolean, development = false) {
     (channel, handler) => handlers.set(channel, handler),
     development,
     updatesManagedByStore,
+    admitShutdown,
   );
   return {
     check: async () => handlers.get("agentkib:updates:check")!(event),
@@ -42,6 +47,53 @@ beforeEach(() => {
   updater.autoDownload = true;
   updater.autoInstallOnAppQuit = true;
 });
+
+it("leaves a downloaded update pending when runtime shutdown is deferred", async () => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+  try {
+    const admitShutdown = vi.fn(async () => {
+      expect(updater.downloadUpdate).toHaveBeenCalled();
+    });
+    admitShutdown.mockRejectedValueOnce(new Error("quit-work-queue-unconfirmed"));
+    const ipc = setup(false, false, admitShutdown);
+    await ipc.check();
+    await expect(ipc.install("1.1.0")).rejects.toThrow("quit-work-queue-unconfirmed");
+    expect(updater.quitAndInstall).not.toHaveBeenCalled();
+    expect(ipc.send).not.toHaveBeenCalledWith("agentkib:updates:progress", { event: "finished" });
+    await ipc.install("1.1.0");
+    expect(updater.quitAndInstall).toHaveBeenCalledOnce();
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+  }
+});
+
+it.each(["throw", "event"])(
+  "releases runtime shutdown when the installer fails by %s",
+  async (failure) => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      const cancel = vi.fn(async () => {});
+      const ipc = setup(false, false, async () => cancel);
+      await ipc.check();
+      if (failure === "throw") {
+        updater.quitAndInstall.mockImplementationOnce(() => {
+          throw new Error("install failed");
+        });
+        await expect(ipc.install("1.1.0")).rejects.toThrow("install failed");
+      } else {
+        await ipc.install("1.1.0");
+        expect(cancel).not.toHaveBeenCalled();
+        const listener = updater.on.mock.calls.find(([event]) => event === "error")![1];
+        listener(new Error("install failed"));
+      }
+      expect(cancel).toHaveBeenCalledOnce();
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  },
+);
 
 it("does not configure, query, download or install updates for a Store package", async () => {
   const ipc = setup(true);

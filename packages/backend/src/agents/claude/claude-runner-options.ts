@@ -92,3 +92,36 @@ export function projectCommands(value: unknown): ClaudeCommandEntry[] {
     };
   });
 }
+
+export function readClaudeRunnerCatalog(value: unknown) {
+  if (value !== undefined && !object(value)) throw new Error("invalid Claude initialization data");
+  const payload = object(value) ? value : {};
+  if (
+    payload.models !== undefined &&
+    (!Array.isArray(payload.models) || payload.models.length > 256)
+  )
+    throw new Error("invalid Claude model catalog");
+  const models: ClaudeModelOption[] = (payload.models ?? []).map((entry: unknown) => {
+    if (!object(entry) || !shortString(entry.value, 256) || !shortString(entry.displayName, 512))
+      throw new Error("invalid Claude model option");
+    if (entry.resolvedModel !== undefined && !shortString(entry.resolvedModel, 256))
+      throw new Error("invalid Claude resolved model");
+    const levels = entry.supportedEffortLevels;
+    if (
+      levels !== undefined &&
+      (!Array.isArray(levels) ||
+        levels.length > 5 ||
+        levels.some((level: unknown) => !effortLevels.includes(level as ClaudeEffort)))
+    )
+      throw new Error("invalid Claude model effort options");
+    return {
+      value: entry.value,
+      ...(entry.resolvedModel !== undefined ? { resolvedModel: entry.resolvedModel } : {}),
+      displayName: entry.displayName,
+      ...(entry.supportsAutoMode === true ? { supportsAutoMode: true as const } : {}),
+      ...(shortString(entry.description, 4096) ? { description: entry.description } : {}),
+      ...(levels ? { supportedEffortLevels: [...new Set(levels)] as ClaudeEffort[] } : {}),
+    };
+  });
+  return { models, commands: projectCommands(payload.commands) };
+}

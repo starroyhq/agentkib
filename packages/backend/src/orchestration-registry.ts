@@ -48,6 +48,7 @@ import {
   sameNativeReportTurn,
 } from "./orchestration/native-report-pairing";
 import type { LaneEndedTurn } from "./orchestration-service";
+import { markUserTodoSourceDeleted } from "./orchestration/deleted-leads";
 import type { WorkerNotice } from "./orchestration/worker-notice";
 import {
   compactHeldReports,
@@ -218,6 +219,11 @@ export type Lead = {
   legacyUnconfirmedReports?: string[];
   /** Quit status survives a restart and has its own delivery rules. */
   pendingQuitReports?: QuitReport[];
+};
+
+export type LeadReleaseOptions = {
+  expectedCreatedAt?: string;
+  sessionDeleted?: boolean;
 };
 
 type NewLead = Omit<
@@ -951,17 +957,21 @@ export class LeadRegistry {
 
   remove(
     sessionId: string,
-    queueChanged?: (worker: string) => void,
-    sessionDeleted = false,
+    {
+      expectedCreatedAt,
+      sessionDeleted,
+      queueChanged,
+    }: LeadReleaseOptions & { queueChanged?: (worker: string) => void } = {},
   ): boolean {
-    const workers = this.#transaction(
-      sessionId,
-      (lead) => ({
-        lead: null,
-        value: lead?.lanes.map((lane) => lane.sessionId) ?? null,
-      }),
-      sessionDeleted ? sessionId : undefined,
-    );
+    const workers = this.#transaction(sessionId, (lead, database) => {
+      if (expectedCreatedAt !== undefined) {
+        if (lead?.createdAt !== expectedCreatedAt) return { lead, value: null };
+        // Keep the deletion proof actionable if marking the sources or the release fails.
+        markUserTodoSourceDeleted(database, sessionId);
+      }
+      if (sessionDeleted) forgetReleasedWorkerSession(database, sessionId);
+      return { lead: null, value: lead?.lanes.map((lane) => lane.sessionId) ?? null };
+    });
     for (const worker of workers ?? []) queueChanged?.(worker);
     return workers !== null;
   }

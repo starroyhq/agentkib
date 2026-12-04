@@ -363,6 +363,153 @@
         },
         "blocks": "The next build."
       }
+    },
+    "sourceDeleted": {
+      "accepted": true,
+      "todo": {
+        "id": "43f7a631-5866-49f5-8e91-a7f000000001",
+        "workspaceId": "workspace-alpha",
+        "number": 1,
+        "revision": 2,
+        "kind": "decision",
+        "title": "Decision sample",
+        "body": "Original wording from the requester.",
+        "urgency": "blocking",
+        "source": {
+          "state": "deleted",
+          "turnId": "turn-alpha",
+          "onBehalfOf": {
+            "label": "Reviewer"
+          }
+        },
+        "state": "done",
+        "deferred": false,
+        "createdAt": "2026-12-04T01:00:00Z",
+        "updatedAt": "2026-12-04T01:00:00Z",
+        "options": [
+          {
+            "id": "minimal",
+            "label": "Minimal"
+          },
+          {
+            "id": "complete",
+            "label": "Complete",
+            "detail": "Include the existing callers."
+          }
+        ],
+        "leadNote": "The lead has a separate note.",
+        "recommended": {
+          "optionId": "minimal",
+          "reason": "Works with old clients."
+        },
+        "blocks": "The next build.",
+        "closedBy": "user",
+        "closedAt": "2026-12-04T01:10:00Z",
+        "choice": {
+          "text": "Use the first option after the benchmark."
+        },
+        "delivery": {
+          "state": "skipped"
+        }
+      }
+    },
+    "notDispatched": {
+      "accepted": true,
+      "todo": {
+        "id": "43f7a631-5866-49f5-8e91-a7f000000001",
+        "workspaceId": "workspace-alpha",
+        "number": 1,
+        "revision": 3,
+        "kind": "decision",
+        "title": "Decision sample",
+        "body": "Original wording from the requester.",
+        "urgency": "blocking",
+        "source": {
+          "state": "active",
+          "sessionId": "lead-alpha",
+          "turnId": "turn-alpha",
+          "onBehalfOf": {
+            "label": "Reviewer"
+          }
+        },
+        "state": "open",
+        "deferred": false,
+        "createdAt": "2026-12-04T01:00:00Z",
+        "updatedAt": "2026-12-04T01:10:00Z",
+        "options": [
+          {
+            "id": "minimal",
+            "label": "Minimal"
+          },
+          {
+            "id": "complete",
+            "label": "Complete",
+            "detail": "Include the existing callers."
+          }
+        ],
+        "leadNote": "The lead has a separate note.",
+        "recommended": {
+          "optionId": "minimal",
+          "reason": "Works with old clients."
+        },
+        "blocks": "The next build.",
+        "delivery": {
+          "state": "not-dispatched",
+          "reason": "request-interrupted"
+        }
+      }
+    },
+    "alreadyResolved": {
+      "accepted": false,
+      "reason": "todo-already-resolved",
+      "todo": {
+        "id": "43f7a631-5866-49f5-8e91-a7f000000001",
+        "workspaceId": "workspace-alpha",
+        "number": 1,
+        "revision": 2,
+        "kind": "decision",
+        "title": "Decision sample",
+        "body": "Original wording from the requester.",
+        "urgency": "blocking",
+        "source": {
+          "state": "active",
+          "sessionId": "lead-alpha",
+          "turnId": "turn-alpha",
+          "onBehalfOf": {
+            "label": "Reviewer"
+          }
+        },
+        "state": "done",
+        "deferred": false,
+        "createdAt": "2026-12-04T01:00:00Z",
+        "updatedAt": "2026-12-04T01:00:00Z",
+        "options": [
+          {
+            "id": "minimal",
+            "label": "Minimal"
+          },
+          {
+            "id": "complete",
+            "label": "Complete",
+            "detail": "Include the existing callers."
+          }
+        ],
+        "leadNote": "The lead has a separate note.",
+        "recommended": {
+          "optionId": "minimal",
+          "reason": "Works with old clients."
+        },
+        "blocks": "The next build.",
+        "closedBy": "user",
+        "closedAt": "2026-12-04T01:10:00Z",
+        "choice": {
+          "text": "Use the first option after the benchmark."
+        },
+        "delivery": {
+          "state": "accepted",
+          "queued": true
+        }
+      }
     }
   },
   "history": {

@@ -156,20 +156,12 @@
       "$defs": {
         "UserTodoKind": {
           "type": "string",
-          "enum": [
-            "decision",
-            "authorize",
-            "action",
-            "forward"
-          ]
+          "enum": ["decision", "authorize", "action", "forward"]
         },
         "UserTodoOption": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "id",
-            "label"
-          ],
+          "required": ["id", "label"],
           "properties": {
             "id": {
               "type": "string",
@@ -191,17 +183,11 @@
         "UserTodoSource": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "state"
-          ],
+          "required": ["state"],
           "properties": {
             "state": {
               "type": "string",
-              "enum": [
-                "active",
-                "released",
-                "deleted"
-              ]
+              "enum": ["active", "released", "deleted"]
             },
             "sessionId": {
               "type": "string",
@@ -218,9 +204,7 @@
             "onBehalfOf": {
               "type": "object",
               "additionalProperties": false,
-              "required": [
-                "label"
-              ],
+              "required": ["label"],
               "properties": {
                 "label": {
                   "type": "string",
@@ -242,9 +226,7 @@
             {
               "type": "object",
               "additionalProperties": false,
-              "required": [
-                "optionId"
-              ],
+              "required": ["optionId"],
               "properties": {
                 "optionId": {
                   "type": "string",
@@ -256,9 +238,7 @@
             {
               "type": "object",
               "additionalProperties": false,
-              "required": [
-                "text"
-              ],
+              "required": ["text"],
               "properties": {
                 "text": {
                   "type": "string",
@@ -272,19 +252,11 @@
         "UserTodoDelivery": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "state"
-          ],
+          "required": ["state"],
           "properties": {
             "state": {
               "type": "string",
-              "enum": [
-                "pending",
-                "accepted",
-                "not-dispatched",
-                "unknown",
-                "skipped"
-              ]
+              "enum": ["pending", "accepted", "not-dispatched", "unknown", "skipped"]
             },
             "reason": {
               "type": "string"
@@ -351,10 +323,7 @@
             },
             "urgency": {
               "type": "string",
-              "enum": [
-                "normal",
-                "blocking"
-              ]
+              "enum": ["normal", "blocking"]
             },
             "blocks": {
               "type": "string",
@@ -372,10 +341,7 @@
             "recommended": {
               "type": "object",
               "additionalProperties": false,
-              "required": [
-                "optionId",
-                "reason"
-              ],
+              "required": ["optionId", "reason"],
               "properties": {
                 "optionId": {
                   "type": "string",
@@ -394,13 +360,7 @@
             },
             "state": {
               "type": "string",
-              "enum": [
-                "open",
-                "chosen",
-                "done",
-                "withdrawn",
-                "stale"
-              ]
+              "enum": ["open", "chosen", "done", "withdrawn", "stale"]
             },
             "deferred": {
               "type": "boolean",
@@ -414,10 +374,7 @@
             },
             "closedBy": {
               "type": "string",
-              "enum": [
-                "user",
-                "lead"
-              ]
+              "enum": ["user", "lead"]
             },
             "createdAt": {
               "type": "string",
@@ -436,10 +393,7 @@
         "UserTodoSummary": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "count",
-            "entries"
-          ],
+          "required": ["count", "entries"],
           "properties": {
             "count": {
               "type": "integer",
@@ -460,13 +414,7 @@
             {
               "type": "object",
               "additionalProperties": false,
-              "required": [
-                "action",
-                "id",
-                "revision",
-                "requestId",
-                "optionId"
-              ],
+              "required": ["action", "id", "revision", "requestId", "optionId"],
               "properties": {
                 "action": {
                   "const": "choose"
@@ -493,13 +441,7 @@
             {
               "type": "object",
               "additionalProperties": false,
-              "required": [
-                "action",
-                "id",
-                "revision",
-                "requestId",
-                "text"
-              ],
+              "required": ["action", "id", "revision", "requestId", "text"],
               "properties": {
                 "action": {
                   "const": "choose"
@@ -533,19 +475,11 @@
             {
               "type": "object",
               "additionalProperties": false,
-              "required": [
-                "action",
-                "id",
-                "revision",
-                "requestId"
-              ],
+              "required": ["action", "id", "revision", "requestId"],
               "properties": {
                 "action": {
                   "type": "string",
-                  "enum": [
-                    "close",
-                    "reopen"
-                  ]
+                  "enum": ["close", "reopen"]
                 },
                 "id": {
                   "type": "string",
@@ -564,13 +498,7 @@
             {
               "type": "object",
               "additionalProperties": false,
-              "required": [
-                "action",
-                "id",
-                "revision",
-                "requestId",
-                "on"
-              ],
+              "required": ["action", "id", "revision", "requestId", "on"],
               "properties": {
                 "action": {
                   "const": "defer"
@@ -597,9 +525,7 @@
         "UserTodoMutationResult": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "accepted"
-          ],
+          "required": ["accepted"],
           "properties": {
             "accepted": {
               "type": "boolean"
@@ -615,9 +541,7 @@
         "UserTodoHistoryQuery": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "workspaceId"
-          ],
+          "required": ["workspaceId"],
           "properties": {
             "workspaceId": {
               "type": "string",
@@ -646,9 +570,7 @@
         "UserTodoHistoryPage": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "entries"
-          ],
+          "required": ["entries"],
           "properties": {
             "entries": {
               "type": "array",

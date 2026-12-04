@@ -222,7 +222,10 @@ test("user todos extend the optional task summary without changing the previous 
     readFileSync(new URL("./fixtures/user-todos.json", import.meta.url), "utf8"),
   ) as Record<"legacy" | "empty" | "current", { taskSummary: ConversationTaskSummary }> & {
     actions: Record<"chooseOption" | "chooseText" | "defer", UserTodoMutationRequest>;
-    results: Record<"accepted" | "stale", UserTodoMutationResult>;
+    results: Record<
+      "accepted" | "stale" | "sourceDeleted" | "notDispatched" | "alreadyResolved",
+      UserTodoMutationResult
+    >;
     history: { page: UserTodoHistoryPage };
   };
   assert.equal(optional, true);
@@ -252,6 +255,22 @@ test("user todos extend the optional task summary without changing the previous 
   assert.equal(samples.actions.defer.action, "defer");
   assert.equal(samples.results.stale.reason, REMOTE_ERROR_CODES.userTodoChanged);
   assert.equal(samples.results.accepted.todo?.delivery?.queued, true);
+  const { sourceDeleted, notDispatched, alreadyResolved } = samples.results;
+  assert.equal(sourceDeleted.accepted, true);
+  assert.equal(sourceDeleted.todo?.state, "done");
+  assert.equal(sourceDeleted.todo?.source.state, "deleted");
+  assert.equal(sourceDeleted.todo?.source.sessionId, undefined);
+  assert.deepEqual(sourceDeleted.todo?.delivery, { state: "skipped" });
+  assert.equal(notDispatched.accepted, true);
+  assert.equal(notDispatched.todo?.state, "open");
+  assert.equal(notDispatched.todo?.choice, undefined);
+  assert.deepEqual(notDispatched.todo?.delivery, {
+    state: "not-dispatched",
+    reason: REMOTE_ERROR_CODES.requestInterrupted,
+  });
+  assert.equal(alreadyResolved.accepted, false);
+  assert.equal(alreadyResolved.reason, REMOTE_ERROR_CODES.userTodoAlreadyResolved);
+  assert.deepEqual(alreadyResolved.todo, samples.results.accepted.todo);
   assert.deepEqual(samples.history.page.entries, [samples.results.accepted.todo]);
   assert.equal(samples.history.page.nextCursor, "fixture-next-page");
 });

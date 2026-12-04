@@ -947,6 +947,14 @@ async function drive(context, result) {
     if (stage === 2) {
       const downgradeBridge = await terminalBridge(context, fixture, page);
       await receive(context, fixture, downgradeBridge, ["B"], fixture.batchDeadline);
+      // The extra Worker only opens B's batch. With two Workers the older host
+      // keeps C in memory for its own completion window before persisting it.
+      await local(page, fixture.lead, "lead-worker-remove", { worker: fixture.batchPeer });
+      const { lead } = await local(page, fixture.lead, "lead-status");
+      assert.deepEqual(
+        lead?.workers.map(({ sessionId }) => sessionId),
+        [fixture.worker],
+      );
       await downgradeBridge.close();
       assert(!(await local(page, fixture.lead, "bridge-status")).connected);
       stats.openBatchDelivered = true;

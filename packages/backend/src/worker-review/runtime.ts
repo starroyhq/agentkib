@@ -464,7 +464,7 @@ export class WorkerReviewRuntime {
       if (review.participants[review.waitingFor].laneId !== lane.id) continue;
       const { status } = review.delivery;
       if (status === "dispatching" || status === "unknown") continue;
-      const next = holdForParticipantQuota(review, now, undefined, reviewLeadPause(lead));
+      const next = holdForParticipantQuota(review, now, review.delivery, reviewLeadPause(lead));
       if (next !== review && ledger.replace(review, next)) changed = true;
     }
     return changed ? { changed: true } : undefined;
@@ -492,7 +492,12 @@ export class WorkerReviewRuntime {
     const review = attributed ?? (parsed && ledger.get(lead.sessionId, parsed.verdict.exchange));
     if (!review || review.finishedAt !== undefined) return;
     if (attributed && limited && review.participants[review.waitingFor].laneId === lane.id) {
-      const next = holdForParticipantQuota(review, Date.now(), undefined, reviewLeadPause(lead));
+      const next = holdForParticipantQuota(
+        review,
+        Date.now(),
+        review.delivery,
+        reviewLeadPause(lead),
+      );
       const changed = next !== review && ledger.replace(review, next);
       return {
         ...(changed && { changed: true }),

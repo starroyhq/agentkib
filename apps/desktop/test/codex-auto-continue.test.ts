@@ -7755,9 +7755,29 @@ describe("a managed Codex turn that meets the usage limit", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldAdvanceTime: true });
     vi.spyOn(Math, "random").mockReturnValue(0);
     const f = fixture();
+    const taskStarted = vi.fn();
+    f.web.observeLanes({ taskStarted, turnEnded: vi.fn(), waiting: vi.fn() });
+    const starts = () => f.requests.filter(({ method }) => method === "turn/start");
+    const echoStart = (turnId: string) => {
+      const { clientUserMessageId } = starts().at(-1)!.params as { clientUserMessageId: string };
+      expect(clientUserMessageId).toEqual(expect.any(String));
+      f.servers.at(-1)!.emit("notification", {
+        method: "item/started",
+        params: {
+          threadId: nativeId,
+          turnId,
+          item: { id: clientUserMessageId, type: "userMessage", clientId: clientUserMessageId },
+        },
+      });
+      return clientUserMessageId;
+    };
     const resetsAt = Math.floor(Date.now() / 1000) + 3600;
     f.setRateLimits(windows(resetsAt));
     expect(await f.send()).toMatchObject({ accepted: true });
+    const original = echoStart("new-turn");
+    await vi.waitFor(() =>
+      expect(taskStarted.mock.calls).toEqual([[f.summary.id, original, "new-turn"]]),
+    );
     meetLimit(f);
     await vi.waitFor(async () =>
       expect(await f.live()).toMatchObject({
@@ -7774,7 +7794,9 @@ describe("a managed Codex turn that meets the usage limit", () => {
       }),
     );
     expect((await features(f))["usage-limit-cancel"]).toEqual({ available: true });
-    const starts = () => f.requests.filter(({ method }) => method === "turn/start");
+    f.intercept((method) => {
+      if (method === "turn/start") return { turn: { id: "continued-turn", status: "inProgress" } };
+    });
     expect(starts()).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(3600_000 + 30_000);
     await vi.waitFor(() => expect(starts()).toHaveLength(2));
@@ -7782,8 +7804,16 @@ describe("a managed Codex turn that meets the usage limit", () => {
     await vi.waitFor(async () =>
       expect((await f.live()).usageLimit).toMatchObject({ continueAt: null, autoContinues: 1 }),
     );
+    const resumed = echoStart("continued-turn");
+    expect(resumed).not.toBe(original);
+    await vi.waitFor(() =>
+      expect(taskStarted.mock.calls).toEqual([
+        [f.summary.id, original, "new-turn"],
+        [f.summary.id, resumed, "continued-turn", undefined, true],
+      ]),
+    );
     // The continue went through: the limit is over.
-    f.servers.at(-1)!.complete();
+    f.servers.at(-1)!.complete({ id: "continued-turn" });
     await vi.waitFor(async () => expect((await f.live()).usageLimit ?? null).toBeNull());
   });
 

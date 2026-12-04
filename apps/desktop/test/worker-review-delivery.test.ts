@@ -482,21 +482,36 @@ describe("Worker review delivery", () => {
     expect(running.quotaHeldAt).toBeUndefined();
   });
 
-  it("keeps the earliest quota hold while showing a user pause", async () => {
+  it("shows the same quota wait after a user pauses and resumes", async () => {
     const f = fixture();
     const pump = f.start();
-    f.options.preflight.mockResolvedValue({ state: "ready", busy: false, pause: "user-paused" });
-    await pump.run();
-    const initialHold = f.advance(1000);
     f.options.preflight.mockResolvedValue({ state: "waiting-limit" });
     await pump.run();
-    f.advance(REVIEW_EXPIRY_MS * 2);
+    const initialHold = f.current().quotaHeldAt;
+    expect(initialHold).toBe(now);
+
+    f.advance(1000);
+    f.options.preflight.mockResolvedValue({ state: "ready", busy: false, pause: "user-paused" });
     await pump.run();
     expect(f.current()).toMatchObject({ hold: "user-paused", quotaHeldAt: initialHold });
+
     const held = f.current();
     expect(
-      holdForParticipantQuota(held, initialHold + 1, { ...held.delivery, nextAt: initialHold + 2 }),
+      holdForParticipantQuota(
+        held,
+        now + 1001,
+        { ...held.delivery, nextAt: now + 1002 },
+        "user-paused",
+      ),
     ).toMatchObject({ hold: "user-paused", quotaHeldAt: initialHold });
+
+    f.advance(REVIEW_EXPIRY_MS * 2);
+    f.options.preflight.mockResolvedValue({ state: "waiting-limit" });
+    await pump.run();
+    expect(f.current()).toMatchObject({
+      hold: "participant-usage-limit",
+      quotaHeldAt: initialHold,
+    });
     expect(f.options.dispatch).not.toHaveBeenCalled();
   });
 

@@ -152,9 +152,9 @@ export function holdForParticipantQuota(
   review: WorkerReview,
   now: number,
   delivery = review.delivery,
-  paused?: ReviewStopReason,
+  pause?: ReviewStopReason,
 ): WorkerReview {
-  const hold = paused ?? review.hold ?? "participant-usage-limit";
+  const hold = pause ?? "participant-usage-limit";
   if (review.hold === hold && review.quotaHeldAt !== undefined && delivery === review.delivery)
     return review;
   return {

@@ -25,7 +25,10 @@ export function observeScheduledStart(
   preserveWorkerOutcome(() => {
     // A queued task is dispatched under a fresh ID. Edits replace its original request.
     const scheduled = store.peek(sessionId)?.work.find((item) => item.requestId === requestId);
-    notify(sessionId, scheduled?.originRequestId ?? requestId);
+    notify(
+      sessionId,
+      scheduled?.workerReview?.requestId ?? scheduled?.originRequestId ?? requestId,
+    );
   });
 }
 
@@ -205,6 +208,18 @@ export function claudeWorkerQueueNeedsResume(state: ClaudeHostState): boolean {
 }
 
 /** Worker admission comes from the host queue even when there is no pause to display. */
+export function claudeWorkerLiveControls(
+  state: ClaudeHostState | null,
+  runner?: { hasWorker: boolean; isRetiring: boolean; subagentEpoch: string },
+) {
+  const generation = runner?.hasWorker && !runner.isRetiring ? runner.subagentEpoch : undefined;
+  return {
+    workerQueue: claudeWorkerQueueAdmission(state),
+    connectionGeneration: generation,
+    workerRoleContextGeneration: generation,
+  };
+}
+
 export function claudeWorkerQueueAdmission(state: ClaudeHostState | null) {
   if (!state || state.reason === "released") return;
   const requiresResume = claudeWorkerQueueNeedsResume(state);

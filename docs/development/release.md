@@ -70,15 +70,18 @@ size and SHA-256 published by GitHub. It uploads missing objects under
 `desktop/releases/vX.Y.Z/` in the `agentkib-download-1308799022` COS bucket
 (`ap-guangzhou`). It reuses existing objects only if their public bytes match
 and verifies every installer through `download.agentkib.starroy.com` before
-updating `desktop/latest.json`. Website requests read the manifest from the
-bucket origin on click, so regular releases need no website rebuild. Published
+updating `desktop/latest.json`. Up to six installers are mirrored in separate
+CI jobs. The index job starts after every mirror job succeeds. Website requests
+read the manifest from the bucket origin on click, so regular releases need no
+website rebuild. Published
 version keys use immutable caching; `latest.json` uses revalidation.
 
 Configure the `COS_SECRET_ID` and `COS_SECRET_KEY` Actions secrets for a
 dedicated publisher scoped to `desktop/` in this bucket. The SDK requires
-`PutObject`, `InitiateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`,
-`ListMultipartUploads` and `ListParts` for multipart uploads. Enable anonymous
-read access to the installer keys and `desktop/latest.json` and keep the
+`PutObject`, `InitiateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`
+and `AbortMultipartUpload`. Installer uploads use 1 MiB parts with 16 concurrent
+requests, verify part checksums, and log confirmed bytes every 15 seconds.
+Enable anonymous read access to the installer keys and `desktop/latest.json` and keep the
 download domain bound to the bucket with a valid HTTPS certificate. Electron
 auto-update metadata and payloads continue to be served by GitHub Releases.
 

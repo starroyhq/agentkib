@@ -2746,6 +2746,7 @@ export class ClaudeBridge {
               sessionId,
               pending.requestId,
               pending.deviceId,
+              pending.command.kind === "send",
             )
           )
             this.#refuseUnsent(row, connection, pending, "delegation-paused");

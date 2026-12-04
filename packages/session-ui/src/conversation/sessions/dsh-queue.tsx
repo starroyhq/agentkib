@@ -5,6 +5,7 @@ import {
   ListEnd,
   ListPlus,
   Paperclip,
+  Pause,
   Pencil,
   Trash2,
 } from "lucide-react";
@@ -83,9 +84,16 @@ export function SessionSendQueue({
   const panel = sessionQueuePanel(
     agent,
     resolveSessionProvider({ id: selected, agent }, capabilities),
+    live?.sessionId === selected ? live.executionMode : undefined,
   );
   const serial = panel?.serial === true;
-  const readable = canReadSessionQueue(panel, selected, capabilities, access);
+  // An automatic queue can drain at a turn boundary without a local action.
+  const automaticTurn = panel?.automatic && live?.sessionId === selected ? live.turnId : undefined;
+  const queueList =
+    capabilities?.sessionId === selected ? capabilities.features["queue-list"] : undefined;
+  const readable =
+    canReadSessionQueue(panel, selected, capabilities, access) &&
+    (!panel?.automatic || queueList?.available === true);
   const scope = JSON.stringify([selected, agent, access?.bootId, access?.device?.id]);
   const authority = useMemo(() => ({ client, scope, readable }), [client, scope, readable]);
   const [snapshot, setSnapshot] = useState<{
@@ -141,6 +149,7 @@ export function SessionSendQueue({
     agent,
     readable,
     reload,
+    automaticTurn,
     authority,
     copy.queueTooLarge,
     copy.unavailableQueue,
@@ -153,7 +162,6 @@ export function SessionSendQueue({
         !live.schedule.requiresReconcile)) &&
     live?.schedule?.reason !== "released" &&
     live?.state?.lease.reason !== "takeover-unconfirmed";
-  const pauseAction = paused ? "resume" : "pause";
   const reorderable = reorderableQueueItems(queue?.data, panel);
   const enabled = (action: QueueControl) =>
     !!(
@@ -174,13 +182,14 @@ export function SessionSendQueue({
     try {
       if (await runSessionAction(`queue-${action}`, fields)) {
         setEdit(undefined);
-        if (serial || action === "reorder") setReload((n) => n + 1);
+        if (serial || (action === "reorder" && !panel?.automatic)) setReload((n) => n + 1);
       }
     } finally {
       setOperation(false);
     }
   }
   if (!readable) {
+    if (panel.automatic && !queueList) return null;
     return (
       <div className="mx-4">
         <Button type="button" size="sm" variant="ghost" disabled>
@@ -198,31 +207,31 @@ export function SessionSendQueue({
           {error}
         </p>
       )}
-      {(paused || serial || !!queue?.data.length) && (
+      {paused && (
         <div className="flex min-h-9 items-center justify-between gap-2">
-          <span className="min-w-0 text-xs text-muted-foreground">
-            {paused
-              ? agentCopy.queuePaused
-              : queue?.data.length === 0
-                ? copy.queueEmpty
-                : copy.queue}
+          <span role="status" className="min-w-0 text-xs text-muted-foreground">
+            {agentCopy.queuePaused}
           </span>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            disabled={!queue || !enabled(pauseAction)}
-            onClick={() => queue && void run(pauseAction)}
-          >
-            {paused ? agentCopy.resumeQueue : agentCopy.pauseQueue}
-          </Button>
+          {panel.actions.includes("resume") && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={!enabled("resume")}
+              onClick={() => void run("resume")}
+            >
+              {agentCopy.resumeQueue}
+            </Button>
+          )}
         </div>
       )}
       <ul aria-label={copy.queue} className="empty:hidden">
-        {queue?.data.map((item) => {
+        {queue?.data.map((item, index) => {
           const pending = queueItemPending(item, panel);
-          const editable = !serial || pending;
-          const removable = editable || item.status === "unknown";
+          const editable = (!serial && !panel.automatic) || pending;
+          const removable =
+            editable ||
+            (item.status === "unknown" && (!panel.automatic || item.actions?.delete?.available));
           const editableText =
             editable && !item.hasAttachments && item.actions?.update?.available !== false;
           const canEdit = editableText && enabled("update");
@@ -291,18 +300,20 @@ export function SessionSendQueue({
                     </span>
                   )}
 
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 shrink-0 text-muted-foreground"
-                    aria-label={copy.queueSteerItem}
-                    title={canSteer ? copy.steer : undefined}
-                    disabled={!canSteer}
-                    onClick={() => canSteer && void run("steer", { queuedSubmissionId: item.id })}
-                  >
-                    <CornerDownRight size={16} aria-hidden="true" />
-                  </Button>
+                  {(!panel.automatic || panel.actions.includes("steer")) && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="size-8 shrink-0 text-muted-foreground"
+                      aria-label={copy.queueSteerItem}
+                      title={canSteer ? copy.steer : undefined}
+                      disabled={!canSteer}
+                      onClick={() => canSteer && void run("steer", { queuedSubmissionId: item.id })}
+                    >
+                      <CornerDownRight size={16} aria-hidden="true" />
+                    </Button>
+                  )}
 
                   <Button
                     type="button"
@@ -349,6 +360,20 @@ export function SessionSendQueue({
                     <Pencil size={16} aria-hidden="true" />
                   </Button>
                 </>
+              )}
+              {index === 0 && !paused && panel.actions.includes("pause") && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="size-8 shrink-0 text-muted-foreground"
+                  aria-label={agentCopy.pauseQueue}
+                  title={enabled("pause") ? agentCopy.pauseQueue : undefined}
+                  disabled={!enabled("pause")}
+                  onClick={() => void run("pause")}
+                >
+                  <Pause size={16} aria-hidden="true" />
+                </Button>
               )}
             </li>
           );

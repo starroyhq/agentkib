@@ -19,6 +19,9 @@ vi.mock("electron", () => ({
   },
 }));
 await import("./index");
+const receiveWindowActivity = electron.on.mock.calls.find(
+  ([channel]) => channel === "agentkib:window-activity",
+)?.[1];
 const conversation = electron.exposeInMainWorld.mock.calls.find(
   ([name]) => name === "desktopConversation",
 )![1] as DesktopConversationApi;
@@ -31,6 +34,26 @@ beforeEach(() => {
   electron.on.mockClear();
   electron.send.mockClear();
   electron.removeListener.mockClear();
+});
+
+describe("desktop window activity preload", () => {
+  it("replays the latest native activity to a late subscriber", () => {
+    const listener = vi.fn();
+    expect(receiveWindowActivity).toBeTypeOf("function");
+    receiveWindowActivity({}, false);
+    const unsubscribe = desktop.events.onWindowActivity(listener);
+    expect(listener).toHaveBeenCalledExactlyOnceWith(false);
+    const [channel, receive] = electron.on.mock.calls[0];
+    expect(channel).toBe("agentkib:window-activity");
+    receiveWindowActivity({}, true);
+    receive({}, true);
+    expect(listener).toHaveBeenLastCalledWith(true);
+    const late = vi.fn();
+    desktop.events.onWindowActivity(late)();
+    expect(late).toHaveBeenCalledExactlyOnceWith(true);
+    unsubscribe();
+    expect(electron.removeListener).toHaveBeenCalledWith(channel, receive);
+  });
 });
 
 describe("desktop path display preload", () => {

@@ -832,7 +832,7 @@ describe("NewSessionComposer", () => {
     await write("Add rate limiting");
     fireEvent.click(send());
 
-    expect(await screen.findByText("Result unconfirmed")).toBeVisible();
+    expect(await screen.findByText("Outcome unconfirmed")).toBeVisible();
     expect(send()).toBeDisabled();
     await waitFor(() => expect(doubles.client.receipt).toHaveBeenCalled());
     const requestId = doubles.client.managedAction.mock.calls[0]![1].requestId as string;
@@ -862,7 +862,7 @@ describe("NewSessionComposer", () => {
     const { onCreated } = renderComposer();
     await write("Keep the message for the new session");
     fireEvent.click(send());
-    await screen.findByText("Result unconfirmed");
+    await screen.findByText("Outcome unconfirmed");
     expect(send()).toBeDisabled();
     await firstReceipt;
     expect(doubles.client.receipt).toHaveBeenCalledOnce();
@@ -903,7 +903,7 @@ describe("NewSessionComposer", () => {
     const { onCreated } = renderComposer();
     await write("Work in northstar");
     fireEvent.click(send());
-    await screen.findByText("Result unconfirmed");
+    await screen.findByText("Outcome unconfirmed");
     await waitFor(() => expect(doubles.client.receipt).toHaveBeenCalledOnce());
     const requestId = doubles.client.managedAction.mock.calls[0]![1].requestId;
     expect(send()).toBeDisabled();

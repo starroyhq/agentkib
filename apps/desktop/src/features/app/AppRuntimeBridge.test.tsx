@@ -306,7 +306,7 @@ describe("AppRuntimeBridge", () => {
       const unsupported = screen.getByRole("checkbox", { name: "Unsupported runner" });
       expect(unsupported).toHaveAttribute("aria-disabled", "true");
       expect(unsupported).toHaveAttribute("aria-checked", "false");
-      expect(screen.getByText("Queue outcome unconfirmed")).toBeVisible();
+      expect(screen.getByText("Outcome unconfirmed")).toBeVisible();
       fireEvent.click(first);
       fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
       await waitFor(() => expect(api.cancelQuit).toHaveBeenCalledWith("first"));

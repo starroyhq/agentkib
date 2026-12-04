@@ -445,6 +445,77 @@ it.each(["native-reset", "user"] as const)(
   },
 );
 
+it("delivers the remaining Worker reports after a Worker leaves an open batch", async () => {
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const { lanes } = host({ managed: async () => true });
+  const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+  const subject = service(lanes, directory(), "remove-in-window", send);
+  await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  await subject.laneTurnEnded(
+    "codex-branch",
+    "removed",
+    "completed",
+    null,
+    undefined,
+    "Removed result",
+  );
+  const original = subject.registry.get(LEAD)!.reportDeliveries![0]!;
+  now += 1_000;
+  const keptAt = now;
+  await subject.laneTurnEnded(WORKER, "kept", "completed", null, undefined, "Kept result");
+  expect(subject.registry.get(LEAD)?.reportDeliveries).toMatchObject([
+    {
+      reportId: original.reportId,
+      parts: [{ occurredAt: original.occurredAt }, { occurredAt: keptAt }],
+    },
+  ]);
+  subject.removeWorker(LEAD, "codex-branch");
+  const keptLane = subject.registry.get(LEAD)!.lanes[0]!.id;
+  expect(subject.registry.get(LEAD)?.reportDeliveries).toMatchObject([
+    {
+      reportId: original.reportId,
+      notBefore: original.notBefore,
+      occurredAt: keptAt,
+      sourceLaneIds: [keptLane],
+      parts: [{ sourceLaneIds: [keptLane] }],
+    },
+  ]);
+  now = original.notBefore! - 1;
+  await subject.catchUp(now);
+  expect(send).not.toHaveBeenCalled();
+  now++;
+  await subject.catchUp(now);
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0]?.[2]).toContain("Kept result");
+  expect(send.mock.calls[0]?.[2]).not.toContain("Removed result");
+  expect(send.mock.calls[0]?.[4]).toBe(original.reportId);
+  expect(subject.registry.get(LEAD)?.reportDeliveries).toEqual([]);
+});
+
+it("delivers the remaining Worker reports after deletion empties an open batch", async () => {
+  const { lanes } = host({ managed: async () => true });
+  const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+  const subject = service(lanes, directory(), "delete-in-window", send);
+  await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  await subject.laneTurnEnded(
+    "codex-branch",
+    "removed",
+    "completed",
+    null,
+    undefined,
+    "Removed result",
+  );
+  expect(subject.registry.get(LEAD)?.reportDeliveries).toHaveLength(1);
+  await subject.sessionGone("codex-branch");
+  expect(subject.registry.get(LEAD)?.reportDeliveries).toEqual([]);
+  await subject.laneTurnEnded(WORKER, "kept", "completed", null, undefined, "Kept result");
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0]?.[2]).toContain("Kept result");
+  expect(send.mock.calls[0]?.[2]).not.toContain("Removed result");
+  expect(subject.registry.get(LEAD)?.reportDeliveries).toEqual([]);
+});
+
 it("joins an urgent report to the open batch and freezes the attempted payload", async () => {
   let now = Date.now();
   vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -483,6 +554,9 @@ it("joins an urgent report to the open batch and freezes the attempted payload",
       sealed,
       { notBefore: now + 60_000 },
     ]);
+    orchestration.removeWorker(LEAD, "codex-branch");
+    expect(orchestration.registry.get(LEAD)?.reportDeliveries?.[0]).toEqual(sealed);
+    expect(send.mock.calls[0]?.[3]?.()).toBe(false);
     expect(send).toHaveBeenCalledOnce();
   } finally {
     inFlight.resolve(false);
@@ -1271,6 +1345,78 @@ it.each([false, true])(
     expect(await tool("worker_review", { exchange })).toMatchObject({ outcome: "approved" });
     expect((await tool("worker_list", {})).reviews).toBeUndefined();
     expect(await orchestration.overview(LEAD)).not.toHaveProperty("reviews");
+  },
+);
+
+it.each(["author", "reviewer", "both"] as const)(
+  "keeps a finished review report in the open batch after removal of %s",
+  async (removed) => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { lanes, calls } = host({ managed: async () => true });
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const orchestration = service(lanes, directory(), "boot-1", send);
+    const author = "codex-branch";
+    await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, author] });
+    const [reviewer, writer] = orchestration.status(LEAD)!.lanes;
+    const { exchange } = parse(
+      await orchestration.call(LEAD, "worker_review", {
+        reviewer: reviewer!.name,
+        author: writer!.name,
+        first: "author",
+        subject: "Release review",
+        text: "Prepare the change.",
+        reviewText: "Review the change.",
+      }),
+    );
+    await orchestration.catchUp();
+    const complete = async (index: number, sessionId: string, round: number, result: string) => {
+      const turnId = randomUUID();
+      expect(calls[index]).toMatchObject({ sessionId, operation: "send" });
+      orchestration.workerTaskStarted(sessionId, String(calls[index]!.requestId), turnId);
+      const resultBlock = JSON.stringify({ exchange, round, result, head: "release-head" });
+      await orchestration.laneTurnEnded(
+        sessionId,
+        turnId,
+        "completed",
+        1_000,
+        undefined,
+        `Done\n\n\`\`\`agentkib\n${resultBlock}\n\`\`\``,
+      );
+      await orchestration.catchUp();
+    };
+    await complete(0, author, 0, "ready");
+    await complete(1, WORKER, 1, "approve");
+    const original = orchestration.registry.get(LEAD)!.reportDeliveries![0]!;
+    expect(original).toMatchObject({
+      notBefore: now + 60_000,
+      text: expect.stringContaining("approved after 1 round"),
+      sourceLaneIds: [writer!.id, reviewer!.id],
+    });
+    expect(send).not.toHaveBeenCalled();
+
+    if (removed !== "reviewer") orchestration.removeWorker(LEAD, author);
+    if (removed !== "author") await orchestration.sessionGone(WORKER);
+    const sourceLaneIds = { author: [reviewer!.id], reviewer: [writer!.id], both: [] }[removed];
+    expect(orchestration.registry.get(LEAD)?.reportDeliveries).toMatchObject([
+      {
+        reportId: original.reportId,
+        notBefore: original.notBefore,
+        text: original.text,
+        sourceLaneIds,
+        parts: [{ sourceLaneIds }],
+      },
+    ]);
+    now = original.notBefore! - 1;
+    await orchestration.catchUp();
+    expect(send).not.toHaveBeenCalled();
+    now++;
+    await orchestration.catchUp();
+    await orchestration.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[2]).toBe(original.text);
+    expect(send.mock.calls[0]?.[4]).toBe(original.reportId);
+    expect(orchestration.registry.get(LEAD)?.reportDeliveries).toEqual([]);
   },
 );
 

@@ -218,11 +218,47 @@ export function canAppendReportPart(report: ReportDelivery, text: string): boole
 export function appendReportPart(report: ReportDelivery, part: ReportPart) {
   const parts = [...(report.parts ?? [reportPart(report)]), part];
   parts.sort((left, right) => (left.occurredAt ?? 0) - (right.occurredAt ?? 0));
-  const [first] = parts;
+  setReportParts(report, parts, parts.map(({ text }) => text).join("\n\n"));
+}
+
+function setReportParts(report: ReportDelivery, parts: ReportPart[], text: string): void {
   report.parts = parts;
-  report.text = parts.map(({ text }) => text).join("\n\n");
-  report.occurredAt = first?.occurredAt;
+  report.text = text;
+  report.occurredAt = parts[0]?.occurredAt;
   report.sourceLaneIds = [...new Set(parts.flatMap(({ sourceLaneIds }) => sourceLaneIds ?? []))];
+}
+
+export function removeUnattemptedReportParts(
+  lead: Lead,
+  removedLaneIds: ReadonlySet<string>,
+): void {
+  if (!lead.reportDeliveries?.length) return;
+  lead.reportDeliveries = lead.reportDeliveries.filter((report) => {
+    // Attempts keep their original receipt payload. Opaque reports have no safe part boundary.
+    if (report.attempted || report.quitLaneId || !report.parts?.length) return true;
+    const originalParts = report.parts;
+    const parts = originalParts.flatMap((part) => {
+      const remainingLanes = part.sourceLaneIds?.filter((id) => !removedLaneIds.has(id));
+      if (remainingLanes?.length === part.sourceLaneIds?.length) return [part];
+      // A completed exchange is the Lead's result, even after its participants leave.
+      return part.meta?.meta?.reviewExchange ? [{ ...part, sourceLaneIds: remainingLanes }] : [];
+    });
+    if (
+      parts.length === originalParts.length &&
+      parts.every((part, i) => part === originalParts[i])
+    )
+      return true;
+    if (!parts.length) return false;
+    setReportParts(
+      report,
+      parts,
+      joinReports(
+        parts.map(({ text }) => text),
+        (index) => reportIsUrgent(parts[index]!),
+      ),
+    );
+    return true;
+  });
 }
 
 /** Never include an exception's text in the orchestration journal. */

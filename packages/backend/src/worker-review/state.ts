@@ -254,6 +254,14 @@ export type ReviewTurnTransition = {
   observation: "advanced" | "finished" | "unrelated" | "duplicate" | "late";
 };
 
+function matchesReviewHead(expected: string, received: string | undefined): boolean {
+  if (expected === received) return true;
+  if (!received || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(received)) return false;
+  const pin = expected.toLowerCase();
+  const hash = received.toLowerCase();
+  return /^[0-9a-f]{7,39}$/.test(pin) ? hash.startsWith(pin) : hash === pin;
+}
+
 /** The adapter writes the conclusion and the next message together, before dispatching it. */
 export function observeWorkerReviewEnd(
   review: WorkerReview,
@@ -326,7 +334,7 @@ export function observeWorkerReviewEnd(
   if (result === "escalate") return finished(next, "escalated", { reply, reason });
   if (
     result === "head-changed" ||
-    (role === "reviewer" && review.head !== undefined && head !== review.head)
+    (role === "reviewer" && review.head !== undefined && !matchesReviewHead(review.head, head))
   )
     return finished(next, "head-changed", { reply, receivedHead: head });
   if (result === "approve")

@@ -113,6 +113,34 @@ export type ReportDelivery = {
 const REPORT_WINDOW_MS = 60_000;
 type SealReport = (report: ReportDelivery) => void;
 
+export class ReportWakeTimers {
+  #timers = new Map<string, { at: number; timer: ReturnType<typeof setTimeout> }>();
+
+  constructor(private readonly wake: (leadId: string) => void) {}
+
+  schedule(leadId: string, at?: number): void {
+    const previous = this.#timers.get(leadId);
+    if (previous?.at === at) return;
+    clearTimeout(previous?.timer);
+    this.#timers.delete(leadId);
+    if (at === undefined) return;
+    const timer = setTimeout(
+      () => {
+        this.#timers.delete(leadId);
+        this.wake(leadId);
+      },
+      Math.min(2_147_483_647, Math.max(0, at - Date.now())),
+    );
+    timer.unref();
+    this.#timers.set(leadId, { at, timer });
+  }
+
+  clear(): void {
+    for (const { timer } of this.#timers.values()) clearTimeout(timer);
+    this.#timers.clear();
+  }
+}
+
 function reportIsUrgent(part: ReportPart): boolean {
   return (
     part.urgent ??

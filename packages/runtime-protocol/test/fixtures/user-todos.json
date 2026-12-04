@@ -1,0 +1,586 @@
+{
+  "legacy": {
+    "taskSummary": {
+      "version": "fixture",
+      "groups": {
+        "pendingApproval": {
+          "count": 1,
+          "entries": [
+            {
+              "agent": "claude-code",
+              "sessionId": "lead-alpha",
+              "workspaceId": "workspace-alpha",
+              "summary": "Approval pending",
+              "time": null
+            }
+          ]
+        },
+        "pendingAnswer": {
+          "count": 0,
+          "entries": []
+        },
+        "running": {
+          "count": 0,
+          "entries": []
+        },
+        "needsReview": {
+          "count": 0,
+          "entries": []
+        },
+        "failed": {
+          "count": 0,
+          "entries": []
+        },
+        "completed": {
+          "count": 0,
+          "entries": []
+        }
+      },
+      "coverage": {
+        "complete": true,
+        "sources": []
+      }
+    }
+  },
+  "empty": {
+    "taskSummary": {
+      "version": "fixture",
+      "groups": {
+        "pendingApproval": {
+          "count": 1,
+          "entries": [
+            {
+              "agent": "claude-code",
+              "sessionId": "lead-alpha",
+              "workspaceId": "workspace-alpha",
+              "summary": "Approval pending",
+              "time": null
+            }
+          ]
+        },
+        "pendingAnswer": {
+          "count": 0,
+          "entries": []
+        },
+        "running": {
+          "count": 0,
+          "entries": []
+        },
+        "needsReview": {
+          "count": 0,
+          "entries": []
+        },
+        "failed": {
+          "count": 0,
+          "entries": []
+        },
+        "completed": {
+          "count": 0,
+          "entries": []
+        }
+      },
+      "coverage": {
+        "complete": true,
+        "sources": []
+      },
+      "userTodos": {
+        "count": 0,
+        "entries": []
+      }
+    }
+  },
+  "current": {
+    "taskSummary": {
+      "version": "fixture",
+      "groups": {
+        "pendingApproval": {
+          "count": 1,
+          "entries": [
+            {
+              "agent": "claude-code",
+              "sessionId": "lead-alpha",
+              "workspaceId": "workspace-alpha",
+              "summary": "Approval pending",
+              "time": null
+            }
+          ]
+        },
+        "pendingAnswer": {
+          "count": 0,
+          "entries": []
+        },
+        "running": {
+          "count": 0,
+          "entries": []
+        },
+        "needsReview": {
+          "count": 0,
+          "entries": []
+        },
+        "failed": {
+          "count": 0,
+          "entries": []
+        },
+        "completed": {
+          "count": 0,
+          "entries": []
+        }
+      },
+      "coverage": {
+        "complete": true,
+        "sources": []
+      },
+      "userTodos": {
+        "count": 2,
+        "entries": [
+          {
+            "id": "43f7a631-5866-49f5-8e91-a7f000000001",
+            "workspaceId": "workspace-alpha",
+            "number": 1,
+            "revision": 1,
+            "kind": "decision",
+            "title": "Decision sample",
+            "body": "Original wording from the requester.",
+            "urgency": "blocking",
+            "source": {
+              "state": "active",
+              "sessionId": "lead-alpha",
+              "turnId": "turn-alpha",
+              "onBehalfOf": {
+                "label": "Reviewer"
+              }
+            },
+            "state": "open",
+            "deferred": false,
+            "createdAt": "2026-12-04T01:00:00Z",
+            "updatedAt": "2026-12-04T01:00:00Z",
+            "options": [
+              {
+                "id": "minimal",
+                "label": "Minimal"
+              },
+              {
+                "id": "complete",
+                "label": "Complete",
+                "detail": "Include the existing callers."
+              }
+            ],
+            "leadNote": "The lead has a separate note.",
+            "recommended": {
+              "optionId": "minimal",
+              "reason": "Works with old clients."
+            },
+            "blocks": "The next build."
+          },
+          {
+            "id": "43f7a631-5866-49f5-8e91-a7f000000002",
+            "workspaceId": "workspace-alpha",
+            "number": 2,
+            "revision": 2,
+            "kind": "authorize",
+            "title": "Authorize sample",
+            "body": "Original wording from the requester.",
+            "urgency": "normal",
+            "source": {
+              "state": "released"
+            },
+            "state": "chosen",
+            "deferred": false,
+            "createdAt": "2026-12-04T01:00:00Z",
+            "updatedAt": "2026-12-04T01:00:00Z",
+            "options": [
+              {
+                "id": "allow",
+                "label": "Allow"
+              },
+              {
+                "id": "decline",
+                "label": "Decline"
+              }
+            ],
+            "choice": {
+              "optionId": "allow"
+            },
+            "delivery": {
+              "state": "unknown",
+              "reason": "control-outcome-unconfirmed"
+            }
+          },
+          {
+            "id": "43f7a631-5866-49f5-8e91-a7f000000003",
+            "workspaceId": "workspace-alpha",
+            "number": 3,
+            "revision": 1,
+            "kind": "action",
+            "title": "Action sample",
+            "body": "Original wording from the requester.",
+            "urgency": "normal",
+            "source": {
+              "state": "active",
+              "sessionId": "lead-alpha"
+            },
+            "state": "open",
+            "deferred": true,
+            "createdAt": "2026-12-04T01:00:00Z",
+            "updatedAt": "2026-12-04T01:00:00Z"
+          },
+          {
+            "id": "43f7a631-5866-49f5-8e91-a7f000000004",
+            "workspaceId": "workspace-alpha",
+            "number": 4,
+            "revision": 1,
+            "kind": "forward",
+            "title": "Forward sample",
+            "body": "Please copy the command to the other session.",
+            "urgency": "normal",
+            "source": {
+              "state": "active",
+              "sessionId": "lead-alpha"
+            },
+            "state": "open",
+            "deferred": false,
+            "createdAt": "2026-12-04T01:00:00Z",
+            "updatedAt": "2026-12-04T01:00:00Z"
+          }
+        ]
+      }
+    }
+  },
+  "actions": {
+    "chooseOption": {
+      "id": "43f7a631-5866-49f5-8e91-a7f000000001",
+      "revision": 1,
+      "action": "choose",
+      "requestId": "1e052d00-2814-4a97-8fc1-5b48334bb728",
+      "optionId": "minimal"
+    },
+    "chooseText": {
+      "id": "43f7a631-5866-49f5-8e91-a7f000000001",
+      "revision": 1,
+      "action": "choose",
+      "requestId": "a536a920-be79-4b76-b475-8cf1de28a990",
+      "text": "Use the first option after the benchmark."
+    },
+    "defer": {
+      "id": "43f7a631-5866-49f5-8e91-a7f000000004",
+      "revision": 1,
+      "action": "defer",
+      "requestId": "9695ea4b-fbaf-44ff-81c3-cc359a55206f",
+      "on": true
+    }
+  },
+  "results": {
+    "accepted": {
+      "accepted": true,
+      "todo": {
+        "id": "43f7a631-5866-49f5-8e91-a7f000000001",
+        "workspaceId": "workspace-alpha",
+        "number": 1,
+        "revision": 2,
+        "kind": "decision",
+        "title": "Decision sample",
+        "body": "Original wording from the requester.",
+        "urgency": "blocking",
+        "source": {
+          "state": "active",
+          "sessionId": "lead-alpha",
+          "turnId": "turn-alpha",
+          "onBehalfOf": {
+            "label": "Reviewer"
+          }
+        },
+        "state": "done",
+        "deferred": false,
+        "createdAt": "2026-12-04T01:00:00Z",
+        "updatedAt": "2026-12-04T01:00:00Z",
+        "options": [
+          {
+            "id": "minimal",
+            "label": "Minimal"
+          },
+          {
+            "id": "complete",
+            "label": "Complete",
+            "detail": "Include the existing callers."
+          }
+        ],
+        "leadNote": "The lead has a separate note.",
+        "recommended": {
+          "optionId": "minimal",
+          "reason": "Works with old clients."
+        },
+        "blocks": "The next build.",
+        "closedBy": "user",
+        "closedAt": "2026-12-04T01:10:00Z",
+        "choice": {
+          "text": "Use the first option after the benchmark."
+        },
+        "delivery": {
+          "state": "accepted",
+          "queued": true
+        }
+      }
+    },
+    "stale": {
+      "accepted": false,
+      "error": "todo-changed",
+      "reason": "todo-changed",
+      "todo": {
+        "id": "43f7a631-5866-49f5-8e91-a7f000000001",
+        "workspaceId": "workspace-alpha",
+        "number": 1,
+        "revision": 2,
+        "kind": "decision",
+        "title": "Updated decision",
+        "body": "Original wording from the requester.",
+        "urgency": "blocking",
+        "source": {
+          "state": "active",
+          "sessionId": "lead-alpha",
+          "turnId": "turn-alpha",
+          "onBehalfOf": {
+            "label": "Reviewer"
+          }
+        },
+        "state": "open",
+        "deferred": false,
+        "createdAt": "2026-12-04T01:00:00Z",
+        "updatedAt": "2026-12-04T01:00:00Z",
+        "options": [
+          {
+            "id": "minimal",
+            "label": "Minimal"
+          },
+          {
+            "id": "complete",
+            "label": "Complete",
+            "detail": "Include the existing callers."
+          }
+        ],
+        "leadNote": "The lead has a separate note.",
+        "recommended": {
+          "optionId": "minimal",
+          "reason": "Works with old clients."
+        },
+        "blocks": "The next build."
+      }
+    },
+    "sourceDeleted": {
+      "accepted": true,
+      "todo": {
+        "id": "43f7a631-5866-49f5-8e91-a7f000000001",
+        "workspaceId": "workspace-alpha",
+        "number": 1,
+        "revision": 2,
+        "kind": "decision",
+        "title": "Decision sample",
+        "body": "Original wording from the requester.",
+        "urgency": "blocking",
+        "source": {
+          "state": "deleted",
+          "onBehalfOf": {
+            "label": "Reviewer"
+          }
+        },
+        "state": "done",
+        "deferred": false,
+        "createdAt": "2026-12-04T01:00:00Z",
+        "updatedAt": "2026-12-04T01:00:00Z",
+        "options": [
+          {
+            "id": "minimal",
+            "label": "Minimal"
+          },
+          {
+            "id": "complete",
+            "label": "Complete",
+            "detail": "Include the existing callers."
+          }
+        ],
+        "leadNote": "The lead has a separate note.",
+        "recommended": {
+          "optionId": "minimal",
+          "reason": "Works with old clients."
+        },
+        "blocks": "The next build.",
+        "closedBy": "user",
+        "closedAt": "2026-12-04T01:10:00Z",
+        "choice": {
+          "text": "Use the first option after the benchmark."
+        },
+        "delivery": {
+          "state": "skipped"
+        }
+      }
+    },
+    "notDispatched": {
+      "accepted": true,
+      "todo": {
+        "id": "43f7a631-5866-49f5-8e91-a7f000000001",
+        "workspaceId": "workspace-alpha",
+        "number": 1,
+        "revision": 3,
+        "kind": "decision",
+        "title": "Decision sample",
+        "body": "Original wording from the requester.",
+        "urgency": "blocking",
+        "source": {
+          "state": "active",
+          "sessionId": "lead-alpha",
+          "turnId": "turn-alpha",
+          "onBehalfOf": {
+            "label": "Reviewer"
+          }
+        },
+        "state": "open",
+        "deferred": false,
+        "createdAt": "2026-12-04T01:00:00Z",
+        "updatedAt": "2026-12-04T01:10:00Z",
+        "options": [
+          {
+            "id": "minimal",
+            "label": "Minimal"
+          },
+          {
+            "id": "complete",
+            "label": "Complete",
+            "detail": "Include the existing callers."
+          }
+        ],
+        "leadNote": "The lead has a separate note.",
+        "recommended": {
+          "optionId": "minimal",
+          "reason": "Works with old clients."
+        },
+        "blocks": "The next build.",
+        "delivery": {
+          "state": "not-dispatched",
+          "reason": "request-interrupted"
+        }
+      }
+    },
+    "alreadyResolved": {
+      "accepted": false,
+      "error": "todo-already-resolved",
+      "reason": "todo-already-resolved",
+      "todo": {
+        "id": "43f7a631-5866-49f5-8e91-a7f000000001",
+        "workspaceId": "workspace-alpha",
+        "number": 1,
+        "revision": 2,
+        "kind": "decision",
+        "title": "Decision sample",
+        "body": "Original wording from the requester.",
+        "urgency": "blocking",
+        "source": {
+          "state": "active",
+          "sessionId": "lead-alpha",
+          "turnId": "turn-alpha",
+          "onBehalfOf": {
+            "label": "Reviewer"
+          }
+        },
+        "state": "done",
+        "deferred": false,
+        "createdAt": "2026-12-04T01:00:00Z",
+        "updatedAt": "2026-12-04T01:00:00Z",
+        "options": [
+          {
+            "id": "minimal",
+            "label": "Minimal"
+          },
+          {
+            "id": "complete",
+            "label": "Complete",
+            "detail": "Include the existing callers."
+          }
+        ],
+        "leadNote": "The lead has a separate note.",
+        "recommended": {
+          "optionId": "minimal",
+          "reason": "Works with old clients."
+        },
+        "blocks": "The next build.",
+        "closedBy": "user",
+        "closedAt": "2026-12-04T01:10:00Z",
+        "choice": {
+          "text": "Use the first option after the benchmark."
+        },
+        "delivery": {
+          "state": "accepted",
+          "queued": true
+        }
+      }
+    }
+  },
+  "history": {
+    "query": {
+      "workspaceId": "workspace-alpha",
+      "kind": "decision",
+      "limit": 25
+    },
+    "page": {
+      "entries": [
+        {
+          "id": "43f7a631-5866-49f5-8e91-a7f000000001",
+          "workspaceId": "workspace-alpha",
+          "number": 1,
+          "revision": 2,
+          "kind": "decision",
+          "title": "Decision sample",
+          "body": "Original wording from the requester.",
+          "urgency": "blocking",
+          "source": {
+            "state": "active",
+            "sessionId": "lead-alpha",
+            "turnId": "turn-alpha",
+            "onBehalfOf": {
+              "label": "Reviewer"
+            }
+          },
+          "state": "done",
+          "deferred": false,
+          "createdAt": "2026-12-04T01:00:00Z",
+          "updatedAt": "2026-12-04T01:00:00Z",
+          "options": [
+            {
+              "id": "minimal",
+              "label": "Minimal"
+            },
+            {
+              "id": "complete",
+              "label": "Complete",
+              "detail": "Include the existing callers."
+            }
+          ],
+          "leadNote": "The lead has a separate note.",
+          "recommended": {
+            "optionId": "minimal",
+            "reason": "Works with old clients."
+          },
+          "blocks": "The next build.",
+          "closedBy": "user",
+          "closedAt": "2026-12-04T01:10:00Z",
+          "choice": {
+            "text": "Use the first option after the benchmark."
+          },
+          "delivery": {
+            "state": "accepted",
+            "queued": true
+          }
+        }
+      ],
+      "nextCursor": "fixture-next-page"
+    }
+  },
+  "http": {
+    "stale": {
+      "status": 409,
+      "body": {
+        "accepted": false,
+        "error": "todo-changed",
+        "reason": "todo-changed"
+      }
+    }
+  }
+}

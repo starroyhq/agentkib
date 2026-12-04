@@ -42,6 +42,7 @@ import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claud
 import {
   claudeWorkerHistoryTurns,
   claudeWorkerUnobservedTurns,
+  readClaudeWorkerEndedTurns,
 } from "../../../packages/backend/src/agents/claude/claude-worker-turns";
 import { codexTurnErrorEvent } from "../../../packages/backend/src/agents/codex/codex-turn-error";
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
@@ -79,12 +80,14 @@ import {
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
 import { MAX_TEXT } from "../../../packages/backend/src/orchestration-tools";
+import { retainReleasedWorkerTasks } from "../../../packages/backend/src/orchestration/released-worker-tasks";
 import {
   REVIEW_EXPIRY_MS,
   REVIEW_STALL_MS,
 } from "../../../packages/backend/src/worker-review/model";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
 import { createWorkerReview } from "../../../packages/backend/src/worker-review/state";
+import { withSessionDeleteAdmission } from "../../../packages/backend/src/sessions/routing";
 
 // A lead (a Claude Code session AgentKib runs) directing lanes (Codex sessions AgentKib runs)
 // through its private tool endpoint. The Codex side is a stand-in that records what the
@@ -118,6 +121,25 @@ async function assignWorker(orchestration: OrchestrationService, worker = WORKER
   await orchestration.assignWorkers({ ...OWNER, workers: [worker] });
   return worker;
 }
+
+it("holds new role registrations through an admitted delete and releases on failure", async () => {
+  const { lanes } = host({ managed: async () => true });
+  const orchestration = service(lanes, undefined, undefined, undefined, () => true);
+  const pending = Promise.withResolvers<never>();
+  const deletion = withSessionDeleteAdmission(
+    orchestration.registry,
+    { operation: "delete", sessionId: WORKER },
+    true,
+    () => pending.promise,
+  );
+  expect(() => orchestration.designate({ ...OWNER, sessionId: WORKER })).toThrow("session-busy");
+  await expect(assignWorker(orchestration)).rejects.toThrow("session-busy");
+  expect(orchestration.status(LEAD)).toBeNull();
+  const failed = expect(deletion).rejects.toThrow("native-delete-failed");
+  pending.reject(new Error("native-delete-failed"));
+  await failed;
+  await expect(assignWorker(orchestration)).resolves.toBe(WORKER);
+});
 
 function host(overrides: Partial<LaneHost> = {}) {
   const calls: Array<Record<string, unknown>> = [];
@@ -457,6 +479,264 @@ it("keeps an explicit pause visible and retains the quota clock across observati
     database.close();
   }
   expect(calls).toHaveLength(1);
+});
+
+describe("deleted Project Agent cleanup", () => {
+  function deletionFixture(shape: "with-outcome" | "omitted-outcome" = "with-outcome") {
+    const withoutOutcome = shape === "omitted-outcome";
+    const agent = withoutOutcome ? "codex" : "claude-code";
+    const queueChanged = vi.fn();
+    const base = host({ workerQueueChanged: queueChanged });
+    let missing = false;
+    const lanes = {
+      ...base.lanes,
+      session: (id: string) =>
+        id === LEAD
+          ? missing
+            ? null
+            : { agent, workspaceId: "w1", title: null }
+          : base.lanes.session(id),
+    };
+    const root = directory();
+    const start = (bootId: string) =>
+      service(lanes, root, bootId, undefined, (id) => id === LEAD || id === "claude-other");
+    const deleted = () => {
+      missing = true;
+    };
+    const rememberDeletion = (
+      succeeded: boolean,
+      outcome?: "unknown" | "not-dispatched" | null,
+    ) => {
+      const id = randomUUID();
+      claimManagedCommand(root, id, LEAD, "delete-fixture", DEVICE, {
+        operation: "delete",
+        workspaceId: "w1",
+        executionMode: withoutOutcome ? "codex-managed" : "claude-managed",
+      });
+      dispatchManagedCommand(root, id);
+      deleted();
+      if (succeeded)
+        finishManagedCommand(root, id, {
+          requestId: id,
+          sessionId: LEAD,
+          deleted: true,
+          accepted: true,
+          completed: true,
+          runtimeBootId: "boot-1",
+          ...(outcome !== undefined
+            ? { controlOutcome: outcome }
+            : withoutOutcome
+              ? {}
+              : { controlOutcome: "accepted" }),
+        });
+      return id;
+    };
+    return { root, start, deleted, rememberDeletion, calls: base.calls, queueChanged };
+  }
+
+  it("cleans the deleted lead's old Worker identity only after its generation matches", async () => {
+    const f = deletionFixture();
+    const subject = f.start("boot-1");
+    await assignWorker(subject);
+    const previous = subject.registry.get(LEAD)!;
+    const lane = previous.lanes[0]!;
+    subject.registry.update(LEAD, (lead) => {
+      lead.createdAt = new Date(Date.parse(previous.createdAt) + 1_000).toISOString();
+    });
+
+    const database = openManagedLedger(f.root)!;
+    try {
+      retainReleasedWorkerTasks(database, LEAD, lane.id, WORKER);
+      const oldRequest = randomUUID();
+      database
+        .prepare("INSERT INTO orchestration_released_worker_tasks VALUES (?, ?, NULL, '[]', ?)")
+        .run(LEAD, oldRequest, Date.now());
+      const workerRequest = randomUUID();
+      subject.registry.rememberWorkerTask(LEAD, lane.id, workerRequest);
+      const released = database.prepare(
+        "SELECT request_id FROM orchestration_released_worker_tasks WHERE session_id=?",
+      );
+      f.queueChanged.mockClear();
+
+      expect(
+        await subject.release(LEAD, {
+          expectedCreatedAt: previous.createdAt,
+          sessionDeleted: true,
+        }),
+      ).toBe(false);
+      expect(subject.registry.leadOfLane(WORKER)?.lead.sessionId).toBe(LEAD);
+      expect(released.all(LEAD)).toEqual([{ request_id: oldRequest }]);
+      expect(released.all(WORKER)).toEqual([]);
+      expect(f.queueChanged).not.toHaveBeenCalled();
+
+      f.rememberDeletion(true);
+      await subject.catchUp();
+      expect(subject.registry.get(LEAD)).toBeNull();
+      expect(released.all(LEAD)).toEqual([]);
+      expect(released.all(WORKER)).toEqual([{ request_id: workerRequest }]);
+      expect(f.queueChanged.mock.calls).toEqual([[WORKER]]);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("marks todo sources deleted when recovering a native delete before sessionGone", async () => {
+    const f = deletionFixture();
+    const before = f.start("boot-1");
+    await assignWorker(before);
+    const createdAt = before.registry.get(LEAD)!.createdAt;
+    const database = openManagedLedger(f.root)!;
+    try {
+      // P13's optional table already exists on upgraded hosts.
+      database.exec("CREATE TABLE user_todos(id TEXT PRIMARY KEY, record TEXT NOT NULL)");
+      const add = database.prepare("INSERT INTO user_todos VALUES(?, ?)");
+      for (const [id, leadSessionId, leadCreatedAt] of [
+        ["open", LEAD, createdAt],
+        ["archived", LEAD, "2026-12-01T00:00:00Z"],
+        ["other", "claude-other", createdAt],
+      ])
+        add.run(id, JSON.stringify({ origin: { leadSessionId, leadCreatedAt } }));
+      f.rememberDeletion(true);
+      await before.close();
+
+      const resumed = f.start("boot-2");
+      const marked = database.prepare(
+        "SELECT id FROM user_todos WHERE json_extract(record,'$.origin.deleted') ORDER BY id",
+      );
+      database.exec(`CREATE TRIGGER fixture_fail_lead_removal
+        BEFORE DELETE ON orchestration_leads BEGIN
+          SELECT RAISE(ABORT, 'fixture release failed');
+        END`);
+      await resumed.catchUp();
+      expect(resumed.registry.get(LEAD)).not.toBeNull();
+      expect(marked.all()).toEqual([]);
+
+      database.exec("DROP TRIGGER fixture_fail_lead_removal");
+      await resumed.catchUp();
+      expect(resumed.registry.get(LEAD)).toBeNull();
+      expect(marked.all()).toEqual([{ id: "archived" }, { id: "open" }]);
+    } finally {
+      database.close();
+    }
+  });
+
+  it.each(["same boot", "after restart"])(
+    "releases a deleted lead after a failed registry write (%s)",
+    async (recovery) => {
+      const f = deletionFixture();
+      const before = f.start("boot-1");
+      await assignWorker(before);
+      const { id: laneId } = before.registry.get(LEAD)!.lanes[0]!;
+      before.registry.rememberWorkerTask(LEAD, laneId, randomUUID());
+      const deletion = f.rememberDeletion(true);
+
+      const database = openManagedLedger(f.root)!;
+      try {
+        database
+          .prepare("INSERT INTO orchestration_report_keys VALUES(?,?,'fixture-completion')")
+          .run(LEAD, laneId);
+        database
+          .prepare("INSERT INTO orchestration_worker_turn_aliases VALUES(?,?,'bridge-turn','turn')")
+          .run(LEAD, laneId);
+        database.exec(`CREATE TRIGGER fixture_fail_lead_removal
+          BEFORE DELETE ON orchestration_leads BEGIN
+            SELECT RAISE(ABORT, 'fixture release failed');
+          END;`);
+        await before.sessionGone(LEAD).catch(() => undefined);
+        expect(before.registry.leadOfLane(WORKER)?.lead.sessionId).toBe(LEAD);
+        await expect(
+          before.assignWorkers({ ...OWNER, sessionId: "claude-other", workers: [WORKER] }),
+        ).rejects.toThrow(codes.sessionIsAWorker);
+        database.exec("DROP TRIGGER fixture_fail_lead_removal");
+
+        const resumed = recovery === "same boot" ? before : f.start("boot-2");
+        if (resumed !== before) await before.close();
+        await resumed.catchUp();
+        expect(resumed.registry.get(LEAD)).toBeNull();
+        expect(resumed.registry.leadOfLane(WORKER)).toBeNull();
+        for (const table of [
+          "orchestration_worker_tasks",
+          "orchestration_worker_turn_aliases",
+          "orchestration_report_keys",
+        ])
+          expect(
+            database.prepare(`SELECT 1 FROM ${table} WHERE lead_id=?`).get(LEAD),
+          ).toBeUndefined();
+        expect(
+          database
+            .prepare(
+              "SELECT json_extract(result,'$.deleted') AS deleted FROM managed_commands WHERE request_id=?",
+            )
+            .get(deletion),
+        ).toEqual({ deleted: 1 });
+        expect(f.calls).toEqual([]);
+        await resumed.assignWorkers({ ...OWNER, sessionId: "claude-other", workers: [WORKER] });
+        expect(resumed.registry.leadOfLane(WORKER)?.lead.sessionId).toBe("claude-other");
+      } finally {
+        database.close();
+      }
+    },
+  );
+
+  it("releases a deleted Codex lead using its original success receipt", async () => {
+    const f = deletionFixture("omitted-outcome");
+    const before = f.start("boot-1");
+    await assignWorker(before);
+    const requestId = f.rememberDeletion(true);
+    await before.close();
+
+    const resumed = f.start("boot-2");
+    await resumed.catchUp();
+    expect(resumed.registry.get(LEAD)).toBeNull();
+    expect(resumed.registry.leadOfLane(WORKER)).toBeNull();
+    expect(readControlReceipt(f.root, { requestId, deviceId: DEVICE })).toMatchObject({
+      status: "accepted",
+      ack: { accepted: true, completed: true, deleted: true },
+    });
+  });
+
+  it.each(["unknown", "not-dispatched", null] as const)(
+    "keeps a deleted lead when explicit outcome contradicts success flags (%s)",
+    async (outcome) => {
+      const f = deletionFixture("omitted-outcome");
+      const orchestration = f.start("boot-1");
+      await assignWorker(orchestration);
+      f.rememberDeletion(true, outcome);
+      await orchestration.catchUp();
+      expect(orchestration.registry.leadOfLane(WORKER)?.lead.sessionId).toBe(LEAD);
+    },
+  );
+
+  it.each(["no receipt", "unconfirmed delete", "old receipt", "different lead generation"])(
+    "keeps a missing lead without proof that its generation was deleted (%s)",
+    async (reason) => {
+      const f = deletionFixture();
+      const orchestration = f.start("boot-1");
+      await assignWorker(orchestration);
+      if (reason === "no receipt") f.deleted();
+      else {
+        const id = f.rememberDeletion(reason !== "unconfirmed delete");
+        if (reason === "old receipt") {
+          const database = openManagedLedger(f.root)!;
+          try {
+            database
+              .prepare(
+                "UPDATE managed_commands SET evidence=json_remove(evidence,'$.projectAgentLeadCreatedAt') WHERE request_id=?",
+              )
+              .run(id);
+          } finally {
+            database.close();
+          }
+        }
+      }
+      if (reason === "different lead generation")
+        orchestration.registry.update(LEAD, (lead) => {
+          lead.createdAt = "2026-12-02T00:00:00Z";
+        });
+      await orchestration.catchUp();
+      expect(orchestration.registry.leadOfLane(WORKER)?.lead.sessionId).toBe(LEAD);
+    },
+  );
 });
 
 it.each(["missing", "legacy", "codex-managed", "devin-print", "antigravity-acp"] as const)(
@@ -985,6 +1265,134 @@ it("accepts the waiting worker's review verdict from a later native turn without
     delivered.mock.calls.filter(([, , text]) => text.includes("approved after 2 rounds")),
   ).toHaveLength(1);
 });
+
+it.each([false, true])(
+  "forwards a managed Claude verdict recovered from its Stop summary (compacted: %s)",
+  async (compacted) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const now = Date.now();
+    const root = directory();
+    const transcript = path.join(root, "managed.jsonl");
+    const worker = "claude-other";
+    const nativeId = randomUUID();
+    const turnId = randomUUID();
+    const promptKey = randomUUID();
+    const answerId = randomUUID();
+    const metadataId = randomUUID();
+    const summaryId = randomUUID();
+    const boundaryId = randomUUID();
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const { lanes, lives, calls } = host({
+      managed: async () => true,
+      endedTurns: async (id) =>
+        id === worker ? readClaudeWorkerEndedTurns(root, root, nativeId, transcript, {}) : [],
+      events: async () => [],
+    });
+    const orchestration = service(lanes, root, "boot-1", send);
+    const author = "codex-branch";
+    await orchestration.assignWorkers({ ...OWNER, workers: [worker, author] });
+    const [reviewer, writer] = orchestration.status(LEAD)!.lanes;
+    const { exchange } = parse(
+      await orchestration.call(LEAD, "worker_review", {
+        reviewer: reviewer!.name,
+        author: writer!.name,
+        subject: "Recovered review",
+        text: "Review this.",
+      }),
+    );
+    await orchestration.catchUp();
+    expect(calls).toHaveLength(1);
+    orchestration.workerTaskStarted(worker, String(calls[0]!.requestId), turnId);
+    const reply = `Review complete\n\n\`\`\`agentkib\n${JSON.stringify({
+      exchange,
+      round: 1,
+      result: "changes",
+      count: 1,
+      head: "fixture-head",
+    })}\n\`\`\``;
+    const rows = [
+      {
+        type: "user",
+        uuid: turnId,
+        turnPromptId: promptKey,
+        timestamp: new Date(now + 1_000).toISOString(),
+        message: { role: "user", content: "Review this." },
+      },
+      ...(compacted
+        ? [
+            { type: "system", subtype: "compact_boundary", uuid: boundaryId, parentUuid: null },
+            {
+              type: "user",
+              uuid: summaryId,
+              parentUuid: boundaryId,
+              isCompactSummary: true,
+              turnPromptId: promptKey,
+              message: { role: "user", content: "Context from the same turn." },
+            },
+          ]
+        : []),
+      {
+        type: "user",
+        uuid: metadataId,
+        parentUuid: compacted ? summaryId : turnId,
+        isMeta: true,
+        message: { role: "user", content: "Native transcript metadata." },
+      },
+      {
+        type: "assistant",
+        uuid: answerId,
+        parentUuid: metadataId,
+        message: {
+          role: "assistant",
+          model: "claude-opus",
+          stop_reason: "end_turn",
+          content: reply,
+        },
+      },
+      {
+        type: "system",
+        subtype: "stop_hook_summary",
+        uuid: randomUUID(),
+        parentUuid: answerId,
+        hookCount: 1,
+        hookErrors: [],
+        hasOutput: false,
+        preventedContinuation: false,
+        stopReason: "",
+        timestamp: new Date(now + 5_000).toISOString(),
+      },
+    ];
+    writeFileSync(
+      transcript,
+      rows
+        .map((row) =>
+          JSON.stringify({
+            ...row,
+            sessionId: nativeId,
+            entrypoint: "sdk-cli",
+          }),
+        )
+        .join("\n") + "\n",
+    );
+    lives.set(worker, {
+      status: "idle",
+      runtimeBootId: "boot",
+      executionMode: "claude-managed",
+      turnId: null,
+    });
+    vi.setSystemTime(now + 20_000);
+    await orchestration.catchUp();
+    vi.setSystemTime(now + 36_000);
+    await orchestration.catchUp();
+    expect(parse(await orchestration.call(LEAD, "worker_review", { exchange }))).toMatchObject({
+      waitingFor: writer!.name,
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toMatchObject({ sessionId: author });
+    expect(send).not.toHaveBeenCalled();
+  },
+);
 
 it("uses the missing terminal task scan to close a bound review and report once", async () => {
   const { lanes, lives, calls } = host({ managed: async () => true, endedTurns: async () => [] });

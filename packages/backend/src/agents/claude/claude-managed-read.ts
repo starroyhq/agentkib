@@ -6448,7 +6448,12 @@ export class ClaudeManagedReadOwner {
       record && !record.fresh
         ? this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace)
         : native?.transcript;
-    return readClaudeWorkerEndedTurns(this.dataDir, home, nativeId, transcript);
+    const runner = this.#runners.get(id);
+    const activeTurn =
+      runner?.hasWorker && runner.state.status !== "idle" ? runner.state.turnId : undefined;
+    const managed =
+      record && !record.fresh && !record.released ? { activeTurnId: activeTurn } : undefined;
+    return readClaudeWorkerEndedTurns(this.dataDir, home, nativeId, transcript, managed);
   }
 
   #mayAwaitFirstTranscript(record: ClaudeRecord): boolean {

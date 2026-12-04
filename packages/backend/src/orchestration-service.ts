@@ -201,6 +201,8 @@ export type LaneTurnEnd = {
 };
 
 export type LaneEndedTurn = LaneTurnEnd & {
+  /** This native input UUID identifies the completion without a time match. */
+  exactNativeTurn?: true;
   /** Provisional time pairing. The assignment's native receipt can override this. */
   pairedNativeTurn?: LaneTurnEnd;
   /** An unverified history match for this scan, usable only to check for repeat delivery. */

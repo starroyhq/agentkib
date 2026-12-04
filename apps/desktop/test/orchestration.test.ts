@@ -31,6 +31,7 @@ import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claud
 import {
   claudeWorkerHistoryTurns,
   claudeWorkerUnobservedTurns,
+  readClaudeWorkerEndedTurns,
 } from "../../../packages/backend/src/agents/claude/claude-worker-turns";
 import { codexTurnErrorEvent } from "../../../packages/backend/src/agents/codex/codex-turn-error";
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
@@ -692,6 +693,134 @@ it("accepts the waiting worker's review verdict from a later native turn without
     delivered.mock.calls.filter(([, , text]) => text.includes("approved after 2 rounds")),
   ).toHaveLength(1);
 });
+
+it.each([false, true])(
+  "forwards a managed Claude verdict recovered from its Stop summary (compacted: %s)",
+  async (compacted) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const now = Date.now();
+    const root = directory();
+    const transcript = path.join(root, "managed.jsonl");
+    const worker = "claude-other";
+    const nativeId = randomUUID();
+    const turnId = randomUUID();
+    const promptKey = randomUUID();
+    const answerId = randomUUID();
+    const metadataId = randomUUID();
+    const summaryId = randomUUID();
+    const boundaryId = randomUUID();
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const { lanes, lives, calls } = host({
+      managed: async () => true,
+      endedTurns: async (id) =>
+        id === worker ? readClaudeWorkerEndedTurns(root, root, nativeId, transcript, {}) : [],
+      events: async () => [],
+    });
+    const orchestration = service(lanes, root, "boot-1", send);
+    const author = "codex-branch";
+    await orchestration.assignWorkers({ ...OWNER, workers: [worker, author] });
+    const [reviewer, writer] = orchestration.status(LEAD)!.lanes;
+    const { exchange } = parse(
+      await orchestration.call(LEAD, "worker_review", {
+        reviewer: reviewer!.name,
+        author: writer!.name,
+        subject: "Recovered review",
+        text: "Review this.",
+      }),
+    );
+    await orchestration.catchUp();
+    expect(calls).toHaveLength(1);
+    orchestration.workerTaskStarted(worker, String(calls[0]!.requestId), turnId);
+    const reply = `Review complete\n\n\`\`\`agentkib\n${JSON.stringify({
+      exchange,
+      round: 1,
+      result: "changes",
+      count: 1,
+      head: "fixture-head",
+    })}\n\`\`\``;
+    const rows = [
+      {
+        type: "user",
+        uuid: turnId,
+        turnPromptId: promptKey,
+        timestamp: new Date(now + 1_000).toISOString(),
+        message: { role: "user", content: "Review this." },
+      },
+      ...(compacted
+        ? [
+            { type: "system", subtype: "compact_boundary", uuid: boundaryId, parentUuid: null },
+            {
+              type: "user",
+              uuid: summaryId,
+              parentUuid: boundaryId,
+              isCompactSummary: true,
+              turnPromptId: promptKey,
+              message: { role: "user", content: "Context from the same turn." },
+            },
+          ]
+        : []),
+      {
+        type: "user",
+        uuid: metadataId,
+        parentUuid: compacted ? summaryId : turnId,
+        isMeta: true,
+        message: { role: "user", content: "Native transcript metadata." },
+      },
+      {
+        type: "assistant",
+        uuid: answerId,
+        parentUuid: metadataId,
+        message: {
+          role: "assistant",
+          model: "claude-opus",
+          stop_reason: "end_turn",
+          content: reply,
+        },
+      },
+      {
+        type: "system",
+        subtype: "stop_hook_summary",
+        uuid: randomUUID(),
+        parentUuid: answerId,
+        hookCount: 1,
+        hookErrors: [],
+        hasOutput: false,
+        preventedContinuation: false,
+        stopReason: "",
+        timestamp: new Date(now + 5_000).toISOString(),
+      },
+    ];
+    writeFileSync(
+      transcript,
+      rows
+        .map((row) =>
+          JSON.stringify({
+            ...row,
+            sessionId: nativeId,
+            entrypoint: "sdk-cli",
+          }),
+        )
+        .join("\n") + "\n",
+    );
+    lives.set(worker, {
+      status: "idle",
+      runtimeBootId: "boot",
+      executionMode: "claude-managed",
+      turnId: null,
+    });
+    vi.setSystemTime(now + 20_000);
+    await orchestration.catchUp();
+    vi.setSystemTime(now + 36_000);
+    await orchestration.catchUp();
+    expect(parse(await orchestration.call(LEAD, "worker_review", { exchange }))).toMatchObject({
+      waitingFor: writer!.name,
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toMatchObject({ sessionId: author });
+    expect(send).not.toHaveBeenCalled();
+  },
+);
 
 it("uses the missing terminal task scan to close a bound review and report once", async () => {
   const { lanes, lives, calls } = host({ managed: async () => true, endedTurns: async () => [] });

@@ -37,7 +37,7 @@ export function leadReportDeliveryArgs(
 export function leadReportWait(
   lead: Lead,
   availability: {
-    reachable(): boolean;
+    unavailableSince: number | undefined;
     manualQuota(): boolean;
     terminalWait(): readonly ReportDeliveryTiming[];
   },
@@ -52,27 +52,29 @@ export function leadReportWait(
     ) ?? [];
   const manualQuota = lead.reason === "usage-limit" && availability.manualQuota();
   if (lead.reason === "usage-limit" && !manualQuota) return;
-  const unreachable = !availability.reachable();
+  const { unavailableSince } = availability;
   let count = 0;
   let since = Infinity;
-  const add = (timing: ReportDeliveryTiming | undefined) => {
+  const add = (timing: ReportDeliveryTiming | undefined, blockedSince?: number) => {
     if (!timing || !visible(timing.sourceLaneIds)) return;
-    since = Math.min(since, timing.since);
+    since = Math.min(since, Math.max(timing.since, blockedSince ?? -Infinity));
     count += timing.count;
   };
-  for (const report of reports)
-    if (
-      unreachable ||
+  for (const report of reports) {
+    const blocked =
       manualQuota ||
       report.failure?.code === "session-unavailable" ||
-      (report.failure?.code === "usage-limit" && report.failure.resumeWhen === "user")
-    )
-      add(reportDeliveryTiming(report));
+      (report.failure?.code === "usage-limit" && report.failure.resumeWhen === "user");
+    if (blocked || unavailableSince !== undefined)
+      add(reportDeliveryTiming(report), blocked ? undefined : unavailableSince);
+  }
   if (manualQuota)
     for (const parts of lead.pendingReportParts ?? [])
       for (const part of parts ?? [])
         if (typeof part.occurredAt === "number" && Number.isFinite(part.occurredAt))
           add({ count: 1, since: part.occurredAt, sourceLaneIds: part.sourceLaneIds });
-  if (unreachable || manualQuota) for (const timing of availability.terminalWait()) add(timing);
+  if (unavailableSince !== undefined || manualQuota)
+    for (const timing of availability.terminalWait())
+      add(timing, manualQuota ? undefined : unavailableSince);
   return count ? { count, since } : undefined;
 }

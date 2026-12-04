@@ -283,7 +283,11 @@ import {
 } from "./migration";
 import { handleLeadOwnTurn } from "./lead-turn-origin";
 import { NativeMemoryOwner, nativeMemoryQuerySchema } from "./native-memory";
-import { NATIVE_MEMORY_CHANGED, QUIT_WORK_RESULTS_CHANGED } from "@agentkib/runtime-protocol";
+import {
+  NATIVE_MEMORY_CHANGED,
+  PROJECT_AGENT_URGENT_TODO,
+  QUIT_WORK_RESULTS_CHANGED,
+} from "@agentkib/runtime-protocol";
 import { SCHEDULE_CHANGED, schedulesMayBeReady } from "@agentkib/runtime-protocol";
 
 const directMethodSignal = new AbortController().signal;
@@ -2695,6 +2699,7 @@ export class TypeScriptBackend {
       },
       queuedReportTiming: (id, pending) =>
         this.#claudeBridge?.queuedReportTiming(id, pending) ?? [],
+      urgentTodo: (notice) => this.notify(PROJECT_AGENT_URGENT_TODO, notice),
       managedLeadNeedsUser: (sessionId) => {
         if (!this.#claudeManaged?.managedWorkspace(sessionId)) return false;
         const state = claudeHostState.peek(sessionId);

@@ -16,7 +16,12 @@ import { createSessionNotifications } from "./session-notifications";
 const mocks = vi.hoisted(() => ({
   status: vi.fn<() => Promise<DesktopNotificationPermission>>(),
   requestPermission: vi.fn<() => Promise<DesktopNotificationPermission>>(),
-  show: vi.fn<(notice: { sessionId: string; body: string }) => Promise<boolean>>(),
+  show: vi.fn<
+    (
+      notice: { sessionId: string; body: string },
+      valid?: () => boolean | Promise<boolean>,
+    ) => Promise<boolean>
+  >(),
   permissionChanged: vi.fn<() => void>(),
 }));
 
@@ -89,9 +94,10 @@ it("recovers a timed-out macOS permission request on catalog activity without a 
   mocks.show.mockResolvedValue(true);
   await policy.initialize();
   const notifications = createSessionNotifications(runtime, {
-    remote: { onPushChanged: vi.fn() } as unknown as Parameters<
-      typeof createSessionNotifications
-    >[1]["remote"],
+    remote: {
+      onPushChanged: vi.fn(),
+      runtime: vi.fn().mockResolvedValue(["urgent"]),
+    } as unknown as Parameters<typeof createSessionNotifications>[1]["remote"],
     policy,
     workerStatus: async () => ({ worker: false, delegated: false }),
     computerName: async () => "Mac",

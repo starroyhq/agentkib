@@ -45,6 +45,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/electron/main/web/routes/device.ts` | `legacyReadState` | 保留旧已读授权窗口和拒绝形状。已读更新在写入迁移前沿用旧路径。 | 开关关闭或后台未声明范围证明。已读更新也适用。 | 淘汰旧后台且读取、写入迁移通过真包验收后删除。 |
 | `apps/desktop/electron/main/web/routes/session-reads.ts` | `legacySessionImage` | 保留旧图片读取的授权窗口和拒绝形状。 | 开关关闭或后台未声明范围证明。 | 淘汰旧后台且图片读取迁移通过真包验收后删除。 |
 | `apps/desktop/electron/main/web/session-read-scope-routes.test.ts` | `approveLegacyBrowser` | 用旧浏览器配对形状核对回包，包含旧手机依赖的空终止流。 | 仍支持连接的旧配对记录和旧手机 | 确认支持范围内的客户端不再依赖旧流握手后移除该夹具。 |
+| `apps/desktop/electron/main/web/push-subscription.test.ts` | `approveLegacyBrowser` | 用逐项授权的旧配对夹具核对主控汇报超时推送的工作区范围，新式只读配对仍覆盖全部已登记工作区。 | 仍支持逐项授权的配对凭据。 | 移除逐项授权配对后，用届时的工作区受限配对验证推送。 |
 | `packages/runtime-protocol/src/session-message.ts` | `legacyBytes` | 协商缺失或原生有旧预算时执行同一套字节与字符上限。 | 0.37.x 主机和较小消息预算的通道 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/runtime-protocol/src/session-message.ts` | `legacyCharacters` | 协商缺失或原生有旧预算时执行同一套字节与字符上限。 | 0.37.x 主机和较小消息预算的通道 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/runtime-protocol/src/generated/remote-contract.ts` | `legacyBytes` | 让 TS 和 Dart 从同一契约读取旧主机的限制。 | 0.37.x 和早期主机 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |

@@ -1,0 +1,120 @@
+// @vitest-environment node
+import { EventEmitter } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PROJECT_AGENT_URGENT_TODO } from "@agentkib/runtime-protocol";
+import { expect, it, vi } from "vitest";
+import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
+import { requestUserTodo } from "../../../packages/backend/src/orchestration/user-todo-request";
+import type { RuntimeHost } from "../electron/main/runtime-host";
+import { NotificationPolicyStore } from "../electron/main/push/policy";
+import { createSessionNotifications } from "../electron/main/push/session-notifications";
+
+const mocks = vi.hoisted(() => ({
+  show: vi.fn<(notice: unknown, valid?: () => boolean | Promise<boolean>) => Promise<boolean>>(),
+}));
+
+vi.mock("electron", () => ({ powerMonitor: { getSystemIdleState: () => "active" } }));
+vi.mock("../electron/main/push/desktop-notification-platform", () => ({
+  createDesktopNotificationPlatform: () => ({
+    status: vi.fn().mockResolvedValue("authorized"),
+    show: mocks.show,
+    dismiss: vi.fn().mockResolvedValue(undefined),
+    close: vi.fn(),
+  }),
+}));
+vi.mock("../electron/main/push/notifier", () => ({
+  PushNotifier: class {
+    update() {}
+    refresh() {}
+    async stop() {}
+  },
+}));
+
+it("shows one local notification for a committed blocking todo from the Lead tool", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agentkib-test-urgent-todo-"));
+  const policy = new NotificationPolicyStore(directory);
+  const runtime = new EventEmitter() as RuntimeHost;
+  const leadId = "indexed-lead";
+  const owner = new OrchestrationService(
+    directory,
+    "fixture",
+    {
+      session: (id) =>
+        id === leadId ? { workspaceId: "workspace", agent: "codex", title: "Lead" } : null,
+      live: async () => ({ status: "idle" }),
+      control: async () => ({}),
+      events: async () => [],
+      workspaces: () => [{ id: "workspace", name: "Workspace" }],
+      urgentTodo: (notice) => runtime.emit("notification", PROJECT_AGENT_URGENT_TODO, notice),
+    },
+    () => true,
+  );
+  mocks.show.mockReset().mockImplementation(async (_notice, valid) => (await valid?.()) ?? true);
+  await policy.initialize();
+  const notifications = createSessionNotifications(runtime, {
+    remote: {
+      onPushChanged: vi.fn(),
+      runtime: async (request: Record<string, unknown>) =>
+        requestUserTodo(owner.userTodos, request),
+    } as unknown as Parameters<typeof createSessionNotifications>[1]["remote"],
+    policy,
+    workerStatus: async () => ({ worker: false, delegated: false }),
+    computerName: async () => "Mac",
+    trace: undefined,
+    locale: () => "en-US",
+    isViewing: () => false,
+    open: vi.fn(),
+    handle: vi.fn(),
+    observeSession: vi.fn(),
+    refreshCatalog: vi.fn(),
+  });
+  try {
+    owner.designate({ sessionId: leadId, workspaceId: "workspace", deviceId: "desktop-local" });
+    notifications.update([
+      {
+        title: "Lead",
+        agent: "codex",
+        workspace_id: "workspace",
+        availability: "readable",
+        updated_at: "2026-12-05T00:00:00Z",
+        id: "catalog-row",
+        indexedSessionId: leadId,
+        orchestration: { role: "lead" },
+      },
+    ]);
+    const add = async (urgency: "normal" | "blocking") =>
+      JSON.parse(
+        (
+          await owner.call(leadId, "worker_usertodo", {
+            action: "add",
+            kind: "action",
+            urgency,
+            title: urgency + " fixture",
+            body: "Private todo body",
+          })
+        ).text,
+      );
+    expect(await add("normal")).toMatchObject({ accepted: true });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(mocks.show).not.toHaveBeenCalled();
+    expect(await add("blocking")).toMatchObject({ accepted: true });
+    expect(await add("blocking")).toMatchObject({ accepted: true });
+    await vi.waitFor(() =>
+      expect(mocks.show).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          sessionId: "catalog-row",
+          notificationKey: "todo:indexed-lead",
+          body: "To-dos · 1 blocking",
+        }),
+        expect.any(Function),
+      ),
+    );
+    await expect(mocks.show.mock.results[0]?.value).resolves.toBe(true);
+  } finally {
+    await notifications.stop();
+    await owner.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

@@ -10,7 +10,7 @@ import { UserTodoService } from "./orchestration/user-todo-service";
 import { completeSessionDeletion } from "./orchestration/session-deletion";
 import { leadOverview } from "./orchestration/lead-overview";
 import { dispatchContinuation } from "./orchestration/worker-continue";
-import type { ConversationReadState } from "@agentkib/runtime-protocol";
+import type { ConversationReadState, ProjectAgentUrgentTodo } from "@agentkib/runtime-protocol";
 import {
   workerRoleDelivery,
   workerRoleGeneration,
@@ -288,6 +288,7 @@ export type DeferredCodexSendResult =
  * The existing session controls and reads. Calls about a Worker go to its assigned provider.
  */
 export type LaneHost = {
+  urgentTodo?(notice: ProjectAgentUrgentTodo): void;
   terminalLeadOwnsEndpoint?(id: string): boolean;
   resumeDueUsageLimit?(sessionId: string): void;
   workerQueueChanged?(sessionId: string): void;
@@ -449,6 +450,8 @@ export class OrchestrationService {
       {
         session: lanes.session,
         changed: delegationChanged,
+        urgent: ({ origin, id }) =>
+          lanes.urgentTodo?.({ sessionId: origin.leadSessionId, todoId: id }),
       },
       bootId,
     );

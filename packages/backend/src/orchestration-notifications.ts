@@ -86,6 +86,7 @@ type NotificationSource = {
 /** Stable assignments and the transient work that determines whether to notify. */
 export class OrchestrationNotifications {
   #preparing = new Map<string, Map<string, number>>();
+  #unavailableSince = new Map<string, number>();
 
   constructor(private readonly source: NotificationSource) {}
 
@@ -134,8 +135,10 @@ export class OrchestrationNotifications {
   }
 
   remove(leadId: string, laneId?: string): void {
-    if (laneId === undefined) this.#preparing.delete(leadId);
-    else {
+    if (laneId === undefined) {
+      this.#preparing.delete(leadId);
+      this.#unavailableSince.delete(leadId);
+    } else {
       const preparing = this.#preparing.get(leadId);
       if (preparing?.delete(laneId) && !preparing.size) this.#preparing.delete(leadId);
     }
@@ -143,6 +146,7 @@ export class OrchestrationNotifications {
 
   clear(): void {
     this.#preparing.clear();
+    this.#unavailableSince.clear();
   }
 
   roles(hiddenAssignments?: Set<string>): Map<string, SessionRole> {
@@ -159,6 +163,7 @@ export class OrchestrationNotifications {
       };
       try {
         if (!source.leadEnabled(lead.sessionId)) {
+          this.#unavailableSince.delete(lead.sessionId);
           // Persisted assignments still require management permission for deletion.
           hiddenAssignments?.add(lead.sessionId);
           for (const lane of lead.lanes) hiddenAssignments?.add(lane.sessionId);
@@ -231,10 +236,16 @@ export class OrchestrationNotifications {
 
   reportWait(lead: Lead, visibleLaneIds?: ReadonlySet<string>): LeadReportWait | undefined {
     try {
+      const id = lead.sessionId;
+      const unavailableSince = this.source.leadReachable(id)
+        ? undefined
+        : (this.#unavailableSince.get(id) ?? Date.now());
+      if (unavailableSince === undefined) this.#unavailableSince.delete(id);
+      else this.#unavailableSince.set(id, unavailableSince);
       return leadReportWait(
         lead,
         {
-          reachable: () => this.source.leadReachable(lead.sessionId),
+          unavailableSince,
           manualQuota: () => this.source.leadLimitNeedsUser(lead.sessionId),
           terminalWait: () =>
             this.source.queuedReportTiming(

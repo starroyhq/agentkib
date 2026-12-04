@@ -113,11 +113,14 @@ export function createDesktopNotificationPlatform(onClick: (sessionId: string) =
     },
     async show(
       { sessionId, title, body, silent, notificationKey = sessionId }: SessionNotice,
-      canShow = () => true,
+      canShow: () => boolean | Promise<boolean> = () => true,
     ) {
       if (closed || !supported || (center && (await status()) !== "authorized")) return false;
       if (cards.has(notificationKey)) await dismiss(notificationKey);
-      if (closed || cards.has(notificationKey) || !canShow()) return false;
+      if (closed || cards.has(notificationKey)) return false;
+      const allowed = canShow();
+      if (!(typeof allowed === "boolean" ? allowed : await allowed)) return false;
+      if (closed || cards.has(notificationKey)) return false;
       const notification = new Notification({
         id: notificationId(notificationKey),
         groupId,

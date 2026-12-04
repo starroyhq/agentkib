@@ -67,6 +67,17 @@ export function createSessionNotifications(
   const projectAgent = new DesktopProjectAgentNotices({
     platform,
     canDeliver: (kind) => permitted() && policy.desktopDelivery(kind),
+    async openBlockingTodos(leadSessionId, workspaceId, ids) {
+      const open = await remote
+        .runtime({
+          operation: "user-todo",
+          todoAction: "notification-open",
+          workspaces: [workspaceId],
+          input: { leadSessionId, workspaceId, ids },
+        })
+        .catch(() => undefined);
+      return Array.isArray(open) ? new Set(open) : undefined;
+    },
     isViewing: options.isViewing,
     silent: away,
     locale: options.locale,

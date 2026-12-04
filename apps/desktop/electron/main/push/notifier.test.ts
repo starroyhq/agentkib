@@ -1844,3 +1844,31 @@ it("holds an overdue Lead report while present, then sends one redacted alert pe
   expect(h.take()).toEqual([]);
   await h.notifier.stop();
 });
+
+it("waits the full ten minutes while away and defers delivery while the Lead is being viewed", async () => {
+  let viewing = false;
+  const h = harness(undefined, { isViewing: (id) => id === "lead" && viewing });
+  const since = h.now();
+  h.notifier.update([
+    {
+      ...session("lead", "idle"),
+      orchestration: { role: "lead", reportWait: { since, count: 2 } },
+    },
+  ]);
+  h.advance(10 * MINUTE - 1);
+  h.notifier.refresh();
+  await settle();
+  expect(h.take()).toEqual([]);
+  h.advance(1);
+  viewing = true;
+  h.notifier.refresh();
+  await settle();
+  expect(h.take()).toEqual([]);
+  viewing = false;
+  h.notifier.refresh();
+  await settle();
+  expect(h.take().map(alertOf)).toEqual([
+    expect.objectContaining({ kind: "lead-unreachable", summary: "2 reports pending" }),
+  ]);
+  await h.notifier.stop();
+});

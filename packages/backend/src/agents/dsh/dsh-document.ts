@@ -1,9 +1,12 @@
 import { z } from "zod";
-import type { DshBridgeDocumentRecord, HistoryRecordKind } from "@agentkib/runtime-protocol";
+import {
+  DSH_IMAGE_TYPES,
+  type DshBridgeDocumentRecord,
+  type HistoryRecordKind,
+} from "@agentkib/runtime-protocol";
 import { finishDocument, type DocumentSource } from "../../session-document-providers";
 import type { DocumentOptions, SessionDocument } from "../../session-model";
 
-export const DSH_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
 /** One image a history record names; anything else is dropped rather than shown. */
 export const historyImageSchema = z
   .object({

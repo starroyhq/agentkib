@@ -9,12 +9,15 @@ export {
   dshBridgePluginCompatibility,
 } from "agentkib-dsh-bridge/compatibility.js";
 
+export const DSH_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
+
 export const DSH_BRIDGE_PROTOCOL = 1 as const;
 export const DSH_BRIDGE_PLUGIN_VERSION: string = DSH_BRIDGE_COMPATIBILITY.pluginVersion;
 export const DSH_BRIDGE_PATHS = {
   register: "/v1/register",
   report: "/v1/report",
   poll: "/v1/poll",
+  idleAdmission: "/v1/idle-admission",
   result: "/v1/result",
   /** A Project Agent's worker tool call (service `leadTools`). */
   leadCall: "/v1/lead-call",
@@ -38,6 +41,9 @@ export interface DshBridgeServices {
   turnScopedCancel?: boolean;
   /** Managed rc.5 runtimes can record a quit interruption for recovery on reopen. */
   quitWork?: boolean;
+  /** Starts a host-queued entry without entering the native queue behind other work. */
+  idlePrompt?: boolean;
+  queueMigration?: boolean;
   /** Reads the native context-pressure projection without resuming the session. */
   contextUsage?: boolean;
   approvals: boolean;
@@ -204,6 +210,22 @@ export type DshBridgePromptPart =
       name: string;
     };
 
+export type DshIdlePromptSource = {
+  requestId: string;
+  messageId: string;
+  reclaimed?: true;
+};
+
+export type DshNativeQueuePart =
+  | { type: "text"; text: string }
+  | { type: "image" | "file"; attachment: { attachmentId: string; mediaType: string } };
+
+export type DshIdlePromptPermit = {
+  id: string;
+  generation: string;
+  expiresAt: number;
+};
+
 export interface DshBridgeSessionState {
   sessionId: string;
   live: boolean;
@@ -305,7 +327,13 @@ export type DshBridgeCommand = { commandId: string } & (
   | { type: "context-usage"; sessionId: string }
   /** One page of the session's conversation after `after`, read up to `through` when given. */
   | { type: "document"; sessionId: string; after?: number; through?: number }
-  | { type: "verify"; sessionId: string; requestId: string }
+  | {
+      type: "verify";
+      sessionId: string;
+      requestId: string;
+      idlePrompt?: true;
+      source?: DshIdlePromptSource;
+    }
   /**
    * A message. One that names a command of the session's agent runs as that command, as in DSH's
    * own window; the reply then carries `command` and the command's outcome. `fullAccess` says
@@ -318,6 +346,24 @@ export type DshBridgeCommand = { commandId: string } & (
       mode: "queue" | "steer";
       content: DshBridgePromptPart[];
       fullAccess?: boolean;
+    }
+  | {
+      type: "idle-prompt";
+      sessionId: string;
+      requestId: string;
+      permit: DshIdlePromptPermit;
+      source?: DshIdlePromptSource;
+      content: (DshBridgePromptPart | DshNativeQueuePart)[];
+    }
+  | { type: "idle-prompt-revoke"; permit: DshIdlePromptPermit }
+  | { type: "queue-migration-requests"; sessionId: string }
+  | { type: "queue-migration-read"; sessionId: string; requestIds: string[] }
+  | { type: "queue-migration-check"; sessionId: string; requestId: string; cursor: number }
+  | {
+      type: "queue-migration-cut";
+      sessionId: string;
+      generation: string;
+      item: { id: string; requestId: string; signature: string };
     }
   /** One image the session's log references, as `{ mediaType, data }` with base64 data. */
   | { type: "image"; sessionId: string; attachmentId: string }

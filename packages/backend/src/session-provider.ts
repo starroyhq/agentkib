@@ -46,7 +46,11 @@ interface SessionExecutor {
 export interface SessionProvider extends SessionExecutor {
   readonly agent: SessionProviderAgent;
   readonly createOperation: string;
-  options(scope: { workspaceId?: unknown; includeModels?: boolean }): Promise<unknown>;
+  options(scope: {
+    workspaceId?: unknown;
+    includeModels?: boolean;
+    forTeamTemplate?: true;
+  }): Promise<unknown>;
   workspaceResources?(workspaceId: string): Promise<unknown>;
   create(fields: Record<string, unknown>): Promise<unknown>;
   settingsState(request: Record<string, unknown>): Promise<unknown>;

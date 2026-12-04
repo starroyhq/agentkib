@@ -1224,6 +1224,8 @@ export class WebAccessService {
           ? {
               [REMOTE_CAPABILITIES.access.projectAgentAssignmentVersion]:
                 REMOTE_FEATURE_VERSIONS.projectAgentAssignmentVersion,
+              [REMOTE_CAPABILITIES.access.projectAgentTeamTemplateVersion]:
+                REMOTE_FEATURE_VERSIONS.projectAgentTeamTemplateVersion,
             }
           : {}),
         ...(device && !trustedLocal && !browser.ended

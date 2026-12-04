@@ -9,6 +9,7 @@ import {
   REMOTE_ERROR_CONTRACT,
   REMOTE_CONTROL_OUTCOMES as outcomes,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT as assignment,
+  REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT as team,
   RUNTIME_METHODS,
 } from "@agentkib/runtime-protocol";
 import { RuntimeRequestError } from "../runtime-host";
@@ -207,6 +208,81 @@ describe("Project Agent from a paired device", () => {
     await rm(directory, { recursive: true, force: true });
   });
 
+  it("routes team reads and scoped writes with the current device and template revision", async () => {
+    await startService();
+    const device = await phone();
+    const restricted = await scopedBrowser(true);
+    const endpoint = "managed/project-agent";
+    const read = endpoint + "?sessionId=claude-session&operation=" + team.readQueryOperation;
+    const settings = {
+      workspaceId: "first",
+      templates: [],
+      suggestions: [],
+      team: { revision: 0, teamRevision: 0, templateId: null, positions: [] },
+    };
+    const saving = {
+      templateId: "software-development",
+      tier: 2,
+      expectedRevision: 0,
+      expectedTeamRevision: 0,
+    };
+    const write = { sessionId: "claude-session", operation: team.saveWireOperation, ...saving };
+    expect((await device.api("access")).data.projectAgentTeamTemplateVersion).toBe(1);
+    await expect(restricted.api(endpoint, write)).resolves.toMatchObject({ status: 403 });
+    expect(leadCalls()).toEqual([]);
+    managed.mockResolvedValueOnce(settings).mockResolvedValueOnce({
+      ...settings,
+      team: { ...settings.team, templateId: "software-development" },
+    });
+    expect(await restricted.api(read)).toEqual({ status: 200, data: settings });
+    expect(await device.api(endpoint, write)).toMatchObject({
+      status: 200,
+      data: { team: { templateId: "software-development" } },
+    });
+    expect(leadCalls()).toEqual([
+      {
+        operation: team.readOperation,
+        sessionId: "claude-session",
+        deviceId: restricted.id,
+        authorizedWorkspaceIds: ["first"],
+        team: {},
+      },
+      {
+        operation: team.saveOperation,
+        sessionId: "claude-session",
+        deviceId: device.id,
+        authorizedWorkspaceIds: ["first", "second"],
+        team: saving,
+      },
+    ]);
+    managed.mockRejectedValueOnce(new Error(codes.staleState));
+    expect(await device.api(endpoint, write)).toMatchObject({ status: 409 });
+  });
+
+  it("does not return a template read after the paired workspace grant changes", async () => {
+    await startService();
+    const device = await phone();
+    const pending = deferred();
+    const entered = deferred();
+    managed.mockImplementationOnce(async () => {
+      entered.release();
+      await pending.ready;
+      return { workspaceId: "first", templates: [{ label: "Before revocation" }] };
+    });
+    const read = device.api(
+      "managed/project-agent?sessionId=claude-session&operation=" + team.readQueryOperation,
+    );
+    try {
+      await entered.ready;
+      registered = ["first"];
+    } finally {
+      pending.release();
+    }
+    const result = await read;
+    expect(result).toMatchObject({ status: 409, data: { error: codes.accessChanged } });
+    expect(JSON.stringify(result.data)).not.toContain("Before revocation");
+  });
+
   it("publishes independent Project Agent and Worker declarations in the paired catalog", async () => {
     await startService(false);
     const device = await phone();
@@ -297,6 +373,41 @@ describe("Project Agent from a paired device", () => {
       data: { error: codes.permissionDenied },
     });
     expect(leadCalls()).toHaveLength(1);
+  });
+
+  it("forwards a single template position through the existing scoped assignment route", async () => {
+    await startService();
+    const device = await phone();
+    const endpoint = "managed/project-agent";
+    const teamPosition = { positionId: "pos-dev-1", expectedRevision: 1, expectedTeamRevision: 2 };
+    const body = { ...assignWorkers(["codex-worker"]), teamPosition };
+    expect(
+      await device.api(endpoint, { ...body, workers: ["codex-worker", "second-worker"] }),
+    ).toMatchObject({ status: 400 });
+    expect(leadCalls()).toEqual([]);
+    managed.mockResolvedValueOnce({ lead }).mockResolvedValueOnce({
+      lead: {
+        ...lead,
+        workers: [{ sessionId: "codex-worker", roleId: "backend", positionId: "pos-dev-1" }],
+      },
+      capable: true,
+    });
+    expect(await device.api(endpoint, body)).toMatchObject({
+      status: 200,
+      data: {
+        controlOutcome: assignment.assignSuccessOutcome,
+        lead: {
+          workers: [{ sessionId: "codex-worker", positionId: "pos-dev-1", roleId: "backend" }],
+        },
+      },
+    });
+    expect(leadCalls().at(-1)).toMatchObject({
+      operation: assignment.assignOperation,
+      workers: ["codex-worker"],
+      teamPosition,
+      deviceId: device.id,
+      authorizedWorkspaceIds: ["first", "second"],
+    });
   });
 
   it("uses the current access policy and catalog Agent when returning remote candidates", async () => {

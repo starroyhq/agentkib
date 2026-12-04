@@ -10,6 +10,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/backend/src/orchestration/team-template/store.ts` | `Compatibility: A ledger without team tables starts in free mode.` | 无模板表时以自由模式读取，首次保存才创建独立表；回退后旧宿主忽略表，再升级恢复工作区模板。 | 0.37.8 及更早桌面写出的宿主账本。 | 支持的升级来源都有表后才评估删除缺表分支，自由模式仍保留。 |
+| `packages/backend/src/orchestration-registry.ts` | `Compatibility: Older leads omit tier, position bindings and the team revision.` | 档位、位置、角色 ID、临时代行和修订号是可选的委派 JSON 字段。旧宿主以原有职责读取并保留存量键；旧宿主新指派的会话回到新版时没有位置。 | 支持的桌面升级及回退来源。 | 支持范围内的升级、回退均理解模板字段并验证旧记录往返后再移除登记。 |
 | `packages/backend/src/orchestration-registry.ts` | `Compatibility: An old host applied its default limit as a hard pause.` | 升级后解除默认 25 轮留下的自动暂停，自设上限与人工暂停仍保留。新记录的轮次提醒、职责送达与最后派活信息是可选 JSON 键，旧宿主仍可读取。 | 0.37.6 及更早宿主写出的委派记录。 | 按 U45 保留至 0.38.0（含），且受支持的升级、回退来源都不会再留下默认轮次暂停。 |
 | `packages/backend/src/orchestration-registry.ts` | `Compatibility: Older hosts preserve the optional continuation claim in the lane JSON.` | `lane.continuationClaim` 是可选 JSON 键，与原任务表的续发来源在同一事务中查重并写入。旧记录缺键可读，0.37.6 读取和写回通道时保留该键，账本结构不变。 | 0.37.6 及更早宿主共用的委派记录和托管账本。 | 按 U45 保留至 0.38.0（含），再核对受支持的升级、降级及数据保留范围。 |
 | `packages/backend/src/agents/antigravity/antigravity-history.ts` | `A fallback starts a local snapshot. Keep its cursor bound to that source.` | ACP 历史不可读时，旧 ACP 会话 ID 仍可打开同工作区的 App／IDE 本地历史，旧游标保持原来源。 | 保存了原始 ACP 会话 ID 的索引及本地 App／IDE 记录。 | 受支持版本均采用统一会话键，且分页保存了读源和归属后，移除此跨来源兼容。 |

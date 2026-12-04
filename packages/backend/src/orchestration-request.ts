@@ -1,3 +1,10 @@
+import type { WebReadRequests } from "./web-read";
+import type { OrchestrationService } from "./orchestration-service";
+import {
+  isTeamTemplateOperation,
+  readTeamInput,
+  teamPositionSchema,
+} from "./orchestration/team-template/schema";
 import {
   PROJECT_AGENT_MAX_WORKERS,
   REMOTE_ERROR_CODES,
@@ -72,7 +79,8 @@ function remoteAssignmentWorkspaces(
     deviceId === PROJECT_AGENT_LOCAL_OWNER ||
     (params.operation !== optionsOperation &&
       params.operation !== assignOperation &&
-      params.operation !== "lead-worker-continue")
+      params.operation !== "lead-worker-continue" &&
+      !isTeamTemplateOperation(params.operation))
   )
     return;
   if (params.authorizedWorkspaceIds === undefined)
@@ -128,6 +136,9 @@ export function assignedWorkersInput(
     deviceId,
     workspaceId,
     workers,
+    ...(Object.hasOwn(params, "teamPosition") && {
+      teamPosition: readTeamInput(teamPositionSchema, params.teamPosition),
+    }),
     authorizedWorkspaceIds: assignmentWorkspaces,
     assignmentProject: assignmentWorkspaces
       ? projectAssignmentBinding(params.assignmentProject, workers)
@@ -152,7 +163,11 @@ export async function scopedProjectAgentRequest<T>(
     const sessionId = projectAgentId(params.sessionId);
     const deviceId = projectAgentId(params.deviceId);
     const assignmentWorkspaces = remoteAssignmentWorkspaces(params, deviceId);
-    if (assigning || (assignmentWorkspaces && params.operation === "lead-worker-continue"))
+    if (
+      assigning ||
+      (assignmentWorkspaces &&
+        (params.operation === "lead-worker-continue" || isTeamTemplateOperation(params.operation)))
+    )
       tracked = admissions.track(deviceId);
     return await run({
       sessionId,
@@ -167,4 +182,41 @@ export async function scopedProjectAgentRequest<T>(
   } finally {
     tracked?.release();
   }
+}
+
+export async function designateFromRequest(
+  orchestration: OrchestrationService,
+  { sessionId, deviceId }: ProjectAgentRequestScope,
+  workspaceId: string | undefined,
+  params: Record<string, unknown>,
+  confirm: (workspaceId: string, designate: () => void) => Promise<void>,
+) {
+  const { availability } = await orchestration.leadEligibility(sessionId, workspaceId);
+  if (!availability.available) throw new Error(availability.reason);
+  if (!workspaceId) throw new Error(REMOTE_ERROR_CODES.sessionWorkspaceUnavailable);
+  const scope = params.scope && typeof params.scope === "object" ? params.scope : undefined;
+  await confirm(workspaceId, () =>
+    orchestration.designate({
+      sessionId,
+      deviceId,
+      workspaceId,
+      scope: scope as Parameters<OrchestrationService["designate"]>[0]["scope"],
+    }),
+  );
+}
+
+export function confirmCodexLeadForRequest(
+  owner: () => Pick<WebReadRequests, "adoptCodexLead"> | undefined,
+  { sessionId, deviceId }: ProjectAgentRequestScope,
+  adopt: boolean | undefined,
+) {
+  return async <T>(workspaceId: string, confirm: () => T): Promise<T> =>
+    adopt
+      ? owner()!.adoptCodexLead(
+          sessionId,
+          workspaceId,
+          deviceId !== PROJECT_AGENT_LOCAL_OWNER,
+          confirm,
+        )
+      : confirm();
 }

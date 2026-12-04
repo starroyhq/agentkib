@@ -173,11 +173,9 @@ import {
   progressSignal,
   reasonCode,
   ACCESS_REASONS,
-  offlineState,
   observeWorkerOutage,
-  type WorkerOutage as Offline,
+  offlineState,
   observedTurn,
-  visibleWorkerLimit,
   workerCommands,
   workerHostQueue,
   workerIsRunning,
@@ -189,6 +187,17 @@ import {
   type WorkerProgress,
   type WorkerWatch,
 } from "./orchestration-worker-state";
+import { bindTeamPosition } from "./orchestration/team-template/mutations";
+import { requestTeamTemplate } from "./orchestration/team-template/runtime";
+import { readTeamWorkspace, teamWorkspace } from "./orchestration/team-template/store";
+import { teamRole, type TeamObservation } from "./orchestration/team-template/view";
+import {
+  CODEX_OWNER_WAIT_REASON,
+  deferredCodexSend,
+  projectListedWorkers,
+  workerHealthView,
+} from "./orchestration/worker-list";
+import type { ProjectAgentRequestScope } from "./orchestration-request";
 
 export type LaneTurnEnd = {
   turnId: string;
@@ -339,25 +348,10 @@ const SERVER_NAME = "agentkib_workers";
 export const LEAD_ALLOWED_TOOLS = Object.freeze([`mcp__${SERVER_NAME}`]);
 /** One notice per worker and minute that the person worked on it directly. */
 const INTERVENTION_QUIET_MS = 60_000;
-const CODEX_OWNER_WAIT_REASON = "codex-waiting-for-owner";
 /** The default 10-minute silence threshold gives commands one hour before a note. */
 const LONG_COMMAND_FACTOR = 6;
 /** Pauses that end when the person sends the lead a message (`userSpoke`). */
 const RESUMED_BY_MESSAGE = new Set(["auto-turn-limit", "auto-turn-runaway", "usage-limit"]);
-
-function deferredCodexSend(
-  lane: Lane,
-  live: Record<string, unknown> | null,
-): { requestId: string; status: "waiting-for-owner" | "paused" } | null {
-  const wait = live?.ownerWait;
-  return isObject(wait) &&
-    wait.source === "worker" &&
-    wait.laneId === lane.id &&
-    typeof wait.requestId === "string" &&
-    (wait.status === "waiting-for-owner" || wait.status === "paused")
-    ? { requestId: wait.requestId, status: wait.status }
-    : null;
-}
 
 const text = (value: unknown) => ({ text: JSON.stringify(value) });
 /** What decides which tools a lead has: whether it may decide approvals, and which, or answers. */
@@ -549,6 +543,7 @@ export class OrchestrationService {
     deviceId,
     workspaceId,
     workers,
+    teamPosition,
     authorizedWorkspaceIds,
     assignmentProject,
     mayDelegateApprovals,
@@ -556,7 +551,11 @@ export class OrchestrationService {
     beforeRegistration,
     prepareLead,
   }: AssignWorkersInput): Promise<{ designated: boolean }> {
-    if (!workers.length || new Set(workers).size !== workers.length)
+    if (
+      !workers.length ||
+      new Set(workers).size !== workers.length ||
+      (teamPosition && workers.length !== 1)
+    )
       throw new Error(REMOTE_ERROR_CODES.invalidLeadRequest);
     if (workers.length > PROJECT_AGENT_MAX_WORKERS)
       throw new Error(REMOTE_ERROR_CODES.workerLimitReached);
@@ -610,15 +609,16 @@ export class OrchestrationService {
     const register = () => {
       admission?.throwIfAborted();
       verifyProject();
-      return this.registry.registerWorkers(
+      let replacement: Lane | undefined;
+      const registered = this.registry.registerWorkers(
         sessionId,
-        (lead, names) => {
+        (lead, names, database) => {
           if (authorizedWorkspaceIds) requireRegistered(requireScope(lead));
           if (lead.paused) throw new Error(REMOTE_ERROR_CODES.delegationPaused);
-          if (lead.lanes.length + candidates.length > PROJECT_AGENT_MAX_WORKERS)
+          if (!teamPosition && lead.lanes.length + candidates.length > PROJECT_AGENT_MAX_WORKERS)
             throw new Error(REMOTE_ERROR_CODES.workerLimitReached);
           let number = 1;
-          const assigned = candidates.map((worker) => {
+          let assigned = candidates.map((worker) => {
             access.require(worker.id);
             const current = this.#workerSession(worker.id);
             if (current.agent !== worker.agent || current.workspaceId !== worker.workspaceId)
@@ -627,6 +627,17 @@ export class OrchestrationService {
             const name = `worker-${number++}`;
             return this.#newLane(name, worker.id, worker.workspaceId, worker.agent);
           });
+          if (teamPosition) {
+            const binding = bindTeamPosition(
+              database,
+              lead,
+              workspaceId,
+              teamPosition,
+              assigned[0]!,
+            );
+            assigned = binding.additions;
+            replacement = binding.replacement;
+          }
           // The owner who assigns the sessions authorizes the expanded scope.
           lead.deviceId = deviceId;
           lead.scope = this.#effectiveScope(lead, workspaceId, assigned);
@@ -643,6 +654,8 @@ export class OrchestrationService {
         }),
         beforeRegistration,
       );
+      if (replacement) this.#afterWorkerRemoved(sessionId, replacement.sessionId, replacement.id);
+      return registered;
     };
     return prepareLead ? prepareLead(register) : register();
   }
@@ -736,6 +749,10 @@ export class OrchestrationService {
       addLeadRecord(lead, "close", lane!.id, null, outcome);
       return lane!.id;
     });
+    this.#afterWorkerRemoved(sessionId, worker, laneId);
+  }
+
+  #afterWorkerRemoved(sessionId: string, worker: string, laneId: string) {
     this.#interventions.delete(worker);
     this.#notifications.remove(sessionId, laneId);
     this.lanes.workerQueueChanged?.(worker);
@@ -2042,6 +2059,7 @@ export class OrchestrationService {
         recovering: (lead) => this.#showsRecovery(lead),
         scope: (lead, id) => this.#effectiveScope(lead, id),
         reviews: (lead, ids) => this.#reviews.overview(lead, ids),
+        teamObservation: (lane, live) => this.#teamObservation(lane, live),
       },
       sessionId,
       workspaceId,
@@ -2183,7 +2201,10 @@ export class OrchestrationService {
         case "worker_settings":
           if (Object.hasOwn(input, "role")) {
             assertWorkerRoleToolInput(input);
-            return this.registry.update(leadId, (current) => {
+            return this.registry.update(leadId, (current, database) => {
+              const workspace = this.lanes.session(leadId)?.workspaceId;
+              if (workspace && teamWorkspace(database, workspace).template)
+                throw new Error(REMOTE_ERROR_CODES.permissionDenied);
               const lane = this.#lane(current, input);
               return text({
                 accepted: true,
@@ -2286,93 +2307,59 @@ export class OrchestrationService {
     return live;
   }
 
-  async #healthView(lane: Lane, live: Record<string, unknown> | null) {
-    if (!this.#inAssignedWorkspace(lane, live)) return {};
-    const watch = this.#workerWatch.get(lane.id);
-    const limit = visibleWorkerLimit(live, Date.now());
-    const offline =
-      offlineState(live) ?? (live?.executionMode === "claude-managed" ? watch?.offline : undefined);
-    const turnId = offline || limit ? null : observedTurn(live);
-    const observed =
-      turnId && watch?.progress?.turnId === turnId && !workerCommands(live)
-        ? await this.#state(lane.sessionId, "supervision")
-        : live;
-    const now = Date.now();
-    const progress = this.#workerWatch.get(lane.id)?.progress;
-    const queue = workerHostQueue(live);
-    return {
-      ...(limit ? { usageLimit: limit } : {}),
-      ...(queue && { queue }),
-      ...(offline
-        ? {
-            offline: {
-              durationMs: Math.max(0, now - (watch?.offline?.since ?? now)),
-              reason: offline.reason,
-            },
-          }
-        : {}),
-      ...(turnId &&
-      progress?.turnId === turnId &&
-      observed &&
-      observedTurn(observed) === turnId &&
-      !visibleWorkerLimit(observed, now) &&
-      !offlineState(observed) &&
-      this.#inAssignedWorkspace(lane, observed) &&
-      workerCommands(observed)?.length === 0 &&
-      progress.signal === progressSignal(observed, turnId)
-        ? {
-            noProgressForMs: Math.max(0, now - progress.since),
-          }
-        : {}),
-    };
+  #healthView(lane: Lane, live: Record<string, unknown> | null) {
+    return workerHealthView(lane, live, {
+      inWorkspace: (lane, live) => this.#inAssignedWorkspace(lane, live),
+      watch: () => this.#workerWatch.get(lane.id),
+      observe: (id) => this.#state(id, "supervision"),
+    });
   }
 
   async #list(lead: Lead, includeHost: boolean): Promise<EndpointResult> {
-    const lanes = await Promise.all(
-      lead.lanes.map(async (lane) => {
-        const enabled = this.#enabledProvider(lane.agent);
-        const { live, reason: stateReason } = enabled
-          ? await this.#readState(lane.sessionId)
-          : { live: null, reason: undefined };
-        const wait = deferredCodexSend(lane, live);
-        const reason = !enabled
-          ? "worker-agent-unsupported"
-          : wait
-            ? CODEX_OWNER_WAIT_REASON
-            : (stateReason ?? workerToolReason(workerReason(live)));
-        return {
-          id: lane.id,
-          view: {
-            worker: lane.name,
-            agent: lane.agent ?? "codex",
-            session: lane.sessionId,
-            status: wait?.status ?? workerStatus(live, "tool"),
-            ...(reason ? { reason } : {}),
-            ...(await this.#healthView(lane, live)),
-            settings: await this.#settingsSummary(lane, live, lead.paused, "worker"),
-            lastReport: lane.lastReport,
-          },
-        };
-      }),
-    );
-    const host = includeHost ? await this.lanes.hostResources?.() : undefined;
-    const current = this.registry.get(lead.sessionId);
-    if (!current) return refuse("not-a-project-agent");
-    const assigned = new Map(current.lanes.map((lane) => [lane.id, lane]));
-    const reviews = this.#reviews.list(lead.sessionId);
-    return text({
-      paused: current.paused,
-      ...(reviews.length && { reviews }),
-      ...workerNotices.workerNoticeView(current.notice),
-      ...(current.reason ? { reason: current.reason } : {}),
-      workers: lanes.flatMap(({ id, view }) => {
-        const lane = assigned.get(id);
-        if (!lane) return [];
-        const { title, role } = lane;
-        return [{ ...view, title, ...(role && { role }) }];
-      }),
-      ...(host && { host }),
+    const result = await projectListedWorkers(this.registry, lead, {
+      enabled: (lane) => this.#enabledProvider(lane.agent),
+      read: (id) => this.#readState(id),
+      health: (lane, live) => this.#healthView(lane, live),
+      settings: (lane, live, paused) => this.#settingsSummary(lane, live, paused, "worker"),
+      observation: (lane, live) => this.#teamObservation(lane, live),
+      matchesWorkspace: (lane, live) => this.#matchesAssignedWorkspace(lane, live),
+      workspace: () => this.lanes.session(lead.sessionId)?.workspaceId,
+      reviews: () => this.#reviews.list(lead.sessionId),
+      host: includeHost ? () => this.lanes.hostResources?.() : undefined,
     });
+    return result ? text(result) : refuse("not-a-project-agent");
+  }
+
+  #teamObservation(lane: Lane, live: Record<string, unknown> | null): TeamObservation {
+    const enabled = this.#enabledProvider(lane.agent) && this.#matchesAssignedWorkspace(lane, live);
+    return {
+      live: enabled ? live : null,
+      enabled,
+      confirmedOffline: !!offlineState(live) && this.#workerWatch.get(lane.id)?.offline?.reported,
+    };
+  }
+
+  teamRequest(
+    scope: ProjectAgentRequestScope,
+    workspaceId: string | undefined,
+    params: Record<string, unknown>,
+    options: (agent: string, workspaceId: string) => Promise<unknown>,
+  ) {
+    return requestTeamTemplate(
+      this.registry,
+      {
+        overview: (id, workspace, authorized) => this.overview(id, workspace, authorized),
+        currentWorkspace: (id) => this.lanes.session(id)?.workspaceId,
+        options,
+        enabled: (agent) => isLaneAgent(agent) && this.#enabledProvider(agent),
+        readLane: async (lane) =>
+          this.#teamObservation(lane, (await this.#readState(lane.sessionId)).live),
+        removed: (id, lane) => this.#afterWorkerRemoved(id, lane.sessionId, lane.id),
+      },
+      scope,
+      workspaceId,
+      params,
+    );
   }
 
   #workerSession(sessionId: string): { agent: LaneAgent; workspaceId: string } {
@@ -2396,6 +2383,13 @@ export class OrchestrationService {
       reportedTurns: [],
       lastReport: null,
     };
+  }
+
+  #roleForLane(lead: Lead, lane: Lane) {
+    const workspace = lane.positionId && this.lanes.session(lead.sessionId)?.workspaceId;
+    return workspace
+      ? teamRole(readTeamWorkspace(this.registry.dataDir, workspace), lead, lane)
+      : lane.role;
   }
 
   async #send(
@@ -2510,21 +2504,23 @@ export class OrchestrationService {
     if (operation === "send" && live.sendEnabled !== true && !canWait)
       return refuse(workerReason(live) ?? "worker-busy");
     const requestId = review?.delivery.requestId ?? randomUUID();
-    const generation = !review && lane.role ? workerRoleGeneration(live) : null;
+    const generation =
+      !review && (lane.role || lane.positionId) ? workerRoleGeneration(live) : null;
     const events = generation
       ? ((await this.lanes.workerEvidenceEvents?.(lane.sessionId, 50).catch(() => [])) ?? [])
       : [];
     const current = revalidate();
     const assigned = current.lanes.find(({ id }) => id === lane.id)!;
+    const role = this.#roleForLane(current, assigned);
     const { delivery, includeDescription } = workerRoleDelivery(
       assigned.roleDelivery,
-      assigned.role,
+      role,
       generation,
       events,
       requestId,
       operation === "send",
     );
-    const task = workerTaskWithRole(body, assigned.role, current.notice, includeDescription);
+    const task = workerTaskWithRole(body, role, current.notice, includeDescription);
     if (task.length > MAX_TEXT)
       return refuse("invalid-text", { maxLength: MAX_TEXT - (task.length - body.length) });
     const codexWorkerTurn =
@@ -2631,6 +2627,7 @@ export class OrchestrationService {
     const current = this.#currentAssignment(lead, lane, false);
     const currentLane = current.lanes.find(({ id }) => id === lane.id);
     const waiting = live ? waitingItems(live, current.scope) : [];
+    const role = currentLane && this.#roleForLane(current, currentLane);
     const wait = deferredCodexSend(lane, live);
     const reason = wait
       ? CODEX_OWNER_WAIT_REASON
@@ -2643,7 +2640,7 @@ export class OrchestrationService {
       ...health,
       settings,
       title: currentLane?.title ?? null,
-      ...(currentLane?.role && { role: currentLane.role }),
+      ...(role && { role }),
       waitingForUser: waiting,
       replies,
       ...(repliesReason ? { repliesReason } : {}),

@@ -22,6 +22,15 @@ export class DevinRoleReadiness {
   readonly trust = new DevinWorkspaceTrust();
   #lockRefs?: Promise<Map<string, string>>;
 
+  async canSuggest(
+    executable: string,
+    environment: NodeJS.ProcessEnv,
+    revision?: RoleHost["launchRevision"],
+  ) {
+    const ready = await this.login.readiness(executable, environment, revision);
+    return ready.reason === undefined;
+  }
+
   async refusal(
     { environment: inherited, launchRevision, store }: RoleHost,
     sessionId: string,

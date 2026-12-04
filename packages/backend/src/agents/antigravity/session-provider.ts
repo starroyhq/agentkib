@@ -380,7 +380,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
    * What a new Antigravity session can start with, read from a session the CLI opens and never
    * stores (it has no message), in a private temporary directory.
    */
-  async options(): Promise<Record<string, unknown>> {
+  async options({ forTeamTemplate }: { forTeamTemplate?: true } = {}): Promise<
+    Record<string, unknown>
+  > {
     if (!this.acpEnabled) return { available: false, reason: ANTIGRAVITY_ACP_DISABLED };
     const refusal = await this.host.sessions.antigravityWriter.refusal(true);
     if (refusal) return { available: false, reason: refusal };
@@ -394,6 +396,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       };
     }
     if (!this.#options || Date.now() - this.#options.at > OPTION_CACHE_MS) {
+      // Viewing a template must never create an ACP session just to validate a suggestion.
+      if (forTeamTemplate) return { available: false, reason: "antigravity-options-unavailable" };
       const choices = (async () => {
         const directory = await mkdtemp(path.join(os.tmpdir(), "agentkib-antigravity-"));
         let runner: AntigravityManagedRunner | undefined;

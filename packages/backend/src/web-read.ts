@@ -548,10 +548,17 @@ export class WebReadRequests {
     return this.sessionProviderOptions("codex");
   }
 
-  sessionProviderOptions(agent: unknown, scope: unknown = {}): Promise<Record<string, unknown>> {
+  sessionProviderOptions(
+    agent: unknown,
+    scope: unknown = {},
+    forTeamTemplate?: true,
+  ): Promise<Record<string, unknown>> {
     return this.#runOperation(async () => {
       const provider = this.sessionProviders.require(agent);
-      const options = await provider.options(sessionProviderOptionsScopeSchema.parse(scope));
+      const options = await provider.options({
+        ...sessionProviderOptionsScopeSchema.parse(scope),
+        ...(forTeamTemplate && { forTeamTemplate }),
+      });
       return withProviderCapabilities(provider, options, true);
     });
   }

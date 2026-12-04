@@ -133,6 +133,9 @@ export type Lane = {
   title: string | null;
   pendingTaskTitles?: Array<{ requestId: string; title: string }>;
   role?: WorkerRole;
+  roleId?: string;
+  positionId?: string;
+  temporaryTeamCover?: number;
   roleDelivery?: WorkerRoleDelivery;
   latestTaskStart?: { requestId: string; turnId: string; bootId: string; startedAt: number };
   // Compatibility: Older hosts preserve the optional continuation claim in the lane JSON.
@@ -197,6 +200,9 @@ export type Lead = {
   recentAutoTurns?: number[];
   autoTurnWarning?: ProjectAgentAutoTurnWarning;
   lanes: Lane[];
+  // Compatibility: Older leads omit tier, position bindings and the team revision.
+  tier?: number;
+  teamRevision?: number;
   records: LeadRecord[];
   reportKeysImported?: true;
   /** Reports held while delegation is paused, sent together when it resumes. */
@@ -294,6 +300,7 @@ export class LeadRegistry {
       const previousReports =
         this.recordsActivationWork && stored ? activationReportKeys(stored.lead) : undefined;
       const previousLanes = stored?.lead.lanes.slice() ?? [];
+      const previousTeamRevision = stored?.lead.teamRevision;
       const settled: string[] = [];
       if (stored) importReportKeys(database, stored.lead);
       const { lead, value } = fn(stored?.lead ?? null, database, stored?.unsupportedLanes ?? []);
@@ -321,6 +328,11 @@ export class LeadRegistry {
           ({ id }) => !lead.lanes.some((lane) => lane.id === id),
         );
         if (removedLanes.length) {
+          if (
+            lead.teamRevision === previousTeamRevision &&
+            removedLanes.some(({ positionId }) => positionId)
+          )
+            lead.teamRevision = (previousTeamRevision ?? 0) + 1;
           for (const lane of removedLanes) {
             for (const task of withdrawWorkerQueue(database, sessionId, lane)) {
               addLeadRecord(lead, "send", lane.id, task.origin, "not-dispatched");
@@ -467,10 +479,10 @@ export class LeadRegistry {
   }
 
   /** Changes one lead; `fn` may return null to remove it. Throws `lead-unavailable` when absent. */
-  update<T>(sessionId: string, fn: (lead: Lead) => T): T {
-    return this.#transaction(sessionId, (lead) => {
+  update<T>(sessionId: string, fn: (lead: Lead, database: DatabaseSync) => T): T {
+    return this.#transaction(sessionId, (lead, database) => {
       if (!lead) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
-      const value = fn(lead);
+      const value = fn(lead, database);
       lead.revision++;
       return { lead, value };
     });
@@ -859,7 +871,7 @@ export class LeadRegistry {
    */
   registerWorkers(
     sessionId: string,
-    workers: (lead: Lead, usedNames: ReadonlySet<string>) => Lane[],
+    workers: (lead: Lead, usedNames: ReadonlySet<string>, database: DatabaseSync) => Lane[],
     requestId: string | null,
     create?: () => NewLead,
     beforePersist?: () => void,
@@ -876,7 +888,7 @@ export class LeadRegistry {
       for (const lane of unsupportedLanes)
         if (lane && typeof lane === "object" && "name" in lane && typeof lane.name === "string")
           names.add(lane.name);
-      const lanes = workers(lead, names);
+      const lanes = workers(lead, names, database);
       if (lead.lanes.length + unsupportedLanes.length + lanes.length > PROJECT_AGENT_MAX_WORKERS)
         throw new Error("worker-limit-reached");
       const sessions = new Set<string>();

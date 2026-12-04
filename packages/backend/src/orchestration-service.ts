@@ -1,4 +1,7 @@
 import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
+import { reconcileUserTodoReplies } from "./orchestration/user-todo-actions";
+import { userTodoTool } from "./orchestration/user-todo-input";
+import { UserTodoService } from "./orchestration/user-todo-service";
 import { leadOverview } from "./orchestration/lead-overview";
 import { dispatchContinuation } from "./orchestration/worker-continue";
 import type { ConversationReadState } from "@agentkib/runtime-protocol";
@@ -367,6 +370,7 @@ const toolSetOf = (scope: Pick<LeadScope, "approvals" | "answers">) =>
 
 export class OrchestrationService {
   readonly registry: LeadRegistry;
+  readonly userTodos: UserTodoService;
   #reviews: WorkerReviewRuntime;
   readonly assignmentAdmissions = new ActiveAssignmentAdmissions();
   #endpoints = new LeadEndpointRegistry();
@@ -424,6 +428,14 @@ export class OrchestrationService {
     ) => boolean = () => false,
   ) {
     this.registry = new LeadRegistry(dataDir, bootId, lanes.antigravityAcpEnabled === true);
+    this.userTodos = new UserTodoService(
+      dataDir,
+      {
+        session: lanes.session,
+        changed: delegationChanged,
+      },
+      bootId,
+    );
     this.#reviews = new WorkerReviewRuntime(
       this.registry,
       {
@@ -780,7 +792,11 @@ export class OrchestrationService {
       } catch {
         /* Let go meanwhile. */
       }
-    if (this.registry.get(sessionId)) await this.release(sessionId);
+    try {
+      if (this.registry.get(sessionId)) await this.release(sessionId);
+    } finally {
+      this.userTodos.sourceDeleted(sessionId);
+    }
   }
 
   pause(sessionId: string, reason = "user-paused", resumeOnMessage = false): Lead {
@@ -1160,7 +1176,9 @@ export class OrchestrationService {
     if (this.#closed) return;
     return (this.#catchingUp ??= this.#scanWorkers(now)
       .then(() => {
-        if (!this.#closed) return this.#reviews.pump.run();
+        if (this.#closed) return;
+        reconcileUserTodoReplies(this.userTodos);
+        return this.#reviews.pump.run();
       })
       .finally(() => {
         this.#catchingUp = undefined;
@@ -2045,7 +2063,7 @@ export class OrchestrationService {
     if (!this.#enabledLead(sessionId)) return null;
     const lead = this.registry.get(sessionId);
     if (!lead) return null;
-    const tools = this.tools(lead.scope);
+    const tools = [...this.tools(lead.scope), userTodoTool];
     if (workerNotice) tools.push(workerNotices.workerNoticeTool);
     return terminalWorkerToolSpecs(tools, lead.scope);
   }
@@ -2090,7 +2108,7 @@ export class OrchestrationService {
     return this.#endpoints.open(sessionId, () => ({
       serverName: SERVER_NAME,
       instructions: leadInstructions(scope),
-      tools: [...this.tools(scope), workerNotices.workerNoticeTool],
+      tools: [...this.tools(scope), workerNotices.workerNoticeTool, userTodoTool],
       call: (name, input) => this.call(sessionId, name, input),
     }));
   }
@@ -2140,6 +2158,7 @@ export class OrchestrationService {
       if (!this.#enabledLead(leadId)) return refuse("not-a-project-agent");
       const lead = this.registry.get(leadId);
       if (!lead) return refuse("not-a-project-agent");
+      if (name === userTodoTool.name) return text(this.userTodos.tool(lead, input));
       const mutating = !workerToolReadOnly(name, input);
       const cancelReview =
         name === "worker_review" &&

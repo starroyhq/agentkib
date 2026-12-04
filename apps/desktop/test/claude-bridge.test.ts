@@ -35,6 +35,7 @@ import {
   CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
+  CLAUDE_BRIDGE_USER_TODO_FEATURE,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
   CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
 } from "@agentkib/runtime-protocol";
@@ -4480,6 +4481,36 @@ describe.skipIf(process.platform === "win32")(
       expect(JSON.parse(call.body.text)).toEqual({ accepted: true, notice: null });
     });
 
+    it("offers user todos only to a terminal that claims the capability on this lease", async () => {
+      const lead = projectAgentFixture("indexed-session", "workspace", "claude-code");
+      cleanups.push(lead.close);
+      const f = await fixture(
+        1000,
+        {
+          tools: (id) => lead.service.leadToolSpecs(id),
+          call: (id, name, input) => lead.service.call(id, name, input),
+        },
+        undefined,
+        undefined,
+        "0.5.25",
+      );
+      const tool = { name: "worker_usertodo", input: { action: "list" } };
+      const poll = async (leadUserTodo?: true) =>
+        (await leadPoll(f, leadUserTodo ? { leadUserTodo } : {})).body.lead.tools.map(
+          ({ name }: { name: string }) => name,
+        );
+      expect(await poll()).not.toContain(tool.name);
+      expect((await f.post("/v1/lead-call", tool)).status).toBe(409);
+      expect(await poll(true)).toContain(tool.name);
+      expect(JSON.parse((await f.post("/v1/lead-call", tool)).body.text)).toEqual({
+        accepted: true,
+        count: 0,
+        entries: [],
+      });
+      await f.reconnect();
+      expect((await f.post("/v1/lead-call", tool)).status).toBe(409);
+    });
+
     it("names the feature and gives a lead its tools, its reports and its calls", async () => {
       const l = terminalLead();
       const f = await fixture(1000, l.lead);
@@ -4501,6 +4532,7 @@ describe.skipIf(process.platform === "win32")(
         CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
         CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
         CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
+        CLAUDE_BRIDGE_USER_TODO_FEATURE,
         CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
       ]);
       expect(f.bridge.leadCapable(f.target.sessionId)).toBe(false);

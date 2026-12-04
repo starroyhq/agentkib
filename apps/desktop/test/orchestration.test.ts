@@ -2057,9 +2057,11 @@ describe("Project Agent worker notice", () => {
       finish.resolve();
     }
     await reply;
-    await expect.poll(() => orchestration.registry.get(LEAD)?.records).toEqual(
-      expect.arrayContaining([expect.objectContaining({ kind: "send", outcome: "accepted" })]),
-    );
+    await expect
+      .poll(() => orchestration.registry.get(LEAD)?.records)
+      .toEqual(
+        expect.arrayContaining([expect.objectContaining({ kind: "send", outcome: "accepted" })]),
+      );
     expect(send).toHaveBeenCalledOnce();
   });
 
@@ -7310,6 +7312,7 @@ describe("orchestration service", () => {
       "worker_stop",
       "worker_restart",
       "worker_notice",
+      "worker_usertodo",
     ]);
     expect(await orchestration.leadEndpoint(LEAD)).toMatchObject({
       url,
@@ -8252,5 +8255,78 @@ describe("a lead that waits for its usage limit to reset", () => {
     orchestration.pause(LEAD, "user-paused");
     orchestration.limitEnded(LEAD);
     expect(orchestration.registry.get(LEAD)).toMatchObject({ paused: true, reason: "user-paused" });
+  });
+});
+
+describe("Project Agent user todos", () => {
+  const decision = {
+    action: "add",
+    kind: "decision",
+    title: "Which build?",
+    body: "Pick the build to sign.",
+    options: [
+      { id: "a", label: "Alpha" },
+      { id: "b", label: "Beta" },
+    ],
+  };
+  const tool = async (owner: OrchestrationService, input: Record<string, unknown>) =>
+    parse(await owner.call(LEAD, "worker_usertodo", input));
+
+  it("deduplicates creation, keeps released items and hides them from the next lead generation", async () => {
+    const { lanes } = host();
+    const owner = service(lanes);
+    const lead = owner.designate(OWNER);
+    expect(owner.leadToolSpecs(LEAD)?.map(({ name }) => name)).toContain("worker_usertodo");
+    const { todo } = await tool(owner, decision);
+    expect(todo).toMatchObject({
+      number: 1,
+      revision: 1,
+      source: { state: "active", sessionId: LEAD },
+    });
+    expect((await tool(owner, decision)).todo.id).toBe(todo.id);
+    expect((await tool(owner, { action: "list" })).entries).toHaveLength(1);
+    expect(owner.userTodos.summary(["w2"]).entries).toEqual([]);
+
+    await owner.release(LEAD);
+    expect(owner.userTodos.summary(["w1"])).toMatchObject({
+      count: 1,
+      entries: [{ id: todo.id, source: { state: "released", sessionId: LEAD } }],
+    });
+    owner.registry.create({
+      ...OWNER,
+      createdAt: new Date(Date.parse(lead.createdAt) + 1000).toISOString(),
+      scope: lead.scope,
+      paused: false,
+      reason: null,
+    });
+    expect((await tool(owner, { action: "list" })).entries).toEqual([]);
+    expect(
+      await tool(owner, { action: "update", id: todo.id, revision: 1, title: "New title" }),
+    ).toMatchObject({ accepted: false, reason: codes.userTodoChanged });
+    await owner.sessionGone(LEAD);
+    expect(owner.userTodos.summary(["w1"]).entries[0]?.source).toEqual({ state: "deleted" });
+  });
+
+  it("allows an original edit, freezes a Worker's original content and permits lead notes", async () => {
+    const { lanes } = host();
+    const owner = service(lanes);
+    await assignWorker(owner);
+    const { todo: first } = await tool(owner, decision);
+    const update = { action: "update", id: first.id, revision: 1, body: "Changed question." };
+    expect(await tool(owner, update)).toMatchObject({ todo: { revision: 2, body: update.body } });
+    const worker = owner.status(LEAD)!.lanes[0]!.name;
+    const { todo: proxy } = await tool(owner, {
+      ...decision,
+      title: "Worker's decision",
+      onBehalfOf: { worker, label: "Reviewer" },
+    });
+    expect(proxy.source.onBehalfOf).toEqual({ label: "Reviewer", sessionId: WORKER });
+    expect(await tool(owner, { ...update, id: proxy.id })).toMatchObject({
+      accepted: false,
+      reason: codes.invalidInput,
+    });
+    expect(
+      await tool(owner, { action: "update", id: proxy.id, revision: 1, leadNote: "My note" }),
+    ).toMatchObject({ todo: { revision: 2, body: decision.body, leadNote: "My note" } });
   });
 });

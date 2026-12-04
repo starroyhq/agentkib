@@ -80,6 +80,8 @@ jobs:
       - run: pnpm typecheck
       - name: Build backend and stage native bindings
         run: pnpm --filter @agentkib/desktop backend:build
+      - name: Build desktop application
+        run: pnpm build
       - name: Test backend workers, native bindings and MCP ownership
         # Cap parallelism while allowing independent test files to run together.
         env:

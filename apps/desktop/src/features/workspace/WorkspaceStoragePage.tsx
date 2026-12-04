@@ -54,7 +54,9 @@ interface StorageLocation {
   workspaceId: string;
   node: StorageNode;
 }
+/** The open item keeps the measure it was opened with, so its shares stay one measure (U167). */
 interface StorageSelection extends StorageLocation {
+  metric: StorageMetric;
   parentBytes: number;
   workspaceBytes: number;
 }
@@ -161,6 +163,10 @@ export function WorkspaceStoragePage({
     () => new Map((overview?.workspaces ?? []).map((storage) => [storage.workspace_id, storage])),
     [overview],
   );
+  // Only a successful overview without the workspace closes it; a failed read keeps the last one.
+  useEffect(() => {
+    if (selected && overview && !storageById.has(selected.workspaceId)) setSelected(undefined);
+  }, [overview, selected, storageById]);
   const workspaceNodes = useMemo(
     () =>
       (overview?.workspaces ?? [])
@@ -256,6 +262,7 @@ export function WorkspaceStoragePage({
     const storage = storageById.get(location.workspaceId);
     setSelected({
       ...location,
+      metric,
       parentBytes,
       workspaceBytes: storage
         ? metricStorageBytes(storage, metric)
@@ -285,7 +292,6 @@ export function WorkspaceStoragePage({
               setAgent(String(value) as typeof agent);
               setExpansion(undefined);
               setTrail([]);
-              setSelected(undefined);
             }}
           >
             <SelectTrigger aria-label={tr("workspace.allAgents")} className="h-9 min-w-[150px]">
@@ -312,10 +318,8 @@ export function WorkspaceStoragePage({
             value={[metric]}
             onValueChange={(values) => {
               const value = values[0];
-              if (value) {
-                setMetric(value as StorageMetric);
-                setSelected(undefined);
-              }
+              // List actions keep the inspected item on the right (U167).
+              if (value) setMetric(value as StorageMetric);
             }}
             aria-label={tr("storage.metricLabel")}
           >
@@ -494,7 +498,7 @@ export function WorkspaceStoragePage({
               selection={selected}
               storage={storageById.get(selected.workspaceId)}
               workspace={workspaceById.get(selected.workspaceId)}
-              metric={metric}
+              metric={selected.metric}
               onClose={() => setSelected(undefined)}
               onError={(reason) => setFailure({ reason })}
             />

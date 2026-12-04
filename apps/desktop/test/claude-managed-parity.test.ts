@@ -722,64 +722,120 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it.each(["deliver", "cancel", "remove", "revoke"] as const)(
-      "checks a review again before scheduled stdin: %s",
-      async (outcome) => {
-        const f = fixture("2.1.286", 0, "turn-control-gate");
+    it.each([
+      [true, "auto-turn-limit"],
+      [true, "auto-turn-runaway"],
+      [false, "auto-turn-limit"],
+      [false, "auto-turn-runaway"],
+    ] as const)(
+      "uses the same lead pause rule for reviewing with Claude %s: %s",
+      async (claude, reason) => {
+        const f = fixture();
         const { sessionId } = await create(f.owner);
         const { lead, authority, nativeControl, brief } = await workerReviewFixture(f, sessionId);
-        const busy = randomUUID();
-        await control(f.owner, sessionId, "send", { requestId: busy, text: "Current turn" });
-        await f.waitForResultGate(busy);
-        const { exchange } = JSON.parse((await authority.call(lead, "worker_review", brief)).text);
+        authority.registry.update(lead, (current) => {
+          current.scope.maxAutoTurns = 5;
+        });
+        const review = claude
+          ? brief
+          : { ...brief, reviewer: brief.author, author: brief.reviewer };
+        const { exchange, accepted } = JSON.parse(
+          (await authority.call(lead, "worker_review", review)).text,
+        );
+        expect(accepted).toBe(true);
+        if (!claude)
+          nativeControl.mockResolvedValueOnce({ accepted: true, controlOutcome: "accepted" });
+        authority.pause(lead, reason);
         await authority.catchUp();
-        expect(nativeControl).toHaveBeenCalledOnce();
-        const input = nativeControl.mock.calls[0]![0];
-        expect(input).toMatchObject({ operation: "queue-add", sessionId });
-        const queued = readControlReceipt(f.root, {
-          requestId: String(input.requestId),
-          deviceId: "desktop-local",
-        });
-        expect(queued).toMatchObject({
-          status: "accepted",
-          ack: { queuedSubmission: { id: expect.any(String) } },
-        });
-        const queueId = (queued as { ack: { queuedSubmission: { id: string } } }).ack
-          .queuedSubmission.id;
-        await expect(
-          control(f.owner, sessionId, "queue-update", {
-            queuedSubmissionId: queueId,
-            text: "Edited review request",
-          }),
-        ).resolves.toMatchObject({ accepted: true });
-        f.releaseResult(busy);
-        await expect.poll(async () => (await f.owner.live(sessionId, true)).status).toBe("idle");
-        const permit = await prepare(f.owner, sessionId);
-        if (outcome === "cancel")
-          await authority.call(lead, "worker_review", { exchange, cancel: true });
-        else if (outcome === "remove") authority.removeWorker(lead, sessionId);
-        else if (outcome === "revoke")
-          authority.registry.update(lead, (current) => {
-            current.deviceId = "replacement-device";
-          });
-        const sent = await dispatch(f.owner, permit);
-        if (outcome === "deliver") {
-          expect(sent).toMatchObject({ accepted: true });
-          await f.waitForResultGate(permit.requestId);
-          const review = async () =>
-            JSON.parse((await authority.call(lead, "worker_review", { exchange })).text);
-          await expect.poll(async () => (await review()).status).toBe("running");
-          f.releaseResult(permit.requestId);
-          await expect.poll(async () => (await f.owner.live(sessionId, true)).status).toBe("idle");
-        } else expect(sent).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
-        expect(
-          f
-            .frames()
-            .filter(({ type }) => type === "user")
-            .map(({ uuid }) => uuid),
-        ).toEqual(outcome === "deliver" ? [busy, permit.requestId] : [busy]);
+
+        if (reason === "auto-turn-limit") {
+          expect(nativeControl).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              sessionId: claude ? sessionId : "review-author",
+              operation: "send",
+            }),
+          );
+        } else {
+          expect(nativeControl).not.toHaveBeenCalled();
+          expect((await authority.overview(lead))?.reviews).toMatchObject([
+            { exchange, status: "paused" },
+          ]);
+        }
+        expect(f.frames().filter(({ type }) => type === "user")).toHaveLength(
+          claude && reason === "auto-turn-limit" ? 1 : 0,
+        );
       },
     );
+
+    it.each([
+      "deliver",
+      "cancel",
+      "remove",
+      "revoke",
+      "auto-turn-limit",
+      "auto-turn-runaway",
+    ] as const)("checks a review again before scheduled stdin: %s", async (outcome) => {
+      const f = fixture("2.1.286", 0, "turn-control-gate");
+      const { sessionId } = await create(f.owner);
+      const { lead, authority, nativeControl, brief } = await workerReviewFixture(f, sessionId);
+      const busy = randomUUID();
+      await control(f.owner, sessionId, "send", { requestId: busy, text: "Current turn" });
+      await f.waitForResultGate(busy);
+      const { exchange } = JSON.parse((await authority.call(lead, "worker_review", brief)).text);
+      await authority.catchUp();
+      expect(nativeControl).toHaveBeenCalledOnce();
+      const input = nativeControl.mock.calls[0]![0];
+      expect(input).toMatchObject({ operation: "queue-add", sessionId });
+      const queued = readControlReceipt(f.root, {
+        requestId: String(input.requestId),
+        deviceId: "desktop-local",
+      });
+      expect(queued).toMatchObject({
+        status: "accepted",
+        ack: { queuedSubmission: { id: expect.any(String) } },
+      });
+      const queueId = (queued as { ack: { queuedSubmission: { id: string } } }).ack.queuedSubmission
+        .id;
+      await expect(
+        control(f.owner, sessionId, "queue-update", {
+          queuedSubmissionId: queueId,
+          text: "Edited review request",
+        }),
+      ).resolves.toMatchObject({ accepted: true });
+      f.releaseResult(busy);
+      await expect.poll(async () => (await f.owner.live(sessionId, true)).status).toBe("idle");
+      const permit = await prepare(f.owner, sessionId);
+      if (outcome === "auto-turn-limit" || outcome === "auto-turn-runaway") {
+        authority.registry.update(lead, (current) => {
+          current.scope.maxAutoTurns = 5;
+        });
+        authority.pause(lead, outcome);
+      }
+      if (outcome === "cancel")
+        await authority.call(lead, "worker_review", { exchange, cancel: true });
+      else if (outcome === "remove") authority.removeWorker(lead, sessionId);
+      else if (outcome === "revoke")
+        authority.registry.update(lead, (current) => {
+          current.deviceId = "replacement-device";
+        });
+      const sent = await dispatch(f.owner, permit);
+      const shouldDeliver = outcome === "deliver" || outcome === "auto-turn-limit";
+      if (shouldDeliver) {
+        expect(sent).toMatchObject({ accepted: true });
+        await f.waitForResultGate(permit.requestId);
+        const review = async () =>
+          JSON.parse((await authority.call(lead, "worker_review", { exchange })).text);
+        await expect.poll(async () => (await review()).status).toBe("running");
+        f.releaseResult(permit.requestId);
+        await expect.poll(async () => (await f.owner.live(sessionId, true)).status).toBe("idle");
+      } else expect(sent).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      expect(
+        f
+          .frames()
+          .filter(({ type }) => type === "user")
+          .map(({ uuid }) => uuid),
+      ).toEqual(shouldDeliver ? [busy, permit.requestId] : [busy]);
+    });
 
     it("traces cold and warm sends without logging session or input data", async () => {
       const f = fixture();

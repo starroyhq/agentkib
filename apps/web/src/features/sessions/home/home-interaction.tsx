@@ -120,6 +120,7 @@ export function HomeInteraction({
         </p>
       )}
       <InteractionDock
+        embedded
         locale={locale}
         items={items}
         busy={busy}

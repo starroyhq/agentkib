@@ -323,6 +323,21 @@ describe("AgentsPage", () => {
     expect(screen.queryByText("claude-code project")).toBeNull();
   });
 
+  it("keeps the selected Agent on the right when a search filters it out of the list (U167)", () => {
+    const onSelectedAgentChange = vi.fn();
+    render(
+      <AgentsPage
+        {...props()}
+        selectedAgent="codex"
+        onSelectedAgentChange={onSelectedAgentChange}
+      />,
+    );
+    expect(screen.getByRole("heading", { name: /^Codex / })).toBeTruthy();
+    act(() => useAgentViewStore.getState().setQuery("Claude"));
+    expect(screen.getByRole("heading", { name: /^Codex / })).toBeTruthy();
+    expect(onSelectedAgentChange).not.toHaveBeenCalledWith("claude-code");
+  });
+
   it("keeps only search above the groups and puts installed Agents with data first", () => {
     useAgentViewStore.setState({ sort: "name" });
     render(

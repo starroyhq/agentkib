@@ -200,7 +200,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
       await this.#adoptOpenedWorker(opened).catch(() => false);
       source = this.executionSource(sessionId);
     }
-    if (source === "terminal") return this.#terminalWorkerLive(sessionId);
+    if (source === "terminal") return this.#terminalWorkerContext(sessionId);
     const refusal =
       source === null
         ? await this.managed.idleSendRefusal(sessionId, { freshOwnership: intent === "send" })
@@ -213,17 +213,30 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
     // Terminal resume can take ownership while the managed live read is in flight.
     // Its revision and operation flags must come from the new bridge lease.
     source = this.executionSource(sessionId);
-    if (source === "terminal") return this.#terminalWorkerLive(sessionId);
+    if (source === "terminal") return this.#terminalWorkerContext(sessionId);
     if (source === null) {
       if (refusal)
         return { ...live, workerTerminalDisconnected: true, reason: refusal, sendEnabled: false };
       // The composer may show an in-flight takeover for an otherwise dispatchable Worker.
       if (live.status === "starting" && live.executionLocation !== "agentkib")
-        return { ...live, status: "idle", sendEnabled: true };
+        return { ...live, status: "idle", sendEnabled: true, workerContinuationSupported: true };
     }
     return source === "agentkib"
-      ? { ...live, workerQueue: this.managed.workerQueueAdmission(sessionId) }
-      : live;
+      ? {
+          ...live,
+          ...this.managed.workerLiveControls(sessionId),
+          workerContinuationSupported: true,
+        }
+      : { ...live, workerContinuationSupported: true };
+  }
+
+  #terminalWorkerContext(sessionId: string) {
+    const live = this.#terminalWorkerLive(sessionId);
+    return {
+      ...live,
+      workerContinuationSupported: true,
+      workerRoleContextGeneration: live.connectionGeneration,
+    };
   }
 
   #openedWorkerRefusal(sessionId: string, source?: ClaudeTerminalHandoverSource) {

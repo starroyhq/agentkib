@@ -6453,7 +6453,9 @@ export class ClaudeManagedReadOwner {
     const runner = this.#runners.get(id);
     const activeTurn =
       runner?.hasWorker && runner.state.status !== "idle" ? runner.state.turnId : undefined;
-    return readClaudeWorkerEndedTurns(this.dataDir, home, nativeId, transcript, activeTurn);
+    const managed =
+      record && !record.fresh && !record.released ? { activeTurnId: activeTurn } : undefined;
+    return readClaudeWorkerEndedTurns(this.dataDir, home, nativeId, transcript, managed);
   }
 
   #mayAwaitFirstTranscript(record: ClaudeRecord): boolean {

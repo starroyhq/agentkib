@@ -8,7 +8,7 @@ import { jsonTimestamp } from "../../session-history";
 
 const MAX_TURNS = 50;
 const nativeIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-type WorkerHistoryTurn = LaneEndedTurn & { sdkStopSummary?: true };
+type ManagedTurnScan = { activeTurnId?: string };
 
 const sdkRow = (row: Record<string, unknown>) =>
   row.entrypoint === "sdk-cli" &&
@@ -22,12 +22,12 @@ function nativeUuid(value: unknown): string | undefined {
   return typeof value === "string" && nativeIdPattern.test(value) ? value : undefined;
 }
 
-/** Report-only evidence for SDK turns whose stream did not deliver a terminal result. */
+/** Compatibility: Recover a managed SDK end when its terminal result was lost. */
 class ClaudeSdkWorkerTurn {
   readonly #nodes: Set<string>;
   #compacting = false;
   #answer: { id: string; itemId: string; text: string } | undefined;
-  completion: WorkerHistoryTurn | undefined;
+  completion: LaneEndedTurn | undefined;
 
   constructor(
     readonly turnId: string,
@@ -61,6 +61,8 @@ class ClaudeSdkWorkerTurn {
         row.turnPromptId !== this.promptKey
       )
         return;
+      // The matching summary is the only anchor across the compacted boundary.
+      this.#nodes.clear();
       this.#compacting = false;
     }
     this.#nodes.add(id);
@@ -87,7 +89,7 @@ class ClaudeSdkWorkerTurn {
           ? {
               turnId: this.turnId,
               taskTurnId: this.turnId,
-              sdkStopSummary: true,
+              exactNativeTurn: true,
               historyTurnId: answer.itemId,
               replyText: answer.text,
               outcome: "completed",
@@ -149,8 +151,8 @@ export function claudeWorkerHistoryHasOpenTurn(file: string, nativeId: string, t
 export function claudeWorkerHistoryTurns(
   file: string,
   nativeId: string,
-  activeSdkTurn?: string,
-): WorkerHistoryTurn[] {
+  managed?: ManagedTurnScan,
+): LaneEndedTurn[] {
   const cursor: ReadCheckpoint = {
     file,
     identity: "",
@@ -159,11 +161,11 @@ export function claudeWorkerHistoryTurns(
     lastItemId: null,
     lastTurnId: null,
   };
-  const turns: WorkerHistoryTurn[] = [];
+  const turns: LaneEndedTurn[] = [];
   let startedAt: string | null = null;
   let sdk: ClaudeSdkWorkerTurn | undefined;
   const finishSdk = () => {
-    if (sdk?.completion && sdk.turnId !== activeSdkTurn) turns.push(sdk.completion);
+    if (sdk?.completion && sdk.turnId !== managed?.activeTurnId) turns.push(sdk.completion);
   };
   for (const [position, line] of verifiedNativeJsonlTail(file).entries()) {
     let value: unknown;
@@ -183,7 +185,7 @@ export function claudeWorkerHistoryTurns(
       finishSdk();
       const promptId = nativeUuid(row.uuid);
       sdk =
-        row.type === "user" && sdkRow(row) && promptId && startedAt
+        managed && row.type === "user" && sdkRow(row) && promptId && startedAt
           ? new ClaudeSdkWorkerTurn(promptId, startedAt, nativeUuid(row.turnPromptId))
           : undefined;
     }
@@ -266,7 +268,7 @@ export function readClaudeWorkerEndedTurns(
   home: string,
   nativeId: string,
   transcript?: string | null,
-  activeSdkTurn?: string,
+  managed?: ManagedTurnScan,
 ): LaneEndedTurn[] {
   const observed = new ReadStateLedger(dataDir)
     .recentTerminalResults(conversationReadKey("claude-code", home, nativeId))
@@ -283,11 +285,11 @@ export function readClaudeWorkerEndedTurns(
           ]
         : [],
     );
-  const history = transcript ? claudeWorkerHistoryTurns(transcript, nativeId, activeSdkTurn) : [];
+  const history = transcript ? claudeWorkerHistoryTurns(transcript, nativeId, managed) : [];
   // A native SDK input UUID is the runner's exact turn ID. Never attach it to a
   // different live result merely because their timestamps are close.
   const sdk = new Map(
-    history.flatMap(({ sdkStopSummary, ...turn }) => (sdkStopSummary ? [[turn.turnId, turn]] : [])),
+    history.flatMap((turn) => (turn.exactNativeTurn ? [[turn.turnId, turn]] : [])),
   );
   for (const turn of observed) {
     turn.startedAt ??= sdk.get(turn.turnId)?.startedAt ?? null;
@@ -296,7 +298,7 @@ export function readClaudeWorkerEndedTurns(
   return [
     ...observed.filter((turn) => turn.startedAt !== null),
     ...claudeWorkerUnobservedTurns(
-      history.filter(({ sdkStopSummary }) => !sdkStopSummary),
+      history.filter(({ exactNativeTurn }) => !exactNativeTurn),
       observed,
     ),
     ...sdk.values(),

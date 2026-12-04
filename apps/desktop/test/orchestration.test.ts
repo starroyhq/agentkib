@@ -696,7 +696,7 @@ it.each([false, true])(
     const { lanes, lives, calls } = host({
       managed: async () => true,
       endedTurns: async (id) =>
-        id === worker ? readClaudeWorkerEndedTurns(root, root, nativeId, transcript) : [],
+        id === worker ? readClaudeWorkerEndedTurns(root, root, nativeId, transcript, {}) : [],
       events: async () => [],
     });
     const orchestration = service(lanes, root, "boot-1", send);

@@ -319,11 +319,18 @@ function serialQueueTransactionReason(operation: string, executionMode: unknown,
 
 export function queueActionRefusal(operation: string, executionMode: unknown, reason: unknown) {
   if (
-    operation === "queue-add" &&
-    executionMode === "claude-managed" &&
+    ((operation === "queue-add" && executionMode === "claude-managed") ||
+      (operation === "queue-delete" &&
+        (executionMode === "claude-managed" || executionMode === "claude-follower"))) &&
     reason === REMOTE_ERROR_CODES.staleClaudeRevision
   )
     return HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState, reason);
+  if (
+    operation === "queue-delete" &&
+    executionMode === "claude-managed" &&
+    reason === REMOTE_ERROR_CODES.queueItemUnavailableDetail
+  )
+    return HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueItemUnavailable, reason);
   const serial = serialQueueTransactionReason(operation, executionMode, reason);
   if (serial) return HttpError.fromContract(REMOTE_ERROR_CONTRACT.requestFailed, serial);
 }

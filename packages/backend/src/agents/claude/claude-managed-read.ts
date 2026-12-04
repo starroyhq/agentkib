@@ -2066,6 +2066,8 @@ export class ClaudeManagedReadOwner {
               : "control-preflight-rejected",
           ...((value.operation === "queue-add" || value.operation === "settings") &&
             reason === REMOTE_ERROR_CODES.staleClaudeRevision && { reason }),
+          ...(value.operation === "queue-delete" &&
+            reason === REMOTE_ERROR_CODES.queueItemUnavailableDetail && { reason }),
           ...(error instanceof ClaudeUndispatchedError &&
             reason === REMOTE_ERROR_CODES.authorizationChanged && { reason }),
         }));
@@ -6135,8 +6137,7 @@ export class ClaudeManagedReadOwner {
     const schedule = host && claudeScheduleView(host);
     const ownedControls = version && controls && owned && !live.ownershipReason;
     const writable = ownedControls && live.status !== "outcome-unknown";
-    const idleTurn = writable && live.status === "idle" && live.activity !== "compacting";
-    const idle = idleTurn && !live.ownershipReason;
+    const idle = writable && live.status === "idle" && live.activity !== "compacting";
     const recoveryFork =
       !checking &&
       version &&
@@ -6181,7 +6182,7 @@ export class ClaudeManagedReadOwner {
       attachments: (writable || inactiveDraft) && live.activity !== "compacting",
       files: true,
       release:
-        (idleTurn ||
+        (idle ||
           (version &&
             controls &&
             returnToTerminal &&
@@ -6204,7 +6205,6 @@ export class ClaudeManagedReadOwner {
       "queue-update": writable,
       "queue-steer":
         writable &&
-        !live.ownershipReason &&
         live.status === "running" &&
         live.activity !== "compacting" &&
         this.#runners.get(id)?.hasWorker === true,

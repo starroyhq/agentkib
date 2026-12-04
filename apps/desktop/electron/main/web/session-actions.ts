@@ -335,6 +335,10 @@ async function readSessionActionReceipt(
     }
     control.priorUncertain = prior.status !== REMOTE_CONTROL_OUTCOMES.notDispatched;
     const reason = refusedReceiptReason(prior, requestId, sessionId);
+    if (operation === "queue-delete" && prior.executionMode === "claude-managed") {
+      const queueRefusal = queueActionRefusal(operation, prior.executionMode, reason);
+      if (queueRefusal) throw queueRefusal;
+    }
     const settingsRefusal = settingsActionRefusal(operation, reason);
     if (settingsRefusal) throw settingsRefusal;
     throw new HttpError(
@@ -506,6 +510,14 @@ async function prepareSessionAction(
     experimentalEnabled: true,
   })) as SessionActionSnapshot;
   dispatch.executionMode = snapshot.executionMode;
+  const expectedClaudeQueueMode =
+    operation === "queue-delete" &&
+    (capabilities.executionMode === "claude-follower" ||
+      capabilities.executionMode === "claude-managed")
+      ? capabilities.executionMode
+      : undefined;
+  if (expectedClaudeQueueMode && snapshot.executionMode !== expectedClaudeQueueMode)
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
   const expectedQueueAppendScope = validateSessionActionSnapshot(
     admission,
     snapshot,
@@ -522,6 +534,7 @@ async function prepareSessionAction(
     expectedRevision: body.expectedRevision,
     runtimeBootId: snapshot.runtimeBootId,
     ...(expectedQueueAppendScope ? { expectedQueueAppendScope } : {}),
+    ...(expectedClaudeQueueMode && { expectedClaudeQueueMode }),
     experimentalEnabled: true,
     ...(policy.publicReceipt ? { publicInputHash } : {}),
     ...(ownerWaitOnly ? { ownerWaitOnly: true } : {}),

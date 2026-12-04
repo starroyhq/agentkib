@@ -1814,9 +1814,10 @@ describe("Claude host control boundary", () => {
     expect((await http(route)).body.features).not.toHaveProperty("writer-cleanup-restart");
   });
 
-  it.each([false, true])(
-    "requires send permission to remove pending work from a locked Claude queue (send: %s)",
-    async (send) => {
+  it.each(["missing-send", "allowed", "changed-writer", "claimed"] as const)(
+    "admits pending deletion from a locked Claude queue (%s)",
+    async (scenario) => {
+      const send = scenario === "allowed" || scenario === "claimed";
       cookie = "";
       await pairBrowser({ send, advancedControl: true });
       const sessionId = "claude-session";
@@ -1837,25 +1838,55 @@ describe("Claude host control boundary", () => {
       const requestId = randomUUID();
       const queuedSubmissionId = "pending-only";
       const request = async (value: unknown) => {
-        const params = value as { operation?: string };
+        const params = value as { operation?: string; publicInputHash?: string };
         if (params.operation === "live") return live;
-        if (params.operation === "capabilities") return { ...live, features };
+        if (params.operation === "capabilities")
+          return {
+            ...live,
+            features,
+            ...(scenario === "changed-writer" && { executionMode: "claude-follower" }),
+          };
         if (params.operation === "queue-list") {
           return { data: [{ id: queuedSubmissionId, status: "pending" }] };
+        }
+        if (params.operation === "queue-delete" && scenario === "claimed") {
+          const ack = {
+            accepted: false,
+            completed: false,
+            controlOutcome: "not-dispatched",
+            requestId,
+            sessionId,
+            runtimeBootId: live.runtimeBootId,
+            error: "control-preflight-rejected",
+            reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail,
+          };
+          receipts.set(requestId, {
+            found: true,
+            requestId,
+            sessionId,
+            runtimeBootId: live.runtimeBootId,
+            executionMode: live.executionMode,
+            status: "not-dispatched",
+            operation: "queue-delete",
+            publicInputHash: params.publicInputHash,
+            ack,
+          });
+          return ack;
         }
         return original(value);
       };
       runtime.mockImplementation(request);
       managed.mockImplementation(request);
-      expect(
-        await http(`/managed/capabilities?agent=claude-code&sessionId=${sessionId}`),
-      ).toMatchObject({
-        status: 200,
-        body: {
-          features: { "queue-list": { available: true }, "queue-delete": { available: send } },
-        },
-      });
-      const result = await http("/managed/action", {
+      if (scenario !== "changed-writer")
+        expect(
+          await http(`/managed/capabilities?agent=claude-code&sessionId=${sessionId}`),
+        ).toMatchObject({
+          status: 200,
+          body: {
+            features: { "queue-list": { available: true }, "queue-delete": { available: send } },
+          },
+        });
+      const action = {
         agent: "claude-code",
         operation: "queue-delete",
         sessionId,
@@ -1863,11 +1894,33 @@ describe("Claude host control boundary", () => {
         queuedSubmissionId,
         bootId,
         expectedRevision: revision,
-      });
-      expect(result.status).toBe(send ? 200 : 403);
+      };
+      const result = await http("/managed/action", action);
+      if (scenario === "changed-writer" || scenario === "claimed") {
+        expect(result).toMatchObject({
+          status: 409,
+          body: {
+            error: scenario === "claimed" ? REMOTE_ERROR_CODES.queueItemUnavailable : "stale_state",
+            controlOutcome: "not-dispatched",
+          },
+        });
+      } else expect(result.status).toBe(send ? 200 : 403);
       const dispatched = expect.objectContaining({ operation: "queue-delete", queuedSubmissionId });
-      if (send) expect(runtime).toHaveBeenCalledWith(dispatched);
-      else expect(runtime).not.toHaveBeenCalledWith(dispatched);
+      if (send) {
+        expect(runtime).toHaveBeenCalledWith(
+          expect.objectContaining({
+            operation: "queue-delete",
+            queuedSubmissionId,
+            expectedClaudeQueueMode: "claude-managed",
+          }),
+        );
+        if (scenario === "claimed") {
+          expect(await http("/managed/action", action)).toEqual(result);
+          expect(
+            runtime.mock.calls.filter(([value]) => dispatched.asymmetricMatch(value)),
+          ).toHaveLength(1);
+        }
+      } else expect(runtime).not.toHaveBeenCalledWith(dispatched);
     },
   );
 

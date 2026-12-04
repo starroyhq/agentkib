@@ -8082,7 +8082,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         dispatchManagedCommand(f.root, lockId);
         const settle = () =>
           finishManagedCommand(f.root, lockId, { accepted: true, completed: true });
-        const remove = () => control(f.owner, sessionId, "queue-delete", { queuedSubmissionId });
+        const deletionId = randomUUID();
+        const remove = () =>
+          control(f.owner, sessionId, "queue-delete", {
+            queuedSubmissionId,
+            requestId: deletionId,
+          });
         const claim = () => host.claim(sessionId, queuedSubmissionId, deviceId);
         if (winner === "claim") {
           const command = ClaudeHostStateStore.prototype.command;
@@ -8095,6 +8100,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             return command.apply(this, args);
           });
           await expect(remove()).rejects.toThrow("queue-item-unavailable");
+          expect(readControlReceipt(f.root, { requestId: deletionId, deviceId })).toMatchObject({
+            status: "not-dispatched",
+            ack: { reason: "queue-item-unavailable" },
+          });
         } else {
           expect(await remove()).toMatchObject({ accepted: true });
           settle();

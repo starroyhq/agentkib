@@ -130,6 +130,7 @@ describe("trusted desktop conversation routes", () => {
       staticDir: directory,
       runtimeRequest: runtime,
       verifiedClaudeManaged: true,
+      traceRequest,
       supportsCatalogScope: true,
       desktopOrigin: "app://bundle",
       workspaceRequest: async () => [{ id: "w", name: "Workspace", path: directory }],
@@ -160,6 +161,15 @@ describe("trusted desktop conversation routes", () => {
         status: 409,
         body: { error: "operation_busy", controlOutcome: "not-dispatched" },
       });
+      expect(traceRequest).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: "request",
+          stage: "host-admission",
+          outcome: "refused",
+          reason: "operation_busy",
+          lockHolder: { operation: "send", startedAt: expect.any(Number) },
+        }),
+      );
     } finally {
       finishSend();
       await sending;

@@ -41,7 +41,7 @@ import {
   type SessionActionSnapshot,
 } from "./session-control-reasons";
 import { requestProjectAgent } from "./project-agent-request";
-import { HttpError } from "./http-error";
+import { HttpError, WebAdmissionBusyError } from "./http-error";
 import { continuationPreflightReason } from "./continuation-reason";
 import {
   canDeleteOwnerWait,
@@ -60,7 +60,7 @@ import {
 import type { ManagedActionResult } from "@agentkib/web-client";
 import { snapshotField } from "./catalog-stream";
 import { DEVIN_PERMISSION_MODES } from "./permission-catalog";
-import { rememberRequest } from "./web-control-state";
+import { rememberRequest, webControlLock } from "./web-control-state";
 import type { WebDevice, ActionOutcome, ActionAdmission, ActionDispatch } from "./service-types";
 import {
   queueEntryHasAttachments,
@@ -203,7 +203,7 @@ export async function admitSessionAction(
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
   }
   if (svc.admission || svc.active.has(sessionId))
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+    throw new WebAdmissionBusyError(svc.admissionHolder ?? svc.active.get(sessionId));
   const workspaceId = lanQueueDelete
     ? await queueScope(svc, sessionId, hash)
     : await codexScope(svc, sessionId, hash, !generic);
@@ -212,7 +212,7 @@ export async function admitSessionAction(
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
   }
   if (svc.admission || svc.active.has(sessionId))
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+    throw new WebAdmissionBusyError(svc.admissionHolder ?? svc.active.get(sessionId));
   const admission: ActionAdmission = {
     hash,
     operation,
@@ -228,8 +228,9 @@ export async function admitSessionAction(
     settingsControl,
     ...replay,
   };
-  if (!settingsControl) svc.admission = true;
-  svc.active.add(sessionId);
+  const holder = webControlLock(operation);
+  if (!settingsControl) svc.setAdmissionHolder(holder);
+  svc.active.set(sessionId, holder);
   const dispatch: ActionDispatch = { dispatched: false };
   try {
     const prepared = await prepareSessionAction(svc, admission, dispatch);
@@ -244,7 +245,7 @@ export async function admitSessionAction(
   } finally {
     if (!dispatch.dispatched) {
       svc.active.delete(sessionId);
-      if (!settingsControl) svc.admission = false;
+      if (!settingsControl) svc.setAdmissionHolder();
       if (dispatch.newlyPinnedDevice)
         await svc.attachmentStore.settle(dispatch.newlyPinnedDevice, sessionId, requestId);
     }
@@ -260,7 +261,7 @@ async function inspectSessionAction(
 ) {
   const operation = "inspect";
   const permission = codexPermission(operation);
-  if (svc.admission) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+  if (svc.admission) throw new WebAdmissionBusyError(svc.admissionHolder);
   const result = (await svc.runtime({
     operation,
     sessionId,
@@ -880,7 +881,7 @@ export async function projectAgent(
   const result = await requestProjectAgent(method, body, {
     request: (params) => {
       if (method === "POST" && params.operation !== "lead-status" && svc.admission)
-        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+        throw new WebAdmissionBusyError(svc.admissionHolder);
       return assignmentControl
         ? dispatchProjectAgentControl(request, params, assignmentControl)
         : request(params);
@@ -957,8 +958,8 @@ export async function prepareClaudeSettings(
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionControlNotAllowed);
   const workspaceId = await codexScope(svc, sessionId, hash, false);
   if (svc.admission || svc.active.has(sessionId))
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
-  svc.active.add(sessionId);
+    throw new WebAdmissionBusyError(svc.admissionHolder ?? svc.active.get(sessionId));
+  svc.active.set(sessionId, webControlLock("managedSettingsPrepare"));
   let started = false;
   try {
     const capabilities = (await svc.runtime({
@@ -1211,7 +1212,9 @@ export async function manage(
   }
   const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
   if (svc.admission || (sessionId && svc.active.has(sessionId)))
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+    throw new WebAdmissionBusyError(
+      svc.admissionHolder ?? (sessionId ? svc.active.get(sessionId) : undefined),
+    );
   if (agent !== "claude-code" && svc.requests.has(requestId)) {
     control.priorUncertain = true;
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.duplicateRequest);
@@ -1247,13 +1250,15 @@ export async function manage(
   if (stamp !== svc.grantStamp(hash))
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
   if (svc.admission || (sessionId && svc.active.has(sessionId)))
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+    throw new WebAdmissionBusyError(
+      svc.admissionHolder ?? (sessionId ? svc.active.get(sessionId) : undefined),
+    );
   if (agent !== "claude-code" && svc.requests.has(requestId)) {
     control.priorUncertain = true;
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.duplicateRequest);
   }
   svc.rate(`control:${hash}`, 30);
-  svc.admission = true;
+  svc.setAdmissionHolder(webControlLock(operation));
   rememberRequest(svc.requests, requestId);
   control.dispatched = true;
   svc.requestTraces.get(res)?.markDispatched();
@@ -1271,7 +1276,7 @@ export async function manage(
           : managedRequest!(params),
     )
     .finally(() => {
-      svc.admission = false;
+      svc.setAdmissionHolder();
       // A managed request may settle after the HTTP timeout, including create
       // before a session id is known. Wake receipt reconciliation in either case.
       notifyControlChanged(svc, sessionId ?? "");

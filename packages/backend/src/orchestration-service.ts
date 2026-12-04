@@ -17,7 +17,6 @@ import {
   reportAllowedWithoutProviderControl,
   restoreParkedProviderReports,
 } from "./sessions/provider-policy-work";
-import { localRuntimeSuspendedMs } from "./local-runtime-activity";
 import { LeadReportUsageLimit } from "./message-lead-reports";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -166,6 +165,7 @@ import {
   workerSettingsPatch,
 } from "./orchestration-worker-settings";
 import {
+  awakeMs,
   codexExternalTurn,
   dateField,
   elapsed,
@@ -1305,16 +1305,17 @@ export class OrchestrationService {
     const offline = observeWorkerOutage(live, lastOffline, now, watch.terminal);
     if (offline) {
       const { since } = offline;
+      const offlineFor = awakeMs(now, since);
       watch.offline = offline;
       if (offline.reported && !lastOffline?.reported)
         add(
           `offline:${since}`,
-          `offline for ${elapsed(now - since)} (${offline.reason}).${
+          `offline for ${elapsed(offlineFor)} (${offline.reason}).${
             watch.offline.userOnly ? " Requires user action to reconnect or restore access." : ""
           }`,
           {
             kind: "offline",
-            durationMs: now - since,
+            durationMs: offlineFor,
             requiresUser: watch.offline.userOnly,
             reasonCode: offline.reason,
           },
@@ -1381,8 +1382,8 @@ export class OrchestrationService {
         if (observedStart === null) continue;
         const since = prior?.get(id) ?? Math.min(now, observedStart);
         started.set(id, since);
-        if (now - since - localRuntimeSuspendedMs(since) <= LONG_COMMAND_FACTOR * threshold)
-          continue;
+        const ran = awakeMs(now, since);
+        if (ran <= LONG_COMMAND_FACTOR * threshold) continue;
         const signature = createHash("sha256")
           .update(JSON.stringify([id, since]))
           .digest("hex")
@@ -1394,9 +1395,9 @@ export class OrchestrationService {
           laneId: lane.id,
           occurredAt: now,
           key,
-          text: workerReport(lane, `a command ran for at least ${elapsed(now - since)}.`),
+          text: workerReport(lane, `a command ran for at least ${elapsed(ran)}.`),
           reply: null,
-          meta: workerReportPart(lane, now, { kind: "long-command", durationMs: now - since }),
+          meta: workerReportPart(lane, now, { kind: "long-command", durationMs: ran }),
         });
       }
       watch.commands = { turnId, started };
@@ -1414,7 +1415,7 @@ export class OrchestrationService {
     const progress: WorkerProgress = { turnId, signal, since };
     watch.progress = progress;
     // Time the computer slept is not time without progress.
-    const duration = now - since - localRuntimeSuspendedMs(since);
+    const duration = awakeMs(now, since);
     if (duration <= threshold) return { watch, reports };
     const signature = createHash("sha256").update(signal).digest("hex").slice(0, 16);
     const key = `stall:${turnId}:${signature}`;
@@ -2292,7 +2293,7 @@ export class OrchestrationService {
       ...(offline
         ? {
             offline: {
-              durationMs: Math.max(0, now - (watch?.offline?.since ?? now)),
+              durationMs: awakeMs(now, watch?.offline?.since ?? now),
               reason: offline.reason,
             },
           }
@@ -2307,7 +2308,7 @@ export class OrchestrationService {
       workerCommands(observed)?.length === 0 &&
       progress.signal === progressSignal(observed, turnId)
         ? {
-            noProgressForMs: Math.max(0, now - progress.since),
+            noProgressForMs: awakeMs(now, progress.since),
           }
         : {}),
     };

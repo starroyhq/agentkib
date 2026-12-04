@@ -121,6 +121,7 @@ it("waits for an already opened Claude Worker before checking where to send", as
     () => undefined,
   );
   const live = { status: "running", executionMode: "claude-managed" };
+  const workerLive = { ...live, workerContinuationSupported: true };
   vi.spyOn(provider, "executionSource").mockReturnValue(null);
   const native = vi.spyOn(provider, "native").mockResolvedValue(live);
   const first = provider.adoptOpenedWorker("fixture-worker", "workspace", () => true);
@@ -130,11 +131,11 @@ it("waits for an already opened Claude Worker before checking where to send", as
   expect(native).not.toHaveBeenCalled();
   expect(adopt).toHaveBeenCalledOnce();
   // Supervision still samples immediately and cannot create a handover.
-  expect(await provider.workerLive("fixture-worker")).toEqual(live);
+  expect(await provider.workerLive("fixture-worker")).toEqual(workerLive);
   expect(native).toHaveBeenCalledOnce();
   opening.resolve(true);
 
-  expect(await Promise.all([first, duplicate, send])).toEqual([true, true, live]);
+  expect(await Promise.all([first, duplicate, send])).toEqual([true, true, workerLive]);
   expect(native).toHaveBeenCalledTimes(2);
 });
 
@@ -179,6 +180,7 @@ it("keeps an eligible Worker dispatchable while the composer shows automatic ado
       ...starting,
       status: "idle",
       sendEnabled: true,
+      workerContinuationSupported: true,
     });
     idleSendRefusal.mockResolvedValueOnce(REMOTE_ERROR_CODES.claudeOwnerBusy);
     expect(await provider.workerLive("worker")).toMatchObject({

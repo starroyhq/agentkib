@@ -104,6 +104,29 @@
     }
   },
   "projectAgentOverview": {
+    "withContinuation": {
+      "request": {
+        "operation": "continue-worker",
+        "sessionId": "example-lead",
+        "worker": "example-worker",
+        "requestId": "b617e326-3733-4646-8081-fee66e83e13c",
+        "turnId": "interrupted-turn",
+        "runtimeBootId": "example-boot",
+        "locale": "zh-CN"
+      },
+      "worker": {
+        "sessionId": "example-worker",
+        "status": "idle",
+        "continuation": { "turnId": "interrupted-turn", "runtimeBootId": "example-boot" }
+      },
+      "disabled": { "sessionId": "example-worker", "status": "running", "continuation": null },
+      "oldHost": { "sessionId": "example-worker", "status": "idle" },
+      "receipt": {
+        "accepted": true,
+        "requestId": "b617e326-3733-4646-8081-fee66e83e13c",
+        "controlOutcome": "accepted"
+      }
+    },
     "withNotice": {
       "capable": true,
       "lead": {

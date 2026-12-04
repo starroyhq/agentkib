@@ -58,6 +58,28 @@ function fixture() {
   return { notifier, platform, state, workerStatus };
 }
 
+it("delivers an automatic-turn advisory once for each new milestone", async () => {
+  const { notifier, platform } = fixture();
+  const lead = (turns?: number) =>
+    session("running", {
+      orchestration: {
+        role: "lead",
+        paused: false,
+        ...(turns && {
+          autoTurnWarning: { id: `milestone-${turns}`, turns, reason: "auto-turn-milestone" },
+        }),
+      },
+    });
+  await notifier.update([lead()]);
+  await notifier.update([lead(25)]);
+  await notifier.update([lead(25)]);
+  await notifier.update([lead(50)]);
+  expect(platform.show.mock.calls.map(([notice]) => notice.body)).toEqual([
+    "已自动运行 25 轮，委派继续。",
+    "已自动运行 50 轮，委派继续。",
+  ]);
+});
+
 it("suppresses delivery for the displayed conversation and uses a minimal card elsewhere", async () => {
   const { notifier, platform, state } = fixture();
   state.watching = "session";

@@ -210,16 +210,20 @@ describe("DSH queue migration journal", () => {
     const clock = () => now;
     const store = new ClaudeHostStateStore(root, "before", { requireQueueConfirmation: true });
     const migration = new DshQueueMigration(store, clock);
-    const admit = (overrides: Record<string, unknown> = {}, outcomes = "accepted") => {
-      claimManagedCommand(root, copy.requestId, target.sessionId, "fingerprint", "device-a", {
+    const admit = (
+      overrides: Record<string, unknown> = {},
+      outcomes = "accepted",
+      requestId = copy.requestId,
+    ) => {
+      claimManagedCommand(root, requestId, target.sessionId, "fingerprint", "device-a", {
         operation: "queue-add",
         executionMode: "dsh-follower",
         nativeId: target.nativeId,
         workspaceId: target.workspaceId,
         ...overrides,
       });
-      dispatchManagedCommand(root, copy.requestId);
-      finishManagedCommand(root, copy.requestId, {
+      dispatchManagedCommand(root, requestId);
+      finishManagedCommand(root, requestId, {
         accepted: outcomes === "accepted",
         controlOutcome: outcomes,
       });
@@ -341,4 +345,63 @@ describe("DSH queue migration journal", () => {
       },
     ]);
   });
+
+  it.each(["changed", "unknown"] as const)(
+    "keeps native work followed by the reclaimed suffix when a middle cut is %s",
+    async (failure) => {
+      const f = journal();
+      const original = Array.from({ length: 3 }, (_, position) => ({
+        ...f.copy,
+        id: `native-${position}`,
+        requestId: randomUUID(),
+        position,
+      }));
+      for (const { requestId } of original) f.admit({}, "accepted", requestId);
+      const ids = original.map(({ requestId }) => requestId);
+      const pending = [...ids];
+      const middle = ids[1];
+      let fail = true;
+      let cursor = 4;
+      const connection = {
+        pendingRequests: async () => [...pending],
+        copy: async (requestIds: string[]) =>
+          original.filter(({ requestId }) => requestIds.includes(requestId)),
+        cut: vi.fn(async ({ requestId }) => {
+          if (fail && requestId === middle) {
+            if (failure === "unknown") pending.splice(pending.indexOf(requestId), 1);
+            return { status: failure };
+          }
+          const at = pending.indexOf(requestId);
+          expect(at).toBeGreaterThanOrEqual(0);
+          pending.splice(at, 1);
+          return { status: "removed", cursor: cursor++ };
+        }),
+        presence: async (requestId: string) => (pending.includes(requestId) ? "queued" : "absent"),
+      };
+      const hostIds = (store: ClaudeHostStateStore) =>
+        (store.peek(f.target.key)?.work ?? []).map(({ originRequestId }) => originRequestId);
+
+      await expect(migrateDshQueue(f.migration, f.target, connection)).resolves.toBe(false);
+      expect(connection.cut.mock.calls.map(([item]) => item.requestId)).toEqual([ids[2], middle]);
+      expect(hostIds(f.store)).toEqual([ids[2]]);
+      expect(pending).toEqual(failure === "changed" ? ids.slice(0, 2) : ids.slice(0, 1));
+
+      const { reopened, journal: next } = f.restart();
+      fail = false;
+      if (failure === "unknown") {
+        await expect(migrateDshQueue(next, f.target, connection)).resolves.toBe(false);
+        expect(pending).toEqual(ids.slice(0, 1));
+        expect(hostIds(reopened)).toEqual([ids[2]]);
+        f.advance(10_000);
+      }
+      await expect(migrateDshQueue(next, f.target, connection)).resolves.toBe(true);
+      expect(pending).toEqual([]);
+      expect(hostIds(reopened)).toEqual(ids);
+      if (failure === "unknown")
+        expect(reopened.peek(f.target.key)).toMatchObject({
+          paused: true,
+          reason: unconfirmedQueuePause,
+        });
+    },
+  );
 });

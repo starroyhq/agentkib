@@ -1475,6 +1475,20 @@ describe("DeepSeek Harness bridge", () => {
     expect(f.dsh.prompts).toEqual([]);
   });
 
+  it("detects idle dispatch on a newer native version without enabling migration", async () => {
+    const f = await fixture({
+      dshVersion: "0.2.3-alpha.4",
+      setupDsh(dsh) {
+        dsh.ctx.attachments = { admitPromptContent: async (parts: unknown[]) => parts };
+      },
+    });
+    const id = "ak-session-a";
+    expect(f.bridge.supportsIdlePrompt(id)).toBe(true);
+    expect(f.bridge.queueMigrationConnection(id)).toBeUndefined();
+    expect(f.bridge.live(id, true)).toMatchObject({ status: "idle", sendEnabled: true });
+    expect(f.dsh.prompts).toEqual([]);
+  });
+
   it.skipIf(process.platform !== "darwin")(
     "reclaims a native queue item through backend reports and dispatches it before new host work",
     async () => {

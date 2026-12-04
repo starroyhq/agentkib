@@ -99,6 +99,21 @@ export interface DshQueueMigrationConnection {
   presence(requestId: string, cursor: number): Promise<unknown>;
 }
 
+async function reconcileCopies(
+  journal: DshQueueMigration,
+  target: DshQueueMigrationScope,
+  connection: DshQueueMigrationConnection,
+  pending?: ReadonlySet<string>,
+) {
+  for (const row of journal.copies(target)) {
+    if (!row.copy || pending?.has(row.requestId)) continue;
+    const status = z
+      .enum(["queued", "consumed", "absent", "unknown"])
+      .safeParse(await connection.presence(row.requestId, row.copy.cursor));
+    journal.notePresence(target, row.requestId, status.success ? status.data : "unknown");
+  }
+}
+
 /** The caller serializes this operation per native session and retries on a fresh report. */
 export async function migrateDshQueue(
   journal: DshQueueMigration,
@@ -107,7 +122,14 @@ export async function migrateDshQueue(
 ): Promise<boolean> {
   const pending = await connection.pendingRequests();
   if (!pending) return false;
-  const names = journal.owned(target, pending);
+  const nativeIds = new Set(pending);
+  await reconcileCopies(journal, target, connection, nativeIds);
+  // Finish a missing cut before moving the earlier native prefix.
+  if (
+    journal.copies(target).some((row) => row.phase === "cutting" && !nativeIds.has(row.requestId))
+  )
+    return false;
+  const names = journal.owned(target, pending).reverse();
   let unsettled = false;
   for (let offset = 0; offset < names.length; offset += readLimit) {
     const batch = names.slice(offset, offset + readLimit);
@@ -132,21 +154,14 @@ export async function migrateDshQueue(
         .object({ status: z.literal("removed"), cursor })
         .safeParse(await connection.cut(item));
       if (!result.success || !journal.finishCut(target, item, result.data.cursor)) {
-        // The previous entry may still be in the native queue. Preserve its position before
-        // trying to claim later entries on a fresh report.
+        // Leave the remaining native prefix ahead of the reclaimed suffix.
         unsettled = true;
         break;
       }
     }
     if (unsettled) break;
   }
-  for (const row of journal.copies(target)) {
-    if (!row.copy) continue;
-    const status = z
-      .enum(["queued", "consumed", "absent", "unknown"])
-      .safeParse(await connection.presence(row.requestId, row.copy.cursor));
-    journal.notePresence(target, row.requestId, status.success ? status.data : "unknown");
-  }
+  await reconcileCopies(journal, target, connection);
   return !unsettled && journal.copies(target).length === 0;
 }
 
@@ -283,8 +298,7 @@ export class DshQueueMigration {
     cutCursor: number | null,
   ) {
     const copy = row.copy!;
-    const position = state.work.findIndex((item) => !item.dshQueueMigration);
-    state.work.splice(position < 0 ? state.work.length : position, 0, {
+    state.work.unshift({
       id: row.queueId,
       requestId: randomUUID(),
       originRequestId: row.requestId,

@@ -18,6 +18,11 @@ const unavailable = {
   controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
   reason: codes.queueItemUnavailableDetail,
 };
+const capabilityPause = {
+  paused: true,
+  requiresResume: true,
+  reason: "queue-unavailable",
+} as const;
 
 type NativeQueue = Record<string, unknown> & { data: { id: string }[] };
 
@@ -37,11 +42,14 @@ export async function routeDshHostQueue(
   nativeQueue: () => Promise<NativeQueue>,
   native: (request: Record<string, unknown>) => Promise<unknown>,
   delegated: boolean,
+  dispatchBlocked = false,
 ): Promise<unknown> {
   const { queueSource: _queueSource, commandAccess, ...input } = request;
   const runNative = () => native({ ...input, commandAccess });
   const { sessionId, operation } = input;
   if (typeof operation !== "string") return runNative();
+  if (dispatchBlocked && (operation === "queue-add" || operation === "queue-resume"))
+    return unavailable;
   if (serialOperations.has(operation)) return serial.control(input, delegated);
   if (!isDshHostQueueOperation(operation)) return runNative();
 
@@ -51,6 +59,7 @@ export async function routeDshHostQueue(
     return {
       ...original,
       ...scheduled,
+      ...(dispatchBlocked && !scheduled.paused && capabilityPause),
       available: true,
       data: [
         ...original.data.map((item) => ({ ...item, queueSource: "native" })),
@@ -70,7 +79,12 @@ export async function routeDshHostQueue(
 
 type QueueBridge = Pick<
   DshBridge,
-  "queueMigrationConnection" | "live" | "request" | "dispatchIdlePrompt" | "replayQueueSubmission"
+  | "queueMigrationConnection"
+  | "supportsIdlePrompt"
+  | "live"
+  | "request"
+  | "dispatchIdlePrompt"
+  | "replayQueueSubmission"
 >;
 
 export class DshHostQueue {
@@ -89,19 +103,24 @@ export class DshHostQueue {
     return scope?.agent === "deepseek-harness" ? scope : undefined;
   }
 
-  #hostScope(sessionId: string) {
-    const scope = this.#scope(sessionId);
-    if (
-      scope &&
-      (this.bridge.queueMigrationConnection(sessionId) !== undefined ||
-        this.serial.stateStore.peek(scope.key) !== null)
-    )
-      return scope;
+  #hostQueue(
+    scope: NonNullable<ReturnType<SerialSessionQueue["scope"]>>,
+    live: Record<string, unknown>,
+  ) {
+    const { sessionId } = scope;
+    const capable = this.bridge.supportsIdlePrompt(sessionId);
+    const queue = this.serial.list(sessionId, 1);
+    if (!capable && !queue.data.length) return;
+    // Cold dispatch may start DSH. The guarded send checks the resulting connection again.
+    const startable = live.executionLocation === null && live.sendEnabled === true;
+    return { queue, dispatchBlocked: !capable && !startable };
   }
 
   async request(request: Record<string, unknown> & { sessionId: string }, delegated = false) {
     const { sessionId, operation } = request;
-    const scope = this.#hostScope(sessionId);
+    const isQueue = typeof operation === "string" && isDshHostQueueOperation(operation);
+    if (!isQueue && operation !== "capabilities") return this.bridge.request(request);
+    const scope = this.#scope(sessionId);
     if (!scope) return this.bridge.request(request);
     if (
       operation === "queue-add" &&
@@ -109,18 +128,21 @@ export class DshHostQueue {
       this.#journal.owned(scope, [request.requestId]).length
     )
       return this.bridge.replayQueueSubmission(request) ?? unavailable;
-    if (typeof operation === "string" && isDshHostQueueOperation(operation))
+    const live = this.bridge.live(sessionId, true);
+    const host = this.#hostQueue(scope, live);
+    if (!host) return this.bridge.request(request);
+    if (isQueue)
       return routeDshHostQueue(
         this.serial,
         request,
         () => this.bridge.request({ operation: "queue-list", sessionId }) as Promise<NativeQueue>,
         (input) => this.bridge.request(input),
         delegated,
+        host.dispatchBlocked,
       );
     const result = await this.bridge.request(request);
-    if (operation !== "capabilities" || !result || typeof result !== "object") return result;
+    if (!result || typeof result !== "object") return result;
     const caps = result as Record<string, unknown>;
-    const live = await this.live(sessionId);
     const queue = this.serial.features(sessionId, live, request.experimentalEnabled === true);
     const native = caps.features as Record<string, unknown> | undefined;
     return {
@@ -128,6 +150,11 @@ export class DshHostQueue {
       features: {
         ...native,
         ...queue,
+        ...(host.dispatchBlocked && {
+          queue: { available: false, reason: capabilityPause.reason },
+          "queue-add": { available: false, reason: capabilityPause.reason },
+          "queue-resume": { available: false, reason: capabilityPause.reason },
+        }),
         "queue-steer": native?.["queue-steer"] ?? queue["queue-steer"],
         ...(Number(live.queuedCount) > 0 && {
           "queue-reorder": { available: false, reason: "queue-unavailable" },
@@ -138,14 +165,15 @@ export class DshHostQueue {
 
   async live(sessionId: string) {
     const live = this.bridge.live(sessionId, true);
-    if (!this.#hostScope(sessionId)) return live;
-    const queue = this.serial.list(sessionId, 1);
-    const currentPlugin = this.bridge.queueMigrationConnection(sessionId) !== undefined;
+    const scope = this.#scope(sessionId);
+    const host = scope && this.#hostQueue(scope, live);
+    if (!host) return live;
+    const { queue, dispatchBlocked } = host;
     return {
       ...live,
-      queueEnabled: live.status !== "unsupported",
-      sendEnabled: live.sendEnabled && (currentPlugin || live.executionLocation === null),
-      ...(queue.paused && {
+      queueEnabled: live.status !== "unsupported" && !dispatchBlocked,
+      sendEnabled: live.sendEnabled && !dispatchBlocked,
+      ...((queue.paused || dispatchBlocked) && {
         workerQueue: {
           paused: true,
           reason: queue.reason === "user-paused" ? "user" : "system",

@@ -2680,21 +2680,19 @@ export class DshBridge {
     if (workspaceId) return { nativeId: row.id, workspaceId, runtimeBootId: this.options.bootId };
   }
 
+  supportsIdlePrompt(id: string): boolean {
+    const nativeId = this.#ids.get(id);
+    const services = nativeId ? this.#state(nativeId).runtime?.services : undefined;
+    return services?.sessionController === true && services.idlePrompt === true;
+  }
+
   queueMigrationConnection(id: string) {
-    const sessionId = this.#ids.get(id);
-    if (!sessionId) return;
-    const row = this.#catalog.get(sessionId);
+    const scope = this.queueIdentity(id);
+    if (!scope) return;
+    const { nativeId: sessionId, workspaceId } = scope;
+    const row = this.#catalog.get(sessionId)!;
     const runtime = this.#controlRuntime(sessionId, true);
-    const workspaceId = row && this.options.workspaceFor(row.cwd)?.id;
-    if (
-      !workspaceId ||
-      !row ||
-      row.archived ||
-      row.origin === "subagent" ||
-      !runtime?.services.queueMigration ||
-      !runtime.services.idlePrompt
-    )
-      return;
+    if (!runtime?.services.queueMigration || !runtime.services.idlePrompt) return;
     const connection = queueMigrationWire(runtime.activityScope, async (input) => {
       const current = this.#catalog.get(sessionId);
       if (

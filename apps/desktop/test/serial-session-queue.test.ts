@@ -23,7 +23,10 @@ import {
   SerialSessionQueue,
   type SerialQueueTarget,
 } from "../../../packages/backend/src/sessions/serial-session-queue";
-import { routeDshHostQueue } from "../../../packages/backend/src/agents/dsh/dsh-host-queue";
+import {
+  DshHostQueue,
+  routeDshHostQueue,
+} from "../../../packages/backend/src/agents/dsh/dsh-host-queue";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -211,6 +214,77 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     await expect(remove(host!.id, "native")).resolves.toMatchObject({ accepted: true });
     expect(native).toHaveBeenCalledTimes(1);
     expect(f.queue.list(f.sessionId).data).toEqual([]);
+  });
+
+  it("keeps DSH host dispatch on a capable replacement and projects unsupported retained work as paused", async () => {
+    const f = await fixture("deepseek-harness");
+    const scope = f.queue.scope(f.sessionId)!;
+    f.queue.stateStore.update(scope.key, () => undefined);
+    const live = { status: "idle", sendEnabled: true, executionLocation: "agentkib" };
+    const native = vi.fn(async (request: Record<string, unknown>) => {
+      if (request.operation === "queue-list") return { data: [] };
+      if (request.operation === "capabilities") return { features: {} };
+      return { native: true };
+    });
+    const supportsIdlePrompt = vi.fn(() => false);
+    const dsh = new DshHostQueue(f.queue, {
+      live: () => live,
+      request: native,
+      queueMigrationConnection: () => undefined,
+      dispatchIdlePrompt: async () => ({}),
+      replayQueueSubmission: () => undefined,
+      supportsIdlePrompt,
+    });
+    const request = (operation: string) => ({
+      operation,
+      sessionId: f.sessionId,
+      requestId: randomUUID(),
+      deviceId: "device-a",
+      runtimeBootId: f.queue.bootId,
+      experimentalEnabled: true,
+      expectedRevision: 4,
+      text: "host input",
+    });
+    await expect(dsh.live(f.sessionId)).resolves.toEqual(live);
+    await expect(dsh.request(request("queue-add"))).resolves.toEqual({ native: true });
+
+    supportsIdlePrompt.mockReturnValue(true);
+    await expect(dsh.live(f.sessionId)).resolves.toMatchObject({
+      sendEnabled: true,
+      queueEnabled: true,
+    });
+    await expect(dsh.request(request("queue-add"))).resolves.toMatchObject({ accepted: true });
+    expect(f.queue.list(f.sessionId).data).toHaveLength(1);
+
+    supportsIdlePrompt.mockReturnValue(false);
+    await expect(dsh.live(f.sessionId)).resolves.toMatchObject({
+      sendEnabled: false,
+      queueEnabled: false,
+      workerQueue: { paused: true, reason: "system", requiresResume: true, canQueue: false },
+    });
+    await expect(dsh.request(request("queue-list"))).resolves.toMatchObject({
+      paused: true,
+      requiresResume: true,
+      data: [{ queueSource: "host", text: "host input" }],
+    });
+    await expect(dsh.request(request("queue-add"))).resolves.toMatchObject({
+      controlOutcome: "not-dispatched",
+    });
+    await expect(dsh.request(request("capabilities"))).resolves.toMatchObject({
+      features: {
+        "queue-add": { available: false },
+        "queue-resume": { available: false },
+        "queue-delete": { available: true },
+      },
+    });
+    const retained = f.queue.list(f.sessionId).data;
+    supportsIdlePrompt.mockReturnValue(true);
+    await expect(dsh.live(f.sessionId)).resolves.toMatchObject({
+      sendEnabled: true,
+      queueEnabled: true,
+    });
+    expect(f.queue.list(f.sessionId).data).toEqual(retained);
+    expect(retained).toHaveLength(1);
   });
 
   it("seals pre-upgrade Antigravity reservations before any scheduled dispatch and resumes the original pending work once", async () => {

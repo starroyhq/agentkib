@@ -4902,54 +4902,82 @@ describe.skipIf(process.platform === "win32")(
       expect(f.bridge.queuedReports(f.target.sessionId)).toBe(0);
     });
 
-    it("binds the exact native user message only after its offered report is acknowledged", async () => {
-      const l = terminalLead();
-      const f = await fixture(1000, l.lead);
-      l.setLeading(true);
-      const sessionId = f.target.sessionId;
-      const reportId = randomUUID();
-      const messageId = randomUUID();
-      const text = "A synthetic worker reply";
-      const meta = {
-        kind: "turn-ended" as const,
-        agent: "codex",
-        workerSessionId: "synthetic-worker",
-        workerName: "Worker",
-        occurredAt: "2026-11-26T12:00:00.000Z",
-        requiresUser: false,
-      };
-      rememberWorkerReport(f.options.dataDir, sessionId, {
-        reportId,
-        text,
-        parts: [{ text, meta }],
-      });
-      f.bridge.queueReport(sessionId, text, reportId);
-      const event = {
-        kind: "user-message",
-        id: messageId,
-        content: `${text}\n\n[AgentKib report ID: ${reportId}]`,
-      };
-      const project = (message = event) =>
-        projectWorkerReports(f.options.dataDir, sessionId, message);
-      const reportAckMessages = [{ reportId, messageId }];
-      await leadPoll(f, { reportAckIds: [reportId], reportAckMessages });
-      expect(project()).not.toHaveProperty("worker_reports");
-      expect(f.bridge.queuedReports(sessionId)).toBe(1);
-      await leadPoll(f, { reportAckIds: [], reportAckMessages });
-      expect(project()).not.toHaveProperty("worker_reports");
+    it.each([false, true])(
+      "binds only the exact native report row (first-frame capability: %s)",
+      async (early) => {
+        const l = terminalLead();
+        const f = await fixture(1000, l.lead);
+        l.setLeading(true);
+        if (early) {
+          Object.assign(f.hello, { clientFeatures: ["lead-report-first-frame"] });
+          expect((await f.reconnect()).body.features).toContain("lead-report-first-frame");
+          await f.events({ type: "snapshot", snapshot: f.snapshot });
+        } else expect(f.connection.features).not.toContain("lead-report-first-frame");
+        const sessionId = f.target.sessionId;
+        const reportId = randomUUID();
+        const messageId = randomUUID();
+        const text = "A synthetic worker reply";
+        const meta = {
+          kind: "turn-ended" as const,
+          agent: "codex",
+          workerSessionId: "synthetic-worker",
+          workerName: "Worker",
+          occurredAt: "2026-11-26T12:00:00.000Z",
+          requiresUser: false,
+        };
+        rememberWorkerReport(f.options.dataDir, sessionId, {
+          reportId,
+          text,
+          parts: [{ text, meta }],
+        });
+        f.bridge.queueReport(sessionId, text, reportId);
+        const event = {
+          kind: "user-message",
+          id: messageId,
+          content: `${text}\n\n[AgentKib report ID: ${reportId}]`,
+        };
+        const project = (message = event) =>
+          projectWorkerReports(f.options.dataDir, sessionId, message);
+        const reportAckMessages = [{ reportId, messageId }];
+        if (early) {
+          const bind = (evidence = reportAckMessages[0]!) => f.post("/v1/report-message", evidence);
+          expect((await bind()).body).toEqual({ bound: false });
+          await leadPoll(f, { reportAckIds: [] });
+          expect((await bind({ reportId: randomUUID(), messageId })).body).toEqual({
+            bound: false,
+          });
+          expect(
+            (await f.post("/v1/report-message", { ...reportAckMessages[0], leaseId: randomUUID() }))
+              .status,
+          ).toBe(410);
+          expect(project()).not.toHaveProperty("worker_reports");
+          expect((await bind()).body).toEqual({ bound: true });
+          expect((await bind()).body).toEqual({ bound: true });
+          expect(project()).toMatchObject({ worker_reports: { reportId, parts: [meta] } });
+          expect(project({ ...event, id: randomUUID() })).not.toHaveProperty("worker_reports");
+          expect(f.bridge.queuedReports(sessionId)).toBe(1);
+        }
+        if (!early) {
+          await leadPoll(f, { reportAckIds: [reportId], reportAckMessages });
+          expect(project()).not.toHaveProperty("worker_reports");
+          expect(f.bridge.queuedReports(sessionId)).toBe(1);
+          await leadPoll(f, { reportAckIds: [], reportAckMessages });
+          expect(project()).not.toHaveProperty("worker_reports");
+        }
 
-      f.publish.mockClear();
-      await leadPoll(f, { reportAckIds: [reportId], reportAckMessages });
-      expect(f.bridge.queuedReports(sessionId)).toBe(0);
-      expect(project()).toMatchObject({ worker_reports: { reportId, parts: [meta] } });
-      expect(project({ ...event, id: randomUUID() })).not.toHaveProperty("worker_reports");
-      expect(f.publish).toHaveBeenCalledWith(
-        sessionId,
-        "invalidate",
-        { domains: ["history"] },
-        expect.any(Object),
-      );
-    });
+        f.publish.mockClear();
+        await leadPoll(f, { reportAckIds: [reportId], reportAckMessages });
+        expect(f.bridge.queuedReports(sessionId)).toBe(0);
+        expect(project()).toMatchObject({ worker_reports: { reportId, parts: [meta] } });
+        expect(project({ ...event, id: randomUUID() })).not.toHaveProperty("worker_reports");
+        expect(f.publish).toHaveBeenCalledWith(
+          sessionId,
+          "invalidate",
+          { domains: ["history"] },
+          expect.any(Object),
+        );
+      },
+    );
 
     it("does not retire a report before it was offered for native receipt", async () => {
       const l = terminalLead();

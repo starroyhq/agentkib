@@ -52,6 +52,7 @@ import { markUserTodoSourceDeleted } from "./orchestration/deleted-leads";
 import type { WorkerNotice } from "./orchestration/worker-notice";
 import {
   compactHeldReports,
+  removeUnattemptedReportParts,
   reportRetryDelay,
   takeHeldReports,
   type ReportDelivery,
@@ -357,7 +358,6 @@ export class LeadRegistry {
           database.prepare("DELETE FROM orchestration_leads WHERE session_id=?").run(sessionId);
         }
       } else {
-        if (this.recordsActivationWork) recordActivationReports(database, lead, previousReports);
         lead.pendingReports ??= [];
         if (lead.reason !== "usage-limit" && !lead.reportRetryable && !lead.deliveringReports)
           compactHeldReports(lead, MAX_PENDING_REPORTS);
@@ -375,7 +375,9 @@ export class LeadRegistry {
               addLeadRecord(lead, "send", lane.id, task.origin, "not-dispatched");
             }
           }
-          const removed = JSON.stringify(removedLanes.map(({ id }) => id));
+          const removedLaneIds = removedLanes.map(({ id }) => id);
+          removeUnattemptedReportParts(lead, new Set(removedLaneIds));
+          const removed = JSON.stringify(removedLaneIds);
           database
             .prepare(
               "DELETE FROM orchestration_report_keys WHERE lead_id=? AND lane_id IN (SELECT value FROM json_each(?))",
@@ -383,6 +385,7 @@ export class LeadRegistry {
             .run(sessionId, removed);
           removeWorkerTurnSources(database, sessionId, removed);
         }
+        if (this.recordsActivationWork) recordActivationReports(database, lead, previousReports);
         lead.records = lead.records.slice(-MAX_RECORDS);
         database
           .prepare(

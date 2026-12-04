@@ -708,7 +708,7 @@ export class OrchestrationService {
 
   /** Ends the lead role; its lanes stay as ordinary sessions. */
   async release(sessionId: string): Promise<boolean> {
-    const removed = this.registry.remove(sessionId);
+    const removed = this.registry.remove(sessionId, (id) => this.lanes.workerQueueChanged?.(id));
     this.#leadUsageHolds.delete(sessionId);
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);
@@ -1589,6 +1589,7 @@ export class OrchestrationService {
               report.turnKeys.slice(1),
               report.taskTurnId,
               report.pairedNativeTurnId,
+              report.historyTurnId,
             );
           if (turnKeys === null) continue;
           if (turnKeys?.some((key) => keys.has(lane, key))) {

@@ -6590,6 +6590,196 @@ describe("orchestration service", () => {
     expect(calls).toEqual([]);
   });
 
+  it.each(["release", "delete"] as const)(
+    "%s withdraws only the old Lead's pending tasks and keeps the running turn and personal queue",
+    async (operation) => {
+      const root = directory();
+      const invalidated = vi.fn();
+      const secondLead = "claude-other";
+      const { lanes, calls, lives } = host({ workerQueueChanged: invalidated });
+      const isLead = (id: string) => id === LEAD || id === secondLead;
+      const before = service(lanes, root, "before", undefined, isLead);
+      before.designate(OWNER);
+      const sessionId = await assignWorker(before);
+      const lane = before.status(LEAD)!.lanes[0]!;
+      const state = new ClaudeHostStateStore(root, "before");
+      const queue = (
+        source: "worker-send" | "host-forwarded" | "person",
+        dispatchedAt?: number,
+      ) => {
+        const requestId = randomUUID();
+        const item = {
+          id: randomUUID(),
+          requestId: randomUUID(),
+          originRequestId: requestId,
+          originDeviceId: DEVICE,
+          deviceId: DEVICE,
+          kind: "queue" as const,
+          status: dispatchedAt === undefined ? ("pending" as const) : ("dispatched" as const),
+          input: requestId,
+          requiresAttachments: false,
+          createdAt: new Date().toISOString(),
+          report: null,
+          usage: null,
+          ...(dispatchedAt !== undefined && { dispatchedAt }),
+        };
+        if (source !== "person")
+          before.registry.rememberWorkerTask(LEAD, lane.id, requestId, "Example task", source);
+        state.command(
+          sessionId,
+          { operation: "queue-add", requestId, deviceId: DEVICE },
+          "w1",
+          (saved) => {
+            saved.work.push(item);
+            return {
+              completed: false,
+              queuedSubmission: { id: item.id, requestId: item.requestId },
+            };
+          },
+        );
+        return item;
+      };
+      const queued = queue("worker-send");
+      const review = queue("host-forwarded");
+      const personal = queue("person");
+      const running = queue("worker-send", Date.now());
+      before.workerTaskStarted(sessionId, running.originRequestId, "old-running");
+      const lateRequest = randomUUID();
+      before.registry.rememberWorkerTask(
+        LEAD,
+        lane.id,
+        lateRequest,
+        "First event delayed",
+        "host-forwarded",
+      );
+      lives.set(sessionId, { status: "running", turnId: "old-running", stopEnabled: true });
+
+      if (operation === "release") expect(await before.release(LEAD)).toBe(true);
+      else await before.sessionGone(LEAD);
+      expect(before.status(LEAD)).toBeNull();
+      expect(invalidated).toHaveBeenCalledExactlyOnceWith(sessionId);
+      expect(calls).toEqual([]);
+      expect(lives.get(sessionId)).toMatchObject({ status: "running", turnId: "old-running" });
+      const items = new Map(state.peek(sessionId)!.work.map((item) => [item.id, item]));
+      for (const item of [queued, review]) {
+        expect(items.get(item.id)).toMatchObject({ status: "cancelled", input: "" });
+        expect(
+          readControlReceipt(root, { requestId: item.originRequestId, deviceId: DEVICE }),
+        ).toMatchObject({
+          status: "not-dispatched",
+          ack: { reason: codes.workerRemoved },
+        });
+      }
+      expect(items.get(personal.id)).toEqual(personal);
+      expect(items.get(running.id)).toEqual(running);
+      await before.close();
+
+      const delivered: Array<{ sessionId: string; text: string }> = [];
+      const after = service(
+        lanes,
+        root,
+        "after",
+        (sessionId, _device, text) => {
+          delivered.push({ sessionId, text });
+          return false;
+        },
+        isLead,
+      );
+      after.designate({ ...OWNER, sessionId: secondLead });
+      await after.assignWorkers({ ...OWNER, sessionId: secondLead, workers: [sessionId] });
+      after.workerTaskStarted(sessionId, lateRequest, "old-late-start");
+      await after.laneTurnEnded(
+        sessionId,
+        "old-running",
+        "completed",
+        null,
+        undefined,
+        "old result",
+      );
+      await after.laneTurnEnded(
+        sessionId,
+        "old-late-start",
+        "completed",
+        null,
+        undefined,
+        "old review result",
+      );
+      await after.laneTurnEnded(
+        sessionId,
+        "history-alias",
+        "completed",
+        null,
+        "old-running",
+        "same result through history",
+      );
+      expect(delivered).toEqual([]);
+
+      const afterAssignment = randomUUID();
+      const worker = after.status(secondLead)!.lanes[0]!;
+      after.registry.rememberWorkerTask(secondLead, worker.id, afterAssignment, "New task");
+      after.workerTaskStarted(sessionId, afterAssignment, "new-turn");
+      await after.laneTurnEnded(sessionId, "new-turn", "completed", null, undefined, "new result");
+      expect(delivered).toEqual([
+        { sessionId: secondLead, text: expect.stringContaining("new result") },
+      ]);
+    },
+  );
+
+  it("discards an old result found only in native history without suppressing a later user's turn", async () => {
+    const root = directory();
+    const nextLead = "claude-other";
+    const requestId = randomUUID();
+    const promptId = "old-native-prompt";
+    const now = Date.now();
+    const ends = [
+      {
+        turnId: "old-history-result",
+        taskTurnId: promptId,
+        outcome: "completed",
+        startedAt: new Date(now + 1_000).toISOString(),
+        endedAt: new Date(now + 2_000).toISOString(),
+        replyText: "Late result from the released lead",
+      },
+      {
+        turnId: "personal-history-result",
+        outcome: "completed",
+        startedAt: new Date(now + 3_000).toISOString(),
+        endedAt: new Date(now + 4_000).toISOString(),
+        replyText: "The person's new result",
+      },
+    ];
+    const { lanes } = host({ endedTurns: async () => ends });
+    const sent: unknown[] = [];
+    const subject = service(
+      lanes,
+      root,
+      "history",
+      (sessionId, _device, text) => {
+        sent.push({ sessionId, text });
+        return false;
+      },
+      (id) => id === LEAD || id === nextLead,
+    );
+    subject.designate(OWNER);
+    const sessionId = await assignWorker(subject);
+    const lane = subject.status(LEAD)!.lanes[0]!;
+    subject.registry.rememberWorkerTask(LEAD, lane.id, requestId, "Delegated before release");
+    claimManagedCommand(root, requestId, sessionId, "fingerprint", DEVICE, {
+      operation: "send",
+      executionMode: "claude-follower",
+      nativeMessageId: promptId,
+    });
+    dispatchManagedCommand(root, requestId);
+    finishManagedCommand(root, requestId, { accepted: true, controlOutcome: "accepted" });
+    await subject.release(LEAD);
+    subject.designate({ ...OWNER, sessionId: nextLead });
+    await subject.assignWorkers({ ...OWNER, sessionId: nextLead, workers: [sessionId] });
+    await subject.catchUp(now + 60_000);
+    expect(sent).toEqual([
+      { sessionId: nextLead, text: expect.stringContaining("The person's new result") },
+    ]);
+  });
+
   it("withdraws only the removed Lead's still-unsent host tasks, including edits and a live claim", async () => {
     const root = directory();
     const { lanes } = host({ managed: async () => true });

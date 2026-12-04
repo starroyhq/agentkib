@@ -175,6 +175,7 @@ export async function scanWorkers(
             continue;
           const identity = {
             turnKeys,
+            historyTurnId: turn.historyTurnId,
             taskTurnId: turn.taskTurnId,
             pairedNativeTurnId: turn.pairedNativeTurn?.turnId,
             provisionalNativeTurn: turn.provisionalNativeTurn,

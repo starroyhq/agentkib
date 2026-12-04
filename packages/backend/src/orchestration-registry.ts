@@ -1,3 +1,7 @@
+import {
+  bindReleasedWorkerTurn,
+  retainReleasedWorkerTasks,
+} from "./orchestration/released-worker-tasks";
 import type { ProjectAgentAutoTurnWarning } from "@agentkib/runtime-protocol";
 import type { WorkerRoleDelivery } from "./orchestration/worker-role-delivery";
 import { randomUUID } from "node:crypto";
@@ -300,10 +304,11 @@ export class LeadRegistry {
       if (lead === null) {
         if (row) {
           for (const lane of previousLanes) {
-            for (const task of withdrawWorkerQueue(database, sessionId, lane, {})) {
+            for (const task of withdrawWorkerQueue(database, sessionId, lane)) {
               settled.push(task.origin);
               if (task.attempt) settled.push(task.attempt);
             }
+            retainReleasedWorkerTasks(database, sessionId, lane.id, lane.sessionId);
           }
           database.prepare("DELETE FROM orchestration_leads WHERE session_id=?").run(sessionId);
         }
@@ -540,6 +545,7 @@ export class LeadRegistry {
   }
 
   taskStarted(sessionId: string, requestId: string, turnId?: string, updateTitle = true): boolean {
+    if (turnId && bindReleasedWorkerTurn(this.dataDir, sessionId, requestId, turnId)) return false;
     const owner = this.leadOfLane(sessionId);
     if (
       !owner ||
@@ -898,8 +904,13 @@ export class LeadRegistry {
     });
   }
 
-  remove(sessionId: string): boolean {
-    return this.#transaction(sessionId, (lead) => ({ lead: null, value: lead !== null }));
+  remove(sessionId: string, queueChanged?: (worker: string) => void): boolean {
+    const workers = this.#transaction(sessionId, (lead) => ({
+      lead: null,
+      value: lead?.lanes.map((lane) => lane.sessionId) ?? null,
+    }));
+    for (const worker of workers ?? []) queueChanged?.(worker);
+    return workers !== null;
   }
 }
 

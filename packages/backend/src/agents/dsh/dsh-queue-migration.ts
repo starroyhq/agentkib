@@ -1,3 +1,4 @@
+import { withdrawReleasedQueueSubmission } from "../../orchestration/released-worker-tasks";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -257,7 +258,7 @@ export class DshQueueMigration {
         return true;
       }
       if (row.phase !== "cutting" || !row.copy) return false;
-      this.#promote(state, db, target.key, row, cutCursor);
+      this.#promote(state, db, target, row, cutCursor);
       return true;
     });
   }
@@ -286,17 +287,24 @@ export class DshQueueMigration {
       if (row.absentSince === null || row.absentSince > at)
         save(db, target.key, { ...row, absentSince: at });
       else if (at - row.absentSince >= ABSENCE_CONFIRMATION_MS)
-        this.#promote(state, db, target.key, row, null);
+        this.#promote(state, db, target, row, null);
     });
   }
 
   #promote(
     state: ClaudeHostState,
     db: DatabaseSync,
-    key: string,
+    { key, sessionId }: DshQueueMigrationScope,
     row: JournalRow,
     cutCursor: number | null,
   ) {
+    if (
+      cutCursor !== null &&
+      withdrawReleasedQueueSubmission(db, sessionId, row.requestId, row.deviceId)
+    ) {
+      save(db, key, { ...row, phase: "reclaimed", copy: null, absentSince: null, cutCursor });
+      return;
+    }
     const copy = row.copy!;
     state.work.unshift({
       id: row.queueId,

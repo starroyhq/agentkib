@@ -33,6 +33,7 @@ export type LaneReport = {
   pairedNativeTurnId?: string;
   provisionalNativeTurn?: LaneEndedTurn["provisionalNativeTurn"];
   missingTerminalTask?: string;
+  historyTurnId?: string;
   text: string | null;
   reply: string | null;
   reviewReply?: WorkerReviewReply;
@@ -161,6 +162,7 @@ export async function turnReport(
     occurredAt: endedAt,
     key: turnId,
     turnKeys,
+    ...(historyTurnId && { historyTurnId }),
     text: workerReport(
       lane,
       `turn ended: ${outcome}${durationMs === null ? "" : ` after ${elapsed(durationMs)}`}`,

@@ -5,6 +5,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import {
+  LeadRegistry,
+  defaultLeadScope,
+} from "../../../packages/backend/src/orchestration-registry";
+import { serialQueuePrefix } from "../../../packages/backend/src/sessions/worker-queue-withdrawal";
 import { unconfirmedQueuePause } from "../../../packages/backend/src/agents/claude/claude-schedule-recovery";
 import {
   DshQueueMigration,
@@ -196,7 +202,7 @@ describe("DSH queue migration journal", () => {
       sessionId: "session",
       nativeId: "native",
       workspaceId: "workspace",
-      key: "scope",
+      key: `${serialQueuePrefix}session:${"f".repeat(64)}`,
     };
     const copy = {
       id: "queue-native",
@@ -226,6 +232,7 @@ describe("DSH queue migration journal", () => {
       finishManagedCommand(root, requestId, {
         accepted: outcomes === "accepted",
         controlOutcome: outcomes,
+        queuedSubmission: { id: copy.id },
       });
     };
     const restart = () => {
@@ -233,6 +240,7 @@ describe("DSH queue migration journal", () => {
       return { reopened, journal: new DshQueueMigration(reopened, clock) };
     };
     return {
+      root,
       target,
       copy,
       store,
@@ -278,6 +286,61 @@ describe("DSH queue migration journal", () => {
     expect(next.read(f.target, f.copy.requestId)).toMatchObject({ phase: "reclaimed", copy: null });
     expect(next.prepare(f.target, f.copy)).toBe("recut");
   });
+
+  it.each([
+    [true, "accepted"],
+    [false, "accepted"],
+    [true, "unknown"],
+    [false, "unknown"],
+  ] as const)(
+    "withdraws a delegated native copy (cut before release=%s, admission %s)",
+    (cutFirst, outcome) => {
+      const f = journal();
+      f.admit({}, outcome);
+      const registry = new LeadRegistry(f.root, "before");
+      registry.create({
+        sessionId: "lead",
+        deviceId: "device-a",
+        createdAt: new Date().toISOString(),
+        paused: false,
+        reason: null,
+        scope: defaultLeadScope([f.target.workspaceId]),
+      });
+      registry.registerWorkers(
+        "lead",
+        () => [
+          {
+            id: "lane",
+            name: "worker-1",
+            sessionId: f.target.sessionId,
+            workspaceId: f.target.workspaceId,
+            agent: "deepseek-harness",
+            policyId: null,
+            title: null,
+            createdAt: new Date().toISOString(),
+            reportedTurns: [],
+            lastReport: null,
+          },
+        ],
+        null,
+      );
+      registry.rememberWorkerTask("lead", "lane", f.copy.requestId, "Delegated before migration");
+      expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
+      expect(f.migration.claimCut(f.target, f.copy)).toBe(true);
+      if (cutFirst) expect(f.migration.finishCut(f.target, f.copy, 4)).toBe(true);
+      expect(registry.remove("lead")).toBe(true);
+      if (!cutFirst) expect(f.migration.finishCut(f.target, f.copy, 4)).toBe(true);
+      expect(
+        f.store.peek(f.target.key)?.work.filter(({ status }) => status !== "cancelled"),
+      ).toEqual([]);
+      expect(
+        readControlReceipt(f.root, { requestId: f.copy.requestId, deviceId: "device-a" }),
+      ).toMatchObject({
+        status: "not-dispatched",
+        ack: { reason: "worker-removed" },
+      });
+    },
+  );
 
   it("retires a consumed copy during the native take window without publishing another input", () => {
     const f = journal();

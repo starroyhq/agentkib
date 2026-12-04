@@ -5756,7 +5756,7 @@ describe("WebAccessService loopback security boundary", () => {
     const privateSession = await abandon({ ...body, sessionId: "private-session" });
     expect(privateSession.status).toBe(403);
     expect(privateSession.json()).toMatchObject({ error: "workspace_not_authorized" });
-    control.active.add("s");
+    control.active.set("s", { operation: "send", startedAt: Date.now() });
     try {
       const busy = await abandon();
       expect(busy.status).toBe(409);

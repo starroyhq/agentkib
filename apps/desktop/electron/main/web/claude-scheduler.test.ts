@@ -1300,6 +1300,7 @@ describe("shared Claude host scheduler", () => {
     f.unregister();
     f.session.next!.deviceId = "agentkib-local-owner";
     f.session.next!.requiresAttachments = false;
+    const traceRequest = vi.fn();
     const make = (profile: string, primary: boolean) => {
       const control = createWebControlState();
       const service = new WebAccessService({
@@ -1308,6 +1309,8 @@ describe("shared Claude host scheduler", () => {
         runtimeRequest: async () => ({}),
         workspaceRequest: async () => [{ id: "workspace", name: "Workspace", path: root }],
         claudeManagedRequest: f.invoke,
+        receiptRequest: async ({ requestId }) => ({ found: false, requestId }),
+        traceRequest,
         enableClaudeScheduler: true,
         verifiedClaudeManaged: true,
         sharedControl: control,
@@ -1322,7 +1325,41 @@ describe("shared Claude host scheduler", () => {
       await second.service.initialize();
       await second.scheduler.tick();
       expect(f.operations()).toEqual(["schedule-list"]);
-      await first.scheduler.tick();
+      const invoke = f.invoke.getMockImplementation()!;
+      let releasePrepare!: () => void;
+      const paused = new Promise<void>((resolve) => {
+        releasePrepare = resolve;
+      });
+      f.invoke.mockImplementation(async (input) => {
+        if ((input as { operation: string }).operation === "schedule-prepare") await paused;
+        return invoke(input);
+      });
+      const tick = first.scheduler.tick();
+      try {
+        await expect.poll(() => f.operations().at(-1)).toBe("schedule-prepare");
+        const refused = await first.service.localClaude({
+          operation: "send",
+          sessionId: "another-session",
+          requestId: "blocked-send",
+          text: "private-prompt",
+        });
+        expect(refused).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          error: "operation_busy",
+        });
+        expect(refused).not.toHaveProperty("lockHolder");
+        expect(traceRequest).toHaveBeenCalledWith(
+          expect.objectContaining({
+            operation: "send",
+            reason: "operation_busy",
+            lockHolder: { operation: "schedule-dispatch", startedAt: expect.any(Number) },
+          }),
+        );
+      } finally {
+        releasePrepare();
+        await tick;
+      }
       expect(f.operations().slice(1)).toEqual([
         "schedule-list",
         "schedule-prepare",

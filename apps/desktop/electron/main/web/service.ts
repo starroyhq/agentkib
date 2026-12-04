@@ -1,3 +1,5 @@
+import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
+import { webControlLock } from "./web-control-state";
 import { disabledSessionProviderReader } from "./disabled-session-providers";
 import {
   CONVERSATION_PROTOCOL_VERSION,
@@ -248,10 +250,10 @@ export class WebAccessService {
   /** When each paired credential last made an API request, for the device's online state. */
   private seen = new Map<string, number>();
   /** @internal */
-  active = new Set<string>();
+  active = new Map<string, LocalRuntimeTraceLockHolder>();
   // Some controls still reserve the shared worker across preflight and dispatch.
   // Settings use only the session reservation in active.
-  private controlAdmission = false;
+  private controlAdmission?: LocalRuntimeTraceLockHolder;
   // Receipt tracking survives backend replacement and listener restarts within this host.
   /** @internal */
   receiptObservation = new ControlReceiptObservation();
@@ -412,13 +414,21 @@ export class WebAccessService {
   };
   /** @internal */
   get admission() {
-    return this.options.sharedControl?.admission ?? this.controlAdmission;
+    return this.options.sharedControl?.admission ?? !!this.controlAdmission;
   }
   /** @internal */
-  set admission(value: boolean) {
-    if (this.options.sharedControl) this.options.sharedControl.admission = value;
-    else this.controlAdmission = value;
-    if (!value) this.controlEvents.emit(WEB_ADMISSION_RELEASED);
+  get admissionHolder() {
+    return this.options.sharedControl
+      ? this.options.sharedControl.admissionHolder
+      : this.controlAdmission;
+  }
+  /** @internal */
+  setAdmissionHolder(holder?: LocalRuntimeTraceLockHolder) {
+    if (this.options.sharedControl) {
+      this.options.sharedControl.admission = !!holder;
+      this.options.sharedControl.admissionHolder = holder;
+    } else this.controlAdmission = holder;
+    if (!holder) this.controlEvents.emit(WEB_ADMISSION_RELEASED);
   }
   /** @internal */
   get addresses() {
@@ -559,13 +569,14 @@ export class WebAccessService {
         authorize: (session) => authorizeScheduledWork(this, session),
         reserve: (sessionId) => {
           if (this.disposed || this.admission || this.active.has(sessionId)) return false;
-          this.admission = true;
-          this.active.add(sessionId);
+          const holder = webControlLock("schedule-dispatch");
+          this.setAdmissionHolder(holder);
+          this.active.set(sessionId, holder);
           return true;
         },
         release: (sessionId) => {
           this.active.delete(sessionId);
-          this.admission = false;
+          this.setAdmissionHolder();
           notifyControlChanged(this, sessionId);
         },
         settled: async (sessionId) => {

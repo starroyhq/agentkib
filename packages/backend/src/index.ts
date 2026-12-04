@@ -1147,7 +1147,8 @@ export class TypeScriptBackend {
           }),
           // A connected terminal session may be a Project Agent (docs/agents/project-agent.md).
           lead: {
-            tools: (sessionId) => this.#orchestration?.leadToolSpecs(sessionId) ?? null,
+            tools: (sessionId) =>
+              this.#orchestration?.leadToolSpecs(sessionId, { workerNotice: true }) ?? null,
             call: async (sessionId, name, input, hostResources = false) => {
               if (!this.#orchestration)
                 return workerToolTransportFailure(
@@ -3570,7 +3571,6 @@ export class TypeScriptBackend {
         return await this.#requestLead(params).catch((error) => {
           throw projectAgentRpcRefusal(error, String(params.operation));
         });
-      // The desktop's local management channel also reports the DeepSeek Harness connection.
       if (params.operation === "dsh-bridge-status") {
         if (!this.#dshBridge) throw new Error("dsh-bridge-unavailable");
         return this.#dshBridge.management(params);
@@ -3596,6 +3596,7 @@ export class TypeScriptBackend {
           "bridge-disconnect",
           "bridge-auto-connect",
           "bridge-plugin-retry",
+          "bridge-plugin-reload",
           "bridge-plugin-status",
           "bridge-plugin-auto-update",
         ].includes(operation)

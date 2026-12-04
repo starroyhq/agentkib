@@ -27,6 +27,7 @@ import {
   moveQueuedItemUp,
   queueActionGranted,
   queueItemPending,
+  queueItemPreview,
   reorderableQueueItems,
   sessionQueuePanel,
   type SessionQueuePanelAgent,
@@ -228,6 +229,7 @@ export function SessionSendQueue({
       <ul aria-label={copy.queue} className="empty:hidden">
         {queue?.data.map((item, index) => {
           const pending = queueItemPending(item, panel);
+          const preview = queueItemPreview(item.text);
           const editable = (!serial && !panel.automatic) || pending;
           const removable =
             editable ||
@@ -288,8 +290,8 @@ export function SessionSendQueue({
                       <Paperclip size={14} role="img" aria-label={copy.queueAttachments} />
                     </span>
                   )}
-                  <span className="min-w-0 flex-1 truncate" title={item.text}>
-                    {item.text || (item.hasAttachments ? "" : item.id)}
+                  <span className="min-w-0 flex-1 truncate" title={preview}>
+                    {preview || (item.hasAttachments ? "" : item.id)}
                   </span>
                   {item.status === "unknown" && (
                     <span

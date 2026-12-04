@@ -57,6 +57,21 @@ void main() {
         throw StateError('Cleanup recovery choices lost their order');
       }
     }
+    if (sample.key == 'writerCleanupHostRestartWithFork' ||
+        sample.key == 'writerCleanupHostRestartOnly') {
+      final mayFork = sample.key == 'writerCleanupHostRestartWithFork';
+      final send = state!.controls.send as SessionControlDisabled;
+      if (send.reason != SessionControlReason.writerUnconfirmed ||
+          send.recoveries.length != (mayFork ? 2 : 1) ||
+          (send.recoveries.last as SessionControlAutomaticRecovery).signal !=
+              SessionRecoverySignal.hostRestart ||
+          (state.controls.fork is SessionControlEnabled) != mayFork ||
+          (mayFork &&
+              (send.recoveries.first as SessionControlActionRecovery).action !=
+                  SessionRecoveryAction.fork)) {
+        throw StateError('Host restart or authorized fork recovery was lost');
+      }
+    }
   }
 
   final worker = states['managedWorker'] as Map<String, Object?>;

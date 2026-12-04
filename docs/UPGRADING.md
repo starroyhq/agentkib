@@ -45,6 +45,8 @@ Devin sends its usage-limit continuation directly. A scheduled continuation can 
 
 ### Updating to 0.37.8
 
+After updating from 0.37.7, a Project Agent using the default limit of 25 consecutive automatic turns gets a reminder at that limit and continues delegating. An old pause caused solely by that default limit clears on upgrade. A custom limit still pauses delegation when reached. Set the limit back to 25 to use the reminder policy. Manual pauses and the safeguard that pauses after 30 automatic turns in 10 minutes still apply.
+
 For a managed Claude Code conversation stuck on **Write locked** on macOS, launch AgentKib 0.37.8 on the Mac that ran the conversation. Once AgentKib has started, restart the same Mac and launch AgentKib again. It checks ownership and any unsettled writes in the background before clearing the lock. The conversation can stay closed throughout. Keep the AgentKib data directory and `~/.claude` local to that Mac.
 
 <a id="updating-to-0377"></a>
@@ -166,6 +168,8 @@ Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍�
 <a id="更新至-0378"></a>
 
 ### 更新至 0.37.8
+
+从 0.37.7 升级后，项目 Agent 的连续自动轮次上限采用默认值 25 时，到上限只提醒，委派继续。旧版仅因达到默认上限而暂停时，升级后会解除这次暂停。自设上限到达时仍会暂停委派，调回 25 即可恢复只提醒。手动暂停和 10 分钟内达到 30 个自动轮次时的保护仍然有效。
 
 macOS 上托管 Claude Code 会话卡在「写入锁定」时，在原来运行会话的 Mac 上启动 AgentKib 0.37.8。等 AgentKib 启动完成，重启同一台 Mac，再启动 AgentKib。它会在后台核对归属和未结写入，再解除写入锁。整个过程可以关着原会话。AgentKib 数据目录和 `~/.claude` 请保留在该 Mac 本机。
 

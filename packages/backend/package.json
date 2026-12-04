@@ -53,7 +53,7 @@
     "@modelcontextprotocol/sdk": "1.32.1",
     "agentkib-dsh-bridge": "workspace:*",
     "bonjour-service": "1.4.4",
-    "cross-spawn": "^7.1.0",
+    "cross-spawn": "^7.1.1",
     "json5": "^2.2.3",
     "koffi": "^3.3.3",
     "smol-toml": "^1.9.0",

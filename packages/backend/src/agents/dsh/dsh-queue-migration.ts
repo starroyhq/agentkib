@@ -42,6 +42,7 @@ const rowShape = z.object({
   phase: z.enum(["copied", "cutting", "reclaimed", "consumed", "discarded"]),
   copy: dshQueueMigrationCopy.nullable(),
   absentSince: cursor.nullable(),
+  unknownSince: cursor.nullable().optional(),
   cutCursor: cursor.nullable(),
 });
 type JournalRow = z.infer<typeof rowShape>;
@@ -91,6 +92,7 @@ function originalOwner(db: DatabaseSync, target: DshQueueMigrationScope, request
 }
 
 const ABSENCE_CONFIRMATION_MS = 10_000;
+const UNKNOWN_CUT_LIMIT_MS = 600_000;
 const readLimit = 24;
 
 export interface DshQueueMigrationConnection {
@@ -122,7 +124,10 @@ export async function migrateDshQueue(
   connection: DshQueueMigrationConnection,
 ): Promise<boolean> {
   const pending = await connection.pendingRequests();
-  if (!pending) return false;
+  if (!pending) {
+    await reconcileCopies(journal, target, connection);
+    return journal.copies(target).length === 0;
+  }
   const nativeIds = new Set(pending);
   await reconcileCopies(journal, target, connection, nativeIds);
   // Finish a missing cut before moving the earlier native prefix.
@@ -274,8 +279,22 @@ export class DshQueueMigration {
     return this.store.update(target.key, (state, db) => {
       const row = hasJournal(db) ? journalRow(db, target.key, requestId) : null;
       if (!row?.copy) return;
+      const at = this.now();
+      if (presence === "unknown" && row.phase === "cutting") {
+        const since = row.unknownSince;
+        if (typeof since === "number" && at - since >= UNKNOWN_CUT_LIMIT_MS)
+          this.#promote(state, db, target, row, null);
+        else if (since == null || since > at || row.absentSince !== null)
+          save(db, target.key, {
+            ...row,
+            unknownSince: since != null && since <= at ? since : at,
+            absentSince: null,
+          });
+        return;
+      }
       if (presence === "queued" || presence === "unknown") {
-        if (row.absentSince !== null) save(db, target.key, { ...row, absentSince: null });
+        if (row.absentSince !== null || row.unknownSince != null)
+          save(db, target.key, { ...row, absentSince: null, unknownSince: null });
         return;
       }
       if (presence === "consumed" || row.phase === "copied") {
@@ -283,12 +302,12 @@ export class DshQueueMigration {
           ...row,
           phase: presence === "consumed" ? "consumed" : "discarded",
           copy: null,
+          unknownSince: null,
         });
         return;
       }
-      const at = this.now();
       if (row.absentSince === null || row.absentSince > at)
-        save(db, target.key, { ...row, absentSince: at });
+        save(db, target.key, { ...row, absentSince: at, unknownSince: null });
       else if (at - row.absentSince >= ABSENCE_CONFIRMATION_MS)
         this.#promote(state, db, target, row, null);
     });
@@ -305,7 +324,14 @@ export class DshQueueMigration {
       cutCursor !== null &&
       withdrawReleasedQueueSubmission(db, sessionId, row.requestId, row.deviceId)
     ) {
-      save(db, key, { ...row, phase: "reclaimed", copy: null, absentSince: null, cutCursor });
+      save(db, key, {
+        ...row,
+        phase: "reclaimed",
+        copy: null,
+        absentSince: null,
+        unknownSince: null,
+        cutCursor,
+      });
       return true;
     }
     const copy = row.copy!;
@@ -330,7 +356,14 @@ export class DshQueueMigration {
       state.reason = unconfirmedQueuePause;
     }
     state.revision++;
-    save(db, key, { ...row, phase: "reclaimed", copy: null, absentSince: null, cutCursor });
+    save(db, key, {
+      ...row,
+      phase: "reclaimed",
+      copy: null,
+      absentSince: null,
+      unknownSince: null,
+      cutCursor,
+    });
     return false;
   }
 }

@@ -1,3 +1,5 @@
+import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
+import { webControlLock } from "./web-control-state";
 import {
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
@@ -30,18 +32,20 @@ export async function waitForWebAdmission(take: () => boolean, events: EventEmit
 }
 
 export function reserveWebTurn(
-  active: Set<string>,
+  active: Map<string, LocalRuntimeTraceLockHolder>,
   sessionId: string | undefined,
-  gate: { held(): boolean; set(held: boolean): void; events: EventEmitter },
+  operation: string,
+  gate: { held(): boolean; set(holder?: LocalRuntimeTraceLockHolder): void; events: EventEmitter },
 ) {
-  gate.set(true);
-  if (sessionId) active.add(sessionId);
+  const holder = webControlLock(operation);
+  gate.set(holder);
+  if (sessionId) active.set(sessionId, holder);
   let globalHeld = true;
   let released = false;
   const yieldGlobal = () => {
     if (!globalHeld) return;
     globalHeld = false;
-    gate.set(false);
+    gate.set();
   };
   return {
     yieldGlobal,
@@ -50,7 +54,7 @@ export function reserveWebTurn(
       waitForWebAdmission(() => {
         if (released || gate.held()) return false;
         globalHeld = true;
-        gate.set(true);
+        gate.set(webControlLock(operation));
         return true;
       }, gate.events),
     release: () => {
@@ -137,15 +141,25 @@ export function carryClaudeSendAdmission(
 
 // The same reservation set is shared by local and remote routes. Only a stop
 // for this session may bypass an admitted semantic send's host reservation.
-const waitingClaudeSends = new WeakMap<Set<string>, Map<string, symbol>>();
+const waitingClaudeSends = new WeakMap<
+  Map<string, LocalRuntimeTraceLockHolder>,
+  Map<string, symbol>
+>();
 
-export function stopDuringClaudeSend(active: Set<string>, operation: string, sessionId?: string) {
+export function stopDuringClaudeSend(
+  active: Map<string, LocalRuntimeTraceLockHolder>,
+  operation: string,
+  sessionId?: string,
+) {
   return (
     operation === "stop" && !!sessionId && waitingClaudeSends.get(active)?.has(sessionId) === true
   );
 }
 
-export function trackWaitingClaudeSend(active: Set<string>, sessionId?: string): () => void {
+export function trackWaitingClaudeSend(
+  active: Map<string, LocalRuntimeTraceLockHolder>,
+  sessionId?: string,
+): () => void {
   if (!sessionId) return () => undefined;
   const waiting = waitingClaudeSends.get(active) ?? new Map<string, symbol>();
   const marker = Symbol();

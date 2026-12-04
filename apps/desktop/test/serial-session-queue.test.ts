@@ -43,6 +43,7 @@ async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
     sessionId,
     workspaceId: target.workspaceId,
     revision: 4,
+    queuedCount: 0,
     status: "idle",
     sendEnabled: true,
   };
@@ -154,6 +155,17 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(restarted.list(f.sessionId).data).toEqual([]);
   });
 
+  it("waits for the DSH native queue to empty before preparing host work", async () => {
+    const f = await fixture("deepseek-harness");
+    await f.control()("queue-add", { text: "host work" });
+    f.live({ queuedCount: 1 });
+    await expect(f.queue.scheduleList()).resolves.toMatchObject([{ pending: true, next: null }]);
+    expect(f.send).not.toHaveBeenCalled();
+    f.live({ queuedCount: 0 });
+    await f.queue.schedule(await f.prepare());
+    expect(f.requests.map(({ text }) => text)).toEqual(["host work"]);
+  });
+
   it("returns a DSH native busy refusal to the head without taking later work", async () => {
     const f = await fixture("deepseek-harness");
     await f.control()("queue-add", { text: "first" });
@@ -164,7 +176,8 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       return { accepted: false, controlOutcome: "not-dispatched", reason: "dsh-idle-prompt-busy" };
     });
     await expect(f.queue.schedule(first)).resolves.toMatchObject({
-      reason: "dsh-idle-prompt-busy",
+      reason: "worker-busy",
+      controlOutcome: "not-dispatched",
     });
     expect(f.queue.list(f.sessionId)).toMatchObject({
       paused: false,
@@ -260,6 +273,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     await expect(dsh.live(f.sessionId)).resolves.toMatchObject({
       sendEnabled: false,
       queueEnabled: false,
+      reason: "worker-queue-paused",
       workerQueue: { paused: true, reason: "system", requiresResume: true, canQueue: false },
     });
     await expect(dsh.request(request("queue-list"))).resolves.toMatchObject({

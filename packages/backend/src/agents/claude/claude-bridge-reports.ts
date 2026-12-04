@@ -1,3 +1,5 @@
+import { CLAUDE_BRIDGE_REPORT_FIRST_FRAME_FEATURE } from "@agentkib/runtime-protocol";
+import type { Connection } from "./claude-bridge-connection";
 import { randomUUID } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
 import { lstat } from "node:fs/promises";
@@ -375,6 +377,36 @@ export function appendReturnedTerminalReports(
     moved.add(report);
   }
   return { queue: next.length === existing.length ? existing : next, moved, remaining };
+}
+
+const reportMessageSchema = z.object({ reportId: uuid, messageId: uuid });
+
+/** An offer and its UUID belong to the current lease. This never acknowledges delivery. */
+export function bindOfferedTerminalReportMessage(
+  dataDir: string,
+  sessionId: string,
+  connection: Connection,
+  value: unknown,
+  queued: () => readonly QueuedReport[],
+): boolean {
+  const { reportId, messageId } = reportMessageSchema.parse(value);
+  if (
+    !connection.leadTools ||
+    !connection.identity.clientFeatures?.includes(CLAUDE_BRIDGE_REPORT_FIRST_FRAME_FEATURE) ||
+    !connection.nativeReportOffers?.has(reportId)
+  )
+    return false;
+  const report = queued().find(
+    ({ id, offered, nativeReceipt }) => id === reportId && offered && nativeReceipt,
+  );
+  if (!report) return false;
+  return bindWorkerReportMessage(
+    dataDir,
+    sessionId,
+    { type: "native-message", id: messageId },
+    [report.id, ...(report.mergedIds ?? [])],
+    terminalReportText(report.text, report.id),
+  );
 }
 
 export function recordTerminalReportMessages(

@@ -1,8 +1,10 @@
+import { WebAdmissionBusyError } from "./http-error";
 import {
   isTraceHostOperation,
   LOCAL_RUNTIME_TRACE_HOST_METHOD,
   localRuntimeTraceReason,
   type LocalRuntimeTraceEvent,
+  type LocalRuntimeTraceLockHolder,
   type LocalRuntimeTraceResult,
 } from "@agentkib/backend/local-runtime-trace";
 import {
@@ -77,6 +79,7 @@ export class WebRequestTraces extends WeakMap<ConversationResponse, WebRequestTr
       body,
       runtimeError || error instanceof RuntimeUnavailableError,
       runtimeError ? fields(error.data)?.detail : undefined,
+      error instanceof WebAdmissionBusyError ? error.lockHolder : undefined,
     );
   }
 
@@ -106,7 +109,13 @@ export class WebRequestTrace {
       this.operation = operation;
   }
 
-  respond(status: number, data?: unknown, dispatchFailure = false, detail?: unknown) {
+  respond(
+    status: number,
+    data?: unknown,
+    dispatchFailure = false,
+    detail?: unknown,
+    lockHolder?: LocalRuntimeTraceLockHolder,
+  ) {
     if (this.#finished) return;
     const body = fields(data);
     const reply = fields(body?.ack) ?? body;
@@ -131,6 +140,7 @@ export class WebRequestTrace {
         stage,
         outcome: "unknown",
         reason: code ?? REMOTE_ERROR_CODES.outcomeUnknown,
+        ...(code === REMOTE_ERROR_CODES.operationBusy && lockHolder && { lockHolder }),
       });
     } else if (
       !timeout &&
@@ -153,6 +163,7 @@ export class WebRequestTrace {
         stage,
         outcome: refused ? "refused" : "failed",
         reason: code ?? REMOTE_ERROR_CODES.requestFailed,
+        ...(code === REMOTE_ERROR_CODES.operationBusy && lockHolder && { lockHolder }),
       });
     } else {
       this.finish({

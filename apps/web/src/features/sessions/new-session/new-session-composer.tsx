@@ -105,31 +105,40 @@ export function NewSessionComposer({
   onCreated,
   autoFocus = false,
   initial,
+  draftStore,
+  initialModel,
   disabled = false,
 }: {
   /** Opens the new session, or reports why the wait ended. */
   onCreated: (sessionId: string) => Promise<NewSessionOpenResult | void> | void;
   autoFocus?: boolean;
   initial?: Partial<NewSessionTarget>;
+  draftStore?: NewSessionDraftStore;
+  initialModel?: Parameters<typeof useNewSessionModel>[0]["initial"];
   /** The connection is lost: the draft can be written but not sent. */
   disabled?: boolean;
 }) {
   const { locale, sessions, workspaces: catalogWorkspaces, access, client } = useSession();
   const fullAccess = access?.device?.accessMode === "full";
   const workspaces = useMemo(
-    () => (catalogWorkspaces ?? []).filter((item) => !("remote" in item && item.remote)),
-    [catalogWorkspaces],
+    () =>
+      (catalogWorkspaces ?? []).filter(
+        (item) =>
+          !("remote" in item && item.remote) && (!draftStore || item.id === initial?.workspaceId),
+      ),
+    [catalogWorkspaces, draftStore, initial?.workspaceId],
   );
   const copy = newSessionCopy(locale);
   const conversationCopy = sessionCopyForSurface(locale, "web");
-  const store = webNewSessionDraft(client, access?.device?.id ?? "");
+  const store = draftStore ?? webNewSessionDraft(client, access?.device?.id ?? "");
   const { snapshot, setText, setFiles, setPlanning } = useNewSessionComposerDraft(store);
   const [saved, setSaved] = useState(readNewSessionTarget);
   const { target, text, files, additions, planning = false } = snapshot.draft;
   const targets = [target, initial, saved];
   const enabled = NEW_SESSION_AGENTS.filter((item) => !access?.disabledSessionProviders?.[item]);
   const agent: ManagedAgent =
-    targets.map((item) => item?.agent).find((item) => item && enabled.includes(item)) ??
+    ((draftStore && target?.agent) ||
+      targets.map((item) => item?.agent).find((item) => item && enabled.includes(item))) ??
     enabled[0] ??
     DEFAULT_NEW_SESSION_AGENT;
   const workspace =
@@ -156,7 +165,7 @@ export function NewSessionComposer({
   };
   // The composer stays busy until the new session opens.
   const handOff = async (sessionId: string, submission: Submission, active: boolean) => {
-    rememberNewSessionTarget(submission.target);
+    if (!draftStore) rememberNewSessionTarget(submission.target);
     if (active) setSaved(submission.target);
     const reclaimDraft = submission.promptAtCreate
       ? undefined
@@ -233,6 +242,7 @@ export function NewSessionComposer({
     agent,
     workspaceId: workspace?.id,
     authority: resourceAuthority,
+    initial: initialModel,
     options,
     provider,
   });
@@ -268,6 +278,8 @@ export function NewSessionComposer({
   const sendLabel = goal && !hasMessage ? conversationCopy.goalCreate : copy.send;
   const canSend =
     !disabled &&
+    (!draftStore || enabled.includes(agent)) &&
+    sessionModel.suggestionAvailable &&
     sessionMessageFits(
       text.trim(),
       sessionMessageLimit(access?.messageTextLimitBytes, options?.messageTextLimitBytes),

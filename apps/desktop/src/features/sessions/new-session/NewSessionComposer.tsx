@@ -91,10 +91,12 @@ export interface NewSessionComposerProps {
   /** The workspace and Agent to start from; otherwise the ones the last new session used. */
   initial?: Partial<NewSessionTarget>;
   editorRef?: Ref<HTMLTextAreaElement>;
+  draftStore?: NewSessionDraftStore;
+  initialModel?: Parameters<typeof useNewSessionModel>[0]["initial"];
   /** Opens the new session, or reports why the wait ended. */
   onCreated: (sessionId: string) => Promise<NewSessionOpenResult | void> | void;
   /** Adds a workspace without leaving this page; resolves to its id, or nothing when cancelled. */
-  onAddWorkspace: () => Promise<string | undefined>;
+  onAddWorkspace?: () => Promise<string | undefined>;
   onOpenSettings: () => void;
 }
 
@@ -107,7 +109,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
   const { workspaces, notInstalled, onCreated, onAddWorkspace, onOpenSettings } = props;
   const { locale, localizeMessage, tr } = useI18n();
   const copy = newSessionCopy(locale);
-  const store = desktopNewSessionDraft;
+  const store = props.draftStore ?? desktopNewSessionDraft;
   const {
     snapshot,
     setText,
@@ -118,11 +120,13 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
   const [initial] = useState(props.initial);
   const target = snapshot.draft.target;
   const connection = useDesktopNewSessionAccess();
-  const agent = defaultDesktopNewSessionAgent(
-    [target?.agent, initial?.agent, savedTarget?.agent],
-    notInstalled,
-    connection.access?.disabledSessionProviders,
-  );
+  const agent =
+    (props.draftStore && target?.agent) ||
+    defaultDesktopNewSessionAgent(
+      [target?.agent, initial?.agent, savedTarget?.agent],
+      notInstalled,
+      connection.access?.disabledSessionProviders,
+    );
   const agentNotInstalled = notInstalled?.has(agent) === true;
   const missingAgentReason = NEW_SESSION_AGENTS.every((item) => notInstalled?.has(item))
     ? copy.noInstalledAgent
@@ -157,7 +161,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
   };
   // The composer stays busy until the new session opens.
   const handOff = async (sessionId: string, submission: Submission, active: boolean) => {
-    rememberNewSessionTarget(submission.target);
+    if (!props.draftStore) rememberNewSessionTarget(submission.target);
     const reclaimDraft = submission.promptAtCreate
       ? undefined
       : offerNewSessionDraft(sessionId, submission.draft);
@@ -243,7 +247,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
   const addWorkspace = async () => {
     setAddError("");
     try {
-      const id = await onAddWorkspace();
+      const id = await onAddWorkspace?.();
       if (id) selectWorkspace(id);
     } catch (error) {
       setAddError(localizeMessage(error));
@@ -254,6 +258,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     agent,
     workspaceId: workspace?.id,
     authority: session.resourceAuthority,
+    initial: props.initialModel,
     options,
     provider,
   });
@@ -305,6 +310,8 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
   const sendLabel = goal && !hasMessage ? sessionCopy[locale].goalCreate : copy.send;
   const canSend =
     !agentNotInstalled &&
+    (!props.draftStore || !connection.access?.disabledSessionProviders?.[agent]) &&
+    sessionModel.suggestionAvailable &&
     sessionMessageFits(
       text.trim(),
       sessionMessageLimit(session.messageTextLimitBytes, options?.messageTextLimitBytes),
@@ -456,10 +463,12 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
             {addError}
           </p>
         )}
-        <Button variant="outline" onClick={() => void addWorkspace()}>
-          <FolderPlus size={15} aria-hidden />
-          {copy.addWorkspaceButton}
-        </Button>
+        {onAddWorkspace && (
+          <Button variant="outline" onClick={() => void addWorkspace()}>
+            <FolderPlus size={15} aria-hidden />
+            {copy.addWorkspaceButton}
+          </Button>
+        )}
       </section>
     );
 
@@ -473,7 +482,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
           side={side}
           disabled={locked}
           onSelect={selectWorkspace}
-          onAdd={() => void addWorkspace()}
+          onAdd={onAddWorkspace ? () => void addWorkspace() : undefined}
         />
         <DropdownMenu>
           <DropdownMenuTrigger
@@ -848,7 +857,7 @@ function WorkspacePicker({
   disabled: boolean;
   side: "top" | "bottom";
   onSelect: (id: string) => void;
-  onAdd: () => void;
+  onAdd?: () => void;
 }) {
   const copy = newSessionCopy(useI18n().locale);
   const [open, setOpen] = useState(false);
@@ -938,17 +947,19 @@ function WorkspacePicker({
                 </div>
               ))}
             </div>
-            <Button
-              variant="ghost"
-              className="h-9 w-full justify-start rounded-none border-t border-border px-2 text-muted-foreground"
-              onClick={() => {
-                setOpen(false);
-                onAdd();
-              }}
-            >
-              <FolderPlus className="size-3.5" aria-hidden />
-              {copy.addWorkspace}
-            </Button>
+            {onAdd && (
+              <Button
+                variant="ghost"
+                className="h-9 w-full justify-start rounded-none border-t border-border px-2 text-muted-foreground"
+                onClick={() => {
+                  setOpen(false);
+                  onAdd();
+                }}
+              >
+                <FolderPlus className="size-3.5" aria-hidden />
+                {copy.addWorkspace}
+              </Button>
+            )}
           </Popover.Popup>
         </Popover.Positioner>
       </Popover.Portal>

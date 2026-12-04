@@ -3,9 +3,11 @@ import {
   SessionOperations,
   type SessionToolsProps,
 } from "@agentkib/session-ui";
+import { agentName } from "@agentkib/agent-identity";
 import { useOptionalAppNavigationContext } from "@/features/app/AppNavigationContext";
 import { useSession } from "../../desktop-session-context";
 import { useSessionNavigate } from "../../desktop-session-navigation";
+import { NewSessionComposer } from "../../../new-session/NewSessionComposer";
 import { desktopProjectAgentClient } from "./project-agent-adapter";
 
 export function DesktopSessionOperations({
@@ -24,6 +26,17 @@ export function DesktopSessionOperations({
       onOpenChange={onOpenChange}
       session={session}
       projectAgentClient={desktopProjectAgentClient}
+      agentName={agentName}
+      renderNewTeamWorker={({ target, draftStore, model, effort, onCreated }) => (
+        <NewSessionComposer
+          initial={target}
+          draftStore={draftStore}
+          initialModel={{ ...target, model, effort }}
+          onCreated={onCreated}
+          workspaces={(session.workspaces ?? []).filter(({ id }) => id === target.workspaceId)}
+          onOpenSettings={() => appNav?.app.openSettings("integrations")}
+        />
+      )}
       onOpenProjectAgentSession={(sessionId) =>
         navigate({ to: "/sessions/$sessionId", params: { sessionId } })
       }

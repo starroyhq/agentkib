@@ -25,6 +25,8 @@ export type {
   ProjectAgentWorkerAction,
   ProjectAgentTeamCoverInput,
   ProjectAgentTeamOverview,
+  ProjectAgentTeamPosition,
+  ProjectAgentTeamRosterEntry,
   ProjectAgentTeamPositionAssignment,
   ProjectAgentTeamSaveInput,
   ProjectAgentTeamSettings,

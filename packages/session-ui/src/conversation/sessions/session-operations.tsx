@@ -1,3 +1,4 @@
+import type { ConversationSessionSummary } from "@agentkib/web-client";
 import {
   useEffect,
   useState,
@@ -26,6 +27,8 @@ export function SessionOperations({
   onOpenChange,
   session,
   projectAgentClient,
+  renderNewTeamWorker,
+  agentName,
   onOpenProjectAgentSession,
   ExecutionControls,
   onOpenIntegrations,
@@ -38,9 +41,12 @@ export function SessionOperations({
     Pick<ComponentProps<typeof ProjectAgentPanel>, "choose" | "formatCatalogTime"> & {
       t: ComponentProps<typeof SessionDetailOperations>["labels"];
       embedded?: boolean;
+      sessions?: readonly ConversationSessionSummary[];
       setModal: ComponentProps<typeof SessionDetailOperations>["onShowModal"];
     };
   projectAgentClient: ProjectAgentPanelClient;
+  agentName?: (id: string) => string;
+  renderNewTeamWorker?: ComponentProps<typeof ProjectAgentPanel>["renderNewTeamWorker"];
   onOpenProjectAgentSession?: (sessionId: string) => Promise<void> | void;
   ExecutionControls: ComponentType<{
     open: boolean;
@@ -98,7 +104,12 @@ export function SessionOperations({
             )}
             {provider?.projectAgent?.lead && (kind === "web" || access?.device?.manage) && (
               <ProjectAgentPanel
-                key={selected}
+                key={JSON.stringify([
+                  selected,
+                  access?.bootId,
+                  access?.device?.id,
+                  access?.historySearchScope,
+                ])}
                 locale={locale}
                 selected={selected}
                 choose={(sessionId) => {
@@ -108,6 +119,12 @@ export function SessionOperations({
                 formatCatalogTime={session.formatCatalogTime}
                 client={projectAgentClient}
                 device={access?.device}
+                teamVersion={access?.projectAgentTeamTemplateVersion}
+                live={session.live}
+                disabledAgents={access?.disabledSessionProviders}
+                agentName={agentName}
+                sessions={session.sessions}
+                renderNewTeamWorker={renderNewTeamWorker}
                 providerDisabled={providerDisabled}
                 onConnectTerminal={canOpenTerminal ? () => setTerminalOpen(true) : undefined}
                 onOpenIntegrations={onOpenIntegrations}

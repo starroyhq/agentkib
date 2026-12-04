@@ -1,5 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { parkAntigravityActivationWork } from "../../../packages/backend/src/sessions/provider-policy-work";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -26,6 +33,10 @@ vi.mock("../../../packages/backend/src/local-runtime-activity", async (importOri
 }));
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
+import {
+  ClaudeBridgeReportStore,
+  pendingTerminalReportTiming,
+} from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
 import type { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import {
@@ -256,6 +267,183 @@ it("persists a fixed Lead report window and its dedupe keys before the first del
   await after.catchUp();
   expect(send).toHaveBeenCalledOnce();
 });
+
+it("keeps the batching deadline when a report is sealed for an unreachable Lead", async () => {
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const root = directory();
+  const { lanes } = host({ managed: async () => true });
+  let reachable = true;
+  const deliver = vi.fn<OrchestrationService["sendReport"]>().mockImplementation(() => {
+    throw new LeadReportNotDispatched("session-unavailable");
+  });
+  const hostService = service(lanes, root, "report-timeout", deliver, () => reachable);
+  await hostService.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  await hostService.laneTurnEnded(WORKER, "first", "completed", 1_000, undefined, "Private report");
+  const deadline = now + 60_000;
+  reachable = false;
+  expect(hostService.notificationReportWait(LEAD)).toEqual({ count: 1, since: deadline });
+  now = deadline;
+  await hostService.catchUp();
+  expect(deliver).toHaveBeenCalledOnce();
+  expect(hostService.registry.get(LEAD)?.reportDeliveries?.[0]).toMatchObject({
+    batchDeadline: deadline,
+  });
+  expect(hostService.notificationReportWait(LEAD)).toEqual({ count: 1, since: deadline });
+  expect(hostService.notificationReportWait(LEAD, ["other-workspace"])).toBeUndefined();
+  hostService.pause(LEAD, "user-paused");
+  expect(hostService.notificationReportWait(LEAD)).toBeUndefined();
+});
+
+it("counts an old terminal queue only from the observed outage and starts a new clock after restart", async () => {
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const root = realpathSync(directory());
+  const binding = randomUUID();
+  const id = randomUUID();
+  const another = randomUUID();
+  const source = randomUUID();
+  const { lanes } = host({
+    managed: async () => true,
+    queuedReportTiming: (_lead, pending) =>
+      pendingTerminalReportTiming(new ClaudeBridgeReportStore(root).queue(binding), pending),
+  });
+  let reachable = true;
+  const hostService = service(
+    lanes,
+    root,
+    "terminal-timeout",
+    () => false,
+    () => reachable,
+  );
+  await hostService.assignWorkers({ ...OWNER, workers: [WORKER] });
+  const store = new ClaudeBridgeReportStore(root);
+  store.push(binding, "Private first", id, undefined, {
+    count: 2,
+    since: 1000,
+    sourceLaneIds: [source],
+  });
+  store.saveQueue(
+    binding,
+    store.queue(binding).map((item) => ({ ...item, offered: true })),
+  );
+  store.push(binding, "Private second", another, undefined, {
+    count: 1,
+    since: 2000,
+    sourceLaneIds: [source],
+  });
+  hostService.registry.update(LEAD, (lead) => {
+    lead.reportDeliveries = [
+      {
+        reportId: id,
+        text: "Same report still in the ledger",
+        occurredAt: 1000,
+        sourceLaneIds: [source],
+        parts: [{ text: "Part one" }, { text: "Part two" }],
+      },
+    ];
+  });
+  expect(hostService.notificationReportWait(LEAD)).toBeUndefined();
+  reachable = false;
+  const blockedAt = now;
+  expect(hostService.notificationReportWait(LEAD)).toEqual({ count: 3, since: blockedAt });
+  expect(hostService.notificationReportWait(LEAD, ["w1"])).toBeUndefined();
+  now += 10 * 60_000;
+  expect(hostService.notificationReportWait(LEAD)).toEqual({ count: 3, since: blockedAt });
+  reachable = true;
+  expect(hostService.notificationReportWait(LEAD)).toBeUndefined();
+  now++;
+  reachable = false;
+  expect(hostService.notificationReportWait(LEAD)).toEqual({ count: 3, since: now });
+  await hostService.close();
+  now += 10 * 60_000;
+  const reopened = service(lanes, root, "terminal-timeout-restart", undefined, () => false);
+  expect(reopened.notificationReportWait(LEAD)).toEqual({ count: 3, since: now });
+  store.acknowledge(binding, store.queue(binding));
+  reopened.registry.update(LEAD, (lead) => {
+    lead.reportDeliveries = [];
+  });
+  expect(reopened.notificationReportWait(LEAD)).toBeUndefined();
+});
+
+it("counts definitive route failures for a reachable Lead within verified workspace scope", async () => {
+  let enabled = true;
+  let moved = false;
+  let reachable = true;
+  const { lanes } = host({ providerEnabled: () => enabled });
+  const session = lanes.session;
+  lanes.session = (id) => {
+    const row = session(id);
+    return moved && row && id === WORKER ? { ...row, workspaceId: "w9" } : row;
+  };
+  const owner = service(lanes, directory(), "report-scope", undefined, () => reachable);
+  await owner.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  const [local, away] = owner.status(LEAD)!.lanes;
+  const failure = { phase: "route", code: "session-unavailable" } as const;
+  const report = (sourceLaneIds: string[], since: number) => ({
+    reportId: randomUUID(),
+    text: "Fixture report",
+    sourceLaneIds,
+    occurredAt: since,
+    failure,
+  });
+  owner.registry.update(LEAD, (lead) => {
+    lead.reportDeliveries = [
+      report([local!.id], 1000),
+      report([local!.id, away!.id], 500),
+      {
+        ...report([local!.id], 700),
+        failure: { phase: "availability", code: "usage-limit", resumeWhen: "user" },
+      },
+      {
+        ...report([local!.id], 100),
+        failure: { phase: "confirmation", code: "legacy-outcome-unknown" },
+      },
+      { ...report([local!.id], 10), failure: undefined },
+    ];
+  });
+  expect(owner.notificationReportWait(LEAD)).toEqual({ count: 3, since: 500 });
+  expect(owner.notificationReportWait(LEAD, ["w1", "w2"])).toEqual({ count: 3, since: 500 });
+  expect(owner.notificationReportWait(LEAD, ["w1"])).toEqual({ count: 2, since: 700 });
+  expect(owner.notificationReportWait(LEAD, ["w2"])).toBeUndefined();
+  reachable = false;
+  expect(owner.notificationReportWait(LEAD, ["w1"])).toEqual({ count: 3, since: 700 });
+  reachable = true;
+  moved = true;
+  expect(owner.notificationReportWait(LEAD, ["w1", "w2"])).toBeUndefined();
+  moved = false;
+  enabled = false;
+  expect(owner.notificationReportWait(LEAD, ["w1", "w2"])).toBeUndefined();
+});
+
+it.each(["native-reset", "user"] as const)(
+  "waits silently for automatic quota recovery and counts a manually blocked backlog (%s)",
+  async (resumeWhen) => {
+    const { lanes } = host();
+    let reachable = true;
+    const owner = service(
+      lanes,
+      directory(),
+      "quota-report",
+      () => {
+        throw new LeadReportUsageLimit("usage-limit", resumeWhen);
+      },
+      () => reachable,
+    );
+    await owner.assignWorkers({ ...OWNER, workers: [WORKER] });
+    const since = Date.now() - 1000;
+    await owner.laneTurnEnded(WORKER, "first", "completed", 20, undefined, "First", since);
+    await vi.waitFor(() => expect(owner.status(LEAD)?.reason).toBe("usage-limit"));
+    await owner.laneTurnEnded(WORKER, "second", "completed", 20, undefined, "Second", since + 50);
+    if (resumeWhen === "user") {
+      expect(owner.notificationReportWait(LEAD)).toEqual({ count: 2, since });
+      expect(owner.notificationReportWait(LEAD, ["w1"])).toEqual({ count: 2, since });
+    } else {
+      reachable = false;
+      expect(owner.notificationReportWait(LEAD)).toBeUndefined();
+    }
+  },
+);
 
 it("delivers the remaining Worker reports after a Worker leaves an open batch", async () => {
   let now = Date.now();

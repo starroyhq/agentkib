@@ -1104,6 +1104,26 @@ export const REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT = {
       },
     },
   },
+  reportWait: {
+    field: "reportWait",
+    optional: true,
+    value: {
+      type: "object",
+      additionalProperties: false,
+      required: ["count", "since"],
+      properties: {
+        count: {
+          type: "integer",
+          minimum: 1,
+        },
+        since: {
+          type: "integer",
+          minimum: 0,
+          description: "Earliest report eligibility in Unix epoch milliseconds.",
+        },
+      },
+    },
+  },
   noticeField: "notice",
   noticeOptional: true,
   notice: {

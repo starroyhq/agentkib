@@ -185,6 +185,22 @@ export class UserTodoStore {
     );
   }
 
+  blockingNoticeIds(workspaceId: string, leadSessionId: string, ids: readonly string[]): string[] {
+    return (
+      withManagedLedgerReader(this.dataDir, (database) => {
+        if (!hasUserTodos(database)) return [];
+        const rows = database
+          .prepare(`SELECT id FROM user_todos
+            WHERE id IN (SELECT value FROM json_each(?)) AND workspace_id=? AND state='open'
+              AND json_extract(record, '$.urgency')='blocking'
+              AND json_extract(record, '$.origin.leadSessionId')=?
+              AND json_extract(record, '$.origin.deleted') IS NULL`)
+          .all(JSON.stringify(ids), workspaceId, leadSessionId) as { id: string }[];
+        return rows.map(({ id }) => id);
+      }) ?? []
+    );
+  }
+
   active(workspaceIds: readonly string[]): StoredUserTodo[] {
     if (!workspaceIds.length) return [];
     return (

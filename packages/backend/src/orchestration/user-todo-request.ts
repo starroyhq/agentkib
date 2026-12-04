@@ -4,6 +4,11 @@ import { bindUserTodoReply, mutateUserTodo, settleUserTodoReply } from "./user-t
 import type { UserTodoService } from "./user-todo-service";
 
 const scope = z.array(z.string().min(1).max(256));
+const notification = z.strictObject({
+  leadSessionId: z.string().min(1).max(256),
+  workspaceId: z.string().min(1).max(256),
+  ids: z.array(z.string().uuid()).min(1).max(512),
+});
 const binding = z.strictObject({
   id: z.string().uuid(),
   requestId: z.string().uuid(),
@@ -21,6 +26,15 @@ export function requestUserTodo(
   if (!service) throw new Error(REMOTE_ERROR_CODES.orchestrationUnavailable);
   const workspaces = scope.parse(params.workspaces);
   switch (params.todoAction) {
+    case "notification-open": {
+      const { workspaceId, leadSessionId, ids } = notification.parse(params.input);
+      if (
+        !workspaces.includes(workspaceId) ||
+        service.host.session(leadSessionId)?.workspaceId !== workspaceId
+      )
+        return [];
+      return service.store.blockingNoticeIds(workspaceId, leadSessionId, ids);
+    }
     case "summary":
       return service.summary(
         workspaces,

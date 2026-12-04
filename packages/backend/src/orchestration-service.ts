@@ -1,3 +1,8 @@
+import {
+  leadReportDeliveryArgs,
+  type QueuedReportTiming,
+  type SendLeadReport,
+} from "./orchestration/lead-report-wait";
 import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
 import { reconcileUserTodoReplies } from "./orchestration/user-todo-actions";
 import { userTodoTool } from "./orchestration/user-todo-input";
@@ -5,7 +10,7 @@ import { UserTodoService } from "./orchestration/user-todo-service";
 import { completeSessionDeletion } from "./orchestration/session-deletion";
 import { leadOverview } from "./orchestration/lead-overview";
 import { dispatchContinuation } from "./orchestration/worker-continue";
-import type { ConversationReadState } from "@agentkib/runtime-protocol";
+import type { ConversationReadState, ProjectAgentUrgentTodo } from "@agentkib/runtime-protocol";
 import {
   workerRoleDelivery,
   workerRoleGeneration,
@@ -283,6 +288,7 @@ export type DeferredCodexSendResult =
  * The existing session controls and reads. Calls about a Worker go to its assigned provider.
  */
 export type LaneHost = {
+  urgentTodo?(notice: ProjectAgentUrgentTodo): void;
   terminalLeadOwnsEndpoint?(id: string): boolean;
   resumeDueUsageLimit?(sessionId: string): void;
   workerQueueChanged?(sessionId: string): void;
@@ -320,6 +326,7 @@ export type LaneHost = {
   autoAdoptTerminalLead?(sessionId: string, canAdopt: () => boolean): Promise<boolean>;
   /** A managed Claude lead's own queue holds its reports. Read its limit only for attention. */
   managedLeadNeedsUser?(sessionId: string): boolean;
+  queuedReportTiming?: QueuedReportTiming;
   /** The latest events of a session, oldest first. */
   events(sessionId: string, limit: number): Promise<Array<Record<string, unknown>>>;
   /** An indexed session's agent and workspace, or null. */
@@ -422,13 +429,7 @@ export class OrchestrationService {
      * Queues a report as a turn of the lead, sent once it is idle on behalf of `deviceId`;
      * returns whether it joined a report still waiting (`ClaudeManagedReadOwner.queueReport`).
      */
-    readonly sendReport: (
-      leadSessionId: string,
-      deviceId: string,
-      text: string,
-      canSend?: () => boolean,
-      reportId?: string,
-    ) => boolean | Promise<boolean> = () => false,
+    readonly sendReport: SendLeadReport = () => false,
     /** Reports queued for a lead's next turn (`ClaudeManagedReadOwner.queuedReports`). */
     readonly queuedReports: (leadSessionId: string) => number = () => 0,
     /**
@@ -449,6 +450,8 @@ export class OrchestrationService {
       {
         session: lanes.session,
         changed: delegationChanged,
+        urgent: ({ origin, id }) =>
+          lanes.urgentTodo?.({ sessionId: origin.leadSessionId, todoId: id }),
       },
       bootId,
     );
@@ -469,6 +472,8 @@ export class OrchestrationService {
     );
     this.#notifications = new OrchestrationNotifications({
       leads: () => this.registry.list(),
+      lead: (id) => this.registry.get(id),
+      workspace: (id) => this.lanes.session(id)?.workspaceId,
       leadEnabled: (id) => this.#enabledLead(id),
       workerEnabled: (agent) => this.#enabledProvider(agent),
       inAssignedWorkspace: (lane, live) => this.#inAssignedWorkspace(lane, live),
@@ -477,6 +482,7 @@ export class OrchestrationService {
       managedLeadNeedsUser: (id) => this.lanes.managedLeadNeedsUser?.(id),
       workerWatch: (id) => this.#workerWatch.get(id),
       queuedReports: (id) => this.queuedReports(id),
+      queuedReportTiming: (id, pending) => this.lanes.queuedReportTiming?.(id, pending) ?? [],
       readWorker: (id) => this.#state(id),
       changed: () => this.delegationChanged(),
       closed: () => this.#closed,
@@ -1947,11 +1953,7 @@ export class OrchestrationService {
           if (!report.quitLaneId) this.#reservingReportTurn.add(leadId);
           rememberWorkerReport(this.registry.dataDir, leadId, report);
           const result = this.sendReport(
-            leadId,
-            lead.deviceId,
-            report.text,
-            canSend,
-            report.reportId,
+            ...leadReportDeliveryArgs(leadId, lead.deviceId, report, canSend),
           );
           const merged = typeof result === "boolean" ? result : await result;
           const stillAssigned = this.registry.get(leadId)?.createdAt === lead.createdAt;
@@ -2002,6 +2004,8 @@ export class OrchestrationService {
   ): void {
     if (this.registry.get(lead.sessionId)?.createdAt !== lead.createdAt) return;
     this.registry.delayReportDelivery(lead.sessionId, report.reportId, now, failure);
+    if (report.failure?.code !== failure.code || report.failure.resumeWhen !== failure.resumeWhen)
+      this.delegationChanged();
     traceReportDelivery(started, failure);
   }
 
@@ -2038,8 +2042,8 @@ export class OrchestrationService {
       : null;
   }
 
-  #showsRecovery(lead: Lead): boolean {
-    return lead.paused && lead.reason === "usage-limit" && !this.#leadNeedsUser(lead.sessionId);
+  notificationReportWait(sessionId: string, workspaceIds?: readonly string[]) {
+    return this.#notifications.authorizedReportWait(sessionId, workspaceIds);
   }
 
   /**
@@ -2062,7 +2066,8 @@ export class OrchestrationService {
         eligibility: (lane, live) =>
           this.#workerEligibility(lane.sessionId, lane.agent, "dispatch", live),
         settings: (lane, live) => this.#settingsSummary(lane, live),
-        recovering: (lead) => this.#showsRecovery(lead),
+        leadLimitNeedsUser: (id) => this.#leadNeedsUser(id),
+        reportWait: (lead, ids) => this.#notifications.reportWait(lead, ids),
         scope: (lead, id) => this.#effectiveScope(lead, id),
         reviews: (lead, ids) => this.#reviews.overview(lead, ids),
       },

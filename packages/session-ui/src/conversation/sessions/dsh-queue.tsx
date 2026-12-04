@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
   CornerDownRight,
@@ -33,6 +33,7 @@ import {
   type SessionQueuePanelAgent,
 } from "../../agents/session-queue";
 import type { InteractionLocale } from "../../interaction-model";
+import { isSendEnter, useEnterSends } from "../../session-composer-input";
 import { resolveSessionProvider } from "../../session-provider";
 import { retryBusyRead } from "../../session-read-retry";
 import { useSessionPlatform } from "../../session-platform";
@@ -104,6 +105,11 @@ export function SessionSendQueue({
   }>();
   const [edit, setEdit] = useState<{ authority: typeof authority; id: string; text: string }>();
   const editing = edit?.authority === authority ? edit.id : undefined;
+  const composing = useRef(false);
+  const enterSaves = useEnterSends();
+  useEffect(() => {
+    composing.current = false;
+  }, [editing, authority]);
   const text = edit?.authority === authority ? edit.text : "";
   const [operation, setOperation] = useState(false);
   const [reload, setReload] = useState(0);
@@ -281,8 +287,23 @@ export function SessionSendQueue({
                     onChange={(event) =>
                       setEdit({ authority, id: item.id, text: event.target.value })
                     }
+                    onCompositionStart={() => {
+                      composing.current = true;
+                    }}
+                    onCompositionEnd={() => {
+                      composing.current = false;
+                    }}
+                    onBlur={() => {
+                      composing.current = false;
+                    }}
                     onKeyDown={(event) => {
-                      if (event.key === "Escape") setEdit(undefined);
+                      if (event.key === "Escape") {
+                        setEdit(undefined);
+                        return;
+                      }
+                      if (!enterSaves || !isSendEnter(event, composing.current)) return;
+                      event.preventDefault();
+                      if (!event.repeat && canSave) event.currentTarget.form?.requestSubmit();
                     }}
                   />
                   <Button type="submit" size="sm" variant="outline" disabled={!canSave}>

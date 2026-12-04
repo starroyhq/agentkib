@@ -411,17 +411,28 @@ describe("DSH queued messages above the composer", () => {
     expect(sessionQueuePanel("claude-code")).toBeUndefined();
   });
 
-  it("edits a queued message from its row", async () => {
+  it("saves the queued edit on Enter and keeps Shift+Enter newlines", async () => {
     const user = userEvent.setup();
     render(<SessionSendQueue session={state} agent="deepseek-harness" />);
     await user.click(await screen.findByRole("button", { name: "Edit message" }));
     const input = screen.getByRole("textbox", { name: "Message text" });
     await user.clear(input);
-    await user.type(input, "run the tests first");
-    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.keyboard("run the tests{Shift>}{Enter}{/Shift}then send the report");
+    const text = "run the tests\nthen send the report";
+    expect(input).toHaveValue(text);
+    expect(state.runSessionAction).not.toHaveBeenCalled();
+
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.compositionEnd(input);
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    fireEvent.keyDown(input, { key: "Enter", repeat: true });
+    expect(state.runSessionAction).not.toHaveBeenCalled();
+
+    await user.keyboard("{Enter}");
     expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-update", {
       queuedSubmissionId: "item-1",
-      text: "run the tests first",
+      text,
     });
   });
 

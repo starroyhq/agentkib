@@ -927,7 +927,7 @@ it.each(["ledger", "startup writers"])(
       expect(pending.has("session-63")).toBe(true);
       expect(pending.has("session-64")).toBe(false);
       expect(pending.has("session-79")).toBe(false);
-      await vi.advanceTimersByTimeAsync(109_000);
+      await vi.advanceTimersByTimeAsync(79_000);
       expect(check.mock.calls.map(([id]) => id)).toEqual(
         Array.from({ length: 80 }, (_, index) => `session-${index}`),
       );

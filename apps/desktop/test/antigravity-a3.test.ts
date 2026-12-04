@@ -8,10 +8,12 @@ import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
+import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import { AntigravitySessionProvider } from "../../../packages/backend/src/agents/antigravity/session-provider";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { Commands } from "../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import {
   leadReportReceiptReader,
   MessageLeadReports,
@@ -54,6 +56,7 @@ function acpPeer(
   options: ConstructorParameters<typeof AntigravityAcp>[2],
   nativeConfig: Record<string, string>,
   afterConfigure?: (id: string, config: Record<string, string>) => (() => void) | void,
+  loadHistory = false,
 ) {
   const config = { ...nativeConfig };
   const configOptions = () =>
@@ -88,7 +91,7 @@ function acpPeer(
           result: {
             protocolVersion: 1,
             agentInfo: { name: "Antigravity ACP Server", version: "1.5.14" },
-            agentCapabilities: { sessionCapabilities: { resume: {} } },
+            agentCapabilities: { sessionCapabilities: { resume: {} }, loadSession: loadHistory },
           },
         });
       if (frame.method === "session/resume")
@@ -159,7 +162,7 @@ afterEach(async () => {
   }
 });
 
-async function fixture(leadFixture = false) {
+async function fixture(leadFixture = false, loadHistory = false) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "agentkib-closed-acp-a3-")));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const workspace = join(root, "workspace");
@@ -230,7 +233,7 @@ async function fixture(leadFixture = false) {
   const nativeConfig: Record<string, string> = { model: "native-model", mode: "request-review" };
   let afterConfigure: Parameters<typeof acpPeer>[2];
   vi.spyOn(AntigravityAcp, "spawn").mockImplementation((_ticket, _args, _cwd, _env, options) => {
-    const peer = acpPeer(options, nativeConfig, afterConfigure);
+    const peer = acpPeer(options, nativeConfig, afterConfigure, loadHistory);
     peers.push(peer);
     return peer.client;
   });
@@ -380,6 +383,28 @@ async function fixture(leadFixture = false) {
 function promptText(frame: Frame) {
   const prompt = frame.params?.prompt;
   return Array.isArray(prompt) ? String(prompt[0]?.text) : "";
+}
+
+function handoffFixture() {
+  return { messages: [], compact_summary: null, omitted_tool_count: 0, warnings: [] };
+}
+
+function finishWithReply(lane: Peer, frame: Frame) {
+  lane.update({
+    sessionUpdate: "agent_message_chunk",
+    messageId: "verified-worker-reply",
+    content: { type: "text", text: "Worker finished the fixture" },
+  });
+  lane.finish(frame.id);
+}
+
+function commandRows(root: string) {
+  const ledger = openManagedLedger(root)!;
+  try {
+    return ledger.prepare("SELECT request_id FROM managed_commands ORDER BY request_id").all();
+  } finally {
+    ledger.close();
+  }
 }
 
 function receipt(root: string, requestId: unknown) {
@@ -789,10 +814,23 @@ it("rejects the send before the first prompt if a later setter resets the confir
   expect(receipt(f.root, requestId)).toMatchObject({ found: false });
 });
 
-it("lets an existing prompt finish when the App opens, but refuses the next one", async () => {
-  const f = await fixture();
+it("lets a Worker finish and report once when the App opens, but refuses the next task", async () => {
+  const f = await fixture(true, true);
+  const replay = vi.spyOn(AntigravitySessions.prototype, "readHandoff");
+  const delivered = Promise.withResolvers<string>();
+  // The fixture lead shares the fake AGY runtime. Use a separate report sink so the
+  // global App guard applies only to the Worker, as it would for a Codex Lead.
+  const sendReport = vi
+    .spyOn(MessageLeadReports.prototype, "send")
+    .mockImplementation(async (id, _device, report) => {
+      expect(id).toBe(f.leadId);
+      delivered.resolve(report);
+      return false;
+    });
   const run = f.makeRuntime("external-app");
-  expect(await run.direct(f.workerId, "send", { text: "First" })).toMatchObject({ accepted: true });
+  await run.assign();
+  const first = await run.invoke("worker_send", { ...worker, text: "First" });
+  expect(first).toMatchObject({ accepted: true });
   const lane = f.peer("test-worker");
   const frame = await lane.prompt();
   f.outsideWriter.mockResolvedValue("session-open-elsewhere");
@@ -803,14 +841,114 @@ it("lets an existing prompt finish when the App opens, but refuses the next one"
   await expect(run.web.antigravityWorkerRefusal(f.workerId)).resolves.toBe(
     "session-open-elsewhere",
   );
-  lane.finish(frame.id);
-  await run.waitLive(f.workerId, (view) => view.completedTurnId === String(frame.id));
-  await expect(run.direct(f.workerId, "send", { text: "While occupied" })).resolves.toMatchObject({
+
+  finishWithReply(lane, frame);
+  await run.waitEnd(String(first.requestId));
+  expect(await delivered.promise).toContain("Worker finished the fixture");
+  expect(replay).not.toHaveBeenCalled();
+  await run.waitLive(
+    f.workerId,
+    (live) =>
+      live.completedTurnId === String(frame.id) &&
+      live.status === "idle" &&
+      live.sendEnabled === true &&
+      live.reason === null,
+  );
+  const commands = commandRows(f.root);
+  const second = await run.invoke("worker_send", { ...worker, text: "While occupied" });
+  expect(second).toMatchObject({
     accepted: false,
     controlOutcome: "not-dispatched",
     reason: "session-open-elsewhere",
   });
+  expect(second.requestId).toBeUndefined();
+  expect(commandRows(f.root)).toEqual(commands);
   expect(lane.prompts().map(promptText)).toEqual(["First"]);
+  await run.orchestration.catchUp();
+  expect(sendReport).toHaveBeenCalledTimes(1);
+});
+
+it("delivers the terminal report after delayed history, when the Worker can accept another task", async () => {
+  const f = await fixture(true, true);
+  const historyStarted = Promise.withResolvers<void>();
+  const history = Promise.withResolvers<ReturnType<typeof handoffFixture>>();
+  vi.spyOn(AntigravitySessions.prototype, "readHandoff").mockImplementationOnce(() => {
+    historyStarted.resolve();
+    return history.promise;
+  });
+  const run = f.makeRuntime("delayed-history");
+  await run.assign();
+  const first = await run.invoke("worker_send", { ...worker, text: "First task" });
+  expect(first).toMatchObject({ accepted: true });
+  const lane = f.peer("test-worker");
+  const frame = await lane.prompt();
+  // Keep the report observable in the registry while the synthetic history reader is held.
+  run.orchestration.pause(f.leadId);
+  finishWithReply(lane, frame);
+  try {
+    await historyStarted.promise;
+    await expect(run.live(f.workerId)).resolves.toMatchObject({
+      status: "idle",
+      sendEnabled: false,
+      historySyncPending: true,
+      reason: null,
+    });
+    await run.orchestration.catchUp();
+    expect(run.orchestration.status(f.leadId)?.pendingReports).toEqual([]);
+    run.orchestration.resume(f.leadId, deviceId);
+    const early = await run.invoke("worker_send", { ...worker, text: "During history read" });
+    expect(early).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "worker-busy",
+    });
+    expect(early.requestId).toBeUndefined();
+  } finally {
+    run.orchestration.resume(f.leadId, deviceId);
+    history.resolve(handoffFixture());
+  }
+
+  await run.waitEnd(String(first.requestId));
+  await run.waitLive(f.leadId, (live) => live.status === "running");
+  const lead = f.peer("test-lead");
+  const report = await lead.prompt();
+  const followup = await run.invoke("worker_send", { ...worker, text: "Second task" });
+  expect(followup).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+  expect(promptText(report)).toContain("Worker finished the fixture");
+  expect(lane.prompts().map(promptText)).toEqual(["First task", "Second task"]);
+  expect(lead.prompts()).toEqual([report]);
+});
+
+it("reports the observed terminal once when history recovery reaches its deadline", async () => {
+  const f = await fixture(true, true);
+  const historyStarted = Promise.withResolvers<void>();
+  const history = Promise.withResolvers<ReturnType<typeof handoffFixture>>();
+  vi.spyOn(AntigravitySessions.prototype, "readHandoff").mockImplementationOnce(() => {
+    historyStarted.resolve();
+    return history.promise;
+  });
+  const run = f.makeRuntime("history-deadline");
+  await run.assign();
+  const first = await run.invoke("worker_send", { ...worker, text: "Complete before timeout" });
+  expect(first).toMatchObject({ accepted: true });
+  const lane = f.peer("test-worker");
+  const frame = await lane.prompt();
+  run.orchestration.pause(f.leadId);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    finishWithReply(lane, frame);
+    await historyStarted.promise;
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(run.orchestration.status(f.leadId)?.pendingReports).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    await run.waitEnd(String(first.requestId));
+    expect(run.orchestration.status(f.leadId)?.pendingReports).toEqual([
+      expect.stringContaining("turn ended: completed"),
+    ]);
+  } finally {
+    vi.useRealTimers();
+    history.resolve(handoffFixture());
+  }
 });
 
 describe("Antigravity A3 over isolated ACP", () => {
@@ -1277,51 +1415,76 @@ describe("Antigravity A3 over isolated ACP", () => {
     expect(f.peers).toEqual([lane, lead]);
   });
 
-  it("reports a proven started but unconfirmed terminal outcome once after a runtime restart", async () => {
-    const f = await fixture(true);
-    const before = f.makeRuntime("started-without-result");
-    await before.assign();
-    const text = "Started but has no terminal evidence";
-    const task = await before.invoke("worker_send", { ...worker, text });
-    expect(task).toMatchObject({ accepted: true });
-    const lane = f.peer("test-worker");
-    const prompt = await lane.prompt();
-    const active = await before.live(f.workerId);
-    lane.update({
-      sessionUpdate: "user_message_chunk",
-      messageId: "matched-user",
-      content: { type: "text", text: promptText(prompt) },
-    });
-    await before.waitLive(f.workerId, (live) => Number(live.revision) > Number(active.revision));
-    const registry = before.orchestration.registry;
-    const [assigned] = registry.get(f.leadId)!.lanes;
-    expect(registry.unreportedStartedTasks(f.leadId, assigned!.id)).toEqual([
-      { requestId: task.requestId, turnId: task.requestId },
-    ]);
-    await before.close();
+  it.each(["no response", "history pending"])(
+    "reports an unconfirmed terminal outcome once after restart (%s)",
+    async (scenario) => {
+      const held = scenario === "history pending";
+      const f = await fixture(true, held);
+      const historyStarted = Promise.withResolvers<void>();
+      const history = Promise.withResolvers<ReturnType<typeof handoffFixture>>();
+      vi.spyOn(AntigravitySessions.prototype, "readHandoff")
+        .mockImplementationOnce(() => {
+          historyStarted.resolve();
+          return history.promise;
+        })
+        .mockResolvedValue(handoffFixture());
+      const before = f.makeRuntime("started-without-result");
+      await before.assign();
+      const text = "Started but has no terminal evidence";
+      const task = await before.invoke("worker_send", { ...worker, text });
+      expect(task).toMatchObject({ accepted: true });
+      const lane = f.peer("test-worker");
+      const prompt = await lane.prompt();
+      const active = await before.live(f.workerId);
+      lane.update({
+        sessionUpdate: "user_message_chunk",
+        messageId: "matched-user",
+        content: { type: "text", text: promptText(prompt) },
+      });
+      await before.waitLive(f.workerId, (live) => Number(live.revision) > Number(active.revision));
+      const registry = before.orchestration.registry;
+      const [assigned] = registry.get(f.leadId)!.lanes;
+      expect(registry.unreportedStartedTasks(f.leadId, assigned!.id)).toEqual([
+        { requestId: task.requestId, turnId: task.requestId },
+      ]);
+      if (held) {
+        lane.finish(prompt.id);
+        await historyStarted.promise;
+        expect(before.orchestration.status(f.leadId)?.pendingReports).toEqual([]);
+      }
+      try {
+        await before.close();
+      } finally {
+        history.resolve(handoffFixture());
+      }
 
-    const after = f.makeRuntime("started-without-result-reopened");
-    expect(await after.web.prepareAntigravityLead(f.leadId)).toBe(true);
-    expect(await after.live(f.workerId)).toMatchObject({ status: "idle" });
-    const now = Date.now();
-    await after.orchestration.catchUp(now);
-    expect(f.peers).toEqual([lane]);
-    const clock = vi.spyOn(Date, "now").mockReturnValue(now + 16_000);
-    try {
-      await after.orchestration.catchUp(now + 16_000);
-      await after.waitLive(f.leadId, (live) => live.status === "running");
-      const lead = f.peer("test-lead");
-      const report = await lead.prompt();
-      expect(promptText(report)).toContain("turn ended: unknown");
-      lead.finish(report.id);
-      await after.waitLive(f.leadId, (live) => live.status === "idle" && Number(live.revision) > 1);
-      await after.orchestration.catchUp(now + 16_001);
-      expect(lead.prompts()).toHaveLength(1);
-      expect(lane.prompts()).toHaveLength(1);
-      expect(f.peers).toEqual([lane, lead]);
-      expect(registry.unreportedStartedTasks(f.leadId, assigned!.id)).toEqual([]);
-    } finally {
-      clock.mockRestore();
-    }
-  });
+      const after = f.makeRuntime("started-without-result-reopened");
+      expect(await after.web.prepareAntigravityLead(f.leadId)).toBe(true);
+      expect(await after.live(f.workerId)).toMatchObject({ status: "idle" });
+      const now = Date.now();
+      await after.orchestration.catchUp(now);
+      expect(f.peers).toEqual([lane]);
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now + 16_000);
+      try {
+        await after.orchestration.catchUp(now + 16_000);
+        await after.waitLive(f.leadId, (live) => live.status === "running");
+        const lead = f.peer("test-lead");
+        const report = await lead.prompt();
+        expect(promptText(report)).toContain("turn ended: unknown");
+        lead.finish(report.id);
+        await after.waitLive(
+          f.leadId,
+          (live) =>
+            live.status === "idle" && live.sendEnabled === true && Number(live.revision) > 1,
+        );
+        await after.orchestration.catchUp(now + 16_001);
+        expect(lead.prompts()).toHaveLength(1);
+        expect(lane.prompts()).toHaveLength(1);
+        expect(f.peers).toEqual([lane, lead]);
+        expect(registry.unreportedStartedTasks(f.leadId, assigned!.id)).toEqual([]);
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
 });

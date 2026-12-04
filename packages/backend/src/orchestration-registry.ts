@@ -1,4 +1,7 @@
-import type { ProjectAgentAutoTurnWarning } from "@agentkib/runtime-protocol";
+import type {
+  ProjectAgentAutoTurnWarning,
+  ProjectAgentLeadTransferInput,
+} from "@agentkib/runtime-protocol";
 import type { WorkerRoleDelivery } from "./orchestration/worker-role-delivery";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -43,6 +46,11 @@ import {
   sameNativeReportTurn,
 } from "./orchestration/native-report-pairing";
 import type { LaneEndedTurn } from "./orchestration-service";
+import {
+  commitLeadTransfer,
+  type LeadTransferContext,
+  type PrepareLeadTransfer,
+} from "./orchestration/lead-transfer";
 import type { WorkerNotice } from "./orchestration/worker-notice";
 import {
   compactHeldReports,
@@ -896,6 +904,25 @@ export class LeadRegistry {
       beforePersist?.();
       return { lead, value: { designated: current === null } };
     });
+  }
+
+  transfer(
+    request: ProjectAgentLeadTransferInput,
+    context: LeadTransferContext,
+    prepare?: PrepareLeadTransfer,
+  ) {
+    const database = this.#open();
+    try {
+      return commitLeadTransfer(
+        database,
+        request,
+        context,
+        (id) => this.#hasWorker(database, id),
+        prepare,
+      );
+    } finally {
+      database.close();
+    }
   }
 
   remove(sessionId: string): boolean {

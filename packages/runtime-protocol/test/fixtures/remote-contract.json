@@ -3896,6 +3896,25 @@
         }
       }
     },
+    "leadTransferred": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "lead-transferred"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "error": {
+          "code": -32000,
+          "message": "AgentKib command failed",
+          "data": {
+            "detail": "lead-transferred"
+          }
+        }
+      }
+    },
     "leadUnavailable": {
       "http": {
         "status": 409,

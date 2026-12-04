@@ -94,6 +94,10 @@ Claude 的原生用户行可带 `clientUserMessageId`（原请求 UUID），历�
 
 远端候选可带宿主目录中的 `agent`。主机按 `/access` 的 `disabledSessionProviders` 过滤值为 `session-unavailable` 的 Agent。旧宿主可以省略 `agent`，旧客户端可以忽略这个字段，无需协商新版本。
 
+### 主控移交
+
+宿主准备好移交时，可在项目 Agent 能力中声明 `lead-transfer`，并为当前主控投影可选的 `transferRevision`。请求在 `POST /api/web/v1/managed/project-agent` 使用 `operation: "lead-transfer"`，携带源会话、目标会话、请求号和用户确认时的主控代次。换键与成功回执在同一账本事务内写入。断线后先查同号回执。旧宿主省略能力和修订字段，协议版本沿用原值。
+
 失败响应的 `error` 和可选 `reason` 均使用已登记的代码。新指派 POST 按现有控制请求发送 `X-AgentKib-Protocol`，并可加 `?operation=lead-assign-workers` 以便早期拒绝也返回结果阶段。`controlOutcome: "not-dispatched"` 表示确认未登记。若是 `"unknown"` 或没有收到可信回执，只重新读项目 Agent 状态核对这批 Worker 的归属，勿自动重发。原来的 `GET /api/web/v1/managed/project-agent?sessionId=…` 继续返回项目 Agent 状态。 [共享样例](../../packages/runtime-protocol/test/fixtures/remote-contract.json)
 
 ## 继续 Worker 的上一件任务

@@ -143,12 +143,17 @@ it.each(["devin", "antigravity"] as const)(
     const list = await screen.findByRole("list", { name: "Queued messages" });
     expect(list).toHaveTextContent("run the tests next");
     expect(screen.queryByText("Queued messages")).not.toBeInTheDocument();
-    expect(within(list).getByRole("button", { name: "Pause queue" })).toBeEnabled();
+    const pause = screen.getByRole("button", { name: "Pause queue" });
+    expect(pause).toBeEnabled();
+    expect(pause).toHaveTextContent("Pause queue");
+    expect(list).not.toContainElement(pause);
     expect(read).toHaveBeenCalledWith("session", agent, expect.any(AbortSignal));
     expect(screen.getAllByRole("button", { name: /Steer/ })[0]).toBeDisabled();
     expect(screen.getAllByRole("button", { name: "Remove" })[1]).toBeDisabled();
     await user.click(screen.getAllByRole("button", { name: "Edit message" })[0]!);
     const input = screen.getByRole("textbox", { name: "Message text" });
+    expect(pause).toBeVisible();
+    expect(list).not.toContainElement(pause);
     await user.clear(input);
     await user.type(input, "run tests first");
     await user.click(screen.getByRole("button", { name: "Save" }));

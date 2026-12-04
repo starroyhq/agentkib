@@ -104,7 +104,7 @@ export function SessionDirectoryControls({
   return (
     <div
       className={cn(
-        "session-directory-controls @container grid pb-1.5",
+        "session-directory-controls @container grid grid-cols-1 pb-1.5",
         hasAgentFilter ? "pt-0.5" : "pt-2.5",
       )}
     >

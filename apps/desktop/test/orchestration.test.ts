@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { parkAntigravityActivationWork } from "../../../packages/backend/src/sessions/provider-policy-work";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -306,6 +306,119 @@ it("registers a host-forwarded Worker review request before dispatch and binds i
   expect(reopened.pendingWorkerTaskRequestIds(LEAD, reviewer!.id)).not.toContain(requestId);
 });
 
+it("projects a reconciled Claude refusal to the review query and scoped overview until retry succeeds", async () => {
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const root = directory();
+  const { lanes } = host({ managed: async () => true });
+  const orchestration = service(lanes, root);
+  await orchestration.assignWorkers({ ...OWNER, workers: ["claude-other", "codex-branch"] });
+  const [reviewer, author] = orchestration.status(LEAD)!.lanes;
+  const reason = codes.claudeTerminalHandoverPermissionUnconfirmed;
+  const control = vi
+    .fn<LaneHost["control"]>()
+    .mockImplementationOnce(async (value) => {
+      const requestId = String(value.requestId);
+      claimManagedCommand(root, requestId, "claude-other", "fixture", DEVICE, {
+        operation: "send",
+      });
+      finishManagedCommand(root, requestId, {
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        error: reason,
+      });
+      return { accepted: false, controlOutcome: "unknown" };
+    })
+    .mockResolvedValue({ accepted: true, controlOutcome: "accepted" });
+  lanes.control = control;
+  const { exchange } = parse(
+    await orchestration.call(LEAD, "worker_review", {
+      reviewer: reviewer!.name,
+      author: author!.name,
+      subject: "Check reachability",
+      text: "Review this fixture.",
+    }),
+  );
+  const read = async () => parse(await orchestration.call(LEAD, "worker_review", { exchange }));
+  await orchestration.catchUp();
+  expect(await read()).toMatchObject({ status: "unknown" });
+  expect(await read()).not.toHaveProperty("deliveryRefusalReason");
+  expect(control).toHaveBeenCalledOnce();
+
+  now += 20_000;
+  await orchestration.catchUp();
+  expect(await read()).toMatchObject({ status: "pending", deliveryRefusalReason: reason });
+  expect(await orchestration.overview(LEAD, "w1", ["w1", "w2"])).toMatchObject({
+    reviews: [{ exchange, status: "paused", deliveryRefusalReason: reason }],
+  });
+  expect(await orchestration.overview(LEAD, "w1", ["w1"])).not.toHaveProperty("reviews");
+  expect(control).toHaveBeenCalledOnce();
+
+  now += 60_000;
+  await orchestration.catchUp();
+  expect(control).toHaveBeenCalledTimes(2);
+  expect(control.mock.calls[0]![0].requestId).not.toBe(control.mock.calls[1]![0].requestId);
+  expect(await read()).toMatchObject({ status: "queued" });
+  expect(await read()).not.toHaveProperty("deliveryRefusalReason");
+});
+
+it.each(["becomes idle", "stays busy"] as const)(
+  "waits for an idle Claude terminal recipient that %s",
+  async (scenario) => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { lanes, lives, calls } = host({ managed: async () => true });
+    const orchestration = service(lanes);
+    await orchestration.assignWorkers({ ...OWNER, workers: ["claude-other", "codex-branch"] });
+    const [reviewer, author] = orchestration.status(LEAD)!.lanes;
+    const terminal = {
+      workerReviewSendOnly: true,
+      queueEnabled: true,
+      revision: 3,
+      runtimeBootId: "boot",
+    };
+    lives.set("claude-other", { ...terminal, status: "running", sendEnabled: false });
+    const { exchange } = parse(
+      await orchestration.call(LEAD, "worker_review", {
+        reviewer: reviewer!.name,
+        author: author!.name,
+        subject: "Check the terminal",
+        text: "Review this fixture.",
+      }),
+    );
+    await orchestration.catchUp();
+    const waiting = parse(await orchestration.call(LEAD, "worker_review", { exchange }));
+    expect(waiting).toMatchObject({ status: "pending" });
+    expect(waiting).not.toHaveProperty("deliveryRefusalReason");
+    const overview = await orchestration.overview(LEAD, "w1", ["w1", "w2"]);
+    expect(overview?.reviews).toMatchObject([{ exchange, status: "reviewing" }]);
+    expect((overview?.reviews as object[])[0]).not.toHaveProperty("deliveryRefusalReason");
+    expect(calls).toEqual([]);
+    if (scenario === "stays busy") {
+      now += REVIEW_STALL_MS - 1;
+      await orchestration.catchUp();
+      const stillWaiting = parse(await orchestration.call(LEAD, "worker_review", { exchange }));
+      expect(stillWaiting).toMatchObject({ status: "pending" });
+      expect(stillWaiting).not.toHaveProperty("deliveryRefusalReason");
+      now++;
+      await orchestration.catchUp();
+      expect(parse(await orchestration.call(LEAD, "worker_review", { exchange }))).toMatchObject({
+        status: "delivery-failed",
+        deliveryRefusalReason: codes.workerRunning,
+      });
+      expect(calls).toEqual([]);
+      return;
+    }
+
+    lives.set("claude-other", { ...terminal, status: "idle", sendEnabled: true });
+    now += 20_000;
+    await orchestration.catchUp();
+    expect(calls).toEqual([
+      expect.objectContaining({ kind: "control", operation: "send", sessionId: "claude-other" }),
+    ]);
+  },
+);
+
 it("scopes the lead's active review overview to both participants and reports waiting states", async () => {
   const { lanes, lives, calls } = host({ managed: async () => true });
   const orchestration = service(lanes);
@@ -353,7 +466,12 @@ it("scopes the lead's active review overview to both participants and reports wa
   expect(limited).not.toHaveProperty("reviews");
   expect(await overview(["w2"])).toBeNull();
 
+  await orchestration.update({ ...OWNER, scope: { maxAutoTurns: 5 } });
   orchestration.pause(LEAD, "auto-turn-limit");
+  expect((await overview(["w1", "w2"]))?.reviews).toMatchObject([
+    { exchange, status: "waiting-limit" },
+  ]);
+  orchestration.pause(LEAD, "auto-turn-runaway");
   expect((await overview(["w1", "w2"]))?.reviews).toMatchObject([{ exchange, status: "paused" }]);
   parse(await orchestration.call(LEAD, "worker_review", { exchange, cancel: true }));
   expect(await overview(["w1", "w2"])).not.toHaveProperty("reviews");
@@ -1235,6 +1353,489 @@ describe("Worker roles", () => {
     );
   });
 
+  it("continues an interrupted work turn with a new user send and does not replay an unknown receipt", async () => {
+    const personSend = vi.fn(async () => ({ accepted: false, controlOutcome: "unknown" }));
+    const { lanes, calls, lives } = host({
+      personSend,
+      continuationResult: async () => ({
+        source: "agentkib",
+        freshness: "current",
+        status: "unread",
+        version: "native",
+        latestResult: {
+          id: "result",
+          turnId: "old-turn",
+          itemId: null,
+          outcome: "failed",
+          completedAt: null,
+        },
+        firstUnread: null,
+      }),
+    });
+    const orchestration = service(lanes);
+    await assignWorker(orchestration);
+    lives.set(WORKER, { ...(await lanes.live(WORKER)), workerContinuationSupported: true });
+    await orchestration.call(LEAD, "worker_send", { ...worker, text: "Previous instructions" });
+    orchestration.workerTaskStarted(WORKER, String(calls.at(-1)!.requestId), "old-turn");
+    const allowed = vi.fn();
+    const run = (options = {}) =>
+      orchestration.continueWorker(
+        LEAD,
+        WORKER,
+        "person-device",
+        {
+          requestId: "b617e326-3733-4646-8081-fee66e83e13c",
+          turnId: "old-turn",
+          runtimeBootId: "boot",
+          locale: "zh-CN",
+          ...options,
+        },
+        allowed,
+      );
+    expect((await orchestration.overview(LEAD))?.workers).toMatchObject([
+      { continuation: { turnId: "old-turn", runtimeBootId: "boot" } },
+    ]);
+    expect(await run({ turnId: "another-turn" })).toMatchObject({
+      controlOutcome: "not-dispatched",
+    });
+    expect(await run({ runtimeBootId: "previous-boot" })).toMatchObject({
+      controlOutcome: "not-dispatched",
+    });
+    orchestration.pause(LEAD, "user-paused");
+    expect(await run()).toMatchObject({ controlOutcome: "not-dispatched" });
+    orchestration.resume(LEAD, DEVICE);
+    const live = await lanes.live(WORKER);
+    lives.set(WORKER, {
+      ...live,
+      workerQueue: { paused: true, requiresResume: true, reason: "usage-limit", canQueue: false },
+    });
+    expect(await run()).toMatchObject({ controlOutcome: "not-dispatched" });
+    lives.set(WORKER, live);
+    expect(personSend).not.toHaveBeenCalled();
+    expect(await run()).toMatchObject({ controlOutcome: "unknown" });
+    expect(await run()).toMatchObject({ controlOutcome: "unknown" });
+    expect(await run({ requestId: randomUUID() })).toMatchObject({
+      controlOutcome: "not-dispatched",
+    });
+    expect(personSend).toHaveBeenCalledExactlyOnceWith({
+      operation: "send",
+      sessionId: WORKER,
+      deviceId: "person-device",
+      requestId: "b617e326-3733-4646-8081-fee66e83e13c",
+      text: "继续",
+      expectedRevision: 3,
+      runtimeBootId: "boot",
+      experimentalEnabled: true,
+    });
+    expect(allowed).toHaveBeenCalledWith("w1");
+    orchestration.workerTaskStarted(
+      WORKER,
+      "b617e326-3733-4646-8081-fee66e83e13c",
+      "continued-turn",
+    );
+    expect(
+      orchestration.registry.workerTurnTaskSources(
+        LEAD,
+        orchestration.registry.leadOfLane(WORKER)!.lane.id,
+        "continued-turn",
+      ),
+    ).toEqual([{ requestId: "b617e326-3733-4646-8081-fee66e83e13c", source: "user-continue" }]);
+  });
+
+  it.each([
+    "not-dispatched",
+    "unknown",
+    "accepted",
+    "wrong-session",
+    "wrong-operation",
+    "implicit",
+  ] as const)(
+    "only releases an unknown continuation after its exact refused receipt (%s)",
+    async (settlement) => {
+      const root = directory();
+      const requestId = randomUUID();
+      const deviceId = "person-device";
+      const personSend = vi
+        .fn<LaneHost["control"]>()
+        .mockImplementationOnce(async () => {
+          claimManagedCommand(
+            root,
+            requestId,
+            settlement === "wrong-session" ? "other-session" : WORKER,
+            "fixture-fingerprint",
+            deviceId,
+            { operation: settlement === "wrong-operation" ? "steer" : "send" },
+          );
+          return { accepted: false, controlOutcome: "unknown" };
+        })
+        .mockResolvedValue({ accepted: true, controlOutcome: "accepted" });
+      const { lanes, calls, lives } = host({
+        personSend,
+        continuationResult: async () => ({
+          source: "agentkib",
+          freshness: "current",
+          status: "read",
+          version: "native",
+          latestResult: {
+            id: "result",
+            turnId: "interrupted",
+            itemId: null,
+            outcome: "failed",
+            completedAt: null,
+          },
+          firstUnread: null,
+        }),
+      });
+      const before = service(lanes, root, "old-host");
+      await assignWorker(before);
+      lives.set(WORKER, { ...(await lanes.live(WORKER)), workerContinuationSupported: true });
+      await before.call(LEAD, "worker_send", { ...worker, text: "Previous task" });
+      before.workerTaskStarted(WORKER, String(calls.at(-1)!.requestId), "interrupted");
+      const run = (orchestration: OrchestrationService, id: string, device = deviceId) =>
+        orchestration.continueWorker(
+          LEAD,
+          WORKER,
+          device,
+          {
+            requestId: id,
+            turnId: "interrupted",
+            runtimeBootId: "boot",
+          },
+          () => {},
+        );
+      expect(await run(before, requestId)).toMatchObject({ controlOutcome: "unknown" });
+      expect(await run(before, randomUUID())).toMatchObject({ controlOutcome: "not-dispatched" });
+      await before.close();
+
+      const outcome =
+        settlement === "unknown" || settlement === "accepted" ? settlement : "not-dispatched";
+      finishManagedCommand(root, requestId, {
+        requestId,
+        sessionId: settlement === "wrong-session" ? "other-session" : WORKER,
+        accepted: outcome === "accepted",
+        completed: false,
+        ...(settlement === "implicit" ? {} : { controlOutcome: outcome }),
+      });
+      const after = service(lanes, root, "new-host");
+      const released = settlement === "not-dispatched";
+      expect(await run(after, randomUUID(), "another-device")).toMatchObject({
+        accepted: released,
+        controlOutcome: released ? "accepted" : "not-dispatched",
+      });
+      if (released) {
+        expect(await run(after, requestId)).toMatchObject({
+          requestId,
+          accepted: false,
+          controlOutcome: "not-dispatched",
+        });
+        expect(await run(after, randomUUID())).toMatchObject({ controlOutcome: "not-dispatched" });
+      }
+      expect(personSend).toHaveBeenCalledTimes(released ? 2 : 1);
+    },
+  );
+
+  it.each([
+    { agent: "claude-code", sessionId: "claude-other", devices: [DEVICE, DEVICE] },
+    { agent: "codex", sessionId: WORKER, devices: [DEVICE, "phone"] },
+  ])(
+    "sends only one native Continue for concurrent $agent requests",
+    async ({ sessionId, devices }) => {
+      const root = directory();
+      const native = path.join(root, "native-inputs.jsonl");
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const firstInput = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      const personSend = vi.fn(async ({ requestId, text }: Record<string, unknown>) => {
+        appendFileSync(native, JSON.stringify({ requestId, text }) + "\n");
+        firstInput.resolve();
+        await finish.promise;
+        return { accepted: true, controlOutcome: "accepted" };
+      });
+      // Both calls see the interrupted turn. Hold both while they fetch the same evidence.
+      const continuationResult: NonNullable<LaneHost["continuationResult"]> = async () => {
+        entered.resolve();
+        await release.promise;
+        return {
+          source: "agentkib",
+          freshness: "current",
+          status: "read",
+          version: "native",
+          latestResult: {
+            id: "old-result",
+            outcome: "failed",
+            turnId: "old-turn",
+            itemId: null,
+            completedAt: null,
+          },
+          firstUnread: null,
+        };
+      };
+      const { lanes, calls, lives } = host({
+        personSend,
+        continuationResult,
+        managed: async () => true,
+      });
+      const orchestration = service(lanes, root);
+      await assignWorker(orchestration, sessionId);
+      lives.set(sessionId, { ...(await lanes.live(sessionId)), workerContinuationSupported: true });
+      const lane = orchestration.status(LEAD)!.lanes[0]!;
+      await orchestration.call(LEAD, "worker_send", { worker: lane.name, text: "Prior task" });
+      orchestration.workerTaskStarted(sessionId, String(calls.at(-1)!.requestId), "old-turn");
+
+      const start = (device: string) =>
+        orchestration.continueWorker(
+          LEAD,
+          sessionId,
+          device,
+          {
+            requestId: randomUUID(),
+            turnId: "old-turn",
+            runtimeBootId: "boot",
+          },
+          () => {},
+        );
+      const first = start(devices[0]!);
+      await entered.promise;
+      const sampled = Promise.withResolvers<void>();
+      const proceed = Promise.withResolvers<void>();
+      const claude = devices[0] === devices[1];
+      if (claude) {
+        const live = lanes.live;
+        vi.spyOn(lanes, "live").mockImplementationOnce(async (id) => {
+          const snapshot = await live(id);
+          sampled.resolve();
+          await proceed.promise;
+          return snapshot;
+        });
+      }
+      const second = start(devices[1]!);
+      if (claude) await sampled.promise;
+      release.resolve();
+      await firstInput.promise;
+      if (claude) {
+        finish.resolve();
+        expect(await first).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+        proceed.resolve();
+      }
+      try {
+        expect(await second).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      } finally {
+        finish.resolve();
+      }
+      expect(await first).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      expect(personSend).toHaveBeenCalledOnce();
+      expect(
+        readFileSync(native, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line).text),
+      ).toEqual(["Continue"]);
+    },
+  );
+
+  it("stores only the current continuation claim in the lane without changing SQLite schema", async () => {
+    const root = directory();
+    const { lanes } = host();
+    const orchestration = service(lanes, root);
+    await assignWorker(orchestration);
+    const original = randomUUID();
+    const first = randomUUID();
+    const retry = randomUUID();
+    const next = randomUUID();
+    const laneId = orchestration.registry.leadOfLane(WORKER)!.lane.id;
+    const withLedger = <T>(fn: (database: ReturnType<typeof openManagedLedger>) => T): T => {
+      const database = openManagedLedger(root);
+      try {
+        return fn(database);
+      } finally {
+        database.close();
+      }
+    };
+    const schema = () =>
+      withLedger((database) =>
+        database.prepare("SELECT name, sql FROM sqlite_schema ORDER BY name").all(),
+      );
+    const before = schema();
+    orchestration.registry.rememberWorkerTask(LEAD, laneId, original);
+    orchestration.workerTaskStarted(WORKER, original, "original-turn");
+    expect(
+      orchestration.registry.claimWorkerContinuation(LEAD, laneId, first, "original-turn"),
+    ).toBe(true);
+    expect(schema()).toEqual(before);
+    const reopened = new LeadRegistry(root, "reopened");
+    expect(reopened.leadOfLane(WORKER)?.lane.continuationClaim).toEqual({
+      previousRequestId: original,
+      requestId: first,
+    });
+    expect(reopened.hasWorkerContinuation(LEAD, laneId, first)).toBe(true);
+    expect(reopened.claimWorkerContinuation(LEAD, laneId, retry, "original-turn")).toBe(false);
+    reopened.discardUnstartedWorkerTask(LEAD, laneId, first);
+    expect(reopened.claimWorkerContinuation(LEAD, laneId, retry, "original-turn")).toBe(true);
+    expect(reopened.taskStarted(WORKER, retry, "interrupted-continuation")).toBe(true);
+    expect(
+      orchestration.registry.claimWorkerContinuation(
+        LEAD,
+        laneId,
+        next,
+        "interrupted-continuation",
+      ),
+    ).toBe(true);
+    expect(reopened.leadOfLane(WORKER)?.lane.continuationClaim).toEqual({
+      previousRequestId: retry,
+      requestId: next,
+    });
+    expect(schema()).toEqual(before);
+  });
+
+  it("does not read a result before a task starts or resume a normally ended Claude task", async () => {
+    const continuationResult = vi.fn(async () => ({
+      source: "agentkib" as const,
+      freshness: "current" as const,
+      status: "read" as const,
+      version: "native",
+      latestResult: {
+        id: "result",
+        turnId: "normal-turn",
+        itemId: null,
+        outcome: "ended" as const,
+        completedAt: "2026-12-03T08:00:00Z",
+      },
+      firstUnread: null,
+    }));
+    const personSend = vi.fn();
+    const { lanes, calls, lives } = host({
+      continuationResult,
+      personSend,
+      managed: async () => true,
+    });
+    const orchestration = service(lanes);
+    await orchestration.assignWorkers({ ...OWNER, workers: ["claude-other"] });
+    lives.set("claude-other", {
+      status: "idle",
+      runtimeBootId: "boot",
+      revision: 3,
+      sendEnabled: true,
+      workerContinuationSupported: true,
+    });
+    const overview = () => orchestration.overview(LEAD);
+    expect((await overview())?.workers).toMatchObject([{ continuation: null }]);
+    const lane = orchestration.status(LEAD)!.lanes[0]!;
+    await orchestration.call(LEAD, "worker_send", { worker: lane.name, text: "Review" });
+    expect((await overview())?.workers).toMatchObject([{ continuation: null }]);
+    expect(continuationResult).not.toHaveBeenCalled();
+    orchestration.workerTaskStarted(lane.sessionId, String(calls.at(-1)!.requestId), "normal-turn");
+    expect((await overview())?.workers).toMatchObject([{ continuation: null }]);
+    expect(continuationResult).toHaveBeenCalledExactlyOnceWith(lane.sessionId);
+    expect(
+      await orchestration.continueWorker(
+        LEAD,
+        lane.sessionId,
+        DEVICE,
+        { requestId: randomUUID(), turnId: "normal-turn", runtimeBootId: "boot" },
+        () => {},
+      ),
+    ).toMatchObject({ controlOutcome: "not-dispatched" });
+    expect(personSend).not.toHaveBeenCalled();
+  });
+
+  it("offers continuation across a host restart only for the most recent proven native input", async () => {
+    let nativeTurn = "old-start";
+    const events = vi.fn(async () => [{ kind: "user-message", turn_id: nativeTurn }]);
+    const continuationResult = vi.fn(
+      async () =>
+        ({
+          source: "agentkib",
+          freshness: "current",
+          status: "read",
+          version: "native",
+          latestResult: {
+            id: "last-result",
+            turnId: "older-completed",
+            itemId: null,
+            outcome: "completed",
+            completedAt: "2026-01-01T00:00:00Z",
+          },
+          firstUnread: null,
+        }) satisfies Awaited<ReturnType<NonNullable<LaneHost["continuationResult"]>>>,
+    );
+    const { lanes, calls, lives } = host({
+      personSend: async () => ({ accepted: true, controlOutcome: "accepted" }),
+      events: async () => {
+        throw new Error("Unexpected native history request");
+      },
+      workerEvidenceEvents: events,
+      continuationResult,
+    });
+    const root = directory();
+    const before = service(lanes, root, "earlier-boot");
+    await assignWorker(before);
+    lives.set(WORKER, { ...(await lanes.live(WORKER)), workerContinuationSupported: true });
+    await before.call(LEAD, "worker_send", { ...worker, text: "Prior task" });
+    before.workerTaskStarted(WORKER, String(calls.at(-1)!.requestId), "old-start");
+    expect((await before.overview(LEAD))?.workers).toMatchObject([{ continuation: null }]);
+    expect(events).not.toHaveBeenCalled();
+    await before.close();
+    lives.set(WORKER, { ...(await lanes.live(WORKER)), runtimeBootId: "new-boot" });
+    const after = service(lanes, root, "new-boot");
+    for (const overview of await Promise.all([after.overview(LEAD), after.overview(LEAD)]))
+      expect(overview?.workers).toMatchObject([
+        { continuation: { turnId: "old-start", runtimeBootId: "new-boot" } },
+      ]);
+    expect(events).toHaveBeenCalledExactlyOnceWith(WORKER, 50);
+    expect(continuationResult).toHaveBeenCalledTimes(2);
+    nativeTurn = "newer-input";
+    lives.set(WORKER, { ...(await lanes.live(WORKER)), revision: 4 });
+    expect((await after.overview(LEAD))?.workers).toMatchObject([{ continuation: null }]);
+    expect(events).toHaveBeenCalledTimes(2);
+    expect(continuationResult).toHaveBeenCalledTimes(3);
+  });
+
+  it("only omits responsibilities after a native start in the same verified context", async () => {
+    const events = [{ id: "anchor", kind: "agent-message" }];
+    const { lanes, calls, lives } = host({
+      events: async () => {
+        throw new Error("Unexpected native history request");
+      },
+      workerEvidenceEvents: async () => events,
+    });
+    const orchestration = service(lanes);
+    await assignWorker(orchestration);
+    const live = {
+      status: "idle",
+      runtimeBootId: "boot",
+      revision: 3,
+      turnId: null,
+      executionLocation: "agentkib",
+      executionMode: "codex-managed",
+      workerRoleContextGeneration: "runner-1",
+      sendEnabled: true,
+    };
+    lives.set(WORKER, live);
+    orchestration.setWorkerRole(LEAD, WORKER, role);
+    const send = async () => {
+      await orchestration.call(LEAD, "worker_send", { ...worker, text: "Next task" });
+      const { text, requestId } = calls.at(-1)!;
+      return { text, requestId: String(requestId) };
+    };
+    expect((await send()).text).toContain(role.description);
+    const full = await send();
+    expect(full.text).toContain(role.description);
+    orchestration.workerTaskStarted(WORKER, full.requestId, "native-full");
+    expect((await send()).text).toBe(
+      'Worker role: "Release"\n\nTask from your Project Agent:\nNext task',
+    );
+    const unconfirmed = await send();
+    expect(unconfirmed.text).toContain(role.description);
+    orchestration.workerTaskStarted(WORKER, unconfirmed.requestId, "native-next");
+    events.push({ id: "compaction", kind: "compaction-boundary" });
+    const compacted = await send();
+    expect(compacted.text).toContain(role.description);
+    orchestration.workerTaskStarted(WORKER, compacted.requestId, "native-compacted");
+    lives.set(WORKER, { ...live, workerRoleContextGeneration: "runner-2" });
+    expect((await send()).text).toContain(role.description);
+  });
+
   it("adds current role details to each send, queued task and steer while staying inside the native budget", async () => {
     const { lanes, calls, lives } = host();
     const orchestration = service(lanes);
@@ -1399,13 +2000,16 @@ describe("Project Agent worker notice", () => {
     expect(calls).toEqual([]);
   });
 
-  it("offers the host tool to a managed lead without changing the terminal plugin offer", async () => {
+  it("offers the host notice to managed leads and only to Claude terminal leads", async () => {
     const { lanes } = host();
     const orchestration = service(lanes);
     await assignWorker(orchestration);
     expect(orchestration.leadToolSpecs(LEAD)?.map(({ name }) => name)).not.toContain(
       "worker_notice",
     );
+    expect(
+      orchestration.leadToolSpecs(LEAD, { workerNotice: true })?.map(({ name }) => name),
+    ).toContain("worker_notice");
 
     const endpoint = (await orchestration.leadEndpoint(LEAD))!;
     const client = new Client({ name: "notice-client", version: "1.0.0" });
@@ -4038,6 +4642,8 @@ describe("Worker interruptions during app quit", () => {
       before.designate(OWNER);
       await assignWorker(before);
       const assignment = before.registry.leadOfLane(WORKER)!;
+      if (reason === "auto-turn-limit")
+        await before.update({ ...OWNER, scope: { maxAutoTurns: 5 } });
       before.pause(LEAD, reason);
       const deliver = vi.fn((_lead: string, _device: string, _report: string) => false);
       const after = service(lanes, root, "after-quit", deliver);
@@ -7249,6 +7855,61 @@ describe("orchestration service", () => {
       } finally {
         database.close();
       }
+    });
+
+    it("warns at the default milestones while continuing automatic turns", async () => {
+      const { orchestration, delivered, session } = await leading();
+      let now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        const warnings = new Set<string>();
+        for (let turn = 1; turn <= 60; turn++) {
+          now += 60_000;
+          if (turn % 5 === 0 && turn <= 50) {
+            await orchestration.laneTurnEnded(session, `u205-${turn}`, "completed");
+          } else {
+            expect(orchestration.leadSelfTurn(LEAD)).toBe(true);
+          }
+          const lead = orchestration.status(LEAD);
+          expect(lead).toMatchObject({ paused: false, autoTurns: turn });
+          if (lead?.autoTurnWarning) warnings.add(lead.autoTurnWarning.id);
+        }
+        expect(delivered).toHaveLength(10);
+        expect(warnings.size).toBe(2);
+        expect(
+          orchestration.status(LEAD)?.records.filter(({ kind }) => kind === "warning"),
+        ).toHaveLength(2);
+        orchestration.userSpoke(LEAD);
+        expect(orchestration.status(LEAD)?.autoTurnWarning).toBeUndefined();
+        expect(orchestration.status(LEAD)?.autoTurns).toBe(0);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it("releases a persisted default-limit pause on upgrade and keeps an explicit limit paused", async () => {
+      for (const maxAutoTurns of [25, 5]) {
+        const { lanes } = host();
+        const root = directory();
+        const before = service(lanes, root);
+        before.designate({ ...OWNER, scope: { maxAutoTurns } });
+        before.pause(LEAD, "auto-turn-limit");
+        await before.close();
+        const after = service(lanes, root, "upgrade-boot");
+        expect(after.leadPauseReason(LEAD)).toBe(maxAutoTurns === 25 ? null : "auto-turn-limit");
+        expect(after.status(LEAD)).toMatchObject({ paused: maxAutoTurns !== 25 });
+      }
+    });
+
+    it("holds an actual runaway at the default setting", async () => {
+      const { orchestration } = await leading();
+      for (let turn = 0; turn < 30; turn++) expect(orchestration.leadSelfTurn(LEAD)).toBe(true);
+      expect(orchestration.leadSelfTurn(LEAD)).toBe(false);
+      expect(orchestration.status(LEAD)).toMatchObject({
+        paused: true,
+        reason: "auto-turn-runaway",
+        autoTurns: 30,
+      });
     });
 
     it("stops starting the lead at its turn limit until the user speaks; merged reports start no turn", async () => {

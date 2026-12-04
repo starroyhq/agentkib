@@ -10,6 +10,7 @@ import {
   type AnswerContext,
   type InteractionDockItem,
   type InteractionLocale,
+  type InteractionNotice,
 } from "@agentkib/session-ui";
 
 afterEach(cleanup);
@@ -44,6 +45,8 @@ function renderQuestion(
     locale?: InteractionLocale;
     answerContext?: AnswerContext;
     answerNotes?: boolean;
+    terminalOwned?: true;
+    notice?: InteractionNotice;
   } = {},
 ) {
   const onAnswer = vi.fn((..._args: unknown[]) => true);
@@ -55,6 +58,8 @@ function renderQuestion(
       enabled: options.enabled ?? true,
       ...(options.answerNotes ? { answerNotes: true } : {}),
       answerContext: options.answerContext,
+      terminalOwned: options.terminalOwned,
+      notice: options.notice,
     },
   ];
   render(
@@ -93,6 +98,44 @@ describe("question card", () => {
     expect(answers()).toEqual({ one: ["方案 A"] });
   });
 
+  it.each([" (推荐)", "（推薦）", " (Recommended)", "（推奨）"])(
+    "displays the localized recommendation but submits the untouched label %s",
+    (suffix) => {
+      const label = `方案 A${suffix}`;
+      const { answers } = renderQuestion({
+        ...single,
+        questions: [
+          { ...single.questions[0], options: [{ label }, { label: "方案 B (推荐草稿)" }] },
+        ],
+      });
+      expect(screen.queryByText(label)).not.toBeInTheDocument();
+      expect(screen.getByText("方案 B (推荐草稿)")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "方案 A · 推荐" }));
+      expect(answers()).toEqual({ one: [label] });
+    },
+  );
+
+  it("lets the user revisit a tagged question and navigate the grouped options with the keyboard", () => {
+    const { onAnswer } = renderQuestion({
+      ...request,
+      questions: [
+        { ...request.questions[0], header: "方案" },
+        { ...request.questions[1], header: "功能" },
+      ],
+    });
+    const first = screen.getByRole("button", { name: "方案 A" });
+    first.focus();
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    const second = screen.getByRole("button", { name: "方案 B" });
+    expect(second).toHaveFocus();
+    fireEvent.keyDown(second, { key: "2" });
+    expect(screen.getByRole("button", { name: "功能" })).toHaveAttribute("aria-current", "step");
+    expect(screen.getByText("多选")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "方案" }));
+    expect(screen.getByRole("button", { name: "方案 B" })).toHaveAttribute("aria-pressed", "true");
+    expect(onAnswer).not.toHaveBeenCalled();
+  });
+
   it("sends a written answer in place of an option, never a blank one", () => {
     const { onAnswer, answers } = renderQuestion(single);
     const input = screen.getByLabelText("选择方案 · 或自行撰写回复");
@@ -103,6 +146,19 @@ describe("question card", () => {
     fireEvent.change(input, { target: { value: " 自己的方案 " } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     expect(answers()).toEqual({ one: ["自己的方案"] });
+  });
+
+  it("uses the free-text row's number to focus it and leaves digits typed into it alone", () => {
+    const { onAnswer, answers } = renderQuestion(single);
+    const card = screen.getByRole("region", { name: "有问题待回答" });
+    const input = within(card).getByLabelText("选择方案 · 或自行撰写回复");
+    fireEvent.keyDown(card, { key: "3" });
+    expect(input).toHaveFocus();
+    expect(fireEvent.keyDown(input, { key: "1" })).toBe(true);
+    fireEvent.change(input, { target: { value: "1 个方案" } });
+    expect(onAnswer).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(answers()).toEqual({ one: ["1 个方案"] });
   });
 
   it("cannot answer when this device may not or the request has gone", () => {
@@ -204,8 +260,27 @@ describe("question card", () => {
     // Handover button remains the active control.
     const handover = within(card).getByRole("button", { name: "结束终端并接管" });
     expect(handover).toBeEnabled();
+    expect(handover.parentElement).toHaveClass("justify-end");
     fireEvent.click(handover);
     expect(onHandover).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { tone: "pending", text: "核对中" },
+    { tone: "done", text: "已在别处回答" },
+    { tone: "danger", text: "回答失败" },
+  ] as const)("keeps the terminal question's $tone status without a handover action", (notice) => {
+    renderQuestion(single, { terminalOwned: true, enabled: false, notice });
+    expect(screen.getByRole("status")).toHaveTextContent(notice.text);
+  });
+
+  it("omits terminal question explanations", () => {
+    renderQuestion(single, {
+      terminalOwned: true,
+      enabled: false,
+      notice: { tone: "terminal", text: "请在终端处理" },
+    });
+    expect(screen.queryByText("请在终端处理")).not.toBeInTheDocument();
   });
 
   it("allows answering directly when terminalOwned and supported are both true", () => {
@@ -824,6 +899,30 @@ function renderApprovals(
 }
 
 describe("approval card", () => {
+  it("gives the command preview keyboard focus without consuming scroll keys", () => {
+    const longCommand = Array.from({ length: 60 }, (_, index) => `echo line ${index + 1}`).join(
+      "\n",
+    );
+    const onChoose = renderApprovals([{ ...command, command: ["/bin/zsh", "-lc", longCommand] }]);
+    const card = screen.getByRole("region", { name: "等待审批" });
+    const preview = within(card).getByRole("group", { name: "终端" });
+    expect(preview).toHaveAttribute("tabindex", "0");
+    expect(preview).toHaveTextContent(/echo line 1.*echo line 60/);
+
+    preview.focus();
+    for (const key of ["ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End"]) {
+      expect(fireEvent.keyDown(preview, { key })).toBe(true);
+      expect(preview).toHaveFocus();
+    }
+    fireEvent.keyDown(preview, { key: "1" });
+    expect(onChoose).not.toHaveBeenCalled();
+
+    const allow = within(card).getByRole("button", { name: "允许一次" });
+    allow.focus();
+    fireEvent.keyDown(allow, { key: "ArrowDown" });
+    expect(within(card).getByRole("button", { name: "允许此会话" })).toHaveFocus();
+  });
+
   it("asks in the agent's words and shows the bare command, the reason and what each option keeps", () => {
     renderApprovals([command]);
     const card = screen.getByRole("region", { name: "等待审批" });

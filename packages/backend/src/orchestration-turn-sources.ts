@@ -26,7 +26,7 @@ export const WORKER_TURN_SOURCES_TABLES = `
 
 export type WorkerTaskSource = {
   requestId: string;
-  source: "worker-send" | "host-forwarded";
+  source: "worker-send" | "host-forwarded" | "user-continue";
 };
 
 export function rememberWorkerTask(
@@ -35,12 +35,54 @@ export function rememberWorkerTask(
   laneId: string,
   requestId: string,
   source: WorkerTaskSource["source"],
-): void {
-  database
+): boolean {
+  return Boolean(
+    database
+      .prepare(
+        "INSERT OR IGNORE INTO orchestration_worker_tasks(lead_id,lane_id,request_id,source) VALUES(?,?,?,?)",
+      )
+      .run(leadId, laneId, requestId, source).changes,
+  );
+}
+
+export function hasWorkerContinuationTask(
+  database: DatabaseSync,
+  leadId: string,
+  laneId: string,
+  requestId: string,
+): boolean {
+  return (
+    database
+      .prepare(
+        "SELECT 1 FROM orchestration_worker_tasks WHERE lead_id=? AND lane_id=? AND request_id=? AND source='user-continue'",
+      )
+      .get(leadId, laneId, requestId) !== undefined
+  );
+}
+
+export function hasUnsettledWorkerContinuationClaim(
+  database: DatabaseSync,
+  leadId: string,
+  lane: Pick<Lane, "id" | "sessionId" | "continuationClaim">,
+  previousRequestId: string,
+): boolean {
+  const claim = lane.continuationClaim;
+  if (claim?.previousRequestId !== previousRequestId) return false;
+  const task = database
     .prepare(
-      "INSERT OR IGNORE INTO orchestration_worker_tasks(lead_id,lane_id,request_id,source) VALUES(?,?,?,?)",
+      `SELECT CASE WHEN task.turn_id IS NULL AND command.phase='resolved'
+         AND command.device_id<>'' AND json_valid(command.evidence) AND json_valid(command.result)
+       THEN json_extract(command.evidence,'$.operation')='send'
+         AND json_extract(command.result,'$.controlOutcome')='not-dispatched'
+         AND json_type(command.result,'$.accepted')='false'
+         AND json_type(command.result,'$.completed') IS NOT 'true'
+       ELSE 0 END AS refused
+     FROM orchestration_worker_tasks task
+     LEFT JOIN managed_commands command ON command.request_id=task.request_id AND command.session_id=?
+     WHERE task.lead_id=? AND task.lane_id=? AND task.request_id=? AND task.source='user-continue'`,
     )
-    .run(leadId, laneId, requestId, source);
+    .get(lane.sessionId, leadId, lane.id, claim.requestId);
+  return task !== undefined && task.refused !== 1;
 }
 
 export function bindWorkerTaskStart(

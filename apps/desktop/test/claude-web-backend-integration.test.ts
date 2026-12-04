@@ -933,7 +933,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           const after = await live(sessionId);
           if (change === "first send claim")
             expect(after.turnId || null).toBe(before.turnId || null);
-          else if (change !== "same-device refusal") expect(after.revision).not.toBe(before.revision);
+          else if (change !== "same-device refusal")
+            expect(after.revision).not.toBe(before.revision);
           expect(after.status).toBe("idle");
         } finally {
           sendAdmissionGate = undefined;
@@ -4310,11 +4311,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       { channel: "desktop", mode: "approval", decision: "deny" },
       { channel: "desktop", mode: "question", note: "Desktop preview note" },
       { channel: "paired", mode: "approval", decision: "allow" },
+      { channel: "paired", mode: "approval", decision: "allow", staleApproval: true },
       { channel: "paired", mode: "question" },
       { channel: "paired", mode: "question", note: "Paired preview note" },
     ])(
-      "continues the same native $mode turn after the $channel decision",
-      async ({ channel, mode, decision, note }) => {
+      "continues the same native $mode turn after the $channel decision (case %#)",
+      async ({ channel, mode, decision, note, staleApproval }) => {
         if (channel === "desktop" && mode === "question") {
           await service.dispose();
           await startService(true);
@@ -4391,6 +4393,19 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
                 ...(note ? { answerNotes: { "Choose fixture?": note } } : {}),
               }),
         };
+        if (staleApproval) {
+          const stale = await request(route, {
+            ...body,
+            requestId: randomUUID(),
+            expectedRevision: state.revision - 1,
+          });
+          expect(stale).toMatchObject({
+            status: 409,
+            body: { error: "stale_state", controlOutcome: "not-dispatched" },
+          });
+          expect(frames().filter((row) => row.type === "control_response")).toEqual([]);
+          expect((await live(sessionId)).approvals).toEqual(state.approvals);
+        }
         const response = await request(route, body);
         expect(response.status, JSON.stringify(response.body)).toBe(200);
         await idle(sessionId);

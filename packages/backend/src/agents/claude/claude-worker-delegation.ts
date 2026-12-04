@@ -4,6 +4,7 @@ import { withManagedLedgerReader } from "../../managed-ledger";
 import { hasWorkerTasksTable } from "../../orchestration-turn-sources";
 import type { ClaudeHostWork } from "./claude-host-state";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
+import { registeredClaudeReviewTask } from "./claude-review-delegation";
 
 const workerLanes = `
   SELECT lead.session_id AS leadId, lead.record AS record, json_extract(lane.value, '$.id') AS laneId
@@ -43,11 +44,15 @@ export function canWriteClaudeWorkerTask(
   sessionId: string,
   requestId: unknown,
   deviceId: unknown,
+  allowReview = false,
 ): boolean {
   try {
     return (
-      withManagedLedgerReader(dataDir, (database) =>
-        registeredClaudeTaskAllowed(database, sessionId, requestId, deviceId),
+      withManagedLedgerReader(
+        dataDir,
+        (database) =>
+          registeredClaudeTaskAllowed(database, sessionId, requestId, deviceId) ||
+          (allowReview && !!registeredClaudeReviewTask(database, sessionId, requestId, deviceId)),
       ) === true
     );
   } catch {
@@ -61,8 +66,9 @@ export function assertClaudeWorkerTaskWrite(
   sessionId: string,
   requestId: unknown,
   deviceId: unknown,
+  allowReview: boolean,
 ): void {
-  if (!canWriteClaudeWorkerTask(dataDir, sessionId, requestId, deviceId))
+  if (!canWriteClaudeWorkerTask(dataDir, sessionId, requestId, deviceId, allowReview))
     throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.delegationPaused);
 }
 
@@ -72,8 +78,15 @@ export function pausedClaudeWorkerItems(
   sessionId: string,
   items: readonly ClaudeHostWork[],
 ): ReadonlySet<string> {
-  const queue = items.filter((item) => item.kind === "queue" && item.originRequestId);
-  if (!queue.length || !hasWorkerTasksTable(database)) return new Set();
+  const queue = items.filter(
+    (item) => item.kind === "queue" && (item.originRequestId || item.workerReview),
+  );
+  const held = new Set(
+    queue
+      .filter((item) => !claudeQueuedReviewAllowed(database, sessionId, item))
+      .map(({ id }) => id),
+  );
+  if (!queue.length || !hasWorkerTasksTable(database)) return held;
   // Editing replaces originRequestId for display. The original add receipt still
   // binds the task's registered request to the same durable queue item ID.
   const rows = database
@@ -112,7 +125,27 @@ export function pausedClaudeWorkerItems(
       sessionId,
       sessionId,
     ) as { id: string }[];
-  return new Set(rows.map(({ id }) => id));
+  for (const { id } of rows) held.add(id);
+  return held;
+}
+
+export function claudeQueuedReviewAllowed(
+  database: DatabaseSync,
+  sessionId: string,
+  item: ClaudeHostWork,
+): boolean {
+  const review = item.workerReview;
+  return (
+    !review ||
+    (item.deviceId === item.originDeviceId &&
+      !!registeredClaudeReviewTask(
+        database,
+        sessionId,
+        review.requestId,
+        item.originDeviceId,
+        review,
+      ))
+  );
 }
 
 export function firstClaudeQueueWork(

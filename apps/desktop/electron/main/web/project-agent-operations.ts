@@ -26,6 +26,7 @@ export const projectAgentOperations: Record<string, ProjectAgentOperation> = {
   update: { backend: "lead-update", grants: settingsGrants, checkCurrent: true },
   resume: { backend: "lead-resume", grants: settingsGrants, checkCurrent: true },
   "remove-worker": { backend: "lead-worker-remove", grants: ["manage"], needsWorker: true },
+  "continue-worker": { backend: "lead-worker-continue", grants: ["send"], needsWorker: true },
   "stop-worker": { backend: "lead-worker-stop", grants: ["send"], needsWorker: true },
   [REMOTE_WORKER_ROLE_CONTRACT.operation]: {
     backend: REMOTE_WORKER_ROLE_CONTRACT.controlOperation,

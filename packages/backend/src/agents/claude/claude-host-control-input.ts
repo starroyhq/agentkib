@@ -13,6 +13,7 @@ import {
   assertClaudeWorkerTaskWrite,
   registeredClaudeTaskAllowed,
 } from "./claude-worker-delegation";
+import { registeredClaudeReviewTask } from "./claude-review-delegation";
 
 export const claudeNativeControlFields = new Set([
   "operation",
@@ -137,20 +138,33 @@ export function claudeWorkerQueueBlocked(value: Record<string, unknown>, host: C
   );
 }
 
-export function claudeWorkerQueueRefusal(
+export function claudeWorkerQueueProof(
   value: Record<string, unknown>,
   host: ClaudeHostState,
   database: DatabaseSync,
   sessionId: string,
 ) {
-  if (!isClaudeWorkerControl(value)) return;
-  const reason = !registeredClaudeTaskAllowed(database, sessionId, value.requestId, value.deviceId)
-    ? REMOTE_ERROR_CODES.delegationPaused
-    : claudeWorkerQueueBlocked(value, host)
-      ? REMOTE_ERROR_CODES.workerQueuePaused
-      : null;
+  if (!isClaudeWorkerControl(value)) return {};
+  const registered = registeredClaudeTaskAllowed(
+    database,
+    sessionId,
+    value.requestId,
+    value.deviceId,
+  );
+  const workerReview = !registered
+    ? registeredClaudeReviewTask(database, sessionId, value.requestId, value.deviceId)
+    : undefined;
+  const reason =
+    !registered && !workerReview
+      ? REMOTE_ERROR_CODES.delegationPaused
+      : claudeWorkerQueueBlocked(value, host)
+        ? REMOTE_ERROR_CODES.workerQueuePaused
+        : null;
   if (reason)
-    return { accepted: false, completed: false, controlOutcome: "not-dispatched", reason };
+    return {
+      refusal: { accepted: false, completed: false, controlOutcome: "not-dispatched", reason },
+    };
+  return { workerReview };
 }
 
 export function claudeNativeDispatch(
@@ -161,7 +175,13 @@ export function claudeNativeDispatch(
 ) {
   if (!isClaudeWorkerControl(value)) return dispatch;
   return () => {
-    assertClaudeWorkerTaskWrite(dataDir, sessionId, value.requestId, value.deviceId);
+    assertClaudeWorkerTaskWrite(
+      dataDir,
+      sessionId,
+      value.requestId,
+      value.deviceId,
+      value.operation === "send",
+    );
     dispatch();
   };
 }

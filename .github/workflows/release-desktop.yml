@@ -1027,3 +1027,20 @@ jobs:
           fi
 
           echo "Published $(jq -r '.html_url' <<<"$release_json")"
+
+  mirror-release:
+    name: Mirror stable installers to COS
+    needs: [preflight, publish-release]
+    if: >-
+      ${{ github.repository == 'starroyhq/agentkib' &&
+        needs.publish-release.result == 'success' &&
+        !contains(needs.preflight.outputs.app_version, '-') &&
+        !contains(needs.preflight.outputs.app_version, '+') }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/mirror-desktop-release.yml
+    with:
+      tag: ${{ needs.preflight.outputs.release_tag }}
+    secrets:
+      COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+      COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}

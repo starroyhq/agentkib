@@ -22,6 +22,28 @@ import { assertAssignmentWorkers, workerAssignmentProject } from "./worker-assig
 
 export const CLAUDE_LOCAL_OWNER = "agentkib-local-owner";
 const OWNER = CLAUDE_LOCAL_OWNER;
+const localClaudeReads = new Set([
+  "lead-assignment-options",
+  "lead-status",
+  "options",
+  "dsh-bridge-status",
+  "bridge-plugin-status",
+  "bridge-status",
+  "receipt",
+  "catalog",
+  "capabilities",
+  "events",
+  "live",
+  "attachments",
+]);
+
+// The desktop uses this same entry point for reads and writes. Opt in only known reads.
+export function isLocalClaudeRead({ operation, enabled }: Record<string, unknown>): boolean {
+  if (operation === "usage-limit-auto-continue" || operation === "background-tasks")
+    return typeof enabled !== "boolean";
+  return typeof operation === "string" && localClaudeReads.has(operation);
+}
+
 export interface LocalClaudeDependencies {
   managed(params: unknown, semanticSend?: true): Promise<unknown>;
   runtime(params: unknown): Promise<unknown>;
@@ -208,6 +230,17 @@ async function localClaudeRequestInner(
       role: input.role,
       deviceId: OWNER,
     });
+  if (operation === "lead-worker-continue")
+    return deps.managed({
+      operation,
+      sessionId: field(input.sessionId),
+      worker: field(input.worker),
+      requestId: field(input.requestId),
+      turnId: field(input.turnId),
+      runtimeBootId: field(input.runtimeBootId),
+      locale: typeof input.locale === "string" ? field(input.locale, 24) : undefined,
+      deviceId: OWNER,
+    });
   // Whether a session directs lanes, and making it do so, on behalf of this computer's owner.
   if (
     [
@@ -305,9 +338,13 @@ async function localClaudeRequestInner(
   )
     throw new Error("claude_session_unavailable");
   if (
-    ["bridge-status", "bridge-challenge", "bridge-disconnect", "bridge-plugin-retry"].includes(
-      operation,
-    )
+    [
+      "bridge-status",
+      "bridge-challenge",
+      "bridge-disconnect",
+      "bridge-plugin-retry",
+      "bridge-plugin-reload",
+    ].includes(operation)
   )
     return deps.managed({ operation, sessionId, deviceId: OWNER });
   if (operation === "bridge-auto-connect") {

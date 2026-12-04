@@ -49,6 +49,38 @@
   },
   "projectAgentOverview": {
     "leadField": "lead",
+    "continuation": {
+      "operation": "continue-worker",
+      "controlOperation": "lead-worker-continue",
+      "workerField": "continuation",
+      "optional": true,
+      "requestFields": ["sessionId", "worker", "requestId", "turnId", "runtimeBootId", "locale"],
+      "value": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["turnId", "runtimeBootId"],
+        "properties": {
+          "turnId": { "type": "string" },
+          "runtimeBootId": { "type": "string" }
+        }
+      }
+    },
+    "autoTurnWarning": {
+      "field": "autoTurnWarning",
+      "reason": "auto-turn-milestone",
+      "runawayPauseReason": "auto-turn-runaway",
+      "optional": true,
+      "value": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["reason", "turns", "id"],
+        "properties": {
+          "reason": { "type": "string", "enum": ["auto-turn-milestone"] },
+          "turns": { "type": "integer" },
+          "id": { "type": "string" }
+        }
+      }
+    },
     "noticeField": "notice",
     "noticeOptional": true,
     "notice": {
@@ -103,6 +135,10 @@
         "maxRounds": { "type": "integer", "enum": [2, 3] },
         "waitingFor": { "type": "string" },
         "status": { "type": "string", "enum": ["reviewing", "fixing", "waiting-limit", "paused"] },
+        "deliveryRefusalReason": {
+          "type": "string",
+          "description": "Registered refusal code for the current pending delivery. May be awaiting automatic retry."
+        },
         "createdAt": { "type": "string", "description": "ISO 8601 creation time." }
       }
     }
@@ -3525,6 +3561,30 @@
         "reason": "claude-terminal-handover-not-resumed"
       }
     },
+    "claudeHandoverInitializeUnconfirmed": {
+      "code": "claude-handover-initialize-unconfirmed",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "claude-handover-initialize-unconfirmed"
+      }
+    },
+    "claudeHandoverSettingsUnconfirmed": {
+      "code": "claude-handover-settings-unconfirmed",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "error",
+        "reason": "claude-handover-settings-unconfirmed"
+      }
+    },
     "claudeTerminalHandoverPermissionUnconfirmed": {
       "code": "claude-terminal-handover-permission-unconfirmed",
       "retry": "after-user-action",
@@ -4153,6 +4213,18 @@
         "kind": "result",
         "field": "reason",
         "reason": "devin-workspace-untrusted"
+      }
+    },
+    "devinWorkspaceTrustUnverified": {
+      "code": "devin-workspace-trust-unverified",
+      "retry": "after-user-action",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "devin-workspace-trust-unverified"
       }
     },
     "dshAttachmentsUnavailable": {

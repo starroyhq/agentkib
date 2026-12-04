@@ -34,6 +34,10 @@ import {
   bridgeLeadCallSchema,
   bridgePollSchema,
   bridgeResultSchema,
+  AUTO_STATE_LIMIT,
+  autoStateSchema,
+  terminalAttachmentInputSchema,
+  terminalExitModelsSchema,
 } from "./claude-bridge-schema";
 import {
   claudeBridgeToolEvent,
@@ -68,13 +72,18 @@ import {
   type ClaudeTerminalResumeClaim,
 } from "./claude-bridge-refusal";
 import { ClaudeBridgeWorkerStarts } from "./claude-bridge-worker-starts";
-import { ClaudeLeadToolsRegistration, offeredLeadTools } from "./claude-bridge-lead-tools";
+import {
+  ClaudeLeadToolsRegistration,
+  offeredLeadTools,
+  type BridgeLead,
+} from "./claude-bridge-lead-tools";
 import {
   claudeTerminalSettings,
   unobservedClaudeTerminalSettings,
 } from "./claude-terminal-model-settings";
 import type { ClaudeLocalTitleScope } from "./claude-host-state";
 import type { ClaudeBridgePluginUpdater } from "./claude-bridge-plugin-update";
+import { ClaudeBridgePluginReloads } from "./claude-bridge-plugin-reload";
 import {
   observeLateTerminalSend,
   verifiedTerminalInputIdle,
@@ -130,8 +139,8 @@ import {
   NATIVE_REPORT_RETRY_MS,
   recordTerminalReportMessages,
   type QueuedReport,
-  type StoreReturnedTerminalReports,
 } from "./claude-bridge-reports";
+export type { BridgeLead } from "./claude-bridge-lead-tools";
 export type { ClaudeTerminalResumeClaim } from "./claude-bridge-refusal";
 export type { ClaudeBridgeTarget } from "./claude-bridge-files";
 
@@ -139,13 +148,6 @@ const MAX_BODY = 1024 * 1024;
 const HEARTBEAT_MS = 35_000;
 const LOCAL_OWNER = "agentkib-local-owner";
 const uuid = z.string().uuid();
-const terminalAttachmentInputSchema = z.tuple([
-  z.strictObject({
-    type: z.literal("claude-terminal-attachments"),
-    cwd: z.string().min(1).max(4096),
-    text: z.string().max(SESSION_MESSAGE_LIMITS.bytes),
-  }),
-]);
 type ClaudeBridgeSessionScope = {
   value: Record<string, unknown>;
   id: string;
@@ -163,21 +165,6 @@ type ConnectionAttempt = (
   cliVersion?: string;
   missingCapabilities?: string[];
 };
-const AUTO_STATE_LIMIT = 512;
-// Kept beside, not inside, bindings-v1.json so an older Runtime can still read its registry.
-const autoStateSchema = z
-  .object({
-    version: z.literal(1),
-    disabledWorkspaces: z.array(z.string().min(1).max(256)).max(AUTO_STATE_LIMIT),
-    declined: z.array(uuid).max(AUTO_STATE_LIMIT),
-    autoBindings: z.array(uuid).max(64),
-  })
-  .strict();
-const terminalExitModelsSchema = z.object({
-  version: z.literal(1),
-  models: z.array(z.tuple([uuid, z.string().min(1).max(128)])).max(64),
-});
-
 type Connection = {
   identity: ClaudeBridgeIdentity;
   leaseId: string;
@@ -222,33 +209,6 @@ export type ClaudeTerminalExitSource = {
   revision: number;
   turnId: string | null;
 };
-/** A Project Agent in a terminal (docs/agents/project-agent.md); `orchestration-service.ts`. */
-export interface BridgeLead {
-  /** Its worker tools, or null when the session directs none. */
-  tools(sessionId: string): Array<{
-    name: string;
-    description: string;
-    inputSchema: Record<string, unknown>;
-  }> | null;
-  call(
-    sessionId: string,
-    name: string,
-    input: Record<string, unknown>,
-    hostResources?: boolean,
-  ): Promise<{ text: string; isError?: boolean }>;
-  /** The person wrote to it, in the terminal or from AgentKib. */
-  userSpoke(sessionId: string): void;
-  /**
-   * Its CLI began a turn by itself (background work woke it). Past the Project Agent's automatic
-   * turns it names the device to stop that turn as; null lets it run.
-   */
-  selfTurn?(sessionId: string): { stopAs: string } | null;
-  /** Why its delegation is paused, or null; the terminal tells the person. */
-  paused?(sessionId: string): string | null;
-  reportPauseChanged?(sessionId: string, paused: boolean): void | Promise<void>;
-  ownedReportIds?(sessionId: string): ReadonlySet<string>;
-  drainReturnedReports?(sessionId: string, save: StoreReturnedTerminalReports): boolean;
-}
 interface BridgeOptions {
   dataDir: string;
   /** Explicit legacy Dev profile, supplied only by the shared runtime launcher. */
@@ -313,6 +273,7 @@ export class ClaudeBridge {
   #terminalExitModels = new Map<string, string>();
   #compactStartedAt = new WeakMap<Binding, number>();
   #connections = new Map<string, Connection>();
+  readonly #pluginReloads = new ClaudeBridgePluginReloads();
   #lastConnectionLease = new WeakMap<Binding, { leaseId: string; instanceId: string }>();
   #challenges = new Map<string, Challenge>();
   #connectionAttempts = new Map<string, ConnectionAttempt>();
@@ -901,6 +862,7 @@ export class ClaudeBridge {
           "bridge-disconnect",
           "bridge-auto-connect",
           "bridge-plugin-retry",
+          "bridge-plugin-reload",
         ]),
         sessionId: z.string().min(1).max(256),
         deviceId: z.literal(LOCAL_OWNER),
@@ -946,7 +908,9 @@ export class ClaudeBridge {
     let target: ClaudeBridgeTarget;
     try {
       const previous =
-        input.operation === "bridge-status" ? this.#bindings.get(input.sessionId) : undefined;
+        input.operation === "bridge-status" || input.operation === "bridge-plugin-reload"
+          ? this.#bindings.get(input.sessionId)
+          : undefined;
       target =
         previous && !previous.revoked
           ? await this.options
@@ -954,7 +918,7 @@ export class ClaudeBridge {
               .catch(() => this.options.target(input.sessionId))
           : await this.options.target(input.sessionId);
     } catch {
-      if (input.operation === "bridge-challenge")
+      if (input.operation === "bridge-challenge" || input.operation === "bridge-plugin-reload")
         throw new Error("claude-bridge-session-unavailable");
       return {
         supported: false,
@@ -980,7 +944,7 @@ export class ClaudeBridge {
       this.#saveAuto();
       return { sessionId: input.sessionId, autoConnect: this.#autoStatus(target) };
     }
-    if (input.operation === "bridge-status") {
+    if (input.operation === "bridge-status" || input.operation === "bridge-plugin-reload") {
       const row = this.#bindings.get(input.sessionId);
       let hasBinding = false;
       if (this.supported && row && !row.revoked && stable(row.target) === stable(target)) {
@@ -993,6 +957,25 @@ export class ClaudeBridge {
       }
       const connected = hasBinding && this.#online(input.sessionId);
       const pluginUpdate = this.supported ? this.options.pluginUpdate?.status() : undefined;
+      const connection = connected ? this.#connections.get(input.sessionId) : undefined;
+      const pluginReload =
+        hasBinding && row
+          ? this.#pluginReloads.view(
+              row,
+              connection,
+              pluginUpdate,
+              () =>
+                !this.options.lead?.tools(input.sessionId) ||
+                this.leadToolsReady(input.sessionId) === true,
+            )
+          : undefined;
+      if (input.operation === "bridge-plugin-reload") {
+        if (!row || !connection || !this.#pluginReloadAllowed(row))
+          throw new Error("claude-bridge-plugin-reload-unavailable");
+        const result = this.#pluginReloads.begin(row, connection, pluginReload);
+        connection.wake?.();
+        return result;
+      }
       return {
         supported: this.supported,
         connected,
@@ -1017,6 +1000,7 @@ export class ClaudeBridge {
           : "platform-unsupported",
         pluginDirectory: this.options.pluginDirectory,
         pluginUpdate,
+        ...(pluginReload && { pluginReload }),
         installInstructions: pluginUpdate?.installInstructions ?? "",
       };
     }
@@ -1049,6 +1033,15 @@ export class ClaudeBridge {
       expiresAt: new Date(expires).toISOString(),
       instructions: `/agentkib-connect ${challenge}`,
     };
+  }
+
+  #pluginReloadAllowed(row: Binding): boolean {
+    this.options.validate(row.target, true, row.bindingId);
+    const id = row.target.sessionId;
+    return (
+      !this.#reportQueue(id).some((report) => report.offered) &&
+      !readPendingManagedCommands(this.options.dataDir, id).length
+    );
   }
 
   #online(id: string): boolean {
@@ -2746,6 +2739,7 @@ export class ClaudeBridge {
               sessionId,
               pending.requestId,
               pending.deviceId,
+              pending.command.kind === "send",
             )
           )
             this.#refuseUnsent(row, connection, pending, "delegation-paused");
@@ -2756,7 +2750,15 @@ export class ClaudeBridge {
             pending.delivered = true;
             connection.workerStarts.remember(pending.command);
             reply(200, { commands: [pending.command], ...offered });
-          } else reply(200, { commands: [], ...lead() });
+          } else {
+            const reloadPlugins = this.#pluginReloads.offer(
+              row,
+              connection,
+              () => this.#pluginReloadAllowed(row),
+              () => this.options.pluginUpdate?.status(),
+            );
+            reply(200, { commands: [], ...(reloadPlugins ? { reloadPlugins } : lead()) });
+          }
         } finally {
           connection.pollActive = false;
         }

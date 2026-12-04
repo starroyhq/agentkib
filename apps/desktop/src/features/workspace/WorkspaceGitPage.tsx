@@ -250,13 +250,15 @@ export function WorkspaceGitPage({ workspace, subview, onSubviewChange }: Worksp
   const loadError = gitReadError(summaryQuery) ?? gitReadError(historyQuery);
   const error = loadError ? localizeMessage(loadError) : "";
 
-  // 换工作区或筛选条件时回到第一页，并清掉上一次选中的文件。
+  // 换工作区或筛选条件时回到第一页。筛选只改列表（U167），正在看的提交和文件不动；换工作区才清掉。
   const historyGeneration = useRef(0);
   useEffect(() => {
     historyGeneration.current += 1;
     setHistoryPageIndex(0);
-    setSelectedFile(undefined);
   }, [workspace.id, appliedFilters]);
+  useEffect(() => {
+    setSelectedFile(undefined);
+  }, [workspace.id]);
 
   useEffect(() => {
     if (
@@ -279,10 +281,8 @@ export function WorkspaceGitPage({ workspace, subview, onSubviewChange }: Worksp
   const historyPageIndex = Math.min(requestedPageIndex, Math.max(0, historyPages.length - 1));
   const commits = historyPages[historyPageIndex]?.commits ?? emptyCommitHistory;
   const nextCursor = historyPages[historyPageIndex]?.nextCursor;
-  // 选中的提交不在当前页时（首次加载、换页、换筛选）默认选第一条。
-  const selectedOid = commits.some((commit) => commit.oid === preferredOid)
-    ? preferredOid
-    : commits[0]?.oid;
+  // 还没选过时默认选第一条；选过的提交不在当前页时（换页、换筛选）左边不高亮，不改选别的。
+  const selectedOid = preferredOid ?? commits[0]?.oid;
   const filteredCommits = useMemo(() => {
     const needle = search.trim().toLocaleLowerCase();
     if (!needle) return commits;
@@ -295,7 +295,11 @@ export function WorkspaceGitPage({ workspace, subview, onSubviewChange }: Worksp
   }, [commits, search]);
   const graph = useMemo(() => layoutCommitGraph(filteredCommits), [filteredCommits]);
   const detailOid = activeSubview?.kind === "commit" ? activeSubview.oid : undefined;
-  const selectedCommit = commits.find((commit) => commit.oid === detailOid);
+  // 详情按哈希记住最近一次看到的提交，换页或换筛选后它不在当前页也照样显示。
+  const pageCommit = commits.find((commit) => commit.oid === detailOid);
+  const [seenCommit, setSeenCommit] = useState<GitCommitSummary>();
+  if (pageCommit && pageCommit !== seenCommit) setSeenCommit(pageCommit);
+  const selectedCommit = pageCommit ?? (seenCommit?.oid === detailOid ? seenCommit : undefined);
   const selectedWorktreeChange = summary?.changes.find(
     (change) => change.path === selectedWorktree?.path,
   );
@@ -433,11 +437,11 @@ export function WorkspaceGitPage({ workspace, subview, onSubviewChange }: Worksp
     });
   };
 
+  // 翻页是列表动作，只换页和滚动位置，不改选中的提交（U167）。
   const showPreviousPage = () => {
     if (historyPageIndex === 0 || loadingPage) return;
     const previousPageIndex = historyPageIndex - 1;
     setHistoryPageIndex(previousPageIndex);
-    setSelectedOid(historyPages[previousPageIndex]?.commits[0]?.oid);
     historyListRef.current?.scrollTo({ top: 0 });
   };
 
@@ -446,7 +450,6 @@ export function WorkspaceGitPage({ workspace, subview, onSubviewChange }: Worksp
     const cachedPage = historyPages[historyPageIndex + 1];
     if (cachedPage) {
       setHistoryPageIndex(historyPageIndex + 1);
-      setSelectedOid(cachedPage.commits[0]?.oid);
       historyListRef.current?.scrollTo({ top: 0 });
       return;
     }
@@ -459,7 +462,6 @@ export function WorkspaceGitPage({ workspace, subview, onSubviewChange }: Worksp
     const page = result.data?.pages[historyPageIndex + 1];
     if (!page) return;
     setHistoryPageIndex(historyPageIndex + 1);
-    setSelectedOid(page.commits[0]?.oid);
     historyListRef.current?.scrollTo({ top: 0 });
   };
 

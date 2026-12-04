@@ -17,11 +17,15 @@ import { claudeAssistantSnapshot } from "../../../packages/backend/src/agents/cl
 import { ClaudeRunnerState } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { openSessionLog } from "../../../packages/backend/src/session-log-reader";
 import { SessionPaging } from "../../../packages/backend/src/session-paging";
+import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { historyBeforeRefresh } from "../../../packages/session-ui/src/session-controller-history";
 import {
   applyHistoryPagination,
   beginHistoryPagination,
   createHistoryPagination,
+  groupConversationEvents,
+  mergeNativeCoverage,
+  observeHistorySource,
   recordLatestHistoryPage,
   type NativeCoverage,
 } from "@agentkib/conversation-state";
@@ -99,6 +103,283 @@ function setup(rows: unknown[]) {
     paging.readTranscript(path, cursor, limit, "claude-code", {}, true, scope, undefined, nativeId);
   return { dir, file, paging, read };
 }
+
+it.each([false, true])(
+  "keeps a terminal report reply before the latest history (visible updates: %s)",
+  async (visibleUpdate) => {
+    const user = (id: number, content: string) => ({
+      type: "user",
+      uuid: uuid(id),
+      message: { role: "user", content },
+    });
+    const reply = (id: number, parent: number) => ({
+      ...assistant(uuid(id), text, undefined),
+      entrypoint: "cli",
+      parentUuid: uuid(parent),
+    });
+    const padding = (kib: number) => ({ type: "api-request", pad: "x".repeat(kib * 1024) });
+    const tail = Array.from({ length: 18 }, (_, index) => {
+      const id = 10 + 3 * index;
+      return [user(id, "Later input"), padding(216), reply(id + 1, id), reply(id + 2, id + 1)];
+    }).flat();
+    const oldPrompt = {
+      ...user(2, "Worker report"),
+      origin: { kind: "plugin", name: "agentkib-bridge" },
+    };
+    const update = {
+      ...assistant(
+        uuid(3),
+        { type: "thinking", thinking: "Visible test summary", signature: "Eg0KC0IJbmFycmF0aW9u" },
+        undefined,
+      ),
+      entrypoint: "cli",
+      parentUuid: oldPrompt.uuid,
+      thinkingDisplay: "updates",
+    };
+    // Like the long terminal transcript, the byte window reaches the reply
+    // without reaching its opener. The item limit cuts the detail page further.
+    const rows = [
+      oldPrompt,
+      padding(384),
+      ...(visibleUpdate ? [update] : []),
+      reply(4, visibleUpdate ? 3 : 2),
+      ...tail,
+    ];
+    const { read, file, paging } = setup(rows);
+    const history = await read("fixture", file, 50);
+    const snapshot = await paging.readTranscript(
+      file,
+      null,
+      100,
+      "claude-code",
+      {},
+      false,
+      "fixture",
+      undefined,
+      nativeId,
+    );
+    const ids = (events: readonly { id: string }[]) => events.map(({ id }) => id);
+    const expected = [
+      ...(visibleUpdate ? [`${uuid(3)}:update:0`] : []),
+      uuid(4),
+      ...tail.flatMap((row) => ("uuid" in row ? [row.uuid] : [])),
+    ];
+    expect(ids(snapshot.events)).toEqual(expected);
+    expect(ids(history.events)).toEqual(expected.slice(-50));
+    expect(snapshot.block_source_scope).toEqual(expect.any(String));
+    expect(snapshot.block_source_scope).toBe(history.block_source_scope);
+    expect(snapshot.events.every(({ block_identity }) => block_identity === undefined)).toBe(true);
+
+    const pagination = createHistoryPagination();
+    observeHistorySource(pagination, history);
+    recordLatestHistoryPage(pagination, history, 1);
+    const merged = mergeNativeCoverage(history.events, {
+      items: snapshot.events.map((item) =>
+        pagination.rawHistoryIds?.has(item.id) ? { ...item, content: "Short snapshot copy" } : item,
+      ),
+      authoritativeTurnIds: [],
+      removedTurnIds: [],
+      preserveItemsOutsideCoverage: true,
+      snapshotBlockSourceScope: snapshot.block_source_scope,
+      historyPagination: pagination,
+    });
+    expect(ids(merged)).toEqual(expected);
+    expect(merged.slice(-50)).toEqual(history.events);
+    const displayed = groupConversationEvents(merged).flatMap(({ events }) => events);
+    expect(ids(displayed).filter((id) => id === uuid(4))).toHaveLength(1);
+    expect(ids(displayed).indexOf(uuid(4))).toBeLessThan(ids(displayed).indexOf(uuid(63)));
+  },
+);
+
+it.each(["different source", "missing proof", "preview"] as const)(
+  "does not use overlapping terminal rows to reorder history (%s)",
+  async (variant) => {
+    const { read } = setup(
+      [2, 3].map((id) => ({ ...assistant(uuid(id), text, undefined), entrypoint: "cli" })),
+    );
+    const history = await read();
+    const pagination = createHistoryPagination();
+    observeHistorySource(pagination, history);
+    recordLatestHistoryPage(pagination, history, 1);
+    const scope = {
+      "different source": "z".repeat(22),
+      "missing proof": undefined,
+      preview: history.block_source_scope,
+    }[variant];
+    const merged = mergeNativeCoverage(history.events, {
+      items: history.events.toReversed().map((item) => ({
+        ...item,
+        ephemeral: variant === "preview",
+        content: "Unverified copy",
+      })),
+      authoritativeTurnIds: [],
+      removedTurnIds: [],
+      snapshotBlockSourceScope: scope,
+      historyPagination: pagination,
+    });
+    expect(merged).toEqual(history.events);
+  },
+);
+
+const sdkUser = (id: number) => ({
+  type: "user",
+  entrypoint: "sdk-cli",
+  uuid: uuid(id),
+  sessionId: nativeId,
+  message: { role: "user", content: "Synthetic input" },
+});
+function sdkReply(id: number, index?: number) {
+  const row = assistant(uuid(id), text, index);
+  return {
+    ...row,
+    parentUuid: uuid(id - 1),
+    message: { ...row.message, id: `msg_fixture_${id}` },
+  };
+}
+
+it("keeps history outside the detail window ordered after a managed assistant publication", async () => {
+  const later = Array.from({ length: 16 }, (_, index) => {
+    const id = 4 + 3 * index;
+    return [sdkUser(id), sdkReply(id + 1), sdkReply(id + 2)];
+  }).flat();
+  const { read, file } = setup([sdkUser(2), sdkReply(3), ...later, sdkUser(52)]);
+  const wide = await read("fixture", file, 100);
+  const detail = await read("fixture", file, 50);
+  const pagination = createHistoryPagination();
+  observeHistorySource(pagination, detail);
+  recordLatestHistoryPage(pagination, detail, 1);
+  expect(wide.events[0]?.id).toBe(uuid(2));
+  expect(detail.events[0]?.id).toBe(uuid(3));
+  expect(wide.block_source_scope).toBe(detail.block_source_scope);
+
+  const live = { sessionId: nativeId, status: "running", turnId: uuid(52) };
+  const notify = vi.fn();
+  const hub = new SessionStreamHub(
+    "boot",
+    async () => ({
+      live,
+      items: wide.events,
+      completeItems: false,
+      blockSourceScope: wide.block_source_scope,
+    }),
+    notify,
+    () => {},
+  );
+  try {
+    await hub.subscribe(nativeId);
+    hub.publish(
+      nativeId,
+      "snapshot",
+      claudeAssistantSnapshot(
+        [{ index: 0, temporaryId: "", id: uuid(53), text: "New synthetic reply" }],
+        [],
+        live.turnId,
+        {},
+        () => undefined,
+      ),
+      live,
+    );
+    const snapshot = notify.mock.lastCall?.[0];
+    if (snapshot?.type !== "snapshot") throw new Error("expected snapshot");
+    const payload = snapshot.payload as {
+      items: NativeCoverage["items"];
+      blockSourceScope?: string;
+    };
+    expect(payload.blockSourceScope).toBe(wide.block_source_scope);
+    const merged = mergeNativeCoverage(detail.events, {
+      items: payload.items,
+      authoritativeTurnIds: [],
+      removedTurnIds: [],
+      preserveItemsOutsideCoverage: true,
+      snapshotBlockSourceScope: payload.blockSourceScope,
+      historyPagination: pagination,
+    });
+    const displayed = groupConversationEvents(merged).flatMap(({ events }) => events);
+    expect(displayed.map(({ id }) => id)).toEqual([...wide.events.map(({ id }) => id), uuid(53)]);
+  } finally {
+    hub.close();
+  }
+});
+
+it("puts a persisted Claude turn opener before its streamed reply", async () => {
+  const { read } = setup([sdkUser(2), sdkReply(3, 0), sdkUser(4), sdkReply(5, 0)]);
+  const native = await read();
+  const [previousInput, previousReply, opener, liveReply] = native.events;
+  const history = { ...native, events: [previousInput, previousReply, opener] };
+  const pagination = createHistoryPagination();
+  observeHistorySource(pagination, history);
+  recordLatestHistoryPage(pagination, history, 1);
+
+  expect(opener).toMatchObject({ id: uuid(4), turn_id: uuid(4), kind: "user-message" });
+  expect(liveReply).toMatchObject({
+    turn_id: uuid(4),
+    block_identity: { scope: native.block_source_scope },
+  });
+  const coverage: NativeCoverage = {
+    items: [previousInput, previousReply, liveReply],
+    authoritativeTurnIds: [],
+    removedTurnIds: [],
+    preserveItemsOutsideCoverage: true,
+    snapshotBlockSourceScope: native.block_source_scope,
+    historyPagination: pagination,
+  };
+  const ids = (events: readonly { id: string }[]) => events.map(({ id }) => id);
+  const expected = ids(native.events);
+  expect(ids(mergeNativeCoverage(history.events, coverage))).toEqual(expected);
+  expect(ids(mergeNativeCoverage(native.events, coverage))).toEqual(expected);
+  expect(
+    ids(mergeNativeCoverage(history.events, { ...coverage, snapshotBlockSourceScope: undefined })),
+  ).toEqual(expected);
+  expect(
+    ids(
+      mergeNativeCoverage(history.events, {
+        ...coverage,
+        items: [previousInput, previousReply, { ...liveReply, block_identity: undefined }],
+        snapshotBlockSourceScope: undefined,
+      }),
+    ),
+  ).toEqual([uuid(2), uuid(3), uuid(5), uuid(4)]);
+  expect(
+    ids(
+      mergeNativeCoverage(history.events, {
+        ...coverage,
+        items: [previousInput, previousReply, { ...liveReply, turn_id: uuid(6) }],
+      }),
+    ),
+  ).toEqual([uuid(2), uuid(3), uuid(5), uuid(4)]);
+});
+
+it.each([false, true])(
+  "orders a verified turn opener before its first tool (reply received: %s)",
+  async (withReply) => {
+    const earlier = [sdkUser(2), sdkReply(3, 0), sdkUser(4)];
+    const { read } = setup([
+      ...earlier,
+      assistant(uuid(5), tool, 0),
+      ...(withReply ? [sdkReply(6, 1)] : []),
+    ]);
+    const native = await read();
+    const history = { ...native, events: native.events.slice(0, 3) };
+    const pagination = createHistoryPagination();
+    observeHistorySource(pagination, history);
+    recordLatestHistoryPage(pagination, history, 1);
+    const [input, reply, , ...newItems] = native.events;
+    expect(newItems[0]).toMatchObject({
+      id: tool.id,
+      kind: "tool-summary",
+      turn_id: uuid(4),
+      block_identity: { scope: native.block_source_scope },
+    });
+    const merged = mergeNativeCoverage(history.events, {
+      items: [input, reply, ...newItems],
+      authoritativeTurnIds: [],
+      removedTurnIds: [],
+      preserveItemsOutsideCoverage: true,
+      historyPagination: pagination,
+    });
+    expect(merged.map(({ id }) => id)).toEqual(native.events.map(({ id }) => id));
+  },
+);
 
 it("uses the original SDK block index and retains the native row order and legacy IDs", async () => {
   const { paging, read } = setup([

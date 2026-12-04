@@ -25,6 +25,8 @@ import {
 } from "./agents/codex/managed-session-catalog";
 import { CodexSessionProvider } from "./agents/codex/session-provider";
 import { DevinSessionProvider } from "./agents/devin/session-provider";
+import { DshHostQueue } from "./agents/dsh/dsh-host-queue";
+import type { ClaudeHostWork } from "./agents/claude/claude-host-state";
 import { DshSessionProvider } from "./agents/dsh/session-provider";
 import { assignmentReplyScope } from "./assignment-reply-scope";
 import { indexedSessionScopeEnabled as indexEnabled } from "./preferences";
@@ -188,6 +190,7 @@ export class WebReadRequests {
   #controlSessions = new Map<string, { count: number; observed: boolean }>();
   #laneObserver?: LaneObserver;
   readonly #serialQueue: SerialSessionQueue;
+  readonly #dshQueue?: DshHostQueue;
   #closing?: Promise<void>;
   #shuttingDown = false;
   #operations = new Set<Promise<unknown>>();
@@ -218,7 +221,7 @@ export class WebReadRequests {
     readonly sessionIndex?: SessionIndex,
     readonly catalogChanged?: () => void,
     private readonly claudeProvider = unavailableClaudeProvider(),
-    dshProvider = new DshSessionProvider(),
+    private readonly dshProvider = new DshSessionProvider(),
     personControlled?: (sessionId: string, operation: string, nativeDispatched?: boolean) => void,
     requestCodexSession?: (request: Record<string, unknown>) => Promise<unknown>,
     deferredCodex?: Pick<
@@ -356,14 +359,16 @@ export class WebReadRequests {
       this.#bootId,
       (id) => this.#serialQueueTarget(id),
       (id) => this.#serialQueueLive(id),
-      (value, beforeDispatch, restrictNativePolicy) =>
-        this.#dispatchSerialQueue(value, beforeDispatch, restrictNativePolicy),
+      (value, beforeDispatch, restrictNativePolicy, item) =>
+        this.#dispatchSerialQueue(value, beforeDispatch, restrictNativePolicy, item),
       (id) =>
         this.publishConversationEvent?.(id, "invalidate", {
           domains: ["queue", "receipts", "capabilities"],
         }),
       (id) => this.#serialQueueTarget(id, true),
     );
+    if (dshProvider.bridge)
+      this.#dshQueue = new DshHostQueue(this.#serialQueue, dshProvider.bridge);
   }
 
   close(): void {
@@ -380,6 +385,7 @@ export class WebReadRequests {
     this.#shuttingDown = true;
     this.#codex.stopTimers();
     this.#devin.beginShutdown();
+    this.#dshQueue?.close();
     this.#codex.closeDiscovery();
     return (this.#closing = this.#close());
   }
@@ -597,6 +603,14 @@ export class WebReadRequests {
 
   #serialQueueTarget(sessionId: string, receiptsOnly = false) {
     const summary = this.store.sessions.get(sessionId);
+    const dsh = this.dshProvider.bridge?.queueIdentity(sessionId);
+    if (
+      dsh &&
+      (!summary ||
+        (!summary.archived && !summary.sidechain && summary.workspace_id === dsh.workspaceId)) &&
+      (receiptsOnly || this.providerPolicy.isEnabled("deepseek-harness"))
+    )
+      return { agent: this.dshProvider.agent, ...dsh } as const;
     if (
       !summary ||
       summary.archived ||
@@ -614,7 +628,9 @@ export class WebReadRequests {
   }
 
   async #serialQueueLive(sessionId: string): Promise<Record<string, unknown>> {
-    switch (this.#serialQueueTarget(sessionId)?.agent) {
+    const agent = this.#serialQueueTarget(sessionId)?.agent;
+    if (agent === this.dshProvider.agent && this.#dshQueue) return this.#dshQueue.live(sessionId);
+    switch (agent) {
       case "devin":
         return this.#devin.live(sessionId);
       case "antigravity":
@@ -628,6 +644,7 @@ export class WebReadRequests {
     value: Record<string, unknown>,
     beforeDispatch: () => void,
     restrictNativePolicy: boolean,
+    item: ClaudeHostWork,
   ) {
     return this.#runOperation(() => {
       const target =
@@ -635,8 +652,27 @@ export class WebReadRequests {
       if (!target || value.operation !== "send") throw new Error("invalid-scheduled-operation");
       if (target.agent === "antigravity")
         return this.#antigravity.control(value, beforeDispatch, restrictNativePolicy);
+      if (target.agent === this.dshProvider.agent && this.#dshQueue)
+        return this.#dshQueue.dispatch(value, beforeDispatch, item);
       return this.#devin.control(value, beforeDispatch);
     });
+  }
+
+  dshQueueRequest(value: Record<string, unknown> & { sessionId: string }, delegated: boolean) {
+    return this.#runOperation(() => {
+      if (!this.#dshQueue) throw new Error("session-unavailable");
+      return this.#dshQueue.request(value, delegated);
+    });
+  }
+
+  async dshQueueLive(sessionId: string) {
+    if (!this.#dshQueue) throw new Error("session-unavailable");
+    const live = await this.#dshQueue.live(sessionId);
+    return { ...live, workerRoleContextGeneration: live.connectionGeneration };
+  }
+
+  observeDshQueue(sessionId: string) {
+    this.#dshQueue?.observe(sessionId);
   }
 
   #observeAcpTaskStart(sessionId: string, requestId: string, turnId?: string) {
@@ -754,6 +790,7 @@ export class WebReadRequests {
       if (!provider) throw new Error("unsupported-session-provider");
       if (provider === this.#antigravity && !this.#antigravity.acpEnabled)
         throw new Error(ANTIGRAVITY_ACP_DISABLED);
+      if (provider === this.dshProvider) return this.dshProvider.control(value);
       if (
         this.#serialQueueTarget(value.sessionId) &&
         [

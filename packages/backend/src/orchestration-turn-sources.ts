@@ -60,6 +60,31 @@ export function hasWorkerContinuationTask(
   );
 }
 
+export function hasUnsettledWorkerContinuationClaim(
+  database: DatabaseSync,
+  leadId: string,
+  lane: Pick<Lane, "id" | "sessionId" | "continuationClaim">,
+  previousRequestId: string,
+): boolean {
+  const claim = lane.continuationClaim;
+  if (claim?.previousRequestId !== previousRequestId) return false;
+  const task = database
+    .prepare(
+      `SELECT CASE WHEN task.turn_id IS NULL AND command.phase='resolved'
+         AND command.device_id<>'' AND json_valid(command.evidence) AND json_valid(command.result)
+       THEN json_extract(command.evidence,'$.operation')='send'
+         AND json_extract(command.result,'$.controlOutcome')='not-dispatched'
+         AND json_type(command.result,'$.accepted')='false'
+         AND json_type(command.result,'$.completed') IS NOT 'true'
+       ELSE 0 END AS refused
+     FROM orchestration_worker_tasks task
+     LEFT JOIN managed_commands command ON command.request_id=task.request_id AND command.session_id=?
+     WHERE task.lead_id=? AND task.lane_id=? AND task.request_id=? AND task.source='user-continue'`,
+    )
+    .get(lane.sessionId, leadId, lane.id, claim.requestId);
+  return task !== undefined && task.refused !== 1;
+}
+
 export function bindWorkerTaskStart(
   database: DatabaseSync,
   leadId: string,

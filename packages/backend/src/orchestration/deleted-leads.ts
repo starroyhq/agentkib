@@ -36,6 +36,7 @@ export function markUserTodoSourceDeleted(database: DatabaseSync, sessionId: str
 /** A directory miss alone may be due to indexing, a provider switch or unavailable storage. */
 export function resolvedLeadDeletions(database: DatabaseSync, candidates: LeadGeneration[]) {
   // Compatibility: Older delete receipts have no lead generation and cannot prove which role ended.
+  // Compatibility: Successful Codex deletes can omit the control outcome.
   const rows = database
     .prepare(
       `SELECT DISTINCT command.session_id AS sessionId FROM managed_commands command
@@ -47,7 +48,8 @@ export function resolvedLeadDeletions(database: DatabaseSync, candidates: LeadGe
                =json_extract(candidate.value,'$.createdAt')
            AND json_extract(command.result,'$.sessionId')=command.session_id
            AND json_extract(command.result,'$.requestId')=command.request_id
-           AND json_extract(command.result,'$.controlOutcome')='accepted'
+           AND (json_type(command.result,'$.controlOutcome') IS NULL
+                OR json_extract(command.result,'$.controlOutcome')='accepted')
            AND json_type(command.result,'$.accepted')='true'
            AND json_type(command.result,'$.completed')='true'
            AND json_type(command.result,'$.deleted')='true'

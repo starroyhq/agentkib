@@ -168,12 +168,19 @@ function service(
 const parse = (result: { text: string }) => JSON.parse(result.text);
 
 describe("deleted Project Agent cleanup", () => {
-  function deletionFixture() {
+  function deletionFixture(shape: "with-outcome" | "omitted-outcome" = "with-outcome") {
+    const withoutOutcome = shape === "omitted-outcome";
+    const agent = withoutOutcome ? "codex" : "claude-code";
     const base = host();
     let missing = false;
     const lanes = {
       ...base.lanes,
-      session: (id: string) => (id === LEAD && missing ? null : base.lanes.session(id)),
+      session: (id: string) =>
+        id === LEAD
+          ? missing
+            ? null
+            : { agent, workspaceId: "w1", title: null }
+          : base.lanes.session(id),
     };
     const root = directory();
     const start = (bootId: string) =>
@@ -181,11 +188,15 @@ describe("deleted Project Agent cleanup", () => {
     const deleted = () => {
       missing = true;
     };
-    const rememberDeletion = (succeeded: boolean) => {
+    const rememberDeletion = (
+      succeeded: boolean,
+      outcome?: "unknown" | "not-dispatched" | null,
+    ) => {
       const id = randomUUID();
       claimManagedCommand(root, id, LEAD, "delete-fixture", DEVICE, {
         operation: "delete",
         workspaceId: "w1",
+        executionMode: withoutOutcome ? "codex-managed" : "claude-managed",
       });
       dispatchManagedCommand(root, id);
       deleted();
@@ -196,7 +207,12 @@ describe("deleted Project Agent cleanup", () => {
           deleted: true,
           accepted: true,
           completed: true,
-          controlOutcome: "accepted",
+          runtimeBootId: "boot-1",
+          ...(outcome !== undefined
+            ? { controlOutcome: outcome }
+            : withoutOutcome
+              ? {}
+              : { controlOutcome: "accepted" }),
         });
       return id;
     };
@@ -298,6 +314,35 @@ describe("deleted Project Agent cleanup", () => {
       } finally {
         database.close();
       }
+    },
+  );
+
+  it("releases a deleted Codex lead using its original success receipt", async () => {
+    const f = deletionFixture("omitted-outcome");
+    const before = f.start("boot-1");
+    await assignWorker(before);
+    const requestId = f.rememberDeletion(true);
+    await before.close();
+
+    const resumed = f.start("boot-2");
+    await resumed.catchUp();
+    expect(resumed.registry.get(LEAD)).toBeNull();
+    expect(resumed.registry.leadOfLane(WORKER)).toBeNull();
+    expect(readControlReceipt(f.root, { requestId, deviceId: DEVICE })).toMatchObject({
+      status: "accepted",
+      ack: { accepted: true, completed: true, deleted: true },
+    });
+  });
+
+  it.each(["unknown", "not-dispatched", null] as const)(
+    "keeps a deleted lead when explicit outcome contradicts success flags (%s)",
+    async (outcome) => {
+      const f = deletionFixture("omitted-outcome");
+      const orchestration = f.start("boot-1");
+      await assignWorker(orchestration);
+      f.rememberDeletion(true, outcome);
+      await orchestration.catchUp();
+      expect(orchestration.registry.leadOfLane(WORKER)?.lead.sessionId).toBe(LEAD);
     },
   );
 

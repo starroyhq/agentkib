@@ -974,6 +974,7 @@ export const REMOTE_SESSION_STATE_CONTRACT = {
           "lease-change",
           "queue-change",
           "connection-change",
+          "host-restart",
         ],
       },
       SessionControlRecovery: {
@@ -8773,7 +8774,8 @@ export type SessionRecoverySignal =
   | "state-probe"
   | "lease-change"
   | "queue-change"
-  | "connection-change";
+  | "connection-change"
+  | "host-restart";
 
 export type SessionControlRecovery =
   | {

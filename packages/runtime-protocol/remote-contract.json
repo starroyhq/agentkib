@@ -725,7 +725,8 @@
             "state-probe",
             "lease-change",
             "queue-change",
-            "connection-change"
+            "connection-change",
+            "host-restart"
           ]
         },
         "SessionControlRecovery": {

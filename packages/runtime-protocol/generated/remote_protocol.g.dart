@@ -1117,6 +1117,7 @@ abstract final class AgentKibRemoteContract {
             "lease-change",
             "queue-change",
             "connection-change",
+            "host-restart",
           ],
         },
         "SessionControlRecovery": {
@@ -8994,7 +8995,8 @@ enum SessionRecoverySignal {
   stateProbe("state-probe"),
   leaseChange("lease-change"),
   queueChange("queue-change"),
-  connectionChange("connection-change");
+  connectionChange("connection-change"),
+  hostRestart("host-restart");
 
   const SessionRecoverySignal(this.value);
 

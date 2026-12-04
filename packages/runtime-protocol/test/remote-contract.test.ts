@@ -78,7 +78,9 @@ const sessionStateSamples = JSON.parse(
   | "unconfirmedSettings"
   | "terminalWaitingForSendAck"
   | "workspaceMismatchWithFork"
-  | "writerCleanupUnconfirmed",
+  | "writerCleanupUnconfirmed"
+  | "writerCleanupHostRestartWithFork"
+  | "writerCleanupHostRestartOnly",
   SessionStateSample
 >;
 
@@ -140,6 +142,21 @@ test("shared live examples preserve the legacy payload and opt into a closed ses
       { kind: "action", action: "fork" },
     ],
   });
+  for (const [sample, mayFork] of [
+    [samples.writerCleanupHostRestartWithFork, true],
+    [samples.writerCleanupHostRestartOnly, false],
+  ] as const) {
+    const state = parseSessionState(sample.live.state)!;
+    assert.deepEqual(state.controls.send, {
+      state: "disabled",
+      reason: "writer-unconfirmed",
+      recoveries: [
+        ...(mayFork ? [{ kind: "action", action: "fork" }] : []),
+        { kind: "automatic", signal: "host-restart" },
+      ],
+    });
+    assert.equal(state.controls.fork.state, mayFork ? "enabled" : "disabled");
+  }
 });
 
 test("rejects malformed session state combinations from the shared TS and Dart fixtures", () => {

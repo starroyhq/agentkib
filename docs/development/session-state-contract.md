@@ -6,6 +6,7 @@
 
 - `execution` 描述写入归属及证据。断开的桥接、保留的绑定和未知的原生进程各有不同含义。确认没有写入者才用 `none`。校验失败用 `unknown`。托管 runner 回收后，已核验的托管归属仍可为 `agentkib`。旧归属中的 `native-app` 在 v1 归为 `external`。
 - `lease` 单独记录写入权为 `none`、`held`、`returned` 或 `pending`。在途的接管或交还命令与 `takeover-unconfirmed` 或 `handback-unconfirmed` 一一对应。清理未确认与写入争用也可以使租约进入待核对。优先显示租约命令，其次显示清理未确认，再显示争用。
+- 当宿主核实同一台 Mac 重启后能自动解除写入围栏时，`writer-unconfirmed` 带 `automatic("host-restart")`。本设备可分叉时，先列 `action("fork")`，再列重启信号。接线时沿用旧能力 `writer-cleanup-restart` 的宿主证据判断。
 - `turn` 描述原生轮次，`cause` 记录结果未确认的依据。等待审批和提问分别使用 `awaiting-approval` 和 `awaiting-answer`。原生完成后可为 `idle`，旧插件补发结束事件前，普通发送仍可因 `awaiting-send-ack` 暂停。发送和停止分别等自己的写入路径就绪，只有确定更新会送达时才声明 `control-readiness` 自动恢复。
 - `queue` 独立记录队列的运行、暂停和原因。手动暂停可显式恢复。系统暂停随事由的观察结果更新，已核实事由消失后恢复运行。
 - `controls` 分别给出普通发送、插话、排队、停止、设置、指派、接管、交还、恢复队列、送达汇报、审批和作答。Provider 未声明的操作使用 `hidden`，远端的交还操作也隐藏。已声明但当前权限不足的操作使用 `disabled`。接管可用须由原生准入核实，包括写入租约、在途输入、已投递的汇报及原生控件占用。设备权限和工作区范围仍在入口重新核验。结果未知不改变控件的可用性。

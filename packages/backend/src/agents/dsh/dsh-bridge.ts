@@ -1910,7 +1910,10 @@ export class DshBridge {
         runtime.leadsChanged = true;
         runtime.waiting?.();
       }
-      if (report.services.turnScopedCancel !== runtime.services.turnScopedCancel) {
+      if (
+        report.services.turnScopedCancel !== runtime.services.turnScopedCancel ||
+        report.services.idlePrompt !== runtime.services.idlePrompt
+      ) {
         for (const id of runtime.states.keys()) {
           changed.add(id);
           revised.add(id);

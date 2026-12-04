@@ -42,6 +42,7 @@ import { createConversationState, reduceSessionStreamEvent } from "@agentkib/con
 import { register as registerPlugin } from "../../../packages/claude-bridge-plugin/hooks/register.js";
 import type { ClaudeTranscriptObservation } from "../../../packages/backend/src/agents/claude/claude-context-usage";
 import type { ClaudeObservedPermissionMode } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import type { Commands } from "../../../packages/backend/src/commands";
 import type { SessionReaders } from "../../../packages/backend/src/session-readers";
@@ -3965,6 +3966,425 @@ describe.skipIf(process.platform === "win32")(
         });
       return { entered: entered.promise, restore: () => timer.mockRestore() };
     }
+
+    it("serves tools and acknowledges reports on a protected reconnect without taking the writer lease", async () => {
+      const l = terminalLead();
+      l.setLeading(true);
+      let allowed = true;
+      let writerLocked = false;
+      const attached = vi.fn();
+      const f = await fixture(
+        1000,
+        {
+          ...l.lead,
+          canAttachBound: () => allowed,
+          endpointAttached: attached,
+        },
+        undefined,
+        undefined,
+        "0.5.23",
+      );
+      const id = f.target.sessionId;
+      const reportId = randomUUID();
+      const messageId = randomUUID();
+      const old = f.connection;
+      const verify = vi.fn(async (assertCurrent: () => void, upgrade: boolean) => {
+        assertCurrent();
+        return upgrade && !writerLocked;
+      });
+      writerLocked = true;
+      Object.assign(f.options, {
+        validate: (_target: unknown, _control: boolean, _binding: string, acquiring: boolean) => {
+          if (writerLocked && !acquiring) throw new Error("held:writer-unconfirmed");
+        },
+        acquireTerminal: async (
+          _target: unknown,
+          claim: ClaudeTerminalResumeClaim,
+          accept: (returned?: boolean, proof?: typeof verify) => void,
+        ) => {
+          expect(claim).toMatchObject({ source: "reconnect", bindingId: old.bindingId });
+          expect(claim.allowLeadOnly?.()).toBe(true);
+          accept(undefined, verify);
+        },
+      });
+      await f.reconnect();
+      expect(attached).toHaveBeenLastCalledWith(id);
+      await f.events({ type: "snapshot", snapshot: f.snapshot });
+      expect(f.bridge.holdsLeadEndpoint(id)).toBe(true);
+      expect(f.bridge.claimsExecution(id)).toBe(false);
+      expect(f.live().sendEnabled).toBe(false);
+      expect(f.bridge.canQueueLeadReport(id)).toBe(true);
+      const oldResult = await f.post("/v1/results", {
+        commandId: randomUUID(),
+        revision: f.snapshot.revision,
+        status: "rejected",
+      });
+      expect(oldResult).toMatchObject({ status: 200, body: { ok: true } });
+      const first = await leadPoll(f, { waitMs: 20_000, reportAckIds: [] });
+      expect(first.body.lead.tools).toEqual(
+        expect.arrayContaining([expect.objectContaining({ name: "worker_list" })]),
+      );
+      f.bridge.queueReport(id, "The Worker completed.", reportId);
+      const delivered = await leadPoll(f, { reportAckIds: [] });
+      expect(delivered.body).toMatchObject({
+        commands: [],
+        lead: {
+          tools: expect.arrayContaining([expect.objectContaining({ name: "worker_list" })]),
+          reports: [{ id: reportId, text: "The Worker completed." }],
+        },
+      });
+      expect(f.bridge.leadCapable(id)).toBe(true);
+      const call = { name: "worker_list", input: {} };
+      expect((await f.post("/v1/lead-call", call)).status).toBe(200);
+      expect((await f.post("/v1/lead-call", { ...call, leaseId: old.leaseId })).status).toBe(410);
+      expect(l.calls).toHaveLength(1);
+      const ack = await leadPoll(f, {
+        reportAckIds: [reportId],
+        reportAckMessages: [{ reportId, messageId }],
+      });
+      expect(ack.body.lead.reports).toEqual([]);
+      expect(f.bridge.reportReceipt(id, reportId)).toBeDefined();
+
+      writerLocked = false;
+      expect((await leadPoll(f, { reportAckIds: [] })).status).toBe(200);
+      expect(f.bridge.claimsExecution(id)).toBe(true);
+      expect(f.live().sendEnabled).toBe(true);
+      expect(f.connection.leaseId).not.toBe(old.leaseId);
+      expect(attached).toHaveBeenCalledTimes(2);
+
+      writerLocked = true;
+      await f.reconnect();
+      allowed = false;
+      expect((await f.post("/v1/lead-call", call)).status).toBe(409);
+      expect(f.bridge.holdsLeadEndpoint(id)).toBe(false);
+      expect(l.calls).toHaveLength(1);
+    });
+
+    it("offers a waiting host report on the same connection after tools-only promotion", async () => {
+      const lead = terminalLead();
+      lead.setLeading(true);
+      let host: ClaudeHostStateStore;
+      let released = false;
+      const f = await fixture(
+        1000,
+        {
+          ...lead.lead,
+          canAttachBound: () => true,
+          ownedReportIds: (id) => host.ownedTerminalReportIds(id),
+          drainReturnedReports: (id, save) =>
+            released ? host.drainReturnedTerminalReports(id, save) : false,
+        },
+        undefined,
+        undefined,
+        "0.5.23",
+      );
+      host = new ClaudeHostStateStore(f.options.dataDir, f.options.bootId);
+      const verify = async (assertCurrent: () => void, upgrade: boolean) => {
+        assertCurrent();
+        return upgrade && released;
+      };
+      Object.assign(f.options, {
+        acquireTerminal: async (
+          _target: unknown,
+          _claim: ClaudeTerminalResumeClaim,
+          accept: (returned?: boolean, proof?: typeof verify) => void,
+        ) => accept(undefined, verify),
+      });
+      const id = f.target.sessionId;
+      const reportId = randomUUID();
+      const report = "Queued behind the dispatched report";
+      host.addReport(id, "desktop-local", report, reportId);
+
+      await f.reconnect();
+      expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([]);
+      expect(f.bridge.claimsExecution(id)).toBe(false);
+      expect(host.peek(id)?.work).toMatchObject([{ status: "pending" }]);
+
+      released = true;
+      const promoted = await leadPoll(f, { reportAckIds: [] });
+      expect(f.bridge.claimsExecution(id)).toBe(true);
+      expect(promoted.body.lead.reports).toEqual([{ id: reportId, text: report }]);
+      expect(host.peek(id)?.work).toEqual([]);
+      const ack = await leadPoll(f, {
+        reportAckIds: [reportId],
+        reportAckMessages: [{ reportId, messageId: randomUUID() }],
+      });
+      expect(ack.body.lead.reports).toEqual([]);
+    });
+
+    it.each(["disconnect", "restart"])(
+      "returns only unoffered tools-only reports after terminal %s",
+      async (scenario) => {
+        const l = terminalLead();
+        l.setLeading(true);
+        let host: ClaudeHostStateStore;
+        let canRestore = true;
+        const f = await fixture(
+          1000,
+          {
+            ...l.lead,
+            canAttachBound: () => true,
+            ownedReportIds: (id) => host.ownedTerminalReportIds(id),
+            drainReturnedReports: (id, save) => host.drainReturnedTerminalReports(id, save),
+            restoreManagedReports: ({ sessionId }, reports) => {
+              if (!canRestore) return false;
+              host.restoreTerminalReports(sessionId, "desktop-local", reports);
+              return true;
+            },
+          },
+          undefined,
+          undefined,
+          "0.5.23",
+        );
+        host = new ClaudeHostStateStore(f.options.dataDir, f.options.bootId);
+        Object.assign(f.options, {
+          acquireTerminal: async (
+            _target: unknown,
+            _claim: ClaudeTerminalResumeClaim,
+            accept: (returned?: boolean, verify?: () => Promise<boolean>) => void,
+          ) => accept(undefined, async () => false),
+        });
+        const id = f.target.sessionId;
+        const offered = randomUUID();
+        host.addReport(id, "desktop-local", "Already offered", offered);
+        await f.reconnect();
+        expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([
+          { id: offered, text: "Already offered" },
+        ]);
+        const waiting = randomUUID();
+        const merged = randomUUID();
+        f.bridge.queueReport(id, "Never offered", waiting);
+        f.bridge.queueReport(id, "Also never offered", merged);
+        expect(host.peek(id)?.work).toEqual([]);
+        if (scenario === "disconnect") {
+          expect(
+            (await f.events({ type: "invalidated", reason: "terminal-exit", revision: 1 })).status,
+          ).toBe(200);
+        } else {
+          // Fail the old process's cleanup to reproduce the on-disk state after a crash.
+          canRestore = false;
+          await f.bridge.close();
+          canRestore = true;
+          await f.restart(false, randomUUID());
+        }
+        await expect
+          .poll(() => host.peek(id)?.work)
+          .toMatchObject([
+            {
+              status: "pending",
+              workerReportIds: [waiting, merged],
+              input: "Never offered\n\nAlso never offered",
+            },
+          ]);
+        expect(f.bridge.terminalHandoverSource(id)?.reports).toMatchObject([
+          { id: offered, offered: true, nativeReceipt: true },
+        ]);
+        expect(f.bridge.queuedReports(id)).toBe(1);
+        expect(f.bridge.reportReceipt(id, offered)).toBeUndefined();
+        await f.reconnect();
+        const reconnected = await leadPoll(f, { reportAckIds: [offered] });
+        expect(reconnected.body.lead.reports).toEqual([
+          { id: waiting, text: "Never offered\n\nAlso never offered" },
+        ]);
+        expect(f.bridge.reportReceipt(id, offered)).toBe(false);
+        expect(host.ownedTerminalReportIds(id)).not.toContain(offered);
+        const settled = await leadPoll(f, { reportAckIds: [waiting] });
+        expect(settled.body.lead.reports).toEqual([]);
+        expect(f.bridge.reportReceipt(id, merged)).toBe(true);
+        expect(f.bridge.queuedReports(id)).toBe(0);
+        expect(host.peek(id)?.work).toEqual([]);
+      },
+    );
+
+    it.each([
+      "delivered",
+      "marker-trailing-newline",
+      "marker-text-differs",
+      "marker-split",
+      "marker-quoted",
+      "not-written",
+      "adoption-not-written",
+      "compacted",
+      "unreadable",
+    ])(
+      "settles an offered tools-only report after verified terminal exit (%s)",
+      async (scenario) => {
+        const reportUnconfirmed = vi.fn();
+        const l = terminalLead();
+        l.setLeading(true);
+        let host: ClaudeHostStateStore;
+        const f = await fixture(
+          1000,
+          {
+            ...l.lead,
+            reportUnconfirmed,
+            canAttachBound: () => true,
+            ownedReportIds: (id) => host.ownedTerminalReportIds(id),
+            restoreManagedReports: ({ sessionId }, reports) =>
+              host.restoreTerminalReports(sessionId, "desktop-local", reports),
+          },
+          undefined,
+          undefined,
+          "0.5.23",
+        );
+        host = new ClaudeHostStateStore(f.options.dataDir, f.options.bootId);
+        const transcript = path.join(f.root, "terminal.jsonl");
+        Object.assign(f.options, {
+          validate: () => transcript,
+          acquireTerminal: async (
+            _target: unknown,
+            _claim: ClaudeTerminalResumeClaim,
+            accept: (returned?: boolean, verify?: () => Promise<boolean>) => void,
+          ) => accept(undefined, async () => false),
+        });
+        await f.reconnect();
+        const sessionId = f.target.sessionId;
+        const reportId = randomUUID();
+        const messageId = randomUUID();
+        const text = "Worker result";
+        const meta = {
+          kind: "turn-ended" as const,
+          agent: "codex",
+          workerSessionId: "test-worker",
+          workerName: "Worker",
+          occurredAt: "2026-11-26T12:00:00.000Z",
+          requiresUser: false,
+        };
+        rememberWorkerReport(f.options.dataDir, sessionId, {
+          reportId,
+          text,
+          parts: [{ text, meta }],
+        });
+        f.bridge.queueReport(sessionId, text, reportId);
+        expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([
+          { id: reportId, text },
+        ]);
+        const neighboringReport = scenario === "marker-trailing-newline" ? randomUUID() : null;
+        if (neighboringReport) {
+          f.bridge.queueReport(sessionId, "Another report", neighboringReport);
+          expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toContainEqual({
+            id: neighboringReport,
+            text: "Another report",
+          });
+        }
+        const marker = `[AgentKib report ID: ${reportId}]`;
+        const delivered = scenario === "delivered";
+        const unconfirmed =
+          scenario.startsWith("marker-") || scenario === "compacted" || scenario === "unreadable";
+        const nativeText: string | Array<{ type: string; text: string }> =
+          (
+            {
+              delivered: `${text}\n\n${marker}`,
+              "marker-trailing-newline": `${text}\n\n${marker}\n`,
+              "marker-text-differs": `${text} (reformatted)\r\n\r\n${marker}\r\n`,
+              "marker-quoted": `I saw "${marker}" earlier.`,
+              "marker-split": [text, marker, "Trailing text"].map((text) => ({
+                type: "text",
+                text,
+              })),
+            } as Record<string, string | Array<{ type: string; text: string }>>
+          )[scenario] ?? "Unrelated native input";
+        const nativeRow = (content: typeof nativeText) =>
+          JSON.stringify({
+            type: "user",
+            entrypoint: "cli",
+            sessionId: f.target.nativeId,
+            uuid: messageId,
+            message: { role: "user", content },
+          });
+        if (scenario !== "unreadable") {
+          const rows = [nativeRow(nativeText)];
+          if (scenario === "compacted")
+            rows.push(
+              JSON.stringify({
+                type: "system",
+                subtype: "compact_boundary",
+                sessionId: f.target.nativeId,
+              }),
+            );
+          writeFileSync(transcript, rows.join("\n") + "\n");
+        }
+
+        const verifyNoOwner = vi.fn(async () => {});
+        await f.bridge.reconcileManagedReports(sessionId, verifyNoOwner);
+        expect(verifyNoOwner).not.toHaveBeenCalled();
+        expect(host.ownedTerminalReportIds(sessionId).has(reportId)).toBe(false);
+
+        expect(
+          (await f.events({ type: "invalidated", reason: "terminal-exit", revision: 1 })).status,
+        ).toBe(200);
+        const forAdoption = scenario === "adoption-not-written";
+        await f.bridge.reconcileManagedReports(sessionId, verifyNoOwner, forAdoption);
+        await f.bridge.reconcileManagedReports(sessionId, verifyNoOwner, forAdoption);
+        if (forAdoption) {
+          const source = f.bridge.terminalHandoverSource(sessionId)!;
+          expect(source.reports).toEqual([{ id: reportId, text }]);
+          expect(host.ownedTerminalReportIds(sessionId).has(reportId)).toBe(false);
+          host.importTerminalHandover(sessionId, {}, source.reports, "desktop-local");
+          f.bridge.finishTerminalHandover(source);
+          expect(f.bridge.queuedReports(sessionId)).toBe(0);
+        }
+        expect(verifyNoOwner).toHaveBeenCalledTimes(
+          scenario === "unreadable" ? 0 : unconfirmed ? 2 : 1,
+        );
+        expect(f.bridge.reportReceipt(sessionId, reportId)).toBe(delivered ? false : undefined);
+        if (unconfirmed)
+          expect(reportUnconfirmed).toHaveBeenCalledWith(
+            sessionId,
+            neighboringReport ? [reportId, neighboringReport] : [reportId],
+          );
+        else expect(reportUnconfirmed).not.toHaveBeenCalled();
+        if (neighboringReport) {
+          expect(host.ownedTerminalReportIds(sessionId).has(neighboringReport)).toBe(false);
+          expect(f.bridge.queuedReports(sessionId)).toBe(2);
+        }
+        if (delivered)
+          expect(
+            projectWorkerReports(f.options.dataDir, sessionId, {
+              kind: "user-message",
+              id: messageId,
+              content: nativeText,
+            }),
+          ).toMatchObject({ worker_reports: { reportId, parts: [meta] } });
+        expect(
+          host
+            .peek(sessionId)
+            ?.work.filter(({ workerReportIds }) => workerReportIds?.includes(reportId)) ?? [],
+        ).toHaveLength(scenario === "not-written" || forAdoption ? 1 : 0);
+        expect(f.bridge.terminalHandoverSource(sessionId)?.reason).toBe(
+          unconfirmed ? "claude-terminal-report-unconfirmed" : null,
+        );
+      },
+    );
+
+    it("counts tools-only automatic turns and pauses reports without sending a stop", async () => {
+      const l = terminalLead();
+      l.setLeading(true);
+      l.allowTurns(1);
+      const f = await fixture(1000, { ...l.lead, canAttachBound: () => true });
+      Object.assign(f.options, {
+        acquireTerminal: async (
+          _target: unknown,
+          _claim: ClaudeTerminalResumeClaim,
+          accept: (returned?: boolean, verify?: () => Promise<boolean>) => void,
+        ) => accept(undefined, async () => false),
+      });
+      await f.reconnect();
+      await leadPoll(f, { reportAckIds: [] });
+      await f.events(
+        { type: "turn-start", turnId: randomUUID(), revision: 1, origin: "terminal" },
+        { type: "turn-start", turnId: randomUUID(), revision: 2 },
+        { type: "turn-start", turnId: randomUUID(), revision: 3 },
+      );
+      f.bridge.queueReport(f.target.sessionId, "Still waiting");
+      expect(l.spoke).toEqual([f.target.sessionId]);
+      expect(l.selfTurns).toEqual([f.target.sessionId, f.target.sessionId]);
+      expect((await leadPoll(f, { reportAckIds: [] })).body).toMatchObject({
+        commands: [],
+        lead: { paused: "auto-turn-limit", reports: [] },
+      });
+      expect(f.bridge.queuedReports(f.target.sessionId)).toBe(1);
+    });
 
     it("holds one terminal poll across ten paused seconds and wakes it on resume", async () => {
       const l = terminalLead();

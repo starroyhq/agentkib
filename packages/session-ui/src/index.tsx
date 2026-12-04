@@ -152,6 +152,7 @@ export {
   ProjectAgentPanel,
   type ProjectAgentPanelClient,
 } from "./conversation/sessions/project-agent-panel";
+export type { NewTeamWorkerComposerProps } from "./conversation/sessions/project-agent-team-panel";
 export { SessionOperations } from "./conversation/sessions/session-operations";
 export {
   SessionReceiptRecovery,

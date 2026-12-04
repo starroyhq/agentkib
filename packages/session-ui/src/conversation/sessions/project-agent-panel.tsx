@@ -1,6 +1,8 @@
 import {
   REMOTE_WORKER_ROLE_CONTRACT,
   type Access,
+  type ConversationSessionSummary,
+  type Live,
   type ProjectAgentLeadEligibility,
   type ProjectAgentState as ProjectAgent,
   type WebClient,
@@ -36,10 +38,16 @@ import {
   WorkerReviewBadge,
 } from "./project-agent-review-loops";
 import { WorkerRoleEditor } from "./worker-role-editor";
+import {
+  ProjectAgentTeamPanel,
+  type ProjectAgentTeamClient,
+  type RenderNewTeamWorker,
+} from "./project-agent-team-panel";
 
 type ProjectAgentCommand = Parameters<WebClient["manageProjectAgent"]>[0];
 
 export type ProjectAgentPanelClient = {
+  team?: ProjectAgentTeamClient;
   projectAgent(sessionId: string): Promise<unknown>;
   manageProjectAgent(command: ProjectAgentCommand): Promise<unknown>;
   designateWithWorkspaceResume?(
@@ -286,6 +294,12 @@ export function ProjectAgentPanel({
   formatCatalogTime,
   client,
   device,
+  teamVersion,
+  sessions,
+  live,
+  disabledAgents,
+  agentName,
+  renderNewTeamWorker,
   providerDisabled = false,
   onConnectTerminal,
   onOpenIntegrations,
@@ -297,6 +311,12 @@ export function ProjectAgentPanel({
   formatCatalogTime(value: string): string;
   client: ProjectAgentPanelClient;
   device?: Access["device"];
+  teamVersion?: Access["projectAgentTeamTemplateVersion"];
+  live?: Live;
+  disabledAgents?: Access["disabledSessionProviders"];
+  agentName?: (id: string) => string;
+  sessions?: readonly ConversationSessionSummary[];
+  renderNewTeamWorker?: RenderNewTeamWorker;
   providerDisabled?: boolean;
   onConnectTerminal?: () => void;
   onOpenIntegrations?: () => void;
@@ -491,7 +511,7 @@ export function ProjectAgentPanel({
     stallMinutes: String(scope?.stallMinutes ?? DEFAULT_STALL_MINUTES),
   });
 
-  if (editingRoleWorker && supportsRoleEditing) {
+  if (editingRoleWorker && supportsRoleEditing && !agent?.team?.templateId) {
     const canEditRole = !providerDisabled && mayTakeOver;
     return (
       <WorkerRoleEditor
@@ -699,6 +719,35 @@ export function ProjectAgentPanel({
           {!recovering && !agent.workers.length && <p>{text.none}</p>}
         </OperationCopy>
       </OperationRow>
+      {client.team && agent.team && (desktop || teamVersion === 1) && (
+        <ProjectAgentTeamPanel
+          client={client.team}
+          sessionId={selected}
+          overview={agent.team}
+          locale={locale}
+          sessions={sessions}
+          leadDisplay={[
+            sessions?.find(({ id }) => id === selected)?.agent,
+            live?.sessionId === selected ? live.model : undefined,
+          ]
+            .map((value, index) => (index === 0 && value ? (agentName?.(value) ?? value) : value))
+            .filter(Boolean)
+            .join(" · ")}
+          workerModels={
+            new Map(
+              agent.workers.flatMap(({ sessionId, settings }) =>
+                settings ? [[sessionId, workerModelSummary(locale, settings)]] : [],
+              ),
+            )
+          }
+          disabledAgents={disabledAgents}
+          agentName={agentName}
+          renderNewWorker={renderNewTeamWorker}
+          editable={!providerDisabled && mayTakeOver && (desktop || device?.settings === true)}
+          choose={choose}
+          onChanged={refreshStatus}
+        />
+      )}
       {agent.notice && (
         <ProjectAgentNoticeRow notice={agent.notice} copy={text} clock={noticeClock} />
       )}
@@ -815,7 +864,7 @@ export function ProjectAgentPanel({
                   {text.stopWorker}
                 </Button>
               )}
-              {supportsRoleEditing && mayTakeOver && (
+              {supportsRoleEditing && mayTakeOver && !agent.team?.templateId && (
                 <Button
                   variant="outline"
                   size="sm"

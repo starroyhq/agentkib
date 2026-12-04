@@ -74,14 +74,17 @@ export function useNewSessionModel({
   authority,
   options,
   provider,
+  initial,
 }: {
   agent: string;
   workspaceId?: string;
   authority: string;
   options?: ManagedOptions;
   provider?: SessionProviderCapabilities;
+  initial?: { agent: string; workspaceId: string; model?: string; effort?: string };
 }) {
   const [draft, setDraft] = useState<ModelDraft>();
+  const [useInitial, setUseInitial] = useState(true);
   const scope = JSON.stringify([
     authority,
     agent,
@@ -93,7 +96,17 @@ export function useNewSessionModel({
   );
   const saved = draft?.scope === scope ? draft : undefined;
   const models = settings?.options.models ?? [];
-  const selectedModel = models.find((item) => item.id === saved?.model);
+  const suggested =
+    useInitial && !saved && initial?.agent === agent && initial.workspaceId === workspaceId
+      ? initial
+      : undefined;
+  const selectedModel = saved
+    ? models.find((item) => item.id === saved.model)
+    : suggested?.model
+      ? (models.find((item) => item.id === suggested.model) ??
+        models.find((item) => item.resolvedModel === suggested.model))
+      : undefined;
+  const requestedEffort = saved?.effort ?? suggested?.effort;
   const current = selectedModel ?? models.find((item) => item.id === settings?.defaults.modelId);
   const modelId = current?.id ?? settings?.defaults.modelId;
   const chosenTier =
@@ -104,8 +117,8 @@ export function useNewSessionModel({
       : undefined;
   const shownTier = chosenTier ?? (!selectedModel ? settings?.defaults.serviceTierId : undefined);
   const effort =
-    saved?.effort && modelEffortsForTier(current, shownTier).includes(saved.effort)
-      ? saved.effort
+    requestedEffort && modelEffortsForTier(current, shownTier).includes(requestedEffort)
+      ? requestedEffort
       : "";
   const shownEffort =
     effort ||
@@ -124,6 +137,7 @@ export function useNewSessionModel({
       : (selectedModel?.id ?? "");
 
   function reset() {
+    setUseInitial(false);
     setDraft(undefined);
   }
 
@@ -174,6 +188,7 @@ export function useNewSessionModel({
   return {
     scope,
     settings,
+    suggestionAvailable: (!suggested?.model || !!selectedModel) && (!suggested?.effort || !!effort),
     modelId,
     model,
     effort,

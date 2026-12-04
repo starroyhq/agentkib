@@ -2,10 +2,13 @@ import {
   SessionTools as SharedSessionTools,
   SessionOperations,
   type SessionToolsProps,
+  type NewTeamWorkerComposerProps,
 } from "@agentkib/session-ui";
+import { agentName } from "@agentkib/agent-identity";
 import { useOptionalAppNavigationContext } from "@/features/app/AppNavigationContext";
 import { useSession } from "../../desktop-session-context";
 import { useSessionNavigate } from "../../desktop-session-navigation";
+import { NewSessionComposer } from "../../../new-session/NewSessionComposer";
 import { desktopProjectAgentClient } from "./project-agent-adapter";
 
 export function DesktopSessionOperations({
@@ -24,6 +27,8 @@ export function DesktopSessionOperations({
       onOpenChange={onOpenChange}
       session={session}
       projectAgentClient={desktopProjectAgentClient}
+      agentName={agentName}
+      renderNewTeamWorker={NewDesktopTeamWorker}
       onOpenProjectAgentSession={(sessionId) =>
         navigate({ to: "/sessions/$sessionId", params: { sessionId } })
       }
@@ -44,6 +49,27 @@ export function DesktopSessionOperations({
             }
           : undefined
       }
+    />
+  );
+}
+
+function NewDesktopTeamWorker({
+  target,
+  draftStore,
+  model,
+  effort,
+  onCreated,
+}: NewTeamWorkerComposerProps) {
+  const { workspaces } = useSession();
+  const appNav = useOptionalAppNavigationContext();
+  return (
+    <NewSessionComposer
+      initial={target}
+      draftStore={draftStore}
+      initialModel={{ ...target, model, effort }}
+      onCreated={onCreated}
+      workspaces={(workspaces ?? []).filter(({ id }) => id === target.workspaceId)}
+      onOpenSettings={() => appNav?.app.openSettings("integrations")}
     />
   );
 }

@@ -1,4 +1,11 @@
-import { REMOTE_WORKER_ROLE_CONTRACT } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT as assignment,
+  REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT as team,
+  REMOTE_WORKER_ROLE_CONTRACT,
+  type ProjectAgentTeamSettings,
+  type ProjectAgentAssignmentOptions,
+} from "@agentkib/runtime-protocol";
+import type { ProjectAgentState } from "@agentkib/web-client";
 import type { ProjectAgentPanelClient } from "@agentkib/session-ui";
 import { desktopApi } from "@/core/desktop";
 
@@ -18,6 +25,29 @@ const request = (params: Record<string, unknown>) =>
   Promise.resolve().then(() => desktopApi().claude.request(params));
 
 export const desktopProjectAgentClient: ProjectAgentPanelClient = {
+  team: {
+    read(sessionId) {
+      return request({
+        operation: team.readOperation,
+        sessionId,
+      }) as Promise<ProjectAgentTeamSettings>;
+    },
+    save(input) {
+      return request(input) as Promise<ProjectAgentTeamSettings>;
+    },
+    cover(input) {
+      return request(input) as Promise<ProjectAgentState>;
+    },
+    candidates(sessionId) {
+      return request({
+        operation: assignment.optionsOperation,
+        sessionId,
+      }) as Promise<ProjectAgentAssignmentOptions>;
+    },
+    assign(input) {
+      return request({ ...input });
+    },
+  },
   projectAgent(sessionId) {
     return request({ operation: "lead-status", sessionId });
   },

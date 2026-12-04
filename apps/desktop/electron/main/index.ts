@@ -54,6 +54,7 @@ import { resolveDesktopRuntimeProfile } from "./application-data-dir";
 import { createLocalRuntimeTransport, isRuntimePresence } from "./local-runtime-transport";
 import { createUtilityTransport } from "./utility-runtime-transport";
 import {
+  hrtimeMs,
   LOCAL_RUNTIME_PRESENCE,
   LOCAL_RUNTIME_PRESENCE_CHANGED,
   type LocalRuntimePresence,
@@ -667,21 +668,16 @@ async function startApplication(): Promise<void> {
   const updatePowerActivity = () => {
     observeVisibleWorker();
     const paused = systemSuspended || screenLocked;
-    costObservation.setActive(
-      !paused && Boolean(mainWindow?.isVisible() && !mainWindow?.isMinimized()),
-    );
-    nativeMemoryObservation.setActive(
-      !paused && Boolean(mainWindow?.isVisible() && !mainWindow?.isMinimized()),
-    );
+    const active = !paused && Boolean(mainWindow?.isVisible() && !mainWindow?.isMinimized());
+    costObservation.setActive(active);
+    nativeMemoryObservation.setActive(active);
     refreshCoordinator?.setSuspended(paused);
     skillSyncCoordinator?.setSuspended(paused);
-    sendRendererEvent(
-      "agentkib:window-activity",
-      !paused && Boolean(mainWindow?.isVisible() && !mainWindow?.isMinimized()),
-    );
+    sendRendererEvent("agentkib:window-activity", active);
     if (!paused) void lanWebAccess?.checkLanAddress();
   };
   powerMonitor.on("suspend", () => {
+    typescriptHost.notifyPower("suspend", hrtimeMs());
     systemSuspended = true;
     void webAccess?.suspendRelay();
     updatePowerActivity();
@@ -691,6 +687,7 @@ async function startApplication(): Promise<void> {
     updatePowerActivity();
   });
   powerMonitor.on("resume", () => {
+    typescriptHost.notifyPower("resume", hrtimeMs());
     systemSuspended = false;
     sharedControl.claudeScheduler?.wake();
     void webAccess?.resumeRelay();

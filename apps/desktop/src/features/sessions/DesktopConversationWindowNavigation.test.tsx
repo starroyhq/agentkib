@@ -474,6 +474,21 @@ it("restores a running conversation and its editable draft while verifying acces
   expect(host.subscribe.mock.calls.map(([id]) => id)).not.toContain(session.id);
 });
 
+it("keeps a long draft after leaving the conversation for Home and returning", async () => {
+  await openDesktopConversation();
+  const editor = () =>
+    screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: conversationWords("en-US").message,
+    });
+  const draft = "draft ".repeat(50_000);
+  fireEvent.change(editor(), { target: { value: draft } });
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: tr("nav.home") })));
+  expect(screen.getByRole("heading", { name: "Home content" })).toBeVisible();
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: tr("sessions.nav") })));
+  await waitFor(() => expect(editor().value.length).toBe(draft.length));
+  expect(editor().value === draft).toBe(true);
+});
+
 it("removes both running indicators when the turn ends while on Home", async () => {
   const { host } = await openDesktopConversation({
     state: running,

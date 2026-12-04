@@ -233,6 +233,7 @@ test("Project Agent review overview keeps navigation IDs optional and exposes fo
   assert.deepEqual(Object.keys(olderReview).sort(), [...schema.required].sort());
   assert.equal(schema.properties.authorSessionId.type, "string");
   assert.equal(schema.properties.reviewerSessionId.type, "string");
+  assert.equal(schema.properties.deliveryRefusalReason.type, "string");
   const current = rows.current[container];
   const reviews = current[field];
   assert.ok(reviews);
@@ -241,7 +242,9 @@ test("Project Agent review overview keeps navigation IDs optional and exposes fo
     schema.properties.status.enum,
   );
   for (const review of reviews) {
-    assert.deepEqual(Object.keys(review).sort(), Object.keys(schema.properties).sort());
+    const keys = Object.keys(review);
+    assert.ok(schema.required.every((key) => keys.includes(key)));
+    assert.ok(keys.every((key) => Object.hasOwn(schema.properties, key)));
     assert.equal(
       current.workers.find(({ sessionId }) => sessionId === review.authorSessionId)?.name,
       review.author,
@@ -254,6 +257,11 @@ test("Project Agent review overview keeps navigation IDs optional and exposes fo
     assert.ok(schema.properties.maxRounds.enum.includes(review.maxRounds));
     assert.ok(Number.isFinite(Date.parse(review.createdAt)));
   }
+  assert.equal(reviews[0]?.deliveryRefusalReason, undefined);
+  assert.equal(
+    reviews[3]?.deliveryRefusalReason,
+    REMOTE_ERROR_CODES.claudeTerminalHandoverPermissionUnconfirmed,
+  );
 });
 
 test("Claude body identity examples keep fields optional and preserve the legacy wire data", () => {
@@ -465,6 +473,24 @@ test("Project Agent notice is an optional field on the existing lead overview", 
   );
 });
 
+test("Worker continuation is optional, and carries the exact turn and runtime boot", () => {
+  const { continuation } = REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT;
+  const { request, worker, disabled, oldHost, receipt } =
+    fixture.projectAgentOverview.withContinuation;
+  assert.equal(continuation.optional, true);
+  assert.equal(request.operation, continuation.operation);
+  const { operation: _operation, ...fields } = request;
+  assert.deepEqual(Object.keys(fields).sort(), [...continuation.requestFields].sort());
+  assert.deepEqual(worker[continuation.workerField], {
+    turnId: request.turnId,
+    runtimeBootId: request.runtimeBootId,
+  });
+  assert.equal(disabled[continuation.workerField], null);
+  assert.equal(Object.hasOwn(oldHost, continuation.workerField), false);
+  assert.equal(receipt.requestId, request.requestId);
+  assert.equal(receipt.controlOutcome, "accepted");
+});
+
 test("paired Worker assignment is an additive versioned operation on the existing route", () => {
   const key = REMOTE_CAPABILITIES.access.projectAgentAssignmentVersion;
   assert.equal(
@@ -522,6 +548,18 @@ test("paired Worker assignment is an additive versioned operation on the existin
       ({ assigned, reason }) => assigned && reason === REMOTE_ERROR_CODES.sessionIsAWorker,
     ),
   );
+  for (const error of [
+    REMOTE_ERROR_CONTRACT.devinWorkspaceUntrusted,
+    REMOTE_ERROR_CONTRACT.devinWorkspaceTrustUnverified,
+  ]) {
+    const reason = error.code;
+    const candidate = options.candidates.find((item) => item.reason === reason);
+    assert.equal(candidate?.agent, "devin");
+    assert.deepEqual(candidate?.eligibility?.availability, { available: false, reason });
+    assert.equal(candidate?.eligibility?.actions.send, false);
+    assert.equal(error.retry, "after-user-action");
+    assert.equal(error.http.status, 409);
+  }
 });
 
 test("manual read-state updates are optional and only advertised to approved readers", () => {

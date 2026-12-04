@@ -690,6 +690,104 @@ describe("active control receipt ownership", () => {
     ]);
     expect(view.result.current.selectedOutcomes).toMatchObject([previous]);
   });
+  it.each([
+    { scenario: "same approval", attempts: 2 },
+    { scenario: "second stale refusal", attempts: 2 },
+    { scenario: "unknown outcome", attempts: 1 },
+    { scenario: "busy host", attempts: 1 },
+    { scenario: "approval already resolved", attempts: 1 },
+    { scenario: "approval contents changed", attempts: 1 },
+    { scenario: "turn changed", attempts: 1 },
+    { scenario: "runtime restarted", attempts: 1 },
+    { scenario: "writer changed", attempts: 1 },
+    { scenario: "grant revoked", attempts: 1 },
+  ])(
+    "retries a managed Claude approval only with current proof ($scenario)",
+    async ({ scenario, attempts }) => {
+      const approval: Approval = {
+        requestId: "approval-native",
+        turnId: "turn",
+        method: "claude/can_use_tool",
+        toolName: "Bash",
+        input: { command: "echo fixture" },
+        supported: true,
+        availableDecisions: ["allow", "deny"],
+      };
+      const { client } = fixture(false, {
+        executionMode: "claude-managed",
+        executionLocation: "agentkib",
+        runtimeBootId: "runtime",
+        status: "waiting-approval",
+        turnId: approval.turnId,
+        sendEnabled: false,
+        approvals: [approval],
+      });
+      const view = renderHook(() => useSessionController({ client, embedded: true }));
+      await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
+      await act(async () => view.result.current.choose("first"));
+      const shown = view.result.current.live!;
+      expect(shown.approvals).toEqual([approval]);
+      const next: Live = { ...shown, revision: shown.revision + 1 };
+      if (scenario === "approval already resolved") next.approvals = [];
+      if (scenario === "approval contents changed")
+        next.approvals = [{ ...approval, input: { command: "different fixture" } }];
+      if (scenario === "turn changed") next.turnId = "another-turn";
+      if (scenario === "runtime restarted") next.runtimeBootId = "another-runtime";
+      if (scenario === "writer changed") {
+        next.executionMode = "claude-follower";
+        next.executionLocation = "terminal";
+      }
+      const read = vi.spyOn(client, "live").mockResolvedValue(next);
+      if (scenario === "grant revoked") {
+        const access = await client.access();
+        vi.spyOn(client, "access").mockResolvedValue({
+          ...access,
+          device: { ...access.device!, approve: false },
+        });
+      }
+      const request = client.request.bind(client);
+      const scope = pendingScope("", "local");
+      const writes: { requestId: string; expectedRevision: number }[] = [];
+      const native: unknown[] = [];
+      const stale = new ApiError(409, "stale_state", "not-dispatched");
+      vi.spyOn(client, "request").mockImplementation(async (path, body, signal) => {
+        if (path !== "approve") return request(path, body, signal);
+        writes.push(body as (typeof writes)[number]);
+        expect(readPending(scope).map(({ requestId }) => requestId)).toEqual([
+          writes.at(-1)!.requestId,
+        ]);
+        if (writes.length === 1) {
+          if (scenario === "unknown outcome") throw new ApiError(409, "stale_state", "unknown");
+          if (scenario === "busy host") throw new ApiError(409, "operation_busy", "not-dispatched");
+          throw stale;
+        }
+        if (scenario === "second stale refusal") throw stale;
+        native.push(body);
+        return { accepted: true };
+      });
+      await act(async () => view.result.current.control("approve", approval, "allow"));
+
+      expect(writes).toHaveLength(attempts);
+      expect(writes[0]).toMatchObject({ expectedRevision: shown.revision });
+      if (attempts === 2) {
+        expect(writes[1]).toMatchObject({
+          approvalId: approval.requestId,
+          turnId: approval.turnId,
+          decision: "allow",
+          bootId: "boot",
+          sessionId: "first",
+          expectedRevision: next.revision,
+        });
+        expect(writes[1]!.requestId).not.toBe(writes[0]!.requestId);
+        expect(read).toHaveBeenCalledWith("first", expect.any(AbortSignal));
+      }
+      expect(native).toHaveLength(scenario === "same approval" ? 1 : 0);
+      expect(readPending(scope).map(({ requestId }) => requestId)).toEqual(
+        scenario === "unknown outcome" ? [writes[0]!.requestId] : [],
+      );
+    },
+  );
+
   it("keeps each interaction card unconfirmed after its own receipt is missing", async () => {
     const nativeId = 7;
     const turnId = "shared-turn";

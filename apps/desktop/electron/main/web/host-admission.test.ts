@@ -156,10 +156,17 @@ async function fixture({
       if (input.operation === "catalog") return { sessions, workspaces };
       if (input.operation === "catalog-scope")
         return { handled: true, session: sessions.find(({ id }) => id === input.sessionId) };
+      if (input.operation === "background-tasks") return { enabled: false };
       if (input.operation === "provider-validate-control")
         return validateEmbeddedControl(input.call as HostControlValidationCall);
       const session = sessions.find(({ id }) => id === input.sessionId);
       if (!session) throw new Error("unknown-fixture-session");
+      if (input.operation === "events")
+        return { events: [{ id: "fixture-event", kind: "user-message", content: "Fixture" }] };
+      if (input.operation === "settings-state") return { current: { model: "fixture-model" } };
+      if (input.operation === "usage") return {};
+      if (input.operation === "read-state") return { version: "fixture-version" };
+      if (input.operation === "read-state-update") return { version: "fixture-updated" };
       if (input.operation === "capabilities")
         return {
           executionMode: session.executionMode,
@@ -702,28 +709,95 @@ describe("host session-control admission by provider and device", () => {
     },
   );
 
-  it("keeps authorized capability reads available during control admission", async () => {
-    const host = await fixture();
-    const device = await host.device("restricted");
-    host.sharedControl.admission = true;
+  it("serves authorized reads while a send owns admission", async () => {
+    const sending = deferred();
+    const finish = deferred();
+    const host = await fixture({
+      onDispatch(input) {
+        if (input.operation === "send") {
+          sending.resolve();
+          return finish.promise;
+        }
+      },
+    });
+    const device = await host.device("full");
+    const restricted = await host.device("restricted");
+    const pending = device.control(providers[0], "allowed", "send");
     try {
+      await Promise.race([
+        sending.promise,
+        pending.then(() => {
+          throw new Error("The send settled before entering the runtime");
+        }),
+      ]);
+      expect(host.sharedControl.admission).toBe(true);
       expect(
-        await device.http("/managed/capabilities?sessionId=claude-code:allowed"),
+        await restricted.http("/managed/capabilities?sessionId=claude-code:allowed"),
       ).toMatchObject({
         status: 200,
         body: { executionMode: "claude-managed", features: { "queue-add": { available: true } } },
       });
-      expect(await device.http("/managed/capabilities?sessionId=claude-code:other")).toMatchObject({
+      expect(
+        await restricted.http("/managed/capabilities?sessionId=claude-code:other"),
+      ).toMatchObject({ status: 403, body: { error: "workspace_not_authorized" } });
+      expect(await restricted.http("/catalog")).toMatchObject({
+        status: 200,
+        body: { workspaces: [{ id: "allowed" }] },
+      });
+      expect(await restricted.http("/events?sessionId=claude-code:allowed")).toMatchObject({
+        status: 200,
+        body: { events: [{ id: "fixture-event" }] },
+      });
+      expect(await restricted.http("/events?sessionId=claude-code:other")).toMatchObject({
         status: 403,
-        body: { error: "workspace_not_authorized" },
       });
-      expect(await device.http("/catalog")).toMatchObject({
+      expect(await device.http("/managed/settings?sessionId=claude-code:allowed")).toMatchObject({
+        status: 200,
+        body: { current: { modelId: "fixture-model" } },
+      });
+      expect(await device.http("/read-state?sessionId=claude-code:allowed")).toMatchObject({
+        status: 200,
+        body: { version: "fixture-version" },
+      });
+      expect(
+        await device.http("/read-state", {
+          sessionId: "claude-code:allowed",
+          expectedVersion: "fixture-version",
+          seenResultId: null,
+        }),
+      ).toMatchObject({ status: 200, body: { version: "fixture-updated" } });
+      expect(
+        await host.service.localClaude({ operation: "events", sessionId: "claude-code:allowed" }),
+      ).toMatchObject({ events: [{ id: "fixture-event" }] });
+      expect(await host.service.localClaude({ operation: "background-tasks" })).toEqual({
+        enabled: false,
+      });
+      await expect(
+        host.service.localClaude({ operation: "background-tasks", enabled: true }),
+      ).rejects.toThrow("operation_busy");
+      expect(
+        await device.http("/managed/action", {
+          operation: "inspect",
+          sessionId: "claude-code:allowed",
+        }),
+      ).toMatchObject({ status: 409, body: { error: "operation_busy" } });
+      expect(
+        await device.http("/managed/project-agent", {
+          operation: "designate",
+          sessionId: "claude-code:allowed",
+          scope: {},
+        }),
+      ).toMatchObject({ status: 409, body: { error: "operation_busy" } });
+      expect(await device.control(providers[0], "allowed", "send")).toMatchObject({
         status: 409,
-        body: { error: "operation_busy" },
+        body: { controlOutcome: "not-dispatched" },
       });
+      expect(host.dispatched).toHaveLength(1);
     } finally {
-      host.sharedControl.admission = false;
+      finish.resolve();
+      await pending;
     }
+    expect(await pending).toMatchObject({ status: 200, body: { accepted: true } });
   });
 
   it.each([true, false])(

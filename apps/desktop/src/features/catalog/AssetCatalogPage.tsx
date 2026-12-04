@@ -100,12 +100,12 @@ export function AssetCatalogPage({ assets, workspaces, onOpen }: AssetCatalogPag
   );
   const pageStart = filtered.length ? (activePage - 1) * ASSETS_PER_PAGE + 1 : 0;
   const pageEnd = Math.min(activePage * ASSETS_PER_PAGE, filtered.length);
-  const selected = paginated.find((asset) => asset.id === selectedId);
+  // List actions (search, filters, pages) only change the list (U167): the open asset stays on
+  // the right until it is gone, and simply has no highlighted row while it is filtered out.
+  const selected = assets.find((asset) => asset.id === selectedId);
   const activeSelectedId = selected?.id;
   const goToPage = (nextPage: number) => {
-    const nextActivePage = Math.min(Math.max(1, nextPage), totalPages);
-    setPage(nextActivePage);
-    setSelectedId(filtered[(nextActivePage - 1) * ASSETS_PER_PAGE]?.id);
+    setPage(Math.min(Math.max(1, nextPage), totalPages));
   };
   const workspaceName = (id?: string) =>
     workspaces.find((workspace) => workspace.id === id)?.name ?? "—";

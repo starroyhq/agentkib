@@ -131,7 +131,7 @@ import {
   remoteRateCategory,
   type RemoteRateCategory,
 } from "./rate-diagnostics";
-import { CLAUDE_LOCAL_OWNER, localClaudeRequest } from "./local-claude";
+import { CLAUDE_LOCAL_OWNER, isLocalClaudeRead, localClaudeRequest } from "./local-claude";
 import { workspaceResumeConfirmation } from "./codex-workspace-resume";
 import { requestProjectAgent } from "./project-agent-request";
 import { HttpError, rejectAccessRead } from "./http-error";
@@ -626,10 +626,7 @@ export class WebAccessService {
   // 正在进行的目录读取（按 runtime 启动区分）；同时到达的权限检查共用它。
   private catalogFlight?: { boot: string; readerScope: string; read: Promise<unknown> };
   private readonly catalogHttpReads = new CatalogHttpReads(
-    (params) => {
-      if (this.admission) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
-      return this.runtimeCall(params, false);
-    },
+    (params) => this.runtimeCall(params, false),
     (hash) => this.grantStamp(hash),
   );
   private pendingControlNotifications = new Set<string>();
@@ -879,7 +876,7 @@ export class WebAccessService {
           prior?.found === true &&
           (body.historyReferences !== undefined || prior.historyInputHash)
         ) {
-          await this.codexScope(this.field(body.sessionId), "desktop-local", true, false);
+          await this.codexScope(this.field(body.sessionId), "desktop-local", false);
           const replay = this.historyReplay(prior, body, operation, control);
           if (replay !== undefined) return replay;
         }
@@ -945,7 +942,7 @@ export class WebAccessService {
               deviceId: CLAUDE_LOCAL_OWNER,
             });
           }
-        } else if (!mutation && this.admission)
+        } else if (!mutation && this.admission && !isLocalClaudeRead(body))
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
         return this.requestSession(params, target, false, dispatching ? approvalAudit : undefined, {
           claudeSendPhase: phase,
@@ -978,10 +975,10 @@ export class WebAccessService {
           sawDispatch: (id) => this.requests.has(id),
           attachments: this.attachmentStore,
           history: async (body) => {
-            const history = await this.resolveHistoryInput(body, "desktop-local", "send", true);
+            const history = await this.resolveHistoryInput(body, "desktop-local", "send");
             return {
               ...history,
-              validate: () => this.assertHistoryScope("desktop-local", history.scopeKey, true),
+              validate: () => this.assertHistoryScope("desktop-local", history.scopeKey),
             };
           },
         },
@@ -1059,14 +1056,10 @@ export class WebAccessService {
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.permissionDenied);
     return device;
   }
-  private workspaceAllowed(
-    workspaceId: string,
-    device?: WebDevice,
-    reserved = false,
-  ): boolean | Promise<boolean> {
+  private workspaceAllowed(workspaceId: string, device?: WebDevice): boolean | Promise<boolean> {
     if (!this.isFullAccess(device))
       return this.config.allowedWorkspaceIds?.includes(workspaceId) === true;
-    return this.registeredWorkspaces(reserved).then((workspaces) =>
+    return this.registeredWorkspaces().then((workspaces) =>
       workspaces.some((workspace) => workspace.id === workspaceId),
     );
   }
@@ -1087,7 +1080,6 @@ export class WebAccessService {
     sessionId: string | undefined,
     snapshot: unknown,
     device?: WebDevice,
-    reserved = false,
     streamWorkspaceId?: string | null,
   ): boolean | Promise<boolean> {
     const executionMode = snapshotField(snapshot, "executionMode");
@@ -1098,21 +1090,20 @@ export class WebAccessService {
     const workspaceId = snapshotField(snapshot, "workspaceId");
     if (typeof workspaceId !== "string") return false;
     if (this.options.mode === "lan" && codex && sessionId)
-      return this.lanCodexScopeAllowed(sessionId, workspaceId, reserved);
+      return this.lanCodexScopeAllowed(sessionId, workspaceId);
     // Full-access streams validated their registered workspace on admission.
     // Registration changes cancel them through ConversationHub.scopesChanged.
     if (streamWorkspaceId !== undefined && this.isFullAccess(device))
       return workspaceId === streamWorkspaceId;
-    return this.workspaceAllowed(workspaceId, device, reserved);
+    return this.workspaceAllowed(workspaceId, device);
   }
   private async controlsEnabledForSnapshot(
     sessionId: string | undefined,
     snapshot: unknown,
     device?: WebDevice,
-    reserved = false,
   ) {
     return (
-      (await this.controlWorkspaceAllowed(sessionId, snapshot, device, reserved)) &&
+      (await this.controlWorkspaceAllowed(sessionId, snapshot, device)) &&
       this.controlsEnabledForProvider(sessionId, snapshot, device)
     );
   }
@@ -1210,10 +1201,7 @@ export class WebAccessService {
         this.grant(credential.hash, REMOTE_CAPABILITIES.device.advancedControl);
       if (work.requiresAttachments)
         this.grant(credential.hash, REMOTE_CAPABILITIES.device.attachments);
-      if (
-        (await this.queueScope(session.sessionId, credential.hash, true, true)) !==
-        session.workspaceId
-      )
+      if ((await this.queueScope(session.sessionId, credential.hash, true)) !== session.workspaceId)
         throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
       this.checkCredentialExpiry();
       if (!this.ownsScheduledDevice(work.deviceId, "codex"))
@@ -1250,7 +1238,7 @@ export class WebAccessService {
       if (work.originDeviceId && work.originDeviceId !== work.deviceId)
         throw new Error("attachment-owner-changed");
     }
-    if (!(await this.workspaceAllowed(session.workspaceId, device, true)))
+    if (!(await this.workspaceAllowed(session.workspaceId, device)))
       throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
     this.checkCredentialExpiry();
     if (!this.ownsScheduledDevice(work.deviceId)) throw new Error("scheduled-control-unavailable");
@@ -1489,7 +1477,7 @@ export class WebAccessService {
     const boot = this.bootId;
     const readerScope = this.readerScope();
     const scopeGeneration = this.options.conversationHub?.scopeGeneration;
-    if (!(await this.workspaceAllowed(workspaceId, this.grant(hash), true))) return;
+    if (!(await this.workspaceAllowed(workspaceId, this.grant(hash)))) return;
     const isCurrent = () =>
       this.bootId === boot &&
       this.readerScope() === readerScope &&
@@ -1506,26 +1494,22 @@ export class WebAccessService {
       (session.agent === "claude-code" && session.continuation?.executionLocation === "terminal")
     )
       return context;
-    const live = await this.runtime(
-      {
-        operation: "live",
-        sessionId: session.id,
-        experimentalEnabled: this.controlsEnabled(session.id, device),
-      },
-      undefined,
-      true,
-    ).catch(() => undefined);
+    const live = await this.runtime({
+      operation: "live",
+      sessionId: session.id,
+      experimentalEnabled: this.controlsEnabled(session.id, device),
+    }).catch(() => undefined);
     if (!isCurrent()) return;
     if (
       snapshotField(live, "sessionId") !== session.id ||
       snapshotField(live, "workspaceId") !== workspaceId
     )
       return context;
-    const enabled = await this.controlsEnabledForSnapshot(session.id, live, device, true);
+    const enabled = await this.controlsEnabledForSnapshot(session.id, live, device);
     const matching = (
-      await this.pendingInteractionDescriptions(session.id, live, device, enabled, true)
+      await this.pendingInteractionDescriptions(session.id, live, device, enabled)
     )?.filter((interaction) => interaction.kind === kind);
-    if (!(await this.workspaceAllowed(workspaceId, this.grant(hash), true)) || !isCurrent()) return;
+    if (!(await this.workspaceAllowed(workspaceId, this.grant(hash))) || !isCurrent()) return;
     if (matching?.length !== 1) return context;
     return {
       ...this.pushApprovalActions.project(
@@ -1566,10 +1550,10 @@ export class WebAccessService {
     if (!credential) return;
     const device = this.grant(credential.hash);
     const scope = this.readerScope();
-    const session = await this.sessionScope(sessionId, credential.hash, true, false);
+    const session = await this.sessionScope(sessionId, credential.hash, false);
     if (session.agent !== "claude-code") return;
-    const live = await this.runtime({ operation: "live", sessionId }, undefined, true);
-    if (!(await this.workspaceAllowed(session.workspace_id, device, true))) return;
+    const live = await this.runtime({ operation: "live", sessionId });
+    if (!(await this.workspaceAllowed(session.workspace_id, device))) return;
     if (
       this.grant(credential.hash) !== device ||
       this.readerScope() !== scope ||
@@ -1799,15 +1783,14 @@ export class WebAccessService {
     const receipt = (await this.runtime(
       { operation: "receipt" },
       read({ requestId, deviceId }),
-      true,
     )) as OutcomeReceipt | undefined;
     if (!receipt || !isFinishedReceipt(receipt, target, requestId, deviceId)) return false;
     const workspaceId = target.workspaceId ?? receipt.workspaceId;
     if (
       workspaceId &&
       !(this.options.mode === "lan" && isCodexMode(receipt.executionMode)
-        ? await this.lanCodexScopeAllowed(sessionId, workspaceId, true)
-        : await this.workspaceAllowed(workspaceId, device, true))
+        ? await this.lanCodexScopeAllowed(sessionId, workspaceId)
+        : await this.workspaceAllowed(workspaceId, device))
     )
       return false;
     if (!current()) return true;
@@ -1833,7 +1816,7 @@ export class WebAccessService {
       Object.keys(body).some((key) => key !== "requestId" && key !== "sessionId")
     )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidInput);
-    await this.sessionScope(sessionId, hash, true, false);
+    await this.sessionScope(sessionId, hash, false);
     const sameAuthority = () =>
       this.bootId === boot && this.readerScope() === readerScope && this.grant(hash) === device;
     if (!sameAuthority())
@@ -1860,7 +1843,6 @@ export class WebAccessService {
           requestId,
           deviceId: observed?.deviceId ?? device.id,
         }),
-        true,
       ).catch(() => undefined);
       if (!sameAuthority())
         throw new HttpError(
@@ -3171,14 +3153,14 @@ export class WebAccessService {
       ...(this.config.extraRoots ?? []),
     ];
   }
-  private async registeredWorkspaces(reserved = false) {
+  private async registeredWorkspaces() {
     const replica = this.options.scopeReplica?.();
     if (replica) return (await readScopeRegistry(replica, true)).workspaces;
-    return this.workspaceDetails(reserved);
+    return this.workspaceDetails();
   }
-  private async workspaceDetails(reserved = false) {
+  private async workspaceDetails() {
     if (this.options.workspaceRequest) return this.options.workspaceRequest();
-    const catalog = (await this.scopeCatalog(reserved)) as { workspaces?: ScopeWorkspace[] };
+    const catalog = (await this.scopeCatalog()) as { workspaces?: ScopeWorkspace[] };
     return catalog.workspaces ?? [];
   }
   private workspaceFileLease = (verified = false) =>
@@ -3196,7 +3178,7 @@ export class WebAccessService {
     if (path === REMOTE_ROUTE.diff && url.searchParams.get("context") === "1") {
       const current = grant();
       const workspaceId = this.field(url.searchParams.get("workspaceId"));
-      if (!(await this.workspaceAllowed(workspaceId, current, this.admission)))
+      if (!(await this.workspaceAllowed(workspaceId, current)))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
       if (grant() !== current) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
     }
@@ -3213,7 +3195,7 @@ export class WebAccessService {
     const roots = await this.fileRoots(device, lease);
     const scope = workspaceFileScope(device.id, workspaceId, roots);
     if (path === REMOTE_ROUTE.diff) {
-      if (!(await this.workspaceAllowed(workspaceId, device, this.admission)))
+      if (!(await this.workspaceAllowed(workspaceId, device)))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
       const kind = url.searchParams.get("kind") ?? "worktree";
       if (!["worktree", "staged", "commit"].includes(kind))
@@ -3578,7 +3560,8 @@ export class WebAccessService {
       ...(Array.isArray(data.models)
         ? data.models.flatMap((model) => {
             if (!model || typeof model !== "object") return [];
-            const values = (model as Record<string, unknown>).serviceTiers;
+            const { serviceTierOptions, serviceTiers } = model as Record<string, unknown>;
+            const values = serviceTierOptions ?? serviceTiers;
             return Array.isArray(values) ? values : [];
           })
         : []),
@@ -3816,13 +3799,11 @@ export class WebAccessService {
     device: WebDevice,
     workspaceId: string,
     directoryId?: string,
-    reserved = false,
   ) {
-    const raw = (await this.runtime(
-      { operation: "resources", sessionId },
-      undefined,
-      reserved,
-    )) as Record<string, unknown>;
+    const raw = (await this.runtime({ operation: "resources", sessionId })) as Record<
+      string,
+      unknown
+    >;
     const rawRevision =
       Number.isSafeInteger(raw?.revision) && Number(raw.revision) >= 0
         ? Number(raw.revision)
@@ -3831,11 +3812,9 @@ export class WebAccessService {
       rawRevision ??
       Number(
         (
-          (await this.runtime(
-            { operation: "live", sessionId, experimentalEnabled: true },
-            undefined,
-            reserved,
-          )) as { revision?: unknown }
+          (await this.runtime({ operation: "live", sessionId, experimentalEnabled: true })) as {
+            revision?: unknown;
+          }
         ).revision,
       );
     if (!Number.isSafeInteger(revision) || revision < 0)
@@ -4022,7 +4001,6 @@ export class WebAccessService {
     hash: string,
     value: unknown,
     expectedRevision: number | { minimum: number },
-    reserved = false,
     draftAgent?: ManagedAgent,
   ) {
     if (value === undefined) return undefined;
@@ -4035,13 +4013,12 @@ export class WebAccessService {
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidResourceIds);
     const device = this.fullAccess(hash);
     const artifacts = this.artifactsFor(device.id);
-    const workspaceId = await this.codexScope(sessionId, hash, reserved, false);
+    const workspaceId = await this.codexScope(sessionId, hash, false);
     const { response, references } = await this.contextResources(
       sessionId,
       device,
       workspaceId,
       undefined,
-      reserved,
     );
     if (
       typeof expectedRevision === "number"
@@ -4099,54 +4076,49 @@ export class WebAccessService {
     }
     return resolved;
   }
-  private async codexScope(sessionId: string, hash: string, reserved = false, codexOnly = true) {
-    return (await this.sessionScope(sessionId, hash, reserved, codexOnly)).workspace_id;
+  private async codexScope(sessionId: string, hash: string, codexOnly = true) {
+    return (await this.sessionScope(sessionId, hash, codexOnly)).workspace_id;
   }
-  private async sessionScope(
-    sessionId: string,
-    hash: string,
-    reserved: boolean,
-    codexOnly: boolean,
-  ) {
-    const session = await this.catalogSession(sessionId, reserved);
+  private async sessionScope(sessionId: string, hash: string, codexOnly: boolean) {
+    const session = await this.catalogSession(sessionId);
     const device = this.grant(hash);
     if (
       !session ||
       (codexOnly && session.agent !== "codex") ||
       (!(session.workspaceRegistered === true && this.isFullAccess(device)) &&
-        !(await this.workspaceAllowed(session.workspace_id, device, reserved)))
+        !(await this.workspaceAllowed(session.workspace_id, device)))
     )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
     return session;
   }
-  private async lanCodexScopeAllowed(sessionId: string, workspaceId: string, reserved = false) {
+  private async lanCodexScopeAllowed(sessionId: string, workspaceId: string) {
     // LAN has no workspace allowlist; retain its existing registered-session
     // boundary without granting file access or managed lifecycle permissions.
-    const session = await this.catalogSession(sessionId, reserved);
+    const session = await this.catalogSession(sessionId);
     if (session?.agent !== "codex" || session.workspace_id !== workspaceId) return false;
-    return (await this.registeredWorkspaces(reserved)).some((row) => row.id === workspaceId);
+    return (await this.registeredWorkspaces()).some((row) => row.id === workspaceId);
   }
-  private async queueScope(sessionId: string, hash: string, reserved = false, codexOnly = true) {
-    if (this.options.mode !== "lan") return this.codexScope(sessionId, hash, reserved, codexOnly);
+  private async queueScope(sessionId: string, hash: string, codexOnly = true) {
+    if (this.options.mode !== "lan") return this.codexScope(sessionId, hash, codexOnly);
     // Use the same registered Codex scope as LAN send. LAN has no workspace allowlist.
-    const session = await this.catalogSession(sessionId, reserved);
+    const session = await this.catalogSession(sessionId);
     const workspaceId = session?.workspace_id;
     if (
       session?.agent !== "codex" ||
       !workspaceId ||
-      !(await this.registeredWorkspaces(reserved)).some(({ id }) => id === workspaceId)
+      !(await this.registeredWorkspaces()).some(({ id }) => id === workspaceId)
     )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
     this.grant(hash, REMOTE_CAPABILITIES.device.send);
     return workspaceId;
   }
 
-  private async ownerWaitQueue(sessionId: string, workspaceId: string, reserved = false) {
-    const result = (await this.runtime(
-      { operation: "queue-list", sessionId, ownerWaitOnly: true },
-      undefined,
-      reserved,
-    )) as { data?: QueueEntry[] };
+  private async ownerWaitQueue(sessionId: string, workspaceId: string) {
+    const result = (await this.runtime({
+      operation: "queue-list",
+      sessionId,
+      ownerWaitOnly: true,
+    })) as { data?: QueueEntry[] };
     return (result.data ?? []).filter((row) => isOwnerWaitQueueEntry(row, workspaceId));
   }
 
@@ -4178,7 +4150,7 @@ export class WebAccessService {
         experimentalEnabled: this.controlsEnabled(sessionId, current),
       };
       try {
-        const reply = await scoped.execute((claim) => this.runtime(params, undefined, true, claim));
+        const reply = await scoped.execute((claim) => this.runtime(params, undefined, claim));
         return await this.respondSessionCapabilities(
           res,
           hash,
@@ -4194,15 +4166,14 @@ export class WebAccessService {
         throw sessionReads.mapScopeFailure(error);
       }
     }
-    const reserved = operation === "capabilities";
-    const session = await this.catalogSession(sessionId, reserved);
+    const session = await this.catalogSession(sessionId);
     const codex = session?.agent === "codex";
     if (!session || (codexOnly && !codex))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
     const allowed = (device: WebDevice) =>
       this.options.mode === "lan" && codex
-        ? this.lanCodexScopeAllowed(sessionId, session.workspace_id, reserved)
-        : this.workspaceAllowed(session.workspace_id, device, reserved);
+        ? this.lanCodexScopeAllowed(sessionId, session.workspace_id)
+        : this.workspaceAllowed(session.workspace_id, device);
     const currentDevice = this.grant(hash, permission);
     if (!(await allowed(currentDevice)) && (!codex || this.isFullAccess(currentDevice)))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
@@ -4215,7 +4186,7 @@ export class WebAccessService {
     const claudeRequest = claude ? this.claudeSessionRequest : undefined;
     if (claude && !claudeRequest)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.unsupportedHost);
-    const result = await this.runtime(request, claudeRequest?.(request), reserved);
+    const result = await this.runtime(request, claudeRequest?.(request));
     const latest = this.grant(hash, permission);
     const stamp = this.grantStamp(hash);
     const stillAllowed = await allowed(latest);
@@ -4271,7 +4242,7 @@ export class WebAccessService {
       if (scoped) {
         const params = { operation: "queue-list", sessionId, ownerWaitOnly: true };
         const queue = await scoped.execute((claim) =>
-          this.runtime(params, undefined, true, {
+          this.runtime(params, undefined, {
             ...claim,
             expect: { workspaceId: session.workspace_id },
           }),
@@ -4283,8 +4254,8 @@ export class WebAccessService {
           isOwnerWaitQueueEntry(entry, session.workspace_id),
         );
       } else {
-        entries = await this.ownerWaitQueue(sessionId, session.workspace_id, true);
-        if ((await this.queueScope(sessionId, hash, true)) !== session.workspace_id)
+        entries = await this.ownerWaitQueue(sessionId, session.workspace_id);
+        if ((await this.queueScope(sessionId, hash)) !== session.workspace_id)
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
       }
       lanOwnerWait = entries.find((item) => item.ownerWaitDeviceId === latest.id);
@@ -4370,7 +4341,7 @@ export class WebAccessService {
     const sessionId = this.field(body.sessionId);
     if (lanQueueDelete) await this.queueScope(sessionId, hash);
     else if (!generic || this.isFullAccess(device))
-      await this.codexScope(sessionId, hash, false, !generic);
+      await this.codexScope(sessionId, hash, !generic);
     if (!this.controlsEnabled(sessionId, device))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionControlNotAllowed);
 
@@ -4407,7 +4378,7 @@ export class WebAccessService {
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
     const workspaceId = lanQueueDelete
       ? await this.queueScope(sessionId, hash)
-      : await this.codexScope(sessionId, hash, false, !generic);
+      : await this.codexScope(sessionId, hash, !generic);
     if (this.requests.has(requestId)) {
       control.priorUncertain = true;
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
@@ -4459,6 +4430,7 @@ export class WebAccessService {
   ) {
     const operation = "inspect";
     const permission = codexPermission(operation);
+    if (this.admission) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
     const result = (await this.runtime({
       operation,
       sessionId,
@@ -4509,7 +4481,7 @@ export class WebAccessService {
     this.grant(hash, permission);
     const publicInputHash = generic ? managedActionInputHash(operation, body) : undefined;
     if (generic && prior?.found === true && typeof prior.publicInputHash === "string") {
-      await this.codexScope(sessionId, hash, false, false);
+      await this.codexScope(sessionId, hash, false);
       if (body.attachmentIds !== undefined)
         this.grant(hash, REMOTE_CAPABILITIES.device.attachments);
       this.grant(hash, permission);
@@ -4554,7 +4526,7 @@ export class WebAccessService {
       );
     }
     if (body.historyReferences !== undefined || prior?.historyInputHash)
-      await this.codexScope(sessionId, hash, false, !generic);
+      await this.codexScope(sessionId, hash, !generic);
     const replay = this.historyReplay(prior, body, operation, control);
     if (replay !== undefined) return { ack: replay };
     return { prior, publicInputHash };
@@ -4578,11 +4550,10 @@ export class WebAccessService {
       fullAccess: this.isFullAccess(settings ? this.grant(hash, permission) : admission.device),
     };
     const result = this.options.sessionRequest
-      ? ((await this.runtime(
-          { operation: "provider-validate-control", call },
-          undefined,
-          true,
-        )) as HostControlValidationResult)
+      ? ((await this.runtime({
+          operation: "provider-validate-control",
+          call,
+        })) as HostControlValidationResult)
       : validateEmbeddedControl(call);
     if ("error" in result) throw new HttpError(result.status, result.error);
     // A device can lose full access while the Provider is checking its settings.
@@ -4603,11 +4574,11 @@ export class WebAccessService {
     },
   ) {
     // Resolve the bound session's own root, which can be below the registered workspace.
-    const context = (await this.runtime(
-      { operation: "context", sessionId: input.sessionId, experimentalEnabled: true },
-      undefined,
-      true,
-    )) as { available?: boolean; cwd?: string; executionMode?: string };
+    const context = (await this.runtime({
+      operation: "context",
+      sessionId: input.sessionId,
+      experimentalEnabled: true,
+    })) as { available?: boolean; cwd?: string; executionMode?: string };
     if (
       context?.available !== true ||
       context.executionMode !== "claude-follower" ||
@@ -4615,7 +4586,7 @@ export class WebAccessService {
       !isAbsolute(context.cwd)
     )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.attachmentsUnavailable);
-    const workspace = (await this.registeredWorkspaces(true)).find(({ id }) => id === workspaceId);
+    const workspace = (await this.registeredWorkspaces()).find(({ id }) => id === workspaceId);
     if (!workspace) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
     const [root, cwd] = await Promise.all([
       realpath(workspace.path).catch(() => undefined),
@@ -4629,7 +4600,7 @@ export class WebAccessService {
     const device = this.grant(hash, REMOTE_CAPABILITIES.device.attachments);
     if (
       device.id !== input.deviceId ||
-      !(await this.workspaceAllowed(workspaceId, device, true)) ||
+      !(await this.workspaceAllowed(workspaceId, device)) ||
       device !== this.grant(hash, REMOTE_CAPABILITIES.device.attachments)
     )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
@@ -4658,11 +4629,11 @@ export class WebAccessService {
       prior,
       publicInputHash,
     } = admission;
-    const capabilities = (await this.runtime(
-      { operation: "capabilities", sessionId, experimentalEnabled: true },
-      undefined,
-      true,
-    )) as {
+    const capabilities = (await this.runtime({
+      operation: "capabilities",
+      sessionId,
+      experimentalEnabled: true,
+    })) as {
       features?: Record<string, AttachmentAvailability>;
       executionMode?: string;
       ownerWaitQueue?: boolean;
@@ -4676,7 +4647,7 @@ export class WebAccessService {
       operation === "queue-delete" &&
       isCodexMode(capabilities.executionMode) &&
       (onlyWaitCanBeDeleted || capabilities.ownerWaitQueue === true)
-        ? (await this.ownerWaitQueue(sessionId, admission.workspaceId, true)).find(
+        ? (await this.ownerWaitQueue(sessionId, admission.workspaceId)).find(
             (item) => item.id === body.queuedSubmissionId,
           )
         : undefined;
@@ -4702,11 +4673,11 @@ export class WebAccessService {
               REMOTE_ERROR_CODES.capabilityUnavailable,
             ),
       );
-    const snapshot = (await this.runtime(
-      { operation: "live", sessionId, experimentalEnabled: true },
-      undefined,
-      true,
-    )) as SessionActionSnapshot;
+    const snapshot = (await this.runtime({
+      operation: "live",
+      sessionId,
+      experimentalEnabled: true,
+    })) as SessionActionSnapshot;
     dispatch.executionMode = snapshot.executionMode;
     const expectedQueueAppendScope = validateSessionActionSnapshot(
       admission,
@@ -4749,7 +4720,7 @@ export class WebAccessService {
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidText);
       let text: string = rawText;
       if (body.historyReferences !== undefined) {
-        const history = await this.resolveHistoryInput(body, hash, operation, true);
+        const history = await this.resolveHistoryInput(body, hash, operation);
         text = history.text;
         dispatch.historyScopeKey = history.scopeKey;
         params.historyReferences = history.references;
@@ -4810,11 +4781,7 @@ export class WebAccessService {
       }
     }
     if (policy.queueItem) {
-      const queued = (await this.runtime(
-        { operation: "queue-list", sessionId, limit: 100 },
-        undefined,
-        true,
-      )) as {
+      const queued = (await this.runtime({ operation: "queue-list", sessionId, limit: 100 })) as {
         data?: QueueEntry[];
       };
       if (
@@ -4864,7 +4831,7 @@ export class WebAccessService {
         body.resourceIds !== undefined;
       if (usesFullAccessFields) this.fullAccess(hash);
       const read = settingsWriteStateRequest(sessionId, capabilities.executionMode, body);
-      const state = await this.runtime(read, undefined, true);
+      const state = await this.runtime(read);
       const settingFields = [
         "expectedRevision",
         "expectedSettingsScope",
@@ -4920,7 +4887,6 @@ export class WebAccessService {
             snapshot.executionMode === "claude-managed"
             ? { minimum: snapshot.revision }
             : Number(body.expectedRevision),
-          true,
         )) ?? [];
       const inputRows = Array.isArray(params.input) ? params.input.length : 1;
       if (inputRows > 11 || resourceRefs.length > 32)
@@ -4952,14 +4918,13 @@ export class WebAccessService {
     const current = this.grant(hash, permission);
     const scopeAllowed =
       params.ownerWaitOnly === true
-        ? (await this.queueScope(sessionId, hash, true)) === workspaceId
-        : await this.workspaceAllowed(workspaceId, current, true);
+        ? (await this.queueScope(sessionId, hash)) === workspaceId
+        : await this.workspaceAllowed(workspaceId, current);
     if (!scopeAllowed) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
     if (this.grant(hash, permission).id !== admission.device.id)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
     if (body.bootId !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-    if (dispatch.historyScopeKey)
-      await this.assertHistoryScope(hash, dispatch.historyScopeKey, true);
+    if (dispatch.historyScopeKey) await this.assertHistoryScope(hash, dispatch.historyScopeKey);
     const restrictCodexNativePolicy = !this.isFullAccess(this.grant(hash, permission));
     if (requiresSend) this.grant(hash, REMOTE_CAPABILITIES.device.send);
     if (dispatch.terminalAttachments) this.grant(hash, REMOTE_CAPABILITIES.device.attachments);
@@ -5086,9 +5051,13 @@ export class WebAccessService {
         REMOTE_ERROR_CODES.capabilityUnavailable,
       );
     const result = await requestProjectAgent(method, body, {
-      request: assignmentControl
-        ? (params) => dispatchProjectAgentControl(request, params, assignmentControl)
-        : request,
+      request: (params) => {
+        if (method === "POST" && params.operation !== "lead-status" && this.admission)
+          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+        return assignmentControl
+          ? dispatchProjectAgentControl(request, params, assignmentControl)
+          : request(params);
+      },
       accessIdentity: () =>
         JSON.stringify([
           this.bootId,
@@ -5097,6 +5066,7 @@ export class WebAccessService {
           this.config.allowedWorkspaceIds,
         ]),
       freshCatalog: () => this.runtime({ operation: "catalog", assignmentScopeCheck: true }),
+      readDisabledSessionProviders: this.readDisabledSessionProviders,
       replyScope: (sessionIds) => this.runtime({ operation: "assignment-reply-scope", sessionIds }),
       scopeAllows: (id, device) => this.historyWorkspaceAllowed(id, device),
       local: hash === "desktop-local",
@@ -5106,7 +5076,7 @@ export class WebAccessService {
       scope: () => this.historyAccessScope(hash),
       catalog: () => this.scopeCatalog(),
       session: async (id) => {
-        const session = await this.sessionScope(id, hash, false, false);
+        const session = await this.sessionScope(id, hash, false);
         // Other lead providers supply their own Worker tools.
         const leadsWithoutClaude =
           session.agent !== "claude-code" &&
@@ -5118,7 +5088,7 @@ export class WebAccessService {
           );
         return session;
       },
-      worker: (id) => this.sessionScope(id, hash, false, false),
+      worker: (id) => this.sessionScope(id, hash, false),
       field: (value, max) => this.field(value, max),
     });
     return this.json(
@@ -5157,17 +5127,17 @@ export class WebAccessService {
       !this.controlsEnabled(sessionId, device)
     )
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionControlNotAllowed);
-    const workspaceId = await this.codexScope(sessionId, hash, false, false);
+    const workspaceId = await this.codexScope(sessionId, hash, false);
     if (this.admission || this.active.has(sessionId))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
     this.active.add(sessionId);
     let started = false;
     try {
-      const capabilities = (await this.runtime(
-        { operation: "capabilities", sessionId, experimentalEnabled: true },
-        undefined,
-        true,
-      )) as {
+      const capabilities = (await this.runtime({
+        operation: "capabilities",
+        sessionId,
+        experimentalEnabled: true,
+      })) as {
         executionMode?: string;
         features?: Record<string, { available?: boolean; reason?: string }>;
       };
@@ -5182,11 +5152,11 @@ export class WebAccessService {
             REMOTE_ERROR_CODES.capabilityUnavailable,
           ),
         );
-      const live = (await this.runtime(
-        { operation: "live", sessionId, experimentalEnabled: true },
-        undefined,
-        true,
-      )) as {
+      const live = (await this.runtime({
+        operation: "live",
+        sessionId,
+        experimentalEnabled: true,
+      })) as {
         runtimeBootId?: string;
         revision?: number;
       };
@@ -5195,7 +5165,7 @@ export class WebAccessService {
       if (this.fullAccess(hash, "advancedControl").id !== device.id)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
       this.grant(hash, REMOTE_CAPABILITIES.device.settings);
-      if (!(await this.workspaceAllowed(workspaceId, device, true)))
+      if (!(await this.workspaceAllowed(workspaceId, device)))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
       if (this.fullAccess(hash, "advancedControl").id !== device.id)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
@@ -5217,13 +5187,13 @@ export class WebAccessService {
         this.notifyControlChanged(sessionId);
       });
       started = true;
-      const settings = await this.runtime(params, pending, true);
+      const settings = await this.runtime(params, pending);
       if (body.bootId !== this.bootId)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
       if (this.fullAccess(hash, "advancedControl").id !== device.id)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
       this.grant(hash, REMOTE_CAPABILITIES.device.settings);
-      await this.codexScope(sessionId, hash, true, false);
+      await this.codexScope(sessionId, hash, false);
       if (body.bootId !== this.bootId)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
       if (this.fullAccess(hash, "advancedControl").id !== device.id)
@@ -5275,17 +5245,13 @@ export class WebAccessService {
       this.config.allowedWorkspaceIds?.includes(id) === true
     );
   }
-  private async historyAccessScope(
-    hash: string,
-    reserved = false,
-    catalogWorkspaces?: ReadCatalogWorkspaces,
-  ) {
+  private async historyAccessScope(hash: string, catalogWorkspaces?: ReadCatalogWorkspaces) {
     const device = this.grant(hash);
     const identity = JSON.stringify(device);
     const boot = this.bootId;
     // Registration can change while a catalog snapshot awaits aliases, without changing device grants.
     // LAN already grants reads over registered workspaces; its config has no workspace list.
-    const registrations = await (catalogWorkspaces?.() ?? this.registeredWorkspaces(reserved));
+    const registrations = await (catalogWorkspaces?.() ?? this.registeredWorkspaces());
     const workspaces = registrations
       .filter(({ id }) => this.historyWorkspaceAllowed(id, device))
       .map(({ id }) => id)
@@ -5298,12 +5264,12 @@ export class WebAccessService {
       );
     return { workspaces, token: digest(JSON.stringify([boot, current, workspaces])) };
   }
-  private async historyScope(hash: string, reserved = false) {
-    const access = await this.historyAccessScope(hash, reserved);
-    const catalog = (await this.scopeCatalog(reserved)) as {
+  private async historyScope(hash: string) {
+    const access = await this.historyAccessScope(hash);
+    const catalog = (await this.scopeCatalog()) as {
       sessions?: { id: string; workspace_id: string; indexedSessionIds?: string[] }[];
     };
-    if ((await this.historyAccessScope(hash, reserved)).token !== access.token)
+    if ((await this.historyAccessScope(hash)).token !== access.token)
       throw new HttpError(
         REMOTE_ERROR_CONTRACT.accessChanged.http.overrides.accessRevokedDuringRequest,
         REMOTE_ERROR_CODES.accessChanged,
@@ -5360,7 +5326,6 @@ export class WebAccessService {
         snapshot,
         pairedChoice.device,
         true,
-        true,
       ).catch(() => undefined);
       const nativeId = operation === "approve" ? params.approvalId : params.questionId;
       const interaction = interactionFor(
@@ -5411,7 +5376,7 @@ export class WebAccessService {
       const workspaceId = snapshotField(snapshot, "workspaceId");
       const workspace =
         typeof workspaceId === "string"
-          ? (await this.registeredWorkspaces(true)).find((item) => item.id === workspaceId)
+          ? (await this.registeredWorkspaces()).find((item) => item.id === workspaceId)
           : undefined;
       return await approvalAuditEvidence(snapshot, params, workspace?.path);
     } catch {
@@ -5477,7 +5442,7 @@ export class WebAccessService {
       const workspaces =
         hash === "desktop-local"
           ? undefined
-          : (lease?.workspaces ?? (await this.registeredWorkspaces(true)))
+          : (lease?.workspaces ?? (await this.registeredWorkspaces()))
               .filter(
                 (item) =>
                   this.isFullAccess(device) ||
@@ -5614,9 +5579,9 @@ export class WebAccessService {
         .map((rule) => ({ ...rule, revocable: rule.revocable && scope.canRevoke })),
     });
   }
-  private async historyTargetScope(sessionId: string, hash: string, reserved = false) {
-    if (this.options.mode !== "lan") return this.codexScope(sessionId, hash, reserved, false);
-    const scope = await this.historyScope(hash, reserved);
+  private async historyTargetScope(sessionId: string, hash: string) {
+    if (this.options.mode !== "lan") return this.codexScope(sessionId, hash, false);
+    const scope = await this.historyScope(hash);
     if (!scope.targetSessionIds.includes(sessionId))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
   }
@@ -5703,8 +5668,8 @@ export class WebAccessService {
       res?.removeListener("close", disconnect);
     }
   }
-  private async assertHistoryScope(hash: string, key: string, reserved = false) {
-    if ((await this.historyScope(hash, reserved)).key !== key)
+  private async assertHistoryScope(hash: string, key: string) {
+    if ((await this.historyScope(hash)).key !== key)
       throw new HttpError(
         REMOTE_ERROR_CONTRACT.accessChanged.http.overrides.accessRevokedDuringRequest,
         REMOTE_ERROR_CODES.accessChanged,
@@ -5714,18 +5679,17 @@ export class WebAccessService {
     body: Record<string, unknown>,
     hash: string,
     operation: string,
-    reserved = false,
   ) {
     const references = this.historyFields(() => historyReferences(body.historyReferences));
     const inputHash = this.historyFields(() => historyInputHash(body, operation));
-    const scope = await this.historyScope(hash, reserved);
+    const scope = await this.historyScope(hash);
     if (references.some((item) => !scope.allowedSessionIds.includes(item.sessionId)))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
     const resolved = (await this.historyCall(HISTORY_SEARCH_METHODS.references, {
       references,
       allowedSessionIds: scope.allowedSessionIds,
     })) as { references: ResolvedHistoryReference[] };
-    await this.assertHistoryScope(hash, scope.key, reserved);
+    await this.assertHistoryScope(hash, scope.key);
     const text = this.historyFields(() =>
       historyText(String(body.text ?? ""), references, resolved.references),
     );
@@ -5766,7 +5730,7 @@ export class WebAccessService {
     kind: string,
     body: Record<string, unknown>,
   ) {
-    const scope = await this.historyScope(hash, true);
+    const scope = await this.historyScope(hash);
     let params: Record<string, unknown>;
     let method: string;
     if (kind === "search") {
@@ -5803,7 +5767,7 @@ export class WebAccessService {
       { ...params, allowedSessionIds: scope.allowedSessionIds },
       res,
     );
-    await this.assertHistoryScope(hash, scope.key, true);
+    await this.assertHistoryScope(hash, scope.key);
     if (kind === "references") {
       const resolved = result as { references: ResolvedHistoryReference[] };
       const text = this.historyFields(() =>
@@ -5832,7 +5796,6 @@ export class WebAccessService {
       const verified =
         agent === "devin" ? this.options.verifiedDevinManaged : this.options.verifiedDshFollower;
       if (verified !== true) return unsupported;
-      if (this.admission) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
     }
     const registered = this.sessionProviderOperation(agent, "options");
     if (registered) {
@@ -6188,12 +6151,11 @@ export class WebAccessService {
     snapshot: unknown,
     device: WebDevice,
     enabled: boolean,
-    reserved: boolean,
   ) {
     const workspaceId = snapshotField(snapshot, "workspaceId");
     const workspaceRoot =
       hasPendingRows(snapshot, "approvals") && typeof workspaceId === "string"
-        ? (await this.registeredWorkspaces(reserved)).find((item) => item.id === workspaceId)?.path
+        ? (await this.registeredWorkspaces()).find((item) => item.id === workspaceId)?.path
         : undefined;
     return describePendingInteractions(snapshot, {
       sessionId,
@@ -6208,7 +6170,6 @@ export class WebAccessService {
     sessionId: string | undefined,
     snapshot: unknown,
     device?: WebDevice,
-    reserved = false,
     provenWorkspace?: string,
   ) {
     if (snapshot && typeof snapshot === "object" && !Array.isArray(snapshot))
@@ -6233,7 +6194,7 @@ export class WebAccessService {
     const workspaceMatches = snapshotField(snapshot, "workspaceId") === provenWorkspace;
     const enabled =
       provenWorkspace === undefined
-        ? await this.controlsEnabledForSnapshot(sessionId, snapshot, device, reserved)
+        ? await this.controlsEnabledForSnapshot(sessionId, snapshot, device)
         : (!scopedMode ||
             (workspaceMatches && (this.options.mode !== "lan" || isCodexMode(mode)))) &&
           this.controlsEnabledForProvider(sessionId, snapshot, device);
@@ -6243,7 +6204,7 @@ export class WebAccessService {
       (device.id !== "desktop-local" ||
         snapshotField(snapshot, "executionMode") === "claude-follower") &&
       (hasPendingRows(snapshot, "approvals") || hasPendingRows(snapshot, "questions"))
-        ? await this.pendingInteractionDescriptions(sessionId, snapshot, device, enabled, reserved)
+        ? await this.pendingInteractionDescriptions(sessionId, snapshot, device, enabled)
         : undefined;
     if (device && snapshot && typeof snapshot === "object") {
       const state = snapshot as {
@@ -6473,14 +6434,8 @@ export class WebAccessService {
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidInput);
     return value;
   }
-  private async runtime(
-    params: unknown,
-    existing?: Promise<unknown>,
-    reserved = false,
-    scope?: SessionScopeClaim,
-  ) {
-    if (!existing && !reserved && this.admission)
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+  private async runtime(params: unknown, existing?: Promise<unknown>, scope?: SessionScopeClaim) {
+    // Reads use the runtime's own limits. Control entries enforce write admission before dispatch.
     return waitForSessionRequest(
       existing ?? (scope ? this.claimedSessionRead(params, scope) : this.runtimeCall(params)),
       snapshotField(params, "operation"),
@@ -6565,27 +6520,23 @@ export class WebAccessService {
     }
     return read;
   }
-  private async catalogSession(sessionId: string, reserved = false) {
+  private async catalogSession(sessionId: string) {
     type Scope = { id: string; agent: string; workspace_id: string; workspaceRegistered?: true };
     if (this.options.supportsCatalogScope) {
-      const result = (await this.runtime(
-        { operation: "catalog-scope", sessionId },
-        undefined,
-        reserved,
-      )) as { handled: false } | { handled: true; session: Scope | null };
+      const result = (await this.runtime({ operation: "catalog-scope", sessionId })) as
+        | { handled: false }
+        | { handled: true; session: Scope | null };
       if (result.handled) return result.session;
     }
-    const catalog = (await this.scopeCatalog(reserved)) as { sessions?: Scope[] };
+    const catalog = (await this.scopeCatalog()) as { sessions?: Scope[] };
     const row = catalog.sessions?.find((row) => row.id === sessionId);
     return row && { ...row, workspaceRegistered: undefined };
   }
-  private async scopeCatalog(reserved = false): Promise<unknown> {
+  private async scopeCatalog(): Promise<unknown> {
     const flight = this.catalogFlight;
     if (!flight || flight.boot !== this.bootId || flight.readerScope !== this.readerScope())
-      return this.runtime(catalogReadRequest("scope-fallback"), undefined, reserved);
-    if (!reserved && this.admission)
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
-    return this.runtime({ operation: "catalog" }, flight.read, reserved);
+      return this.runtime(catalogReadRequest("scope-fallback"));
+    return this.runtime({ operation: "catalog" }, flight.read);
   }
   private async taskSummary(
     hash: string,
@@ -6598,7 +6549,7 @@ export class WebAccessService {
     const source = catalog
       ? catalog.result
       : await this.runtime(catalogReadRequest("task-summary"));
-    const access = await this.historyAccessScope(hash, false, catalog?.workspaces);
+    const access = await this.historyAccessScope(hash, catalog?.workspaces);
     const current = this.grant(hash);
     if (boot !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
     if (readerScope !== this.readerScope() || current !== device)
@@ -6678,9 +6629,7 @@ export class WebAccessService {
     const request = { operation, sessionId, readerScope: this.readerScope(), ...update };
     if (scoped) {
       try {
-        const reply = await scoped.execute((claim) =>
-          this.runtime(request, undefined, true, claim),
-        );
+        const reply = await scoped.execute((claim) => this.runtime(request, undefined, claim));
         reply.assertCurrent();
         return this.json(res, 200, reply.result);
       } catch (error) {
@@ -6707,10 +6656,10 @@ export class WebAccessService {
       grant: () => this.grant(hash),
       boot: () => this.bootId,
       readerScope: () => this.readerScope(),
-      workspace: () => this.codexScope(sessionId, hash, true, false),
+      workspace: () => this.codexScope(sessionId, hash, false),
       allowed: (workspace: string, device: WebDevice) =>
         this.isFullAccess(device) || this.config.allowedWorkspaceIds?.includes(workspace) === true,
-      request: (params: unknown) => this.runtime(params, undefined, true),
+      request: (params: unknown) => this.runtime(params),
     };
   }
   private async sessionPin(
@@ -6727,7 +6676,7 @@ export class WebAccessService {
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
       if (this.bootId !== boot) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
     };
-    const workspaceId = await this.codexScope(sessionId, hash, true, false).catch((error) => {
+    const workspaceId = await this.codexScope(sessionId, hash, false).catch((error) => {
       if (
         trustedLocal &&
         error instanceof HttpError &&
@@ -6739,11 +6688,12 @@ export class WebAccessService {
     check();
     let result: unknown;
     try {
-      result = await this.runtime(
-        { operation: "session-pin", sessionId, ...(workspaceId ? { workspaceId } : {}), pinned },
-        undefined,
-        true,
-      );
+      result = await this.runtime({
+        operation: "session-pin",
+        sessionId,
+        ...(workspaceId ? { workspaceId } : {}),
+        pinned,
+      });
     } catch (error) {
       const detail =
         error instanceof RuntimeRequestError ? snapshotField(error.data, "detail") : undefined;
@@ -6757,7 +6707,7 @@ export class WebAccessService {
       throw error;
     }
     check();
-    if (workspaceId && (await this.codexScope(sessionId, hash, true, false)) !== workspaceId)
+    if (workspaceId && (await this.codexScope(sessionId, hash, false)) !== workspaceId)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
     check();
     if (snapshotField(result, "pinned") !== pinned)
@@ -6780,9 +6730,7 @@ export class WebAccessService {
     let assertCurrent: (() => void) | undefined;
     if (scoped) {
       try {
-        const reply = await scoped.execute((claim) =>
-          this.runtime(request, undefined, true, claim),
-        );
+        const reply = await scoped.execute((claim) => this.runtime(request, undefined, claim));
         reply.assertCurrent();
         result = reply.result;
       } catch (error) {
@@ -7159,7 +7107,7 @@ export class WebAccessService {
       });
     }
     if (!browser) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.unpaired);
-    // Trusted IPC GETs still use the underlying read admission and route-specific limits.
+    // Trusted IPC GETs still use the runtime read limits and route-specific limits.
     // Catalog and transcript refreshes must not exhaust the desktop's write budget.
     if (!paired && (!trustedLocal || req.method !== "GET")) this.rate(hash, API_REQUEST_LIMIT);
     if (req.method === "POST") {
@@ -7169,7 +7117,8 @@ export class WebAccessService {
         if (lan) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.attachmentsRequireSameOrigin);
         const device = this.grant(hash, REMOTE_CAPABILITIES.device.attachments);
         const sessionId = this.field(url.searchParams.get("sessionId"));
-        const workspaceId = await this.codexScope(sessionId, hash, false, false);
+        const workspaceId = await this.codexScope(sessionId, hash, false);
+        if (this.admission) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
         const capabilities = (await this.runtime({
           operation: "capabilities",
           sessionId,
@@ -7435,7 +7384,7 @@ export class WebAccessService {
         if (action === "trust")
           params.workspaceId =
             body.sessionId !== undefined
-              ? await this.codexScope(this.field(body.sessionId), hash, false, false)
+              ? await this.codexScope(this.field(body.sessionId), hash, false)
               : this.field(body.workspaceId);
         return this.json(res, 200, await this.requestSession(params));
       }
@@ -7540,8 +7489,7 @@ export class WebAccessService {
       const prior = await this.controlReceipt(requestId, this.grant(hash, permission).id, control);
       const sessionId = this.field(body.sessionId);
       const parallelStop = stopDuringClaudeSend(this.active, operation, sessionId);
-      if (this.isFullAccess(this.grant(hash)))
-        await this.codexScope(sessionId, hash, parallelStop, false);
+      if (this.isFullAccess(this.grant(hash))) await this.codexScope(sessionId, hash, false);
       if (body.historyReferences !== undefined || prior?.historyInputHash)
         await this.historyTargetScope(sessionId, hash);
       if (!this.controlsEnabled(sessionId, this.grant(hash)))
@@ -7640,15 +7588,11 @@ export class WebAccessService {
       let dispatched = false;
       let newlyPinnedDevice: string | undefined;
       try {
-        const snapshot = (await this.runtime(
-          {
-            operation: "live",
-            sessionId,
-            experimentalEnabled: true,
-          },
-          undefined,
-          true,
-        )) as SessionTurnSnapshot;
+        const snapshot = (await this.runtime({
+          operation: "live",
+          sessionId,
+          experimentalEnabled: true,
+        })) as SessionTurnSnapshot;
         this.grant(hash, permission);
         if (boot !== this.bootId)
           throw new HttpError(
@@ -7659,7 +7603,7 @@ export class WebAccessService {
             undefined,
             interactionDecisionId ? REMOTE_ERROR_CODES.interactionStateChanged : undefined,
           );
-        if (!(await this.controlsEnabledForSnapshot(sessionId, snapshot, this.grant(hash), true)))
+        if (!(await this.controlsEnabledForSnapshot(sessionId, snapshot, this.grant(hash))))
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.providerControlNotAllowed);
         let approvalAudit =
           this.options.sessionRequest && (operation === "approve" || operation === "answer")
@@ -7772,10 +7716,9 @@ export class WebAccessService {
             snapshot,
             device,
             true,
-            true,
           );
           if (
-            !(await this.controlsEnabledForSnapshot(sessionId, snapshot, device, true)) ||
+            !(await this.controlsEnabledForSnapshot(sessionId, snapshot, device)) ||
             device !== this.grant(hash, permission)
           )
             throw new HttpError(
@@ -7829,7 +7772,7 @@ export class WebAccessService {
           );
         }
         if (operation === "send" && body.historyReferences !== undefined) {
-          const history = await this.resolveHistoryInput(body, hash, operation, true);
+          const history = await this.resolveHistoryInput(body, hash, operation);
           frozenText = history.text;
           historyScopeKey = history.scopeKey;
           params.text = frozenText;
@@ -7852,7 +7795,7 @@ export class WebAccessService {
           params.commandAccess = this.dshCommandAccess(this.grant(hash, permission));
         if (operation === "send" && body.attachmentIds !== undefined) {
           const device = this.grant(hash, REMOTE_CAPABILITIES.device.attachments);
-          const workspaceId = await this.codexScope(sessionId, hash, true, false);
+          const workspaceId = await this.codexScope(sessionId, hash, false);
           const capabilities = (await this.requestSession({
             operation: "capabilities",
             sessionId,
@@ -7956,7 +7899,6 @@ export class WebAccessService {
               hash,
               body.resourceIds,
               Number(body.expectedRevision),
-              true,
               snapshot.executionMode === "codex-managed"
                 ? "codex"
                 : snapshot.executionMode === "claude-managed"
@@ -7970,7 +7912,7 @@ export class WebAccessService {
         }
         this.grant(hash, permission);
         if (boot !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-        if (historyScopeKey) await this.assertHistoryScope(hash, historyScopeKey, true);
+        if (historyScopeKey) await this.assertHistoryScope(hash, historyScopeKey);
         if (approvalAudit && !claudeReplay) {
           approvalAudit = {
             ...approvalAudit,
@@ -7978,7 +7920,7 @@ export class WebAccessService {
           };
           const current = this.grant(hash, permission);
           if (boot !== this.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-          if (!(await this.controlsEnabledForSnapshot(sessionId, snapshot, current, true)))
+          if (!(await this.controlsEnabledForSnapshot(sessionId, snapshot, current)))
             throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.providerControlNotAllowed);
         }
         if (
@@ -7987,7 +7929,6 @@ export class WebAccessService {
           !(await this.lanCodexScopeAllowed(
             sessionId,
             String(snapshotField(snapshot, "workspaceId")),
-            true,
           ))
         )
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
@@ -8043,9 +7984,9 @@ export class WebAccessService {
           semanticSend && slot
             ? this.sendThroughAdmission(params, slot, dispatch, async () => {
                 const current = this.grant(hash, permission);
-                if (!(await this.controlsEnabledForSnapshot(sessionId, snapshot, current, true)))
+                if (!(await this.controlsEnabledForSnapshot(sessionId, snapshot, current)))
                   throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.providerControlNotAllowed);
-                if (historyScopeKey) await this.assertHistoryScope(hash, historyScopeKey, true);
+                if (historyScopeKey) await this.assertHistoryScope(hash, historyScopeKey);
                 this.grant(hash, permission);
                 if (stamp !== this.grantStamp(hash))
                   throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
@@ -8094,7 +8035,6 @@ export class WebAccessService {
           !(await this.lanCodexScopeAllowed(
             sessionId,
             String(snapshotField(snapshot, "workspaceId")),
-            true,
           ))
         )
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
@@ -8186,7 +8126,7 @@ export class WebAccessService {
     }
     if (path === REMOTE_ROUTE.historyStatus) {
       if (url.search) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidHistoryRequest);
-      const scope = await this.historyScope(hash, true);
+      const scope = await this.historyScope(hash);
       const result = await this.historyCall(
         HISTORY_SEARCH_METHODS.status,
         {
@@ -8194,7 +8134,7 @@ export class WebAccessService {
         },
         res,
       );
-      await this.assertHistoryScope(hash, scope.key, true);
+      await this.assertHistoryScope(hash, scope.key);
       return this.json(res, 200, result);
     }
     if (path === REMOTE_ROUTE.attachments) {
@@ -8222,7 +8162,7 @@ export class WebAccessService {
       // 与 projectCapabilities 一致：settings-state/usage/goal/context 都属于 advancedControl，
       // 只读设备即便是 full 模式也不能读取。
       const device = this.fullAccess(hash, "advancedControl");
-      const scope = await this.sessionScope(sessionId, hash, false, legacyCodex);
+      const scope = await this.sessionScope(sessionId, hash, legacyCodex);
       const workspaceId = scope.workspace_id;
       let result: unknown;
       if (path === REMOTE_ROUTE.managedSettings) {
@@ -8271,7 +8211,7 @@ export class WebAccessService {
       }
       if (this.fullAccess(hash, "advancedControl").id !== device.id)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
-      await this.codexScope(sessionId, hash, false, legacyCodex);
+      await this.codexScope(sessionId, hash, legacyCodex);
       return this.json(res, 200, result);
     }
     if (path === REMOTE_ROUTE.managedProjectAgent)
@@ -8290,7 +8230,7 @@ export class WebAccessService {
       const sessionId = this.field(url.searchParams.get("sessionId"));
       const permission = lan ? "send" : "advancedControl";
       const device = this.grant(hash, permission);
-      const workspaceId = await this.queueScope(sessionId, hash, false, legacyCodex);
+      const workspaceId = await this.queueScope(sessionId, hash, legacyCodex);
       if (this.grant(hash, permission).id !== device.id)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
       const result = lan
@@ -8304,7 +8244,7 @@ export class WebAccessService {
             reason?: string;
             unconfirmedItemIds?: string[];
           });
-      if ((await this.queueScope(sessionId, hash, false, legacyCodex)) !== workspaceId)
+      if ((await this.queueScope(sessionId, hash, legacyCodex)) !== workspaceId)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
       const current = this.grant(hash, permission);
       if (current.id !== device.id) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
@@ -8721,7 +8661,7 @@ export class WebAccessService {
     };
     const streamWorkspaceId =
       sessionId && !scopedRead && !localEvents && !lan
-        ? await this.codexScope(sessionId, hash, detailRead, false).catch(scopedDenial)
+        ? await this.codexScope(sessionId, hash, false).catch(scopedDenial)
         : undefined;
     if (liveRead && streamWorkspaceId === null)
       return this.json(res, 200, unavailableLive(sessionId!));
@@ -8729,7 +8669,7 @@ export class WebAccessService {
       sessionId && streamWorkspaceId
         ? async (verifyFull = false) => {
             if (!verifyFull && this.isFullAccess(this.grant(hash))) return;
-            const workspaceId = await this.codexScope(sessionId, hash, true, false);
+            const workspaceId = await this.codexScope(sessionId, hash, false);
             if (workspaceId !== streamWorkspaceId)
               throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
           }
@@ -8772,7 +8712,6 @@ export class WebAccessService {
       let controlChangedPending = false;
       const catalogChanges = new CatalogChanges();
       let taskSummaryVersion: string | undefined;
-      let taskSummaryRetry: ReturnType<typeof setTimeout> | undefined;
       let queuedBytes = 0;
       let cancelDrain: (() => void) | undefined;
       let controlContext: { executionMode?: unknown; workspaceId?: unknown } = {};
@@ -8806,7 +8745,6 @@ export class WebAccessService {
         if (blocked && !res.destroyed) res.destroy();
         clearInterval(heartbeat);
         clearTimeout(expiration);
-        clearTimeout(taskSummaryRetry);
         hub.off("catalog-invalidated", catalogChanged);
         hub.off("unavailable", unavailable);
         this.controlEvents.off("changed", controlChanged);
@@ -8875,23 +8813,7 @@ export class WebAccessService {
           const device = authorized();
           const boot = this.bootId;
           const readerScope = this.readerScope();
-          let summary: ConversationTaskSummary | undefined;
-          try {
-            summary = await this.taskSummary(hash);
-          } catch (error) {
-            if (!(error instanceof HttpError) || error.code !== REMOTE_ERROR_CODES.operationBusy)
-              throw error;
-            if (!closed) {
-              // Reads wait for write admission to release without tearing down
-              // the subscription or losing the last queued invalidation.
-              taskSummaryRetry = setTimeout(() => {
-                taskSummaryRetry = undefined;
-                void flush();
-              }, 250);
-              taskSummaryRetry.unref();
-            }
-            return false;
-          }
+          const summary = await this.taskSummary(hash);
           if (closed || res.destroyed || res.writableEnded) {
             cleanup();
             return false;
@@ -8922,7 +8844,7 @@ export class WebAccessService {
           controlContext = controlMetadata(event.payload.live);
           for (const key of pendingFields)
             pendingContext[key] = snapshotField(event.payload.live, key);
-          const live = await this.projectLive(sessionId, event.payload.live, device, true);
+          const live = await this.projectLive(sessionId, event.payload.live, device);
           if (device !== authorized())
             throw new HttpError(
               REMOTE_ERROR_CONTRACT.accessChanged.http.overrides.accessRevokedDuringRequest,
@@ -8959,7 +8881,6 @@ export class WebAccessService {
             sessionId,
             controlContext,
             device,
-            true,
             streamWorkspaceId ?? null,
           );
         let enabled = typeof permitted === "boolean" ? permitted : await permitted;
@@ -8979,7 +8900,6 @@ export class WebAccessService {
               { ...controlContext, ...pendingContext },
               device,
               enabled,
-              true,
             );
           device = authorized();
           if (device !== projectedDevice)
@@ -9042,18 +8962,13 @@ export class WebAccessService {
               `event: control-changed\ndata: ${JSON.stringify(sessionId ? { sessionId } : {})}\n\n`,
             );
           }
-          if (
-            (watchTaskSummary || watchCatalogPatch) &&
-            readyCursor &&
-            !closed &&
-            !taskSummaryRetry
-          ) {
+          if ((watchTaskSummary || watchCatalogPatch) && readyCursor && !closed) {
             // Install the new connection's baseline before any invalidation that
             // arrived while subscribing. Changes during this read stay pending.
             if (await writeCatalogEvent("session-ready", { cursor: readyCursor }))
               readyCursor = undefined;
           }
-          if (catalogChanges.pending && !closed && !taskSummaryRetry) {
+          if (catalogChanges.pending && !closed) {
             const patch = catalogChanges.take();
             const scoped =
               patch &&
@@ -9084,9 +8999,7 @@ export class WebAccessService {
           processing = false;
           if (
             !closed &&
-            (queue.length ||
-              controlChangedPending ||
-              (!taskSummaryRetry && (catalogChanges.pending || readyCursor)))
+            (queue.length || controlChangedPending || catalogChanges.pending || readyCursor)
           )
             void flush();
         }
@@ -9153,11 +9066,7 @@ export class WebAccessService {
           // Resolve them once for this connection without replacing its replay or
           // exposing a newer live state under an older transport cursor.
           controlContext = controlMetadata(
-            await this.runtime(
-              { operation: "live", sessionId, experimentalEnabled: true },
-              undefined,
-              true,
-            ),
+            await this.runtime({ operation: "live", sessionId, experimentalEnabled: true }),
           );
           if (closed) return;
         }
@@ -9214,9 +9123,7 @@ export class WebAccessService {
     try {
       if (scopedRead) {
         const request = localEvents ? { ...params, operation: "desktop-events" } : params;
-        proof = await scopedRead.execute((claim) =>
-          this.runtime(request, undefined, liveRead, claim),
-        );
+        proof = await scopedRead.execute((claim) => this.runtime(request, undefined, claim));
         result = proof.result;
         if (localEvents) {
           if (snapshotField(result, "handled") === true) result = snapshotField(result, "page");
@@ -9224,7 +9131,7 @@ export class WebAccessService {
             proof.assertCurrent();
             const workspaceId = proof.binding.workspaceId;
             proof = await scopedRead.execute((claim) =>
-              this.runtime(params, undefined, false, {
+              this.runtime(params, undefined, {
                 ...claim,
                 expect: { workspaceId },
               }),
@@ -9255,7 +9162,7 @@ export class WebAccessService {
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
         if (direct?.handled === true) result = direct.page;
         else {
-          await this.codexScope(sessionId!, hash, false, false);
+          await this.codexScope(sessionId!, hash, false);
           result = await this.runtime(params);
         }
       } else if (readCatalog) {
@@ -9268,7 +9175,7 @@ export class WebAccessService {
           hash === "desktop-local" ? "ui-refresh" : "remote",
         );
         result = catalogProjection.result;
-      } else result = await this.runtime(params, undefined, liveRead);
+      } else result = await this.runtime(params);
     } catch (failure) {
       const error = scopedRead ? mapReadFailure(failure) : failure;
       if (scopedRead && liveRead && scopedDenial(error) === null)
@@ -9289,22 +9196,12 @@ export class WebAccessService {
       catalogNeedsRegistration(result, lan, catalogProjection?.shared)
     ) {
       const { workspaces } = await readCatalog(() =>
-        this.historyAccessScope(
-          hash,
-          !lan && !this.isFullAccess(device),
-          catalogProjection?.workspaces,
-        ),
+        this.historyAccessScope(hash, catalogProjection?.workspaces),
       );
       result = projectCatalogReadScope(result, workspaces, !lan);
     }
     if (liveRead) {
-      const projection = this.projectLive(
-        sessionId,
-        result,
-        device,
-        true,
-        proof?.binding.workspaceId,
-      );
+      const projection = this.projectLive(sessionId, result, device, proof?.binding.workspaceId);
       if (proof) {
         try {
           result = await projection.finally(proof.assertCurrent);

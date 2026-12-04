@@ -2495,6 +2495,14 @@ export class TypeScriptBackend {
       case "lead-worker-remove":
         orchestration.removeWorker(sessionId, projectAgentId(params.worker));
         break;
+      case "lead-worker-continue":
+        return orchestration.continueWorker(
+          sessionId,
+          projectAgentId(params.worker),
+          deviceId,
+          params,
+          (id) => assertAssignmentWorkspace(scope, id),
+        );
       case "lead-worker-stop": {
         const worker = projectAgentId(params.worker);
         const result = await orchestration.stopWorker(sessionId, worker, deviceId);
@@ -2642,7 +2650,7 @@ export class TypeScriptBackend {
     };
     const live: LaneHost["live"] = async (sessionId, intent) => {
       const bridge = dsh(sessionId);
-      if (bridge) return bridge.live(sessionId, true);
+      if (bridge) return this.#dshSessionProvider.workerLive(sessionId);
       const agent = session(sessionId)?.agent;
       if (agent === "codex")
         return this.#withWebRead((owner) =>
@@ -2854,6 +2862,12 @@ export class TypeScriptBackend {
         web: (read) => this.#withWebRead(read),
         antigravityEnabled: antigravityAcpEnabled(this.environment),
       }),
+      continuationResult: async (id) => this.#readStates?.workerContinuationResult(id),
+      workerEvidenceEvents: async (id, limit) =>
+        (await (dsh(id)?.workerEvidenceEvents(id, limit) ??
+          this.#readStates?.workerEvidenceEvents(id, limit))) ?? [],
+      personSend: async (request) =>
+        this.#requestWebSession(request, { restrictCodexNativePolicy: true }),
       endedTurns: async (sessionId) => {
         const bridge = dsh(sessionId);
         if (bridge) return bridge.endedTurns(sessionId);

@@ -26,7 +26,7 @@ export const WORKER_TURN_SOURCES_TABLES = `
 
 export type WorkerTaskSource = {
   requestId: string;
-  source: "worker-send" | "host-forwarded";
+  source: "worker-send" | "host-forwarded" | "user-continue";
 };
 
 export function rememberWorkerTask(
@@ -35,12 +35,29 @@ export function rememberWorkerTask(
   laneId: string,
   requestId: string,
   source: WorkerTaskSource["source"],
-): void {
-  database
-    .prepare(
-      "INSERT OR IGNORE INTO orchestration_worker_tasks(lead_id,lane_id,request_id,source) VALUES(?,?,?,?)",
-    )
-    .run(leadId, laneId, requestId, source);
+): boolean {
+  return Boolean(
+    database
+      .prepare(
+        "INSERT OR IGNORE INTO orchestration_worker_tasks(lead_id,lane_id,request_id,source) VALUES(?,?,?,?)",
+      )
+      .run(leadId, laneId, requestId, source).changes,
+  );
+}
+
+export function hasWorkerContinuationTask(
+  database: DatabaseSync,
+  leadId: string,
+  laneId: string,
+  requestId: string,
+): boolean {
+  return (
+    database
+      .prepare(
+        "SELECT 1 FROM orchestration_worker_tasks WHERE lead_id=? AND lane_id=? AND request_id=? AND source='user-continue'",
+      )
+      .get(leadId, laneId, requestId) !== undefined
+  );
 }
 
 export function bindWorkerTaskStart(

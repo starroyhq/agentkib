@@ -86,6 +86,7 @@ import { decodedSessionImage, sessionImageResult } from "../../session-images";
 import type { DocumentOptions, SessionDocument } from "../../session-model";
 import type { NativeSession } from "../../session-store";
 import { dshTurnOrigin, type LeadTurnOrigin } from "../../lead-turn-origin";
+import { dshTurnOutcome } from "./dsh-turn-outcome";
 import { projectContextUsage, type ContextUsage } from "../../context-usage";
 import type { QuitWorkNativeQueue } from "../../sessions/quit-work";
 import { DshQuitAdmission, DshQuitQueueSampling, readDshQuitQueue } from "./dsh-quit-queue";
@@ -731,19 +732,6 @@ const nativeTurn = (turnId: unknown) => {
   const number = Number(turnId.slice("dsh-turn-".length));
   return Number.isSafeInteger(number) ? number : null;
 };
-/**
- * Why a DSH turn ended, in the words reports use for Codex turns: a cancelled turn is DSH's
- * `aborted`, a failed one its `error`; `blocked`, `max-tokens` and `interrupted` (closed after
- * DSH stopped mid-turn) keep DSH's names.
- */
-export const dshTurnOutcome = (reason: string | null): string =>
-  reason === "aborted"
-    ? "cancelled"
-    : reason === "error"
-      ? "failed"
-      : reason && /^[a-z][a-z-]{0,31}$/.test(reason)
-        ? reason
-        : "ended";
 /** Messages waiting for the next turn. Steering is already part of the running turn. */
 const queuedFor = (state: DshBridgeSessionState | null | undefined) =>
   (state?.queue ?? []).filter((item) => item.placement === "queued");
@@ -1484,6 +1472,14 @@ export class DshBridge {
   }
 
   // ---- history ----------------------------------------------------------------------------
+
+  async workerEvidenceEvents(sessionId: string, limit: number) {
+    const nativeId = this.nativeId(sessionId);
+    const row = nativeId ? this.#catalog.get(nativeId) : undefined;
+    if (!nativeId || !row) return [];
+    const page = await this.options.localHistory?.(nativeId, row.cwd, undefined, limit);
+    return page ? dshConversationEvents(page.records) : [];
+  }
 
   /** One page, newest first in paging order; each page is chronological. */
   async events(

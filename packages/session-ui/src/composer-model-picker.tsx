@@ -11,6 +11,7 @@ import {
   type CSSProperties,
   type Ref,
 } from "react";
+import { Menu } from "@base-ui/react/menu";
 import { Popover } from "@base-ui/react/popover";
 import { Slider } from "@base-ui/react/slider";
 import { Tooltip } from "@base-ui/react/tooltip";
@@ -422,22 +423,24 @@ export function ComposerModelPicker({
         : copy.chooseModel;
   const overviewLabel = showsEffort && !readOnly ? copy.chooseEffort : copy.modelSettings;
   const writable = settings?.available && !readOnly && !disabled && !loading && !saving && !writing;
-  const fast = isFastTier(selectedTier);
-  const displayFast = isFastTier(
-    selection?.serviceTierId ?? liveReport?.serviceTierId ?? fallback?.serviceTierId ?? "",
-  );
-  const supportedTiers = settings?.options.serviceTiers?.filter((item) =>
-    panelModel?.serviceTierIds?.includes(item.id),
-  );
+  const displayedTier =
+    selection?.serviceTierId ?? liveReport?.serviceTierId ?? fallback?.serviceTierId ?? "";
+  const displayFast = isFastTier(displayedTier);
+  const offeredTiers =
+    settings?.options.serviceTiers?.filter((item) =>
+      panelModel?.serviceTierIds?.includes(item.id),
+    ) ?? [];
+  const standardTier = offeredTiers.find(({ id }) => id === "standard" || id === "default");
+  const standardId = standardTier?.id ?? "";
   const permitsTier = (tier: string) =>
     !variants || modelSupportsTier(panelModel, tier || undefined, effort);
-  const fastTier = supportedTiers?.find((item) => isFastTier(item.id) && permitsTier(item.id));
-  const otherTiers =
-    supportedTiers?.filter((item) => !isFastTier(item.id) && permitsTier(item.id)) ?? [];
-  const selectedTierOption = settings?.options.serviceTiers?.find(
-    (item) => item.id === selectedTier,
-  );
-  const fastSupported = fast && variants ? permitsTier("") : !!fastTier;
+  const alternateTiers = offeredTiers.filter(({ id }) => id !== standardId);
+  const fastTier = alternateTiers.find(({ id }) => isFastTier(id));
+  const tierMenu = alternateTiers.length > 1 || (alternateTiers.length > 0 && !fastTier);
+  const menuTiers = standardTier
+    ? offeredTiers
+    : [{ id: "", name: copy.speeds.standard }, ...offeredTiers];
+  const fastSupported = !!fastTier && permitsTier(displayFast ? standardId : fastTier.id);
   // An agent that knows no service tiers at all (DeepSeek Harness) has no Fast mode to offer.
   const tiered =
     !settings ||
@@ -458,7 +461,7 @@ export function ComposerModelPicker({
   const clearsEffort = !restoresDefaults && clearEffort && !!selection?.effort;
   const resetLabel = clearsEffort ? copy.useDefaultEffort : copy.reset;
   const onlyEffort = efforts.length === 1 ? efforts[0] : undefined;
-  useEffortMotion(popup, open && page === "effort", fast);
+  useEffortMotion(popup, open && page === "effort", displayFast);
 
   useImperativeHandle(
     pickerRef,
@@ -621,7 +624,7 @@ export function ComposerModelPicker({
             }
             className="composer-model-popup w-64 max-w-[calc(100vw-24px)] rounded-2xl border border-border bg-popover p-3 text-popover-foreground shadow-xl outline-none dark:border-white/15 dark:bg-[#2b2b2b]"
             data-peak={peak || undefined}
-            data-fast={fast || undefined}
+            data-fast={displayFast || undefined}
           >
             {!terminalModel && !loading && readError && (
               <div className="mb-2 flex flex-col items-start gap-1 px-1">
@@ -802,11 +805,74 @@ export function ComposerModelPicker({
                 ) : (
                   <>
                     <div className="flex items-start justify-between gap-2">
-                      {fastTierIds.length > 0 &&
-                      tiered &&
-                      (!nativeVariants ||
-                        displayFast ||
-                        !!panelModel?.serviceTierIds?.some(isFastTier)) ? (
+                      {tierMenu ? (
+                        <Menu.Root modal={false}>
+                          <Menu.Trigger
+                            aria-label={copy.speed}
+                            render={
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                className="size-7 rounded-lg p-0 text-muted-foreground"
+                              />
+                            }
+                          >
+                            <ComposerFastIcon active={displayFast} className="size-4" />
+                          </Menu.Trigger>
+                          <Menu.Portal>
+                            <Menu.Positioner
+                              side="bottom"
+                              align="start"
+                              sideOffset={4}
+                              className="isolate z-[100]"
+                            >
+                              <Menu.Popup
+                                aria-label={copy.speed}
+                                className="max-h-(--available-height) w-64 max-w-[calc(100vw-24px)] overflow-auto rounded-xl bg-popover p-1.5 text-popover-foreground shadow-lg ring-1 ring-border/80 outline-none"
+                              >
+                                <Menu.RadioGroup
+                                  value={displayedTier || standardId}
+                                  onValueChange={(id) => {
+                                    if (
+                                      tierWritable &&
+                                      permitsTier(id) &&
+                                      id !== (displayedTier || standardId)
+                                    )
+                                      void change({ serviceTierId: id || null });
+                                  }}
+                                >
+                                  {menuTiers.map((tier) => (
+                                    <Menu.RadioItem
+                                      key={tier.id}
+                                      value={tier.id}
+                                      label={tier.name}
+                                      closeOnClick
+                                      disabled={!tierWritable || !permitsTier(tier.id)}
+                                      className="flex cursor-default items-center gap-2 rounded-md px-2 py-1.5 text-sm outline-none data-highlighted:bg-accent data-disabled:opacity-50"
+                                    >
+                                      <span className="min-w-0 flex-1 break-words">
+                                        <span className="block">{tier.name}</span>
+                                        {"description" in tier && tier.description && (
+                                          <span className="block text-xs text-muted-foreground">
+                                            {tier.description}
+                                          </span>
+                                        )}
+                                      </span>
+                                      <Menu.RadioItemIndicator>
+                                        <Check className="size-4" aria-hidden="true" />
+                                      </Menu.RadioItemIndicator>
+                                    </Menu.RadioItem>
+                                  ))}
+                                </Menu.RadioGroup>
+                              </Menu.Popup>
+                            </Menu.Positioner>
+                          </Menu.Portal>
+                        </Menu.Root>
+                      ) : fastTierIds.length > 0 &&
+                        tiered &&
+                        (!nativeVariants ||
+                          displayFast ||
+                          !!panelModel?.serviceTierIds?.some(isFastTier)) ? (
                         <Tooltip.Root>
                           <Tooltip.Trigger
                             render={
@@ -818,7 +884,9 @@ export function ComposerModelPicker({
                                 aria-pressed={displayFast}
                                 disabled={!fastWritable}
                                 onClick={() =>
-                                  void change({ serviceTierId: fast ? null : fastTier!.id })
+                                  void change({
+                                    serviceTierId: displayFast ? standardId || null : fastTier!.id,
+                                  })
                                 }
                               />
                             }
@@ -826,7 +894,12 @@ export function ComposerModelPicker({
                             <ComposerFastIcon active={displayFast} className="size-4" />
                           </Tooltip.Trigger>
                           <TooltipContent className="border-border bg-popover text-popover-foreground dark:bg-[#2b2b2b]">
-                            {copy.fast}
+                            <span className="block">{fastTier?.name ?? copy.fast}</span>
+                            {fastTier?.description && (
+                              <span className="block font-normal text-muted-foreground">
+                                {fastTier.description}
+                              </span>
+                            )}
                           </TooltipContent>
                         </Tooltip.Root>
                       ) : (
@@ -1003,36 +1076,6 @@ export function ComposerModelPicker({
                       >
                         {effortText(onlyEffort)}
                       </Button>
-                    )}
-                    {otherTiers.length > 0 && (
-                      <label className="mt-2 flex flex-wrap items-center justify-between gap-1.5 text-xs text-muted-foreground">
-                        {copy.serviceTier}
-                        <select
-                          className="max-w-36 rounded-md border border-border bg-background px-2 py-1 text-xs disabled:opacity-50"
-                          value={selectedTier}
-                          disabled={!tierWritable}
-                          onChange={(event) => {
-                            const value = event.currentTarget.value;
-                            if (
-                              tierWritable &&
-                              (value === "" || otherTiers.some((tier) => tier.id === value))
-                            )
-                              void change({ serviceTierId: value || null });
-                          }}
-                        >
-                          <option value="">{copy.defaultModel}</option>
-                          {selectedTier && !otherTiers.some((tier) => tier.id === selectedTier) && (
-                            <option value={selectedTier} disabled>
-                              {selectedTierOption?.name ?? selectedTier}
-                            </option>
-                          )}
-                          {otherTiers.map((tier) => (
-                            <option key={tier.id} value={tier.id}>
-                              {tier.name}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
                     )}
                   </>
                 )}

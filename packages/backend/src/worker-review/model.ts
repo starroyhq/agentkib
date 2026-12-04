@@ -1,3 +1,5 @@
+import type { Lead } from "../orchestration-registry";
+
 export type ReviewRole = "author" | "reviewer";
 
 export type ReviewParticipant = {
@@ -26,6 +28,15 @@ export type ReviewStopReason =
   | "authorization-changed"
   | "auto-turn-limit"
   | "lead-paused";
+
+export function reviewLeadPause(
+  lead: Pick<Lead, "paused" | "reason">,
+): ReviewStopReason | undefined {
+  if (!lead.paused || lead.reason === "usage-limit" || lead.reason === "auto-turn-limit") return;
+  return lead.reason === "user-paused" || lead.reason === "authorization-changed"
+    ? lead.reason
+    : "lead-paused";
+}
 
 export type ReviewDelivery = {
   /** Stable for the step. Attempts change only after a verified not-dispatched receipt. */

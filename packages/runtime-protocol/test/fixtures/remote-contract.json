@@ -104,6 +104,29 @@
     }
   },
   "projectAgentOverview": {
+    "withContinuation": {
+      "request": {
+        "operation": "continue-worker",
+        "sessionId": "example-lead",
+        "worker": "example-worker",
+        "requestId": "b617e326-3733-4646-8081-fee66e83e13c",
+        "turnId": "interrupted-turn",
+        "runtimeBootId": "example-boot",
+        "locale": "zh-CN"
+      },
+      "worker": {
+        "sessionId": "example-worker",
+        "status": "idle",
+        "continuation": { "turnId": "interrupted-turn", "runtimeBootId": "example-boot" }
+      },
+      "disabled": { "sessionId": "example-worker", "status": "running", "continuation": null },
+      "oldHost": { "sessionId": "example-worker", "status": "idle" },
+      "receipt": {
+        "accepted": true,
+        "requestId": "b617e326-3733-4646-8081-fee66e83e13c",
+        "controlOutcome": "accepted"
+      }
+    },
     "withNotice": {
       "capable": true,
       "lead": {
@@ -161,6 +184,7 @@
       "candidates": [
         {
           "sessionId": "example-new-worker",
+          "agent": "codex",
           "reason": null,
           "eligibility": {
             "executionSide": "agentkib",
@@ -170,6 +194,7 @@
         },
         {
           "sessionId": "example-disconnected-worker",
+          "agent": "claude-code",
           "reason": "worker-terminal-disconnected",
           "eligibility": {
             "executionSide": "terminal",
@@ -178,7 +203,28 @@
           }
         },
         {
+          "sessionId": "example-devin-untrusted",
+          "agent": "devin",
+          "reason": "devin-workspace-untrusted",
+          "eligibility": {
+            "executionSide": "agentkib",
+            "availability": { "available": false, "reason": "devin-workspace-untrusted" },
+            "actions": { "send": false, "stop": false }
+          }
+        },
+        {
+          "sessionId": "example-devin-trust-unverified",
+          "agent": "devin",
+          "reason": "devin-workspace-trust-unverified",
+          "eligibility": {
+            "executionSide": "agentkib",
+            "availability": { "available": false, "reason": "devin-workspace-trust-unverified" },
+            "actions": { "send": false, "stop": false }
+          }
+        },
+        {
           "sessionId": "example-assigned-worker",
+          "agent": "codex",
           "reason": "session-is-a-worker",
           "assigned": true
         }
@@ -2163,6 +2209,21 @@
         "id": "example",
         "result": {
           "reason": "devin-workspace-untrusted"
+        }
+      }
+    },
+    "devinWorkspaceTrustUnverified": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "devin-workspace-trust-unverified"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "reason": "devin-workspace-trust-unverified"
         }
       }
     },

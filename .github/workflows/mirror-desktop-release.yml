@@ -1,0 +1,175 @@
+name: Mirror Desktop Release to COS
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+    secrets:
+      COS_SECRET_ID:
+        required: true
+      COS_SECRET_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing published stable desktop tag, such as v0.37.4
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-cos-publish
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  preflight:
+    name: Verify desktop release
+    if: >-
+      ${{ github.repository == 'starroyhq/agentkib' &&
+        (github.ref == 'refs/heads/main' || github.ref == format('refs/tags/{0}', inputs.tag)) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    outputs:
+      manifest: ${{ steps.release.outputs.manifest }}
+      options: ${{ steps.release.outputs.options }}
+    steps:
+      - name: Check out release workflow source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate the published release and its tagged source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_COS_SECRET_ID: ${{ secrets.COS_SECRET_ID != '' }}
+          HAS_COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$HAS_COS_SECRET_ID" != true || "$HAS_COS_SECRET_KEY" != true ]]; then
+            echo 'Desktop COS publication needs COS_SECRET_ID and COS_SECRET_KEY.' >&2
+            exit 1
+          fi
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]
+          release_sha=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
+          git merge-base --is-ancestor "$release_sha" origin/main
+          version=$(git show "$release_sha:apps/desktop/package.json" | jq -er '.version')
+          [[ "v$version" == "$RELEASE_TAG" ]]
+          remote_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq '.sha')
+          [[ "$remote_sha" == "$release_sha" ]]
+
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > "$RUNNER_TEMP/desktop-release.json"
+          jq -e --arg tag "$RELEASE_TAG" \
+            '.tag_name == $tag and .draft == false and .prerelease == false and (.published_at != null)' \
+            "$RUNNER_TEMP/desktop-release.json" >/dev/null
+
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: .github/cos/package.json
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install locked publishing SDK
+        run: pnpm --dir .github/cos install --ignore-workspace --frozen-lockfile --ignore-scripts
+
+      - name: Test the desktop mirror publisher
+        run: node --test .github/scripts/publish-desktop-cos.test.mjs .github/scripts/cos-multipart-upload.test.mjs
+
+      - name: Prepare the release manifest and upload matrix
+        id: release
+        run: |
+          set -euo pipefail
+          manifest=$(node .github/scripts/publish-desktop-cos.mjs manifest "$RELEASE_TAG" "$RUNNER_TEMP/desktop-release.json")
+          options=$(jq -c '.assets | keys' <<< "$manifest")
+          printf 'manifest=%s\noptions=%s\n' "$manifest" "$options" >> "$GITHUB_OUTPUT"
+
+  upload:
+    name: Mirror ${{ matrix.option }} installer
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        option: ${{ fromJSON(needs.preflight.outputs.options) }}
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      DESKTOP_OPTION: ${{ matrix.option }}
+      DESKTOP_MANIFEST: ${{ needs.preflight.outputs.manifest }}
+    steps:
+      - name: Check out release workflow source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: .github/cos/package.json
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install locked publishing SDK
+        run: pnpm --dir .github/cos install --ignore-workspace --frozen-lockfile --ignore-scripts
+
+      - name: Download the published installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          filename=$(node .github/scripts/publish-desktop-cos.mjs filename "$DESKTOP_OPTION")
+          gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP/desktop-installers" --pattern "$filename"
+
+      - name: Upload and verify the versioned installer
+        env:
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+        run: node .github/scripts/publish-desktop-cos.mjs upload "$DESKTOP_OPTION" "$RUNNER_TEMP/desktop-installers"
+
+  promote:
+    name: Publish verified desktop download index
+    needs: [preflight, upload]
+    if: needs.upload.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DESKTOP_MANIFEST: ${{ needs.preflight.outputs.manifest }}
+    steps:
+      - name: Check out release workflow source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: .github/cos/package.json
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install locked publishing SDK
+        run: pnpm --dir .github/cos install --ignore-workspace --frozen-lockfile --ignore-scripts
+
+      - name: Update the COS download index
+        env:
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+        run: node .github/scripts/publish-desktop-cos.mjs promote

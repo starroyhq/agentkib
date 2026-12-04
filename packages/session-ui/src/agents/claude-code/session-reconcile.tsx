@@ -70,7 +70,8 @@ export function writerCleanupRestartRequired(
 ) {
   return (
     access?.status === "approved" &&
-    live?.sessionId === sessionId &&
+    !!live &&
+    live.sessionId === sessionId &&
     live.executionMode === "claude-managed" &&
     live.status === "outcome-unknown" &&
     live.sendEnabled === false &&

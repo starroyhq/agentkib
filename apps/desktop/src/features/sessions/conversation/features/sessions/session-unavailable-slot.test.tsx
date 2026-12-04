@@ -141,6 +141,75 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     },
   );
 
+  it.each([
+    ["sending is enabled", { sendEnabled: true }],
+    ["the session is running", { status: "running" }],
+    ["the terminal owns the session", { executionMode: "claude-follower" }],
+    [
+      "takeover is being confirmed",
+      { state: baseSessionState({ lease: { state: "held", reason: "takeover-unconfirmed" } }) },
+    ],
+  ] satisfies [string, Partial<Live>][])(
+    "keeps the composer slot unlocked when %s",
+    (_, overrides) => {
+      const view = render(
+        <SessionUnavailableSlot
+          sessionId="s-1"
+          access={baseAccess}
+          client={{} as WebClient}
+          live={baseLive({ status: "outcome-unknown", sendEnabled: false, ...overrides })}
+          capabilities={baseCaps({ features: { "writer-cleanup-restart": { available: true } } })}
+          online
+          controlReady
+          busy={false}
+          locale="en-US"
+          refresh={vi.fn()}
+        />,
+      );
+      expect(view.container.querySelector("[data-session-composer-lock]")).not.toBeInTheDocument();
+      expect(screen.queryByText("Writes locked · Restart Mac")).not.toBeInTheDocument();
+    },
+  );
+
+  it("offers End process inside the restart lock when the host permits it", async () => {
+    const managedAction = vi.fn(async () => ({ reconciled: true }));
+    const view = render(
+      <SessionUnavailableSlot
+        sessionId="s-1"
+        access={baseAccess}
+        client={{ managedAction } as unknown as WebClient}
+        live={baseLive({
+          status: "outcome-unknown",
+          sendEnabled: false,
+          revision: 7,
+          state: baseSessionState(),
+        })}
+        capabilities={baseCaps({
+          features: {
+            "writer-cleanup-restart": { available: true },
+            "end-process": { available: true },
+          },
+        })}
+        revision={7}
+        online
+        controlReady
+        busy={false}
+        locale="en-US"
+        refresh={vi.fn()}
+      />,
+    );
+    const button = screen.getByRole("button", { name: "End process" });
+    const lock = view.container.querySelector("[data-session-composer-lock]");
+    expect(lock).toBeVisible();
+    expect(lock).toContainElement(button);
+    expect(button).toBeEnabled();
+    await act(async () => fireEvent.click(button));
+    expect(managedAction).toHaveBeenCalledExactlyOnceWith(
+      "reconcile",
+      expect.objectContaining({ endOwnedProcess: true, expectedRevision: 7 }),
+    );
+  });
+
   it("only offers permitted recovery actions in the restart card", async () => {
     const fork = vi.fn(async () => undefined);
     const live = baseLive({

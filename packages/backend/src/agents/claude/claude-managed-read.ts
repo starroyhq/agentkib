@@ -6162,11 +6162,7 @@ export class ClaudeManagedReadOwner {
     const map: Record<string, boolean> = {
       send: version && controls && continuable && live.sendEnabled === true,
       stop: writable && live.stopEnabled === true,
-      steer:
-        writable &&
-        !live.ownershipReason &&
-        live.status === "running" &&
-        live.activity !== "compacting",
+      steer: writable && live.status === "running" && live.activity !== "compacting",
       approve:
         writable &&
         !live.ownershipReason &&
@@ -6459,7 +6455,12 @@ export class ClaudeManagedReadOwner {
       record && !record.fresh
         ? this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace)
         : native?.transcript;
-    return readClaudeWorkerEndedTurns(this.dataDir, home, nativeId, transcript);
+    const runner = this.#runners.get(id);
+    const activeTurn =
+      runner?.hasWorker && runner.state.status !== "idle" ? runner.state.turnId : undefined;
+    const managed =
+      record && !record.fresh && !record.released ? { activeTurnId: activeTurn } : undefined;
+    return readClaudeWorkerEndedTurns(this.dataDir, home, nativeId, transcript, managed);
   }
 
   #mayAwaitFirstTranscript(record: ClaudeRecord): boolean {

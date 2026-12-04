@@ -1194,6 +1194,496 @@ export const REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT = {
   },
 } as const;
 
+export const REMOTE_USER_TODO_CONTRACT = {
+  container: "taskSummary",
+  field: "userTodos",
+  optional: true,
+  operation: "user-todo",
+  tool: "worker_usertodo",
+  path: "/user-todo",
+  readMethod: "GET",
+  writeMethod: "POST",
+  schema: {
+    $defs: {
+      UserTodoKind: {
+        type: "string",
+        enum: ["decision", "authorize", "action", "forward"],
+      },
+      UserTodoOption: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "label"],
+        properties: {
+          id: {
+            type: "string",
+            minLength: 1,
+            maxLength: 64,
+          },
+          label: {
+            type: "string",
+            minLength: 1,
+            maxLength: 160,
+          },
+          detail: {
+            type: "string",
+            minLength: 1,
+            maxLength: 800,
+          },
+        },
+      },
+      UserTodoSource: {
+        type: "object",
+        additionalProperties: false,
+        required: ["state"],
+        properties: {
+          state: {
+            type: "string",
+            enum: ["active", "released", "deleted"],
+          },
+          sessionId: {
+            type: "string",
+            minLength: 1,
+            maxLength: 256,
+            description: "Present only when the source session is readable by the caller.",
+          },
+          turnId: {
+            type: "string",
+            minLength: 1,
+            maxLength: 256,
+            description: "Present only with the session ID.",
+          },
+          onBehalfOf: {
+            type: "object",
+            additionalProperties: false,
+            required: ["label"],
+            properties: {
+              label: {
+                type: "string",
+                minLength: 1,
+                maxLength: 160,
+              },
+              sessionId: {
+                type: "string",
+                minLength: 1,
+                maxLength: 256,
+                description: "Present only when the participant session is readable by the caller.",
+              },
+            },
+          },
+        },
+      },
+      UserTodoChoice: {
+        oneOf: [
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["optionId"],
+            properties: {
+              optionId: {
+                type: "string",
+                minLength: 1,
+                maxLength: 64,
+              },
+            },
+          },
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["text"],
+            properties: {
+              text: {
+                type: "string",
+                minLength: 1,
+                maxLength: 4000,
+              },
+            },
+          },
+        ],
+      },
+      UserTodoDelivery: {
+        type: "object",
+        additionalProperties: false,
+        required: ["state"],
+        properties: {
+          state: {
+            type: "string",
+            enum: ["pending", "accepted", "not-dispatched", "unknown", "skipped"],
+          },
+          reason: {
+            type: "string",
+          },
+          queued: {
+            type: "boolean",
+            description: "The reply was durably queued by the normal send path.",
+          },
+        },
+      },
+      UserTodoEntry: {
+        type: "object",
+        additionalProperties: false,
+        required: [
+          "id",
+          "workspaceId",
+          "number",
+          "revision",
+          "kind",
+          "title",
+          "body",
+          "urgency",
+          "source",
+          "state",
+          "deferred",
+          "createdAt",
+          "updatedAt",
+        ],
+        properties: {
+          id: {
+            type: "string",
+            format: "uuid",
+          },
+          workspaceId: {
+            type: "string",
+            minLength: 1,
+            maxLength: 256,
+          },
+          number: {
+            type: "integer",
+            minimum: 1,
+          },
+          revision: {
+            type: "integer",
+            minimum: 1,
+          },
+          kind: {
+            $ref: "#/$defs/UserTodoKind",
+          },
+          title: {
+            type: "string",
+            minLength: 1,
+            maxLength: 160,
+          },
+          body: {
+            type: "string",
+            minLength: 1,
+            maxLength: 4000,
+          },
+          leadNote: {
+            type: "string",
+            minLength: 1,
+            maxLength: 4000,
+          },
+          urgency: {
+            type: "string",
+            enum: ["normal", "blocking"],
+          },
+          blocks: {
+            type: "string",
+            minLength: 1,
+            maxLength: 400,
+          },
+          options: {
+            type: "array",
+            items: {
+              $ref: "#/$defs/UserTodoOption",
+            },
+            minItems: 2,
+            maxItems: 6,
+          },
+          recommended: {
+            type: "object",
+            additionalProperties: false,
+            required: ["optionId", "reason"],
+            properties: {
+              optionId: {
+                type: "string",
+                minLength: 1,
+                maxLength: 64,
+              },
+              reason: {
+                type: "string",
+                minLength: 1,
+                maxLength: 800,
+              },
+            },
+          },
+          source: {
+            $ref: "#/$defs/UserTodoSource",
+          },
+          state: {
+            type: "string",
+            enum: ["open", "chosen", "done", "withdrawn", "stale"],
+          },
+          deferred: {
+            type: "boolean",
+            description: "An open item kept for later. Excluded from the active count.",
+          },
+          choice: {
+            $ref: "#/$defs/UserTodoChoice",
+          },
+          delivery: {
+            $ref: "#/$defs/UserTodoDelivery",
+          },
+          closedBy: {
+            type: "string",
+            enum: ["user", "lead"],
+          },
+          createdAt: {
+            type: "string",
+            format: "date-time",
+          },
+          updatedAt: {
+            type: "string",
+            format: "date-time",
+          },
+          closedAt: {
+            type: "string",
+            format: "date-time",
+          },
+        },
+      },
+      UserTodoSummary: {
+        type: "object",
+        additionalProperties: false,
+        required: ["count", "entries"],
+        properties: {
+          count: {
+            type: "integer",
+            minimum: 0,
+            description: "Open, non-deferred items in the caller's authorized workspaces.",
+          },
+          entries: {
+            type: "array",
+            items: {
+              $ref: "#/$defs/UserTodoEntry",
+            },
+            description:
+              "Open items (including deferred) and chosen items. History is paginated separately.",
+          },
+        },
+      },
+      UserTodoChooseRequest: {
+        oneOf: [
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["action", "id", "revision", "requestId", "optionId"],
+            properties: {
+              action: {
+                const: "choose",
+              },
+              id: {
+                type: "string",
+                format: "uuid",
+              },
+              revision: {
+                type: "integer",
+                minimum: 1,
+              },
+              requestId: {
+                type: "string",
+                format: "uuid",
+              },
+              optionId: {
+                type: "string",
+                minLength: 1,
+                maxLength: 64,
+              },
+            },
+          },
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["action", "id", "revision", "requestId", "text"],
+            properties: {
+              action: {
+                const: "choose",
+              },
+              id: {
+                type: "string",
+                format: "uuid",
+              },
+              revision: {
+                type: "integer",
+                minimum: 1,
+              },
+              requestId: {
+                type: "string",
+                format: "uuid",
+              },
+              text: {
+                type: "string",
+                minLength: 1,
+                maxLength: 4000,
+              },
+            },
+          },
+        ],
+      },
+      UserTodoMutationRequest: {
+        oneOf: [
+          {
+            $ref: "#/$defs/UserTodoChooseRequest",
+          },
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["action", "id", "revision", "requestId"],
+            properties: {
+              action: {
+                type: "string",
+                enum: ["close", "reopen"],
+              },
+              id: {
+                type: "string",
+                format: "uuid",
+              },
+              revision: {
+                type: "integer",
+                minimum: 1,
+              },
+              requestId: {
+                type: "string",
+                format: "uuid",
+              },
+            },
+          },
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["action", "id", "revision", "requestId", "on"],
+            properties: {
+              action: {
+                const: "defer",
+              },
+              id: {
+                type: "string",
+                format: "uuid",
+              },
+              revision: {
+                type: "integer",
+                minimum: 1,
+              },
+              requestId: {
+                type: "string",
+                format: "uuid",
+              },
+              on: {
+                type: "boolean",
+              },
+            },
+          },
+        ],
+      },
+      UserTodoMutationResult: {
+        description:
+          "A successful mutation omits reason and error. A refused mutation includes reason. HTTP 409 also requires error with the same value.",
+        oneOf: [
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["accepted"],
+            properties: {
+              accepted: {
+                const: true,
+              },
+              todo: {
+                $ref: "#/$defs/UserTodoEntry",
+              },
+            },
+          },
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["accepted", "reason"],
+            properties: {
+              accepted: {
+                const: false,
+              },
+              todo: {
+                $ref: "#/$defs/UserTodoEntry",
+              },
+              reason: {
+                const: "todo-changed",
+              },
+              error: {
+                const: "todo-changed",
+                description: "Required in HTTP 409 responses. Omitted in IPC results.",
+              },
+            },
+          },
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["accepted", "reason"],
+            properties: {
+              accepted: {
+                const: false,
+              },
+              todo: {
+                $ref: "#/$defs/UserTodoEntry",
+              },
+              reason: {
+                const: "todo-already-resolved",
+              },
+              error: {
+                const: "todo-already-resolved",
+                description: "Required in HTTP 409 responses. Omitted in IPC results.",
+              },
+            },
+          },
+        ],
+      },
+      UserTodoHistoryQuery: {
+        type: "object",
+        additionalProperties: false,
+        required: ["workspaceId"],
+        properties: {
+          workspaceId: {
+            type: "string",
+            minLength: 1,
+            maxLength: 256,
+          },
+          kind: {
+            $ref: "#/$defs/UserTodoKind",
+          },
+          number: {
+            type: "integer",
+            minimum: 1,
+          },
+          cursor: {
+            type: "string",
+            minLength: 1,
+            maxLength: 1024,
+          },
+          limit: {
+            type: "integer",
+            minimum: 1,
+            maximum: 50,
+          },
+        },
+      },
+      UserTodoHistoryPage: {
+        type: "object",
+        additionalProperties: false,
+        required: ["entries"],
+        properties: {
+          entries: {
+            type: "array",
+            items: {
+              $ref: "#/$defs/UserTodoEntry",
+            },
+          },
+          nextCursor: {
+            type: "string",
+            minLength: 1,
+            maxLength: 1024,
+          },
+        },
+      },
+    },
+  },
+} as const;
+
 export const REMOTE_SENT_ATTACHMENT_CONTRACT = {
   field: "attachments",
   eventKind: "user-message",
@@ -3303,6 +3793,9 @@ export const REMOTE_ERROR_CODES = {
   turnChanged: "turn-changed",
   turnEnded: "turn-ended",
   unpaired: "unpaired",
+  userTodoChanged: "todo-changed",
+  userTodoAlreadyResolved: "todo-already-resolved",
+  userTodoLimitReached: "todo-limit-reached",
   unsupportedCodexCliVersion: "unsupported-codex-cli-version",
   unsupportedEffort: "unsupported_effort",
   unsupportedEffortDetail: "unsupported-effort",
@@ -8348,6 +8841,44 @@ export const REMOTE_ERROR_CONTRACT = {
       kind: "none",
     },
   },
+  userTodoChanged: {
+    code: "todo-changed",
+    retry: "never",
+    http: {
+      status: 409,
+      body: "UserTodoMutationResult",
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "todo-changed",
+    },
+  },
+  userTodoAlreadyResolved: {
+    code: "todo-already-resolved",
+    retry: "never",
+    http: {
+      status: 409,
+      body: "UserTodoMutationResult",
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "todo-already-resolved",
+    },
+  },
+  userTodoLimitReached: {
+    code: "todo-limit-reached",
+    retry: "never",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "todo-limit-reached",
+    },
+  },
   unsupportedCodexCliVersion: {
     code: "unsupported-codex-cli-version",
     retry: "after-user-action",
@@ -9349,6 +9880,142 @@ export type ProjectAgentReviewSummary = {
   deliveryRefusalReason?: string;
   /** ISO 8601 creation time. */
   createdAt: string;
+};
+
+export type UserTodoKind = "decision" | "authorize" | "action" | "forward";
+
+export type UserTodoOption = {
+  id: string;
+  label: string;
+  detail?: string;
+};
+
+export type UserTodoSource = {
+  state: "active" | "released" | "deleted";
+  /** Present only when the source session is readable by the caller. */
+  sessionId?: string;
+  /** Present only with the session ID. */
+  turnId?: string;
+  onBehalfOf?: {
+    label: string;
+    /** Present only when the participant session is readable by the caller. */
+    sessionId?: string;
+  };
+};
+
+export type UserTodoChoice =
+  | {
+      optionId: string;
+    }
+  | {
+      text: string;
+    };
+
+export type UserTodoDelivery = {
+  state: "pending" | "accepted" | "not-dispatched" | "unknown" | "skipped";
+  reason?: string;
+  /** The reply was durably queued by the normal send path. */
+  queued?: boolean;
+};
+
+export type UserTodoEntry = {
+  id: string;
+  workspaceId: string;
+  number: number;
+  revision: number;
+  kind: UserTodoKind;
+  title: string;
+  body: string;
+  leadNote?: string;
+  urgency: "normal" | "blocking";
+  blocks?: string;
+  options?: Array<UserTodoOption>;
+  recommended?: {
+    optionId: string;
+    reason: string;
+  };
+  source: UserTodoSource;
+  state: "open" | "chosen" | "done" | "withdrawn" | "stale";
+  /** An open item kept for later. Excluded from the active count. */
+  deferred: boolean;
+  choice?: UserTodoChoice;
+  delivery?: UserTodoDelivery;
+  closedBy?: "user" | "lead";
+  createdAt: string;
+  updatedAt: string;
+  closedAt?: string;
+};
+
+export type UserTodoSummary = {
+  /** Open, non-deferred items in the caller's authorized workspaces. */
+  count: number;
+  /** Open items (including deferred) and chosen items. History is paginated separately. */
+  entries: Array<UserTodoEntry>;
+};
+
+export type UserTodoChooseRequest =
+  | {
+      action: "choose";
+      id: string;
+      revision: number;
+      requestId: string;
+      optionId: string;
+    }
+  | {
+      action: "choose";
+      id: string;
+      revision: number;
+      requestId: string;
+      text: string;
+    };
+
+export type UserTodoMutationRequest =
+  | UserTodoChooseRequest
+  | {
+      action: "close" | "reopen";
+      id: string;
+      revision: number;
+      requestId: string;
+    }
+  | {
+      action: "defer";
+      id: string;
+      revision: number;
+      requestId: string;
+      on: boolean;
+    };
+
+export type UserTodoMutationResult =
+  | {
+      accepted: true;
+      todo?: UserTodoEntry;
+    }
+  | {
+      accepted: false;
+      todo?: UserTodoEntry;
+      reason: "todo-changed";
+      /** Required in HTTP 409 responses. Omitted in IPC results. */
+      error?: "todo-changed";
+    }
+  | {
+      accepted: false;
+      todo?: UserTodoEntry;
+      reason: "todo-already-resolved";
+      /** Required in HTTP 409 responses. Omitted in IPC results. */
+      error?: "todo-already-resolved";
+    };
+
+export type UserTodoHistoryQuery = {
+  workspaceId: string;
+  kind?: UserTodoKind;
+  number?: number;
+  cursor?: string;
+  limit?: number;
+};
+
+export type UserTodoHistoryPage = {
+  entries: Array<UserTodoEntry>;
+  nextCursor?: string;
 };
 
 export type ConversationSentAttachment = {

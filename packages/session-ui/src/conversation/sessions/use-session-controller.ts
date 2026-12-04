@@ -2755,7 +2755,7 @@ export function useSessionController<Words extends ControllerWords>(
         childId,
         moveAttachments
           ? (workspaceId) => {
-              if (!moveAttachments(childId, workspaceId)) return;
+              moveAttachments(childId, workspaceId);
               const text = messageValue.current;
               setMessage("");
               if (!retention) movedText.current.set(childId, text);

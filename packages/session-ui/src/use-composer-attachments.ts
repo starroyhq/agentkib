@@ -8,13 +8,14 @@ type ComposerAttachment = {
   percent: number;
   result?: UploadedAttachment;
   failed?: boolean;
+  fromFork?: boolean;
   pendingUpload?: boolean;
   previewUrl?: string;
 };
 
 type RetainedAttachment = Omit<ComposerAttachment, "previewUrl">;
 
-export function createComposerAttachmentDrafts() {
+export function createComposerAttachmentDrafts({ forkOnly = false } = {}) {
   const drafts = new Map<string, RetainedAttachment[]>();
   let revision = 0;
   return {
@@ -26,6 +27,7 @@ export function createComposerAttachmentDrafts() {
           name: file.name,
           file,
           percent: 0,
+          fromFork: true,
           pendingUpload: true,
         })),
       );
@@ -37,7 +39,9 @@ export function createComposerAttachmentDrafts() {
       return {
         items,
         save(items: RetainedAttachment[]) {
-          if (openedAt === revision && items.length) drafts.set(key, items);
+          if (openedAt !== revision) return;
+          const retained = forkOnly ? items.filter((item) => item.fromFork) : items;
+          if (retained.length) drafts.set(key, retained);
         },
       };
     },
@@ -206,14 +210,14 @@ export function useComposerAttachments({
     const previewUrl = attachmentPreview(file);
     if (previewUrl) previewUrls.current.set(key, previewUrl);
     active.current.set(key, abort);
-    const pendingUpload =
-      replace && draftItems.current.some((item) => item.key === key && item.pendingUpload);
+    const previous = replace ? draftItems.current.find((item) => item.key === key) : undefined;
     const upload: ComposerAttachment = {
       key,
       name: file.name,
       file,
       percent: 0,
-      pendingUpload,
+      fromFork: previous?.fromFork,
+      pendingUpload: previous?.pendingUpload,
       previewUrl,
     };
     setUploads((items) =>

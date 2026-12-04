@@ -211,7 +211,9 @@ export function useSessionController<Words extends ControllerWords>(
   const { kind: surface, retention: platformRetention } = usePlatform(client);
   const desktop = surface === "desktop";
   const { warmStreams, window: retention } = platformRetention.useSessionRetention(client);
-  const [localAttachmentDrafts] = useState(createComposerAttachmentDrafts);
+  const [localAttachmentDrafts] = useState(() =>
+    createComposerAttachmentDrafts({ forkOnly: true }),
+  );
   const movedText = useRef(new Map<string, string>());
   const verifiedWindowRevision = useRef<number | undefined>(undefined);
   const selectedWindowRevision = useRef<number | undefined>(undefined);

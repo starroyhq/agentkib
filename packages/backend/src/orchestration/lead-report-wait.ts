@@ -30,7 +30,8 @@ export function leadReportDeliveryArgs(
   canSend: () => boolean,
 ): Parameters<SendLeadReport> {
   const timing = reportDeliveryTiming(report);
-  return [sessionId, deviceId, report.text, canSend, report.reportId, ...(timing ? [timing] : [])];
+  const args = [sessionId, deviceId, report.text, canSend, report.reportId] as const;
+  return timing ? [...args, timing] : [...args];
 }
 
 export function leadReportWait(

@@ -7977,6 +7977,139 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it.each(["writer-cleanup", "pending-lease"] as const)(
+      "deletes only pending queue work during a Claude write lock (%s)",
+      async (lock) => {
+        const f = fixture("2.1.286");
+        const { sessionId } = await create(f.owner);
+        async function add(text: string) {
+          return (await control(f.owner, sessionId, "queue-add", { text })).queuedSubmission.id;
+        }
+        const pending = await add("Remove this");
+        const claimed = await add("Claim in progress");
+        const dispatched = await add("Already dispatched");
+        const unknown = await add("Outcome unconfirmed");
+        const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+        host.update(sessionId, (state) => {
+          for (const work of state.work) {
+            if (work.id === claimed) work.status = "claimed";
+            if (work.id === dispatched) work.status = "dispatched";
+            if (work.id === unknown) work.status = "unknown";
+          }
+        });
+        const requestId = randomUUID();
+        const deviceId = "browser-device-a";
+        if (lock === "pending-lease") {
+          claimManagedCommand(f.root, requestId, sessionId, "held writer lease", deviceId, {
+            operation: "release",
+            runtimeBootId: f.owner.bootId,
+          });
+          dispatchManagedCommand(f.root, requestId);
+        } else {
+          const file = path.join(f.root, "claude-managed", `${sessionId}.json`);
+          const record = JSON.parse(readFileSync(file, "utf8"));
+          record.snapshot.reason = "Claude process cleanup unconfirmed: fixture";
+          writeFileSync(file, JSON.stringify(record));
+        }
+        const before = readControlReceipt(f.root, { requestId, deviceId });
+        expect(await f.owner.capabilities(sessionId, false)).toMatchObject({
+          features: { "queue-delete": { available: false } },
+        });
+        expect(await f.owner.capabilities(sessionId, true)).toMatchObject({
+          status: "outcome-unknown",
+          features: {
+            send: { available: false },
+            "queue-list": { available: true },
+            "queue-delete": { available: true },
+            "queue-add": { available: false },
+            "queue-update": { available: false },
+            "queue-reorder": { available: false },
+            "queue-pause": { available: false },
+            "queue-resume": { available: false },
+          },
+        });
+        await expect(
+          control(f.owner, sessionId, "queue-update", { queuedSubmissionId: pending, text: "No" }),
+        ).rejects.toThrow("control-outcome-unconfirmed");
+        for (const id of [claimed, dispatched, unknown])
+          await expect(
+            control(f.owner, sessionId, "queue-delete", { queuedSubmissionId: id }),
+          ).rejects.toThrow("queue-item-unavailable");
+        const deletionId = randomUUID();
+        await expect(
+          control(f.owner, sessionId, "queue-delete", {
+            requestId: deletionId,
+            queuedSubmissionId: pending,
+          }),
+        ).resolves.toMatchObject({ accepted: true, completed: true });
+        expect(readControlReceipt(f.root, { requestId: deletionId, deviceId })).toMatchObject({
+          status: "accepted",
+        });
+        expect(readControlReceipt(f.root, { requestId, deviceId })).toEqual(before);
+        expect(await f.owner.request({ operation: "queue-list", sessionId })).toMatchObject({
+          data: [
+            { id: claimed, status: "claimed" },
+            { id: dispatched, status: "dispatched" },
+            { id: unknown, status: "unknown" },
+          ],
+        });
+        expect(host.read(sessionId).work.find((work) => work.id === pending)).toMatchObject({
+          status: "cancelled",
+          input: "",
+        });
+        expect(await f.owner.capabilities(sessionId, true)).toMatchObject({
+          features: { "queue-delete": { available: false } },
+        });
+        expect(f.frames()).toEqual([]);
+      },
+    );
+
+    it.each(["claim", "delete"] as const)(
+      "commits only the first queue operation after a writer lock (%s wins)",
+      async (winner) => {
+        const f = fixture("2.1.286");
+        const { sessionId } = await create(f.owner);
+        const queued = await control(f.owner, sessionId, "queue-add", {
+          text: "First writer wins",
+        });
+        const queuedSubmissionId = queued.queuedSubmission.id;
+        const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+        const lockId = randomUUID();
+        const deviceId = "browser-device-a";
+        claimManagedCommand(f.root, lockId, sessionId, "held writer lease", deviceId, {
+          operation: "release",
+        });
+        dispatchManagedCommand(f.root, lockId);
+        const settle = () =>
+          finishManagedCommand(f.root, lockId, { accepted: true, completed: true });
+        const remove = () => control(f.owner, sessionId, "queue-delete", { queuedSubmissionId });
+        const claim = () => host.claim(sessionId, queuedSubmissionId, deviceId);
+        if (winner === "claim") {
+          const command = ClaudeHostStateStore.prototype.command;
+          vi.spyOn(ClaudeHostStateStore.prototype, "command").mockImplementationOnce(function (
+            this: ClaudeHostStateStore,
+            ...args
+          ) {
+            settle();
+            expect(claim().status).toBe("claimed");
+            return command.apply(this, args);
+          });
+          await expect(remove()).rejects.toThrow("queue-item-unavailable");
+        } else {
+          expect(await remove()).toMatchObject({ accepted: true });
+          settle();
+          expect(claim).toThrow("stale-schedule-item");
+        }
+        expect(host.read(sessionId).work).toMatchObject([
+          {
+            id: queuedSubmissionId,
+            status: winner === "claim" ? "claimed" : "cancelled",
+            input: winner === "claim" ? "First writer wins" : "",
+          },
+        ]);
+      },
+    );
+
     it("keeps legacy send and queue reads below the advanced control version", async () => {
       const f = fixture("2.1.263");
       const created = await create(f.owner);

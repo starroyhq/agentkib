@@ -36,7 +36,8 @@ import {
 } from "../../session-controller-history";
 import {
   completedForkReceipt,
-  canRecoverByFork as canFork,
+  canActDuringRecovery,
+  sessionActionConnectionReady,
   dispatchSessionAction,
   describeSettingsWrite,
   closeSettingsWriteFeedback,
@@ -2266,9 +2267,7 @@ export function useSessionController<Words extends ControllerWords>(
       !access ||
       !live ||
       settingsLocked(live) ||
-      (action !== "inspect" &&
-        action !== "resume" &&
-        (!online || (!controlReady && action !== "fork"))) ||
+      !sessionActionConnectionReady(action, { online, controlReady, capabilities, live, access }) ||
       capabilities?.sessionId !== selected ||
       !capabilities?.features[action]?.available ||
       (live.activity === "compacting" && blockedWhileCompacting(action)) ||
@@ -2372,7 +2371,8 @@ export function useSessionController<Words extends ControllerWords>(
       !checked?.features[action]?.available ||
       (action === "fork" && !accessRef.current?.device?.manage) ||
       (action !== "inspect" &&
-        ((!canFork(action, checked) && (refreshRequired.current || !streamReady.current)) ||
+        ((!canActDuringRecovery(action, checked, next, accessRef.current) &&
+          (refreshRequired.current || !streamReady.current)) ||
           blocksOutcome(id, action)))
     ) {
       if (sameVisit()) {

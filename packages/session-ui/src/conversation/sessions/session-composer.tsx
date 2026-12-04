@@ -1067,31 +1067,8 @@ export function SessionComposer({
     <div
       ref={composerRoot}
       hidden={!!renderWriteLock}
-      className={
-        renderWriteLock ? "hidden" : "relative w-full max-w-3xl shrink-0 self-center space-y-2"
-      }
+      className={renderWriteLock ? "hidden" : "space-y-2"}
     >
-      {provider && !("controls" in provider) && (
-        <TurnNotice live={live} locale={locale} surface={surface} />
-      )}
-      {turnNotice && RegisteredTurnNotice && (
-        <RegisteredTurnNotice
-          key={selected}
-          reason={turnNotice.reason}
-          reasonCopy={(locale, code, surface) =>
-            sessionReason(locale, code, surface, platformCopy.unavailableReason)
-          }
-          locale={locale}
-          sessionId={surface === "desktop" ? selected : undefined}
-        />
-      )}
-      {queuePanel?.surface === "managed" && (
-        <SessionSendQueue
-          session={session}
-          key={JSON.stringify([selected, access?.bootId, access?.device?.id])}
-          agent={queuePanel.agent}
-        />
-      )}
       <SessionComposerInput
         editorContextKey={selected}
         onSubmit={() => {
@@ -1324,7 +1301,29 @@ export function SessionComposer({
   );
   // Hide the same mounted editor so attachments and the caret survive the write lock.
   return (
-    <>
+    <div className="relative w-full max-w-3xl shrink-0 self-center space-y-2">
+      {!renderWriteLock && provider && !("controls" in provider) && (
+        <TurnNotice live={live} locale={locale} surface={surface} />
+      )}
+      {!renderWriteLock && turnNotice && RegisteredTurnNotice && (
+        <RegisteredTurnNotice
+          key={selected}
+          reason={turnNotice.reason}
+          reasonCopy={(locale, code, surface) =>
+            sessionReason(locale, code, surface, platformCopy.unavailableReason)
+          }
+          locale={locale}
+          sessionId={surface === "desktop" ? selected : undefined}
+        />
+      )}
+      {queuePanel?.surface === "managed" && (
+        <SessionSendQueue
+          session={session}
+          key={JSON.stringify([selected, access?.bootId, access?.device?.id])}
+          agent={queuePanel.agent}
+          composerLocked={!!renderWriteLock}
+        />
+      )}
       {renderWriteLock?.({
         text: composerValue,
         items: [
@@ -1334,7 +1333,7 @@ export function SessionComposer({
         ],
       })}
       {composer}
-    </>
+    </div>
   );
 }
 

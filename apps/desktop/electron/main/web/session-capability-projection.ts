@@ -169,6 +169,8 @@ export function projectClaudeCapabilities(
           (operation !== "adopt-terminal" || device.id === "desktop-local") &&
           (operation !== "handover-terminal" || device.send === true) &&
           (!["attachments", "queue-steer"].includes(operation) || device.send === true) &&
+          (!(operation === "queue-delete" && data.executionMode === "claude-managed") ||
+            device.send === true) &&
           (operation !== "goal-draft" ||
             (data.executionMode === "claude-managed" && device.send === true));
         return [

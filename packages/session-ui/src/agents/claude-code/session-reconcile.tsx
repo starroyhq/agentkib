@@ -265,7 +265,7 @@ export function ClaudeSessionReconcile({
   }
 
   const actions: SessionStatusSlotAction[] = [];
-  if (!restart || canEnd) {
+  if (!restart) {
     actions.push({
       id: "end-process",
       label: recovery.endProcess,

@@ -1734,6 +1734,11 @@ it("sends after the lock clears with fresh policy and reports intervening deskto
         expect.stringContaining("ChatGPT ran other turns while it waited"),
         expect.any(Function),
         expect.any(String),
+        {
+          count: 1,
+          since: expect.any(Number),
+          sourceLaneIds: [f.orchestration.status(leadId)!.lanes[0]!.id],
+        },
       );
     },
     { timeout: 4_000 },
@@ -1758,6 +1763,11 @@ it("sends after the lock clears with fresh policy and reports intervening deskto
       ),
       expect.any(Function),
       expect.any(String),
+      {
+        count: 1,
+        since: expect.any(Number),
+        sourceLaneIds: [f.orchestration.status(leadId)!.lanes[0]!.id],
+      },
     );
   });
   expect(f.nativeCalls.filter(({ method }) => method === "turn/start")).toHaveLength(1);
@@ -1792,6 +1802,11 @@ it("reports native policy refusal at delivery without starting a writer", async 
         expect.stringContaining("native-policy-approval-policy-mismatch"),
         expect.any(Function),
         expect.any(String),
+        {
+          count: 1,
+          since: expect.any(Number),
+          sourceLaneIds: [f.orchestration.status(leadId)!.lanes[0]!.id],
+        },
       ),
     { timeout: 4_000 },
   );

@@ -144,6 +144,7 @@ const unscopedMultiTarget = [
   "lead-worker-stop",
   "lead-worker-continue",
   REMOTE_WORKER_ROLE_CONTRACT.controlOperation,
+  "notification-lead-report-wait",
   "notification-worker-status",
   "schedule-invalidate",
   "schedule-list",

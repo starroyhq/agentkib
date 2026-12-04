@@ -312,8 +312,8 @@ export class WebReadRequests {
       indexGeneration,
       indexEnabled: () => indexEnabled(dataDir),
       recordResult: (target, result, options) => this.#resultObserver?.(target, result, options),
-      taskStarted: (sessionId, requestId, turnId) =>
-        this.#observeAcpTaskStart(sessionId, requestId, turnId),
+      taskStarted: (sessionId, requestId, turnId, continuation) =>
+        this.#observeAcpTaskStart(sessionId, requestId, turnId, continuation),
       turnEnded: (...args) =>
         this.#observeLane((observer) => observer.turnEnded(...args, undefined, true)),
       laneWaiting: (sessionId, turnId) =>
@@ -675,9 +675,17 @@ export class WebReadRequests {
     this.#dshQueue?.observe(sessionId);
   }
 
-  #observeAcpTaskStart(sessionId: string, requestId: string, turnId?: string) {
+  #observeAcpTaskStart(
+    sessionId: string,
+    requestId: string,
+    turnId?: string,
+    continuation?: boolean,
+  ) {
     this.#serialQueue.observeTaskStart(sessionId, requestId, (origin) =>
-      this.#observeLane((observer) => observer.taskStarted?.(sessionId, origin, turnId)),
+      this.#observeLane((observer) => {
+        if (continuation) observer.taskStarted?.(sessionId, origin, turnId, undefined, true);
+        else observer.taskStarted?.(sessionId, origin, turnId);
+      }),
     );
   }
 

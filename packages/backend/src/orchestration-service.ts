@@ -182,6 +182,7 @@ import {
   workerHostQueue,
   workerIsRunning,
   workerLimit,
+  workerLimitBlocksAfterProbe,
   workerMessageOperation,
   workerReason,
   workerStatus,
@@ -212,7 +213,13 @@ export type LaneEndedTurn = LaneTurnEnd & {
 };
 
 export interface WorkerObserver {
-  taskStarted?(sessionId: string, requestId: string, turnId?: string, updateTitle?: boolean): void;
+  taskStarted?(
+    sessionId: string,
+    requestId: string,
+    turnId?: string,
+    updateTitle?: boolean,
+    continuation?: boolean,
+  ): void;
   turnEnded(
     sessionId: string,
     turnId: string,
@@ -431,6 +438,7 @@ export class OrchestrationService {
         enabledLead: (id) => this.#enabledLead(id),
         inAssignedWorkspace: (lane) => this.#inAssignedWorkspace(lane),
         readState: (id) => this.#readState(id, "send"),
+        refreshQuota: (id) => this.lanes.refreshWorkerUsageLimit?.(id),
         send: (lead, worker, review) =>
           this.#send(lead, { worker, mode: "queue", text: review.delivery.text }, review),
       },
@@ -844,8 +852,9 @@ export class OrchestrationService {
     return this.registry.get(sessionId)!;
   }
 
-  /** The lead's usage limit is over: release the hold and retry eligible reports. */
+  /** Release eligible reports and resume collaboration after a native quota update. */
   limitEnded(sessionId: string): Promise<void> | void {
+    if (this.registry.leadOfLane(sessionId)) this.#kickReviews();
     if (this.registry.get(sessionId)?.reason !== "usage-limit") {
       this.#releaseUsageHold(sessionId, Date.now());
       return;
@@ -1176,10 +1185,13 @@ export class OrchestrationService {
     requestId: string,
     turnId?: string,
     updateTitle?: boolean,
+    continuation?: boolean,
   ): void {
-    if (!this.registry.taskStarted(sessionId, requestId, turnId, updateTitle)) return;
+    if (!this.registry.taskStarted(sessionId, requestId, turnId, updateTitle) && !continuation)
+      return;
     const owner = this.registry.leadOfLane(sessionId);
-    if (turnId && owner) this.#reviews.start(owner.lead.sessionId, owner.lane, requestId);
+    if (turnId && owner)
+      this.#reviews.start(owner.lead.sessionId, owner.lane, requestId, continuation);
     this.delegationChanged();
   }
 
@@ -1667,7 +1679,7 @@ export class OrchestrationService {
             turnId && meta?.kind === "turn-ended"
               ? this.#reviews.observeEnd(
                   database,
-                  leadId,
+                  lead,
                   lane,
                   turnId,
                   sources,
@@ -1675,7 +1687,7 @@ export class OrchestrationService {
                   report.reviewReply,
                   report.reviewLimit,
                 )
-              : this.#reviews.observeLimit(database, leadId, lane, meta);
+              : this.#reviews.observeLimit(database, lead, lane, meta);
           reviewChanged ||= review?.changed === true;
           if (text === null || review?.suppress) continue;
           const content =
@@ -2433,11 +2445,7 @@ export class OrchestrationService {
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       limit = workerLimit(live);
       queue = workerHostQueue(live);
-      if (
-        limit &&
-        quotaBlocksTask() &&
-        (refreshed !== undefined || limit.resetsAt === null || limit.resetsAt > Date.now())
-      )
+      if (limit && quotaBlocksTask() && workerLimitBlocksAfterProbe(limit, refreshed, Date.now()))
         return refuse("worker-usage-limited", {
           resetsAt: limit.resetsAt,
           continueAt: limit.continueAt,

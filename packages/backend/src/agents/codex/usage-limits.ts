@@ -233,10 +233,13 @@ export class CodexUsageLimits {
     });
   }
 
-  projectLive(sessionId: string, live: Record<string, unknown>) {
-    return live.executionMode === "codex-managed"
-      ? { ...live, usageLimit: this.view(sessionId) }
-      : live;
+  projectLive(sessionId: string, live: Record<string, unknown>, worker = false) {
+    if (live.executionMode !== "codex-managed") return live;
+    return {
+      ...live,
+      usageLimit: this.view(sessionId),
+      ...(worker && this.#limits.get(sessionId)?.pendingRead && { usageLimitPending: true }),
+    };
   }
 
   /**

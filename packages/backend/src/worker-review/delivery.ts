@@ -10,7 +10,12 @@ import {
   type ReviewStopReason,
   type WorkerReview,
 } from "./model";
-import { finishWorkerReview, reviewRequestId } from "./state";
+import {
+  finishWorkerReview,
+  holdForParticipantQuota,
+  quotaHoldStartedAt,
+  reviewRequestId,
+} from "./state";
 
 export type ReviewPreflight =
   | {
@@ -20,7 +25,7 @@ export type ReviewPreflight =
       deviceId?: string;
       pause?: ReviewStopReason | "lead-usage-limit";
     }
-  | { state: "removed" | "limited" | "waiting-limit" }
+  | { state: "removed" | "waiting-limit" }
   | { state: "refused"; reason: string };
 
 export type ReviewDispatch =
@@ -109,42 +114,48 @@ export class WorkerReviewDeliveryPump {
 
   async #advance(review: WorkerReview) {
     const participant = review.participants[review.waitingFor];
-    const delivery = review.delivery;
+    const { delivery: original } = review;
     const now = this.#now();
     const expiresAt = review.updatedAt + REVIEW_EXPIRY_MS;
-    const uncertain = delivery.status === "dispatching" || delivery.status === "unknown";
+    const uncertain = original.status === "dispatching" || original.status === "unknown";
     if (uncertain) {
       // Older dispatch claims may only have the timestamp of the last state transition.
       const deadline = Math.min(
         expiresAt,
-        (delivery.dispatchedAt ?? review.updatedAt) + REVIEW_STALL_MS,
+        (original.dispatchedAt ?? review.updatedAt) + REVIEW_STALL_MS,
       );
-      if (Math.min(delivery.nextAt, deadline) <= now)
+      if (Math.min(original.nextAt, deadline) <= now)
         await this.#reconcile(review, participant, deadline);
       return;
     }
-    if (expiresAt <= now) return this.#finish(review, "expired");
-    if (delivery.status === "pending" && delivery.nextAt > now) return;
+    const quotaHeld = quotaHoldStartedAt(review) !== undefined;
+    if (!quotaHeld && expiresAt <= now) return this.#finish(review, "expired");
+    if (original.status === "pending" && original.nextAt > now) return;
     let gate: ReviewPreflight;
     try {
       gate = await this.options.preflight(review, participant);
     } catch {
-      if (delivery.status === "pending") this.#defer(review, delivery);
+      if (!quotaHeld && original.status === "pending") this.#defer(review, original);
       return;
     }
     if (gate.state === "removed") return this.#finish(review, "participant-removed");
-    if (gate.state === "limited") return this.#finish(review, "participant-limited");
-    if (gate.state === "waiting-limit") return this.#hold(review, "participant-usage-limit");
+    if (
+      gate.state === "waiting-limit" ||
+      (gate.state === "refused" && gate.reason === REMOTE_ERROR_CODES.workerUsageLimited)
+    )
+      return this.#holdQuota(review);
     if (gate.state === "ready" && gate.pause !== undefined && gate.pause !== "lead-usage-limit")
       return this.#hold(review, gate.pause);
     if (gate.state === "refused") {
-      if (delivery.status === "pending") this.#refuse(review, gate.reason, false);
+      if (!quotaHeld && original.status === "pending") this.#refuse(review, gate.reason, false);
       return;
     }
     if (gate.state !== "ready") return;
     const resumed = this.#replaceHold(review, undefined);
     if (!resumed) return;
     review = resumed;
+    const { delivery } = review;
+    if (review.updatedAt + REVIEW_EXPIRY_MS <= now) return this.#finish(review, "expired");
     if (
       delivery.status === "queued" &&
       !gate.busy &&
@@ -222,11 +233,8 @@ export class WorkerReviewDeliveryPump {
   #refuse(review: WorkerReview, reason: string, verified: boolean) {
     const now = this.#now();
     const refusalReason = fixedRefusal(reason);
-    const refusedAt = review.delivery.refusedAt ?? now;
-    if (now - refusedAt >= REVIEW_STALL_MS)
-      return this.#finish(review, "delivery-failed", refusalReason);
     const attempt = review.delivery.attempt + (verified ? 1 : 0);
-    this.#defer(review, {
+    const pending: ReviewDelivery = {
       ...review.delivery,
       status: "pending",
       dispatchedAt: undefined,
@@ -234,9 +242,14 @@ export class WorkerReviewDeliveryPump {
       requestId: verified
         ? reviewRequestId(review, review.waitingFor, review.round, attempt)
         : review.delivery.requestId,
-      refusedAt,
       refusalReason,
-    });
+    };
+    if (refusalReason === REMOTE_ERROR_CODES.workerUsageLimited)
+      return this.#holdQuota(review, { ...pending, nextAt: now + reportRetryDelay(1) });
+    const refusedAt = pending.refusedAt ?? now;
+    if (now - refusedAt >= REVIEW_STALL_MS)
+      return this.#finish(review, "delivery-failed", refusalReason);
+    this.#defer(review, { ...pending, refusedAt });
   }
 
   #defer(review: WorkerReview, delivery: ReviewDelivery) {
@@ -260,13 +273,39 @@ export class WorkerReviewDeliveryPump {
     this.#replaceHold(review, hold);
   }
 
+  #holdQuota(review: WorkerReview, delivery?: ReviewDelivery) {
+    const next = holdForParticipantQuota(review, this.#now(), delivery);
+    if (next !== review) this.store.replace(review, next);
+  }
+
   #replaceHold(review: WorkerReview, hold: WorkerReview["hold"]) {
-    if (hold === review.hold) return review;
+    const quotaHeldAt = quotaHoldStartedAt(review);
+    if (hold === review.hold && (hold !== undefined || quotaHeldAt === undefined)) return review;
+    const now = this.#now();
+    const released = hold === undefined && quotaHeldAt !== undefined;
+    const extend = (time: number) =>
+      time + (released ? Math.max(0, now - Math.max(time, quotaHeldAt)) : 0);
+    const { queuedAt, refusedAt } = review.delivery;
     const delivery =
-      hold === undefined && review.delivery.status === "running"
-        ? { ...review.delivery, runningAt: this.#now() }
-        : review.delivery;
-    const next = { ...review, delivery, hold, revision: review.revision + 1 };
+      hold !== undefined
+        ? review.delivery
+        : {
+            ...review.delivery,
+            ...(review.delivery.status === "running" && { runningAt: now }),
+            ...(queuedAt !== undefined && { queuedAt: extend(queuedAt) }),
+            ...(refusedAt !== undefined && { refusedAt: extend(refusedAt) }),
+            ...(review.delivery.refusalReason === REMOTE_ERROR_CODES.workerUsageLimited && {
+              refusalReason: undefined,
+            }),
+          };
+    const next = {
+      ...review,
+      delivery,
+      hold,
+      quotaHeldAt: hold === undefined ? undefined : quotaHeldAt,
+      updatedAt: extend(review.updatedAt),
+      revision: review.revision + 1,
+    };
     return this.store.replace(review, next) ? next : undefined;
   }
 

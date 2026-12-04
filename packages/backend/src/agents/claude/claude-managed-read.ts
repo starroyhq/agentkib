@@ -327,6 +327,7 @@ import {
   fenceClaudeSchedulePermit,
   resumeClaudeScheduleQueue,
   resumeClaudeScheduleControl,
+  scheduledWorkerStart,
   type ClaudeSchedulePermit,
 } from "./claude-schedule-recovery";
 import { createClaudeUsageLimitAccountReader } from "./claude-usage-limit-account";
@@ -1760,10 +1761,7 @@ export class ClaudeManagedReadOwner {
             (id) => this.#load(id),
             (current) => this.#validate(current),
           ),
-        onTaskStarted: (requestId, turnId) =>
-          this.#hostState.observeTaskStart(id, requestId, (sessionId, origin) =>
-            this.#workerObserver?.taskStarted?.(sessionId, origin, turnId),
-          ),
+        onTaskStarted: scheduledWorkerStart(this.#hostState, id, () => this.#workerObserver),
         beforeStart: () => this.#beforeRunnerStart(id),
         blockScope: this.sessions.claudeBlockScope?.(record.nativeId, record.workspace),
         ...(record.terminalHandover ? { terminalHandover: true } : {}),

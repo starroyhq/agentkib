@@ -1131,8 +1131,8 @@ export class WebReadRequests {
     return result;
   }
 
-  antigravityWorkerAvailable(sessionId: string) {
-    return this.#antigravity.workerAvailable(sessionId);
+  antigravityWorkerRefusal(sessionId: string) {
+    return this.#antigravity.workerRefusal(sessionId);
   }
 
   antigravityWorkerEvents(sessionId: string, limit: number) {

@@ -107,7 +107,6 @@ async function fixture({
     })),
   );
   const hostDispatches: HostSessionRequest["host"][] = [];
-  const team = new Map<string, "lead" | "worker">();
   const queues = new Map<string, Record<string, unknown>[]>();
   const queueReads: Record<string, unknown>[] = [];
   const queueReceipts = new Map<
@@ -156,11 +155,7 @@ async function fixture({
       }
       if (input.operation === "catalog") return { sessions, workspaces };
       if (input.operation === "catalog-scope")
-        return {
-          handled: true,
-          session: sessions.find(({ id }) => id === input.sessionId),
-          independentOfProjectAgent: !team.has(String(input.sessionId)),
-        };
+        return { handled: true, session: sessions.find(({ id }) => id === input.sessionId) };
       if (input.operation === "background-tasks") return { enabled: false };
       if (input.operation === "provider-validate-control")
         return validateEmbeddedControl(input.call as HostControlValidationCall);
@@ -178,7 +173,6 @@ async function fixture({
           features: {
             "queue-add": { available: true },
             compact: { available: true },
-            delete: { available: true },
             ...(queues.has(session.id) && {
               "queue-list": { available: true },
               "queue-delete": { available: true },
@@ -207,9 +201,7 @@ async function fixture({
           }),
         };
       if (
-        !["queue-add", "queue-delete", "send", "stop", "compact", "delete"].includes(
-          String(input.operation),
-        )
+        !["queue-add", "queue-delete", "send", "stop", "compact"].includes(String(input.operation))
       )
         throw new Error("unexpected-fixture-operation");
       hostDispatches.push(host);
@@ -289,9 +281,7 @@ async function fixture({
     ...(lan ? { lanAddress, allowPlaintext: true } : {}),
   });
 
-  async function device(
-    kind: "full" | "restricted" | "send-only" | "queue-only" | "organize-only",
-  ) {
+  async function device(kind: "full" | "restricted" | "send-only" | "queue-only") {
     let cookie: string | undefined;
     let csrf: string | undefined;
     let bearer: string | undefined;
@@ -358,7 +348,6 @@ async function fixture({
       await approveLegacyBrowser(service, cookie!, {
         send: kind !== "queue-only",
         advancedControl: kind !== "send-only",
-        ...(kind === "organize-only" && { organize: true, manage: false }),
       });
     }
     const paired = await http("/access");
@@ -368,13 +357,7 @@ async function fixture({
       control(
         provider: ProviderCase,
         workspaceId: string,
-        operation:
-          | "queue-add"
-          | "queue-delete"
-          | "send"
-          | "stop"
-          | "compact"
-          | "delete" = "queue-add",
+        operation: "queue-add" | "queue-delete" | "send" | "stop" | "compact" = "queue-add",
         path = operation === "send" || operation === "stop" ? `/${operation}` : "/managed/action",
         extra: Record<string, unknown> = {},
       ) {
@@ -398,7 +381,6 @@ async function fixture({
     service,
     sharedControl,
     hostDispatches,
-    team,
     queues,
     queueReads,
     queueReceipts,
@@ -1149,50 +1131,3 @@ describe("host session-control admission by provider and device", () => {
     expect(host.hostDispatches[0]).not.toHaveProperty("restrictCodexNativePolicy");
   });
 });
-
-it.each(["lead", "worker"] as const)(
-  "requires organize and manage to delete a remote %s at dispatch time",
-  async (role) => {
-    const f = await fixture();
-    const restricted = await f.device("organize-only");
-    const noOrganize = await f.device("restricted");
-    const full = await f.device("full");
-    const [codex, claude] = providers;
-    for (const [provider, managed] of [
-      [codex, false],
-      [claude, true],
-    ] as const) {
-      const sessionId = `${provider.agent}:allowed`;
-      const capabilities = `${managed ? "/managed/capabilities" : "/codex/capabilities"}?agent=${provider.agent}&sessionId=${sessionId}`;
-      const deletion = (device: typeof restricted) =>
-        device.control(provider, "allowed", "delete", "/managed/action", { agent: provider.agent });
-      expect(await restricted.http(capabilities)).toMatchObject({
-        status: 200,
-        body: { features: { delete: { available: true } } },
-      });
-      f.team.set(sessionId, role);
-      expect(await deletion(restricted)).toMatchObject({
-        status: 403,
-        body: { error: "permission_denied", controlOutcome: "not-dispatched" },
-      });
-      expect(await deletion(noOrganize)).toMatchObject({
-        status: 403,
-        body: { error: "permission_denied" },
-      });
-      expect(f.dispatched).not.toEqual(
-        expect.arrayContaining([expect.objectContaining({ sessionId, operation: "delete" })]),
-      );
-      expect(await restricted.http(capabilities)).toMatchObject({
-        status: 200,
-        body: { features: { delete: { available: false, reason: "permission_denied" } } },
-      });
-      expect((await deletion(full)).status).toBe(200);
-      f.team.delete(sessionId);
-      expect((await deletion(restricted)).status).toBe(200);
-      expect(f.hostDispatches.at(-1)).toMatchObject({
-        requireIndependentDelete: true,
-        request: { operation: "delete", sessionId },
-      });
-    }
-  },
-);

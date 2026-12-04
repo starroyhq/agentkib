@@ -1,4 +1,3 @@
-import { independentSessionForDelete } from "./session-delete-scope";
 import {
   REMOTE_CAPABILITIES,
   REMOTE_ERROR_CODES,
@@ -1027,15 +1026,6 @@ async function respondSessionCapabilities(
     session.agent === "codex"
       ? projectCodexCapabilities(result, latest, access, stillAllowed, lanOwnerWait)
       : projectClaudeCapabilities(result, latest, access, verified);
-  const features: Record<string, { available: boolean; reason?: string } | undefined> =
-    projected.features;
-  if (
-    features.delete?.available &&
-    latest.manage !== true &&
-    !(await independentSessionForDelete(svc, sessionId))
-  ) {
-    features.delete = { available: false, reason: REMOTE_ERROR_CODES.permissionDenied };
-  }
   const planModes = sessionProviderDeclaration(session.agent)?.planProgress?.executionModes;
   const mode = snapshotField(result, "executionMode");
   const planProgress = stillAllowed && typeof mode === "string" && planModes?.includes(mode);

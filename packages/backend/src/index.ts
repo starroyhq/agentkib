@@ -2904,37 +2904,8 @@ export class TypeScriptBackend {
       dispatch,
     );
   }
-  #independentOfProjectAgent(sessionId: string) {
-    const registry = this.#orchestration?.registry;
-    return !!registry && !registry.get(sessionId) && !registry.leadOfLane(sessionId);
-  }
-
   #requestHostSession({ target, request, ...options }: HostSessionRequest) {
     const { restrictCodexNativePolicy, approvalAudit, terminalDisplay } = options;
-    if (
-      request.operation === "catalog-scope" &&
-      typeof request.sessionId === "string" &&
-      !options.scope
-    ) {
-      const sessionId = request.sessionId;
-      return Promise.resolve(this.#requestWebSession(request, options)).then((scope) => ({
-        ...(scope as Record<string, unknown>),
-        independentOfProjectAgent: this.#independentOfProjectAgent(sessionId),
-      }));
-    }
-    if (
-      options.requireIndependentDelete &&
-      request.operation === "delete" &&
-      (typeof request.sessionId !== "string" || !this.#independentOfProjectAgent(request.sessionId))
-    ) {
-      return {
-        accepted: false,
-        completed: false,
-        requestId: request.requestId,
-        controlOutcome: "not-dispatched",
-        reason: REMOTE_ERROR_CODES.permissionDenied,
-      };
-    }
     if (target === "claude-code" && options.claudeSendPhase && request.operation === "send")
       return this.#claudeSessionProvider!.hostSend(request, options.claudeSendPhase);
     if (isDesktopWorkspaceResumePreview({ target, request, ...options }))

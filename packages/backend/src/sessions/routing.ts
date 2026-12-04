@@ -67,7 +67,6 @@ const hostSessionEnvelope = z.strictObject({
     catalogProof: z.literal(true).optional(),
     // Host-derived device scope for native send policies stays outside the user's receipt fingerprint.
     restrictCodexNativePolicy: z.literal(true).optional(),
-    requireIndependentDelete: z.literal(true).optional(),
     workspaceResume: workspaceResumeConsentSchema.optional(),
     approvalAudit: approvalAuditContextSchema.optional(),
     scope: sessionScopeClaimSchema.optional(),

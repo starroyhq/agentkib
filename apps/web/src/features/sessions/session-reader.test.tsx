@@ -1,4 +1,4 @@
-import { SessionSendQueue } from "@agentkib/session-ui";
+import { SessionHeaderStatus, SessionSendQueue } from "@agentkib/session-ui";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +9,7 @@ import { useSession } from "@/features/conversation/web-session-context";
 import { webLayoutCopy } from "@agentkib/session-ui";
 import { claudeConnectionReason } from "@agentkib/session-ui";
 import { sessionReason } from "@/features/conversation/session-copy";
+import { sessionDisplayState } from "@/features/conversation/web-session-display";
 
 vi.mock("@/features/conversation/web-session-context", () => ({
   useSession: vi.fn(),
@@ -128,6 +129,66 @@ it("replaces the Web composer during a verified restart and restores text and at
   expect(staged).toBeVisible();
   expect(screen.queryByRole("dialog", { name: "草稿已保留" })).not.toBeInTheDocument();
 });
+
+it.each([false, true])(
+  "keeps a device without send permission read-only during a write lock (advanced control: %s)",
+  (advancedControl) => {
+    state = {
+      ...state,
+      online: true,
+      controlReady: true,
+      busy: false,
+      canSend: false,
+      message: "",
+      client: {} as ReturnType<typeof useSession>["client"],
+      access: {
+        ...state.access!,
+        status: "approved",
+        experimentalEnabled: true,
+        device: {
+          id: "browser",
+          name: "Browser",
+          accessMode: "full",
+          send: false,
+          approve: false,
+          advancedControl,
+        },
+      },
+      current: { ...state.current!, agent: "claude-code" },
+      live: {
+        sessionId: "first",
+        executionMode: "claude-managed",
+        status: "outcome-unknown",
+        revision: 2,
+        sendEnabled: false,
+        approvals: [],
+      },
+      capabilities: {
+        sessionId: "first",
+        executionMode: "claude-managed",
+        status: "outcome-unknown",
+        features: { "writer-cleanup-restart": { available: true } },
+      },
+    };
+    render(
+      <>
+        <header>
+          <SessionHeaderStatus
+            locale={state.locale}
+            reconnecting={false}
+            status={sessionDisplayState(state, "web")}
+          />
+        </header>
+        <SessionReader />
+      </>,
+    );
+    expect(screen.getByText("仅可查看").closest(".reader-composer")).toBeVisible();
+    expect(screen.getByRole("banner")).toHaveTextContent("需重启电脑");
+    expect(screen.getAllByText("需重启电脑")).toHaveLength(1);
+    expect(document.querySelector("[data-session-composer-lock]")).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: state.t.message })).not.toBeInTheDocument();
+  },
+);
 
 function viewport(height = 1200) {
   const node = state.scroll.current!;

@@ -298,6 +298,10 @@ export function SessionReader({
     selectedLive,
     session.capabilities,
   );
+  const readOnlyDuringRestart =
+    writerRestart && !access.device?.send ? (
+      <SessionDetailReadOnlyFooter message={t.readOnly} />
+    ) : undefined;
   const writeLockLabel = claudeComposerWriteLock(
     selected,
     access,
@@ -554,12 +558,16 @@ export function SessionReader({
                 connectionStatusInBanner={!!banner && !composerBanner}
                 connectionNoticeInToolbar={connectionNoticeInToolbar}
                 writeLockLabel={writeLockLabel}
-                renderWriteLock={writerRestart ? unavailableSlot : undefined}
+                renderWriteLock={
+                  writerRestart
+                    ? (draft) => readOnlyDuringRestart ?? unavailableSlot(draft)
+                    : undefined
+                }
                 retryRef={retrySendRef}
                 key={selected}
               />
             ) : writerRestart ? (
-              unavailableSlot()
+              (readOnlyDuringRestart ?? unavailableSlot())
             ) : composerSurface === "basic" ? (
               <BasicSessionComposer
                 key={selected}

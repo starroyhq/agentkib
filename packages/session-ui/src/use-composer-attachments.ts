@@ -206,7 +206,16 @@ export function useComposerAttachments({
     const previewUrl = attachmentPreview(file);
     if (previewUrl) previewUrls.current.set(key, previewUrl);
     active.current.set(key, abort);
-    const upload: ComposerAttachment = { key, name: file.name, file, percent: 0, previewUrl };
+    const pendingUpload =
+      replace && draftItems.current.some((item) => item.key === key && item.pendingUpload);
+    const upload: ComposerAttachment = {
+      key,
+      name: file.name,
+      file,
+      percent: 0,
+      pendingUpload,
+      previewUrl,
+    };
     setUploads((items) =>
       replace ? items.map((item) => (item.key === key ? upload : item)) : [...items, upload],
     );
@@ -225,7 +234,9 @@ export function useComposerAttachments({
       .then((result) => {
         if (!abort.signal.aborted)
           setUploads((items) =>
-            items.map((item) => (item.key === key ? { ...item, percent: 100, result } : item)),
+            items.map((item) =>
+              item.key === key ? { ...item, percent: 100, result, pendingUpload: false } : item,
+            ),
           );
       })
       .catch(() => {
@@ -233,7 +244,9 @@ export function useComposerAttachments({
         releasePreview(key);
         setUploads((items) =>
           items.map((item) =>
-            item.key === key ? { ...item, failed: true, previewUrl: undefined } : item,
+            item.key === key
+              ? { ...item, failed: true, pendingUpload: false, previewUrl: undefined }
+              : item,
           ),
         );
       })
@@ -244,7 +257,8 @@ export function useComposerAttachments({
 
   const uploadForkFiles = useEffectEvent(() => {
     for (const item of draftItems.current)
-      if (item.pendingUpload && item.file) upload(item.key, item.file, true);
+      if (item.pendingUpload && item.file && !active.current.has(item.key))
+        upload(item.key, item.file, true);
   });
   useEffect(() => {
     if (canUpload) uploadForkFiles();

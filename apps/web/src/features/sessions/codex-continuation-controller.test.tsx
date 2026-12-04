@@ -140,24 +140,33 @@ async function open(host: ReturnType<typeof baseFixture>) {
   return view;
 }
 
-it.each([true, false])(
+it.each(["accepted", "refused", "interrupted-upload"] as const)(
   "moves a locked draft only after a confirmed fork (%s)",
-  async (accepted) => {
+  async (outcome) => {
     const host = baseFixture(baseIdle("original", "claude-code"), "claude-code");
     const access = await host.client.access();
     vi.mocked(host.client.access).mockResolvedValue({
       ...access,
       device: { ...access.device!, attachments: true },
     });
+    let interrupted: AbortSignal | undefined;
     const upload = vi
       .spyOn(host.client, "uploadAttachment")
-      .mockImplementation(async (id, file) => ({
-        id: `${id}-attachment`,
-        name: file.name,
-        mime: file.type,
-        size: file.size,
-        version: "1",
-      }));
+      .mockImplementation(async (id, file, _progress, signal) => {
+        if (outcome === "interrupted-upload" && id === "forked" && signal && !interrupted) {
+          interrupted = signal;
+          await new Promise<void>((_, reject) =>
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+          );
+        }
+        return {
+          id: `${id}-attachment`,
+          name: file.name,
+          mime: file.type,
+          size: file.size,
+          version: "1",
+        };
+      });
     const capabilities = vi.mocked(host.client.sessionCapabilities);
     const readCapabilities = capabilities.getMockImplementation()!;
     capabilities.mockImplementation(async (id, agent, signal) => {
@@ -173,7 +182,7 @@ it.each([true, false])(
         },
       };
     });
-    if (!accepted)
+    if (outcome === "refused")
       host.request.mockRejectedValueOnce(new ApiError(403, "permission_denied", "not-dispatched"));
     const onSessionChange = vi.fn();
     const conversation = (sessionId: string, refreshRevision = 0) => (
@@ -212,7 +221,7 @@ it.each([true, false])(
         expect.objectContaining({ operation: "fork" }),
       ),
     );
-    if (!accepted) {
+    if (outcome === "refused") {
       fireEvent.click(await screen.findByRole("button", { name: "Draft saved" }));
       const draft = screen.getByRole("dialog", { name: "Draft saved" });
       expect(draft).toHaveTextContent("Unsent text");
@@ -245,7 +254,10 @@ it.each([true, false])(
     expect(
       await screen.findByRole("button", { name: "Remove attachment: draft.txt" }),
     ).toBeVisible();
-    expect(upload).toHaveBeenCalledTimes(2);
+    if (outcome === "interrupted-upload") expect(interrupted?.aborted).toBe(true);
+    await waitFor(() =>
+      expect(upload).toHaveBeenCalledTimes(outcome === "interrupted-upload" ? 3 : 2),
+    );
     expect(host.request.mock.calls.map(([path]) => path)).toEqual(["managed/action"]);
   },
 );

@@ -949,6 +949,12 @@ it("reports the observed terminal once when history recovery reaches its deadlin
     vi.useRealTimers();
     history.resolve(handoffFixture());
   }
+  run.orchestration.resume(f.leadId, deviceId);
+  const followup = await run.invoke("worker_send", { ...worker, text: "After history timeout" });
+  expect(followup).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+  expect(f.peers.flatMap((peer) => peer.prompts()).map(promptText)).toContain(
+    "After history timeout",
+  );
 });
 
 describe("Antigravity A3 over isolated ACP", () => {

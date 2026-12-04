@@ -329,7 +329,7 @@ export function useSessionController<Words extends ControllerWords>(
     [retention, warmStreams, warmScope],
   );
   const selectedAgent = sessions.find((item) => item.id === selected)?.agent;
-  const { capabilities, capabilityScope, verifyCapabilities, clearCapabilities } =
+  const { capabilityView, capabilityScope, verifyCapabilities, clearCapabilities } =
     useSessionCapabilities({
       client,
       selected,
@@ -338,13 +338,13 @@ export function useSessionController<Words extends ControllerWords>(
       live,
       epoch: capabilitiesEpoch,
     });
+  const { capabilities } = capabilityView;
   const [settingsIntentBinding, setSettingsIntentBinding] = useState("");
-  const settingsBinding = capabilityScope;
-  const settingsChangedHere = !!settingsBinding && settingsIntentBinding === settingsBinding;
+  const settingsChangedHere = !!capabilityScope && settingsIntentBinding === capabilityScope;
   const [settingsFeedback, setSettingsFeedback] = useState<SettingsFeedback>();
   const [actionUnavailable, setActionUnavailable] = useState<{ binding: string; reason: string }>();
   const actionUnavailableReason =
-    actionUnavailable?.binding === settingsBinding ? actionUnavailable.reason : undefined;
+    actionUnavailable?.binding === capabilityScope ? actionUnavailable.reason : undefined;
   const entryNotice = useRef<{ sessionId: string; ignoredId?: string } | undefined>(undefined);
   const liveValue = useRef<Live | undefined>(undefined);
   const controlProjection = useRef<Live | undefined>(undefined);
@@ -2373,7 +2373,7 @@ export function useSessionController<Words extends ControllerWords>(
         if (settingsContext && (!desktop || !outcomeUnknown))
           reportSettings("notDispatched", reason);
         else if (!settingsContext)
-          setActionUnavailable(outcomeUnknown ? undefined : { binding: settingsBinding, reason });
+          setActionUnavailable(outcomeUnknown ? undefined : { binding: capabilityScope, reason });
         if (!settingsContext || outcomeUnknown) {
           retryAction.sync(!ended && !outcomeUnknown && !settingsContext, {
             sessionId: id,
@@ -2390,7 +2390,7 @@ export function useSessionController<Words extends ControllerWords>(
       return;
     }
     if (action === "settings" && Object.keys(fields).length)
-      setSettingsIntentBinding(settingsBinding);
+      setSettingsIntentBinding(capabilityScope);
     const sessionAgent = sessions.find((session) => session.id === id)?.agent;
     const perform = (body: SessionActionBody) =>
       dispatchSessionAction(client, sessionAgent, action, body);
@@ -2589,7 +2589,7 @@ export function useSessionController<Words extends ControllerWords>(
         );
         if (ended && stillCurrent()) {
           retryAction.clear();
-          setActionUnavailable({ binding: settingsBinding, reason: "steer-turn-ended" });
+          setActionUnavailable({ binding: capabilityScope, reason: "steer-turn-ended" });
         }
       }
       return undefined;
@@ -2830,7 +2830,7 @@ export function useSessionController<Words extends ControllerWords>(
     liveContentVersion,
     client,
     embedded,
-    capabilities,
+    ...capabilityView,
     forkCheckAvailable: !!(
       online &&
       access?.status === "approved" &&

@@ -78,7 +78,10 @@ export function useSessionCapabilities({
   useLayoutEffect(() => {
     scope.current = { binding, key };
   }, [binding, key]);
-  const [snapshot, setSnapshot] = useState<{ binding: string; value: SessionCapabilities }>();
+  const [settled, setSettled] = useState<{
+    binding: string;
+    value?: SessionCapabilities;
+  }>();
   const request = useRef<
     | { key: string; abort: AbortController; promise: Promise<SessionCapabilities | undefined> }
     | undefined
@@ -103,14 +106,14 @@ export function useSessionCapabilities({
             (mode && value.executionMode && mode !== value.executionMode) ||
             (owner !== undefined && value.execution && owner !== value.execution.owner)
           ) {
-            setSnapshot(undefined);
+            setSettled({ binding });
             return;
           }
-          setSnapshot({ binding, value });
+          setSettled({ binding, value });
           return value;
         },
         () => {
-          if (!abort.signal.aborted && scope.current.key === key) setSnapshot(undefined);
+          if (!abort.signal.aborted && scope.current.key === key) setSettled({ binding });
           return undefined;
         },
       )
@@ -131,11 +134,15 @@ export function useSessionCapabilities({
   const clearCapabilities = useCallback(() => {
     request.current?.abort.abort();
     request.current = undefined;
-    setSnapshot(undefined);
+    setSettled(undefined);
   }, []);
+  const capabilities = settled?.binding === binding ? settled.value : undefined;
   return {
     capabilityScope: binding,
-    capabilities: snapshot?.binding === binding ? snapshot.value : undefined,
+    capabilityView: {
+      capabilities,
+      capabilitiesLoading: !!binding && settled?.binding !== binding,
+    },
     verifyCapabilities,
     clearCapabilities,
   };

@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
+import { readNativeQueueOrigin } from "../agents/dsh/queue-migration-origin";
 import { hasWorkerTasksTable } from "../orchestration-turn-sources";
 
 export const serialQueuePrefix = "serial-session-queue:";
@@ -43,23 +44,20 @@ export function withdrawWorkerQueue(
   const reason = review ? REMOTE_ERROR_CODES.delegationPaused : REMOTE_ERROR_CODES.workerRemoved;
   const origins = database
     .prepare(`SELECT task.request_id AS requestId, command.device_id AS deviceId,
-      CASE WHEN json_valid(command.result)
-        THEN json_extract(command.result,'$.queuedSubmission.id') END AS itemId,
-      json_extract(command.evidence,'$.executionMode')='claude-managed' AS managed,
-      CASE WHEN json_valid(command.result) THEN json_type(command.result,'$.accepted')='true'
-        AND COALESCE(json_extract(command.result,'$.controlOutcome'),'accepted')='accepted' END AS accepted
+      json_extract(command.result,'$.queuedSubmission.id') AS itemId,
+      json_extract(command.evidence,'$.executionMode')='claude-managed' AS managed
     FROM orchestration_worker_tasks task JOIN managed_commands command ON command.request_id=task.request_id
     WHERE task.lead_id=? AND task.lane_id=? AND task.turn_id IS NULL
       AND (? IS NULL OR task.request_id=?)
       AND command.session_id=? AND command.phase IN ('dispatched','resolved')
       AND CASE WHEN json_valid(command.evidence)
         THEN json_extract(command.evidence,'$.operation')='queue-add'
-          AND json_extract(command.evidence,'$.executionMode') IN ('claude-managed','devin-print','antigravity-acp-managed','dsh-follower')
+          AND json_extract(command.evidence,'$.executionMode') IN ('claude-managed','devin-print','antigravity-acp-managed')
           AND ((?=0 AND task.source='worker-send') OR
             (task.source='host-forwarded' AND json_extract(command.evidence,'$.executionMode')='claude-managed'))
-          AND (accepted OR (json_extract(command.evidence,'$.executionMode')='dsh-follower'
-            AND (command.result IS NULL OR CASE WHEN json_valid(command.result)
-              THEN json_extract(command.result,'$.controlOutcome')='unknown' END))) END`)
+      END
+      AND CASE WHEN json_valid(command.result) THEN json_type(command.result,'$.accepted')='true'
+        AND COALESCE(json_extract(command.result,'$.controlOutcome'),'accepted')='accepted' END`)
     .all(
       leadId,
       lane.id,
@@ -72,13 +70,15 @@ export function withdrawWorkerQueue(
     deviceId: string;
     itemId: string | null;
     managed: 0 | 1;
-    accepted: 0 | 1 | null;
   }[];
-  const byItem = new Map(
-    origins.filter(({ accepted }) => accepted === 1).map((origin) => [origin.itemId, origin]),
-  );
-  const byRequest = new Map(origins.map((origin) => [origin.requestId, origin]));
-  if (!byRequest.size) return [];
+  const byItem = new Map(origins.map((origin) => [origin.itemId, origin]));
+  const nativeOrigin = review
+    ? undefined
+    : database.prepare(`SELECT task.request_id AS requestId, command.device_id AS deviceId, 0 AS managed
+      FROM orchestration_worker_tasks task JOIN managed_commands command ON command.request_id=task.request_id
+      WHERE task.lead_id=? AND task.lane_id=? AND task.request_id=? AND task.turn_id IS NULL
+        AND task.source='worker-send' AND command.session_id=? AND command.phase IN ('dispatched','resolved')
+        AND CASE WHEN json_valid(command.evidence) THEN json_extract(command.evidence,'$.operation')='queue-add' END`);
   const prefix = `${serialQueuePrefix}${session}:`;
   const states = database
     .prepare(`SELECT session_id,record FROM claude_host_states
@@ -98,11 +98,13 @@ export function withdrawWorkerQueue(
     const state = readWithdrawalState(row.record);
     const before = withdrawn.length;
     for (const item of state.work) {
-      const migrated = item.dshQueueMigration?.requestId;
-      const origin =
-        migrated && migrated === item.originRequestId
-          ? byRequest.get(migrated)
-          : byItem.get(item.id);
+      const migrated = readNativeQueueOrigin(item);
+      if (migrated && !migrated.confirmed) continue;
+      const origin = migrated
+        ? (nativeOrigin?.get(leadId, lane.id, migrated.requestId, session) as
+            | Pick<(typeof origins)[number], "requestId" | "deviceId" | "managed">
+            | undefined)
+        : byItem.get(item.id);
       if (
         !origin ||
         Boolean(origin.managed) !== (row.session_id === session) ||
@@ -163,7 +165,6 @@ function canWithdraw(item: ClaudeHostWork): boolean {
   return (
     item.kind === "queue" &&
     (item.status === "pending" || item.status === "claimed") &&
-    item.dispatchedAt === undefined &&
-    item.dshQueueMigration?.cursor !== null
+    item.dispatchedAt === undefined
   );
 }

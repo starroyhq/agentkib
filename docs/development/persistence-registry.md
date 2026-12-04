@@ -80,7 +80,7 @@
 | `claude_host_states` | `claude-host-state.ts` | 行版本、队列结构和修订号有约束。v1 队列项的可选 `editedByDeviceId` 记录最后编辑者，`deviceId` 与 `originDeviceId` 保留原归属。旧版照常读写 v1，忽略多出的字段。未知队列种类或阶段可能永远不派发。 |
 | `dsh_queue_migrations` | `agents/dsh/dsh-queue-migration.ts` | 每个串行队列作用域和原请求一行。保存剪除的意图、暂存正文和原生附件证据。剪除核实后和队列生效在同一事务提交，退役后保留原请求号。旧宿主忽略该表，DSH 的宿主待发在再次升级时暂停等恢复。 |
 | `orchestration_leads`                                                                  | `orchestration-registry.ts`                                    | 行版本严格，一个坏版本可能影响全部委派。未知 Agent 条目可保留。                      |
-| `orchestration_released_worker_tasks` | `orchestration/released-worker-tasks.ts` | 主控释放前在同一事务保存原派活的会话、请求号和已确认轮次身份，用于挡住改派后的迟到汇报。只存标识，无正文。旧版忽略该旁表，原有委派与回执仍可读，回到新版时恢复旧轮次过滤。 |
+| `orchestration_released_worker_tasks` | `orchestration/released-worker-tasks.ts` | 取消主控或移出 Worker 时，同一事务保留仍可能迟到的任务身份与释放时间：没有开始且未证实未派发，或已开始且没有终报去重键。删除会话时清该会话的行，未开始的请求结清为未派发时由触发器清行。每会话最多 200 行，超出时删最早的行并记诊断。旧版照常读取委派与回执，回执触发器同样可清行。新版重启后继续过滤已留档的原轮次。 |
 | `orchestration_report_keys`                                                            | `orchestration-report-keys.ts`                                 | 以原报告与轮次标识做去重。改变键格式会令旧版找不到早期记录。                         |
 | `claude_terminal_report_queues`、`claude_report_admissions`、`claude_report_handbacks` | `claude-report-delivery-ledger.ts`、`claude-bridge-reports.ts` | 新增表。0.37.2 只读每绑定的旧 JSON；再次升级要接收旧版写下的报表并按标识去重。       |
 | `conversation_read_*`、`claude_turn_meta`                                              | `read-state-ledger.ts`、`managed-ledger.ts`                    | 可补表和列，主要影响已读、终态和用时统计。                                           |

@@ -1,5 +1,6 @@
 import {
   bindReleasedWorkerTurn,
+  forgetReleasedWorkerSession,
   retainReleasedWorkerTasks,
 } from "./orchestration/released-worker-tasks";
 import type { ProjectAgentAutoTurnWarning } from "@agentkib/runtime-protocol";
@@ -287,6 +288,7 @@ export class LeadRegistry {
       database: DatabaseSync,
       unsupportedLanes: unknown[],
     ) => { lead: Lead | null; value: T },
+    deletedSessionId?: string,
   ) {
     const database = this.#open();
     try {
@@ -299,17 +301,22 @@ export class LeadRegistry {
         this.recordsActivationWork && stored ? activationReportKeys(stored.lead) : undefined;
       const previousLanes = stored?.lead.lanes.slice() ?? [];
       const settled: string[] = [];
+      let trimmed = 0;
+      const withdraw = (lane: Lane) => {
+        const tasks = withdrawWorkerQueue(database, sessionId, lane);
+        for (const task of tasks) {
+          settled.push(task.origin);
+          if (task.attempt) settled.push(task.attempt);
+        }
+        if (lane.sessionId !== deletedSessionId)
+          trimmed += retainReleasedWorkerTasks(database, sessionId, lane.id, lane.sessionId);
+        return tasks;
+      };
       if (stored) importReportKeys(database, stored.lead);
       const { lead, value } = fn(stored?.lead ?? null, database, stored?.unsupportedLanes ?? []);
       if (lead === null) {
         if (row) {
-          for (const lane of previousLanes) {
-            for (const task of withdrawWorkerQueue(database, sessionId, lane)) {
-              settled.push(task.origin);
-              if (task.attempt) settled.push(task.attempt);
-            }
-            retainReleasedWorkerTasks(database, sessionId, lane.id, lane.sessionId);
-          }
+          for (const lane of previousLanes) withdraw(lane);
           database.prepare("DELETE FROM orchestration_leads WHERE session_id=?").run(sessionId);
         }
       } else {
@@ -327,10 +334,8 @@ export class LeadRegistry {
         );
         if (removedLanes.length) {
           for (const lane of removedLanes) {
-            for (const task of withdrawWorkerQueue(database, sessionId, lane)) {
+            for (const task of withdraw(lane)) {
               addLeadRecord(lead, "send", lane.id, task.origin, "not-dispatched");
-              settled.push(task.origin);
-              if (task.attempt) settled.push(task.attempt);
             }
           }
           const removed = JSON.stringify(removedLanes.map(({ id }) => id));
@@ -354,7 +359,9 @@ export class LeadRegistry {
             }),
           );
       }
+      if (deletedSessionId) forgetReleasedWorkerSession(database, deletedSessionId);
       database.exec("COMMIT");
+      if (trimmed) console.warn(`AgentKib trimmed ${trimmed} released Worker task identities`);
       for (const id of settled) notifyManagedCommandResolution(this.dataDir, id);
       return value;
     } catch (error) {
@@ -472,13 +479,17 @@ export class LeadRegistry {
   }
 
   /** Changes one lead; `fn` may return null to remove it. Throws `lead-unavailable` when absent. */
-  update<T>(sessionId: string, fn: (lead: Lead) => T): T {
-    return this.#transaction(sessionId, (lead) => {
-      if (!lead) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
-      const value = fn(lead);
-      lead.revision++;
-      return { lead, value };
-    });
+  update<T>(sessionId: string, fn: (lead: Lead) => T, deletedSessionId?: string): T {
+    return this.#transaction(
+      sessionId,
+      (lead) => {
+        if (!lead) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
+        const value = fn(lead);
+        lead.revision++;
+        return { lead, value };
+      },
+      deletedSessionId,
+    );
   }
 
   /** Register a lead send or a host-forwarded message before sending it to its Worker. */
@@ -904,13 +915,25 @@ export class LeadRegistry {
     });
   }
 
-  remove(sessionId: string, queueChanged?: (worker: string) => void): boolean {
-    const workers = this.#transaction(sessionId, (lead) => ({
-      lead: null,
-      value: lead?.lanes.map((lane) => lane.sessionId) ?? null,
-    }));
+  remove(
+    sessionId: string,
+    queueChanged?: (worker: string) => void,
+    sessionDeleted = false,
+  ): boolean {
+    const workers = this.#transaction(
+      sessionId,
+      (lead) => ({
+        lead: null,
+        value: lead?.lanes.map((lane) => lane.sessionId) ?? null,
+      }),
+      sessionDeleted ? sessionId : undefined,
+    );
     for (const worker of workers ?? []) queueChanged?.(worker);
     return workers !== null;
+  }
+
+  forgetReleasedSession(sessionId: string): void {
+    this.#transaction(sessionId, (lead) => ({ lead, value: undefined }), sessionId);
   }
 }
 

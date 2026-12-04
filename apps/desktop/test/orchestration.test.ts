@@ -36,6 +36,7 @@ import {
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import { workerTaskTerminalKey } from "../../../packages/backend/src/orchestration-worker-task-recovery";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import { serialQueuePrefix } from "../../../packages/backend/src/sessions/worker-queue-withdrawal";
 import { projectAgentRpcRefusal } from "../../../packages/backend/src/project-agent-refusal";
@@ -6590,7 +6591,7 @@ describe("orchestration service", () => {
     expect(calls).toEqual([]);
   });
 
-  it.each(["release", "delete"] as const)(
+  it.each(["release", "delete", "remove"] as const)(
     "%s withdraws only the old Lead's pending tasks and keeps the running turn and personal queue",
     async (operation) => {
       const root = directory();
@@ -6655,8 +6656,10 @@ describe("orchestration service", () => {
       lives.set(sessionId, { status: "running", turnId: "old-running", stopEnabled: true });
 
       if (operation === "release") expect(await before.release(LEAD)).toBe(true);
-      else await before.sessionGone(LEAD);
-      expect(before.status(LEAD)).toBeNull();
+      else if (operation === "delete") await before.sessionGone(LEAD);
+      else before.removeWorker(LEAD, sessionId);
+      if (operation === "remove") expect(before.status(LEAD)?.lanes).toEqual([]);
+      else expect(before.status(LEAD)).toBeNull();
       expect(invalidated).toHaveBeenCalledExactlyOnceWith(sessionId);
       expect(calls).toEqual([]);
       expect(lives.get(sessionId)).toMatchObject({ status: "running", turnId: "old-running" });
@@ -6725,20 +6728,35 @@ describe("orchestration service", () => {
     },
   );
 
-  it("discards an old result found only in native history without suppressing a later user's turn", async () => {
+  it.each([
+    "history ID",
+    "empty history ID",
+    "native message",
+    "alias",
+    "receipt turn",
+    "request ID",
+  ] as const)("discards a backfilled released turn identified only by its %s", async (identity) => {
     const root = directory();
     const nextLead = "claude-other";
     const requestId = randomUUID();
-    const promptId = "old-native-prompt";
+    const oldTurn = "previous-turn";
+    const key = "previous-turn-evidence";
+    const historyOnly = identity === "history ID" || identity === "empty history ID";
     const now = Date.now();
     const ends = [
       {
-        turnId: "old-history-result",
-        taskTurnId: promptId,
+        turnId:
+          identity === "request ID"
+            ? requestId
+            : historyOnly || identity === "native message"
+              ? "other-runtime-turn"
+              : key,
+        ...(historyOnly && { historyTurnId: oldTurn }),
+        ...(identity === "native message" && { taskTurnId: key }),
         outcome: "completed",
         startedAt: new Date(now + 1_000).toISOString(),
         endedAt: new Date(now + 2_000).toISOString(),
-        replyText: "Late result from the released lead",
+        replyText: identity === "empty history ID" ? null : "Late result from the released lead",
       },
       {
         turnId: "personal-history-result",
@@ -6764,13 +6782,23 @@ describe("orchestration service", () => {
     const sessionId = await assignWorker(subject);
     const lane = subject.status(LEAD)!.lanes[0]!;
     subject.registry.rememberWorkerTask(LEAD, lane.id, requestId, "Delegated before release");
-    claimManagedCommand(root, requestId, sessionId, "fingerprint", DEVICE, {
-      operation: "send",
-      executionMode: "claude-follower",
-      nativeMessageId: promptId,
-    });
-    dispatchManagedCommand(root, requestId);
-    finishManagedCommand(root, requestId, { accepted: true, controlOutcome: "accepted" });
+    if (historyOnly || identity === "alias")
+      subject.workerTaskStarted(sessionId, requestId, oldTurn);
+    if (identity === "alias")
+      subject.registry.updateReports(LEAD, (_lead, keys) => keys.turnKeys(lane, oldTurn, [key]));
+    if (identity === "native message" || identity === "receipt turn") {
+      claimManagedCommand(root, requestId, sessionId, "fingerprint", DEVICE, {
+        operation: "send",
+        executionMode: "claude-follower",
+        ...(identity === "native message" && { nativeMessageId: key }),
+      });
+      dispatchManagedCommand(root, requestId);
+      finishManagedCommand(root, requestId, {
+        accepted: true,
+        controlOutcome: "accepted",
+        ...(identity === "receipt turn" && { turnId: key }),
+      });
+    }
     await subject.release(LEAD);
     subject.designate({ ...OWNER, sessionId: nextLead });
     await subject.assignWorkers({ ...OWNER, sessionId: nextLead, workers: [sessionId] });
@@ -6778,6 +6806,97 @@ describe("orchestration service", () => {
     expect(sent).toEqual([
       { sessionId: nextLead, text: expect.stringContaining("The person's new result") },
     ]);
+    const lead = subject.status(nextLead)!;
+    expect(subject.registry.reportedKeys(lead, lead.lanes[0]!, [ends[0]!.turnId]).size).toBe(0);
+  });
+
+  function releasedRequestIds(root: string, sessionId: string) {
+    const db = openManagedLedger(root)!;
+    try {
+      return db
+        .prepare(`SELECT request_id FROM orchestration_released_worker_tasks
+        WHERE session_id=? ORDER BY request_id`)
+        .all(sessionId)
+        .map((row) => row.request_id);
+    } finally {
+      db.close();
+    }
+  }
+
+  it("keeps released identities only while a late result can still arrive", async () => {
+    const root = directory();
+    const { lanes } = host();
+    const subject = service(lanes, root);
+    const worker = await assignWorker(subject);
+    const lane = subject.status(LEAD)!.lanes[0]!;
+    const remember = (turnId?: string) => {
+      const id = randomUUID();
+      subject.registry.rememberWorkerTask(LEAD, lane.id, id);
+      if (turnId) subject.workerTaskStarted(worker, id, turnId);
+      return id;
+    };
+    const delivered = remember("already-reported");
+    remember("canonical");
+    const running = remember("still-running");
+    const pending = remember();
+    const refused = remember();
+    const resolve = (id: string) =>
+      finishManagedCommand(root, id, { accepted: false, controlOutcome: "not-dispatched" });
+    for (const id of [pending, refused])
+      claimManagedCommand(root, id, worker, "fingerprint", DEVICE, { operation: "send" });
+    resolve(refused);
+    subject.registry.updateReports(LEAD, (_lead, keys) => {
+      keys.rememberDurable(lane, workerTaskTerminalKey(delivered));
+      keys.turnKeys(lane, "canonical", ["prior-history-alias"]);
+      keys.rememberDurable(lane, "prior-history-alias");
+    });
+
+    await subject.release(LEAD);
+    expect(releasedRequestIds(root, worker)).toEqual([pending, running].sort());
+    resolve(pending);
+    expect(releasedRequestIds(root, worker)).toEqual([running]);
+
+    await assignWorker(subject);
+    const assigned = subject.status(LEAD)!.lanes[0]!;
+    const deleting = randomUUID();
+    subject.registry.rememberWorkerTask(LEAD, assigned.id, deleting);
+    subject.workerTaskStarted(worker, deleting, "deleted-while-assigned");
+    await subject.sessionGone(worker);
+    expect(releasedRequestIds(root, worker)).toEqual([]);
+    expect(subject.status(LEAD)?.lanes).toEqual([]);
+  });
+
+  it("caps released identities per session and diagnoses trimming of the oldest", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const root = directory();
+      const { lanes } = host();
+      const subject = service(lanes, root);
+      const worker = await assignWorker(subject);
+      const originalLane = subject.status(LEAD)!.lanes[0]!;
+      const oldId = randomUUID();
+      subject.registry.rememberWorkerTask(LEAD, originalLane.id, oldId);
+      subject.removeWorker(LEAD, worker);
+      vi.setSystemTime(Date.now() + 1_000);
+      await assignWorker(subject);
+      const lane = subject.status(LEAD)!.lanes[0]!;
+      subject.registry.updateReports(LEAD, (_lead, _keys, db) => {
+        db.prepare(`WITH RECURSIVE sequence(i) AS (
+          SELECT 1 UNION ALL SELECT i+1 FROM sequence WHERE i<200
+        ) INSERT INTO orchestration_worker_tasks(lead_id,lane_id,request_id,source)
+          SELECT ?, ?, 'new-request-' || i, 'worker-send' FROM sequence`).run(LEAD, lane.id);
+      });
+      await subject.release(LEAD);
+      expect(releasedRequestIds(root, worker)).toHaveLength(200);
+      expect(releasedRequestIds(root, worker)).not.toContain(oldId);
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        "AgentKib trimmed 1 released Worker task identities",
+      );
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("withdraws only the removed Lead's still-unsent host tasks, including edits and a live claim", async () => {

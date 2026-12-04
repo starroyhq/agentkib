@@ -20,6 +20,7 @@ import {
   claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
+  observeManagedCommandResolutions,
 } from "../../../packages/backend/src/managed-ledger";
 import {
   checkQueueMigration,
@@ -287,48 +288,57 @@ describe("DSH queue migration journal", () => {
     expect(next.prepare(f.target, f.copy)).toBe("recut");
   });
 
+  function registerDelegatedCopy(f: ReturnType<typeof journal>) {
+    const registry = new LeadRegistry(f.root, "before");
+    registry.create({
+      sessionId: "lead",
+      deviceId: "device-a",
+      createdAt: new Date().toISOString(),
+      paused: false,
+      reason: null,
+      scope: defaultLeadScope([f.target.workspaceId]),
+    });
+    registry.registerWorkers(
+      "lead",
+      () => [
+        {
+          id: "lane",
+          name: "worker-1",
+          sessionId: f.target.sessionId,
+          workspaceId: f.target.workspaceId,
+          agent: "deepseek-harness",
+          policyId: null,
+          title: null,
+          createdAt: new Date().toISOString(),
+          reportedTurns: [],
+          lastReport: null,
+        },
+      ],
+      null,
+    );
+    registry.rememberWorkerTask("lead", "lane", f.copy.requestId, "Delegated before migration");
+    return registry;
+  }
+
   it.each([
-    [true, "accepted"],
-    [false, "accepted"],
-    [true, "unknown"],
-    [false, "unknown"],
+    [true, "accepted", false],
+    [false, "accepted", false],
+    [true, "unknown", false],
+    [false, "unknown", false],
+    [false, "unknown", true],
   ] as const)(
-    "withdraws a delegated native copy (cut before release=%s, admission %s)",
-    (cutFirst, outcome) => {
+    "withdraws a delegated native copy (cut before release=%s, admission %s, remove Worker=%s)",
+    async (cutFirst, outcome, removeWorker) => {
       const f = journal();
       f.admit({}, outcome);
-      const registry = new LeadRegistry(f.root, "before");
-      registry.create({
-        sessionId: "lead",
-        deviceId: "device-a",
-        createdAt: new Date().toISOString(),
-        paused: false,
-        reason: null,
-        scope: defaultLeadScope([f.target.workspaceId]),
-      });
-      registry.registerWorkers(
-        "lead",
-        () => [
-          {
-            id: "lane",
-            name: "worker-1",
-            sessionId: f.target.sessionId,
-            workspaceId: f.target.workspaceId,
-            agent: "deepseek-harness",
-            policyId: null,
-            title: null,
-            createdAt: new Date().toISOString(),
-            reportedTurns: [],
-            lastReport: null,
-          },
-        ],
-        null,
-      );
-      registry.rememberWorkerTask("lead", "lane", f.copy.requestId, "Delegated before migration");
+      const registry = registerDelegatedCopy(f);
+      const settled = vi.fn();
+      const unsubscribe = observeManagedCommandResolutions(f.root, settled);
       expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
       expect(f.migration.claimCut(f.target, f.copy)).toBe(true);
       if (cutFirst) expect(f.migration.finishCut(f.target, f.copy, 4)).toBe(true);
-      expect(registry.remove("lead")).toBe(true);
+      if (removeWorker) registry.update("lead", (lead) => (lead.lanes = []));
+      else expect(registry.remove("lead")).toBe(true);
       if (!cutFirst) expect(f.migration.finishCut(f.target, f.copy, 4)).toBe(true);
       expect(
         f.store.peek(f.target.key)?.work.filter(({ status }) => status !== "cancelled"),
@@ -339,6 +349,44 @@ describe("DSH queue migration journal", () => {
         status: "not-dispatched",
         ack: { reason: "worker-removed" },
       });
+      await Promise.resolve();
+      unsubscribe();
+      expect(settled).toHaveBeenCalledExactlyOnceWith(f.copy.requestId);
+    },
+  );
+
+  it.each([true, false])(
+    "keeps an unconfirmed cut paused (promoted before release=%s)",
+    (before) => {
+      const f = journal();
+      f.admit({}, "unknown");
+      const registry = registerDelegatedCopy(f);
+      expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
+      expect(f.migration.claimCut(f.target, f.copy)).toBe(true);
+      const receipt = () =>
+        readControlReceipt(f.root, {
+          requestId: f.copy.requestId,
+          deviceId: "device-a",
+        });
+      const original = receipt();
+      if (!before) expect(registry.remove("lead")).toBe(true);
+      f.migration.notePresence(f.target, f.copy.requestId, "absent");
+      f.advance(10_000);
+      f.migration.notePresence(f.target, f.copy.requestId, "absent");
+      if (before) expect(registry.remove("lead")).toBe(true);
+      expect(f.store.peek(f.target.key)).toMatchObject({
+        paused: true,
+        queueResumeRequired: true,
+        reason: unconfirmedQueuePause,
+        work: [
+          {
+            status: "pending",
+            originRequestId: f.copy.requestId,
+            dshQueueMigration: { requestId: f.copy.requestId, cursor: null },
+          },
+        ],
+      });
+      expect(receipt()).toEqual(original);
     },
   );
 

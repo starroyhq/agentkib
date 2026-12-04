@@ -1,4 +1,7 @@
-import { SessionDeleteImpact } from "../sessions/session-delete-impact";
+import {
+  permanentDeleteButtonClassName,
+  SessionDeleteImpact,
+} from "../sessions/session-delete-impact";
 import { useKeepWindowedSessionRow } from "../../windowed-session-rows";
 import { useEffect, useId, useRef, useState, type ComponentType, type ReactNode } from "react";
 import {
@@ -816,6 +819,7 @@ export function SessionManagementRowMenu({
               <Button
                 type="button"
                 variant="destructive"
+                className={permanentDeleteButtonClassName}
                 disabled={busy}
                 onClick={() => void run("delete")}
               >

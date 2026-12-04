@@ -482,9 +482,17 @@ describe("a session row's menu on the desktop", () => {
       await client.sessionCapabilities.mock.results.at(-1)?.value;
     });
     fireEvent.click(await screen.findByRole("menuitem", { name: copy.delete }));
-    expect(await screen.findByRole("alertdialog")).toHaveTextContent(
-      "2 pending reports are discarded.",
-    );
+    const dialog = await screen.findByRole("alertdialog");
+    expect(
+      within(dialog).getByText(
+        "This also stops it from being a Project Agent, and 2 pending reports are discarded.",
+      ),
+    ).toBeVisible();
+    expect(
+      within(dialog)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual([copy.cancel, copy.deleteConfirm]);
     expect(client.sessionAction).not.toHaveBeenCalled();
   });
 

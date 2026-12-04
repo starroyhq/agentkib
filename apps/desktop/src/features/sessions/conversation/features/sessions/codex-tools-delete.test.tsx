@@ -100,16 +100,22 @@ describe("deleting a session from its actions on the desktop", () => {
   });
 
   it("includes the Project Agent consequences in the inline confirmation description", () => {
-    prepare({ delete: { available: true } }, "claude-code");
+    prepare({ delete: { available: true } });
     state.current = {
       ...state.current!,
-      orchestration: { role: "lead", workers: 1, reports: 0, paused: false },
+      orchestration: { role: "lead", workers: 1, reports: 2, paused: false },
     };
     render(<SessionTools open />);
     fireEvent.click(screen.getByRole("button", { name: copy.delete }));
-    expect(screen.getByRole("group", { name: copy.deleteTitle })).toHaveAccessibleDescription(
-      `${copy.deleteClaudeDetail} This also stops it from being a Project Agent. 1 worker returns to ordinary sessions (unstarted tasks are withdrawn).`,
+    const confirmation = screen.getByRole("group", { name: copy.deleteTitle });
+    expect(confirmation).toHaveAccessibleDescription(
+      `${copy.deleteCodexDetail} This also stops it from being a Project Agent. 1 worker returns to ordinary sessions (unstarted tasks are withdrawn), and 2 pending reports are discarded.`,
     );
+    expect(
+      within(confirmation)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual([copy.deleteConfirm, copy.cancel]);
     expect(state.runSessionAction).not.toHaveBeenCalled();
   });
 

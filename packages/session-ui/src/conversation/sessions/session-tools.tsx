@@ -1,4 +1,4 @@
-import { SessionDeleteImpact } from "./session-delete-impact";
+import { permanentDeleteButtonClassName, SessionDeleteImpact } from "./session-delete-impact";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import {
   ApiError,
@@ -508,7 +508,7 @@ export function SessionTools({
                     <Button
                       type="button"
                       variant="destructive"
-                      className={touchTargetClassName}
+                      className={`${touchTargetClassName ?? ""} ${permanentDeleteButtonClassName}`}
                       disabled={!enabled("delete")}
                       onClick={() => void run("delete")}
                     >

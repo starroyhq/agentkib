@@ -19,8 +19,9 @@ import {
   workerLimitBlocksAfterProbe,
   workerStatus,
 } from "../orchestration-worker-state";
+import type { reportKeyWriter } from "../orchestration-report-keys";
 import type { WorkerTaskSource } from "../orchestration-turn-sources";
-import { recordReports } from "../report-delivery";
+import { recordReports, type ReportDelivery } from "../report-delivery";
 import { workerReportPart } from "../worker-report-parts";
 import {
   WorkerReviewDeliveryPump,
@@ -100,6 +101,12 @@ export class WorkerReviewRuntime {
     private readonly registry: LeadRegistry,
     private readonly options: WorkerReviewAccess,
     kickReports: (leadId: string) => void,
+    appendLiveDetails: (
+      lead: Lead,
+      keys: ReturnType<typeof reportKeyWriter>,
+      report: ReportDelivery,
+    ) => void,
+    sortAvailableUsageReports: (lead: Lead) => void,
   ) {
     this.pump = new WorkerReviewDeliveryPump(
       {
@@ -123,7 +130,7 @@ export class WorkerReviewRuntime {
             if (!keys.rememberDurable({ id: "worker-review" }, key)) return;
             const occurredAt = review.finishedAt ?? Date.now();
             const removed = review.outcome === "participant-removed";
-            recordReports(
+            const [batchId] = recordReports(
               lead,
               report.id,
               [
@@ -147,8 +154,11 @@ export class WorkerReviewRuntime {
                 },
               ],
               lead.paused,
+              Date.now(),
+              (batch) => appendLiveDetails(lead, keys, batch),
             );
-            addLeadRecord(lead, "report", lane?.id ?? null, report.id, key);
+            addLeadRecord(lead, "report", lane?.id ?? null, batchId ?? null, key);
+            sortAvailableUsageReports(lead);
           });
           kickReports(review.leadId);
         },
@@ -189,6 +199,10 @@ export class WorkerReviewRuntime {
     });
     if (pause && pause !== "lead-usage-limit") return ready("paused");
     const { live, reason } = await this.options.readState(worker.sessionId);
+    const current = this.registry.get(review.leadId);
+    if (!current || !this.validAssignment(current, review)) return { state: "removed" };
+    const currentPause = reviewLeadPause(current);
+    if (currentPause) return { ...ready("paused"), pause: currentPause };
     if (!live)
       return { state: "refused", reason: reason ?? REMOTE_ERROR_CODES.workerNotControllable };
     const status = workerStatus(live);
@@ -218,10 +232,6 @@ export class WorkerReviewRuntime {
       (this.#nextQuotaProbe.get(worker.sessionId) ?? 0) > now
     )
       return { state: "waiting-limit" };
-    const current = this.registry.get(review.leadId);
-    if (!current || !this.validAssignment(current, review)) return { state: "removed" };
-    const currentPause = reviewLeadPause(current);
-    if (currentPause) return { ...ready("paused"), pause: currentPause };
     for (const [id, nextAt] of this.#nextQuotaProbe)
       if (nextAt <= now) this.#nextQuotaProbe.delete(id);
     this.#nextQuotaProbe.set(worker.sessionId, now + QUOTA_PROBE_INTERVAL_MS);
@@ -352,17 +362,6 @@ export class WorkerReviewRuntime {
       current.delivery.status === "dispatching" &&
       current.delivery.requestId === claim.delivery.requestId &&
       current.delivery.deviceId === lead.deviceId
-    );
-  }
-
-  needsImmediateReport(
-    database: DatabaseSync,
-    sources: () => readonly WorkerTaskSource[],
-    parsed?: WorkerReviewReply,
-  ): boolean {
-    return (
-      WorkerReviewLedger.exists(database) &&
-      (parsed !== undefined || sources().some(({ source }) => source === "host-forwarded"))
     );
   }
 

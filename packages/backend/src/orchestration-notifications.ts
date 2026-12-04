@@ -69,9 +69,6 @@ type NotificationSource = {
   managedLeadNeedsUser(sessionId: string): boolean | undefined;
   workerWatch(laneId: string): Watch | undefined;
   queuedReports(sessionId: string): number;
-  completionReports(
-    sessionId: string,
-  ): readonly { laneId: string; key: string | null; text: string | null }[] | undefined;
   readWorker(sessionId: string): Promise<Live | null>;
   changed(): void;
   closed(): boolean;
@@ -168,18 +165,6 @@ export class OrchestrationNotifications {
       }
       try {
         role.reports += source.queuedReports(lead.sessionId);
-        for (const { laneId, key, text } of source.completionReports(lead.sessionId) ?? []) {
-          if (
-            text !== null &&
-            lead.lanes.some(
-              (lane) =>
-                lane.id === laneId &&
-                (key === null || !lane.reportedTurns.includes(key)) &&
-                source.inAssignedWorkspace(lane),
-            )
-          )
-            role.reports++;
-        }
       } catch {
         role.reportsUnavailable = true;
       }

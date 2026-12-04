@@ -30,14 +30,15 @@ After an update, AgentKib switches to the new version when you reopen it. When u
 
 The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
 
-## What’s new in 0.37.7
+## What’s new in 0.37.8
 
-- Managed Claude Code keeps each input, tool call, and reply in order. When the same approval is still pending, desktop and paired Web can retry an approval once after confirming it was never sent due to stale state.
-- Pasted attachments and long drafts stay with their desktop conversation. Sent images stay stable during live updates, and long approval previews scroll within the card.
-- The managed Codex outgoing queue is visible above the composer on desktop and paired Web.
-- Claude Code review tasks wait for busy terminal Workers. If a managed Claude Code conversation is stuck on **Write locked** on macOS, open it after updating, then restart the same Mac.
+- The default Project Agent policy reminds you every 25 consecutive automatic turns and keeps delegation running. A paired Claude Code terminal can recover Worker tools and unsent reports while earlier work is being checked.
+- On macOS, AgentKib shows when a managed Claude Code write lock needs a restart. Start the updated app, then restart the same Mac. The affected conversation can stay closed.
+- Desktop and paired Web show the managed Claude Code queue above the composer, keep line breaks when you edit queued messages, and let you expand answered question cards.
+- Desktop lists keep the selected detail during filtering and paging. On desktop and paired Web, typing while reading earlier messages keeps the visible text in place.
+- Compatible DeepSeek Harness sessions use the AgentKib queue for messages queued from the app. Before quitting or replacing the host, AgentKib warns if this would interrupt messages waiting in DeepSeek Harness itself.
 
-See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0377).
+See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0378).
 
 ## Get started
 

@@ -56,7 +56,13 @@ export function preferNativeReceiptPairs(
 
   const observed: LaneEndedTurn[] = [];
   const history: LaneTurnEnd[] = [];
-  for (const { pairedNativeTurn, ...turn } of turns) {
+  const unmatched: LaneEndedTurn[] = [];
+  for (const candidate of turns) {
+    if (candidate.exactNativeTurn) {
+      unmatched.push(candidate);
+      continue;
+    }
+    const { pairedNativeTurn, ...turn } = candidate;
     if (pairedNativeTurn) {
       observed.push(turn);
       history.push(pairedNativeTurn);
@@ -70,7 +76,6 @@ export function preferNativeReceiptPairs(
     observed.filter((turn) => !reserved.has(turn.turnId)),
   );
   const liveById = new Map(observed.map((turn) => [turn.turnId, turn]));
-  const unmatched: LaneTurnEnd[] = [];
   for (const turn of history) {
     const exact = receipts.get(turn.taskTurnId ?? "");
     if (!exact) continue;

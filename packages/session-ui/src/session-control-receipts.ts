@@ -7,6 +7,7 @@ import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   settledReceipt,
+  type Access,
   type ControlReceipt,
   type ConversationSessionSummary,
   type Live,
@@ -17,7 +18,7 @@ import {
   type WebClient,
 } from "@agentkib/web-client";
 import { sessionControlRefusalReason, type SessionControlPending } from "./session-control";
-import { sessionQueuePanel } from "./agents/session-queue";
+import { canDeleteLockedQueue, sessionQueuePanel } from "./agents/session-queue";
 import {
   forgetPending,
   readPending,
@@ -143,8 +144,35 @@ export function matchesPendingSettingsReceipt(
   );
 }
 
-export function canRecoverByFork(action: SessionAction, state: SessionCapabilities | undefined) {
-  return action === "fork" && state?.features["recovery-fork"]?.available === true;
+export function canActDuringRecovery(
+  action: SessionAction,
+  state: SessionCapabilities | undefined,
+  live: Live | undefined,
+  access?: Access | null,
+) {
+  return action === "fork"
+    ? state?.features["recovery-fork"]?.available === true
+    : action === "queue-delete" && canDeleteLockedQueue(live, state, access);
+}
+
+export function sessionActionConnectionReady(
+  action: SessionAction,
+  state: {
+    online: boolean;
+    controlReady: boolean;
+    capabilities?: SessionCapabilities;
+    live?: Live;
+    access?: Access | null;
+  },
+) {
+  return (
+    action === "inspect" ||
+    action === "resume" ||
+    (state.online &&
+      (state.controlReady ||
+        action === "fork" ||
+        canActDuringRecovery(action, state.capabilities, state.live, state.access)))
+  );
 }
 
 export function settingsNoticeGroup(

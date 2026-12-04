@@ -8,12 +8,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { turnReport } from "../../../packages/backend/src/orchestration-report-content";
 
 // Time the computer slept, as the runtime's heartbeat would report it; zero unless a test sets it.
-const sleep = vi.hoisted(() => ({ suspendedMs: (_since: number) => 0 }));
+const sleep = vi.hoisted(() => ({
+  /** Wall-clock [start, end] stretches the computer slept. */
+  intervals: [] as [number, number][],
+  suspendedMs(since: number, until = Infinity) {
+    return this.intervals.reduce(
+      (total, [start, end]) => total + Math.max(0, Math.min(end, until) - Math.max(start, since)),
+      0,
+    );
+  },
+}));
 vi.mock("../../../packages/backend/src/local-runtime-activity", async (importOriginal) => ({
   ...(await importOriginal<
     typeof import("../../../packages/backend/src/local-runtime-activity")
   >()),
-  localRuntimeSuspendedMs: (since: number) => sleep.suspendedMs(since),
+  localRuntimeSuspendedMs: (since: number, until?: number) => sleep.suspendedMs(since, until),
 }));
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
@@ -22,6 +31,7 @@ import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claud
 import {
   claudeWorkerHistoryTurns,
   claudeWorkerUnobservedTurns,
+  readClaudeWorkerEndedTurns,
 } from "../../../packages/backend/src/agents/claude/claude-worker-turns";
 import { codexTurnErrorEvent } from "../../../packages/backend/src/agents/codex/codex-turn-error";
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
@@ -36,6 +46,7 @@ import {
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import { workerTaskTerminalKey } from "../../../packages/backend/src/orchestration-worker-task-recovery";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import { serialQueuePrefix } from "../../../packages/backend/src/sessions/worker-queue-withdrawal";
 import { projectAgentRpcRefusal } from "../../../packages/backend/src/project-agent-refusal";
@@ -58,9 +69,14 @@ import {
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
 import { MAX_TEXT } from "../../../packages/backend/src/orchestration-tools";
-import { REVIEW_STALL_MS } from "../../../packages/backend/src/worker-review/model";
+import { retainReleasedWorkerTasks } from "../../../packages/backend/src/orchestration/released-worker-tasks";
+import {
+  REVIEW_EXPIRY_MS,
+  REVIEW_STALL_MS,
+} from "../../../packages/backend/src/worker-review/model";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
 import { createWorkerReview } from "../../../packages/backend/src/worker-review/state";
+import { withSessionDeleteAdmission } from "../../../packages/backend/src/sessions/routing";
 
 // A lead (a Claude Code session AgentKib runs) directing lanes (Codex sessions AgentKib runs)
 // through its private tool endpoint. The Codex side is a stand-in that records what the
@@ -94,6 +110,25 @@ async function assignWorker(orchestration: OrchestrationService, worker = WORKER
   await orchestration.assignWorkers({ ...OWNER, workers: [worker] });
   return worker;
 }
+
+it("holds new role registrations through an admitted delete and releases on failure", async () => {
+  const { lanes } = host({ managed: async () => true });
+  const orchestration = service(lanes, undefined, undefined, undefined, () => true);
+  const pending = Promise.withResolvers<never>();
+  const deletion = withSessionDeleteAdmission(
+    orchestration.registry,
+    { operation: "delete", sessionId: WORKER },
+    true,
+    () => pending.promise,
+  );
+  expect(() => orchestration.designate({ ...OWNER, sessionId: WORKER })).toThrow("session-busy");
+  await expect(assignWorker(orchestration)).rejects.toThrow("session-busy");
+  expect(orchestration.status(LEAD)).toBeNull();
+  const failed = expect(deletion).rejects.toThrow("native-delete-failed");
+  pending.reject(new Error("native-delete-failed"));
+  await failed;
+  await expect(assignWorker(orchestration)).resolves.toBe(WORKER);
+});
 
 function host(overrides: Partial<LaneHost> = {}) {
   const calls: Array<Record<string, unknown>> = [];
@@ -166,6 +201,264 @@ function service(
 }
 
 const parse = (result: { text: string }) => JSON.parse(result.text);
+
+describe("deleted Project Agent cleanup", () => {
+  function deletionFixture(shape: "with-outcome" | "omitted-outcome" = "with-outcome") {
+    const withoutOutcome = shape === "omitted-outcome";
+    const agent = withoutOutcome ? "codex" : "claude-code";
+    const queueChanged = vi.fn();
+    const base = host({ workerQueueChanged: queueChanged });
+    let missing = false;
+    const lanes = {
+      ...base.lanes,
+      session: (id: string) =>
+        id === LEAD
+          ? missing
+            ? null
+            : { agent, workspaceId: "w1", title: null }
+          : base.lanes.session(id),
+    };
+    const root = directory();
+    const start = (bootId: string) =>
+      service(lanes, root, bootId, undefined, (id) => id === LEAD || id === "claude-other");
+    const deleted = () => {
+      missing = true;
+    };
+    const rememberDeletion = (
+      succeeded: boolean,
+      outcome?: "unknown" | "not-dispatched" | null,
+    ) => {
+      const id = randomUUID();
+      claimManagedCommand(root, id, LEAD, "delete-fixture", DEVICE, {
+        operation: "delete",
+        workspaceId: "w1",
+        executionMode: withoutOutcome ? "codex-managed" : "claude-managed",
+      });
+      dispatchManagedCommand(root, id);
+      deleted();
+      if (succeeded)
+        finishManagedCommand(root, id, {
+          requestId: id,
+          sessionId: LEAD,
+          deleted: true,
+          accepted: true,
+          completed: true,
+          runtimeBootId: "boot-1",
+          ...(outcome !== undefined
+            ? { controlOutcome: outcome }
+            : withoutOutcome
+              ? {}
+              : { controlOutcome: "accepted" }),
+        });
+      return id;
+    };
+    return { root, start, deleted, rememberDeletion, calls: base.calls, queueChanged };
+  }
+
+  it("cleans the deleted lead's old Worker identity only after its generation matches", async () => {
+    const f = deletionFixture();
+    const subject = f.start("boot-1");
+    await assignWorker(subject);
+    const previous = subject.registry.get(LEAD)!;
+    const lane = previous.lanes[0]!;
+    subject.registry.update(LEAD, (lead) => {
+      lead.createdAt = new Date(Date.parse(previous.createdAt) + 1_000).toISOString();
+    });
+
+    const database = openManagedLedger(f.root)!;
+    try {
+      retainReleasedWorkerTasks(database, LEAD, lane.id, WORKER);
+      const oldRequest = randomUUID();
+      database
+        .prepare("INSERT INTO orchestration_released_worker_tasks VALUES (?, ?, NULL, '[]', ?)")
+        .run(LEAD, oldRequest, Date.now());
+      const workerRequest = randomUUID();
+      subject.registry.rememberWorkerTask(LEAD, lane.id, workerRequest);
+      const released = database.prepare(
+        "SELECT request_id FROM orchestration_released_worker_tasks WHERE session_id=?",
+      );
+      f.queueChanged.mockClear();
+
+      expect(
+        await subject.release(LEAD, {
+          expectedCreatedAt: previous.createdAt,
+          sessionDeleted: true,
+        }),
+      ).toBe(false);
+      expect(subject.registry.leadOfLane(WORKER)?.lead.sessionId).toBe(LEAD);
+      expect(released.all(LEAD)).toEqual([{ request_id: oldRequest }]);
+      expect(released.all(WORKER)).toEqual([]);
+      expect(f.queueChanged).not.toHaveBeenCalled();
+
+      f.rememberDeletion(true);
+      await subject.catchUp();
+      expect(subject.registry.get(LEAD)).toBeNull();
+      expect(released.all(LEAD)).toEqual([]);
+      expect(released.all(WORKER)).toEqual([{ request_id: workerRequest }]);
+      expect(f.queueChanged.mock.calls).toEqual([[WORKER]]);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("marks todo sources deleted when recovering a native delete before sessionGone", async () => {
+    const f = deletionFixture();
+    const before = f.start("boot-1");
+    await assignWorker(before);
+    const createdAt = before.registry.get(LEAD)!.createdAt;
+    const database = openManagedLedger(f.root)!;
+    try {
+      // P13's optional table already exists on upgraded hosts.
+      database.exec("CREATE TABLE user_todos(id TEXT PRIMARY KEY, record TEXT NOT NULL)");
+      const add = database.prepare("INSERT INTO user_todos VALUES(?, ?)");
+      for (const [id, leadSessionId, leadCreatedAt] of [
+        ["open", LEAD, createdAt],
+        ["archived", LEAD, "2026-12-01T00:00:00Z"],
+        ["other", "claude-other", createdAt],
+      ])
+        add.run(id, JSON.stringify({ origin: { leadSessionId, leadCreatedAt } }));
+      f.rememberDeletion(true);
+      await before.close();
+
+      const resumed = f.start("boot-2");
+      const marked = database.prepare(
+        "SELECT id FROM user_todos WHERE json_extract(record,'$.origin.deleted') ORDER BY id",
+      );
+      database.exec(`CREATE TRIGGER fixture_fail_lead_removal
+        BEFORE DELETE ON orchestration_leads BEGIN
+          SELECT RAISE(ABORT, 'fixture release failed');
+        END`);
+      await resumed.catchUp();
+      expect(resumed.registry.get(LEAD)).not.toBeNull();
+      expect(marked.all()).toEqual([]);
+
+      database.exec("DROP TRIGGER fixture_fail_lead_removal");
+      await resumed.catchUp();
+      expect(resumed.registry.get(LEAD)).toBeNull();
+      expect(marked.all()).toEqual([{ id: "archived" }, { id: "open" }]);
+    } finally {
+      database.close();
+    }
+  });
+
+  it.each(["same boot", "after restart"])(
+    "releases a deleted lead after a failed registry write (%s)",
+    async (recovery) => {
+      const f = deletionFixture();
+      const before = f.start("boot-1");
+      await assignWorker(before);
+      const { id: laneId } = before.registry.get(LEAD)!.lanes[0]!;
+      before.registry.rememberWorkerTask(LEAD, laneId, randomUUID());
+      const deletion = f.rememberDeletion(true);
+
+      const database = openManagedLedger(f.root)!;
+      try {
+        database
+          .prepare("INSERT INTO orchestration_report_keys VALUES(?,?,'fixture-completion')")
+          .run(LEAD, laneId);
+        database
+          .prepare("INSERT INTO orchestration_worker_turn_aliases VALUES(?,?,'bridge-turn','turn')")
+          .run(LEAD, laneId);
+        database.exec(`CREATE TRIGGER fixture_fail_lead_removal
+          BEFORE DELETE ON orchestration_leads BEGIN
+            SELECT RAISE(ABORT, 'fixture release failed');
+          END;`);
+        await before.sessionGone(LEAD).catch(() => undefined);
+        expect(before.registry.leadOfLane(WORKER)?.lead.sessionId).toBe(LEAD);
+        await expect(
+          before.assignWorkers({ ...OWNER, sessionId: "claude-other", workers: [WORKER] }),
+        ).rejects.toThrow(codes.sessionIsAWorker);
+        database.exec("DROP TRIGGER fixture_fail_lead_removal");
+
+        const resumed = recovery === "same boot" ? before : f.start("boot-2");
+        if (resumed !== before) await before.close();
+        await resumed.catchUp();
+        expect(resumed.registry.get(LEAD)).toBeNull();
+        expect(resumed.registry.leadOfLane(WORKER)).toBeNull();
+        for (const table of [
+          "orchestration_worker_tasks",
+          "orchestration_worker_turn_aliases",
+          "orchestration_report_keys",
+        ])
+          expect(
+            database.prepare(`SELECT 1 FROM ${table} WHERE lead_id=?`).get(LEAD),
+          ).toBeUndefined();
+        expect(
+          database
+            .prepare(
+              "SELECT json_extract(result,'$.deleted') AS deleted FROM managed_commands WHERE request_id=?",
+            )
+            .get(deletion),
+        ).toEqual({ deleted: 1 });
+        expect(f.calls).toEqual([]);
+        await resumed.assignWorkers({ ...OWNER, sessionId: "claude-other", workers: [WORKER] });
+        expect(resumed.registry.leadOfLane(WORKER)?.lead.sessionId).toBe("claude-other");
+      } finally {
+        database.close();
+      }
+    },
+  );
+
+  it("releases a deleted Codex lead using its original success receipt", async () => {
+    const f = deletionFixture("omitted-outcome");
+    const before = f.start("boot-1");
+    await assignWorker(before);
+    const requestId = f.rememberDeletion(true);
+    await before.close();
+
+    const resumed = f.start("boot-2");
+    await resumed.catchUp();
+    expect(resumed.registry.get(LEAD)).toBeNull();
+    expect(resumed.registry.leadOfLane(WORKER)).toBeNull();
+    expect(readControlReceipt(f.root, { requestId, deviceId: DEVICE })).toMatchObject({
+      status: "accepted",
+      ack: { accepted: true, completed: true, deleted: true },
+    });
+  });
+
+  it.each(["unknown", "not-dispatched", null] as const)(
+    "keeps a deleted lead when explicit outcome contradicts success flags (%s)",
+    async (outcome) => {
+      const f = deletionFixture("omitted-outcome");
+      const orchestration = f.start("boot-1");
+      await assignWorker(orchestration);
+      f.rememberDeletion(true, outcome);
+      await orchestration.catchUp();
+      expect(orchestration.registry.leadOfLane(WORKER)?.lead.sessionId).toBe(LEAD);
+    },
+  );
+
+  it.each(["no receipt", "unconfirmed delete", "old receipt", "different lead generation"])(
+    "keeps a missing lead without proof that its generation was deleted (%s)",
+    async (reason) => {
+      const f = deletionFixture();
+      const orchestration = f.start("boot-1");
+      await assignWorker(orchestration);
+      if (reason === "no receipt") f.deleted();
+      else {
+        const id = f.rememberDeletion(reason !== "unconfirmed delete");
+        if (reason === "old receipt") {
+          const database = openManagedLedger(f.root)!;
+          try {
+            database
+              .prepare(
+                "UPDATE managed_commands SET evidence=json_remove(evidence,'$.projectAgentLeadCreatedAt') WHERE request_id=?",
+              )
+              .run(id);
+          } finally {
+            database.close();
+          }
+        }
+      }
+      if (reason === "different lead generation")
+        orchestration.registry.update(LEAD, (lead) => {
+          lead.createdAt = "2026-12-02T00:00:00Z";
+        });
+      await orchestration.catchUp();
+      expect(orchestration.registry.leadOfLane(WORKER)?.lead.sessionId).toBe(LEAD);
+    },
+  );
+});
 
 it.each(["missing", "legacy", "codex-managed", "devin-print", "antigravity-acp"] as const)(
   "releases a Worker after restart without replaying the original review (%s)",
@@ -466,6 +759,20 @@ it("scopes the lead's active review overview to both participants and reports wa
   expect(limited).not.toHaveProperty("reviews");
   expect(await overview(["w2"])).toBeNull();
 
+  orchestration.pause(LEAD, "user-paused");
+  await orchestration.catchUp();
+  expect((await overview(["w1", "w2"]))?.reviews).toMatchObject([{ exchange, status: "paused" }]);
+  orchestration.resume(LEAD, DEVICE);
+  await orchestration.catchUp();
+  await orchestration.catchUp();
+  expect((await overview(["w1", "w2"]))?.reviews).toMatchObject([
+    { exchange, status: "waiting-limit" },
+  ]);
+  expect(parse(await orchestration.call(LEAD, "worker_list", {})).reviews).toMatchObject([
+    { exchange, status: "participant-usage-limit" },
+  ]);
+  expect(calls).toHaveLength(0);
+
   await orchestration.update({ ...OWNER, scope: { maxAutoTurns: 5 } });
   orchestration.pause(LEAD, "auto-turn-limit");
   expect((await overview(["w1", "w2"]))?.reviews).toMatchObject([
@@ -666,6 +973,134 @@ it("accepts the waiting worker's review verdict from a later native turn without
   ).toHaveLength(1);
 });
 
+it.each([false, true])(
+  "forwards a managed Claude verdict recovered from its Stop summary (compacted: %s)",
+  async (compacted) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const now = Date.now();
+    const root = directory();
+    const transcript = path.join(root, "managed.jsonl");
+    const worker = "claude-other";
+    const nativeId = randomUUID();
+    const turnId = randomUUID();
+    const promptKey = randomUUID();
+    const answerId = randomUUID();
+    const metadataId = randomUUID();
+    const summaryId = randomUUID();
+    const boundaryId = randomUUID();
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const { lanes, lives, calls } = host({
+      managed: async () => true,
+      endedTurns: async (id) =>
+        id === worker ? readClaudeWorkerEndedTurns(root, root, nativeId, transcript, {}) : [],
+      events: async () => [],
+    });
+    const orchestration = service(lanes, root, "boot-1", send);
+    const author = "codex-branch";
+    await orchestration.assignWorkers({ ...OWNER, workers: [worker, author] });
+    const [reviewer, writer] = orchestration.status(LEAD)!.lanes;
+    const { exchange } = parse(
+      await orchestration.call(LEAD, "worker_review", {
+        reviewer: reviewer!.name,
+        author: writer!.name,
+        subject: "Recovered review",
+        text: "Review this.",
+      }),
+    );
+    await orchestration.catchUp();
+    expect(calls).toHaveLength(1);
+    orchestration.workerTaskStarted(worker, String(calls[0]!.requestId), turnId);
+    const reply = `Review complete\n\n\`\`\`agentkib\n${JSON.stringify({
+      exchange,
+      round: 1,
+      result: "changes",
+      count: 1,
+      head: "fixture-head",
+    })}\n\`\`\``;
+    const rows = [
+      {
+        type: "user",
+        uuid: turnId,
+        turnPromptId: promptKey,
+        timestamp: new Date(now + 1_000).toISOString(),
+        message: { role: "user", content: "Review this." },
+      },
+      ...(compacted
+        ? [
+            { type: "system", subtype: "compact_boundary", uuid: boundaryId, parentUuid: null },
+            {
+              type: "user",
+              uuid: summaryId,
+              parentUuid: boundaryId,
+              isCompactSummary: true,
+              turnPromptId: promptKey,
+              message: { role: "user", content: "Context from the same turn." },
+            },
+          ]
+        : []),
+      {
+        type: "user",
+        uuid: metadataId,
+        parentUuid: compacted ? summaryId : turnId,
+        isMeta: true,
+        message: { role: "user", content: "Native transcript metadata." },
+      },
+      {
+        type: "assistant",
+        uuid: answerId,
+        parentUuid: metadataId,
+        message: {
+          role: "assistant",
+          model: "claude-opus",
+          stop_reason: "end_turn",
+          content: reply,
+        },
+      },
+      {
+        type: "system",
+        subtype: "stop_hook_summary",
+        uuid: randomUUID(),
+        parentUuid: answerId,
+        hookCount: 1,
+        hookErrors: [],
+        hasOutput: false,
+        preventedContinuation: false,
+        stopReason: "",
+        timestamp: new Date(now + 5_000).toISOString(),
+      },
+    ];
+    writeFileSync(
+      transcript,
+      rows
+        .map((row) =>
+          JSON.stringify({
+            ...row,
+            sessionId: nativeId,
+            entrypoint: "sdk-cli",
+          }),
+        )
+        .join("\n") + "\n",
+    );
+    lives.set(worker, {
+      status: "idle",
+      runtimeBootId: "boot",
+      executionMode: "claude-managed",
+      turnId: null,
+    });
+    vi.setSystemTime(now + 20_000);
+    await orchestration.catchUp();
+    vi.setSystemTime(now + 36_000);
+    await orchestration.catchUp();
+    expect(parse(await orchestration.call(LEAD, "worker_review", { exchange }))).toMatchObject({
+      waitingFor: writer!.name,
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toMatchObject({ sessionId: author });
+    expect(send).not.toHaveBeenCalled();
+  },
+);
+
 it("uses the missing terminal task scan to close a bound review and report once", async () => {
   const { lanes, lives, calls } = host({ managed: async () => true, endedTurns: async () => [] });
   const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
@@ -705,6 +1140,42 @@ it("uses the missing terminal task scan to close a bound review and report once"
   expect(send).toHaveBeenCalledOnce();
 });
 
+it("releases a dated quota hold without a native quota check", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  cleanups.push(() => vi.useRealTimers());
+  const resetsAt = Date.now() + 60_000;
+  const { lanes, lives, calls } = host({
+    managed: async () => true,
+    refreshWorkerUsageLimit: async () => undefined,
+  });
+  lives.set(WORKER, {
+    status: "idle",
+    sendEnabled: true,
+    usageLimit: { kind: "weekly", resetsAt, continueAt: null, manual: "off" },
+  });
+  const orchestration = service(lanes);
+  await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  const [reviewer, author] = orchestration.status(LEAD)!.lanes;
+  const { exchange } = parse(
+    await orchestration.call(LEAD, "worker_review", {
+      reviewer: reviewer!.name,
+      author: author!.name,
+      subject: "Expired quota",
+      text: "Please check the change.",
+    }),
+  );
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(0);
+  vi.setSystemTime(resetsAt + 1);
+  await orchestration.catchUp();
+  await orchestration.catchUp();
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ sessionId: WORKER });
+  expect((await orchestration.overview(LEAD, "w1", ["w1", "w2"]))?.reviews).toMatchObject([
+    { exchange, status: "reviewing" },
+  ]);
+});
+
 it.each([false, true])(
   "settles the actual quota-ending review turn (auto-continue: %s)",
   async (automatic) => {
@@ -732,7 +1203,7 @@ it.each([false, true])(
       sendEnabled: true,
       usageLimit: {
         kind: "weekly",
-        resetsAt: now + 60_000,
+        resetsAt: automatic ? now + 60_000 : null,
         continueAt: automatic ? now + 90_000 : null,
         manual: automatic ? null : "off",
       },
@@ -741,13 +1212,27 @@ it.each([false, true])(
     await orchestration.catchUp();
     expect(delivered).toHaveBeenCalledOnce();
     expect(delivered.mock.calls[0]?.[2]).toContain("usage limit (weekly)");
-    if (!automatic) {
-      expect(delivered.mock.calls[0]?.[2]).toContain(`Review ${exchange}: participant-limited`);
-      expect((await tool("worker_review", { exchange })).outcome).toBe("participant-limited");
-      return;
-    }
     expect((await tool("worker_review", { exchange })).status).toBe("participant-usage-limit");
     expect(calls).toHaveLength(1);
+    if (automatic) {
+      const unrelated = randomUUID();
+      lives.set(WORKER, { status: "running", turnId: unrelated, usageLimit: null });
+      await orchestration.catchUp();
+      expect((await tool("worker_review", { exchange })).status).toBe("participant-usage-limit");
+      const continued = randomUUID();
+      lives.set(WORKER, {
+        status: "running",
+        turnId: continued,
+        usageLimit: { kind: "weekly", resetsAt: now + 60_000, continueAt: null, manual: "stale" },
+      });
+      orchestration.workerTaskStarted(WORKER, randomUUID(), continued, undefined, true);
+      await orchestration.catchUp();
+      expect((await tool("worker_review", { exchange })).status).toBe("running");
+      expect((await orchestration.overview(LEAD, "w1", ["w1", "w2"]))?.reviews).toMatchObject([
+        { exchange, status: "reviewing" },
+      ]);
+      expect(calls).toHaveLength(1);
+    }
     lives.delete(WORKER);
     await orchestration.laneTurnEnded(
       WORKER,
@@ -761,6 +1246,151 @@ it.each([false, true])(
     expect((await tool("worker_review", { exchange })).outcome).toBe("approved");
     expect(delivered).toHaveBeenCalledTimes(2);
     expect(calls).toHaveLength(1);
+  },
+);
+
+it.each([
+  ["still limited", { status: "idle", usageLimit: { kind: "weekly", resetsAt: null } }],
+  ["quota read pending", { status: "idle", usageLimit: null, usageLimitPending: true }],
+  ["no longer idle", { status: "running", turnId: "new-turn", usageLimit: null }],
+] as const)("rechecks the participant after a successful quota probe (%s)", async (_, observed) => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  cleanups.push(() => vi.useRealTimers());
+  const resetsAt = Date.now() + 60_000;
+  const refresh = vi.fn(async () => {
+    lives.set(WORKER, { sendEnabled: true, ...observed });
+    return true;
+  });
+  const { lanes, lives, calls } = host({
+    managed: async () => true,
+    refreshWorkerUsageLimit: refresh,
+  });
+  lives.set(WORKER, {
+    status: "idle",
+    sendEnabled: true,
+    usageLimit: { kind: "weekly", resetsAt, continueAt: null },
+  });
+  const orchestration = service(lanes);
+  await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  const [reviewer, author] = orchestration.status(LEAD)!.lanes;
+  const { exchange } = parse(
+    await orchestration.call(LEAD, "worker_review", {
+      reviewer: reviewer!.name,
+      author: author!.name,
+      subject: "Quota probe",
+      text: "Please check this change.",
+    }),
+  );
+  await orchestration.catchUp();
+  vi.setSystemTime(resetsAt);
+  await orchestration.catchUp();
+  expect(refresh).toHaveBeenCalledExactlyOnceWith(WORKER);
+  expect(calls).toHaveLength(0);
+  expect(parse(await orchestration.call(LEAD, "worker_review", { exchange }))).toMatchObject({
+    status: "participant-usage-limit",
+  });
+
+  lives.delete(WORKER);
+  orchestration.limitEnded(WORKER);
+  await vi.waitFor(() => expect(calls).toHaveLength(1), { timeout: 2000 });
+  expect(calls[0]).toMatchObject({ sessionId: WORKER, operation: "send" });
+});
+
+it.each(["reviewer", "author"] as const)(
+  "waits for either quota-held participant across restart and preserves order (%s)",
+  async (firstPosition) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanups.push(() => vi.useRealTimers());
+    const now = Date.now();
+    const root = directory();
+    const refresh = vi
+      .fn<NonNullable<LaneHost["refreshWorkerUsageLimit"]>>()
+      .mockResolvedValue(false);
+    const { lanes, lives, calls } = host({
+      managed: async () => true,
+      refreshWorkerUsageLimit: refresh,
+    });
+    const reports = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const resetsAt = now + REVIEW_EXPIRY_MS * 2;
+    const limit = { kind: "weekly", resetsAt, manual: "cancelled" };
+    const live = { sendEnabled: true, status: "idle", usageLimit: limit };
+    lives.set(WORKER, live);
+    const before = service(lanes, root, "before-quota-reset", reports);
+    await before.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    const [recipient, other] = before.status(LEAD)!.lanes;
+    const open = async (subject: string) =>
+      parse(
+        await before.call(LEAD, "worker_review", {
+          reviewer: (firstPosition === "reviewer" ? recipient : other)!.name,
+          author: (firstPosition === "author" ? recipient : other)!.name,
+          first: firstPosition,
+          subject,
+          text: "Complete this step.",
+        }),
+      ).exchange;
+    const first = await open("First exchange");
+    vi.setSystemTime(now + 1);
+    const second = await open("Second exchange");
+    await before.catchUp();
+    expect((await before.overview(LEAD, "w1", ["w1", "w2"]))?.reviews).toMatchObject([
+      { exchange: first, status: "waiting-limit" },
+      { exchange: second, status: "waiting-limit" },
+    ]);
+    expect(calls).toHaveLength(0);
+    expect(reports).toHaveBeenCalledOnce();
+    expect(reports.mock.calls[0]?.[2]).toContain("usage limit (weekly)");
+    expect(refresh).not.toHaveBeenCalled();
+    await before.close();
+
+    const after = service(lanes, root, "after-quota-reset", reports);
+    vi.setSystemTime(resetsAt + 1);
+    lives.set(WORKER, { ...live, usageLimit: null, usageLimitPending: true });
+    await after.catchUp();
+    expect(calls).toHaveLength(0);
+    expect(refresh).not.toHaveBeenCalled();
+    lives.set(WORKER, { ...live, status: "running" });
+    await after.catchUp();
+    expect(calls).toHaveLength(0);
+    expect(refresh).not.toHaveBeenCalled();
+    lives.set(WORKER, live);
+    await after.catchUp();
+    await after.catchUp();
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(WORKER);
+    expect(calls).toHaveLength(0);
+
+    refresh.mockImplementation(async () => {
+      lives.set(WORKER, { ...live, usageLimit: null });
+      return true;
+    });
+    vi.setSystemTime(resetsAt + 5 * 60_000);
+    after.invalidateDevice(DEVICE);
+    await after.catchUp();
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(calls).toHaveLength(0);
+    after.resume(LEAD, DEVICE);
+    await after.catchUp();
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.text).toContain(first);
+    const turnId = randomUUID();
+    after.workerTaskStarted(WORKER, String(calls[0]!.requestId), turnId);
+    const verdict =
+      firstPosition === "author"
+        ? { exchange: first, round: 0, result: "closed" }
+        : { exchange: first, round: 1, result: "closed" };
+    await after.laneTurnEnded(
+      WORKER,
+      turnId,
+      "completed",
+      500,
+      undefined,
+      `Done\n\n\`\`\`agentkib\n${JSON.stringify(verdict)}\n\`\`\``,
+    );
+    await after.catchUp();
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.text).toContain(second);
+    expect(reports).toHaveBeenCalledTimes(2);
+    expect(reports.mock.calls.some(([, , text]) => text.includes("closed after"))).toBe(true);
   },
 );
 
@@ -2997,9 +3627,9 @@ describe("Project Agent supervision", () => {
     expect(delivered).toEqual([]);
     const sleepStarted = now + 150_000;
     const sleepEnded = now + 220_000;
-    sleep.suspendedMs = (since) => Math.max(0, sleepEnded - Math.max(since, sleepStarted));
+    sleep.intervals = [[sleepStarted, sleepEnded]];
     cleanups.push(() => {
-      sleep.suspendedMs = () => 0;
+      sleep.intervals = [];
     });
     // Restart the confirmation period after a transient result.
     unavailable(null);
@@ -3008,8 +3638,7 @@ describe("Project Agent supervision", () => {
     await tick(235_000);
     const laterSleepStarted = now + 250_000;
     const laterSleepEnded = now + 320_000;
-    sleep.suspendedMs = (since) =>
-      Math.max(0, laterSleepEnded - Math.max(since, laterSleepStarted));
+    sleep.intervals = [[laterSleepStarted, laterSleepEnded]];
     unavailable(325_000);
     await tick(325_000);
     await tick(340_000);
@@ -3342,7 +3971,7 @@ describe("Project Agent supervision", () => {
       await tick(0);
       // Awake for 170 seconds, then asleep for two hours.
       await tick(170_000);
-      sleep.suspendedMs = (since) => (since <= now + 170_000 ? 7_200_000 : 0);
+      sleep.intervals = [[now + 170_000, now + 170_000 + 7_200_000]];
       await tick(170_000 + 7_200_000);
       expect(delivered).toEqual([]);
       // Awake again, the time before sleeping still counts: 170 s + 190 s passes the
@@ -3350,7 +3979,83 @@ describe("Project Agent supervision", () => {
       await tick(170_000 + 7_200_000 + 190_001);
       expect(delivered).toEqual([expect.stringContaining("may be stalled")]);
     } finally {
-      sleep.suspendedMs = () => 0;
+      sleep.intervals = [];
+    }
+  });
+
+  const EIGHT_HOURS = 8 * 3_600_000;
+  /** The computer sleeps eight hours right after [at]. */
+  const sleepAfter = (at: number) => {
+    sleep.intervals = [[now + at, now + at + EIGHT_HOURS]];
+  };
+
+  it("shows the Project Agent only the awake time without progress after eight hours asleep", async () => {
+    const { lives, tick, read, list } = await supervised({ scope: { stallMinutes: 3 } });
+    lives.set(WORKER, { status: "running", turnId: "asleep", workerProgress: "1", commands: [] });
+    try {
+      await tick(0);
+      await tick(100_000);
+      sleepAfter(100_000);
+      await tick(100_000 + EIGHT_HOURS + 20_000);
+      expect((await read()).noProgressForMs).toBe(120_000);
+      expect((await list()).noProgressForMs).toBe(120_000);
+    } finally {
+      sleep.intervals = [];
+    }
+  });
+
+  it("does not deduct a sleep that began after the Worker was observed", async () => {
+    const { lives, tick, read } = await supervised({ scope: { stallMinutes: 3 } });
+    lives.set(WORKER, { status: "running", turnId: "read", workerProgress: "1", commands: [] });
+    try {
+      await tick(0);
+      // The computer fell asleep while reading history, after this observation was taken.
+      sleep.intervals = [[now + 100_001, now + 100_001 + EIGHT_HOURS]];
+      await tick(100_000);
+      expect((await read()).noProgressForMs).toBe(100_000);
+    } finally {
+      sleep.intervals = [];
+    }
+  });
+
+  it("starts the offline grace after waking and reports only the awake offline time", async () => {
+    const { delivered, lives, tick, read } = await supervised();
+    lives.set(WORKER, { status: "disconnected", reason: "codex-disconnected" });
+    try {
+      await tick(0);
+      sleepAfter(0);
+      await tick(EIGHT_HOURS + 10_000);
+      expect(delivered).toEqual([]);
+      expect((await read()).offline).toMatchObject({ durationMs: 10_000 });
+      await tick(EIGHT_HOURS + 60_001);
+      expect(delivered).toEqual([expect.stringContaining("offline for 1m")]);
+    } finally {
+      sleep.intervals = [];
+    }
+  });
+
+  it("writes a long command's awake duration after eight hours asleep", async () => {
+    const { orchestration, delivered, lives, tick } = await supervised();
+    const live = {
+      executionMode: "codex-managed",
+      status: "running",
+      turnId: "working",
+      streamText: "",
+      commands: [{ id: "slept-tool", startedAt: now }],
+    };
+    lives.set(WORKER, live);
+    try {
+      await tick(0);
+      sleepAfter(0);
+      lives.set(WORKER, { ...live, revision: 25 });
+      await tick(EIGHT_HOURS + 1_200_001);
+      await tick(EIGHT_HOURS + 3_620_000);
+      lives.set(WORKER, { status: "idle" });
+      await tick(EIGHT_HOURS + 3_640_000);
+      await orchestration.laneTurnEnded(WORKER, "working", "completed");
+      expect(delivered).toEqual([expect.stringContaining("a command ran for at least 1h 00m.")]);
+    } finally {
+      sleep.intervals = [];
     }
   });
 
@@ -3960,6 +4665,54 @@ describe("Worker completion report identities", () => {
         vi.setSystemTime(now + 33_000);
         await orchestration.catchUp();
         expect(send).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
+  it.each([
+    ["20 seconds", 20_000],
+    ["eight hours", 8 * 3_600_000],
+  ])(
+    "counts the missing-terminal grace in awake time across a sleep of %s",
+    async (_label, asleep) => {
+      const { lanes, lives } = host({
+        managed: async () => true,
+        observe: async () => ({ status: "idle", usageLimit: null }),
+        endedTurns: async () => [],
+      });
+      const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+      const orchestration = service(lanes, directory(), "boot", send);
+      const sessionId = await assignWorker(orchestration, "claude-other");
+      const lane = orchestration.status(LEAD)!.lanes[0]!;
+      orchestration.registry.rememberWorkerTask(LEAD, lane.id, "started-task");
+      expect(orchestration.registry.taskStarted(sessionId, "started-task", "native-turn")).toBe(
+        true,
+      );
+      lives.set(sessionId, {
+        status: "idle",
+        runtimeBootId: "boot",
+        executionMode: "claude-managed",
+        turnId: null,
+      });
+      vi.useFakeTimers({ toFake: ["Date"] });
+      cleanups.push(() => vi.useRealTimers());
+      const start = Date.now();
+      try {
+        await orchestration.catchUp();
+        // Asleep right after the first sample; one second awake after waking.
+        sleep.intervals = [[start + 500, start + 500 + asleep]];
+        vi.setSystemTime(start + asleep + 1_000);
+        await orchestration.catchUp();
+        expect(send).not.toHaveBeenCalled();
+        vi.setSystemTime(start + asleep + 14_999);
+        await orchestration.catchUp();
+        expect(send).not.toHaveBeenCalled();
+        vi.setSystemTime(start + asleep + 15_000);
+        await orchestration.catchUp();
+        expect(send).toHaveBeenCalledOnce();
+        expect(send.mock.calls[0]?.[2]).toContain("turn ended: unknown");
+      } finally {
+        sleep.intervals = [];
       }
     },
   );
@@ -6651,6 +7404,314 @@ describe("orchestration service", () => {
       reason: "worker-not-assigned",
     });
     expect(calls).toEqual([]);
+  });
+
+  it.each(["release", "delete", "remove"] as const)(
+    "%s withdraws only the old Lead's pending tasks and keeps the running turn and personal queue",
+    async (operation) => {
+      const root = directory();
+      const invalidated = vi.fn();
+      const secondLead = "claude-other";
+      const { lanes, calls, lives } = host({ workerQueueChanged: invalidated });
+      const isLead = (id: string) => id === LEAD || id === secondLead;
+      const before = service(lanes, root, "before", undefined, isLead);
+      before.designate(OWNER);
+      const sessionId = await assignWorker(before);
+      const lane = before.status(LEAD)!.lanes[0]!;
+      const state = new ClaudeHostStateStore(root, "before");
+      const queue = (
+        source: "worker-send" | "host-forwarded" | "person",
+        dispatchedAt?: number,
+      ) => {
+        const requestId = randomUUID();
+        const item = {
+          id: randomUUID(),
+          requestId: randomUUID(),
+          originRequestId: requestId,
+          originDeviceId: DEVICE,
+          deviceId: DEVICE,
+          kind: "queue" as const,
+          status: dispatchedAt === undefined ? ("pending" as const) : ("dispatched" as const),
+          input: requestId,
+          requiresAttachments: false,
+          createdAt: new Date().toISOString(),
+          report: null,
+          usage: null,
+          ...(dispatchedAt !== undefined && { dispatchedAt }),
+        };
+        if (source !== "person")
+          before.registry.rememberWorkerTask(LEAD, lane.id, requestId, "Example task", source);
+        state.command(
+          sessionId,
+          { operation: "queue-add", requestId, deviceId: DEVICE },
+          "w1",
+          (saved) => {
+            saved.work.push(item);
+            return {
+              completed: false,
+              queuedSubmission: { id: item.id, requestId: item.requestId },
+            };
+          },
+        );
+        return item;
+      };
+      const queued = queue("worker-send");
+      const review = queue("host-forwarded");
+      const personal = queue("person");
+      const running = queue("worker-send", Date.now());
+      before.workerTaskStarted(sessionId, running.originRequestId, "old-running");
+      const lateRequest = randomUUID();
+      before.registry.rememberWorkerTask(
+        LEAD,
+        lane.id,
+        lateRequest,
+        "First event delayed",
+        "host-forwarded",
+      );
+      lives.set(sessionId, { status: "running", turnId: "old-running", stopEnabled: true });
+
+      if (operation === "release") expect(await before.release(LEAD)).toBe(true);
+      else if (operation === "delete") await before.sessionGone(LEAD);
+      else before.removeWorker(LEAD, sessionId);
+      if (operation === "remove") expect(before.status(LEAD)?.lanes).toEqual([]);
+      else expect(before.status(LEAD)).toBeNull();
+      expect(invalidated).toHaveBeenCalledExactlyOnceWith(sessionId);
+      expect(calls).toEqual([]);
+      expect(lives.get(sessionId)).toMatchObject({ status: "running", turnId: "old-running" });
+      const items = new Map(state.peek(sessionId)!.work.map((item) => [item.id, item]));
+      for (const item of [queued, review]) {
+        expect(items.get(item.id)).toMatchObject({ status: "cancelled", input: "" });
+        expect(
+          readControlReceipt(root, { requestId: item.originRequestId, deviceId: DEVICE }),
+        ).toMatchObject({
+          status: "not-dispatched",
+          ack: { reason: codes.workerRemoved },
+        });
+      }
+      expect(items.get(personal.id)).toEqual(personal);
+      expect(items.get(running.id)).toEqual(running);
+      await before.close();
+
+      const delivered: Array<{ sessionId: string; text: string }> = [];
+      const after = service(
+        lanes,
+        root,
+        "after",
+        (sessionId, _device, text) => {
+          delivered.push({ sessionId, text });
+          return false;
+        },
+        isLead,
+      );
+      after.designate({ ...OWNER, sessionId: secondLead });
+      await after.assignWorkers({ ...OWNER, sessionId: secondLead, workers: [sessionId] });
+      after.workerTaskStarted(sessionId, lateRequest, "old-late-start");
+      await after.laneTurnEnded(
+        sessionId,
+        "old-running",
+        "completed",
+        null,
+        undefined,
+        "old result",
+      );
+      await after.laneTurnEnded(
+        sessionId,
+        "old-late-start",
+        "completed",
+        null,
+        undefined,
+        "old review result",
+      );
+      await after.laneTurnEnded(
+        sessionId,
+        "history-alias",
+        "completed",
+        null,
+        "old-running",
+        "same result through history",
+      );
+      expect(delivered).toEqual([]);
+
+      const afterAssignment = randomUUID();
+      const worker = after.status(secondLead)!.lanes[0]!;
+      after.registry.rememberWorkerTask(secondLead, worker.id, afterAssignment, "New task");
+      after.workerTaskStarted(sessionId, afterAssignment, "new-turn");
+      await after.laneTurnEnded(sessionId, "new-turn", "completed", null, undefined, "new result");
+      expect(delivered).toEqual([
+        { sessionId: secondLead, text: expect.stringContaining("new result") },
+      ]);
+    },
+  );
+
+  it.each([
+    "history ID",
+    "empty history ID",
+    "native message",
+    "alias",
+    "receipt turn",
+    "request ID",
+  ] as const)("discards a backfilled released turn identified only by its %s", async (identity) => {
+    const root = directory();
+    const nextLead = "claude-other";
+    const requestId = randomUUID();
+    const oldTurn = "previous-turn";
+    const key = "previous-turn-evidence";
+    const historyOnly = identity === "history ID" || identity === "empty history ID";
+    const now = Date.now();
+    const ends = [
+      {
+        turnId:
+          identity === "request ID"
+            ? requestId
+            : historyOnly || identity === "native message"
+              ? "other-runtime-turn"
+              : key,
+        ...(historyOnly && { historyTurnId: oldTurn }),
+        ...(identity === "native message" && { taskTurnId: key }),
+        outcome: "completed",
+        startedAt: new Date(now + 1_000).toISOString(),
+        endedAt: new Date(now + 2_000).toISOString(),
+        replyText: identity === "empty history ID" ? null : "Late result from the released lead",
+      },
+      {
+        turnId: "personal-history-result",
+        outcome: "completed",
+        startedAt: new Date(now + 3_000).toISOString(),
+        endedAt: new Date(now + 4_000).toISOString(),
+        replyText: "The person's new result",
+      },
+    ];
+    const { lanes } = host({ endedTurns: async () => ends });
+    const sent: unknown[] = [];
+    const subject = service(
+      lanes,
+      root,
+      "history",
+      (sessionId, _device, text) => {
+        sent.push({ sessionId, text });
+        return false;
+      },
+      (id) => id === LEAD || id === nextLead,
+    );
+    subject.designate(OWNER);
+    const sessionId = await assignWorker(subject);
+    const lane = subject.status(LEAD)!.lanes[0]!;
+    subject.registry.rememberWorkerTask(LEAD, lane.id, requestId, "Delegated before release");
+    if (historyOnly || identity === "alias")
+      subject.workerTaskStarted(sessionId, requestId, oldTurn);
+    if (identity === "alias")
+      subject.registry.updateReports(LEAD, (_lead, keys) => keys.turnKeys(lane, oldTurn, [key]));
+    if (identity === "native message" || identity === "receipt turn") {
+      claimManagedCommand(root, requestId, sessionId, "fingerprint", DEVICE, {
+        operation: "send",
+        executionMode: "claude-follower",
+        ...(identity === "native message" && { nativeMessageId: key }),
+      });
+      dispatchManagedCommand(root, requestId);
+      finishManagedCommand(root, requestId, {
+        accepted: true,
+        controlOutcome: "accepted",
+        ...(identity === "receipt turn" && { turnId: key }),
+      });
+    }
+    await subject.release(LEAD);
+    subject.designate({ ...OWNER, sessionId: nextLead });
+    await subject.assignWorkers({ ...OWNER, sessionId: nextLead, workers: [sessionId] });
+    await subject.catchUp(now + 60_000);
+    expect(sent).toEqual([
+      { sessionId: nextLead, text: expect.stringContaining("The person's new result") },
+    ]);
+    const lead = subject.status(nextLead)!;
+    expect(subject.registry.reportedKeys(lead, lead.lanes[0]!, [ends[0]!.turnId]).size).toBe(0);
+  });
+
+  function releasedRequestIds(root: string, sessionId: string) {
+    const db = openManagedLedger(root)!;
+    try {
+      return db
+        .prepare(`SELECT request_id FROM orchestration_released_worker_tasks
+        WHERE session_id=? ORDER BY request_id`)
+        .all(sessionId)
+        .map((row) => row.request_id);
+    } finally {
+      db.close();
+    }
+  }
+
+  it("keeps released identities only while a late result can still arrive", async () => {
+    const root = directory();
+    const { lanes } = host();
+    const subject = service(lanes, root);
+    const worker = await assignWorker(subject);
+    const lane = subject.status(LEAD)!.lanes[0]!;
+    const remember = (turnId?: string) => {
+      const id = randomUUID();
+      subject.registry.rememberWorkerTask(LEAD, lane.id, id);
+      if (turnId) subject.workerTaskStarted(worker, id, turnId);
+      return id;
+    };
+    const delivered = remember("already-reported");
+    remember("canonical");
+    const running = remember("still-running");
+    const pending = remember();
+    const refused = remember();
+    const resolve = (id: string) =>
+      finishManagedCommand(root, id, { accepted: false, controlOutcome: "not-dispatched" });
+    for (const id of [pending, refused])
+      claimManagedCommand(root, id, worker, "fingerprint", DEVICE, { operation: "send" });
+    resolve(refused);
+    subject.registry.updateReports(LEAD, (_lead, keys) => {
+      keys.rememberDurable(lane, workerTaskTerminalKey(delivered));
+      keys.turnKeys(lane, "canonical", ["prior-history-alias"]);
+      keys.rememberDurable(lane, "prior-history-alias");
+    });
+
+    await subject.release(LEAD);
+    expect(releasedRequestIds(root, worker)).toEqual([pending, running].sort());
+    resolve(pending);
+    expect(releasedRequestIds(root, worker)).toEqual([running]);
+
+    await assignWorker(subject);
+    const assigned = subject.status(LEAD)!.lanes[0]!;
+    const deleting = randomUUID();
+    subject.registry.rememberWorkerTask(LEAD, assigned.id, deleting);
+    subject.workerTaskStarted(worker, deleting, "deleted-while-assigned");
+    await subject.sessionGone(worker);
+    expect(releasedRequestIds(root, worker)).toEqual([]);
+    expect(subject.status(LEAD)?.lanes).toEqual([]);
+  });
+
+  it("caps released identities per session and diagnoses trimming of the oldest", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const root = directory();
+      const { lanes } = host();
+      const subject = service(lanes, root);
+      const worker = await assignWorker(subject);
+      const originalLane = subject.status(LEAD)!.lanes[0]!;
+      const oldId = randomUUID();
+      subject.registry.rememberWorkerTask(LEAD, originalLane.id, oldId);
+      subject.removeWorker(LEAD, worker);
+      vi.setSystemTime(Date.now() + 1_000);
+      await assignWorker(subject);
+      const lane = subject.status(LEAD)!.lanes[0]!;
+      subject.registry.updateReports(LEAD, (_lead, _keys, db) => {
+        db.prepare(`WITH RECURSIVE sequence(i) AS (
+          SELECT 1 UNION ALL SELECT i+1 FROM sequence WHERE i<200
+        ) INSERT INTO orchestration_worker_tasks(lead_id,lane_id,request_id,source)
+          SELECT ?, ?, 'new-request-' || i, 'worker-send' FROM sequence`).run(LEAD, lane.id);
+      });
+      await subject.release(LEAD);
+      expect(releasedRequestIds(root, worker)).toHaveLength(200);
+      expect(releasedRequestIds(root, worker)).not.toContain(oldId);
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        "AgentKib trimmed 1 released Worker task identities",
+      );
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("withdraws only the removed Lead's still-unsent host tasks, including edits and a live claim", async () => {

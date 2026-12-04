@@ -16,7 +16,6 @@ import {
   reportAllowedWithoutProviderControl,
   restoreParkedProviderReports,
 } from "./sessions/provider-policy-work";
-import { localRuntimeSuspendedMs } from "./local-runtime-activity";
 import { LeadReportUsageLimit } from "./message-lead-reports";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -115,6 +114,7 @@ import {
   type Lane,
   type LaneAgent,
   type Lead,
+  type LeadReleaseOptions,
   type LeadScope,
 } from "./orchestration-registry";
 import {
@@ -164,6 +164,7 @@ import {
   workerSettingsPatch,
 } from "./orchestration-worker-settings";
 import {
+  awakeMs,
   codexExternalTurn,
   dateField,
   elapsed,
@@ -182,6 +183,7 @@ import {
   workerHostQueue,
   workerIsRunning,
   workerLimit,
+  workerLimitBlocksAfterProbe,
   workerMessageOperation,
   workerReason,
   workerStatus,
@@ -200,6 +202,8 @@ export type LaneTurnEnd = {
 };
 
 export type LaneEndedTurn = LaneTurnEnd & {
+  /** This native input UUID identifies the completion without a time match. */
+  exactNativeTurn?: true;
   /** Provisional time pairing. The assignment's native receipt can override this. */
   pairedNativeTurn?: LaneTurnEnd;
   /** An unverified history match for this scan, usable only to check for repeat delivery. */
@@ -212,7 +216,13 @@ export type LaneEndedTurn = LaneTurnEnd & {
 };
 
 export interface WorkerObserver {
-  taskStarted?(sessionId: string, requestId: string, turnId?: string, updateTitle?: boolean): void;
+  taskStarted?(
+    sessionId: string,
+    requestId: string,
+    turnId?: string,
+    updateTitle?: boolean,
+    continuation?: boolean,
+  ): void;
   turnEnded(
     sessionId: string,
     turnId: string,
@@ -431,6 +441,7 @@ export class OrchestrationService {
         enabledLead: (id) => this.#enabledLead(id),
         inAssignedWorkspace: (lane) => this.#inAssignedWorkspace(lane),
         readState: (id) => this.#readState(id, "send"),
+        refreshQuota: (id) => this.lanes.refreshWorkerUsageLimit?.(id),
         send: (lead, worker, review) =>
           this.#send(lead, { worker, mode: "queue", text: review.delivery.text }, review),
       },
@@ -698,8 +709,10 @@ export class OrchestrationService {
   }
 
   /** Ends the lead role; its lanes stay as ordinary sessions. */
-  async release(sessionId: string): Promise<boolean> {
-    const removed = this.registry.remove(sessionId);
+  async release(sessionId: string, options: LeadReleaseOptions = {}): Promise<boolean> {
+    const queueChanged = (id: string) => this.lanes.workerQueueChanged?.(id);
+    const removed = this.registry.remove(sessionId, { ...options, queueChanged });
+    if (options.expectedCreatedAt !== undefined && !removed) return false;
     this.#leadUsageHolds.delete(sessionId);
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);
@@ -714,13 +727,17 @@ export class OrchestrationService {
    * no more, and its place under the limit is free again.
    */
   removeWorker(sessionId: string, worker: string, outcome = "removed"): void {
-    const laneId = this.registry.update(sessionId, (lead) => {
-      const index = lead.lanes.findIndex((lane) => lane.sessionId === worker);
-      if (index < 0) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
-      const [lane] = lead.lanes.splice(index, 1);
-      addLeadRecord(lead, "close", lane!.id, null, outcome);
-      return lane!.id;
-    });
+    const laneId = this.registry.update(
+      sessionId,
+      (lead) => {
+        const index = lead.lanes.findIndex((lane) => lane.sessionId === worker);
+        if (index < 0) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
+        const [lane] = lead.lanes.splice(index, 1);
+        addLeadRecord(lead, "close", lane!.id, null, outcome);
+        return lane!.id;
+      },
+      outcome === "session-deleted" ? worker : undefined,
+    );
     this.#interventions.delete(worker);
     this.#notifications.remove(sessionId, laneId);
     this.lanes.workerQueueChanged?.(worker);
@@ -773,14 +790,22 @@ export class OrchestrationService {
 
   /** AgentKib deleted a session: a worker it was is let go, and a lead it was ends. */
   async sessionGone(sessionId: string): Promise<void> {
-    const owner = this.registry.leadOfLane(sessionId);
-    if (owner)
-      try {
-        this.removeWorker(owner.lead.sessionId, sessionId, "session-deleted");
-      } catch {
-        /* Let go meanwhile. */
-      }
-    if (this.registry.get(sessionId)) await this.release(sessionId);
+    const started = performance.now();
+    try {
+      const owner = this.registry.leadOfLane(sessionId);
+      if (owner)
+        try {
+          this.removeWorker(owner.lead.sessionId, sessionId, "session-deleted");
+          return;
+        } catch {
+          /* Let go meanwhile. */
+        }
+      if (this.registry.get(sessionId)) await this.release(sessionId, { sessionDeleted: true });
+      else this.registry.forgetReleasedSession(sessionId);
+    } catch (error) {
+      traceWorkerFailure("worker-bookkeeping", started, REMOTE_ERROR_CODES.projectAgentFailed);
+      throw error;
+    }
   }
 
   pause(sessionId: string, reason = "user-paused", resumeOnMessage = false): Lead {
@@ -844,8 +869,9 @@ export class OrchestrationService {
     return this.registry.get(sessionId)!;
   }
 
-  /** The lead's usage limit is over: release the hold and retry eligible reports. */
+  /** Release eligible reports and resume collaboration after a native quota update. */
   limitEnded(sessionId: string): Promise<void> | void {
+    if (this.registry.leadOfLane(sessionId)) this.#kickReviews();
     if (this.registry.get(sessionId)?.reason !== "usage-limit") {
       this.#releaseUsageHold(sessionId, Date.now());
       return;
@@ -1176,10 +1202,13 @@ export class OrchestrationService {
     requestId: string,
     turnId?: string,
     updateTitle?: boolean,
+    continuation?: boolean,
   ): void {
-    if (!this.registry.taskStarted(sessionId, requestId, turnId, updateTitle)) return;
+    if (!this.registry.taskStarted(sessionId, requestId, turnId, updateTitle) && !continuation)
+      return;
     const owner = this.registry.leadOfLane(sessionId);
-    if (turnId && owner) this.#reviews.start(owner.lead.sessionId, owner.lane, requestId);
+    if (turnId && owner)
+      this.#reviews.start(owner.lead.sessionId, owner.lane, requestId, continuation);
     this.delegationChanged();
   }
 
@@ -1195,6 +1224,8 @@ export class OrchestrationService {
         missingTerminalSamples: this.#missingTerminalSamples,
         closed: () => this.#closed,
         restarting: (id) => this.#workerRestarts.has(id),
+        releaseDeletedLead: (id, expectedCreatedAt) =>
+          this.release(id, { expectedCreatedAt, sessionDeleted: true }),
         delegationChanged: () => this.delegationChanged(),
         enabledLead: (id) => this.#enabledLead(id),
         requireHistoryStart: (lane) => lane.agent === "devin",
@@ -1303,16 +1334,17 @@ export class OrchestrationService {
     const offline = observeWorkerOutage(live, lastOffline, now, watch.terminal);
     if (offline) {
       const { since } = offline;
+      const offlineFor = awakeMs(now, since);
       watch.offline = offline;
       if (offline.reported && !lastOffline?.reported)
         add(
           `offline:${since}`,
-          `offline for ${elapsed(now - since)} (${offline.reason}).${
+          `offline for ${elapsed(offlineFor)} (${offline.reason}).${
             watch.offline.userOnly ? " Requires user action to reconnect or restore access." : ""
           }`,
           {
             kind: "offline",
-            durationMs: now - since,
+            durationMs: offlineFor,
             requiresUser: watch.offline.userOnly,
             reasonCode: offline.reason,
           },
@@ -1379,8 +1411,8 @@ export class OrchestrationService {
         if (observedStart === null) continue;
         const since = prior?.get(id) ?? Math.min(now, observedStart);
         started.set(id, since);
-        if (now - since - localRuntimeSuspendedMs(since) <= LONG_COMMAND_FACTOR * threshold)
-          continue;
+        const ran = awakeMs(now, since);
+        if (ran <= LONG_COMMAND_FACTOR * threshold) continue;
         const signature = createHash("sha256")
           .update(JSON.stringify([id, since]))
           .digest("hex")
@@ -1392,9 +1424,9 @@ export class OrchestrationService {
           laneId: lane.id,
           occurredAt: now,
           key,
-          text: workerReport(lane, `a command ran for at least ${elapsed(now - since)}.`),
+          text: workerReport(lane, `a command ran for at least ${elapsed(ran)}.`),
           reply: null,
-          meta: workerReportPart(lane, now, { kind: "long-command", durationMs: now - since }),
+          meta: workerReportPart(lane, now, { kind: "long-command", durationMs: ran }),
         });
       }
       watch.commands = { turnId, started };
@@ -1412,7 +1444,7 @@ export class OrchestrationService {
     const progress: WorkerProgress = { turnId, signal, since };
     watch.progress = progress;
     // Time the computer slept is not time without progress.
-    const duration = now - since - localRuntimeSuspendedMs(since);
+    const duration = awakeMs(now, since);
     if (duration <= threshold) return { watch, reports };
     const signature = createHash("sha256").update(signal).digest("hex").slice(0, 16);
     const key = `stall:${turnId}:${signature}`;
@@ -1574,6 +1606,7 @@ export class OrchestrationService {
               report.turnKeys.slice(1),
               report.taskTurnId,
               report.pairedNativeTurnId,
+              report.historyTurnId,
             );
           if (turnKeys === null) continue;
           if (turnKeys?.some((key) => keys.has(lane, key))) {
@@ -1666,7 +1699,7 @@ export class OrchestrationService {
             turnId && meta?.kind === "turn-ended"
               ? this.#reviews.observeEnd(
                   database,
-                  leadId,
+                  lead,
                   lane,
                   turnId,
                   sources,
@@ -1674,7 +1707,7 @@ export class OrchestrationService {
                   report.reviewReply,
                   report.reviewLimit,
                 )
-              : this.#reviews.observeLimit(database, leadId, lane, meta);
+              : this.#reviews.observeLimit(database, lead, lane, meta);
           reviewChanged ||= review?.changed === true;
           if (text === null || review?.suppress) continue;
           const content =
@@ -1980,8 +2013,8 @@ export class OrchestrationService {
     }
   }
 
-  roles() {
-    return this.#notifications.roles();
+  roles(hiddenAssignments?: Set<string>) {
+    return this.#notifications.roles(hiddenAssignments);
   }
 
   workerNotificationStatus(sessionIds: readonly string[], kind: WorkerNotificationKind) {
@@ -2292,7 +2325,7 @@ export class OrchestrationService {
       ...(offline
         ? {
             offline: {
-              durationMs: Math.max(0, now - (watch?.offline?.since ?? now)),
+              durationMs: awakeMs(now, watch?.offline?.since ?? now),
               reason: offline.reason,
             },
           }
@@ -2307,7 +2340,7 @@ export class OrchestrationService {
       workerCommands(observed)?.length === 0 &&
       progress.signal === progressSignal(observed, turnId)
         ? {
-            noProgressForMs: Math.max(0, now - progress.since),
+            noProgressForMs: awakeMs(now, progress.since),
           }
         : {}),
     };
@@ -2432,11 +2465,7 @@ export class OrchestrationService {
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       limit = workerLimit(live);
       queue = workerHostQueue(live);
-      if (
-        limit &&
-        quotaBlocksTask() &&
-        (refreshed !== undefined || limit.resetsAt === null || limit.resetsAt > Date.now())
-      )
+      if (limit && quotaBlocksTask() && workerLimitBlocksAfterProbe(limit, refreshed, Date.now()))
         return refuse("worker-usage-limited", {
           resetsAt: limit.resetsAt,
           continueAt: limit.continueAt,

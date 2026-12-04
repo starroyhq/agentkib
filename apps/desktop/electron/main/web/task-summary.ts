@@ -1,3 +1,4 @@
+import type { UserTodoSummary } from "@agentkib/runtime-protocol";
 import { createHash } from "node:crypto";
 import { displaySessionTitle, homeTaskGroups, isSessionVisible } from "@agentkib/session-catalog";
 import type {
@@ -48,6 +49,7 @@ export function projectTaskSummary(
   authorizedWorkspaces: readonly string[],
   allWorkspaces: boolean,
   scope: string,
+  userTodos?: UserTodoSummary,
 ): ConversationTaskSummary | undefined {
   const catalog = source as ConversationCatalog | null | undefined;
   if (!Array.isArray(catalog?.sessions)) return;
@@ -74,6 +76,11 @@ export function projectTaskSummary(
   const coverage = buildTaskSummaryCoverage(source, workspaces, sessions, allWorkspaces);
   const version = createHash("sha256")
     .update(scope)
-    .update(JSON.stringify([groups, coverage]));
-  return { version: version.digest("base64url"), groups, coverage };
+    .update(JSON.stringify(userTodos ? [groups, coverage, userTodos] : [groups, coverage]));
+  return {
+    version: version.digest("base64url"),
+    groups,
+    coverage,
+    ...(userTodos && { userTodos }),
+  };
 }

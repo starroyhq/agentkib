@@ -442,9 +442,33 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
         if (refusal) return refusal;
         throw new Error(reason);
       }
+      let request = value;
+      if (value.operation === "queue-delete" && value.expectedClaudeQueueMode !== undefined) {
+        const { expectedClaudeQueueMode, ...queueDelete } = value;
+        // The Web host authorized exactly one queue. Keep that routing proof out of its receipt.
+        const executionMode =
+          source === "terminal"
+            ? "claude-follower"
+            : source === "agentkib"
+              ? "claude-managed"
+              : null;
+        if (executionMode !== expectedClaudeQueueMode && typeof sessionId === "string") {
+          const reason = REMOTE_ERROR_CODES.staleClaudeRevision;
+          const refusal = recordClaudeControlPreflightRefusal(
+            this.managed.dataDir,
+            this.managed.bootId,
+            sessionId,
+            queueDelete,
+            reason,
+          );
+          if (refusal) return refusal;
+          throw new Error(reason);
+        }
+        request = queueDelete;
+      }
       const liveOrResult = await (terminal && source === "terminal"
-        ? terminal(value)
-        : managed(value));
+        ? terminal(request)
+        : managed(request));
       if (
         (value.operation === "live" || value.operation === "capabilities") &&
         typeof sessionId === "string" &&

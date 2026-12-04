@@ -50,14 +50,12 @@ function readStoredLead(database: DatabaseSync, sessionId: string): TeamLead | u
 
 /** Keep this list covered by the test that enumerates ledger tables with lead_id. */
 function moveLeadChildren(database: DatabaseSync, previous: Lead, next: Lead): void {
-  for (const table of [
-    "orchestration_worker_tasks",
-    "orchestration_worker_turn_aliases",
-    "orchestration_report_keys",
+  for (const statement of [
+    "UPDATE orchestration_worker_tasks SET lead_id=? WHERE lead_id=?",
+    "UPDATE orchestration_worker_turn_aliases SET lead_id=? WHERE lead_id=?",
+    "UPDATE orchestration_report_keys SET lead_id=? WHERE lead_id=?",
   ])
-    database
-      .prepare(`UPDATE ${table} SET lead_id=? WHERE lead_id=?`)
-      .run(next.sessionId, previous.sessionId);
+    database.prepare(statement).run(next.sessionId, previous.sessionId);
 
   // Compatibility: Older ledgers may omit the review table.
   if (tableExists(database, "orchestration_worker_reviews"))

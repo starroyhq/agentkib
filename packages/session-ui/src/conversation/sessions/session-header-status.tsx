@@ -5,6 +5,17 @@ import { sessionTurnStatusLabel, type SessionTurnStatus } from "../../usage-limi
 import type { sessionDisplayState } from "./session-display-state";
 import { webLayoutCopy } from "./web-layout-copy";
 
+export function SessionWriterRestartBadge({ label }: { label: string }) {
+  return (
+    <span
+      role="status"
+      className="shrink-0 whitespace-nowrap rounded-full bg-red-500/10 px-2 py-0.5 text-xs font-medium text-red-800 dark:text-red-300"
+    >
+      {label}
+    </span>
+  );
+}
+
 export function SessionHeaderStatus({
   locale,
   status,
@@ -29,6 +40,7 @@ export function SessionHeaderStatus({
         <span aria-hidden className="size-1.5 rounded-full bg-amber-500" />
       </span>
     ) : null;
+  if (status.writerRestart) return <SessionWriterRestartBadge label={status.writerRestart} />;
   const turnLabel = !status.offline && sessionTurnStatusLabel(locale, live);
   if (turnLabel)
     return (

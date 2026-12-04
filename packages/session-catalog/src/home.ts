@@ -34,6 +34,7 @@ export interface HomeSession extends CatalogSession {
     reason?: string | null;
     reports?: number;
     reportsUnavailable?: true;
+    reportWait?: { count: number; since: number };
     autoTurnWarning?: { reason: "auto-turn-milestone"; turns: number; id: string };
     leadId?: string;
   };

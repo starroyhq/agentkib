@@ -296,7 +296,7 @@ type DevinSessionHost = {
     historyTurnId: string | undefined,
     replyText: string | null,
   ): void;
-  taskStarted?(sessionId: string, requestId: string, turnId?: string): void;
+  taskStarted?(sessionId: string, requestId: string, turnId?: string, continuation?: boolean): void;
   laneWaiting?(sessionId: string, turnId: string): void;
   isShuttingDown(): boolean;
   launchRevision?(): number | undefined;
@@ -1127,6 +1127,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     try {
       if (request.operation === "send") {
         const withAttachments = !!request.input?.length;
+        const continuing = this.#limits.get(request.sessionId)?.continuing;
         if (!withAttachments && typeof request.text !== "string") throw new Error("missing-text");
         await record.runner.send(
           request.text ?? "",
@@ -1143,7 +1144,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
                   this.host.environment,
                 )
             : undefined,
-          devinWorkerPromptObserver(this.host, request),
+          devinWorkerPromptObserver(this.host, request, continuing === request.requestId),
         );
       } else if (request.operation === "settings") {
         const { runner } = record;

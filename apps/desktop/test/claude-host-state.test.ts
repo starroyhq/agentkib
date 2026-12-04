@@ -22,6 +22,7 @@ import {
   claudeScheduleView,
   claudeWorkerQueueAdmission,
   resumeClaudeScheduleQueue,
+  scheduledWorkerStart,
 } from "../../../packages/backend/src/agents/claude/claude-schedule-recovery";
 import {
   claimManagedCommand,
@@ -402,6 +403,38 @@ function dispatch(store: ClaudeHostStateStore, sessionId: string): ClaudeHostWor
   store.dispatched(sessionId, work.id);
   return work;
 }
+it("marks only a scheduled quota continuation on the Worker start observer", async () => {
+  const { sessionId, store } = await fixture();
+  store.complete(sessionId, randomUUID(), {
+    success: false,
+    usage: null,
+    deviceId: "device-a",
+    usageLimit: {
+      resetsAt: Date.now() + 60_000,
+      kind: "five-hour",
+      scope: null,
+      message: "Quota",
+    },
+  });
+  const due = store.read(sessionId).usageLimit!.continueAt!;
+  expect(store.continueAfterLimit(sessionId, "Continue", due)).toBe("continued");
+  const continuation = store.read(sessionId).work.find((item) => item.kind === "continue")!;
+  const queue = queued({ originRequestId: randomUUID() });
+  store.update(sessionId, (state) => state.work.push(queue));
+  const taskStarted = vi.fn();
+  const started = scheduledWorkerStart(store, sessionId, () => ({
+    taskStarted,
+    turnEnded: vi.fn(),
+    waiting: vi.fn(),
+  }));
+  started(continuation.requestId, "continued-turn");
+  started(queue.requestId, "queued-turn");
+  expect(taskStarted.mock.calls).toEqual([
+    [sessionId, continuation.requestId, "continued-turn", undefined, true],
+    [sessionId, queue.originRequestId, "queued-turn"],
+  ]);
+});
+
 function changeSavedHostState(
   directory: string,
   sessionId: string,

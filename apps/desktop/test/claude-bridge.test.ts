@@ -35,6 +35,7 @@ import {
   CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
+  CLAUDE_BRIDGE_USER_TODO_FEATURE,
   CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
   CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
 } from "@agentkib/runtime-protocol";
@@ -856,6 +857,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       });
     }
     const endedAt = Date.now();
+    const laneId = orchestration.status(leadId)!.lanes[0]!.id;
     await f.events({
       type: "turn-complete",
       turnId,
@@ -871,6 +873,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       expect.stringContaining("Synthetic terminal reply"),
       expect.any(Function),
       expect.stringMatching(/^[0-9a-f-]{36}$/),
+      { count: 1, since: endedAt, sourceLaneIds: [laneId] },
     );
     expect(await call("worker_read")).toMatchObject({
       status: "idle",
@@ -892,6 +895,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       expect.stringContaining("sent it a message directly"),
       expect.any(Function),
       expect.stringMatching(/^[0-9a-f-]{36}$/),
+      { count: 1, since: expect.any(Number), sourceLaneIds: [laneId] },
     );
     await expect
       .poll(() =>
@@ -925,6 +929,7 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       expect.stringContaining("turn ended: cancelled"),
       expect.any(Function),
       expect.stringMatching(/^[0-9a-f-]{36}$/),
+      { count: 1, since: expect.any(Number), sourceLaneIds: [laneId] },
     );
   });
 
@@ -4112,6 +4117,64 @@ describe.skipIf(process.platform === "win32")(
       expect(ack.body.lead.reports).toEqual([]);
     });
 
+    it("returns a waiting host report under the same ID if the tools-only lease disconnects", async () => {
+      const lead = terminalLead();
+      lead.setLeading(true);
+      let host: ClaudeHostStateStore;
+      const f = await fixture(
+        1000,
+        {
+          ...lead.lead,
+          canAttachBound: () => true,
+          ownedReportIds: (id) => host.ownedTerminalReportIds(id),
+          drainReturnedReports: (id, save, toolsOnly) =>
+            !!toolsOnly && host.drainReturnedTerminalReports(id, save),
+          restoreManagedReports: ({ sessionId }, reports) =>
+            host.restoreTerminalReports(sessionId, "desktop-local", reports),
+        },
+        undefined,
+        undefined,
+        "0.5.23",
+      );
+      host = new ClaudeHostStateStore(f.options.dataDir, f.options.bootId);
+      Object.assign(f.options, {
+        acquireTerminal: async (
+          _target: unknown,
+          _claim: ClaudeTerminalResumeClaim,
+          accept: (returned?: boolean, verify?: () => Promise<boolean>) => void,
+        ) => accept(undefined, async () => false),
+      });
+      const id = f.target.sessionId;
+      const device = "desktop-local";
+      host.addReport(id, device, "Original dispatch awaiting confirmation", randomUUID());
+      const work = host.peek(id)!.work[0]!;
+      host.claim(id, work.id, device);
+      host.dispatched(id, work.id);
+      const dispatched = host.peek(id)!.work[0]!;
+      const waiting = { id: randomUUID(), text: "Waiting host report" };
+      host.addReport(id, device, waiting.text, waiting.id);
+
+      await f.reconnect();
+      const poll = await leadPoll(f, { reportAckIds: [], leadReportsPaused: true });
+      expect(poll.body.lead.reports).toEqual([]);
+      expect(f.bridge.claimsExecution(id)).toBe(false);
+      expect(f.bridge.queuedReports(id)).toBe(1);
+      expect(host.peek(id)?.work).toEqual([dispatched]);
+
+      expect(
+        (await f.events({ type: "invalidated", reason: "terminal-exit", revision: 1 })).status,
+      ).toBe(200);
+      expect(f.bridge.queuedReports(id)).toBe(0);
+      expect(host.peek(id)?.work).toEqual([
+        dispatched,
+        expect.objectContaining({
+          status: "pending",
+          workerReportIds: [waiting.id],
+          input: waiting.text,
+        }),
+      ]);
+    });
+
     it.each(["disconnect", "restart"])(
       "returns only unoffered tools-only reports after terminal %s",
       async (scenario) => {
@@ -4480,6 +4543,36 @@ describe.skipIf(process.platform === "win32")(
       expect(JSON.parse(call.body.text)).toEqual({ accepted: true, notice: null });
     });
 
+    it("offers user todos only to a terminal that claims the capability on this lease", async () => {
+      const lead = projectAgentFixture("indexed-session", "workspace", "claude-code");
+      cleanups.push(lead.close);
+      const f = await fixture(
+        1000,
+        {
+          tools: (id) => lead.service.leadToolSpecs(id),
+          call: (id, name, input) => lead.service.call(id, name, input),
+        },
+        undefined,
+        undefined,
+        "0.5.25",
+      );
+      const tool = { name: "worker_usertodo", input: { action: "list" } };
+      const poll = async (leadUserTodo?: true) =>
+        (await leadPoll(f, leadUserTodo ? { leadUserTodo } : {})).body.lead.tools.map(
+          ({ name }: { name: string }) => name,
+        );
+      expect(await poll()).not.toContain(tool.name);
+      expect((await f.post("/v1/lead-call", tool)).status).toBe(409);
+      expect(await poll(true)).toContain(tool.name);
+      expect(JSON.parse((await f.post("/v1/lead-call", tool)).body.text)).toEqual({
+        accepted: true,
+        count: 0,
+        entries: [],
+      });
+      await f.reconnect();
+      expect((await f.post("/v1/lead-call", tool)).status).toBe(409);
+    });
+
     it("names the feature and gives a lead its tools, its reports and its calls", async () => {
       const l = terminalLead();
       const f = await fixture(1000, l.lead);
@@ -4501,6 +4594,7 @@ describe.skipIf(process.platform === "win32")(
         CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE,
         CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE,
         CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE,
+        CLAUDE_BRIDGE_USER_TODO_FEATURE,
         CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
       ]);
       expect(f.bridge.leadCapable(f.target.sessionId)).toBe(false);

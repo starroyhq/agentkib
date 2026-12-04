@@ -2,6 +2,7 @@ import { powerMonitor } from "electron";
 import type { HomeSession } from "@agentkib/session-catalog";
 import {
   parseSessionNotificationInteractions,
+  PROJECT_AGENT_URGENT_TODO,
   SESSION_NOTIFICATION_INTERACTIONS_CHANGED,
   type DesktopNotificationPermission,
 } from "@agentkib/runtime-protocol";
@@ -11,6 +12,7 @@ import type { RuntimeHost } from "../runtime-host";
 import type { WebAccessService } from "../web/service";
 import { createDesktopNotificationPlatform } from "./desktop-notification-platform";
 import { createDesktopNotificationStartup } from "./desktop-notification-startup";
+import { DesktopProjectAgentNotices } from "./desktop-project-agent-notices";
 import { DesktopSessionNotifier } from "./desktop-session-notifier";
 import { DesktopNotificationInteractionSource } from "./desktop-notification-interaction-source";
 import { PushNotifier, type PushNotifierOptions, type PushTarget } from "./notifier";
@@ -62,6 +64,24 @@ export function createSessionNotifications(
     silent: away,
     locale: options.locale,
   });
+  const projectAgent = new DesktopProjectAgentNotices({
+    platform,
+    canDeliver: (kind) => permitted() && policy.desktopDelivery(kind),
+    async openBlockingTodos(leadSessionId, workspaceId, ids) {
+      const open = await remote
+        .runtime({
+          operation: "user-todo",
+          todoAction: "notification-open",
+          workspaces: [workspaceId],
+          input: { leadSessionId, workspaceId, ids },
+        })
+        .catch(() => undefined);
+      return Array.isArray(open) ? new Set(open) : undefined;
+    },
+    isViewing: options.isViewing,
+    silent: away,
+    locale: options.locale,
+  });
   const interactions = new DesktopNotificationInteractionSource(remote, (id, evidence, seed) => {
     void desktop.observeInteractions(id, evidence, seed);
   });
@@ -70,6 +90,7 @@ export function createSessionNotifications(
     if (permission === next) return;
     permission = next;
     desktop.refresh();
+    projectAgent.refresh();
     options.refreshCatalog();
   };
   const permissions = {
@@ -121,6 +142,29 @@ export function createSessionNotifications(
       });
   };
   const runtimeNotification = (method: string, params: unknown) => {
+    if (method === PROJECT_AGENT_URGENT_TODO) {
+      if (
+        !params ||
+        typeof params !== "object" ||
+        !("sessionId" in params) ||
+        !("todoId" in params)
+      )
+        return;
+      const { sessionId, todoId } = params;
+      if (
+        typeof sessionId === "string" &&
+        sessionId.length > 0 &&
+        sessionId.length <= 256 &&
+        typeof todoId === "string" &&
+        todoId.length > 0 &&
+        todoId.length <= 256
+      ) {
+        projectAgent.urgentTodo({ sessionId, todoId });
+        revalidatePermission();
+        options.refreshCatalog();
+      }
+      return;
+    }
     if (method !== SESSION_NOTIFICATION_INTERACTIONS_CHANGED || !keepFollowing()) return;
     const evidence = parseSessionNotificationInteractions(params);
     if (evidence) {
@@ -131,6 +175,8 @@ export function createSessionNotifications(
   const runtimeExit = () => {
     interactions.invalidate();
     desktop.invalidateInteractions();
+    projectAgent.update(undefined);
+    push.update(undefined);
   };
   runtime.on("notification", runtimeNotification);
   runtime.on("exit", runtimeExit);
@@ -151,10 +197,12 @@ export function createSessionNotifications(
     activityStartAllowed: (now) => policy.allowsActivityStart(now),
     computerName: options.computerName,
     present: () => !away(),
+    isViewing: options.isViewing,
   });
   const refresh = (resubscribed?: PushTarget) => {
     push.refresh(resubscribed);
     desktop.refresh();
+    projectAgent.refresh();
   };
   remote.onPushChanged(refresh);
   registerDesktopNotificationsIpc(options.handle, {
@@ -167,7 +215,7 @@ export function createSessionNotifications(
     },
     onSessionObserved: (event, id) => {
       options.observeSession(event, id);
-      desktop.refresh();
+      refresh();
     },
   });
   return {
@@ -176,12 +224,13 @@ export function createSessionNotifications(
     refresh,
     watchWindow: startup.watchWindow,
     windowFocused() {
-      desktop.refresh();
+      refresh();
       refreshPermission();
     },
     update(sessions: readonly HomeSession[] | undefined) {
       push.update(sessions);
       desktop.update(sessions);
+      projectAgent.update(sessions);
       if (keepFollowing()) interactions.update(sessions);
       else interactions.disable();
       if (sessions) revalidatePermission();
@@ -189,6 +238,7 @@ export function createSessionNotifications(
     async stop() {
       stopped = true;
       startup.stop();
+      projectAgent.stop();
       runtime.off("notification", runtimeNotification);
       runtime.off("exit", runtimeExit);
       interactions.invalidate();

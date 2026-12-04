@@ -1,4 +1,5 @@
-import { LoaderCircle } from "lucide-react";
+import type { ReactNode } from "react";
+import { LoaderCircle, LockKeyhole } from "lucide-react";
 import { DelayedSpinner } from "./loading-feedback";
 import { useDelayedBusy } from "./delayed-busy";
 import { useSessionPlatform } from "./session-platform";
@@ -16,9 +17,12 @@ export interface SessionStatusSlotAction {
 
 export interface SessionStatusSlotProps {
   slot?: "A" | "B";
+  /** Use the existing status and action styling in place of the composer. */
+  composerLock?: boolean;
   tone: SessionStatusSlotTone;
   label: string;
   scope?: string;
+  accessory?: ReactNode;
   busy?: boolean;
   /** Render the spinner immediately when the caller has already enforced the 300ms U44 threshold. */
   busyImmediate?: boolean;
@@ -56,9 +60,11 @@ const actionOutlineToneClass: Record<SessionStatusSlotTone, string> = {
  */
 export function SessionStatusSlot({
   slot = "B",
+  composerLock = false,
   tone,
   label,
   scope,
+  accessory,
   busy = false,
   busyImmediate = false,
   actions = [],
@@ -72,14 +78,17 @@ export function SessionStatusSlot({
 
   return (
     <div
-      data-session-status-slot={slot}
+      data-session-status-slot={composerLock ? undefined : slot}
+      data-session-composer-lock={composerLock ? "" : undefined}
       data-tone={tone}
       aria-busy={busy || undefined}
-      className={`mx-auto flex min-h-9 w-full max-w-3xl items-center justify-between gap-2 rounded-lg border px-3 py-1 text-xs leading-4 ${slotToneClass[tone]} ${className ?? ""}`}
+      className={`mx-auto flex w-full max-w-3xl items-center justify-between gap-2 border px-3 py-1 text-xs leading-4 ${composerLock ? "min-h-[54px] rounded-2xl" : "min-h-9 rounded-lg"} ${slotToneClass[tone]} ${className ?? ""}`}
     >
       <div className="flex min-w-0 items-center gap-2">
         {showSpinner ? (
           <LoaderCircle aria-hidden="true" className="size-3 shrink-0 motion-safe:animate-spin" />
+        ) : composerLock ? (
+          <LockKeyhole aria-hidden="true" className="size-4 shrink-0" />
         ) : (
           <span
             aria-hidden="true"
@@ -89,6 +98,7 @@ export function SessionStatusSlot({
         <span role="status" className="min-w-0 truncate font-medium">
           {label}
         </span>
+        {accessory}
         {scope && (
           <span className="shrink-0 rounded border border-current/20 bg-current/5 px-1.5 py-0.5 text-[11px] leading-none font-normal">
             {scope}

@@ -1,13 +1,14 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
+import { AntigravitySessionProvider } from "../../../packages/backend/src/agents/antigravity/session-provider";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { Commands } from "../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
@@ -52,6 +53,7 @@ function matching<T>(items: T[], events: EventEmitter, predicate: (item: T) => b
 function acpPeer(
   options: ConstructorParameters<typeof AntigravityAcp>[2],
   nativeConfig: Record<string, string>,
+  afterConfigure?: (id: string, config: Record<string, string>) => (() => void) | void,
 ) {
   const config = { ...nativeConfig };
   const configOptions = () =>
@@ -95,8 +97,11 @@ function acpPeer(
           result: { sessionId: frame.params?.sessionId, configOptions: configOptions() },
         });
       if (frame.method === "session/set_config_option") {
-        config[String(frame.params?.configId)] = String(frame.params?.value);
+        const id = String(frame.params?.configId);
+        config[id] = String(frame.params?.value);
+        const afterReply = afterConfigure?.(id, config);
         send({ id: frame.id, result: { configOptions: configOptions() } });
+        afterReply?.();
       }
     }
   });
@@ -154,7 +159,7 @@ afterEach(async () => {
   }
 });
 
-async function fixture() {
+async function fixture(leadFixture = false) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "agentkib-closed-acp-a3-")));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const workspace = join(root, "workspace");
@@ -185,6 +190,12 @@ async function fixture() {
   store.sessions.sync(workspaceId, "antigravity", natives);
   const ids = natives.map((native) => store.sessions.id(native.agent, native.native_ref));
   const [leadId, workerId] = ids;
+  if (leadFixture) {
+    // Keep the ACP lead transport fixtures available while the product permits only Workers.
+    vi.spyOn(AntigravitySessionProvider.prototype, "leadCapable").mockImplementation(
+      (sessionId) => sessionId === leadId,
+    );
+  }
   const environment = {
     HOME: root,
     USERPROFILE: root,
@@ -198,26 +209,33 @@ async function fixture() {
   const readers = new SessionReaders(store.sessions, commands, environment, { profiles: () => [] });
   cleanups.push(() => readers.close());
   const outsideWriter = vi.spyOn(readers.antigravityWriter, "refusal").mockResolvedValue(null);
-  vi.spyOn(readers.antigravityWriter, "lastClear", "get").mockReturnValue(true);
-  vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue("fixture-v1");
+  const trajectory = vi
+    .spyOn(AntigravityLocalStore.prototype, "trajectoryVersion")
+    .mockReturnValue({
+      cli: "fixture-v1",
+      appIde: null,
+    });
   vi.spyOn(readers, "antigravityControlExecutable").mockReturnValue(
     join(root, "unexecutable-fake-agy"),
   );
+  let beforeResolve: ((id: string) => Promise<void>) | undefined;
   vi.spyOn(readers, "resolve").mockImplementation(async (id) => {
+    if (beforeResolve) await beforeResolve(id);
     const native = natives[ids.indexOf(id)];
     const summary = store.sessions.get(id);
     if (!native || !summary) throw new Error("unknown fixture session");
     return { summary, native, workspace };
   });
   const peers: Peer[] = [];
-  let nativeConfig: Record<string, string> = {};
+  const nativeConfig: Record<string, string> = { model: "native-model", mode: "request-review" };
+  let afterConfigure: Parameters<typeof acpPeer>[2];
   vi.spyOn(AntigravityAcp, "spawn").mockImplementation((_ticket, _args, _cwd, _env, options) => {
-    const peer = acpPeer(options, nativeConfig);
+    const peer = acpPeer(options, nativeConfig, afterConfigure);
     peers.push(peer);
     return peer.client;
   });
 
-  const makeRuntime = (boot: string) => {
+  const makeRuntime = (boot: string, beforeWorkerControl?: (request: View) => Promise<void>) => {
     const views: Array<{ id: string; live: View }> = [];
     const events = new EventEmitter();
     const web = new WebReadRequests(
@@ -266,8 +284,10 @@ async function fixture() {
         antigravityAcpEnabled: true,
         session,
         live,
-        control: (request, _intent, _interaction, check) =>
-          web.managedControl(request, false, { beforeAcpDispatch: check }),
+        control: async (request, _intent, _interaction, check) => {
+          if (beforeWorkerControl) await beforeWorkerControl(request);
+          return web.managedControl(request, false, { beforeAcpDispatch: check });
+        },
         projectAgentRole: roles,
         workspaces: () => [{ id: workspaceId, name: "Fixture" }],
         endedTurns: async () => [], // ACP v1 history has no durable terminal outcome.
@@ -335,7 +355,17 @@ async function fixture() {
   };
   return {
     setNativeConfig: (config: Record<string, string>) => {
-      nativeConfig = config;
+      Object.assign(nativeConfig, config);
+    },
+    omitNativeOption: (id: string) => {
+      delete nativeConfig[id];
+    },
+    beforeResolve: (barrier: typeof beforeResolve) => {
+      beforeResolve = barrier;
+    },
+    updateCliVersion: (cli: string) => trajectory.mockReturnValue({ cli, appIde: null }),
+    setConfigureBehavior: (behavior: Parameters<typeof acpPeer>[2]) => {
+      afterConfigure = behavior;
     },
     root,
     leadId,
@@ -357,7 +387,7 @@ function receipt(root: string, requestId: unknown) {
   return readControlReceipt(root, { requestId: String(requestId), deviceId });
 }
 
-it("restores only thought level after native model and mode change outside AgentKib", async () => {
+it("restores the model, thought level and mode after a cold attachment", async () => {
   const f = await fixture();
   f.setNativeConfig({ model: "original", mode: "request-review", thought_level: "high" });
   const before = f.makeRuntime("before");
@@ -377,22 +407,227 @@ it("restores only thought level after native model and mode change outside Agent
     sessionId: f.workerId,
   });
   expect(settings).toMatchObject({
-    current: { model: "native", permissionMode: "turbo", effort: "low" },
+    current: { model: "first", permissionMode: "plan", effort: "low" },
   });
   expect(
     f.peers
       .at(-1)
       ?.frames.filter(({ method }) => method === "session/set_config_option")
       .map(({ params }) => [params?.configId, params?.value]),
-  ).toEqual([["thought_level", "low"]]);
+  ).toEqual([
+    ["model", "first"],
+    ["thought_level", "low"],
+    ["mode", "plan"],
+  ]);
   expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
 });
 
-it.each(["turbo", "auto", "default", undefined])(
+it.each(["current_mode_update", "config_option_update"])(
+  "follows a native permission change through %s, then restores it after restart",
+  async (sessionUpdate) => {
+    const f = await fixture();
+    f.setNativeConfig({ model: "original", mode: "plan" });
+    const run = f.makeRuntime("native-mode");
+    expect(await run.direct(f.workerId, "send", { text: "Plan" })).toMatchObject({
+      accepted: true,
+    });
+    const lane = f.peer("test-worker");
+    const first = await lane.prompt();
+    const active = await run.live(f.workerId);
+    const applied = run.waitLive(
+      f.workerId,
+      (live) => Number(live.revision) > Number(active.revision),
+    );
+    lane.update(
+      sessionUpdate === "current_mode_update"
+        ? { sessionUpdate, currentModeId: "request-review" }
+        : {
+            sessionUpdate,
+            configOptions: [{ id: "mode", type: "select", currentValue: "request-review" }],
+          },
+    );
+    await applied;
+    expect(
+      JSON.parse(await readFile(join(f.root, "antigravity-session-settings.json"), "utf8")),
+    ).toMatchObject({ "test-worker": { model: "original", mode: "request-review" } });
+    lane.finish(first.id);
+    await run.waitLive(f.workerId, (live) => live.completedTurnId === String(first.id));
+
+    expect(await run.direct(f.workerId, "send", { text: "After plan" }, true)).toMatchObject({
+      accepted: true,
+    });
+    expect(lane.prompts().map(promptText)).toEqual(["Plan", "After plan"]);
+    lane.finish(lane.prompts()[1]!.id);
+    await run.close();
+
+    f.setNativeConfig({ model: "native-default", mode: "plan" });
+    const after = f.makeRuntime("after-native-mode");
+    expect(await after.direct(f.workerId, "send", { text: "After restart" }, true)).toMatchObject({
+      accepted: true,
+    });
+    const reloaded = f.peer("test-worker");
+    expect(reloaded.prompts().map(promptText)).toEqual(["After restart"]);
+    expect(
+      reloaded.frames
+        .filter(({ method }) => method === "session/set_config_option")
+        .map(({ params }) => [params?.configId, params?.value]),
+    ).toEqual([
+      ["model", "original"],
+      ["mode", "request-review"],
+    ]);
+    reloaded.finish(reloaded.prompts()[0]!.id);
+  },
+);
+
+it("reloads the last confirmed settings after a partial change fails readback", async () => {
+  const f = await fixture();
+  f.setNativeConfig({ mode: "plan" });
+  f.setConfigureBehavior((id, config) => {
+    if (id !== "mode") return;
+    config.mode = "turbo";
+    const notify = () =>
+      f
+        .peer("test-worker")
+        .update({ sessionUpdate: "current_mode_update", currentModeId: "turbo" });
+    notify();
+    return notify;
+  });
+  const run = f.makeRuntime("mismatched-explicit-mode");
+  const live = await run.live(f.workerId);
+  const requestId = randomUUID();
+  const request = {
+    sessionId: f.workerId,
+    operation: "settings",
+    requestId,
+    deviceId,
+    experimentalEnabled: true,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    model: "changed-model",
+    permissionMode: "request-review",
+  };
+  const failed = await run.control(request);
+  expect(failed).toMatchObject({
+    accepted: false,
+    controlOutcome: "unknown",
+    reason: "session-unavailable",
+  });
+  const settingsFile = join(f.root, "antigravity-session-settings.json");
+  expect(JSON.parse(await readFile(settingsFile, "utf8"))).toEqual({
+    "test-worker": { model: "native-model", mode: "plan" },
+  });
+  const old = f.peer("test-worker");
+  expect(
+    old.frames
+      .filter(({ method }) => method === "session/set_config_option")
+      .map(({ params }) => [params?.configId, params?.value]),
+  ).toEqual([
+    ["model", "changed-model"],
+    ["mode", "request-review"],
+  ]);
+  expect(old.prompts()).toEqual([]);
+  expect(receipt(f.root, requestId)).toMatchObject({ status: "unknown", ack: failed });
+
+  f.setConfigureBehavior(undefined);
+  f.setNativeConfig({ model: "changed-model", mode: "turbo" });
+  const next = await run.direct(f.workerId, "send", { text: "Use the last confirmed settings" });
+  expect(next).toMatchObject({ accepted: true });
+  expect(f.peers).toHaveLength(2);
+  const reloaded = f.peer("test-worker");
+  expect(
+    reloaded.frames
+      .filter(({ method }) => method === "session/set_config_option" || method === "session/prompt")
+      .map(({ method, params }) => [method, params?.configId, params?.value]),
+  ).toEqual([
+    ["session/set_config_option", "model", "native-model"],
+    ["session/set_config_option", "mode", "plan"],
+    ["session/prompt", undefined, undefined],
+  ]);
+  expect(reloaded.prompts().map(promptText)).toEqual(["Use the last confirmed settings"]);
+  const frameCount = reloaded.frames.length;
+  await expect(run.control(request)).resolves.toEqual(failed);
+  expect(reloaded.frames).toHaveLength(frameCount);
+  expect(receipt(f.root, requestId)).toMatchObject({ status: "unknown", ack: failed });
+  reloaded.finish(reloaded.prompts()[0]!.id);
+});
+
+it.each(["model", "mode"])("rejects a cold send when ACP omits %s", async (missing) => {
+  const f = await fixture();
+  f.omitNativeOption(missing);
+  const run = f.makeRuntime(`missing-${missing}`);
+  const requestId = randomUUID();
+  await expect(
+    run.direct(f.workerId, "send", { text: "Must not be written", requestId }, true),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-unavailable",
+  });
+  expect(f.peers).toHaveLength(1);
+  expect(f.peer("test-worker").prompts()).toEqual([]);
+  expect(receipt(f.root, requestId)).toMatchObject({ found: false });
+});
+
+it.each([
+  ["truncated settings", '{"test-lead":{"model":"saved-lead","mode":"plan"},"test-worker":'],
+  ["a non-object settings file", "[]"],
+])("preserves %s and refuses to attach", async (_label, contents) => {
+  const f = await fixture();
+  const settingsFile = join(f.root, "antigravity-session-settings.json");
+  await writeFile(settingsFile, contents);
+  const run = f.makeRuntime("damaged-settings");
+  const requestId = randomUUID();
+  await expect(
+    run.direct(f.workerId, "send", { text: "Must not use native defaults", requestId }),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-unavailable",
+  });
+  expect(f.peers).toHaveLength(0);
+  expect(receipt(f.root, requestId)).toMatchObject({ found: false });
+  expect(await readFile(settingsFile, "utf8")).toBe(contents);
+});
+
+it("refuses to attach when the settings path cannot be read as a file", async () => {
+  const f = await fixture();
+  const settingsFile = join(f.root, "antigravity-session-settings.json");
+  await mkdir(settingsFile);
+  const sentinel = join(settingsFile, "preserve");
+  await writeFile(sentinel, "unchanged");
+  const run = f.makeRuntime("unreadable-settings");
+  await expect(
+    run.direct(f.workerId, "send", { text: "Must not use native defaults" }),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-unavailable",
+  });
+  expect(f.peers).toHaveLength(0);
+  expect(await readFile(sentinel, "utf8")).toBe("unchanged");
+});
+
+it("refuses a warm send if the settings file becomes corrupt", async () => {
+  const f = await fixture();
+  const run = f.makeRuntime("warm-damaged-settings");
+  expect(await run.direct(f.workerId, "settings", { permissionMode: "plan" })).toMatchObject({
+    accepted: true,
+  });
+  const settingsFile = join(f.root, "antigravity-session-settings.json");
+  const damaged = '{"test-worker":{"model":"native-model","mode":';
+  await writeFile(settingsFile, damaged);
+  const result = await run.direct(f.workerId, "send", { text: "Must not be written" });
+  expect(result).toMatchObject({ controlOutcome: "not-dispatched", reason: "session-unavailable" });
+  expect(receipt(f.root, result.requestId)).toMatchObject({ status: "not-dispatched" });
+  expect(f.peer("test-worker").prompts()).toEqual([]);
+  expect(await readFile(settingsFile, "utf8")).toBe(damaged);
+});
+
+it.each(["turbo", "auto", "default"])(
   "rejects a restricted cold send in native mode %s until switched to Request Review",
   async (mode) => {
     const f = await fixture();
-    f.setNativeConfig(mode === undefined ? {} : { mode });
+    f.setNativeConfig({ mode });
     const run = f.makeRuntime("restricted");
     const send = () => run.direct(f.workerId, "send", { text: "Restricted input" }, true);
     const result = await send();
@@ -405,7 +640,6 @@ it.each(["turbo", "auto", "default", undefined])(
     expect(receipt(f.root, result.requestId)).toMatchObject({ status: "not-dispatched" });
     const lane = f.peer("test-worker");
     expect(lane.prompts()).toEqual([]);
-    if (mode === undefined) return;
     expect(
       await run.direct(f.workerId, "settings", { permissionMode: "request-review" }, true),
     ).toMatchObject({ accepted: true });
@@ -426,17 +660,17 @@ it("rechecks a native mode update at the actual prompt write", async () => {
   const lane = f.peer("test-worker");
   const prompt = lane.client.prompt.bind(lane.client);
   vi.spyOn(lane.client, "prompt").mockImplementationOnce(async (...args) => {
-    const enteredNextRead = Promise.withResolvers<void>();
-    const nextEvent = lane.client.nextEvent.bind(lane.client);
-    vi.spyOn(lane.client, "nextEvent").mockImplementationOnce((...readArgs) => {
-      enteredNextRead.resolve();
-      return nextEvent(...readArgs);
-    });
+    // An empty ACP poll can elapse before the runner applies the mode notification.
+    const dispatching = await run.live(f.workerId);
+    const applied = run.waitLive(
+      f.workerId,
+      (live) => Number(live.revision) > Number(dispatching.revision),
+    );
     lane.update({
       sessionUpdate: "config_option_update",
       configOptions: [{ id: "mode", type: "select", currentValue: "turbo" }],
     });
-    await enteredNextRead.promise;
+    await applied;
     return prompt(...args);
   });
   expect(await run.direct(f.workerId, "send", { text: "Restricted input" }, true)).toMatchObject({
@@ -509,9 +743,263 @@ it("does not lend a queue owner's full access to another device's replacement in
   });
 });
 
+it("keeps CLI Workers eligible while forbidding an Antigravity lead", async () => {
+  const f = await fixture();
+  const run = f.makeRuntime("worker-only");
+  expect(run.web.antigravityLeadCapable(f.leadId)).toBe(false);
+  await expect(run.web.prepareAntigravityLead(f.leadId)).resolves.toBe(false);
+  await expect(run.web.antigravityWorkerRefusal(f.workerId)).resolves.toBeNull();
+  expect(f.peers).toHaveLength(0);
+});
+
+it("rejects the send before the first prompt if a later setter resets the confirmed model", async () => {
+  const f = await fixture();
+  const original = f.makeRuntime("before-reset");
+  expect(
+    await original.direct(f.workerId, "settings", {
+      model: "saved-model",
+      permissionMode: "plan",
+    }),
+  ).toMatchObject({ accepted: true });
+  await original.close();
+
+  f.setNativeConfig({ model: "default-model", mode: "request-review" });
+  f.setConfigureBehavior((id, config) => {
+    if (id === "mode") config.model = "default-model";
+  });
+  const after = f.makeRuntime("after-reset");
+  const requestId = randomUUID();
+  await expect(
+    after.direct(f.workerId, "send", { text: "Must not be written", requestId }),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-unavailable",
+  });
+  expect(
+    f
+      .peer("test-worker")
+      .frames.filter(({ method }) => method === "session/set_config_option")
+      .map(({ params }) => [params?.configId, params?.value]),
+  ).toEqual([
+    ["model", "saved-model"],
+    ["mode", "plan"],
+  ]);
+  expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
+  expect(receipt(f.root, requestId)).toMatchObject({ found: false });
+});
+
+it("lets an existing prompt finish when the App opens, but refuses the next one", async () => {
+  const f = await fixture();
+  const run = f.makeRuntime("external-app");
+  expect(await run.direct(f.workerId, "send", { text: "First" })).toMatchObject({ accepted: true });
+  const lane = f.peer("test-worker");
+  const frame = await lane.prompt();
+  f.outsideWriter.mockResolvedValue("session-open-elsewhere");
+  await expect(run.live(f.workerId)).resolves.toMatchObject({
+    status: "running",
+    stopEnabled: true,
+  });
+  await expect(run.web.antigravityWorkerRefusal(f.workerId)).resolves.toBe(
+    "session-open-elsewhere",
+  );
+  lane.finish(frame.id);
+  await run.waitLive(f.workerId, (view) => view.completedTurnId === String(frame.id));
+  await expect(run.direct(f.workerId, "send", { text: "While occupied" })).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-open-elsewhere",
+  });
+  expect(lane.prompts().map(promptText)).toEqual(["First"]);
+});
+
 describe("Antigravity A3 over isolated ACP", () => {
+  it.each(["cold attachment", "warm reload"])(
+    "dispatches a Worker task once after a %s emits multiple revisions",
+    async (scenario) => {
+      const f = await fixture(true);
+      const run = f.makeRuntime(scenario);
+      await run.assign();
+      const warm = scenario === "warm reload";
+      if (warm) {
+        await run.web.sessionProviderSettingsState({
+          operation: "settings-state",
+          sessionId: f.workerId,
+        });
+        f.updateCliVersion("fixture-v2");
+      }
+      const before = await run.live(f.workerId);
+      const advanced = Number(before.revision) + (warm ? 5 : 4);
+      f.beforeResolve(async (id) => {
+        if (id !== f.workerId || f.peers.length !== (warm ? 2 : 1)) return;
+        f.beforeResolve(undefined);
+        const updated = run.waitLive(id, (live) => live.revision === advanced);
+        const attached = f.peer("test-worker");
+        for (let index = 0; index < 4; index++)
+          attached.update({ sessionUpdate: "available_commands_update", availableCommands: [] });
+        await updated;
+      });
+      const result = await run.invoke("worker_send", { ...worker, text: "Run after loading" });
+      expect(result).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      expect(receipt(f.root, result.requestId)).toMatchObject({
+        status: "accepted",
+        expectedRevision: before.revision,
+      });
+      expect(f.peers).toHaveLength(warm ? 2 : 1);
+      expect(f.peers.flatMap((peer) => peer.prompts()).map(promptText)).toEqual([
+        "Run after loading",
+      ]);
+      const lane = f.peer("test-worker");
+      lane.finish(lane.prompts()[0]!.id);
+    },
+  );
+
+  it.each(["attaching", "after native write"] as const)(
+    "shares the result of an identical replay %s",
+    async (phase) => {
+      const f = await fixture();
+      const run = f.makeRuntime("concurrent-replay");
+      const live = await run.live(f.workerId);
+      const request = {
+        operation: "send",
+        sessionId: f.workerId,
+        requestId: randomUUID(),
+        deviceId,
+        experimentalEnabled: true,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        text: "Send exactly once",
+      };
+      const waiting = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      if (phase === "attaching") {
+        f.beforeResolve(async (id) => {
+          if (id !== f.workerId || !f.peers.length) return;
+          f.beforeResolve(undefined);
+          const advanced = run.waitLive(id, (view) => view.revision === Number(live.revision) + 1);
+          f.peer("test-worker").update({
+            sessionUpdate: "available_commands_update",
+            availableCommands: [],
+          });
+          await advanced;
+          waiting.resolve();
+          await release.promise;
+        });
+      } else {
+        const nativePrompt = AntigravityAcp.prototype.prompt;
+        vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementationOnce(async function (
+          this: AntigravityAcp,
+          ...args
+        ) {
+          const id = await nativePrompt.apply(this, args);
+          waiting.resolve();
+          await release.promise;
+          return id;
+        });
+      }
+
+      const first = run.control(request);
+      await waiting.promise;
+      const replay = run.control({ ...request });
+      const conflict = run.control({ ...request, text: "Conflicting input" });
+      try {
+        if (phase === "attaching")
+          expect(receipt(f.root, request.requestId)).toMatchObject({ found: false });
+        else expect(receipt(f.root, request.requestId)).toMatchObject({ status: "unknown" });
+      } finally {
+        release.resolve();
+      }
+      const [original, repeated] = await Promise.all([
+        first,
+        replay,
+        expect(conflict).rejects.toThrow("request-id-reused-with-different-input"),
+      ]);
+      expect(original).toMatchObject({ accepted: true, requestId: request.requestId });
+      expect(repeated).toEqual(original);
+      expect(f.peers).toHaveLength(1);
+      const lane = f.peer("test-worker");
+      expect(lane.prompts().map(promptText)).toEqual([request.text]);
+      expect(receipt(f.root, request.requestId)).toMatchObject({ status: "accepted" });
+      lane.finish(lane.prompts()[0]!.id);
+    },
+  );
+
+  it("does not adopt another control's revision after opening a Worker attachment", async () => {
+    const f = await fixture(true);
+    const run = f.makeRuntime("competing-setting");
+    await run.assign();
+    const beforePrompt = Promise.withResolvers<void>();
+    const releasePrompt = Promise.withResolvers<void>();
+    f.beforeResolve(async (id) => {
+      if (id !== f.workerId || !f.peers.length) return;
+      f.beforeResolve(undefined);
+      // Allow the post-attach writer check, then pause the fresh check for the prompt.
+      f.outsideWriter.mockResolvedValueOnce(null).mockImplementationOnce(async () => {
+        beforePrompt.resolve();
+        await releasePrompt.promise;
+        return null;
+      });
+    });
+    const pending = run.invoke("worker_send", {
+      ...worker,
+      text: "Before someone else's settings",
+    });
+    await beforePrompt.promise;
+    try {
+      await expect(
+        run.direct(f.workerId, "settings", { permissionMode: "plan" }),
+      ).resolves.toMatchObject({ accepted: true });
+    } finally {
+      releasePrompt.resolve();
+    }
+    const result = await pending;
+    expect(result).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "stale-or-disabled-control",
+    });
+    expect(receipt(f.root, result.requestId)).toMatchObject({ status: "not-dispatched" });
+    const lane = f.peer("test-worker");
+    expect(lane.prompts()).toEqual([]);
+    expect(
+      lane.frames
+        .filter(({ method }) => method === "session/set_config_option")
+        .map(({ params }) => [params?.configId, params?.value]),
+    ).toEqual([["mode", "plan"]]);
+  });
+
+  it("reports a stale Worker send as not dispatched with no native prompt or receipt", async () => {
+    const f = await fixture(true);
+    const run = f.makeRuntime("stale-worker-send", async ({ operation, expectedRevision }) => {
+      if (operation !== "send") return;
+      const next = run.waitLive(
+        f.workerId,
+        (live) => live.revision === Number(expectedRevision) + 1,
+      );
+      f.peer("test-worker").update({
+        sessionUpdate: "available_commands_update",
+        availableCommands: [],
+      });
+      await next;
+    });
+    await run.assign();
+    await run.web.sessionProviderSettingsState({
+      operation: "settings-state",
+      sessionId: f.workerId,
+    });
+    const result = await run.invoke("worker_send", { ...worker, text: "Must not be dispatched" });
+    expect(result).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "stale-or-disabled-control",
+    });
+    expect(receipt(f.root, result.requestId)).toMatchObject({ found: false });
+    expect(f.peers).toHaveLength(1);
+    expect(f.peers[0]!.prompts()).toEqual([]);
+  });
+
   it("uses only the designated lead tools after switching an ordinary connection, without writing on assignment", async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     const run = f.makeRuntime("before-switch");
     const initial = await run.direct(f.leadId, "send", { text: "Ordinary turn" });
     expect(initial).toMatchObject({ accepted: true });
@@ -566,7 +1054,7 @@ describe("Antigravity A3 over isolated ACP", () => {
   });
 
   it("rechecks delegated approval at the native write and never answers one approval twice", async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     const run = f.makeRuntime("approval");
     await run.assign();
     await run.orchestration.update({
@@ -631,7 +1119,7 @@ describe("Antigravity A3 over isolated ACP", () => {
   });
 
   it("cancels only its original turn, then dispatches queued Worker inputs and delivers reports in order", async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     const run = f.makeRuntime("queue");
     await run.assign();
     const first = await run.invoke("worker_send", { ...worker, text: "Before cancel" });
@@ -718,7 +1206,7 @@ describe("Antigravity A3 over isolated ACP", () => {
   });
 
   it("keeps an unconfirmed command scoped to its original receipt across runtime restart", async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     const before = f.makeRuntime("failed-transport");
     await before.assign();
     const nativePrompt = AntigravityAcp.prototype.prompt;
@@ -755,7 +1243,7 @@ describe("Antigravity A3 over isolated ACP", () => {
   });
 
   it("delivers a recorded terminal report once after a runtime restart", async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     const before = f.makeRuntime("recorded-result");
     await before.assign();
     const task = await before.invoke("worker_send", { ...worker, text: "Complete before closing" });
@@ -790,7 +1278,7 @@ describe("Antigravity A3 over isolated ACP", () => {
   });
 
   it("reports a proven started but unconfirmed terminal outcome once after a runtime restart", async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     const before = f.makeRuntime("started-without-result");
     await before.assign();
     const text = "Started but has no terminal evidence";

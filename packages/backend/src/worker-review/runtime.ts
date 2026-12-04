@@ -52,10 +52,12 @@ const participant = (lane: Lane): ReviewParticipant => ({
 const participantLabel = (worker: ReviewParticipant) => worker.label ?? worker.laneId;
 function refusalReason(review: WorkerReview) {
   const reason = review.delivery.refusalReason;
-  if (reason === REMOTE_ERROR_CODES.workerRunning) return;
+  if (review.outcome === "delivery-failed") return workerToolReason(reason);
   if (
-    (review.delivery.status === "pending" && !review.hold && !review.outcome) ||
-    review.outcome === "delivery-failed"
+    reason !== REMOTE_ERROR_CODES.workerRunning &&
+    review.delivery.status === "pending" &&
+    !review.hold &&
+    !review.outcome
   )
     return workerToolReason(reason);
 }

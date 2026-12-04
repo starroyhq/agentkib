@@ -168,6 +168,42 @@ describe("responsive composer behavior", () => {
     expect(placeholder("usage")).not.toBeInTheDocument();
   });
 
+  it("keeps the policy and usage controls visible during a background settings read", async () => {
+    state.usageEpoch = "fixture";
+    const native = settings();
+    native.writable.policy = { available: true };
+    native.options.policies = [{ id: "workspace-write", name: "Workspace Write" }];
+    vi.mocked(state.client.sessionSettings).mockResolvedValue(native);
+    const view = render(<SessionComposer />);
+    await screen.findByRole("button", { name: /Test Model s/ });
+    expect(state.client.sessionSettings).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "执行策略" })).toBeEnabled();
+    expect(screen.getByRole("img", { name: "上下文用量" })).toHaveAttribute(
+      "aria-description",
+      "—",
+    );
+    expect(view.container.querySelector("[data-composer-loading]")).not.toBeInTheDocument();
+
+    let finish!: (value: SessionSettings) => void;
+    vi.mocked(state.client.sessionSettings).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    state.live = { ...state.live!, revision: 2 };
+    view.rerender(<SessionComposer />);
+    await waitFor(() => expect(state.client.sessionSettings).toHaveBeenCalledTimes(2));
+
+    expect(view.container.querySelector("[data-composer-loading]")).not.toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "上下文用量" })).toHaveAttribute(
+      "aria-description",
+      "—",
+    );
+    expect(screen.getByRole("button", { name: "执行策略" })).toBeEnabled();
+    await act(async () => finish({ ...native, revision: 2 }));
+    expect(view.container.querySelector("[data-composer-loading]")).not.toBeInTheDocument();
+  });
+
   it("keeps explicitly unavailable settings and usage as unavailable", async () => {
     state.capabilities!.features = {
       "settings-state": { available: false, reason: "permission_denied" },

@@ -79,7 +79,6 @@ export function useSessionCapabilities({
     scope.current = { binding, key };
   }, [binding, key]);
   const [settled, setSettled] = useState<{
-    key: string;
     binding: string;
     value?: SessionCapabilities;
   }>();
@@ -107,14 +106,14 @@ export function useSessionCapabilities({
             (mode && value.executionMode && mode !== value.executionMode) ||
             (owner !== undefined && value.execution && owner !== value.execution.owner)
           ) {
-            setSettled({ key, binding });
+            setSettled({ binding });
             return;
           }
-          setSettled({ key, binding, value });
+          setSettled({ binding, value });
           return value;
         },
         () => {
-          if (!abort.signal.aborted && scope.current.key === key) setSettled({ key, binding });
+          if (!abort.signal.aborted && scope.current.key === key) setSettled({ binding });
           return undefined;
         },
       )
@@ -142,7 +141,7 @@ export function useSessionCapabilities({
     capabilityScope: binding,
     capabilityView: {
       capabilities,
-      capabilitiesLoading: !!binding && !capabilities && settled?.key !== key,
+      capabilitiesLoading: !!binding && settled?.binding !== binding,
     },
     verifyCapabilities,
     clearCapabilities,

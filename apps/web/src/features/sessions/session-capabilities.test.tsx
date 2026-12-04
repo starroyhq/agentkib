@@ -27,29 +27,31 @@ function fixture() {
     .mockResolvedValue(capabilities)
     .mockReturnValueOnce(first.promise)
     .mockReturnValueOnce(second.promise);
-  const view = renderHook(() =>
-    useSessionCapabilities({
-      client,
-      selected: "source",
-      agent: "codex",
-      epoch: 0,
-      access: {
-        status: "approved",
-        csrfToken: "synthetic",
-        bootId: "boot",
-        protocolVersion: 2,
-        experimentalEnabled: true,
-        device: { id: "device", name: "Fixture", send: true, approve: true, manage: true },
-      } satisfies Access,
-      live: {
-        sessionId: "source",
-        revision: 1,
-        status: "idle",
-        executionMode: "codex-managed",
-        sendEnabled: true,
-        approvals: [],
-      } satisfies Live,
-    }),
+  const view = renderHook(
+    ({ status }: { status: Live["status"] }) =>
+      useSessionCapabilities({
+        client,
+        selected: "source",
+        agent: "codex",
+        epoch: 0,
+        access: {
+          status: "approved",
+          csrfToken: "synthetic",
+          bootId: "boot",
+          protocolVersion: 2,
+          experimentalEnabled: true,
+          device: { id: "device", name: "Fixture", send: true, approve: true, manage: true },
+        } satisfies Access,
+        live: {
+          sessionId: "source",
+          revision: 1,
+          status,
+          executionMode: "codex-managed",
+          sendEnabled: true,
+          approvals: [],
+        } satisfies Live,
+      }),
+    { initialProps: { status: "idle" } },
   );
   return { ...view, first, second, read };
 }
@@ -106,6 +108,32 @@ describe("capability read lifetime", () => {
     });
     expect(host.result.current.capabilityView).toEqual({
       capabilities: undefined,
+      capabilitiesLoading: false,
+    });
+  });
+
+  it("keeps initial loading settled while a status change retries a failed capability read", async () => {
+    const host = fixture();
+    const first = host.result.current.verifyCapabilities();
+    await act(async () => {
+      host.first.reject(new Error("read failed"));
+      await first;
+    });
+    expect(host.result.current.capabilityView.capabilitiesLoading).toBe(false);
+
+    host.rerender({ status: "running" });
+    expect(host.read).toHaveBeenCalledTimes(2);
+    expect(host.result.current.capabilityView).toEqual({
+      capabilities: undefined,
+      capabilitiesLoading: false,
+    });
+    const second = host.result.current.verifyCapabilities();
+    await act(async () => {
+      host.second.resolve(capabilities);
+      await second;
+    });
+    expect(host.result.current.capabilityView).toEqual({
+      capabilities,
       capabilitiesLoading: false,
     });
   });

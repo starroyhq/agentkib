@@ -15,6 +15,7 @@ export function useComposerSettingsReadback(
   observed.current = observation;
   const [failure, setFailure] = useState<FailedRead>();
   const [pending, setPending] = useState<FailedRead>();
+  const [settledGeneration, setSettledGeneration] = useState<number>();
   const read = useCallback(
     async (load: () => Promise<SessionSettings>, current: () => boolean) => {
       const start = { generation: generation.current, observation: observed.current };
@@ -27,6 +28,7 @@ export function useComposerSettingsReadback(
         if (current()) setFailure(modelReadDenied(error) ? undefined : start);
         throw error;
       } finally {
+        if (generation.current === start.generation) setSettledGeneration(start.generation);
         setPending((active) => (active === start ? undefined : active));
       }
     },
@@ -34,7 +36,7 @@ export function useComposerSettingsReadback(
   );
   return {
     read,
-    reading: pending?.generation === generation.current,
+    reading: pending?.generation === generation.current && settledGeneration !== generation.current,
     retry:
       observation !== undefined &&
       failure?.generation === generation.current &&

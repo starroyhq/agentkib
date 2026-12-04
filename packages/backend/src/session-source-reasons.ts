@@ -1,4 +1,8 @@
-import { catalogSourceRetry, isCatalogSourceReason } from "@agentkib/runtime-protocol";
+import {
+  catalogSourceRetry,
+  isCatalogSourceReason,
+  type IncompleteSessionSource,
+} from "@agentkib/runtime-protocol";
 import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
 
 export { ANTIGRAVITY_ACP_DISABLED };
@@ -10,13 +14,18 @@ export function canRetrySessionSource(reason: string): boolean {
   return retry === "after-backoff" || retry === "after-refresh";
 }
 
-/** In-progress coverage keeps cached rows during reconciliation and does not indicate failure. */
-export function retainIncompleteSessionSource(reason: string): boolean {
-  return (
-    reason === "not-scanned" ||
-    reason === "refreshing" ||
-    reason === "classification-pending" ||
-    canRetrySessionSource(reason)
+function isScanProgress(reason: string): boolean {
+  return reason === "not-scanned" || reason === "refreshing" || reason === "classification-pending";
+}
+
+/** Both scan progress and retryable failures leave missing rows unverified. */
+export function projectIncompleteSessionSources(
+  sources: ReadonlyArray<{ workspaceId: string; agent: string; reasons?: readonly string[] }>,
+): IncompleteSessionSource[] {
+  return sources.flatMap(({ workspaceId, agent, reasons }) =>
+    reasons?.some((reason) => isScanProgress(reason) || canRetrySessionSource(reason))
+      ? [{ workspaceId, agent, ...(reasons.every(isScanProgress) && { progressOnly: true }) }]
+      : [],
   );
 }
 

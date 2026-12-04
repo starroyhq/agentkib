@@ -631,8 +631,12 @@ describe("cached directory refresh", () => {
     await vi.waitFor(() => expect(changed).toHaveBeenCalledOnce());
     expect((await f.index.read("workspace")).map((row) => row.title)).toEqual(["new-codex"]);
     const partial = f.index.incompleteSources(["workspace"]);
-    expect(partial).not.toContainEqual({ workspaceId: "workspace", agent: "codex" });
-    expect(partial).toContainEqual({ workspaceId: "workspace", agent: "claude-code" });
+    expect(partial).not.toContainEqual(expect.objectContaining({ agent: "codex" }));
+    expect(partial).toContainEqual({
+      workspaceId: "workspace",
+      agent: "claude-code",
+      progressOnly: true,
+    });
     expect(f.index.catalogSources(["workspace"])).toEqual(
       expect.arrayContaining([
         { workspaceId: "workspace", agent: "codex", complete: true },
@@ -665,6 +669,55 @@ describe("cached directory refresh", () => {
     expect(list).toHaveBeenCalledTimes(SESSION_AGENTS.length);
     await f.index.refresh({ workspaceId: "workspace" });
     expect(list).toHaveBeenCalledTimes(SESSION_AGENTS.length);
+  });
+  it("invalidates coverage once after the observed scan queue drains", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const started = deferred<void>();
+    const waiting = deferred<NativeListing>();
+    const full = vi.fn();
+    const metadata = vi.fn();
+    const list = vi.fn(async (_agent: SessionAgent, workspace: string) => {
+      if (workspace === "/fixture/project") {
+        started.resolve();
+        return waiting.promise;
+      }
+      return { sessions: [], incomplete: false };
+    });
+    const f = fixture(list, full, metadata);
+    const complete = () => ({ sessions: [], complete: f.index.complete(["workspace", "other"]) });
+    f.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES ('other','/fixture/other','Other','healthy',?)",
+      new Date().toISOString(),
+    );
+    for (const workspace of ["workspace", "other"])
+      for (const agent of SESSION_AGENTS) f.store.sync(workspace, agent, []);
+    const baseline = complete();
+    expect(baseline.complete).toBe(true);
+    const first = f.index.refresh({ workspaceId: "workspace", force: true });
+    const second = f.index.refresh({ workspaceId: "other", force: true });
+    await started.promise;
+    f.store.failure("workspace", "claude-code", '["source-partial"]');
+    expect(f.index.incompleteSources(["workspace"])).toContainEqual({
+      workspaceId: "workspace",
+      agent: "claude-code",
+    });
+    expect(complete().complete).toBe(false);
+    expect(full).not.toHaveBeenCalled();
+    waiting.resolve({ sessions: [], incomplete: false });
+    await Promise.all([first, second]);
+    expect(complete()).toEqual(baseline);
+    // The observation stream's complete snapshots compare equal. It needs a
+    // forced invalidation even if only the direct catalog read saw the partial.
+    await vi.advanceTimersByTimeAsync(100);
+    expect(full).toHaveBeenCalledTimes(1);
+    expect(metadata).not.toHaveBeenCalled();
+    expect(new SessionCatalogStream(baseline).reconcile(baseline, complete(), true)).toEqual({
+      domains: ["catalog"],
+    });
+    await f.index.refresh({ workspaceId: "workspace", force: true });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(full).toHaveBeenCalledTimes(1);
+    expect(metadata).toHaveBeenCalledTimes(1);
   });
   it("serializes discovery for distinct workspaces and still coalesces queued readers", async () => {
     const waiting = deferred<NativeListing>();

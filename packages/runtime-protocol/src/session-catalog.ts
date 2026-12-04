@@ -12,6 +12,18 @@ export interface ConversationCatalogSourceIssue {
   reasons: CatalogSourceReason[];
 }
 
+export interface IncompleteSessionSource {
+  workspaceId: string;
+  agent: string;
+  /** The only known reason for incomplete coverage in this scope is scan progress. */
+  progressOnly?: true;
+}
+
+/** Compatibility: Absent scan hints keep the existing incomplete notice. */
+export function hasOnlyCatalogScanProgress(sources?: readonly IncompleteSessionSource[]): boolean {
+  return !!sources?.length && sources.every((source) => source.progressOnly === true);
+}
+
 const registeredReasons = new Map<string, RemoteErrorRetry>(
   Object.values(REMOTE_ERROR_CONTRACT).map(({ code, retry }) => [code, retry]),
 );

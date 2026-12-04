@@ -44,7 +44,7 @@ import { SerialSessionQueue } from "./sessions/serial-session-queue";
 import type { SessionIndex } from "./session-index";
 import type { SessionProviderRegistry, SessionProviders } from "./session-provider";
 import type { SessionReaders } from "./session-readers";
-import { retainIncompleteSessionSource } from "./session-source-reasons";
+import { projectIncompleteSessionSources } from "./session-source-reasons";
 import { nextCatalogActivityVersion } from "./session-catalog-stream";
 import { currentTask } from "./task-executor";
 import { sessionIdentity } from "./session-store";
@@ -1015,9 +1015,7 @@ export class WebReadRequests {
         : null;
       const taskSummarySourceCoverage = sourceCoverage(registered);
       const incompleteSources = enabled
-        ? taskSummarySourceCoverage.sources.flatMap(({ reasons, workspaceId, agent }) =>
-            reasons?.some(retainIncompleteSessionSource) ? [{ workspaceId, agent }] : [],
-          )
+        ? projectIncompleteSessionSources(taskSummarySourceCoverage.sources)
         : [];
       const sourceIssues = projectCatalogSourceIssues(
         taskSummarySourceCoverage.sources,

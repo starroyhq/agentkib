@@ -74,7 +74,8 @@ import {
   isScopedSessionRead,
   isWebSessionViewRead,
 } from "./sessions/routing";
-import { QuitWork, quitWorkDecisionSchema, quitWorkPrepareSchema } from "./sessions/quit-work";
+import { QuitWork, quitWorkDecisionSchema } from "./sessions/quit-work";
+import { handleQuitWorkRoute, isQuitWorkRoute } from "./sessions/quit-work-routes";
 import { quitWorkSessions, resolveQuitWorkReceipt } from "./sessions/quit-work-sources";
 import { SessionApprovalAuditStore } from "./sessions/approval-audit";
 import {
@@ -1510,26 +1511,7 @@ export class TypeScriptBackend {
       return scheduled
         ? this.#methodScheduler.run(method, registration, params)
         : registration.handler(params, directMethodSignal);
-    if (method === RUNTIME_METHODS.quitWorkPrepare) {
-      const { admission, cancelAdmission } = parameters(quitWorkPrepareSchema, params);
-      if (cancelAdmission) return this.cancelQuitAdmission();
-      if (admission) {
-        const { ticket, reserve, allowUnconfirmed } = admission;
-        return this.admitQuit(ticket, reserve, allowUnconfirmed).then((allowed) => ({ allowed }));
-      }
-      return this.#quitWork!.prepare();
-    }
-    if (method === RUNTIME_METHODS.quitWorkList) {
-      const { includeTerminalResults } = parameters(
-        z.object({ includeTerminalResults: z.boolean().optional() }).strict(),
-        params,
-      );
-      return this.#quitWork!.list(includeTerminalResults);
-    }
-    if (method === RUNTIME_METHODS.quitWorkResume) {
-      const { id } = parameters(z.object({ id: z.uuid() }).strict(), params);
-      return this.#quitWork!.resume(id);
-    }
+    if (isQuitWorkRoute(method)) return handleQuitWorkRoute(method, params, this.#quitWork!, this);
     if (method === RUNTIME_METHODS.nativeMemoryList)
       return this.#nativeMemory!.snapshot(parameters(nativeMemoryQuerySchema, params));
     if (method === RUNTIME_METHODS.nativeMemorySearch)

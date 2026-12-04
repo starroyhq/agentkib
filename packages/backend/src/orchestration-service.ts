@@ -707,8 +707,9 @@ export class OrchestrationService {
   }
 
   /** Ends the lead role; its lanes stay as ordinary sessions. */
-  async release(sessionId: string): Promise<boolean> {
-    const removed = this.registry.remove(sessionId);
+  async release(sessionId: string, expectedCreatedAt?: string): Promise<boolean> {
+    const removed = this.registry.remove(sessionId, expectedCreatedAt);
+    if (expectedCreatedAt !== undefined && !removed) return false;
     this.#leadUsageHolds.delete(sessionId);
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);
@@ -788,14 +789,20 @@ export class OrchestrationService {
 
   /** AgentKib deleted a session: a worker it was is let go, and a lead it was ends. */
   async sessionGone(sessionId: string): Promise<void> {
-    const owner = this.registry.leadOfLane(sessionId);
-    if (owner)
-      try {
-        this.removeWorker(owner.lead.sessionId, sessionId, "session-deleted");
-      } catch {
-        /* Let go meanwhile. */
-      }
-    if (this.registry.get(sessionId)) await this.release(sessionId);
+    const started = performance.now();
+    try {
+      const owner = this.registry.leadOfLane(sessionId);
+      if (owner)
+        try {
+          this.removeWorker(owner.lead.sessionId, sessionId, "session-deleted");
+        } catch {
+          /* Let go meanwhile. */
+        }
+      if (this.registry.get(sessionId)) await this.release(sessionId);
+    } catch (error) {
+      traceWorkerFailure("worker-bookkeeping", started, REMOTE_ERROR_CODES.projectAgentFailed);
+      throw error;
+    }
   }
 
   pause(sessionId: string, reason = "user-paused", resumeOnMessage = false): Lead {
@@ -1210,6 +1217,7 @@ export class OrchestrationService {
         missingTerminalSamples: this.#missingTerminalSamples,
         closed: () => this.#closed,
         restarting: (id) => this.#workerRestarts.has(id),
+        releaseDeletedLead: (id, createdAt) => this.release(id, createdAt),
         delegationChanged: () => this.delegationChanged(),
         enabledLead: (id) => this.#enabledLead(id),
         requireHistoryStart: (lane) => lane.agent === "devin",

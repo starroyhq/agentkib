@@ -898,8 +898,12 @@ export class LeadRegistry {
     });
   }
 
-  remove(sessionId: string): boolean {
-    return this.#transaction(sessionId, (lead) => ({ lead: null, value: lead !== null }));
+  remove(sessionId: string, expectedCreatedAt?: string): boolean {
+    return this.#transaction(sessionId, (lead) => {
+      if (expectedCreatedAt !== undefined && lead?.createdAt !== expectedCreatedAt)
+        return { lead, value: false };
+      return { lead: null, value: lead !== null };
+    });
   }
 }
 

@@ -1,4 +1,5 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { withManagedLedgerReader } from "../managed-ledger";
 import {
   hasLaterTurn,
   isReviewTurnLimited,
@@ -14,6 +15,7 @@ import {
   canRecoverWorkerTaskTerminal,
   interruptedTaskReports,
 } from "../orchestration-worker-task-recovery";
+import { resolvedLeadDeletions } from "./deleted-leads";
 
 /** How often to check workers and catch up on unreported turns. */
 export const CATCH_UP_MS = 20_000;
@@ -37,6 +39,7 @@ type WorkerScan = {
   missingTerminalSamples: Map<string, number>;
   closed(): boolean;
   restarting(id: string): boolean;
+  releaseDeletedLead(id: string, createdAt: string): Promise<boolean>;
   delegationChanged(): void;
   enabledLead(id: string): boolean;
   requireHistoryStart(lane: Lane): boolean;
@@ -95,10 +98,26 @@ export async function scanWorkers(
       (id) => scan.closed() || scan.restarting(id),
       () => scan.delegationChanged(),
     );
+    if (scan.closed()) return;
     const leads = scan.registry.list();
+    const missing = leads.filter(({ sessionId }) => scan.lanes.session(sessionId) === null);
+    const deleted = missing.length
+      ? withManagedLedgerReader(scan.registry.dataDir, (db) => resolvedLeadDeletions(db, missing))
+      : null;
     const assigned = new Set(leads.flatMap((lead) => lead.lanes.map((lane) => lane.id)));
     for (const id of scan.watch.keys()) if (!assigned.has(id)) scan.watch.delete(id);
     for (const lead of leads) {
+      if (deleted?.has(lead.sessionId)) {
+        const started = performance.now();
+        try {
+          const released = await scan.releaseDeletedLead(lead.sessionId, lead.createdAt);
+          if (released && !scan.closed()) scan.delegationChanged();
+        } catch {
+          traceWorkerFailure("worker-bookkeeping", started, REMOTE_ERROR_CODES.projectAgentFailed);
+        }
+        if (scan.closed()) return;
+        continue;
+      }
       if (!scan.enabledLead(lead.sessionId)) continue;
       const reports: LaneReport[] = [];
       const observations: WorkerObservation[] = [];

@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.37.8
+
+### English
+
+- The default Project Agent policy reminds you every 25 consecutive automatic turns and keeps delegation running. Custom limits still pause delegation. Later tasks can carry just the Worker’s role name when its instructions are still in context. A Worker continuation can be tried again after AgentKib confirms the previous attempt was never dispatched.
+- When a paired Claude Code terminal takes over the same Project Agent session and is verified as its only writer, it can get the Worker tools and reports that have yet to be sent while earlier work is still being checked. Supported terminal plugins can set the Project Agent notice and reload in place while idle.
+- On macOS, a managed Claude Code session that needs a restart to clear its write lock shows the requirement in the composer and header. The conversation can stay closed during recovery on the same Mac. See the [upgrade guide](docs/UPGRADING.md#updating-to-0378).
+- Desktop and paired Web show the outgoing queue above the composer in managed Claude Code sessions. Queue previews show the actual Worker task, editing preserves line breaks, and **Pause queue** is separate from individual message actions. The managed Codex queue control stays in place when temporarily unavailable, and a queued Codex input appears before its tool calls and reply.
+- Desktop and paired Web question cards show recommended choices and progress while you answer. Answered cards open as summaries and can be expanded to review the choices. You can also retry loading a sent image when its read check fails.
+- The desktop Worker assignment dialog updates eligibility while open and preserves other selections. Devin checks its own workspace trust list after a restart. Antigravity sessions that can only be read are labelled **View only**.
+- Desktop lists keep the selected detail while you search, filter, or page. On desktop and paired Web, typing while reading earlier messages keeps the visible text in place. Scan progress alone no longer shows a failure notice when the session directory is usable. The app still reports read failures or incomplete coverage after a scan stops.
+- A covered desktop window keeps its conversation stream, and a paused stream resubscribes as soon as the window returns. On macOS, system sleep no longer counts toward Worker offline or no-progress timers.
+- Compatible DeepSeek Harness sessions keep messages queued from AgentKib in its outgoing queue. When quitting or switching to a newer host would interrupt DeepSeek Harness messages still waiting in its own queue, AgentKib asks before continuing.
+- Computer linking, host registration, and recovery of interrupted work use consistent status wording when the outcome is unconfirmed.
+
+### 简体中文
+
+- 项目 Agent 默认每满 25 个连续自动轮次提醒一次，委派继续。自设上限到达时仍会暂停。确认 Worker 的上下文里还保有职责说明时，后续任务可以只附职责名称。Worker 续发确认上一次未派发后可以再试。
+- 已配对的 Claude Code 终端接回同一个项目 Agent 会话，且核实为唯一写入端时，早先待办仍在核对期间也可以拿回 Worker 工具和从未送出的汇报。支持的终端插件可以设置项目 Agent 公告，并在空闲时原地重新载入。
+- macOS 上，托管 Claude Code 会话的写入锁需要重启时，输入区和顶栏会提示。用原来的 Mac 恢复时，可以始终关着原会话。见[升级指南](docs/UPGRADING.md#更新至-0378)。
+- 托管 Claude Code 的输入框上方可在桌面和配对网页查看待发队列。队列预览显示 Worker 的任务正文，编辑保留换行，「暂停队列」与单项操作分开。托管 Codex 的队列暂不可用时，入口保留在原位，排队输入会显示在同一轮的工具调用和回复之前。
+- 桌面和配对网页的提问卡作答时显示推荐选项和进度。已答卡默认显示摘要，展开可查看选项。已发送图片读取核验失败后也可以重新加载。
+- 桌面指派弹窗打开时会更新 Worker 资格，并保留其他勾选。重启后仍会检查 Devin 自己的工作区信任清单。只读 Antigravity 会话显示「仅可查看」。
+- 在桌面列表搜索、筛选或翻页时保留当前详情。在桌面和配对网页上翻阅读时，输入草稿不会移动可见正文。目录可用时，扫描进度本身不再触发失败提示。读取失败或扫描停止后覆盖仍不完整时，应用仍会提示。
+- 桌面窗口被遮挡时保持会话连接，回到窗口后立即恢复已暂停的会话流。macOS 系统睡眠不计入 Worker 的离线和无进展时长。
+- 兼容的 DeepSeek Harness 会话可将从 AgentKib 加入的消息留在 AgentKib 的待发队列。退出或切换到新版后台会中断 DeepSeek Harness 自己的待发消息时，AgentKib 会先询问。
+- 电脑绑定、宿主登记和退出后恢复任务等场景统一了「结果未确认」相关状态用词。
+
+### 繁體中文
+
+- 專案 Agent 預設每滿 25 個連續自動回合提醒一次，委派繼續。達到自訂上限時仍會暫停。確認 Worker 的上下文仍保有職責說明時，後續任務可以只附職責名稱。確認上一次續發未派送後，可以再試一次。
+- 已配對的 Claude Code 終端機接回同一個專案 Agent 對話，且確認為唯一寫入端時，先前的待辦仍在核對期間也能取回 Worker 工具和從未送出的回報。支援的終端機外掛可以設定專案 Agent 公告，並在閒置時就地重新載入。
+- macOS 上，受管理的 Claude Code 對話需要重新啟動才能解除寫入鎖定時，輸入區和頂端會顯示提示。在原本的 Mac 上復原時，可以一直關著原對話。請參閱[升級指南](docs/UPGRADING.md#更新至-0378)。
+- 桌面與配對網頁可在受管理的 Claude Code 輸入框上方查看待發佇列。預覽顯示 Worker 的任務本文，編輯保留換行，「暫停佇列」與個別操作分開。受管理的 Codex 佇列暫時無法使用時，入口仍留在原處，排入佇列的輸入會顯示在同一回合的工具呼叫和回覆之前。
+- 桌面與配對網頁的提問卡在作答時顯示推薦選項和進度。已答卡預設顯示摘要，可展開查看選項。已傳送的圖片讀取驗證失敗後也能重新載入。
+- 桌面指派視窗開啟時會更新 Worker 資格，並保留其他勾選。重新啟動後仍會檢查 Devin 自己的工作區信任清單。唯讀的 Antigravity 對話會顯示「僅可查看」。
+- 在桌面清單搜尋、篩選或換頁時會保留選取的詳細資料。在桌面與配對網頁往上閱讀時，輸入草稿不會移動可見的本文。目錄可用時，掃描進度本身不再觸發失敗提示。讀取失敗或掃描停止後涵蓋範圍仍不完整時，應用程式仍會顯示提示。
+- 桌面視窗被遮住時保持對話連線，回到視窗後立即恢復已暫停的對話串流。macOS 系統睡眠不計入 Worker 的離線和無進展時間。
+- 相容的 DeepSeek Harness 對話可將從 AgentKib 加入的訊息保留在 AgentKib 的待發佇列。結束或切換至較新的主機會中斷 DeepSeek Harness 自己的待發訊息時，AgentKib 會先詢問。
+- 電腦綁定、主機登記與結束後繼續任務等情況統一了「結果未確認」相關狀態用語。
+
+### 日本語
+
+- プロジェクト Agent は既定で自動ターンが連続して 25 回に達するたびに通知し、委任を続けます。カスタム上限に達した場合は一時停止します。役割の説明が Worker のコンテキストに残っている場合、その後のタスクには役割名だけが付きます。前回の再開要求が未送信と確認できた場合は、もう一度試せます。
+- ペアリング済みの Claude Code ターミナルに同じプロジェクト Agent セッションを戻し、そのターミナルだけが書き込めると確認できた場合、先行タスクを確認中でも Worker ツールと未送信の報告を受け取れます。対応するターミナルプラグインでは、プロジェクト Agent の告知を設定でき、待機中に同じセッションで再読み込みできます。
+- macOS で管理下の Claude Code セッションの書き込みロックを解除するのに再起動が必要な場合は、入力欄とヘッダーに表示します。同じ Mac で復旧するときは、対象のセッションを閉じたままで進められます。[アップグレードガイド](docs/UPGRADING.md#updating-to-0378)を参照してください。
+- デスクトップとペアリング済みの Web では、管理下の Claude Code の入力欄の上に送信待ちのキューを表示します。プレビューには Worker のタスク本文が表示され、編集しても改行が保持されます。「キューを一時停止」は個別の操作から分かれました。管理下の Codex のキューは一時的に使えない場合も同じ位置に表示され、キューから送られた入力は同じターンのツール呼び出しと回答より前に並びます。
+- デスクトップとペアリング済みの Web では、質問への回答中におすすめの選択肢と進捗が表示されます。回答済みカードは要約で表示され、展開すると選択肢を確認できます。送信済み画像の読み取り確認に失敗した場合は再試行できます。
+- デスクトップの Worker 割り当て画面は、開いたままでも候補の状態を更新し、ほかの選択を保持します。再起動後も Devin 自身のワークスペース信頼リストを確認します。閲覧のみの Antigravity セッションには「閲覧のみ」と表示します。
+- デスクトップの一覧で検索、絞り込み、ページ移動をしても、選択した詳細は保持されます。デスクトップやペアリング済みの Web で過去のメッセージを読みながら下書きを入力しても、表示中の本文は動きません。セッション一覧が利用可能な場合、スキャンの進捗だけで読み取り失敗は表示されません。読み取りに失敗した場合やスキャン停止後も読み込みが不完全な場合は、引き続き通知します。
+- デスクトップのウィンドウが覆われてもセッションの接続を維持し、ウィンドウに戻ると一時停止していたストリームをすぐに再開します。macOS のスリープ時間は Worker のオフライン時間や進捗がない時間に含めません。
+- 対応する DeepSeek Harness セッションでは、AgentKib からキューに入れたメッセージは AgentKib に残ります。終了や新しいホストへの切り替えで DeepSeek Harness 側の送信待ちのメッセージが中断される場合は、先に確認を表示します。
+- パソコンの関連付け、ホストの登録、終了時に中断した作業の再開で、結果が未確認の場合の表示を統一しました。
+
 ## 0.37.7
 
 ### English

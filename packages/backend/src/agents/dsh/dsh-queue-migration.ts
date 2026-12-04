@@ -1,3 +1,4 @@
+import { withdrawReleasedQueueSubmission } from "../../orchestration/released-worker-tasks";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -8,7 +9,7 @@ import {
 } from "../claude/claude-host-state";
 import { unconfirmedQueuePause } from "../claude/claude-schedule-recovery";
 import { dshNativeQueueContent } from "../../sessions/serial-queue-input";
-import { withManagedLedgerReader } from "../../managed-ledger";
+import { notifyManagedCommandResolution, withManagedLedgerReader } from "../../managed-ledger";
 
 export type DshQueueMigrationScope = {
   sessionId: string;
@@ -253,7 +254,8 @@ export class DshQueueMigration {
   }
 
   finishCut(target: DshQueueMigrationScope, copy: DshQueueMigrationCopy, cutCursor: number) {
-    return this.store.update(target.key, (state, db) => {
+    let withdrawn = false;
+    const finished = this.store.update(target.key, (state, db) => {
       const row = hasJournal(db) ? journalRow(db, target.key, copy.requestId) : null;
       if (!row || row.nativeItemId !== copy.id || row.signature !== copy.signature) return false;
       if (!Number.isSafeInteger(cutCursor) || cutCursor <= copy.cursor) return false;
@@ -262,9 +264,11 @@ export class DshQueueMigration {
         return true;
       }
       if (row.phase !== "cutting" || !row.copy) return false;
-      this.#promote(state, db, target.key, row, cutCursor);
+      withdrawn = this.#promote(state, db, target, row, cutCursor);
       return true;
     });
+    if (withdrawn) notifyManagedCommandResolution(this.store.dataDir, copy.requestId);
+    return finished;
   }
 
   notePresence(
@@ -279,7 +283,7 @@ export class DshQueueMigration {
       if (presence === "unknown" && row.phase === "cutting") {
         const since = row.unknownSince;
         if (typeof since === "number" && at - since >= UNKNOWN_CUT_LIMIT_MS)
-          this.#promote(state, db, target.key, row, null);
+          this.#promote(state, db, target, row, null);
         else if (since == null || since > at || row.absentSince !== null)
           save(db, target.key, {
             ...row,
@@ -305,17 +309,31 @@ export class DshQueueMigration {
       if (row.absentSince === null || row.absentSince > at)
         save(db, target.key, { ...row, absentSince: at, unknownSince: null });
       else if (at - row.absentSince >= ABSENCE_CONFIRMATION_MS)
-        this.#promote(state, db, target.key, row, null);
+        this.#promote(state, db, target, row, null);
     });
   }
 
   #promote(
     state: ClaudeHostState,
     db: DatabaseSync,
-    key: string,
+    { key, sessionId }: DshQueueMigrationScope,
     row: JournalRow,
     cutCursor: number | null,
   ) {
+    if (
+      cutCursor !== null &&
+      withdrawReleasedQueueSubmission(db, sessionId, row.requestId, row.deviceId)
+    ) {
+      save(db, key, {
+        ...row,
+        phase: "reclaimed",
+        copy: null,
+        absentSince: null,
+        unknownSince: null,
+        cutCursor,
+      });
+      return true;
+    }
     const copy = row.copy!;
     state.work.unshift({
       id: row.queueId,
@@ -346,5 +364,6 @@ export class DshQueueMigration {
       unknownSince: null,
       cutCursor,
     });
+    return false;
   }
 }

@@ -1199,6 +1199,8 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         vi.spyOn(Math, "random").mockReturnValue(0);
         let paused = pauseDelegation;
         const f = fixture(() => paused);
+        const taskStarted = vi.fn();
+        f.web.observeLanes({ taskStarted, turnEnded: vi.fn(), waiting: vi.fn() });
         const resetsAt = minuteAfter(60 * 60_000);
         f.usage(usageLine("Daily", 100, resetsAt), usageLine("Weekly", 64, resetsAt + 86_400_000));
         f.turn({ stderr: `Error: ${DAILY_QUOTA}\n`, code: 1 });
@@ -1243,7 +1245,12 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         await vi.waitFor(async () => expect((await f.live()).usageLimit ?? null).toBeNull(), {
           timeout: 10_000,
         });
-        expect((await f.ended()).usageLimit ?? null).toBeNull();
+        const continuation = await f.ended();
+        expect(continuation.usageLimit ?? null).toBeNull();
+        expect(continuation.completedTurnId).not.toBe(completedTurnId);
+        expect(taskStarted.mock.calls).toEqual([
+          [f.id, expect.any(String), continuation.completedTurnId, undefined, true],
+        ]);
         expect(readManagedUsageLimit(f.root, f.id)).toBeNull();
       },
     );

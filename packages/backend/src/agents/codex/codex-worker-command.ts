@@ -1,3 +1,6 @@
+import type { LaneObserver } from "../../sessions/lane-observer";
+import type { CodexUsageLimits } from "./usage-limits";
+
 /** Counts a native command's observed start and completion once, even between supervision polls. */
 export function recordWorkerCommand(
   commands: Map<string, number | null | undefined> | undefined,
@@ -35,4 +38,20 @@ export function codexStartedTask(value: unknown, threadId: string | null) {
         turnId: typeof params.turnId === "string" && params.turnId ? params.turnId : undefined,
       }
     : null;
+}
+
+export function observeCodexStart(
+  host: { observeLane(notify: (observer: LaneObserver) => void): void },
+  limits: Pick<CodexUsageLimits, "isAutomaticContinue">,
+  sessionId: string,
+  threadId: string | null,
+  value: unknown,
+) {
+  const task = codexStartedTask(value, threadId);
+  if (!task) return;
+  host.observeLane((observer) => {
+    if (limits.isAutomaticContinue(sessionId, task.requestId))
+      observer.taskStarted?.(sessionId, task.requestId, task.turnId, undefined, true);
+    else observer.taskStarted?.(sessionId, task.requestId, task.turnId);
+  });
 }

@@ -70,18 +70,20 @@ export function bindWorkerReportMessageInTransaction(
   proof: WorkerReportProof,
   reportIds: readonly string[],
   text: string,
-): void {
-  if (!reportIds.length) return;
+): boolean {
+  if (!reportIds.length) return false;
   try {
     const count = database.prepare(
       "SELECT 1 FROM worker_report_deliveries WHERE session_id=? AND report_id=?",
     );
-    if (!reportIds.every((id) => count.get(sessionId, id))) return;
+    if (!reportIds.every((id) => count.get(sessionId, id))) return false;
     database
       .prepare("INSERT OR IGNORE INTO worker_report_messages VALUES(?,?,?,?,?)")
       .run(sessionId, proof.type, proof.id, fingerprint(text), JSON.stringify(reportIds));
+    return true;
   } catch {
     // Old or unrecorded deliveries have no structured fields to bind.
+    return false;
   }
 }
 
@@ -91,9 +93,11 @@ export function bindWorkerReportMessage(
   proof: WorkerReportProof,
   reportIds: readonly string[],
   text: string,
-): void {
-  write(dataDir, (database) =>
-    bindWorkerReportMessageInTransaction(database, sessionId, proof, reportIds, text),
+): boolean {
+  return (
+    write(dataDir, (database) =>
+      bindWorkerReportMessageInTransaction(database, sessionId, proof, reportIds, text),
+    ) ?? false
   );
 }
 

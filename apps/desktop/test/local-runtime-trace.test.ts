@@ -120,6 +120,40 @@ it.each(["schedule-list", "schedule-prepare", "schedule-dispatch", "schedule-rec
   },
 );
 
+it("records a busy admission holder without content or identifiers", async () => {
+  const { files, trace } = await fixture();
+  const refusal = {
+    kind: "request",
+    method: LOCAL_RUNTIME_TRACE_HOST_METHOD,
+    operation: "send",
+    durationMs: 1,
+    stage: "host-admission",
+    outcome: "refused",
+    reason: REMOTE_ERROR_CODES.operationBusy,
+  } as const;
+  const startedAt = Date.now();
+  trace.record({
+    ...refusal,
+    lockHolder: {
+      operation: "schedule-dispatch",
+      startedAt,
+      sessionId: "private-session",
+      text: "private-prompt",
+    },
+  } as LocalRuntimeTraceEvent);
+  trace.record({ ...refusal, lockHolder: { operation: "private-name", startedAt } });
+  trace.record({ ...refusal, lockHolder: { operation: "send", startedAt: -1 } });
+  await trace.close();
+  const output = await readFile(files[0]!, "utf8");
+  expect(output).not.toContain("private-");
+  const base = { v: 1, at: expect.any(Number), ...refusal };
+  expect(rows(output)).toEqual([
+    { ...base, lockHolder: { operation: "schedule-dispatch", startedAt } },
+    base,
+    base,
+  ]);
+});
+
 it("exports only fixed review observations and counts", async () => {
   const { files, trace } = await fixture();
   trace.record({

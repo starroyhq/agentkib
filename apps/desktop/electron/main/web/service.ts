@@ -1,3 +1,5 @@
+import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
+import { webControlLock } from "./web-control-state";
 import { disabledSessionProviderReader } from "./disabled-session-providers";
 import {
   CONVERSATION_PROTOCOL_VERSION,
@@ -172,6 +174,7 @@ import {
   matchSessionRead,
 } from "./routes/session-reads";
 import { taskSummary, handleStreams } from "./routes/streams";
+import { matchUserTodoRead, matchUserTodoWrite } from "./routes/user-todos";
 import { matchControlPreflight, matchManagedAction, handleControlPost } from "./routes/controls";
 
 export { HOSTED_ORIGIN, isPrivateIPv4, type WebConfig } from "./web-access-config";
@@ -247,10 +250,10 @@ export class WebAccessService {
   /** When each paired credential last made an API request, for the device's online state. */
   private seen = new Map<string, number>();
   /** @internal */
-  active = new Set<string>();
+  active = new Map<string, LocalRuntimeTraceLockHolder>();
   // Some controls still reserve the shared worker across preflight and dispatch.
   // Settings use only the session reservation in active.
-  private controlAdmission = false;
+  private controlAdmission?: LocalRuntimeTraceLockHolder;
   // Receipt tracking survives backend replacement and listener restarts within this host.
   /** @internal */
   receiptObservation = new ControlReceiptObservation();
@@ -393,7 +396,10 @@ export class WebAccessService {
     target?: SessionTarget,
     restrictCodexNativePolicy = false,
     approvalAudit?: SessionApprovalAuditContext,
-    controls: Pick<HostSessionRequest["host"], "claudeSendPhase" | "workspaceResume"> = {},
+    controls: Pick<
+      HostSessionRequest["host"],
+      "claudeSendPhase" | "workspaceResume" | "standaloneDelete"
+    > = {},
   ): Promise<unknown> => {
     if (this.options.sessionRequest)
       return requestSessionThroughHost(this.options.sessionRequest, params, {
@@ -408,13 +414,21 @@ export class WebAccessService {
   };
   /** @internal */
   get admission() {
-    return this.options.sharedControl?.admission ?? this.controlAdmission;
+    return this.options.sharedControl?.admission ?? !!this.controlAdmission;
   }
   /** @internal */
-  set admission(value: boolean) {
-    if (this.options.sharedControl) this.options.sharedControl.admission = value;
-    else this.controlAdmission = value;
-    if (!value) this.controlEvents.emit(WEB_ADMISSION_RELEASED);
+  get admissionHolder() {
+    return this.options.sharedControl
+      ? this.options.sharedControl.admissionHolder
+      : this.controlAdmission;
+  }
+  /** @internal */
+  setAdmissionHolder(holder?: LocalRuntimeTraceLockHolder) {
+    if (this.options.sharedControl) {
+      this.options.sharedControl.admission = !!holder;
+      this.options.sharedControl.admissionHolder = holder;
+    } else this.controlAdmission = holder;
+    if (!holder) this.controlEvents.emit(WEB_ADMISSION_RELEASED);
   }
   /** @internal */
   get addresses() {
@@ -555,13 +569,14 @@ export class WebAccessService {
         authorize: (session) => authorizeScheduledWork(this, session),
         reserve: (sessionId) => {
           if (this.disposed || this.admission || this.active.has(sessionId)) return false;
-          this.admission = true;
-          this.active.add(sessionId);
+          const holder = webControlLock("schedule-dispatch");
+          this.setAdmissionHolder(holder);
+          this.active.set(sessionId, holder);
           return true;
         },
         release: (sessionId) => {
           this.active.delete(sessionId);
-          this.admission = false;
+          this.setAdmissionHolder();
           notifyControlChanged(this, sessionId);
         },
         settled: async (sessionId) => {
@@ -1357,6 +1372,7 @@ export class WebAccessService {
       const context = { ...route, body, legacyOperation };
       // Each matcher claims its branch synchronously, before the handler can suspend.
       const match =
+        matchUserTodoWrite(this, context) ??
         matchControlPreflight(this, context) ??
         matchDeviceSessionWrite(this, context) ??
         matchHistoryPost(this, context) ??
@@ -1369,6 +1385,7 @@ export class WebAccessService {
     this.grant(hash);
     shadowSessionRead(this, res, path, url, hash, legacyCodex);
     const match =
+      matchUserTodoRead(this, route) ??
       matchNotificationRead(this, route) ??
       matchApprovalRead(this, route) ??
       matchReadState(this, route) ??

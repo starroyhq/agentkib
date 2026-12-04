@@ -41,7 +41,7 @@ import {
 import type { BackendStore } from "./store";
 import type { SessionReaders } from "./session-readers";
 import type { SessionIndex } from "./session-index";
-import { retainIncompleteSessionSource } from "./session-source-reasons";
+import { projectIncompleteSessionSources } from "./session-source-reasons";
 import { sessionHistoryError } from "./session-history-errors";
 import { peerSessionScope } from "./remote-peer-session-scope";
 import { exchangePeerAtKnownAddress } from "./remote-peer-address";
@@ -1359,9 +1359,7 @@ export class RemoteAgent {
         : undefined;
     const facts = input && (await this.#readCatalogCheckout(input, deadlineAt));
     const sources = this.index.catalogSources(workspaces.map(({ id }) => id));
-    const incompleteSources = sources.flatMap(({ reasons, workspaceId, agent }) =>
-      reasons?.some(retainIncompleteSessionSource) ? [{ workspaceId, agent }] : [],
-    );
+    const incompleteSources = projectIncompleteSessionSources(sources);
     const sourceIssues = projectCatalogSourceIssues(sources, registered);
     const catalog = {
       complete: incompleteSources.length === 0,

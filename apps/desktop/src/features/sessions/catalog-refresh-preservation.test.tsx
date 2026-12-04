@@ -292,6 +292,38 @@ describe("real desktop catalog and selection refresh composition", () => {
     await waitFor(() => expect(doubles.navigate).toHaveBeenCalled());
   });
 
+  it("keeps the warm directory without a notice during scan-only coverage", async () => {
+    const { request } = setup();
+    await waitFor(() => expect(screen.getByTestId("refreshing")).toHaveTextContent("false"));
+    const progress = {
+      workspaces: [workspace],
+      sessions: [],
+      indexEnabled: true,
+      complete: false,
+      incompleteSources: [{ workspaceId: workspace.id, agent: cached.agent, progressOnly: true }],
+    };
+    const refresh = async (body: object) => {
+      request.mockResolvedValue({ status: 200, body });
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Refresh directory" })),
+      );
+    };
+    await refresh(progress);
+    expect(screen.getByTestId("directory-row")).toHaveTextContent(cached.title);
+    expect(screen.queryByText("会话目录未完整读取")).toBeNull();
+
+    // Neither an older host without the hint nor an unscoped truncation proves progress.
+    await refresh({
+      ...progress,
+      incompleteSources: [{ workspaceId: workspace.id, agent: cached.agent }],
+    });
+    expect(screen.getByText("会话目录未完整读取")).toBeVisible();
+    await refresh({ ...progress, complete: true, sessions: [cached], incompleteSources: [] });
+    expect(screen.queryByText("会话目录未完整读取")).toBeNull();
+    await refresh({ ...progress, incompleteSources: undefined });
+    expect(screen.getByText("会话目录未完整读取")).toBeVisible();
+  });
+
   it("uses the retained catalog immediately when returning before the next scan finishes", async () => {
     const view = setup();
     await waitFor(() => expect(screen.getByTestId("refreshing")).toHaveTextContent("false"));

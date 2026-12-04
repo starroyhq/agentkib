@@ -21,6 +21,15 @@ export const LOCAL_RUNTIME_PRESENCE = "localRuntime.presence";
 export const LOCAL_RUNTIME_PRESENCE_CHANGED = "localRuntime.presenceChanged";
 /** A diagnostic-only method for the authenticated desktop runtime transport. */
 export const LOCAL_RUNTIME_SCOPE_SHADOW = "localRuntime.scopeShadow";
+/**
+ * The desktop's main process forwards the system's own sleep and wake: `{ event, monotonicMs }`,
+ * with `monotonicMs` read from `process.hrtime` when the event fired, nothing else.
+ */
+export const LOCAL_RUNTIME_POWER = "localRuntime.power";
+/** `process.hrtime` in milliseconds: one system clock the main process and the runtime share. */
+export function hrtimeMs(): number {
+  return Number(process.hrtime.bigint() / 1_000n) / 1_000;
+}
 export type LocalRuntimeIdentity = { version: string; replacementQuit?: 1 };
 export type LocalRuntimeReplacementQuitRequest =
   | { action: "prepare" }

@@ -1,3 +1,5 @@
+import { CLAUDE_BRIDGE_REPORT_FIRST_FRAME_FEATURE } from "@agentkib/runtime-protocol";
+import type { Connection } from "./claude-bridge-connection";
 import { randomUUID } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
 import { lstat } from "node:fs/promises";
@@ -12,6 +14,7 @@ import {
 import path from "node:path";
 import { z } from "zod";
 import { bindWorkerReportMessage } from "../../worker-report-ledger";
+import type { ReportDeliveryTiming } from "../../orchestration/lead-report-wait";
 import { LeadReportNotDispatched } from "../../message-lead-reports";
 import {
   privateJson,
@@ -55,6 +58,13 @@ export const reportQueueSchema = z
       offered: z.literal(true).optional(),
       nativeReceipt: z.literal(true).optional(),
       mergedIds: z.array(uuid).max(MAX_MERGED_REPORT_IDS).optional(),
+      timing: z
+        .object({
+          count: z.number().int().positive(),
+          since: z.number().int().nonnegative(),
+          sourceLaneIds: z.array(uuid).optional(),
+        })
+        .optional(),
     }),
   )
   .max(MAX_QUEUED_REPORTS);
@@ -72,6 +82,27 @@ export type StoreReturnedTerminalReports = (reports: readonly ReturnedTerminalRe
   moved: ReadonlySet<ReturnedTerminalReport>;
   remaining: boolean;
 };
+
+function mergeReportTiming(previous: ReportDeliveryTiming | undefined, next: ReportDeliveryTiming) {
+  if (!previous) return next;
+  return {
+    count: previous.count + next.count,
+    since: Math.min(previous.since, next.since),
+    sourceLaneIds:
+      previous.sourceLaneIds?.length && next.sourceLaneIds?.length
+        ? [...new Set([...previous.sourceLaneIds, ...next.sourceLaneIds])]
+        : undefined,
+  };
+}
+
+export function pendingTerminalReportTiming(
+  queue: readonly QueuedReport[],
+  pending: ReadonlySet<string>,
+) {
+  return queue.flatMap(({ id, mergedIds, timing }) =>
+    timing && !pending.has(id) && !mergedIds?.some((member) => pending.has(member)) ? [timing] : [],
+  );
+}
 
 export class ClaudeBridgeReportStore {
   #queues = new Map<string, QueuedReport[]>();
@@ -181,6 +212,7 @@ export class ClaudeBridgeReportStore {
     text: string,
     reportId?: string,
     owned?: () => ReadonlySet<string>,
+    timing?: ReportDeliveryTiming,
   ): boolean {
     if (!fitsTerminalReport(text)) throw new LeadReportNotDispatched("report-too-long");
     if (reportId !== undefined && !uuid.safeParse(reportId).success)
@@ -209,12 +241,13 @@ export class ClaudeBridgeReportStore {
         queued[queued.length - 1] = {
           ...last,
           text: combined,
+          ...(timing && { timing: mergeReportTiming(last.timing, timing) }),
           ...(reportId ? { mergedIds: [...(last.mergedIds ?? []), reportId] } : {}),
         };
       } else {
         if (queued.length >= MAX_QUEUED_REPORTS)
           throw new LeadReportNotDispatched("report-queue-full");
-        queued.push({ id: reportId ?? randomUUID(), text });
+        queued.push({ id: reportId ?? randomUUID(), text, ...(timing && { timing }) });
       }
       this.saveQueue(bindingId, queued);
     } catch (error) {
@@ -344,6 +377,36 @@ export function appendReturnedTerminalReports(
     moved.add(report);
   }
   return { queue: next.length === existing.length ? existing : next, moved, remaining };
+}
+
+const reportMessageSchema = z.object({ reportId: uuid, messageId: uuid });
+
+/** An offer and its UUID belong to the current lease. This never acknowledges delivery. */
+export function bindOfferedTerminalReportMessage(
+  dataDir: string,
+  sessionId: string,
+  connection: Connection,
+  value: unknown,
+  queued: () => readonly QueuedReport[],
+): boolean {
+  const { reportId, messageId } = reportMessageSchema.parse(value);
+  if (
+    !connection.leadTools ||
+    !connection.identity.clientFeatures?.includes(CLAUDE_BRIDGE_REPORT_FIRST_FRAME_FEATURE) ||
+    !connection.nativeReportOffers?.has(reportId)
+  )
+    return false;
+  const report = queued().find(
+    ({ id, offered, nativeReceipt }) => id === reportId && offered && nativeReceipt,
+  );
+  if (!report) return false;
+  return bindWorkerReportMessage(
+    dataDir,
+    sessionId,
+    { type: "native-message", id: messageId },
+    [report.id, ...(report.mergedIds ?? [])],
+    terminalReportText(report.text, report.id),
+  );
 }
 
 export function recordTerminalReportMessages(

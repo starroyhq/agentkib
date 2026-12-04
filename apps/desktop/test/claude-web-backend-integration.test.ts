@@ -27,6 +27,7 @@ import {
   CLAUDE_BRIDGE_PLUGIN_VERSION,
   CLAUDE_BRIDGE_PROTOCOL,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
+  PROJECT_AGENT_URGENT_TODO,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
   REMOTE_FEATURE_VERSIONS,
@@ -305,6 +306,16 @@ const finish = async () => {
       const results = await Promise.all(['worker_list','worker_open','worker_close'].map(async (name,index) =>
         JSON.parse((await request(3+index,'tools/call',{name,arguments:{}})).content[0].text)));
       log({workerTools:menu.tools.map(tool=>tool.name),workers:results[0],retiredTools:results.slice(1)});
+      if (m.includes('todo-fixture')) {
+        const todos = [];
+        for (const urgency of ['normal','blocking']) {
+          const result = await request(6+todos.length,'tools/call',{name:'worker_usertodo',arguments:{
+            action:'add',kind:'action',title:'Fixture '+urgency,body:'Private fixture',urgency,
+          }});
+          todos.push(JSON.parse(result.content[0].text));
+        }
+        log({todos});
+      }
     } else {
     const result = await fetch(server.url,{method:'POST',headers,body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'report_goal_step',arguments:{reportId:crypto.randomUUID(),outcome:m.includes('continue')?'continue':'complete',summary:'Synthetic verified work',evidence:['offline fixture assertion'],remainingWork:m.includes('continue')?['next fixture step']:[]}}})});
     const text = await result.text(); log({report:JSON.parse(text)});
@@ -415,7 +426,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     let expectUnknownCleanup: boolean;
     let sessionNotifications: ((event: unknown) => void) | undefined;
     let scopeNotifications: ScopeStamp[];
+    let urgentTodoNotifications: unknown[];
     let sendAdmissionGate: ((request: Record<string, unknown>) => Promise<void>) | undefined;
+    let beforeDeleteRequest: (() => Promise<void>) | undefined;
     let useExactSendProof = false;
 
     async function rpc(method: string, params: unknown = {}): Promise<any> {
@@ -481,6 +494,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         (method, params) => {
           if (method === "sessions.event") sessionNotifications?.(params);
           if (method === SCOPE_CHANGED_NOTIFICATION) scopeNotifications.push(params as ScopeStamp);
+          if (method === PROJECT_AGENT_URGENT_TODO) urgentTodoNotifications.push(params);
         },
         undefined,
         checkoutWorkerFilename,
@@ -505,7 +519,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         claudeManagedRequest: (params) => rpc("claude.managed", params),
         managedRequest: (params) => rpc("codex.managed", params),
         ...(useSessionRequest && {
-          sessionRequest: (params) => rpc(RUNTIME_METHODS.sessionRequest, params),
+          sessionRequest: async (params) => {
+            if (params.host.request.operation === "delete") await beforeDeleteRequest?.();
+            return rpc(RUNTIME_METHODS.sessionRequest, params);
+          },
         }),
         receiptRequest: (params) => rpc("control.receipt", params),
         workspaceRequest: () => fetchWorkspaceScope(),
@@ -674,6 +691,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     }
     beforeEach(async () => {
       sendAdmissionGate = undefined;
+      beforeDeleteRequest = undefined;
       useExactSendProof = false;
       expectUnknownCleanup = false;
       sessionNotifications = undefined;
@@ -755,6 +773,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       port = (listener.address() as { port: number }).port;
       await new Promise<void>((resolve) => listener.close(() => resolve()));
       scopeNotifications = [];
+      urgentTodoNotifications = [];
       fetchWorkspaceScope = async () => [
         { id: "workspace", name: "Offline workspace", path: workspace },
       ];
@@ -2704,6 +2723,154 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(frames().filter((frame) => frame.type === "user")).toHaveLength(0);
     });
 
+    it.each(["lead", "worker"] as const)(
+      "refuses a paired organize-only delete when the session becomes a %s after the gateway check",
+      async (role) => {
+        await service.dispose();
+        await startService(true);
+        const access = await http("/access");
+        bootId = access.body.bootId;
+        csrf = access.body.csrfToken;
+        const sessionId = await create();
+        const other = await create();
+        if (role === "worker")
+          await awaitTurnResult(sessionId, async () => {
+            expect((await send(sessionId, "Make this Worker session writable")).status).toBe(200);
+          });
+        const browser = await http("/access", undefined, "");
+        cookie = browser.cookies![0]!.split(";")[0]!;
+        csrf = browser.body.csrfToken;
+        await approveLegacyBrowser(service, cookie, { organize: true, manage: false });
+        const requestId = randomUUID();
+        const native = vi.spyOn(ClaudeSessionProvider.prototype, "native");
+        const changeRole = () =>
+          rpc("claude.managed", {
+            operation: role === "lead" ? "lead-designate" : "lead-assign-workers",
+            sessionId: role === "lead" ? sessionId : other,
+            deviceId: "agentkib-local-owner",
+            ...(role === "worker" && { workers: [sessionId] }),
+          });
+        beforeDeleteRequest = vi.fn(changeRole);
+
+        const result = await action(sessionId, "delete", { requestId });
+        expect(beforeDeleteRequest).toHaveBeenCalledOnce();
+        expect(result).toMatchObject({
+          status: 403,
+          body: { error: "permission_denied", controlOutcome: "not-dispatched" },
+        });
+        expect(native.mock.calls.some(([request]) => request.operation === "delete")).toBe(false);
+        expect(await live(sessionId)).toMatchObject({ sessionId, status: "idle" });
+        const lead = new LeadRegistry(data, (await live(sessionId)).runtimeBootId).get(
+          role === "lead" ? sessionId : other,
+        );
+        expect(lead).not.toBeNull();
+        if (role === "worker")
+          expect(lead?.lanes.map((lane) => lane.sessionId)).toEqual([sessionId]);
+      },
+    );
+
+    it("keeps a Worker protected from organize-only deletion when its Lead's provider is disabled", async () => {
+      await service.dispose();
+      await startService(true);
+      const access = await http("/access");
+      bootId = access.body.bootId;
+      csrf = access.body.csrfToken;
+      const worker = await create();
+      const runtimeBoot = (await live(worker)).runtimeBootId;
+      const lead = randomUUID();
+      const createdAt = new Date().toISOString();
+      const store = new BackendStore(join(data, "agentkib.db"));
+      try {
+        store.sql.run(
+          "INSERT INTO conversation_sessions(id, workspace_id, agent, availability, last_indexed_at) VALUES(?, 'workspace', 'devin', 'readable', ?)",
+          lead,
+          createdAt,
+        );
+      } finally {
+        store.close();
+      }
+      const registry = new LeadRegistry(data, runtimeBoot);
+      registry.create({
+        sessionId: lead,
+        deviceId: "agentkib-local-owner",
+        createdAt,
+        paused: false,
+        reason: null,
+        scope: { workspaceIds: ["workspace"], policies: [], maxLanes: 2, maxAutoTurns: 5 },
+      });
+      registry.registerWorkers(
+        lead,
+        () => [
+          {
+            id: randomUUID(),
+            name: "worker-1",
+            agent: "claude-code",
+            sessionId: worker,
+            workspaceId: "workspace",
+            policyId: null,
+            title: null,
+            createdAt,
+            reportedTurns: [],
+            lastReport: null,
+          },
+        ],
+        null,
+      );
+      const browser = await http("/access", undefined, "");
+      cookie = browser.cookies![0]!.split(";")[0]!;
+      csrf = browser.body.csrfToken;
+      await approveLegacyBrowser(service, cookie, { organize: true, manage: false });
+
+      const capabilities = () =>
+        http(`/managed/capabilities?agent=claude-code&sessionId=${worker}`);
+      const blocked = {
+        status: 200,
+        body: { features: { delete: { available: false, reason: "permission_denied" } } },
+      };
+      expect(await capabilities()).toMatchObject(blocked);
+      const { impact } = await rpc(RUNTIME_METHODS.agentProviderPolicy, {
+        action: "disable-impact",
+        agent: "devin",
+      });
+      expect(impact.objects).toContainEqual(expect.objectContaining({ id: lead, kind: "lead" }));
+      expect(
+        await rpc(RUNTIME_METHODS.agentProviderPolicy, {
+          action: "change",
+          agent: "devin",
+          enabled: false,
+          expectedRevision: impact.revision,
+          confirmationToken: impact.confirmationToken,
+        }),
+      ).toMatchObject({
+        status: "ok",
+        providers: expect.arrayContaining([
+          expect.objectContaining({ agent: "devin", enabled: false }),
+        ]),
+      });
+      expect(registry.get(lead)?.lanes.map(({ sessionId }) => sessionId)).toEqual([worker]);
+      const catalog = await rpc("web.request", {
+        operation: "catalog",
+        assignmentScopeCheck: true,
+      });
+      const findWorker = (catalog: { sessions: { id: string }[] }) =>
+        catalog.sessions.find(({ id }) => id === worker);
+      expect(findWorker(catalog)).toMatchObject({ orchestrationDeleteProtected: true });
+      expect(findWorker(catalog)).not.toHaveProperty("orchestration");
+      const remoteDirectory = await http("/catalog");
+      expect(remoteDirectory.status).toBe(200);
+      expect(findWorker(remoteDirectory.body)).toMatchObject({ id: worker });
+      expect(findWorker(remoteDirectory.body)).not.toHaveProperty("orchestrationDeleteProtected");
+
+      expect(await capabilities()).toMatchObject(blocked);
+      beforeDeleteRequest = vi.fn(async () => {});
+      expect(await action(worker, "delete")).toMatchObject({
+        status: 403,
+        body: { error: "permission_denied", controlOutcome: "not-dispatched" },
+      });
+      expect(beforeDeleteRequest).not.toHaveBeenCalled();
+      expect(await live(worker)).toMatchObject({ sessionId: worker, status: "idle" });
+    });
+
     it("gives a lead session its lane tools, and only while it leads", async () => {
       const sessionId = await create();
       const lead = await rpc("claude.managed", {
@@ -2742,6 +2909,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           "worker_stop",
           "worker_restart",
           "worker_notice",
+          "worker_usertodo",
         ],
         retiredTools: [
           { accepted: false, reason: "tool-not-offered", controlOutcome: "not-dispatched" },
@@ -2795,6 +2963,24 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(launches().at(-1)!.args).not.toContain("--mcp-config");
       expect(launches().at(-1)!.args).not.toContain("--allowedTools");
       expect(await role()).toBeUndefined();
+    });
+
+    it("publishes only the committed blocking todo through the Local Runtime", async () => {
+      const sessionId = await create();
+      await rpc("claude.managed", {
+        operation: "lead-designate",
+        sessionId,
+        deviceId: "desktop-local",
+      });
+      writeFileSync(modeFile, "todo-fixture");
+      expect((await send(sessionId)).status).toBe(200);
+      await idle(sessionId);
+      const results = frames().find(({ todos }) => todos)?.todos;
+      expect(results).toMatchObject([
+        { accepted: true, todo: { urgency: "normal" } },
+        { accepted: true, todo: { urgency: "blocking" } },
+      ]);
+      expect(urgentTodoNotifications).toEqual([{ sessionId, todoId: results[1].todo.id }]);
     });
 
     it.skipIf(process.platform !== "darwin")(

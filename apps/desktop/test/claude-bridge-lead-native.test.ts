@@ -6,11 +6,28 @@
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createServer, type ServerResponse } from "node:http";
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
-import { ClaudeBridge, type ClaudeBridgeTarget } from "../../../packages/backend/src/agents/claude/claude-bridge";
+import {
+  ClaudeBridge,
+  type ClaudeBridgeTarget,
+} from "../../../packages/backend/src/agents/claude/claude-bridge";
+import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
+import { SessionPaging } from "../../../packages/backend/src/session-paging";
+import {
+  projectWorkerReports,
+  rememberWorkerReport,
+} from "../../../packages/backend/src/worker-report-ledger";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 
 type Json = Record<string, any>;
@@ -113,7 +130,8 @@ const blocks = (message: Json | undefined): Json[] =>
 describe.skipIf(process.platform !== "darwin" || process.env.AGENTKIB_CLAUDE_BRIDGE_NATIVE !== "1")(
   "a terminal Claude Code session as a Project Agent",
   () => {
-    it("gets its worker tools, runs them through AgentKib and takes reports as turns", async () => {
+    async function verifyNativeLead(scenario: string) {
+      const firstFrame = scenario === "report first-frame";
       const executable = realpathSync(
         process.env.AGENTKIB_CLAUDE_EXECUTABLE ?? path.join(homedir(), ".local/bin/claude"),
       );
@@ -154,6 +172,20 @@ describe.skipIf(process.platform !== "darwin" || process.env.AGENTKIB_CLAUDE_BRI
         workspace,
         registeredWorkspace: workspace,
       };
+      if (firstFrame) {
+        const register = path.join(plugin, "hooks/register.js");
+        const code = readFileSync(register, "utf8");
+        const confirmation = "    if (verifiedReport)\n      await confirmReportReceipt";
+        expect(code).toContain(confirmation);
+        // Hold the normal turn receipt after the native row has been appended.
+        writeFileSync(
+          register,
+          code.replace(
+            confirmation,
+            "    if (verifiedReport) await $.clock.sleep(2_000);\n" + confirmation,
+          ),
+        );
+      }
       // What the model was sent: the tools it was offered and the last user message.
       const requests: Array<{ tools: string[]; text: string; results: string[] }> = [];
       // LEAD-BACKGROUND starts two background commands and ends the turn; each wakes the CLI.
@@ -205,7 +237,10 @@ describe.skipIf(process.platform !== "darwin" || process.env.AGENTKIB_CLAUDE_BRI
           backgroundStep = 3;
           content = { type: "text", text: "fixture-bg-started" };
         } else
-          content = { type: "text", text: results.length ? "fixture-after-tool" : "fixture-reply" };
+          content = {
+            type: "text",
+            text: results.length ? "fixture-after-tool" : "fixture-reply",
+          };
         const callWorkers = content.type === "tool_use";
         const message = {
           id: `msg_${randomUUID()}`,
@@ -377,6 +412,65 @@ describe.skipIf(process.platform !== "darwin" || process.env.AGENTKIB_CLAUDE_BRI
         });
         bridge.leadChanged(sessionId);
 
+        if (firstFrame) {
+          const dataDir = path.join(root, "data");
+          const reportId = randomUUID();
+          const text = "Synthetic first history page report";
+          const part = {
+            kind: "turn-ended" as const,
+            agent: "codex",
+            workerSessionId: "worker-session",
+            workerName: "Worker",
+            occurredAt: new Date().toISOString(),
+            requiresUser: false,
+          };
+          rememberWorkerReport(dataDir, sessionId, {
+            reportId,
+            text,
+            parts: [{ text, meta: part }],
+          });
+          bridge.queueReport(sessionId, text, reportId);
+          bridge.leadChanged(sessionId);
+          const file = path.join(
+            config,
+            "projects",
+            workspace.replaceAll(/[^a-z0-9]/gi, "-"),
+            nativeId + ".jsonl",
+          );
+          const paging = new SessionPaging();
+          const read = () => paging.read(file, null, 50, "claude-code");
+          const report = (page: ReturnType<typeof read>) =>
+            page.events.find(
+              (event) => event.kind === "user-message" && event.content?.includes(reportId),
+            );
+          let first: { row: unknown; items: unknown[]; pending: number } | undefined;
+          await expect
+            .poll(
+              () => {
+                const page = read();
+                const row = report(page);
+                if (!row) return false;
+                first = {
+                  row: report(projectWorkerReports(dataDir, sessionId, page)),
+                  items: snapshotHistoryFromPage(page, dataDir, sessionId).items,
+                  pending: bridge.queuedReports(sessionId),
+                };
+                return true;
+              },
+              { timeout: 15_000, interval: 25 },
+            )
+            .toBe(true);
+          expect(first?.pending).toBe(1);
+          expect(first?.row).toMatchObject({ worker_reports: { reportId, parts: [part] } });
+          expect(first?.items).toContainEqual(first?.row);
+          await expect.poll(() => bridge.queuedReports(sessionId), wait).toBe(0);
+          expect(
+            read().events.filter(
+              (event) => event.kind === "user-message" && event.content?.includes(reportId),
+            ),
+          ).toHaveLength(1);
+          return;
+        }
         // The poll it wakes registers the tools; a turn typed in the terminal uses one.
         await new Promise((resolve) => setTimeout(resolve, 2_000));
         tty.write("LEAD-LIST\r");
@@ -434,6 +528,17 @@ describe.skipIf(process.platform !== "darwin" || process.env.AGENTKIB_CLAUDE_BRI
         await new Promise<void>((resolve) => server.close(() => resolve()));
         rmSync(root, { recursive: true, force: true });
       }
-    }, 180_000);
+    }
+
+    it(
+      "gets its worker tools, runs them through AgentKib and takes reports as turns",
+      () => verifyNativeLead("tools and report turns"),
+      180_000,
+    );
+    it(
+      "shows the report on the first native history page before its receipt",
+      () => verifyNativeLead("report first-frame"),
+      180_000,
+    );
   },
 );

@@ -1144,22 +1144,70 @@ abstract final class AgentKibRemoteContract {
           ],
         },
         "UserTodoMutationResult": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "accepted",
+          "description": "A successful mutation omits reason and error. A refused mutation includes reason. HTTP 409 also requires error with the same value.",
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "accepted",
+              ],
+              "properties": {
+                "accepted": {
+                  "const": true,
+                },
+                "todo": {
+                  "\$ref": "#/\$defs/UserTodoEntry",
+                },
+              },
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "accepted",
+                "reason",
+              ],
+              "properties": {
+                "accepted": {
+                  "const": false,
+                },
+                "todo": {
+                  "\$ref": "#/\$defs/UserTodoEntry",
+                },
+                "reason": {
+                  "const": "todo-changed",
+                },
+                "error": {
+                  "const": "todo-changed",
+                  "description": "Required in HTTP 409 responses. Omitted in IPC results.",
+                },
+              },
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "accepted",
+                "reason",
+              ],
+              "properties": {
+                "accepted": {
+                  "const": false,
+                },
+                "todo": {
+                  "\$ref": "#/\$defs/UserTodoEntry",
+                },
+                "reason": {
+                  "const": "todo-already-resolved",
+                },
+                "error": {
+                  "const": "todo-already-resolved",
+                  "description": "Required in HTTP 409 responses. Omitted in IPC results.",
+                },
+              },
+            },
           ],
-          "properties": {
-            "accepted": {
-              "type": "boolean",
-            },
-            "todo": {
-              "\$ref": "#/\$defs/UserTodoEntry",
-            },
-            "reason": {
-              "type": "string",
-            },
-          },
         },
         "UserTodoHistoryQuery": {
           "type": "object",
@@ -8511,6 +8559,7 @@ abstract final class AgentKibRemoteContract {
       "retry": "never",
       "http": {
         "status": 409,
+        "body": "UserTodoMutationResult",
       },
       "ipc": {
         "kind": "result",
@@ -8523,6 +8572,7 @@ abstract final class AgentKibRemoteContract {
       "retry": "never",
       "http": {
         "status": 409,
+        "body": "UserTodoMutationResult",
       },
       "ipc": {
         "kind": "result",

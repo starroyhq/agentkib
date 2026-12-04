@@ -523,20 +523,62 @@
           ]
         },
         "UserTodoMutationResult": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["accepted"],
-          "properties": {
-            "accepted": {
-              "type": "boolean"
+          "description": "A successful mutation omits reason and error. A refused mutation includes reason. HTTP 409 also requires error with the same value.",
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["accepted"],
+              "properties": {
+                "accepted": {
+                  "const": true
+                },
+                "todo": {
+                  "$ref": "#/$defs/UserTodoEntry"
+                }
+              }
             },
-            "todo": {
-              "$ref": "#/$defs/UserTodoEntry"
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["accepted", "reason"],
+              "properties": {
+                "accepted": {
+                  "const": false
+                },
+                "todo": {
+                  "$ref": "#/$defs/UserTodoEntry"
+                },
+                "reason": {
+                  "const": "todo-changed"
+                },
+                "error": {
+                  "const": "todo-changed",
+                  "description": "Required in HTTP 409 responses. Omitted in IPC results."
+                }
+              }
             },
-            "reason": {
-              "type": "string"
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["accepted", "reason"],
+              "properties": {
+                "accepted": {
+                  "const": false
+                },
+                "todo": {
+                  "$ref": "#/$defs/UserTodoEntry"
+                },
+                "reason": {
+                  "const": "todo-already-resolved"
+                },
+                "error": {
+                  "const": "todo-already-resolved",
+                  "description": "Required in HTTP 409 responses. Omitted in IPC results."
+                }
+              }
             }
-          }
+          ]
         },
         "UserTodoHistoryQuery": {
           "type": "object",
@@ -7681,7 +7723,8 @@
       "code": "todo-changed",
       "retry": "never",
       "http": {
-        "status": 409
+        "status": 409,
+        "body": "UserTodoMutationResult"
       },
       "ipc": {
         "kind": "result",
@@ -7693,7 +7736,8 @@
       "code": "todo-already-resolved",
       "retry": "never",
       "http": {
-        "status": 409
+        "status": 409,
+        "body": "UserTodoMutationResult"
       },
       "ipc": {
         "kind": "result",

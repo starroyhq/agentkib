@@ -5546,7 +5546,9 @@
       "http": {
         "status": 409,
         "body": {
-          "error": "todo-changed"
+          "accepted": false,
+          "error": "todo-changed",
+          "reason": "todo-changed"
         }
       },
       "ipc": {
@@ -5559,7 +5561,9 @@
       "http": {
         "status": 409,
         "body": {
-          "error": "todo-already-resolved"
+          "accepted": false,
+          "error": "todo-already-resolved",
+          "reason": "todo-already-resolved"
         }
       },
       "ipc": {

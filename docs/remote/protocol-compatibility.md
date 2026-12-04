@@ -113,6 +113,8 @@ Claude 托管 Worker 的实时 `schedule.workerQueueRequiresResume` 说明宿主
 
 配对 Web 用 `POST /api/web/v1/user-todo` 提交 `choose / close / reopen / defer`，每次带条目 `id`、`revision` 和新的 UUID `requestId`。选择提交 `optionId` 或自定义 `text`，暂不决定用 `defer` 的 `on`。返回当前条目时，以 `delivery.state` 分辨持久受理、明确未派发和结果未知。版本过期回 `todo-changed`，另一设备已选回 `todo-already-resolved`。结果未知时用原请求号核对。
 
+`todo-changed` 和 `todo-already-resolved` 在 HTTP 上返回 409，响应为 `{ accepted: false, error, reason, todo? }`。`error` 和 `reason` 同值。有权读取当前条目时可用 `todo` 刷新内容，再由用户确认。IPC 结果用 `reason`，成功结果只使用 `accepted` 和可选的 `todo`。
+
 已结档案用 `GET /api/web/v1/user-todo`，带 `workspaceId`，可传 `kind`、`number`、`limit` 和上一页的 `nextCursor`（请求参数 `cursor`）。设备仅能读取已获授权的条目。[共享样例](../../packages/runtime-protocol/test/fixtures/user-todos.json)
 
 ## Worker 汇报事件

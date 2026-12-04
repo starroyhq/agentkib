@@ -985,20 +985,63 @@ export const REMOTE_USER_TODO_CONTRACT = {
         ],
       },
       UserTodoMutationResult: {
-        type: "object",
-        additionalProperties: false,
-        required: ["accepted"],
-        properties: {
-          accepted: {
-            type: "boolean",
+        description:
+          "A successful mutation omits reason and error. A refused mutation includes reason. HTTP 409 also requires error with the same value.",
+        oneOf: [
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["accepted"],
+            properties: {
+              accepted: {
+                const: true,
+              },
+              todo: {
+                $ref: "#/$defs/UserTodoEntry",
+              },
+            },
           },
-          todo: {
-            $ref: "#/$defs/UserTodoEntry",
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["accepted", "reason"],
+            properties: {
+              accepted: {
+                const: false,
+              },
+              todo: {
+                $ref: "#/$defs/UserTodoEntry",
+              },
+              reason: {
+                const: "todo-changed",
+              },
+              error: {
+                const: "todo-changed",
+                description: "Required in HTTP 409 responses. Omitted in IPC results.",
+              },
+            },
           },
-          reason: {
-            type: "string",
+          {
+            type: "object",
+            additionalProperties: false,
+            required: ["accepted", "reason"],
+            properties: {
+              accepted: {
+                const: false,
+              },
+              todo: {
+                $ref: "#/$defs/UserTodoEntry",
+              },
+              reason: {
+                const: "todo-already-resolved",
+              },
+              error: {
+                const: "todo-already-resolved",
+                description: "Required in HTTP 409 responses. Omitted in IPC results.",
+              },
+            },
           },
-        },
+        ],
       },
       UserTodoHistoryQuery: {
         type: "object",
@@ -8211,6 +8254,7 @@ export const REMOTE_ERROR_CONTRACT = {
     retry: "never",
     http: {
       status: 409,
+      body: "UserTodoMutationResult",
     },
     ipc: {
       kind: "result",
@@ -8223,6 +8267,7 @@ export const REMOTE_ERROR_CONTRACT = {
     retry: "never",
     http: {
       status: 409,
+      body: "UserTodoMutationResult",
     },
     ipc: {
       kind: "result",
@@ -9214,11 +9259,25 @@ export type UserTodoMutationRequest =
       on: boolean;
     };
 
-export type UserTodoMutationResult = {
-  accepted: boolean;
-  todo?: UserTodoEntry;
-  reason?: string;
-};
+export type UserTodoMutationResult =
+  | {
+      accepted: true;
+      todo?: UserTodoEntry;
+    }
+  | {
+      accepted: false;
+      todo?: UserTodoEntry;
+      reason: "todo-changed";
+      /** Required in HTTP 409 responses. Omitted in IPC results. */
+      error?: "todo-changed";
+    }
+  | {
+      accepted: false;
+      todo?: UserTodoEntry;
+      reason: "todo-already-resolved";
+      /** Required in HTTP 409 responses. Omitted in IPC results. */
+      error?: "todo-already-resolved";
+    };
 
 export type UserTodoHistoryQuery = {
   workspaceId: string;

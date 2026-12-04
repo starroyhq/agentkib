@@ -651,18 +651,12 @@ async function startApplication(): Promise<void> {
   const updatePowerActivity = () => {
     observeVisibleWorker();
     const paused = systemSuspended || screenLocked;
-    costObservation.setActive(
-      !paused && Boolean(mainWindow?.isVisible() && !mainWindow?.isMinimized()),
-    );
-    nativeMemoryObservation.setActive(
-      !paused && Boolean(mainWindow?.isVisible() && !mainWindow?.isMinimized()),
-    );
+    const active = !paused && Boolean(mainWindow?.isVisible() && !mainWindow?.isMinimized());
+    costObservation.setActive(active);
+    nativeMemoryObservation.setActive(active);
     refreshCoordinator?.setSuspended(paused);
     skillSyncCoordinator?.setSuspended(paused);
-    sendRendererEvent(
-      "agentkib:window-activity",
-      !paused && Boolean(mainWindow?.isVisible() && !mainWindow?.isMinimized()),
-    );
+    sendRendererEvent("agentkib:window-activity", active);
     if (!paused) void lanWebAccess?.checkLanAddress();
   };
   powerMonitor.on("suspend", () => {

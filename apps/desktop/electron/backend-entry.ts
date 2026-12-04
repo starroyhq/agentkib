@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { TypeScriptBackend, quitWorkDecisionSchema } from "@agentkib/backend";
 import {
+  attachedRuntimeUsesPowerEvents,
   initializeLocalRuntimeDiagnostics,
   isLocalRuntimePower,
   localRuntimePowerReply,
@@ -163,7 +164,7 @@ function startAttachedBackend() {
     diagnostics ??= initializeLocalRuntimeDiagnostics(
       request,
       (method) => backend.runtimeMethodPolicy(method),
-      Boolean(process.parentPort),
+      attachedRuntimeUsesPowerEvents(process.platform, Boolean(process.parentPort)),
     );
     const finish = diagnostics?.activity.beginRequest(request);
     const task = (async () => {

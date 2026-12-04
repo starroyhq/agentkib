@@ -53,6 +53,11 @@ export interface LocalRuntimeActivityClock {
 
 export type LocalRuntimePowerEvent = { event: "suspend" | "resume"; monotonicMs: number };
 
+/** Other platforms keep the CPU estimate until the first system event arrives. */
+export function attachedRuntimeUsesPowerEvents(platform: NodeJS.Platform, attached: boolean) {
+  return attached && platform === "darwin";
+}
+
 /** Only `{ event, monotonicMs }`; anything else is not a power event. */
 export function localRuntimePowerEvent(value: unknown): LocalRuntimePowerEvent | undefined {
   const params = record(value);
@@ -132,7 +137,7 @@ export class LocalRuntimeActivity {
   #powerEvents: boolean;
   #asleepSince?: number;
   #woke?: number;
-  // The last long heartbeat gap, where a wake whose `suspend` never arrived started.
+  // The longest recent heartbeat gap can identify sleep when `suspend` did not arrive.
   #lastGap?: { start: number; end: number };
 
   constructor(
@@ -186,7 +191,14 @@ export class LocalRuntimeActivity {
     if (!this.#powerEvents) return this.#resumedFromSuspension(now);
     const wall = this.#clock.wall();
     const gap = wall - this.#lastWall;
-    if (gap >= POWER_GAP_MS) this.#lastGap = { start: this.#lastWall, end: wall };
+    const previousGap = this.#lastGap;
+    if (
+      gap >= POWER_GAP_MS &&
+      (!previousGap ||
+        gap > previousGap.end - previousGap.start ||
+        wall - previousGap.end >= SUSPEND_GAP_MS)
+    )
+      this.#lastGap = { start: this.#lastWall, end: wall };
     if (this.#asleepSince === undefined) return false;
     if (gap >= POWER_GAP_MS) {
       this.#woke ??= wall;
@@ -202,6 +214,7 @@ export class LocalRuntimeActivity {
   }
 
   #suspend(start: number, end: number) {
+    start = Math.max(start, this.#suspensions.at(-1)?.end ?? start);
     if (end <= start) return;
     this.#suspensions.push({ start, end });
     if (this.#suspensions.length > MAX_SUSPENSIONS) this.#suspensions.shift();
@@ -229,6 +242,7 @@ export class LocalRuntimeActivity {
     // No `suspend`: the sleep began at the last heartbeat before it, which a heartbeat that already
     // ran after waking has left as the start of the gap it saw.
     const gap = this.#lastGap;
+    this.#lastGap = undefined;
     const start =
       this.#asleepSince ??
       (gap && gap.start <= at && at - gap.end < SUSPEND_GAP_MS
@@ -242,7 +256,8 @@ export class LocalRuntimeActivity {
   /**
    * Wall-clock milliseconds between [since] and [until] that the computer spent suspended. The
    * evidence is brought up to date first, so a read right after waking, before the heartbeat or
-   * the `resume`, already leaves the sleep out.
+   * the `resume`, already leaves the sleep out. This read may refresh heartbeat evidence.
+   * Keep stall recording and other diagnostic writes in the heartbeat or request paths.
    */
   suspendedMs(since: number, until = this.#clock.wall()): number {
     if (!this.#closed) this.#sleeping(this.#clock.monotonic());

@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
 import {
+  attachedRuntimeUsesPowerEvents,
   LocalRuntimeActivity,
   localRuntimePowerEvent,
   localRuntimePowerReply,
@@ -100,6 +101,20 @@ describe("computer sleep is not a stall", () => {
 });
 
 describe("CPU fallback without the system's events", () => {
+  it.each(["linux", "win32"] as const)(
+    "uses the CPU estimate in an attached %s runtime without a power event",
+    (platform) => {
+      const { activity, pass, state, stalls } = harness(
+        attachedRuntimeUsesPowerEvents(platform, true),
+      );
+      const since = state.wall;
+      pass(35_000, 0.003);
+      expect(activity.suspendedMs(since)).toBe(35_000);
+      expect(stalls()).toHaveLength(0);
+      activity.close();
+    },
+  );
+
   it("leaves eight hours asleep out of a read that comes before the heartbeat", () => {
     const { activity, sleepFor, state } = harness();
     const before = state.wall;
@@ -143,10 +158,9 @@ describe("the system's sleep and wake events", () => {
   });
 
   it("keeps ten 35-second low-CPU blocks awake and records each as a stall", () => {
-    const { activity, pass, power, sleepFor, stalls, state } = harness(true);
-    power("suspend");
-    sleepFor(1_000);
-    power("resume");
+    const { activity, pass, stalls, state } = harness(
+      attachedRuntimeUsesPowerEvents("darwin", true),
+    );
     const since = state.wall;
     for (let i = 0; i < 10; i++) {
       pass(35_000, 0.003);
@@ -185,6 +199,51 @@ describe("the system's sleep and wake events", () => {
     power("resume", woke);
     pass(100, 0.5);
     expect(activity.suspendedMs(since)).toBe(8 * 60 * MINUTE);
+    activity.close();
+  });
+
+  it("keeps the wake gap when a shorter stall happens before the late resume", () => {
+    const { activity, pass, power, sleepFor, state } = harness(true);
+    pass(100, 0.5);
+    const since = state.wall;
+    sleepFor(8 * 60 * MINUTE);
+    const woke = state.hr;
+    state.tick();
+    pass(1_200, 0.01);
+    power("resume", woke);
+    expect(activity.suspendedMs(since)).toBe(8 * 60 * MINUTE);
+    expect(state.wall - since - activity.suspendedMs(since)).toBe(1_200);
+    activity.close();
+  });
+
+  it("deduplicates two resume events after the first heartbeat has recorded the wake gap", () => {
+    const { activity, pass, power, sleepFor, state } = harness(true);
+    pass(100, 0.5);
+    const since = state.wall;
+    sleepFor(8 * 60 * MINUTE);
+    const woke = state.hr;
+    state.tick();
+    power("resume", woke);
+    pass(100, 0.5);
+    power("resume", woke);
+    expect(activity.suspendedMs(since)).toBe(8 * 60 * MINUTE);
+    expect(state.wall - since - activity.suspendedMs(since)).toBe(100);
+    activity.close();
+  });
+
+  it("does not count a late resume again once the wake timeout has committed the sleep", () => {
+    const { activity, pass, power, sleepFor, state } = harness(true);
+    pass(100, 0.5);
+    const since = state.wall;
+    power("suspend");
+    sleepFor(8 * 60 * MINUTE);
+    const woke = state.hr;
+    state.tick();
+    for (let i = 0; i < 300; i++) pass(100, 0.5);
+    expect(activity.suspendedMs(since)).toBe(8 * 60 * MINUTE);
+    power("resume", woke);
+    expect(activity.suspendedMs(since)).toBe(8 * 60 * MINUTE);
+    expect(state.wall - since - activity.suspendedMs(since)).toBe(30_000);
     activity.close();
   });
 

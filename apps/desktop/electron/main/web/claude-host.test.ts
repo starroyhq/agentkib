@@ -1797,10 +1797,7 @@ describe("Claude host control boundary", () => {
     });
 
     cookie = "";
-    const access = await http("/access");
-    cookie = access.cookies![0].split(";")[0];
-    csrf = String(access.body.csrfToken);
-    await approveLegacyBrowser(service, cookie, { send: false, manage: false });
+    await pairBrowser({ send: false, manage: false });
     expect(await http(route)).toMatchObject({
       status: 200,
       body: {

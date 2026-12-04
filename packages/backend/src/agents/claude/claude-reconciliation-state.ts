@@ -208,9 +208,8 @@ export class ClaudeReconciliationState {
 export function projectClaudeRecoveryFeatures(
   features: Record<string, { available: boolean; reason?: unknown }>,
   live: Live,
-  options: false | { canEndProcess: boolean; canFork: boolean; record: ClaudeRecord | null },
+  options: { canEndProcess: boolean; canFork: boolean; record: ClaudeRecord | null },
 ): void {
-  if (!options) return;
   const stage = live.reconciliation as SessionReconciliation | null;
   if (stage?.phase === "reconciling")
     features.reconcile = { available: false, reason: "reconciling" };

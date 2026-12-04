@@ -102,12 +102,12 @@ function previousTreeExited(proof: CleanupProof | undefined, system: MacBootIden
 export function claudeWriterCleanupNeedsMachineRestart(record: ClaudeRecord | null): boolean {
   if (!record || record.released || !claudeOwnedWriterUnconfirmed(record)) return false;
   const proof = capturedCleanup(record);
+  if (!proof?.system || proof.identities !== undefined) return false;
   const system = macBootIdentity();
-  return Boolean(
-    system &&
-    proof?.identities === undefined &&
-    proof?.system?.machine === system.machine &&
-    proof.system.boot === system.boot,
+  return (
+    system !== undefined &&
+    proof.system.machine === system.machine &&
+    proof.system.boot === system.boot
   );
 }
 

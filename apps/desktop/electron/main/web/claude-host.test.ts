@@ -1779,6 +1779,42 @@ describe("Claude host control boundary", () => {
     });
   });
 
+  it("shares the writer restart hint without granting recovery actions", async () => {
+    const restart = { available: true };
+    const endProcess = { available: false };
+    const capabilities = (features: Record<string, { available: boolean }>) => ({
+      sessionId: "claude-session",
+      executionMode: "claude-managed",
+      features,
+    });
+    managed.mockResolvedValue(
+      capabilities({ "writer-cleanup-restart": restart, "end-process": endProcess }),
+    );
+    const route = "/managed/capabilities?agent=claude-code&sessionId=claude-session";
+    expect(await service.localRequest(route)).toMatchObject({
+      status: 200,
+      body: { features: { "writer-cleanup-restart": restart, "end-process": endProcess } },
+    });
+
+    cookie = "";
+    const access = await http("/access");
+    cookie = access.cookies![0].split(";")[0];
+    csrf = String(access.body.csrfToken);
+    await approveLegacyBrowser(service, cookie, { send: false, manage: false });
+    expect(await http(route)).toMatchObject({
+      status: 200,
+      body: {
+        features: {
+          "writer-cleanup-restart": restart,
+          "end-process": { available: false, reason: REMOTE_ERROR_CODES.permissionDenied },
+        },
+      },
+    });
+
+    managed.mockResolvedValue(capabilities({}));
+    expect((await http(route)).body.features).not.toHaveProperty("writer-cleanup-restart");
+  });
+
   it("projects Claude capabilities through actual device roles and LAN transport restrictions", async () => {
     const features = Object.fromEntries(
       ["send", "approve", "release", "reconcile", "files", "attachments"].map((name) => [

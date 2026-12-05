@@ -27,6 +27,11 @@ Native acceptance is tied to each QA report's revision and Agent version. Curren
 - Project Agents using the default limit get a reminder every 25 consecutive automatic turns and keep delegating. A paired Claude Code terminal can recover Worker tools and reports that have yet to be sent while earlier work is being checked. [Project Agent guide](agents/project-agent.md)
 - Compatible DeepSeek Harness sessions use the AgentKib queue for messages queued from the app. AgentKib asks before an exit or host replacement that would interrupt messages waiting in DeepSeek Harness itself. [DeepSeek Harness guide](agents/deepseek-harness.md)
 
+- The outgoing queue puts pause and resume at the right edge of its first row. A temporary read failure offers **Retry**. In a write-locked managed Claude Code session, authorized users can remove unclaimed entries. If they create a branch from the lock card, the draft and its attachments move after the new session is confirmed.
+- Desktop and paired Web offer a conversation index for loaded turns when the reading area is wide enough. The index can load earlier turns and supports keyboard navigation.
+- Project Agents can create to-dos for the user with an optional blocking notification on desktop. Supported clients can read active and closed to-dos in their authorized workspaces. Links require access to each source conversation. [Project Agent guide](agents/project-agent.md)
+- Project Agents with multiple Workers batch ordinary reports for up to 60 seconds. An unreachable Project Agent can trigger a report-wait notification through the question category. Removing a Worker withdraws its undispatched tasks. Review results can still reach the original Project Agent after a participant leaves. [Report delivery](agents/project-agent.md#汇报)
+
 ### Native session connection
 
 | Surface | Version / platform | Boundary |
@@ -298,6 +303,11 @@ Provider 的认证与来源选择继续由上游采集器及其配置决定，�
 - 桌面 Worker 指派弹窗打开时会刷新资格。桌面列表搜索、筛选或翻页时保留当前详情。在桌面和配对网页上翻阅读时，输入草稿不会移动可见正文。
 - 项目 Agent 按默认上限每满 25 个连续自动轮次提醒一次，委派继续。已配对的 Claude Code 终端接回主控时，可在早先待办核对期间接回派工工具和从未送出的汇报。[项目 Agent 指南](agents/project-agent.md)
 - 兼容的 DeepSeek Harness 会话可将从应用加入的消息留在 AgentKib 队列。退出或替换后台会中断 DeepSeek Harness 自己的待发消息时，AgentKib 会先询问。[DeepSeek Harness 指南](agents/deepseek-harness.md)
+
+- 行内待发队列在首项最右侧显示暂停和恢复，暂时读不到队列时显示「重试」。托管 Claude Code 写入锁定时，有权限的用户仍可删除未被认领的队列项。从锁卡建立分支，确认新会话后可将草稿和附件转过去。
+- 阅读区足够宽时，桌面和配对 Web 的会话索引支持用鼠标或键盘跳到已加载轮次，也可以从索引加载更早的轮次。
+- 项目 Agent 可以向用户添加待办，阻塞待办可触发电脑通知。支持该功能的客户端能查看授权工作区的活动待办和档案，并在可读取来源会话时显示链接。[项目 Agent 指南](agents/project-agent.md)
+- 指派多个 Worker 时，项目 Agent 的常规汇报最多合并等待 60 秒。主控不可达时，投递超时提醒走「提问」类别。移出 Worker 会撤回未派发的任务。参与者离队后，已经结束的审查仍可向原主控汇报。[汇报规则](agents/project-agent.md#汇报)
 
 ### 会话历史
 

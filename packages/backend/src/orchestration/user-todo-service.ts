@@ -200,12 +200,14 @@ export class UserTodoService {
       assertOptions({ ...item, ...patch });
       notify =
         patch.urgency === "blocking" && item.urgency !== "blocking" && !item.blockingNoticeIssued;
+      // Compatibility: Older blocking todos have no notice marker.
+      const noticeIssued = notify || item.urgency === "blocking";
       return writes.update(
         key,
         item.revision,
         {
           ...patch,
-          ...((notify || item.urgency === "blocking") && { blockingNoticeIssued: true }),
+          ...(noticeIssued && { blockingNoticeIssued: true }),
         },
         now.toISOString(),
       )!;

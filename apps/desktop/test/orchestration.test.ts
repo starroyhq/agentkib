@@ -559,6 +559,54 @@ it("prunes departed lanes from held reports before delivery", async () => {
   expect(subject.registry.get(LEAD)?.reportDeliveries).toEqual([]);
 });
 
+it.each(["removal", "delivery"] as const)(
+  "retains an opaque report from a departed lane without retrying it (%s)",
+  async (pruneAt) => {
+    const root = directory();
+    const { lanes } = host({ managed: async () => true });
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const subject = service(lanes, root, "before-archive", send);
+    await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    subject.pause(LEAD, "user-paused");
+    const [kept, departed] = subject.registry.get(LEAD)!.lanes;
+    const report = {
+      reportId: "opaque-batch",
+      text: "Kept Worker result\n\nDeparted Worker result",
+      sourceLaneIds: [kept!.id, departed!.id],
+    };
+    const next = {
+      reportId: "next-report",
+      text: "Separate authorized report",
+      sourceLaneIds: [kept!.id],
+    };
+    if (pruneAt === "delivery") subject.removeWorker(LEAD, "codex-branch");
+    subject.registry.update(LEAD, (lead) => {
+      lead.reportDeliveries = [report, next];
+    });
+    if (pruneAt === "removal") subject.removeWorker(LEAD, "codex-branch");
+
+    expect(send).not.toHaveBeenCalled();
+    subject.resume(LEAD, DEVICE);
+    await subject.catchUp();
+    await subject.close();
+    const after = service(lanes, root, "after-archive", send);
+    await after.catchUp();
+    const lead = after.registry.get(LEAD)!;
+    expect(lead.reportDeliveries).toEqual([]);
+    expect(lead.legacyUnconfirmedReports).toEqual([report.text]);
+    expect(lead.records.filter(({ requestId }) => requestId === report.reportId)).toMatchObject([
+      {
+        kind: "report-delivery",
+        outcome: "retained",
+        reportFailure: { phase: "route", code: "report-authorization-changed" },
+      },
+    ]);
+    expect(send.mock.calls.map(([, , body, , id]) => [body, id])).toEqual([
+      [next.text, next.reportId],
+    ]);
+  },
+);
+
 it.each([false, true])(
   "records a terminal exchange after its participants leave (both: %s)",
   async (both) => {

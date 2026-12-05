@@ -37,6 +37,66 @@ it.each(["create", "upgrade"] as const)(
   verifyBlockingTodo,
 );
 
+it("does not reissue a blocking notice for an older todo after lowering it and restarting", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agentkib-test-todo-restart-"));
+  const leadId = "indexed-lead";
+  const workspaceId = "workspace";
+  const urgentTodo = vi.fn();
+  const start = (bootId: string) =>
+    new OrchestrationService(
+      directory,
+      bootId,
+      {
+        session: (id) => (id === leadId ? { workspaceId, agent: "codex", title: "Lead" } : null),
+        live: async () => ({ status: "idle" }),
+        control: async () => ({}),
+        events: async () => [],
+        workspaces: () => [{ id: workspaceId, name: "Workspace" }],
+        urgentTodo,
+      },
+      () => true,
+    );
+  let owner = start("before-restart");
+  try {
+    owner.designate({ sessionId: leadId, workspaceId, deviceId: "desktop-local" });
+    const leadCreatedAt = owner.registry.get(leadId)!.createdAt;
+    const todo = owner.userTodos.store.write((writes) =>
+      writes.create({
+        workspaceId,
+        origin: { leadSessionId: leadId, leadCreatedAt },
+        kind: "action",
+        title: "Older blocking todo",
+        body: "Private todo body",
+        urgency: "blocking",
+      }),
+    );
+    expect(owner.userTodos.store.get(todo)).not.toHaveProperty("blockingNoticeIssued");
+    const update = async (revision: number, urgency: "normal" | "blocking") =>
+      JSON.parse(
+        (
+          await owner.call(leadId, "worker_usertodo", {
+            action: "update",
+            id: todo.id,
+            revision,
+            urgency,
+          })
+        ).text,
+      );
+    const lowered = await update(todo.revision, "normal");
+    expect(lowered).toMatchObject({ accepted: true, todo: { urgency: "normal" } });
+    expect(urgentTodo).not.toHaveBeenCalled();
+    await owner.close();
+    owner = start("after-restart");
+    const raised = await update(lowered.todo.revision, "blocking");
+    expect(raised).toMatchObject({ accepted: true, todo: { urgency: "blocking" } });
+    expect(urgentTodo).not.toHaveBeenCalled();
+    expect(owner.userTodos.store.get(todo)).toMatchObject({ blockingNoticeIssued: true });
+  } finally {
+    await owner.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 async function verifyBlockingTodo(operation: "create" | "upgrade") {
   const directory = await mkdtemp(join(tmpdir(), "agentkib-test-urgent-todo-"));
   const policy = new NotificationPolicyStore(directory);

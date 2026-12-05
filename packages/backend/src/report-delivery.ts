@@ -231,13 +231,18 @@ function setReportParts(report: ReportDelivery, parts: ReportPart[], text: strin
 export function removeUnattemptedReportParts(
   lead: Lead,
   removedLaneIds: ReadonlySet<string>,
-): void {
-  if (!lead.reportDeliveries?.length) return;
+): ReportDelivery[] {
+  const retained: ReportDelivery[] = [];
+  if (!lead.reportDeliveries?.length) return retained;
   lead.reportDeliveries = lead.reportDeliveries.filter((report) => {
-    // Attempts keep their original receipt payload. An opaque body cannot be split safely.
+    // Attempts keep their original receipt payload.
     if (report.attempted || report.quitLaneId) return true;
     const removedSource = report.sourceLaneIds?.some((id) => removedLaneIds.has(id));
-    if (!report.parts?.length) return !removedSource;
+    // Without separate parts, the body cannot be split by source.
+    if (!report.parts?.length) {
+      if (removedSource) retained.push(report);
+      return !removedSource;
+    }
     const originalParts = report.parts;
     const parts = originalParts.flatMap((part) => {
       const remainingLanes = part.sourceLaneIds?.filter((id) => !removedLaneIds.has(id));
@@ -262,6 +267,7 @@ export function removeUnattemptedReportParts(
     );
     return true;
   });
+  return retained;
 }
 
 /** Never include an exception's text in the orchestration journal. */

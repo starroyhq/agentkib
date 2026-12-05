@@ -216,7 +216,7 @@ export type Lead = {
   reportDeliveries?: ReportDelivery[];
   /** Existing reports parked by a Provider switch, released by explicit delegation resume. */
   providerParkedReports?: ReportDelivery[];
-  /** Unconfirmed pre-ID deliveries, retained without replaying unkeyed native sends. */
+  /** Report bodies held out of delivery because replay or selective delivery is unsafe. */
   legacyUnconfirmedReports?: string[];
   /** Quit status survives a restart and has its own delivery rules. */
   pendingQuitReports?: QuitReport[];
@@ -376,7 +376,7 @@ export class LeadRegistry {
             }
           }
           const removedLaneIds = removedLanes.map(({ id }) => id);
-          removeUnattemptedReportParts(lead, new Set(removedLaneIds));
+          pruneUnattemptedReports(lead, new Set(removedLaneIds));
           const removed = JSON.stringify(removedLaneIds);
           database
             .prepare(
@@ -764,12 +764,12 @@ export class LeadRegistry {
   }
 
   pruneDepartedReportSources(lead: Lead, report: ReportDelivery): boolean {
-    if (report.attempted) return false;
+    if (report.attempted || report.quitLaneId) return false;
     const departed = new Set(
       report.sourceLaneIds?.filter((id) => !lead.lanes.some((lane) => lane.id === id)),
     );
     if (!departed.size) return false;
-    this.update(lead.sessionId, (current) => removeUnattemptedReportParts(current, departed));
+    this.update(lead.sessionId, (current) => pruneUnattemptedReports(current, departed));
     return true;
   }
 
@@ -1017,6 +1017,16 @@ export function addLeadRecord(
     outcome,
     ...(reportFailure ? { reportFailure } : {}),
   });
+}
+
+function pruneUnattemptedReports(lead: Lead, removedLaneIds: ReadonlySet<string>): void {
+  for (const report of removeUnattemptedReportParts(lead, removedLaneIds)) {
+    (lead.legacyUnconfirmedReports ??= []).push(report.text);
+    addLeadRecord(lead, "report-delivery", null, report.reportId, "retained", {
+      phase: "route",
+      code: "report-authorization-changed",
+    });
+  }
 }
 
 function migrateReportDelivery(lead: Lead): void {

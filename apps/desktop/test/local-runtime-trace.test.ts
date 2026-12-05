@@ -169,6 +169,39 @@ it("only persists approved control metadata for a random request ID", () => {
   expect(parseLocalRuntimeTraceRow({ ...row, state: "private" })).toBeUndefined();
 });
 
+it("keeps verified paired transport labels while accepting older trace rows", () => {
+  const arrival = {
+    v: 1,
+    at: 1,
+    kind: "control-delivery",
+    requestFingerprint: "0123456789abcdef",
+    stage: "host-received",
+    operation: "send",
+    source: "paired",
+  };
+  const receipt = {
+    v: 1,
+    at: 2,
+    kind: "control-delivery",
+    requestFingerprint: arrival.requestFingerprint,
+    stage: "receipt",
+    state: "missing",
+  };
+  const lan = { ...arrival, source: "lan" };
+  expect(parseLocalRuntimeTraceRow(arrival)).toEqual(arrival);
+  expect(parseLocalRuntimeTraceRow({ ...arrival, transport: "direct", remotePort: 1234 })).toEqual({
+    ...arrival,
+    transport: "direct",
+  });
+  expect(parseLocalRuntimeTraceRow({ ...arrival, transport: "192.0.2.1" })).toEqual(arrival);
+  expect(parseLocalRuntimeTraceRow({ ...lan, transport: "direct" })).toEqual(lan);
+  expect(parseLocalRuntimeTraceRow({ ...receipt, transport: "relay" })).toEqual({
+    ...receipt,
+    transport: "relay",
+  });
+  expect(parseLocalRuntimeTraceRow({ ...receipt, transport: "192.0.2.1" })).toEqual(receipt);
+});
+
 it("projects ownership probe failures without native details", () => {
   const row = {
     v: 1,

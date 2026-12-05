@@ -11,6 +11,7 @@ const operations = [
   "answer",
 ] as const;
 const sources = ["desktop", "paired", "lan"] as const;
+const transports = ["direct", "relay"] as const;
 const receiptStates = ["missing", "pending", "accepted", "not-dispatched", "unknown"] as const;
 const bridgeStates = ["offered", "accepted", "not-dispatched", "unknown"] as const;
 const admissionChecks = [
@@ -24,13 +25,19 @@ const admissionChecks = [
 type ControlReceiptTraceState = (typeof receiptStates)[number];
 export type ClaudeAdmissionTraceCheck = (typeof admissionChecks)[number];
 export type ClaudeBridgeTraceState = (typeof bridgeStates)[number];
+export type ControlDeliveryTransport = (typeof transports)[number];
 
 export type ControlDeliveryDetail =
-  | { stage: "host-received"; operation: unknown; source: (typeof sources)[number] }
+  | {
+      stage: "host-received";
+      operation: unknown;
+      source: (typeof sources)[number];
+      transport?: ControlDeliveryTransport;
+    }
   | { stage: "runtime-refused"; operation: unknown; reason: RemoteErrorCode }
   | { stage: "claude-admission"; operation: unknown; check: ClaudeAdmissionTraceCheck }
   | { stage: "bridge"; operation: unknown; state: ClaudeBridgeTraceState; revisionChanged?: true }
-  | { stage: "receipt"; state: ControlReceiptTraceState };
+  | { stage: "receipt"; state: ControlReceiptTraceState; transport?: ControlDeliveryTransport };
 
 export type LocalControlDeliveryTrace = {
   kind: "control-delivery";
@@ -77,9 +84,10 @@ export function projectControlDeliveryTrace(
   const { requestFingerprint } = value;
   if (typeof requestFingerprint !== "string" || !/^[0-9a-f]{16}$/.test(requestFingerprint)) return;
   const base = { kind: "control-delivery" as const, requestFingerprint };
+  const transport = transports.find((candidate) => candidate === value.transport);
   if (value.stage === "receipt") {
     const state = receiptStates.find((candidate) => candidate === value.state);
-    if (state) return { ...base, stage: "receipt", state };
+    if (state) return { ...base, stage: "receipt", state, ...(transport && { transport }) };
     return;
   }
   const operation = operations.find((candidate) => candidate === value.operation);
@@ -87,7 +95,14 @@ export function projectControlDeliveryTrace(
   switch (value.stage) {
     case "host-received": {
       const source = sources.find((candidate) => candidate === value.source);
-      if (source) return { ...base, stage: "host-received", operation, source };
+      if (source)
+        return {
+          ...base,
+          stage: "host-received",
+          operation,
+          source,
+          ...(source === "paired" && transport && { transport }),
+        };
       return;
     }
     case "runtime-refused": {

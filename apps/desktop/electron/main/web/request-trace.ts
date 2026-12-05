@@ -3,6 +3,7 @@ import {
   controlDeliveryTrace,
   controlReceiptTraceState,
   type ControlDeliveryDetail,
+  type ControlDeliveryTransport,
 } from "@agentkib/backend/control-delivery-trace";
 import {
   isTraceHostOperation,
@@ -72,6 +73,7 @@ export function traceHostControlReceived(
   hash: string,
   operation: unknown,
   requestId: unknown,
+  response?: ConversationResponse,
 ) {
   const source =
     hash === "desktop-local" ? "desktop" : svc.options.mode === "lan" ? "lan" : "paired";
@@ -79,6 +81,7 @@ export function traceHostControlReceived(
     stage: "host-received",
     operation,
     source,
+    transport: response && svc.requestTraces.get(response)?.transport,
   });
 }
 
@@ -86,10 +89,11 @@ export function traceHostReceipt(
   record: TraceRecorder | undefined,
   requestId: string | undefined,
   receipt: unknown,
+  transport?: ControlDeliveryTransport,
 ) {
   if (!record || !requestId || fields(receipt)?.requestId !== requestId) return;
   const state = controlReceiptTraceState(receipt);
-  if (state) recordControlDelivery(record, requestId, { stage: "receipt", state });
+  if (state) recordControlDelivery(record, requestId, { stage: "receipt", state, transport });
 }
 
 export class WebRequestTraces extends WeakMap<ConversationResponse, WebRequestTrace> {
@@ -102,13 +106,14 @@ export class WebRequestTraces extends WeakMap<ConversationResponse, WebRequestTr
     url: string | undefined,
     res: ConversationResponse,
     control: ConversationDispatchControl,
+    transport?: ControlDeliveryTransport,
   ) {
     const path = this.record ? webTracePath(url) : undefined;
     if (!this.record || !path) return;
     const operation = webTraceOperation(method, path);
     const receiptRequestId =
       operation === "receipt" ? path.slice(REMOTE_ROUTE_PREFIXES.requests.length) : undefined;
-    const trace = new WebRequestTrace(operation, this.record, receiptRequestId);
+    const trace = new WebRequestTrace(operation, this.record, receiptRequestId, transport);
     this.set(res, trace);
     let finished = false;
     res.once("finish", () => {
@@ -150,6 +155,7 @@ export class WebRequestTrace {
     private operation: string,
     private readonly record: TraceRecorder,
     private readonly receiptRequestId?: string,
+    readonly transport?: ControlDeliveryTransport,
   ) {}
 
   markDispatched() {
@@ -169,7 +175,7 @@ export class WebRequestTrace {
     lockHolder?: LocalRuntimeTraceLockHolder,
   ) {
     if (this.#finished) return;
-    if (status === 200) traceHostReceipt(this.record, this.receiptRequestId, data);
+    if (status === 200) traceHostReceipt(this.record, this.receiptRequestId, data, this.transport);
     const body = fields(data);
     const reply = fields(body?.ack) ?? body;
     const code =

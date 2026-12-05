@@ -115,7 +115,7 @@ export async function dispatchCodexQuitContinuation(
 }
 
 export async function readManagedQueue(
-  session: CodexAppServerSession,
+  session: Pick<CodexAppServerSession, "request">,
   nativeId: string,
   limit: number,
 ) {

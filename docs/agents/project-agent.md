@@ -86,7 +86,7 @@ Worker 空闲且上一件任务确认被打断时，用户可在项目 Agent 面
 
 工具的回执和拒绝原因都是固定的代码，例如 `delegation-paused`、`approval-not-delegated` 和 `codex-owner-busy`（Worker 正被 Codex 应用占用）。项目 Agent 只能操作用户指派给自己的 Worker。旧会话若仍调用 `worker_open` 或 `worker_close`，主机会返回 `tool-not-offered`。
 
-Worker 写操作回执的 `controlOutcome` 区分 `accepted`、`not-dispatched` 和 `unknown`。只有明确未派发时才可按原因处理并考虑重试。结果未知时用原 `requestId` 核对，保留已有的 `outcome: "unknown"`。`worker_list` 和 `worker_read` 在实时状态暂时读不到时返回原因，`worker_read` 用 `repliesReason` 单独标记回复读取失败。
+Worker 写操作回执的 `controlOutcome` 区分 `accepted`、`not-dispatched` 和 `unknown`。只有明确未派发时才可按原因处理并考虑重试。结果未知时，用原来的 `worker` 和 `requestId` 调用 `worker_read`，以 `receipt.controlOutcome` 核对原派工。Codex 的原生队列或会话已记录该请求时可确认接收。没有证据时仍显示 `unknown`，请勿重发。`worker_list` 和 `worker_read` 在实时状态暂时读不到时返回原因，`worker_read` 用 `repliesReason` 单独标记回复读取失败。
 
 `worker_list` 可附带 `host`，包括主机的 1 分钟负载、可用逻辑 CPU 数、macOS 系统内存压力、当前后台过去 10 分钟观测到的卡顿次数和最长时长，以及已确认正在执行的会话数。无系统内存压力读数时显示 `unknown`。等级为 `normal`、`strained` 或 `severe`。会话数仅供参考。主机吃紧或严重时，项目 Agent 提醒用户并建议暂停或停止哪些 Worker，由用户决定和操作。
 

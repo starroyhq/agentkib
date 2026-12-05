@@ -1,8 +1,11 @@
-import type { ReturnedTerminalReport } from "../agents/claude/claude-bridge-reports";
-
 export type LeadReportTarget = { sessionId: string; requestId: string };
 
-export type LeadReportBatch = ReturnedTerminalReport;
+export type LeadReportBatch = {
+  id: string;
+  text: string;
+  mergedIds?: readonly string[];
+  independent?: true;
+};
 
 export type LeadReportTransferState = "delivered" | "clear" | "withdrawable" | "unknown";
 

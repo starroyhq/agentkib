@@ -1,8 +1,8 @@
-import type { ClaudeBridge } from "../agents/claude/claude-bridge";
-import { readManagedClaudeReportReplay } from "../agents/claude/claude-lead-report-transfer";
-import type { ClaudeManagedReadOwner } from "../agents/claude/claude-managed-read";
+import type { ClaudeBridge } from "./claude/claude-bridge";
+import { readManagedClaudeReportReplay } from "./claude/claude-lead-report-transfer";
+import type { ClaudeManagedReadOwner } from "./claude/claude-managed-read";
 import { LeadReportNotDispatched, type MessageLeadReports } from "../message-lead-reports";
-import type { SendLeadReport } from "./lead-report-wait";
+import type { SendLeadReport } from "../orchestration/lead-report-wait";
 
 type LeadReportRoutes = {
   dataDir: string;

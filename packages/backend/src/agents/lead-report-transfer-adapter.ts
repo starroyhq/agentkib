@@ -1,11 +1,11 @@
-import type { ClaudeBridge } from "../agents/claude/claude-bridge";
-import type { ClaudeManagedReadOwner } from "../agents/claude/claude-managed-read";
+import type { ClaudeBridge } from "./claude/claude-bridge";
+import type { ClaudeManagedReadOwner } from "./claude/claude-managed-read";
 import type { MessageLeadReports } from "../message-lead-reports";
 import {
   leadReportBatchMatches,
   type LeadReportTransferAdapter,
   type LeadReportTransferState,
-} from "./lead-report-transfer-types";
+} from "../orchestration/lead-report-transfer-types";
 
 type Route =
   | { kind: "claude"; bridge: ClaudeBridge | undefined; managed: ClaudeManagedReadOwner }

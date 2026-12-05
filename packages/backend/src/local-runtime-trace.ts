@@ -20,6 +20,10 @@ import {
   type CatalogReadTraceEvent,
 } from "./catalog-read-trace";
 import {
+  projectControlDeliveryTrace,
+  type LocalControlDeliveryTrace,
+} from "./control-delivery-trace";
+import {
   LOCAL_RUNTIME_IDENTITY,
   LOCAL_RUNTIME_PRESENCE,
   LOCAL_RUNTIME_SCOPE_SHADOW,
@@ -290,6 +294,7 @@ export type LocalRuntimeTraceEvent =
   | { kind: "event-loop-delay"; samples: number; p50Ms: number; p99Ms: number }
   | CatalogReadTraceEvent
   | RuntimeReadDeadlineTrace
+  | LocalControlDeliveryTrace
   | ClaudeSendTimingTrace
   | {
       kind: "claude-owner-probe";
@@ -464,6 +469,8 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
   const value = object(input);
   if (!value) return;
   switch (value.kind) {
+    case "control-delivery":
+      return projectControlDeliveryTrace(value);
     case "catalog-read-stage": {
       const stage = catalogReadStages.find((entry) => entry === value.stage);
       if (stage && duration(value.durationMs))

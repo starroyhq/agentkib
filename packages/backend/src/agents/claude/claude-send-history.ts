@@ -5,6 +5,7 @@ import type { ClaudeHostState } from "./claude-host-state";
 import type { ClaudeRecord } from "./claude-managed-record";
 import type { ClaudeSendClaims } from "./claude-send-claims";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
+import { traceClaudeAdmissionRefusal } from "./claude-control-trace";
 
 export const CLAUDE_SEND_HISTORY_LIMIT = 64;
 export const CLAUDE_SEND_SETTLE_MS = 4_000;
@@ -181,6 +182,7 @@ export class ClaudeSendHistory {
       Number(input.expectedRevision),
       revision,
       String(input.deviceId),
+      input,
     );
     if (reason) throw new ClaudeUndispatchedError(reason);
   }
@@ -234,14 +236,20 @@ export class ClaudeSendHistory {
     if (timeline.samples.length > CLAUDE_SEND_HISTORY_LIMIT) timeline.samples.shift();
   }
 
-  reason(id: string, expected: number, latest: number, actor: string) {
+  reason(id: string, expected: number, latest: number, actor: string, request?: Live) {
     const samples = this.#sessions.get(id)?.samples ?? [];
-    if (samples.length && samples.at(-1)?.revision !== latest)
+    if (samples.length && samples.at(-1)?.revision !== latest) {
+      traceClaudeAdmissionRefusal(request, "latest-observation-mismatch");
       return "send-admission-revision-unavailable";
+    }
     const boundary = samples.findIndex((sample) => sample.revision >= expected);
     const first =
       boundary >= 0 && samples[boundary]!.firstRevision > expected ? boundary - 1 : boundary;
-    if (first < 0) return expected === latest ? undefined : "send-admission-revision-unavailable";
+    if (first < 0) {
+      if (expected === latest) return;
+      traceClaudeAdmissionRefusal(request, "expected-revision-unobserved");
+      return "send-admission-revision-unavailable";
+    }
     const seenTurns = new Set(samples.slice(0, first + 1).map(({ turn }) => turn));
     for (let index = first + 1; index < samples.length; index++) {
       const previous = samples[index - 1]!;
@@ -326,7 +334,13 @@ export class ClaudeSendHistory {
   /** Final admission under serialization. In-flight work never holds this slot open. */
   assertReady(id: string, input: Live, live: Live, claims?: ClaudeSendClaims) {
     const actor = String(input.deviceId);
-    const reason = this.reason(id, Number(input.expectedRevision), Number(live.revision), actor);
+    const reason = this.reason(
+      id,
+      Number(input.expectedRevision),
+      Number(live.revision),
+      actor,
+      input,
+    );
     if (reason) throw new ClaudeUndispatchedError(reason);
     if (interactionPending(live)) throw new ClaudeUndispatchedError("session-busy");
     if (claims?.pending(id, input)) throw new ClaudeUndispatchedError("send-admission-unsettled");

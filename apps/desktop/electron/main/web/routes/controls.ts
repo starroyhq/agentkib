@@ -47,6 +47,7 @@ import {
   manage,
 } from "../session-actions";
 import { rememberRequest } from "../web-control-state";
+import { traceHostControlReceived } from "../request-trace";
 import {
   requireConversationProtocol,
   type PostRouteContext,
@@ -230,6 +231,7 @@ export async function handleControlPost(
     !/^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i.test(requestId)
   )
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidInput);
+  traceHostControlReceived(svc, hash, operation, requestId);
   const pushSubscription =
     body.pushActionToken === undefined ? undefined : pushActionSubscription(svc, hash);
   const pushAction =

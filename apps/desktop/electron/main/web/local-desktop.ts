@@ -1,4 +1,4 @@
-import { WebRequestTrace } from "./request-trace";
+import { traceHostControlReceived, traceHostReceipt, WebRequestTrace } from "./request-trace";
 import {
   CONVERSATION_PROTOCOL_VERSION,
   SESSION_OUTCOME_GRACE_MS,
@@ -122,6 +122,7 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
   );
   const sessionId = typeof body.sessionId === "string" ? body.sessionId : undefined;
   const requestId = typeof body.requestId === "string" ? body.requestId : undefined;
+  if (mutation) traceHostControlReceived(svc, "desktop-local", operation, requestId);
   if (operation === "send" && requestId) {
     const control = { priorUncertain: false };
     try {
@@ -241,6 +242,7 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
       },
       input,
     );
+    if (operation === "receipt") traceHostReceipt(svc.options.traceRequest, requestId, result);
     if (result && typeof result === "object") {
       const value = result as Record<string, unknown>;
       if (

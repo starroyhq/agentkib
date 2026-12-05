@@ -2,6 +2,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { observeCatalogReadTrace } from "./catalog-read-trace";
+import { controlDeliveryTrace } from "./control-delivery-trace";
 import {
   isTraceMethod,
   isTraceSessionOperation,
@@ -320,6 +321,8 @@ export class LocalRuntimeActivity {
         .slice(0, 16);
     if (this.#active.size < MAX_TRACKED_REQUESTS) this.#active.add(context);
     this.#activeCount++;
+    const controlRequestId =
+      name === RUNTIME_METHODS.sessionRequest ? request?.requestId : undefined;
     let finished = false;
     return (response, observation) => {
       if (this.#closed || finished) return;
@@ -329,13 +332,22 @@ export class LocalRuntimeActivity {
       if (!this.#sleeping(now)) this.#checkStall(now, context);
       this.#active.delete(context);
       this.#activeCount--;
+      const result = localRuntimeRequestResult(context, response, observation);
       this.trace.record({
         kind: "request",
         ...context,
         durationMs: now - started,
         ...(policy && now - started >= policy.timeoutMs && { budgetExceeded: true }),
-        ...localRuntimeRequestResult(context, response, observation),
+        ...result,
       });
+      if (result.outcome === "refused") {
+        const event = controlDeliveryTrace(controlRequestId, {
+          stage: "runtime-refused",
+          operation: context.operation,
+          reason: result.reason,
+        });
+        if (event) this.trace.record(event);
+      }
     };
   }
 

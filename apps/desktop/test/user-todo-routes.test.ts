@@ -45,6 +45,8 @@ describe("user todo conversation routes", () => {
   let attribution: number;
   let waitForWorker: (() => Promise<void>) | undefined;
   let scopeReplica: HostScopeReplica;
+  let hasScopeReplica: boolean;
+  let sourceReads: number;
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), "agentkib-todo-route-"));
@@ -56,6 +58,8 @@ describe("user todo conversation routes", () => {
     scoped = bindingConflict = false;
     attribution = 1;
     waitForWorker = undefined;
+    hasScopeReplica = true;
+    sourceReads = 0;
     session = { id: "lead", workspace_id: "workspace", agent: "codex" };
     const workspace = { id: "workspace", path: root, name: "Workspace" };
     const stamp = () => ({ boot: "fixture-boot", registry: 1, attribution });
@@ -69,6 +73,7 @@ describe("user todo conversation routes", () => {
       version: async () => ({ ...stamp(), digest: "registered-workspaces" }),
     });
     scopeReplica.connect(stamp().boot);
+    scopeReplica.observeProof(stamp());
     todos = new UserTodoService(root, {
       session: (id) => (id === session.id ? { workspaceId: session.workspace_id } : null),
       changed: () => {},
@@ -83,7 +88,7 @@ describe("user todo conversation routes", () => {
         boot: stamp().boot,
         capabilities: [SESSION_SCOPE_PROOF_CAPABILITY, SESSION_SCOPE_HTTP_REFUSALS_CAPABILITY],
       }),
-      scopeReplica: () => (scoped ? scopeReplica : undefined),
+      scopeReplica: () => (hasScopeReplica ? scopeReplica : undefined),
       scopedSessionReads: async () => scoped,
       workspaceRequest: async () => [workspace],
       sessionRequest: async ({ host: { request, scope } }) => {
@@ -93,6 +98,7 @@ describe("user todo conversation routes", () => {
           case "catalog":
             return { workspaces: [workspace], sessions: catalogIncludesLead ? [session] : [] };
           case "catalog-scope": {
+            sourceReads++;
             const id = String(request.sessionId);
             if (id === "worker") await waitForWorker?.();
             const workspaceId = id === session.id ? sourceWorkspace : "workspace";
@@ -412,6 +418,27 @@ describe("user todo conversation routes", () => {
       );
     },
   );
+
+  it("keeps the todo but omits all source links when the host has no scope replica", async () => {
+    hasScopeReplica = false;
+    const todo = decision();
+    todos.store.write((writes) =>
+      writes.update(todo, todo.revision, {
+        origin: { ...todo.origin, onBehalfOf: { label: "Worker", sessionId: "worker" } },
+      }),
+    );
+    const summary = await web.localRequest("catalog?taskSummary=1");
+    expect(summary).toMatchObject({
+      status: 200,
+      body: { taskSummary: { userTodos: { entries: [{ id: todo.id }] } } },
+    });
+    const body = summary.body as { taskSummary: { userTodos: { entries: unknown[] } } };
+    expect(body.taskSummary.userTodos.entries[0]).toHaveProperty("source", {
+      state: "released",
+      onBehalfOf: { label: "Worker" },
+    });
+    expect(sourceReads).toBe(0);
+  });
 
   it("omits source IDs on a scoped binding conflict even if the unclaimed lookup succeeds", async () => {
     scoped = true;

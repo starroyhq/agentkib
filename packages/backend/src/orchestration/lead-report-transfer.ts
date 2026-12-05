@@ -8,7 +8,6 @@ import type { DatabaseSync } from "node:sqlite";
 import type { Lead, LeadRegistry } from "../orchestration-registry";
 import type { ReportDelivery } from "../report-delivery";
 import { transferWorkerReportViews } from "../worker-report-ledger";
-import type { ReturnedTerminalReport } from "../agents/claude/claude-bridge-reports";
 import { leadReportRequestId } from "./lead-report-identities";
 import {
   leadReportBatchMatches,
@@ -215,7 +214,7 @@ export class LeadReportTransfers {
   }
 
   /** The bridge removes its old copy after this returns. Keep the new copy fenced until then. */
-  acceptsReturned(oldSessionId: string, reports: readonly ReturnedTerminalReport[]): boolean {
+  acceptsReturned(oldSessionId: string, reports: readonly LeadReportBatch[]): boolean {
     if (!reports.length) return false;
     const entries = this.registry.list().flatMap(({ reportDeliveries }) => reportDeliveries ?? []);
     return reports.every((batch) =>

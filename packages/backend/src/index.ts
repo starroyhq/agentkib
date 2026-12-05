@@ -1,4 +1,4 @@
-import { leadReportTransferAdapter } from "./orchestration/lead-report-transfer-adapter";
+import { leadReportTransferAdapter } from "./agents/lead-report-transfer-adapter";
 import { requestUserTodo } from "./orchestration/user-todo-request";
 import { codexWorkspaceResume, withCodexWorkspaceResume } from "./agents/codex/workspace-resume";
 import { withPersonStop } from "./sessions/person-stop";
@@ -110,7 +110,7 @@ import {
   projectAgentRoleAdapters,
 } from "./agents/project-agent-role-adapters";
 import { ClaudeHostStateStore } from "./agents/claude/claude-host-state";
-import { routeLeadReports } from "./orchestration/lead-report-routing";
+import { routeLeadReports } from "./agents/lead-report-routing";
 import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-input";
 import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";

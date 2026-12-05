@@ -830,6 +830,7 @@ describe("a Codex Project Agent's thread", () => {
           await f.live();
           return provider.workerTurnSend(request);
         },
+        workerReceipt: (receipt, deviceId) => provider.receipt(receipt, deviceId),
         live: f.live,
         events: async () => [],
         session: (sessionId) =>
@@ -952,6 +953,36 @@ describe("a Codex Project Agent's thread", () => {
       },
     );
 
+    it("records an undispatched receipt when the turn changes before the command is claimed", async () => {
+      const { f, lead } = await queuedWorker((server, turnId) => {
+        server.emit("notification", {
+          method: "turn/started",
+          params: { threadId: nativeId, turn: { id: "replacement-turn", status: "inProgress" } },
+        });
+        server.complete({ id: turnId });
+      });
+      const priorCalls = f.methods.filter((method) => method === nativeMethod).length;
+      const result = JSON.parse(
+        (
+          await lead.call("project-agent", "worker_send", {
+            worker: "worker-1",
+            mode,
+            text: "This instruction was admitted against the previous turn.",
+          })
+        ).text,
+      );
+      expect(result).toMatchObject({
+        accepted: false,
+        operation,
+        controlOutcome: "not-dispatched",
+        reason: "stale-or-disabled-control",
+      });
+      expect(
+        readControlReceipt(f.root, { requestId: result.requestId, deviceId: "fixture" }),
+      ).toMatchObject({ status: "not-dispatched", operation });
+      expect(f.methods.filter((method) => method === nativeMethod)).toHaveLength(priorCalls);
+    });
+
     it("keeps strict public revision checks for a direct control", async () => {
       const { f, server, turnId, before } = await queuedWorker(() => {});
       workerUsage(server, turnId);
@@ -963,6 +994,91 @@ describe("a Codex Project Agent's thread", () => {
       expect(f.methods.filter((method) => method === nativeMethod)).toHaveLength(priorCalls);
     });
   });
+
+  it.each(["queued", "already started", "assignment removed"] as const)(
+    "checks a lost Worker queue acknowledgement when %s",
+    async (evidence) => {
+      const { f, lead } = await queuedWorker(() => {});
+      let submitted: unknown;
+      const transcript = path.join(f.root, "queue-proof.jsonl");
+      f.readers.verifiedCodexReadTranscript = () =>
+        evidence === "already started" ? transcript : null;
+      writeFileSync(transcript, f.history);
+
+      let visible = false;
+      const unrelated = randomUUID();
+      f.intercept((method, params) => {
+        if (method === "thread/queue/add") {
+          submitted = params.clientUserMessageId;
+          return new Error("queue response lost");
+        }
+        if (method === "thread/queue/list") {
+          if (visible && evidence === "assignment removed")
+            lead.removeWorker("project-agent", f.summary.id);
+          return {
+            data: [{ id: "native-queued", clientUserMessageId: visible ? submitted : unrelated }],
+            nextCursor: null,
+          };
+        }
+      });
+      const result = JSON.parse(
+        (
+          await lead.call("project-agent", "worker_send", {
+            worker: "worker-1",
+            text: "Queued Worker follow-up",
+          })
+        ).text,
+      );
+      expect(result).toMatchObject({
+        accepted: false,
+        controlOutcome: "unknown",
+        operation: "queue-add",
+      });
+      expect(submitted).toBe(result.requestId);
+      const before = f.methods.filter((method) => method === "thread/queue/add").length;
+      const inspect = (requestId: string) =>
+        lead.call("project-agent", "worker_read", {
+          worker: "worker-1",
+          requestId,
+        });
+      expect(await inspect(unrelated)).toMatchObject({ isError: true });
+      expect(JSON.parse((await inspect(result.requestId)).text)).toEqual({
+        worker: "worker-1",
+        receipt: { requestId: result.requestId, controlOutcome: "unknown" },
+      });
+
+      if (evidence !== "already started") visible = true;
+      else
+        writeFileSync(
+          transcript,
+          f.history +
+            JSON.stringify({
+              type: "event_msg",
+              payload: {
+                type: "item_completed",
+                thread_id: nativeId,
+                turn_id: "later-turn",
+                item: { type: "UserMessage", client_id: result.requestId },
+              },
+            }) +
+            "\n",
+        );
+      const checked = await inspect(result.requestId);
+      if (evidence === "assignment removed") {
+        expect(checked).toMatchObject({ isError: true });
+        expect(JSON.parse(checked.text)).not.toHaveProperty("receipt");
+      } else {
+        expect(JSON.parse(checked.text)).toEqual({
+          worker: "worker-1",
+          receipt: { requestId: result.requestId, controlOutcome: "accepted" },
+        });
+        expect(
+          readControlReceipt(f.root, { requestId: result.requestId, deviceId: "fixture" }),
+        ).toMatchObject({ status: "accepted", operation: "queue-add", ack: { reconciled: true } });
+      }
+      expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(before);
+    },
+  );
 
   it.each(["idle retirement", "backend shutdown"] as const)(
     "starts the first assigned Worker task after %s closes its unwritten native thread",

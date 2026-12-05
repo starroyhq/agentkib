@@ -633,7 +633,6 @@ export function SessionComposer({
   });
   const ready =
     !draftReason &&
-    (!uploads.length || uploadPermission) &&
     uploads.every((item) => !!item.result) &&
     resources.every((item) => item.available);
   const readOnlyTerminalWait =

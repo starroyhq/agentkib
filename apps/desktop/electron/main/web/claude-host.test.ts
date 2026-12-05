@@ -1136,6 +1136,52 @@ describe("Claude host control boundary", () => {
     ).toBe(false);
   });
 
+  it("refuses to delete an attachment referenced by an accepted queued message", async () => {
+    cookie = "";
+    deviceId = await pairBrowser({ send: true, advancedControl: true, attachments: true });
+    const { store, item } = await upload();
+    const sessionId = "claude-session";
+    const requestId = randomUUID();
+    revision = 5;
+    const original = runtime.getMockImplementation()!;
+    const queued = async (value: unknown) => {
+      const reply = await original(value);
+      const { operation } = value as { operation?: string };
+      return operation === "capabilities"
+        ? {
+            executionMode: "claude-managed",
+            features: { attachments: { available: true }, "queue-add": { available: true } },
+          }
+        : reply;
+    };
+    runtime.mockImplementation(queued);
+    managed.mockImplementation(queued);
+
+    expect(
+      await http("/managed/action", {
+        agent: "claude-code",
+        operation: "queue-add",
+        bootId,
+        sessionId,
+        requestId,
+        expectedRevision: revision,
+        text: "read this after the current turn",
+        attachmentIds: [item.id],
+      }),
+    ).toMatchObject({ status: 200, body: { accepted: true, requestId } });
+    expect(
+      await http("/attachments/delete", {
+        sessionId,
+        attachmentId: item.id,
+        version: item.version,
+      }),
+    ).toMatchObject({ status: 409, body: { error: REMOTE_ERROR_CODES.attachmentInUse } });
+    expect(await store.list(deviceId, sessionId)).toEqual([{ ...item, sent: true }]);
+    await expect(readFile(join(directory, "attachments", item.id), "utf8")).resolves.toBe(
+      "synthetic attachment",
+    );
+  });
+
   it("reports a corrupt attachment index on deletion without returning its contents", async () => {
     const { item } = await upload();
     await writeFile(join(directory, "attachments", "index.json"), "private invalid index");

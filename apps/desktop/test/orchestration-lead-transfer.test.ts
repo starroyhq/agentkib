@@ -28,6 +28,7 @@ import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/
 import { activationWorkTable } from "../../../packages/backend/src/sessions/provider-activation-work";
 import { LeadReportPumps } from "../../../packages/backend/src/orchestration/lead-report-pumps";
 import { prependLeadTransferBriefing } from "../../../packages/backend/src/orchestration/lead-transfer-briefing";
+import type { LeadTransferHandoff } from "../../../packages/backend/src/orchestration/lead-transfer-handoff";
 import { LeadReportTransfers } from "../../../packages/backend/src/orchestration/lead-report-transfer";
 import {
   leadReportDispatchOptions,
@@ -736,7 +737,12 @@ describe("Project Agent lead transfer", () => {
       ];
     });
     const wake = vi.spyOn(ReportWakeTimers.prototype, "schedule");
-    const delivered = vi.fn(() => false);
+    const bothSent = Promise.withResolvers<void>();
+    let sends = 0;
+    const delivered = vi.fn((..._args: unknown[]) => {
+      if (++sends === 2) bothSent.resolve();
+      return false;
+    });
     const currentWorkspace = (id: string) => (id === target ? "workspace-b" : "workspace-a");
     const service = new OrchestrationService(
       root,
@@ -780,7 +786,8 @@ describe("Project Agent lead transfer", () => {
         accepted: true,
       });
       expect(wake).toHaveBeenCalledWith(source);
-      await expect.poll(() => delivered.mock.calls).toHaveLength(2);
+      await bothSent.promise;
+      expect(delivered).toHaveBeenCalledTimes(2);
       expect(delivered.mock.calls.map((call) => call.slice(0, 3))).toEqual([
         [target, deviceId, expect.stringContaining(`待办 #${todo.number}：用户选了 Alpha`)],
         [target, deviceId, "Closed batch"],
@@ -946,7 +953,7 @@ describe("Project Agent lead transfer", () => {
     expect(registry.missingLeadToolReason(source)).toBe("lead-transferred");
   });
 
-  it("checks the source, target and every assigned workspace and rechecks grants at commit", async () => {
+  it("checks the source workspace and rechecks grants at commit", async () => {
     const check = vi.fn(async () => "clear" as const);
     const transfers = new LeadReportTransfers(registry, { queued: async () => [], check }, vi.fn());
     const grants = new Set<string>(["manage", "send"]);
@@ -978,6 +985,86 @@ describe("Project Agent lead transfer", () => {
     expect(lead(source)).toBeDefined();
     expect(lead(target)).toBeUndefined();
     expect(check).not.toHaveBeenCalled();
+  });
+
+  describe("handoff workspace and delete checks", () => {
+    const handoffFor = (allowedWorkspaces: string[]) => ({
+      authority: { deviceId, allowedWorkspaces, hasGrant: () => true, assertCurrent: vi.fn() },
+      sourceWorkspaceId: "workspace-a",
+      targetWorkspaceId: "workspace-b",
+      currentWorkspace: (id: string) => (id === source ? "workspace-a" : "workspace-b"),
+      probeTarget: vi.fn(async () => ({ workspaceId: "workspace-b", assertCurrent: vi.fn() })),
+    });
+    const transfer = (handoff: LeadTransferHandoff, request = input()) =>
+      new LeadReportTransfers(
+        registry,
+        { queued: async () => [], check: async () => "clear" },
+        vi.fn(),
+      ).handoff(new LeadReportPumps(), request, handoff, briefEvidence, () => true);
+
+    it("rejects a team scope that includes a workspace the device cannot access", async () => {
+      registry.update(source, (current) => {
+        current.scope = defaultLeadScope(["workspace-a", "workspace-c"]);
+      });
+      const handoff = handoffFor(["workspace-a", "workspace-b"]);
+      await expect(transfer(handoff)).rejects.toThrow("workspace_not_authorized");
+      expect(handoff.probeTarget).not.toHaveBeenCalled();
+      expect(lead(source)).toBeDefined();
+      expect(lead(target)).toBeUndefined();
+    });
+
+    it("rejects a registered Worker outside the device's workspaces", async () => {
+      registry.registerWorkers(
+        source,
+        () => [
+          {
+            ...lane,
+            id: "lane-c",
+            name: "worker-c",
+            sessionId: "worker-c",
+            agent: "claude-code",
+            workspaceId: "workspace-c",
+          },
+        ],
+        null,
+      );
+      expect(registry.get(source)?.lanes.map(({ workspaceId }) => workspaceId)).toEqual([
+        "workspace-c",
+      ]);
+      const handoff = handoffFor(["workspace-a", "workspace-b"]);
+      await expect(transfer(handoff)).rejects.toThrow("workspace_not_authorized");
+      expect(handoff.probeTarget).not.toHaveBeenCalled();
+      expect(lead(source)).toBeDefined();
+      expect(lead(target)).toBeUndefined();
+    });
+
+    it.each(["workspace-a", "workspace-b"])(
+      "rejects replay when the device has access only to %s",
+      async (keptWorkspace) => {
+        const request = input();
+        await expect(
+          transfer(handoffFor(["workspace-a", "workspace-b"]), request),
+        ).resolves.toMatchObject({
+          result: { accepted: true },
+          replayed: false,
+        });
+        const handoff = handoffFor([keptWorkspace]);
+        await expect(transfer(handoff, request)).rejects.toThrow("workspace_not_authorized");
+        expect(handoff.probeTarget).not.toHaveBeenCalled();
+      },
+    );
+
+    it("rejects delete preflight when the delete capability cannot be read", async () => {
+      const handoff = handoffFor(["workspace-a", "workspace-b"]);
+      const readDeleteCapability = vi.fn(async () => undefined);
+      await expect(transfer({ ...handoff, readDeleteCapability })).rejects.toThrow(
+        "capability_unavailable",
+      );
+      expect(readDeleteCapability).toHaveBeenCalledOnce();
+      expect(handoff.probeTarget).not.toHaveBeenCalled();
+      expect(lead(source)).toBeDefined();
+      expect(lead(target)).toBeUndefined();
+    });
   });
 
   it("starts with a sealed, stable briefing before ordinary and quit reports after quota sorting", () => {

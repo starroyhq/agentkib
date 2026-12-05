@@ -794,6 +794,50 @@ describe("Project Agent lead transfer", () => {
     ).toMatchObject({ requestId: request.requestId, targetSessionId: target });
   });
 
+  it("keeps the original receipt target for an attempted report after transfer", async () => {
+    const before = registry.get(source)!;
+    registry.update(source, (current) => {
+      current.reportDeliveries = [
+        { reportId: "maybe-sent", text: "In flight", attempted: true },
+        { reportId: "sent", text: "Already sent", attempted: true },
+        { reportId: "unsent", text: "Never left", attempted: true },
+      ];
+    });
+    const check = vi.fn<LeadReportTransferAdapter["check"]>(async (_target, id) =>
+      id === "sent" ? "delivered" : id === "unsent" ? "clear" : "unknown",
+    );
+    const transfers = new LeadReportTransfers(registry, { queued: async () => [], check }, vi.fn());
+    await transfers.transfer(new LeadReportPumps(), input(), context(), briefEvidence, () => true);
+
+    expect(check).toHaveBeenCalledTimes(3);
+    expect(
+      check.mock.calls.map(([{ sessionId, requestId }, id, device, withdraw]) => [
+        sessionId,
+        requestId,
+        id,
+        device,
+        withdraw,
+      ]),
+    ).toEqual(
+      ["maybe-sent", "sent", "unsent"].map((id) => [
+        source,
+        leadReportRequestId(id, before),
+        id,
+        deviceId,
+        false,
+      ]),
+    );
+    const moved = lead(target)!.reportDeliveries!;
+    expect(moved.find(({ reportId }) => reportId === "sent")).toBeUndefined();
+    const unsent = moved.find(({ reportId }) => reportId === "unsent");
+    expect(unsent).toMatchObject({ reportId: "unsent" });
+    expect(unsent).not.toHaveProperty("attempted");
+    expect(unsent).not.toHaveProperty("verifyTarget");
+    expect(moved.find(({ reportId }) => reportId === "maybe-sent")).toMatchObject({
+      verifyTarget: { sessionId: source, requestId: leadReportRequestId("maybe-sent", before) },
+    });
+  });
+
   it("leaves the provider queue untouched when authorization changes before commit", async () => {
     const report = { id: "waiting", text: "Keep in old queue" };
     const adapter = {

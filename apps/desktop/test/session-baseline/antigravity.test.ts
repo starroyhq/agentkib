@@ -70,7 +70,7 @@ function fakeAcp(nativeMode = "default") {
             id: frame.id,
             result: {
               protocolVersion: 1,
-              agentInfo: { name: "antigravity-acp", version: "agy_acp_server_1.2.0" },
+              agentInfo: { name: "Antigravity ACP Server", version: "1.5.14" },
               agentCapabilities: {
                 loadSession: true,
                 ...(promptCapabilities && { promptCapabilities }),
@@ -123,7 +123,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         USERPROFILE: home,
         CODEX_HOME: join(home, ".codex"),
         PATH: root,
-        ...(enableAcp ? { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" } : {}),
+        AGENTKIB_ENABLE_ANTIGRAVITY_ACP: enableAcp ? "1" : "0",
         AGENTKIB_HOST_ATTACHMENTS_DIRS: JSON.stringify([join(root, "host", "attachments")]),
       },
       indexSessions: true,

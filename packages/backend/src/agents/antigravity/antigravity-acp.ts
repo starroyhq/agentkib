@@ -94,9 +94,7 @@ export const ANTIGRAVITY_CLI_CONTROL_VERSION = "1.5.14";
 export function verifyAcpControlIdentity(value: unknown): void {
   const agent = acpObject(acpObject(value).agentInfo);
   const raw = typeof agent.version === "string" ? agent.version : "";
-  const legacy = /^agy_acp_server_(\d+\.\d+\.\d+)$/.exec(raw)?.[1];
   const cli = /^(\d+\.\d+\.\d+)$/.exec(raw)?.[1];
-  if (agent.name === "antigravity-acp" && legacy && versionAtLeast(legacy, "1.1.1")) return;
   if (
     agent.name === "Antigravity ACP Server" &&
     cli &&

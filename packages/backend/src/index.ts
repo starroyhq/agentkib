@@ -949,6 +949,7 @@ export class TypeScriptBackend {
           this.#cursorBridge,
           dshBridge,
           nativeHistory,
+          this.#providerPolicy,
         );
         this.#claudeManaged = new ClaudeManagedReadOwner(
           store,

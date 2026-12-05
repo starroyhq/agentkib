@@ -30,6 +30,7 @@ export const REMOTE_VERSIONS = {
     projectAgentTeamTemplateVersion: 1,
     taskSummaryVersion: 1,
     sendAdmissionVersion: 1,
+    sendQueueVersion: 1,
     approvalRulesVersion: 1,
     approvalAuditVersion: 1,
     pushPolicyVersion: 2,
@@ -51,6 +52,7 @@ export const REMOTE_FEATURE_VERSIONS = {
   projectAgentTeamTemplateVersion: 1,
   taskSummaryVersion: 1,
   sendAdmissionVersion: 1,
+  sendQueueVersion: 1,
   approvalRulesVersion: 1,
   approvalAuditVersion: 1,
   pushPolicyVersion: 2,
@@ -79,6 +81,7 @@ export const REMOTE_CAPABILITIES = {
     projectAgentTeamTemplateVersion: "projectAgentTeamTemplateVersion",
     taskSummaryVersion: "taskSummaryVersion",
     sendAdmissionVersion: "sendAdmissionVersion",
+    sendQueueVersion: "sendQueueVersion",
     approvalRulesVersion: "approvalRulesVersion",
     approvalAuditVersion: "approvalAuditVersion",
     pushPolicyVersion: "pushPolicyVersion",
@@ -237,6 +240,63 @@ export const REMOTE_HEADERS = {
 export const REMOTE_CONTROL_OUTCOMES = {
   notDispatched: "not-dispatched",
   unknown: "unknown",
+} as const;
+
+export const REMOTE_SEND_QUEUE_CONTRACT = {
+  operations: ["send", "queue-add"],
+  requestFields: {
+    type: "object",
+    additionalProperties: false,
+    required: [],
+    properties: {
+      allowQueue: {
+        const: true,
+        description:
+          "Opt in only when access advertises sendQueueVersion 1. Omission keeps the existing send behavior.",
+      },
+    },
+  },
+  queuedAck: {
+    type: "object",
+    required: ["requestId", "accepted", "completed", "status", "queuedSubmission"],
+    properties: {
+      requestId: {
+        type: "string",
+        description:
+          "Original client request ID, also used to reconcile or replay this acknowledgement.",
+      },
+      accepted: {
+        const: true,
+      },
+      completed: {
+        const: false,
+      },
+      status: {
+        const: "queued",
+        description: "The host durably owns the input. No native dispatch has been confirmed.",
+      },
+      queuedSubmission: {
+        type: "object",
+        required: ["id", "clientUserMessageId", "status"],
+        properties: {
+          id: {
+            type: "string",
+            minLength: 1,
+          },
+          clientUserMessageId: {
+            type: "string",
+            description: "Matches the original client request ID, not the future dispatch attempt.",
+          },
+          requestId: {
+            type: "string",
+          },
+          status: {
+            const: "pending",
+          },
+        },
+      },
+    },
+  },
 } as const;
 
 export const REMOTE_NOTIFICATION_POLICY_CONTRACT = {
@@ -10215,6 +10275,27 @@ export type SessionQuestionReplyFields = {
 };
 
 export type ConversationReadStateMark = "read" | "unread";
+
+export type SendQueueRequestFields = {
+  /** Opt in only when access advertises sendQueueVersion 1. Omission keeps the existing send behavior. */
+  allowQueue?: true;
+};
+
+export type QueuedSendAck = {
+  /** Original client request ID, also used to reconcile or replay this acknowledgement. */
+  requestId: string;
+  accepted: true;
+  completed: false;
+  /** The host durably owns the input. No native dispatch has been confirmed. */
+  status: "queued";
+  queuedSubmission: {
+    id: string;
+    /** Matches the original client request ID, not the future dispatch attempt. */
+    clientUserMessageId: string;
+    requestId?: string;
+    status: "pending";
+  };
+};
 
 export type ConversationBlockIdentity = {
   /** Opaque transcript generation within this runtime. */

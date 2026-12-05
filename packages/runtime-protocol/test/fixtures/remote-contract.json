@@ -172,6 +172,75 @@
       }
     }
   },
+  "sendQueue": {
+    "oldHostAccess": {
+      "status": "approved"
+    },
+    "newHostAccess": {
+      "status": "approved",
+      "sendQueueVersion": 1
+    },
+    "oldClientSend": {
+      "bootId": "host-boot",
+      "requestId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+      "sessionId": "example-session",
+      "expectedRevision": 18,
+      "text": "Finish the remaining checks."
+    },
+    "optedInSend": {
+      "bootId": "host-boot",
+      "requestId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+      "sessionId": "example-session",
+      "expectedRevision": 18,
+      "text": "Finish the remaining checks.",
+      "allowQueue": true
+    },
+    "oldClientAck": {
+      "accepted": true,
+      "requestId": "c854b1ae-4072-4a4b-9dc8-809c25276558"
+    },
+    "queuedAck": {
+      "accepted": true,
+      "completed": false,
+      "status": "queued",
+      "requestId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+      "queuedSubmission": {
+        "id": "host-queue-item",
+        "clientUserMessageId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+        "status": "pending"
+      }
+    },
+    "replayedAck": {
+      "accepted": true,
+      "completed": false,
+      "status": "queued",
+      "requestId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+      "queuedSubmission": {
+        "id": "host-queue-item",
+        "clientUserMessageId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+        "status": "pending"
+      }
+    },
+    "receipt": {
+      "found": true,
+      "requestId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+      "sessionId": "example-session",
+      "operation": "send",
+      "status": "accepted",
+      "ack": {
+        "accepted": true,
+        "completed": false,
+        "status": "queued",
+        "requestId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+        "queuedSubmission": {
+          "id": "host-queue-item",
+          "clientUserMessageId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+          "status": "pending"
+        }
+      },
+      "completionObserved": false
+    }
+  },
   "projectAgentAssignment": {
     "optionsQuery": {
       "operation": "lead-assignment-options",

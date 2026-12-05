@@ -390,7 +390,7 @@ export function SessionSendQueue({
                       size="icon"
                       className="size-8 shrink-0 text-muted-foreground"
                       aria-label={copy.queueSteerItem}
-                      title={canSteer ? copy.steer : undefined}
+                      title={canSteer ? copy.queueSteerItem : undefined}
                       disabled={!canSteer}
                       onClick={() => canSteer && void run("steer", { queuedSubmissionId: item.id })}
                     >

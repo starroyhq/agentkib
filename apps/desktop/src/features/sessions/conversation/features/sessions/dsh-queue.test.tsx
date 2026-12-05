@@ -407,7 +407,9 @@ describe("DSH queued messages above the composer", () => {
       "deepseek-harness",
       expect.any(AbortSignal),
     );
-    await user.click(screen.getByRole("button", { name: /Steer/ }));
+    const steer = screen.getByRole("button", { name: "Steer" });
+    expect(steer).toHaveAttribute("title", "Steer");
+    await user.click(steer);
     expect(state.runSessionAction).toHaveBeenLastCalledWith("queue-steer", {
       queuedSubmissionId: "item-1",
     });
@@ -415,6 +417,26 @@ describe("DSH queued messages above the composer", () => {
     expect(state.runSessionAction).toHaveBeenLastCalledWith("queue-delete", {
       queuedSubmissionId: "item-1",
     });
+  });
+
+  it("uses the same Japanese name for the steer button and its tooltip", async () => {
+    state.locale = "ja-JP";
+    render(<SessionSendQueue session={state} agent="deepseek-harness" />);
+    const steer = await screen.findByRole("button", { name: "今すぐ反映" });
+    expect(steer).toBeEnabled();
+    expect(steer).toHaveAttribute("title", "今すぐ反映");
+  });
+
+  it("announces an oversized queue as a short status without offering retry", async () => {
+    render(<SessionSendQueue session={state} agent="deepseek-harness" />);
+    await screen.findByText("run the tests next");
+    vi.mocked(state.client.sessionQueue).mockRejectedValueOnce(
+      new ApiError(409, "queue_too_large"),
+    );
+    act(() => publishSessionInvalidation(state.client, state.selected, ["queue"]));
+    expect(await screen.findByRole("status")).toHaveTextContent(/^Queue too large$/);
+    expect(screen.getByText("run the tests next")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
   });
 
   it("keeps declared item actions visible when the host fences them", async () => {

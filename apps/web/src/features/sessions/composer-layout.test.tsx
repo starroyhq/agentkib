@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import userEvent from "@testing-library/user-event";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
@@ -5,11 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionComposer } from "@/features/conversation/web-session-composer";
 import { useSession } from "@/features/conversation/web-session-context";
 import { dictionaries, type Locale } from "@/features/conversation/i18n";
-import { composerLayoutCopy } from "@agentkib/session-ui";
+import { composerLayoutCopy, useSessionCapabilities } from "@agentkib/session-ui";
 import { sessionCopyForSurface } from "@/features/conversation/session-copy";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import type {
   ResolvedHistoryReference,
+  SessionCapabilities,
   SessionGoalState,
   SessionSettings,
 } from "@agentkib/web-client";
@@ -127,6 +130,39 @@ afterEach(() => {
   vi.useRealTimers();
 });
 describe("responsive composer behavior", () => {
+  it.each([
+    ["system", "dark", "#3486fa", "#b580ff"],
+    ["dark", "", "#3486fa", "#b580ff"],
+    ["system", "", "#2368ce", "#803ac4"],
+  ])(
+    "uses the effective %s theme (%s) for regular and peak model effort",
+    (theme, className, regular, peak) => {
+      const styles = document.createElement("style");
+      styles.textContent = readFileSync(
+        path.resolve(
+          import.meta.dirname,
+          "../../../../../packages/session-ui/src/composer-model-picker.css",
+        ),
+        "utf8",
+      );
+      document.head.append(styles);
+      try {
+        const { container } = render(
+          <div data-theme={theme} className={className}>
+            <div className="composer-model-popup" />
+            <div className="composer-model-popup" data-peak="" />
+          </div>,
+        );
+        const colors = Array.from(container.querySelectorAll(".composer-model-popup"), (popup) =>
+          getComputedStyle(popup).getPropertyValue("--effort-color").trim(),
+        );
+        expect(colors).toEqual([regular, peak]);
+      } finally {
+        styles.remove();
+      }
+    },
+  );
+
   it("uses placeholders until the first capability and settings reads settle", async () => {
     const offered = state.capabilities;
     state.capabilities = undefined;
@@ -202,6 +238,64 @@ describe("responsive composer behavior", () => {
     expect(screen.getByRole("button", { name: "执行策略" })).toBeEnabled();
     await act(async () => finish({ ...native, revision: 2 }));
     expect(view.container.querySelector("[data-composer-loading]")).not.toBeInTheDocument();
+  });
+
+  it("shows the model skeleton again while switching sessions and when returning", async () => {
+    const features = state.capabilities!.features;
+    const offered = (sessionId: string): SessionCapabilities => ({
+      sessionId,
+      executionMode: "codex-managed",
+      status: "idle",
+      features,
+    });
+    const readCapabilities = vi.fn(async (sessionId: string) => offered(sessionId));
+    state.client.sessionCapabilities = readCapabilities;
+    state.live = { ...state.live!, approvals: [] };
+    const useFixtureSession = vi.mocked(useSession).getMockImplementation()!;
+    vi.mocked(useSession).mockImplementation(() => {
+      const view = useFixtureSession();
+      const { capabilityView } = useSessionCapabilities({
+        client: view.client,
+        selected: view.selected,
+        agent: view.current?.agent,
+        access: view.access,
+        live: view.live,
+        epoch: 0,
+      });
+      return { ...view, ...capabilityView };
+    });
+    const view = render(<SessionComposer />);
+    const modelPlaceholder = () => view.container.querySelector('[data-composer-loading="model"]');
+    await screen.findByRole("button", { name: /Test Model s/ });
+    expect(modelPlaceholder()).not.toBeInTheDocument();
+
+    for (const id of ["other", "s"]) {
+      let finishCapabilities!: (value: SessionCapabilities) => void;
+      let finishSettings!: (value: SessionSettings) => void;
+      readCapabilities.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finishCapabilities = resolve;
+        }),
+      );
+      vi.mocked(state.client.sessionSettings).mockReturnValueOnce(
+        new Promise((resolve) => {
+          finishSettings = resolve;
+        }),
+      );
+      state.selected = id;
+      state.current = { ...state.current!, id };
+      state.live = { ...state.live!, sessionId: id };
+      view.rerender(<SessionComposer />);
+      expect(readCapabilities).toHaveBeenLastCalledWith(id, "codex", expect.any(AbortSignal));
+      expect(modelPlaceholder()).toBeVisible();
+      expect(screen.queryByRole("button", { name: /Test Model/ })).not.toBeInTheDocument();
+      await act(async () => finishCapabilities(offered(id)));
+      expect(state.client.sessionSettings).toHaveBeenLastCalledWith(id, "codex");
+      expect(modelPlaceholder()).toBeVisible();
+      await act(async () => finishSettings(settings(id)));
+      expect(screen.getByRole("button", { name: new RegExp(`Test Model ${id}`) })).toBeEnabled();
+      expect(modelPlaceholder()).not.toBeInTheDocument();
+    }
   });
 
   it("keeps explicitly unavailable settings and usage as unavailable", async () => {

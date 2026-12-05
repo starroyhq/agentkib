@@ -82,6 +82,82 @@ describe("user todo ledger", () => {
     expect(store.active(["two"])).toEqual([unrelated]);
   });
 
+  it("round-trips newer stored fields without admitting them to the closed todo contract", () => {
+    const saved = store.write((writes) => {
+      const original = writes.create({
+        ...input("workspace"),
+        kind: "decision",
+        options: [
+          { id: "a", label: "First", detail: "Public detail", ...{ internalOption: "private" } },
+          { id: "b", label: "Second" },
+        ],
+        recommended: {
+          optionId: "a",
+          reason: "Public reason",
+          ...{ internalRecommendation: "private" },
+        },
+        ...{ futureInternal: { value: "private" } },
+      });
+      return writes.update(original, original.revision, {
+        state: "done",
+        choice: { optionId: "a", ...{ internalChoice: "private" } },
+        delivery: { state: "accepted", queued: true, ...{ internalDelivery: "private" } },
+        blockingNoticeIssued: true,
+        reply: { bootId: "boot", deviceId: "device", requestId: "private-request" },
+        closedBy: "user",
+        closedAt: "2026-12-04T01:01:00Z",
+      })!;
+    });
+    const reopened = new UserTodoStore(root);
+    const record = reopened.get(saved)!;
+    expect(record).toMatchObject({
+      futureInternal: { value: "private" },
+      blockingNoticeIssued: true,
+      reply: { requestId: "private-request" },
+    });
+    expect(
+      projectUserTodoSummary(
+        [record],
+        () => "active",
+        () => true,
+      ),
+    ).toStrictEqual({
+      count: 0,
+      entries: [
+        {
+          id: saved.id,
+          workspaceId: saved.workspaceId,
+          number: 1,
+          revision: 2,
+          kind: "decision",
+          title: saved.title,
+          body: saved.body,
+          urgency: "normal",
+          source: {
+            state: "active",
+            sessionId: "lead",
+            turnId: "turn",
+            onBehalfOf: { label: "Reviewer", sessionId: "worker" },
+          },
+          state: "done",
+          deferred: false,
+          options: [
+            { id: "a", label: "First", detail: "Public detail" },
+            { id: "b", label: "Second" },
+          ],
+          recommended: { optionId: "a", reason: "Public reason" },
+          choice: { optionId: "a" },
+          delivery: { state: "accepted", queued: true },
+          closedBy: "user",
+          createdAt: saved.createdAt,
+          updatedAt: saved.updatedAt,
+          closedAt: "2026-12-04T01:01:00Z",
+        },
+      ],
+    });
+    expect(reopened.get(saved)).toEqual(record);
+  });
+
   it("rolls back the todo and its command receipt together", () => {
     const requestId = "55cb9652-56b5-4674-a555-e0b970d4cb83";
     expect(() =>

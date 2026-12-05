@@ -201,6 +201,26 @@ describe("Antigravity read-only history aggregation", () => {
       issues: [{ code: "antigravity-acp-list", scope: "source" }],
     });
   });
+  it("retains the local catalog when the host switch turns off during a failed ACP list", async () => {
+    localRecords([record("app")]);
+    let enabled = true;
+    sources.acp.list.mockImplementationOnce(async () => {
+      enabled = false;
+      throw new Error("list interrupted");
+    });
+    const history = new AntigravityHistory(acpOptIn, {
+      providerPolicy: { launchRevision: () => (enabled ? 0 : undefined) },
+    });
+
+    const listing = await history.list(workspace);
+    expect(sources.acp.list).toHaveBeenCalledExactlyOnceWith(workspace);
+    expect(listing).toMatchObject({
+      incomplete: false,
+      retainUnlisted: true,
+      sessions: [{ native_ref: antigravityLocalRef("app", ID) }],
+    });
+    expect(listing.issues).toBeUndefined();
+  });
   it("keeps source failure visible if no local history can be retained", async () => {
     sources.acp.list.mockRejectedValue(new Error("configured server failed"));
     expect(await new AntigravityHistory(acpOptIn, enabledPolicy).list(workspace)).toEqual({

@@ -217,7 +217,7 @@ describe("Claude's model in the composer", () => {
     render(<SessionComposerControls session={state} {...props} />);
     // The settings button names no model; the composer's model control does.
     const trigger = await screen.findByRole("button", {
-      name: `${picker.chooseEffort}: Claude session`,
+      name: `${picker.chooseEffort}: Claude session · High`,
     });
     expect(await permissionTrigger()).toBeEnabled();
     fireEvent.click(trigger);
@@ -418,7 +418,7 @@ describe("Claude settings preparation", () => {
       const trigger = await screen.findByRole("button", {
         name: /Opus · 最高/,
       });
-      expect(trigger).toHaveTextContent(/^Opus$/);
+      expect(trigger).toHaveTextContent(/^Opus 最高$/);
       await userEvent.setup().hover(trigger);
       const tooltip = await screen.findByRole("tooltip");
       expect(tooltip).toHaveTextContent("Opus · 最高");
@@ -463,7 +463,7 @@ describe("Claude settings preparation", () => {
     render(<SessionComposerControls session={state} {...props} />);
     await waitFor(() => expect(state.client.sessionGoals).toHaveBeenCalled());
     expect(
-      await screen.findByRole("button", { name: "Select reasoning effort: Opus · Maximum" }),
+      await screen.findByRole("button", { name: "Select reasoning effort: Opus · Max" }),
     ).toBeVisible();
     expect(state.client.prepareSessionSettings).not.toHaveBeenCalled();
     expect(state.runSessionAction).not.toHaveBeenCalled();

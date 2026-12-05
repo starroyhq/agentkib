@@ -1,3 +1,4 @@
+import { composerEffortText } from "../../composer-model-copy";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 
 const copy = {
@@ -91,15 +92,6 @@ export function composerSettingsStatus(
 
 const terms: Record<Locale, Record<string, string>> = {
   "zh-CN": {
-    none: "无",
-    off: "关闭",
-    minimal: "最低",
-    low: "低",
-    medium: "中",
-    high: "高",
-    xhigh: "更高",
-    max: "最高",
-    ultra: "极高",
     file: "文件",
     directory: "文件夹",
     skill: "技能",
@@ -116,15 +108,6 @@ const terms: Record<Locale, Record<string, string>> = {
     usageLimited: "用量受限",
   },
   "zh-Hant": {
-    none: "無",
-    off: "關閉",
-    minimal: "最低",
-    low: "低",
-    medium: "中",
-    high: "高",
-    xhigh: "更高",
-    max: "最高",
-    ultra: "極高",
     file: "檔案",
     directory: "資料夾",
     skill: "技能",
@@ -141,15 +124,6 @@ const terms: Record<Locale, Record<string, string>> = {
     usageLimited: "用量受限",
   },
   "en-US": {
-    none: "None",
-    off: "Off",
-    minimal: "Minimal",
-    low: "Low",
-    medium: "Medium",
-    high: "High",
-    xhigh: "Extra high",
-    max: "Maximum",
-    ultra: "Ultra",
     file: "File",
     directory: "Folder",
     skill: "Skill",
@@ -166,15 +140,6 @@ const terms: Record<Locale, Record<string, string>> = {
     usageLimited: "Usage limited",
   },
   "ja-JP": {
-    none: "なし",
-    off: "オフ",
-    minimal: "最小",
-    low: "低",
-    medium: "中",
-    high: "高",
-    xhigh: "より高い",
-    max: "最大",
-    ultra: "最高",
     file: "ファイル",
     directory: "フォルダー",
     skill: "スキル",
@@ -192,5 +157,7 @@ const terms: Record<Locale, Record<string, string>> = {
   },
 };
 export function composerTerm(locale: Locale, term: string) {
-  return terms[locale][term] ?? term;
+  return Object.hasOwn(terms[locale], term)
+    ? terms[locale][term]
+    : composerEffortText(locale, term);
 }

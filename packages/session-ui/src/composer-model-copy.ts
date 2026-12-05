@@ -12,7 +12,7 @@ export const composerModelCopy = {
       low: "低",
       medium: "中",
       high: "高",
-      xhigh: "更高",
+      xhigh: "极高",
       max: "最高",
       ultra: "Ultra",
     },
@@ -42,7 +42,7 @@ export const composerModelCopy = {
       low: "低",
       medium: "中",
       high: "高",
-      xhigh: "更高",
+      xhigh: "極高",
       max: "最高",
       ultra: "Ultra",
     },
@@ -77,7 +77,7 @@ export const composerModelCopy = {
       medium: "Medium",
       high: "High",
       xhigh: "Extra high",
-      max: "Maximum",
+      max: "Max",
       ultra: "Ultra",
     },
     chooseEffort: "Select reasoning effort",
@@ -110,7 +110,7 @@ export const composerModelCopy = {
       low: "低",
       medium: "中",
       high: "高",
-      xhigh: "より高い",
+      xhigh: "最高",
       max: "最大",
       ultra: "Ultra",
     },
@@ -130,3 +130,8 @@ export const composerModelCopy = {
     effortLabel: "推論の強度",
   },
 } satisfies Record<ComposerModelLocale, Record<string, string | Record<string, string>>>;
+
+export function composerEffortText(locale: ComposerModelLocale, value: string) {
+  const efforts = composerModelCopy[locale].efforts;
+  return Object.hasOwn(efforts, value) ? efforts[value as keyof typeof efforts] : value;
+}

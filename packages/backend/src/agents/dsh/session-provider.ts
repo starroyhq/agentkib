@@ -103,6 +103,13 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
     const { sessionId } = value;
     if (typeof sessionId !== "string" || !this.bridge?.handles(sessionId))
       throw new Error("session-unavailable");
+    if (operation === "send" && value.allowQueue === true) {
+      const { allowQueue: _allowQueue, ...direct } = value;
+      const result = await (this.#requestHostQueue({ ...value, sessionId }) ?? native(direct));
+      if (result && typeof result === "object" && "accepted" in result && result.accepted === true)
+        this.notePersonControl?.(sessionId, operation);
+      return result;
+    }
     this.notePersonControl?.(sessionId, operation);
     return withPersonStop(
       value,
@@ -113,7 +120,11 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
 
   #requestHostQueue(value: Record<string, unknown> & { sessionId: string }, delegated = false) {
     const operation = String(value.operation);
-    if (isDshHostQueueOperation(operation) || operation === "capabilities")
+    if (
+      isDshHostQueueOperation(operation) ||
+      operation === "capabilities" ||
+      (operation === "send" && value.allowQueue === true)
+    )
       return this.hostQueue?.(value, delegated);
   }
 

@@ -394,6 +394,7 @@ export interface Access extends SessionStateAccessFields {
   projectAgentAssignmentVersion?: typeof REMOTE_FEATURE_VERSIONS.projectAgentAssignmentVersion;
   projectAgentTeamTemplateVersion?: typeof REMOTE_FEATURE_VERSIONS.projectAgentTeamTemplateVersion;
   sendAdmissionVersion?: number;
+  sendQueueVersion?: typeof REMOTE_FEATURE_VERSIONS.sendQueueVersion;
   taskSummaryVersion?: typeof REMOTE_FEATURE_VERSIONS.taskSummaryVersion;
   /** Host-wide write restrictions. Session reads and provider declarations remain available. */
   disabledSessionProviders?: Partial<Record<ManagedAgent, string>>;
@@ -405,7 +406,6 @@ export interface Access extends SessionStateAccessFields {
     bound: boolean;
     accountId?: string;
   };
-  /** Additive capability; absent on older hosts. */
   historySearch?: true;
   /** Additive descriptions and bound decisions for paired clients. */
   pendingInteractions?: { version: typeof REMOTE_FEATURE_VERSIONS.pendingInteractions };

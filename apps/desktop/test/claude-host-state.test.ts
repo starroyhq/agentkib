@@ -57,6 +57,96 @@ async function fixture() {
   return { directory, sessionId, store };
 }
 
+it("commits two devices' queued sends in ledger order and replays the same receipt", async () => {
+  const { directory, sessionId, store } = await fixture();
+  const first = queued({ input: "Already waiting" });
+  store.update(sessionId, (state) => state.work.push(first));
+  store.pause(sessionId, "usage-limit");
+  const admission = {
+    sessionId,
+    deviceId: "device-a",
+    requestId: randomUUID(),
+    fingerprint: "first-send",
+    runtimeBootId: store.bootId,
+    expectedRevision: 2,
+    workspaceId: "workspace",
+    executionMode: "claude-managed" as const,
+  };
+  const second = {
+    ...admission,
+    deviceId: "device-b",
+    requestId: randomUUID(),
+    fingerprint: "second-send",
+  };
+  const readFirst = () => ({ input: "First device", requiresAttachments: false });
+  const readSecond = () => ({ input: "Second device", requiresAttachments: false });
+  const accepted = store.tryQueuePersonalSend(sessionId, admission, readFirst);
+  const sameLedger = new ClaudeHostStateStore(directory, store.bootId);
+  expect(sameLedger.tryQueuePersonalSend(sessionId, second, readSecond)?.ack).toMatchObject({
+    status: "queued",
+    requestId: second.requestId,
+  });
+  expect(sameLedger.tryQueuePersonalSend(sessionId, admission, readFirst)).toEqual({
+    ack: accepted?.ack,
+    appended: false,
+  });
+  expect(() =>
+    sameLedger.tryQueuePersonalSend(sessionId, { ...admission, fingerprint: "changed" }, readFirst),
+  ).toThrow("request-id-reused-with-different-input");
+  expect(sameLedger.read(sessionId)).toMatchObject({
+    paused: false,
+    work: [
+      { id: first.id, input: "Already waiting" },
+      { originRequestId: admission.requestId, input: "First device", deviceId: "device-a" },
+      { originRequestId: second.requestId, input: "Second device", deviceId: "device-b" },
+    ],
+  });
+  expect(replayManagedCommand(directory, admission.requestId, admission.fingerprint)).toEqual(
+    accepted?.ack,
+  );
+});
+
+it.each([true, false])(
+  "keeps an earlier report ahead of a queued send and later reports behind it (earlier input=%s)",
+  async (earlierInput) => {
+    const { sessionId, store } = await fixture();
+    if (earlierInput)
+      store.update(sessionId, (state) => state.work.push(queued({ input: "Already waiting" })));
+    store.addReport(sessionId, "device-a", "Earlier report");
+    const requestId = randomUUID();
+    expect(
+      store.tryQueuePersonalSend(
+        sessionId,
+        {
+          sessionId,
+          requestId,
+          deviceId: "device-a",
+          fingerprint: "personal-send",
+          runtimeBootId: store.bootId,
+          expectedRevision: 2,
+          workspaceId: "workspace",
+          executionMode: "claude-managed",
+        },
+        () => ({ input: "Personal message", requiresAttachments: false }),
+      ),
+    ).toMatchObject({ ack: { status: "queued" } });
+    store.addReport(sessionId, "device-a", "Later report");
+    const expected = [
+      ...(earlierInput ? ["Already waiting"] : []),
+      "Earlier report",
+      "Personal message",
+      "Later report",
+    ];
+    const texts = [];
+    for (let index = 0; index < expected.length; index++) {
+      const item = dispatch(store, sessionId);
+      texts.push(item.input);
+      store.complete(sessionId, item.requestId, { success: true, usage: null });
+    }
+    expect(texts).toEqual(expected);
+  },
+);
+
 it("holds only the stopped Lead's hosted queue items and checks again before dispatch", async () => {
   const { directory, sessionId, store } = await fixture();
   const leadId = randomUUID();

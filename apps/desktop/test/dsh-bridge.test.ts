@@ -43,7 +43,10 @@ import type { LeadRegistry } from "../../../packages/backend/src/orchestration-r
 import { admitControlReceipt } from "../../../packages/backend/src/sessions/control-receipts";
 import { stableJson } from "../../../packages/backend/src/sessions/control-admission";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
-import { routeDshHostQueue } from "../../../packages/backend/src/agents/dsh/dsh-host-queue";
+import {
+  DshHostQueue,
+  routeDshHostQueue,
+} from "../../../packages/backend/src/agents/dsh/dsh-host-queue";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import type { ContextUsage } from "../../../packages/backend/src/context-usage";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
@@ -1269,6 +1272,32 @@ describe("DeepSeek Harness host queue dispatch", () => {
     ).resolves.toMatchObject({ accepted: true, runtimeBootId: scope().runtimeBootId });
     expect(followup).not.toHaveBeenCalled();
     expect(native).not.toHaveBeenCalled();
+    const routedQueue = new DshHostQueue(queue, f.bridge);
+    const optedIn = {
+      operation: "send",
+      sessionId,
+      deviceId,
+      requestId: randomUUID(),
+      runtimeBootId: scope().runtimeBootId,
+      expectedRevision: scope().revision,
+      experimentalEnabled: true,
+      allowQueue: true,
+      text: "send behind the waiting item",
+    };
+    const queued = await routedQueue.request(optedIn);
+    expect(queued).toMatchObject({
+      accepted: true,
+      completed: false,
+      status: "queued",
+      requestId: optedIn.requestId,
+      queuedSubmission: { status: "pending", clientUserMessageId: optedIn.requestId },
+    });
+    await expect(routedQueue.request(optedIn)).resolves.toEqual(queued);
+    expect(queue.list(sessionId).data.map(({ text }) => text)).toEqual([
+      "queued safely",
+      optedIn.text,
+    ]);
+    expect(followup).not.toHaveBeenCalled();
     const [scheduled] = await queue.scheduleList();
     const claim = {
       sessionId,
@@ -1283,7 +1312,7 @@ describe("DeepSeek Harness host queue dispatch", () => {
       queue.schedule({ ...claim, operation: "schedule-dispatch", permitId }),
     ).resolves.toMatchObject({ controlOutcome: "accepted" });
     expect(followup).toHaveBeenCalledTimes(1);
-    expect(queue.list(sessionId).data).toEqual([]);
+    expect(queue.list(sessionId).data).toMatchObject([{ text: optedIn.text }]);
   });
 
   it("keeps a lost idle-prompt receipt unknown when the native record has no matching input", async () => {

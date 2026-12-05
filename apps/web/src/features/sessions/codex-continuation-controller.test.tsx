@@ -141,6 +141,33 @@ async function open(host: ReturnType<typeof baseFixture>) {
   return view;
 }
 
+it("refreshes the queue and clears the send preview as soon as the host queues the input", async () => {
+  const host = baseFixture(baseIdle("original", "claude-code"), "claude-code");
+  vi.mocked(host.client.access).mockResolvedValue({
+    ...(await host.client.access()),
+    sendQueueVersion: 1,
+  });
+  const { result } = await open(host);
+  const invalidated = vi.fn();
+  const stop = subscribeSessionInvalidation(host.client, invalidated);
+  try {
+    await act(async () => result.current.setMessage("Behind the waiting messages"));
+    host.request.mockResolvedValueOnce({ accepted: true, status: "queued" });
+    await act(async () => result.current.control("send"));
+    expect(result.current.message).toBe("");
+    expect(result.current.pendingSend).toBeUndefined();
+    expect(result.current.notice).toBe("accepted");
+    expect(readPending(host.scope)).toEqual([]);
+    expect(invalidated).toHaveBeenCalledWith("original", ["queue"]);
+    expect(host.request).toHaveBeenCalledExactlyOnceWith(
+      "send",
+      expect.objectContaining({ allowQueue: true }),
+    );
+  } finally {
+    stop();
+  }
+});
+
 it("dispatches locked queue deletion while an earlier write is still being reconciled", async () => {
   streamFixture.ready = false;
   const live: Live = {

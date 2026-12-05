@@ -75,6 +75,7 @@ export function claudeNativeControlFingerprint(value: Record<string, unknown>): 
     schedulePermitId: _permit,
     sendAdmission: _admission,
     sendClaimSequence: _claimSequence,
+    allowQueue: _allowQueue,
     ...logical
   } = value;
   return stableJson(logical);
@@ -108,12 +109,14 @@ const allowedClaudeControlFields = new Set([
   "sendAdmission",
   "sendClaimSequence",
   "publicInputHash",
+  "allowQueue",
 ]);
 
 export function validClaudeControlFields(input: Record<string, unknown>): boolean {
   const sequence = input.sendClaimSequence;
   return (
     Object.keys(input).every((key) => allowedClaudeControlFields.has(key)) &&
+    (input.allowQueue === undefined || (input.operation === "send" && input.allowQueue === true)) &&
     (sequence === undefined ||
       (input.operation === "send" &&
         typeof sequence === "number" &&

@@ -111,6 +111,49 @@ async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
 }
 
 describe("host-scheduled inputs for providers with a serial queue", () => {
+  it.each([
+    null,
+    "scheduled-dispatch-refused",
+    "user-paused",
+    "control-outcome-unconfirmed",
+  ] as const)("orders a DSH send without lifting the %s pause", async (reason) => {
+    const f = await fixture("deepseek-harness");
+    await f.control()("queue-add", { text: "Already waiting" });
+    const scope = f.queue.scope(f.sessionId)!;
+    if (reason) f.queue.stateStore.pause(scope.key, reason);
+    const requestId = randomUUID();
+    const accepted = f.queue.stateStore.tryQueuePersonalSend(
+      scope.key,
+      {
+        sessionId: f.sessionId,
+        requestId,
+        deviceId: "device-b",
+        fingerprint: "dsh-personal-send",
+        runtimeBootId: f.queue.bootId,
+        expectedRevision: 4,
+        workspaceId: scope.workspaceId,
+        executionMode: "dsh-follower",
+      },
+      () => ({ input: "New message", requiresAttachments: false }),
+    );
+    if (reason) {
+      expect(accepted).toBeUndefined();
+      expect(f.queue.list(f.sessionId)).toMatchObject({
+        paused: true,
+        reason,
+        data: [{ text: "Already waiting" }],
+      });
+      return;
+    }
+    expect(accepted?.ack).toMatchObject({ status: "queued", requestId });
+    await f.queue.schedule(await f.prepare());
+    await f.queue.schedule(await f.prepare());
+    expect(f.requests.map(({ text, deviceId }) => [text, deviceId])).toEqual([
+      ["Already waiting", "device-a"],
+      ["New message", "device-b"],
+    ]);
+  });
+
   it("keeps DSH attachment references durable while withholding file paths from the queue view", async () => {
     const f = await fixture("deepseek-harness");
     const input = [

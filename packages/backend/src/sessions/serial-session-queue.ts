@@ -21,6 +21,7 @@ import { recordActivationQueueItem } from "./provider-activation-work";
 import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-delegation";
 import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "./worker-queue-withdrawal";
 import { replaceQueueText, serialQueueInput, serialQueuePreview } from "./serial-queue-input";
+import type { PersonalSendAdmission } from "./queue-personal-send";
 
 export type SerialQueueTarget = {
   agent: "devin" | "antigravity" | "deepseek-harness";
@@ -426,6 +427,20 @@ export class SerialSessionQueue {
     if (mutated && request.operation === "queue-pause" && result.accepted === true)
       this.#releasePermits(scope);
     return result;
+  }
+
+  tryQueuePersonalSend(
+    scope: QueueScope,
+    admission: PersonalSendAdmission,
+    input: { input: unknown; requiresAttachments: boolean },
+  ) {
+    if (
+      this.scope(scope.sessionId)?.key !== scope.key ||
+      admission.workspaceId !== scope.workspaceId ||
+      admission.runtimeBootId !== (scope.runtimeBootId ?? this.bootId)
+    )
+      throw new Error("session-workspace-mismatch");
+    return this.#store.tryQueuePersonalSend(scope.key, admission, () => input)?.ack;
   }
 
   #releasePermit(id: string, permit: Permit): void {

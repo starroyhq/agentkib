@@ -4,11 +4,14 @@ import type { ClaudeHostWork } from "../claude/claude-host-state";
 export function readNativeQueueOrigin({
   dshQueueMigration: migration,
   originRequestId,
-}: Pick<ClaudeHostWork, "dshQueueMigration" | "originRequestId">) {
+  editedByDeviceId,
+}: Pick<ClaudeHostWork, "dshQueueMigration" | "originRequestId" | "editedByDeviceId">) {
   if (!migration) return;
   return {
     requestId: migration.requestId,
     confirmed:
+      // Structured edits retain the original request ID for native deduplication.
+      editedByDeviceId === undefined &&
       typeof migration.requestId === "string" &&
       migration.requestId === originRequestId &&
       migration.cursor !== null &&

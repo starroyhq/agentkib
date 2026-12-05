@@ -2,29 +2,39 @@ import { REMOTE_ERROR_CODES, REMOTE_USER_TODO_CONTRACT } from "@agentkib/runtime
 import { z } from "zod";
 import type { EndpointTool } from "../orchestration-endpoint";
 
-const fields = {
-  title: z.string().trim().min(1).max(160),
-  body: z
-    .string()
+function boundedText(maxLength: number, schema = z.string()) {
+  return schema
     .min(1)
-    .max(4000)
-    .refine((value) => !!value.trim() && !value.includes("\0")),
-  leadNote: z.string().min(1).max(4000),
+    .refine(
+      (value) =>
+        value.length <= maxLength ||
+        (value.length <= 2 * maxLength && [...value].length <= maxLength),
+    )
+    .meta({ maxLength });
+}
+
+const fields = {
+  title: boundedText(160, z.string().trim()),
+  body: boundedText(
+    4000,
+    z.string().refine((value) => !!value.trim() && !value.includes("\0")),
+  ),
+  leadNote: boundedText(4000),
   urgency: z.enum(["normal", "blocking"]),
-  blocks: z.string().min(1).max(400),
+  blocks: boundedText(400),
   options: z
     .array(
       z.strictObject({
-        id: z.string().min(1).max(64),
-        label: z.string().trim().min(1).max(160),
-        detail: z.string().min(1).max(800).optional(),
+        id: boundedText(64),
+        label: boundedText(160, z.string().trim()),
+        detail: boundedText(800).optional(),
       }),
     )
     .min(2)
     .max(6),
   recommended: z.strictObject({
-    optionId: z.string().min(1).max(64),
-    reason: z.string().min(1).max(800),
+    optionId: boundedText(64),
+    reason: boundedText(800),
   }),
 };
 const kind = z.enum(["decision", "authorize", "action", "forward"]);
@@ -41,8 +51,8 @@ const addInput = content.extend({
   body: fields.body,
   onBehalfOf: z
     .strictObject({
-      label: z.string().trim().min(1).max(160),
-      worker: z.string().min(1).max(256).optional(),
+      label: boundedText(160, z.string().trim()),
+      worker: boundedText(256).optional(),
     })
     .optional(),
 });
@@ -79,16 +89,16 @@ export const userTodoTool: EndpointTool = {
 const entryKey = { id: uuid, revision, requestId: uuid };
 const choice = { action: z.literal("choose"), ...entryKey };
 const mutation = z.union([
-  z.strictObject({ ...choice, optionId: z.string().min(1).max(64) }),
+  z.strictObject({ ...choice, optionId: boundedText(64) }),
   z.strictObject({ ...choice, text: fields.body }),
   z.strictObject({ action: z.enum(["close", "reopen"]), ...entryKey }),
   z.strictObject({ action: z.literal("defer"), ...entryKey, on: z.boolean() }),
 ]);
 const history = z.strictObject({
-  workspaceId: z.string().min(1).max(256),
+  workspaceId: boundedText(256),
   kind: kind.optional(),
   number: z.number().int().positive().optional(),
-  cursor: z.string().min(1).max(1024).optional(),
+  cursor: boundedText(1024).optional(),
   limit: z.number().int().min(1).max(50).optional(),
 });
 

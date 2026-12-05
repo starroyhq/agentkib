@@ -13,6 +13,7 @@ import path from "node:path";
 const RECENT_STALLS = 50;
 const RECENT_FAILURES = 50;
 const RECENT_DELEGATION_PAUSES = 50;
+const RECENT_CONTROL_DELIVERY = 50;
 const RECENT_READ_DEADLINES = 50;
 const RECENT_EVENT_LOOP_DELAYS = 60;
 const REQUEST_GROUPS = 32;
@@ -20,6 +21,7 @@ const REQUEST_OUTCOME_GROUPS = 128;
 
 type Stall = Extract<LocalRuntimeTraceRow, { kind: "stall" }>;
 type DelegationPause = Extract<LocalRuntimeTraceRow, { kind: "delegation-pause" }>;
+type ControlDelivery = Extract<LocalRuntimeTraceRow, { kind: "control-delivery" }>;
 type ReadDeadline = Extract<LocalRuntimeTraceRow, { kind: "read-deadline" }>;
 type EventLoopDelay = Extract<LocalRuntimeTraceRow, { kind: "event-loop-delay" }>;
 type Request = Extract<LocalRuntimeTraceRow, { kind: "request" }>;
@@ -138,6 +140,7 @@ function addCount<Key>(counts: Map<Key, number>, key: Key, count: number) {
 export async function readRuntimeDiagnostics(dataDir: string) {
   const recentStalls: Stall[] = [];
   const recentFailures: FailureSample[] = [];
+  const recentControlDelivery: ControlDelivery[] = [];
   const recentDelegationPauses: DelegationPause[] = [];
   const recentReadDeadlines: ReadDeadline[] = [];
   const recentEventLoopDelays: EventLoopDelay[] = [];
@@ -171,6 +174,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     "event-loop-delay": 0,
     "claude-owner-probe": 0,
     "claude-send-timing": 0,
+    "control-delivery": 0,
   };
   let ignoredLines = 0;
   let droppedRecords = 0;
@@ -204,6 +208,8 @@ export async function readRuntimeDiagnostics(dataDir: string) {
         if (row.kind === "stall" && recentStalls.length < RECENT_STALLS) recentStalls.push(row);
         if (row.kind === "delegation-pause")
           keepRecent(recentDelegationPauses, row, RECENT_DELEGATION_PAUSES);
+        if (row.kind === "control-delivery")
+          keepRecent(recentControlDelivery, row, RECENT_CONTROL_DELIVERY);
         if (row.kind === "read-deadline")
           keepRecent(recentReadDeadlines, row, RECENT_READ_DEADLINES);
         if (row.kind === "event-loop-delay")
@@ -313,6 +319,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     exportedAt: new Date().toISOString(),
     recentStalls,
     recentFailures,
+    recentControlDelivery,
     recentDelegationPauses,
     recentReadDeadlines,
     recentEventLoopDelays,

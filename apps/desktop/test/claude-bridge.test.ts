@@ -24,6 +24,12 @@ import {
 } from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
 import { LeadReportNotDispatched } from "../../../packages/backend/src/message-lead-reports";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { controlDeliveryTrace } from "../../../packages/backend/src/control-delivery-trace";
+import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
+import {
+  localRuntimeTracePaths,
+  parseLocalRuntimeTraceRow,
+} from "../../../packages/backend/src/local-runtime-trace";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import {
   CLAUDE_BRIDGE_COMPATIBILITY,
@@ -2465,6 +2471,49 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
         )
       ).status,
     ).toBe(401);
+  });
+  it("correlates a bridge offer with the native revision refusal without logging the command", async () => {
+    const f = await fixture();
+    const diagnostics = startLocalRuntimeDiagnostics(f.options.dataDir);
+    const input = f.control("send", { text: "private bridge trace fixture" });
+    try {
+      const result = f.bridge.request(input);
+      const [command] = (await f.poll()).body.commands;
+      expect(command.requestId).toBe(input.requestId);
+      await f.post("/v1/results", {
+        commandId: command.commandId,
+        status: "rejected",
+        reason: "revision-conflict",
+        revision: 1,
+      });
+      expect(await result).toMatchObject({ controlOutcome: "not-dispatched" });
+      expect((await f.poll()).body.commands).toEqual([]);
+    } finally {
+      await diagnostics.close();
+    }
+    const trace = readFileSync(localRuntimeTracePaths(f.options.dataDir)[0]!, "utf8");
+    expect(trace).not.toContain(input.requestId);
+    expect(trace).not.toContain(input.text);
+    const offers = trace
+      .trim()
+      .split("\n")
+      .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)))
+      .filter((event) => event?.kind === "control-delivery");
+    const offered = controlDeliveryTrace(input.requestId, {
+      stage: "bridge",
+      operation: "send",
+      state: "offered",
+    });
+    expect(offers).toEqual([
+      { v: 1, at: expect.any(Number), ...offered },
+      {
+        v: 1,
+        at: expect.any(Number),
+        ...offered,
+        state: "not-dispatched",
+        revisionChanged: true,
+      },
+    ]);
   });
   it("dispatches at most once and returns an identical persistent receipt", async () => {
     const f = await fixture();

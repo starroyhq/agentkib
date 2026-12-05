@@ -3,8 +3,25 @@ import { Agent, request as httpsRequest } from 'node:https';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const MiB = 1024 * 1024;
-const retryable = error => [408, 429, 500, 502, 503, 504].includes(error.statusCode) ||
-  ['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'EAI_AGAIN', 'ETIMEDOUT', 'UPLOAD_DEADLINE'].includes(error.code);
+export const retryableCosStatus = status => [408, 429, 500, 502, 503, 504].includes(status);
+export const retryableCosTransport = code => [
+  'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'EAI_AGAIN', 'ETIMEDOUT',
+  'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT', 'UND_ERR_RES_CONTENT_LENGTH_MISMATCH',
+].includes(code);
+export const cosRetryDelay = attempt => 250 * 2 ** (attempt - 1) + Math.floor(Math.random() * 250);
+const retryable = error => retryableCosStatus(error.statusCode) || retryableCosTransport(error.code) ||
+  error.code === 'UPLOAD_DEADLINE' || (error.statusCode === 400 && error.code === 'RequestTimeout');
+export function cosUploadDiagnostic(error) {
+  const { code, statusCode } = error;
+  const knownCode = retryableCosTransport(code) || [
+    'RequestTimeout', 'AccessDenied', 'InternalError', 'InvalidAccessKeyId', 'SignatureDoesNotMatch',
+    'NoSuchUpload', 'EntityAlreadyExists', 'UPLOAD_ABORTED', 'UPLOAD_DEADLINE', 'INVALID_PART_ETAG',
+    'INVALID_COS_AUTHORIZATION', 'INVALID_MULTIPART_PARAMETERS', 'INVALID_MULTIPART_RESPONSE',
+  ].includes(code);
+  const status = Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599 ? statusCode : '-';
+  return `status=${status} code=${knownCode ? code : 'MULTIPART_REQUEST_FAILED'}`;
+}
 const failure = (code, statusCode) => Object.assign(new Error(code), { code, ...(statusCode ? { statusCode } : {}) });
 const safeCode = code => typeof code === 'string' && /^[A-Za-z0-9_]{1,48}$/.test(code) ? code : 'MULTIPART_REQUEST_FAILED';
 const md5 = bytes => createHash('md5').update(bytes).digest('base64');
@@ -135,6 +152,7 @@ export async function multipartUpload(params, {
         const index = nextPart++;
         const bytes = params.Body.subarray(index * partSize, Math.min((index + 1) * partSize, params.Body.length));
         for (let attempt = 1; attempt <= 3; attempt++) {
+          const started = performance.now();
           try {
             const result = await send('PUT', { partNumber: String(index + 1), uploadId }, bytes, { 'content-md5': md5(bytes) });
             const etag = result.headers.etag;
@@ -144,9 +162,11 @@ export async function multipartUpload(params, {
             completedBytes += bytes.length;
             break;
           } catch (error) {
-            if (controller.signal.aborted || attempt === 3 || !retryable(error)) throw error;
-            report(`multipart part ${index + 1}/${count}: retry ${attempt + 1}/3`);
-            await wait(250 * 2 ** (attempt - 1), undefined, { signal: controller.signal });
+            if (controller.signal.aborted) throw error;
+            const retry = attempt < 3 && retryable(error);
+            report(`multipart part ${index + 1}/${count} attempt=${attempt}/3 result=${retry ? 'retry' : 'failed'} elapsedMs=${Math.round(performance.now() - started)} ${cosUploadDiagnostic(error)}`);
+            if (!retry) throw error;
+            await wait(cosRetryDelay(attempt), undefined, { signal: controller.signal });
           }
         }
       }

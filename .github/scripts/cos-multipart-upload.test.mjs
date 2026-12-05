@@ -115,6 +115,41 @@ test('a dropped part retries only the same upload ID and part number with identi
   assert.equal(f.calls.filter(call => call.url.searchParams.has('uploads')).length, 1);
 });
 
+test('HTTP 400 RequestTimeout retries the same part within the existing limit', async t => {
+  let attempts = 0;
+  const f = await fixture(t, (call, req, res) => {
+    if (call.method !== 'PUT' || ++attempts === 3) return false;
+    res.statusCode = 400;
+    res.end('<Error><Code>RequestTimeout</Code><Message>SECRET_RESPONSE</Message></Error>');
+    return true;
+  });
+  const body = Buffer.alloc(MiB, 7);
+  assert.deepEqual(await multipartUpload(params(body), f.options), { parts: 1 });
+  const parts = f.calls.filter(call => call.method === 'PUT');
+  assert.equal(parts.length, 3);
+  for (const part of parts) {
+    assert.equal(part.url.search, parts[0].url.search);
+    assert.equal(part.url.searchParams.get('partNumber'), '1');
+    assert.deepEqual(part.body, body);
+  }
+  assert.deepEqual(f.calls.map(call => call.method), ['POST', 'PUT', 'PUT', 'PUT', 'POST']);
+  assert.equal(f.logs.filter(line => /multipart part 1\/1 .*result=retry .*status=400 code=RequestTimeout/.test(line)).length, 2);
+  assert.doesNotMatch(f.logs.join('\n'), /SECRET|uploadId=/);
+});
+
+test('other HTTP 400 errors do not retry or expose the response in progress logs', async t => {
+  const f = await fixture(t, (call, req, res) => {
+    if (call.method !== 'PUT') return false;
+    res.statusCode = 400;
+    res.end('<Error><Code>SECRETTOKEN</Code><Message>SECRET_RESPONSE</Message></Error>');
+    return true;
+  });
+  await assert.rejects(multipartUpload(params(Buffer.alloc(MiB)), f.options), { statusCode: 400 });
+  assert.deepEqual(f.calls.map(call => call.method), ['POST', 'PUT', 'DELETE']);
+  assert.match(f.logs.join('\n'), /result=failed .*status=400 code=MULTIPART_REQUEST_FAILED/);
+  assert.doesNotMatch(f.logs.join('\n'), /SECRET|uploadId=/);
+});
+
 test('permission failures do not retry parts and abort only the current upload ID', async t => {
   const f = await fixture(t, (call, req, res) => {
     if (call.method !== 'PUT') return false;

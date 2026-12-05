@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { prepareManifest, promoteDesktopMirror, stageDesktopInstaller } from "./publish-desktop-cos.mjs";
+import { makeStore, prepareManifest, promoteDesktopMirror, stageDesktopInstaller } from "./publish-desktop-cos.mjs";
 
 const version = "0.37.4";
 const tag = `v${version}`;
@@ -116,4 +116,117 @@ test("rejects old releases and different bytes for a previously published versio
   await assert.rejects(stageDesktopInstaller(manifest, "deb", "/local/installers", conflict), /different manifest/);
   await assert.rejects(promoteDesktopMirror(manifest, conflict), /different manifest/);
   assert.deepEqual(conflict.operations, []);
+});
+
+const sensitive = "https://example.test/?signature=SECRET_TOKEN";
+const transportFailure = (code) => new TypeError(sensitive, { cause: { code, message: sensitive } });
+
+test("staging retries each read phase and verifies an existing object from byte zero", async () => {
+  const logs = [];
+  const calls = [];
+  const body = "abc";
+  const asset = { size: body.length, sha256: createHash("sha256").update(body).digest("hex") };
+  const store = makeStore({}, () => assert.fail("existing object must not be uploaded"), new AbortController().signal, {
+    log: (line) => logs.push(line),
+    wait: async () => {},
+    fetch: async (url, { method, headers }) => {
+      calls.push([method, new URL(url).pathname]);
+      if (calls.length === 1) throw transportFailure("EAI_AGAIN");
+      if (calls.length === 2) return new Response(null, { status: 404 });
+      if (calls.length === 3) return new Response(null, { status: 503 });
+      if (calls.length === 4) return new Response(null, { status: 200 });
+      assert.equal(headers, undefined);
+      if (calls.length === 5) {
+        return new Response(new ReadableStream({
+          pull(stream) {
+            if (this.sent) stream.error(transportFailure("UND_ERR_SOCKET"));
+            else {
+              this.sent = true;
+              stream.enqueue(Buffer.from("a"));
+            }
+          },
+        }));
+      }
+      return new Response(body);
+    },
+  });
+  await stageDesktopInstaller({ ...manifest, assets: { ...manifest.assets, macArm: asset } },
+    "macArm", "/not-needed-for-existing-object", store);
+  const key = `/desktop/releases/${tag}/AgentKib_${version}_${files.macArm}`;
+  assert.deepEqual(calls, [
+    ["GET", "/desktop/latest.json"], ["GET", "/desktop/latest.json"], ["HEAD", key],
+    ["HEAD", key], ["GET", key], ["GET", key],
+  ]);
+  const output = logs.join("\n");
+  assert.match(output, /stage=preflight-latest method=GET host=\S+ attempt=1\/3 result=retry elapsedMs=\d+ status=- code=EAI_AGAIN/);
+  assert.match(output, /stage=preflight-object method=HEAD .*result=retry .*status=503 code=HTTP_STATUS/);
+  assert.match(output, /stage=public-readback method=GET host=download\.agentkib\.starroy\.com .*result=retry .*status=200 code=UND_ERR_SOCKET/);
+  assert.match(output, /Verified .*\(3 bytes\)/);
+  assert.doesNotMatch(output, /SECRET|signature=/);
+});
+
+test("a resumed public read still rejects equal-length wrong bytes", async () => {
+  let attempts = 0;
+  const store = makeStore({}, null, new AbortController().signal, {
+    log: () => {},
+    wait: async () => {},
+    fetch: async () => {
+      if (++attempts === 1) throw transportFailure("ECONNRESET");
+      return new Response("y");
+    },
+  });
+  await assert.rejects(store.verify("installer", expected), /stage=public-readback .*status=200 code=INTEGRITY_MISMATCH/);
+  assert.equal(attempts, 2);
+});
+
+test("read retries stop at three or on non-transient HTTP and unsafe diagnostics", async () => {
+  for (const [response, code, attempts] of [
+    [() => new Response(null, { status: 429 }), "HTTP_STATUS", 3],
+    [() => new Response(sensitive, { status: 403 }), "HTTP_STATUS", 1],
+    [() => { throw transportFailure("SECRETTOKEN"); }, "READ_FAILED", 1],
+    [() => new Response(sensitive, { headers: { "content-type": "application/json" } }), "INVALID_JSON", 1],
+  ]) {
+    let calls = 0;
+    const logs = [];
+    const store = makeStore({}, null, new AbortController().signal, {
+      log: (line) => logs.push(line), wait: async () => {},
+      fetch: async () => { calls++; return response(); },
+    });
+    await assert.rejects(store.readLatest("preflight-latest"), (error) => {
+      assert.match(error.message, new RegExp(`stage=preflight-latest .*attempt=${attempts}/3 result=failed .*code=${code}`));
+      assert.doesNotMatch([...logs, error.message].join("\n"), /SECRET|signature=/);
+      return true;
+    });
+    assert.equal(calls, attempts);
+  }
+});
+
+test("cancellation during a read backoff prevents another request", async () => {
+  const controller = new AbortController();
+  let attempts = 0;
+  const store = makeStore({}, null, controller.signal, {
+    log: () => {},
+    wait: async () => { controller.abort(new Error(sensitive)); },
+    fetch: async () => { attempts++; throw transportFailure("ETIMEDOUT"); },
+  });
+  await assert.rejects(store.exists("installer"), /stage=preflight-object .*result=failed .*code=ABORTED/);
+  assert.equal(attempts, 1);
+});
+
+test("index readback retries without repeating the index write", async () => {
+  const logs = [];
+  let reads = 0;
+  let writes = 0;
+  const store = makeStore({ async putObject() { writes++; } }, null, new AbortController().signal, {
+    log: (line) => logs.push(line), wait: async () => {},
+    fetch: async () => {
+      if (++reads === 1) return new Response(null, { status: 404 });
+      if (reads === 2) throw transportFailure("UND_ERR_CONNECT_TIMEOUT");
+      return Response.json(manifest);
+    },
+  });
+  await promoteDesktopMirror(manifest, store);
+  assert.equal(writes, 1);
+  assert.equal(reads, 3);
+  assert.match(logs.join("\n"), /stage=promote-readback .*result=retry .*code=UND_ERR_CONNECT_TIMEOUT/);
 });

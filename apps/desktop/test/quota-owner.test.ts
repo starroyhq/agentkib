@@ -165,6 +165,66 @@ it("keeps a failed sample byte-for-byte until expiry and logs only a backoff sta
   expect(f.claude).toHaveBeenCalledTimes(3);
 });
 
+it("distinguishes a failed aggregate refresh, full backoff and partial completion", async () => {
+  const f = fixture();
+  let now = sampledAt;
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const fail = { state: "unavailable", reason: "read-failed" } as const;
+  f.codex.mockResolvedValueOnce(fail);
+  await expect(f.owner.refresh("codex")).rejects.toThrow("Native quota read failed");
+  const next = new Date(sampledAt + 30_000).toISOString();
+
+  now += 5_000;
+  f.claude.mockResolvedValueOnce(fail);
+  await expect(f.owner.refresh()).resolves.toMatchObject({
+    disposition: "queued",
+    status: {
+      state: "failed",
+      progress_current: 0,
+      progress_total: 2,
+      error: "Native quota read failed",
+      next_allowed_at: next,
+    },
+  });
+  await expect(f.owner.refresh()).resolves.toMatchObject({
+    disposition: "backoff",
+    status: {
+      state: "backoff",
+      progress_current: 0,
+      progress_total: 2,
+      error: null,
+      next_allowed_at: next,
+    },
+  });
+  expect(f.codex).toHaveBeenCalledTimes(1);
+  expect(f.claude).toHaveBeenCalledTimes(1);
+
+  now = sampledAt + 30_001;
+  await expect(f.owner.refresh()).resolves.toMatchObject({
+    disposition: "queued",
+    status: { state: "succeeded", progress_current: 1, progress_total: 2 },
+  });
+  expect(f.codex).toHaveBeenCalledTimes(2);
+  expect(f.claude).toHaveBeenCalledTimes(1);
+  expect(f.store.quotaProviderStatus("claude")).toMatchObject({ state: "failed" });
+});
+
+it("returns the first retry deadline when every provider read fails", async () => {
+  const f = fixture();
+  vi.spyOn(Date, "now").mockReturnValue(sampledAt);
+  f.claude.mockRejectedValueOnce(new Error("Claude reader failed"));
+  f.codex.mockRejectedValueOnce(new Error("Codex reader failed"));
+  await expect(f.owner.refresh()).resolves.toMatchObject({
+    status: {
+      state: "failed",
+      progress_current: 0,
+      progress_total: 2,
+      error: "Native quota read failed",
+      next_allowed_at: new Date(sampledAt + 30_000).toISOString(),
+    },
+  });
+});
+
 it.each(["not-signed-in", "unsupported", "not-installed"] as const)(
   "replaces an old account with an empty %s status",
   async (reason) => {
@@ -267,6 +327,87 @@ it("keeps old selector keys and copies only selectors with a matching source", a
   await expect(f.owner.refresh("cursor")).rejects.toThrow("invalid quota provider");
   expect(f.run).not.toHaveBeenCalled();
 });
+
+it.each(["not-signed-in", "other-account"] as const)(
+  "resumes legacy selector migration after %s and a restart",
+  async (initial) => {
+    const f = fixture();
+    const legacy = {
+      provider_id: "claude",
+      account_id: "matching",
+      kind: "session",
+      label: "5 hours",
+    };
+    const foreign = {
+      provider_id: "claude",
+      account_id: "different",
+      kind: "weekly",
+      label: "Weekly",
+    };
+    writePreference(f.root, "quota_popover", {
+      hidden_providers: [],
+      hidden_windows: [legacy, foreign],
+    });
+    f.store.saveQuotaSnapshot({
+      backend: "codex-bar-cli",
+      generated_at: new Date(sampledAt).toISOString(),
+      fetched_at: new Date(sampledAt).toISOString(),
+      stale_after_seconds: 180,
+      providers: [
+        {
+          id: "claude",
+          accounts: [
+            { id: legacy.account_id, identity: { account_email: email.toUpperCase() } },
+            { id: foreign.account_id, identity: { account_email: "different@example.invalid" } },
+            { id: "unselected", identity: { account_email: "unselected@example.invalid" } },
+          ],
+        },
+      ],
+    });
+    const unrelated = ready("different@example.invalid");
+    f.claude.mockResolvedValueOnce(
+      initial === "not-signed-in" ? { state: "unavailable", reason: initial } : unrelated,
+    );
+    await f.owner.refresh("claude");
+    expect(readPreferences(f.root).quota_popover).toMatchObject({
+      hidden_windows: [legacy, foreign],
+    });
+    expect(JSON.stringify(f.owner.snapshot())).not.toContain(email);
+    expect(JSON.stringify(await f.owner.status())).not.toMatch(/tester@|unselected@|matching/);
+    expect(f.store.quotaProviderStatus("claude").selector_migration).toEqual({
+      accounts: [
+        { id: legacy.account_id, email },
+        ...(initial === "not-signed-in"
+          ? [{ id: foreign.account_id, email: "different@example.invalid" }]
+          : []),
+      ],
+    });
+    f.owner.stop();
+    const reopened = new BackendStore(path.join(f.root, "agentkib.db"));
+    const owner = new QuotaOwner(reopened, new Commands(), f.root, {}, f.notify, {
+      claude: f.claude,
+      codex: f.codex,
+    });
+    cleanups.push(() => {
+      owner.stop();
+      reopened.close();
+    });
+
+    const alias = { provider_id: "claude", kind: "session", label: "Session" };
+    await owner.refresh("claude");
+    expect(readPreferences(f.root).quota_popover).toMatchObject({
+      hidden_windows: expect.arrayContaining([legacy, foreign, alias]),
+    });
+    writePreference(f.root, "quota_popover", {
+      hidden_providers: [],
+      hidden_windows: [legacy, foreign],
+    });
+    await owner.refresh("claude");
+    expect(readPreferences(f.root).quota_popover).toMatchObject({
+      hidden_windows: [legacy, foreign],
+    });
+  },
+);
 
 it.each(["json", "markdown"] as const)(
   "shares passphrase protection with %s handoff exports",

@@ -23,6 +23,7 @@ const costBackend = process.platform === "win32" ? "win-codex-bar" : "codex-bar-
 const freshSeconds = 15 * 60;
 const maxBackoffMs = 15 * 60_000;
 const readFailed = "errors.quotaUnavailable";
+const refreshFailed = "Native quota read failed";
 
 export class QuotaOwner {
   #active = new Map<
@@ -107,7 +108,10 @@ export class QuotaOwner {
     const providers = Object.fromEntries(
       nativeQuotaIds.map((id) => {
         const status = this.store.quotaProviderStatus(id);
-        return [id, status.source === "native" ? status : { state: "idle" }];
+        if (status.source !== "native") return [id, { state: "idle" }];
+        const published = { ...status };
+        delete published.selector_migration;
+        return [id, published];
       }),
     );
     const active = Object.values(providers);
@@ -137,28 +141,33 @@ export class QuotaOwner {
     const at = utcNow();
     const results = await Promise.allSettled(ids.map((id) => this.#refreshProvider(id)));
     if (this.#stopped) throw new Error("quota collection cancelled");
-    if (results.every(({ status }) => status === "rejected"))
-      throw new Error("Native quota read failed");
-    const pending = results.every((entry) => entry.status === "fulfilled" && !entry.value);
+    const failed = results.some(({ status }) => status === "rejected");
+    if (provider !== undefined && failed) throw new Error(refreshFailed);
+    const completed = results.filter((entry) => entry.status === "fulfilled" && entry.value).length;
+    const state = completed > 0 ? "succeeded" : failed ? "failed" : "backoff";
+    const nextAllowed =
+      completed === 0
+        ? ids
+            .map((id) => this.store.quotaProviderStatus(id).next_allowed_at)
+            .filter((time): time is string => typeof time === "string")
+            .sort()[0]
+        : undefined;
     const requestId = `${Date.parse(at)}-electron`;
     return {
       kind: "quota",
-      disposition: pending ? "backoff" : "queued",
+      disposition: state === "backoff" ? "backoff" : "queued",
       request_id: requestId,
       status: {
         kind: "quota",
-        state: pending ? "backoff" : "succeeded",
+        state,
         request_id: requestId,
         queued_at: at,
         started_at: at,
         finished_at: utcNow(),
-        progress_current: results.filter((entry) => entry.status === "fulfilled" && entry.value)
-          .length,
+        progress_current: completed,
         progress_total: ids.length,
-        error: null,
-        next_allowed_at: pending
-          ? ids.map((id) => String(this.store.quotaProviderStatus(id).next_allowed_at)).sort()[0]
-          : null,
+        error: state === "failed" ? refreshFailed : null,
+        next_allowed_at: nextAllowed ?? null,
       },
     };
   }
@@ -207,54 +216,59 @@ export class QuotaOwner {
         error_key: readFailed,
       });
       this.notify("quota.updated", this.snapshot());
-      throw new Error("Native quota read failed");
+      throw new Error(refreshFailed);
     }
 
     const saved = this.#saved();
     const dataVersion = randomUUID();
-    const provider = (() => {
-      if (read.state === "unavailable")
-        return {
-          id,
-          name: nativeQuotaProviders[id],
-          source: "native",
-          enabled: true,
-          native_state: read.reason,
-          accounts: [],
-          windows: [],
-        };
-      const sample = projectNativeQuota(id, read.sample);
-      const prior = quotaRecords(saved?.providers).find((item) => item.id === id);
-      migrateQuotaSelectors(this.dataDir, sample, prior);
-      return sample;
-    })();
-    this.store.saveQuotaProvider(
-      {
-        schema_version: 1,
-        backend: "native",
-        backend_version: null,
-        generated_at:
-          read.state === "ready"
-            ? new Date(read.sample.sampledAtMs).toISOString()
-            : saved?.backend === "native"
-              ? saved.generated_at
-              : at,
-        fetched_at: at,
-        stale_after_seconds: freshSeconds,
-      },
-      {
-        ...provider,
-        fetched_at: at,
-        refresh_state: "succeeded",
-        data_version: dataVersion,
-      },
+    const sample = read.state === "ready" ? projectNativeQuota(id, read.sample) : undefined;
+    const prior = quotaRecords(saved?.providers).find((item) => item.id === id);
+    const migration = migrateQuotaSelectors(
+      this.dataDir,
+      id,
+      prior,
+      previous.selector_migration,
+      sample,
     );
-    this.store.saveQuotaProviderStatus(id, {
+    const provider = sample ?? {
+      id,
+      name: nativeQuotaProviders[id],
       source: "native",
-      state: "succeeded",
-      last_attempt_at: lastAttempt,
-      last_success_at: at,
-      data_version: dataVersion,
+      enabled: true,
+      native_state: read.state === "unavailable" ? read.reason : undefined,
+      accounts: [],
+      windows: [],
+    };
+    this.store.sql.transaction(() => {
+      this.store.saveQuotaProvider(
+        {
+          schema_version: 1,
+          backend: "native",
+          backend_version: null,
+          generated_at:
+            read.state === "ready"
+              ? new Date(read.sample.sampledAtMs).toISOString()
+              : saved?.backend === "native"
+                ? saved.generated_at
+                : at,
+          fetched_at: at,
+          stale_after_seconds: freshSeconds,
+        },
+        {
+          ...provider,
+          fetched_at: at,
+          refresh_state: "succeeded",
+          data_version: dataVersion,
+        },
+      );
+      this.store.saveQuotaProviderStatus(id, {
+        source: "native",
+        state: "succeeded",
+        last_attempt_at: lastAttempt,
+        last_success_at: at,
+        data_version: dataVersion,
+        ...(migration && { selector_migration: migration }),
+      });
     });
     this.notify("quota.updated", this.snapshot());
   }

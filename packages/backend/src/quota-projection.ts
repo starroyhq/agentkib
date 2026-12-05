@@ -97,42 +97,67 @@ function profileEmail(record: QuotaRecord | undefined) {
     : undefined;
 }
 
-/** Keep old keys for downgrade. Migrate only the old account whose email matches this sample. */
+/** Compatibility: Old collector selectors can reference an opaque account ID. */
 export function migrateQuotaSelectors(
   dataDir: string,
-  provider: ReturnType<typeof projectNativeQuota>,
+  id: NativeQuotaProvider,
   previous: QuotaRecord | undefined,
+  storedMigration: unknown,
+  sample: ReturnType<typeof projectNativeQuota> | undefined,
 ) {
-  // Compatibility: Old collector selectors can reference an opaque account ID.
-  if (previous?.source === "native") return;
+  const previousWasNative = previous?.source === "native";
+  if (previousWasNative && !storedMigration) return;
   const prefs = parseQuotaPreferences(readPreferences(dataDir).quota_popover);
   if (!prefs) return;
-  const email = profileEmail(provider);
-  const accounts = email
-    ? quotaRecords(previous?.accounts).filter((account) => profileEmail(account) === email)
-    : [];
-  const aliases = prefs.hidden_windows.flatMap((selector) => {
-    if (selector.provider_id !== provider.id) return [];
-    if (
-      selector.account_id !== undefined &&
-      (accounts.length !== 1 || accounts[0]?.id !== selector.account_id)
-    )
-      return [];
-    const matches = provider.windows.filter(
-      ({ kind, label }) =>
-        selectorSlot(kind, label) === selectorSlot(selector.kind, selector.label),
-    );
-    if (matches.length !== 1) return [];
-    const [{ kind, label }] = matches;
-    return [{ provider_id: provider.id, kind, label }];
+  const selectors = prefs.hidden_windows.filter(({ provider_id }) => provider_id === id);
+  if (!selectors.length) return;
+
+  const migration = storedMigration as QuotaRecord | undefined;
+  const providerWindows =
+    (!previousWasNative || migration?.providerWindows === true) &&
+    selectors.some(({ account_id }) => account_id === undefined);
+  const accounts = quotaRecords(
+    previousWasNative ? migration?.accounts : previous?.accounts,
+  ).flatMap((account) => {
+    const email = previousWasNative ? account.email : profileEmail(account);
+    return typeof account.id === "string" && typeof email === "string" && email
+      ? [{ id: account.id, email }]
+      : [];
   });
-  if (aliases.length)
-    writePreference(
-      dataDir,
-      "quota_popover",
-      normalizeQuotaPreferences({
-        ...prefs,
-        hidden_windows: [...prefs.hidden_windows, ...aliases],
-      }),
-    );
+  const emailCounts = new Map<string, number>();
+  for (const { email } of accounts) emailCounts.set(email, (emailCounts.get(email) ?? 0) + 1);
+  const selected = new Set(selectors.map(({ account_id }) => account_id));
+  const candidates = accounts.filter(
+    ({ id, email }) => selected.has(id) && emailCounts.get(email) === 1,
+  );
+  const email = profileEmail(sample);
+  const matching = candidates.find((account) => account.email === email);
+
+  if (sample) {
+    const aliases = selectors.flatMap((selector) => {
+      if (
+        selector.account_id === undefined ? !providerWindows : selector.account_id !== matching?.id
+      )
+        return [];
+      const matches = sample.windows.filter(
+        ({ kind, label }) =>
+          selectorSlot(kind, label) === selectorSlot(selector.kind, selector.label),
+      );
+      if (matches.length !== 1) return [];
+      const [{ kind, label }] = matches;
+      return [{ provider_id: id, kind, label }];
+    });
+    if (aliases.length)
+      writePreference(
+        dataDir,
+        "quota_popover",
+        normalizeQuotaPreferences({
+          ...prefs,
+          hidden_windows: [...prefs.hidden_windows, ...aliases],
+        }),
+      );
+  }
+  const remaining = candidates.filter((account) => account !== matching);
+  if (remaining.length || (providerWindows && !sample))
+    return { accounts: remaining, ...(providerWindows && !sample && { providerWindows: true }) };
 }

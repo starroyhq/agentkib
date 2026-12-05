@@ -9,6 +9,8 @@ import {
   homeSessionAction,
   HomeSessionList,
   useDelayedBusy,
+  UserTodoHome,
+  useUserTodos,
 } from "@agentkib/session-ui";
 import type { Access, ConversationSessionSummary } from "@agentkib/web-client";
 import { SessionRowMenu } from "@/features/conversation/features/catalog/session-row-menu";
@@ -37,9 +39,20 @@ export const HomeViewContext = createContext<{ showAll: () => void }>({ showAll:
  * last lists stay readable, and answering and starting sessions wait.
  */
 export function SessionHome() {
-  const { t, locale, sessions, workspaces, indexEnabled, catalogStatus, choose, error, access } =
-    useSession();
+  const {
+    t,
+    locale,
+    sessions,
+    workspaces,
+    indexEnabled,
+    catalogStatus,
+    choose,
+    error,
+    access,
+    refresh,
+  } = useSession();
   const attention = useHomeAttention();
+  const todoSummary = useUserTodos()?.summary;
   const { showAll } = use(HomeViewContext);
   // The directory sits beside a wide home and says what the home would repeat.
   const wide = useMediaQuery("(min-width: 768px)", true);
@@ -50,10 +63,30 @@ export function SessionHome() {
     () => sessionGroupLabels(sessions, workspaces ?? []),
     [sessions, workspaces],
   );
-  const open = (session: ConversationSessionSummary) => {
-    void choose(session.id);
-    void navigate({ to: "/sessions/$sessionId", params: { sessionId: session.id } });
+  const openSession = (sessionId: string) => {
+    void choose(sessionId);
+    void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
   };
+  const todoSessions = useMemo(
+    () => sessions.filter(({ availability }) => availability === "readable"),
+    [sessions],
+  );
+  const todoGroup =
+    todoSummary && (todoSummary.entries.length || workspaces?.length) ? (
+      <UserTodoHome
+        locale={locale}
+        workspaces={workspaces ?? []}
+        sessions={todoSessions}
+        onNavigate={(sessionId) => {
+          if (!todoSessions.some(({ id }) => id === sessionId)) void refresh(false, true);
+          openSession(sessionId);
+        }}
+      />
+    ) : null;
+  const showSessions =
+    indexEnabled &&
+    attention &&
+    (sessions.length > 0 || (catalogStatus !== "loading" && catalogStatus !== "error"));
   const describe = (session: ConversationSessionSummary) => ({
     title: displaySessionTitle(session.title, t.untitled),
     agent: agentName(session.agent),
@@ -69,24 +102,12 @@ export function SessionHome() {
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto grid w-full max-w-3xl content-start gap-5 px-4 pt-4 pb-8 md:px-8 md:pt-8">
-        {!indexEnabled ? (
-          !wide && (
-            <p className="rounded-xl border bg-card px-5 py-4 text-sm text-muted-foreground">
-              {t.indexDisabled}
-            </p>
-          )
-        ) : !attention || (catalogStatus === "loading" && !sessions.length) ? (
-          <Placeholder label={t.loading} />
-        ) : catalogStatus === "error" && !sessions.length ? (
-          // A failed read is not "all caught up"; the bar above has the retry.
-          <p className="rounded-xl border border-border bg-card px-6 py-9 text-center text-sm font-semibold">
-            {catalogCopy[locale].catalogNotUpdated}
-          </p>
-        ) : (
+        {showSessions ? (
           <HomeSessionList
             locale={locale}
             layout={wide ? "wide" : "compact"}
             groups={attention.groups}
+            afterNeedsYou={todoGroup}
             describe={describe}
             agentMark={(session) => <AgentMark agent={session.agent} />}
             rowMenu={(session) =>
@@ -107,9 +128,23 @@ export function SessionHome() {
                 onClose={() => setExpanded(undefined)}
               />
             )}
-            onOpen={open}
+            onOpen={(session) => openSession(session.id)}
           />
-        )}
+        ) : !indexEnabled ? (
+          !wide && (
+            <p className="rounded-xl border bg-card px-5 py-4 text-sm text-muted-foreground">
+              {t.indexDisabled}
+            </p>
+          )
+        ) : !attention || (catalogStatus === "loading" && !sessions.length) ? (
+          <Placeholder label={t.loading} />
+        ) : catalogStatus === "error" && !sessions.length ? (
+          // A failed read is not "all caught up"; the bar above has the retry.
+          <p className="rounded-xl border border-border bg-card px-6 py-9 text-center text-sm font-semibold">
+            {catalogCopy[locale].catalogNotUpdated}
+          </p>
+        ) : null}
+        {!showSessions && todoGroup}
       </div>
     </div>
   );

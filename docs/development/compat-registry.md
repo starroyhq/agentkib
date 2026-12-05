@@ -10,6 +10,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/backend/src/orchestration/lead-transfer.ts` | `Compatibility: Older ledgers may omit the review table.` | 闭环表只在首次使用时创建。缺表的主控也可以移交。 | 尚未使用闭环的账本。 | 所有受支持的账本均在移交前初始化闭环表。 |
+| `packages/backend/src/orchestration/lead-transfer.ts` | `Compatibility: A ledger without recorded user todos can still transfer a lead.` | 待办表只在首次写入时创建。缺表时照常移交。 | P13 之前的账本和尚未写待办的账本。 | 所有受支持的账本均在移交前初始化待办表。 |
 | `packages/backend/src/agents/codex/codex-quota-reader.ts` | `Compatibility: Older app-servers can read an account without accountSession/list.` | 额度读取在原生支持时核对活跃账号会话和工作区。旧 CLI 仍可用两次官方账号读取核对可见账号。 | 仅有 `account/read` 和 `account/rateLimits/read` 的受支持 Codex CLI。 | 最低受支持 CLI 均能列出活跃账号会话后。 |
 | `packages/backend/src/quota-projection.ts` | `Compatibility: Old collector selectors can reference an opaque account ID.` | 旧菜单栏选择按语义窗口逐项迁移，带账号的选择还需唯一匹配邮箱。待核对证据只留在内表 `quota_selector_migration`，随样本替换同事务更新。旧宿主忽略此表，若旧宿主重写了采集快照，再升级时按该快照重新取证。旧选择键留作降级。 | 从使用随包额度采集器的版本升级。 | 受支持的升级起点都不再有旧采集器的隐藏设置后，删除表和迁移代码。按 U45 至少保留到 0.38.0（含）。 |
 | `apps/desktop/test/quota-owner.test.ts` | `legacy` | 迁移夹具核对未登录或换号跨重启时保留旧菜单栏选择，核对后尊重用户恢复显示。 | 从使用随包额度采集器的版本升级。 | 随旧菜单栏选择迁移一起移除。 |

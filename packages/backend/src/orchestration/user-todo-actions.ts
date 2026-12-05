@@ -165,7 +165,7 @@ export function bindUserTodoReply(
     return !!writes.update(
       todo,
       todo.revision,
-      { reply: { ...todo.reply, operation } },
+      { reply: { ...todo.reply, operation, targetSessionId: todo.origin.leadSessionId } },
       undefined,
       false,
     );
@@ -183,7 +183,7 @@ export function settleUserTodoReply(
   const proof =
     reply.operation &&
     readUserTodoDeliveryReceipt(service.dataDir, {
-      sessionId: todo.origin.leadSessionId,
+      sessionId: reply.targetSessionId ?? todo.origin.leadSessionId,
       operation: reply.operation,
       deviceId: reply.deviceId,
       requestId: reply.requestId,

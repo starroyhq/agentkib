@@ -1,3 +1,4 @@
+import { publishUserTodoUpdate } from "../../user-todo/user-todo-observation";
 import { createConversationStore, type SessionStreamEvent } from "@agentkib/conversation-state";
 import {
   applyConversationCatalogPatch,
@@ -17,6 +18,7 @@ type CatalogReader = {
 };
 type Observation = {
   client: WebClient;
+  taskSummary?: boolean;
   current(): boolean;
   createReader(active: () => boolean): CatalogReader;
   bindRefresh(read?: () => void): void;
@@ -217,11 +219,13 @@ export function observeSessionCatalog(options: Observation) {
         event: (type, data) => {
           if (!active()) return false;
           if (type === "access-ended") {
+            if (options.taskSummary) publishUserTodoUpdate(options.client, "reset");
             options.onAccessEnded();
             return false;
           }
           if (type === "access-changed") {
             ready = false;
+            if (options.taskSummary) publishUserTodoUpdate(options.client, "reset");
             options.onAccessChanged();
             reloadNow();
             return false;
@@ -242,7 +246,11 @@ export function observeSessionCatalog(options: Observation) {
           }
           if (type === "session-ready") {
             try {
-              const marker = JSON.parse(data) as { cursor?: string };
+              const marker = JSON.parse(
+                data,
+              ) as import("@agentkib/web-client").ConversationTaskStreamFields & {
+                cursor?: string;
+              };
               const state = store.getSnapshot();
               if (
                 typeof marker?.cursor === "string" &&
@@ -253,6 +261,7 @@ export function observeSessionCatalog(options: Observation) {
                 // Web directory streams have a ready marker but no session-event baseline.
                 resets = 0;
                 ready = true;
+                if (options.taskSummary) publishUserTodoUpdate(options.client, marker);
                 options.setFailed(false);
               }
             } catch {
@@ -263,7 +272,9 @@ export function observeSessionCatalog(options: Observation) {
           if (type === "catalog-invalidated") {
             options.onOpen();
             try {
-              invalidate(JSON.parse(data));
+              const payload = JSON.parse(data);
+              if (options.taskSummary) publishUserTodoUpdate(options.client, payload);
+              invalidate(payload);
             } catch {
               scheduleReload();
             }
@@ -299,7 +310,7 @@ export function observeSessionCatalog(options: Observation) {
           }
         },
       },
-      { catalogPatch: 2 },
+      { catalogPatch: 2, taskSummary: options.taskSummary },
     );
     close = () => {
       clearTimeout(timer);

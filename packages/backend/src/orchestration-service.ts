@@ -101,6 +101,7 @@ import {
 } from "./orchestration-report-content";
 export { workerReport } from "./orchestration-report-content";
 import { workerTaskTerminalKey, workerTaskUnknownKey } from "./orchestration-worker-task-recovery";
+import { readWorkerSendReceipt } from "./orchestration/worker-send-receipt";
 import {
   bounded,
   delegatedApproval,
@@ -287,6 +288,7 @@ export type DeferredCodexSendResult =
  * The existing session controls and reads. Calls about a Worker go to its assigned provider.
  */
 export type LaneHost = {
+  workerReceipt?(receipt: unknown, deviceId: string): Promise<unknown> | undefined;
   urgentTodo?(notice: ProjectAgentUrgentTodo): void;
   terminalLeadOwnsEndpoint?(id: string): boolean;
   resumeDueUsageLimit?(sessionId: string): void;
@@ -2627,6 +2629,8 @@ export class OrchestrationService {
 
   async #read(lead: Lead, input: Record<string, unknown>): Promise<EndpointResult> {
     const lane = this.#lane(lead, input);
+    if (Object.hasOwn(input, "requestId"))
+      return readWorkerSendReceipt(this, lead, lane, input.requestId);
     const limit = Number.isSafeInteger(input.limit)
       ? Math.min(10, Math.max(1, Number(input.limit)))
       : 3;

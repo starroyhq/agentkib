@@ -1145,6 +1145,117 @@ export const REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT = {
   },
 } as const;
 
+export const REMOTE_PROJECT_AGENT_TRANSFER_CONTRACT = {
+  operation: "lead-transfer",
+  feature: "lead-transfer",
+  revisionField: "transferRevision",
+  route: "managedProjectAgent",
+  input: {
+    type: "object",
+    additionalProperties: false,
+    required: [
+      "operation",
+      "sessionId",
+      "targetSessionId",
+      "requestId",
+      "expectedRevision",
+      "expectedLeadCreatedAt",
+    ],
+    properties: {
+      operation: {
+        const: "lead-transfer",
+      },
+      sessionId: {
+        type: "string",
+        minLength: 1,
+        maxLength: 256,
+      },
+      targetSessionId: {
+        type: "string",
+        minLength: 1,
+        maxLength: 256,
+      },
+      requestId: {
+        type: "string",
+        format: "uuid",
+      },
+      expectedRevision: {
+        type: "integer",
+        minimum: 1,
+      },
+      expectedLeadCreatedAt: {
+        type: "string",
+        minLength: 1,
+        maxLength: 64,
+      },
+    },
+  },
+  result: {
+    type: "object",
+    additionalProperties: false,
+    required: [
+      "accepted",
+      "completed",
+      "controlOutcome",
+      "requestId",
+      "sessionId",
+      "targetSessionId",
+      "revision",
+      "createdAt",
+    ],
+    properties: {
+      accepted: {
+        const: true,
+      },
+      completed: {
+        const: true,
+      },
+      controlOutcome: {
+        const: "accepted",
+      },
+      requestId: {
+        type: "string",
+        format: "uuid",
+      },
+      sessionId: {
+        type: "string",
+        minLength: 1,
+        maxLength: 256,
+      },
+      targetSessionId: {
+        type: "string",
+        minLength: 1,
+        maxLength: 256,
+      },
+      revision: {
+        type: "integer",
+        minimum: 1,
+      },
+      createdAt: {
+        type: "string",
+        minLength: 1,
+        maxLength: 64,
+      },
+    },
+  },
+  revision: {
+    type: "object",
+    additionalProperties: false,
+    required: ["revision", "createdAt"],
+    properties: {
+      revision: {
+        type: "integer",
+        minimum: 1,
+      },
+      createdAt: {
+        type: "string",
+        minLength: 1,
+        maxLength: 64,
+      },
+    },
+  },
+} as const;
+
 export const REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT = {
   container: "lead",
   field: "reviews",
@@ -3659,6 +3770,7 @@ export const REMOTE_ERROR_CODES = {
   leadNotControllable: "lead-not-controllable",
   leadRequiresManagedClaude: "lead-requires-managed-claude",
   leadToolsUnavailable: "lead-tools-unavailable",
+  leadTransferred: "lead-transferred",
   leadUnavailable: "lead-unavailable",
   livePreviewCrossSite: "live_preview_cross_site",
   livePreviewDenied: "live_preview_denied",
@@ -7236,6 +7348,18 @@ export const REMOTE_ERROR_CONTRACT = {
       detail: "lead-tools-unavailable",
     },
   },
+  leadTransferred: {
+    code: "lead-transferred",
+    retry: "after-user-action",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "rpc",
+      rpcCode: -32000,
+      detail: "lead-transferred",
+    },
+  },
   leadUnavailable: {
     code: "lead-unavailable",
     retry: "unclassified",
@@ -9899,6 +10023,31 @@ export type ProjectAgentReviewSummary = {
   /** Registered refusal code for the current pending delivery. May be awaiting automatic retry. */
   deliveryRefusalReason?: string;
   /** ISO 8601 creation time. */
+  createdAt: string;
+};
+
+export type ProjectAgentLeadTransferInput = {
+  operation: "lead-transfer";
+  sessionId: string;
+  targetSessionId: string;
+  requestId: string;
+  expectedRevision: number;
+  expectedLeadCreatedAt: string;
+};
+
+export type ProjectAgentLeadTransferResult = {
+  accepted: true;
+  completed: true;
+  controlOutcome: "accepted";
+  requestId: string;
+  sessionId: string;
+  targetSessionId: string;
+  revision: number;
+  createdAt: string;
+};
+
+export type ProjectAgentLeadTransferRevision = {
+  revision: number;
   createdAt: string;
 };
 

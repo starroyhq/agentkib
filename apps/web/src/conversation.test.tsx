@@ -16,6 +16,7 @@ import {
   type Approval,
   type ConversationClientBridge,
   type ConversationEvent,
+  type ConversationEventPage,
   type ConversationSessionSummary,
   type Live,
   type SessionStreamHandlers,
@@ -27,8 +28,12 @@ import { agentName } from "@agentkib/agent-identity";
 import { dictionaries } from "@/features/conversation/i18n";
 import { TestSseConnection } from "@/sse-test-fixture";
 import { useSessionController } from "@/features/conversation/web-session-controller";
+import { render as renderReader } from "@/features/conversation/web-reader-test-utils";
 import {
   HistoryCoverageStatus,
+  SessionDetail,
+  UserTodoHome,
+  UserTodoProvider,
   pendingScope,
   readPending,
   rememberPending,
@@ -1893,6 +1898,121 @@ describe("history pagination refresh compatibility", () => {
       warnings: [],
     };
   };
+
+  it("seeks a to-do source after a cached visit refreshes with the same history cursor", async () => {
+    const { client, streams } = fixture();
+    const access = client.access.bind(client);
+    vi.spyOn(client, "access").mockImplementation(async (...args) => ({
+      ...(await access(...args)),
+      taskSummaryVersion: 1,
+    }));
+    const empty = { count: 0, entries: [] };
+    vi.spyOn(client, "taskSummary").mockResolvedValue({
+      version: "todo-version",
+      coverage: { complete: true, sources: [] },
+      groups: {
+        pendingApproval: empty,
+        pendingAnswer: empty,
+        running: empty,
+        needsReview: empty,
+        failed: empty,
+        completed: empty,
+      },
+      userTodos: {
+        count: 1,
+        entries: [
+          {
+            id: "decision",
+            number: 1,
+            workspaceId: "workspace",
+            revision: 1,
+            title: "Confirm a cached source",
+            kind: "decision",
+            body: "Read an older turn",
+            source: { state: "active", sessionId: "first", turnId: "older-turn" },
+            state: "open",
+            deferred: false,
+            urgency: "blocking",
+            createdAt: "2026-12-05T01:00:00Z",
+            updatedAt: "2026-12-05T01:00:00Z",
+          },
+        ],
+      },
+    });
+    const initial = { events: [row(1)], next_cursor: "older-cursor", warnings: [] };
+    const old = { ...row(0), turn_id: "older-turn", kind: "user-message" as const };
+    const latestStarted = deferred<void>();
+    const latest = deferred<ConversationEventPage>();
+    const olderCalls = vi.fn();
+    let returning = false;
+    vi.spyOn(client, "events").mockImplementation(async (id, cursor) => {
+      if (id === "second") return { events: [row(2)], warnings: [] };
+      if (cursor) {
+        olderCalls(cursor);
+        return { events: [old], warnings: [] };
+      }
+      if (!returning) return initial;
+      latestStarted.resolve();
+      return latest.promise;
+    });
+    let open: Promise<void> | undefined;
+    function Harness() {
+      const session = useSessionController({ client, embedded: true });
+      const choose = (id: string) => {
+        open = session.choose(id);
+      };
+      return (
+        <UserTodoProvider client={client} access={session.access}>
+          {session.sessions.length > 0 && (
+            <>
+              <button onClick={() => choose("first")}>Open first</button>
+              <button onClick={() => choose("second")}>Open second</button>
+            </>
+          )}
+          <UserTodoHome locale="en-US" workspaces={[]} onNavigate={choose} />
+          {session.selected && (
+            <SessionDetail
+              layout="web"
+              sessionId={session.selected}
+              sourceJumpEnabled
+              locale="en-US"
+              labels={dictionaries["en-US"]}
+              viewportRef={session.scroll}
+              jumpLabel="Back to bottom"
+              composer={null}
+              history={{
+                page: session.page,
+                loadEarlier: session.earlier,
+                loadingEarlier: session.loadingEarlier,
+                paginationReady: session.historyPaginationReady,
+              }}
+            />
+          )}
+        </UserTodoProvider>
+      );
+    }
+    renderReader(<Harness />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open first" }));
+    await act(() => open!);
+    expect(screen.getByText("History 1")).toBeVisible();
+    // Make the next visit a cold stream while preserving the transcript cache.
+    act(() => streams.get("first")!.error(new Error("stream disconnected")));
+    fireEvent.click(screen.getByRole("button", { name: "Open second" }));
+    await act(() => open!);
+
+    returning = true;
+    fireEvent.click(screen.getByRole("button", { name: "View thread" }));
+    await act(() => latestStarted.promise);
+    expect(screen.getByText("History 1")).toBeVisible();
+    expect(olderCalls).not.toHaveBeenCalled();
+
+    await act(async () => {
+      latest.resolve({ ...initial, events: [row(3)] });
+      await open;
+    });
+    expect(olderCalls.mock.calls).toEqual([["older-cursor"]]);
+    expect(screen.getByText("History 0")).toBeVisible();
+  });
 
   it("loads past tool-only windows and keeps earlier pages when a continuation fails", async () => {
     const { client } = fixture();
@@ -4157,7 +4277,7 @@ describe("shared embedded conversation", () => {
       expect(
         within(dialog).queryByRole("button", { name: "Pending second task" }),
       ).not.toBeInTheDocument();
-      fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+      fireEvent.keyDown(dialog, { key: "Escape" });
       expect(screen.queryByRole("button", { name: "Pending actions" })).not.toBeInTheDocument();
       expect(detailRead).not.toHaveBeenCalled();
     },
@@ -4269,7 +4389,7 @@ describe("shared embedded conversation", () => {
       expect(
         within(dialog).queryByRole("button", { name: /approval-first/ }),
       ).not.toBeInTheDocument();
-      fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+      fireEvent.keyDown(dialog, { key: "Escape" });
       expect(screen.queryByRole("button", { name: "Pending actions" })).not.toBeInTheDocument();
     },
   );

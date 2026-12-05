@@ -9476,7 +9476,13 @@ describe("orchestration service", () => {
     const names = tools.tools.map((tool: { name: string }) => tool.name);
     expect(names).toContain("worker_settings");
     const sendTool = tools.tools.find((tool: { name: string }) => tool.name === "worker_send");
-    expect(sendTool?.description).toMatch(/Do not send it again.*cannot verify a receipt/);
+    expect(sendTool?.description).toContain("call worker_read with the same worker and requestId");
+    expect(sendTool?.description).toContain("Do not send again while the outcome is unknown");
+    const readTool = tools.tools.find((tool: { name: string }) => tool.name === "worker_read");
+    expect(readTool?.inputSchema).toMatchObject({
+      properties: { requestId: { type: "string", format: "uuid" } },
+      required: ["worker"],
+    });
     const settingsTool = tools.tools.find(
       (tool: { name: string }) => tool.name === "worker_settings",
     );

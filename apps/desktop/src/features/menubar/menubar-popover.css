@@ -1,0 +1,286 @@
+/* Scoped tokens and surface rules for the menu bar popover only (U256).
+ * Strictly zero CSS backdrop-filter fake glass (U48 / U99): translucent appearance comes solely
+ * from Electron native vibrancy (macOS) or acrylic (Windows 11), with solid high-contrast D22
+ * surfaces on Linux, Windows 10, and reduced-transparency / increased-contrast accessibility modes.
+ */
+
+html[data-surface="menubar"],
+html[data-surface="menubar"] body,
+html[data-surface="menubar"] #root {
+  background: transparent;
+}
+
+html[data-surface="menubar"][data-popover-material="solid"],
+html[data-surface="menubar"][data-popover-material="solid"] body,
+html[data-surface="menubar"][data-popover-material="solid"] #root {
+  background: #ffffff;
+}
+
+html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"],
+html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"] body,
+html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"] #root {
+  background: #16181d;
+}
+
+.menubar-popover {
+  --mb-radius: 12px;
+  --mb-tile-radius: 11px;
+  --mb-shell-bg: rgba(255, 255, 255, 0.28);
+  --mb-shell-border: rgba(255, 255, 255, 0.45);
+  --mb-tile-bg: rgba(255, 255, 255, 0.58);
+  --mb-tile-hover: rgba(255, 255, 255, 0.8);
+  --mb-tile-border: rgba(15, 23, 42, 0.08);
+  --mb-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --mb-pill-bg: rgba(255, 255, 255, 0.6);
+  --mb-pill-hover: rgba(255, 255, 255, 0.84);
+  --mb-pill-border: rgba(15, 23, 42, 0.1);
+  --mb-menu-bg: #ffffff;
+  --mb-menu-border: rgba(15, 23, 42, 0.12);
+  --mb-menu-shadow: 0 12px 28px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.08);
+  --mb-ink: #090b0f;
+  --mb-ink-muted: #475569;
+  --mb-divider: rgba(15, 23, 42, 0.08);
+  --mb-track: rgba(15, 23, 42, 0.1);
+  --mb-code-bg: rgba(15, 23, 42, 0.055);
+  --mb-running: #2563eb;
+  --mb-waiting: #b45309;
+  --mb-waiting-bg: rgba(254, 243, 199, 0.94);
+  --mb-waiting-fg: #92400e;
+  --mb-waiting-border: rgba(217, 119, 6, 0.28);
+  --mb-success: #15803d;
+  --mb-success-dot: #16a34a;
+  --mb-success-bg: rgba(220, 252, 231, 0.92);
+  --mb-success-fg: #15803d;
+  --mb-danger: #dc2626;
+  --mb-danger-bg: rgba(254, 226, 226, 0.94);
+  --mb-danger-fg: #b91c1c;
+  --mb-danger-border: rgba(220, 38, 38, 0.26);
+
+  /* Keep surfaces pure neutral inside the popover regardless of D22 accent theme;
+   * D22 accent (--primary / --primary-foreground / --primary-text / --ring) stays inherited. */
+  --background: var(--mb-tile-bg);
+  --foreground: var(--mb-ink);
+  --card: var(--mb-tile-bg);
+  --card-foreground: var(--mb-ink);
+  --muted: var(--mb-code-bg);
+  --muted-foreground: var(--mb-ink-muted);
+  --border: var(--mb-tile-border);
+  --input: rgba(15, 23, 42, 0.18);
+  --destructive-text: var(--mb-danger-fg);
+
+  background: var(--mb-shell-bg);
+  color: var(--mb-ink);
+  border: 1px solid var(--mb-shell-border);
+  border-radius: var(--mb-radius);
+}
+
+:root[data-platform="windows"] .menubar-popover {
+  --mb-radius: 10px;
+  --mb-tile-radius: 9px;
+}
+
+:root[data-theme="dark"] .menubar-popover {
+  --mb-shell-bg: rgba(22, 24, 29, 0.42);
+  --mb-shell-border: rgba(255, 255, 255, 0.12);
+  --mb-tile-bg: rgba(36, 39, 48, 0.62);
+  --mb-tile-hover: rgba(48, 52, 64, 0.8);
+  --mb-tile-border: rgba(255, 255, 255, 0.1);
+  --mb-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.22);
+  --mb-pill-bg: rgba(38, 41, 50, 0.68);
+  --mb-pill-hover: rgba(52, 56, 68, 0.86);
+  --mb-pill-border: rgba(255, 255, 255, 0.13);
+  --mb-menu-bg: #1e2128;
+  --mb-menu-border: rgba(255, 255, 255, 0.14);
+  --mb-menu-shadow: 0 14px 32px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.3);
+  --mb-ink: #ffffff;
+  --mb-ink-muted: #cbd5e1;
+  --mb-divider: rgba(255, 255, 255, 0.1);
+  --mb-track: rgba(255, 255, 255, 0.14);
+  --mb-code-bg: rgba(255, 255, 255, 0.07);
+  --mb-running: #60a5fa;
+  --mb-waiting: #fbbf24;
+  --mb-waiting-bg: rgba(120, 53, 15, 0.68);
+  --mb-waiting-fg: #fde68a;
+  --mb-waiting-border: rgba(251, 191, 36, 0.34);
+  --mb-success: #34d399;
+  --mb-success-dot: #34d399;
+  --mb-success-bg: rgba(6, 78, 59, 0.68);
+  --mb-success-fg: #a7f3d0;
+  --mb-danger: #f87171;
+  --mb-danger-bg: rgba(127, 29, 29, 0.72);
+  --mb-danger-fg: #fecaca;
+  --mb-danger-border: rgba(248, 113, 113, 0.34);
+  --input: rgba(255, 255, 255, 0.24);
+}
+
+/* Tier 4 solid high-contrast D22 fallback: Linux, Windows 10, reduced transparency, or increased contrast. */
+.menubar-popover[data-material="solid"] {
+  --mb-shell-bg: #ffffff;
+  --mb-shell-border: #94a3b8;
+  --mb-tile-bg: #f8fafc;
+  --mb-tile-hover: #f1f5f9;
+  --mb-tile-border: #94a3b8;
+  --mb-tile-shadow: none;
+  --mb-pill-bg: #f8fafc;
+  --mb-pill-hover: #e2e8f0;
+  --mb-pill-border: #94a3b8;
+  --mb-menu-bg: #ffffff;
+  --mb-menu-border: #94a3b8;
+  --mb-menu-shadow: 0 10px 24px rgba(15, 23, 42, 0.16);
+  --mb-ink: #090b0f;
+  --mb-ink-muted: #334155;
+  --mb-divider: #cbd5e1;
+  --mb-track: #cbd5e1;
+  --mb-code-bg: #e2e8f0;
+  --input: #94a3b8;
+}
+
+:root[data-theme="dark"] .menubar-popover[data-material="solid"] {
+  --mb-shell-bg: #16181d;
+  --mb-shell-border: #475569;
+  --mb-tile-bg: #1f232b;
+  --mb-tile-hover: #292e39;
+  --mb-tile-border: #475569;
+  --mb-tile-shadow: none;
+  --mb-pill-bg: #1f232b;
+  --mb-pill-hover: #2d3340;
+  --mb-pill-border: #64748b;
+  --mb-menu-bg: #1f232b;
+  --mb-menu-border: #64748b;
+  --mb-menu-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+  --mb-ink: #ffffff;
+  --mb-ink-muted: #e2e8f0;
+  --mb-divider: #334155;
+  --mb-track: #334155;
+  --mb-code-bg: #272c36;
+  --input: #64748b;
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  html[data-surface="menubar"],
+  html[data-surface="menubar"] body,
+  html[data-surface="menubar"] #root {
+    background: #ffffff;
+  }
+
+  html[data-surface="menubar"][data-theme="dark"],
+  html[data-surface="menubar"][data-theme="dark"] body,
+  html[data-surface="menubar"][data-theme="dark"] #root {
+    background: #16181d;
+  }
+
+  .menubar-popover {
+    --mb-shell-bg: #ffffff;
+    --mb-shell-border: #94a3b8;
+    --mb-tile-bg: #f8fafc;
+    --mb-tile-hover: #f1f5f9;
+    --mb-tile-border: #94a3b8;
+    --mb-tile-shadow: none;
+    --mb-pill-bg: #f8fafc;
+    --mb-pill-hover: #e2e8f0;
+    --mb-pill-border: #94a3b8;
+    --mb-menu-bg: #ffffff;
+    --mb-menu-border: #94a3b8;
+    --mb-ink: #090b0f;
+    --mb-ink-muted: #334155;
+    --mb-divider: #cbd5e1;
+    --mb-track: #cbd5e1;
+    --mb-code-bg: #e2e8f0;
+  }
+
+  :root[data-theme="dark"] .menubar-popover {
+    --mb-shell-bg: #16181d;
+    --mb-shell-border: #475569;
+    --mb-tile-bg: #1f232b;
+    --mb-tile-hover: #292e39;
+    --mb-tile-border: #475569;
+    --mb-tile-shadow: none;
+    --mb-pill-bg: #1f232b;
+    --mb-pill-hover: #2d3340;
+    --mb-pill-border: #64748b;
+    --mb-menu-bg: #1f232b;
+    --mb-menu-border: #64748b;
+    --mb-ink: #ffffff;
+    --mb-ink-muted: #e2e8f0;
+    --mb-divider: #334155;
+    --mb-track: #334155;
+    --mb-code-bg: #272c36;
+  }
+}
+
+.menubar-tile {
+  background: var(--mb-tile-bg);
+  border: 1px solid var(--mb-tile-border);
+  border-radius: var(--mb-tile-radius);
+  box-shadow: var(--mb-tile-shadow);
+}
+
+.menubar-tile-button {
+  background: var(--mb-tile-bg);
+  border: 1px solid var(--mb-tile-border);
+  border-radius: var(--mb-tile-radius);
+  box-shadow: var(--mb-tile-shadow);
+  transition: background-color 120ms ease;
+}
+
+.menubar-tile-button:hover:not(:disabled) {
+  background: var(--mb-tile-hover);
+}
+
+.menubar-row-button {
+  transition: background-color 120ms ease;
+}
+
+.menubar-row-button:hover:not(:disabled) {
+  background: var(--mb-tile-hover);
+}
+
+.menubar-pill {
+  background: var(--mb-pill-bg);
+  border: 1px solid var(--mb-pill-border);
+  color: var(--mb-ink);
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+.menubar-pill:hover:not(:disabled) {
+  background: var(--mb-pill-hover);
+}
+
+.menubar-pill-warning {
+  background: var(--mb-waiting-bg);
+  border-color: var(--mb-waiting-border);
+  color: var(--mb-waiting-fg);
+}
+
+.menubar-pill-danger {
+  background: var(--mb-danger-bg);
+  border-color: var(--mb-danger-border);
+  color: var(--mb-danger-fg);
+}
+
+.menubar-menu {
+  background: var(--mb-menu-bg);
+  border: 1px solid var(--mb-menu-border);
+  box-shadow: var(--mb-menu-shadow);
+}
+
+.menubar-badge-waiting {
+  background: var(--mb-waiting-bg);
+  color: var(--mb-waiting-fg);
+}
+
+.menubar-badge-success {
+  background: var(--mb-success-bg);
+  color: var(--mb-success-fg);
+}
+
+.menubar-popover [data-slot="switch-thumb"] {
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.22);
+}
+
+.menubar-popover [data-slot="switch"][data-checked] [data-slot="switch-thumb"] {
+  background: var(--primary-foreground);
+}

@@ -1,21 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button } from "@agentkib/ui/button";
 import { useQueryClient } from "@tanstack/react-query";
-import { Check, ExternalLink, Power, Settings } from "lucide-react";
+import { Check, ExternalLink, MoreHorizontal, Plus, Power, Settings } from "lucide-react";
 import { SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
 import { homeSessionCopy } from "@agentkib/session-ui";
+import { cn } from "cn";
 import { Skeleton } from "@/components/ui/skeleton";
 import { hasDesktopConversation } from "@/core/conversation-bridge";
 import { desktopApi } from "@/core/desktop";
 import type { AppNavigationRequest, ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { continuationIndexingEnabled } from "@/features/home/home-continuations";
-import {
-  homeKeys,
-  useHomeInstallations,
-  useHomeRemoteStatus,
-  useHomeWorkspaces,
-} from "@/features/home/home-query";
+import { homeKeys, useHomeRemoteStatus, useHomeWorkspaces } from "@/features/home/home-query";
 import { useHomeReplies } from "@/features/home/home-replies";
 import { homeSessionGroups } from "@/features/home/home-sessions";
 import {
@@ -30,11 +26,17 @@ import { useConversationCatalog } from "@/features/sessions/conversation-catalog
 import { sessionGroupLabels } from "@/features/sessions/session-catalog";
 import { sessionTitlePreview } from "@/features/sessions/session-preview-titles";
 import { displaySessionTitle } from "@/features/workspace/session-title";
-import { MenuBarNewSession } from "./menubar-new-session";
 import { QuotaPanel, QuotaRing, quotaRingProviders } from "./menubar-quota";
-import { MenuBarRemote } from "./menubar-remote";
-import { formatElapsed, MenuBarSessions } from "./menubar-sessions";
-import { useNow, usePopoverHeight, usePopoverOpen, usePopoverRuntime } from "./use-popover";
+import { MenuBarRemoteMenuItem, MenuBarRemotePill, useMenuBarRemote } from "./menubar-remote";
+import { filterMenuBarReview, formatElapsed, MenuBarSessions } from "./menubar-sessions";
+import {
+  useNow,
+  usePopoverHeight,
+  usePopoverMaterial,
+  usePopoverOpen,
+  usePopoverRuntime,
+} from "./use-popover";
+import "./menubar-popover.css";
 
 type Session = ConversationSessionSummary;
 
@@ -44,13 +46,15 @@ const openMain = (request?: AppNavigationRequest) =>
     .catch(() => undefined);
 
 /**
- * The menu bar popover: what waits for the person, running turns and unread results on one page,
- * with the first approval answered in place, a one-line new session, each Agent's quota as a ring
- * and remote access. Everything else opens the main window.
+ * Slim menu bar popover (P24 Option 1 + D26):
+ * header with quota percentage pills, compact remote status capsule and `⋯` menu;
+ * in-place approvals, 1-line collapsed running summary, denoised review list (max 3);
+ * single-row footer with `Open AgentKib` and `+ New`.
  */
 export function MenuBarPopover() {
   const { locale, tr, formatRelativeTime, localizeMessage } = useI18n();
   const t = homeSessionCopy(locale);
+  const material = usePopoverMaterial();
   const { open, opened } = usePopoverOpen();
   const runtime = usePopoverRuntime(open);
   const indexEnabled = continuationIndexingEnabled(runtime);
@@ -60,35 +64,81 @@ export function MenuBarPopover() {
   const queryClient = useQueryClient();
   const workspacesQuery = useHomeWorkspaces();
   const workspaces = useMemo(() => workspacesQuery.data ?? [], [workspacesQuery.data]);
-  const installations = useHomeInstallations();
-  const notInstalled = useMemo(
-    () =>
-      new Set<string>(
-        (installations.data ?? []).filter((item) => !item.installed).map((item) => item.agent),
-      ),
-    [installations.data],
-  );
-  const remote = useHomeRemoteStatus();
+  const remoteQuery = useHomeRemoteStatus();
   const snapshot = useQuotaSnapshot().data;
   const preferences = useQuotaPreferences().data ?? DEFAULT_QUOTA_PREFERENCES;
   const refreshJob = useQuotaRefreshJob().data;
   const refreshQuota = useQuotaRefreshMutation();
   const [quotaError, setQuotaError] = useState<string>();
+  const [quotaOpen, setQuotaOpen] = useState<{ opened: number; id: string | undefined }>();
+  const [menuState, setMenuState] = useState<{ opened: number; open: boolean }>();
+  const [runningState, setRunningState] = useState<{ opened: number; open: boolean }>();
   useQuotaQueryEvents();
 
-  // Each opening reads the quick things again; sessions follow the catalog while open.
+  const shownQuotaId = quotaOpen?.opened === opened ? quotaOpen.id : undefined;
+  const menuOpen = menuState?.opened === opened ? menuState.open : false;
+  const runningExpanded = runningState?.opened === opened ? runningState.open : false;
+
+  const setMenuOpen = (next: boolean) => setMenuState({ opened, open: next });
+  const closeMenu = () => setMenuState({ opened, open: false });
+
+  const remote = useMenuBarRemote(
+    remoteQuery.data,
+    () => void queryClient.invalidateQueries({ queryKey: homeKeys.remoteStatus() }),
+    () => {
+      closeMenu();
+      openMain({ page: "settings", settings_section: "remote", configure_popover: false });
+    },
+  );
+
+  // Each opening reads workspaces and remote status again; sessions follow the catalog while open.
   useEffect(() => {
     if (!open) return;
     void queryClient.invalidateQueries({ queryKey: homeKeys.workspaces() });
     void queryClient.invalidateQueries({ queryKey: homeKeys.remoteStatus() });
   }, [open, queryClient]);
+
+  // Escape closes nested overlays (`⋯` menu, then quota panel) before hiding the popover.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.defaultPrevented) void desktopApi().shell.hideWindow();
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (menuOpen) {
+        event.preventDefault();
+        setMenuState({ opened, open: false });
+        return;
+      }
+      if (shownQuotaId) {
+        event.preventDefault();
+        setQuotaOpen({ opened, id: undefined });
+        return;
+      }
+      void desktopApi().shell.hideWindow();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [menuOpen, opened, shownQuotaId]);
+
+  const menuRef = useRef<HTMLDivElement>(null);
+  const menuTriggerRef = useRef<HTMLButtonElement>(null);
+  const remotePillRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (
+        menuRef.current?.contains(target) ||
+        menuTriggerRef.current?.contains(target) ||
+        remotePillRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setMenuState({ opened, open: false });
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    return () => window.removeEventListener("mousedown", onPointerDown);
+  }, [menuOpen, opened]);
 
   const groups = useMemo(() => {
     const value = homeSessionGroups(catalog.sessions, {
@@ -106,6 +156,9 @@ export function MenuBarPopover() {
         }
       : value;
   }, [catalog.sessions, replies.unconfirmed, replies.answered]);
+
+  const filteredReview = useMemo(() => filterMenuBarReview(groups.review), [groups.review]);
+
   const labels = useMemo(
     () =>
       sessionGroupLabels(catalog.sessions, [
@@ -124,7 +177,9 @@ export function MenuBarPopover() {
   const firstApproval = groups.needsYou.find(({ need }) => need === "approval")?.session.id;
   const shownExpanded = expanded?.opened === opened ? expanded.id : firstApproval;
   const now = useNow(
-    open && groups.running.some(({ startedAt, session }) => !!startedAt || !!session.updated_at),
+    open &&
+      runningExpanded &&
+      groups.running.some(({ startedAt, session }) => !!startedAt || !!session.updated_at),
   );
   const runningIds = useMemo(
     () => new Set(groups.running.map(({ session }) => session.id)),
@@ -146,28 +201,21 @@ export function MenuBarPopover() {
   };
 
   const providers = quotaRingProviders(snapshot, preferences);
-  const [quotaOpen, setQuotaOpen] = useState<string>();
-  const quotaProvider = providers.find((provider) => provider.id === quotaOpen);
+  const quotaProvider = providers.find((provider) => provider.id === shownQuotaId);
   const quotaBusy = refreshJob?.state === "queued" || refreshJob?.state === "running";
 
   const top = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const bottom = useRef<HTMLElement>(null);
-  usePopoverHeight(top, list, bottom);
+  usePopoverHeight(top, list, bottom, menuRef, menuOpen);
 
   const openSession = (session: Session) =>
     openMain({ page: "sessions", session_id: session.id, configure_popover: false });
-  const attention = groups.needsYou.length + groups.running.length + groups.review.length;
+  const attention = groups.needsYou.length + groups.running.length + filteredReview.length;
+
   let content: ReactNode;
   if (!runtime) content = <Placeholder />;
-  else if (!indexEnabled)
-    content = (
-      <Notice text={tr("menubar.indexOff")}>
-        <LinkButton onClick={() => openMain({ page: "home", configure_popover: false })}>
-          {tr("menubar.openApp")}
-        </LinkButton>
-      </Notice>
-    );
+  else if (!indexEnabled) content = <Notice text={tr("menubar.indexOff")} />;
   else if (!catalog.usable)
     content =
       catalog.error !== undefined && !catalog.refreshing ? (
@@ -177,12 +225,11 @@ export function MenuBarPopover() {
       );
   else if (!attention)
     content = (
-      <div className="grid justify-items-center gap-1.5 px-6 py-8 text-center">
-        <span className="mb-1 grid size-10 place-items-center rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">
-          <Check aria-hidden="true" size={20} />
+      <div className="grid justify-items-center gap-2 px-6 py-5 text-center">
+        <span className="menubar-badge-success grid size-9 place-items-center rounded-full">
+          <Check aria-hidden="true" size={18} strokeWidth={2.5} />
         </span>
-        <h2 className="text-sm font-semibold">{t.allClear}</h2>
-        <p className="text-xs text-muted-foreground">{t.allClearHint}</p>
+        <h2 className="text-sm font-semibold text-[var(--mb-ink)]">{t.allClear}</h2>
       </div>
     );
   else
@@ -194,37 +241,69 @@ export function MenuBarPopover() {
         workspacePath={(session) => workspaces.find(({ id }) => id === session.workspace_id)?.path}
         now={now}
         expanded={shownExpanded}
+        runningExpanded={runningExpanded}
+        onToggleRunning={() => setRunningState({ opened, open: !runningExpanded })}
         onExpand={(id) => setExpanded({ opened, id })}
         onOpen={openSession}
       />
     );
 
+  const canCreateNewSession = indexEnabled && controlled;
+
   return (
-    <main className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
-      <div ref={top} className="flex flex-col gap-2.5 pb-1 pt-2.5">
-        <header className="flex items-center gap-0.5 pl-4 pr-2">
-          <h1 className="mr-auto text-[15px] font-semibold">AgentKib</h1>
+    <main
+      data-material={material}
+      className="menubar-popover relative flex h-screen flex-col overflow-hidden"
+    >
+      <div ref={top} className="flex flex-col gap-2 pb-1 pt-2.5">
+        <header className="flex items-center gap-1.5 px-3">
+          <h1 className="mr-auto truncate text-[14px] font-semibold tracking-[-0.01em]">
+            AgentKib
+          </h1>
           {providers.map((provider) => (
             <QuotaRing
               key={provider.id}
               provider={provider}
-              selected={provider.id === quotaOpen}
+              selected={provider.id === shownQuotaId}
               onClick={() => {
+                closeMenu();
                 setQuotaError(undefined);
-                setQuotaOpen((current) => (current === provider.id ? undefined : provider.id));
+                setQuotaOpen({
+                  opened,
+                  id: shownQuotaId === provider.id ? undefined : provider.id,
+                });
               }}
             />
           ))}
+          {remote.configured && (
+            <div ref={remotePillRef} className="shrink-0">
+              <MenuBarRemotePill
+                remote={remote}
+                onClick={() => {
+                  setQuotaOpen({ opened, id: undefined });
+                  setMenuOpen(!menuOpen);
+                }}
+              />
+            </div>
+          )}
           <Button
+            ref={menuTriggerRef}
             variant="bare"
             size="content"
-            aria-label={tr("nav.settings")}
-            className="grid size-9 place-items-center rounded-full text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
-            onClick={() =>
-              openMain({ page: "settings", settings_section: "general", configure_popover: false })
-            }
+            aria-label={tr("common.moreActions")}
+            aria-expanded={menuOpen}
+            aria-haspopup="menu"
+            className={cn(
+              "menubar-pill grid size-7 shrink-0 place-items-center rounded-full text-[var(--mb-ink-muted)] outline-none hover:text-[var(--mb-ink)] focus-visible:ring-2 focus-visible:ring-ring/60",
+              menuOpen &&
+                "border-[var(--mb-ink)]/35 bg-[var(--mb-pill-hover)] text-[var(--mb-ink)]",
+            )}
+            onClick={() => {
+              setQuotaOpen({ opened, id: undefined });
+              setMenuOpen(!menuOpen);
+            }}
           >
-            <Settings aria-hidden="true" className="size-[17px]" />
+            <MoreHorizontal aria-hidden="true" className="size-4" />
           </Button>
         </header>
         {quotaProvider && snapshot && (
@@ -245,58 +324,103 @@ export function MenuBarPopover() {
             }
           />
         )}
-        {indexEnabled && controlled && (
-          <MenuBarNewSession
-            workspaces={workspaces}
-            notInstalled={notInstalled}
-            onOpenComposer={() => openMain({ page: "home", configure_popover: false })}
-            onCreated={(sessionId, draft) =>
-              openMain({
-                page: "sessions",
-                session_id: sessionId,
-                ...(draft ? { draft } : {}),
-                configure_popover: false,
-              })
-            }
-          />
-        )}
       </div>
+
+      {menuOpen && (
+        <div
+          ref={menuRef}
+          role="menu"
+          aria-label={tr("common.moreActions")}
+          className="menubar-menu absolute right-3 top-11 z-30 w-60 rounded-xl p-1"
+        >
+          {remote.configured && (
+            <>
+              <MenuBarRemoteMenuItem
+                remote={remote}
+                onOpenSettings={() => {
+                  closeMenu();
+                  openMain({
+                    page: "settings",
+                    settings_section: "remote",
+                    configure_popover: false,
+                  });
+                }}
+              />
+              <div role="separator" className="my-1 h-px bg-[var(--mb-divider)]" />
+            </>
+          )}
+          <MenuActionButton
+            onClick={() => {
+              closeMenu();
+              openMain({ page: "settings", settings_section: "general", configure_popover: false });
+            }}
+          >
+            <Settings aria-hidden="true" className="size-4 text-[var(--mb-ink-muted)]" />
+            <span>{tr("menubar.settings")}</span>
+          </MenuActionButton>
+          <div role="separator" className="my-1 h-px bg-[var(--mb-divider)]" />
+          <MenuActionButton
+            destructive
+            onClick={() => {
+              closeMenu();
+              void desktopApi().shell.quit();
+            }}
+          >
+            <Power aria-hidden="true" className="size-4" />
+            <span>{tr("menubar.quit")}</span>
+          </MenuActionButton>
+        </div>
+      )}
+
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <div ref={list}>{content}</div>
       </div>
-      <footer ref={bottom} className="border-t border-border">
-        {remote.data && (
-          <MenuBarRemote
-            status={remote.data}
-            onChanged={() =>
-              void queryClient.invalidateQueries({ queryKey: homeKeys.remoteStatus() })
-            }
-            onOpenSettings={() =>
-              openMain({ page: "settings", settings_section: "remote", configure_popover: false })
-            }
-          />
-        )}
-        <div className="flex items-center justify-between px-2 pb-2 pt-1 text-sm">
-          <FooterButton onClick={() => openMain()}>
-            <ExternalLink aria-hidden="true" className="size-[15px]" />
-            {tr("menubar.openApp")}
-          </FooterButton>
-          <FooterButton onClick={() => void desktopApi().shell.quit()}>
-            <Power aria-hidden="true" className="size-[15px]" />
-            {tr("menubar.quit")}
-          </FooterButton>
-        </div>
+
+      <footer ref={bottom} className="flex items-center gap-2 px-3 pb-2.5 pt-1">
+        <Button
+          variant="bare"
+          size="content"
+          className="menubar-pill inline-flex h-[34px] min-w-0 flex-1 items-center justify-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+          onClick={() =>
+            openMain(indexEnabled ? undefined : { page: "home", configure_popover: false })
+          }
+        >
+          <ExternalLink aria-hidden="true" className="size-3.5 shrink-0" />
+          <span className="truncate">{tr("menubar.openApp")}</span>
+        </Button>
+        <Button
+          variant="bare"
+          size="content"
+          disabled={!canCreateNewSession}
+          className="inline-flex h-[34px] shrink-0 items-center justify-center gap-1 rounded-full bg-primary px-4 text-[13px] font-semibold text-primary-foreground outline-none transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring/60 disabled:cursor-not-allowed disabled:opacity-45"
+          onClick={() => openMain({ page: "home", configure_popover: false })}
+        >
+          <Plus aria-hidden="true" className="size-4 shrink-0" strokeWidth={2.25} />
+          <span>{tr("menubar.new")}</span>
+        </Button>
       </footer>
     </main>
   );
 }
 
-function FooterButton({ onClick, children }: { onClick: () => void; children: ReactNode }) {
+function MenuActionButton({
+  destructive = false,
+  onClick,
+  children,
+}: {
+  destructive?: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
   return (
     <Button
       variant="bare"
       size="content"
-      className="inline-flex h-8 items-center gap-2 rounded-lg px-2 outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/50"
+      role="menuitem"
+      className={cn(
+        "menubar-row-button flex h-8 w-full items-center justify-start gap-2.5 rounded-lg px-2.5 text-left text-[13px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
+        destructive ? "text-[var(--mb-danger-fg)]" : "text-[var(--mb-ink)]",
+      )}
       onClick={onClick}
     >
       {children}
@@ -304,24 +428,10 @@ function FooterButton({ onClick, children }: { onClick: () => void; children: Re
   );
 }
 
-function LinkButton({ onClick, children }: { onClick: () => void; children: ReactNode }) {
+function Notice({ text }: { text: string }) {
   return (
-    <Button
-      variant="bare"
-      size="content"
-      className="rounded-md font-medium text-primary-text underline-offset-4 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring/50"
-      onClick={onClick}
-    >
-      {children}
-    </Button>
-  );
-}
-
-function Notice({ text, children }: { text: string; children?: ReactNode }) {
-  return (
-    <div className="grid justify-items-center gap-2 px-6 py-8 text-center text-xs">
-      <p className="text-sm text-muted-foreground">{text}</p>
-      {children}
+    <div className="grid justify-items-center px-6 py-7 text-center">
+      <p className="text-sm font-medium text-[var(--mb-ink-muted)]">{text}</p>
     </div>
   );
 }
@@ -329,16 +439,18 @@ function Notice({ text, children }: { text: string; children?: ReactNode }) {
 /** Rows standing in while the first catalog read is on its way; never a "loading" card. */
 function Placeholder() {
   return (
-    <div aria-busy="true" className="grid gap-1 px-4 py-3">
-      {[0, 1].map((row) => (
-        <div key={row} className="flex items-center gap-3 py-2">
-          <Skeleton className="size-9 rounded-[10px]" />
-          <div className="grid flex-1 gap-1.5">
-            <Skeleton className="h-3.5 w-3/5" />
-            <Skeleton className="h-3 w-2/5" />
+    <div aria-busy="true" className="grid gap-2 px-3 py-2">
+      <div className="menubar-tile grid gap-2 p-2.5">
+        {[0, 1].map((row) => (
+          <div key={row} className="flex items-center gap-2.5 py-1">
+            <Skeleton className="size-8 rounded-[9px]" />
+            <div className="grid flex-1 gap-1.5">
+              <Skeleton className="h-3.5 w-3/5" />
+              <Skeleton className="h-3 w-2/5" />
+            </div>
           </div>
-        </div>
-      ))}
+        ))}
+      </div>
     </div>
   );
 }

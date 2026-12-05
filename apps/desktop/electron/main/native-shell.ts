@@ -1,3 +1,4 @@
+import os from "node:os";
 import path from "node:path";
 import {
   app,
@@ -30,10 +31,44 @@ import { translateNativeShell } from "./native-shell-copy";
 import { IDLE_TRAY_STATUS, type TraySessionStatus } from "./tray-sessions";
 
 const POPOVER_WIDTH = 360;
-const POPOVER_MIN_HEIGHT = 200;
-const POPOVER_MAX_HEIGHT = 720;
-/** Between the popover and the menu bar or taskbar, and the screen edges. */
-const POPOVER_GAP = 6;
+const POPOVER_MIN_HEIGHT = 180;
+const POPOVER_MAX_HEIGHT = 480;
+const POPOVER_DEFAULT_HEIGHT = 320;
+const POPOVER_SOLID_BG_LIGHT = "#ffffff";
+const POPOVER_SOLID_BG_DARK = "#16181d";
+/** Native surface material applied to the menu bar popover window. */
+export type PopoverMaterial = "vibrancy" | "acrylic" | "solid";
+
+/** Windows 11 22H2 (build 22621+) is required for Electron's acrylic backgroundMaterial. */
+export function isWindows11AcrylicSupported(release: string): boolean {
+  const [major = 0, _minor = 0, build = 0] = release
+    .split(".")
+    .map((part) => Number.parseInt(part, 10));
+  return major > 10 || (major === 10 && build >= 22621);
+}
+
+/** Chooses the native material tier for the popover, falling back to solid on Linux or a11y flags. */
+export function resolvePopoverMaterial(options: {
+  platform: NodeJS.Platform;
+  osRelease: string;
+  reducedTransparency: boolean;
+  highContrast: boolean;
+  forcedColors: boolean;
+}): PopoverMaterial {
+  if (options.reducedTransparency || options.highContrast || options.forcedColors) {
+    return "solid";
+  }
+  if (options.platform === "darwin") return "vibrancy";
+  if (options.platform === "win32" && isWindows11AcrylicSupported(options.osRelease)) {
+    return "acrylic";
+  }
+  return "solid";
+}
+
+/** Gap between the popover and the macOS menu bar (6 px) or Windows taskbar (8 px). */
+export function popoverGap(platform: NodeJS.Platform): number {
+  return platform === "win32" ? 8 : 6;
+}
 /** One step of the running arc; a turn takes RUNNING_FRAMES of them. */
 const FRAME_MS = 125;
 /** The arc where the design draws it, on the right, when motion is reduced. */
@@ -70,8 +105,14 @@ export class ElectronNativeShell {
   #frameTimer: ReturnType<typeof setInterval> | undefined;
   #popover: BrowserWindow | undefined;
   #popoverTray: Rectangle | undefined;
-  #popoverHeight = 480;
+  #popoverHeight = POPOVER_DEFAULT_HEIGHT;
   #popoverHiddenAt = 0;
+  #popoverMaterial: PopoverMaterial | undefined;
+  #popoverSolidDark: boolean | undefined;
+  #listeningNativeTheme = false;
+  readonly #onNativeThemeUpdated = () => {
+    this.syncPopoverAppearance();
+  };
 
   constructor(options: NativeShellOptions) {
     this.#options = options;
@@ -81,6 +122,54 @@ export class ElectronNativeShell {
   create(): void {
     this.#installApplicationMenu();
     this.#createTray();
+    if (!this.#listeningNativeTheme && typeof nativeTheme.on === "function") {
+      nativeTheme.on("updated", this.#onNativeThemeUpdated);
+      this.#listeningNativeTheme = true;
+    }
+  }
+
+  popoverMaterial(): PopoverMaterial {
+    return resolvePopoverMaterial({
+      platform: process.platform,
+      osRelease: os.release(),
+      reducedTransparency: Boolean(nativeTheme.prefersReducedTransparency),
+      highContrast: Boolean(nativeTheme.shouldUseHighContrastColors),
+      forcedColors: Boolean(nativeTheme.inForcedColorsMode),
+    });
+  }
+
+  syncPopoverAppearance(): void {
+    const popover = this.#popover;
+    if (!popover || popover.isDestroyed()) return;
+    const material = this.popoverMaterial();
+    const dark = Boolean(nativeTheme.shouldUseDarkColors);
+    const materialChanged = material !== this.#popoverMaterial;
+    const solidDarkChanged = material === "solid" && dark !== this.#popoverSolidDark;
+    if (materialChanged) {
+      if (process.platform === "darwin" && typeof popover.setVibrancy === "function") {
+        popover.setVibrancy(material === "vibrancy" ? "popover" : null);
+      } else if (
+        process.platform === "win32" &&
+        isWindows11AcrylicSupported(os.release()) &&
+        typeof popover.setBackgroundMaterial === "function"
+      ) {
+        popover.setBackgroundMaterial(material === "acrylic" ? "acrylic" : "none");
+      }
+    }
+    if ((materialChanged || solidDarkChanged) && typeof popover.setBackgroundColor === "function") {
+      popover.setBackgroundColor(
+        material === "solid"
+          ? dark
+            ? POPOVER_SOLID_BG_DARK
+            : POPOVER_SOLID_BG_LIGHT
+          : "#00000000",
+      );
+    }
+    this.#popoverMaterial = material;
+    this.#popoverSolidDark = material === "solid" ? dark : undefined;
+    if (materialChanged) {
+      popover.webContents.send("agentkib:popover-material-changed", material);
+    }
   }
 
   get trayAvailable(): boolean {
@@ -177,8 +266,14 @@ export class ElectronNativeShell {
 
   destroy(): void {
     this.#stopFrames();
+    if (this.#listeningNativeTheme && typeof nativeTheme.off === "function") {
+      nativeTheme.off("updated", this.#onNativeThemeUpdated);
+      this.#listeningNativeTheme = false;
+    }
     if (this.#popover && !this.#popover.isDestroyed()) this.#popover.destroy();
     this.#popover = undefined;
+    this.#popoverMaterial = undefined;
+    this.#popoverSolidDark = undefined;
     if (this.#tray && !this.#tray.isDestroyed()) this.#tray.destroy();
     this.#tray = undefined;
   }
@@ -481,6 +576,7 @@ export class ElectronNativeShell {
     // click must not open it again.
     if (Date.now() - this.#popoverHiddenAt < 300) return;
     this.#popoverTray = trayBounds;
+    this.syncPopoverAppearance();
     this.#placePopover(popover);
     popover.show();
     popover.focus();
@@ -489,6 +585,9 @@ export class ElectronNativeShell {
 
   async #getPopover(): Promise<BrowserWindow> {
     if (this.#popover && !this.#popover.isDestroyed()) return this.#popover;
+    const material = this.popoverMaterial();
+    const dark = Boolean(nativeTheme.shouldUseDarkColors);
+    const solidBackground = dark ? POPOVER_SOLID_BG_DARK : POPOVER_SOLID_BG_LIGHT;
     const popover = new BrowserWindow({
       width: POPOVER_WIDTH,
       height: this.#popoverHeight,
@@ -501,7 +600,12 @@ export class ElectronNativeShell {
       alwaysOnTop: true,
       skipTaskbar: true,
       hasShadow: true,
-      backgroundColor: nativeTheme.shouldUseDarkColors ? "#0a0a0a" : "#fafafa",
+      roundedCorners: true,
+      backgroundColor: material === "solid" ? solidBackground : "#00000000",
+      ...(material === "vibrancy"
+        ? { vibrancy: "popover" as const, visualEffectState: "active" as const }
+        : {}),
+      ...(material === "acrylic" ? { backgroundMaterial: "acrylic" as const } : {}),
       webPreferences: {
         preload: this.#options.preloadPath,
         contextIsolation: true,
@@ -510,6 +614,8 @@ export class ElectronNativeShell {
       },
     });
     this.#popover = popover;
+    this.#popoverMaterial = material;
+    this.#popoverSolidDark = material === "solid" ? dark : undefined;
     popover.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
     popover.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     popover.webContents.on("will-navigate", (event, targetUrl) => {
@@ -517,12 +623,21 @@ export class ElectronNativeShell {
         event.preventDefault();
       }
     });
+    popover.webContents.on("did-finish-load", () => {
+      if (!popover.isDestroyed()) {
+        popover.webContents.send("agentkib:popover-material-changed", this.popoverMaterial());
+      }
+    });
     popover.on("blur", () => popover.hide());
     popover.on("hide", () => {
       this.#popoverHiddenAt = Date.now();
     });
     popover.once("closed", () => {
-      if (this.#popover === popover) this.#popover = undefined;
+      if (this.#popover === popover) {
+        this.#popover = undefined;
+        this.#popoverMaterial = undefined;
+        this.#popoverSolidDark = undefined;
+      }
     });
     await popover.loadURL(this.#options.rendererUrl("menubar"));
     return popover;
@@ -532,20 +647,21 @@ export class ElectronNativeShell {
   #placePopover(popover: BrowserWindow): void {
     const tray = this.#popoverTray;
     if (!tray) return;
+    const gap = popoverGap(process.platform);
     const display = screen.getDisplayNearestPoint({
       x: Math.round(tray.x + tray.width / 2),
       y: Math.round(tray.y + tray.height / 2),
     });
     const area = display.workArea;
     const x = Math.min(
-      Math.max(Math.round(tray.x + tray.width / 2 - POPOVER_WIDTH / 2), area.x + POPOVER_GAP),
-      area.x + area.width - POPOVER_WIDTH - POPOVER_GAP,
+      Math.max(Math.round(tray.x + tray.width / 2 - POPOVER_WIDTH / 2), area.x + gap),
+      area.x + area.width - POPOVER_WIDTH - gap,
     );
-    const top = Math.max(area.y, Math.round(tray.y + tray.height + POPOVER_GAP));
-    const bottom = Math.min(area.y + area.height, Math.round(tray.y - POPOVER_GAP));
+    const top = Math.max(area.y, Math.round(tray.y + tray.height + gap));
+    const bottom = Math.min(area.y + area.height, Math.round(tray.y - gap));
     // The menu bar or a top taskbar leaves room below the icon; a bottom taskbar, above it.
     const below = tray.y + tray.height / 2 < area.y + area.height / 2;
-    const room = below ? area.y + area.height - POPOVER_GAP - top : bottom - area.y - POPOVER_GAP;
+    const room = below ? area.y + area.height - gap - top : bottom - area.y - gap;
     const height = Math.max(POPOVER_MIN_HEIGHT, Math.min(this.#popoverHeight, room));
     popover.setBounds({ x, y: below ? top : bottom - height, width: POPOVER_WIDTH, height }, false);
   }

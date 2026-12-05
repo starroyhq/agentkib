@@ -3,7 +3,11 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { REMOTE_ERROR_CODES, type UserTodoMutationResult } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  REMOTE_USER_TODO_CONTRACT,
+  type UserTodoMutationResult,
+} from "@agentkib/runtime-protocol";
 import { decodeApiError } from "@agentkib/web-client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -12,6 +16,13 @@ import {
 } from "../../../packages/backend/src/managed-ledger";
 import { requestUserTodo } from "../../../packages/backend/src/orchestration/user-todo-request";
 import { UserTodoService } from "../../../packages/backend/src/orchestration/user-todo-service";
+import { LocalConversationResponse } from "../electron/main/web/conversation-transport";
+import {
+  matchUserTodoRead,
+  matchUserTodoWrite,
+  readUserTodos,
+} from "../electron/main/web/routes/user-todos";
+import type { PostRouteContext } from "../electron/main/web/service-types";
 import { WebAccessService } from "../electron/main/web/service";
 
 describe("user todo conversation routes", () => {
@@ -21,6 +32,8 @@ describe("user todo conversation routes", () => {
   let received: Record<string, unknown>[];
   let busy: boolean;
   let loseReply: boolean;
+  let catalogIncludesLead: boolean;
+  let sourceWorkspace: string;
   let session: { id: string; workspace_id: string; agent: string };
 
   beforeEach(() => {
@@ -28,6 +41,8 @@ describe("user todo conversation routes", () => {
     received = [];
     busy = false;
     loseReply = false;
+    catalogIncludesLead = true;
+    sourceWorkspace = "workspace";
     session = { id: "lead", workspace_id: "workspace", agent: "codex" };
     const workspace = { id: "workspace", path: root, name: "Workspace" };
     todos = new UserTodoService(root, {
@@ -39,13 +54,22 @@ describe("user todo conversation routes", () => {
       staticDir: root,
       verifiedCodex: true,
       verifiedExperimental: true,
+      supportsCatalogScope: true,
       workspaceRequest: async () => [workspace],
       sessionRequest: async ({ host: { request } }) => {
         switch (request.operation) {
           case "user-todo":
             return requestUserTodo(todos, request);
           case "catalog":
-            return { workspaces: [workspace], sessions: [session] };
+            return { workspaces: [workspace], sessions: catalogIncludesLead ? [session] : [] };
+          case "catalog-scope":
+            return {
+              handled: true,
+              session:
+                request.sessionId === session.id
+                  ? { ...session, workspace_id: sourceWorkspace }
+                  : null,
+            };
           case "live":
             return {
               runtimeBootId: "runtime",
@@ -277,30 +301,82 @@ describe("user todo conversation routes", () => {
     },
   );
 
-  it("returns the same authorized projection on a stale revision as in the task summary", async () => {
+  it.each(["workspace", "outside-grant"])(
+    "uses the same source link authorization off the catalog page (%s)",
+    async (scope) => {
+      catalogIncludesLead = false;
+      sourceWorkspace = scope;
+      const todo = decision();
+      todos.store.write((writes) => writes.update(todo, todo.revision, { title: "Updated title" }));
+      const input = {
+        action: "choose",
+        id: todo.id,
+        revision: todo.revision,
+        requestId: randomUUID(),
+        optionId: "a",
+      };
+      const rejected = await web.localRequest("/user-todo", input);
+      const code = REMOTE_ERROR_CODES.userTodoChanged;
+      const summary = await web.localRequest("catalog?taskSummary=1");
+      expect(summary.status).toBe(200);
+      const body = summary.body as { taskSummary: { userTodos: { entries: unknown[] } } };
+      const current = body.taskSummary.userTodos.entries[0];
+      expect(current).toMatchObject({
+        id: todo.id,
+        title: "Updated title",
+        revision: todo.revision + 1,
+      });
+      const expected =
+        scope === "workspace"
+          ? { state: "released", sessionId: session.id }
+          : { state: "released" };
+      expect(current).toHaveProperty("source", expected);
+      expect(rejected.status).toBe(409);
+      expect(rejected.body).toEqual({ accepted: false, error: code, reason: code, todo: current });
+      expect(decodeApiError(rejected.status, rejected.body)).toMatchObject({ code, reason: code });
+      expect(received).toEqual([]);
+      todos.store.write((writes) => writes.update(todo, todo.revision + 1, { state: "done" }));
+      const history = await web.localRequest("/user-todo?workspaceId=workspace");
+      expect(history).toMatchObject({ status: 200, body: { entries: [{ id: todo.id }] } });
+      expect((history.body as { entries: unknown[] }).entries[0]).toHaveProperty(
+        "source",
+        expected,
+      );
+    },
+  );
+
+  it("keeps task summaries, archives, and mutations private on LAN", async () => {
     const todo = decision();
-    todos.store.write((writes) => writes.update(todo, todo.revision, { title: "Updated title" }));
-    const input = {
-      action: "choose",
-      id: todo.id,
-      revision: todo.revision,
-      requestId: randomUUID(),
-      optionId: "a",
-    };
-    const rejected = await web.localRequest("/user-todo", input);
-    const code = REMOTE_ERROR_CODES.userTodoChanged;
-    const summary = await web.localRequest("catalog?taskSummary=1");
-    expect(summary.status).toBe(200);
-    const body = summary.body as { taskSummary: { userTodos: { entries: unknown[] } } };
-    const current = body.taskSummary.userTodos.entries[0];
-    expect(current).toMatchObject({
-      id: todo.id,
-      title: "Updated title",
-      revision: todo.revision + 1,
-    });
-    expect(rejected.status).toBe(409);
-    expect(rejected.body).toEqual({ accepted: false, error: code, reason: code, todo: current });
-    expect(decodeApiError(rejected.status, rejected.body)).toMatchObject({ code, reason: code });
-    expect(received).toEqual([]);
+    const lan = new WebAccessService({ ...web.options, mode: "lan" });
+    try {
+      const path = REMOTE_USER_TODO_CONTRACT.path;
+      const url = new URL(`https://example.invalid${path}?workspaceId=workspace`);
+      const route: PostRouteContext = {
+        url,
+        path,
+        hash: "desktop-local",
+        res: new LocalConversationResponse(),
+        req: { headers: {}, async *[Symbol.asyncIterator]() {} },
+        control: { request: false, dispatched: false, priorUncertain: false },
+        trustedLocal: false,
+        lan: true,
+        legacyCodex: false,
+        legacyOperation: undefined,
+        body: {
+          action: "choose",
+          id: todo.id,
+          revision: todo.revision,
+          requestId: randomUUID(),
+          optionId: "a",
+        },
+      };
+      expect(await readUserTodos(lan, ["workspace"], route.hash)).toBeUndefined();
+      expect(matchUserTodoRead(lan, route)).toBeUndefined();
+      expect(matchUserTodoWrite(lan, route)).toBeUndefined();
+      expect(todos.store.get(todo)?.state).toBe("open");
+      expect(received).toEqual([]);
+    } finally {
+      await lan.dispose();
+    }
   });
 });

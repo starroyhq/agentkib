@@ -5,6 +5,7 @@ import {
   REMOTE_ROUTE,
   REMOTE_USER_TODO_CONTRACT,
   type UserTodoEntry,
+  type UserTodoHistoryPage,
   type UserTodoMutationResult,
   type UserTodoSummary,
 } from "@agentkib/runtime-protocol";
@@ -13,7 +14,7 @@ import { snapshotField } from "../catalog-stream";
 import { LocalConversationResponse } from "../conversation-transport";
 import { HttpError } from "../http-error";
 import { admitSessionAction } from "../session-actions";
-import { codexScope, historyAccessScope } from "../session-history";
+import { codexScope, historyAccessScope, sessionScope } from "../session-history";
 import type { PostRouteContext, RouteContext } from "../service-types";
 import type { WebAccessService } from "../service";
 import { handleControlPost } from "./controls";
@@ -31,15 +32,11 @@ type Dispatch = {
 export async function readUserTodos(
   svc: WebAccessService,
   workspaces: readonly string[],
-  catalog: unknown,
+  hash: string,
 ): Promise<UserTodoSummary | undefined> {
   if (!svc.options.sessionRequest || svc.options.mode === "lan") return;
-  const rows = snapshotField(catalog, "sessions");
-  const sessionIds = Array.isArray(rows)
-    ? rows.flatMap((row) => (typeof row?.id === "string" ? [row.id] : []))
-    : [];
   const result = await svc
-    .requestSession({ operation, todoAction: "summary", workspaces, sessionIds })
+    .requestSession({ operation, todoAction: "summary", workspaces })
     .catch((error: unknown) => {
       if (
         error instanceof RuntimeRequestError &&
@@ -50,8 +47,48 @@ export async function readUserTodos(
       if (todoFailureCode(error) === REMOTE_ERROR_CODES.orchestrationUnavailable) return undefined;
       throw error;
     });
-  if (result && typeof result === "object" && "count" in result && "entries" in result)
-    return result as UserTodoSummary;
+  if (result && typeof result === "object" && "count" in result && "entries" in result) {
+    const summary = result as UserTodoSummary;
+    return { ...summary, entries: await projectTodoLinks(svc, hash, summary.entries) };
+  }
+}
+
+function projectTodoLinks(svc: WebAccessService, hash: string, entries: UserTodoEntry[]) {
+  const checks = new Map<string, Promise<boolean>>();
+  const canRead = (sessionId?: string) => {
+    if (!sessionId) return false;
+    let check = checks.get(sessionId);
+    if (!check) {
+      check = sessionScope(svc, sessionId, hash, false).then(
+        () => true,
+        () => false,
+      );
+      checks.set(sessionId, check);
+    }
+    return check;
+  };
+  return Promise.all(
+    entries.map(async (todo) => {
+      const { sessionId, turnId, onBehalfOf, ...source } = todo.source;
+      const [readLead, readWorker] = await Promise.all([
+        canRead(sessionId),
+        canRead(onBehalfOf?.sessionId),
+      ]);
+      return {
+        ...todo,
+        source: {
+          ...source,
+          ...(readLead && { sessionId, turnId }),
+          ...(onBehalfOf && {
+            onBehalfOf: {
+              label: onBehalfOf.label,
+              ...(readWorker && { sessionId: onBehalfOf.sessionId }),
+            },
+          }),
+        },
+      };
+    }),
+  );
 }
 
 function todoFailureCode(error: unknown) {
@@ -87,17 +124,18 @@ export function matchUserTodoRead(svc: WebAccessService, { path, url, hash, res 
     const input = Object.fromEntries(url.searchParams) as Record<string, unknown>;
     for (const field of ["number", "limit"])
       if (input[field] !== undefined) input[field] = Number(input[field]);
-    const result = await svc
+    const result = (await svc
       .requestSession({
         operation,
         todoAction: "history",
         workspaces: before.workspaces,
         input,
       })
-      .catch(finishUserTodoError);
+      .catch(finishUserTodoError)) as UserTodoHistoryPage;
+    const entries = await projectTodoLinks(svc, hash, result.entries);
     if (before.token !== (await historyAccessScope(svc, hash)).token)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
-    return svc.json(res, 200, result);
+    return svc.json(res, 200, { ...result, entries });
   };
 }
 
@@ -195,6 +233,7 @@ async function writeUserTodo(svc: WebAccessService, context: PostRouteContext) {
     )) as UserTodoEntry | undefined;
     if (finished) result.todo = finished;
   }
+  if (result.todo) [result.todo] = await projectTodoLinks(svc, hash, [result.todo]);
   if (access.token !== (await historyAccessScope(svc, hash)).token)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
   verify();

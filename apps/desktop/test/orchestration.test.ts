@@ -56,6 +56,8 @@ import {
   finishManagedCommand,
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
+import { projectCatalogRoles } from "../../../packages/backend/src/orchestration-notifications";
+import { sessionDeleteRequiresManage } from "../electron/main/web/session-capability-projection";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { workerTaskTerminalKey } from "../../../packages/backend/src/orchestration-worker-task-recovery";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
@@ -141,6 +143,49 @@ it("holds new role registrations through an admitted delete and releases on fail
   await failed;
   await expect(assignWorker(orchestration)).resolves.toBe(WORKER);
 });
+
+it.each(["lead", "worker"] as const)(
+  "still requires management to delete a %s whose own agent is disabled",
+  async (role) => {
+    const sessionId = role === "lead" ? LEAD : WORKER;
+    const session = { agent: "devin", workspaceId: "w1", title: null } as const;
+    let enabled = true;
+    const { lanes } = host();
+    const orchestration = service({
+      ...lanes,
+      managed: async () => true,
+      providerEnabled: (agent) => agent !== session.agent || enabled,
+      session: (id) => (id === sessionId ? session : lanes.session(id)),
+    });
+    if (role === "lead") orchestration.designate(OWNER);
+    else await assignWorker(orchestration);
+    const rows = [{ id: sessionId, workspace_id: "w1", agent: session.agent }];
+    expect(projectCatalogRoles(rows, orchestration).sessions).toMatchObject([
+      { orchestration: { role } },
+    ]);
+
+    enabled = false;
+    const hidden = projectCatalogRoles(rows, orchestration);
+    expect(hidden.sessions).toEqual([{ ...rows[0], orchestrationDeleteProtected: true }]);
+    expect(sessionDeleteRequiresManage(hidden, sessionId, "w1")).toBe(true);
+    const remove = vi.fn(async () => undefined);
+    await expect(
+      Promise.resolve(
+        withSessionDeleteAdmission(
+          orchestration.registry,
+          { operation: "delete", sessionId },
+          true,
+          remove,
+        ),
+      ),
+    ).resolves.toMatchObject({
+      accepted: false,
+      reason: codes.permissionDenied,
+      controlOutcome: "not-dispatched",
+    });
+    expect(remove).not.toHaveBeenCalled();
+  },
+);
 
 function host(overrides: Partial<LaneHost> = {}) {
   const calls: Array<Record<string, unknown>> = [];
@@ -8232,6 +8277,7 @@ describe("orchestration service", () => {
     };
     const delivered = remember("already-reported");
     remember("canonical");
+    remember("reported-by-turn");
     const running = remember("still-running");
     const pending = remember();
     const refused = remember();
@@ -8244,6 +8290,7 @@ describe("orchestration service", () => {
       keys.rememberDurable(lane, workerTaskTerminalKey(delivered));
       keys.turnKeys(lane, "canonical", ["prior-history-alias"]);
       keys.rememberDurable(lane, "prior-history-alias");
+      keys.rememberDurable(lane, "reported-by-turn");
     });
 
     await subject.release(LEAD);
@@ -8256,10 +8303,32 @@ describe("orchestration service", () => {
     const deleting = randomUUID();
     subject.registry.rememberWorkerTask(LEAD, assigned.id, deleting);
     subject.workerTaskStarted(worker, deleting, "deleted-while-assigned");
+    const forget = vi.spyOn(subject.registry, "forgetReleasedSession");
     await subject.sessionGone(worker);
+    expect(forget).not.toHaveBeenCalled();
     expect(releasedRequestIds(root, worker)).toEqual([]);
     expect(subject.status(LEAD)?.lanes).toEqual([]);
   });
+
+  it.each(["unassigned", "lead"] as const)(
+    "clears released task identities when deleting the former Worker as %s",
+    async (role) => {
+      const root = directory();
+      const { lanes } = host();
+      const subject = service(lanes, root, "boot", undefined, (id) => id === LEAD || id === WORKER);
+      const worker = await assignWorker(subject);
+      const lane = subject.status(LEAD)!.lanes[0]!;
+      const requestId = randomUUID();
+      subject.registry.rememberWorkerTask(LEAD, lane.id, requestId);
+      subject.workerTaskStarted(worker, requestId, "old-turn");
+      subject.removeWorker(LEAD, worker);
+      expect(releasedRequestIds(root, worker)).toEqual([requestId]);
+      if (role === "lead") subject.designate({ ...OWNER, sessionId: worker });
+      await subject.sessionGone(worker);
+      expect(subject.status(worker)).toBeNull();
+      expect(releasedRequestIds(root, worker)).toEqual([]);
+    },
+  );
 
   it("caps released identities per session and diagnoses trimming of the oldest", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });

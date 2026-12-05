@@ -4,7 +4,6 @@ import {
   type SendLeadReport,
 } from "./orchestration/lead-report-wait";
 import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
-import { reconcileUserTodoReplies } from "./orchestration/user-todo-actions";
 import { userTodoTool } from "./orchestration/user-todo-input";
 import { UserTodoService } from "./orchestration/user-todo-service";
 import { completeSessionDeletion } from "./orchestration/session-deletion";
@@ -1214,7 +1213,7 @@ export class OrchestrationService {
     return (this.#catchingUp ??= this.#scanWorkers(now)
       .then(() => {
         if (this.#closed) return;
-        reconcileUserTodoReplies(this.userTodos);
+        this.userTodos.reconcile(now);
         return this.#reviews.pump.run();
       })
       .finally(() => {

@@ -29,6 +29,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/test/orchestration.test.ts` | `legacyUnconfirmedReports` | 校验激活暂停时保留可能已投递的旧汇报，以及已核实未派发的汇报可以显式恢复。 | 0.37.4 及更早的汇报 | 旧汇报迁移移除后，删除对应回归。 |
 | `packages/backend/src/sessions/managed-receipt-retention.ts` | `Legacy acknowledgements can omit the outcome field and carry only the accepted boolean.` | 旧回执未带 `controlOutcome` 时，按明确的 `accepted` 或 `reconciled` 字段判断是否已结清，使旧回执也能裁剪载荷并保留重放结论。 | 桌面旧数据迁移至 0.38.0（含） | 受支持的升级起点均写入 `controlOutcome`，且已检查旧存量的保留期和裁剪结果。 |
 | `packages/backend/src/sessions/managed-receipt-retention.ts` | `Compatibility: triggers assign receipt deadlines for older writers.` | 回退后的旧版可照常结清回执，由 SQLite 触发器补写 `prune_after`；迁移前缺少可靠结清时间的存量从清理器首次检查起计时。 | 桌面升级及回退至 0.38.0（含） | 所有受支持的写入方自行保存期限，且回退往返和存量夹具确认不再依赖触发器或首次检查补期限。 |
+| `apps/desktop/test/user-todo-routes.test.ts` | `legacyCodex` | 待办 LAN 授权夹具使用现行路由上下文，覆盖汇总、档案和写入。 | 仍包含旧 Codex 入口标记的路由上下文。 | 移除路由字段时同步删除夹具字段。 |
+| `apps/desktop/test/user-todo-routes.test.ts` | `legacyOperation` | 待办 LAN 写路由夹具按通用入口构造 POST 上下文。 | 仍包含旧 Codex 操作标记的 POST 上下文。 | 移除路由字段时同步删除夹具字段。 |
 | `apps/desktop/test/antigravity-permission-catalog.test.ts` | `legacyCodex` | 按宿主现行的 Provider 设置入口核对原生档位校验和完全访问门槛。 | 共存的旧 Codex 路由与 Provider 路由 | 删除旧路由标记时更新夹具。 |
 | `packages/backend/src/agents/claude/claude-host-state.ts` | `Legacy queue readers accept this optional field on version 1 records.` | `editedByDeviceId` 仅在编辑后写入，v1 旧行照常读取；旧版忽略该字段。原排队方继续用于撤回、汇报和原凭据核对。 | 桌面旧数据读写至 0.38.0（含） | 受支持的回退目标均识别该字段，且用含缺字段旧行的往返夹具验证后，移除旧读端兼容登记。 |
 | `packages/backend/src/agents/claude/claude-goal-usage.ts` | `Legacy terminal usage was already included in tokensUsed. Unknown outcomes were not.` | 保留旧宿主状态里已计入预算的轮次，升级时不重复计数。 | 旧数据迁移至 0.38.0（含） | 所有支持的升级起点均写入 `usageAccounted` 且存量数据完成迁移后移除。 |

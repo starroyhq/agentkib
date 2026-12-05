@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { REMOTE_ERROR_CODES, type UserTodoEntry } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import type { Lead } from "../orchestration-registry";
+import { reconcileUserTodoReplies } from "./user-todo-actions";
 import { readUserTodoHistory, readUserTodoTool } from "./user-todo-input";
 import { projectUserTodoSummary } from "./user-todo-projection";
 import { UserTodoStore, type NewUserTodo, type StoredUserTodo } from "./user-todo-store";
@@ -34,6 +35,7 @@ type UserTodoHost = {
 
 export class UserTodoService {
   readonly store: UserTodoStore;
+  #lastReconcile?: number;
 
   constructor(
     readonly dataDir: string,
@@ -68,7 +70,17 @@ export class UserTodoService {
     );
   }
 
+  reconcile(now = Date.now()): void {
+    if (this.#lastReconcile !== undefined) {
+      const elapsed = now - this.#lastReconcile;
+      if (elapsed >= 0 && elapsed < 60_000) return;
+    }
+    reconcileUserTodoReplies(this, now);
+    this.#lastReconcile = now;
+  }
+
   summary(workspaces: readonly string[], readSessionIds?: readonly string[]) {
+    this.reconcile();
     return this.#project(this.store.active(workspaces), workspaces, readSessionIds);
   }
 

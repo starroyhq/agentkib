@@ -68,7 +68,7 @@ export async function taskSummary(
   // A stream invalidation must observe a read started after that notification.
   const source = catalog ? catalog.result : await svc.runtime(catalogReadRequest("task-summary"));
   const access = await historyAccessScope(svc, hash, catalog?.workspaces);
-  const userTodos = await readUserTodos(svc, access.workspaces, source);
+  const userTodos = await readUserTodos(svc, access.workspaces, hash);
   if (userTodos && access.token !== (await historyAccessScope(svc, hash)).token)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
   const current = svc.grant(hash);

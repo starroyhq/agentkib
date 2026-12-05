@@ -800,7 +800,10 @@ describe("restarting an AgentKib Codex worker", () => {
 });
 
 describe("a Codex Project Agent's thread", () => {
-  async function queuedWorker(change: (server: EventEmitter, turnId: string) => void) {
+  async function queuedWorker(
+    change: (server: EventEmitter, turnId: string) => void,
+    observedBootId?: string,
+  ) {
     const f = fixture();
     expect(await f.send()).toMatchObject({ accepted: true });
     expect(await f.sendWithState(await f.live(), { operation: "queue-add" })).toMatchObject({
@@ -826,12 +829,15 @@ describe("a Codex Project Agent's thread", () => {
           expect(intent).toBe("codex-worker-turn");
           expect(request.expectedRevision).toBe(before.revision);
           expect(request.turnId).toBe(turnId);
+          expect(request.runtimeBootId).toBe(observedBootId ?? before.runtimeBootId);
           change(server, turnId);
           await f.live();
           return provider.workerTurnSend(request);
         },
         workerReceipt: (receipt, deviceId) => provider.receipt(receipt, deviceId),
-        live: f.live,
+        live: observedBootId
+          ? async () => ({ ...(await f.live()), runtimeBootId: observedBootId })
+          : f.live,
         events: async () => [],
         session: (sessionId) =>
           sessionId === worker ? { agent: "codex", workspaceId: "workspace", title: null } : null,
@@ -981,6 +987,29 @@ describe("a Codex Project Agent's thread", () => {
         readControlReceipt(f.root, { requestId: result.requestId, deviceId: "fixture" }),
       ).toMatchObject({ status: "not-dispatched", operation });
       expect(f.methods.filter((method) => method === nativeMethod)).toHaveLength(priorCalls);
+    });
+
+    it("records an undispatched receipt when the worker's observed boot has expired", async () => {
+      const previousBoot = "previous-boot";
+      const { f, lead, before } = await queuedWorker(() => {}, previousBoot);
+      expect(before.runtimeBootId).not.toBe(previousBoot);
+      const priorCalls = [...f.methods];
+      const reply = await lead.call("project-agent", "worker_send", {
+        worker: "worker-1",
+        mode,
+        text: "This instruction was based on the previous runtime boot.",
+      });
+      const result = JSON.parse(reply.text);
+      expect(result, reply.text).toMatchObject({
+        accepted: false,
+        operation,
+        controlOutcome: "not-dispatched",
+        reason: "stale-or-disabled-control",
+      });
+      expect(
+        readControlReceipt(f.root, { requestId: result.requestId, deviceId: "fixture" }),
+      ).toMatchObject({ status: "not-dispatched", operation });
+      expect(f.methods).toEqual(priorCalls);
     });
 
     it("keeps strict public revision checks for a direct control", async () => {

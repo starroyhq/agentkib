@@ -55,6 +55,7 @@ import {
   removeUnattemptedReportParts,
   reportRetryDelay,
   takeHeldReports,
+  withheldReportNotice,
   type ReportDelivery,
   type ReportFailure,
   type ReportPart,
@@ -88,6 +89,8 @@ export const LEAD_DEFAULTS = Object.freeze({
 const MAX_RECORDS = 200;
 const MAX_REPORTED_TURNS = 64;
 const MAX_PENDING_REPORTS = 32;
+const MAX_RETAINED_REPORTS = 32;
+const MAX_RETAINED_REPORT_BYTES = 512_000;
 const MAX_PENDING_TASK_TITLES = 256;
 const WORKER_RESTART_WINDOW_MS = 60 * 60_000;
 const MAX_WORKER_RESTARTS = 3;
@@ -1026,14 +1029,35 @@ export function addLeadRecord(
   });
 }
 
-function pruneUnattemptedReports(lead: Lead, removedLaneIds: ReadonlySet<string>): void {
-  for (const report of removeUnattemptedReportParts(lead, removedLaneIds)) {
-    (lead.legacyUnconfirmedReports ??= []).push(report.text);
-    addLeadRecord(lead, "report-delivery", null, report.reportId, "retained", {
-      phase: "route",
-      code: "report-authorization-changed",
-    });
+/** Keep whole report bodies. The independent journal carries their disposition. */
+export function retainReportTexts(lead: Lead, texts: string[]): void {
+  const archive = (lead.legacyUnconfirmedReports ??= []);
+  const recent = archive.concat(texts).slice(-MAX_RETAINED_REPORTS);
+  let bytes = 0;
+  let first = recent.length;
+  while (first > 0) {
+    bytes += Buffer.byteLength(recent[first - 1]!);
+    if (bytes > MAX_RETAINED_REPORT_BYTES) break;
+    first--;
   }
+  archive.splice(0, archive.length, ...recent.slice(first));
+}
+
+function pruneUnattemptedReports(lead: Lead, removedLaneIds: ReadonlySet<string>): void {
+  removeUnattemptedReportParts(lead, removedLaneIds, (report) => {
+    const canSplit = Boolean(report.parts?.length);
+    addLeadRecord(
+      lead,
+      "report-delivery",
+      null,
+      report.reportId,
+      canSplit ? "not-dispatched" : "retained",
+      { phase: "route", code: "report-authorization-changed" },
+    );
+    if (canSplit) return [];
+    retainReportTexts(lead, [report.text]);
+    return [withheldReportNotice(lead, report)];
+  });
 }
 
 function migrateReportDelivery(lead: Lead): void {
@@ -1053,7 +1077,7 @@ function migrateReportDelivery(lead: Lead): void {
   }
   delete lead.pendingQuitReports;
   if (uncertain.length) {
-    (lead.legacyUnconfirmedReports ??= []).push(...uncertain);
+    retainReportTexts(lead, uncertain);
     addLeadRecord(lead, "report-delivery", null, null, "retained", {
       phase: "confirmation",
       code: "legacy-outcome-unknown",

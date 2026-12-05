@@ -10,7 +10,7 @@ import {
   scheduleReceipt,
 } from "../agents/claude/claude-schedule-recovery";
 import { beginManagedLedgerWrite, openManagedLedger } from "../managed-ledger";
-import { addLeadRecord, type Lead } from "../orchestration-registry";
+import { addLeadRecord, retainReportTexts, type Lead } from "../orchestration-registry";
 import { awaitsProviderResume, takeHeldReports, type ReportDelivery } from "../report-delivery";
 import type { UsageLimit } from "../usage-limit";
 import {
@@ -275,7 +275,7 @@ export function parkProviderWork(
         const delivery = { reportId: randomUUID(), quitLaneId: report.laneId, text: report.text };
         if (!deliveryBelongs(delivery)) return true;
         if (report.attempted) {
-          (lead.legacyUnconfirmedReports ??= []).push(report.text);
+          retainReportTexts(lead, [report.text]);
           retiredQuitReport = true;
         } else (lead.reportDeliveries ??= []).push(delivery);
         return false;
@@ -344,14 +344,14 @@ export function parkProviderWork(
       if (deliveryBelongs(report)) continue;
       // Changing an old pause reason must not bypass the registry's unconfirmed-report migration.
       if (unconfirmedPending && pauseChanged) {
-        (lead.legacyUnconfirmedReports ??= []).push(report.text);
+        retainReportTexts(lead, [report.text]);
         retainedPending = true;
         continue;
       }
       lead.pendingReports.push(report.text);
       (lead.pendingReportParts ??= []).push(report.parts ?? null);
     }
-    if (retainedPending) {
+    if (retiredQuitReport || retainedPending) {
       lead.records ??= [];
       addLeadRecord(lead, "report-delivery", null, null, "retained", {
         phase: "confirmation",

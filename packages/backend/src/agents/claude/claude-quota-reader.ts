@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -16,6 +16,7 @@ import { timestamp } from "../../timestamps";
 import { CLAUDE_CONFIG_DIR_VARIABLE } from "./claude-config";
 
 const READ_TIMEOUT_MS = 15_000;
+const accountKeySecret = randomBytes(32);
 const CLI_ARGS = [
   "-p",
   "--no-session-persistence",
@@ -138,7 +139,7 @@ function projectQuota(
   return { windows, ...(extraUsage && { extraUsage }) };
 }
 
-type Account = NativeQuotaIdentity & { accountKey: string | null };
+type Account = NativeQuotaIdentity & { organizationId?: string };
 
 function readAccount(output: CommandOutput): Account | Unavailable {
   const auth = jsonRecord(output.bytes.toString("utf8"));
@@ -151,14 +152,7 @@ function readAccount(output: CommandOutput): Account | Unavailable {
   const accountEmail = text(auth.email);
   const organizationId = text(auth.orgId);
   const plan = text(auth.subscriptionType);
-  const accountKey =
-    accountEmail && organizationId
-      ? createHash("sha256")
-          .update(JSON.stringify(["claude", accountEmail.toLowerCase(), organizationId]))
-          .digest("hex")
-      : null;
   return {
-    accountKey,
     ...(accountEmail && { accountEmail }),
     ...(organizationId && { organizationId }),
     ...(plan && { plan }),
@@ -292,7 +286,15 @@ export function createClaudeQuotaReader(
       )
         return unavailable("read-failed");
       signal.throwIfAborted();
-      const { accountKey, ...identity } = after;
+      const { organizationId, ...identity } = after;
+      const accountKey =
+        identity.accountEmail && organizationId
+          ? createHmac("sha256", accountKeySecret)
+              .update(
+                JSON.stringify(["claude", identity.accountEmail.toLowerCase(), organizationId]),
+              )
+              .digest("hex")
+          : null;
       return {
         state: "ready",
         sample: {

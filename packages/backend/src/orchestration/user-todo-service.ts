@@ -143,7 +143,7 @@ export class UserTodoService {
         );
       return { accepted: true, ...this.#project(rows, [workspaceId]) };
     }
-    let created = false;
+    let notify = false;
     let changed = false;
     const todo = this.store.write((writes, database) => {
       const current = this.#assertLead(database, lead);
@@ -170,13 +170,16 @@ export class UserTodoService {
             },
           }),
         };
-        created = changed = true;
+        changed = true;
+        const urgency = fields.urgency ?? "normal";
+        notify = urgency === "blocking";
         writes.prune(workspaceId, new Date());
         return writes.create({
           ...fields,
           workspaceId,
           origin: source,
-          urgency: fields.urgency ?? "normal",
+          urgency,
+          ...(notify && { blockingNoticeIssued: true }),
         });
       }
       const key = { id: input.id, workspaceId };
@@ -215,10 +218,22 @@ export class UserTodoService {
       )
         throw new Error(REMOTE_ERROR_CODES.invalidInput);
       assertOptions({ ...item, ...patch });
-      return writes.update(key, item.revision, patch, now.toISOString())!;
+      notify =
+        patch.urgency === "blocking" && item.urgency !== "blocking" && !item.blockingNoticeIssued;
+      // Compatibility: Older blocking todos have no notice marker.
+      const noticeIssued = notify || item.urgency === "blocking";
+      return writes.update(
+        key,
+        item.revision,
+        {
+          ...patch,
+          ...(noticeIssued && { blockingNoticeIssued: true }),
+        },
+        now.toISOString(),
+      )!;
     });
     if (changed) this.host.changed();
-    if (created && todo.urgency === "blocking") this.host.urgent?.(todo);
+    if (notify) this.host.urgent?.(todo);
     return { accepted: true, todo: this.entry(todo, [workspaceId]) };
   }
 

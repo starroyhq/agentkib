@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -37,7 +38,7 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
 });
 
-function fixture(plan: Record<string, unknown> = {}) {
+function fixture(plan: Record<string, unknown> = {}, createReader = createClaudeQuotaReader) {
   const root = mkdtempSync(path.join(tmpdir(), "ak-fixture-claude-quota-"));
   const script = path.join(root, "cli.cjs");
   const transcript = path.join(root, "frames.jsonl");
@@ -111,7 +112,7 @@ function fixture(plan: Record<string, unknown> = {}) {
     root,
     commands,
     run,
-    read: createClaudeQuotaReader(commands, environment),
+    read: createReader(commands, environment),
     frames: (): Record<string, unknown>[] =>
       existsSync(transcript)
         ? readFileSync(transcript, "utf8")
@@ -132,7 +133,7 @@ describe("Claude native quota", () => {
       state: "ready",
       sample: {
         accountKey: expect.stringMatching(/^[0-9a-f]{64}$/),
-        identity: { accountEmail: account.email, organizationId: account.orgId, plan: "max" },
+        identity: { accountEmail: account.email, plan: "max" },
         sampledAtMs: expect.any(Number),
         windows: [
           { kind: "session", usedPercent: 25.5, resetAtMs: Date.parse("2026-12-04T20:00:00Z") },
@@ -177,6 +178,29 @@ describe("Claude native quota", () => {
       message: { role: "user", content: [{ type: "text", text: "/usage" }] },
     });
     expect(authAgain).toEqual(auth);
+  });
+
+  it("uses a process-local account key that keeps distinct organizations separate", async () => {
+    const readKey = async (profile: typeof account, createReader = createClaudeQuotaReader) => {
+      const result = await fixture({ account: profile }, createReader).read(
+        new AbortController().signal,
+      );
+      expect(result.state).toBe("ready");
+      if (result.state !== "ready") throw new Error(result.reason);
+      return result.sample.accountKey;
+    };
+    const key = await readKey(account);
+    const oldFingerprint = createHash("sha256")
+      .update(JSON.stringify(["claude", account.email, account.orgId]))
+      .digest("hex");
+    expect(key).toMatch(/^[0-9a-f]{64}$/);
+    expect(key).not.toBe(oldFingerprint);
+    expect(await readKey({ ...account, email: account.email.toUpperCase() })).toBe(key);
+    expect(await readKey({ ...account, orgId: "different-org" })).not.toBe(key);
+    vi.resetModules();
+    const reloaded =
+      await import("../../../packages/backend/src/agents/claude/claude-quota-reader");
+    expect(await readKey(account, reloaded.createClaudeQuotaReader)).not.toBe(key);
   });
 
   it.each([

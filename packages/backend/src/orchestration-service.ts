@@ -1872,6 +1872,10 @@ export class OrchestrationService {
             : canUseHeldReport(current) && this.#assignedReport(current, report);
         if (!allowed(lead)) {
           if (!report.quitLaneId) {
+            if (this.registry.pruneDepartedReportSources(lead, report)) {
+              this.delegationChanged();
+              continue;
+            }
             this.#delayReport(lead, report, now, started, {
               phase: "route",
               code: "report-authorization-changed",

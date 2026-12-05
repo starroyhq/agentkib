@@ -2,6 +2,8 @@
 
 终端连接通过 Mods 插件观察和控制用户已经启动的 Claude Code。桌面与 Web 共用会话界面，读取 [Claude Code 的 SessionProvider](../../packages/backend/src/agents/claude/session-provider.ts) 返回的执行归属与能力。已连接时由终端执行。空闲会话发送时也可由 AgentKib 自动启动后台 CLI。每次启动都核对占用、身份、指纹、版本与权限。
 
+从 AgentKib 0.37.9 和桥接插件 0.5.26 起，双方支持首帧登记时，主控汇报在桌面和配对 Web 首次读到原生消息时即可显示为卡片。旧组合继续等轮次回执后补齐显示。
+
 ## 首次连接
 
 本期原生连接限 macOS，最低 Claude Code **2.1.301**，插件合约版本为 **0.4.0**，更新的插件同样可以连接（见“版本与能力检查”）。CLI 使用最低稳定版本与显式能力检查，不再要求精确锁版。已完成原生验收的版本正常连接；更高但尚未验证的版本通过能力检查后同样允许连接，不常驻显示未验证提示（“连接终端”对话框和会话页都不显示），确实依赖版本的功能在用到时说明，例如 CLI 低于最低版本时。放宽版本不保证所有未来版本兼容：从 AgentKib 发消息在每个版本上都经过同一套插件核对，结果无法确认时停用发送（见“发送和排队”）。Windows/Linux 不开放终端连接；组织策略、safe mode 或禁用 hooks 仍可能阻止插件加载。托管设置或 Team、Enterprise 登录会让 Claude Code 加载 sec-default，它跳过用户安装插件的 `classic.*` hooks（包括 PermissionRequest），插件本身照常加载，等待审批改由 `tool.check` 发现（见“能力和状态”）。

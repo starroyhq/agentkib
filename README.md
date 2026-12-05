@@ -30,15 +30,14 @@ After an update, AgentKib switches to the new version when you reopen it. When u
 
 The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
 
-## What’s new in 0.37.8
+## What’s new in 0.37.9
 
-- The default Project Agent policy reminds you every 25 consecutive automatic turns and keeps delegation running. A paired Claude Code terminal can recover Worker tools and unsent reports while earlier work is being checked.
-- On macOS, AgentKib shows when a managed Claude Code write lock needs a restart. Start the updated app, then restart the same Mac. The affected conversation can stay closed.
-- Desktop and paired Web show the managed Claude Code queue above the composer, keep line breaks when you edit queued messages, and let you expand answered question cards.
-- Desktop lists keep the selected detail during filtering and paging. On desktop and paired Web, typing while reading earlier messages keeps the visible text in place.
-- Compatible DeepSeek Harness sessions use the AgentKib queue for messages queued from the app. Before quitting or replacing the host, AgentKib warns if this would interrupt messages waiting in DeepSeek Harness itself.
+- Desktop and paired Web put queue pause and resume beside the first queued message and show **Retry** when the queue is temporarily unreadable. The conversation index jumps between loaded turns.
+- Project Agents group routine Worker reports and can notify you if reports are stuck. Removing a Worker withdraws its undispatched tasks, and completed reviews can still report their results.
+- Project Agent tools can create user to-dos. Supported clients can read them within authorized workspaces and open their sources when permitted.
+- Branching from a write-locked Claude Code conversation can carry your draft and attachments into the new branch. DeepSeek Harness runs its native queue before the AgentKib queue.
 
-See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0378).
+See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0379).
 
 ## Get started
 

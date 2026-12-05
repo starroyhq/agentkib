@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.37.9
+
+### English
+
+- On desktop and paired Web, the first queued message carries the pause or resume icon at its right edge. A temporary queue read failure offers **Retry**. Keyboard Enter saves an edit, while a touch keyboard can still insert a line break. The model picker follows the dark theme.
+- A conversation index on desktop and paired Web jumps to turns already loaded and offers a way to load earlier turns. The composer keeps its controls during background refreshes. When you branch from a write-locked Claude Code conversation, the new branch receives the draft and its attachments after confirmation. You can still remove unclaimed queued messages from the locked conversation.
+- Project Agents with multiple Workers group ordinary reports in a 60-second window. Urgent reports can close the window early. An unreachable Project Agent with reports waiting for more than 10 minutes triggers one notification through the question category. A finished Worker review can still report its result after a participant is removed. If an older report cannot safely be separated from a removed Worker’s content, the Project Agent receives a separate message without the original text.
+- Deleting a Project Agent conversation shows the effect on its Workers. Removing a Worker or releasing a Project Agent withdraws its undispatched tasks. A late result from the old assignment cannot reach the new Project Agent. Worker reviews can continue when a participant’s usage limit resets.
+- Project Agent tools can create user to-dos with options or a written response. A blocking to-do can trigger a desktop notification. Supported clients can read a to-do and its history within their allowed workspaces. A source link appears only when that client can open the source conversation.
+- A compatible Claude Code terminal bridge shows a Project Agent report as a card from the first readable frame. DeepSeek Harness’s native queue runs before AgentKib’s queue. If AgentKib cannot confirm that a previously moved item was removed from the native queue, it puts its copy back into a paused queue for review.
+- The desktop app uses Electron 44.12.1. Claude Code sending diagnostics can tie together a send and its receipt using a short request fingerprint, and distinguish a paired device’s direct and relay routes. They omit message text and original IDs.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0379) for rollback behavior and known limits.
+
+### 简体中文
+
+- 桌面和配对 Web 的待发队列在首项最右侧显示暂停或恢复图标。暂时读不到队列时可点「重试」。用实体键盘编辑待发消息时按回车保存，触屏键盘可用回车换行。模型选择器跟随深色主题。
+- 桌面和配对 Web 的会话索引可跳到已加载的轮次，也可从索引加载更早的轮次。后台刷新期间保留已显示的输入栏控件。从写入锁定的 Claude Code 会话建立分支时，确认后把草稿和附件移到分支。锁定会话中尚未被认领的待发项仍可移除。
+- 项目 Agent 指派多个 Worker 时，在 60 秒窗口内合并常规汇报。紧急汇报可提前结束等待。主控不可达且汇报待投超过 10 分钟时，经「提问」分类提醒一次。参与者移出后，已经结束的 Worker 审查仍可汇报结果。旧汇报若无法和已移出的 Worker 正文安全拆开，主控会收到一条独立消息，里面没有旧汇报正文。
+- 删除项目 Agent 会话时会确认对 Worker 的影响。移出 Worker 或取消项目 Agent 会撤回它原先尚未派发的任务，旧任务的迟到结果不会投给新主控。Worker 审查可在参与者的额度恢复后继续。
+- 项目 Agent 可以用工具向用户添加待办，提供选项或接收自填答案。阻塞待办可触发电脑通知。支持该功能的客户端可读取授权工作区的待办和档案，有权打开来源会话时才显示链接。
+- 使用兼容的 Claude Code 终端插件时，主控汇报从首个可读帧就显示为卡片。DeepSeek Harness 的原生待发先执行。迁回待发项时若无法核实它已从原生队列移除，AgentKib 会把副本放回宿主队列并暂停，等用户查看。
+- 桌面版使用 Electron 44.12.1。Claude Code 发送诊断用短指纹关联发送和回执，并区分配对设备经直连还是中继到达。导出不含消息正文或原始 ID。
+
+降级表现和已知限制见[升级指南](docs/UPGRADING.md#更新至-0379)。
+
+### 繁體中文
+
+- 桌面和配對 Web 的待發佇列在首項最右側顯示暫停或恢復圖示。暫時讀不到佇列時可按「重試」。使用實體鍵盤編輯待發訊息時，按 Enter 儲存，觸控鍵盤仍可用 Enter 換行。模型選擇器會跟隨深色主題。
+- 桌面和配對 Web 的對話索引可跳到已載入的輪次，也可載入更早的輪次。背景更新期間會保留已顯示的輸入欄控制項。從寫入鎖定的 Claude Code 對話建立分支時，確認後會將草稿和附件移到分支。鎖定對話中尚未被認領的待發項目仍可移除。
+- 專案 Agent 指派多個 Worker 時，會在 60 秒內合併一般回報。緊急回報可提前結束等待。主控無法連線且有回報等候超過 10 分鐘時，透過「提問」類別提醒一次。參與者移除後，已結束的 Worker 審查仍可回報結果。舊回報若無法和已移除 Worker 的正文安全拆開，主控會收到一則獨立訊息，裡面沒有舊回報正文。
+- 刪除專案 Agent 對話時會確認對 Worker 的影響。移除 Worker 或取消專案 Agent 會撤回原先尚未派發的任務，舊任務的遲到結果不會送給新主控。Worker 審查可在參與者的用量上限重設後繼續。
+- 專案 Agent 可透過工具為使用者新增待辦，提供選項或接收自填答案。阻塞待辦可觸發電腦通知。支援此功能的用戶端可讀取已授權工作區的待辦和封存記錄，具備開啟來源對話的權限時才會顯示連結。
+- 使用相容的 Claude Code 終端機外掛時，主控回報從第一個可讀取的畫面就顯示為卡片。DeepSeek Harness 的原生待發會優先執行。若無法確認移回的待發項目已從原生佇列移除，AgentKib 會將副本放回主機佇列並暫停，等使用者檢查。
+- 桌面版使用 Electron 44.12.1。Claude Code 傳送診斷用短指紋關聯傳送和回執，並區分配對裝置經直連或中繼抵達。匯出不含訊息正文或原始 ID。
+
+降級行為和已知限制請參閱[升級指南](docs/UPGRADING.md#更新至-0379)。
+
+### 日本語
+
+- デスクトップとペアリング済みの Web では、送信待ちキューの先頭項目の右端に、一時停止または再開のアイコンが表示されます。キューを一時的に読み取れない場合は再試行できます。物理キーボードの Enter で編集を保存し、タッチキーボードの Enter では改行できます。モデル選択画面はダークテーマに対応します。
+- デスクトップとペアリング済みの Web の会話インデックスから、読み込み済みのターンに移動したり、以前のターンを読み込んだりできます。バックグラウンドで更新しても入力欄の操作ボタンが残ります。書き込みがロックされた Claude Code セッションから分岐すると、確定後に下書きと添付ファイルが分岐先に移ります。元のセッションでも、処理が始まっていないキュー項目は削除できます。
+- 複数の Worker を割り当てると、プロジェクト Agent への通常の報告が 60 秒の間にまとめられます。緊急の報告が来た場合は早く送信されます。プロジェクト Agent に接続できず、報告が 10 分を超えて待機すると、「質問」カテゴリで一度通知します。参加者を外した後も、完了した Worker レビューの結果は届きます。外した Worker の内容を分離できない旧形式の報告については、元の本文を含まない別メッセージが届きます。
+- プロジェクト Agent のセッションを削除するときに、Worker への影響を確認できます。Worker の割り当て解除やプロジェクト Agent の解除では、まだ送られていない元のタスクが取り消されます。遅れて届いた結果が新しいプロジェクト Agent に送られることはありません。参加者の使用上限がリセットされると Worker レビューを再開できます。
+- プロジェクト Agent のツールからユーザーの ToDo を作成できます。選択肢または自由入力で回答でき、作業を止めている ToDo はデスクトップに通知できます。対応するクライアントは許可されたワークスペース内の ToDo と履歴を読み取り、元の会話を開く権限がある場合にリンクを表示します。
+- 対応する Claude Code ターミナルプラグインでは、プロジェクト Agent への報告が最初に読み取れる時点からカードとして表示されます。DeepSeek Harness 側の送信待ちが先に処理されます。移行中に元のキューから削除されたことを確認できない項目は、確認できるように AgentKib の一時停止中のキューに戻します。
+- デスクトップアプリは Electron 44.12.1 を使用します。Claude Code の送信診断は短い指紋で送信と受領記録を関連付け、ペアリング済みデバイスの直接接続とリレーを区別します。エクスポートにはメッセージ本文や元の ID は含まれません。
+
+ダウングレード時の動作と既知の制限は[アップグレードガイド](docs/UPGRADING.md#updating-to-0379)を参照してください。
+
 ## 0.37.8
 
 ### English

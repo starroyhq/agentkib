@@ -218,7 +218,7 @@ describe("trusted Claude owner boundary", () => {
       ],
       sessions: [
         session("lead", "project", { agent: "claude-code" }),
-        session("api", "branch", { origin: "execution" }),
+        session("api", "branch", { origin: "execution", indexedSessionIds: ["api-alias"] }),
         session("other-workspace", "unrelated"),
         session("already-worker", "project", {
           orchestration: { role: "worker", leadId: "another-lead" },
@@ -229,6 +229,7 @@ describe("trusted Claude owner boundary", () => {
     });
     for (const [worker, reason] of [
       ["other-workspace", "worker-outside-project"],
+      ["api-alias", "worker-outside-project"],
       ["archived", "worker-outside-project"],
       ["remote", "worker-outside-project"],
       ["already-worker", "session-is-a-worker"],
@@ -256,7 +257,7 @@ describe("trusted Claude owner boundary", () => {
       deviceId: "agentkib-local-owner",
     });
     expect(vi.mocked(deps.runtime).mock.calls).toEqual(
-      Array.from({ length: 5 }, () => [{ operation: "catalog" }]),
+      Array.from({ length: 6 }, () => [{ operation: "catalog" }]),
     );
   });
 

@@ -295,6 +295,7 @@ test("user todos extend the optional task summary without changing the previous 
     readFileSync(new URL("./fixtures/user-todos.json", import.meta.url), "utf8"),
   ) as Record<"legacy" | "empty" | "current", { taskSummary: ConversationTaskSummary }> & {
     actions: Record<"chooseOption" | "chooseText" | "defer", UserTodoMutationRequest>;
+    replyLengthCases: Array<{ scalar: string; count: number; accepted: boolean }>;
     results: Record<
       "accepted" | "stale" | "sourceDeleted" | "notDispatched" | "alreadyResolved",
       UserTodoMutationResult
@@ -303,6 +304,14 @@ test("user todos extend the optional task summary without changing the previous 
     history: { page: UserTodoHistoryPage };
   };
   assert.equal(optional, true);
+  for (const { scalar, count, accepted } of samples.replyLengthCases)
+    assert.equal(
+      matchesBodySchema(
+        { ...samples.actions.chooseText, text: scalar.repeat(count) },
+        schema.$defs.UserTodoChooseRequest,
+      ),
+      accepted,
+    );
   assert.equal(operation, "user-todo");
   assert.equal(tool, "worker_usertodo");
   assert.match(tool, /^worker_[a-z]{1,16}$/);

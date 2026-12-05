@@ -25,6 +25,8 @@ export function requestUserTodo(
 ) {
   if (!service) throw new Error(REMOTE_ERROR_CODES.orchestrationUnavailable);
   const workspaces = scope.parse(params.workspaces);
+  // Compatibility: Only a desktop that verifies source links requests candidates.
+  const sourceLinks = params.sourceLinkCandidates === true ? "candidates" : undefined;
   switch (params.todoAction) {
     case "notification-open": {
       const { workspaceId, leadSessionId, ids } = notification.parse(params.input);
@@ -38,16 +40,18 @@ export function requestUserTodo(
     case "summary":
       return service.summary(
         workspaces,
-        params.sessionIds === undefined ? undefined : scope.parse(params.sessionIds),
+        sourceLinks ??
+          (params.sessionIds === undefined ? undefined : scope.parse(params.sessionIds)),
       );
     case "history":
-      return service.history(params.input, workspaces);
+      return service.history(params.input, workspaces, sourceLinks);
     case "mutate":
       return mutateUserTodo(
         service,
         params.input,
         workspaces,
         binding.shape.deviceId.parse(params.deviceId),
+        sourceLinks,
       );
     case "bind":
     case "settle": {
@@ -69,10 +73,11 @@ export function requestUserTodo(
       const todo = service.store.get(input);
       if (!todo) return;
       if (todo.reply?.requestId !== input.requestId || todo.reply.deviceId !== input.deviceId)
-        return service.entry(todo, workspaces);
+        return service.entry(todo, workspaces, sourceLinks);
       return service.entry(
         settleUserTodoReply(service, todo, input.preDispatchRefusal),
         workspaces,
+        sourceLinks,
       );
     }
     default:

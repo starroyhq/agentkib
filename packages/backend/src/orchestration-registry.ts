@@ -288,7 +288,7 @@ export class LeadRegistry {
     return database;
   }
 
-  /** Keep a deletion admitted until its native work and role cleanup have settled. */
+  /** The primary runtime owns role writes and holds this admission through native deletion and cleanup. */
   admitSessionDelete(sessionId: string, standaloneOnly: boolean): (() => void) | undefined {
     if (standaloneOnly) {
       try {

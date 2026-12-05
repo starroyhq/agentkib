@@ -9,6 +9,7 @@ import { createServer, request, ServerResponse } from "node:http";
 import { WebAccessService, createWebControlState } from "./service";
 import { ConversationHub, InvalidSessionSubscriptionError } from "../conversation-hub";
 import { CatalogChanges } from "./catalog-stream";
+import { projectTaskSummary } from "./task-summary";
 import { RuntimeRequestError, RuntimeUnavailableError } from "../runtime-host";
 import { RUNTIME_METHODS, type SessionStreamEvent } from "../../generated/runtime-protocol";
 import {
@@ -24,7 +25,7 @@ import {
 import { approveLegacyBrowser, readGrantEpochs, seedLegacyPending } from "./legacy-pairing-fixture";
 import { ClaudeHostScheduler, type ScheduleInvalidationSource } from "./claude-scheduler";
 import { RelayManager } from "./relay/manager";
-import { SseParser } from "@agentkib/web-client";
+import { SseParser, type ConversationTaskSummary } from "@agentkib/web-client";
 
 function deferred<Value>() {
   let resolve!: (value: Value) => void;
@@ -3514,10 +3515,11 @@ describe("WebAccessService loopback security boundary", () => {
             },
           ];
         });
-    const taskSource = () =>
-      service as unknown as {
-        taskSummary(hash: string): Promise<{ version: string; [key: string]: unknown } | undefined>;
-      };
+    const taskSnapshot = (value: { version: string; [key: string]: unknown }) => ({
+      ...projectTaskSummary({ sessions: [] }, [], false, "")!,
+      ...value,
+    });
+    const taskProjection = (value: ConversationTaskSummary) => () => value;
     let deviceId: string;
 
     beforeEach(async () => {
@@ -3614,10 +3616,12 @@ describe("WebAccessService loopback security boundary", () => {
     });
 
     it("sends the ready snapshot before changes queued while it is being read or drained", async () => {
-      let finish: ((value: { version: string }) => void) | undefined;
-      vi.spyOn(taskSource(), "taskSummary")
+      const before = taskSnapshot({ version: "before" });
+      const after = taskSnapshot({ version: "after" });
+      let finish: ((value: ReturnType<typeof taskProjection>) => void) | undefined;
+      vi.spyOn(service, "taskSummary")
         .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
-        .mockResolvedValue({ version: "after" });
+        .mockResolvedValue(taskProjection(after));
       let response: ServerResponse | undefined;
       const original = ServerResponse.prototype.write;
       vi.spyOn(ServerResponse.prototype, "write").mockImplementation(function (
@@ -3635,7 +3639,7 @@ describe("WebAccessService loopback security boundary", () => {
       try {
         await vi.waitFor(() => expect(finish).toBeDefined());
         pushEvent("invalidate", { domains: ["catalog"] }, 1);
-        finish!({ version: "before" });
+        finish!(taskProjection(before));
         await vi.waitFor(() => expect(response?.listenerCount("drain")).toBe(1));
         pushEvent("invalidate", { domains: ["catalog"] }, 2);
         pushEvent("invalidate", { domains: ["catalog"] }, 3);
@@ -3644,24 +3648,25 @@ describe("WebAccessService loopback security boundary", () => {
           expect(readFrames(stream)).toEqual([
             {
               event: "event: session-ready",
-              data: { cursor: "epoch-one:0", taskSummary: { version: "before" } },
+              data: { cursor: "epoch-one:0", taskSummary: before },
             },
             {
               event: "event: catalog-invalidated",
-              data: { taskSummary: { version: "after" } },
+              data: { taskSummary: after },
             },
           ]),
         );
       } finally {
-        finish?.({ version: "before" });
+        finish?.(taskProjection(before));
         stream.close();
       }
     });
 
     it.each(["revoke", "change owner"])("discards a snapshot in flight on %s", async (change) => {
       owner = "owner-first";
-      let finish: ((value: { version: string }) => void) | undefined;
-      vi.spyOn(taskSource(), "taskSummary").mockImplementationOnce(
+      const snapshot = taskSnapshot({ version: "first-owner-only" });
+      let finish: ((value: ReturnType<typeof taskProjection>) => void) | undefined;
+      vi.spyOn(service, "taskSummary").mockImplementationOnce(
         () => new Promise((resolve) => (finish = resolve)),
       );
       const stream = openStream(cookie, "", undefined, true);
@@ -3669,7 +3674,7 @@ describe("WebAccessService loopback security boundary", () => {
         await vi.waitFor(() => expect(finish).toBeDefined());
         if (change === "revoke") await service.request({ operation: "revoke", id: deviceId });
         else owner = "owner-second";
-        finish!({ version: "first-owner-only" });
+        finish!(taskProjection(snapshot));
         await vi.waitFor(() =>
           expect(stream.chunks.join("")).toContain(
             change === "revoke" ? "event: access-ended" : "event: unavailable",
@@ -3678,14 +3683,14 @@ describe("WebAccessService loopback security boundary", () => {
         expect(readFrames(stream)).toHaveLength(0);
         expect(stream.chunks.join("")).not.toContain("first-owner-only");
       } finally {
-        finish?.({ version: "first-owner-only" });
+        finish?.(taskProjection(snapshot));
         stream.close();
       }
     });
 
     it("keeps oversize snapshots within the SSE limit and provides the catalog version", async () => {
-      const taskSummary = { version: "oversize", summary: "中".repeat(1_400_000) };
-      vi.spyOn(taskSource(), "taskSummary").mockResolvedValue(taskSummary);
+      const taskSummary = taskSnapshot({ version: "oversize", summary: "中".repeat(1_400_000) });
+      vi.spyOn(service, "taskSummary").mockResolvedValue(taskProjection(taskSummary));
       const stream = openStream(cookie, "", undefined, true);
       try {
         await vi.waitFor(() =>
@@ -3744,11 +3749,11 @@ describe("WebAccessService loopback security boundary", () => {
     });
 
     it("closes on a failed projection so reconnect can install the missing snapshot", async () => {
-      const read = vi.spyOn(taskSource(), "taskSummary");
+      const read = vi.spyOn(service, "taskSummary");
       read
-        .mockResolvedValueOnce({ version: "first" })
+        .mockResolvedValueOnce(taskProjection(taskSnapshot({ version: "first" })))
         .mockRejectedValueOnce(new Error("catalog-stale"))
-        .mockResolvedValue({ version: "current" });
+        .mockResolvedValue(taskProjection(taskSnapshot({ version: "current" })));
       const stream = openStream(cookie, "", undefined, true);
       let reconnect: ReturnType<typeof openStream> | undefined;
       try {

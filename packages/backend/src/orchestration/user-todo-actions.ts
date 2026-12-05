@@ -14,6 +14,8 @@ import { userTodoRequestId } from "./user-todo-request-id";
 import type { UserTodoService } from "./user-todo-service";
 import type { StoredUserTodo, UserTodoReply } from "./user-todo-store";
 
+const TODO_REPLY_BIND_GRACE_MS = 120_000;
+
 export type UserTodoDispatch = {
   todoId: string;
   requestId: string;
@@ -38,6 +40,7 @@ export function mutateUserTodo(
   raw: unknown,
   workspaces: string[],
   deviceId: string,
+  sourceLinks?: "candidates",
 ): ActionResponse {
   const input = readUserTodoMutation(raw);
   const found = service.store.find(input.id, workspaces);
@@ -134,7 +137,7 @@ export function mutateUserTodo(
   const latest = service.store.get(found);
   return {
     ...result,
-    ...(latest && { todo: service.entry(latest, workspaces) }),
+    ...(latest && { todo: service.entry(latest, workspaces, sourceLinks) }),
     ...(dispatch && { dispatch }),
   };
 }
@@ -173,7 +176,7 @@ export function settleUserTodoReply(
   service: UserTodoService,
   todo: StoredUserTodo,
   preDispatchRefusal?: string,
-  reconcile = false,
+  reconcileAt?: number,
 ): StoredUserTodo {
   const reply = todo.reply;
   if (!reply || todo.state !== "chosen") return todo;
@@ -185,15 +188,21 @@ export function settleUserTodoReply(
       deviceId: reply.deviceId,
       requestId: reply.requestId,
     });
+  const now = new Date(reconcileAt ?? Date.now());
+  const neverInvoked =
+    reconcileAt !== undefined &&
+    !reply.operation &&
+    (reply.bootId !== service.bootId ||
+      reconcileAt - Date.parse(todo.updatedAt) >= TODO_REPLY_BIND_GRACE_MS);
   if (
-    reconcile &&
+    reconcileAt !== undefined &&
     todo.delivery?.state === "pending" &&
     reply.bootId === service.bootId &&
     !proof &&
-    !todo.origin.deleted
+    !todo.origin.deleted &&
+    !neverInvoked
   )
     return todo;
-  const neverInvoked = reconcile && !reply.operation && reply.bootId !== service.bootId;
   const delivery: UserTodoDelivery =
     proof?.state === "accepted" || proof?.state === "not-dispatched"
       ? proof
@@ -206,7 +215,6 @@ export function settleUserTodoReply(
             }
           : { state: "unknown" };
   if (delivery.state === "unknown" && todo.delivery?.state === "unknown") return todo;
-  const now = new Date();
   const at = now.toISOString();
   const next = service.store.write((writes) => {
     const current = writes.get(todo);
@@ -236,7 +244,7 @@ export function settleUserTodoReply(
   return next;
 }
 
-export function reconcileUserTodoReplies(service: UserTodoService): void {
+export function reconcileUserTodoReplies(service: UserTodoService, now = Date.now()): void {
   for (const todo of service.store.awaitingReplies())
-    settleUserTodoReply(service, todo, undefined, true);
+    settleUserTodoReply(service, todo, undefined, now);
 }

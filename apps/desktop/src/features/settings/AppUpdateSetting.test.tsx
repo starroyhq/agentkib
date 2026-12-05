@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { AppDialogProvider } from "@/components/AppDialogProvider";
@@ -77,6 +77,7 @@ describe("AppUpdateSetting", () => {
 
     resolveCheck(undefined);
     expect(await screen.findByText("You're up to date (0.2.0)")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Release notes" })).toBeNull();
   });
 
   it("disables stable update checks for development builds", async () => {
@@ -139,19 +140,58 @@ describe("AppUpdateSetting", () => {
     expect(screen.getByRole("button", { name: "Check again" })).toBeTruthy();
   });
 
-  it("requires confirmation before installing an in-app update", async () => {
+  it("continues keyboard scrolling on the settings page at the edge of the notes", async () => {
     vi.mocked(api.checkAppUpdate).mockResolvedValue(availableUpdate);
-    vi.mocked(api.installAppUpdate).mockResolvedValue(undefined);
+    const { container } = renderSetting();
+    container.classList.add("page-scroll-container");
+    const scrollPage = vi.fn();
+    Object.defineProperties(container, {
+      clientHeight: { value: 800 },
+      scrollBy: { value: scrollPage },
+    });
+    await userEvent.setup().click(screen.getByRole("button", { name: "Check for updates" }));
+    const notes = await screen.findByRole("region", { name: "Release notes" });
+    Object.defineProperties(notes, {
+      clientHeight: { value: 160 },
+      scrollHeight: { value: 240 },
+    });
+    fireEvent.keyDown(notes, { key: "PageDown" });
+    expect(scrollPage).not.toHaveBeenCalled();
+    notes.scrollTop = 80;
+    fireEvent.keyDown(notes, { key: "PageDown" });
+    expect(scrollPage).toHaveBeenCalledExactlyOnceWith({ top: 800 });
+  });
+
+  it("requires confirmation before installing an in-app update", async () => {
+    const notes = Array.from({ length: 15 }, (_, index) => `Update ${index + 1}`).join("\n");
+    vi.mocked(api.checkAppUpdate).mockResolvedValue({ ...availableUpdate, notes });
+    let resolveDownload: () => void = () => undefined;
+    const download = new Promise<void>((resolve) => {
+      resolveDownload = resolve;
+    });
+    vi.mocked(api.installAppUpdate).mockImplementation((_version, onProgress) => {
+      onProgress({ event: "progress", data: { downloaded: 22, content_length: 100 } });
+      return download;
+    });
     const user = userEvent.setup();
     renderSetting();
 
     await user.click(screen.getByRole("button", { name: "Check for updates" }));
-    await user.click(await screen.findByRole("button", { name: "Download and install" }));
+    const releaseNotes = await screen.findByRole("region", { name: "Release notes" });
+    expect(releaseNotes.tabIndex).toBe(0);
+    expect(releaseNotes.textContent).toBe(notes);
+    await user.click(screen.getByRole("button", { name: "Download and install" }));
     expect(api.installAppUpdate).not.toHaveBeenCalled();
     await user.click(await screen.findByRole("button", { name: "Confirm" }));
 
     expect(api.installAppUpdate).toHaveBeenCalledOnce();
     expect(api.installAppUpdate).toHaveBeenCalledWith("0.3.0", expect.any(Function));
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("22");
+    expect(await screen.findByRole("region", { name: "Release notes" })).toBe(releaseNotes);
+    await act(async () => {
+      resolveDownload();
+      await download;
+    });
     expect(
       await screen.findByText("Update downloaded. Quitting AgentKib to install and restart…"),
     ).toBeTruthy();

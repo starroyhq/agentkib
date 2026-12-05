@@ -117,6 +117,7 @@ type ComposerControlsSession = {
   ) => Promise<unknown>;
   writeModelSettings?: Parameters<typeof useSessionComposerModelDraft>[0]["write"];
   capabilities?: SessionCapabilities;
+  capabilitiesLoading?: boolean;
   usageEpoch: string;
   settingsObservation?: number;
   notice?: string;
@@ -248,10 +249,11 @@ export function SessionComposerControls({
   const reason = (code?: string) =>
     sessionReason(locale, code, kind, platformCopy.unavailableReason).text;
   const loadGeneration = useRef(0);
-  const { read: readSettings, retry: retrySettings } = useComposerSettingsReadback(
-    settingsObservation,
-    loadGeneration,
-  );
+  const {
+    read: readSettings,
+    retry: retrySettings,
+    reading: readingSettings,
+  } = useComposerSettingsReadback(settingsObservation, loadGeneration);
   const loadFlight = useRef<
     | {
         generation: number;
@@ -1381,7 +1383,14 @@ export function SessionComposerControls({
       />
     </div>
   );
-
+  const toolbarReading =
+    full &&
+    online &&
+    !providerDisabled &&
+    !settingsUnavailable &&
+    (session.capabilitiesLoading || (settingsReadable && readingSettings));
+  const permissionReading =
+    toolbarReading && reservesPermissionSlot && !permissionLabel && !permissionTerminalObserved;
   return (
     <>
       {!desktop && mutationError?.kind === "goal" && !goalDialog && (
@@ -1472,6 +1481,7 @@ export function SessionComposerControls({
                 risky: previewPermission?.risky ?? permissionRisky,
                 disabled: permissionTriggerLocked,
                 saving: activeWrite?.control === "permission",
+                loading: permissionReading,
                 side: "top",
                 open: permissionOpen && !permissionTriggerLocked,
                 onOpenChange: changePermissionOpen,
@@ -1504,6 +1514,7 @@ export function SessionComposerControls({
             session={session}
             surface={kind}
             usageRef={usageGauge}
+            initialReadPending={toolbarReading}
             fallback={desktop ? usageFallback : currentUsageSettings?.usage}
             capacity={desktop ? contextLimit : usageCapacity}
             source={provider?.contextUsage}
@@ -1531,6 +1542,11 @@ export function SessionComposerControls({
                 coalescedChanges: true,
                 showDraftSelection: !!modelDraft.fields,
                 explicitModelDraft: modelDraft.fields?.model !== undefined,
+                triggerLoading:
+                  toolbarReading &&
+                  reservesModelSlot &&
+                  !scopedSettings &&
+                  (session.capabilitiesLoading || !canPrepareSettings || modelTriggerLocked),
                 loading:
                   preparingSettings || (online && settingsReadable && !settings && !settingsError),
                 readError: settingsError,

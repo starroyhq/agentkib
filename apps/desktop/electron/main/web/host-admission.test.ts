@@ -3,6 +3,8 @@ import {
   validateEmbeddedControl,
   type HostControlValidationCall,
 } from "@agentkib/backend/session-control-validation";
+import { controlDeliveryTrace } from "@agentkib/backend/control-delivery-trace";
+import type { LocalRuntimeTraceEvent } from "@agentkib/backend/local-runtime-trace";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createServer, request, Server } from "node:http";
@@ -63,6 +65,7 @@ async function fixture({
   onSendWait,
   onDispatch,
   claudeQueueRefusal,
+  traceRequest,
 }: {
   lan?: boolean;
   elevatedCodexPolicy?: boolean;
@@ -83,6 +86,7 @@ async function fixture({
   onSendWait?: (input: HostSessionRequest["host"]["request"]) => Promise<void>;
   onDispatch?: (input: HostSessionRequest["host"]["request"]) => Promise<void> | undefined;
   claudeQueueRefusal?: "correlated" | "wrong-runtime";
+  traceRequest?: (event: LocalRuntimeTraceEvent) => void;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agentkib-admission-"));
   fixtures.push(() => rm(root, { recursive: true, force: true }));
@@ -119,6 +123,7 @@ async function fixture({
     dataDir: root,
     staticDir: root,
     sharedControl,
+    traceRequest,
     ...(onSendWait && {
       scopeRuntime: () => ({
         boot: "fixture-runtime",
@@ -878,7 +883,8 @@ describe("host session-control admission by provider and device", () => {
   });
 
   it("denies advanced LAN actions while retaining the registered Codex send exception", async () => {
-    const host = await fixture({ lan: true });
+    const traceRequest = vi.fn<(event: LocalRuntimeTraceEvent) => void>();
+    const host = await fixture({ lan: true, traceRequest });
     const device = await host.device("restricted");
     for (const provider of providers) {
       expect(await device.control(provider, "allowed")).toMatchObject({
@@ -890,8 +896,16 @@ describe("host session-control admission by provider and device", () => {
 
     for (const provider of providers) {
       const sent = await device.control(provider, "allowed", "send");
-      if (provider.agent === "codex") expect(sent).toMatchObject({ status: 200 });
-      else
+      if (provider.agent === "codex") {
+        expect(sent).toMatchObject({ status: 200, body: { requestId: expect.any(String) } });
+        expect(traceRequest).toHaveBeenCalledWith(
+          controlDeliveryTrace(sent.body.requestId, {
+            stage: "host-received",
+            operation: "send",
+            source: "lan",
+          }),
+        );
+      } else
         expect(sent).toMatchObject({
           status: 403,
           body: { error: "provider_control_not_allowed", controlOutcome: "not-dispatched" },

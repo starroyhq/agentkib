@@ -42,6 +42,7 @@ export type UserTodoReply = {
 export type StoredUserTodo = Omit<UserTodoEntry, "source"> & {
   origin: UserTodoOrigin;
   reply?: UserTodoReply;
+  blockingNoticeIssued?: true;
 };
 
 export type NewUserTodo = Pick<
@@ -56,6 +57,7 @@ export type NewUserTodo = Pick<
   | "blocks"
   | "options"
   | "recommended"
+  | "blockingNoticeIssued"
 >;
 
 type UserTodoKey = Pick<StoredUserTodo, "id" | "workspaceId">;

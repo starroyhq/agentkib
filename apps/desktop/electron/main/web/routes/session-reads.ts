@@ -93,7 +93,7 @@ export function claimedSessionRead(
 
 export function scopedSessionRead(
   svc: WebAccessService,
-  res: ConversationResponse,
+  res: ConversationResponse | undefined,
   hash: string,
   sessionId: string,
   registeredLan = false,
@@ -121,7 +121,7 @@ export function scopedSessionRead(
   return scopedSessionReads().then((enabled) => {
     if (!enabled) return;
     // Only responses admitted by the old path can count toward observation.
-    svc.options.scopeShadow?.cancel(res);
+    if (res) svc.options.scopeShadow?.cancel(res);
     svc.grant(hash);
     const current = scopeRuntime();
     if (current?.boot !== runtime?.boot || !supportsScopedHttpReads(current))

@@ -251,6 +251,17 @@ function EmbeddedShell() {
         onNavigate={(sessionId) => {
           void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
         }}
+        onNavigateTodoSource={(sessionId) => {
+          if (
+            session.sessions.some(
+              ({ id, availability }) => id === sessionId && availability === "readable",
+            )
+          ) {
+            void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
+          } else {
+            props.onSessionChange(sessionId);
+          }
+        }}
       />
       <div className="relative flex min-h-0 flex-1 flex-col">
         {session.error &&

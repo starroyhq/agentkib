@@ -20,6 +20,7 @@ export const sessionKeys = {
     ["session-history", workspaceId, id, remote, revision] as const,
   capability: (id: string, revision: number) => ["session-capability", id, revision] as const,
 };
+export const SESSION_CATALOG_TODOS_CHANGED = "agentkib:session-catalog-todos-changed";
 export const SESSION_CATALOG_RUNTIME_CHANGED = "agentkib:session-catalog-runtime-changed";
 const readGenerations = new WeakMap<QueryClient, number>();
 export function sessionQueryGeneration(client: QueryClient) {

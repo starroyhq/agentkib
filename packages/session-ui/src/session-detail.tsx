@@ -1,5 +1,6 @@
 import { ArrowDown, LoaderCircle } from "lucide-react";
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -24,6 +25,9 @@ import {
 } from "./session-turn-status";
 import { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
 import { useTranscriptFollow } from "./use-transcript-follow";
+import { SessionIndexRail } from "./session-index-rail";
+import type { SessionIndexEntry } from "./session-index-source";
+import { useUserTodoSourceJump } from "./user-todo/use-user-todo-source-jump";
 
 type SessionDetailLabels = SessionTranscriptProps["labels"] & {
   loading: string;
@@ -37,6 +41,7 @@ export interface SessionDetailProps {
   locale: ComposerModelLocale;
   labels: SessionDetailLabels;
   jumpLabel: string;
+  sourceJumpEnabled?: boolean;
   viewportRef: RefObject<HTMLElement | null>;
   history: {
     page?: ConversationEventPage | null;
@@ -62,6 +67,7 @@ export interface SessionDetailProps {
     messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
     detailTurnId?: string;
     loadingEarlier?: boolean;
+    paginationReady?: boolean;
     loadEarlier?: SessionTranscriptProps["onLoadEarlier"];
     onRetryHistory?: () => void;
     imageLoader?: SessionTranscriptProps["imageLoader"];
@@ -111,6 +117,7 @@ export function SessionDetail({
   locale,
   labels,
   jumpLabel,
+  sourceJumpEnabled,
   viewportRef,
   history,
   operations,
@@ -144,6 +151,15 @@ export function SessionDetail({
           : undefined;
   const composerRef = useRef<HTMLDivElement>(null);
   const [composerHeight, setComposerHeight] = useState(0);
+  const [index, setIndex] = useState<{
+    sessionId: string;
+    entries: readonly SessionIndexEntry[];
+  }>();
+  const onIndexEntries = useCallback(
+    (entries: readonly SessionIndexEntry[]) => setIndex({ sessionId, entries }),
+    [sessionId],
+  );
+  const indexJump = useRef<{ sessionId: string; until: number } | undefined>(undefined);
   useLayoutEffect(() => {
     const composer = composerRef.current;
     if (!composer) return;
@@ -191,6 +207,28 @@ export function SessionDetail({
     ],
   });
 
+  const readEarlier =
+    loadEarlier &&
+    (async (turnId?: string) => {
+      pause();
+      await loadEarlier(turnId);
+    });
+  const jumpFromIndex = useCallback(() => {
+    // Index selection targets an already loaded turn; it must not prefetch.
+    indexJump.current = { sessionId, until: performance.now() + 1200 };
+    pause();
+  }, [pause, sessionId]);
+  useUserTodoSourceJump({
+    sessionId,
+    viewportRef,
+    ready: !!(sourceJumpEnabled && page),
+    paginationReady: history.paginationReady,
+    cursor: page?.next_cursor,
+    loadingEarlier: history.loadingEarlier,
+    loadEarlier: readEarlier,
+    pauseFollow: jumpFromIndex,
+  });
+
   // Auto-load one earlier history batch when the reader scrolls near the top (<= 160px).
   const autoLoadedCursor = useRef<string | undefined>(undefined);
   const autoLoadState = useRef({
@@ -221,7 +259,15 @@ export function SessionDetail({
         loadEarlier: load,
         sessionId: currentSessionId,
       } = autoLoadState.current;
-      if (!cursor || loading || !load || !movedUp) return;
+      const jump = indexJump.current;
+      if (
+        !cursor ||
+        loading ||
+        !load ||
+        !movedUp ||
+        (jump?.sessionId === currentSessionId && performance.now() < jump.until)
+      )
+        return;
       if (viewport.scrollHeight <= viewport.clientHeight) return;
       if (top > 160) return;
       const key = `${currentSessionId}:${cursor}`;
@@ -230,8 +276,15 @@ export function SessionDetail({
       pause();
       void load();
     };
+    const finishJump = () => {
+      indexJump.current = undefined;
+    };
     viewport.addEventListener("scroll", onScroll, { passive: true });
-    return () => viewport.removeEventListener("scroll", onScroll);
+    viewport.addEventListener("scrollend", finishJump);
+    return () => {
+      viewport.removeEventListener("scroll", onScroll);
+      viewport.removeEventListener("scrollend", finishJump);
+    };
   }, [pause, sessionId, viewportRef]);
 
   const composerArea = (
@@ -296,6 +349,19 @@ export function SessionDetail({
         tabIndex={0}
         ref={viewportRef}
       >
+        {page && index?.sessionId === sessionId && index.entries.length >= 3 && (
+          <div className="pointer-events-none sticky top-0 z-15 h-0 shrink-0">
+            <SessionIndexRail
+              key={sessionId}
+              entries={index.entries}
+              host={{ reader: viewportRef, layout, onNavigate: jumpFromIndex }}
+              locale={locale}
+              earlierLabel={labels.earlier}
+              loadingEarlier={!!history.loadingEarlier}
+              onLoadEarlier={page.next_cursor ? readEarlier : undefined}
+            />
+          </div>
+        )}
         {!page ? (
           <LoadingSkeleton
             key={sessionId}
@@ -360,16 +426,11 @@ export function SessionDetail({
               hasEarlier={!!page.next_cursor && !!loadEarlier}
               loadingEarlier={history.loadingEarlier}
               historyDetailTurnId={history.detailTurnId}
+              onIndexEntries={onIndexEntries}
               earlierLabel={labels.earlier}
               agentMark={agentMark}
               onOpenSession={onOpenSession}
-              onLoadEarlier={
-                loadEarlier &&
-                (async (turnId) => {
-                  pause();
-                  await loadEarlier(turnId);
-                })
-              }
+              onLoadEarlier={readEarlier}
             />
             {currentReadState &&
               !result &&

@@ -1,7 +1,11 @@
 import type { RefObject } from "react";
 import { HistoryReadState } from "@/features/remote/remote-read-state";
 import { ArrowUpRight, ChevronRight, Clock, FileText, GitBranch } from "lucide-react";
-import { EmbeddedSessionLoading, useDelayedBusy } from "@agentkib/session-ui";
+import {
+  EmbeddedSessionLoading,
+  useDelayedBusy,
+  useUserTodoSourceJump,
+} from "@agentkib/session-ui";
 import { Button } from "@agentkib/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { useI18n } from "@/core/useI18n";
@@ -39,6 +43,15 @@ export function SessionHistoryContent({
   const workspace = hub.selectedWorkspace;
   const continuation = useHistoryContinuation(selected, workspace, hub.historyRevision);
   const showContinuationSpinner = useDelayedBusy(continuation.checking);
+  useUserTodoSourceJump({
+    sessionId: selected.remote ? undefined : selected.id,
+    viewportRef,
+    ready: !history.loading && !history.error && selected.availability === "readable",
+    cursor: history.nextCursor,
+    paginationReady: history.paginationReady,
+    loadingEarlier: history.loadingEarlier,
+    loadEarlier,
+  });
   const selectedSources = sessionSourceDetails(selected, hub.sessions, tr, formatDateTime);
   return (
     <>

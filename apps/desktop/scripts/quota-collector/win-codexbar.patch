@@ -3,7 +3,7 @@
 @@ -61,6 +61,10 @@
      #[arg(long = "provider-native-only")]
      pub provider_native_only: bool,
- 
+
 +    /// AgentKib strict native history with local calendar, API list prices, no imports.
 +    #[arg(long = "agentkib-native-only")]
 +    pub agentkib_native_only: bool,
@@ -14,9 +14,9 @@
 @@ -107,7 +111,15 @@
      let group_by = CostGroupBy::from_arg(args.group_by.as_deref());
      let use_color = !args.no_color && is_terminal();
- 
+
 -    let settings = Settings::load();
-+    let mut settings = Settings::load();
++    let mut settings = if args.agentkib_native_only { Settings::default() } else { Settings::load() };
 +    if args.agentkib_native_only {
 +        anyhow::ensure!(matches!(providers.as_list().as_slice(), [ProviderId::Codex] | [ProviderId::Claude]),
 +                        "--agentkib-native-only requires one Codex or Claude provider");
@@ -31,7 +31,7 @@
 @@ -134,13 +146,15 @@
          .await;
      }
- 
+
 -    let mut scan_options = CostScanOptions::app_driven();
 +    let mut scan_options = if args.agentkib_native_only {
 +        CostScanOptions::default()
@@ -44,7 +44,7 @@
 -    scan_options.include_pi_sessions = !args.provider_native_only && !pi_selected;
 +    scan_options.include_pi_sessions = !args.provider_native_only && !args.agentkib_native_only && !pi_selected;
      let scanner = CostScanner::for_period(period).with_options(scan_options);
- 
+
      tracing::debug!(
 @@ -167,7 +181,7 @@
                  });
@@ -76,11 +76,11 @@
 +            }
          }
      }
- 
+
 --- a/rust/src/cli/dashboard.rs
 +++ b/rust/src/cli/dashboard.rs
 @@ -15,6 +15,14 @@
- 
+
  #[derive(Args, Debug, Clone)]
  pub struct DashboardArgs {
 +    /// Skip all independent local cost scans, preserving quota and account projections.
@@ -97,7 +97,7 @@
 @@ -40,7 +48,12 @@
      };
      let fetch_timeout = parse_timeout(args.timeout)?;
- 
+
 -    let producer = SnapshotProducer::new(60, Some(identity)).with_fetch_timeout(fetch_timeout);
 +    let providers = args.provider.as_deref()
 +        .map(|raw| super::usage::ProviderSelection::from_arg(Some(raw)).map(|selection| selection.as_list()))
@@ -106,7 +106,7 @@
 +        .with_fetch_timeout(fetch_timeout)
 +        .with_selection(providers, !args.no_local_costs);
      let payload = producer.collect().await.map_err(anyhow::Error::msg)?;
- 
+
      let body = if args.pretty {
 --- a/rust/src/cli/serve/dashboard/source.rs
 +++ b/rust/src/cli/serve/dashboard/source.rs
@@ -117,7 +117,7 @@
 +    pub providers: Option<Vec<ProviderId>>,
 +    pub include_local_costs: bool,
  }
- 
+
  impl SnapshotProducer {
 @@ -59,11 +61,19 @@
              identity,
@@ -127,7 +127,7 @@
 +            include_local_costs: true,
          }
      }
- 
+
      pub fn with_fetch_timeout(mut self, timeout: Option<Duration>) -> Self {
          self.fetch_timeout = timeout;
 +        self
@@ -138,26 +138,26 @@
 +        self.include_local_costs = include_local_costs;
          self
      }
- 
+
 @@ -86,7 +96,7 @@
          } else {
              DashboardIdentity::Full
          });
 -        let provider_ids: Vec<ProviderId> = settings.get_enabled_provider_ids();
 +        let provider_ids = self.providers.clone().unwrap_or_else(|| settings.get_enabled_provider_ids());
- 
+
          // Concurrent, individually bounded provider fetches; order restored by index.
          let mut set = tokio::task::JoinSet::new();
 @@ -115,7 +125,8 @@
          let providers: Vec<ProviderFetchEnvelope> =
              indexed.into_iter().map(|(_, envelope)| envelope).collect();
- 
+
 -        let costs = collect_costs(provider_ids.contains(&ProviderId::Pi)).await;
 +        let costs = collect_costs_when_enabled(self.include_local_costs, ||
 +            collect_costs(provider_ids.contains(&ProviderId::Pi))).await;
          let claude_accounts =
              collect_claude_accounts(provider_ids.contains(&ProviderId::Claude), &settings).await;
- 
+
 @@ -143,6 +154,35 @@
              }),
              sidecar: Some(metrics),
@@ -193,7 +193,7 @@
 +        assert!(!selected.include_local_costs);
      }
  }
- 
+
 --- a/rust/src/cost_scanner.rs
 +++ b/rust/src/cost_scanner.rs
 @@ -16,6 +16,11 @@
@@ -206,7 +206,7 @@
 +pub fn set_agentkib_native_only() { AGENTKIB_NATIVE_ONLY.store(true, Ordering::Relaxed); }
 +pub(crate) fn agentkib_native_only() -> bool { AGENTKIB_NATIVE_ONLY.load(Ordering::Relaxed) }
  use std::time::{SystemTime, UNIX_EPOCH};
- 
+
  #[cfg(test)]
 @@ -570,8 +575,14 @@
      pub fn for_period(period: CostReportingPeriod) -> Self {
@@ -236,14 +236,14 @@
 +            dirs::home_dir().as_deref(), !agentkib_native_only(),
          )
      }
- 
+
 @@ -1532,6 +1543,8 @@
      let today = cost_bucket_zone().date(Utc::now());
      let mut daily_tokens: HashMap<String, u64> = HashMap::new();
      let mut covered_days: HashSet<String> = HashSet::new();
 +    let mut strict_codex_coverage = None;
 +    let mut native_observed_days = agentkib_native_only().then(HashSet::<String>::new);
- 
+
      // Initialize all days with 0
      for days_ago in 0..days {
 @@ -1546,6 +1559,12 @@
@@ -277,7 +277,7 @@
 @@ -1612,7 +1632,9 @@
      let mut result: Vec<(String, u64)> = daily_tokens.into_iter().collect();
      result.sort_by(|a, b| a.0.cmp(&b.0));
- 
+
 -    let incomplete = if matches!(provider, "claude" | "pi") {
 +    let incomplete = if let Some(covered) = strict_codex_coverage {
 +        !covered
@@ -288,13 +288,13 @@
 @@ -1626,6 +1648,9 @@
                  .any(|(date, _)| !covered_days.contains(date))
      };
- 
+
 +    if let Some(observed) = native_observed_days {
 +        agentkib_retain_observed_days(&mut result, &observed);
 +    }
      (result, incomplete)
  }
- 
+
 @@ -1663,6 +1688,19 @@
      pricing: &mut ClaudeScanPricingResolver,
      daily_tokens: &mut HashMap<String, u64>,
@@ -423,8 +423,12 @@
          result.read_failures = result.read_failures.saturating_add(swaps.read_failures);
 --- a/rust/src/cost_scanner/codex.rs
 +++ b/rust/src/cost_scanner/codex.rs
-@@ -227,10 +227,11 @@
-         let settings = Settings::load();
+@@ -224,13 +224,14 @@
+         if let Some(dirs) = &self.sessions_dirs_override {
+             return dirs.clone();
+         }
+-        let settings = Settings::load();
++        let settings = if super::agentkib_native_only() { Settings::default() } else { Settings::load() };
          let codex_home = std::env::var("CODEX_HOME").ok();
 +        let wsl_roots = if super::agentkib_native_only() { Vec::new() } else { default_wsl_roots() };
          codex_sessions_dir_candidates(
@@ -436,12 +440,12 @@
 +            &wsl_roots,
          )
      }
- 
+
 --- a/rust/src/spend_contract.rs
 +++ b/rust/src/spend_contract.rs
 @@ -247,6 +247,7 @@
      }
- 
+
      fn load() -> Self {
 +        if crate::cost_scanner::agentkib_native_only() { return Self::default(); }
          Self::default_path()
@@ -482,3 +486,41 @@
          return NativeSpendData {
              projects: Vec::new(),
              conversations: Vec::new(),
+--- a/rust/src/main.rs
++++ b/rust/src/main.rs
+@@ -29,6 +29,16 @@
+ }
+
+ fn main() {
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    if args.len() != 9 || !matches!(args[2].as_str(), "codex" | "claude")
++        || args.iter().map(String::as_str).ne([
++            "cost", "--provider", args[2].as_str(), "--days", "30", "--provider-native-only",
++            "--agentkib-native-only", "--format", "json",
++        ])
++    {
++        eprintln!("Only native Codex and Claude cost collection is available.");
++        std::process::exit(exit_codes::UNEXPECTED_FAILURE);
++    }
+     let log_path = launch_log_path();
+     append_launch_log(
+         &log_path,
+@@ -51,18 +61,10 @@
+
+     let cli = Cli::parse();
+
+-    // Upstream parity: `CODEXBAR_CONFIG` points this CLI process at another
+-    // settings file (the desktop shell never applies it).
+-    let config_override = codexbar::settings::apply_config_path_env();
+-
+     if let Err(e) = logging::init(cli.verbose, cli.json_output) {
+         eprintln!("Failed to initialize logging: {}", e);
+         return exit_codes::UNEXPECTED_FAILURE;
+     }
+-    if config_override.is_some() {
+-        tracing::debug!("Using the settings file from CODEXBAR_CONFIG");
+-    }
+-
+     let rt = match Runtime::new() {
+         Ok(rt) => rt,
+         Err(e) => {

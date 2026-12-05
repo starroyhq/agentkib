@@ -1,4 +1,4 @@
-import { useDelayedBusy } from "@agentkib/session-ui";
+import { useDelayedBusy, useUserTodos } from "@agentkib/session-ui";
 import { SkeletonListRows } from "@/components/ui/skeleton-layouts";
 import { navigationStyles } from "@/components/navigationStyles";
 import { Button } from "@agentkib/ui/button";
@@ -94,6 +94,8 @@ export function AppSidebar(props: {
 }) {
   const { t: tr } = useTranslation();
   const { active, context, collapsed } = props;
+  const todos = useUserTodos();
+  const homeBadge = todos?.summary ? (todos.attentionCount ?? 0) + todos.summary.count : undefined;
   const showWorkspaceLoading = useDelayedBusy(Boolean(props.workspacesPending));
   const hasPanel = ["workspaces", "sessions", "agents", "catalog", "settings"].includes(active);
   const [localMobileOpen, setLocalMobileOpen] = useState(false);
@@ -226,6 +228,7 @@ export function AppSidebar(props: {
     shortcut,
   }: SidebarEntry<GlobalPage>) => {
     const translatedLabel = tr(label);
+    const shownBadge = id === "home" ? (homeBadge ?? badge) : badge;
     if (id === "quota")
       return (
         <QuotaNavigationButton
@@ -251,6 +254,11 @@ export function AppSidebar(props: {
                 active === id && "activity-bar-item-active",
               )}
               aria-label={translatedLabel}
+              aria-description={
+                id === "home" && shownBadge
+                  ? tr("home.itemCount", { count: shownBadge })
+                  : undefined
+              }
               aria-current={active === id ? "page" : undefined}
               aria-keyshortcuts={
                 shortcut ? ariaShortcut(getShortcutDefinition(shortcut), platform) : undefined
@@ -279,7 +287,7 @@ export function AppSidebar(props: {
                 <Icon size={20} />
               )}
               <span className="sr-only">{translatedLabel}</span>
-              {!!badge && (
+              {!!shownBadge && (
                 <em
                   className={cn(
                     "activity-bar-badge absolute top-px right-0 min-w-[15px] h-[15px] px-[3px] rounded-[8px] text-[9px] leading-[15px] not-italic",
@@ -288,7 +296,7 @@ export function AppSidebar(props: {
                       : "bg-sidebar-primary text-sidebar-primary-foreground",
                   )}
                 >
-                  {badge}
+                  {shownBadge}
                 </em>
               )}
             </Button>

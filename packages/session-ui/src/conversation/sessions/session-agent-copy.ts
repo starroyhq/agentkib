@@ -8,6 +8,7 @@ export const sessionAgentCopy: Record<
     queue: string;
     pauseQueue: string;
     resumeQueue: string;
+    resumeQueueAction: string;
     queuePaused: string;
     queueRecovery: string;
     queueItemUnconfirmed: string;
@@ -18,6 +19,7 @@ export const sessionAgentCopy: Record<
     queue: sessionContinuationCopy("zh-CN").queued,
     pauseQueue: "暂停队列",
     resumeQueue: "恢复",
+    resumeQueueAction: "恢复队列",
     queuePaused: "排队已暂停",
     queueRecovery: "排队已暂停",
     queueItemUnconfirmed: "结果未确认",
@@ -27,6 +29,7 @@ export const sessionAgentCopy: Record<
     queue: sessionContinuationCopy("zh-Hant").queued,
     pauseQueue: "暫停佇列",
     resumeQueue: "恢復",
+    resumeQueueAction: "恢復佇列",
     queuePaused: "佇列已暫停",
     queueRecovery: "佇列已暫停",
     queueItemUnconfirmed: "結果未確認",
@@ -36,6 +39,7 @@ export const sessionAgentCopy: Record<
     queue: sessionContinuationCopy("en-US").queued,
     pauseQueue: "Pause queue",
     resumeQueue: "Resume",
+    resumeQueueAction: "Resume queue",
     queuePaused: "Queue paused",
     queueRecovery: "Queue paused",
     queueItemUnconfirmed: "Outcome unconfirmed",
@@ -45,6 +49,7 @@ export const sessionAgentCopy: Record<
     queue: sessionContinuationCopy("ja-JP").queued,
     pauseQueue: "キューを一時停止",
     resumeQueue: "再開",
+    resumeQueueAction: "キューを再開",
     queuePaused: "キュー一時停止",
     queueRecovery: "キュー一時停止",
     queueItemUnconfirmed: "結果未確認",

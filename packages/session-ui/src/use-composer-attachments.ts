@@ -316,8 +316,8 @@ export function useComposerAttachments({
     if (!items.length) return;
     const files = items.flatMap(({ file }) => (file ? [file] : []));
     if (!granted || !retainedDrafts || !retainedKey || files.length !== items.length) {
-      // Web normally drops ordinary attachments on navigation. Keep the ones
-      // that could not move with this draft under their original session key.
+      // Keep the attachments in this composer. When the source draft can be
+      // retained, it also keeps them on navigation.
       setUploads(items.map((item) => ({ ...item, keptAfterFork: true })));
       return;
     }

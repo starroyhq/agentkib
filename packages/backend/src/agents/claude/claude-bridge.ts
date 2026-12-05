@@ -80,6 +80,7 @@ import {
   type AcquireClaudeTerminal,
   type ClaudeTerminalResumeClaim,
 } from "./claude-bridge-refusal";
+import { traceClaudeBridgeDelivery } from "./claude-control-trace";
 import { ClaudeBridgeWorkerStarts } from "./claude-bridge-worker-starts";
 import {
   ClaudeLeadToolsRegistration,
@@ -1859,6 +1860,7 @@ export class ClaudeBridge {
         }
         const result = this.#result(row, requestId, unknown ? "unknown" : "not-dispatched");
         if (!unknown) pending.receipt.finish(result);
+        traceClaudeBridgeDelivery(pending, unknown ? "unknown" : "not-dispatched");
         resolve(result);
         this.#publish(row.target.sessionId);
       }, this.options.commandTimeoutMs ?? 12_000);
@@ -2122,10 +2124,7 @@ export class ClaudeBridge {
     return binding && this.#reportStore.receipts(binding.bindingId).get(reportId);
   }
 
-  /**
-   * Queues a report for a terminal Project Agent; its plugin takes it on its next poll and
-   * submits it as a turn once the terminal is idle. True when it joined one still waiting.
-   */
+  /** Queue for the next idle terminal poll. Returns true when merged into a waiting report. */
   queueReport(
     sessionId: string,
     text: string,
@@ -2745,6 +2744,7 @@ export class ClaudeBridge {
             const offered = lead(pending.command.kind === "stop");
             pending.receipt.dispatch();
             pending.delivered = true;
+            traceClaudeBridgeDelivery(pending, "offered");
             connection.workerStarts.remember(pending.command);
             reply(200, { commands: [pending.command], ...offered });
           } else {
@@ -2874,6 +2874,7 @@ export class ClaudeBridge {
               : "unknown";
         const result = this.#result(row, pending.requestId, outcome, completed);
         if (outcome !== "unknown") pending.receipt.finish(result);
+        traceClaudeBridgeDelivery(pending, outcome, input.reason);
         if (outcome === "accepted" && pending.command.kind === "send")
           this.#workerObserver?.taskStarted?.(
             row.target.sessionId,

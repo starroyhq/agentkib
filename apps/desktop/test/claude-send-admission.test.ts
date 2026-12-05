@@ -79,7 +79,10 @@ it.each(scenarios)("checks host send admission for $id", async (scenario) => {
       const { status = "idle", reason, atMs: _at, ...frame } = pending.shift()!;
       facts = { ...facts, ...frame };
       // Attribution applies to a transition, not later incidental projections.
-      history.observe("s", { ...facts });
+      history.observe("s", {
+        ...facts,
+        executionMode: facts.managed ? "claude-managed" : "claude-follower",
+      });
       delete (facts as Partial<Frame>).settingsActor;
       delete (facts as Partial<Frame>).takeoverActor;
       delete (facts as Partial<Frame>).turnActor;
@@ -137,6 +140,19 @@ it.each(scenarios)("checks host send admission for $id", async (scenario) => {
   });
   expect(result.reason !== null).toBe(scenario.expected.keepDraft);
   expect(now).toBeLessThanOrEqual(scenario.expected.maxClientHoldMs);
+});
+
+it("admits an idle send at the exact revision before any history is observed", () => {
+  const history = new ClaudeSendHistory();
+  const input = { deviceId: "this-device", expectedRevision: 4 };
+  const live = { revision: 4, sendEnabled: true, status: "idle" };
+  expect(() => history.assertReady("s", input, live)).not.toThrow();
+  expect(() => history.assertReady("s", { ...input, expectedRevision: 3 }, live)).toThrow(
+    "send-admission-revision-unavailable",
+  );
+  expect(() => history.assertReady("s", { ...input, expectedRevision: 5 }, live)).toThrow(
+    "send-admission-revision-unavailable",
+  );
 });
 
 it("shares one deadline with the reconciliation ahead of the send", async () => {
@@ -279,4 +295,94 @@ it("counts changes in send facts instead of consuming the history on display upd
   for (let revision = 105; revision <= 170; revision++)
     history.observe("s", { ...facts, revision, settings: String(revision) });
   expect(history.reason("s", 100, 170, "this-device")).toBe("send-admission-revision-unavailable");
+});
+
+it.each(["execution mode", "runtime boot"] as const)(
+  "restarts revision comparisons after a change of %s",
+  (change) => {
+    const history = new ClaudeSendHistory();
+    const facts = {
+      boot: "original",
+      binding: "native",
+      executionMode: "claude-managed",
+      managed: true,
+      source: "native",
+      workspace: "workspace",
+      settings: "original",
+      turn: null,
+    };
+    history.observe("s", {
+      ...facts,
+      revision: 44,
+      ...(change === "execution mode" && {
+        executionMode: "claude-follower",
+        managed: false,
+        binding: "terminal",
+      }),
+    });
+    const current = {
+      ...facts,
+      revision: 6,
+      boot: change === "runtime boot" ? "replacement" : facts.boot,
+    };
+    history.observe("s", current);
+    expect(history.reason("s", 6, 6, "this-device")).toBeUndefined();
+    expect(history.reason("s", 44, 6, "this-device")).toBe(
+      change === "runtime boot" ? "runtime-restarted" : "binding-changed",
+    );
+
+    history.observe("s", { ...current, revision: 5 });
+    expect(history.reason("s", 5, 5, "this-device")).toBe("send-admission-revision-unavailable");
+    expect(history.reason("s", 6, 6, "this-device")).toBeUndefined();
+  },
+);
+
+const managedSample = {
+  boot: "boot",
+  binding: "managed",
+  executionMode: "claude-managed",
+  managed: true,
+  source: "native",
+  workspace: "workspace",
+  settings: "original",
+  turn: null,
+};
+
+const terminalSample = {
+  ...managedSample,
+  binding: "terminal",
+  executionMode: "claude-follower",
+  managed: false,
+};
+
+it("does not reassign an older terminal click to a wider managed revision range", () => {
+  const history = new ClaudeSendHistory();
+  history.observe("s", { ...terminalSample, revision: 44 });
+  history.observe("s", { ...managedSample, revision: 6, binding: "released", managed: false });
+  history.observe("s", { ...managedSample, revision: 6, takeoverActor: "owner-device" });
+  expect(history.reason("s", 6, 6, "owner-device")).toBeUndefined();
+
+  const delivered = { ...managedSample, turn: "first-turn", turnActor: "owner-device" };
+  history.observe("s", { ...delivered, revision: 7 });
+  history.observe("s", { ...delivered, revision: 61 });
+
+  expect(history.reason("s", 44, 61, "other-device")).toBe("binding-changed");
+  expect(history.reason("s", 43, 61, "other-device")).toBe("send-admission-revision-unavailable");
+  expect(history.reason("s", 61, 61, "other-device")).toBeUndefined();
+  history.observe("s", { ...delivered, revision: 62, turn: "next-turn" });
+  expect(history.reason("s", 43, 62, "other-device")).toBe("turn-interleaved");
+});
+
+it("ignores a stale managed setting sample after observing the terminal clock", () => {
+  const history = new ClaudeSendHistory();
+  const updated = { ...managedSample, settings: "updated", settingsActor: "settings-device" };
+  history.observe("s", { ...managedSample, revision: 400 });
+  history.observe("s", { ...updated, revision: 451 });
+  history.observe("s", { ...updated, revision: 500 });
+  history.observe("s", { ...terminalSample, revision: 44 });
+  history.observe("s", { ...managedSample, revision: 480 });
+  expect(history.reason("s", 500, 500, "other-device")).toBeUndefined();
+  history.observe("s", { ...updated, revision: 501 });
+  expect(history.reason("s", 497, 501, "other-device")).toBeUndefined();
+  expect(history.reason("s", 400, 501, "other-device")).toBe("settings-changed");
 });

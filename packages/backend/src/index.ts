@@ -2735,6 +2735,8 @@ export class TypeScriptBackend {
           interaction,
         );
       },
+      workerReceipt: (receipt, deviceId) =>
+        this.#webRead?.codexSessionProvider().receipt(receipt, deviceId),
       reconcileWorkerRestart: async (lease) => {
         const settled = await (lease.executionMode === "claude-managed"
           ? this.#claudeManaged!.reconcileWorkerRestart(lease)

@@ -360,7 +360,11 @@ describe("Project Agent lead transfer", () => {
         { reportId, text: "Completed before transfer", notBefore: deadline },
       ];
     });
-    const delivered = vi.fn(() => false);
+    const sent = Promise.withResolvers<void>();
+    const delivered = vi.fn(() => {
+      sent.resolve();
+      return false;
+    });
     const service = new OrchestrationService(
       root,
       bootId,
@@ -380,7 +384,8 @@ describe("Project Agent lead transfer", () => {
         { reportId, text: "Completed before transfer", batchDeadline: deadline },
       ]);
       service.terminalLeadAttached(target);
-      await expect.poll(() => lead(target)?.reportDeliveries).toEqual([]);
+      await sent.promise;
+      expect(lead(target)?.reportDeliveries).toEqual([]);
       expect(delivered).toHaveBeenCalledExactlyOnceWith(
         target,
         deviceId,

@@ -504,7 +504,7 @@ function ResourceBrowser({
           {[copy.contextRoot, ...path].join(" / ")}
         </span>
       </div>
-      {loading && <LoadingSkeleton label={copy.contextLoading} rows={3} />}
+      {loadingRows && <LoadingSkeleton label={copy.contextLoading} rows={3} immediate />}
       {error && (
         <div role="alert" className="space-y-2 text-sm">
           <p>{reasonText(error)}</p>

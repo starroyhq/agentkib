@@ -39,10 +39,14 @@ inspect_tree() {
   if command -v desktop-file-validate >/dev/null 2>&1; then
     desktop-file-validate "$desktop"
   fi
-  timeout 15s "$sidecar" dashboard --help >/dev/null 2>&1 || {
-    echo "$package: quota launcher could not start its bundled collector" >&2
+  local probe_home probe_output
+  probe_home=$(mktemp -d "$workspace/quota-probe.XXXXXX")
+  if ! probe_output=$(env -i PATH="$PATH" HOME="$probe_home" CODEXBAR_RESOURCE_SMOKE=1 \
+    timeout 15s "$sidecar" 2>&1) || ! grep -Fq CODEXBAR_RESOURCE_SMOKE_OK <<<"$probe_output"; then
+    echo "$package: quota launcher could not load its bundled resources" >&2
+    printf '%s\n' "$probe_output" >&2
     return 1
-  }
+  fi
   printf 'Inspected %s\n' "$package"
 }
 

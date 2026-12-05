@@ -109,7 +109,6 @@ import {
   hasAppliedNewerHistory,
   type NativeCoverage,
   createHistoryPagination,
-  historyPaginationCursor,
   recordLatestHistoryPage,
   publishSessionInvalidation,
   subscribeSessionInvalidation,
@@ -278,10 +277,11 @@ export function useSessionController<Words extends ControllerWords>(
     [catalogMeta, setCatalogMeta] = useState<Partial<ConversationCatalog>>({}),
     [workspaces, setWorkspaces] = useState<ConversationWorkspaceSummary[]>(),
     [selected, setSelected] = useState(""),
-    [{ page, historyDetailTurnId }, publishPage] = useState<{
+    [{ page, historyDetailTurnId, historyPaginationReady }, publishPage] = useState<{
       page?: ConversationEventPage;
       historyDetailTurnId?: string;
-    }>({}),
+      historyPaginationReady: boolean;
+    }>({ historyPaginationReady: false }),
     [loadingEarlier, setLoadingEarlier] = useState(false),
     [live, publishLive] = useState<Live>(),
     [controlReady, publishControlReady] = useState(false),
@@ -329,7 +329,7 @@ export function useSessionController<Words extends ControllerWords>(
     [retention, warmStreams, warmScope],
   );
   const selectedAgent = sessions.find((item) => item.id === selected)?.agent;
-  const { capabilities, capabilityScope, verifyCapabilities, clearCapabilities } =
+  const { capabilityView, capabilityScope, verifyCapabilities, clearCapabilities } =
     useSessionCapabilities({
       client,
       selected,
@@ -338,13 +338,13 @@ export function useSessionController<Words extends ControllerWords>(
       live,
       epoch: capabilitiesEpoch,
     });
+  const { capabilities } = capabilityView;
   const [settingsIntentBinding, setSettingsIntentBinding] = useState("");
-  const settingsBinding = capabilityScope;
-  const settingsChangedHere = !!settingsBinding && settingsIntentBinding === settingsBinding;
+  const settingsChangedHere = !!capabilityScope && settingsIntentBinding === capabilityScope;
   const [settingsFeedback, setSettingsFeedback] = useState<SettingsFeedback>();
   const [actionUnavailable, setActionUnavailable] = useState<{ binding: string; reason: string }>();
   const actionUnavailableReason =
-    actionUnavailable?.binding === settingsBinding ? actionUnavailable.reason : undefined;
+    actionUnavailable?.binding === capabilityScope ? actionUnavailable.reason : undefined;
   const entryNotice = useRef<{ sessionId: string; ignoredId?: string } | undefined>(undefined);
   const liveValue = useRef<Live | undefined>(undefined);
   const controlProjection = useRef<Live | undefined>(undefined);
@@ -404,9 +404,7 @@ export function useSessionController<Words extends ControllerWords>(
   const earlierFlight = useRef<EarlierHistoryFlight>(undefined);
   const pageValue = useRef<ConversationEventPage | undefined>(undefined);
   const setPage = useCallback((update: SetStateAction<ConversationEventPage | undefined>) => {
-    // History and pagination are one accepted projection. Resolve updates once
-    // against the latest page, before publishing React state; React may replay
-    // state updaters, which must not consume pagination tickets or reset coverage.
+    // Resolve history and pagination before publishing so React cannot replay their updates.
     const next = typeof update === "function" ? update(pageValue.current) : update;
     pageValue.current = next;
     const coverage = nativeCoverage.current;
@@ -421,16 +419,17 @@ export function useSessionController<Words extends ControllerWords>(
       earlierFlight.current = undefined;
       setLoadingEarlier(false);
     }
-
     const detailTurnId = pagination && oldestIncompleteHistoryTurn(next, pagination);
+    const historyPaginationReady = pagination?.initialized === true;
     publishPage((state) =>
-      state.page === next && state.historyDetailTurnId === detailTurnId
+      state.page === next &&
+      state.historyDetailTurnId === detailTurnId &&
+      state.historyPaginationReady === historyPaginationReady
         ? state
-        : { page: next, historyDetailTurnId: detailTurnId },
+        : { page: next, historyDetailTurnId: detailTurnId, historyPaginationReady },
     );
   }, []);
-  // Reopening a recent session shows cached history while its fresh read runs. Retention is
-  // bounded by bytes as well as count; the current reader still owns its complete history.
+  // The byte- and count-bounded cache fills the reader while its fresh history loads.
   const [pageCache] = useState(
     () => retention?.pageCache ?? createTranscriptPageCache<ConversationEventPage>(),
   );
@@ -1503,6 +1502,7 @@ export function useSessionController<Words extends ControllerWords>(
     if (access?.status !== "approved" || access.protocolVersion !== 2) return;
     const observation = observeSessionCatalog({
       client,
+      taskSummary: !desktop && access?.taskSummaryVersion === 1,
       current: () =>
         accessRef.current?.status === "approved" &&
         accessRef.current.protocolVersion === 2 &&
@@ -1705,6 +1705,7 @@ export function useSessionController<Words extends ControllerWords>(
     access?.protocolVersion,
     access?.bootId,
     access?.device?.id,
+    access?.taskSummaryVersion,
     observeCatalog,
     client,
     syncAccess,
@@ -2373,7 +2374,7 @@ export function useSessionController<Words extends ControllerWords>(
         if (settingsContext && (!desktop || !outcomeUnknown))
           reportSettings("notDispatched", reason);
         else if (!settingsContext)
-          setActionUnavailable(outcomeUnknown ? undefined : { binding: settingsBinding, reason });
+          setActionUnavailable(outcomeUnknown ? undefined : { binding: capabilityScope, reason });
         if (!settingsContext || outcomeUnknown) {
           retryAction.sync(!ended && !outcomeUnknown && !settingsContext, {
             sessionId: id,
@@ -2390,7 +2391,7 @@ export function useSessionController<Words extends ControllerWords>(
       return;
     }
     if (action === "settings" && Object.keys(fields).length)
-      setSettingsIntentBinding(settingsBinding);
+      setSettingsIntentBinding(capabilityScope);
     const sessionAgent = sessions.find((session) => session.id === id)?.agent;
     const perform = (body: SessionActionBody) =>
       dispatchSessionAction(client, sessionAgent, action, body);
@@ -2589,7 +2590,7 @@ export function useSessionController<Words extends ControllerWords>(
         );
         if (ended && stillCurrent()) {
           retryAction.clear();
-          setActionUnavailable({ binding: settingsBinding, reason: "steer-turn-ended" });
+          setActionUnavailable({ binding: capabilityScope, reason: "steer-turn-ended" });
         }
       }
       return undefined;
@@ -2830,7 +2831,7 @@ export function useSessionController<Words extends ControllerWords>(
     liveContentVersion,
     client,
     embedded,
-    capabilities,
+    ...capabilityView,
     forkCheckAvailable: !!(
       online &&
       access?.status === "approved" &&
@@ -2941,6 +2942,7 @@ export function useSessionController<Words extends ControllerWords>(
     post,
     pair,
     earlier,
+    historyPaginationReady,
     historyDetailTurnId,
     loadingEarlier,
     control,

@@ -1,14 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync, type ChildProcess } from "node:child_process";
-import { generateKeyPairSync, X509Certificate } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, X509Certificate } from "node:crypto";
+import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
-import { request, Server as TlsServer, type Server } from "node:https";
+import { Agent as HttpsAgent, request, Server as TlsServer, type Server } from "node:https";
 import { Transform, type Duplex } from "node:stream";
 import { createServer as createTcpServer, connect, type Socket } from "node:net";
 import { connect as connectTls } from "node:tls";
+import { WebSocket } from "ws";
+import type { LocalRuntimeTraceEvent } from "@agentkib/backend/local-runtime-trace";
 import { approveLegacyBrowser } from "../legacy-pairing-fixture";
 import { WebAccessService } from "../service";
 import {
@@ -1019,12 +1022,12 @@ describe("authenticated direct TLS routes", () => {
     );
     return { host: "127.0.0.1" as const, port: (server.address() as { port: number }).port };
   }
-  function get(
+  function requestRoute(
     port: number,
     cert: string,
     host = registration.controlHost,
     sni = host,
-    options: { path?: string; cookie?: string } = {},
+    options: { path?: string; cookie?: string; body?: object; csrfToken?: string } = {},
   ) {
     return new Promise<{
       status: number;
@@ -1039,10 +1042,16 @@ describe("authenticated direct TLS routes", () => {
           ca: cert,
           agent: false,
           path: options.path,
+          method: options.body ? "POST" : "GET",
           headers: {
             Host: host,
             Cookie: options.cookie ?? "ak_web_secure=paired",
             Origin: `https://${host}`,
+            ...(options.body && {
+              "Content-Type": "application/json",
+              "X-CSRF-Token": options.csrfToken,
+              "X-AgentKib-Protocol": "2",
+            }),
           },
         },
         (res) => {
@@ -1055,7 +1064,7 @@ describe("authenticated direct TLS routes", () => {
         },
       );
       req.on("error", fail);
-      req.end();
+      req.end(options.body ? JSON.stringify(options.body) : undefined);
     });
   }
   it("keeps HTTPS identity and credentials across both routes and rejects wrong host/SNI", async () => {
@@ -1091,21 +1100,34 @@ describe("authenticated direct TLS routes", () => {
       status: 200,
       body: JSON.stringify({ cookie: "ak_web_secure=paired", origin: direct.controlOrigin }),
     };
-    expect(await get(candidate.controlPort, cert)).toMatchObject(expected);
+    expect(await requestRoute(candidate.controlPort, cert)).toMatchObject(expected);
     expect(
-      await get((internal.servers.get("control")!.address() as { port: number }).port, cert),
+      await requestRoute(
+        (internal.servers.get("control")!.address() as { port: number }).port,
+        cert,
+      ),
     ).toMatchObject(expected);
-    expect((await get(candidate.previewPort, cert, registration.previewHost)).status).toBe(200);
-    expect((await get(candidate.controlPort, cert, registration.previewHost)).status).toBe(421);
+    expect((await requestRoute(candidate.previewPort, cert, registration.previewHost)).status).toBe(
+      200,
+    );
+    expect((await requestRoute(candidate.controlPort, cert, registration.previewHost)).status).toBe(
+      421,
+    );
     expect(
-      (await get(candidate.controlPort, cert, registration.controlHost, registration.previewHost))
-        .status,
+      (
+        await requestRoute(
+          candidate.controlPort,
+          cert,
+          registration.controlHost,
+          registration.previewHost,
+        )
+      ).status,
     ).toBe(421);
     internal.failClosed("revoked", false);
     expect(manager.directConnection).toBeUndefined();
     expect(internal.directListeners.size).toBe(0);
     expect(internal.sockets.size).toBe(0);
-    await expect(get(candidate.controlPort, cert)).rejects.toThrow();
+    await expect(requestRoute(candidate.controlPort, cert)).rejects.toThrow();
   });
 
   it("charges the same paired probe budget through direct TLS and the public control route", async () => {
@@ -1140,7 +1162,7 @@ describe("authenticated direct TLS routes", () => {
     const publicPort = (internal.servers.get("control")!.address() as { port: number }).port;
     const directPort = manager.directConnection!.candidates[0]!.controlPort;
 
-    const access = await get(publicPort, cert, host, host, {
+    const access = await requestRoute(publicPort, cert, host, host, {
       path: "/api/web/v1/access",
       cookie: "",
     });
@@ -1148,7 +1170,7 @@ describe("authenticated direct TLS routes", () => {
     const cookie = access.headers["set-cookie"]![0].split(";")[0];
     await approveLegacyBrowser(service, cookie);
     const info = (listener: number) =>
-      get(listener, cert, host, host, { path: "/api/web/v1/info", cookie });
+      requestRoute(listener, cert, host, host, { path: "/api/web/v1/info", cookie });
     for (let i = 0; i < 15; i++) expect((await info(directPort)).status).toBe(200);
     for (let i = 0; i < 15; i++) expect((await info(publicPort)).status).toBe(200);
     for (const listener of [directPort, publicPort]) {
@@ -1157,6 +1179,128 @@ describe("authenticated direct TLS routes", () => {
       expect(JSON.parse(limited.body)).toEqual({ error: "rate_limited" });
       expect(Number(limited.headers["retry-after"])).toBeGreaterThan(0);
     }
+  });
+
+  it("correlates HTTP sends and WebSocket receipts with their own paired ingress", async () => {
+    isolatedPrivateListeners();
+    const { path, key, cert } = await certificate();
+    const reservation = createHttpServer();
+    await new Promise<void>((done) => reservation.listen(0, "127.0.0.1", done));
+    const port = (reservation.address() as { port: number }).port;
+    await new Promise<void>((done) => reservation.close(() => done()));
+    const traces: LocalRuntimeTraceEvent[] = [];
+    const service = new WebAccessService({
+      dataDir: path,
+      staticDir: path,
+      verifiedExperimental: true,
+      traceRequest: (event) => traces.push(event),
+      runtimeRequest: async () => ({ sessions: [], workspaces: [] }),
+      receiptRequest: async ({ requestId }) => ({ found: false, requestId }),
+    });
+    stops.push(() => service.shutdown());
+    await service.initialize();
+    await service.request({
+      operation: "configure",
+      enabled: true,
+      port,
+      externalOrigin: "",
+      experimentalEnabled: true,
+    });
+    const host = registration.controlHost;
+    const origin = `https://${host}`;
+    await service.setRelayOrigins(origin, `https://${registration.previewHost}`);
+    const target = { host: "127.0.0.1" as const, port };
+    const { manager, internal } = setup(path, {
+      target,
+      preview: target,
+      directAddresses: () => ["192.168.20.10"],
+    });
+    internal.key = key;
+    internal.certificate = cert;
+    await internal.startTls("control", 1);
+    await internal.checkDirectAddresses(1);
+    const relayPort = (internal.servers.get("control")!.address() as { port: number }).port;
+    const directPort = manager.directConnection!.candidates[0]!.controlPort;
+
+    const access = await requestRoute(relayPort, cert, host, host, {
+      path: "/api/web/v1/access",
+      cookie: "",
+    });
+    expect(access.status).toBe(200);
+    const cookie = access.headers["set-cookie"]![0].split(";")[0];
+    const { code } = await service.request({ operation: "generate-code", access: "full" });
+    const pairing = await requestRoute(relayPort, cert, host, host, {
+      path: "/api/web/v1/pair",
+      cookie,
+      csrfToken: JSON.parse(access.body).csrfToken,
+      body: { code: code!.value, name: "Synthetic phone" },
+    });
+    expect(pairing.status).toBe(200);
+    const paired = await requestRoute(relayPort, cert, host, host, {
+      path: "/api/web/v1/access",
+      cookie,
+    });
+    const csrfToken = JSON.parse(paired.body).csrfToken;
+
+    const expected: LocalRuntimeTraceEvent[] = [];
+    for (const [sendPort, receiptPort, sentVia, checkedVia] of [
+      [directPort, relayPort, "direct", "relay"],
+      [relayPort, directPort, "relay", "direct"],
+    ] as const) {
+      const requestId = randomUUID();
+      const body = { sessionId: "synthetic", requestId, text: "synthetic", expectedRevision: 0 };
+      const send = await requestRoute(sendPort, cert, host, host, {
+        path: "/api/web/v1/send",
+        cookie,
+        csrfToken,
+        body,
+      });
+      expect(JSON.parse(send.body)).toMatchObject({
+        error: "workspace_not_authorized",
+        controlOutcome: "not-dispatched",
+      });
+      const agent = new HttpsAgent({ servername: host, ca: cert });
+      const ws = new WebSocket(`wss://127.0.0.1:${receiptPort}/api/web/v1/socket`, {
+        agent,
+        headers: { Host: host, Origin: origin, Cookie: cookie, "X-AgentKib-Transport": "direct" },
+      });
+      try {
+        await once(ws, "open");
+        const response = once(ws, "message");
+        ws.send(
+          JSON.stringify({
+            id: "receipt",
+            path: `/requests/${requestId}`,
+            csrfToken,
+            protocolVersion: 2,
+          }),
+        );
+        const [data] = await response;
+        expect(JSON.parse(data.toString())).toEqual({
+          id: "receipt",
+          status: 200,
+          body: { found: false, requestId },
+        });
+      } finally {
+        ws.terminate();
+        agent.destroy();
+      }
+      const trace = {
+        kind: "control-delivery" as const,
+        requestFingerprint: createHash("sha256").update(requestId).digest("hex").slice(0, 16),
+      };
+      expected.push(
+        {
+          ...trace,
+          stage: "host-received",
+          operation: "send",
+          source: "paired",
+          transport: sentVia,
+        },
+        { ...trace, stage: "receipt", state: "missing", transport: checkedVia },
+      );
+    }
+    expect(traces.filter(({ kind }) => kind === "control-delivery")).toEqual(expected);
   });
   it("removes disappeared addresses and their active stream without closing the public route", async () => {
     isolatedPrivateListeners();
@@ -1202,8 +1346,8 @@ describe("authenticated direct TLS routes", () => {
     await closed.promise;
     expect(manager.directConnection!.candidates.map((c) => c.address)).toEqual(addresses);
     expect(internal.directListeners.has("192.168.20.10")).toBe(false);
-    expect((await get(publicPort, cert)).status).toBe(200);
-    await expect(get(oldPort, cert)).rejects.toThrow();
+    expect((await requestRoute(publicPort, cert)).status).toBe(200);
+    await expect(requestRoute(oldPort, cert)).rejects.toThrow();
   });
   it("rechecks adapters every five seconds and closes direct routes on suspend", async () => {
     isolatedPrivateListeners();
@@ -1242,7 +1386,7 @@ describe("authenticated direct TLS routes", () => {
     await internal.maintain(1);
     expect(manager.status.phase).toBe("offline");
     const port = manager.directConnection!.candidates[0].controlPort;
-    expect((await get(port, cert)).status).toBe(200);
+    expect((await requestRoute(port, cert)).status).toBe(200);
     addresses = ["192.168.20.10", "10.0.1.5"];
     vi.spyOn(TlsServer.prototype, "listen").mockImplementationOnce(function (this: TlsServer) {
       process.nextTick(() =>
@@ -1255,7 +1399,7 @@ describe("authenticated direct TLS routes", () => {
     });
     await internal.checkDirectAddresses(1);
     expect(manager.directConnection!.candidates).toHaveLength(1);
-    expect((await get(port, cert)).status).toBe(200);
+    expect((await requestRoute(port, cert)).status).toBe(200);
     expect(bindings).toEqual(["192.168.20.10", "192.168.20.10"]);
     internal.failClosed("lease-expired", false);
     expect(internal.directListeners.size).toBe(0);

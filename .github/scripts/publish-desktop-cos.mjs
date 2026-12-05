@@ -2,9 +2,16 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { multipartUpload } from "./cos-multipart-upload.mjs";
+import {
+  cosRetryDelay,
+  cosUploadDiagnostic,
+  multipartUpload,
+  retryableCosStatus,
+  retryableCosTransport,
+} from "./cos-multipart-upload.mjs";
 
 const stableVersion = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 const artifactSuffixes = {
@@ -23,6 +30,22 @@ const region = "ap-guangzhou";
 const bucketOrigin = `https://${bucket}.cos.${region}.myqcloud.com`;
 const downloadOrigin = "https://download.agentkib.starroy.com";
 const latestKey = "desktop/latest.json";
+const readAttempts = 3;
+const probeTimeoutMs = 20_000;
+const publicReadTimeoutMs = 15 * 60_000;
+
+class CosReadFailure extends Error {}
+
+function readErrorCode(error) {
+  if (error instanceof CosReadFailure) return error.message;
+  if (error instanceof SyntaxError) return "INVALID_JSON";
+  const code = error?.cause?.code ?? error?.code;
+  if (retryableCosTransport(code) || [
+    "ENOTFOUND", "CERT_HAS_EXPIRED", "ERR_TLS_CERT_ALTNAME_INVALID", "DEPTH_ZERO_SELF_SIGNED_CERT",
+    "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  ].includes(code)) return code;
+  return error instanceof TypeError && code === undefined ? "FETCH_FAILED" : "READ_FAILED";
+}
 
 function fileName(version, suffix) {
   return `AgentKib_${version}_${suffix}`;
@@ -41,16 +64,16 @@ function validateManifest(manifest) {
   }
 }
 
-async function checkBytes(stream, expected, name) {
+async function checkBytes(stream, expected) {
   let size = 0;
   const hash = createHash("sha256");
   for await (const chunk of stream) {
     size += chunk.length;
-    if (size > expected.size) throw new Error(`File exceeds published size: ${name}`);
+    if (size > expected.size) throw new CosReadFailure("SIZE_EXCEEDED");
     hash.update(chunk);
   }
   if (size !== expected.size || hash.digest("hex") !== expected.sha256) {
-    throw new Error(`File differs from the published SHA-256 or size: ${name}`);
+    throw new CosReadFailure("INTEGRITY_MISMATCH");
   }
 }
 
@@ -96,7 +119,7 @@ function installer(manifest, option) {
 export async function stageDesktopInstaller(manifest, option, directory, store, signal) {
   validateManifest(manifest);
   const { name, key, expected } = installer(manifest, option);
-  assertCanPromote(await store.readLatest(), manifest);
+  assertCanPromote(await store.readLatest("preflight-latest"), manifest);
   if (!(await store.exists(key))) {
     const body = await readFile(join(directory, name), { signal });
     if (body.length !== expected.size || createHash("sha256").update(body).digest("hex") !== expected.sha256) {
@@ -109,28 +132,68 @@ export async function stageDesktopInstaller(manifest, option, directory, store, 
 
 export async function promoteDesktopMirror(manifest, store) {
   validateManifest(manifest);
-  const current = await store.readLatest();
+  const current = await store.readLatest("promote-check");
   assertCanPromote(current, manifest);
   if (!isDeepStrictEqual(current, manifest)) await store.writeLatest(manifest);
-  if (!isDeepStrictEqual(await store.readLatest(), manifest)) {
+  if (!isDeepStrictEqual(await store.readLatest("promote-readback"), manifest)) {
     throw new Error("Desktop COS latest.json readback differs from the verified manifest");
   }
 }
 
-function makeStore(client, authorize, signal) {
+export function makeStore(client, authorize, signal, {
+  fetch: request = globalThis.fetch, wait = delay, log = console.log,
+} = {}) {
   const cos = { Bucket: bucket, Region: region, ServerSideEncryption: "AES256" };
-  const deadline = (ms) => AbortSignal.any([signal, AbortSignal.timeout(ms)]);
+  async function read(stage, origin, key, {
+    method = "GET", attemptMs = probeTimeoutMs, totalMs = readAttempts * probeTimeoutMs + 1_500, ...options
+  }, consume) {
+    const host = new URL(origin).hostname;
+    const budget = AbortSignal.timeout(totalMs);
+    const overall = AbortSignal.any([signal, budget]);
+    for (let attempt = 1; ; attempt++) {
+      const context = `COS stage=${stage} method=${method} host=${host} attempt=${attempt}/${readAttempts}`;
+      let started = performance.now();
+      let timeout;
+      let response;
+      const diagnostic = (code) =>
+        `elapsedMs=${Math.round(performance.now() - started)} status=${response?.status ?? "-"} code=${code}`;
+      try {
+        if (attempt > 1) await wait(cosRetryDelay(attempt - 1), undefined, { signal: overall });
+        timeout = AbortSignal.timeout(attemptMs);
+        const requestSignal = AbortSignal.any([overall, timeout]);
+        requestSignal.throwIfAborted();
+        started = performance.now();
+        log(`${context} result=start`);
+        response = await request(`${origin}/${key}`, { ...options, method, redirect: "manual", signal: requestSignal });
+        const result = await consume(response);
+        requestSignal.throwIfAborted();
+        log(`${context} result=ok ${diagnostic("-")}`);
+        return result;
+      } catch (error) {
+        const code = signal.aborted ? "ABORTED" : budget.aborted ? "DEADLINE" :
+          timeout?.aborted ? "REQUEST_TIMEOUT" : readErrorCode(error);
+        const retry = !overall.aborted && attempt < readAttempts && (
+          code === "REQUEST_TIMEOUT" || code === "FETCH_FAILED" || retryableCosTransport(code) ||
+          (code === "HTTP_STATUS" && retryableCosStatus(response?.status))
+        );
+        const message = `${context} result=${retry ? "retry" : "failed"} ${diagnostic(code)}`;
+        if (!retry) throw new Error(message);
+        log(message);
+      } finally {
+        await response?.body?.cancel().catch(() => {});
+      }
+    }
+  }
   return {
     async exists(key) {
-      const response = await fetch(`${bucketOrigin}/${key}`, {
-        method: "HEAD", cache: "no-store", redirect: "error", signal: deadline(20_000),
+      return read("preflight-object", bucketOrigin, key, { method: "HEAD", cache: "no-store" }, (response) => {
+        if (response.status === 404) return false;
+        if (!response.ok) throw new CosReadFailure("HTTP_STATUS");
+        return true;
       });
-      if (response.status === 404) return false;
-      if (!response.ok) throw new Error(`COS HEAD returned HTTP ${response.status}: ${key}`);
-      return true;
     },
     async upload(key, body) {
-      console.log(`Uploading ${key}`);
+      log(`Uploading ${key}`);
       try {
         await multipartUpload({
           ...cos,
@@ -142,46 +205,38 @@ function makeStore(client, authorize, signal) {
           CacheControl: "public, max-age=31536000, immutable",
         }, {
           authorize,
-          report: (message) => console.log(`${key}: ${message}`),
+          report: (message) => log(`${key}: ${message}`),
           signal,
           timeoutMs: 30 * 60_000,
         });
       } catch (error) {
-        const code = /^[A-Za-z0-9_]{1,48}$/.test(error.code ?? "") ? error.code : "unknown";
-        throw new Error(`COS upload failed for ${key} (${code}, HTTP ${Number(error.statusCode) || "unknown"})`);
+        throw new Error(`COS upload failed for ${key} (${cosUploadDiagnostic(error)})`);
       }
     },
     async verify(key, expected) {
-      console.log(`Verifying public download ${key}`);
-      const response = await fetch(`${downloadOrigin}/${key}`, {
-        redirect: "error", signal: deadline(15 * 60_000),
+      log(`Verifying public download ${key}`);
+      await read("public-readback", downloadOrigin, key, {
+        attemptMs: publicReadTimeoutMs, totalMs: publicReadTimeoutMs,
+      }, async (response) => {
+        if (response.status !== 200) throw new CosReadFailure("HTTP_STATUS");
+        if (!response.body) throw new CosReadFailure("MISSING_BODY");
+        // Each attempt starts a fresh full download and byte/hash verification.
+        await checkBytes(response.body, expected);
       });
-      if (response.status !== 200 || !response.body) {
-        await response.body?.cancel();
-        throw new Error(`Public download returned HTTP ${response.status}: ${key}`);
-      }
-      await checkBytes(response.body, expected, key);
-      console.log(`Verified ${key} (${expected.size} bytes)`);
+      log(`Verified ${key} (${expected.size} bytes)`);
     },
-    async readLatest() {
-      const response = await fetch(`${bucketOrigin}/${latestKey}`, {
-        headers: { Accept: "application/json" },
-        cache: "no-store", redirect: "error", signal: deadline(20_000),
+    async readLatest(stage) {
+      return read(stage, bucketOrigin, latestKey, {
+        headers: { Accept: "application/json" }, cache: "no-store",
+      }, (response) => {
+        if (response.status === 404) return null;
+        if (!response.ok) throw new CosReadFailure("HTTP_STATUS");
+        if (response.headers.get("content-type")?.split(";")[0].trim() !== "application/json" ||
+            Number(response.headers.get("content-length")) > 16 * 1024) {
+          throw new CosReadFailure("INVALID_INDEX_RESPONSE");
+        }
+        return response.json();
       });
-      if (response.status === 404) {
-        await response.body?.cancel();
-        return null;
-      }
-      if (!response.ok) {
-        await response.body?.cancel();
-        throw new Error(`Desktop COS latest.json returned HTTP ${response.status}`);
-      }
-      if (response.headers.get("content-type")?.split(";")[0].trim() !== "application/json" ||
-          Number(response.headers.get("content-length")) > 16 * 1024) {
-        await response.body?.cancel();
-        throw new Error("Desktop COS latest.json has an unexpected content type or size");
-      }
-      return response.json();
     },
     async writeLatest(manifest) {
       signal.throwIfAborted();

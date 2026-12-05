@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer, request } from "node:http";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -355,12 +355,103 @@ describe("Claude host control boundary", () => {
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line)),
-    ).toEqual([expect.objectContaining({ ...dimensions, kind: "request", v: 1 })]);
+    ).toEqual([
+      expect.objectContaining({
+        kind: "control-delivery",
+        stage: "host-received",
+        operation: "send",
+        source: "paired",
+      }),
+      expect.objectContaining({ ...dimensions, kind: "request", v: 1 }),
+    ]);
     for (const value of [requestId, deviceId, cookie, "claude-session", "private test prompt"])
       expect(contents).not.toContain(value);
     const report = await readRuntimeDiagnostics(directory);
     expect(report.trace.requestOutcomes).toEqual([{ ...dimensions, count: 1 }]);
     expect(report.recentFailures).toEqual([{ ...dimensions, at: expect.any(Number) }]);
+  });
+
+  it("correlates paired and desktop send arrivals with projected receipt states", async () => {
+    trace = new LocalRuntimeTrace(directory);
+    const remoteId = randomUUID();
+    const localId = randomUUID();
+    const input = { sessionId: "claude-session", expectedRevision: 4, text: "private test prompt" };
+    expect(await http("/send", { ...input, bootId, requestId: remoteId })).toMatchObject({
+      status: 200,
+      body: { requestId: remoteId, controlOutcome: "accepted" },
+    });
+
+    expect((await http(`/requests/${remoteId}`)).body).toEqual({
+      found: false,
+      requestId: remoteId,
+    });
+    for (const status of ["pending", "unknown", "not-dispatched", "accepted"]) {
+      receipts.set(remoteId, {
+        found: true,
+        status,
+        requestId: remoteId,
+        sessionId: input.sessionId,
+        operation: "send",
+        ack: { detail: "private receipt detail" },
+      });
+      const response = await http(`/requests/${remoteId}`);
+      expect(response).toMatchObject({ status: 200, body: { status, requestId: remoteId } });
+      expect(response.body).not.toHaveProperty("requestFingerprint");
+    }
+
+    // A response for a different ID does not classify this request's outcome.
+    receipts.set(remoteId, { found: false, requestId: randomUUID() });
+    await http(`/requests/${remoteId}`);
+    receipts.set(remoteId, {
+      found: true,
+      requestId: remoteId,
+      operation: "send",
+      status: "accepted",
+      workspaceId: "outside-scope",
+    });
+    expect((await http(`/requests/${remoteId}`)).status).toBe(403);
+    revision = 4;
+    expect(
+      await service.localClaude({ ...input, operation: "send", requestId: localId }),
+    ).toMatchObject({
+      requestId: localId,
+      controlOutcome: "accepted",
+    });
+    expect(await service.localClaude({ operation: "receipt", requestId: localId })).toEqual({
+      found: false,
+      requestId: localId,
+    });
+
+    await trace.close();
+    const contents = await readFile(localRuntimeTracePaths(directory)[0]!, "utf8");
+    const rows = contents
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((row) => row.kind === "control-delivery");
+    const fingerprint = (id: string) => createHash("sha256").update(id).digest("hex").slice(0, 16);
+    const remote = { kind: "control-delivery", requestFingerprint: fingerprint(remoteId) };
+    const local = { kind: "control-delivery", requestFingerprint: fingerprint(localId) };
+    expect(rows.map(({ v: _version, at: _time, ...row }) => row)).toEqual([
+      { ...remote, stage: "host-received", operation: "send", source: "paired" },
+      ...["missing", "pending", "unknown", "not-dispatched", "accepted"].map((state) => ({
+        ...remote,
+        stage: "receipt",
+        state,
+      })),
+      { ...local, stage: "host-received", operation: "send", source: "desktop" },
+      { ...local, stage: "receipt", state: "missing" },
+    ]);
+    for (const value of [
+      remoteId,
+      localId,
+      deviceId,
+      cookie,
+      input.sessionId,
+      input.text,
+      "private receipt detail",
+    ])
+      expect(contents).not.toContain(value);
   });
 
   it("traces a runtime failure after forwarding a send as unknown without its raw detail", async () => {
@@ -1134,6 +1225,52 @@ describe("Claude host control boundary", () => {
     expect(
       runtime.mock.calls.some(([value]) => (value as Record<string, unknown>).operation === "send"),
     ).toBe(false);
+  });
+
+  it("refuses to delete an attachment referenced by an accepted queued message", async () => {
+    cookie = "";
+    deviceId = await pairBrowser({ send: true, advancedControl: true, attachments: true });
+    const { store, item } = await upload();
+    const sessionId = "claude-session";
+    const requestId = randomUUID();
+    revision = 5;
+    const original = runtime.getMockImplementation()!;
+    const queued = async (value: unknown) => {
+      const reply = await original(value);
+      const { operation } = value as { operation?: string };
+      return operation === "capabilities"
+        ? {
+            executionMode: "claude-managed",
+            features: { attachments: { available: true }, "queue-add": { available: true } },
+          }
+        : reply;
+    };
+    runtime.mockImplementation(queued);
+    managed.mockImplementation(queued);
+
+    expect(
+      await http("/managed/action", {
+        agent: "claude-code",
+        operation: "queue-add",
+        bootId,
+        sessionId,
+        requestId,
+        expectedRevision: revision,
+        text: "read this after the current turn",
+        attachmentIds: [item.id],
+      }),
+    ).toMatchObject({ status: 200, body: { accepted: true, requestId } });
+    expect(
+      await http("/attachments/delete", {
+        sessionId,
+        attachmentId: item.id,
+        version: item.version,
+      }),
+    ).toMatchObject({ status: 409, body: { error: REMOTE_ERROR_CODES.attachmentInUse } });
+    expect(await store.list(deviceId, sessionId)).toEqual([{ ...item, sent: true }]);
+    await expect(readFile(join(directory, "attachments", item.id), "utf8")).resolves.toBe(
+      "synthetic attachment",
+    );
   });
 
   it("reports a corrupt attachment index on deletion without returning its contents", async () => {

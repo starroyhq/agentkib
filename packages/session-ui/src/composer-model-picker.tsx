@@ -1,3 +1,4 @@
+import { ComposerLoadingPlaceholder } from "./composer-loading-placeholder";
 import { isComposerModelDraft, nearestComposerEffort } from "./composer-model-draft";
 import { hasManagedPreparedSettings } from "./agents/session-model-settings";
 import {
@@ -206,6 +207,7 @@ export function ComposerModelPicker({
   showDraftSelection = false,
   explicitModelDraft = false,
   loading = false,
+  triggerLoading = false,
   readError,
   provider = settings?.provider,
   modelDefault = provider?.models.modelDefault,
@@ -240,6 +242,7 @@ export function ComposerModelPicker({
   showDraftSelection?: boolean;
   explicitModelDraft?: boolean;
   loading?: boolean;
+  triggerLoading?: boolean;
   readError?: string;
   provider?: SessionProviderCapabilities;
   /** A new session can delegate the model choice to the Agent. */
@@ -543,6 +546,8 @@ export function ComposerModelPicker({
   const neutralEffort = defaultSelected || !hasKnownEffort;
   const modelEffort = nextTurnEffort ?? displayEffort;
   const triggerValue = `${modelLabel}${modelEffort ? ` · ${effortText(modelEffort)}` : ""}${displayFast ? ` · ${copy.fast}` : ""}`;
+  if (triggerLoading && !terminalModel && !nextTurnModelName && !displayModel)
+    return <ComposerLoadingPlaceholder control="model" />;
   return (
     <Popover.Root
       handle={popover}

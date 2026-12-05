@@ -3,6 +3,7 @@ import {
   REMOTE_ROUTE,
   REMOTE_ROUTE_BASE,
 } from "@agentkib/runtime-protocol";
+import type { ControlDeliveryTransport } from "@agentkib/backend/control-delivery-trace";
 import type { IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
@@ -14,6 +15,7 @@ import {
   LocalConversationResponse,
   type ConversationRequest,
 } from "./conversation-transport";
+import { pairedControlTransport } from "./relay/forwarding";
 
 const SOCKET_PATH = `${REMOTE_ROUTE_BASE}${REMOTE_ROUTE.socket}`;
 const MAX_PAYLOAD = 64 * 1024;
@@ -59,6 +61,7 @@ export interface ManagedWebSocketOptions {
     req: ConversationRequest,
     res: LocalConversationResponse,
     control: ConversationDispatchControl,
+    transport?: ControlDeliveryTransport,
   ): Promise<void>;
 }
 
@@ -135,6 +138,7 @@ export function attachManagedWebSocket(server: Server, options: ManagedWebSocket
   wss.on("connection", (ws, handshake) => {
     // Identity and origin always come from the authenticated upgrade, not frame fields.
     const headers = { ...handshake.headers };
+    const transport = pairedControlTransport(handshake.socket);
     let active: LocalConversationResponse | undefined;
     const reply = (id: string | null, status: number, body: unknown) => {
       if (ws.readyState !== WebSocket.OPEN) return;
@@ -200,7 +204,7 @@ export function attachManagedWebSocket(server: Server, options: ManagedWebSocket
       void (async () => {
         try {
           // The caller rechecks cookie, CSRF, boot, grants, capabilities and request receipts.
-          await options.dispatch(req, res, control);
+          await options.dispatch(req, res, control, transport);
           if (!res.destroyed) reply(id, res.statusCode, res.body);
         } catch {
           reply(id, 500, {

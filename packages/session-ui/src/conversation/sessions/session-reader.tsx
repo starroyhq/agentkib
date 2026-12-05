@@ -55,6 +55,7 @@ import { validHistoryMessage } from "../history/history-reference-model";
 import { webLayoutCopy } from "./web-layout-copy";
 import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-outcome-action";
 import { isSessionInputControl } from "./pending-controls";
+import { InlineQueueRecoveryContext } from "./dsh-queue";
 import type { SessionComposerProps } from "./session-composer";
 import {
   isSessionCodexFollowUnavailable,
@@ -88,6 +89,7 @@ type ReaderSession = ReadState["session"] &
     earlier?: History["loadEarlier"];
     historyDetailTurnId?: string;
     loadingEarlier?: boolean;
+    historyPaginationReady?: boolean;
     canSend: boolean;
     message: string;
     setMessage: (value: string) => void;
@@ -246,6 +248,7 @@ export function SessionReader({
       ? JSON.stringify([access.bootId, access.device.id, selected, queueSchedule.revision])
       : undefined;
   const [queueEvidence, setQueueEvidence] = useState<{ probe: string; present: boolean }>();
+  const [inlineQueueRecovery, setInlineQueueRecovery] = useState<string>();
   useEffect(() => {
     if (!queueProbe || !queueAgent) return;
     const abort = new AbortController();
@@ -389,6 +392,7 @@ export function SessionReader({
       online={online}
       controlReady={session.controlReady}
       hasPendingQueue={queueEvidence?.probe === queueProbe ? queueEvidence?.present : undefined}
+      inlineQueueRecovery={inlineQueueRecovery === selected}
       busy={busy}
       locale={locale}
       notice={notice}
@@ -431,6 +435,7 @@ export function SessionReader({
         labels={t}
         jumpLabel={webLayoutCopy[locale].jumpToLatest}
         viewportRef={scroll}
+        sourceJumpEnabled
         agentMark={agentMark}
         onOpenSession={onOpenSession ?? session.choose}
         Transcript={Transcript}
@@ -453,6 +458,7 @@ export function SessionReader({
           messageReceiptPhases,
           detailTurnId: historyDetailTurnId,
           loadingEarlier: busy || loadingEarlier,
+          paginationReady: session.historyPaginationReady,
           loadEarlier: earlier,
           onRetryHistory: () => void session.refresh(true, true),
           imageLoader,
@@ -561,18 +567,20 @@ export function SessionReader({
               hasSeparateBanner={!!banner}
             />
             {composerSurface === "managed" ? (
-              <Composer
-                connectionStatusInBanner={!!banner && !composerBanner}
-                connectionNoticeInToolbar={connectionNoticeInToolbar}
-                writeLockLabel={writeLockLabel}
-                renderWriteLock={
-                  writerRestart
-                    ? (draft, fork) => readOnlyDuringRestart ?? unavailableSlot(draft, fork)
-                    : undefined
-                }
-                retryRef={retrySendRef}
-                key={selected}
-              />
+              <InlineQueueRecoveryContext value={setInlineQueueRecovery}>
+                <Composer
+                  connectionStatusInBanner={!!banner && !composerBanner}
+                  connectionNoticeInToolbar={connectionNoticeInToolbar}
+                  writeLockLabel={writeLockLabel}
+                  renderWriteLock={
+                    writerRestart
+                      ? (draft, fork) => readOnlyDuringRestart ?? unavailableSlot(draft, fork)
+                      : undefined
+                  }
+                  retryRef={retrySendRef}
+                  key={selected}
+                />
+              </InlineQueueRecoveryContext>
             ) : writerRestart ? (
               (readOnlyDuringRestart ?? unavailableSlot())
             ) : composerSurface === "basic" ? (
@@ -623,7 +631,11 @@ export function SessionReader({
                     )}
                   </>
                 )}
-                beforeComposer={queue.list}
+                beforeComposer={
+                  <InlineQueueRecoveryContext value={setInlineQueueRecovery}>
+                    {queue.list}
+                  </InlineQueueRecoveryContext>
+                }
                 actions={queue.action}
                 references={
                   <HistoryReferenceChips

@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -236,14 +236,23 @@ describe("trusted desktop conversation routes", () => {
           controlOutcome: "not-dispatched",
           error: "operation_busy",
         });
-        expect(traceRequest).toHaveBeenCalledExactlyOnceWith(
+        const traces = traceRequest.mock.calls.map(([event]) => event);
+        expect(traces).toEqual([
+          {
+            kind: "control-delivery",
+            stage: "host-received",
+            operation: "send",
+            source: "desktop",
+            requestFingerprint: createHash("sha256").update(requestId).digest("hex").slice(0, 16),
+          },
           expect.objectContaining({
+            kind: "request",
             operation: "send",
             stage: "host-admission",
             reason: "operation_busy",
             lockHolder: owner,
           }),
-        );
+        ]);
         expect(managed).not.toHaveBeenCalled();
       } finally {
         finishLookup();

@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-libra
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConversationEvent } from "@agentkib/web-client";
+import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import { dictionaries } from "@/features/conversation/i18n";
 import { SessionReader } from "@/features/conversation/features/sessions/web-session-reader";
 import { useSession } from "@/features/conversation/web-session-context";
@@ -458,42 +459,72 @@ it("previews the assigned task in the Web queue without its project notice", asy
   expect(screen.queryByText(/Release status/)).not.toBeInTheDocument();
 });
 
-it("resumes a retired uncertain send from the empty queue panel", async () => {
-  const queue = vi.fn(async () => ({
-    sessionId: "first",
-    paused: true,
-    requiresResume: true,
-    data: [],
-  }));
-  const runSessionAction = vi.fn(async () => ({ accepted: true }));
-  const session = {
-    selected: "first",
-    locale: "en-US",
-    online: true,
-    controlReady: true,
-    busy: false,
-    access: {
-      status: "approved",
-      experimentalEnabled: true,
-      device: { id: "device", advancedControl: true, send: true },
-    },
-    live: {
+it.each([false, true])(
+  "offers one queue recovery action when inline items are visible: %s",
+  async (hasItems) => {
+    const queue = vi.fn(async () => ({
       sessionId: "first",
-      schedule: { paused: true, reason: "scheduled-input-unconfirmed", revision: 3 },
-    },
-    capabilities: {
-      sessionId: "first",
-      features: { "queue-list": { available: true }, "queue-resume": { available: true } },
-    },
-    client: { sessionQueue: queue },
-    runSessionAction,
-  } as unknown as Parameters<typeof SessionSendQueue>[0]["session"];
-  render(<SessionSendQueue session={session} agent="devin" />);
-  const resume = await screen.findByRole("button", { name: "Resume" });
-  expect(resume).toBeEnabled();
-  await act(async () => fireEvent.click(resume));
-  expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", undefined);
-});
+      paused: true,
+      requiresResume: true,
+      data: hasItems ? [{ id: "pending", status: "pending", text: "Queued task" }] : [],
+    }));
+    const runSessionAction = vi.fn(async () => ({ accepted: true }));
+    state = {
+      ...state,
+      online: true,
+      controlReady: true,
+      busy: false,
+      canSend: true,
+      message: "",
+      setMessage: vi.fn(),
+      current: { ...state.current!, agent: "claude-code" },
+      access: {
+        ...state.access!,
+        status: "approved",
+        experimentalEnabled: true,
+        device: { id: "device", advancedControl: true, send: true },
+      },
+      live: {
+        sessionId: "first",
+        executionMode: "claude-managed",
+        status: "idle",
+        revision: 3,
+        approvals: [],
+        schedule: { paused: true, reason: "scheduled-input-unconfirmed", revision: 3 },
+      },
+      capabilities: {
+        sessionId: "first",
+        features: { "queue-list": { available: true }, "queue-resume": { available: true } },
+      },
+      client: { sessionQueue: queue },
+      runSessionAction,
+    } as unknown as ReturnType<typeof useSession>;
+    render(<SessionReader />);
+    const resumeName = hasItems ? "恢复队列" : "恢复";
+    const resume = await screen.findByRole("button", { name: resumeName });
+    expect(resume).toBeEnabled();
+    if (hasItems) {
+      const list = screen.getByRole("list", { name: "待发队列" });
+      expect(list).toHaveTextContent("Queued task");
+      expect(list).not.toContainElement(resume);
+      expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+      queue.mockRejectedValueOnce(new Error("queue read failed"));
+      act(() => publishSessionInvalidation(state.client, state.selected, ["queue"]));
+      const retry = await screen.findByRole("button", { name: "重试" });
+      expect(list).toHaveTextContent("Queued task");
+      expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+      await act(async () => fireEvent.click(retry));
+      await screen.findByRole("button", { name: resumeName });
+    } else {
+      expect(screen.queryByRole("list", { name: "待发队列" })).not.toBeInTheDocument();
+    }
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: resumeName })));
+    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith(
+      "queue-resume",
+      ...(hasItems ? [undefined] : []),
+    );
+  },
+);
 
 describe("conversation reading position", () => {
   it("shows the source of an observed DSH turn and removes the spinner when observation ends", () => {

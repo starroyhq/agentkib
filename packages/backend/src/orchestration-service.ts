@@ -8,7 +8,6 @@ import { leadReportDispatchOptions } from "./orchestration/lead-report-identitie
 import { LeadReportPumps } from "./orchestration/lead-report-pumps";
 import { leadReportDeliveryArgs, type SendLeadReport } from "./orchestration/lead-report-wait";
 import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
-import { reconcileUserTodoReplies } from "./orchestration/user-todo-actions";
 import { userTodoTool } from "./orchestration/user-todo-input";
 import { UserTodoService } from "./orchestration/user-todo-service";
 import { completeSessionDeletion } from "./orchestration/session-deletion";
@@ -24,7 +23,11 @@ import {
   reportAllowedWithoutProviderControl,
   restoreParkedProviderReports,
 } from "./sessions/provider-policy-work";
-import { LeadReportUsageLimit, leadReportUsageHold } from "./message-lead-reports";
+import {
+  LeadReportNotDispatched,
+  LeadReportUsageLimit,
+  leadReportUsageHold,
+} from "./message-lead-reports";
 import { createHash, randomUUID } from "node:crypto";
 import {
   REMOTE_ERROR_CODES,
@@ -100,6 +103,7 @@ import {
 } from "./orchestration-report-content";
 export { workerReport } from "./orchestration-report-content";
 import { workerTaskTerminalKey, workerTaskUnknownKey } from "./orchestration-worker-task-recovery";
+import { readWorkerSendReceipt } from "./orchestration/worker-send-receipt";
 import {
   bounded,
   delegatedApproval,
@@ -1178,7 +1182,7 @@ export class OrchestrationService {
     return (this.#catchingUp ??= this.#scanWorkers(now)
       .then(() => {
         if (this.#closed) return;
-        reconcileUserTodoReplies(this.userTodos);
+        this.userTodos.reconcile(now);
         return this.#reviews.pump.run();
       })
       .finally(() => {
@@ -1825,6 +1829,10 @@ export class OrchestrationService {
             : canUseHeldReport(current) && this.#assignedReport(current, report));
         if (!allowed(lead)) {
           if (!report.quitLaneId) {
+            if (this.registry.pruneDepartedReportSources(lead, report)) {
+              this.delegationChanged();
+              continue;
+            }
             this.#delayReport(lead, report, now, started, {
               phase: "route",
               code: "report-authorization-changed",
@@ -1886,15 +1894,10 @@ export class OrchestrationService {
           this.#delayReport(lead, report, now, started, reportFailure(error, "availability"));
           return this.#finishUsageHold(leadId);
         }
+        let priorAttemptsRefused = false;
         try {
           if (!canSend()) return;
-          if (!report.attempted)
-            this.registry.update(leadId, (current) => {
-              const entry = current.reportDeliveries?.find(
-                ({ reportId }) => reportId === report.reportId,
-              );
-              if (entry) entry.attempted = true;
-            });
+          priorAttemptsRefused = this.registry.beginReportAttempt(leadId, report);
           if (!report.quitLaneId) this.#reservingReportTurn.add(leadId);
           rememberWorkerReport(this.registry.dataDir, leadId, report);
           const result = this.sendReport(
@@ -1922,6 +1925,8 @@ export class OrchestrationService {
           if (!stillAssigned) return;
         } catch (error) {
           if (this.registry.get(leadId)?.createdAt !== lead.createdAt) return;
+          if (priorAttemptsRefused && error instanceof LeadReportNotDispatched)
+            this.registry.noteReportRefusal(report);
           const failure = reportFailure(error);
           this.#delayReport(lead, report, now, started, failure);
           if (error instanceof LeadReportUsageLimit) {
@@ -2578,6 +2583,8 @@ export class OrchestrationService {
 
   async #read(lead: Lead, input: Record<string, unknown>): Promise<EndpointResult> {
     const lane = this.#lane(lead, input);
+    if (Object.hasOwn(input, "requestId"))
+      return readWorkerSendReceipt(this, lead, lane, input.requestId);
     const limit = Number.isSafeInteger(input.limit)
       ? Math.min(10, Math.max(1, Number(input.limit)))
       : 3;

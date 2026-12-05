@@ -28,6 +28,9 @@ import {
   type ProjectAgentRecoveryKind,
 } from "../../project-agent-reasons";
 import { useSessionPlatform } from "../../session-platform";
+import { useUserTodos } from "../../user-todo/use-user-todos";
+import { userTodoCopy } from "../../user-todo/user-todo-copy";
+import { UserTodoList } from "../../user-todo/user-todo-section";
 import { OperationCopy, OperationGroup, OperationRow, TOUCH_TARGET } from "./operation-layout";
 import { ProjectAgentNoticeRow, type ProjectAgentNoticeClock } from "./project-agent-notice";
 import {
@@ -287,6 +290,7 @@ export function ProjectAgentPanel({
   client,
   device,
   providerDisabled = false,
+  todoSource,
   onConnectTerminal,
   onOpenIntegrations,
   onOpenWorkspaces,
@@ -298,6 +302,8 @@ export function ProjectAgentPanel({
   client: ProjectAgentPanelClient;
   device?: Access["device"];
   providerDisabled?: boolean;
+  /** The selected session if it belongs to the to-do provider's host. */
+  todoSource?: { id: string; title?: string };
   onConnectTerminal?: () => void;
   onOpenIntegrations?: () => void;
   onOpenWorkspaces?: () => void;
@@ -313,6 +319,7 @@ export function ProjectAgentPanel({
     ? "text-muted-foreground"
     : `${TOUCH_TARGET} text-muted-foreground`;
   const text = projectAgentCopy(locale);
+  const hasTodos = useUserTodos()?.summary !== undefined;
   const [agent, setAgent] = useState<ProjectAgent | null>();
   const [noticeClock, setNoticeClock] = useState<ProjectAgentNoticeClock>();
   const [leadEligibility, setLeadEligibility] = useState<ProjectAgentLeadEligibility>();
@@ -701,6 +708,21 @@ export function ProjectAgentPanel({
       </OperationRow>
       {agent.notice && (
         <ProjectAgentNoticeRow notice={agent.notice} copy={text} clock={noticeClock} />
+      )}
+      {hasTodos && todoSource?.id === agent.sessionId && (
+        <OperationRow className="block">
+          <section className="grid min-w-0 gap-2" aria-label={userTodoCopy(locale).groupTitle}>
+            <h4 className="text-xs font-medium">{userTodoCopy(locale).groupTitle}</h4>
+            <UserTodoList
+              locale={locale}
+              sourceSessionId={agent.sessionId}
+              sessions={[todoSource]}
+              onNavigate={(id) => void choose(id)}
+              compact
+              showEmpty
+            />
+          </section>
+        </OperationRow>
       )}
       <ProjectAgentReviewLoops loops={loops} copy={text} choose={choose} />
       {!mayTakeOver && (

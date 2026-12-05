@@ -493,6 +493,42 @@ describe("local runtime diagnostics report", () => {
     expect(JSON.stringify(report)).not.toContain(privateId);
   });
 
+  it("exports a bounded control timeline with only the short fingerprint and allowlisted metadata", async () => {
+    const [current, previous] = localRuntimeTracePaths(directory);
+    await mkdir(path.dirname(current!), { recursive: true });
+    const requestFingerprint = "7da27114edc50cde";
+    const receipt = { stage: "receipt", requestFingerprint, state: "missing" };
+    const privateId = "12345678-90ab-4cde-8f01-234567890abc";
+    await writeFile(
+      current!,
+      ndjson(
+        ...Array.from({ length: 52 }, (_, index) =>
+          row("control-delivery", { ...receipt, at: AT + index, requestId: privateId }),
+        ),
+        row("control-delivery", { ...receipt, requestFingerprint: privateId }),
+      ),
+    );
+    const result = row("control-delivery", {
+      ...receipt,
+      at: AT + 60,
+      state: "not-dispatched",
+      transport: "relay",
+    });
+    await writeFile(
+      previous!,
+      ndjson({ ...result, leaseId: privateId, remoteAddress: "192.0.2.1" }),
+    );
+
+    const report = await readRuntimeDiagnostics(directory);
+    expect(report.trace.counts["control-delivery"]).toBe(53);
+    expect(report.trace.ignoredLines).toBe(1);
+    expect(report.recentControlDelivery).toHaveLength(50);
+    expect(report.recentControlDelivery[0]).toEqual(result);
+    expect(report.recentControlDelivery.at(-1)?.at).toBe(AT + 3);
+    expect(JSON.stringify(report)).not.toContain(privateId);
+    expect(JSON.stringify(report)).not.toContain("192.0.2.1");
+  });
+
   it("bounds the reported groups and counts the requests omitted from their breakdown", async () => {
     const [current] = localRuntimeTracePaths(directory);
     const reasons = [

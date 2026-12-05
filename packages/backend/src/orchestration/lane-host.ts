@@ -18,6 +18,7 @@ import type {
  * The existing session controls and reads. Calls about a Worker go to its assigned provider.
  */
 export type LaneHost = {
+  workerReceipt?(receipt: unknown, deviceId: string): Promise<unknown> | undefined;
   reportTransfer?: LeadReportTransferAdapter;
   leadTransferred?(source: string, target: string): void;
   urgentTodo?(notice: ProjectAgentUrgentTodo): void;

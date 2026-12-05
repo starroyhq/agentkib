@@ -1,0 +1,147 @@
+.session-index-layer {
+  position: absolute;
+  inset: 0 0 auto;
+  pointer-events: none;
+}
+
+.session-index {
+  position: absolute;
+  top: 50%;
+  left: 16px;
+  display: flex;
+  max-height: min(62%, 420px, calc(100% - 96px));
+  flex-direction: column;
+  transform: translateY(-50%);
+  pointer-events: auto;
+  animation: session-index-appear 150ms ease-out;
+}
+
+@keyframes session-index-appear {
+  from {
+    opacity: 0;
+  }
+}
+
+.session-index-list {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  mask-image: linear-gradient(
+    to bottom,
+    transparent,
+    black var(--session-index-top, 0px),
+    black calc(100% - var(--session-index-bottom, 0px)),
+    transparent
+  );
+}
+
+.session-index-item {
+  display: flex;
+  width: 36px;
+  height: 10px;
+  align-items: center;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.session-index-list .session-index-item {
+  position: absolute;
+  left: 0;
+}
+
+.session-index-line {
+  --index-ink: 20%;
+  width: var(--index-line, 8px);
+  height: 2px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--foreground) var(--index-ink), transparent);
+  transition:
+    width 120ms ease-out,
+    background 120ms ease-out;
+}
+
+.session-index-line[data-kind="report"] {
+  --index-line: 5px;
+  --index-ink: 13%;
+}
+
+:where(.dark, [data-theme="dark"]) .session-index-line {
+  --index-ink: 23%;
+}
+
+:where(.dark, [data-theme="dark"]) .session-index-line[data-kind="report"] {
+  --index-ink: 15%;
+}
+
+.session-index-line[data-distance="3"] {
+  --index-line: 11px;
+}
+.session-index-line[data-distance="2"] {
+  --index-line: 15px;
+}
+.session-index-line[data-distance="1"] {
+  --index-line: 20px;
+}
+
+.session-index-line:is([data-distance="1"], [data-distance="2"]) {
+  --index-ink: 42%;
+}
+
+:where(.dark, [data-theme="dark"])
+  .session-index-line:is([data-distance="1"], [data-distance="2"]) {
+  --index-ink: 50%;
+}
+
+.session-index-item[aria-current="location"] .session-index-line {
+  width: 14px;
+  height: 2.5px;
+  background: var(--foreground);
+}
+
+.session-index-line[data-distance="0"],
+.session-index-item[aria-current="location"] .session-index-line[data-distance="0"] {
+  width: 28px;
+  height: 2.5px;
+  background: var(--foreground);
+}
+
+.session-index-earlier {
+  display: flex;
+  width: 36px;
+  height: 22px;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 4px;
+  padding-left: 2px;
+  border-radius: 3px;
+}
+
+.session-index-earlier span {
+  width: 2.5px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: var(--muted-foreground);
+}
+
+.session-index-earlier span:nth-child(1) {
+  opacity: 0.4;
+}
+.session-index-earlier span:nth-child(2) {
+  opacity: 0.68;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .session-index {
+    animation: none;
+  }
+  .session-index-line {
+    transition: none;
+  }
+  .session-index-line[data-distance="0"],
+  .session-index-item[aria-current="location"] .session-index-line[data-distance="0"] {
+    width: 20px;
+  }
+}

@@ -387,7 +387,7 @@ describe("menu bar sessions", () => {
     const props = renderSessions([approvalSession], { value, expanded: "approval" });
     expect(await screen.findByText("pnpm test --filter auth")).toBeInTheDocument();
     // Compact approval card omits the redundant question heading when a command block is shown.
-    expect(screen.queryByText(/Codex wants to run/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/to run this command/i)).not.toBeInTheDocument();
 
     const moreButton = screen.getByRole("button", { name: card.moreOptions });
     const denyButton = screen.getByRole("button", { name: card.deny });

@@ -188,14 +188,29 @@ describe("menu bar popover", () => {
           accounts: [],
           windows: [{ kind: "session", label: "", used_percent: 92, remaining_percent: 8 }],
         },
+        {
+          id: "cursor",
+          name: "Cursor",
+          enabled: true,
+          accounts: [],
+          windows: [{ kind: "session", label: "", used_percent: 100, remaining_percent: 0 }],
+        },
       ],
     } as unknown as QuotaSnapshot;
     renderPopover();
 
-    // <= 10% shares main-window danger severity (red capsule).
+    // 0% (exhausted) keeps the solid red danger capsule.
+    const cursorPill = screen.getByRole("button", { name: "Cursor, 0% left" });
+    expect(cursorPill).toHaveTextContent("0%");
+    expect(cursorPill).toHaveClass("menubar-pill-danger");
+
+    // 1–10% (danger, not exhausted) uses neutral capsule with red ring and red digits.
     const claudePill = screen.getByRole("button", { name: "Claude Code, 8% left" });
     expect(claudePill).toHaveTextContent("8%");
-    expect(claudePill).toHaveClass("menubar-pill-danger");
+    expect(claudePill).not.toHaveClass("menubar-pill-danger");
+    expect(claudePill).not.toHaveClass("menubar-pill-warning");
+    expect(within(claudePill).getByText("8%")).toHaveClass("text-[var(--mb-danger)]");
+    expect(claudePill.querySelectorAll("circle")[1]).toHaveClass("text-[var(--mb-danger)]");
 
     // 11–20% warning keeps neutral capsule background with amber digits (Frame 01).
     const codexPill = screen.getByRole("button", { name: "Codex, 18% left" });

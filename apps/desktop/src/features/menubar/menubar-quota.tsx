@@ -74,6 +74,7 @@ export function QuotaRing({
   const value = known ? Math.min(100, Math.max(0, remaining)) : 0;
   const rounded = Math.round(value);
   const severity = known ? quotaSeverity(value) : undefined;
+  const exhausted = known && rounded <= 0;
   const agent = providerAgent(provider);
   const radius = 8.25;
   const length = 2 * Math.PI * radius;
@@ -89,7 +90,7 @@ export function QuotaRing({
       }
       className={cn(
         "menubar-pill inline-flex h-7 shrink-0 items-center gap-1 rounded-full pl-1 pr-2 text-xs font-semibold tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
-        severity === "danger" && "menubar-pill-danger",
+        exhausted && "menubar-pill-danger",
         selected && "border-[var(--mb-ink)]/40 bg-[var(--mb-pill-hover)]",
       )}
       onClick={onClick}
@@ -119,7 +120,13 @@ export function QuotaRing({
           </span>
         )}
       </span>
-      <span className={cn("leading-none", severity === "warning" && "text-[var(--mb-waiting)]")}>
+      <span
+        className={cn(
+          "leading-none",
+          !exhausted && severity === "danger" && "text-[var(--mb-danger)]",
+          severity === "warning" && "text-[var(--mb-waiting)]",
+        )}
+      >
         {known ? `${rounded}%` : "—"}
       </span>
     </Button>

@@ -152,7 +152,7 @@ export function reportAllowedWithoutProviderControl(
   );
 }
 
-/** Seal pre-activation ACP work before any runtime that can consume it is published. */
+/** Compatibility: seal pre-activation ACP work before publishing a writable runtime. */
 export function parkAntigravityActivationWork(dataDir: string, session: SessionSummary): void {
   const database = openManagedLedger(dataDir, true)!;
   try {

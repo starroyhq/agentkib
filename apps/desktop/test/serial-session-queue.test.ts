@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import {
-  parkAntigravityActivationWork,
+  initializeProviderWork,
   parkProviderWork,
 } from "../../../packages/backend/src/sessions/provider-policy-work";
 import {
@@ -303,12 +303,13 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
 
   it("seals pre-upgrade Antigravity reservations before any scheduled dispatch and resumes the original pending work once", async () => {
     const f = await fixture("antigravity");
+    const pending = ["First pending", "Second pending", "Confirmed refusal"];
     const inputs = [
       "Already accepted",
       "Outcome unknown",
-      "First pending",
-      "Second pending",
-      "Confirmed refusal",
+      ...pending,
+      "Dispatched without receipt",
+      "Unknown without receipt",
     ];
     for (const text of inputs) await f.control()("queue-add", { text });
     const store = new ClaudeHostStateStore(f.directory, f.queue.bootId);
@@ -319,6 +320,8 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       state.work[1]!.status = "unknown";
       state.work[3]!.status = "claimed";
       state.work[4]!.status = "dispatched";
+      state.work[5]!.status = "dispatched";
+      state.work[6]!.status = "unknown";
     });
     for (const [index, result] of [
       [0, { accepted: true }],
@@ -334,6 +337,10 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       dispatchManagedCommand(f.directory, requestId);
       finishManagedCommand(f.directory, requestId, result);
     }
+    for (const { requestId, deviceId } of work.slice(5))
+      expect(readControlReceipt(f.directory, { requestId, deviceId })).toMatchObject({
+        found: false,
+      });
     const resetsAt = Date.now() - 1;
     saveManagedUsageLimit(f.directory, f.sessionId, {
       agent: "antigravity",
@@ -343,11 +350,19 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       deviceId: "device-a",
     });
     const isolate = () =>
-      parkAntigravityActivationWork(f.directory, () => ({
-        agent: "antigravity",
-        title: null,
-        workspace_id: "workspace",
-      }));
+      initializeProviderWork(
+        f.directory,
+        {
+          sessions: {
+            get: (id) =>
+              id === f.sessionId
+                ? { agent: "antigravity", title: null, workspace_id: "workspace" }
+                : null,
+          },
+          close: vi.fn(),
+        },
+        process.platform === "darwin" ? {} : { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" },
+      );
     isolate();
     const parked = store.peek(key!)!;
     expect(parked).toMatchObject({ paused: true, reason: "user-paused" });
@@ -365,6 +380,8 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       { status: "pending", requiresUpgradeResume: true },
       { status: "pending", requiresUpgradeResume: true },
       { status: "pending", requiresUpgradeResume: true },
+      { status: "cancelled", outcomeUnconfirmed: true, requestId: work[5]!.requestId },
+      { status: "cancelled", outcomeUnconfirmed: true, requestId: work[6]!.requestId },
     ]);
     expect(readManagedUsageLimit(f.directory, f.sessionId)?.limit).toMatchObject({
       resetsAt,
@@ -381,7 +398,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(await restarted.scheduleList()).toMatchObject([{ paused: true, next: null }]);
     expect(f.send).not.toHaveBeenCalled();
     await f.control(restarted)("queue-resume");
-    for (let index = 2; index < parked.work.length; index++) {
+    for (let index = 2; index < 2 + pending.length; index++) {
       const request = await f.prepare(restarted);
       expect(request).toMatchObject({
         requestId: parked.work[index]!.requestId,
@@ -391,7 +408,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     }
     isolate();
     expect(await f.open("after-recovery").scheduleList()).toEqual([]);
-    expect(f.requests.map(({ text }) => text)).toEqual(inputs.slice(2));
+    expect(f.requests.map(({ text }) => text)).toEqual(pending);
 
     await f.control(restarted)("queue-add", { text: "Added after activation" });
     isolate();
@@ -413,7 +430,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(await f.open("upgraded-again").scheduleList()).toMatchObject([
       { paused: true, next: null },
     ]);
-    expect(f.requests.map(({ text }) => text)).toEqual(inputs.slice(2));
+    expect(f.requests.map(({ text }) => text)).toEqual(pending);
   });
   it("signals an active candidate that could not be read", async () => {
     const f = await fixture();

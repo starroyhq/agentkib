@@ -7,7 +7,10 @@ import { Commands } from "../../../packages/backend/src/commands";
 import { QuotaOwner } from "../../../packages/backend/src/quota";
 import { readCodexQuota } from "../../../packages/backend/src/agents/codex/codex-quota-reader";
 import { CodexAppServerError } from "../../../packages/backend/src/agents/codex/codex-app-server";
-import type { NativeQuotaReadResult } from "../../../packages/backend/src/native-quota";
+import type {
+  NativeQuotaReadResult,
+  NativeQuotaWindow,
+} from "../../../packages/backend/src/native-quota";
 import { readPreferences, writePreference } from "../../../packages/backend/src/preferences";
 import { sanitizeHandoffExport } from "../../../packages/backend/src/session-handoff";
 import quotaNative from "./fixtures/quota-native.json";
@@ -98,13 +101,15 @@ it("keeps older Codex app-servers usable and does not read limits for an API-key
   expect(request).toHaveBeenCalledExactlyOnceWith("account/read", { refreshToken: false });
 });
 
-const ready = (accountEmail = email): NativeQuotaReadResult => ({
+const sessionWindow: NativeQuotaWindow = { kind: "session", usedPercent: 112, resetAtMs: null };
+const weeklyWindow: NativeQuotaWindow = { kind: "weekly", usedPercent: 50, resetAtMs: null };
+const ready = (accountEmail = email, windows = [sessionWindow]): NativeQuotaReadResult => ({
   state: "ready",
   sample: {
     sampledAtMs: sampledAt,
     identity: { accountEmail, plan: "max", ...{ organizationId: privateOrg } },
     accountKey: privateKey,
-    windows: [{ kind: "session", usedPercent: 112, resetAtMs: null }],
+    windows,
     extraUsage: { spent: 500, limit: null, currency: "USD" },
   },
 });
@@ -374,12 +379,10 @@ it.each(["not-signed-in", "other-account"] as const)(
     });
     expect(JSON.stringify(f.owner.snapshot())).not.toContain(email);
     expect(JSON.stringify(await f.owner.status())).not.toMatch(/tester@|unselected@|matching/);
-    expect(f.store.quotaProviderStatus("claude").selector_migration).toEqual({
+    expect(f.store.quotaProviderStatus("claude").selector_migration).toMatchObject({
       accounts: [
         { id: legacy.account_id, email },
-        ...(initial === "not-signed-in"
-          ? [{ id: foreign.account_id, email: "different@example.invalid" }]
-          : []),
+        { id: foreign.account_id, email: "different@example.invalid" },
       ],
     });
     f.owner.stop();
@@ -394,6 +397,14 @@ it.each(["not-signed-in", "other-account"] as const)(
     });
 
     const alias = { provider_id: "claude", kind: "session", label: "Session" };
+    f.claude.mockResolvedValueOnce(ready(email, []));
+    await owner.refresh("claude");
+    expect(owner.snapshot()).toMatchObject({
+      providers: [{ native_state: "ready", identity: { account_email: email }, windows: [] }],
+    });
+    expect(readPreferences(f.root).quota_popover).toMatchObject({
+      hidden_windows: [legacy, foreign],
+    });
     await owner.refresh("claude");
     expect(readPreferences(f.root).quota_popover).toMatchObject({
       hidden_windows: expect.arrayContaining([legacy, foreign, alias]),
@@ -406,6 +417,59 @@ it.each(["not-signed-in", "other-account"] as const)(
     expect(readPreferences(f.root).quota_popover).toMatchObject({
       hidden_windows: [legacy, foreign],
     });
+  },
+);
+
+it.each([undefined, "previous-account"])(
+  "completes each legacy window only once as the sample fills in (%s)",
+  async (accountId) => {
+    const f = fixture();
+    const selection = {
+      provider_id: "claude",
+      ...(accountId && { account_id: accountId }),
+    };
+    const session = { ...selection, kind: "session", label: "5 hours" };
+    const weekly = { ...selection, kind: "weekly", label: "7 days" };
+    const sessionAlias = { provider_id: "claude", kind: "session", label: "Session" };
+    const weeklyAlias = { provider_id: "claude", kind: "weekly", label: "Weekly" };
+    const replaceSelections = () =>
+      writePreference(f.root, "quota_popover", {
+        hidden_providers: [],
+        hidden_windows: [session, weekly],
+      });
+
+    replaceSelections();
+    f.store.saveQuotaSnapshot({
+      backend: "codex-bar-cli",
+      generated_at: new Date(sampledAt).toISOString(),
+      stale_after_seconds: 180,
+      providers: [
+        {
+          id: "claude",
+          accounts: accountId ? [{ id: accountId, identity: { account_email: email } }] : [],
+        },
+      ],
+    });
+
+    f.claude.mockResolvedValueOnce(ready(email, []));
+    await f.owner.refresh("claude");
+    expect(readPreferences(f.root).quota_popover).toMatchObject({
+      hidden_windows: [session, weekly],
+    });
+
+    await f.owner.refresh("claude");
+    expect(readPreferences(f.root).quota_popover).toMatchObject({
+      hidden_windows: expect.arrayContaining([session, weekly, sessionAlias]),
+    });
+    replaceSelections();
+
+    f.claude.mockResolvedValueOnce(ready(email, [sessionWindow, weeklyWindow]));
+    await f.owner.refresh("claude");
+    const prefs = readPreferences(f.root).quota_popover;
+    expect(prefs).toMatchObject({
+      hidden_windows: expect.arrayContaining([session, weekly, weeklyAlias]),
+    });
+    expect(prefs).not.toMatchObject({ hidden_windows: expect.arrayContaining([sessionAlias]) });
   },
 );
 

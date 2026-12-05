@@ -4,6 +4,7 @@ import {
   parseQuotaPreferences,
   readPreferences,
   writePreference,
+  type QuotaPreferences,
 } from "./preferences";
 
 export type QuotaRecord = Record<string, unknown>;
@@ -97,6 +98,12 @@ function profileEmail(record: QuotaRecord | undefined) {
     : undefined;
 }
 
+type QuotaSelector = QuotaPreferences["hidden_windows"][number];
+
+function selectorKey({ account_id, kind, label }: QuotaSelector): string {
+  return JSON.stringify([account_id ?? null, kind, label]);
+}
+
 /** Compatibility: Old collector selectors can reference an opaque account ID. */
 export function migrateQuotaSelectors(
   dataDir: string,
@@ -113,9 +120,10 @@ export function migrateQuotaSelectors(
   if (!selectors.length) return;
 
   const migration = storedMigration as QuotaRecord | undefined;
-  const providerWindows =
-    (!previousWasNative || migration?.providerWindows === true) &&
-    selectors.some(({ account_id }) => account_id === undefined);
+  const pendingKeys = new Set(Array.isArray(migration?.windows) ? migration.windows : []);
+  const pending = previousWasNative
+    ? selectors.filter((selector) => pendingKeys.has(selectorKey(selector)))
+    : selectors;
   const accounts = quotaRecords(
     previousWasNative ? migration?.accounts : previous?.accounts,
   ).flatMap((account) => {
@@ -126,38 +134,38 @@ export function migrateQuotaSelectors(
   });
   const emailCounts = new Map<string, number>();
   for (const { email } of accounts) emailCounts.set(email, (emailCounts.get(email) ?? 0) + 1);
-  const selected = new Set(selectors.map(({ account_id }) => account_id));
-  const candidates = accounts.filter(
-    ({ id, email }) => selected.has(id) && emailCounts.get(email) === 1,
-  );
+  const eligible = accounts.filter(({ email }) => emailCounts.get(email) === 1);
+  const eligibleIds = new Set(eligible.map(({ id }) => id));
   const email = profileEmail(sample);
-  const matching = candidates.find((account) => account.email === email);
+  const matching = eligible.find((account) => account.email === email);
 
-  if (sample) {
-    const aliases = selectors.flatMap((selector) => {
-      if (
-        selector.account_id === undefined ? !providerWindows : selector.account_id !== matching?.id
-      )
-        return [];
-      const matches = sample.windows.filter(
-        ({ kind, label }) =>
-          selectorSlot(kind, label) === selectorSlot(selector.kind, selector.label),
-      );
-      if (matches.length !== 1) return [];
-      const [{ kind, label }] = matches;
-      return [{ provider_id: id, kind, label }];
-    });
-    if (aliases.length)
-      writePreference(
-        dataDir,
-        "quota_popover",
-        normalizeQuotaPreferences({
-          ...prefs,
-          hidden_windows: [...prefs.hidden_windows, ...aliases],
-        }),
-      );
-  }
-  const remaining = candidates.filter((account) => account !== matching);
-  if (remaining.length || (providerWindows && !sample))
-    return { accounts: remaining, ...(providerWindows && !sample && { providerWindows: true }) };
+  const aliases: QuotaSelector[] = [];
+  const remaining = pending.filter((selector) => {
+    const account = selector.account_id;
+    if (account !== undefined && !eligibleIds.has(account)) return false;
+    if (!sample || (account !== undefined && account !== matching?.id)) return true;
+    const windows = sample.windows.filter(
+      ({ kind, label }) =>
+        selectorSlot(kind, label) === selectorSlot(selector.kind, selector.label),
+    );
+    if (windows.length !== 1) return true;
+    const [{ kind, label }] = windows;
+    aliases.push({ provider_id: id, kind, label });
+    return false;
+  });
+  if (aliases.length)
+    writePreference(
+      dataDir,
+      "quota_popover",
+      normalizeQuotaPreferences({
+        ...prefs,
+        hidden_windows: [...prefs.hidden_windows, ...aliases],
+      }),
+    );
+  if (!remaining.length) return;
+  const remainingAccounts = new Set(remaining.map(({ account_id }) => account_id));
+  return {
+    accounts: eligible.filter(({ id }) => remainingAccounts.has(id)),
+    windows: remaining.map(selectorKey),
+  };
 }

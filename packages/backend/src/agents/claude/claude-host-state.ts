@@ -21,7 +21,7 @@ import {
 import {
   enqueuePersonalSend,
   firstQueueBeforeAutomaticWork,
-  hasPersonalQueuedSend,
+  enqueueLeadReport,
   type PersonalSendAdmission,
 } from "../../sessions/queue-personal-send";
 import type {
@@ -34,7 +34,6 @@ import {
   type UsageLimit,
   type UsageLimitHit,
 } from "../../usage-limit";
-import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { claudeQueuedReviewAllowed, pausedClaudeWorkerItems } from "./claude-worker-delegation";
 import type { ClaudeReviewClaim } from "./claude-review-delegation";
 import { traceClaudeAdmissionRefusal } from "./claude-control-trace";
@@ -309,64 +308,6 @@ export const scheduleRequiresReconcile = (state: ClaudeHostState) =>
 
 type ScheduleIdentity = { itemId: string; requestId: string; deviceId: string };
 type ScheduleDispatchState = "not-dispatched" | "dispatched" | "unknown";
-function enqueueLeadReport(
-  state: ClaudeHostState,
-  database: DatabaseSync,
-  sessionId: string,
-  deviceId: string,
-  text: string,
-  reportIds: readonly string[],
-  sourceId?: string,
-) {
-  // Appending to an earlier batch would let this report overtake the tail.
-  const waiting = state.work.filter((work) => work.kind === "report" && active(work)).at(-1);
-  if (
-    waiting?.status === "pending" &&
-    waiting.deviceId === deviceId &&
-    Boolean(waiting.workerReportIds?.length) === Boolean(reportIds.length) &&
-    typeof waiting.input === "string" &&
-    waiting.input.length + 2 + text.length < 32_000 &&
-    !hasPersonalQueuedSend(database, sessionId, state.work.slice(state.work.indexOf(waiting) + 1))
-  ) {
-    const input = `${waiting.input}\n\n${text}`;
-    waiting.input = input;
-    if (waiting.workerReportIds?.length && reportIds.length) {
-      waiting.workerReportIds = [...waiting.workerReportIds, ...reportIds];
-      bindWorkerReportMessageInTransaction(
-        database,
-        sessionId,
-        { type: "native-message", id: waiting.requestId },
-        waiting.workerReportIds,
-        input,
-      );
-    }
-    return true;
-  }
-  const requestId = randomUUID();
-  state.work.push({
-    id: sourceId ?? randomUUID(),
-    requestId,
-    deviceId,
-    originDeviceId: deviceId,
-    kind: "report",
-    status: "pending",
-    input: text,
-    requiresAttachments: false,
-    createdAt: new Date().toISOString(),
-    report: null,
-    usage: null,
-    ...(reportIds.length ? { workerReportIds: [...reportIds] } : {}),
-  });
-  bindWorkerReportMessageInTransaction(
-    database,
-    sessionId,
-    { type: "native-message", id: requestId },
-    reportIds,
-    text,
-  );
-  return false;
-}
-
 function importTerminalReportBatches(
   state: ClaudeHostState,
   database: DatabaseSync,
@@ -725,8 +666,12 @@ export class ClaudeHostStateStore {
     return this.#transaction(
       key,
       (state, database) =>
-        enqueuePersonalSend(database, state, admission, readInput, () =>
-          this.#automaticWorkPaused(key, "report"),
+        enqueuePersonalSend(
+          database,
+          state,
+          admission,
+          readInput,
+          this.scheduling.userDelegationPaused,
         ),
       (result) => result?.appended === true,
     );
@@ -1003,8 +948,11 @@ export class ClaudeHostStateStore {
   }
 
   #firstQueue(database: DatabaseSync, sessionId: string, state: ClaudeHostState) {
-    return firstQueueBeforeAutomaticWork(database, sessionId, state, () =>
-      this.#automaticWorkPaused(sessionId, "report"),
+    return firstQueueBeforeAutomaticWork(
+      database,
+      sessionId,
+      state,
+      this.scheduling.userDelegationPaused,
     );
   }
 

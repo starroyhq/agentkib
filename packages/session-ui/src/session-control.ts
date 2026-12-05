@@ -1142,6 +1142,9 @@ export function createSessionControl<Pending extends SessionControlPending>({
           ...(kind === "send"
             ? {
                 ...sendFields,
+                ...(access.sendQueueVersion === 1 &&
+                  (sentState.executionMode === "claude-managed" ||
+                    sentState.executionMode === "dsh-follower") && { allowQueue: true }),
                 ...(workspaceResumeTickets && { workspaceResumeTickets }),
               }
             : kind === "stop"

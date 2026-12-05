@@ -143,6 +143,10 @@ async function open(host: ReturnType<typeof baseFixture>) {
 
 it("refreshes the queue and clears the send preview as soon as the host queues the input", async () => {
   const host = baseFixture(baseIdle("original", "claude-code"), "claude-code");
+  vi.mocked(host.client.access).mockResolvedValue({
+    ...(await host.client.access()),
+    sendQueueVersion: 1,
+  });
   const { result } = await open(host);
   const invalidated = vi.fn();
   const stop = subscribeSessionInvalidation(host.client, invalidated);
@@ -155,7 +159,10 @@ it("refreshes the queue and clears the send preview as soon as the host queues t
     expect(result.current.notice).toBe("accepted");
     expect(readPending(host.scope)).toEqual([]);
     expect(invalidated).toHaveBeenCalledWith("original", ["queue"]);
-    expect(host.request).toHaveBeenCalledOnce();
+    expect(host.request).toHaveBeenCalledExactlyOnceWith(
+      "send",
+      expect.objectContaining({ allowQueue: true }),
+    );
   } finally {
     stop();
   }

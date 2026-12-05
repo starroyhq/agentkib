@@ -87,9 +87,9 @@ function applyReceipt(
 
 type TodoContext = {
   snapshot?: ConversationTaskSummary;
-  sourceJump?: UserTodoSourceJump;
+  sourceJump?: PendingSourceJump;
   navigateToSource: (source: UserTodoSourceJump) => void;
-  finishSourceJump: (source: UserTodoSourceJump) => void;
+  finishSourceJump: (source: PendingSourceJump) => void;
   canWrite: boolean;
   busy: ReadonlySet<string>;
   feedback: ReadonlyMap<string, ItemFeedback>;
@@ -102,7 +102,8 @@ type TodoContext = {
   ) => ReturnType<typeof readUserTodoHistory>;
 };
 
-export type UserTodoSourceJump = { sessionId: string; turnId?: string };
+type UserTodoSourceJump = { sessionId: string; turnId?: string };
+type PendingSourceJump = UserTodoSourceJump & { readCursors: Set<string> };
 
 const UserTodos = createContext<TodoContext | undefined>(undefined);
 
@@ -131,7 +132,7 @@ export function UserTodoProvider({
       binding,
       client,
       active: false,
-      sourceJump: undefined as UserTodoSourceJump | undefined,
+      sourceJump: undefined as PendingSourceJump | undefined,
       snapshot: undefined as ConversationTaskSummary | undefined,
       version: undefined as string | undefined,
       pending: new Set<string>(),
@@ -300,7 +301,7 @@ export function UserTodoProvider({
               snapshot: data.snapshot,
               sourceJump: data.sourceJump,
               navigateToSource: (source) => {
-                data.sourceJump = source.turnId ? source : undefined;
+                data.sourceJump = source.turnId ? { ...source, readCursors: new Set() } : undefined;
                 render();
               },
               finishSourceJump: (source) => {

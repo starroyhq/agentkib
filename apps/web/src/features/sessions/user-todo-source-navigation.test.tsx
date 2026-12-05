@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { useRef, useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { SessionDetail, UserTodoHome, UserTodoProvider } from "@agentkib/session-ui";
@@ -116,6 +116,17 @@ it.each(["desktop", "web"] as const)(
           ? new DOMRect(0, 420, 500, 35)
           : actual.call(this);
       });
+    let scrolled!: () => void;
+    const scrollCompleted = new Promise<void>((resolve) => {
+      scrolled = resolve;
+    });
+    const setScroll = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!.set!;
+    const scroll = vi
+      .spyOn(Element.prototype, "scrollTop", "set")
+      .mockImplementation(function (this: Element, value) {
+        setScroll.call(this, value);
+        if (value === 396 && this.matches(".reader-scroll")) scrolled();
+      });
     try {
       const view = render(
         <UserTodoProvider client={client} access={access}>
@@ -125,14 +136,59 @@ it.each(["desktop", "web"] as const)(
       fireEvent.click(await screen.findByRole("button", { name: "View thread" }));
       await screen.findByText("requested-turn");
       expect(readEarlier).toHaveBeenCalledTimes(1);
-      await waitFor(() =>
-        expect(view.container.querySelector(".reader-scroll")?.scrollTop).toBe(396),
-      );
+      await act(() => scrollCompleted);
+      expect(view.container.querySelector(".reader-scroll")?.scrollTop).toBe(396);
     } finally {
       bounds.mockRestore();
+      scroll.mockRestore();
     }
   },
 );
+
+it("bounds automatic paging for a missing source turn and leaves manual paging available", async () => {
+  const { client, access } = setup();
+  const reads = vi.fn();
+  function Harness() {
+    const [page, setPage] = useState(0);
+    const viewportRef = useRef<HTMLElement>(null);
+    return (
+      <>
+        <UserTodoHome locale="en-US" workspaces={[]} onNavigate={() => {}} />
+        <SessionDetail
+          layout="web"
+          sessionId="lead"
+          sourceJumpEnabled
+          locale="en-US"
+          labels={dictionaries["en-US"]}
+          viewportRef={viewportRef}
+          jumpLabel="Back to bottom"
+          composer={null}
+          history={{
+            page: {
+              events: [message("latest-turn")],
+              warnings: [],
+              next_cursor: page < 8 ? `earlier-${page}` : undefined,
+            },
+            loadEarlier: () => {
+              reads(page);
+              setPage(page + 1);
+            },
+          }}
+        />
+      </>
+    );
+  }
+  render(
+    <UserTodoProvider client={client} access={access}>
+      <Harness />
+    </UserTodoProvider>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "View thread" }));
+  expect(reads.mock.calls).toEqual([[0], [1], [2]]);
+  fireEvent.click(screen.getByRole("button", { name: dictionaries["en-US"].earlier }));
+  expect(reads.mock.calls).toEqual([[0], [1], [2], [3]]);
+  expect(screen.getByText("latest-turn")).toBeVisible();
+});
 
 it("hides the source action when the host omits the authorized session ID", async () => {
   const { client, access } = setup({ state: "active" });

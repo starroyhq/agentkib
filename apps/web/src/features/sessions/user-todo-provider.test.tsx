@@ -272,10 +272,17 @@ it("refreshes a stale archived action before accepting another explicit reopen",
   const nextPage = new Promise<Response>((resolve) => {
     resolvePage = resolve;
   });
+  let signalRefresh!: () => void;
+  const refreshStarted = new Promise<void>((resolve) => {
+    signalRefresh = resolve;
+  });
   const history = vi
     .fn()
     .mockResolvedValueOnce(Response.json({ entries: [archived] }))
-    .mockReturnValueOnce(nextPage);
+    .mockImplementationOnce(() => {
+      signalRefresh();
+      return nextPage;
+    });
   const host = await prepare(
     async ({ revision }) => {
       if (revision === 1) {
@@ -301,7 +308,8 @@ it("refreshes a stale archived action before accepting another explicit reopen",
   fireEvent.click(within(card).getByRole("button", { name: new RegExp(archived.title) }));
   const reopen = within(card).getByRole("button", { name: "Reopen" });
   fireEvent.click(reopen);
-  await waitFor(() => expect(history).toHaveBeenCalledTimes(2));
+  await refreshStarted;
+  expect(history).toHaveBeenCalledTimes(2);
   expect(reopen).toBeDisabled();
   expect(host.received).toHaveBeenCalledTimes(1);
 

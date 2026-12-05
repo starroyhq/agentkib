@@ -89,6 +89,7 @@ type ReaderSession = ReadState["session"] &
     earlier?: History["loadEarlier"];
     historyDetailTurnId?: string;
     loadingEarlier?: boolean;
+    historyPaginationReady?: boolean;
     canSend: boolean;
     message: string;
     setMessage: (value: string) => void;
@@ -457,6 +458,7 @@ export function SessionReader({
           messageReceiptPhases,
           detailTurnId: historyDetailTurnId,
           loadingEarlier: busy || loadingEarlier,
+          paginationReady: session.historyPaginationReady,
           loadEarlier: earlier,
           onRetryHistory: () => void session.refresh(true, true),
           imageLoader,

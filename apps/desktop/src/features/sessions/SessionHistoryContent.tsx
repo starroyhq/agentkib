@@ -48,6 +48,7 @@ export function SessionHistoryContent({
     viewportRef,
     ready: !history.loading && !history.error && selected.availability === "readable",
     cursor: history.nextCursor,
+    paginationReady: history.paginationReady,
     loadingEarlier: history.loadingEarlier,
     loadEarlier,
   });

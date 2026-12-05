@@ -67,6 +67,7 @@ export interface SessionDetailProps {
     messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
     detailTurnId?: string;
     loadingEarlier?: boolean;
+    paginationReady?: boolean;
     loadEarlier?: SessionTranscriptProps["onLoadEarlier"];
     onRetryHistory?: () => void;
     imageLoader?: SessionTranscriptProps["imageLoader"];
@@ -221,6 +222,7 @@ export function SessionDetail({
     sessionId,
     viewportRef,
     ready: !!(sourceJumpEnabled && page),
+    paginationReady: history.paginationReady,
     cursor: page?.next_cursor,
     loadingEarlier: history.loadingEarlier,
     loadEarlier: readEarlier,

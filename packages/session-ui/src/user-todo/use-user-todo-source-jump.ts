@@ -1,10 +1,13 @@
-import { useLayoutEffect, useRef, type RefObject } from "react";
-import { useUserTodos, type UserTodoSourceJump } from "./use-user-todos";
+import { useLayoutEffect, type RefObject } from "react";
+import { useUserTodos } from "./use-user-todos";
+
+const maxAutomaticHistoryBatches = 3;
 
 export function useUserTodoSourceJump({
   sessionId,
   viewportRef,
   ready,
+  paginationReady = true,
   cursor,
   loadingEarlier,
   loadEarlier,
@@ -13,6 +16,7 @@ export function useUserTodoSourceJump({
   sessionId?: string;
   viewportRef: RefObject<HTMLElement | null>;
   ready: boolean;
+  paginationReady?: boolean;
   cursor?: string | null;
   loadingEarlier?: boolean;
   loadEarlier?: () => void | Promise<void>;
@@ -21,7 +25,6 @@ export function useUserTodoSourceJump({
   const todos = useUserTodos();
   const jump = todos?.sourceJump;
   const finish = todos?.finishSourceJump;
-  const fetched = useRef<{ jump: UserTodoSourceJump; cursor: string } | undefined>(undefined);
 
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
@@ -40,13 +43,18 @@ export function useUserTodoSourceJump({
       });
       return () => cancelAnimationFrame(frame);
     }
-    if (!cursor || !loadEarlier) {
+    // Cached content can be visible while its continuation is still being established.
+    if (!paginationReady || loadingEarlier) return;
+    if (
+      !cursor ||
+      !loadEarlier ||
+      jump.readCursors.has(cursor) ||
+      jump.readCursors.size >= maxAutomaticHistoryBatches
+    ) {
       finish(jump);
       return;
     }
-    if (loadingEarlier || (fetched.current?.jump === jump && fetched.current.cursor === cursor))
-      return;
-    fetched.current = { jump, cursor };
+    jump.readCursors.add(cursor);
     void loadEarlier();
   });
 }

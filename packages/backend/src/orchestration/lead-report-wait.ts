@@ -1,4 +1,4 @@
-import type { ReportDelivery } from "../report-delivery";
+import type { LeadReportOptions, ReportDelivery } from "../report-delivery";
 import type { Lead } from "../orchestration-registry";
 
 export type LeadReportWait = { count: number; since: number };
@@ -15,6 +15,7 @@ export type SendLeadReport = (
   canSend?: () => boolean,
   reportId?: string,
   timing?: ReportDeliveryTiming,
+  options?: LeadReportOptions,
 ) => boolean | Promise<boolean>;
 
 export const reportDeliveryTiming = (report: ReportDelivery): ReportDeliveryTiming | undefined => {
@@ -28,10 +29,11 @@ export function leadReportDeliveryArgs(
   deviceId: string,
   report: ReportDelivery,
   canSend: () => boolean,
+  options?: LeadReportOptions,
 ): Parameters<SendLeadReport> {
   const timing = reportDeliveryTiming(report);
   const args = [sessionId, deviceId, report.text, canSend, report.reportId] as const;
-  return timing ? [...args, timing] : [...args];
+  return options ? [...args, timing, options] : timing ? [...args, timing] : [...args];
 }
 
 export function leadReportWait(

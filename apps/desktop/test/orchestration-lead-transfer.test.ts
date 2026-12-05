@@ -26,6 +26,24 @@ import {
 import { UserTodoService } from "../../../packages/backend/src/orchestration/user-todo-service";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
 import { activationWorkTable } from "../../../packages/backend/src/sessions/provider-activation-work";
+import { LeadReportPumps } from "../../../packages/backend/src/orchestration/lead-report-pumps";
+import { prependLeadTransferBriefing } from "../../../packages/backend/src/orchestration/lead-transfer-briefing";
+import { LeadReportTransfers } from "../../../packages/backend/src/orchestration/lead-report-transfer";
+import {
+  leadReportDispatchOptions,
+  leadReportRequestId,
+} from "../../../packages/backend/src/orchestration/lead-report-identities";
+import type {
+  LeadReportTransferAdapter,
+  LeadReportTransferState,
+} from "../../../packages/backend/src/orchestration/lead-report-transfer-types";
+import {
+  nextLeadReport,
+  orderUsageBacklog,
+  selectLeadReportForDispatch,
+  type ReportDelivery,
+  type ReportPart,
+} from "../../../packages/backend/src/report-delivery";
 
 describe("Project Agent lead transfer", () => {
   const source = "lead-source";
@@ -108,17 +126,19 @@ describe("Project Agent lead transfer", () => {
       new WorkerReviewLedger(database);
       database.exec(activationWorkTable);
       database.exec(`CREATE TABLE user_todos(id TEXT PRIMARY KEY, workspace_id TEXT,
-        state TEXT, revision INTEGER, record TEXT NOT NULL);
+        number INTEGER, state TEXT, revision INTEGER, record TEXT NOT NULL);
         CREATE TABLE claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL);`);
-      const todo = database.prepare("INSERT INTO user_todos VALUES (?, 'workspace-a', ?, 1, ?)");
-      for (const [id, state, leadCreatedAt] of [
+      const todo = database.prepare("INSERT INTO user_todos VALUES (?, 'workspace-a', ?, ?, 1, ?)");
+      const oldTodos = [
         ["open", "open", createdAt],
         ["chosen", "chosen", createdAt],
         ["done", "done", createdAt],
         ["old", "open", "2026-12-01T12:00:00.000Z"],
-      ]) {
+      ] as const;
+      for (const [index, [id, state, leadCreatedAt]] of oldTodos.entries()) {
         todo.run(
           id,
+          index + 1,
           state,
           JSON.stringify({
             origin: { leadSessionId: source, leadCreatedAt },
@@ -373,7 +393,8 @@ describe("Project Agent lead transfer", () => {
         "Completed before transfer",
         expect.any(Function),
         reportId,
-        expect.anything(),
+        expect.objectContaining({ since: deadline }),
+        expect.objectContaining({ requestId: leadReportRequestId(reportId, lead(target)!) }),
       );
     } finally {
       await service.close();
@@ -564,4 +585,426 @@ describe("Project Agent lead transfer", () => {
       found: false,
     });
   });
+
+  const briefEvidence = {
+    tasks: [],
+    reviews: [],
+    pendingReports: 0,
+    unconfirmedReports: [],
+  };
+
+  it("lists, edits and withdraws an inherited todo in its original workspace", () => {
+    const service = new UserTodoService(root, {
+      session: (id) => ({ workspaceId: id === source ? "workspace-a" : "workspace-b" }),
+      changed: () => {},
+    });
+    const before = registry.get(source)!;
+    expect(
+      service.tool(before, {
+        action: "add",
+        kind: "action",
+        title: "Inherited follow-up",
+        body: "Check the build",
+      }),
+    ).toMatchObject({ accepted: true });
+    const inherited = service.store.active(["workspace-a"])[0]!;
+    const request = input();
+    expect(() =>
+      registry.transfer(request, {
+        ...context("workspace-b"),
+        authorizedWorkspaceIds: ["workspace-b"],
+      }),
+    ).toThrow("workspace_not_authorized");
+    expect(service.store.get(inherited)).toEqual(inherited);
+    registry.transfer(request, {
+      ...context("workspace-b"),
+      authorizedWorkspaceIds: ["workspace-a", "workspace-b"],
+    });
+    const next = registry.get(target)!;
+    const moved = service.store.get(inherited)!;
+    expect(moved.workspaceId).toBe("workspace-a");
+    expect(moved.updatedAt).toBe(next.transferredAt);
+    expect(service.tool(next, { action: "list" })).toMatchObject({
+      entries: [{ id: inherited.id, workspaceId: "workspace-a" }],
+    });
+    const update = () =>
+      service.tool(next, {
+        action: "update",
+        id: moved.id,
+        revision: moved.revision,
+        leadNote: "Updated after transfer",
+      });
+    expect(update()).toMatchObject({ accepted: true });
+    const edited = service.store.get(inherited)!;
+    expect(edited.leadNote).toBe("Updated after transfer");
+    const withdraw = () =>
+      service.tool(next, {
+        action: "withdraw",
+        id: edited.id,
+        revision: edited.revision,
+      });
+    expect(withdraw()).toMatchObject({ accepted: true });
+    expect(service.store.get(inherited)).toMatchObject({
+      state: "withdrawn",
+      workspaceId: "workspace-a",
+    });
+    expect(() => service.tool(before, { action: "list" })).toThrow("lead-unavailable");
+  });
+
+  it("reads a claimed choice and the rest of the todo briefing from the transfer transaction", async () => {
+    const { service, todo, dispatch, workspaceId } = chooseUserTodo();
+    const pending = chooseUserTodo().todo;
+    const cutoffAt = Date.parse("2026-12-04T20:00:00Z");
+    service.store.write((writes) => {
+      const fields = {
+        workspaceId,
+        origin: todo.origin,
+        kind: "action",
+        body: "Follow up",
+      } as const;
+      writes.create({ ...fields, title: "Open item", urgency: "normal" });
+      writes.create({ ...fields, title: "Blocking item", urgency: "blocking" });
+      for (const [label, closedAt] of [
+        ["Before fork", "2026-12-04T19:00:00.000Z"],
+        ["After fork", "2026-12-04T21:00:00.000Z"],
+      ] as const) {
+        const row = writes.create({
+          ...fields,
+          kind: "decision",
+          title: label,
+          urgency: "normal",
+        });
+        writes.update(row, row.revision, {
+          state: "done",
+          choice: { text: label },
+          closedAt,
+          delivery: { state: "accepted", queued: true },
+        });
+      }
+    });
+    const adapter = {
+      queued: vi.fn<LeadReportTransferAdapter["queued"]>(async () => {
+        // Admission changes a todo inside the probe window without changing the lead revision.
+        expect(
+          bindUserTodoReply(service, workspaceId, todo.id, deviceId, dispatch.requestId, "send"),
+        ).toBe(true);
+        return [];
+      }),
+      check: vi.fn<LeadReportTransferAdapter["check"]>(),
+    };
+    const transfers = new LeadReportTransfers(registry, adapter, vi.fn());
+    await transfers.transfer(
+      new LeadReportPumps(),
+      input(),
+      context(),
+      { ...briefEvidence, cutoffAt },
+      () => true,
+    );
+    const briefing = lead(target)?.reportDeliveries?.[0];
+    expect(briefing?.kind).toBe("lead-briefing");
+    expect(briefing?.text.split("给用户的待办和近期拍板\n")[1]?.split("\n")).toEqual([
+      `- 待办 #${todo.number}：用户选了 Alpha，已发给前任主控，送达待核对`,
+      `- 待办 #${pending.number}：用户刚才的选择没有发出，已退回待选`,
+      expect.stringMatching(/阻塞 · Blocking item$/),
+      expect.stringMatching(/Open item$/),
+      expect.stringMatching(/已结清 · After fork · 已入队$/),
+    ]);
+    expect(service.store.get(todo)?.reply?.targetSessionId).toBe(source);
+    expect(service.store.get(pending)).toMatchObject({ state: "open" });
+  });
+
+  it("fences whole batches before old-side withdrawal and rechecks the original target after restart", async () => {
+    const group = { id: "report-1", text: "Combined", mergedIds: ["report-2"] };
+    const uncertain = { id: "report-3", text: "Unconfirmed" };
+    const delivered = { id: "report-4", text: "Already sent" };
+    let state: LeadReportTransferState = "withdrawable";
+    const verify = vi.fn<LeadReportTransferAdapter["check"]>(
+      async (original, id, device, withdraw) => {
+        expect(original).toMatchObject({ sessionId: source, requestId: id });
+        expect(device).toBe(deviceId);
+        if (id === delivered.id) return "delivered";
+        if (id === uncertain.id) return "unknown";
+        if (!withdraw) return state;
+        expect(lead(source)).toBeUndefined();
+        expect(
+          lead(target)?.reportDeliveries?.find(({ reportId }) => reportId === group.id),
+        ).toMatchObject({
+          verifyTarget: {
+            sessionId: source,
+            requestId: group.id,
+            reportIds: [group.id, "report-2"],
+          },
+        });
+        state = "clear";
+        // Simulate losing the result after the withdrawal committed at the old target.
+        return "unknown";
+      },
+    );
+    const adapter = { queued: async () => [group, uncertain, delivered], check: verify };
+    const transfers = new LeadReportTransfers(registry, adapter, vi.fn());
+    registry.update(source, (current) => {
+      current.reportDeliveries = [
+        { reportId: "sealed", text: "Last coalesced report", notBefore: Date.now() + 60_000 },
+      ];
+    });
+    const request = input();
+    expect(
+      (
+        await transfers.transfer(
+          new LeadReportPumps(),
+          request,
+          context(),
+          briefEvidence,
+          () => true,
+        )
+      ).accepted,
+    ).toBe(true);
+    expect(verify.mock.calls.some((args) => args[3])).toBe(false);
+    expect(lead(target)?.reportDeliveries?.map(({ reportId, kind }) => kind ?? reportId)).toEqual([
+      "lead-briefing",
+      "sealed",
+      group.id,
+      uncertain.id,
+    ]);
+    await transfers.recheck(lead(target)!);
+    const restarted = new LeadReportTransfers(
+      new LeadRegistry(root, "after-restart"),
+      adapter,
+      vi.fn(),
+    );
+    await restarted.recheck(lead(target)!);
+    const next = lead(target)!;
+    const moved = next.reportDeliveries!.find(({ reportId }) => reportId === group.id)!;
+    expect(moved.verifyTarget).toBeUndefined();
+    expect(
+      next.reportDeliveries!.find(({ reportId }) => reportId === uncertain.id)?.verifyTarget,
+    ).toMatchObject({ sessionId: source, requestId: uncertain.id });
+    const derived = leadReportRequestId(group.id, next);
+    expect(derived).not.toBe(group.id);
+    expect(leadReportDispatchOptions(root, next, moved)).toEqual([
+      { requestId: derived, reportIds: [group.id, "report-2"] },
+    ]);
+    expect(verify.mock.calls.filter((args) => args[3])).toHaveLength(1);
+    expect(
+      await restarted.transfer(
+        new LeadReportPumps(),
+        request,
+        context(),
+        briefEvidence,
+        () => true,
+      ),
+    ).toMatchObject({ requestId: request.requestId, targetSessionId: target });
+  });
+
+  it("keeps the original receipt target for an attempted report after transfer", async () => {
+    const before = registry.get(source)!;
+    registry.update(source, (current) => {
+      current.reportDeliveries = [
+        { reportId: "maybe-sent", text: "In flight", attempted: true },
+        { reportId: "sent", text: "Already sent", attempted: true },
+        { reportId: "unsent", text: "Never left", attempted: true },
+      ];
+    });
+    const check = vi.fn<LeadReportTransferAdapter["check"]>(async (_target, id) =>
+      id === "sent" ? "delivered" : id === "unsent" ? "clear" : "unknown",
+    );
+    const transfers = new LeadReportTransfers(registry, { queued: async () => [], check }, vi.fn());
+    await transfers.transfer(new LeadReportPumps(), input(), context(), briefEvidence, () => true);
+
+    expect(check).toHaveBeenCalledTimes(3);
+    expect(
+      check.mock.calls.map(([{ sessionId, requestId }, id, device, withdraw]) => [
+        sessionId,
+        requestId,
+        id,
+        device,
+        withdraw,
+      ]),
+    ).toEqual(
+      ["maybe-sent", "sent", "unsent"].map((id) => [
+        source,
+        leadReportRequestId(id, before),
+        id,
+        deviceId,
+        false,
+      ]),
+    );
+    const moved = lead(target)!.reportDeliveries!;
+    expect(moved.find(({ reportId }) => reportId === "sent")).toBeUndefined();
+    const unsent = moved.find(({ reportId }) => reportId === "unsent");
+    expect(unsent).toMatchObject({ reportId: "unsent" });
+    expect(unsent).not.toHaveProperty("attempted");
+    expect(unsent).not.toHaveProperty("verifyTarget");
+    expect(moved.find(({ reportId }) => reportId === "maybe-sent")).toMatchObject({
+      verifyTarget: { sessionId: source, requestId: leadReportRequestId("maybe-sent", before) },
+    });
+  });
+
+  it("only selects a fenced report after its old target is confirmed clear", async () => {
+    const fenced: ReportDelivery = {
+      reportId: "fenced",
+      text: "Unconfirmed report",
+      attempted: true,
+      verifyTarget: { sessionId: source, requestId: "old-request" },
+    };
+    const ordinary = { reportId: "ordinary", text: "Ready report" };
+    registry.transfer(input(), context(), (_original, next) => {
+      next.paused = false;
+      next.reason = null;
+      next.reportDeliveries = [fenced, ordinary];
+    });
+    const nextReport = () =>
+      selectLeadReportForDispatch(registry.get(target)!, {
+        now: 10,
+        usageReady: false,
+        regular: true,
+        enabled: () => true,
+        upgrading: () => false,
+      });
+    expect(nextReport()).toMatchObject(ordinary);
+    registry.update(target, (next) => {
+      next.reportDeliveries = next.reportDeliveries?.filter(
+        ({ reportId }) => reportId !== ordinary.reportId,
+      );
+    });
+    expect(nextReport()).toBeUndefined();
+
+    const check = vi
+      .fn<LeadReportTransferAdapter["check"]>()
+      .mockResolvedValueOnce("unknown")
+      .mockResolvedValueOnce("clear");
+    const ready = vi.fn();
+    const transfers = new LeadReportTransfers(registry, { queued: async () => [], check }, ready);
+    await transfers.recheck(registry.get(target)!);
+    expect(nextReport()).toBeUndefined();
+    expect(ready).not.toHaveBeenCalled();
+
+    await transfers.recheck(registry.get(target)!);
+    expect(nextReport()).toMatchObject({ reportId: fenced.reportId, text: fenced.text });
+    expect(ready).toHaveBeenCalledExactlyOnceWith(target);
+  });
+
+  it("keeps the briefing and fenced report intact ahead of the reordered quota backlog", () => {
+    const current = registry.get(source)!;
+    const earlier: ReportPart = {
+      text: "Earlier ordinary report",
+      occurredAt: 10,
+      sourceLaneIds: [lane.id],
+    };
+    const later: ReportPart = {
+      text: "Later ordinary report",
+      occurredAt: 20,
+      sourceLaneIds: [lane.id],
+    };
+    current.reason = "usage-limit";
+    current.reportDeliveries = [
+      { reportId: "briefing", text: "Transfer briefing", kind: "lead-briefing", occurredAt: 30 },
+      {
+        reportId: "fenced",
+        text: "Unconfirmed report",
+        occurredAt: 40,
+        verifyTarget: { sessionId: source, requestId: "old-request" },
+        failure: { phase: "confirmation", code: "control-outcome-unconfirmed" },
+      },
+    ];
+    const standalone = structuredClone(current.reportDeliveries);
+    current.pendingReports = [later.text, earlier.text];
+    current.pendingReportParts = [[later], [earlier]];
+
+    orderUsageBacklog(current, () => true);
+
+    expect(current.reportDeliveries).toEqual([
+      ...standalone,
+      expect.objectContaining({
+        text: `${earlier.text}\n\n${later.text}`,
+        parts: [earlier, later],
+      }),
+    ]);
+    expect(current.pendingReports).toEqual([]);
+  });
+
+  it("leaves the provider queue untouched when authorization changes before commit", async () => {
+    const report = { id: "waiting", text: "Keep in old queue" };
+    const adapter = {
+      queued: async () => [report],
+      check: vi.fn<LeadReportTransferAdapter["check"]>(async () => "withdrawable"),
+    };
+    const transfers = new LeadReportTransfers(registry, adapter, vi.fn());
+    const denied = context();
+    denied.assertCurrent
+      .mockImplementationOnce(() => undefined)
+      .mockImplementation(() => {
+        throw new Error("workspace-not-authorized");
+      });
+    await expect(
+      transfers.transfer(new LeadReportPumps(), input(), denied, briefEvidence, () => true),
+    ).rejects.toThrow("workspace-not-authorized");
+    expect(lead(source)).toBeDefined();
+    expect(lead(target)).toBeUndefined();
+    expect(adapter.check.mock.calls.every((args) => args[3] === false)).toBe(true);
+  });
+
+  it("starts with a sealed, stable briefing before ordinary and quit reports after quota sorting", () => {
+    const previous = lead(source)!;
+    const request = input();
+    const result = registry.transfer(request, context(), (original, next, db, todos) => {
+      next.reportDeliveries = [
+        { reportId: "regular", text: "Waiting", occurredAt: 9 },
+        { reportId: "quit", text: "Quit", quitLaneId: lane.id, occurredAt: 8 },
+      ];
+      const evidence = {
+        cutoffAt: 10,
+        tasks: [
+          { text: "Task before fork", at: 9 },
+          { text: "Task after fork", at: 11 },
+        ],
+        reviews: [{ text: "Review in progress" }],
+        pendingReports: 2,
+        unconfirmedReports: [],
+      };
+      prependLeadTransferBriefing(next, request.requestId, original, evidence, db, todos);
+      const briefing = next.reportDeliveries[0]!;
+      prependLeadTransferBriefing(next, request.requestId, original, evidence, db, todos);
+      orderUsageBacklog(next, () => true);
+      expect(next.reportDeliveries[0]).toEqual(briefing);
+      expect(next.reportDeliveries).toHaveLength(3);
+      expect(briefing.kind).toBe("lead-briefing");
+      expect(briefing.text).toContain("Task after fork");
+      expect(briefing.text).not.toContain("Task before fork");
+      expect(nextLeadReport(next.reportDeliveries, () => true, true)).toEqual(briefing);
+      const due = {
+        now: 10,
+        usageReady: false,
+        regular: false,
+        enabled: () => true,
+        upgrading: () => false,
+      };
+      expect(selectLeadReportForDispatch(next, due)).toBe(briefing);
+      briefing.retryAt = 11;
+      expect(selectLeadReportForDispatch(next, { ...due, regular: true })).toBeUndefined();
+      expect(selectLeadReportForDispatch(next, { ...due, now: 11 })).toBe(briefing);
+      expect(
+        nextLeadReport(next.reportDeliveries, ({ kind }) => kind !== "lead-briefing", true),
+      ).toBeUndefined();
+    });
+    expect(registry.transfer(request, context(), vi.fn())).toEqual(result);
+    expect(lead(target)?.lanes).toEqual(previous.lanes);
+  });
+});
+
+it("lets the current report attempt settle while fencing both sessions from new attempts", async () => {
+  const pumps = new LeadReportPumps();
+  pumps.start("source");
+  const proceed = vi.fn();
+  const work = pumps.quiesce("source", "target", proceed);
+  expect(pumps.transferring("source")).toBe(true);
+  expect(pumps.busy("target")).toBe(true);
+  expect(pumps.busy("unrelated")).toBe(false);
+  await expect(pumps.quiesce("target", "other", vi.fn())).rejects.toThrow("operation_busy");
+  expect(proceed).not.toHaveBeenCalled();
+  pumps.finish("source");
+  await work;
+  expect(proceed).toHaveBeenCalledOnce();
+  expect(pumps.busy("source")).toBe(false);
+  expect(pumps.busy("target")).toBe(false);
 });

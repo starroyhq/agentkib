@@ -1,3 +1,4 @@
+import type { LeadReportTarget } from "./orchestration/lead-report-transfer-types";
 import { randomUUID } from "node:crypto";
 import {
   REMOTE_ERROR_CODES,
@@ -92,9 +93,17 @@ export type ReportPart = {
   meta?: WorkerReportPart;
 };
 
+export type LeadReportOptions = {
+  independent?: true;
+  requestId?: string;
+  reportIds?: readonly string[];
+};
+
 export type ReportDelivery = {
   reportId: string;
   text: string;
+  /** Compatibility: Older hosts ignore the briefing marker and send it in queue order. */
+  kind?: "lead-briefing";
   occurredAt?: number;
   /** Unattempted parts can be interleaved with native completions discovered during a hold. */
   parts?: ReportPart[];
@@ -105,6 +114,8 @@ export type ReportDelivery = {
   /** Original batching deadline, retained after sealing for overdue report notifications. */
   batchDeadline?: number;
   attempted?: true;
+  // Compatibility: Older hosts cannot check a transferred report against its original target.
+  verifyTarget?: LeadReportTarget & { reportIds?: readonly string[] };
   attempts?: number;
   retryAt?: number;
   failure?: ReportFailure;
@@ -410,6 +421,8 @@ export function queueHeldReports(lead: Lead, enabled: (delivery: ReportPart) => 
     !waiting ||
     waiting.quitLaneId ||
     waiting.attempted ||
+    waiting.verifyTarget ||
+    waiting.kind === "lead-briefing" ||
     waiting.failure?.code !== "usage-limit" ||
     !enabled(waiting)
   )
@@ -461,7 +474,11 @@ export function orderUsageBacklog(lead: Lead, canMerge: (entry: ReportDelivery) 
   // Sort newly released parts around those batches without reopening any existing payload.
   const time = (report: ReportDelivery) =>
     report.attempted ? Number.MIN_SAFE_INTEGER : (report.occurredAt ?? Number.MIN_SAFE_INTEGER);
-  const ordered = [...deliveries, ...held].sort((a, b) => time(a) - time(b));
+  const standalone = ({ kind, verifyTarget }: ReportDelivery) =>
+    kind === "lead-briefing" || verifyTarget !== undefined;
+  const ordered = [...deliveries.filter((entry) => !standalone(entry)), ...held].sort(
+    (a, b) => time(a) - time(b),
+  );
   const batches: ReportDelivery[] = [];
   for (const entry of ordered) {
     const last = batches.at(-1);
@@ -482,7 +499,49 @@ export function orderUsageBacklog(lead: Lead, canMerge: (entry: ReportDelivery) 
       batches.push(entry);
     }
   }
-  lead.reportDeliveries = batches;
+  lead.reportDeliveries = [...deliveries.filter(standalone), ...batches];
+}
+
+export function nextLeadReport(
+  deliveries: readonly ReportDelivery[] | undefined,
+  due: (report: ReportDelivery) => boolean,
+  allowRegular: boolean,
+): ReportDelivery | undefined {
+  const briefing = deliveries?.find(
+    ({ kind, verifyTarget }) => kind === "lead-briefing" && !verifyTarget,
+  );
+  if (briefing) return due(briefing) ? briefing : undefined;
+  const ready = (report: ReportDelivery) => !report.verifyTarget && due(report);
+  return (
+    deliveries?.find((report) => report.quitLaneId && ready(report)) ??
+    (allowRegular ? deliveries?.find(ready) : undefined)
+  );
+}
+
+export function selectLeadReportForDispatch(
+  lead: Lead,
+  options: {
+    now: number;
+    usageReady: boolean;
+    regular: boolean;
+    enabled: (report: ReportDelivery) => boolean;
+    upgrading: (lane: Lead["lanes"][number]) => boolean;
+  },
+) {
+  const due = (entry: ReportDelivery) =>
+    (lead.reason !== "user-paused" || entry.kind === "lead-briefing") &&
+    options.enabled(entry) &&
+    // Let a Worker report its upgrade exit before any later ordinary completion.
+    (entry.quitLaneId ||
+      !lead.lanes.some(
+        (lane) => entry.sourceLaneIds?.includes(lane.id) && options.upgrading(lane),
+      )) &&
+    ((entry.retryAt ?? 0) <= options.now ||
+      (options.usageReady && entry.failure?.code === "usage-limit"));
+  const deliveries = lead.reportDeliveries;
+  const open = openReportBatch(lead);
+  const ready = open ? deliveries?.slice(0, deliveries.indexOf(open)) : deliveries;
+  return nextLeadReport(ready, (entry) => !!due(entry), options.regular);
 }
 
 // Immediate Worker reports can rejoin the unsent quota backlog. Keep source-less

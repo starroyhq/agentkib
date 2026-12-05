@@ -209,6 +209,8 @@ export type Lead = {
   deviceId: string;
   bootId: string;
   createdAt: string;
+  previousLeadSessionId?: string;
+  transferredAt?: string;
   revision: number;
   paused: boolean;
   reason: string | null;

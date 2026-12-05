@@ -14,6 +14,7 @@ import {
   replayControlReceiptInTransaction,
 } from "../sessions/control-receipts";
 import { hasActivationWork } from "../sessions/provider-activation-work";
+import { activeUserTodosByLead, type StoredUserTodo } from "./user-todo-store";
 
 type TeamLead = Lead & {
   teamRevision?: number;
@@ -24,6 +25,7 @@ export type LeadTransferContext = {
   deviceId: string;
   sourceWorkspaceId: string;
   targetWorkspaceId: string;
+  authorizedWorkspaceIds?: readonly string[];
   assertCurrent(): void;
 };
 
@@ -31,6 +33,7 @@ export type PrepareLeadTransfer = (
   source: Readonly<Lead>,
   next: Lead,
   database: DatabaseSync,
+  todos: readonly StoredUserTodo[],
 ) => void;
 
 function tableExists(database: DatabaseSync, name: string): boolean {
@@ -50,7 +53,12 @@ function readStoredLead(database: DatabaseSync, sessionId: string): TeamLead | u
 }
 
 /** Keep this list covered by the test that enumerates ledger tables with lead_id. */
-function moveLeadChildren(database: DatabaseSync, previous: Lead, next: Lead): void {
+function moveLeadChildren(
+  database: DatabaseSync,
+  previous: Lead,
+  next: Lead & { transferredAt: string },
+  todos: readonly StoredUserTodo[],
+): void {
   for (const statement of [
     "UPDATE orchestration_worker_tasks SET lead_id=? WHERE lead_id=?",
     "UPDATE orchestration_worker_turn_aliases SET lead_id=? WHERE lead_id=?",
@@ -66,7 +74,7 @@ function moveLeadChildren(database: DatabaseSync, previous: Lead, next: Lead): v
       .run(next.sessionId, next.sessionId, previous.sessionId);
   // Reopen choices that have not acquired a dispatch. Bound replies keep their original target.
   // Compatibility: A ledger without recorded user todos can still transfer a lead.
-  if (tableExists(database, "user_todos"))
+  if (todos.length)
     database
       .prepare(`WITH moving AS MATERIALIZED (
         SELECT id,
@@ -74,10 +82,7 @@ function moveLeadChildren(database: DatabaseSync, previous: Lead, next: Lead): v
             AND json_extract(record,'$.reply.operation') IS NULL AS unbound,
           state='chosen' AND json_extract(record,'$.reply.operation') IS NOT NULL AS bound
         FROM user_todos
-        WHERE state IN ('open','chosen')
-          AND json_extract(record,'$.origin.leadSessionId')=?
-          AND json_extract(record,'$.origin.leadCreatedAt')=?
-          AND json_extract(record,'$.origin.deleted') IS NULL
+        WHERE id IN (SELECT value FROM json_each(?))
       )
       UPDATE user_todos SET revision=revision+1,
         state=CASE WHEN moving.unbound THEN 'open' ELSE state END,
@@ -87,14 +92,15 @@ function moveLeadChildren(database: DatabaseSync, previous: Lead, next: Lead): v
           WHEN moving.bound THEN json_insert(record,'$.reply.targetSessionId',
             json_extract(record,'$.origin.leadSessionId'))
           ELSE record END,
-          '$.origin.leadSessionId',?,'$.origin.leadCreatedAt',?,'$.revision',revision+1)
+          '$.origin.leadSessionId',?,'$.origin.leadCreatedAt',?,
+          '$.updatedAt',?,'$.revision',revision+1)
       FROM moving WHERE user_todos.id=moving.id`)
       .run(
-        previous.sessionId,
-        previous.createdAt,
+        JSON.stringify(todos.map(({ id }) => id)),
         REMOTE_ERROR_CODES.staleState,
         next.sessionId,
         next.createdAt,
+        next.transferredAt,
       );
 
   if (hasActivationWork(database)) {
@@ -113,7 +119,7 @@ function transferredLead(
   source: TeamLead,
   request: ProjectAgentLeadTransferInput,
   context: LeadTransferContext,
-): TeamLead {
+) {
   const now = Date.now();
   const createdAt = new Date(Math.max(now, Date.parse(source.createdAt) + 1)).toISOString();
   const next = {
@@ -180,14 +186,21 @@ export function commitLeadTransfer(
       throw new Error(REMOTE_ERROR_CODES.sessionIsAProjectAgent);
     if (isWorker(targetSessionId)) throw new Error(REMOTE_ERROR_CODES.sessionIsAWorker);
 
+    const todos = activeUserTodosByLead(database, {
+      leadSessionId: source.sessionId,
+      leadCreatedAt: source.createdAt,
+    });
+    const workspaces = context.authorizedWorkspaceIds;
+    if (workspaces && todos.some(({ workspaceId }) => !workspaces.includes(workspaceId)))
+      throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
     const next = transferredLead(source, request, context);
     const open = openReportBatch(next);
     if (open) sealReportBatch(open);
-    prepare?.(source, next, database);
+    prepare?.(source, next, database, todos);
     database
       .prepare("INSERT INTO orchestration_leads(session_id,record) VALUES(?,?)")
       .run(targetSessionId, JSON.stringify(next));
-    moveLeadChildren(database, source, next);
+    moveLeadChildren(database, source, next, todos);
     // The normal release path withdraws unstarted Worker tasks. Transfer keeps them intact.
     database.prepare("DELETE FROM orchestration_leads WHERE session_id=?").run(sessionId);
     const result: ProjectAgentLeadTransferResult = {

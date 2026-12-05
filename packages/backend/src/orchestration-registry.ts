@@ -225,6 +225,7 @@ export type Lead = {
 export type LeadReleaseOptions = {
   expectedCreatedAt?: string;
   sessionDeleted?: boolean;
+  onTodoSourcesChanged?: () => void;
 };
 
 type NewLead = Omit<
@@ -963,18 +964,24 @@ export class LeadRegistry {
     {
       expectedCreatedAt,
       sessionDeleted,
+      onTodoSourcesChanged,
       queueChanged,
     }: LeadReleaseOptions & { queueChanged?: (worker: string) => void } = {},
   ): boolean {
-    const workers = this.#transaction(sessionId, (lead, database) => {
-      if (expectedCreatedAt !== undefined) {
-        if (lead?.createdAt !== expectedCreatedAt) return { lead, value: null };
-        // Keep the deletion proof actionable if marking the sources or the release fails.
+    const { workers, todoSourcesChanged } = this.#transaction(sessionId, (lead, database) => {
+      if (expectedCreatedAt !== undefined && lead?.createdAt !== expectedCreatedAt)
+        return { lead, value: { workers: null, todoSourcesChanged: false } };
+      // Keep the deletion proof actionable if marking the sources or the release fails.
+      const todoSourcesChanged =
+        (sessionDeleted || expectedCreatedAt !== undefined) &&
         markUserTodoSourceDeleted(database, sessionId);
-      }
       if (sessionDeleted) forgetReleasedWorkerSession(database, sessionId);
-      return { lead: null, value: lead?.lanes.map((lane) => lane.sessionId) ?? null };
+      return {
+        lead: null,
+        value: { workers: lead?.lanes.map((lane) => lane.sessionId) ?? null, todoSourcesChanged },
+      };
     });
+    if (todoSourcesChanged) onTodoSourcesChanged?.();
     for (const worker of workers ?? []) queueChanged?.(worker);
     return workers !== null;
   }

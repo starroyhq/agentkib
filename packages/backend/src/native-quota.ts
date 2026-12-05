@@ -8,13 +8,12 @@ export type NativeQuotaWindow = {
 
 export type NativeQuotaIdentity = {
   accountEmail?: string;
-  organizationId?: string;
   plan?: string;
 };
 
 export type NativeQuotaSample = {
   sampledAtMs: number;
-  /** Opaque identity for matching snapshots, or null if the source cannot verify it. */
+  /** Use only for process-local matching. Never persist it, log it, or send it over IPC. */
   accountKey: string | null;
   identity?: NativeQuotaIdentity;
   windows: NativeQuotaWindow[];

@@ -720,6 +720,72 @@ describe("deleted Project Agent cleanup", () => {
     return { root, start, deleted, rememberDeletion, calls: base.calls, queueChanged };
   }
 
+  it("marks todo sources during normal lead release and publishes the change after commit", async () => {
+    const f = deletionFixture();
+    const subject = f.start("boot-1");
+    await assignWorker(subject);
+    const leadCreatedAt = subject.registry.get(LEAD)!.createdAt;
+    const todo = subject.userTodos.store.write((writes) =>
+      writes.create({
+        workspaceId: "w1",
+        kind: "action",
+        title: "Check the build",
+        body: "Review the signing log.",
+        urgency: "normal",
+        origin: { leadSessionId: LEAD, leadCreatedAt },
+      }),
+    );
+    const database = openManagedLedger(f.root)!;
+    try {
+      database.exec(`CREATE TRIGGER fixture_require_deleted_sources BEFORE DELETE ON orchestration_leads
+        WHEN EXISTS (SELECT 1 FROM user_todos WHERE json_extract(record,'$.origin.leadSessionId')=OLD.session_id
+          AND json_extract(record,'$.origin.deleted') IS NULL)
+        BEGIN SELECT RAISE(ABORT, 'released before marking todo sources'); END`);
+      const notifications: unknown[] = [];
+      vi.spyOn(subject, "delegationChanged").mockImplementation(() => {
+        notifications.push({
+          lead: subject.registry.get(LEAD),
+          deleted: subject.userTodos.store.get(todo)?.origin.deleted,
+        });
+      });
+      await subject.sessionGone(LEAD);
+      expect(notifications).toEqual([{ lead: null, deleted: true }]);
+      expect(subject.userTodos.store.get(todo)?.revision).toBe(todo.revision);
+    } finally {
+      database.close();
+    }
+  });
+
+  it.each(["success", "failure"])(
+    "keeps the original deletion result when backup todo marking fails after %s",
+    async (result) => {
+      const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+      cleanups.push(() => trace.mockRestore());
+      const subject = deletionFixture().start("boot-1");
+      const originalError = new Error("original release error");
+      if (result === "failure") {
+        await assignWorker(subject);
+        vi.spyOn(subject, "release").mockRejectedValueOnce(originalError);
+      }
+      const mark = vi.spyOn(subject.userTodos, "sourceDeleted").mockImplementation(() => {
+        throw new Error("private todo failure");
+      });
+      const finishing = subject.sessionGone(LEAD);
+      if (result === "failure") await expect(finishing).rejects.toBe(originalError);
+      else await expect(finishing).resolves.toBeUndefined();
+      expect(mark).toHaveBeenCalledExactlyOnceWith(LEAD);
+      const failures = trace.mock.calls
+        .map(([event]) => event)
+        .filter((event) => event.kind === "request" && event.stage === "worker-bookkeeping");
+      expect(failures).toHaveLength(result === "failure" ? 2 : 1);
+      expect(failures.at(-1)).toMatchObject({
+        outcome: "failed",
+        reason: codes.projectAgentFailed,
+      });
+      expect(JSON.stringify(failures)).not.toContain("private todo failure");
+    },
+  );
+
   it("cleans the deleted lead's old Worker identity only after its generation matches", async () => {
     const f = deletionFixture();
     const subject = f.start("boot-1");

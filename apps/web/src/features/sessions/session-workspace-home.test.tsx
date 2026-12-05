@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConversationSessionSummary } from "@agentkib/web-client";
 import {
@@ -114,7 +114,7 @@ describe("Web home in the workspace", () => {
   });
   afterEach(cleanup);
 
-  it("counts what needs the person beside Home and on the bell", () => {
+  it("counts what needs the person beside Home and on the bell", async () => {
     setup();
     const entry = screen.getByRole("button", { name: `${home.home} · ${home.needsYou} 2` });
     expect(entry).toHaveAttribute("aria-current", "page");
@@ -124,7 +124,7 @@ describe("Web home in the workspace", () => {
     fireEvent.click(trigger);
     const dialog = within(screen.getByRole("dialog", { name: copy.pending }));
     const card = interactionCardCopy("en-US");
-    expect(dialog.getByText(card.waitingApproval)).toBeVisible();
+    await waitFor(() => expect(dialog.getByText(card.waitingApproval)).toBeVisible());
     expect(dialog.getByText(card.waitingAnswer)).toBeVisible();
     expect(dialog.queryByRole("button", { name: "running" })).not.toBeInTheDocument();
     expect(dialog.queryByRole("button", { name: "idle" })).not.toBeInTheDocument();
@@ -150,7 +150,7 @@ describe("Web home in the workspace", () => {
     expect(screen.getByRole("button", { name: home.home, pressed: true })).toBeInTheDocument();
   });
 
-  it("only lists approvals and questions on the bell when the home has other needs", () => {
+  it("only lists approvals and questions on the bell when the home has other needs", async () => {
     setup(undefined, {
       sessions: [
         session("approval", { status: "awaiting-approval" }),
@@ -164,7 +164,7 @@ describe("Web home in the workspace", () => {
     const copy = sessionCopyForSurface("en-US", "web");
     fireEvent.click(screen.getByRole("button", { name: `${copy.pending} (1)` }));
     const dialog = within(screen.getByRole("dialog", { name: copy.pending }));
-    expect(dialog.getByRole("button", { name: "approval" })).toBeVisible();
+    await waitFor(() => expect(dialog.getByRole("button", { name: "approval" })).toBeVisible());
     expect(dialog.queryByRole("button", { name: "uncertain" })).not.toBeInTheDocument();
     expect(dialog.queryByRole("button", { name: "paused delegation" })).not.toBeInTheDocument();
     expect(dialog.queryByRole("button", { name: copy.refresh })).not.toBeInTheDocument();

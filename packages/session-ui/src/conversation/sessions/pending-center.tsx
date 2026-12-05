@@ -1,3 +1,4 @@
+import { Popover } from "@base-ui/react/popover";
 import { Bell, ListTodo } from "lucide-react";
 import { useState } from "react";
 import type {
@@ -12,6 +13,9 @@ import { interactionCardCopy, type InteractionLocale } from "../../interaction-m
 import { useSessionPlatform } from "../../session-platform";
 import { interactionCopy } from "../interactions/interaction-copy";
 import { approvalSummary } from "./approval-summary";
+import { userTodoCopy } from "../../user-todo/user-todo-copy";
+import { UserTodoList } from "../../user-todo/user-todo-section";
+import { useUserTodos } from "../../user-todo/use-user-todos";
 
 export type PendingCenterCopy = Record<"pending" | "close" | "pendingEmpty", string>;
 
@@ -42,7 +46,7 @@ export function PendingCenter({
   needsYou?: readonly { session: { id: string }; need: HomeListNeed }[];
 }) {
   const {
-    components: { Button, SessionDialog },
+    components: { Button },
     notifications: {
       pendingCenter: { compactClassName, showTriggerTitle, TriggerSlot },
     },
@@ -79,7 +83,11 @@ export function PendingCenter({
     : Object.keys(pendingSessions).filter((id) => pendingSessions[id]);
   const pendingIds = new Set(candidateIds.filter((id) => readable.has(id)));
   if (!needsYou && interactions.length) pendingIds.add(selected);
-  const showTrigger = approved && (open || pendingIds.size > 0);
+  const todos = useUserTodos()?.summary;
+  const todoWords = userTodoCopy(locale);
+  const label = todos ? todoWords.groupTitle : copy.pending;
+  const count = pendingIds.size + (todos?.count ?? 0);
+  const showTrigger = approved && (open || count > 0 || !!todos?.entries.length);
   const card = interactionCardCopy(locale);
   const needLabel = (id: string) => {
     const need = needs.get(id);
@@ -91,16 +99,15 @@ export function PendingCenter({
   };
   const trigger = (inWindow: boolean) =>
     showTrigger && (
-      <Button
+      <Popover.Trigger
+        render={<Button variant="ghost" />}
         data-conversation-pending-trigger
-        variant="ghost"
         className={compact ? compactClassName : "min-h-11"}
-        aria-label={`${copy.pending}${pendingIds.size ? ` (${pendingIds.size})` : ""}`}
-        title={showTriggerTitle ? copy.pending : undefined}
-        onClick={() => setOpen(true)}
+        aria-label={`${label}${count ? ` (${count})` : ""}`}
+        title={showTriggerTitle ? label : undefined}
       >
-        {compact ? inWindow ? <ListTodo size={18} /> : <Bell size={18} /> : copy.pending}
-        {pendingIds.size > 0 && (
+        {compact ? inWindow ? <ListTodo size={18} /> : <Bell size={18} /> : label}
+        {count > 0 && (
           <span
             aria-hidden="true"
             className={
@@ -109,54 +116,88 @@ export function PendingCenter({
                 : ""
             }
           >
-            {pendingIds.size}
+            {count}
           </span>
         )}
-      </Button>
+      </Popover.Trigger>
     );
   return (
-    <>
+    <Popover.Root open={open && approved} onOpenChange={setOpen} modal={false}>
       {compact && TriggerSlot ? <TriggerSlot>{trigger}</TriggerSlot> : trigger(false)}
-      {approved && open && (
-        <SessionDialog
-          panel
-          title={copy.pending}
-          closeLabel={copy.close}
-          onClose={() => setOpen(false)}
-        >
-          {!pendingIds.size && <p>{copy.pendingEmpty}</p>}
-          {Array.from(pendingIds).map((id) => (
-            <section key={id} className="space-y-2 rounded border p-3">
-              <Button
-                variant="ghost"
-                onClick={() => {
-                  setOpen(false);
-                  onNavigate(id);
-                }}
-              >
-                {readable.get(id)?.title || t.untitled}
-              </Button>
-              {needLabel(id) && <p className="text-xs text-muted-foreground">{needLabel(id)}</p>}
-              {id === selected &&
-                interactions.map((request) => (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    key={`${"questions" in request ? "q" : "a"}:${request.requestId}`}
-                    onClick={() => {
+      {approved && (
+        <Popover.Portal>
+          <Popover.Positioner
+            align="end"
+            side="bottom"
+            sideOffset={8}
+            collisionPadding={8}
+            className="z-[80]"
+          >
+            <Popover.Popup
+              aria-label={label}
+              className="max-h-[min(36rem,var(--available-height))] w-[27rem] max-w-[var(--available-width)] space-y-3 overflow-y-auto overscroll-contain rounded-xl border bg-popover p-3 text-popover-foreground shadow-lg outline-none"
+            >
+              {todos && (
+                <section className="space-y-2">
+                  <h2 className="text-sm font-semibold">
+                    {todoWords.groupTitle} ({todos.count})
+                  </h2>
+                  <UserTodoList
+                    locale={locale}
+                    compact
+                    showEmpty
+                    sessions={[...readable.values()]}
+                    onNavigate={(id) => {
                       setOpen(false);
-                      setModal(request);
+                      onNavigate(id);
                     }}
-                  >
-                    {"questions" in request
-                      ? `${interactionCopy[locale].title} · ${request.questions?.[0]?.question ?? ""}`
-                      : `${t.approval} · ${approvalSummary(request, locale, t.unknownTool)}`}
-                  </Button>
+                  />
+                </section>
+              )}
+              <section className="space-y-2">
+                <h2 className="text-sm font-semibold">
+                  {todoWords.pendingTitle} ({pendingIds.size})
+                </h2>
+                {!pendingIds.size && !todos && (
+                  <p className="text-sm text-muted-foreground">{copy.pendingEmpty}</p>
+                )}
+                {Array.from(pendingIds).map((id) => (
+                  <section key={id} className="space-y-2 rounded border p-3">
+                    <Button
+                      variant="ghost"
+                      onClick={() => {
+                        setOpen(false);
+                        onNavigate(id);
+                      }}
+                    >
+                      {readable.get(id)?.title || t.untitled}
+                    </Button>
+                    {needLabel(id) && (
+                      <p className="text-xs text-muted-foreground">{needLabel(id)}</p>
+                    )}
+                    {id === selected &&
+                      interactions.map((request) => (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          key={`${"questions" in request ? "q" : "a"}:${request.requestId}`}
+                          onClick={() => {
+                            setOpen(false);
+                            setModal(request);
+                          }}
+                        >
+                          {"questions" in request
+                            ? `${interactionCopy[locale].title} · ${request.questions?.[0]?.question ?? ""}`
+                            : `${t.approval} · ${approvalSummary(request, locale, t.unknownTool)}`}
+                        </Button>
+                      ))}
+                  </section>
                 ))}
-            </section>
-          ))}
-        </SessionDialog>
+              </section>
+            </Popover.Popup>
+          </Popover.Positioner>
+        </Popover.Portal>
       )}
-    </>
+    </Popover.Root>
   );
 }

@@ -1503,6 +1503,7 @@ export function useSessionController<Words extends ControllerWords>(
     if (access?.status !== "approved" || access.protocolVersion !== 2) return;
     const observation = observeSessionCatalog({
       client,
+      taskSummary: !desktop && access?.taskSummaryVersion === 1,
       current: () =>
         accessRef.current?.status === "approved" &&
         accessRef.current.protocolVersion === 2 &&
@@ -1705,6 +1706,7 @@ export function useSessionController<Words extends ControllerWords>(
     access?.protocolVersion,
     access?.bootId,
     access?.device?.id,
+    access?.taskSummaryVersion,
     observeCatalog,
     client,
     syncAccess,

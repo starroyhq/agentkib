@@ -5,8 +5,7 @@ import { sessionScope } from "./session-history";
 
 const sourceReadBatchSize = 8;
 let sourceReadQueue = Promise.resolve();
-type CatalogBinding = Awaited<ReturnType<typeof sessionScope>>;
-type SourceProof = { assertCurrent(): void } | { binding: CatalogBinding };
+type SourceProof = { assertCurrent(): void } | "catalog";
 
 function sameStamp(before: ScopeStamp | undefined, after: ScopeStamp | undefined) {
   return (
@@ -48,10 +47,10 @@ export async function prepareTodoSourceLinks(
     ),
   ];
   if (!ids.length) return () => entries;
-  const grant = svc.grantStamp(hash);
   const replica = svc.options.scopeReplica?.();
-  const before = replica?.watermark();
-  const unclaimedScope = (id: string) => sessionScope(svc, id, hash, false).catch(() => undefined);
+  if (!replica) return () => projectLinks(entries, new Set());
+  const grant = svc.grantStamp(hash);
+  const before = replica.watermark();
   const proofs = await inBatches(ids, async (id): Promise<SourceProof | undefined> => {
     try {
       const scoped = await scopedSessionRead(svc, undefined, hash, id, true);
@@ -59,68 +58,55 @@ export async function prepareTodoSourceLinks(
         return await scoped.execute((claim) =>
           svc.runtime({ operation: "catalog-scope", sessionId: id }, undefined, claim),
         );
-      const binding = await unclaimedScope(id);
-      if (binding) return { binding };
+      if (await sessionScope(svc, id, hash, false)) return "catalog";
     } catch {
       // A scoped refusal cannot fall back to an unclaimed read.
     }
   });
-  const unclaimedIds = ids.filter((id) => {
-    const proof = proofs.get(id);
-    return proof && !("assertCurrent" in proof);
-  });
-  const confirmed = replica
-    ? await replica.verifiedCatalogScope().then(
-        () => true,
-        () => false,
-      )
-    : true;
-  // Compatibility: Without a scope replica, recheck legacy bindings after the other lookups.
-  const rechecked =
-    !replica && unclaimedIds.length ? await inBatches(unclaimedIds, unclaimedScope) : undefined;
+  const confirmed = await replica.verifiedCatalogScope().then(
+    () => true,
+    () => false,
+  );
 
   // Evaluate at the response boundary, after any workspace/grant checks have completed.
   return () => {
     const known = new Set<string>();
-    const sameHostVersion = sameStamp(before, replica?.watermark());
+    const sameHostVersion = sameStamp(before, replica.watermark());
     if (confirmed && grant === svc.grantStamp(hash)) {
       for (const [id, proof] of proofs) {
         if (!proof) continue;
-        if ("assertCurrent" in proof) {
-          try {
-            proof.assertCurrent();
-            known.add(id);
-          } catch {
-            // Keep the todo and omit links whose proof has expired.
-          }
-        } else {
-          const current = rechecked?.get(id);
-          if (
-            (replica && sameHostVersion) ||
-            (current?.id === proof.binding.id &&
-              current.agent === proof.binding.agent &&
-              current.workspace_id === proof.binding.workspace_id)
-          )
-            known.add(id);
+        if (proof === "catalog") {
+          if (sameHostVersion) known.add(id);
+          continue;
+        }
+        try {
+          proof.assertCurrent();
+          known.add(id);
+        } catch {
+          // Keep the todo and omit links whose proof has expired.
         }
       }
     }
-    return entries.map((todo) => {
-      const { sessionId, turnId, onBehalfOf, ...source } = todo.source;
-      return {
-        ...todo,
-        source: {
-          ...source,
-          ...(sessionId && known.has(sessionId) && { sessionId, turnId }),
-          ...(onBehalfOf && {
-            onBehalfOf: {
-              label: onBehalfOf.label,
-              ...(onBehalfOf.sessionId &&
-                known.has(onBehalfOf.sessionId) && { sessionId: onBehalfOf.sessionId }),
-            },
-          }),
-        },
-      };
-    });
+    return projectLinks(entries, known);
   };
+}
+
+function projectLinks(entries: UserTodoEntry[], known: ReadonlySet<string>): UserTodoEntry[] {
+  return entries.map((todo) => {
+    const { sessionId, turnId, onBehalfOf, ...source } = todo.source;
+    return {
+      ...todo,
+      source: {
+        ...source,
+        ...(sessionId && known.has(sessionId) && { sessionId, turnId }),
+        ...(onBehalfOf && {
+          onBehalfOf: {
+            label: onBehalfOf.label,
+            ...(onBehalfOf.sessionId &&
+              known.has(onBehalfOf.sessionId) && { sessionId: onBehalfOf.sessionId }),
+          },
+        }),
+      },
+    };
+  });
 }

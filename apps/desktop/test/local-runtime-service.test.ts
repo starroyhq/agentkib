@@ -45,6 +45,8 @@ import {
   SESSION_EVENT_NOTIFICATION,
   type QuitWorkPreview,
   type RuntimeHandshakeResult,
+  type ScopeRegistry,
+  type ScopeVersion,
   type ScopedSessionReply,
   type SessionStreamEvent,
   type SessionSubscription,
@@ -53,6 +55,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
 import { WebAccessService, type HostSessionRequest } from "../electron/main/web/service";
+import { HostScopeReplica } from "../electron/main/web/scope-replica";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { DevinSessionProvider } from "../../../packages/backend/src/agents/devin/session-provider";
 import { DshBridge } from "../../../packages/backend/src/agents/dsh/dsh-bridge";
@@ -246,7 +249,14 @@ it("keeps shared IPC connected while checking 129 distinct todo sources", async 
   const closed = desktop.closed().then(() => {
     throw new Error("Todo reads disconnected shared IPC");
   });
+  const scopeReplica = new HostScopeReplica({
+    registry: () => desktop.request<ScopeRegistry>(RUNTIME_METHODS.scopeRegistry),
+    version: () => desktop.request<ScopeVersion>(RUNTIME_METHODS.scopeVersion),
+  });
+  scopeReplica.connect(desktop.handshake.boot);
+  await scopeReplica.verifiedCatalogScope();
   const web = new WebAccessService({
+    scopeReplica: () => scopeReplica,
     dataDir: runtime.dataDir,
     staticDir: runtime.dataDir,
     supportsCatalogScope: true,

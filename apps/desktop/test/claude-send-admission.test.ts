@@ -336,3 +336,53 @@ it.each(["execution mode", "runtime boot"] as const)(
     expect(history.reason("s", 6, 6, "this-device")).toBeUndefined();
   },
 );
+
+const managedSample = {
+  boot: "boot",
+  binding: "managed",
+  executionMode: "claude-managed",
+  managed: true,
+  source: "native",
+  workspace: "workspace",
+  settings: "original",
+  turn: null,
+};
+
+const terminalSample = {
+  ...managedSample,
+  binding: "terminal",
+  executionMode: "claude-follower",
+  managed: false,
+};
+
+it("does not reassign an older terminal click to a wider managed revision range", () => {
+  const history = new ClaudeSendHistory();
+  history.observe("s", { ...terminalSample, revision: 44 });
+  history.observe("s", { ...managedSample, revision: 6, binding: "released", managed: false });
+  history.observe("s", { ...managedSample, revision: 6, takeoverActor: "owner-device" });
+  expect(history.reason("s", 6, 6, "owner-device")).toBeUndefined();
+
+  const delivered = { ...managedSample, turn: "first-turn", turnActor: "owner-device" };
+  history.observe("s", { ...delivered, revision: 7 });
+  history.observe("s", { ...delivered, revision: 61 });
+
+  expect(history.reason("s", 44, 61, "other-device")).toBe("binding-changed");
+  expect(history.reason("s", 43, 61, "other-device")).toBe("send-admission-revision-unavailable");
+  expect(history.reason("s", 61, 61, "other-device")).toBeUndefined();
+  history.observe("s", { ...delivered, revision: 62, turn: "next-turn" });
+  expect(history.reason("s", 43, 62, "other-device")).toBe("turn-interleaved");
+});
+
+it("ignores a stale managed setting sample after observing the terminal clock", () => {
+  const history = new ClaudeSendHistory();
+  const updated = { ...managedSample, settings: "updated", settingsActor: "settings-device" };
+  history.observe("s", { ...managedSample, revision: 400 });
+  history.observe("s", { ...updated, revision: 451 });
+  history.observe("s", { ...updated, revision: 500 });
+  history.observe("s", { ...terminalSample, revision: 44 });
+  history.observe("s", { ...managedSample, revision: 480 });
+  expect(history.reason("s", 500, 500, "other-device")).toBeUndefined();
+  history.observe("s", { ...updated, revision: 501 });
+  expect(history.reason("s", 497, 501, "other-device")).toBeUndefined();
+  expect(history.reason("s", 400, 501, "other-device")).toBe("settings-changed");
+});

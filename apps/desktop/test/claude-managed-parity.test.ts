@@ -4406,8 +4406,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         });
         await f.owner.shutdown();
         const { id, bridge, source, terminal } = f;
-        terminal.revision = 440;
-        source.revision = 441;
+        terminal.revision = takeover === "send" ? 8 : 440;
+        source.revision = terminal.revision + 1;
         if (takeover !== "pending report") source.reports = [];
         const leadOwner = () => "lead-owner";
         const owner = f.makeOwner(undefined, {
@@ -4433,7 +4433,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             return { controlOutcome: "not-dispatched" };
           },
         );
-        await expect(take(f.remoteRequest())).resolves.toMatchObject({
+        await expect(
+          take({ ...f.remoteRequest(), deviceId: "browser-device-a" }),
+        ).resolves.toMatchObject({
           controlOutcome: "not-dispatched",
           reason: "claude-terminal-exit-refused",
         });
@@ -4498,6 +4500,21 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect(f.frames().filter(({ type }) => type === "user")).toHaveLength(1);
         }
         await send("Second personal input after takeover", managed.revision);
+        if (takeover === "send") {
+          const current = await owner.live(id, true);
+          expect(Number(current.revision)).toBeGreaterThan(terminal.revision);
+          await expect(
+            control(owner, id, "send", {
+              expectedRevision: terminal.revision,
+              text: "Do not dispatch the old terminal view after the managed clock has passed it",
+            }),
+          ).resolves.toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            error: "binding-changed",
+          });
+          expect(f.frames().filter(({ type }) => type === "user")).toHaveLength(2);
+        }
         await expect(
           control(owner, id, "send", {
             expectedRevision: managed.revision,

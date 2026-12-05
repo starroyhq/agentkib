@@ -36,6 +36,13 @@ function sameRevisionSource(left: RevisionSource, right: RevisionSource) {
   return left.boot === right.boot && left.executionMode === right.executionMode;
 }
 
+function latestObservationInSource(samples: readonly HistorySpan[], source: RevisionSource) {
+  for (let index = samples.length - 1; index >= 0; index--) {
+    const observation = samples[index]!;
+    if (sameRevisionSource(observation, source)) return observation;
+  }
+}
+
 function revisionSourceStart(samples: readonly HistorySpan[], end: number) {
   const latest = samples[end - 1]!;
   let start = end - 1;
@@ -43,19 +50,46 @@ function revisionSourceStart(samples: readonly HistorySpan[], end: number) {
   return start;
 }
 
-/** Find the click in one source's revision range, preferring the current source. */
-function firstObservation(samples: readonly HistorySpan[], expected: number): number {
+function firstObservation(samples: readonly HistorySpan[], expected: number) {
+  const current = samples.at(-1);
+  let first = -1;
+  let earlierSource = -1;
+  let requiresExact = false;
   let end = samples.length;
   while (end > 0) {
     const start = revisionSourceStart(samples, end);
-    if (expected >= samples[start]!.firstRevision && expected <= samples[end - 1]!.revision) {
-      let index = start;
-      while (samples[index]!.revision < expected) index++;
-      return samples[index]!.firstRevision > expected ? index - 1 : index;
+    const last = samples[end - 1]!;
+    const overlapsEarlierSource =
+      current &&
+      expected !== current.revision &&
+      last.boot === current.boot &&
+      !sameRevisionSource(last, current);
+    if (expected <= last.revision) {
+      if (expected >= samples[start]!.firstRevision) {
+        let index = start;
+        while (samples[index]!.revision < expected) index++;
+        const match = samples[index]!.firstRevision > expected ? index - 1 : index;
+        if (first < 0) first = match;
+        if (overlapsEarlierSource) earlierSource = match;
+      } else if (overlapsEarlierSource) {
+        requiresExact = true;
+      }
     }
     end = start;
   }
-  return -1;
+  // A click carries no execution mode. When an earlier source can
+  // explain it, check the intervening ownership and turn changes.
+  if (earlierSource >= 0) return { first: earlierSource, requiresExact: false };
+  return { first, requiresExact };
+}
+
+function lowerTerminalCheckpoint(previous: Sample, sample: Sample): boolean {
+  return (
+    previous.managed &&
+    previous.boot === sample.boot &&
+    sample.executionMode === "claude-follower" &&
+    sample.revision < previous.revision
+  );
 }
 
 function interactionPending(live: Live): boolean {
@@ -244,7 +278,8 @@ export class ClaudeSendHistory {
     const timeline = this.#timeline(id);
     const previous = timeline.samples.at(-1);
     const sameSource = previous && sameRevisionSource(previous, sample);
-    if (sameSource && sample.revision < previous.revision) {
+    const lastInSource = latestObservationInSource(timeline.samples, sample);
+    if (lastInSource && sample.revision < lastInSource.revision) {
       // A stale projection of this writer cannot overwrite a witnessed boundary.
       return;
     }
@@ -272,24 +307,45 @@ export class ClaudeSendHistory {
   }
 
   reason(id: string, expected: number, latest: number, actor: string, request?: Live) {
-    const samples = this.#sessions.get(id)?.samples ?? [];
-    if (samples.length && samples.at(-1)?.revision !== latest) {
-      traceClaudeAdmissionRefusal(request, "latest-observation-mismatch");
-      return "send-admission-revision-unavailable";
+    let samples = this.#sessions.get(id)?.samples ?? [];
+    let current = samples.at(-1);
+    if (current && current.revision !== latest) {
+      const start = revisionSourceStart(samples, samples.length);
+      const previous = samples[start - 1];
+      // The caller just verified this managed revision. A later, lower terminal
+      // checkpoint cannot replace it for a click beyond the terminal range.
+      if (
+        previous?.revision !== latest ||
+        expected <= current.revision ||
+        !lowerTerminalCheckpoint(previous, current)
+      ) {
+        traceClaudeAdmissionRefusal(request, "latest-observation-mismatch");
+        return "send-admission-revision-unavailable";
+      }
+      samples = samples.slice(0, start);
+      current = previous;
     }
-    // Earlier sources are still useful as ownership boundaries. Their revisions
-    // cannot displace a click observed in the current source.
-    const first = firstObservation(samples, expected);
+    const { first, requiresExact } = firstObservation(samples, expected);
     if (first < 0) {
       if (expected === latest) return;
       traceClaudeAdmissionRefusal(request, "expected-revision-unobserved");
       return "send-admission-revision-unavailable";
     }
     const seenTurns = new Set(samples.slice(0, first + 1).map(({ turn }) => turn));
+    let previous = samples[first]!;
     for (let index = first + 1; index < samples.length; index++) {
-      const previous = samples[index - 1]!;
       const sample = samples[index]!;
       if (sample.boot !== previous.boot) return "runtime-restarted";
+      // Preserve an already observed managed binding across a lower terminal
+      // checkpoint, while still checking changes to the binding itself.
+      if (
+        current &&
+        previous.binding === current.binding &&
+        sameRevisionSource(previous, current) &&
+        expected > sample.revision &&
+        lowerTerminalCheckpoint(previous, sample)
+      )
+        continue;
       // An occupancy probe alone does not advance the public revision. An exact
       // match still relies on the fresh native writer check before dispatch.
       if (sample.firstRevision !== expected && sample.owner !== previous.owner && sample.managed)
@@ -314,6 +370,11 @@ export class ClaudeSendHistory {
       if (sample.turn && !seenTurns.has(sample.turn) && sample.turnActor !== actor)
         return "turn-interleaved";
       seenTurns.add(sample.turn);
+      previous = sample;
+    }
+    if (requiresExact) {
+      traceClaudeAdmissionRefusal(request, "expected-revision-unobserved");
+      return "send-admission-revision-unavailable";
     }
   }
 

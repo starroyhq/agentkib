@@ -79,7 +79,10 @@ it.each(scenarios)("checks host send admission for $id", async (scenario) => {
       const { status = "idle", reason, atMs: _at, ...frame } = pending.shift()!;
       facts = { ...facts, ...frame };
       // Attribution applies to a transition, not later incidental projections.
-      history.observe("s", { ...facts });
+      history.observe("s", {
+        ...facts,
+        executionMode: facts.managed ? "claude-managed" : "claude-follower",
+      });
       delete (facts as Partial<Frame>).settingsActor;
       delete (facts as Partial<Frame>).takeoverActor;
       delete (facts as Partial<Frame>).turnActor;
@@ -293,3 +296,43 @@ it("counts changes in send facts instead of consuming the history on display upd
     history.observe("s", { ...facts, revision, settings: String(revision) });
   expect(history.reason("s", 100, 170, "this-device")).toBe("send-admission-revision-unavailable");
 });
+
+it.each(["execution mode", "runtime boot"] as const)(
+  "restarts revision comparisons after a change of %s",
+  (change) => {
+    const history = new ClaudeSendHistory();
+    const facts = {
+      boot: "original",
+      binding: "native",
+      executionMode: "claude-managed",
+      managed: true,
+      source: "native",
+      workspace: "workspace",
+      settings: "original",
+      turn: null,
+    };
+    history.observe("s", {
+      ...facts,
+      revision: 44,
+      ...(change === "execution mode" && {
+        executionMode: "claude-follower",
+        managed: false,
+        binding: "terminal",
+      }),
+    });
+    const current = {
+      ...facts,
+      revision: 6,
+      boot: change === "runtime boot" ? "replacement" : facts.boot,
+    };
+    history.observe("s", current);
+    expect(history.reason("s", 6, 6, "this-device")).toBeUndefined();
+    expect(history.reason("s", 44, 6, "this-device")).toBe(
+      change === "runtime boot" ? "runtime-restarted" : "binding-changed",
+    );
+
+    history.observe("s", { ...current, revision: 5 });
+    expect(history.reason("s", 5, 5, "this-device")).toBe("send-admission-revision-unavailable");
+    expect(history.reason("s", 6, 6, "this-device")).toBeUndefined();
+  },
+);

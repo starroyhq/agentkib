@@ -4396,6 +4396,124 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(f.frames()).toEqual([]);
     });
 
+    it.each(["send", "explicit", "pending report"] as const)(
+      "admits later sends after refused terminal exit and %s takeover",
+      async (takeover) => {
+        const completions = new Map<string, () => void>();
+        const f = handoverFixture("inherited-plan", "plan", undefined, (live) => {
+          if (live.status === "idle" && typeof live.turnId === "string")
+            completions.get(live.turnId)?.();
+        });
+        await f.owner.shutdown();
+        const { id, bridge, source, terminal } = f;
+        terminal.revision = 440;
+        source.revision = 441;
+        if (takeover !== "pending report") source.reports = [];
+        const leadOwner = () => "lead-owner";
+        const owner = f.makeOwner(undefined, {
+          source: bridge.terminalHandoverSource,
+          reportOwner: leadOwner,
+          finish: bridge.finishTerminalHandover,
+        });
+        const take = (request: Record<string, unknown>) =>
+          owner.adoptTerminal(
+            {
+              sessionId: id,
+              runtimeBootId: owner.bootId,
+              experimentalEnabled: true,
+              ...request,
+            },
+            bridge,
+            leadOwner,
+          );
+        f.registerForeground();
+        bridge.requestTerminalExit.mockImplementationOnce(
+          async (_source, _requestId, _deviceId, _commandId, dispatched) => {
+            dispatched();
+            return { controlOutcome: "not-dispatched" };
+          },
+        );
+        await expect(take(f.remoteRequest())).resolves.toMatchObject({
+          controlOutcome: "not-dispatched",
+          reason: "claude-terminal-exit-refused",
+        });
+        expect(owner.managedWorkspace(id)).toBeNull();
+
+        f.setExternalOwner(null);
+        source.reason = null;
+        if (takeover === "explicit") {
+          await expect(
+            take({
+              operation: "adopt-terminal",
+              deviceId: "desktop-local",
+              requestId: randomUUID(),
+              expectedRevision: (await owner.live(id, true)).revision,
+            }),
+          ).resolves.toMatchObject({ accepted: true });
+        } else if (takeover === "pending report") {
+          await expect(owner.adoptExitedTerminal(id, bridge, leadOwner, () => true)).resolves.toBe(
+            true,
+          );
+          const permit = await prepare(owner, id);
+          const reportEnded = Promise.withResolvers<void>();
+          completions.set(permit.requestId, reportEnded.resolve);
+          await expect(dispatch(owner, permit)).resolves.toMatchObject({ accepted: true });
+          await reportEnded.promise;
+        }
+
+        const old = await owner.live(id, true);
+        const send = async (text: string, expectedRevision: unknown) => {
+          const requestId = randomUUID();
+          const completion = Promise.withResolvers<void>();
+          completions.set(requestId, completion.resolve);
+          const input = {
+            operation: "send",
+            sessionId: id,
+            deviceId: "paired-browser",
+            requestId,
+            runtimeBootId: owner.bootId,
+            expectedRevision,
+            experimentalEnabled: true,
+            text,
+          };
+          const result = await owner.request(input);
+          expect(result).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+          await completion.promise;
+          await expect(owner.request(input)).resolves.toEqual(result);
+          expect(
+            f.frames().filter(({ type, uuid }) => type === "user" && uuid === requestId),
+          ).toHaveLength(1);
+        };
+        await send("First personal input after takeover", old.revision);
+        const managed = await owner.live(id, true);
+        expect(managed).toMatchObject({ sendAdmissionVersion: 1, executionMode: "claude-managed" });
+        if (takeover === "send") {
+          expect(Number(managed.revision)).toBeLessThan(terminal.revision);
+          await expect(
+            control(owner, id, "send", {
+              expectedRevision: terminal.revision,
+              text: "Do not use the old terminal view",
+            }),
+          ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+          expect(f.frames().filter(({ type }) => type === "user")).toHaveLength(1);
+        }
+        await send("Second personal input after takeover", managed.revision);
+        await expect(
+          control(owner, id, "send", {
+            expectedRevision: managed.revision,
+            text: "Do not dispatch a stale view across another device's turn",
+          }),
+        ).resolves.toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          error: "turn-interleaved",
+        });
+        expect(f.frames().filter(({ type }) => type === "user")).toHaveLength(
+          takeover === "pending report" ? 3 : 2,
+        );
+      },
+    );
+
     it.each(["startup-permission-mismatch", "startup-ack-permission-mismatch"])(
       "does not dispatch the first adopted turn if Claude reports a different permission mode (%s)",
       async (mode) => {

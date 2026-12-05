@@ -9,12 +9,7 @@ import { initializeI18n, tr } from "@/core/i18n";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import type { HomeReplies } from "@/features/home/home-replies";
 import { homeSessionGroups } from "@/features/home/home-sessions";
-import {
-  filterMenuBarReview,
-  formatElapsed,
-  MenuBarSessions,
-  summarizeMenuBarRunning,
-} from "./menubar-sessions";
+import { filterMenuBarReview, MenuBarSessions, summarizeMenuBarRunning } from "./menubar-sessions";
 import { MenuBarRemote, MenuBarRemotePill, useMenuBarRemote } from "./menubar-remote";
 import { usePopoverMaterial } from "./use-popover";
 import type { PopoverMaterial } from "../../../electron/api";
@@ -125,8 +120,7 @@ function renderSessions(
     value,
     expanded,
     runningExpanded,
-    now = Date.parse("2026-11-11T10:00:00.000Z"),
-  }: { value?: HomeReplies; expanded?: string; runningExpanded?: boolean; now?: number } = {},
+  }: { value?: HomeReplies; expanded?: string; runningExpanded?: boolean } = {},
 ) {
   const props = { onExpand: vi.fn(), onOpen: vi.fn() };
   const rendered = render(
@@ -135,7 +129,6 @@ function renderSessions(
       describe={(item) => ({ title: item.title ?? item.id, workspace: workspace.name })}
       replies={value}
       workspacePath={() => workspace.path}
-      now={now}
       expanded={expanded}
       runningExpanded={runningExpanded}
       {...props}
@@ -214,10 +207,66 @@ describe("menu bar sessions", () => {
       name: /Running 5 sessions/,
     });
     expect(toggle).toHaveTextContent("Running 5 sessions");
-    expect(toggle).toHaveTextContent("1 Lead · 4 Worker");
+    expect(toggle).toHaveTextContent("1 Project Agent · 4 Worker");
     fireEvent.click(toggle);
     // Expanded preview is capped at 3 items.
     expect(within(inProgress).getAllByRole("listitem")).toHaveLength(3);
+  });
+
+  it("omits running breakdown when only one session role is active", () => {
+    const workersOnly = Array.from({ length: 4 }, (_, index) =>
+      session(`worker-only-${index + 1}`, `Worker task ${index + 1}`, {
+        continuation: { status: "running", executionLocation: "agentkib" },
+        orchestration: { role: "worker", leadId: "lead-1", name: `worker-${index + 1}` },
+      }),
+    );
+    const { unmount } = renderSessions(workersOnly);
+    const workersToggle = within(group(home.inProgress)).getByRole("button", {
+      name: /Running 4 sessions/,
+    });
+    expect(workersToggle).toHaveTextContent(/^Running 4 sessions$/);
+    expect(workersToggle).not.toHaveTextContent(/Project Agent|Worker/);
+    unmount();
+
+    const leadsOnly = [
+      session("lead-a", "Lead A", {
+        continuation: { status: "running", executionLocation: "agentkib" },
+        orchestration: { role: "lead", workers: 0, paused: false },
+      }),
+      session("lead-b", "Lead B", {
+        continuation: { status: "running", executionLocation: "agentkib" },
+        orchestration: { role: "lead", workers: 0, paused: false },
+      }),
+    ];
+    renderSessions(leadsOnly);
+    const leadsToggle = within(group(home.inProgress)).getByRole("button", {
+      name: /Running 2 sessions/,
+    });
+    expect(leadsToggle).toHaveTextContent(/^Running 2 sessions$/);
+    expect(leadsToggle).not.toHaveTextContent(/Project Agent|Worker/);
+  });
+
+  it("matches ui-terminology Project Agent and Worker labels across all four locales", async () => {
+    try {
+      await initializeI18n("zh-CN");
+      expect(tr("menubar.runningBreakdown", { leads: 1, workers: 4 })).toBe(
+        "1 项目 Agent · 4 Worker",
+      );
+      await initializeI18n("zh-Hant");
+      expect(tr("menubar.runningBreakdown", { leads: 1, workers: 4 })).toBe(
+        "1 專案 Agent · 4 Worker",
+      );
+      await initializeI18n("en-US");
+      expect(tr("menubar.runningBreakdown", { leads: 1, workers: 4 })).toBe(
+        "1 Project Agent · 4 Worker",
+      );
+      await initializeI18n("ja-JP");
+      expect(tr("menubar.runningBreakdown", { leads: 1, workers: 4 })).toBe(
+        "1 プロジェクト Agent · 4 ワーカー",
+      );
+    } finally {
+      await initializeI18n("en-US");
+    }
   });
 
   it("drops ordinary completed workers from review, keeps leads, standalone and failed workers, and caps at 3", () => {
@@ -285,24 +334,34 @@ describe("menu bar sessions", () => {
     expect(screen.queryByRole("region", { name: read.pending })).not.toBeInTheDocument();
   });
 
-  it("counts a running turn's time to the second once expanded", () => {
-    renderSessions([appRunSession], { runningExpanded: true });
-    expect(
-      within(group(home.inProgress)).getByRole("button", { name: /Check the nightly retries/ }),
-    ).toHaveTextContent(`Codex · ${formatElapsed(4 * 60_000 + 12_000, tr)}`);
-    expect(formatElapsed(4 * 60_000 + 12_000, tr)).toBe("4m 12s");
-    expect(formatElapsed(42_000, tr)).toBe("42s");
-    expect(formatElapsed(2 * 3_600_000 + 5 * 60_000, tr)).toBe("2h 5m");
-  });
-
-  it("formats elapsed durations compactly in zh-CN", async () => {
-    await initializeI18n("zh-CN");
+  it("omits AgentKib location on AgentKib-managed running rows and shows non-ticking relative time", () => {
+    vi.useFakeTimers();
     try {
-      expect(formatElapsed(27_000, tr)).toBe("27s");
-      expect(formatElapsed(4 * 60_000 + 12_000, tr)).toBe("4m 12s");
-      expect(formatElapsed(2 * 3_600_000 + 5 * 60_000, tr)).toBe("2h 5m");
+      vi.setSystemTime(Date.parse("2026-11-11T10:00:00.000Z"));
+      const managedRun = session("managed-run", "Run background verification", {
+        updated_at: "2026-11-11T09:56:00.000Z",
+        continuation: { status: "running", executionLocation: "agentkib" },
+      });
+      renderSessions([managedRun, runningSession, appRunSession], { runningExpanded: true });
+      const inProgress = group(home.inProgress);
+
+      const managedRow = within(inProgress).getByRole("button", {
+        name: /Run background verification/,
+      });
+      expect(managedRow).toHaveTextContent("northstar-api · 4 minutes ago");
+      expect(managedRow).not.toHaveTextContent("AgentKib");
+
+      const terminalRow = within(inProgress).getByRole("button", {
+        name: /Refactor the canvas drag/,
+      });
+      expect(terminalRow).toHaveTextContent(`northstar-api · ${tr("menubar.placeTerminal")}`);
+
+      const externalRow = within(inProgress).getByRole("button", {
+        name: /Check the nightly retries/,
+      });
+      expect(externalRow).toHaveTextContent("northstar-api · Codex · 4 minutes ago");
     } finally {
-      await initializeI18n("en-US");
+      vi.useRealTimers();
     }
   });
 
@@ -322,12 +381,28 @@ describe("menu bar sessions", () => {
     }
   });
 
-  it("answers the open approval in one click and folds once nothing waits", async () => {
+  it("answers the open approval in one click, keeps compact 1-line layout with Deny before primary Allow once, and folds once nothing waits", async () => {
     const { value, live } = replies();
     live.mockResolvedValueOnce(waiting).mockResolvedValueOnce({ ...waiting, approvals: [] });
     const props = renderSessions([approvalSession], { value, expanded: "approval" });
     expect(await screen.findByText("pnpm test --filter auth")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: card.allowOnce }));
+    // Compact approval card omits the redundant question heading when a command block is shown.
+    expect(screen.queryByText(/Codex wants to run/i)).not.toBeInTheDocument();
+
+    const moreButton = screen.getByRole("button", { name: card.moreOptions });
+    const denyButton = screen.getByRole("button", { name: card.deny });
+    const allowButton = screen.getByRole("button", { name: card.allowOnce });
+    // Order: More options (left) -> Deny -> Allow once (primary, right).
+    expect(
+      moreButton.compareDocumentPosition(denyButton) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      denyButton.compareDocumentPosition(allowButton) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(allowButton).toHaveClass("bg-primary");
+    expect(denyButton).not.toHaveClass("bg-primary");
+
+    fireEvent.click(allowButton);
     await waitFor(() =>
       expect(value.reply).toHaveBeenCalledWith(approvalSession, {
         kind: "approve",

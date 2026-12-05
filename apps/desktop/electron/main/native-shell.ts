@@ -11,6 +11,8 @@ import {
   systemPreferences,
   Tray,
   type ContextMenuParams,
+  type Details,
+  type Event as ElectronEvent,
   type MenuItemConstructorOptions,
   type NativeImage,
   type Rectangle,
@@ -39,6 +41,12 @@ const POPOVER_SOLID_BG_DARK = "#16181d";
 /** Native surface material applied to the menu bar popover window. */
 export type PopoverMaterial = "vibrancy" | "acrylic" | "solid";
 
+/**
+ * Keeps Windows on solid D22 backgrounds until frameless Acrylic is verified on a real
+ * Windows 11 22H2+ interactive desktop; flip to `true` after real-machine verification.
+ */
+export const WINDOWS_ACRYLIC_ENABLED = false;
+
 /** Windows 11 22H2 (build 22621+) is required for Electron's acrylic backgroundMaterial. */
 export function isWindows11AcrylicSupported(release: string): boolean {
   const [major = 0, _minor = 0, build = 0] = release
@@ -47,19 +55,33 @@ export function isWindows11AcrylicSupported(release: string): boolean {
   return major > 10 || (major === 10 && build >= 22621);
 }
 
-/** Chooses the native material tier for the popover, falling back to solid on Linux or a11y flags. */
+/**
+ * Chooses the native material tier for the popover (macOS / Windows only; Linux has no popover),
+ * falling back to solid on GPU process crash, a11y flags, or when Windows Acrylic is gated off.
+ */
 export function resolvePopoverMaterial(options: {
   platform: NodeJS.Platform;
   osRelease: string;
   reducedTransparency: boolean;
   highContrast: boolean;
   forcedColors: boolean;
+  gpuCrashed?: boolean;
+  windowsAcrylicEnabled?: boolean;
 }): PopoverMaterial {
-  if (options.reducedTransparency || options.highContrast || options.forcedColors) {
+  if (
+    options.gpuCrashed ||
+    options.reducedTransparency ||
+    options.highContrast ||
+    options.forcedColors
+  ) {
     return "solid";
   }
   if (options.platform === "darwin") return "vibrancy";
-  if (options.platform === "win32" && isWindows11AcrylicSupported(options.osRelease)) {
+  if (
+    options.platform === "win32" &&
+    (options.windowsAcrylicEnabled ?? WINDOWS_ACRYLIC_ENABLED) &&
+    isWindows11AcrylicSupported(options.osRelease)
+  ) {
     return "acrylic";
   }
   return "solid";
@@ -87,6 +109,8 @@ interface NativeShellOptions {
   requestQuit(): void;
   /** The menu bar popover opened; its counts should be read again. */
   onPopoverShown?(): void;
+  /** Overrides `WINDOWS_ACRYLIC_ENABLED` for testing the preserved Windows 11 Acrylic path. */
+  windowsAcrylicEnabled?: boolean;
 }
 
 interface TrayImages {
@@ -109,8 +133,15 @@ export class ElectronNativeShell {
   #popoverHiddenAt = 0;
   #popoverMaterial: PopoverMaterial | undefined;
   #popoverSolidDark: boolean | undefined;
+  #gpuCrashed = false;
   #listeningNativeTheme = false;
+  #listeningChildProcessGone = false;
   readonly #onNativeThemeUpdated = () => {
+    this.syncPopoverAppearance();
+  };
+  readonly #onChildProcessGone = (_event: ElectronEvent, details: Details) => {
+    if (details?.type !== "GPU" || this.#gpuCrashed) return;
+    this.#gpuCrashed = true;
     this.syncPopoverAppearance();
   };
 
@@ -126,6 +157,10 @@ export class ElectronNativeShell {
       nativeTheme.on("updated", this.#onNativeThemeUpdated);
       this.#listeningNativeTheme = true;
     }
+    if (!this.#listeningChildProcessGone && typeof app.on === "function") {
+      app.on("child-process-gone", this.#onChildProcessGone);
+      this.#listeningChildProcessGone = true;
+    }
   }
 
   popoverMaterial(): PopoverMaterial {
@@ -135,6 +170,8 @@ export class ElectronNativeShell {
       reducedTransparency: Boolean(nativeTheme.prefersReducedTransparency),
       highContrast: Boolean(nativeTheme.shouldUseHighContrastColors),
       forcedColors: Boolean(nativeTheme.inForcedColorsMode),
+      gpuCrashed: this.#gpuCrashed,
+      windowsAcrylicEnabled: this.#options.windowsAcrylicEnabled,
     });
   }
 
@@ -269,6 +306,10 @@ export class ElectronNativeShell {
     if (this.#listeningNativeTheme && typeof nativeTheme.off === "function") {
       nativeTheme.off("updated", this.#onNativeThemeUpdated);
       this.#listeningNativeTheme = false;
+    }
+    if (this.#listeningChildProcessGone && typeof app.off === "function") {
+      app.off("child-process-gone", this.#onChildProcessGone);
+      this.#listeningChildProcessGone = false;
     }
     if (this.#popover && !this.#popover.isDestroyed()) this.#popover.destroy();
     this.#popover = undefined;

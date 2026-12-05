@@ -4,6 +4,7 @@ import {
   ElectronNativeShell,
   isWindows11AcrylicSupported,
   resolvePopoverMaterial,
+  WINDOWS_ACRYLIC_ENABLED,
 } from "./native-shell";
 import type { SupportedLocale } from "../../src/core/types";
 
@@ -39,6 +40,9 @@ const electron = vi.hoisted(() => {
     return value;
   };
   const themeListeners = new Set<() => void>();
+  const childProcessGoneListeners = new Set<
+    (event: unknown, details: { type: string; reason: string }) => void
+  >();
   return {
     image,
     osRelease: "24.5.0",
@@ -49,8 +53,14 @@ const electron = vi.hoisted(() => {
     highContrast: false,
     forcedColors: false,
     themeListeners,
+    childProcessGoneListeners,
     emitThemeUpdate: () => {
       for (const listener of [...themeListeners]) listener();
+    },
+    emitChildProcessGone: (details: { type: string; reason?: string }) => {
+      for (const listener of [...childProcessGoneListeners]) {
+        listener({}, { reason: "crashed", ...details });
+      }
     },
     workArea: { x: 0, y: 25, width: 1440, height: 875 },
     trays: [] as FakeTray[],
@@ -94,7 +104,21 @@ vi.mock("node:os", () => ({
 }));
 
 vi.mock("electron", () => ({
-  app: { getName: () => "AgentKib" },
+  app: {
+    getName: () => "AgentKib",
+    on: (
+      event: string,
+      listener: (event: unknown, details: { type: string; reason: string }) => void,
+    ) => {
+      if (event === "child-process-gone") electron.childProcessGoneListeners.add(listener);
+    },
+    off: (
+      event: string,
+      listener: (event: unknown, details: { type: string; reason: string }) => void,
+    ) => {
+      if (event === "child-process-gone") electron.childProcessGoneListeners.delete(listener);
+    },
+  },
   BrowserWindow: class {
     options: Record<string, unknown>;
     url?: string;
@@ -243,7 +267,7 @@ function platform(value: string) {
   Object.defineProperty(process, "platform", { ...platformDescriptor, value });
 }
 
-function start(locale: SupportedLocale = "en-US") {
+function start(locale: SupportedLocale = "en-US", extra: { windowsAcrylicEnabled?: boolean } = {}) {
   const mainWindow = new BrowserWindow({ show: false });
   const showMainWindow = vi.fn();
   const shell = new ElectronNativeShell({
@@ -255,6 +279,7 @@ function start(locale: SupportedLocale = "en-US") {
     locale,
     showMainWindow,
     requestQuit: vi.fn(),
+    ...extra,
   });
   shell.create();
   return { shell, showMainWindow, mainWindow };
@@ -297,6 +322,7 @@ beforeEach(() => {
   electron.highContrast = false;
   electron.forcedColors = false;
   electron.themeListeners.clear();
+  electron.childProcessGoneListeners.clear();
   electron.workArea = { x: 0, y: 25, width: 1440, height: 875 };
   electron.trays.length = 0;
   electron.windows.length = 0;
@@ -306,7 +332,8 @@ afterEach(() => {
 });
 
 describe("popover native material resolution", () => {
-  it("picks vibrancy on macOS, acrylic on Windows 11 22H2+, and solid on Win10, Linux or a11y", () => {
+  it("picks vibrancy on macOS, gates Windows acrylic off until verified, and falls back to solid on GPU crash or a11y", () => {
+    expect(WINDOWS_ACRYLIC_ENABLED).toBe(false);
     expect(isWindows11AcrylicSupported("10.0.22621")).toBe(true);
     expect(isWindows11AcrylicSupported("10.0.26100")).toBe(true);
     expect(isWindows11AcrylicSupported("10.0.22000")).toBe(false);
@@ -321,6 +348,7 @@ describe("popover native material resolution", () => {
         forcedColors: false,
       }),
     ).toBe("vibrancy");
+    // Windows defaults to solid while WINDOWS_ACRYLIC_ENABLED is false.
     expect(
       resolvePopoverMaterial({
         platform: "win32",
@@ -328,6 +356,17 @@ describe("popover native material resolution", () => {
         reducedTransparency: false,
         highContrast: false,
         forcedColors: false,
+      }),
+    ).toBe("solid");
+    // Preserved Windows 11 22H2+ Acrylic path when the feature switch is enabled.
+    expect(
+      resolvePopoverMaterial({
+        platform: "win32",
+        osRelease: "10.0.22621",
+        reducedTransparency: false,
+        highContrast: false,
+        forcedColors: false,
+        windowsAcrylicEnabled: true,
       }),
     ).toBe("acrylic");
     expect(
@@ -337,15 +376,7 @@ describe("popover native material resolution", () => {
         reducedTransparency: false,
         highContrast: false,
         forcedColors: false,
-      }),
-    ).toBe("solid");
-    expect(
-      resolvePopoverMaterial({
-        platform: "linux",
-        osRelease: "6.8.0",
-        reducedTransparency: false,
-        highContrast: false,
-        forcedColors: false,
+        windowsAcrylicEnabled: true,
       }),
     ).toBe("solid");
     expect(
@@ -359,11 +390,22 @@ describe("popover native material resolution", () => {
     ).toBe("solid");
     expect(
       resolvePopoverMaterial({
+        platform: "darwin",
+        osRelease: "24.5.0",
+        reducedTransparency: false,
+        highContrast: false,
+        forcedColors: false,
+        gpuCrashed: true,
+      }),
+    ).toBe("solid");
+    expect(
+      resolvePopoverMaterial({
         platform: "win32",
         osRelease: "10.0.22621",
         reducedTransparency: false,
         highContrast: true,
         forcedColors: false,
+        windowsAcrylicEnabled: true,
       }),
     ).toBe("solid");
     expect(
@@ -373,6 +415,7 @@ describe("popover native material resolution", () => {
         reducedTransparency: false,
         highContrast: false,
         forcedColors: true,
+        windowsAcrylicEnabled: true,
       }),
     ).toBe("solid");
   });
@@ -479,10 +522,10 @@ describe("native navigation shortcuts", () => {
 
 describe("menu bar icon and popover", () => {
   const appName = "AgentKib";
-  function startTray(value: string) {
+  function startTray(value: string, extra: { windowsAcrylicEnabled?: boolean } = {}) {
     platform(value);
     electron.trayIcon = "idle";
-    const started = start();
+    const started = start("en-US", extra);
     return { ...started, tray: electron.trays[0], popover: () => electron.windows.at(-1)! };
   }
   const labels = (items: MenuItemConstructorOptions[]) =>
@@ -539,6 +582,36 @@ describe("menu bar icon and popover", () => {
 
     shell.destroy();
     expect(electron.themeListeners.size).toBe(0);
+    expect(electron.childProcessGoneListeners.size).toBe(0);
+  });
+
+  it("switches live to solid after a GPU process crash while ignoring other child processes", async () => {
+    const { shell, tray, popover } = startTray("darwin");
+    tray.handlers.get("click")!({}, tray.getBounds());
+    await vi.waitFor(() => expect(popover().visible).toBe(true));
+    expect(popover().vibrancy).toBe("popover");
+    electron.send.mockClear();
+
+    // Non-GPU process crash leaves native vibrancy untouched.
+    electron.emitChildProcessGone({ type: "Utility", reason: "crashed" });
+    expect(popover().vibrancy).toBe("popover");
+    expect(popover().setVibrancy).not.toHaveBeenCalled();
+    expect(electron.send).not.toHaveBeenCalled();
+
+    // GPU process crash switches popover live to solid and keeps it solid until restart.
+    electron.emitChildProcessGone({ type: "GPU", reason: "crashed" });
+    expect(popover().setVibrancy).toHaveBeenLastCalledWith(null);
+    expect(popover().setBackgroundColor).toHaveBeenLastCalledWith("#ffffff");
+    expect(electron.send).toHaveBeenLastCalledWith("agentkib:popover-material-changed", "solid");
+    expect(shell.popoverMaterial()).toBe("solid");
+
+    electron.dark = true;
+    electron.emitThemeUpdate();
+    expect(popover().setBackgroundColor).toHaveBeenLastCalledWith("#16181d");
+    expect(shell.popoverMaterial()).toBe("solid");
+
+    shell.destroy();
+    expect(electron.childProcessGoneListeners.size).toBe(0);
   });
 
   it("follows the content's height within the 180–480 px bounds", async () => {
@@ -620,7 +693,7 @@ describe("menu bar icon and popover", () => {
     ]);
   });
 
-  it("opens the popover above a Windows 11 taskbar with acrylic material and 8 px gap", async () => {
+  it("uses solid D22 background by default on Windows 11 with 8 px taskbar gap while acrylic is gated off", async () => {
     electron.osRelease = "10.0.22621";
     const { shell, tray, popover } = startTray("win32");
     electron.workArea = { x: 0, y: 0, width: 1920, height: 1040 };
@@ -628,6 +701,17 @@ describe("menu bar icon and popover", () => {
     expect(tray.title).toBeUndefined();
     expect(tray.image.tag).toBe("waiting");
     expect(tray.tooltip).toBe(shell.translate("tray.tooltipNeedsYou", { appName, count: 1 }));
+    tray.handlers.get("click")!({}, { x: 1800, y: 1045, width: 24, height: 30 });
+    await vi.waitFor(() => expect(popover().visible).toBe(true));
+    expect(popover().options.backgroundMaterial).toBeUndefined();
+    expect(popover().options.backgroundColor).toBe("#ffffff");
+    expect(popover().bounds).toEqual({ x: 1552, y: 717, width: 360, height: 320 });
+  });
+
+  it("opens the popover above a Windows 11 taskbar with acrylic material when the switch is enabled", async () => {
+    electron.osRelease = "10.0.22621";
+    const { tray, popover } = startTray("win32", { windowsAcrylicEnabled: true });
+    electron.workArea = { x: 0, y: 0, width: 1920, height: 1040 };
     tray.handlers.get("click")!({}, { x: 1800, y: 1045, width: 24, height: 30 });
     await vi.waitFor(() => expect(popover().visible).toBe(true));
     expect(popover().options).toMatchObject({
@@ -643,10 +727,10 @@ describe("menu bar icon and popover", () => {
     expect(electron.send).toHaveBeenLastCalledWith("agentkib:popover-material-changed", "solid");
   });
 
-  it("falls back to solid D22 background on Windows 10", async () => {
+  it("falls back to solid D22 background on Windows 10 even when the acrylic switch is enabled", async () => {
     electron.osRelease = "10.0.19045";
     electron.dark = true;
-    const { tray, popover } = startTray("win32");
+    const { tray, popover } = startTray("win32", { windowsAcrylicEnabled: true });
     electron.workArea = { x: 0, y: 0, width: 1920, height: 1040 };
     tray.handlers.get("click")!({}, { x: 1800, y: 1045, width: 24, height: 30 });
     await vi.waitFor(() => expect(popover().visible).toBe(true));

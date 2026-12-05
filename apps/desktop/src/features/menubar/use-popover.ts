@@ -184,20 +184,3 @@ export function usePopoverHeight(
     };
   }, [top, list, bottom, overlay, overlayOpen]);
 }
-
-/** The time, ticking every `interval` while `running`; running times count their seconds with it. */
-export function useNow(running: boolean, interval = 1000) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (!running) return;
-    const tick = () => setNow(Date.now());
-    // The first tick comes at once, so a popover opened again does not show an old time.
-    const first = setTimeout(tick, 0);
-    const timer = setInterval(tick, interval);
-    return () => {
-      clearTimeout(first);
-      clearInterval(timer);
-    };
-  }, [running, interval]);
-  return now;
-}

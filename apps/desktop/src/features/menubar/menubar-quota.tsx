@@ -13,6 +13,7 @@ import {
   compareQuotaProviders,
   isQuotaProviderSupported,
   lowestRemaining,
+  quotaSeverity,
   visibleQuotaWindows,
   type QuotaDisplayWindow,
   type QuotaSeverity,
@@ -32,16 +33,6 @@ export function quotaRingProviders(
     .filter((provider) => visibleQuotaWindows(provider, preferences).length > 0)
     .sort(compareQuotaProviders)
     .slice(0, MAX_RINGS);
-}
-
-/**
- * Menu bar quota severity thresholds (D26 §3):
- * healthy (> 20%) follows D22 accent, low (1–20%) switches to amber, exhausted (0%) switches to red.
- */
-export function popoverQuotaSeverity(remaining: number): QuotaSeverity {
-  if (remaining <= 0) return "danger";
-  if (remaining <= 20) return "warning";
-  return "healthy";
 }
 
 function providerAgent(provider: QuotaProvider): AgentKind | undefined {
@@ -82,7 +73,7 @@ export function QuotaRing({
   const known = remaining !== undefined;
   const value = known ? Math.min(100, Math.max(0, remaining)) : 0;
   const rounded = Math.round(value);
-  const severity = known ? popoverQuotaSeverity(value) : undefined;
+  const severity = known ? quotaSeverity(value) : undefined;
   const agent = providerAgent(provider);
   const radius = 8.25;
   const length = 2 * Math.PI * radius;
@@ -98,7 +89,6 @@ export function QuotaRing({
       }
       className={cn(
         "menubar-pill inline-flex h-7 shrink-0 items-center gap-1 rounded-full pl-1 pr-2 text-xs font-semibold tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
-        severity === "warning" && "menubar-pill-warning",
         severity === "danger" && "menubar-pill-danger",
         selected && "border-[var(--mb-ink)]/40 bg-[var(--mb-pill-hover)]",
       )}
@@ -129,7 +119,9 @@ export function QuotaRing({
           </span>
         )}
       </span>
-      <span className="leading-none">{known ? `${rounded}%` : "—"}</span>
+      <span className={cn("leading-none", severity === "warning" && "text-[var(--mb-waiting)]")}>
+        {known ? `${rounded}%` : "—"}
+      </span>
     </Button>
   );
 }
@@ -208,7 +200,7 @@ function QuotaBar({ item, snapshot }: { item: QuotaDisplayWindow; snapshot: Quot
   const known =
     item.window.usage_known !== false && typeof item.window.remaining_percent === "number";
   const remaining = known ? Math.min(100, Math.max(0, item.window.remaining_percent!)) : 0;
-  const severity = known ? popoverQuotaSeverity(remaining) : undefined;
+  const severity = known ? quotaSeverity(remaining) : undefined;
   const reset =
     !Number.isFinite(resetAt) || resetAt <= now
       ? undefined
@@ -223,7 +215,16 @@ function QuotaBar({ item, snapshot }: { item: QuotaDisplayWindow; snapshot: Quot
           {item.accountLabel ? `${item.accountLabel} · ` : ""}
           {item.window.label || tr(`quota.window.${item.window.kind}`)}
         </span>
-        <span className="shrink-0 tabular-nums text-[11px] text-[var(--mb-ink-muted)]">
+        <span
+          className={cn(
+            "shrink-0 tabular-nums text-[11px]",
+            severity === "danger"
+              ? "font-medium text-[var(--mb-danger-fg)]"
+              : severity === "warning"
+                ? "font-medium text-[var(--mb-waiting)]"
+                : "text-[var(--mb-ink-muted)]",
+          )}
+        >
           {detail}
         </span>
       </div>

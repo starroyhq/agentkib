@@ -9,7 +9,6 @@ import { initializeI18n, tr } from "@/core/i18n";
 import type { ConversationSessionSummary, QuotaSnapshot } from "@/core/types";
 import type { PopoverMaterial } from "../../../electron/api";
 import type { WebAdminStatus } from "../../../electron/main/web/service";
-import { popoverQuotaSeverity } from "./menubar-quota";
 import { MenuBarPopover } from "./MenuBarPopover";
 
 const state = vi.hoisted(() => ({
@@ -25,7 +24,6 @@ vi.mock("./use-popover", () => ({
   usePopoverRuntime: () => ({ session_index_enabled: state.indexEnabled }),
   usePopoverMaterial: () => state.material,
   usePopoverHeight: () => undefined,
-  useNow: () => Date.parse("2026-11-11T10:00:00.000Z"),
 }));
 vi.mock("@/core/conversation-bridge", async (original) => ({
   ...(await original<typeof import("@/core/conversation-bridge")>()),
@@ -164,12 +162,7 @@ describe("menu bar popover", () => {
     expect(shell.openMain).toHaveBeenCalledWith({ page: "home", configure_popover: false });
   });
 
-  it("shows remaining percentages beside quota rings and opens window details on click", () => {
-    expect(popoverQuotaSeverity(74)).toBe("healthy");
-    expect(popoverQuotaSeverity(20)).toBe("warning");
-    expect(popoverQuotaSeverity(1)).toBe("warning");
-    expect(popoverQuotaSeverity(0)).toBe("danger");
-
+  it("shows remaining percentages using shared quotaSeverity thresholds and opens window details on click", () => {
     state.snapshot = {
       schema_version: 1,
       backend: "codexbar",
@@ -193,19 +186,23 @@ describe("menu bar popover", () => {
           name: "Claude Code",
           enabled: true,
           accounts: [],
-          windows: [{ kind: "session", label: "", used_percent: 100, remaining_percent: 0 }],
+          windows: [{ kind: "session", label: "", used_percent: 92, remaining_percent: 8 }],
         },
       ],
     } as unknown as QuotaSnapshot;
     renderPopover();
 
-    const claudePill = screen.getByRole("button", { name: "Claude Code, 0% left" });
-    expect(claudePill).toHaveTextContent("0%");
+    // <= 10% shares main-window danger severity (red capsule).
+    const claudePill = screen.getByRole("button", { name: "Claude Code, 8% left" });
+    expect(claudePill).toHaveTextContent("8%");
     expect(claudePill).toHaveClass("menubar-pill-danger");
 
+    // 11–20% warning keeps neutral capsule background with amber digits (Frame 01).
     const codexPill = screen.getByRole("button", { name: "Codex, 18% left" });
     expect(codexPill).toHaveTextContent("18%");
-    expect(codexPill).toHaveClass("menubar-pill-warning");
+    expect(codexPill).not.toHaveClass("menubar-pill-warning");
+    expect(codexPill).not.toHaveClass("menubar-pill-danger");
+    expect(within(codexPill).getByText("18%")).toHaveClass("text-[var(--mb-waiting)]");
 
     fireEvent.click(codexPill);
     expect(screen.getByRole("region", { name: "Codex" })).toHaveTextContent("5-hour window");

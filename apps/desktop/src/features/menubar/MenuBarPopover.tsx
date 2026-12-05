@@ -28,9 +28,8 @@ import { sessionTitlePreview } from "@/features/sessions/session-preview-titles"
 import { displaySessionTitle } from "@/features/workspace/session-title";
 import { QuotaPanel, QuotaRing, quotaRingProviders } from "./menubar-quota";
 import { MenuBarRemoteMenuItem, MenuBarRemotePill, useMenuBarRemote } from "./menubar-remote";
-import { filterMenuBarReview, formatElapsed, MenuBarSessions } from "./menubar-sessions";
+import { filterMenuBarReview, MenuBarSessions } from "./menubar-sessions";
 import {
-  useNow,
   usePopoverHeight,
   usePopoverMaterial,
   usePopoverOpen,
@@ -176,29 +175,12 @@ export function MenuBarPopover() {
   const [expanded, setExpanded] = useState<{ opened: number; id: string | undefined }>();
   const firstApproval = groups.needsYou.find(({ need }) => need === "approval")?.session.id;
   const shownExpanded = expanded?.opened === opened ? expanded.id : firstApproval;
-  const now = useNow(
-    open &&
-      runningExpanded &&
-      groups.running.some(({ startedAt, session }) => !!startedAt || !!session.updated_at),
-  );
-  const runningIds = useMemo(
-    () => new Set(groups.running.map(({ session }) => session.id)),
-    [groups.running],
-  );
-  const describe = (session: Session) => {
-    const updatedMs = session.updated_at ? Date.parse(session.updated_at) : NaN;
-    const runningTime =
-      runningIds.has(session.id) && Number.isFinite(updatedMs)
-        ? formatElapsed(now - updatedMs, tr)
-        : undefined;
-    return {
-      title: displaySessionTitle(session.title, tr, sessionTitlePreview(session.id)),
-      workspace:
-        labels.get(session.id) ?? workspaces.find(({ id }) => id === session.workspace_id)?.name,
-      time:
-        runningTime ?? (session.updated_at ? formatRelativeTime(session.updated_at) : undefined),
-    };
-  };
+  const describe = (session: Session) => ({
+    title: displaySessionTitle(session.title, tr, sessionTitlePreview(session.id)),
+    workspace:
+      labels.get(session.id) ?? workspaces.find(({ id }) => id === session.workspace_id)?.name,
+    time: session.updated_at ? formatRelativeTime(session.updated_at) : undefined,
+  });
 
   const providers = quotaRingProviders(snapshot, preferences);
   const quotaProvider = providers.find((provider) => provider.id === shownQuotaId);
@@ -239,7 +221,6 @@ export function MenuBarPopover() {
         describe={describe}
         replies={controlled ? replies : undefined}
         workspacePath={(session) => workspaces.find(({ id }) => id === session.workspace_id)?.path}
-        now={now}
         expanded={shownExpanded}
         runningExpanded={runningExpanded}
         onToggleRunning={() => setRunningState({ opened, open: !runningExpanded })}

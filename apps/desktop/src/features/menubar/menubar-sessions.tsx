@@ -81,15 +81,6 @@ export function summarizeMenuBarRunning<S extends Session>(running: readonly { s
   };
 }
 
-/** How long a turn has run, to the second: "4m 12s". */
-export function formatElapsed(milliseconds: number, tr: ReturnType<typeof useI18n>["tr"]): string {
-  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
-  if (seconds < 60) return tr("menubar.durationSeconds", { seconds });
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return tr("menubar.durationMinutes", { minutes, seconds: seconds % 60 });
-  return tr("menubar.durationHours", { hours: Math.floor(minutes / 60), minutes: minutes % 60 });
-}
-
 /**
  * The slimmed popover session list (P24 Option 1 + D26):
  * 1) Needs you (first approval card expandable in place; ready for P13 todos once #840 lands)
@@ -101,7 +92,6 @@ export function MenuBarSessions({
   describe,
   replies,
   workspacePath,
-  now,
   expanded,
   runningExpanded: controlledRunningExpanded,
   onToggleRunning,
@@ -113,7 +103,6 @@ export function MenuBarSessions({
   /** Answers and stops from the popover; without it every row opens its session. */
   replies?: HomeReplies;
   workspacePath: (session: Session) => string | undefined;
-  now: number;
   /** The approval row open as a card. */
   expanded?: string;
   /** Whether the 1-line in-progress summary is expanded inline (up to 3 rows). */
@@ -144,12 +133,12 @@ export function MenuBarSessions({
     ended: read.ended,
     unread: read.manualUnread,
   };
-  const placeLabel = (place: HomeListPlace, session: Session) =>
+  const placeLabel = (place: HomeListPlace, session: Session): string | undefined =>
     place === "terminal"
       ? tr("menubar.placeTerminal")
       : place === "external"
         ? agentName(session.agent)
-        : "AgentKib";
+        : undefined;
 
   const runningSummary = summarizeMenuBarRunning(groups.running);
   const visibleRunning = groups.running.slice(0, MAX_POPOVER_RUNNING_PREVIEW);
@@ -186,7 +175,7 @@ export function MenuBarSessions({
                   <div className="menubar-tile overflow-hidden">
                     {row}
                     {open && replies && (
-                      <div className="border-t border-[var(--mb-divider)] px-3 pb-2.5 pt-2">
+                      <div className="border-t border-[var(--mb-divider)] px-2.5 pb-2 pt-1.5">
                         <MenuBarApproval
                           session={session}
                           workspacePath={workspacePath(session)}
@@ -239,10 +228,8 @@ export function MenuBarSessions({
               <ul className="divide-y divide-[var(--mb-divider)] border-t border-[var(--mb-divider)]">
                 {visibleRunning.map(({ session, place, startedAt }) => {
                   const text = describe(session);
-                  const started = startedAt ? Date.parse(startedAt) : NaN;
-                  const time = Number.isFinite(started)
-                    ? formatElapsed(now - started, tr)
-                    : text.time;
+                  const timestamp = startedAt ?? session.updated_at;
+                  const time = timestamp ? formatRelativeTime(timestamp) : text.time;
                   return (
                     <li key={session.id}>
                       <RunningRow
@@ -304,7 +291,7 @@ function Group({
   if (!count) return null;
   return (
     <section aria-label={title} className="grid gap-1.5">
-      <h2 className="flex items-center gap-1.5 px-0.5 text-xs font-semibold text-[var(--mb-ink)]">
+      <h2 className="flex items-center justify-between gap-2 px-0.5 text-xs font-semibold text-[var(--mb-ink)]">
         <span>{title}</span>
         <span
           className={cn(
@@ -346,7 +333,7 @@ function Row({
   session: Session;
   title: string;
   meta?: string;
-  status: string;
+  status?: string;
   tone: Tone;
   /** Said after the status, such as the time. */
   after?: string;
@@ -369,11 +356,17 @@ function Row({
       <span className="grid min-w-0 gap-0.5">
         <strong className="truncate text-[13px] font-medium leading-4.5">{title}</strong>
         <span className="truncate text-xs leading-4 text-[var(--mb-ink-muted)]">
-          {meta && `${meta} · `}
-          <span className={TONES[tone]}>
-            {status}
-            {after && ` · ${after}`}
-          </span>
+          {status ? (
+            <>
+              {meta && `${meta} · `}
+              <span className={TONES[tone]}>
+                {status}
+                {after && ` · ${after}`}
+              </span>
+            </>
+          ) : (
+            [meta, after].filter(Boolean).join(" · ")
+          )}
         </span>
       </span>
       {trailing}
@@ -404,7 +397,7 @@ function RunningRow({
 }: {
   session: Session;
   text: MenuBarRowText;
-  status: string;
+  status?: string;
   time?: string;
   stoppable: boolean;
   replies?: HomeReplies;

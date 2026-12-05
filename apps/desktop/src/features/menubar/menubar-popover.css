@@ -1,7 +1,8 @@
 /* Scoped tokens and surface rules for the menu bar popover only (U256).
  * Strictly zero CSS backdrop-filter fake glass (U48 / U99): translucent appearance comes solely
- * from Electron native vibrancy (macOS) or acrylic (Windows 11), with solid high-contrast D22
- * surfaces on Linux, Windows 10, and reduced-transparency / increased-contrast accessibility modes.
+ * from Electron native vibrancy (macOS) or acrylic (Windows 11 when enabled), with solid
+ * high-contrast D22 surfaces on Windows solid mode, GPU crash recovery, and reduced-transparency /
+ * increased-contrast accessibility modes.
  */
 
 html[data-surface="menubar"],
@@ -113,7 +114,7 @@ html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"] #
   --input: rgba(255, 255, 255, 0.24);
 }
 
-/* Tier 4 solid high-contrast D22 fallback: Linux, Windows 10, reduced transparency, or increased contrast. */
+/* Tier 4 solid high-contrast D22 fallback: Windows solid mode, GPU crash recovery, reduced transparency, or increased contrast. */
 .menubar-popover[data-material="solid"] {
   --mb-shell-bg: #ffffff;
   --mb-shell-border: #94a3b8;

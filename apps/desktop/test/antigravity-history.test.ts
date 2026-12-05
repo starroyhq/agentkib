@@ -51,6 +51,7 @@ const OTHER_ID = "12345678-1234-1234-1234-123456789abd";
 const workspace = "/synthetic/antigravity/workspace";
 const otherWorkspace = "/synthetic/antigravity/other-workspace";
 const acpOptIn = { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" };
+const acpOff = { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "0" };
 const record = (
   surface: "app" | "ide",
   id = ID,
@@ -150,7 +151,10 @@ describe("Antigravity read-only history aggregation", () => {
     expect(first.sessions[0]?.cwd).not.toBe(second.sessions[0]?.cwd);
   });
   it("reads local history without consulting ACP even if an executable is configured", async () => {
-    const history = new AntigravityHistory({ AGENTKIB_ANTIGRAVITY_ACP_BIN: "/synthetic/bin/agy" });
+    const history = new AntigravityHistory({
+      ...acpOff,
+      AGENTKIB_ANTIGRAVITY_ACP_BIN: "/synthetic/bin/agy",
+    });
     localRecords([record("app")]);
     expect(await history.list(workspace)).toMatchObject({
       incomplete: false,
@@ -160,9 +164,22 @@ describe("Antigravity read-only history aggregation", () => {
     expect(await history.list(workspace)).toEqual({
       incomplete: false,
       sessions: [],
+      retainUnlisted: true,
     });
     expect(sources.acp.list).not.toHaveBeenCalled();
   });
+  it("keeps each indexed App/IDE alias when its ACP ID is also listed", async () => {
+    localRecords([record("app"), record("ide", OTHER_ID)]);
+    sources.acp.list.mockResolvedValue({
+      sessions: [{ native_ref: ID }, { native_ref: OTHER_ID }],
+      incomplete: false,
+    });
+    const appAlias = antigravityLocalRef("app", ID);
+    const indexed = new Set([appAlias, OTHER_ID]);
+    const listing = await new AntigravityHistory(acpOptIn).list(workspace, (id) => indexed.has(id));
+    expect(listing.sessions.map(({ native_ref }) => native_ref)).toEqual([appAlias, OTHER_ID]);
+  });
+
   it("preserves local sessions and records incompleteness when configured ACP fails", async () => {
     localRecords([record("app")]);
     sources.acp.list.mockRejectedValue(new Error("configured server failed"));
@@ -225,7 +242,7 @@ describe("Antigravity read-only history aggregation", () => {
   });
   it("rejects malformed or foreign-workspace references before reading either source", async () => {
     localRecords([record("app")]);
-    const history = new AntigravityHistory({});
+    const history = new AntigravityHistory(acpOff);
     await expect(
       history.readEvents(antigravityLocalRef("app", ID), null, 20, otherWorkspace),
     ).rejects.toThrow("workspace");

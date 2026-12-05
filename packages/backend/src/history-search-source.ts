@@ -23,6 +23,8 @@ import { CursorIdeSessions } from "./cursor-ide-sessions";
 import { DevinSessions } from "./agents/devin/devin-sessions";
 import { dshSearchRecords } from "./agents/dsh/dsh-document";
 import { AntigravitySessions } from "./agents/antigravity/antigravity-sessions";
+import { PREFIX as ANTIGRAVITY_LOCAL_REF } from "./agents/antigravity/antigravity-local-history";
+import { AntigravityWriter } from "./agents/antigravity/antigravity-writer";
 import { antigravityAcpEnabled } from "./agents/antigravity/acp-enabled";
 import { parseAntigravityReplay } from "./agents/antigravity/antigravity-replay";
 import { stringifyAcpJson } from "./acp-json";
@@ -462,17 +464,28 @@ export async function readHistorySearchSource(
         break;
       }
       case "antigravity": {
-        if (!antigravityAcpEnabled(input.environment)) {
-          const document = await readSourceSnapshot(sink, () => readers.document(input.sessionId));
-          sink.limit("unsupported-text-content");
-          sink.limit("unsupported-tool-content");
-          await emitTurns(document.turns, sink);
-          break;
-        }
-        const provider = new AntigravitySessions(input.environment);
+        const writer = new AntigravityWriter();
+        const provider = new AntigravitySessions(input.environment, undefined, async () => {
+          const refusal = await writer.refusal(true);
+          if (refusal) throw new Error(refusal);
+        });
         const cancel = () => provider.close();
         options.signal?.addEventListener("abort", cancel, { once: true });
         try {
+          if (
+            !antigravityAcpEnabled(input.environment) ||
+            native.native_ref.startsWith(ANTIGRAVITY_LOCAL_REF) ||
+            (await writer.refusal(true)) ||
+            provider.optionalReadCommand() === null
+          ) {
+            const document = await readSourceSnapshot(sink, () =>
+              readers.document(input.sessionId),
+            );
+            sink.limit("unsupported-text-content");
+            sink.limit("unsupported-tool-content");
+            await emitTurns(document.turns, sink);
+            break;
+          }
           const deadline = performance.now() + 15_000;
           const snapshot = await readSourceSnapshot(sink, () =>
             provider.readReplay(native.native_ref, deadline),
@@ -524,6 +537,7 @@ export async function readHistorySearchSource(
         } finally {
           options.signal?.removeEventListener("abort", cancel);
           provider.close();
+          writer.close();
         }
         break;
       }

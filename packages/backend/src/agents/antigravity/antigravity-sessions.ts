@@ -179,20 +179,19 @@ export class AntigravitySessions {
         executable: this.#verifiedExecutable(explicit),
         args: /^agy(?:\.exe)?$/i.test(path.basename(explicit)) ? ["acp"] : [],
       };
+    const cli = resolveCommand("agy", this.env);
+    if (cli !== null) return { executable: this.#verifiedExecutable(cli), args: ["acp"] };
     for (const name of ["agy_acp_server.par", "agy_acp_server.exe"]) {
       const resolved = resolveCommand(name, this.env);
       if (resolved !== null) return { executable: this.#verifiedExecutable(resolved), args: [] };
     }
-    const cli = resolveCommand("agy", this.env);
-    if (cli !== null) return { executable: this.#verifiedExecutable(cli), args: ["acp"] };
     return null;
   }
-  /**
-   * The ACP server sessions are controlled through. The CLI's `agy acp` is started with `acp`
-   * (`antigravityAcpArgs`); control still requires the identity check when it connects.
-   */
+  /** Control uses the CLI. The standalone server supports historical reads. */
   controlExecutable(): string {
-    return this.#command().executable;
+    const command = this.#command();
+    if (!command.args.length) throw new Error("antigravity-cli-unavailable");
+    return command.executable;
   }
   #verifiedExecutable(value: string): string {
     if (!path.isAbsolute(value))
@@ -209,11 +208,14 @@ export class AntigravitySessions {
       throw new Error("antigravity-cli-unavailable");
     return command;
   }
-  async list(workspace: string, deadline = performance.now() + 30_000): Promise<NativeListing> {
+  async list(
+    workspace: string,
+    deadline = performance.now() + 30_000,
+  ): Promise<NativeListing & { noExecutable?: true }> {
     const command = this.optionalReadCommand();
     // ACP is optional; its absence is not a failed history scan. Locally stored
     // App/IDE sessions are indexed independently of this provider.
-    if (command === null) return { sessions: [], incomplete: false };
+    if (command === null) return { sessions: [], incomplete: false, noExecutable: true };
     const collected = await this.#collect(command, workspace, deadline);
     return {
       incomplete: collected.issues.some((issue) => issue.scope === "workspace"),

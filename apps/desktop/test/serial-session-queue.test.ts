@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import {
-  parkAntigravityActivationWork,
+  initializeProviderWork,
   parkProviderWork,
 } from "../../../packages/backend/src/sessions/provider-policy-work";
 import {
@@ -343,11 +343,19 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       deviceId: "device-a",
     });
     const isolate = () =>
-      parkAntigravityActivationWork(f.directory, () => ({
-        agent: "antigravity",
-        title: null,
-        workspace_id: "workspace",
-      }));
+      initializeProviderWork(
+        f.directory,
+        {
+          sessions: {
+            get: (id) =>
+              id === f.sessionId
+                ? { agent: "antigravity", title: null, workspace_id: "workspace" }
+                : null,
+          },
+          close: vi.fn(),
+        },
+        process.platform === "darwin" ? {} : { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" },
+      );
     isolate();
     const parked = store.peek(key!)!;
     expect(parked).toMatchObject({ paused: true, reason: "user-paused" });

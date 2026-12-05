@@ -65,7 +65,10 @@ export class AntigravityHistory {
       document.losses.push({ code: "source-content-truncated", count: 1 });
     return document;
   }
-  async list(workspace: string, matches?: (nativeRef: string) => boolean): Promise<NativeListing> {
+  async list(
+    workspace: string,
+    matches?: (nativeRef: string) => boolean,
+  ): Promise<NativeListing & { retainUnlisted?: true }> {
     const listing = await this.#history.read("records", [workspace]);
     const unique = new Map<string, AntigravityLocalRecord>();
     for (const record of listing.records) {
@@ -92,25 +95,29 @@ export class AntigravityHistory {
       return {
         sessions,
         incomplete: listing.incomplete || this.#acpEnabled,
+        ...(!this.#acpEnabled && { retainUnlisted: true as const }),
         ...(listing.issues.length ? { issues: listing.issues } : {}),
       };
     try {
       const acp = await this.#acp.list(workspace);
       const issues = [...listing.issues, ...(acp.issues ?? [])];
-      // The CLI's `agy acp` shares the Antigravity App's sessions: one it lists is the same
-      // conversation, controlled through ACP, so its read-only App copy is not listed twice.
-      const served = new Set(acp.sessions.map((session) => session.native_ref.toLowerCase()));
-      const requestedByAcp = !!matches && acp.sessions.some((row) => matches(row.native_ref));
+      // App/IDE and ACP can list the same native ID. Prefer a previously indexed alias per ID.
+      const byId = new Map(
+        acp.sessions.map((session) => [session.native_ref.toLowerCase(), session]),
+      );
+      const local = sessions.filter(({ native_ref }) => {
+        const id = native_ref.startsWith(PREFIX)
+          ? parseRef(native_ref).id
+          : native_ref.toLowerCase();
+        const acpSession = byId.get(id);
+        if (!acpSession) return true;
+        if (!matches?.(native_ref) || matches(acpSession.native_ref)) return false;
+        byId.delete(id);
+        return true;
+      });
       return {
-        sessions: [
-          ...sessions.filter((session) => {
-            const nativeRef = session.native_ref.startsWith(PREFIX)
-              ? parseRef(session.native_ref).id
-              : session.native_ref.toLowerCase();
-            return !served.has(nativeRef) || (!!matches?.(session.native_ref) && !requestedByAcp);
-          }),
-          ...acp.sessions,
-        ],
+        sessions: [...local, ...byId.values()],
+        ...(acp.noExecutable && { retainUnlisted: true as const }),
         incomplete: listing.incomplete || acp.incomplete,
         ...(issues.length ? { issues } : {}),
       };
@@ -155,12 +162,6 @@ export class AntigravityHistory {
       }
     }
     // A fallback starts a local snapshot. Keep its cursor bound to that source.
-    return this.#history.read("readEvents", [
-      ref,
-      cursor,
-      limit,
-      workspace,
-      this.#acpEnabled && ref.startsWith(PREFIX),
-    ]);
+    return this.#history.read("readEvents", [ref, cursor, limit, workspace, false]);
   }
 }

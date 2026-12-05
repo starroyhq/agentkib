@@ -753,19 +753,19 @@ export class SessionReaders {
         }
       );
     if (reader) {
-      if (
-        agent !== "antigravity" ||
-        !selection.indexedSessionIds?.length ||
-        antigravityAcpEnabled(this.env)
-      )
+      if (agent !== "antigravity" || !selection.indexedSessionIds?.length)
         return reader.list(workspace, selection.matches);
       const previous = new Set(selection.indexedSessionIds);
       const salt = this.store.identitySalt();
       const idOf = (nativeRef: string) => sessionIdentity(salt, agent, nativeRef);
-      const listing = await reader.list(workspace, (nativeRef) => previous.has(idOf(nativeRef)));
+      // Compatibility: keep the indexed App/IDE alias when bringing ACP back online.
+      const { retainUnlisted, ...listing } = await this.#antigravity.list(
+        workspace,
+        selection.matches ?? ((nativeRef) => previous.has(idOf(nativeRef))),
+      );
       for (const { native_ref } of listing.sessions) previous.delete(idOf(native_ref));
-      if (!previous.size) return listing;
-      // Keep summaries that are still known only through the now-disabled ACP source.
+      if (!previous.size || !retainUnlisted) return listing;
+      // Keep summaries that are still known only through an unavailable ACP source.
       return {
         ...listing,
         retainedMetadataIds: [...previous],

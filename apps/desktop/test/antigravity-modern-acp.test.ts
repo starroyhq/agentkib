@@ -192,6 +192,7 @@ describe("Antigravity optional ACP history", () => {
     await expect(f.sessions.list(f.workspace)).resolves.toEqual({
       sessions: [],
       incomplete: false,
+      noExecutable: true,
     });
     expect(() => f.sessions.controlExecutable()).toThrow("unavailable");
   });
@@ -238,14 +239,26 @@ describe("Antigravity optional ACP history", () => {
     ).toThrow("Unverified");
   });
 
-  it("keeps standalone legacy startup and control resolution unchanged", async () => {
+  it("keeps the standalone server available for read-only history", async () => {
     const f = fixture("agy_acp_server.par");
-    expect(f.sessions.controlExecutable()).toBe(f.executable);
+    const spawn = vi.spyOn(AntigravityAcp, "spawn");
+    expect(() => f.sessions.controlExecutable()).toThrow("antigravity-cli-unavailable");
+    expect(spawn).not.toHaveBeenCalled();
     await expect(f.sessions.list(f.workspace)).resolves.toMatchObject({
       incomplete: false,
       sessions: [{ availability: "readable" }],
     });
     expect(f.requests()[0].args).toEqual([]);
+  });
+
+  it("uses the CLI when both executable types are discovered", async () => {
+    const f = fixture();
+    f.executableByName.set(
+      "agy_acp_server.par",
+      path.join(path.dirname(f.executable), "standalone"),
+    );
+    expect(f.sessions.controlExecutable()).toBe(f.executable);
+    expect(f.sessions.optionalReadCommand()).toEqual({ executable: f.executable, args: ["acp"] });
   });
 
   it("supports an explicit absolute CLI path with acp arguments", async () => {
@@ -259,6 +272,7 @@ describe("Antigravity optional ACP history", () => {
     const f = fixture("agy_acp_server.par");
     f.environment.AGENTKIB_ANTIGRAVITY_ACP_BIN = f.executable;
     f.executableByName.set("agy", f.executable);
+    expect(() => f.sessions.controlExecutable()).toThrow("antigravity-cli-unavailable");
     expect(f.sessions.optionalReadCommand()).toEqual({ executable: f.executable, args: [] });
     await f.sessions.list(f.workspace);
     expect(f.requests()[0].args).toEqual([]);

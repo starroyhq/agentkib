@@ -1,6 +1,6 @@
 # 项目 Agent
 
-Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体条件见[设定](#设定)。Devin 的两种角色仍待用真实账号验收。Antigravity 当前仅提供只读会话。项目 Agent 可以给用户指派的 Worker 派任务、读取状态和回复、停止当前一轮。项目 Agent 无法自行新建或接管会话，也无法移出 Worker。Worker 全部由用户指派和移出。AgentKib 把轮次结果、等待处理和查活异常汇报给项目 Agent。多个 Worker 正常完成时先合并汇报，等待处理或异常可直接触发汇报。
+Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体条件见[设定](#设定)。Devin 的两种角色仍待用真实账号验收。在 macOS 上，可指派归属已核实的 Antigravity CLI 独有会话为 Worker。项目 Agent 可以给用户指派的 Worker 派任务、读取状态和回复、停止当前一轮。项目 Agent 无法自行新建或接管会话，也无法移出 Worker。Worker 全部由用户指派和移出。AgentKib 把轮次结果、等待处理和查活异常汇报给项目 Agent。多个 Worker 正常完成时先合并汇报，等待处理或异常可直接触发汇报。
 
 2026-11-15 用真实登录做了端到端验收（Claude Code 2.1.323 的 Haiku 5.5、Codex 0.167.0 的 gpt-6-luna 分别作项目 Agent，Worker 都是 gpt-6-luna），记录见 [`qa/project-agent-acceptance-2026-11-15.md`](../../qa/project-agent-acceptance-2026-11-15.md)。
 
@@ -47,7 +47,7 @@ Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体
 | 终端中的 Claude Code | 需要已连接的终端插件支持 Worker 工具注册。 | 运行时由已连接的终端插件接收任务。终端退出且 AgentKib 核实会话可发送后，可以直接指派。首次派工时由 AgentKib 接管。没有终端桥接绑定的会话沿用已选的模型和推理强度，首次派工采用转录里最后核实的权限和 AgentKib 已保存权限中较严格的一档。终端运行时的审批、提问和进程重启由用户处理。 |
 | DeepSeek Harness | 在线执行端需要具备会话控制和负责人工具。离线时需要 AgentKib 能安全启动 DSH。 | 由已核验的插件控制，或在核实没有外部写入者后由 AgentKib 启动。 |
 | Devin ACP | 待真实账号验收。未登录时不可设定。 | 待真实账号验收。未登录时不可指派。 |
-| Antigravity | ACP 控制已停用。 | ACP 控制已停用。 |
+| Antigravity | 暂不可设定。 | macOS 上可指派归属已确认且只存于 CLI 的会话。派发前须退出 Antigravity App、IDE 和外部 `agy`。 |
 
 完成和等待按执行端核验过的事件汇报。能核实终态和轮次身份的记录可以补报。Devin 的现有终态补报限于 AgentKib 已持久化且指派后开始的轮次。项目 Agent 存档沿用版本 1。
 

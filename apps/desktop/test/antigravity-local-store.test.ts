@@ -292,15 +292,24 @@ vi.mock(
 );
 
 describe("offline Antigravity histories", () => {
-  it("preserves indexed session identities and imports and indexes local text without ACP", async () => {
+  it.each([false, true])("preserves local history and import with ACP=%s", async (enabled) => {
     const f = fixture();
     for (const nativeId of [ID, SECOND]) {
       f.add(nativeId);
       f.chunk(nativeId);
     }
-    const executable = path.join(f.home, "agy");
-    writeFileSync(executable, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-    const environment = { HOME: f.home, PATH: f.home, AGENTKIB_ANTIGRAVITY_ACP_BIN: executable };
+    const environment: NodeJS.ProcessEnv = {
+      HOME: f.home,
+      PATH: f.home,
+      AGENTKIB_ENABLE_ANTIGRAVITY_ACP: !enabled ? "0" : "1",
+    };
+    if (!enabled) {
+      const executable = path.join(f.home, "agy");
+      writeFileSync(executable, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+      environment.AGENTKIB_ANTIGRAVITY_ACP_BIN = executable;
+    }
+    const writer = vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
+    cleanup.push(() => writer.mockRestore());
     const spawn = vi.spyOn(AntigravityAcp, "spawn");
     cleanup.push(() => spawn.mockRestore());
     const data = path.join(f.home, "data");
@@ -384,7 +393,9 @@ describe("offline Antigravity histories", () => {
         events: expect.arrayContaining([expect.objectContaining({ content: "Reply\n" })]),
         warnings: ["history.warning.partial"],
       });
-    await expect(readers.events({ sessionId: ids[2] })).rejects.toThrow("antigravity-acp-disabled");
+    await expect(readers.events({ sessionId: ids[2] })).rejects.toThrow(
+      !enabled ? "antigravity-acp-disabled" : "Conversation transcript is no longer available",
+    );
     const texts = ["你好\n", "Reply\n", "Second", "Done"];
     const target = path.join(f.home, "opencode");
     const exported = path.join(f.home, "opencode-export.json");
@@ -508,6 +519,7 @@ describe("offline Antigravity histories", () => {
     });
     expect(spawn).not.toHaveBeenCalled();
   });
+
   it("lists native metadata and keeps the database unchanged", () => {
     const f = fixture();
     f.add();

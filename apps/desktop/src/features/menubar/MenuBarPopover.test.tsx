@@ -401,6 +401,8 @@ describe("menu bar sessions", () => {
     ).toBeTruthy();
     expect(allowButton).toHaveClass("bg-primary");
     expect(denyButton).not.toHaveClass("bg-primary");
+    expect(moreButton).toHaveClass("text-muted-foreground");
+    expect(moreButton).not.toHaveClass("text-primary-text");
 
     fireEvent.click(allowButton);
     await waitFor(() =>
@@ -655,9 +657,11 @@ describe("popover material hook", () => {
   afterEach(() => {
     cleanup();
     delete document.documentElement.dataset.popoverMaterial;
+    delete document.documentElement.dataset.popoverGlassWindow;
+    document.documentElement.style.removeProperty("--mb-glass-radius");
   });
 
-  it("syncs native material from Electron and forces solid when prefers-reduced-transparency matches", async () => {
+  it("syncs native material including macOS 26 glass, preserves glass corner radius on live solid switch, and forces solid on reduced transparency", async () => {
     let publish: ((next: PopoverMaterial) => void) | undefined;
     const unsubscribe = vi.fn();
     const mediaListeners = new Set<() => void>();
@@ -685,7 +689,7 @@ describe("popover material hook", () => {
     const prevDesktop = window.agentkibDesktop;
     Object.assign(window.agentkibDesktop as object, {
       platform: "darwin",
-      shell: { popoverMaterial: vi.fn(async () => "vibrancy" as const) },
+      shell: { popoverMaterial: vi.fn(async () => "glass" as const) },
       events: {
         ...(prevDesktop as { events?: Record<string, unknown> }).events,
         onPopoverMaterialChanged: (listener: (next: PopoverMaterial) => void) => {
@@ -696,12 +700,16 @@ describe("popover material hook", () => {
     });
     try {
       const { unmount } = render(<MaterialHarness />);
-      await waitFor(() => expect(screen.getByTestId("material")).toHaveTextContent("vibrancy"));
-      expect(document.documentElement.dataset.popoverMaterial).toBe("vibrancy");
+      await waitFor(() => expect(screen.getByTestId("material")).toHaveTextContent("glass"));
+      expect(document.documentElement.dataset.popoverMaterial).toBe("glass");
+      expect(document.documentElement.dataset.popoverGlassWindow).toBe("true");
+      expect(document.documentElement.style.getPropertyValue("--mb-glass-radius")).toBe("24px");
 
+      // Switching live to solid keeps popoverGlassWindow locked until window closes & rebuilds.
       act(() => publish?.("solid"));
       expect(screen.getByTestId("material")).toHaveTextContent("solid");
       expect(document.documentElement.dataset.popoverMaterial).toBe("solid");
+      expect(document.documentElement.dataset.popoverGlassWindow).toBe("true");
 
       act(() => publish?.("acrylic"));
       expect(screen.getByTestId("material")).toHaveTextContent("acrylic");

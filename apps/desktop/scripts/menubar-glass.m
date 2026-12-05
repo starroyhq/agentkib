@@ -5,27 +5,24 @@
 
 static char kAgentKibGlassViewKey;
 
-static NSView * _Nullable agentkib_find_view_in_tree(NSView * _Nullable root, uintptr_t target) {
-  if (!root) return nil;
-  if ((uintptr_t)(__bridge void *)root == target) return root;
-  for (NSView *subview in root.subviews) {
-    NSView *found = agentkib_find_view_in_tree(subview, target);
-    if (found) return found;
-  }
-  return nil;
-}
-
 /**
- * Validates that viewHandle matches a live NSView belonging to one of NSApp's windows
- * without ever dereferencing an untrusted pointer.
+ * Validates that viewHandle matches the root contentView of a live NSWindow in NSApp.windows
+ * whose windowNumber matches expectedWindowNumber, without ever dereferencing an untrusted pointer
+ * or descending into Chromium's internal subview hierarchy.
  */
-static NSView * _Nullable agentkib_validate_nsview(uintptr_t viewHandle) {
-  if (viewHandle == 0) return nil;
+static NSView * _Nullable agentkib_validate_content_view(
+  uintptr_t viewHandle,
+  int64_t expectedWindowNumber
+) {
+  if (viewHandle == 0 || expectedWindowNumber <= 0) return nil;
   NSApplication *app = NSApp;
   if (!app) return nil;
   for (NSWindow *window in app.windows) {
-    NSView *found = agentkib_find_view_in_tree(window.contentView, viewHandle);
-    if (found) return found;
+    if ((int64_t)window.windowNumber != expectedWindowNumber) continue;
+    NSView *contentView = window.contentView;
+    if (contentView && (uintptr_t)(__bridge void *)contentView == viewHandle) {
+      return contentView;
+    }
   }
   return nil;
 }
@@ -42,15 +39,21 @@ static void agentkib_configure_glass(NSView *glass, double cornerRadius, int sty
 }
 
 /**
- * Inserts a native macOS 26+ NSGlassEffectView below the popover web view.
- * Looked up strictly at runtime so the binary compiles against older SDKs with 13.3 minimum target.
+ * Inserts a native macOS 26+ NSGlassEffectView below the popover web view on the window's root
+ * contentView. Looked up strictly at runtime so the binary compiles against older SDKs with 13.3
+ * minimum deployment target.
  * Returns 1 when attached/updated, 0 when unsupported, off-main-thread, or given an invalid handle.
  */
-int agentkib_menubar_glass_attach(uintptr_t viewHandle, double cornerRadius, int style) {
+int agentkib_menubar_glass_attach(
+  uintptr_t viewHandle,
+  int64_t expectedWindowNumber,
+  double cornerRadius,
+  int style
+) {
   @autoreleasepool {
     if (![NSThread isMainThread]) return 0;
     @try {
-      NSView *hostView = agentkib_validate_nsview(viewHandle);
+      NSView *hostView = agentkib_validate_content_view(viewHandle, expectedWindowNumber);
       if (!hostView) return 0;
 
       Class glassClass = NSClassFromString(@"NSGlassEffectView");
@@ -90,14 +93,14 @@ int agentkib_menubar_glass_attach(uintptr_t viewHandle, double cornerRadius, int
 }
 
 /**
- * Removes the previously attached NSGlassEffectView from the popover host view.
+ * Removes the previously attached NSGlassEffectView from the popover window's root contentView.
  * Returns 1 when a glass view was removed, 0 otherwise. Does nothing for invalid handles.
  */
-int agentkib_menubar_glass_detach(uintptr_t viewHandle) {
+int agentkib_menubar_glass_detach(uintptr_t viewHandle, int64_t expectedWindowNumber) {
   @autoreleasepool {
     if (![NSThread isMainThread]) return 0;
     @try {
-      NSView *hostView = agentkib_validate_nsview(viewHandle);
+      NSView *hostView = agentkib_validate_content_view(viewHandle, expectedWindowNumber);
       if (!hostView) return 0;
 
       NSView *glass = objc_getAssociatedObject(hostView, &kAgentKibGlassViewKey);

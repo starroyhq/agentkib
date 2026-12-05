@@ -27,7 +27,7 @@ export function SessionProvider({
       }
       notifications={Toaster && <Toaster locale={session.locale} />}
     >
-      <UserTodoProvider client={session.client} access={session.access}>
+      <UserTodoProvider client={session.client} access={session.access} online={session.online}>
         {children}
       </UserTodoProvider>
     </SessionContextProvider>

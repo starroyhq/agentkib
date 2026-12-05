@@ -15,14 +15,19 @@ export type UserTodoAction =
   | { action: "close" | "reopen" }
   | { action: "defer"; on: boolean };
 
-type Feedback = "not-delivered" | "unknown" | "changed" | "failed";
+export type UserTodoFeedback =
+  | "not-delivered"
+  | "unknown"
+  | "defer-unconfirmed"
+  | "changed"
+  | "failed";
 
 type UserTodoCardProps = {
   todo: UserTodoEntry;
   locale: string;
   canWrite: boolean;
   busy?: boolean;
-  feedback?: Feedback;
+  feedback?: UserTodoFeedback;
   defaultExpanded?: boolean;
   sourceTitle?: string;
   onOpenSource?: () => void;
@@ -39,7 +44,7 @@ const caution = "text-amber-800 dark:text-amber-300";
 function receiptWord(
   todo: UserTodoEntry,
   copy: ReturnType<typeof userTodoCopy>,
-  feedback?: Feedback,
+  feedback?: UserTodoFeedback,
 ) {
   if (todo.state === "withdrawn") return { text: copy.withdrawn };
   if (todo.state === "stale") return { text: copy.stale };
@@ -55,6 +60,7 @@ function receiptWord(
           : copy.outcomeUnconfirmed,
       tone: caution,
     };
+  if (feedback === "defer-unconfirmed") return { text: copy.outcomeUnconfirmed, tone: caution };
   if (todo.state === "chosen") return { text: copy.delivering, tone: "text-primary-text" };
   if (feedback === "changed" || feedback === "failed")
     return {
@@ -188,7 +194,7 @@ export function UserTodoCard({
   const decision = todo.kind === "decision" || todo.kind === "authorize";
   const blocked = todo.urgency === "blocking" && !todo.deferred && open;
   const unknown = feedback === "unknown" || todo.delivery?.state === "unknown";
-  const disabled = !canWrite || busy || unknown;
+  const disabled = !canWrite || busy || unknown || feedback === "defer-unconfirmed";
   const status = receiptWord(todo, copy, feedback);
   const showSource = todo.source.state !== "deleted" && !!todo.source.sessionId;
   const canOpenSource = showSource && onOpenSource;

@@ -39,6 +39,7 @@ export function HomeSessions({
   unavailableAgents = [],
   replies,
   onOpen,
+  onOpenTodoSource,
   onShowAll,
   onEnableIndex,
   onRetry,
@@ -53,6 +54,7 @@ export function HomeSessions({
   /** Answers approvals and questions in their rows; without it every row opens its session. */
   replies?: HomeReplies;
   onOpen: (session: ConversationSessionSummary) => void;
+  onOpenTodoSource?: (sessionId: string) => void;
   onShowAll: () => void;
   onEnableIndex: () => Promise<void>;
   onRetry: () => Promise<void>;
@@ -62,7 +64,12 @@ export function HomeSessions({
   const [expanded, setExpanded] = useState<string>();
   const todoSummary = useUserTodos()?.summary;
   const todoGroup = todoSummary ? (
-    <DesktopHomeTodos sessions={sessions} workspaces={workspaces} onOpen={onOpen} />
+    <DesktopHomeTodos
+      sessions={sessions}
+      workspaces={workspaces}
+      onOpen={onOpen}
+      onOpenTodoSource={onOpenTodoSource}
+    />
   ) : null;
   const unconfirmed = replies?.unconfirmed;
   const answered = replies?.answered;
@@ -185,10 +192,12 @@ export function DesktopHomeTodos({
   sessions,
   workspaces,
   onOpen,
+  onOpenTodoSource,
 }: {
   sessions: ConversationSessionSummary[];
   workspaces: WorkspaceSummary[];
   onOpen: (session: ConversationSessionSummary) => void;
+  onOpenTodoSource?: (sessionId: string) => void;
 }) {
   const { locale } = useI18n();
   const localWorkspaces = useMemo(() => workspaces.filter(({ remote }) => !remote), [workspaces]);
@@ -201,10 +210,13 @@ export function DesktopHomeTodos({
       locale={locale}
       workspaces={localWorkspaces}
       sessions={readable}
-      onNavigate={(id) => {
-        const source = readable.find((session) => session.id === id);
-        if (source) onOpen(source);
-      }}
+      onNavigate={
+        onOpenTodoSource ??
+        ((id) => {
+          const source = readable.find((session) => session.id === id);
+          if (source) onOpen(source);
+        })
+      }
     />
   );
 }

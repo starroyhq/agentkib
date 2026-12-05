@@ -82,8 +82,8 @@ async function prepare(
   return {
     client,
     received,
-    view: (rights = access) => (
-      <UserTodoProvider client={client} access={rights}>
+    view: (rights = access, online = true) => (
+      <UserTodoProvider client={client} access={rights} online={online}>
         <UserTodoList locale="en-US" />
       </UserTodoProvider>
     ),
@@ -158,6 +158,57 @@ it("holds a lost response as unconfirmed through an open snapshot without retryi
   expect(host.received).toHaveBeenCalledTimes(1);
 });
 
+it("keeps an open decision readable and preserves its selection while the device is offline", async () => {
+  const host = await prepare(async () => Response.json({ accepted: true }));
+  const view = render(host.view());
+  fireEvent.click(await screen.findByRole("button", { name: /Plan A/ }));
+  expect(screen.getByRole("button", { name: "Submit" })).toBeEnabled();
+
+  view.rerender(host.view(access, false));
+  expect(screen.getByText(todo.body)).toBeVisible();
+  expect(screen.getByRole("button", { name: /Plan A/ })).toHaveAttribute("aria-pressed", "true");
+  const submit = screen.getByRole("button", { name: "Submit" });
+  expect(submit).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Defer" })).toBeDisabled();
+  fireEvent.click(submit);
+  expect(host.received).not.toHaveBeenCalled();
+
+  view.rerender(host.view());
+  expect(submit).toBeEnabled();
+});
+
+it.each([true, false])(
+  "unlocks a decision after the host confirms a lost defer(%s) response",
+  async (on) => {
+    const before = { ...todo, deferred: !on };
+    const host = await prepare(
+      async () => {
+        throw new TypeError("connection lost");
+      },
+      projection([before]),
+    );
+    render(host.view());
+    const defer = await screen.findByRole("button", { name: "Defer" });
+    fireEvent.click(defer);
+    await screen.findByText("Outcome unconfirmed");
+    expect(defer).toBeDisabled();
+    expect(host.received).toHaveBeenCalledExactlyOnceWith({
+      action: "defer",
+      on,
+      id: todo.id,
+      revision: todo.revision,
+      requestId: expect.any(String),
+    });
+
+    host.advance([{ ...before, deferred: on, updatedAt: "2026-12-05T01:01:00.000Z" }], "confirmed");
+    expect(screen.queryByText("Outcome unconfirmed")).not.toBeInTheDocument();
+    expect(defer).toHaveAttribute("aria-pressed", String(on));
+    expect(defer).toBeEnabled();
+    expect(screen.getByRole("button", { name: /Plan A/ })).toBeEnabled();
+    expect(host.received).toHaveBeenCalledTimes(1);
+  },
+);
+
 it("clears an authorization-bound open item immediately, without remounting its surrounding UI", async () => {
   const host = await prepare(async () => Response.json({ accepted: true }));
   const view = (rights: Access) => (
@@ -206,4 +257,61 @@ it("reads archived items on demand and paginates with the original workspace", a
       ["cursor", "cursor"],
     ],
   ]);
+});
+
+it("refreshes a stale archived action before accepting another explicit reopen", async () => {
+  const archived: UserTodoEntry = {
+    ...todo,
+    kind: "action",
+    state: "done",
+    title: "Archived action",
+    urgency: "normal",
+  };
+  const fresh = { ...archived, revision: 2, body: "Updated action body" };
+  let resolvePage!: (page: Response) => void;
+  const nextPage = new Promise<Response>((resolve) => {
+    resolvePage = resolve;
+  });
+  const history = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ entries: [archived] }))
+    .mockReturnValueOnce(nextPage);
+  const host = await prepare(
+    async ({ revision }) => {
+      if (revision === 1) {
+        return Response.json(
+          { accepted: false, error: "todo-changed", reason: "todo-changed", todo: fresh },
+          { status: 409 },
+        );
+      }
+      const open = { ...fresh, state: "open" as const, revision: 3 };
+      host.advance([open], "reopened");
+      return Response.json({ accepted: true, todo: open });
+    },
+    projection([]),
+    history,
+  );
+  render(
+    <UserTodoProvider client={host.client} access={access}>
+      <UserTodoHome locale="en-US" workspaces={[{ id: "workspace", name: "Sandbox" }]} />
+    </UserTodoProvider>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Resolved" }));
+  const card = await screen.findByRole("article", { name: archived.title });
+  fireEvent.click(within(card).getByRole("button", { name: new RegExp(archived.title) }));
+  const reopen = within(card).getByRole("button", { name: "Reopen" });
+  fireEvent.click(reopen);
+  await waitFor(() => expect(history).toHaveBeenCalledTimes(2));
+  expect(reopen).toBeDisabled();
+  expect(host.received).toHaveBeenCalledTimes(1);
+
+  await act(async () => resolvePage(Response.json({ entries: [fresh] })));
+  expect(within(card).getByText(fresh.body)).toBeVisible();
+  expect(reopen).toBeEnabled();
+  fireEvent.click(reopen);
+  await screen.findByText("No to-dos");
+  expect(host.received.mock.calls.map(([input]) => input.revision)).toEqual([1, 2]);
+  expect(host.received.mock.calls[1]?.[0].requestId).not.toBe(
+    host.received.mock.calls[0]?.[0].requestId,
+  );
 });

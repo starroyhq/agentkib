@@ -434,6 +434,7 @@ export function SessionReader({
         labels={t}
         jumpLabel={webLayoutCopy[locale].jumpToLatest}
         viewportRef={scroll}
+        sourceJumpEnabled
         agentMark={agentMark}
         onOpenSession={onOpenSession ?? session.choose}
         Transcript={Transcript}

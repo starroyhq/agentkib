@@ -36,12 +36,14 @@ export function PendingCenter({
   session,
   copy,
   onNavigate,
+  onNavigateTodoSource,
   compact = false,
   needsYou,
 }: {
   session: PendingCenterSession;
   copy: PendingCenterCopy;
   onNavigate(sessionId: string): void;
+  onNavigateTodoSource?(sessionId: string): void;
   compact?: boolean;
   needsYou?: readonly { session: { id: string }; need: HomeListNeed }[];
 }) {
@@ -149,7 +151,7 @@ export function PendingCenter({
                     sessions={[...readable.values()]}
                     onNavigate={(id) => {
                       setOpen(false);
-                      onNavigate(id);
+                      (onNavigateTodoSource ?? onNavigate)(id);
                     }}
                   />
                 </section>

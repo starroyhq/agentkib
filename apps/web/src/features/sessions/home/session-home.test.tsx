@@ -204,7 +204,7 @@ describe("Web home", () => {
         { id: "a", label: "Keep both groups" },
         { id: "b", label: "Use one group" },
       ],
-      source: { state: "active", sessionId: "login" },
+      source: { state: "active", sessionId: "lead-outside-directory", turnId: "source-turn" },
       state: "open",
       deferred: false,
       createdAt: minutesAgo(2),
@@ -236,8 +236,9 @@ describe("Web home", () => {
     fireEvent.click(within(todos).getByRole("button", { name: /View thread/ }));
     expect(fixture.navigate).toHaveBeenCalledWith({
       to: "/sessions/$sessionId",
-      params: { sessionId: "login" },
+      params: { sessionId: "lead-outside-directory" },
     });
+    expect(fixture.session.refresh).toHaveBeenCalledWith(false, true);
   });
 
   it("shows the three groups on a wide home, with no inline composer or recent sessions", () => {

@@ -27,6 +27,7 @@ import { SessionTranscript, type SessionTranscriptProps } from "./session-transc
 import { useTranscriptFollow } from "./use-transcript-follow";
 import { SessionIndexRail } from "./session-index-rail";
 import type { SessionIndexEntry } from "./session-index-source";
+import { useUserTodoSourceJump } from "./user-todo/use-user-todo-source-jump";
 
 type SessionDetailLabels = SessionTranscriptProps["labels"] & {
   loading: string;
@@ -40,6 +41,7 @@ export interface SessionDetailProps {
   locale: ComposerModelLocale;
   labels: SessionDetailLabels;
   jumpLabel: string;
+  sourceJumpEnabled?: boolean;
   viewportRef: RefObject<HTMLElement | null>;
   history: {
     page?: ConversationEventPage | null;
@@ -114,6 +116,7 @@ export function SessionDetail({
   locale,
   labels,
   jumpLabel,
+  sourceJumpEnabled,
   viewportRef,
   history,
   operations,
@@ -214,6 +217,15 @@ export function SessionDetail({
     indexJump.current = { sessionId, until: performance.now() + 1200 };
     pause();
   }, [pause, sessionId]);
+  useUserTodoSourceJump({
+    sessionId,
+    viewportRef,
+    ready: !!(sourceJumpEnabled && page),
+    cursor: page?.next_cursor,
+    loadingEarlier: history.loadingEarlier,
+    loadEarlier: readEarlier,
+    pauseFollow: jumpFromIndex,
+  });
 
   // Auto-load one earlier history batch when the reader scrolls near the top (<= 160px).
   const autoLoadedCursor = useRef<string | undefined>(undefined);

@@ -303,6 +303,15 @@ function WorkspaceShell() {
               onNavigate={(sessionId) => {
                 void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
               }}
+              onNavigateTodoSource={(sessionId) => {
+                if (
+                  !sessions.some(
+                    ({ id, availability }) => id === sessionId && availability === "readable",
+                  )
+                )
+                  void refresh(false, true);
+                void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
+              }}
             />
             {reading ? (
               <>

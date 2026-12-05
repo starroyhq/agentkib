@@ -115,6 +115,7 @@ export function GlobalHome({
           sessions={sessions.sessions}
           workspaces={workspaces}
           onOpen={sessions.onOpen}
+          onOpenTodoSource={sessions.onOpenTodoSource}
         />
       )}
 

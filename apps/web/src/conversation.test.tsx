@@ -4157,7 +4157,7 @@ describe("shared embedded conversation", () => {
       expect(
         within(dialog).queryByRole("button", { name: "Pending second task" }),
       ).not.toBeInTheDocument();
-      fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+      fireEvent.keyDown(dialog, { key: "Escape" });
       expect(screen.queryByRole("button", { name: "Pending actions" })).not.toBeInTheDocument();
       expect(detailRead).not.toHaveBeenCalled();
     },
@@ -4269,7 +4269,7 @@ describe("shared embedded conversation", () => {
       expect(
         within(dialog).queryByRole("button", { name: /approval-first/ }),
       ).not.toBeInTheDocument();
-      fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+      fireEvent.keyDown(dialog, { key: "Escape" });
       expect(screen.queryByRole("button", { name: "Pending actions" })).not.toBeInTheDocument();
     },
   );

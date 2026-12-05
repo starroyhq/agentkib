@@ -39,8 +39,18 @@ export const HomeViewContext = createContext<{ showAll: () => void }>({ showAll:
  * last lists stay readable, and answering and starting sessions wait.
  */
 export function SessionHome() {
-  const { t, locale, sessions, workspaces, indexEnabled, catalogStatus, choose, error, access } =
-    useSession();
+  const {
+    t,
+    locale,
+    sessions,
+    workspaces,
+    indexEnabled,
+    catalogStatus,
+    choose,
+    error,
+    access,
+    refresh,
+  } = useSession();
   const attention = useHomeAttention();
   const todoSummary = useUserTodos()?.summary;
   const { showAll } = use(HomeViewContext);
@@ -67,7 +77,10 @@ export function SessionHome() {
         locale={locale}
         workspaces={workspaces ?? []}
         sessions={todoSessions}
-        onNavigate={openSession}
+        onNavigate={(sessionId) => {
+          if (!todoSessions.some(({ id }) => id === sessionId)) void refresh(false, true);
+          openSession(sessionId);
+        }}
       />
     ) : null;
   const showSessions =

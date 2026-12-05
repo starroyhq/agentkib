@@ -23,13 +23,19 @@ function Cards({
   sessions,
   onNavigate,
   compact,
-}: Navigation & { entries: readonly UserTodoEntry[]; compact?: boolean }) {
+  onConflict,
+}: Navigation & {
+  entries: readonly UserTodoEntry[];
+  compact?: boolean;
+  onConflict?: () => void;
+}) {
   const todos = useUserTodos();
   if (!todos) return null;
   return (
     <div className="grid gap-2">
       {entries.map((todo, index) => {
-        const source = sessions?.find(({ id }) => id === todo.source.sessionId);
+        const { sessionId, turnId } = todo.source;
+        const source = sessions?.find(({ id }) => id === sessionId);
         const feedback = todos.feedback.get(todo.id);
         return (
           <UserTodoCard
@@ -44,12 +50,21 @@ function Cards({
                 todo.kind === "authorize")
             }
             sourceTitle={source?.title}
-            onOpenSource={source && onNavigate ? () => onNavigate(source.id) : undefined}
+            onOpenSource={
+              sessionId && onNavigate
+                ? () => {
+                    todos.navigateToSource({ sessionId, turnId });
+                    onNavigate(sessionId);
+                  }
+                : undefined
+            }
             canWrite={todos.canWrite}
             busy={todos.busy.has(todo.id) || feedback?.awaitingSnapshot}
             feedback={feedback?.status}
             onAction={(action) => {
-              void todos.mutate(todo, action);
+              void todos.mutate(todo, action).then((result) => {
+                if (result === "changed") onConflict?.();
+              });
             }}
           />
         );
@@ -157,6 +172,7 @@ function ArchivePage({ workspaceId, ...navigation }: Navigation & { workspaceId:
   const todos = useUserTodos();
   const copy = userTodoCopy(navigation.locale);
   const history = todos?.history;
+  const reconcileArchive = todos?.reconcileArchive;
   const summary = todos?.summary;
   const [page, setPage] = useState<UserTodoHistoryPage>();
   const [request, setRequest] = useState<{ cursor?: string }>({});
@@ -171,6 +187,7 @@ function ArchivePage({ workspaceId, ...navigation }: Navigation & { workspaceId:
     void history(workspaceId, request.cursor, requestAbort.signal).then(
       (value) => {
         if (requestAbort.signal.aborted) return;
+        reconcileArchive?.(value.entries);
         setPage((previous) => ({
           ...value,
           entries:
@@ -185,13 +202,13 @@ function ArchivePage({ workspaceId, ...navigation }: Navigation & { workspaceId:
       },
     );
     return () => requestAbort.abort();
-  }, [workspaceId, request, refresh, history]);
+  }, [workspaceId, request, refresh, history, reconcileArchive]);
   if (!todos || !summary) return null;
   const open = new Set(summary.entries.map(({ id }) => id));
   const entries = page?.entries.filter(({ id }) => !open.has(id)) ?? [];
   return (
     <div className="space-y-2" aria-busy={loading}>
-      <Cards entries={entries} {...navigation} />
+      <Cards entries={entries} onConflict={() => setRequest({})} {...navigation} />
       {!loading && !failed && !entries.length && (
         <p className="px-1 py-2 text-sm text-muted-foreground">{copy.empty}</p>
       )}

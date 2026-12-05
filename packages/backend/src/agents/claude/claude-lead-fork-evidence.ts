@@ -1,6 +1,7 @@
 import { lstatSync } from "node:fs";
 import { withManagedLedgerReader } from "../../managed-ledger";
 import { readClaudeForkHistory } from "./claude-fork-history";
+import { CLAUDE_OWNER_DEVICES } from "./claude-host-control-input";
 import type { ClaudeRecord } from "./claude-managed-record";
 import { uuidPattern } from "./claude-quit-evidence";
 import { CONTROL_TRANSCRIPT_LIMIT } from "./claude-transcript-proof";
@@ -29,11 +30,15 @@ export async function claudeLeadForkCutoff(
   )
     throw new Error("fork-request-conflict");
 
+  const receiptDevices = CLAUDE_OWNER_DEVICES.has(deviceId)
+    ? [...CLAUDE_OWNER_DEVICES]
+    : [deviceId];
   const verified = withManagedLedgerReader(dataDir, (database) =>
     database
       .prepare(`
       SELECT 1 FROM managed_commands
-      WHERE request_id=? AND session_id=? AND device_id=? AND phase='resolved'
+      WHERE request_id=? AND session_id=? AND phase='resolved'
+        AND device_id IN (${receiptDevices.map(() => "?").join(",")})
         AND json_valid(evidence) AND json_valid(result)
         AND json_extract(evidence,'$.operation')='fork'
         AND json_extract(evidence,'$.executionMode')='claude-managed'
@@ -42,7 +47,7 @@ export async function claudeLeadForkCutoff(
         AND json_type(result,'$.accepted')='true' AND json_type(result,'$.completed')='true'
         AND json_extract(result,'$.sessionId')=? AND json_extract(result,'$.forkSourceSessionId')=?
     `)
-      .get(fork.id, source.id, deviceId, source.workspaceId, fork.id, source.nativeId),
+      .get(fork.id, source.id, ...receiptDevices, source.workspaceId, fork.id, source.nativeId),
   );
   if (!verified) throw new Error("fork-request-conflict");
   const file = transcript();

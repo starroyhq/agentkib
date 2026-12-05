@@ -90,19 +90,25 @@ export class LeadReportTransfers {
     ) => boolean,
   ) {
     const { sessionId, targetSessionId, requestId } = request;
-    return pumps.quiesce(sessionId, targetSessionId, async () => {
-      context.assertCurrent();
+    return pumps.quiesce(sessionId, targetSessionId, async (assertWithinDeadline) => {
+      const assertCurrent = () => {
+        assertWithinDeadline();
+        context.assertCurrent();
+        assertWithinDeadline();
+      };
+      const guarded = { ...context, assertCurrent };
+      assertCurrent();
       const source = this.registry.get(sessionId);
       if (source?.createdAt !== request.expectedLeadCreatedAt)
-        return this.registry.transfer(request, context);
+        return this.registry.transfer(request, guarded);
       if (source.revision !== request.expectedRevision)
         throw new Error(REMOTE_ERROR_CODES.staleState);
-      const plan = await this.plan(source);
-      context.assertCurrent();
+      const plan = await this.plan(source, assertWithinDeadline);
+      assertCurrent();
       const afterProbe = this.registry.get(sessionId);
       if (afterProbe?.createdAt !== source.createdAt || afterProbe.revision !== source.revision)
         throw new Error(REMOTE_ERROR_CODES.staleState);
-      return this.registry.transfer(request, context, (previous, next, database, todos) => {
+      return this.registry.transfer(request, guarded, (previous, next, database, todos) => {
         this.prepare(plan, previous, next, database);
         if (!next.paused) queueHeldReports(next, (entry) => enabled(next, entry));
         prependLeadTransferBriefing(
@@ -118,8 +124,9 @@ export class LeadReportTransfers {
     });
   }
 
-  async plan(source: Lead): Promise<Plan> {
+  async plan(source: Lead, assertWithinDeadline: () => void): Promise<Plan> {
     const queued = await this.adapter.queued(source.sessionId);
+    assertWithinDeadline();
     const batches: PlannedBatch[] = [];
     const attempted = new Map<string, PlannedBatch["state"]>();
     for (const batch of queued) {
@@ -128,6 +135,7 @@ export class LeadReportTransfers {
         requestId: leadReportRequestId(batch.id, source),
       };
       const state = await this.adapter.check(target, batch.id, source.deviceId, false, batch);
+      assertWithinDeadline();
       batches.push({ batch, target, state });
     }
     for (const report of source.reportDeliveries ?? []) {
@@ -146,6 +154,7 @@ export class LeadReportTransfers {
           reportBatch(report),
         ),
       );
+      assertWithinDeadline();
     }
     return { batches, attempted };
   }

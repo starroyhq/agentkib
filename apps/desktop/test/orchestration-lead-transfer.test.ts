@@ -800,6 +800,97 @@ describe("Project Agent lead transfer", () => {
     }
   });
 
+  it("replays post-commit work only while the transferred lead generation is current", async () => {
+    registry.update(source, (current) => {
+      current.reportDeliveries = [
+        { reportId: "unconfirmed", text: "Waiting for the original target", attempted: true },
+      ];
+    });
+    const wake = vi.spyOn(ReportWakeTimers.prototype, "schedule");
+    const sent = vi.fn((_sessionId: string) => false);
+    const leadTransferred = vi.fn();
+    const changed = vi.fn();
+    const check = vi.fn<LeadReportTransferAdapter["check"]>().mockResolvedValue("unknown");
+    const currentWorkspace = () => "workspace-a";
+    const service = new OrchestrationService(
+      root,
+      bootId,
+      {
+        control: async () => ({}),
+        live: async () => ({}),
+        events: async () => [],
+        session: () => ({ agent: "claude-code", workspaceId: currentWorkspace(), title: null }),
+        workspaces: () => [],
+        leadTransferred,
+        reportTransfer: { queued: async () => [], check },
+      },
+      () => true,
+      sent,
+      () => 0,
+      () => false,
+      changed,
+    );
+    const handoff: LeadTransferHandoff = {
+      authority: {
+        deviceId,
+        allowedWorkspaces: ["workspace-a"],
+        hasGrant: () => true,
+        assertCurrent: () => {},
+      },
+      sourceWorkspaceId: "workspace-a",
+      targetWorkspaceId: "workspace-a",
+      currentWorkspace,
+      probeTarget: vi.fn(async () => ({ workspaceId: "workspace-a", assertCurrent: () => {} })),
+    };
+    const request = input();
+    const transfer = () => service.transferLeadReports(request, handoff, briefEvidence);
+    try {
+      wake.mockImplementationOnce(() => {
+        throw new Error("interrupted after commit");
+      });
+      await expect(transfer()).rejects.toThrow("interrupted after commit");
+      expect(lead(source)).toBeUndefined();
+      expect(lead(target)).toMatchObject({ previousLeadSessionId: source });
+      expect(sent).not.toHaveBeenCalled();
+      expect(leadTransferred).not.toHaveBeenCalled();
+      expect(changed).not.toHaveBeenCalled();
+      expect(check).toHaveBeenCalledTimes(1);
+
+      wake.mockClear();
+      const result = await transfer();
+      expect(result).toMatchObject({ accepted: true, createdAt: lead(target)?.createdAt });
+      expect(wake).toHaveBeenCalledWith(source);
+      expect(leadTransferred).toHaveBeenCalledExactlyOnceWith(source, target);
+      expect(changed).toHaveBeenCalled();
+      expect(sent).toHaveBeenCalledTimes(1);
+      expect(sent.mock.calls[0]?.[0]).toBe(target);
+      expect(check).toHaveBeenCalledTimes(2);
+      expect(handoff.probeTarget).toHaveBeenCalledOnce();
+
+      registry.remove(target);
+      registry.create({
+        sessionId: target,
+        deviceId,
+        createdAt: new Date(Date.parse(result.createdAt) + 1000).toISOString(),
+        scope: defaultLeadScope(["workspace-a"]),
+      });
+      wake.mockClear();
+      leadTransferred.mockClear();
+      changed.mockClear();
+      sent.mockClear();
+      check.mockClear();
+      await expect(transfer()).resolves.toEqual(result);
+      expect(wake).not.toHaveBeenCalled();
+      expect(leadTransferred).not.toHaveBeenCalled();
+      expect(changed).not.toHaveBeenCalled();
+      expect(sent).not.toHaveBeenCalled();
+      expect(check).not.toHaveBeenCalled();
+    } finally {
+      wake.mockRestore();
+      await service.close();
+    }
+  });
+
   it("fences whole batches before old-side withdrawal and rechecks the original target after restart", async () => {
     const group = { id: "report-1", text: "Combined", mergedIds: ["report-2"] };
     const uncertain = { id: "report-3", text: "Unconfirmed" };
@@ -1167,6 +1258,28 @@ describe("Project Agent lead transfer", () => {
       expect(lead(target)).toBeUndefined();
     });
 
+    it("checks the raw workspace of an unsupported Worker and moves its record intact", async () => {
+      const unsupported = { ...lane, agent: "future-agent", workspaceId: "workspace-c" };
+      const stored = { ...lead(source)!, lanes: [unsupported] };
+      database
+        .prepare("UPDATE orchestration_leads SET record=? WHERE session_id=?")
+        .run(JSON.stringify(stored), source);
+      expect(registry.get(source)?.lanes).toEqual([]);
+
+      await expect(transfer(handoffFor(["workspace-a", "workspace-b"]))).rejects.toThrow(
+        "workspace_not_authorized",
+      );
+      expect(lead(source)).toEqual(stored);
+      expect(lead(target)).toBeUndefined();
+
+      await expect(
+        transfer(handoffFor(["workspace-a", "workspace-b", "workspace-c"])),
+      ).resolves.toMatchObject({ result: { accepted: true } });
+      expect(lead(source)).toBeUndefined();
+      const { temporaryTeamCover: _cover, ...movedWorker } = unsupported;
+      expect(lead(target)?.lanes).toEqual([movedWorker]);
+    });
+
     it.each(["workspace-a", "workspace-b"])(
       "rejects replay when the device has access only to %s",
       async (keptWorkspace) => {
@@ -1194,6 +1307,49 @@ describe("Project Agent lead transfer", () => {
       expect(lead(source)).toBeDefined();
       expect(lead(target)).toBeUndefined();
     });
+  });
+
+  it("never commits a transfer after the old report queue read times out", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const waiting = Promise.withResolvers<[]>();
+    const reading = Promise.withResolvers<void>();
+    const queued = vi.fn(() => {
+      reading.resolve();
+      return waiting.promise;
+    });
+    const pumps = new LeadReportPumps();
+    const transfers = new LeadReportTransfers(
+      registry,
+      { queued, check: async () => "clear" },
+      vi.fn(),
+    );
+    const request = input();
+    const transfer = () => transfers.transfer(pumps, request, context(), briefEvidence, () => true);
+    const refused = vi.fn();
+    const completed = vi.fn();
+    const observing = transfer().then(completed, (error: Error) => refused(error.message));
+    try {
+      await reading.promise;
+      expect(pumps.transferring(source)).toBe(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(refused).toHaveBeenCalledExactlyOnceWith("operation_busy");
+      expect(completed).not.toHaveBeenCalled();
+      expect(pumps.busy(source)).toBe(false);
+      expect(pumps.busy(target)).toBe(false);
+
+      waiting.resolve([]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lead(source)).toBeDefined();
+      expect(lead(target)).toBeUndefined();
+      expect(readControlReceipt(root, { requestId: request.requestId, deviceId })).toMatchObject({
+        found: false,
+      });
+      await expect(transfer()).resolves.toMatchObject({ accepted: true });
+    } finally {
+      waiting.resolve([]);
+      await observing;
+      vi.useRealTimers();
+    }
   });
 
   it("starts with a sealed, stable briefing before ordinary and quit reports after quota sorting", () => {
@@ -1259,4 +1415,30 @@ it("lets the current report attempt settle while fencing both sessions from new 
   expect(proceed).toHaveBeenCalledOnce();
   expect(pumps.busy("source")).toBe(false);
   expect(pumps.busy("target")).toBe(false);
+});
+
+it("releases the transfer fence at the deadline while a report is still sending", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const pumps = new LeadReportPumps();
+  pumps.start("source");
+  const proceed = vi.fn();
+  const refused = vi.fn();
+  const observing = pumps
+    .quiesce("source", "target", proceed)
+    .catch((error: Error) => refused(error.message));
+  try {
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(refused).toHaveBeenCalledExactlyOnceWith("operation_busy");
+    expect(pumps.transferring("source")).toBe(false);
+    expect(pumps.busy("source")).toBe(true);
+    expect(pumps.busy("target")).toBe(false);
+
+    pumps.finish("source");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(proceed).not.toHaveBeenCalled();
+  } finally {
+    pumps.finish("source");
+    await observing;
+    vi.useRealTimers();
+  }
 });

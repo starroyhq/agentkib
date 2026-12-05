@@ -695,12 +695,15 @@ export class OrchestrationService {
       evidence,
       (lead, entry) => this.#enabledReport(lead, entry),
     );
-    if (replayed) return result;
+    if (replayed && this.registry.get(targetSessionId)?.createdAt !== result.createdAt)
+      return result;
     if (!this.registry.get(sessionId)) await this.#clearLeadState(sessionId);
+    const target = this.registry.get(targetSessionId);
+    if (target?.createdAt !== result.createdAt) return result;
     this.lanes.leadTransferred?.(sessionId, targetSessionId);
     this.delegationChanged();
     this.#kickReports(targetSessionId);
-    void reports.recheck(this.registry.get(targetSessionId)).catch(() => undefined);
+    void reports.recheck(target).catch(() => undefined);
     return result;
   }
 

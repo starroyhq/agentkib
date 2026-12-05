@@ -237,7 +237,13 @@ export function commitLeadTransfer(
       leadCreatedAt: source.createdAt,
     });
     const workspaces = context.authorizedWorkspaceIds;
-    if (workspaces && todos.some(({ workspaceId }) => !workspaces.includes(workspaceId)))
+    if (
+      workspaces &&
+      (source.lanes.some(
+        (lane) => typeof lane?.workspaceId !== "string" || !workspaces.includes(lane.workspaceId),
+      ) ||
+        todos.some(({ workspaceId }) => !workspaces.includes(workspaceId)))
+    )
       throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
     const next = transferredLead(source, request, context);
     const open = openReportBatch(next);

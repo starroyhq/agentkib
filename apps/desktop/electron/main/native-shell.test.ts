@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BrowserWindow, type MenuItemConstructorOptions } from "electron";
-import { ElectronNativeShell } from "./native-shell";
+import {
+  ElectronNativeShell,
+  isWindows11AcrylicSupported,
+  resolvePopoverMaterial,
+  WINDOWS_ACRYLIC_ENABLED,
+} from "./native-shell";
 import type { SupportedLocale } from "../../src/core/types";
 
 interface FakeImage {
@@ -34,10 +39,29 @@ const electron = vi.hoisted(() => {
     };
     return value;
   };
+  const themeListeners = new Set<() => void>();
+  const childProcessGoneListeners = new Set<
+    (event: unknown, details: { type: string; reason: string }) => void
+  >();
   return {
     image,
+    osRelease: "24.5.0",
     trayIcon: "",
     reducedMotion: false,
+    dark: false,
+    reducedTransparency: false,
+    highContrast: false,
+    forcedColors: false,
+    themeListeners,
+    childProcessGoneListeners,
+    emitThemeUpdate: () => {
+      for (const listener of [...themeListeners]) listener();
+    },
+    emitChildProcessGone: (details: { type: string; reason?: string }) => {
+      for (const listener of [...childProcessGoneListeners]) {
+        listener({}, { reason: "crashed", ...details });
+      }
+    },
     workArea: { x: 0, y: 25, width: 1440, height: 875 },
     trays: [] as FakeTray[],
     windows: [] as FakeWindow[],
@@ -65,16 +89,44 @@ interface FakeWindow {
   url?: string;
   visible: boolean;
   bounds?: { x: number; y: number; width: number; height: number };
+  vibrancy?: string | null;
+  backgroundMaterial?: string;
+  backgroundColor?: string;
+  setVibrancy: ReturnType<typeof vi.fn>;
+  setBackgroundMaterial: ReturnType<typeof vi.fn>;
+  setBackgroundColor: ReturnType<typeof vi.fn>;
   webContents: { send: ReturnType<typeof vi.fn> };
 }
 
+vi.mock("node:os", () => ({
+  default: { release: () => electron.osRelease },
+  release: () => electron.osRelease,
+}));
+
 vi.mock("electron", () => ({
-  app: { getName: () => "AgentKib" },
+  app: {
+    getName: () => "AgentKib",
+    on: (
+      event: string,
+      listener: (event: unknown, details: { type: string; reason: string }) => void,
+    ) => {
+      if (event === "child-process-gone") electron.childProcessGoneListeners.add(listener);
+    },
+    off: (
+      event: string,
+      listener: (event: unknown, details: { type: string; reason: string }) => void,
+    ) => {
+      if (event === "child-process-gone") electron.childProcessGoneListeners.delete(listener);
+    },
+  },
   BrowserWindow: class {
     options: Record<string, unknown>;
     url?: string;
     visible = false;
     bounds?: FakeWindow["bounds"];
+    vibrancy?: string | null;
+    backgroundMaterial?: string;
+    backgroundColor?: string;
     handlers = new Map<string, () => void>();
     webContents = {
       send: electron.send,
@@ -82,8 +134,20 @@ vi.mock("electron", () => ({
       on: vi.fn(),
       mainFrame: {},
     };
+    setVibrancy = vi.fn((value: string | null) => {
+      this.vibrancy = value;
+    });
+    setBackgroundMaterial = vi.fn((value: string) => {
+      this.backgroundMaterial = value;
+    });
+    setBackgroundColor = vi.fn((value: string) => {
+      this.backgroundColor = value;
+    });
     constructor(options: Record<string, unknown> = {}) {
       this.options = options;
+      this.vibrancy = options.vibrancy as string | undefined;
+      this.backgroundMaterial = options.backgroundMaterial as string | undefined;
+      this.backgroundColor = options.backgroundColor as string | undefined;
       electron.windows.push(this as unknown as FakeWindow);
     }
     setVisibleOnAllWorkspaces() {}
@@ -124,7 +188,26 @@ vi.mock("electron", () => ({
     createFromBitmap: (buffer: Buffer) => electron.image(buffer.toString()),
     createEmpty: () => electron.image("empty"),
   },
-  nativeTheme: { shouldUseDarkColors: false },
+  nativeTheme: {
+    get shouldUseDarkColors() {
+      return electron.dark;
+    },
+    get prefersReducedTransparency() {
+      return electron.reducedTransparency;
+    },
+    get shouldUseHighContrastColors() {
+      return electron.highContrast;
+    },
+    get inForcedColorsMode() {
+      return electron.forcedColors;
+    },
+    on: (event: string, listener: () => void) => {
+      if (event === "updated") electron.themeListeners.add(listener);
+    },
+    off: (event: string, listener: () => void) => {
+      if (event === "updated") electron.themeListeners.delete(listener);
+    },
+  },
   screen: { getDisplayNearestPoint: () => ({ workArea: electron.workArea }) },
   shell: {},
   systemPreferences: {
@@ -184,7 +267,7 @@ function platform(value: string) {
   Object.defineProperty(process, "platform", { ...platformDescriptor, value });
 }
 
-function start(locale: SupportedLocale = "en-US") {
+function start(locale: SupportedLocale = "en-US", extra: { windowsAcrylicEnabled?: boolean } = {}) {
   const mainWindow = new BrowserWindow({ show: false });
   const showMainWindow = vi.fn();
   const shell = new ElectronNativeShell({
@@ -196,6 +279,7 @@ function start(locale: SupportedLocale = "en-US") {
     locale,
     showMainWindow,
     requestQuit: vi.fn(),
+    ...extra,
   });
   shell.create();
   return { shell, showMainWindow, mainWindow };
@@ -230,14 +314,111 @@ function submenu(label: string) {
 beforeEach(() => {
   platform("darwin");
   vi.clearAllMocks();
+  electron.osRelease = "24.5.0";
   electron.trayIcon = "";
   electron.reducedMotion = false;
+  electron.dark = false;
+  electron.reducedTransparency = false;
+  electron.highContrast = false;
+  electron.forcedColors = false;
+  electron.themeListeners.clear();
+  electron.childProcessGoneListeners.clear();
   electron.workArea = { x: 0, y: 25, width: 1440, height: 875 };
   electron.trays.length = 0;
   electron.windows.length = 0;
 });
 afterEach(() => {
   Object.defineProperty(process, "platform", platformDescriptor);
+});
+
+describe("popover native material resolution", () => {
+  it("picks vibrancy on macOS, gates Windows acrylic off until verified, and falls back to solid on GPU crash or a11y", () => {
+    expect(WINDOWS_ACRYLIC_ENABLED).toBe(false);
+    expect(isWindows11AcrylicSupported("10.0.22621")).toBe(true);
+    expect(isWindows11AcrylicSupported("10.0.26100")).toBe(true);
+    expect(isWindows11AcrylicSupported("10.0.22000")).toBe(false);
+    expect(isWindows11AcrylicSupported("10.0.19045")).toBe(false);
+
+    expect(
+      resolvePopoverMaterial({
+        platform: "darwin",
+        osRelease: "24.5.0",
+        reducedTransparency: false,
+        highContrast: false,
+        forcedColors: false,
+      }),
+    ).toBe("vibrancy");
+    // Windows defaults to solid while WINDOWS_ACRYLIC_ENABLED is false.
+    expect(
+      resolvePopoverMaterial({
+        platform: "win32",
+        osRelease: "10.0.22621",
+        reducedTransparency: false,
+        highContrast: false,
+        forcedColors: false,
+      }),
+    ).toBe("solid");
+    // Preserved Windows 11 22H2+ Acrylic path when the feature switch is enabled.
+    expect(
+      resolvePopoverMaterial({
+        platform: "win32",
+        osRelease: "10.0.22621",
+        reducedTransparency: false,
+        highContrast: false,
+        forcedColors: false,
+        windowsAcrylicEnabled: true,
+      }),
+    ).toBe("acrylic");
+    expect(
+      resolvePopoverMaterial({
+        platform: "win32",
+        osRelease: "10.0.19045",
+        reducedTransparency: false,
+        highContrast: false,
+        forcedColors: false,
+        windowsAcrylicEnabled: true,
+      }),
+    ).toBe("solid");
+    expect(
+      resolvePopoverMaterial({
+        platform: "darwin",
+        osRelease: "24.5.0",
+        reducedTransparency: true,
+        highContrast: false,
+        forcedColors: false,
+      }),
+    ).toBe("solid");
+    expect(
+      resolvePopoverMaterial({
+        platform: "darwin",
+        osRelease: "24.5.0",
+        reducedTransparency: false,
+        highContrast: false,
+        forcedColors: false,
+        gpuCrashed: true,
+      }),
+    ).toBe("solid");
+    expect(
+      resolvePopoverMaterial({
+        platform: "win32",
+        osRelease: "10.0.22621",
+        reducedTransparency: false,
+        highContrast: true,
+        forcedColors: false,
+        windowsAcrylicEnabled: true,
+      }),
+    ).toBe("solid");
+    expect(
+      resolvePopoverMaterial({
+        platform: "win32",
+        osRelease: "10.0.22621",
+        reducedTransparency: false,
+        highContrast: false,
+        forcedColors: true,
+        windowsAcrylicEnabled: true,
+      }),
+    ).toBe("solid");
+  });
 });
 
 describe("native text selection menu", () => {
@@ -341,16 +522,16 @@ describe("native navigation shortcuts", () => {
 
 describe("menu bar icon and popover", () => {
   const appName = "AgentKib";
-  function startTray(value: string) {
+  function startTray(value: string, extra: { windowsAcrylicEnabled?: boolean } = {}) {
     platform(value);
     electron.trayIcon = "idle";
-    const started = start();
+    const started = start("en-US", extra);
     return { ...started, tray: electron.trays[0], popover: () => electron.windows.at(-1)! };
   }
   const labels = (items: MenuItemConstructorOptions[]) =>
     items.map((item) => item.label ?? item.type);
 
-  it("opens the popover on click and keeps only open and quit for the right click", async () => {
+  it("opens the popover on click with macOS vibrancy and keeps only open and quit for right click", async () => {
     const { shell, tray, popover, showMainWindow } = startTray("darwin");
     expect(tray.contextMenu).toBeUndefined();
     tray.handlers.get("right-click")!();
@@ -365,24 +546,86 @@ describe("menu bar icon and popover", () => {
     tray.handlers.get("click")!({}, tray.getBounds());
     await vi.waitFor(() => expect(popover().visible).toBe(true));
     expect(popover().url).toBe("http://localhost/test?surface=menubar");
-    // Centred under the icon, just below the menu bar.
-    expect(popover().bounds).toEqual({ x: 832, y: 30, width: 360, height: 480 });
+    expect(popover().options).toMatchObject({
+      vibrancy: "popover",
+      visualEffectState: "active",
+      backgroundColor: "#00000000",
+      roundedCorners: true,
+    });
+    // Centred under the icon, 6 px below the macOS menu bar.
+    expect(popover().bounds).toEqual({ x: 832, y: 30, width: 360, height: 320 });
     tray.handlers.get("click")!({}, tray.getBounds());
     await vi.waitFor(() => expect(popover().visible).toBe(false));
   });
 
-  it("follows the content's height within the screen", async () => {
+  it("switches live between macOS vibrancy and solid D22 background when reduced transparency changes", async () => {
+    const { shell, tray, popover } = startTray("darwin");
+    tray.handlers.get("click")!({}, tray.getBounds());
+    await vi.waitFor(() => expect(popover().visible).toBe(true));
+    expect(popover().vibrancy).toBe("popover");
+
+    electron.reducedTransparency = true;
+    electron.emitThemeUpdate();
+    expect(popover().setVibrancy).toHaveBeenLastCalledWith(null);
+    expect(popover().setBackgroundColor).toHaveBeenLastCalledWith("#ffffff");
+    expect(electron.send).toHaveBeenLastCalledWith("agentkib:popover-material-changed", "solid");
+
+    electron.dark = true;
+    electron.emitThemeUpdate();
+    expect(popover().setBackgroundColor).toHaveBeenLastCalledWith("#16181d");
+
+    electron.reducedTransparency = false;
+    electron.emitThemeUpdate();
+    expect(popover().setVibrancy).toHaveBeenLastCalledWith("popover");
+    expect(popover().setBackgroundColor).toHaveBeenLastCalledWith("#00000000");
+    expect(electron.send).toHaveBeenLastCalledWith("agentkib:popover-material-changed", "vibrancy");
+
+    shell.destroy();
+    expect(electron.themeListeners.size).toBe(0);
+    expect(electron.childProcessGoneListeners.size).toBe(0);
+  });
+
+  it("switches live to solid after a GPU process crash while ignoring other child processes", async () => {
+    const { shell, tray, popover } = startTray("darwin");
+    tray.handlers.get("click")!({}, tray.getBounds());
+    await vi.waitFor(() => expect(popover().visible).toBe(true));
+    expect(popover().vibrancy).toBe("popover");
+    electron.send.mockClear();
+
+    // Non-GPU process crash leaves native vibrancy untouched.
+    electron.emitChildProcessGone({ type: "Utility", reason: "crashed" });
+    expect(popover().vibrancy).toBe("popover");
+    expect(popover().setVibrancy).not.toHaveBeenCalled();
+    expect(electron.send).not.toHaveBeenCalled();
+
+    // GPU process crash switches popover live to solid and keeps it solid until restart.
+    electron.emitChildProcessGone({ type: "GPU", reason: "crashed" });
+    expect(popover().setVibrancy).toHaveBeenLastCalledWith(null);
+    expect(popover().setBackgroundColor).toHaveBeenLastCalledWith("#ffffff");
+    expect(electron.send).toHaveBeenLastCalledWith("agentkib:popover-material-changed", "solid");
+    expect(shell.popoverMaterial()).toBe("solid");
+
+    electron.dark = true;
+    electron.emitThemeUpdate();
+    expect(popover().setBackgroundColor).toHaveBeenLastCalledWith("#16181d");
+    expect(shell.popoverMaterial()).toBe("solid");
+
+    shell.destroy();
+    expect(electron.childProcessGoneListeners.size).toBe(0);
+  });
+
+  it("follows the content's height within the 180–480 px bounds", async () => {
     const { shell, tray, popover } = startTray("darwin");
     tray.handlers.get("click")!({}, tray.getBounds());
     await vi.waitFor(() => expect(popover().visible).toBe(true));
     const sender = popover().webContents as never;
     shell.resizePopover(sender, 900);
-    expect(popover().bounds?.height).toBe(720);
+    expect(popover().bounds?.height).toBe(480);
     shell.resizePopover(sender, 120);
-    expect(popover().bounds?.height).toBe(200);
+    expect(popover().bounds?.height).toBe(180);
     // Only the popover's own page sizes it.
-    shell.resizePopover({} as never, 600);
-    expect(popover().bounds?.height).toBe(200);
+    shell.resizePopover({} as never, 400);
+    expect(popover().bounds?.height).toBe(180);
   });
 
   it("shows a dot and the count while something waits", () => {
@@ -450,7 +693,8 @@ describe("menu bar icon and popover", () => {
     ]);
   });
 
-  it("opens the popover above a Windows taskbar icon, with the count in the tooltip", async () => {
+  it("uses solid D22 background by default on Windows 11 with 8 px taskbar gap while acrylic is gated off", async () => {
+    electron.osRelease = "10.0.22621";
     const { shell, tray, popover } = startTray("win32");
     electron.workArea = { x: 0, y: 0, width: 1920, height: 1040 };
     shell.setSessionStatus({ needsYou: 1, running: 0 });
@@ -459,7 +703,39 @@ describe("menu bar icon and popover", () => {
     expect(tray.tooltip).toBe(shell.translate("tray.tooltipNeedsYou", { appName, count: 1 }));
     tray.handlers.get("click")!({}, { x: 1800, y: 1045, width: 24, height: 30 });
     await vi.waitFor(() => expect(popover().visible).toBe(true));
-    expect(popover().bounds).toEqual({ x: 1554, y: 559, width: 360, height: 480 });
+    expect(popover().options.backgroundMaterial).toBeUndefined();
+    expect(popover().options.backgroundColor).toBe("#ffffff");
+    expect(popover().bounds).toEqual({ x: 1552, y: 717, width: 360, height: 320 });
+  });
+
+  it("opens the popover above a Windows 11 taskbar with acrylic material when the switch is enabled", async () => {
+    electron.osRelease = "10.0.22621";
+    const { tray, popover } = startTray("win32", { windowsAcrylicEnabled: true });
+    electron.workArea = { x: 0, y: 0, width: 1920, height: 1040 };
+    tray.handlers.get("click")!({}, { x: 1800, y: 1045, width: 24, height: 30 });
+    await vi.waitFor(() => expect(popover().visible).toBe(true));
+    expect(popover().options).toMatchObject({
+      backgroundMaterial: "acrylic",
+      backgroundColor: "#00000000",
+    });
+    expect(popover().bounds).toEqual({ x: 1552, y: 717, width: 360, height: 320 });
+
+    electron.highContrast = true;
+    electron.emitThemeUpdate();
+    expect(popover().setBackgroundMaterial).toHaveBeenLastCalledWith("none");
+    expect(popover().setBackgroundColor).toHaveBeenLastCalledWith("#ffffff");
+    expect(electron.send).toHaveBeenLastCalledWith("agentkib:popover-material-changed", "solid");
+  });
+
+  it("falls back to solid D22 background on Windows 10 even when the acrylic switch is enabled", async () => {
+    electron.osRelease = "10.0.19045";
+    electron.dark = true;
+    const { tray, popover } = startTray("win32", { windowsAcrylicEnabled: true });
+    electron.workArea = { x: 0, y: 0, width: 1920, height: 1040 };
+    tray.handlers.get("click")!({}, { x: 1800, y: 1045, width: 24, height: 30 });
+    await vi.waitFor(() => expect(popover().visible).toBe(true));
+    expect(popover().options.backgroundMaterial).toBeUndefined();
+    expect(popover().options.backgroundColor).toBe("#16181d");
   });
 
   it("opens the main window at the page the popover asks for", async () => {

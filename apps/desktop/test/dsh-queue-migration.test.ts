@@ -5,6 +5,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import {
+  LeadRegistry,
+  defaultLeadScope,
+} from "../../../packages/backend/src/orchestration-registry";
+import { serialQueuePrefix } from "../../../packages/backend/src/sessions/worker-queue-withdrawal";
 import { unconfirmedQueuePause } from "../../../packages/backend/src/agents/claude/claude-schedule-recovery";
 import {
   DshQueueMigration,
@@ -14,6 +20,7 @@ import {
   claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
+  observeManagedCommandResolutions,
 } from "../../../packages/backend/src/managed-ledger";
 import {
   checkQueueMigration,
@@ -196,7 +203,7 @@ describe("DSH queue migration journal", () => {
       sessionId: "session",
       nativeId: "native",
       workspaceId: "workspace",
-      key: "scope",
+      key: `${serialQueuePrefix}session:${"f".repeat(64)}`,
     };
     const copy = {
       id: "queue-native",
@@ -226,6 +233,7 @@ describe("DSH queue migration journal", () => {
       finishManagedCommand(root, requestId, {
         accepted: outcomes === "accepted",
         controlOutcome: outcomes,
+        queuedSubmission: { id: copy.id },
       });
     };
     const restart = () => {
@@ -233,6 +241,7 @@ describe("DSH queue migration journal", () => {
       return { reopened, journal: new DshQueueMigration(reopened, clock) };
     };
     return {
+      root,
       target,
       copy,
       store,
@@ -279,6 +288,108 @@ describe("DSH queue migration journal", () => {
     expect(next.prepare(f.target, f.copy)).toBe("recut");
   });
 
+  function registerDelegatedCopy(f: ReturnType<typeof journal>) {
+    const registry = new LeadRegistry(f.root, "before");
+    registry.create({
+      sessionId: "lead",
+      deviceId: "device-a",
+      createdAt: new Date().toISOString(),
+      paused: false,
+      reason: null,
+      scope: defaultLeadScope([f.target.workspaceId]),
+    });
+    registry.registerWorkers(
+      "lead",
+      () => [
+        {
+          id: "lane",
+          name: "worker-1",
+          sessionId: f.target.sessionId,
+          workspaceId: f.target.workspaceId,
+          agent: "deepseek-harness",
+          policyId: null,
+          title: null,
+          createdAt: new Date().toISOString(),
+          reportedTurns: [],
+          lastReport: null,
+        },
+      ],
+      null,
+    );
+    registry.rememberWorkerTask("lead", "lane", f.copy.requestId, "Delegated before migration");
+    return registry;
+  }
+
+  it.each([
+    [true, "accepted", false],
+    [false, "accepted", false],
+    [true, "unknown", false],
+    [false, "unknown", false],
+    [false, "unknown", true],
+  ] as const)(
+    "withdraws a delegated native copy (cut before release=%s, admission %s, remove Worker=%s)",
+    async (cutFirst, outcome, removeWorker) => {
+      const f = journal();
+      f.admit({}, outcome);
+      const registry = registerDelegatedCopy(f);
+      const settled = vi.fn();
+      const unsubscribe = observeManagedCommandResolutions(f.root, settled);
+      expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
+      expect(f.migration.claimCut(f.target, f.copy)).toBe(true);
+      if (cutFirst) expect(f.migration.finishCut(f.target, f.copy, 4)).toBe(true);
+      if (removeWorker) registry.update("lead", (lead) => (lead.lanes = []));
+      else expect(registry.remove("lead")).toBe(true);
+      if (!cutFirst) expect(f.migration.finishCut(f.target, f.copy, 4)).toBe(true);
+      expect(
+        f.store.peek(f.target.key)?.work.filter(({ status }) => status !== "cancelled"),
+      ).toEqual([]);
+      expect(
+        readControlReceipt(f.root, { requestId: f.copy.requestId, deviceId: "device-a" }),
+      ).toMatchObject({
+        status: "not-dispatched",
+        ack: { reason: "worker-removed" },
+      });
+      await Promise.resolve();
+      unsubscribe();
+      expect(settled).toHaveBeenCalledExactlyOnceWith(f.copy.requestId);
+    },
+  );
+
+  it.each([true, false])(
+    "keeps an unconfirmed cut paused (promoted before release=%s)",
+    (before) => {
+      const f = journal();
+      f.admit({}, "unknown");
+      const registry = registerDelegatedCopy(f);
+      expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
+      expect(f.migration.claimCut(f.target, f.copy)).toBe(true);
+      const receipt = () =>
+        readControlReceipt(f.root, {
+          requestId: f.copy.requestId,
+          deviceId: "device-a",
+        });
+      const original = receipt();
+      if (!before) expect(registry.remove("lead")).toBe(true);
+      f.migration.notePresence(f.target, f.copy.requestId, "absent");
+      f.advance(10_000);
+      f.migration.notePresence(f.target, f.copy.requestId, "absent");
+      if (before) expect(registry.remove("lead")).toBe(true);
+      expect(f.store.peek(f.target.key)).toMatchObject({
+        paused: true,
+        queueResumeRequired: true,
+        reason: unconfirmedQueuePause,
+        work: [
+          {
+            status: "pending",
+            originRequestId: f.copy.requestId,
+            dshQueueMigration: { requestId: f.copy.requestId, cursor: null },
+          },
+        ],
+      });
+      expect(receipt()).toEqual(original);
+    },
+  );
+
   it("retires a consumed copy during the native take window without publishing another input", () => {
     const f = journal();
     f.admit();
@@ -314,6 +425,33 @@ describe("DSH queue migration journal", () => {
     });
   });
 
+  it("makes persistently unknown cuts visible and paused at the deadline after restart", async () => {
+    const f = journal();
+    f.admit();
+    f.migration.prepare(f.target, f.copy);
+    f.migration.claimCut(f.target, f.copy);
+    const connection = {
+      pendingRequests: async () => [],
+      presence: vi.fn(async () => "unknown"),
+      copy: vi.fn(),
+      cut: vi.fn(),
+    };
+    await expect(migrateDshQueue(f.migration, f.target, connection)).resolves.toBe(false);
+    f.advance(599_999);
+    const { reopened, journal: next } = f.restart();
+    await expect(migrateDshQueue(next, f.target, connection)).resolves.toBe(false);
+    expect(reopened.peek(f.target.key)?.work ?? []).toEqual([]);
+    f.advance(1);
+    await expect(migrateDshQueue(next, f.target, connection)).resolves.toBe(true);
+    expect(reopened.peek(f.target.key)).toMatchObject({
+      paused: true,
+      queueResumeRequired: true,
+      reason: unconfirmedQueuePause,
+      work: [{ status: "pending", originRequestId: f.copy.requestId }],
+    });
+    expect(connection.cut).not.toHaveBeenCalled();
+  });
+
   it("ships the cut only for a host-owned request with a durable copy and intent", async () => {
     const f = journal();
     f.admit();
@@ -346,7 +484,7 @@ describe("DSH queue migration journal", () => {
     ]);
   });
 
-  it.each(["changed", "unknown"] as const)(
+  it.each(["changed", "absent", "unknown"] as const)(
     "keeps native work followed by the reclaimed suffix when a middle cut is %s",
     async (failure) => {
       const f = journal();
@@ -368,15 +506,16 @@ describe("DSH queue migration journal", () => {
           original.filter(({ requestId }) => requestIds.includes(requestId)),
         cut: vi.fn(async ({ requestId }) => {
           if (fail && requestId === middle) {
-            if (failure === "unknown") pending.splice(pending.indexOf(requestId), 1);
-            return { status: failure };
+            if (failure !== "changed") pending.splice(pending.indexOf(requestId), 1);
+            return { status: failure === "changed" ? "changed" : "unknown" };
           }
           const at = pending.indexOf(requestId);
           expect(at).toBeGreaterThanOrEqual(0);
           pending.splice(at, 1);
           return { status: "removed", cursor: cursor++ };
         }),
-        presence: async (requestId: string) => (pending.includes(requestId) ? "queued" : "absent"),
+        presence: async (requestId: string) =>
+          pending.includes(requestId) ? "queued" : failure === "unknown" ? "unknown" : "absent",
       };
       const hostIds = (store: ClaudeHostStateStore) =>
         (store.peek(f.target.key)?.work ?? []).map(({ originRequestId }) => originRequestId);
@@ -388,16 +527,16 @@ describe("DSH queue migration journal", () => {
 
       const { reopened, journal: next } = f.restart();
       fail = false;
-      if (failure === "unknown") {
+      if (failure !== "changed") {
         await expect(migrateDshQueue(next, f.target, connection)).resolves.toBe(false);
         expect(pending).toEqual(ids.slice(0, 1));
         expect(hostIds(reopened)).toEqual([ids[2]]);
-        f.advance(10_000);
+        f.advance(failure === "unknown" ? 600_000 : 10_000);
       }
       await expect(migrateDshQueue(next, f.target, connection)).resolves.toBe(true);
       expect(pending).toEqual([]);
       expect(hostIds(reopened)).toEqual(ids);
-      if (failure === "unknown")
+      if (failure !== "changed")
         expect(reopened.peek(f.target.key)).toMatchObject({
           paused: true,
           reason: unconfirmedQueuePause,

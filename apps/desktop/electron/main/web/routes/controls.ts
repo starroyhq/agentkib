@@ -28,7 +28,7 @@ import {
   type SessionTurnSnapshot,
 } from "../session-control-reasons";
 import { workspaceResumeConfirmation } from "../codex-workspace-resume";
-import { HttpError } from "../http-error";
+import { HttpError, WebAdmissionBusyError } from "../http-error";
 import { continuationRuntimeRefusal } from "../continuation-reason";
 import { replayClaudeAttachments } from "../claude-attachment-receipts";
 import { workspaceFileScope } from "../workspace-file-scope";
@@ -319,7 +319,7 @@ export async function handleControlPost(
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.duplicateRequest);
   }
   if (svc.active.has(sessionId) && !parallelStop)
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+    throw new WebAdmissionBusyError(svc.active.get(sessionId));
   if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidRevision);
   const params: Record<string, unknown> = {
@@ -341,11 +341,10 @@ export async function handleControlPost(
     interactionDecisionId,
   );
   let historyScopeKey: string | undefined;
-  if (svc.admission && !parallelStop)
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+  if (svc.admission && !parallelStop) throw new WebAdmissionBusyError(svc.admissionHolder);
   svc.rate(`control:${hash}`, 30);
   if (!interactionDecisionId) rememberRequest(svc.requests, requestId);
-  const slot = parallelStop ? undefined : reserveTurnAdmission(svc, sessionId);
+  const slot = parallelStop ? undefined : reserveTurnAdmission(svc, operation, sessionId);
   const boot = svc.bootId;
   let dispatched = false;
   let newlyPinnedDevice: string | undefined;
@@ -378,7 +377,7 @@ export async function handleControlPost(
         : undefined;
     const managedStop = operation === "stop" && snapshot?.executionMode === "claude-managed";
     if (parallelStop && !managedStop)
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+      throw new WebAdmissionBusyError(svc.active.get(sessionId) ?? svc.admissionHolder);
     const semanticSend = usesClaudeSendAdmission(operation, snapshot);
     if (
       !snapshot?.runtimeBootId ||

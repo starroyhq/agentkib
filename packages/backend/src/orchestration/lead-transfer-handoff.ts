@@ -103,6 +103,9 @@ export async function prepareLeadTransferHandoff(
     deviceId: authority.deviceId,
     sourceWorkspaceId,
     targetWorkspaceId,
+    ...(authority.deviceId !== PROJECT_AGENT_LOCAL_OWNER && {
+      authorizedWorkspaceIds: authority.allowedWorkspaces,
+    }),
     assertCurrent() {
       assertLeadTransferAuthority(authority, beforeDelete);
       requireWorkspaces(authority, workspaces);

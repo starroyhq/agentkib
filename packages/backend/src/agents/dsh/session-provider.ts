@@ -163,12 +163,6 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
     return this.#invoke("live", { operation: "live", sessionId, experimentalEnabled });
   }
 
-  workerLive(sessionId: string) {
-    if (!this.bridge) throw new Error("session-unavailable");
-    const live = this.bridge.live(sessionId, true);
-    return { ...live, workerRoleContextGeneration: live.connectionGeneration };
-  }
-
   query(value: SessionQuery) {
     return this.#invoke(value.operation, { ...value });
   }

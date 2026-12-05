@@ -1,6 +1,7 @@
+import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
 import { EventEmitter } from "node:events";
 import { ControlReceiptObservation } from "./control-receipt-observation";
-import { ClaudeHostScheduler } from "./claude-scheduler";
+import type { ClaudeHostScheduler } from "./claude-scheduler";
 
 /**
  * Request IDs this host dispatched. They stop a retry from being dispatched again before its
@@ -20,10 +21,15 @@ export function rememberRequest(requests: Set<string>, requestId: string): void 
   }
 }
 
+export function webControlLock(operation: string): LocalRuntimeTraceLockHolder {
+  return { operation, startedAt: Date.now() };
+}
+
 export function createWebControlState() {
   return {
     admission: false,
-    active: new Set<string>(),
+    admissionHolder: undefined as LocalRuntimeTraceLockHolder | undefined,
+    active: new Map<string, LocalRuntimeTraceLockHolder>(),
     receiptObservation: new ControlReceiptObservation(),
     requests: new Set<string>(),
     events: new EventEmitter().setMaxListeners(64),

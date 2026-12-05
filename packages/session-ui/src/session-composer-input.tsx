@@ -56,7 +56,7 @@ function transferredFiles(data: DataTransfer, dropped = false): File[] {
   });
 }
 
-function useEnterSends() {
+export function useEnterSends() {
   const coarsePointer = () =>
     typeof window !== "undefined" ? window.matchMedia?.("(pointer: coarse)") : undefined;
   const [coarse, setCoarse] = useState(() => coarsePointer()?.matches ?? false);
@@ -71,7 +71,7 @@ function useEnterSends() {
   return !coarse;
 }
 
-function isSendEnter(event: KeyboardEvent<HTMLTextAreaElement>, composing: boolean) {
+export function isSendEnter(event: KeyboardEvent<HTMLTextAreaElement>, composing: boolean) {
   return (
     !event.defaultPrevented &&
     event.key === "Enter" &&

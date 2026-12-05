@@ -145,6 +145,8 @@ export interface SessionStateFacts {
     queueUpdates: boolean;
     /** The host verified the identity of its own process and can stop it. */
     canEndProcess: boolean;
+    /** The host verified that rebooting the same machine will clear this writer fence. */
+    hostRestart?: boolean;
     /** The host verified a separate fork from the source's completed history. */
     canFork: boolean;
     canRestartWorker: boolean;
@@ -511,6 +513,7 @@ function recoveryFor(
     case "writer-unconfirmed":
       if (allowed("endProcess")) return action("end-process");
       if (allowed("fork")) return action("fork");
+      if (hints.hostRestart) return automatic("host-restart");
       break;
     case "connection-lost":
       if (facts.surface === "desktop" && hints.reconnect) return action("reconnect");
@@ -621,6 +624,13 @@ export function deriveSessionStateWithDiagnostics(facts: SessionStateFacts) {
             recovery.action === "end-process"))
       )
         recoveries.push(action("fork"));
+      if (
+        reason === "writer-unconfirmed" &&
+        facts.recovery.hostRestart &&
+        recovery?.kind === "action" &&
+        recovery.action === "fork"
+      )
+        recoveries.push(automatic("host-restart"));
       return [
         key,
         {

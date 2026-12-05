@@ -81,6 +81,10 @@ export async function routeDshHostQueue(
   return operation === "queue-steer" ? unavailable : serial.control(input, delegated);
 }
 
+const MIGRATION_RETRY_MIN_MS = 10_000;
+const MIGRATION_RETRY_MAX_MS = 60_000;
+type MigrationCheck = { dirty: boolean; delay: number; retry?: ReturnType<typeof setTimeout> };
+
 type QueueBridge = Pick<
   DshBridge,
   | "queueMigrationConnection"
@@ -93,7 +97,7 @@ type QueueBridge = Pick<
 
 export class DshHostQueue {
   #journal: DshQueueMigration;
-  #checks = new Map<string, { dirty: boolean; retry?: ReturnType<typeof setTimeout> }>();
+  #checks = new Map<string, MigrationCheck>();
 
   constructor(
     private readonly serial: SerialSessionQueue,
@@ -177,6 +181,7 @@ export class DshHostQueue {
       ...live,
       queueEnabled: live.status !== "unsupported" && !dispatchBlocked,
       sendEnabled: live.sendEnabled && !dispatchBlocked,
+      ...(dispatchBlocked && !live.reason && { reason: codes.workerQueuePaused }),
       ...((queue.paused || dispatchBlocked) && {
         workerQueue: {
           paused: true,
@@ -199,11 +204,14 @@ export class DshHostQueue {
 
   observe(sessionId: string) {
     const current = this.#checks.get(sessionId);
-    if (current && !current.retry) {
+    if (current) {
       current.dirty = true;
       return;
     }
-    if (current?.retry) clearTimeout(current.retry);
+    this.#check(sessionId, MIGRATION_RETRY_MIN_MS);
+  }
+
+  #check(sessionId: string, delay: number) {
     const scope = this.#scope(sessionId);
     const native = this.bridge.queueMigrationConnection(sessionId);
     if (
@@ -215,23 +223,22 @@ export class DshHostQueue {
       this.#checks.delete(sessionId);
       return;
     }
-    const check: { dirty: boolean; retry?: ReturnType<typeof setTimeout> } = { dirty: false };
+    const check: MigrationCheck = { dirty: false, delay };
     this.#checks.set(sessionId, check);
     void migrateDshQueue(this.#journal, scope, native.connection)
       .catch(() => false)
       .then((complete) => {
         if (this.#checks.get(sessionId) !== check) return;
-        if (check.dirty) {
-          this.#checks.delete(sessionId);
-          this.observe(sessionId);
-          return;
-        }
         if (!complete && this.#journal.copies(scope).length) {
-          check.retry = setTimeout(() => this.observe(sessionId), 10_000);
+          check.retry = setTimeout(
+            () => this.#check(sessionId, Math.min(check.delay * 2, MIGRATION_RETRY_MAX_MS)),
+            check.delay,
+          );
           check.retry.unref?.();
           return;
         }
         this.#checks.delete(sessionId);
+        if (check.dirty) this.observe(sessionId);
       })
       .catch(() => this.#checks.delete(sessionId));
   }

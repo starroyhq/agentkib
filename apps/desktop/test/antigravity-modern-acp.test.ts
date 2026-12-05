@@ -14,6 +14,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ANTIGRAVITY_ACP_DISABLED } from "../../../packages/backend/src/agents/antigravity/acp-enabled";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import {
   AntigravityAcp,
@@ -201,6 +202,23 @@ describe("Antigravity optional ACP history", () => {
       });
     await expect(sessions.list(cwd)).rejects.toThrow("session-unavailable");
     expect(prepare).toHaveBeenCalledExactlyOnceWith(process.execPath, expect.any(Function));
+  });
+
+  it("refuses to load history when the host switch turns off during the writer check", async () => {
+    const f = fixture();
+    let revision: number | undefined = 1;
+    const beforeReplay = vi.fn(async () => {
+      revision = undefined;
+    });
+    const sessions = new AntigravitySessions(f.environment, () => revision, beforeReplay);
+    cleanups.push(() => sessions.close());
+
+    await expect(sessions.readReplay("synthetic-session", undefined, f.workspace)).rejects.toThrow(
+      ANTIGRAVITY_ACP_DISABLED,
+    );
+    expect(beforeReplay).toHaveBeenCalledOnce();
+    expect(f.requests()).toContainEqual({ method: "session/list" });
+    expect(f.requests()).not.toContainEqual({ method: "session/load" });
   });
 
   it("treats a missing optional server as an empty complete source without spawning a process", async () => {

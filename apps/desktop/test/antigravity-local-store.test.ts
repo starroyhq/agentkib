@@ -400,6 +400,34 @@ describe("offline Antigravity histories", () => {
     }
   });
 
+  it("rereads the host policy for search and handoff workers after their first read", () => {
+    const data = mkdtempSync(path.join(tmpdir(), "agentkib-worker-policy-"));
+    const backend = new BackendStore(path.join(data, "agentkib.db"));
+    const commands = new Commands();
+    const { readers, providerPolicy: workerPolicy } = SessionReaders.forReadWorker(
+      backend.sessions,
+      commands,
+      {},
+      { profiles: () => [] },
+      data,
+    );
+    try {
+      const hostPolicy = new ProviderPolicy(data, {});
+      expect(workerPolicy?.launchRevision("antigravity")).toBe(0);
+
+      hostPolicy.change("antigravity", false, () => {});
+      expect(workerPolicy?.launchRevision("antigravity")).toBeUndefined();
+
+      hostPolicy.change("antigravity", true, () => {});
+      expect(workerPolicy?.launchRevision("antigravity")).toBeGreaterThan(0);
+    } finally {
+      readers.close();
+      commands.close();
+      backend.close();
+      rmSync(data, { recursive: true, force: true });
+    }
+  });
+
   it("checks the host switch before the handoff worker starts ACP", async () => {
     const f = fixture();
     f.add(ID);

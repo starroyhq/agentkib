@@ -31,6 +31,7 @@
       "projectAgentTeamTemplateVersion": 1,
       "taskSummaryVersion": 1,
       "sendAdmissionVersion": 1,
+      "sendQueueVersion": 1,
       "approvalRulesVersion": 1,
       "approvalAuditVersion": 1,
       "pushPolicyVersion": 2,
@@ -2672,6 +2673,7 @@
       "projectAgentTeamTemplateVersion": "projectAgentTeamTemplateVersion",
       "taskSummaryVersion": "taskSummaryVersion",
       "sendAdmissionVersion": "sendAdmissionVersion",
+      "sendQueueVersion": "sendQueueVersion",
       "approvalRulesVersion": "approvalRulesVersion",
       "approvalAuditVersion": "approvalAuditVersion",
       "pushPolicyVersion": "pushPolicyVersion",
@@ -2766,6 +2768,49 @@
   },
   "headers": {
     "protocol": "X-AgentKib-Protocol"
+  },
+  "sendQueue": {
+    "operations": ["send", "queue-add"],
+    "requestFields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "allowQueue": {
+          "const": true,
+          "description": "Opt in only when access advertises sendQueueVersion 1. Omission keeps the existing send behavior."
+        }
+      }
+    },
+    "queuedAck": {
+      "type": "object",
+      "required": ["requestId", "accepted", "completed", "status", "queuedSubmission"],
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "description": "Original client request ID, also used to reconcile or replay this acknowledgement."
+        },
+        "accepted": { "const": true },
+        "completed": { "const": false },
+        "status": {
+          "const": "queued",
+          "description": "The host durably owns the input. No native dispatch has been confirmed."
+        },
+        "queuedSubmission": {
+          "type": "object",
+          "required": ["id", "clientUserMessageId", "status"],
+          "properties": {
+            "id": { "type": "string", "minLength": 1 },
+            "clientUserMessageId": {
+              "type": "string",
+              "description": "Matches the original client request ID, not the future dispatch attempt."
+            },
+            "requestId": { "type": "string" },
+            "status": { "const": "pending" }
+          }
+        }
+      }
+    }
   },
   "controlOutcomes": {
     "notDispatched": "not-dispatched",

@@ -37,6 +37,7 @@ import {
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { claudeQueuedReviewAllowed, pausedClaudeWorkerItems } from "./claude-worker-delegation";
 import type { ClaudeReviewClaim } from "./claude-review-delegation";
+import { traceClaudeAdmissionRefusal } from "./claude-control-trace";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
 import {
   active,
@@ -433,7 +434,10 @@ export function assertClaudeHostRevision(
     live.executionMode === "claude-managed" &&
     (live.executionLocation === "agentkib" || live.executionLocation === null) &&
     live.ownershipReason === null;
-  if (scope !== undefined && !scopedAppend) throw new Error(REMOTE_ERROR_CODES.staleClaudeRevision);
+  if (scope !== undefined && !scopedAppend) {
+    traceClaudeAdmissionRefusal(request, "queue-scope-mismatch");
+    throw new Error(REMOTE_ERROR_CODES.staleClaudeRevision);
+  }
   const expected = request.expectedRevision;
   const current = live.revision;
   if (expected === current) return;
@@ -446,6 +450,7 @@ export function assertClaudeHostRevision(
     expected < current
   )
     return;
+  traceClaudeAdmissionRefusal(request, "exact-revision-mismatch");
   throw new Error(REMOTE_ERROR_CODES.staleClaudeRevision);
 }
 

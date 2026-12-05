@@ -5,6 +5,7 @@ import { claudeNativeControlFingerprint } from "./claude-send-admission";
 import type { ClaudeSendHistory } from "./claude-send-history";
 import { recordClaudeControlPreflightRefusal } from "./claude-receipt-scope";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
+import { traceClaudeAdmissionRefusal } from "./claude-control-trace";
 import { isClaudeWorkerControl } from "./claude-host-control-input";
 
 type Claim = { sequence: number; requestId: string; deviceId: string; personal: boolean };
@@ -112,8 +113,10 @@ export class ClaudeSendClaims {
       (index < 0 && before !== 0) ||
       !claims.length ||
       (before === 0 && claims.length > this.limit)
-    )
+    ) {
+      traceClaudeAdmissionRefusal(input, "claim-predecessor-missing");
       throw new ClaudeUndispatchedError("send-admission-revision-unavailable");
+    }
     const later = claims.slice(index + 1).filter(({ requestId }) => requestId !== input.requestId);
     if (later.some(({ deviceId, personal }) => !personal || deviceId !== input.deviceId))
       throw new ClaudeUndispatchedError("turn-interleaved");

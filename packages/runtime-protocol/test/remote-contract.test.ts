@@ -29,6 +29,7 @@ import {
   REMOTE_ROUTE_BASE,
   REMOTE_ROUTE_SPECS,
   REMOTE_SENT_ATTACHMENT_CONTRACT,
+  REMOTE_SEND_QUEUE_CONTRACT,
   REMOTE_SESSION_QUESTION_CONTRACT,
   REMOTE_SESSION_STATE_CONTRACT,
   REMOTE_VERSIONS,
@@ -39,6 +40,8 @@ import {
   parseSessionState,
   type ConversationBlockIdentity,
   type ProjectAgentNotice,
+  type QueuedSendAck,
+  type SendQueueRequestFields,
   type RemoteErrorRetry,
   type SessionQuestionReplyFields,
   type SessionState,
@@ -58,7 +61,12 @@ import type {
   ConversationEvent,
   ConversationEventPage,
 } from "../../web-client/src/conversation-event.ts";
-import type { ControlReceipt, ProjectAgentState } from "../../web-client/src/index.ts";
+import type {
+  ControlReceipt,
+  ProjectAgentState,
+  SessionActionBody,
+  SessionActionResult,
+} from "../../web-client/src/index.ts";
 import type { ConversationTaskSummary } from "../../web-client/src/task-summary.ts";
 
 const fixture = JSON.parse(
@@ -802,6 +810,48 @@ function assertIpc(shape: IpcShape, sample: unknown, code: string) {
     }
   }
 }
+
+test("queue opt-in is negotiated and a queued acknowledgement settles the original request", () => {
+  const wire = fixture.sendQueue as {
+    oldHostAccess: { sendQueueVersion?: never };
+    newHostAccess: { sendQueueVersion: typeof REMOTE_FEATURE_VERSIONS.sendQueueVersion };
+    oldClientSend: SessionActionBody & { allowQueue?: never };
+    optedInSend: SessionActionBody & SendQueueRequestFields;
+    oldClientAck: SessionActionResult;
+    queuedAck: QueuedSendAck;
+    replayedAck: QueuedSendAck;
+    receipt: ControlReceipt;
+  };
+  const { operations, requestFields, queuedAck } = REMOTE_SEND_QUEUE_CONTRACT;
+  const capability = REMOTE_CAPABILITIES.access.sendQueueVersion;
+  assert.equal(wire.oldHostAccess[capability], undefined);
+  assert.equal(wire.newHostAccess[capability], REMOTE_FEATURE_VERSIONS.sendQueueVersion);
+  assert.equal(fixture.access.unpaired[capability], undefined);
+  assert.deepEqual(operations, ["send", "queue-add"]);
+  const { allowQueue, ...originalRequest } = wire.optedInSend;
+  assert.deepEqual(originalRequest, wire.oldClientSend);
+  assert.equal(wire.oldClientSend.allowQueue, undefined);
+  assert.ok(matchesBodySchema({}, requestFields));
+  assert.ok(matchesBodySchema({ allowQueue }, requestFields));
+  assert.ok(!matchesBodySchema({ allowQueue: false }, requestFields));
+  assert.ok(!matchesBodySchema({ allowQueue: "true" }, requestFields));
+
+  assert.ok(matchesBodySchema(wire.queuedAck, queuedAck));
+  assert.ok(!matchesBodySchema(wire.oldClientAck, queuedAck));
+  assert.ok(!matchesBodySchema({ ...wire.queuedAck, completed: true }, queuedAck));
+  assert.ok(!matchesBodySchema({ ...wire.queuedAck, queuedSubmission: null }, queuedAck));
+  assert.equal(wire.queuedAck.requestId, wire.optedInSend.requestId);
+  assert.equal(wire.queuedAck.queuedSubmission.clientUserMessageId, wire.optedInSend.requestId);
+  assert.deepEqual(wire.replayedAck, wire.queuedAck);
+  const receipt = wire.receipt;
+  assert.ok(receipt.found && receipt.recovery === undefined);
+  assert.equal(receipt.operation, "send");
+  assert.equal(receipt.status, "accepted");
+  assert.equal(receipt.completionObserved, false);
+  assert.equal(receipt.sessionId, wire.optedInSend.sessionId);
+  assert.equal(receipt.requestId, wire.optedInSend.requestId);
+  assert.deepEqual(receipt.ack, wire.queuedAck);
+});
 
 type BodySchema = {
   $ref?: string;

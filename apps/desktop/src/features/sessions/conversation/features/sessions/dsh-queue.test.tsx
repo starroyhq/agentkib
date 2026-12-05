@@ -436,6 +436,35 @@ describe("DSH queued messages above the composer", () => {
     });
   });
 
+  it.each([
+    ["mouse and keyboard", false, "run the tests next", 1],
+    ["touch", true, "run the tests next\n", 0],
+  ] as const)("handles Enter in the queued editor on %s", async (_surface, coarse, text, calls) => {
+    const pointer = new EventTarget() as MediaQueryList;
+    Object.defineProperty(pointer, "matches", { value: coarse });
+    const nativeMatchMedia = window.matchMedia.bind(window);
+    const matchMedia = vi
+      .spyOn(window, "matchMedia")
+      .mockImplementation((query) =>
+        query === "(pointer: coarse)" ? pointer : nativeMatchMedia(query),
+      );
+    // Keep the editor open so the Enter key's default behavior is observable.
+    vi.mocked(state.runSessionAction).mockResolvedValue(undefined);
+    try {
+      const user = userEvent.setup();
+      render(<SessionSendQueue session={state} agent="deepseek-harness" />);
+      await user.click(await screen.findByRole("button", { name: "Edit message" }));
+      const input = screen.getByRole("textbox", { name: "Message text" });
+
+      await user.keyboard("{End}{Enter}");
+
+      expect(input).toHaveValue(text);
+      expect(state.runSessionAction).toHaveBeenCalledTimes(calls);
+    } finally {
+      matchMedia.mockRestore();
+    }
+  });
+
   it("marks a message with images and keeps it out of editing", async () => {
     const user = userEvent.setup();
     state = session(

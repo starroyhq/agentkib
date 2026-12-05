@@ -41,6 +41,8 @@ import {
   nextLeadReport,
   orderUsageBacklog,
   selectLeadReportForDispatch,
+  type ReportDelivery,
+  type ReportPart,
 } from "../../../packages/backend/src/report-delivery";
 
 describe("Project Agent lead transfer", () => {
@@ -836,6 +838,89 @@ describe("Project Agent lead transfer", () => {
     expect(moved.find(({ reportId }) => reportId === "maybe-sent")).toMatchObject({
       verifyTarget: { sessionId: source, requestId: leadReportRequestId("maybe-sent", before) },
     });
+  });
+
+  it("only selects a fenced report after its old target is confirmed clear", async () => {
+    const fenced: ReportDelivery = {
+      reportId: "fenced",
+      text: "Unconfirmed report",
+      attempted: true,
+      verifyTarget: { sessionId: source, requestId: "old-request" },
+    };
+    const ordinary = { reportId: "ordinary", text: "Ready report" };
+    registry.transfer(input(), context(), (_original, next) => {
+      next.paused = false;
+      next.reason = null;
+      next.reportDeliveries = [fenced, ordinary];
+    });
+    const nextReport = () =>
+      selectLeadReportForDispatch(registry.get(target)!, {
+        now: 10,
+        usageReady: false,
+        regular: true,
+        enabled: () => true,
+        upgrading: () => false,
+      });
+    expect(nextReport()).toMatchObject(ordinary);
+    registry.update(target, (next) => {
+      next.reportDeliveries = next.reportDeliveries?.filter(
+        ({ reportId }) => reportId !== ordinary.reportId,
+      );
+    });
+    expect(nextReport()).toBeUndefined();
+
+    const check = vi
+      .fn<LeadReportTransferAdapter["check"]>()
+      .mockResolvedValueOnce("unknown")
+      .mockResolvedValueOnce("clear");
+    const ready = vi.fn();
+    const transfers = new LeadReportTransfers(registry, { queued: async () => [], check }, ready);
+    await transfers.recheck(registry.get(target)!);
+    expect(nextReport()).toBeUndefined();
+    expect(ready).not.toHaveBeenCalled();
+
+    await transfers.recheck(registry.get(target)!);
+    expect(nextReport()).toMatchObject({ reportId: fenced.reportId, text: fenced.text });
+    expect(ready).toHaveBeenCalledExactlyOnceWith(target);
+  });
+
+  it("keeps the briefing and fenced report intact ahead of the reordered quota backlog", () => {
+    const current = registry.get(source)!;
+    const earlier: ReportPart = {
+      text: "Earlier ordinary report",
+      occurredAt: 10,
+      sourceLaneIds: [lane.id],
+    };
+    const later: ReportPart = {
+      text: "Later ordinary report",
+      occurredAt: 20,
+      sourceLaneIds: [lane.id],
+    };
+    current.reason = "usage-limit";
+    current.reportDeliveries = [
+      { reportId: "briefing", text: "Transfer briefing", kind: "lead-briefing", occurredAt: 30 },
+      {
+        reportId: "fenced",
+        text: "Unconfirmed report",
+        occurredAt: 40,
+        verifyTarget: { sessionId: source, requestId: "old-request" },
+        failure: { phase: "confirmation", code: "control-outcome-unconfirmed" },
+      },
+    ];
+    const standalone = structuredClone(current.reportDeliveries);
+    current.pendingReports = [later.text, earlier.text];
+    current.pendingReportParts = [[later], [earlier]];
+
+    orderUsageBacklog(current, () => true);
+
+    expect(current.reportDeliveries).toEqual([
+      ...standalone,
+      expect.objectContaining({
+        text: `${earlier.text}\n\n${later.text}`,
+        parts: [earlier, later],
+      }),
+    ]);
+    expect(current.pendingReports).toEqual([]);
   });
 
   it("leaves the provider queue untouched when authorization changes before commit", async () => {

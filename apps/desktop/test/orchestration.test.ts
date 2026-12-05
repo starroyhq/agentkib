@@ -723,6 +723,48 @@ it("delivers a withheld report notice after the named Worker changes workspace",
   expect(send.mock.calls[0]?.[2]).toContain("1 legacy report was withheld");
 });
 
+it("delivers a withheld report notice separately from Worker reports after quota recovery", async () => {
+  const { lanes } = host({ managed: async () => true });
+  let limited = true;
+  const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+  const subject = new OrchestrationService(
+    directory(),
+    "withheld-quota",
+    lanes,
+    (id) => id === LEAD,
+    send,
+    undefined,
+    () => limited,
+  );
+  cleanups.push(() => subject.close());
+  const since = Date.now() - 1000;
+  await queueWithheldNotice(subject, since);
+  await subject.catchUp();
+  const held = subject.registry.get(LEAD)!;
+  const notice = held.reportDeliveries?.[0];
+  expect(held.reason).toBe("usage-limit");
+  expect(notice).toMatchObject({ failure: { code: "usage-limit" } });
+  expect(notice?.attempted).toBeFalsy();
+
+  const reply = "Result completed while the Lead was at its quota limit.";
+  await subject.laneTurnEnded(WORKER, "quota-turn", "completed", 20, undefined, reply, since + 50);
+  expect(subject.registry.get(LEAD)?.pendingReports).toEqual([expect.stringContaining(reply)]);
+  expect(send).not.toHaveBeenCalled();
+
+  limited = false;
+  await subject.limitEnded(LEAD);
+  expect(
+    send.mock.calls.map(([, , text, , id, timing]) => ({
+      text,
+      id,
+      sources: timing?.sourceLaneIds,
+    })),
+  ).toEqual([
+    { text: notice!.text, id: notice!.reportId, sources: undefined },
+    { text: expect.stringContaining(reply), id: expect.any(String), sources: [held.lanes[0]!.id] },
+  ]);
+});
+
 it("counts a withheld report notice once locally and omits it from workspace-scoped counts", async () => {
   const { lanes } = host({ managed: async () => true });
   let reachable = true;

@@ -485,13 +485,14 @@ export function orderUsageBacklog(lead: Lead, canMerge: (entry: ReportDelivery) 
   lead.reportDeliveries = batches;
 }
 
-// Immediate singleton notices never entered a timing window. If quota was detected
-// before an attempt, retain their existing release path with the unsent quota backlog.
+// Immediate Worker reports can rejoin the unsent quota backlog. Keep source-less
+// Lead notices separate so that Worker routing and provider checks cannot block them.
 function mergeableQuotaRefusal(report: ReportDelivery): boolean {
   const parts = report.parts;
   return (
     !report.attempted &&
     !report.quitLaneId &&
+    Boolean(report.sourceLaneIds?.length) &&
     report.failure?.code === "usage-limit" &&
     parts?.length === 1 &&
     reportIsUrgent(parts[0]!)

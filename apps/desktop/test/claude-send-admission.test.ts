@@ -147,6 +147,9 @@ it("admits an idle send at the exact revision before any history is observed", (
   expect(() => history.assertReady("s", { ...input, expectedRevision: 3 }, live)).toThrow(
     "send-admission-revision-unavailable",
   );
+  expect(() => history.assertReady("s", { ...input, expectedRevision: 5 }, live)).toThrow(
+    "send-admission-revision-unavailable",
+  );
 });
 
 it("shares one deadline with the reconciliation ahead of the send", async () => {

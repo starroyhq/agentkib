@@ -124,8 +124,10 @@ export class WorkerReviewRuntime {
         report: async (review, report) => {
           if (!this.registry.get(review.leadId)) return;
           this.registry.updateReports(review.leadId, (lead, keys) => {
-            const reviewer = review.participants.reviewer;
-            const lane = lead.lanes.find(({ id }) => id === reviewer.laneId);
+            const lanes = [review.participants.author, review.participants.reviewer]
+              .map(({ laneId }) => lead.lanes.find(({ id }) => id === laneId))
+              .filter((lane) => lane !== undefined);
+            const lane = lanes.at(-1);
             const key = `review:${report.id}`;
             if (!keys.rememberDurable({ id: "worker-review" }, key)) return;
             const occurredAt = review.finishedAt ?? Date.now();
@@ -138,11 +140,10 @@ export class WorkerReviewRuntime {
                   text: removed ? `Review ${review.exchange}: participant-removed` : report.text,
                   occurredAt,
                   urgent: report.urgent,
-                  ...(!removed && {
-                    sourceLaneIds: [review.participants.author.laneId, reviewer.laneId],
-                    meta:
-                      lane &&
-                      workerReportPart(lane, occurredAt, {
+                  ...(!removed &&
+                    lane && {
+                      sourceLaneIds: lanes.map(({ id }) => id),
+                      meta: workerReportPart(lane, occurredAt, {
                         kind: "turn-ended",
                         outcome: "completed",
                         meta: {
@@ -150,7 +151,7 @@ export class WorkerReviewRuntime {
                           reviewOutcome: review.outcome ?? "closed",
                         },
                       }),
-                  }),
+                    }),
                 },
               ],
               lead.paused,

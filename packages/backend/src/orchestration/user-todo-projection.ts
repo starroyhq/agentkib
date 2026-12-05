@@ -6,7 +6,7 @@ export function projectUserTodoSummary(
   sourceState: (origin: StoredUserTodo["origin"]) => UserTodoSource["state"],
   canReadSession: (sessionId: string) => boolean,
 ): UserTodoSummary {
-  const entries = rows.map(({ origin, reply: _reply, ...entry }) => {
+  const entries = rows.map(({ origin, reply: _reply, blockingNoticeIssued: _notice, ...entry }) => {
     const state = sourceState(origin);
     const source: UserTodoSource = { state };
     if (state !== "deleted" && canReadSession(origin.leadSessionId)) {

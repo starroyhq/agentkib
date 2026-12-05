@@ -87,7 +87,10 @@ import {
   REVIEW_STALL_MS,
 } from "../../../packages/backend/src/worker-review/model";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
-import { createWorkerReview } from "../../../packages/backend/src/worker-review/state";
+import {
+  createWorkerReview,
+  finishWorkerReview,
+} from "../../../packages/backend/src/worker-review/state";
 import { withSessionDeleteAdmission } from "../../../packages/backend/src/sessions/routing";
 
 // A lead (a Claude Code session AgentKib runs) directing lanes (Codex sessions AgentKib runs)
@@ -366,6 +369,21 @@ it("counts an old terminal queue only from the observed outage and starts a new 
   expect(reopened.notificationReportWait(LEAD)).toBeUndefined();
 });
 
+it("does not count terminal reports still in the host ledger by ID or merged member", () => {
+  const pending = new Set(["direct", "member"]);
+  const timing = { count: 1, since: 2_000 };
+  expect(
+    pendingTerminalReportTiming(
+      [
+        { id: "direct", text: "Direct overlap", timing },
+        { id: "composite", mergedIds: ["member"], text: "Merged overlap", timing },
+        { id: "terminal-only", text: "Terminal only", timing },
+      ],
+      pending,
+    ),
+  ).toEqual([timing]);
+});
+
 it("counts definitive route failures for a reachable Lead within verified workspace scope", async () => {
   let enabled = true;
   let moved = false;
@@ -515,6 +533,124 @@ it("delivers the remaining Worker reports after deletion empties an open batch",
   expect(send.mock.calls[0]?.[2]).not.toContain("Removed result");
   expect(subject.registry.get(LEAD)?.reportDeliveries).toEqual([]);
 });
+
+it("prunes departed lanes from held reports before delivery", async () => {
+  const { lanes } = host({ managed: async () => true });
+  const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+  const subject = service(lanes, directory(), "held-departure", send);
+  await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  subject.pause(LEAD, "user-paused");
+  await subject.laneTurnEnded(
+    "codex-branch",
+    "removed",
+    "completed",
+    null,
+    undefined,
+    "Removed result",
+  );
+  await subject.laneTurnEnded(WORKER, "kept", "completed", null, undefined, "Kept result");
+  subject.removeWorker(LEAD, "codex-branch");
+  expect(send).not.toHaveBeenCalled();
+  subject.resume(LEAD, DEVICE);
+  await subject.catchUp();
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0]?.[2]).toContain("Kept result");
+  expect(send.mock.calls[0]?.[2]).not.toContain("Removed result");
+  expect(subject.registry.get(LEAD)?.reportDeliveries).toEqual([]);
+});
+
+it.each(["removal", "delivery"] as const)(
+  "retains an opaque report from a departed lane without retrying it (%s)",
+  async (pruneAt) => {
+    const root = directory();
+    const { lanes } = host({ managed: async () => true });
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const subject = service(lanes, root, "before-archive", send);
+    await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    subject.pause(LEAD, "user-paused");
+    const [kept, departed] = subject.registry.get(LEAD)!.lanes;
+    const report = {
+      reportId: "opaque-batch",
+      text: "Kept Worker result\n\nDeparted Worker result",
+      sourceLaneIds: [kept!.id, departed!.id],
+    };
+    const next = {
+      reportId: "next-report",
+      text: "Separate authorized report",
+      sourceLaneIds: [kept!.id],
+    };
+    if (pruneAt === "delivery") subject.removeWorker(LEAD, "codex-branch");
+    subject.registry.update(LEAD, (lead) => {
+      lead.reportDeliveries = [report, next];
+    });
+    if (pruneAt === "removal") subject.removeWorker(LEAD, "codex-branch");
+
+    expect(send).not.toHaveBeenCalled();
+    subject.resume(LEAD, DEVICE);
+    await subject.catchUp();
+    await subject.close();
+    const after = service(lanes, root, "after-archive", send);
+    await after.catchUp();
+    const lead = after.registry.get(LEAD)!;
+    expect(lead.reportDeliveries).toEqual([]);
+    expect(lead.legacyUnconfirmedReports).toEqual([report.text]);
+    expect(lead.records.filter(({ requestId }) => requestId === report.reportId)).toMatchObject([
+      {
+        kind: "report-delivery",
+        outcome: "retained",
+        reportFailure: { phase: "route", code: "report-authorization-changed" },
+      },
+    ]);
+    expect(send.mock.calls.map(([, , body, , id]) => [body, id])).toEqual([
+      [next.text, next.reportId],
+    ]);
+  },
+);
+
+it.each([false, true])(
+  "records a terminal exchange after its participants leave (both: %s)",
+  async (both) => {
+    const root = directory();
+    const { lanes } = host({ managed: async () => true });
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const subject = service(lanes, root, "late-terminal-report", send);
+    await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    subject.pause(LEAD, "user-paused");
+    const [reviewer, author] = subject
+      .status(LEAD)!
+      .lanes.map(({ id, sessionId, workspaceId }) => ({ laneId: id, sessionId, workspaceId }));
+    const review = createWorkerReview(
+      {
+        leadId: LEAD,
+        workspaceId: "w1",
+        reviewer: reviewer!,
+        author: author!,
+        subject: "Late result",
+        text: "Review it.",
+      },
+      [reviewer!, author!],
+      Date.now(),
+    );
+    const database = openManagedLedger(root, true)!;
+    try {
+      const ledger = new WorkerReviewLedger(database);
+      expect(ledger.create(review)).toBe(true);
+      expect(ledger.replace(review, finishWorkerReview(review, "approved", Date.now()))).toBe(true);
+    } finally {
+      database.close();
+    }
+    subject.removeWorker(LEAD, WORKER);
+    if (both) subject.removeWorker(LEAD, "codex-branch");
+    await subject.catchUp();
+    const parts = subject.registry.get(LEAD)?.pendingReportParts;
+    expect(parts).toHaveLength(1);
+    expect(parts?.[0]?.[0]?.sourceLaneIds).toEqual(both ? undefined : [author!.laneId]);
+    subject.resume(LEAD, DEVICE);
+    await subject.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[2]).toContain("approved after 1 round");
+  },
+);
 
 it("joins an urgent report to the open batch and freezes the attempted payload", async () => {
   let now = Date.now();

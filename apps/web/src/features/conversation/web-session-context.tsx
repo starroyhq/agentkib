@@ -1,5 +1,5 @@
 import { useSessionNavigate } from "./web-session-navigation";
-import { createSessionContext } from "@agentkib/session-ui";
+import { createSessionContext, UserTodoProvider } from "@agentkib/session-ui";
 import type { ReactNode } from "react";
 import {
   useSessionController,
@@ -27,7 +27,9 @@ export function SessionProvider({
       }
       notifications={Toaster && <Toaster locale={session.locale} />}
     >
-      {children}
+      <UserTodoProvider client={session.client} access={session.access} online={session.online}>
+        {children}
+      </UserTodoProvider>
     </SessionContextProvider>
   );
 }

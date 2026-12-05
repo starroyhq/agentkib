@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { WebClient } from "@agentkib/web-client";
+import { UserTodoProvider } from "@agentkib/session-ui";
+import { WebClient, type Access, type ConversationTaskSummary } from "@agentkib/web-client";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -91,6 +92,58 @@ describe("GlobalHome", () => {
     expect(screen.queryByText(tr("onboarding.workspaceStep"))).toBeNull();
     expect(screen.queryByRole("button", { name: tr("common.refresh") })).toBeNull();
     expect(screen.getByRole("button", { name: tr("onboarding.addWorkspace") })).toBeVisible();
+  });
+
+  it("keeps authorized to-dos visible alongside first-use recommendations", async () => {
+    const client = new WebClient();
+    const empty = { count: 0, entries: [] };
+    const snapshot: ConversationTaskSummary = {
+      version: "setup",
+      groups: {
+        pendingApproval: empty,
+        pendingAnswer: empty,
+        running: empty,
+        needsReview: empty,
+        failed: empty,
+        completed: empty,
+      },
+      coverage: { complete: true, sources: [] },
+      userTodos: {
+        count: 1,
+        entries: [
+          {
+            id: "setup-todo",
+            workspaceId: workspace.id,
+            number: 1,
+            revision: 1,
+            title: "Set up the sandbox",
+            body: "Choose a setup.",
+            kind: "action",
+            urgency: "blocking",
+            source: { state: "active" },
+            deferred: false,
+            state: "open",
+            createdAt: "2026-12-05T00:00:00Z",
+            updatedAt: "2026-12-05T00:00:00Z",
+          },
+        ],
+      },
+    };
+    vi.spyOn(client, "taskSummary").mockResolvedValue(snapshot);
+    render(
+      <UserTodoProvider
+        client={client}
+        access={{ status: "approved", taskSummaryVersion: 1 } as Access}
+      >
+        <GlobalHome
+          {...homeProps()}
+          workspaces={[workspace]}
+          runtime={{ onboarding } as RuntimeInfo}
+        />
+      </UserTodoProvider>,
+    );
+    expect(await screen.findByRole("article", { name: "Set up the sandbox" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: tr("onboarding.title") })).toBeVisible();
   });
 
   it("shows the session groups once a workspace exists and onboarding is acknowledged", () => {

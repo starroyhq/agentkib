@@ -555,6 +555,7 @@ function MessageBlock({
         <article
           data-message-role="report"
           data-turn-anchor={sessionIndexAnchor(message)}
+          data-transcript-turn-id={message.turnId}
           className="flex w-full justify-start"
         >
           <div className="flex min-w-0 w-full max-w-3xl flex-col">
@@ -598,6 +599,7 @@ function MessageBlock({
   return (
     <article
       data-turn-anchor={sessionIndexAnchor(message)}
+      data-transcript-turn-id={message.turnId}
       data-message-role={message.role}
       className={`flex w-full ${isUser ? "justify-end" : "justify-start"}`}
     >

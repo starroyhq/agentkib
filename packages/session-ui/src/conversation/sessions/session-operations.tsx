@@ -109,6 +109,12 @@ export function SessionOperations({
                 client={projectAgentClient}
                 device={access?.device}
                 providerDisabled={providerDisabled}
+                todoSource={
+                  current?.id === selected &&
+                  !(kind === "desktop" && "remote" in current && current.remote)
+                    ? current
+                    : undefined
+                }
                 onConnectTerminal={canOpenTerminal ? () => setTerminalOpen(true) : undefined}
                 onOpenIntegrations={onOpenIntegrations}
                 onOpenWorkspaces={onOpenWorkspaces}

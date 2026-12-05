@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { REMOTE_USER_TODO_CONTRACT } from "@agentkib/runtime-protocol";
 import {
   dispatchManagedCommand,
   finishManagedCommand,
@@ -80,6 +81,115 @@ describe("user todo ledger", () => {
     ).toBeUndefined();
     expect(store.active(["one", "one"])).toEqual([second, updated]);
     expect(store.active(["two"])).toEqual([unrelated]);
+  });
+
+  it("round-trips newer stored fields without admitting them to the closed todo contract", () => {
+    const saved = store.write((writes) => {
+      const original = writes.create({
+        ...input("workspace"),
+        kind: "decision",
+        options: [
+          { id: "a", label: "First", detail: "Public detail", ...{ internalOption: "private" } },
+          { id: "b", label: "Second" },
+        ],
+        recommended: {
+          optionId: "a",
+          reason: "Public reason",
+          ...{ internalRecommendation: "private" },
+        },
+        ...{ futureInternal: { value: "private" } },
+      });
+      return writes.update(original, original.revision, {
+        state: "done",
+        choice: { optionId: "a", ...{ internalChoice: "private" } },
+        delivery: { state: "accepted", queued: true, ...{ internalDelivery: "private" } },
+        blockingNoticeIssued: true,
+        reply: { bootId: "boot", deviceId: "device", requestId: "private-request" },
+        closedBy: "user",
+        closedAt: "2026-12-04T01:01:00Z",
+      })!;
+    });
+    const reopened = new UserTodoStore(root);
+    const record = reopened.get(saved)!;
+    expect(record).toMatchObject({
+      futureInternal: { value: "private" },
+      blockingNoticeIssued: true,
+      reply: { requestId: "private-request" },
+    });
+    expect(
+      projectUserTodoSummary(
+        [record],
+        () => "active",
+        () => true,
+      ),
+    ).toStrictEqual({
+      count: 0,
+      entries: [
+        {
+          id: saved.id,
+          workspaceId: saved.workspaceId,
+          number: 1,
+          revision: 2,
+          kind: "decision",
+          title: saved.title,
+          body: saved.body,
+          urgency: "normal",
+          source: {
+            state: "active",
+            sessionId: "lead",
+            turnId: "turn",
+            onBehalfOf: { label: "Reviewer", sessionId: "worker" },
+          },
+          state: "done",
+          deferred: false,
+          options: [
+            { id: "a", label: "First", detail: "Public detail" },
+            { id: "b", label: "Second" },
+          ],
+          recommended: { optionId: "a", reason: "Public reason" },
+          choice: { optionId: "a" },
+          delivery: { state: "accepted", queued: true },
+          closedBy: "user",
+          createdAt: saved.createdAt,
+          updatedAt: saved.updatedAt,
+          closedAt: "2026-12-04T01:01:00Z",
+        },
+      ],
+    });
+    expect(reopened.get(saved)).toEqual(record);
+  });
+
+  it("projects every published field of a fully populated todo", () => {
+    const saved = store.write((writes) => {
+      const original = writes.create({
+        ...input("workspace"),
+        kind: "decision",
+        urgency: "blocking",
+        leadNote: "Lead note",
+        blocks: "Release",
+        options: [
+          { id: "a", label: "First", detail: "Public detail" },
+          { id: "b", label: "Second" },
+        ],
+        recommended: { optionId: "a", reason: "Public reason" },
+      });
+      return writes.update(original, original.revision, {
+        state: "done",
+        choice: { text: "Custom answer" },
+        delivery: { state: "accepted", queued: true },
+        closedBy: "user",
+        closedAt: "2026-12-04T01:01:00Z",
+      })!;
+    });
+    const [entry] = projectUserTodoSummary(
+      [new UserTodoStore(root).get(saved)!],
+      () => "active",
+      () => true,
+    ).entries;
+    expect(entry).toMatchObject({ blocks: "Release", choice: { text: "Custom answer" } });
+    expect(Object.keys(entry!).sort()).toEqual(
+      Object.keys(REMOTE_USER_TODO_CONTRACT.schema.$defs.UserTodoEntry.properties).sort(),
+    );
   });
 
   it("rolls back the todo and its command receipt together", () => {

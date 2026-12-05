@@ -7,7 +7,10 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { parkAntigravityActivationWork } from "../../../packages/backend/src/sessions/provider-policy-work";
+import {
+  parkAntigravityActivationWork,
+  parkProviderWork,
+} from "../../../packages/backend/src/sessions/provider-policy-work";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -51,12 +54,16 @@ import * as runtimeActivity from "../../../packages/backend/src/local-runtime-ac
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import {
   annotateManagedInputMessage,
+  beginManagedLedgerWrite,
   claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
+import { projectCatalogRoles } from "../../../packages/backend/src/orchestration-notifications";
+import { sessionDeleteRequiresManage } from "../electron/main/web/session-capability-projection";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import type { ReportDelivery } from "../../../packages/backend/src/report-delivery";
 import { workerTaskTerminalKey } from "../../../packages/backend/src/orchestration-worker-task-recovery";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import { serialQueuePrefix } from "../../../packages/backend/src/sessions/worker-queue-withdrawal";
@@ -87,7 +94,10 @@ import {
   REVIEW_STALL_MS,
 } from "../../../packages/backend/src/worker-review/model";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
-import { createWorkerReview } from "../../../packages/backend/src/worker-review/state";
+import {
+  createWorkerReview,
+  finishWorkerReview,
+} from "../../../packages/backend/src/worker-review/state";
 import { withSessionDeleteAdmission } from "../../../packages/backend/src/sessions/routing";
 
 // A lead (a Claude Code session AgentKib runs) directing lanes (Codex sessions AgentKib runs)
@@ -141,6 +151,49 @@ it("holds new role registrations through an admitted delete and releases on fail
   await failed;
   await expect(assignWorker(orchestration)).resolves.toBe(WORKER);
 });
+
+it.each(["lead", "worker"] as const)(
+  "still requires management to delete a %s whose own agent is disabled",
+  async (role) => {
+    const sessionId = role === "lead" ? LEAD : WORKER;
+    const session = { agent: "devin", workspaceId: "w1", title: null } as const;
+    let enabled = true;
+    const { lanes } = host();
+    const orchestration = service({
+      ...lanes,
+      managed: async () => true,
+      providerEnabled: (agent) => agent !== session.agent || enabled,
+      session: (id) => (id === sessionId ? session : lanes.session(id)),
+    });
+    if (role === "lead") orchestration.designate(OWNER);
+    else await assignWorker(orchestration);
+    const rows = [{ id: sessionId, workspace_id: "w1", agent: session.agent }];
+    expect(projectCatalogRoles(rows, orchestration).sessions).toMatchObject([
+      { orchestration: { role } },
+    ]);
+
+    enabled = false;
+    const hidden = projectCatalogRoles(rows, orchestration);
+    expect(hidden.sessions).toEqual([{ ...rows[0], orchestrationDeleteProtected: true }]);
+    expect(sessionDeleteRequiresManage(hidden, sessionId, "w1")).toBe(true);
+    const remove = vi.fn(async () => undefined);
+    await expect(
+      Promise.resolve(
+        withSessionDeleteAdmission(
+          orchestration.registry,
+          { operation: "delete", sessionId },
+          true,
+          remove,
+        ),
+      ),
+    ).resolves.toMatchObject({
+      accepted: false,
+      reason: codes.permissionDenied,
+      controlOutcome: "not-dispatched",
+    });
+    expect(remove).not.toHaveBeenCalled();
+  },
+);
 
 function host(overrides: Partial<LaneHost> = {}) {
   const calls: Array<Record<string, unknown>> = [];
@@ -366,6 +419,21 @@ it("counts an old terminal queue only from the observed outage and starts a new 
   expect(reopened.notificationReportWait(LEAD)).toBeUndefined();
 });
 
+it("does not count terminal reports still in the host ledger by ID or merged member", () => {
+  const pending = new Set(["direct", "member"]);
+  const timing = { count: 1, since: 2_000 };
+  expect(
+    pendingTerminalReportTiming(
+      [
+        { id: "direct", text: "Direct overlap", timing },
+        { id: "composite", mergedIds: ["member"], text: "Merged overlap", timing },
+        { id: "terminal-only", text: "Terminal only", timing },
+      ],
+      pending,
+    ),
+  ).toEqual([timing]);
+});
+
 it("counts definitive route failures for a reachable Lead within verified workspace scope", async () => {
   let enabled = true;
   let moved = false;
@@ -506,15 +574,398 @@ it("delivers the remaining Worker reports after deletion empties an open batch",
     undefined,
     "Removed result",
   );
-  expect(subject.registry.get(LEAD)?.reportDeliveries).toHaveLength(1);
+  const removedReport = subject.registry.get(LEAD)?.reportDeliveries?.[0];
+  expect(removedReport).toBeDefined();
   await subject.sessionGone("codex-branch");
   expect(subject.registry.get(LEAD)?.reportDeliveries).toEqual([]);
+  expect(
+    subject.registry
+      .get(LEAD)
+      ?.records.filter(
+        ({ requestId, kind }) =>
+          requestId === removedReport!.reportId && kind === "report-delivery",
+      ),
+  ).toMatchObject([
+    {
+      kind: "report-delivery",
+      outcome: "not-dispatched",
+      reportFailure: { phase: "route", code: "report-authorization-changed" },
+    },
+  ]);
   await subject.laneTurnEnded(WORKER, "kept", "completed", null, undefined, "Kept result");
   expect(send).toHaveBeenCalledOnce();
   expect(send.mock.calls[0]?.[2]).toContain("Kept result");
   expect(send.mock.calls[0]?.[2]).not.toContain("Removed result");
   expect(subject.registry.get(LEAD)?.reportDeliveries).toEqual([]);
 });
+
+it("prunes departed lanes from held reports before delivery", async () => {
+  const { lanes } = host({ managed: async () => true });
+  const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+  const subject = service(lanes, directory(), "held-departure", send);
+  await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  subject.pause(LEAD, "user-paused");
+  await subject.laneTurnEnded(
+    "codex-branch",
+    "removed",
+    "completed",
+    null,
+    undefined,
+    "Removed result",
+  );
+  await subject.laneTurnEnded(WORKER, "kept", "completed", null, undefined, "Kept result");
+  subject.removeWorker(LEAD, "codex-branch");
+  expect(send).not.toHaveBeenCalled();
+  subject.resume(LEAD, DEVICE);
+  await subject.catchUp();
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0]?.[2]).toContain("Kept result");
+  expect(send.mock.calls[0]?.[2]).not.toContain("Removed result");
+  expect(subject.registry.get(LEAD)?.reportDeliveries).toEqual([]);
+});
+
+it.each(["removal", "delivery", "both-departed"] as const)(
+  "retains an opaque report and notifies the Lead without delivering its body (%s)",
+  async (pruneAt) => {
+    const root = directory();
+    const { lanes } = host({ managed: async () => true });
+    const attempted: ReportDelivery[] = [];
+    const send = vi.fn<OrchestrationService["sendReport"]>((_, __, ___, ____, id) => {
+      const delivery = subject.registry
+        .get(LEAD)
+        ?.reportDeliveries?.find((entry) => entry.reportId === id);
+      if (delivery) attempted.push(delivery);
+      return false;
+    });
+    const subject = service(lanes, root, "before-archive", send);
+    await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    subject.pause(LEAD, "user-paused");
+    const [kept, departed] = subject.registry.get(LEAD)!.lanes;
+    const report = {
+      reportId: "opaque-batch",
+      text: "Kept Worker result\n\nDeparted Worker result",
+      sourceLaneIds: [kept!.id, departed!.id],
+    };
+    const nextPart = { text: "Separate authorized report", sourceLaneIds: [kept!.id] };
+    const next = { ...nextPart, reportId: "next-report", parts: [nextPart] };
+    if (pruneAt === "delivery") subject.removeWorker(LEAD, "codex-branch");
+    subject.registry.update(LEAD, (lead) => {
+      lead.reportDeliveries = [report, next];
+    });
+    if (pruneAt !== "delivery") subject.removeWorker(LEAD, "codex-branch");
+    if (pruneAt === "both-departed") subject.removeWorker(LEAD, WORKER);
+
+    expect(send).not.toHaveBeenCalled();
+    subject.resume(LEAD, DEVICE);
+    await subject.catchUp();
+    await subject.close();
+    const after = service(lanes, root, "after-archive", send);
+    await after.catchUp();
+    const lead = after.registry.get(LEAD)!;
+    expect(lead.reportDeliveries).toEqual([]);
+    expect(lead.legacyUnconfirmedReports).toEqual([report.text]);
+    expect(lead.records.filter(({ requestId }) => requestId === report.reportId)).toMatchObject([
+      {
+        kind: "report-delivery",
+        outcome: "retained",
+        reportFailure: { phase: "route", code: "report-authorization-changed" },
+      },
+    ]);
+    const [notice, ...remaining] = send.mock.calls.map(([, , body, , id]) => ({ body, id }));
+    expect(notice?.id).toBeTruthy();
+    expect(notice?.id).not.toBe(report.reportId);
+    expect(notice?.body).toContain("1 legacy report was withheld");
+    expect(notice?.body).not.toContain("Worker result");
+    expect(notice?.body).toContain(`Ask ${kept!.name} to report again if needed.`);
+    expect(notice?.body).not.toContain(departed!.name);
+    expect(remaining).toEqual(
+      pruneAt === "both-departed" ? [] : [{ body: next.text, id: next.reportId }],
+    );
+    const delivery = attempted.find(({ reportId }) => reportId === notice?.id);
+    expect(delivery).toMatchObject({
+      attempted: true,
+      parts: [{ text: notice!.body, urgent: true }],
+    });
+    expect(delivery?.sourceLaneIds).toBeUndefined();
+    expect(delivery?.parts?.[0]?.sourceLaneIds).toBeUndefined();
+    expect(delivery?.parts?.[0]?.meta).toBeUndefined();
+  },
+);
+
+async function queueWithheldNotice(subject: OrchestrationService, occurredAt = Date.now()) {
+  await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  subject.registry.update(LEAD, (lead) => {
+    lead.reportDeliveries = [
+      {
+        reportId: "withheld-source",
+        text: "Private Worker results",
+        occurredAt,
+        sourceLaneIds: lead.lanes.map(({ id }) => id),
+      },
+    ];
+  });
+  subject.removeWorker(LEAD, "codex-branch");
+}
+
+it("delivers a withheld report notice after the named Worker changes workspace", async () => {
+  const { lanes } = host({ managed: async () => true });
+  const session = lanes.session;
+  const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+  const subject = service(lanes, directory(), "withheld-workspace", send);
+  await queueWithheldNotice(subject);
+  lanes.session = (id) => {
+    const row = session(id);
+    return id === WORKER && row ? { ...row, workspaceId: "w9" } : row;
+  };
+
+  await subject.catchUp();
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0]?.[2]).toContain("1 legacy report was withheld");
+});
+
+it("delivers a withheld report notice separately from Worker reports after quota recovery", async () => {
+  const { lanes } = host({ managed: async () => true });
+  let limited = true;
+  const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+  const subject = new OrchestrationService(
+    directory(),
+    "withheld-quota",
+    lanes,
+    (id) => id === LEAD,
+    send,
+    undefined,
+    () => limited,
+  );
+  cleanups.push(() => subject.close());
+  const since = Date.now() - 1000;
+  await queueWithheldNotice(subject, since);
+  await subject.catchUp();
+  const held = subject.registry.get(LEAD)!;
+  const notice = held.reportDeliveries?.[0];
+  expect(held.reason).toBe("usage-limit");
+  expect(notice).toMatchObject({ failure: { code: "usage-limit" } });
+  expect(notice?.attempted).toBeFalsy();
+
+  const reply = "Result completed while the Lead was at its quota limit.";
+  await subject.laneTurnEnded(WORKER, "quota-turn", "completed", 20, undefined, reply, since + 50);
+  expect(subject.registry.get(LEAD)?.pendingReports).toEqual([expect.stringContaining(reply)]);
+  expect(send).not.toHaveBeenCalled();
+
+  limited = false;
+  await subject.limitEnded(LEAD);
+  expect(
+    send.mock.calls.map(([, , text, , id, timing]) => ({
+      text,
+      id,
+      sources: timing?.sourceLaneIds,
+    })),
+  ).toEqual([
+    { text: notice!.text, id: notice!.reportId, sources: undefined },
+    { text: expect.stringContaining(reply), id: expect.any(String), sources: [held.lanes[0]!.id] },
+  ]);
+});
+
+it("counts a withheld report notice once locally and omits it from workspace-scoped counts", async () => {
+  const { lanes } = host({ managed: async () => true });
+  let reachable = true;
+  const subject = service(lanes, directory(), "withheld-count", undefined, () => reachable);
+  const occurredAt = Date.now();
+  await queueWithheldNotice(subject, occurredAt);
+  reachable = false;
+
+  const local = subject.notificationReportWait(LEAD);
+  const scoped = subject.notificationReportWait(LEAD, ["w1", "w2"]);
+  expect({ local: local?.count, scoped }).toEqual({ local: 1, scoped: undefined });
+});
+
+it.each(["devin", "antigravity"] as const)(
+  "delivers a withheld report notice while the named Worker's provider is disabled (%s)",
+  async (agent) => {
+    const root = directory();
+    const { lanes } = host({ managed: async () => true, antigravityAcpEnabled: true });
+    const session = lanes.session;
+    lanes.session = (id) => {
+      const row = session(id);
+      return id === WORKER && row ? { ...row, agent } : row;
+    };
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const subject = service(lanes, root, "withheld-provider", send);
+    await queueWithheldNotice(subject);
+
+    const db = openManagedLedger(root, true)!;
+    try {
+      beginManagedLedgerWrite(db);
+      parkProviderWork(db, agent, (id) => {
+        const row = lanes.session(id);
+        return row && { agent: row.agent, title: row.title ?? null, workspace_id: row.workspaceId };
+      });
+      db.exec("COMMIT");
+    } finally {
+      db.close();
+    }
+    lanes.providerEnabled = (provider) => provider !== agent;
+    lanes.antigravityAcpEnabled = false;
+
+    await subject.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[2]).toContain("1 legacy report was withheld");
+    expect(subject.registry.get(LEAD)?.providerParkedReports).toBeUndefined();
+  },
+);
+
+it.each([
+  { initial: Array.from({ length: 32 }, (_, i) => "old-" + i), repeat: 5000, drop: 1 },
+  { initial: Array.from({ length: 32 }, (_, i) => i + "é".repeat(7999)), repeat: 5700, drop: 2 },
+])(
+  "bounds the report archive by count and UTF-8 bytes ($drop)",
+  async ({ initial, repeat, drop }) => {
+    const { lanes } = host({ managed: async () => true });
+    const subject = service(lanes, directory(), "report-archive-budget");
+    await subject.assignWorkers({ ...OWNER, workers: [WORKER] });
+    const newest = "新".repeat(repeat);
+    subject.registry.update(LEAD, (lead) => {
+      lead.legacyUnconfirmedReports = initial;
+      lead.reportDeliveries = [
+        {
+          reportId: "archive-budget",
+          text: newest,
+          sourceLaneIds: [lead.lanes[0]!.id],
+        },
+      ];
+    });
+    subject.removeWorker(LEAD, WORKER);
+    const retained = subject.registry.get(LEAD)?.legacyUnconfirmedReports ?? [];
+    expect(retained).toHaveLength(initial.length + 1 - drop);
+    expect(retained[0] === initial[drop]).toBe(true);
+    expect(retained.at(-1) === newest).toBe(true);
+  },
+);
+
+it.each(["all-refused", "earlier-unknown", "refused-then-unknown", "after-restart"] as const)(
+  "settles an attempted batch after a source leaves (%s)",
+  async (mode) => {
+    const root = directory();
+    const { lanes } = host({ managed: async () => true });
+    const refused = () => {
+      throw new LeadReportNotDispatched("session-unavailable");
+    };
+    const unknown = () => {
+      throw new Error("control-outcome-unconfirmed");
+    };
+    const send = vi
+      .fn<OrchestrationService["sendReport"]>()
+      .mockReturnValue(false)
+      .mockImplementationOnce(mode === "earlier-unknown" ? unknown : refused)
+      .mockImplementationOnce(mode === "refused-then-unknown" ? unknown : refused);
+    const before = service(lanes, root, "tried-report", send);
+    await before.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    const [kept, departed] = before.registry.get(LEAD)!.lanes;
+    const report: ReportDelivery = {
+      reportId: randomUUID(),
+      text: "Keep this result\n\nDo not send this result",
+      parts: [
+        { text: "Keep this result", sourceLaneIds: [kept!.id] },
+        { text: "Do not send this result", sourceLaneIds: [departed!.id] },
+      ],
+      sourceLaneIds: [kept!.id, departed!.id],
+    };
+    const next: ReportDelivery = { reportId: randomUUID(), text: "Next batch" };
+    before.registry.update(LEAD, (lead) => (lead.reportDeliveries = [report]));
+    await before.catchUp();
+    await vi.waitFor(() =>
+      expect(before.registry.get(LEAD)?.reportDeliveries?.[0]?.attempts).toBe(1),
+    );
+    await before.catchUp(before.registry.get(LEAD)!.reportDeliveries![0]!.retryAt);
+    await vi.waitFor(() =>
+      expect(before.registry.get(LEAD)?.reportDeliveries?.[0]?.attempts).toBe(2),
+    );
+    expect(send.mock.calls.map(([, , text, , id]) => [text, id])).toEqual([
+      [report.text, report.reportId],
+      [report.text, report.reportId],
+    ]);
+
+    let active = before;
+    if (mode === "after-restart") {
+      await before.close();
+      active = service(lanes, root, "fresh-boot", send);
+    }
+    active.removeWorker(LEAD, "codex-branch");
+    const retryAt = active.registry.get(LEAD)!.reportDeliveries![0]!.retryAt;
+    active.registry.update(LEAD, (lead) => lead.reportDeliveries!.push(next));
+    await active.catchUp(retryAt);
+    await vi.waitFor(() => expect(active.registry.get(LEAD)?.reportDeliveries).toEqual([]));
+    await active.catchUp();
+    const sent = send.mock.calls.slice(2).map(([, , text, , id]) => ({ text, id }));
+    const record = active.registry
+      .get(LEAD)
+      ?.records.filter(({ requestId }) => requestId === report.reportId)
+      .at(-1);
+    if (mode === "all-refused") {
+      expect(sent).toEqual([
+        { text: "Keep this result", id: expect.any(String) },
+        { text: next.text, id: next.reportId },
+      ]);
+      expect(sent[0]?.id).not.toBe(report.reportId);
+      expect(record).toMatchObject({
+        outcome: "not-dispatched",
+        reportFailure: { phase: "route", code: "report-authorization-changed" },
+      });
+      expect(active.registry.get(LEAD)?.legacyUnconfirmedReports).toBeUndefined();
+    } else {
+      expect(sent).toEqual([{ text: next.text, id: next.reportId }]);
+      expect(record).toMatchObject({
+        outcome: "retained",
+        reportFailure: { phase: "confirmation", code: "control-outcome-unconfirmed" },
+      });
+      expect(active.registry.get(LEAD)?.legacyUnconfirmedReports).toEqual([report.text]);
+    }
+  },
+);
+
+it.each([false, true])(
+  "records a terminal exchange after its participants leave (both: %s)",
+  async (both) => {
+    const root = directory();
+    const { lanes } = host({ managed: async () => true });
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const subject = service(lanes, root, "late-terminal-report", send);
+    await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    subject.pause(LEAD, "user-paused");
+    const [reviewer, author] = subject
+      .status(LEAD)!
+      .lanes.map(({ id, sessionId, workspaceId }) => ({ laneId: id, sessionId, workspaceId }));
+    const review = createWorkerReview(
+      {
+        leadId: LEAD,
+        workspaceId: "w1",
+        reviewer: reviewer!,
+        author: author!,
+        subject: "Late result",
+        text: "Review it.",
+      },
+      [reviewer!, author!],
+      Date.now(),
+    );
+    const database = openManagedLedger(root, true)!;
+    try {
+      const ledger = new WorkerReviewLedger(database);
+      expect(ledger.create(review)).toBe(true);
+      expect(ledger.replace(review, finishWorkerReview(review, "approved", Date.now()))).toBe(true);
+    } finally {
+      database.close();
+    }
+    subject.removeWorker(LEAD, WORKER);
+    if (both) subject.removeWorker(LEAD, "codex-branch");
+    await subject.catchUp();
+    const parts = subject.registry.get(LEAD)?.pendingReportParts;
+    expect(parts).toHaveLength(1);
+    expect(parts?.[0]?.[0]?.sourceLaneIds).toEqual(both ? undefined : [author!.laneId]);
+    subject.resume(LEAD, DEVICE);
+    await subject.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[2]).toContain("approved after 1 round");
+  },
+);
 
 it("joins an urgent report to the open batch and freezes the attempted payload", async () => {
   let now = Date.now();
@@ -719,6 +1170,72 @@ describe("deleted Project Agent cleanup", () => {
     };
     return { root, start, deleted, rememberDeletion, calls: base.calls, queueChanged };
   }
+
+  it("marks todo sources during normal lead release and publishes the change after commit", async () => {
+    const f = deletionFixture();
+    const subject = f.start("boot-1");
+    await assignWorker(subject);
+    const leadCreatedAt = subject.registry.get(LEAD)!.createdAt;
+    const todo = subject.userTodos.store.write((writes) =>
+      writes.create({
+        workspaceId: "w1",
+        kind: "action",
+        title: "Check the build",
+        body: "Review the signing log.",
+        urgency: "normal",
+        origin: { leadSessionId: LEAD, leadCreatedAt },
+      }),
+    );
+    const database = openManagedLedger(f.root)!;
+    try {
+      database.exec(`CREATE TRIGGER fixture_require_deleted_sources BEFORE DELETE ON orchestration_leads
+        WHEN EXISTS (SELECT 1 FROM user_todos WHERE json_extract(record,'$.origin.leadSessionId')=OLD.session_id
+          AND json_extract(record,'$.origin.deleted') IS NULL)
+        BEGIN SELECT RAISE(ABORT, 'released before marking todo sources'); END`);
+      const notifications: unknown[] = [];
+      vi.spyOn(subject, "delegationChanged").mockImplementation(() => {
+        notifications.push({
+          lead: subject.registry.get(LEAD),
+          deleted: subject.userTodos.store.get(todo)?.origin.deleted,
+        });
+      });
+      await subject.sessionGone(LEAD);
+      expect(notifications).toEqual([{ lead: null, deleted: true }]);
+      expect(subject.userTodos.store.get(todo)?.revision).toBe(todo.revision);
+    } finally {
+      database.close();
+    }
+  });
+
+  it.each(["success", "failure"])(
+    "keeps the original deletion result when backup todo marking fails after %s",
+    async (result) => {
+      const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+      cleanups.push(() => trace.mockRestore());
+      const subject = deletionFixture().start("boot-1");
+      const originalError = new Error("original release error");
+      if (result === "failure") {
+        await assignWorker(subject);
+        vi.spyOn(subject, "release").mockRejectedValueOnce(originalError);
+      }
+      const mark = vi.spyOn(subject.userTodos, "sourceDeleted").mockImplementation(() => {
+        throw new Error("private todo failure");
+      });
+      const finishing = subject.sessionGone(LEAD);
+      if (result === "failure") await expect(finishing).rejects.toBe(originalError);
+      else await expect(finishing).resolves.toBeUndefined();
+      expect(mark).toHaveBeenCalledExactlyOnceWith(LEAD);
+      const failures = trace.mock.calls
+        .map(([event]) => event)
+        .filter((event) => event.kind === "request" && event.stage === "worker-bookkeeping");
+      expect(failures).toHaveLength(result === "failure" ? 2 : 1);
+      expect(failures.at(-1)).toMatchObject({
+        outcome: "failed",
+        reason: codes.projectAgentFailed,
+      });
+      expect(JSON.stringify(failures)).not.toContain("private todo failure");
+    },
+  );
 
   it("cleans the deleted lead's old Worker identity only after its generation matches", async () => {
     const f = deletionFixture();
@@ -8232,6 +8749,7 @@ describe("orchestration service", () => {
     };
     const delivered = remember("already-reported");
     remember("canonical");
+    remember("reported-by-turn");
     const running = remember("still-running");
     const pending = remember();
     const refused = remember();
@@ -8244,6 +8762,7 @@ describe("orchestration service", () => {
       keys.rememberDurable(lane, workerTaskTerminalKey(delivered));
       keys.turnKeys(lane, "canonical", ["prior-history-alias"]);
       keys.rememberDurable(lane, "prior-history-alias");
+      keys.rememberDurable(lane, "reported-by-turn");
     });
 
     await subject.release(LEAD);
@@ -8256,10 +8775,32 @@ describe("orchestration service", () => {
     const deleting = randomUUID();
     subject.registry.rememberWorkerTask(LEAD, assigned.id, deleting);
     subject.workerTaskStarted(worker, deleting, "deleted-while-assigned");
+    const forget = vi.spyOn(subject.registry, "forgetReleasedSession");
     await subject.sessionGone(worker);
+    expect(forget).not.toHaveBeenCalled();
     expect(releasedRequestIds(root, worker)).toEqual([]);
     expect(subject.status(LEAD)?.lanes).toEqual([]);
   });
+
+  it.each(["unassigned", "lead"] as const)(
+    "clears released task identities when deleting the former Worker as %s",
+    async (role) => {
+      const root = directory();
+      const { lanes } = host();
+      const subject = service(lanes, root, "boot", undefined, (id) => id === LEAD || id === WORKER);
+      const worker = await assignWorker(subject);
+      const lane = subject.status(LEAD)!.lanes[0]!;
+      const requestId = randomUUID();
+      subject.registry.rememberWorkerTask(LEAD, lane.id, requestId);
+      subject.workerTaskStarted(worker, requestId, "old-turn");
+      subject.removeWorker(LEAD, worker);
+      expect(releasedRequestIds(root, worker)).toEqual([requestId]);
+      if (role === "lead") subject.designate({ ...OWNER, sessionId: worker });
+      await subject.sessionGone(worker);
+      expect(subject.status(worker)).toBeNull();
+      expect(releasedRequestIds(root, worker)).toEqual([]);
+    },
+  );
 
   it("caps released identities per session and diagnoses trimming of the oldest", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });

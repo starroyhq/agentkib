@@ -63,6 +63,7 @@ import {
   removeUnattemptedReportParts,
   reportRetryDelay,
   takeHeldReports,
+  withheldReportNotice,
   type ReportDelivery,
   type ReportFailure,
   type ReportPart,
@@ -96,6 +97,13 @@ export const LEAD_DEFAULTS = Object.freeze({
 const MAX_RECORDS = 200;
 const MAX_REPORTED_TURNS = 64;
 const MAX_PENDING_REPORTS = 32;
+const MAX_RETAINED_REPORTS = 32;
+const MAX_RETAINED_REPORT_BYTES = 512_000;
+const MAX_REPORT_REFUSAL_PROOFS = 256;
+const departedReportFailure = {
+  phase: "route",
+  code: "report-authorization-changed",
+} as const satisfies ReportFailure;
 const MAX_PENDING_TASK_TITLES = 256;
 const WORKER_RESTART_WINDOW_MS = 60 * 60_000;
 const MAX_WORKER_RESTARTS = 3;
@@ -224,7 +232,7 @@ export type Lead = {
   reportDeliveries?: ReportDelivery[];
   /** Existing reports parked by a Provider switch, released by explicit delegation resume. */
   providerParkedReports?: ReportDelivery[];
-  /** Unconfirmed pre-ID deliveries, retained without replaying unkeyed native sends. */
+  /** Report bodies held out of delivery because replay or selective delivery is unsafe. */
   legacyUnconfirmedReports?: string[];
   /** Quit status survives a restart and has its own delivery rules. */
   pendingQuitReports?: QuitReport[];
@@ -233,6 +241,7 @@ export type Lead = {
 export type LeadReleaseOptions = {
   expectedCreatedAt?: string;
   sessionDeleted?: boolean;
+  onTodoSourcesChanged?: () => void;
 };
 
 type NewLead = Omit<
@@ -282,6 +291,7 @@ function retainReportedTurns(turns: string[], now: number): string[] {
 
 export class LeadRegistry {
   #deletingSessions = new Map<string, number>();
+  #refusedReports = new Set<string>();
 
   constructor(
     readonly dataDir: string,
@@ -295,7 +305,7 @@ export class LeadRegistry {
     return database;
   }
 
-  /** Keep a deletion admitted until its native work and role cleanup have settled. */
+  /** The primary runtime owns role writes and holds this admission through native deletion and cleanup. */
   admitSessionDelete(sessionId: string, standaloneOnly: boolean): (() => void) | undefined {
     if (standaloneOnly) {
       try {
@@ -384,7 +394,7 @@ export class LeadRegistry {
             }
           }
           const removedLaneIds = removedLanes.map(({ id }) => id);
-          removeUnattemptedReportParts(lead, new Set(removedLaneIds));
+          pruneUnattemptedReports(lead, new Set(removedLaneIds));
           const removed = JSON.stringify(removedLaneIds);
           database
             .prepare(
@@ -771,6 +781,59 @@ export class LeadRegistry {
     );
   }
 
+  beginReportAttempt(sessionId: string, report: ReportDelivery): boolean {
+    // A pending attempt cannot count as a refusal. After a restart or an unknown
+    // result, later explicit refusals cannot establish the outcome of earlier attempts.
+    if (report.attempted) return this.#refusedReports.delete(report.reportId);
+    this.update(sessionId, (lead) => {
+      const entry = lead.reportDeliveries?.find(({ reportId }) => reportId === report.reportId);
+      if (entry) entry.attempted = true;
+    });
+    return true;
+  }
+
+  noteReportRefusal(report: ReportDelivery): void {
+    if (report.quitLaneId) return;
+    this.#refusedReports.add(report.reportId);
+    if (this.#refusedReports.size > MAX_REPORT_REFUSAL_PROOFS)
+      this.#refusedReports.delete(this.#refusedReports.values().next().value!);
+  }
+
+  pruneDepartedReportSources(lead: Lead, report: ReportDelivery): boolean {
+    if (report.quitLaneId) return false;
+    const departed = new Set(
+      report.sourceLaneIds?.filter((id) => !lead.lanes.some((lane) => lane.id === id)),
+    );
+    if (!departed.size) return false;
+    const id = report.reportId;
+    const refused = this.#refusedReports.has(id);
+    this.update(lead.sessionId, (current) => {
+      const entry = current.reportDeliveries?.find(({ reportId }) => reportId === id);
+      if (!entry) return;
+      if (!entry.attempted) return pruneUnattemptedReports(current, departed);
+      if (!refused) {
+        current.reportDeliveries = current.reportDeliveries!.filter((item) => item !== entry);
+        retainReportTexts(current, [entry.text]);
+        addLeadRecord(current, "report-delivery", null, id, "retained", {
+          phase: "confirmation",
+          code: "control-outcome-unconfirmed",
+        });
+        return;
+      }
+      delete entry.attempted;
+      pruneUnattemptedReports(current, departed);
+      if (!current.reportDeliveries?.includes(entry)) return;
+      // The original ID may already bind the old body in the receipt or report-view ledger.
+      addLeadRecord(current, "report-delivery", null, id, "not-dispatched", departedReportFailure);
+      entry.reportId = randomUUID();
+      delete entry.failure;
+      delete entry.attempts;
+      delete entry.retryAt;
+    });
+    this.#refusedReports.delete(id);
+    return true;
+  }
+
   delayReportDelivery(sessionId: string, reportId: string, now: number, failure: ReportFailure) {
     this.update(sessionId, (lead) => {
       const waiting = lead.reportDeliveries?.find((entry) => entry.reportId === reportId);
@@ -992,18 +1055,24 @@ export class LeadRegistry {
     {
       expectedCreatedAt,
       sessionDeleted,
+      onTodoSourcesChanged,
       queueChanged,
     }: LeadReleaseOptions & { queueChanged?: (worker: string) => void } = {},
   ): boolean {
-    const workers = this.#transaction(sessionId, (lead, database) => {
-      if (expectedCreatedAt !== undefined) {
-        if (lead?.createdAt !== expectedCreatedAt) return { lead, value: null };
-        // Keep the deletion proof actionable if marking the sources or the release fails.
+    const { workers, todoSourcesChanged } = this.#transaction(sessionId, (lead, database) => {
+      if (expectedCreatedAt !== undefined && lead?.createdAt !== expectedCreatedAt)
+        return { lead, value: { workers: null, todoSourcesChanged: false } };
+      // Keep the deletion proof actionable if marking the sources or the release fails.
+      const todoSourcesChanged =
+        (sessionDeleted || expectedCreatedAt !== undefined) &&
         markUserTodoSourceDeleted(database, sessionId);
-      }
       if (sessionDeleted) forgetReleasedWorkerSession(database, sessionId);
-      return { lead: null, value: lead?.lanes.map((lane) => lane.sessionId) ?? null };
+      return {
+        lead: null,
+        value: { workers: lead?.lanes.map((lane) => lane.sessionId) ?? null, todoSourcesChanged },
+      };
     });
+    if (todoSourcesChanged) onTodoSourcesChanged?.();
     for (const worker of workers ?? []) queueChanged?.(worker);
     return workers !== null;
   }
@@ -1038,6 +1107,37 @@ export function addLeadRecord(
   });
 }
 
+/** Keep whole report bodies. The independent journal carries their disposition. */
+export function retainReportTexts(lead: Lead, texts: string[]): void {
+  const archive = (lead.legacyUnconfirmedReports ??= []);
+  const recent = archive.concat(texts).slice(-MAX_RETAINED_REPORTS);
+  let bytes = 0;
+  let first = recent.length;
+  while (first > 0) {
+    bytes += Buffer.byteLength(recent[first - 1]!);
+    if (bytes > MAX_RETAINED_REPORT_BYTES) break;
+    first--;
+  }
+  archive.splice(0, archive.length, ...recent.slice(first));
+}
+
+function pruneUnattemptedReports(lead: Lead, removedLaneIds: ReadonlySet<string>): void {
+  removeUnattemptedReportParts(lead, removedLaneIds, (report) => {
+    const canSplit = Boolean(report.parts?.length);
+    addLeadRecord(
+      lead,
+      "report-delivery",
+      null,
+      report.reportId,
+      canSplit ? "not-dispatched" : "retained",
+      departedReportFailure,
+    );
+    if (canSplit) return [];
+    retainReportTexts(lead, [report.text]);
+    return [withheldReportNotice(lead, report)];
+  });
+}
+
 function migrateReportDelivery(lead: Lead): void {
   lead.pendingReports ??= [];
   const uncertain = lead.deliveringReports ?? [];
@@ -1055,7 +1155,7 @@ function migrateReportDelivery(lead: Lead): void {
   }
   delete lead.pendingQuitReports;
   if (uncertain.length) {
-    (lead.legacyUnconfirmedReports ??= []).push(...uncertain);
+    retainReportTexts(lead, uncertain);
     addLeadRecord(lead, "report-delivery", null, null, "retained", {
       phase: "confirmation",
       code: "legacy-outcome-unknown",

@@ -1,10 +1,11 @@
 // @vitest-environment node
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { fitsTerminalReport } from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
 import {
   claimManagedCommand,
   finishManagedCommand,
@@ -152,6 +153,106 @@ describe("user todo choices", () => {
       state: "chosen",
       delivery: { state: "unknown" },
     });
+  });
+
+  it("reconciles old choices in the same boot and fences off the original unbound request", () => {
+    const now = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(now);
+      const choose = (id: string) =>
+        mutateUserTodo(
+          service,
+          {
+            action: "choose",
+            id,
+            revision: 1,
+            requestId: randomUUID(),
+            optionId: "a",
+          },
+          workspaces,
+          device,
+        ).dispatch!;
+      const unbound = make();
+      const bound = make();
+      const first = choose(unbound.id);
+      const second = choose(bound.id);
+      expect(
+        bindUserTodoReply(service, workspaceId, bound.id, device, second.requestId, "send"),
+      ).toBe(true);
+      expect(service.summary(workspaces).count).toBe(0);
+      reconcileUserTodoReplies(service, now + 119_999);
+      expect(service.store.get(unbound)?.state).toBe("chosen");
+      expect(service.store.get(bound)?.state).toBe("chosen");
+      claimManagedCommand(root, second.requestId, leadSessionId, "fixture", device, {
+        operation: "send",
+      });
+      finishManagedCommand(root, second.requestId, { accepted: true, controlOutcome: "accepted" });
+      vi.setSystemTime(now + 120_000);
+      expect(service.summary(workspaces)).toMatchObject({
+        count: 1,
+        entries: [
+          {
+            id: unbound.id,
+            state: "open",
+            delivery: { state: "not-dispatched", reason: codes.requestInterrupted },
+          },
+        ],
+      });
+      expect(
+        bindUserTodoReply(service, workspaceId, unbound.id, device, first.requestId, "send"),
+      ).toBe(false);
+      expect(service.store.get(bound)).toMatchObject({
+        state: "done",
+        delivery: { state: "accepted" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("passes the longest allowed supplementary-plane reply through the terminal send budget", () => {
+    const todo = make();
+    const number = Number.MAX_SAFE_INTEGER;
+    service.store.write((_writes, database) =>
+      database
+        .prepare(
+          "UPDATE user_todos SET number=?, record=json_set(record, '$.number', ?) WHERE id=?",
+        )
+        .run(number, number, todo.id),
+    );
+    const choose = (text: string) =>
+      mutateUserTodo(
+        service,
+        {
+          action: "choose",
+          id: todo.id,
+          revision: todo.revision,
+          requestId: randomUUID(),
+          text,
+        },
+        workspaces,
+        device,
+      );
+    const { replyLengthCases } = JSON.parse(
+      readFileSync(
+        new URL(
+          "../../../packages/runtime-protocol/test/fixtures/user-todos.json",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    ) as { replyLengthCases: Array<{ scalar: string; count: number; accepted: boolean }> };
+    for (const { scalar, count, accepted } of replyLengthCases.toReversed()) {
+      const text = scalar.repeat(count);
+      if (!accepted) {
+        expect(() => choose(text)).toThrow(codes.invalidInput);
+        continue;
+      }
+      const { dispatch } = choose(text);
+      expect(dispatch?.text).toBe(`待办 #${number}：${text}`);
+      expect(fitsTerminalReport(dispatch!.text)).toBe(true);
+    }
   });
 
   it("retains a deferred revision, rejects ambiguous or oversize text, and records a choice without sending after deletion", () => {

@@ -10,7 +10,11 @@ import {
   LeadRegistry,
   defaultLeadScope,
 } from "../../../packages/backend/src/orchestration-registry";
-import { serialQueuePrefix } from "../../../packages/backend/src/sessions/worker-queue-withdrawal";
+import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
+import {
+  serialQueuePrefix,
+  withdrawWorkerQueue,
+} from "../../../packages/backend/src/sessions/worker-queue-withdrawal";
 import { unconfirmedQueuePause } from "../../../packages/backend/src/agents/claude/claude-schedule-recovery";
 import {
   DshQueueMigration,
@@ -352,6 +356,105 @@ describe("DSH queue migration journal", () => {
       await Promise.resolve();
       unsubscribe();
       expect(settled).toHaveBeenCalledExactlyOnceWith(f.copy.requestId);
+    },
+  );
+
+  it("keeps a user-edited migrated task and its original receipt after releasing the Lead", async () => {
+    const f = journal();
+    const send = vi.fn(async () => ({ accepted: true }));
+    const queue = new SerialSessionQueue(
+      f.root,
+      "before",
+      () => ({ ...f.target, agent: "deepseek-harness" }),
+      async () => ({
+        sessionId: f.target.sessionId,
+        workspaceId: f.target.workspaceId,
+        runtimeBootId: "before",
+        revision: 1,
+        status: "idle",
+        sendEnabled: true,
+        queuedCount: 0,
+      }),
+      send,
+    );
+    const target = queue.scope(f.target.sessionId)!;
+    f.admit();
+    const registry = registerDelegatedCopy(f);
+    expect(f.migration.prepare(target, f.copy)).toBe("copied");
+    expect(f.migration.claimCut(target, f.copy)).toBe(true);
+    expect(f.migration.finishCut(target, f.copy, 4)).toBe(true);
+    const itemId = queue.list(target.sessionId).data[0]!.id;
+    const receipt = () =>
+      readControlReceipt(f.root, { requestId: f.copy.requestId, deviceId: "device-a" });
+    const original = receipt();
+    expect(
+      await queue.control({
+        operation: "queue-update",
+        sessionId: target.sessionId,
+        runtimeBootId: "before",
+        expectedRevision: 1,
+        deviceId: "device-a",
+        requestId: randomUUID(),
+        experimentalEnabled: true,
+        queuedSubmissionId: itemId,
+        text: "User revision",
+      }),
+    ).toMatchObject({ accepted: true });
+    expect(registry.remove("lead")).toBe(true);
+    expect(queue.list(target.sessionId).data).toMatchObject([
+      { id: itemId, status: "pending", text: "User revision" },
+    ]);
+    expect(f.store.peek(target.key)?.work[0]?.originRequestId).toBe(f.copy.requestId);
+    expect(receipt()).toEqual(original);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each(["started", "user continuation", "prepared admission", "end of a loop"] as const)(
+    "keeps a migrated task outside the withdrawal scope (%s)",
+    (state) => {
+      const f = journal();
+      f.admit();
+      const registry = registerDelegatedCopy(f);
+      expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
+      expect(f.migration.claimCut(f.target, f.copy)).toBe(true);
+      expect(f.migration.finishCut(f.target, f.copy, 4)).toBe(true);
+
+      registry.updateReports("lead", (_lead, _keys, db) => {
+        if (state === "started") {
+          db.prepare("UPDATE orchestration_worker_tasks SET turn_id=? WHERE request_id=?").run(
+            "running-turn",
+            f.copy.requestId,
+          );
+        } else if (state === "user continuation") {
+          db.prepare("UPDATE orchestration_worker_tasks SET source=? WHERE request_id=?").run(
+            "user-continue",
+            f.copy.requestId,
+          );
+        } else if (state === "prepared admission") {
+          db.prepare(
+            "UPDATE managed_commands SET phase='prepared', result=NULL WHERE request_id=?",
+          ).run(f.copy.requestId);
+        } else {
+          expect(
+            withdrawWorkerQueue(
+              db,
+              "lead",
+              { id: "lane", sessionId: f.target.sessionId },
+              {
+                requestId: f.copy.requestId,
+              },
+            ),
+          ).toEqual([]);
+        }
+      });
+      const receipt = () =>
+        readControlReceipt(f.root, { requestId: f.copy.requestId, deviceId: "device-a" });
+      const original = receipt();
+      if (state !== "end of a loop") expect(registry.remove("lead")).toBe(true);
+      expect(f.store.peek(f.target.key)?.work).toMatchObject([
+        { status: "pending", originRequestId: f.copy.requestId, input: f.copy.content },
+      ]);
+      expect(receipt()).toEqual(original);
     },
   );
 

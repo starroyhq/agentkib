@@ -467,6 +467,32 @@ it.each(["viewing", "quiet"] as const)(
   },
 );
 
+it.each(["remote", "archived"] as const)("holds urgent todos on %s catalog rows", async (flag) => {
+  vi.useFakeTimers();
+  const f = fixture();
+  const notices = new DesktopProjectAgentNotices({
+    platform: f.platform,
+    canDeliver: () => true,
+    isViewing: () => false,
+    openBlockingTodos: async () => new Set(["blocking"]),
+    silent: () => false,
+    locale: () => "en-US",
+  });
+  try {
+    const row = session("idle");
+    notices.update([{ ...row, [flag]: true }]);
+    notices.urgentTodo({ sessionId: "session", todoId: "blocking" });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(f.platform.show).not.toHaveBeenCalled();
+    notices.update([row]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.platform.show).toHaveBeenCalledOnce();
+  } finally {
+    notices.stop();
+    vi.useRealTimers();
+  }
+});
+
 it("rechecks todo validity after the native notification presenter waits", async () => {
   const f = fixture();
   const open = new Set(["blocking"]);

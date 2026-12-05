@@ -1,4 +1,8 @@
 {
+  "replyLengthCases": [
+    { "scalar": "🧪", "count": 4000, "accepted": true },
+    { "scalar": "🧪", "count": 4001, "accepted": false }
+  ],
   "legacy": {
     "taskSummary": {
       "version": "fixture",

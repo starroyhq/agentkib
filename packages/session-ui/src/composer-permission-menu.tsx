@@ -1,6 +1,7 @@
 import { Check, ChevronDown, LoaderCircle, Shield } from "lucide-react";
 import { Menu } from "@base-ui/react/menu";
 import { composerButtonClasses } from "./composer-control-style";
+import { ComposerLoadingPlaceholder } from "./composer-loading-placeholder";
 import { IconAction } from "./icon-action";
 import { useDelayedBusy } from "./delayed-busy";
 
@@ -19,6 +20,7 @@ type PermissionMenuProps = {
   compact?: boolean;
   disabled: boolean;
   saving?: boolean;
+  loading?: boolean;
   side: "top" | "bottom";
   items: ComposerPermissionItem[];
   selected?: string;
@@ -34,6 +36,7 @@ export function ComposerPermissionMenu({
   compact = false,
   disabled,
   saving = false,
+  loading = false,
   side,
   items,
   selected,
@@ -44,6 +47,7 @@ export function ComposerPermissionMenu({
   const visibleLabel = compact ? undefined : (label ?? title);
   const ariaLabel = label && label !== title ? `${title}: ${label}` : title;
   const showSaving = useDelayedBusy(saving);
+  if (loading) return <ComposerLoadingPlaceholder control="permission" />;
   const size = compact
     ? "h-7 min-w-7 shrink-0 rounded-lg px-1.5"
     : "h-8 min-w-8 rounded-full px-2.5 text-sm font-normal pointer-coarse:h-11 pointer-coarse:min-w-11";

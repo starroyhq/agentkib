@@ -1,6 +1,6 @@
 import { continuationResources, composerAddCopy } from "@agentkib/session-ui";
 import { useState } from "react";
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { type SessionResources, type SessionResource } from "@agentkib/web-client";
@@ -127,12 +127,34 @@ it("shows navigation loading and errors, then retries the same authorized cursor
         reject = fail;
       }),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Open folder: src" }));
-  expect(screen.queryByText("Loading resources…")).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Open folder: src" })).toBeDisabled();
-  const skeleton = await screen.findByRole("status", { name: "Loading resources…" });
-  expect(skeleton).not.toHaveTextContent("Loading resources…");
-  expect(screen.queryByRole("checkbox", { name: /README.md/ })).not.toBeInTheDocument();
+  vi.useFakeTimers();
+  // Let independent loading timers render in separate ticks.
+  const schedule = globalThis.setTimeout;
+  let delayOffset = 0;
+  const timers = vi
+    .spyOn(globalThis, "setTimeout")
+    .mockImplementation((callback, delay, ...args) =>
+      schedule(callback, delay === 300 ? delay + delayOffset++ : delay, ...args),
+    );
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "Open folder: src" }));
+    expect(screen.queryByText("Loading resources…")).not.toBeInTheDocument();
+    expect(screen.queryByRole("status", { name: "Loading resources…" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open folder: src" })).toBeDisabled();
+    expect(screen.getByRole("checkbox", { name: /README.md/ })).toBeDisabled();
+    expect(state.client.codexContextOptions).toHaveBeenLastCalledWith(
+      "s",
+      "opaque-src",
+      expect.any(AbortSignal),
+    );
+    act(() => vi.advanceTimersByTime(300));
+    const skeleton = screen.getByRole("status", { name: "Loading resources…" });
+    expect(skeleton).not.toHaveTextContent("Loading resources…");
+    expect(screen.queryByRole("checkbox", { name: /README.md/ })).not.toBeInTheDocument();
+  } finally {
+    timers.mockRestore();
+    vi.useRealTimers();
+  }
   reject(new Error("temporary"));
   fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
   await screen.findByRole("checkbox", { name: /nested.ts/ });

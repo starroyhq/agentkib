@@ -139,6 +139,19 @@ it.each(scenarios)("checks host send admission for $id", async (scenario) => {
   expect(now).toBeLessThanOrEqual(scenario.expected.maxClientHoldMs);
 });
 
+it("admits an idle send at the exact revision before any history is observed", () => {
+  const history = new ClaudeSendHistory();
+  const input = { deviceId: "this-device", expectedRevision: 4 };
+  const live = { revision: 4, sendEnabled: true, status: "idle" };
+  expect(() => history.assertReady("s", input, live)).not.toThrow();
+  expect(() => history.assertReady("s", { ...input, expectedRevision: 3 }, live)).toThrow(
+    "send-admission-revision-unavailable",
+  );
+  expect(() => history.assertReady("s", { ...input, expectedRevision: 5 }, live)).toThrow(
+    "send-admission-revision-unavailable",
+  );
+});
+
 it("shares one deadline with the reconciliation ahead of the send", async () => {
   let now = 0;
   const history = new ClaudeSendHistory({

@@ -1,6 +1,15 @@
 --- a/Sources/CodexBarCLI/CLICostCommand.swift
 +++ b/Sources/CodexBarCLI/CLICostCommand.swift
-@@ -40,10 +40,15 @@
+@@ -16,7 +16,7 @@
+     }
+
+     private static func runStandardCost(_ values: ParsedValues, output: CLIOutputPreferences) async {
+-        let config = CodexBarCLI.loadConfig(output: output)
++        let config = CodexBarConfig(providers: [])
+         let selection = CodexBarCLI.decodeProvider(from: values, config: config)
+         let providers = Self.costProviders(from: selection)
+         let unsupported = selection.asList.filter { !Self.costSupportedProviders.contains($0) }
+@@ -40,12 +40,17 @@
          let format = output.format
          let forceRefresh = values.flags.contains("refresh")
          let includeBreakdown = values.flags.contains("breakdown")
@@ -16,12 +25,15 @@
 -        let bucketCalendar = CostUsageBucketTimeZone.calendar(
 +        let bucketCalendar = nativeOnly ? Calendar.current : CostUsageBucketTimeZone.calendar(
              identifier: Self.stringFromAppDefaults("tokenCostUsageBucketTimeZone"))
-         let period = Self.decodeCostReportingPeriod(from: values, saved: Self.costReportingPeriodFromDefaults())
+-        let period = Self.decodeCostReportingPeriod(from: values, saved: Self.costReportingPeriodFromDefaults())
++        let period = Self.decodeCostReportingPeriod(from: values, saved: .rolling(days: 30))
          let historyDays = period.days(now: now, calendar: bucketCalendar)
+         if values.options["remote"] != nil || values.flags.contains("summaryOnly") {
+             await Self.runCodexHostCosts(
 @@ -82,7 +87,12 @@
              Self.writeStderr("Warning: \(warning)\n")
          }
- 
+
 -        let fetcher = CostUsageFetcher(calendar: bucketCalendar)
 +        let cacheRoot = ProcessInfo.processInfo.environment["AGENTKIB_COST_CACHE"].map {
 +            URL(fileURLWithPath: $0, isDirectory: true)
@@ -35,7 +47,7 @@
 @@ -151,7 +161,7 @@
              }
          }
- 
+
 -        if format == .json,
 +        if format == .json, !nativeOnly,
             let openCodex = await Self.loadOpenCodexCostPayload(
@@ -58,16 +70,16 @@
 @@ -953,6 +970,9 @@
      @Flag(name: .long("no-color"), help: "Disable ANSI colors in text output")
      var noColor: Bool = false
- 
+
 +    @Flag(name: .long("agentkib-native-only"), help: "Only native Codex/Claude logs, local calendar, no imported tools")
 +    var agentkibNativeOnly: Bool = false
 +
      @Flag(name: .long("refresh"), help: "Force refresh by ignoring cached scans")
      var refresh: Bool = false
- 
+
 @@ -989,6 +1009,7 @@
  }
- 
+
  struct CostPayload: Encodable, Sendable {
 +    var agentkibNativeOnly: Bool? = nil
      let provider: String
@@ -76,7 +88,7 @@
 --- a/Sources/CodexBarCLI/CLIDashboardCommand.swift
 +++ b/Sources/CodexBarCLI/CLIDashboardCommand.swift
 @@ -18,6 +18,12 @@
- 
+
      @Option(name: .long("log-level"), help: "Set log level (trace|verbose|debug|info|warning|error|critical)")
      var logLevel: String?
 +
@@ -85,7 +97,7 @@
 +
 +    @Option(name: .long("provider"), help: ProviderHelp.optionHelp)
 +    var provider: ProviderSelection?
- 
+
      @Flag(name: .long("pretty"), help: "Pretty-print JSON output")
      var pretty: Bool = false
 @@ -56,6 +62,7 @@
@@ -93,7 +105,7 @@
      var usageBarsShowUsed: @Sendable () -> Bool = { false }
      var allAccounts = false
 +    var includeLocalCosts = true
- 
+
      func collect(
          config: CodexBarConfig,
 @@ -68,9 +75,9 @@
@@ -109,7 +121,7 @@
          for provider in selection.asList {
              if let collection = await self.collectAccounts(config, provider) {
 @@ -252,11 +259,16 @@
- 
+
          let result: DashboardSnapshotResult
          do {
 -            result = try await DashboardSnapshotProducer.live(context: context).collect(
@@ -143,7 +155,7 @@
 +            claudeProjectsRoots: nativeLogsOnly ? [root.appendingPathComponent("projects", isDirectory: true)] : nil,
 +            cacheRoot: cacheRoot, calendar: calendar)
      }
- 
+
      init(scannerOptions: CostUsageScanner.Options) {
 --- /dev/null
 +++ b/Tests/CodexBarTests/AgentKibDashboardTests.swift
@@ -194,3 +206,32 @@
 +    func usage(_ providers: [UsageProvider]) { usageSelection = providers }
 +    func account(_ provider: UsageProvider) { accountSelection.append(provider) }
 +}
+--- a/Sources/CodexBarCLI/CLIEntry.swift
++++ b/Sources/CodexBarCLI/CLIEntry.swift
+@@ -27,10 +27,15 @@
+             Musl.exit(CodexBarCoreResourceSmoke.run())
+             #endif
+         }
++        let argv = Array(CommandLine.arguments.dropFirst())
++        guard argv.count == 10, ["codex", "claude"].contains(argv[2]),
++              argv == ["cost", "--provider", argv[2], "--days", "30", "--provider-native-only",
++                       "--agentkib-native-only", "--format", "json", "--json-only"]
++        else {
++            Self.exit(code: .failure, message: "Only native Codex and Claude cost collection is available.",
++                      output: nil, kind: .args)
++        }
+         self.configureLinuxTimeZoneIfNeeded()
+-
+-        let rawArgv = Array(CommandLine.arguments.dropFirst())
+-        let argv = Self.effectiveArgv(rawArgv)
+         let outputPreferences = CLIOutputPreferences.from(argv: argv)
+         let errorOutputPreferences: CLIOutputPreferences? = argv.first == "dashboard" ? nil : outputPreferences
+
+@@ -48,7 +53,6 @@
+         do {
+             let invocation = try program.resolve(arguments: argv)
+             Self.bootstrapLogging(path: invocation.path, values: invocation.parsedValues)
+-            UserProviderPluginRegistry.refresh()
+             switch invocation.path {
+             case ["cards"], ["usage"]:
+                 await self.runUsageDisplay(path: invocation.path, values: invocation.parsedValues)

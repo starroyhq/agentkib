@@ -45,12 +45,17 @@ import {
   SESSION_EVENT_NOTIFICATION,
   type QuitWorkPreview,
   type RuntimeHandshakeResult,
+  type ScopeRegistry,
+  type ScopeVersion,
   type ScopedSessionReply,
   type SessionStreamEvent,
   type SessionSubscription,
+  type UserTodoEntry,
 } from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
+import { WebAccessService, type HostSessionRequest } from "../electron/main/web/service";
+import { HostScopeReplica } from "../electron/main/web/scope-replica";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { DevinSessionProvider } from "../../../packages/backend/src/agents/devin/session-provider";
 import { DshBridge } from "../../../packages/backend/src/agents/dsh/dsh-bridge";
@@ -192,6 +197,96 @@ async function fixture() {
   const setup = await prepare();
   return { ...setup, daemon: await setup.serve() };
 }
+
+it("keeps shared IPC connected while checking 129 distinct todo sources", async () => {
+  const runtime = await fixture();
+  const desktop = await runtime.attach("todo-summary");
+  const workspace = { id: "workspace", path: runtime.dataDir, name: "Workspace" };
+  const entries: UserTodoEntry[] = Array.from({ length: 129 }, (_, index) => ({
+    id: randomUUID(),
+    number: index + 1,
+    revision: 1,
+    workspaceId: workspace.id,
+    kind: "action",
+    state: "open",
+    deferred: false,
+    urgency: "normal",
+    title: "Fixture",
+    body: "Fixture",
+    createdAt: "2026-12-04T00:00:00Z",
+    updatedAt: "2026-12-04T00:00:00Z",
+    source: { state: "released", sessionId: `source-${index}` },
+  }));
+  const batchStarted = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let active = 0;
+  let peak = 0;
+  const original = TypeScriptBackend.prototype.handleAsync;
+  vi.spyOn(TypeScriptBackend.prototype, "handleAsync").mockImplementation(
+    async function (this: TypeScriptBackend, value, onAbort) {
+      const rpc = value as { id: unknown; method: string; params: HostSessionRequest };
+      if (rpc.method !== RUNTIME_METHODS.sessionRequest) return original.call(this, value, onAbort);
+      const request = rpc.params.host.request;
+      const reply = (result: unknown) => ({ jsonrpc: "2.0", id: rpc.id, result });
+      if (request.operation === "user-todo") return reply({ count: entries.length, entries });
+      if (request.operation === "catalog") return reply({ sessions: [], workspaces: [workspace] });
+      if (request.operation !== "catalog-scope") return original.call(this, value, onAbort);
+      peak = Math.max(peak, ++active);
+      if (active === 8) batchStarted.resolve();
+      await release.promise;
+      active--;
+      return reply({
+        handled: true,
+        session: {
+          id: request.sessionId,
+          agent: "codex",
+          workspace_id: workspace.id,
+          workspaceRegistered: true,
+        },
+      });
+    },
+  );
+  const closed = desktop.closed().then(() => {
+    throw new Error("Todo reads disconnected shared IPC");
+  });
+  const scopeReplica = new HostScopeReplica({
+    registry: () => desktop.request<ScopeRegistry>(RUNTIME_METHODS.scopeRegistry),
+    version: () => desktop.request<ScopeVersion>(RUNTIME_METHODS.scopeVersion),
+  });
+  scopeReplica.connect(desktop.handshake.boot);
+  await scopeReplica.verifiedCatalogScope();
+  const web = new WebAccessService({
+    scopeReplica: () => scopeReplica,
+    dataDir: runtime.dataDir,
+    staticDir: runtime.dataDir,
+    supportsCatalogScope: true,
+    workspaceRequest: async () => [workspace],
+    sessionRequest: (request) =>
+      Promise.race([desktop.request(RUNTIME_METHODS.sessionRequest, request), closed]),
+  });
+  const pending = Promise.race([web.localRequest("catalog?taskSummary=1"), closed]);
+  try {
+    await Promise.race([
+      batchStarted.promise,
+      pending.then(() => {
+        throw new Error("Summary finished before checking its links");
+      }),
+    ]);
+    // This request enters the same socket behind the first batch. The runtime must
+    // reach it while the source lookups are held, without filling its connection.
+    await Promise.race([desktop.request(RUNTIME_METHODS.listWorkspaces), closed]);
+    expect(peak).toBe(8);
+    release.resolve();
+    expect(await pending).toMatchObject({
+      status: 200,
+      body: { taskSummary: { userTodos: { entries } } },
+    });
+    expect(await desktop.request(RUNTIME_METHODS.listWorkspaces)).toEqual(expect.any(Array));
+  } finally {
+    release.resolve();
+    await web.dispose();
+  }
+});
 
 it("rechecks a deferred update before shutting down the last desktop's runtime", async () => {
   const runtime = await prepare();

@@ -231,11 +231,15 @@ function setReportParts(report: ReportDelivery, parts: ReportPart[], text: strin
 export function removeUnattemptedReportParts(
   lead: Lead,
   removedLaneIds: ReadonlySet<string>,
+  settle: (report: ReportDelivery) => ReportDelivery[],
 ): void {
   if (!lead.reportDeliveries?.length) return;
-  lead.reportDeliveries = lead.reportDeliveries.filter((report) => {
-    // Attempts keep their original receipt payload. Opaque reports have no safe part boundary.
-    if (report.attempted || report.quitLaneId || !report.parts?.length) return true;
+  lead.reportDeliveries = lead.reportDeliveries.flatMap((report) => {
+    // Attempts keep their original receipt payload.
+    if (report.attempted || report.quitLaneId) return [report];
+    const removedSource = report.sourceLaneIds?.some((id) => removedLaneIds.has(id));
+    // Without separate parts, the body cannot be split by source.
+    if (!report.parts?.length) return removedSource ? settle(report) : [report];
     const originalParts = report.parts;
     const parts = originalParts.flatMap((part) => {
       const remainingLanes = part.sourceLaneIds?.filter((id) => !removedLaneIds.has(id));
@@ -244,11 +248,12 @@ export function removeUnattemptedReportParts(
       return part.meta?.meta?.reviewExchange ? [{ ...part, sourceLaneIds: remainingLanes }] : [];
     });
     if (
+      !removedSource &&
       parts.length === originalParts.length &&
       parts.every((part, i) => part === originalParts[i])
     )
-      return true;
-    if (!parts.length) return false;
+      return [report];
+    if (!parts.length) return settle(report);
     setReportParts(
       report,
       parts,
@@ -257,7 +262,21 @@ export function removeUnattemptedReportParts(
         (index) => reportIsUrgent(parts[index]!),
       ),
     );
-    return true;
+    return [report];
+  });
+}
+
+export function withheldReportNotice(lead: Lead, report: ReportDelivery): ReportDelivery {
+  const reminders = lead.lanes
+    .filter((lane) => report.sourceLaneIds?.includes(lane.id))
+    .map((lane) => `Ask ${lane.name} to report again if needed.`);
+  return deliveryOf({
+    text: [
+      "[AgentKib report] 1 legacy report was withheld because it included content from a removed Worker.",
+      ...reminders,
+    ].join("\n\n"),
+    occurredAt: report.occurredAt,
+    urgent: true,
   });
 }
 
@@ -466,13 +485,14 @@ export function orderUsageBacklog(lead: Lead, canMerge: (entry: ReportDelivery) 
   lead.reportDeliveries = batches;
 }
 
-// Immediate singleton notices never entered a timing window. If quota was detected
-// before an attempt, retain their existing release path with the unsent quota backlog.
+// Immediate Worker reports can rejoin the unsent quota backlog. Keep source-less
+// Lead notices separate so that Worker routing and provider checks cannot block them.
 function mergeableQuotaRefusal(report: ReportDelivery): boolean {
   const parts = report.parts;
   return (
     !report.attempted &&
     !report.quitLaneId &&
+    Boolean(report.sourceLaneIds?.length) &&
     report.failure?.code === "usage-limit" &&
     parts?.length === 1 &&
     reportIsUrgent(parts[0]!)

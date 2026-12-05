@@ -2299,7 +2299,7 @@ describe("desktop embedded conversation", () => {
 
         // No manual check button; automatic receipt check runs for the original request ID.
         await waitFor(() => expect(receipt).toHaveBeenCalledTimes(1));
-        expect(screen.getByText("交还结果未确认")).toBeVisible();
+        expect(await screen.findByText("交还结果未确认")).toBeVisible();
         expect(screen.queryByRole("button", { name: "核对交还结果" })).not.toBeInTheDocument();
         expect(screen.queryByRole("button", { name: "交还终端" })).not.toBeInTheDocument();
         expect(release).toHaveBeenCalledTimes(1);

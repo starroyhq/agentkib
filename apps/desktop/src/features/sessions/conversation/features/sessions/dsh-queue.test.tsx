@@ -419,6 +419,14 @@ describe("DSH queued messages above the composer", () => {
     });
   });
 
+  it("uses the same Japanese name for the steer button and its tooltip", async () => {
+    state.locale = "ja-JP";
+    render(<SessionSendQueue session={state} agent="deepseek-harness" />);
+    const steer = await screen.findByRole("button", { name: "今すぐ反映" });
+    expect(steer).toBeEnabled();
+    expect(steer).toHaveAttribute("title", "今すぐ反映");
+  });
+
   it("announces an oversized queue as a short status without offering retry", async () => {
     render(<SessionSendQueue session={state} agent="deepseek-harness" />);
     await screen.findByText("run the tests next");

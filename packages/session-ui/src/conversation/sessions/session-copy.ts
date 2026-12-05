@@ -315,7 +315,7 @@ export const sessionCopy: Record<Locale, Copy> = {
     queueUp: "上へ移動",
     queueStart: "キューを開始",
     queueEmpty: "キューは空です",
-    queueSteerItem: "現在のターンへ",
+    queueSteerItem: "今すぐ反映",
     queueEditItem: "メッセージを編集",
     queueSave: "保存",
     rename: "名前を変更",

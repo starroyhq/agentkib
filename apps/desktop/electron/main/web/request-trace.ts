@@ -1,5 +1,10 @@
 import { WebAdmissionBusyError } from "./http-error";
 import {
+  controlDeliveryTrace,
+  controlReceiptTraceState,
+  type ControlDeliveryDetail,
+} from "@agentkib/backend/control-delivery-trace";
+import {
   isTraceHostOperation,
   LOCAL_RUNTIME_TRACE_HOST_METHOD,
   localRuntimeTraceReason,
@@ -12,6 +17,7 @@ import {
   REMOTE_ERROR_CODES,
   REMOTE_ROUTE,
   REMOTE_ROUTE_BASE,
+  REMOTE_ROUTE_PREFIXES,
   type RemoteErrorCode,
 } from "@agentkib/runtime-protocol";
 import {
@@ -22,6 +28,7 @@ import {
 } from "./conversation-transport";
 import type { ConversationDispatchControl } from "./managed-websocket";
 import { RuntimeRequestError, RuntimeUnavailableError } from "../runtime-host";
+import type { WebAccessService } from "./service";
 
 const routeNames = new Map(
   Object.entries(REMOTE_ROUTE).map(([name, path]): [string, string] => [path, name]),
@@ -44,8 +51,49 @@ function fields(data: unknown) {
   return data && typeof data === "object" ? (data as Record<string, unknown>) : undefined;
 }
 
+type TraceRecorder = (event: LocalRuntimeTraceEvent) => void;
+
+function recordControlDelivery(
+  record: TraceRecorder | undefined,
+  requestId: unknown,
+  detail: ControlDeliveryDetail,
+) {
+  if (!record) return;
+  try {
+    const event = controlDeliveryTrace(requestId, detail);
+    if (event) record(event);
+  } catch {
+    // Diagnostics must not change how the request completes.
+  }
+}
+
+export function traceHostControlReceived(
+  svc: WebAccessService,
+  hash: string,
+  operation: unknown,
+  requestId: unknown,
+) {
+  const source =
+    hash === "desktop-local" ? "desktop" : svc.options.mode === "lan" ? "lan" : "paired";
+  recordControlDelivery(svc.options.traceRequest, requestId, {
+    stage: "host-received",
+    operation,
+    source,
+  });
+}
+
+export function traceHostReceipt(
+  record: TraceRecorder | undefined,
+  requestId: string | undefined,
+  receipt: unknown,
+) {
+  if (!record || !requestId || fields(receipt)?.requestId !== requestId) return;
+  const state = controlReceiptTraceState(receipt);
+  if (state) recordControlDelivery(record, requestId, { stage: "receipt", state });
+}
+
 export class WebRequestTraces extends WeakMap<ConversationResponse, WebRequestTrace> {
-  constructor(private readonly record?: (event: LocalRuntimeTraceEvent) => void) {
+  constructor(private readonly record?: TraceRecorder) {
     super();
   }
 
@@ -57,7 +105,10 @@ export class WebRequestTraces extends WeakMap<ConversationResponse, WebRequestTr
   ) {
     const path = this.record ? webTracePath(url) : undefined;
     if (!this.record || !path) return;
-    const trace = new WebRequestTrace(webTraceOperation(method, path), this.record);
+    const operation = webTraceOperation(method, path);
+    const receiptRequestId =
+      operation === "receipt" ? path.slice(REMOTE_ROUTE_PREFIXES.requests.length) : undefined;
+    const trace = new WebRequestTrace(operation, this.record, receiptRequestId);
     this.set(res, trace);
     let finished = false;
     res.once("finish", () => {
@@ -97,7 +148,8 @@ export class WebRequestTrace {
 
   constructor(
     private operation: string,
-    private readonly record: (event: LocalRuntimeTraceEvent) => void,
+    private readonly record: TraceRecorder,
+    private readonly receiptRequestId?: string,
   ) {}
 
   markDispatched() {
@@ -117,6 +169,7 @@ export class WebRequestTrace {
     lockHolder?: LocalRuntimeTraceLockHolder,
   ) {
     if (this.#finished) return;
+    if (status === 200) traceHostReceipt(this.record, this.receiptRequestId, data);
     const body = fields(data);
     const reply = fields(body?.ack) ?? body;
     const code =

@@ -14,9 +14,10 @@ import { snapshotField } from "../catalog-stream";
 import { LocalConversationResponse } from "../conversation-transport";
 import { HttpError } from "../http-error";
 import { admitSessionAction } from "../session-actions";
-import { codexScope, historyAccessScope, sessionScope } from "../session-history";
+import { codexScope, historyAccessScope } from "../session-history";
 import type { PostRouteContext, RouteContext } from "../service-types";
 import type { WebAccessService } from "../service";
+import { prepareTodoSourceLinks } from "../user-todo-source-links";
 import { handleControlPost } from "./controls";
 
 const operation = REMOTE_USER_TODO_CONTRACT.operation;
@@ -33,10 +34,10 @@ export async function readUserTodos(
   svc: WebAccessService,
   workspaces: readonly string[],
   hash: string,
-): Promise<UserTodoSummary | undefined> {
+): Promise<(() => UserTodoSummary) | undefined> {
   if (!svc.options.sessionRequest || svc.options.mode === "lan") return;
   const result = await svc
-    .requestSession({ operation, todoAction: "summary", workspaces })
+    .requestSession({ operation, todoAction: "summary", workspaces, sourceLinkCandidates: true })
     .catch((error: unknown) => {
       if (
         error instanceof RuntimeRequestError &&
@@ -49,46 +50,9 @@ export async function readUserTodos(
     });
   if (result && typeof result === "object" && "count" in result && "entries" in result) {
     const summary = result as UserTodoSummary;
-    return { ...summary, entries: await projectTodoLinks(svc, hash, summary.entries) };
+    const entries = await prepareTodoSourceLinks(svc, hash, summary.entries);
+    return () => ({ ...summary, entries: entries() });
   }
-}
-
-function projectTodoLinks(svc: WebAccessService, hash: string, entries: UserTodoEntry[]) {
-  const checks = new Map<string, Promise<boolean>>();
-  const canRead = (sessionId?: string) => {
-    if (!sessionId) return false;
-    let check = checks.get(sessionId);
-    if (!check) {
-      check = sessionScope(svc, sessionId, hash, false).then(
-        () => true,
-        () => false,
-      );
-      checks.set(sessionId, check);
-    }
-    return check;
-  };
-  return Promise.all(
-    entries.map(async (todo) => {
-      const { sessionId, turnId, onBehalfOf, ...source } = todo.source;
-      const [readLead, readWorker] = await Promise.all([
-        canRead(sessionId),
-        canRead(onBehalfOf?.sessionId),
-      ]);
-      return {
-        ...todo,
-        source: {
-          ...source,
-          ...(readLead && { sessionId, turnId }),
-          ...(onBehalfOf && {
-            onBehalfOf: {
-              label: onBehalfOf.label,
-              ...(readWorker && { sessionId: onBehalfOf.sessionId }),
-            },
-          }),
-        },
-      };
-    }),
-  );
 }
 
 function todoFailureCode(error: unknown) {
@@ -130,12 +94,13 @@ export function matchUserTodoRead(svc: WebAccessService, { path, url, hash, res 
         todoAction: "history",
         workspaces: before.workspaces,
         input,
+        sourceLinkCandidates: true,
       })
       .catch(finishUserTodoError)) as UserTodoHistoryPage;
-    const entries = await projectTodoLinks(svc, hash, result.entries);
+    const entries = await prepareTodoSourceLinks(svc, hash, result.entries);
     if (before.token !== (await historyAccessScope(svc, hash)).token)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
-    return svc.json(res, 200, { ...result, entries });
+    return svc.json(res, 200, { ...result, entries: entries() });
   };
 }
 
@@ -161,6 +126,7 @@ async function writeUserTodo(svc: WebAccessService, context: PostRouteContext) {
     workspaces: access.workspaces,
     deviceId: device.id,
     input: body,
+    sourceLinkCandidates: true,
   })) as UserTodoMutationResult & { dispatch?: Dispatch };
   if (dispatch) {
     const binding = {
@@ -174,6 +140,7 @@ async function writeUserTodo(svc: WebAccessService, context: PostRouteContext) {
         operation,
         todoAction,
         workspaces: access.workspaces,
+        ...(todoAction === "settle" && { sourceLinkCandidates: true }),
         input: { ...binding, ...fields },
       });
     const control = { request: true, dispatched: false, priorUncertain: false };
@@ -233,10 +200,11 @@ async function writeUserTodo(svc: WebAccessService, context: PostRouteContext) {
     )) as UserTodoEntry | undefined;
     if (finished) result.todo = finished;
   }
-  if (result.todo) [result.todo] = await projectTodoLinks(svc, hash, [result.todo]);
+  const todoLinks = result.todo && (await prepareTodoSourceLinks(svc, hash, [result.todo]));
   if (access.token !== (await historyAccessScope(svc, hash)).token)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
   verify();
+  if (todoLinks) [result.todo] = todoLinks();
   if (result.accepted) return svc.json(res, 200, result);
   const { reason, todo } = result;
   const failure = todoErrorContract(reason);

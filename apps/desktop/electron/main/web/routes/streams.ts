@@ -61,7 +61,7 @@ export async function taskSummary(
   svc: WebAccessService,
   hash: string,
   catalog?: Omit<CatalogHttpProjection, "shared">,
-): Promise<ConversationTaskSummary | undefined> {
+): Promise<() => ConversationTaskSummary | undefined> {
   const boot = svc.bootId;
   const readerScope = svc.readerScope();
   const device = svc.grant(hash);
@@ -75,13 +75,14 @@ export async function taskSummary(
   if (boot !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
   if (readerScope !== svc.readerScope() || current !== device)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
-  return projectTaskSummary(
-    source,
-    access.workspaces,
-    svc.isFullAccess(current) || svc.options.mode === "lan",
-    JSON.stringify([access.token, readerScope]),
-    userTodos,
-  );
+  return () =>
+    projectTaskSummary(
+      source,
+      access.workspaces,
+      svc.isFullAccess(current) || svc.options.mode === "lan",
+      JSON.stringify([access.token, readerScope]),
+      userTodos?.(),
+    );
 }
 
 export async function handleStreams(
@@ -269,7 +270,7 @@ export async function handleStreams(
         const device = authorized();
         const boot = svc.bootId;
         const readerScope = svc.readerScope();
-        const summary = await svc.taskSummary(hash);
+        const summaryAtWrite = await svc.taskSummary(hash);
         if (closed || res.destroyed || res.writableEnded) {
           cleanup();
           return false;
@@ -280,6 +281,7 @@ export async function handleStreams(
             REMOTE_ERROR_CONTRACT.accessChanged.http.overrides.accessRevokedDuringRequest,
             REMOTE_ERROR_CODES.accessChanged,
           );
+        const summary = summaryAtWrite();
         if (summary && summary.version !== taskSummaryVersion) {
           taskSummaryVersion = summary.version;
           const snapshot = JSON.stringify({ ...payload, taskSummary: summary });
@@ -706,7 +708,7 @@ export async function handleStreams(
   // Large task snapshots remain readable independently of the legacy directory size.
   if (wantsTaskSummary) {
     const options = { compress: gzip, maxBytes: TASK_CATALOG_MAX_BYTES };
-    return svc.json(res, 200, { taskSummary }, options);
+    return svc.json(res, 200, { taskSummary: taskSummary?.() }, options);
   }
   if (readCatalog) result = projectCatalogForClient(result, remoteCatalog);
   if (eventsRead && !claudeUpdates) result = withoutClaudeUpdateSummaries(result);

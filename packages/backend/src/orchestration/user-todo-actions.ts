@@ -40,6 +40,7 @@ export function mutateUserTodo(
   raw: unknown,
   workspaces: string[],
   deviceId: string,
+  sourceLinks?: "candidates",
 ): ActionResponse {
   const input = readUserTodoMutation(raw);
   const found = service.store.find(input.id, workspaces);
@@ -136,7 +137,7 @@ export function mutateUserTodo(
   const latest = service.store.get(found);
   return {
     ...result,
-    ...(latest && { todo: service.entry(latest, workspaces) }),
+    ...(latest && { todo: service.entry(latest, workspaces, sourceLinks) }),
     ...(dispatch && { dispatch }),
   };
 }

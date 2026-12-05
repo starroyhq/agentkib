@@ -33,6 +33,8 @@ type UserTodoHost = {
   urgent?: (todo: StoredUserTodo) => void;
 };
 
+type SourceLinks = readonly string[] | "candidates";
+
 export class UserTodoService {
   readonly store: UserTodoStore;
   #lastReconcile?: number;
@@ -48,10 +50,11 @@ export class UserTodoService {
   #project(
     rows: readonly StoredUserTodo[],
     workspaces: readonly string[],
-    readSessionIds?: readonly string[],
+    sourceLinks?: SourceLinks,
   ) {
     const scope = new Set(workspaces);
-    const readSessions = readSessionIds && new Set(readSessionIds);
+    const readSessions =
+      sourceLinks && sourceLinks !== "candidates" ? new Set(sourceLinks) : undefined;
     const generations = this.store.leadGenerations([
       ...new Set(
         rows.filter(({ origin }) => !origin.deleted).map(({ origin }) => origin.leadSessionId),
@@ -66,7 +69,8 @@ export class UserTodoService {
             ? "active"
             : "released",
       (id) =>
-        (readSessions?.has(id) ?? true) && scope.has(this.host.session(id)?.workspaceId ?? ""),
+        sourceLinks === "candidates" ||
+        ((readSessions?.has(id) ?? true) && scope.has(this.host.session(id)?.workspaceId ?? "")),
     );
   }
 
@@ -79,16 +83,20 @@ export class UserTodoService {
     this.#lastReconcile = now;
   }
 
-  summary(workspaces: readonly string[], readSessionIds?: readonly string[]) {
+  summary(workspaces: readonly string[], sourceLinks?: SourceLinks) {
     this.reconcile();
-    return this.#project(this.store.active(workspaces), workspaces, readSessionIds);
+    return this.#project(this.store.active(workspaces), workspaces, sourceLinks);
   }
 
-  entry(todo: StoredUserTodo, workspaces: readonly string[]): UserTodoEntry {
-    return this.#project([todo], workspaces).entries[0]!;
+  entry(
+    todo: StoredUserTodo,
+    workspaces: readonly string[],
+    sourceLinks?: "candidates",
+  ): UserTodoEntry {
+    return this.#project([todo], workspaces, sourceLinks).entries[0]!;
   }
 
-  history(input: unknown, workspaces: readonly string[]) {
+  history(input: unknown, workspaces: readonly string[], sourceLinks?: "candidates") {
     const { workspaceId, kind, number, cursor, limit = 30 } = readUserTodoHistory(input);
     if (!workspaces.includes(workspaceId))
       throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
@@ -104,7 +112,7 @@ export class UserTodoService {
     }
     const rows = this.store.history(workspaceId, kind, number, before, limit + 1);
     const page = rows.slice(0, limit);
-    const result = this.#project(page, workspaces);
+    const result = this.#project(page, workspaces, sourceLinks);
     return {
       entries: result.entries,
       ...(rows.length > limit && {

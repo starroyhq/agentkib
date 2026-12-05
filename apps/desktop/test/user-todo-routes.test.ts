@@ -5,23 +5,28 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   REMOTE_ERROR_CODES,
+  REMOTE_ERROR_CONTRACT,
   REMOTE_USER_TODO_CONTRACT,
+  SESSION_SCOPE_HTTP_REFUSALS_CAPABILITY,
+  SESSION_SCOPE_PROOF_CAPABILITY,
   type UserTodoMutationResult,
 } from "@agentkib/runtime-protocol";
 import { decodeApiError } from "@agentkib/web-client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   claimManagedCommand,
   finishManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
 import { requestUserTodo } from "../../../packages/backend/src/orchestration/user-todo-request";
 import { UserTodoService } from "../../../packages/backend/src/orchestration/user-todo-service";
+import { RuntimeRequestError } from "../electron/main/runtime-host";
 import { LocalConversationResponse } from "../electron/main/web/conversation-transport";
 import {
   matchUserTodoRead,
   matchUserTodoWrite,
   readUserTodos,
 } from "../electron/main/web/routes/user-todos";
+import { HostScopeReplica } from "../electron/main/web/scope-replica";
 import type { PostRouteContext } from "../electron/main/web/service-types";
 import { WebAccessService } from "../electron/main/web/service";
 
@@ -35,6 +40,11 @@ describe("user todo conversation routes", () => {
   let catalogIncludesLead: boolean;
   let sourceWorkspace: string;
   let session: { id: string; workspace_id: string; agent: string };
+  let scoped: boolean;
+  let bindingConflict: boolean;
+  let attribution: number;
+  let waitForWorker: (() => Promise<void>) | undefined;
+  let scopeReplica: HostScopeReplica;
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), "agentkib-todo-route-"));
@@ -43,8 +53,22 @@ describe("user todo conversation routes", () => {
     loseReply = false;
     catalogIncludesLead = true;
     sourceWorkspace = "workspace";
+    scoped = bindingConflict = false;
+    attribution = 1;
+    waitForWorker = undefined;
     session = { id: "lead", workspace_id: "workspace", agent: "codex" };
     const workspace = { id: "workspace", path: root, name: "Workspace" };
+    const stamp = () => ({ boot: "fixture-boot", registry: 1, attribution });
+    scopeReplica = new HostScopeReplica({
+      registry: async () => ({
+        ...stamp(),
+        digest: "registered-workspaces",
+        workspaces: [workspace],
+        indexEnabled: true,
+      }),
+      version: async () => ({ ...stamp(), digest: "registered-workspaces" }),
+    });
+    scopeReplica.connect(stamp().boot);
     todos = new UserTodoService(root, {
       session: (id) => (id === session.id ? { workspaceId: session.workspace_id } : null),
       changed: () => {},
@@ -55,21 +79,60 @@ describe("user todo conversation routes", () => {
       verifiedCodex: true,
       verifiedExperimental: true,
       supportsCatalogScope: true,
+      scopeRuntime: () => ({
+        boot: stamp().boot,
+        capabilities: [SESSION_SCOPE_PROOF_CAPABILITY, SESSION_SCOPE_HTTP_REFUSALS_CAPABILITY],
+      }),
+      scopeReplica: () => (scoped ? scopeReplica : undefined),
+      scopedSessionReads: async () => scoped,
       workspaceRequest: async () => [workspace],
-      sessionRequest: async ({ host: { request } }) => {
+      sessionRequest: async ({ host: { request, scope } }) => {
         switch (request.operation) {
           case "user-todo":
             return requestUserTodo(todos, request);
           case "catalog":
             return { workspaces: [workspace], sessions: catalogIncludesLead ? [session] : [] };
-          case "catalog-scope":
-            return {
+          case "catalog-scope": {
+            const id = String(request.sessionId);
+            if (id === "worker") await waitForWorker?.();
+            const workspaceId = id === session.id ? sourceWorkspace : "workspace";
+            const result = {
               handled: true,
               session:
-                request.sessionId === session.id
-                  ? { ...session, workspace_id: sourceWorkspace }
+                id === session.id || id === "worker"
+                  ? { ...session, id, workspace_id: workspaceId }
                   : null,
             };
+            if (!scope) return result;
+            if (
+              !result.session ||
+              workspaceId !== workspace.id ||
+              (bindingConflict && id === session.id)
+            ) {
+              const { rpcCode, detail } = REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc;
+              throw new RuntimeRequestError({
+                code: rpcCode,
+                message: detail,
+                data: {
+                  detail,
+                  scopeReason: bindingConflict ? "binding-conflict" : "outside-claim",
+                },
+              });
+            }
+            return {
+              scope: {
+                ...stamp(),
+                session: {
+                  requested: id,
+                  canonical: id,
+                  registered: true,
+                  workspaceId,
+                  agent: session.agent,
+                },
+              },
+              result,
+            };
+          }
           case "live":
             return {
               runtimeBootId: "runtime",
@@ -115,7 +178,11 @@ describe("user todo conversation routes", () => {
     todos.store.write((writes) =>
       writes.create({
         workspaceId: "workspace",
-        origin: { leadSessionId: session.id, leadCreatedAt: "2026-12-04T00:00:00Z" },
+        origin: {
+          leadSessionId: session.id,
+          leadCreatedAt: "2026-12-04T00:00:00Z",
+          turnId: "source-turn",
+        },
         kind: "decision",
         title: "Deployment",
         body: "Pick an option.",
@@ -306,6 +373,7 @@ describe("user todo conversation routes", () => {
     async (scope) => {
       catalogIncludesLead = false;
       sourceWorkspace = scope;
+      session.workspace_id = "virtual-collection";
       const todo = decision();
       todos.store.write((writes) => writes.update(todo, todo.revision, { title: "Updated title" }));
       const input = {
@@ -328,7 +396,7 @@ describe("user todo conversation routes", () => {
       });
       const expected =
         scope === "workspace"
-          ? { state: "released", sessionId: session.id }
+          ? { state: "released", sessionId: session.id, turnId: "source-turn" }
           : { state: "released" };
       expect(current).toHaveProperty("source", expected);
       expect(rejected.status).toBe(409);
@@ -344,6 +412,71 @@ describe("user todo conversation routes", () => {
       );
     },
   );
+
+  it("omits source IDs on a scoped binding conflict even if the unclaimed lookup succeeds", async () => {
+    scoped = true;
+    bindingConflict = true;
+    const todo = decision();
+    const summary = await web.localRequest("catalog?taskSummary=1");
+    expect(summary).toMatchObject({
+      status: 200,
+      body: { taskSummary: { userTodos: { entries: [{ id: todo.id }] } } },
+    });
+    const body = summary.body as { taskSummary: { userTodos: { entries: unknown[] } } };
+    expect(body.taskSummary.userTodos.entries[0]).toHaveProperty("source", { state: "released" });
+    const mutation = await web.localRequest("/user-todo", {
+      action: "defer",
+      id: todo.id,
+      revision: todo.revision,
+      requestId: randomUUID(),
+      on: true,
+    });
+    expect(mutation.status).toBe(200);
+    expect(mutation.body).toHaveProperty("todo.source", { state: "released" });
+  });
+
+  it("drops a Lead link whose proof expires while another source is still being checked", async () => {
+    scoped = true;
+    const todo = decision();
+    todos.store.write((writes) =>
+      writes.update(todo, todo.revision, {
+        origin: { ...todo.origin, onBehalfOf: { label: "Worker", sessionId: "worker" } },
+      }),
+    );
+    const leadProven = Promise.withResolvers<void>();
+    const workerStarted = Promise.withResolvers<void>();
+    const allowWorker = Promise.withResolvers<void>();
+    const observe = scopeReplica.observeProof.bind(scopeReplica);
+    vi.spyOn(scopeReplica, "observeProof").mockImplementation((scope) => {
+      observe(scope);
+      leadProven.resolve();
+    });
+    waitForWorker = () => {
+      workerStarted.resolve();
+      return allowWorker.promise;
+    };
+    const pending = web.localRequest("catalog?taskSummary=1");
+    try {
+      await Promise.race([
+        Promise.all([leadProven.promise, workerStarted.promise]),
+        pending.then(() => {
+          throw new Error("Summary finished before both lookups started");
+        }),
+      ]);
+      sourceWorkspace = "outside-grant";
+      attribution++;
+      scopeReplica.observe({ boot: "fixture-boot", registry: 1, attribution });
+    } finally {
+      allowWorker.resolve();
+    }
+    const reply = await pending;
+    expect(reply.status).toBe(200);
+    const body = reply.body as { taskSummary: { userTodos: { entries: unknown[] } } };
+    expect(body.taskSummary.userTodos.entries[0]).toHaveProperty("source", {
+      state: "released",
+      onBehalfOf: { label: "Worker", sessionId: "worker" },
+    });
+  });
 
   it("keeps task summaries, archives, and mutations private on LAN", async () => {
     const todo = decision();

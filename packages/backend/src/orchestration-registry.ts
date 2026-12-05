@@ -91,6 +91,11 @@ const MAX_REPORTED_TURNS = 64;
 const MAX_PENDING_REPORTS = 32;
 const MAX_RETAINED_REPORTS = 32;
 const MAX_RETAINED_REPORT_BYTES = 512_000;
+const MAX_REPORT_REFUSAL_PROOFS = 256;
+const departedReportFailure = {
+  phase: "route",
+  code: "report-authorization-changed",
+} as const satisfies ReportFailure;
 const MAX_PENDING_TASK_TITLES = 256;
 const WORKER_RESTART_WINDOW_MS = 60 * 60_000;
 const MAX_WORKER_RESTARTS = 3;
@@ -278,6 +283,7 @@ function retainReportedTurns(turns: string[], now: number): string[] {
 
 export class LeadRegistry {
   #deletingSessions = new Map<string, number>();
+  #refusedReports = new Set<string>();
 
   constructor(
     readonly dataDir: string,
@@ -767,13 +773,56 @@ export class LeadRegistry {
     );
   }
 
+  beginReportAttempt(sessionId: string, report: ReportDelivery): boolean {
+    // A pending attempt cannot count as a refusal. After a restart or an unknown
+    // result, later explicit refusals cannot establish the outcome of earlier attempts.
+    if (report.attempted) return this.#refusedReports.delete(report.reportId);
+    this.update(sessionId, (lead) => {
+      const entry = lead.reportDeliveries?.find(({ reportId }) => reportId === report.reportId);
+      if (entry) entry.attempted = true;
+    });
+    return true;
+  }
+
+  noteReportRefusal(report: ReportDelivery): void {
+    if (report.quitLaneId) return;
+    this.#refusedReports.add(report.reportId);
+    if (this.#refusedReports.size > MAX_REPORT_REFUSAL_PROOFS)
+      this.#refusedReports.delete(this.#refusedReports.values().next().value!);
+  }
+
   pruneDepartedReportSources(lead: Lead, report: ReportDelivery): boolean {
-    if (report.attempted || report.quitLaneId) return false;
+    if (report.quitLaneId) return false;
     const departed = new Set(
       report.sourceLaneIds?.filter((id) => !lead.lanes.some((lane) => lane.id === id)),
     );
     if (!departed.size) return false;
-    this.update(lead.sessionId, (current) => pruneUnattemptedReports(current, departed));
+    const id = report.reportId;
+    const refused = this.#refusedReports.has(id);
+    this.update(lead.sessionId, (current) => {
+      const entry = current.reportDeliveries?.find(({ reportId }) => reportId === id);
+      if (!entry) return;
+      if (!entry.attempted) return pruneUnattemptedReports(current, departed);
+      if (!refused) {
+        current.reportDeliveries = current.reportDeliveries!.filter((item) => item !== entry);
+        retainReportTexts(current, [entry.text]);
+        addLeadRecord(current, "report-delivery", null, id, "retained", {
+          phase: "confirmation",
+          code: "control-outcome-unconfirmed",
+        });
+        return;
+      }
+      delete entry.attempted;
+      pruneUnattemptedReports(current, departed);
+      if (!current.reportDeliveries?.includes(entry)) return;
+      // The original ID may already bind the old body in the receipt or report-view ledger.
+      addLeadRecord(current, "report-delivery", null, id, "not-dispatched", departedReportFailure);
+      entry.reportId = randomUUID();
+      delete entry.failure;
+      delete entry.attempts;
+      delete entry.retryAt;
+    });
+    this.#refusedReports.delete(id);
     return true;
   }
 
@@ -1052,7 +1101,7 @@ function pruneUnattemptedReports(lead: Lead, removedLaneIds: ReadonlySet<string>
       null,
       report.reportId,
       canSplit ? "not-dispatched" : "retained",
-      { phase: "route", code: "report-authorization-changed" },
+      departedReportFailure,
     );
     if (canSplit) return [];
     retainReportTexts(lead, [report.text]);

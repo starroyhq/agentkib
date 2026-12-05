@@ -57,6 +57,7 @@ import {
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import type { ReportDelivery } from "../../../packages/backend/src/report-delivery";
 import { workerTaskTerminalKey } from "../../../packages/backend/src/orchestration-worker-task-recovery";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import { serialQueuePrefix } from "../../../packages/backend/src/sessions/worker-queue-withdrawal";
@@ -655,6 +656,85 @@ it.each([
     expect(retained).toHaveLength(initial.length + 1 - drop);
     expect(retained[0] === initial[drop]).toBe(true);
     expect(retained.at(-1) === newest).toBe(true);
+  },
+);
+
+it.each(["all-refused", "earlier-unknown", "after-restart"] as const)(
+  "settles an attempted batch after a source leaves (%s)",
+  async (mode) => {
+    const root = directory();
+    const { lanes } = host({ managed: async () => true });
+    const refused = () => {
+      throw new LeadReportNotDispatched("session-unavailable");
+    };
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    send.mockImplementationOnce(() => {
+      if (mode === "earlier-unknown") throw new Error("control-outcome-unconfirmed");
+      return refused();
+    });
+    send.mockImplementationOnce(refused);
+    const before = service(lanes, root, "tried-report", send);
+    await before.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    const [kept, departed] = before.registry.get(LEAD)!.lanes;
+    const report: ReportDelivery = {
+      reportId: randomUUID(),
+      text: "Keep this result\n\nDo not send this result",
+      parts: [
+        { text: "Keep this result", sourceLaneIds: [kept!.id] },
+        { text: "Do not send this result", sourceLaneIds: [departed!.id] },
+      ],
+      sourceLaneIds: [kept!.id, departed!.id],
+    };
+    const next: ReportDelivery = { reportId: randomUUID(), text: "Next batch" };
+    before.registry.update(LEAD, (lead) => (lead.reportDeliveries = [report]));
+    await before.catchUp();
+    await vi.waitFor(() =>
+      expect(before.registry.get(LEAD)?.reportDeliveries?.[0]?.attempts).toBe(1),
+    );
+    await before.catchUp(before.registry.get(LEAD)!.reportDeliveries![0]!.retryAt);
+    await vi.waitFor(() =>
+      expect(before.registry.get(LEAD)?.reportDeliveries?.[0]?.attempts).toBe(2),
+    );
+    expect(send.mock.calls.map(([, , text, , id]) => [text, id])).toEqual([
+      [report.text, report.reportId],
+      [report.text, report.reportId],
+    ]);
+
+    let active = before;
+    if (mode === "after-restart") {
+      await before.close();
+      active = service(lanes, root, "fresh-boot", send);
+    }
+    active.removeWorker(LEAD, "codex-branch");
+    const retryAt = active.registry.get(LEAD)!.reportDeliveries![0]!.retryAt;
+    active.registry.update(LEAD, (lead) => lead.reportDeliveries!.push(next));
+    await active.catchUp(retryAt);
+    await vi.waitFor(() => expect(active.registry.get(LEAD)?.reportDeliveries).toEqual([]));
+    await active.catchUp();
+    const sent = send.mock.calls.slice(2).map(([, , text, , id]) => ({ text, id }));
+    const record = active.registry
+      .get(LEAD)
+      ?.records.filter(({ requestId }) => requestId === report.reportId)
+      .at(-1);
+    if (mode === "all-refused") {
+      expect(sent).toEqual([
+        { text: "Keep this result", id: expect.any(String) },
+        { text: next.text, id: next.reportId },
+      ]);
+      expect(sent[0]?.id).not.toBe(report.reportId);
+      expect(record).toMatchObject({
+        outcome: "not-dispatched",
+        reportFailure: { phase: "route", code: "report-authorization-changed" },
+      });
+      expect(active.registry.get(LEAD)?.legacyUnconfirmedReports).toBeUndefined();
+    } else {
+      expect(sent).toEqual([{ text: next.text, id: next.reportId }]);
+      expect(record).toMatchObject({
+        outcome: "retained",
+        reportFailure: { phase: "confirmation", code: "control-outcome-unconfirmed" },
+      });
+      expect(active.registry.get(LEAD)?.legacyUnconfirmedReports).toEqual([report.text]);
+    }
   },
 );
 

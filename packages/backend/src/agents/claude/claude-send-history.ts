@@ -14,6 +14,7 @@ type Live = Record<string, unknown>;
 type Sample = {
   revision: number;
   boot: unknown;
+  executionMode?: unknown;
   binding: string;
   managed: boolean;
   owner?: unknown;
@@ -29,6 +30,68 @@ type Sample = {
 type HistorySpan = Sample & { firstRevision: number };
 type Timeline = { samples: HistorySpan[]; nextTurn?: { id: string; actor: string } };
 
+type RevisionSource = Pick<Sample, "boot" | "executionMode">;
+
+function sameRevisionSource(left: RevisionSource, right: RevisionSource) {
+  return left.boot === right.boot && left.executionMode === right.executionMode;
+}
+
+function latestObservationInSource(samples: readonly HistorySpan[], source: RevisionSource) {
+  for (let index = samples.length - 1; index >= 0; index--) {
+    const observation = samples[index]!;
+    if (sameRevisionSource(observation, source)) return observation;
+  }
+}
+
+function revisionSourceStart(samples: readonly HistorySpan[], end: number) {
+  const latest = samples[end - 1]!;
+  let start = end - 1;
+  while (start > 0 && sameRevisionSource(samples[start - 1]!, latest)) start--;
+  return start;
+}
+
+function firstObservation(samples: readonly HistorySpan[], expected: number) {
+  const current = samples.at(-1);
+  let first = -1;
+  let earlierSource = -1;
+  let requiresExact = false;
+  let end = samples.length;
+  while (end > 0) {
+    const start = revisionSourceStart(samples, end);
+    const last = samples[end - 1]!;
+    const overlapsEarlierSource =
+      current &&
+      expected !== current.revision &&
+      last.boot === current.boot &&
+      !sameRevisionSource(last, current);
+    if (expected <= last.revision) {
+      if (expected >= samples[start]!.firstRevision) {
+        let index = start;
+        while (samples[index]!.revision < expected) index++;
+        const match = samples[index]!.firstRevision > expected ? index - 1 : index;
+        if (first < 0) first = match;
+        if (overlapsEarlierSource) earlierSource = match;
+      } else if (overlapsEarlierSource) {
+        requiresExact = true;
+      }
+    }
+    end = start;
+  }
+  // A click carries no execution mode. When an earlier source can
+  // explain it, check the intervening ownership and turn changes.
+  if (earlierSource >= 0) return { first: earlierSource, requiresExact: false };
+  return { first, requiresExact };
+}
+
+function lowerTerminalCheckpoint(previous: Sample, sample: Sample): boolean {
+  return (
+    previous.managed &&
+    previous.boot === sample.boot &&
+    sample.executionMode === "claude-follower" &&
+    sample.revision < previous.revision
+  );
+}
+
 function interactionPending(live: Live): boolean {
   return [live.approvals, live.questions].some((items) => Array.isArray(items) && items.length > 0);
 }
@@ -37,6 +100,7 @@ export function claudeSendFacts(live: Live, record: ClaudeRecord | null, host: C
   return {
     revision: Number(live.revision),
     boot: live.runtimeBootId,
+    executionMode: live.executionMode,
     binding: stableJson([
       record?.nativeId ?? live.sourceSessionId,
       record?.workspaceId ?? live.workspaceId,
@@ -159,7 +223,9 @@ export class ClaudeSendHistory {
     if (!record || record.released) throw new ClaudeUndispatchedError("binding-changed");
     // A provisional runner turn and its revision can be rolled back without
     // writing stdin. Check new binding and settings facts at the last observed revision.
-    const lastObserved = this.#sessions.get(id)?.samples.at(-1);
+    const previous = this.#sessions.get(id)?.samples.at(-1);
+    const source = { boot: input.runtimeBootId, executionMode: "claude-managed" };
+    const lastObserved = previous && sameRevisionSource(previous, source) ? previous : undefined;
     const allocatedTurn = snapshot.turnId === input.requestId;
     const revision =
       (allocatedTurn ? lastObserved?.revision : undefined) ??
@@ -192,37 +258,41 @@ export class ClaudeSendHistory {
   }
 
   hadExternalOwner(id: string, revision: number) {
-    return (
-      this.#sessions
-        .get(id)
-        ?.samples.some(
-          (sample) =>
-            sample.revision >= revision &&
-            [
-              "claude-owner-busy",
-              "claude-background-session-running",
-              "owner-opened-elsewhere",
-            ].includes(String(sample.owner)),
-        ) ?? false
-    );
+    const samples = this.#sessions.get(id)?.samples;
+    if (!samples?.length) return false;
+    return samples
+      .slice(revisionSourceStart(samples, samples.length))
+      .some(
+        (sample) =>
+          sample.revision >= revision &&
+          [
+            "claude-owner-busy",
+            "claude-background-session-running",
+            "owner-opened-elsewhere",
+          ].includes(String(sample.owner)),
+      );
   }
 
   observe(id: string, sample: Sample, origin?: unknown) {
     if (!Number.isSafeInteger(sample.revision)) return;
     const timeline = this.#timeline(id);
     const previous = timeline.samples.at(-1);
-    if (!sample.turnActor && sample.turn && origin === "host") {
-      if (timeline.nextTurn?.id === sample.turn) sample.turnActor = timeline.nextTurn.actor;
-      else if (previous?.turn === sample.turn) sample.turnActor = previous.turnActor;
-      else sample.turnActor = timeline.samples.find(({ turn }) => turn === sample.turn)?.turnActor;
-    }
-    if (previous && sample.revision < previous.revision) {
-      // A stale projection cannot overwrite an already witnessed boundary.
+    const sameSource = previous && sameRevisionSource(previous, sample);
+    const lastInSource = latestObservationInSource(timeline.samples, sample);
+    if (lastInSource && sample.revision < lastInSource.revision) {
+      // A stale projection of this writer cannot overwrite a witnessed boundary.
       return;
     }
+    if (!sample.turnActor && sample.turn && origin === "host") {
+      if (timeline.nextTurn?.id === sample.turn) sample.turnActor = timeline.nextTurn.actor;
+      else if (sameSource && previous.turn === sample.turn) sample.turnActor = previous.turnActor;
+      else if (sameSource)
+        sample.turnActor = timeline.samples
+          .slice(revisionSourceStart(timeline.samples, timeline.samples.length))
+          .find(({ turn }) => turn === sample.turn)?.turnActor;
+    }
     if (
-      previous &&
-      previous.boot === sample.boot &&
+      sameSource &&
       previous.binding === sample.binding &&
       previous.owner === sample.owner &&
       previous.settings === sample.settings &&
@@ -237,24 +307,45 @@ export class ClaudeSendHistory {
   }
 
   reason(id: string, expected: number, latest: number, actor: string, request?: Live) {
-    const samples = this.#sessions.get(id)?.samples ?? [];
-    if (samples.length && samples.at(-1)?.revision !== latest) {
-      traceClaudeAdmissionRefusal(request, "latest-observation-mismatch");
-      return "send-admission-revision-unavailable";
+    let samples = this.#sessions.get(id)?.samples ?? [];
+    let current = samples.at(-1);
+    if (current && current.revision !== latest) {
+      const start = revisionSourceStart(samples, samples.length);
+      const previous = samples[start - 1];
+      // The caller just verified this managed revision. A later, lower terminal
+      // checkpoint cannot replace it for a click beyond the terminal range.
+      if (
+        previous?.revision !== latest ||
+        expected <= current.revision ||
+        !lowerTerminalCheckpoint(previous, current)
+      ) {
+        traceClaudeAdmissionRefusal(request, "latest-observation-mismatch");
+        return "send-admission-revision-unavailable";
+      }
+      samples = samples.slice(0, start);
+      current = previous;
     }
-    const boundary = samples.findIndex((sample) => sample.revision >= expected);
-    const first =
-      boundary >= 0 && samples[boundary]!.firstRevision > expected ? boundary - 1 : boundary;
+    const { first, requiresExact } = firstObservation(samples, expected);
     if (first < 0) {
       if (expected === latest) return;
       traceClaudeAdmissionRefusal(request, "expected-revision-unobserved");
       return "send-admission-revision-unavailable";
     }
     const seenTurns = new Set(samples.slice(0, first + 1).map(({ turn }) => turn));
+    let previous = samples[first]!;
     for (let index = first + 1; index < samples.length; index++) {
-      const previous = samples[index - 1]!;
       const sample = samples[index]!;
       if (sample.boot !== previous.boot) return "runtime-restarted";
+      // Preserve an already observed managed binding across a lower terminal
+      // checkpoint, while still checking changes to the binding itself.
+      if (
+        current &&
+        previous.binding === current.binding &&
+        sameRevisionSource(previous, current) &&
+        expected > sample.revision &&
+        lowerTerminalCheckpoint(previous, sample)
+      )
+        continue;
       // An occupancy probe alone does not advance the public revision. An exact
       // match still relies on the fresh native writer check before dispatch.
       if (sample.firstRevision !== expected && sample.owner !== previous.owner && sample.managed)
@@ -279,6 +370,11 @@ export class ClaudeSendHistory {
       if (sample.turn && !seenTurns.has(sample.turn) && sample.turnActor !== actor)
         return "turn-interleaved";
       seenTurns.add(sample.turn);
+      previous = sample;
+    }
+    if (requiresExact) {
+      traceClaudeAdmissionRefusal(request, "expected-revision-unobserved");
+      return "send-admission-revision-unavailable";
     }
   }
 

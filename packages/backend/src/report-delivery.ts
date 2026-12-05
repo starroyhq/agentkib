@@ -267,20 +267,17 @@ export function removeUnattemptedReportParts(
 }
 
 export function withheldReportNotice(lead: Lead, report: ReportDelivery): ReportDelivery {
-  const notice = deliveryOf({
-    text: "[AgentKib report] 1 legacy report was withheld because it included content from a removed Worker.",
+  const reminders = lead.lanes
+    .filter((lane) => report.sourceLaneIds?.includes(lane.id))
+    .map((lane) => `Ask ${lane.name} to report again if needed.`);
+  return deliveryOf({
+    text: [
+      "[AgentKib report] 1 legacy report was withheld because it included content from a removed Worker.",
+      ...reminders,
+    ].join("\n\n"),
     occurredAt: report.occurredAt,
     urgent: true,
   });
-  for (const lane of lead.lanes) {
-    if (report.sourceLaneIds?.includes(lane.id))
-      appendReportPart(notice, {
-        text: `Ask ${lane.name} to report again if needed.`,
-        occurredAt: report.occurredAt,
-        sourceLaneIds: [lane.id],
-      });
-  }
-  return notice;
 }
 
 /** Never include an exception's text in the orchestration journal. */

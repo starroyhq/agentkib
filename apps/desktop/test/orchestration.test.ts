@@ -7,7 +7,10 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { parkAntigravityActivationWork } from "../../../packages/backend/src/sessions/provider-policy-work";
+import {
+  parkAntigravityActivationWork,
+  parkProviderWork,
+} from "../../../packages/backend/src/sessions/provider-policy-work";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -51,6 +54,7 @@ import * as runtimeActivity from "../../../packages/backend/src/local-runtime-ac
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import {
   annotateManagedInputMessage,
+  beginManagedLedgerWrite,
   claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
@@ -625,7 +629,14 @@ it.each(["removal", "delivery", "both-departed"] as const)(
   async (pruneAt) => {
     const root = directory();
     const { lanes } = host({ managed: async () => true });
-    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const attempted: ReportDelivery[] = [];
+    const send = vi.fn<OrchestrationService["sendReport"]>((_, __, ___, ____, id) => {
+      const delivery = subject.registry
+        .get(LEAD)
+        ?.reportDeliveries?.find((entry) => entry.reportId === id);
+      if (delivery) attempted.push(delivery);
+      return false;
+    });
     const subject = service(lanes, root, "before-archive", send);
     await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
     subject.pause(LEAD, "user-paused");
@@ -665,14 +676,98 @@ it.each(["removal", "delivery", "both-departed"] as const)(
     expect(notice?.id).not.toBe(report.reportId);
     expect(notice?.body).toContain("1 legacy report was withheld");
     expect(notice?.body).not.toContain("Worker result");
-    if (pruneAt === "both-departed") {
-      expect(notice?.body).not.toContain(kept!.name);
-      expect(remaining).toEqual([]);
-    } else {
-      expect(notice?.body).toContain(kept!.name);
-      expect(notice?.body).not.toContain(departed!.name);
-      expect(remaining).toEqual([{ body: next.text, id: next.reportId }]);
+    expect(notice?.body).toContain(`Ask ${kept!.name} to report again if needed.`);
+    expect(notice?.body).not.toContain(departed!.name);
+    expect(remaining).toEqual(
+      pruneAt === "both-departed" ? [] : [{ body: next.text, id: next.reportId }],
+    );
+    const delivery = attempted.find(({ reportId }) => reportId === notice?.id);
+    expect(delivery).toMatchObject({
+      attempted: true,
+      parts: [{ text: notice!.body, urgent: true }],
+    });
+    expect(delivery?.sourceLaneIds).toBeUndefined();
+    expect(delivery?.parts?.[0]?.sourceLaneIds).toBeUndefined();
+    expect(delivery?.parts?.[0]?.meta).toBeUndefined();
+  },
+);
+
+async function queueWithheldNotice(subject: OrchestrationService, occurredAt = Date.now()) {
+  await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  subject.registry.update(LEAD, (lead) => {
+    lead.reportDeliveries = [
+      {
+        reportId: "withheld-source",
+        text: "Private Worker results",
+        occurredAt,
+        sourceLaneIds: lead.lanes.map(({ id }) => id),
+      },
+    ];
+  });
+  subject.removeWorker(LEAD, "codex-branch");
+}
+
+it("delivers a withheld report notice after the named Worker changes workspace", async () => {
+  const { lanes } = host({ managed: async () => true });
+  const session = lanes.session;
+  const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+  const subject = service(lanes, directory(), "withheld-workspace", send);
+  await queueWithheldNotice(subject);
+  lanes.session = (id) => {
+    const row = session(id);
+    return id === WORKER && row ? { ...row, workspaceId: "w9" } : row;
+  };
+
+  await subject.catchUp();
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0]?.[2]).toContain("1 legacy report was withheld");
+});
+
+it("counts a withheld report notice once locally and omits it from workspace-scoped counts", async () => {
+  const { lanes } = host({ managed: async () => true });
+  let reachable = true;
+  const subject = service(lanes, directory(), "withheld-count", undefined, () => reachable);
+  const occurredAt = Date.now();
+  await queueWithheldNotice(subject, occurredAt);
+  reachable = false;
+
+  const local = subject.notificationReportWait(LEAD);
+  const scoped = subject.notificationReportWait(LEAD, ["w1", "w2"]);
+  expect({ local: local?.count, scoped }).toEqual({ local: 1, scoped: undefined });
+});
+
+it.each(["devin", "antigravity"] as const)(
+  "delivers a withheld report notice while the named Worker's provider is disabled (%s)",
+  async (agent) => {
+    const root = directory();
+    const { lanes } = host({ managed: async () => true, antigravityAcpEnabled: true });
+    const session = lanes.session;
+    lanes.session = (id) => {
+      const row = session(id);
+      return id === WORKER && row ? { ...row, agent } : row;
+    };
+    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const subject = service(lanes, root, "withheld-provider", send);
+    await queueWithheldNotice(subject);
+
+    const db = openManagedLedger(root, true)!;
+    try {
+      beginManagedLedgerWrite(db);
+      parkProviderWork(db, agent, (id) => {
+        const row = lanes.session(id);
+        return row && { agent: row.agent, title: row.title ?? null, workspace_id: row.workspaceId };
+      });
+      db.exec("COMMIT");
+    } finally {
+      db.close();
     }
+    lanes.providerEnabled = (provider) => provider !== agent;
+    lanes.antigravityAcpEnabled = false;
+
+    await subject.catchUp();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[2]).toContain("1 legacy report was withheld");
+    expect(subject.registry.get(LEAD)?.providerParkedReports).toBeUndefined();
   },
 );
 

@@ -5,7 +5,7 @@ import {
   type ProjectAgentLeadTransferResult,
 } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
-import { beginManagedLedgerWrite } from "../managed-ledger";
+import { beginManagedLedgerWrite, withManagedLedgerReader } from "../managed-ledger";
 import type { Lane, Lead } from "../orchestration-registry";
 import { openReportBatch, sealReportBatch } from "../report-delivery";
 import {
@@ -139,6 +139,61 @@ function transferredLead(
   return next;
 }
 
+function leadTransferFingerprint(request: ProjectAgentLeadTransferInput, deviceId: string): string {
+  return controlReceiptFingerprint(
+    JSON.stringify([
+      request.operation,
+      deviceId,
+      request.sessionId,
+      request.targetSessionId,
+      request.expectedLeadCreatedAt,
+      request.expectedRevision,
+    ]),
+  );
+}
+
+/** Read the original device's success before resolving current source and target roles. */
+export function readLeadTransferReplay(
+  dataDir: string,
+  request: ProjectAgentLeadTransferInput,
+  deviceId: string,
+) {
+  return withManagedLedgerReader(dataDir, (database) => {
+    if (!tableExists(database, "managed_commands")) return null;
+    const row = database
+      .prepare(
+        "SELECT fingerprint, device_id, evidence, result, phase FROM managed_commands WHERE request_id=?",
+      )
+      .get(request.requestId);
+    if (!row) return null;
+    if (
+      row.device_id !== deviceId ||
+      row.fingerprint !== leadTransferFingerprint(request, deviceId)
+    )
+      throw new Error("request-id-reused-with-different-input");
+    if (
+      row.phase !== "resolved" ||
+      typeof row.result !== "string" ||
+      typeof row.evidence !== "string"
+    )
+      throw new Error("control-outcome-unconfirmed");
+    const result = JSON.parse(row.result) as ProjectAgentLeadTransferResult;
+    const evidence = JSON.parse(row.evidence) as { workspaceId?: string; operation?: string };
+    if (
+      result.accepted !== true ||
+      result.completed !== true ||
+      result.controlOutcome !== "accepted" ||
+      result.requestId !== request.requestId ||
+      result.sessionId !== request.sessionId ||
+      result.targetSessionId !== request.targetSessionId ||
+      !evidence.workspaceId ||
+      evidence.operation !== REMOTE_PROJECT_AGENT_TRANSFER_CONTRACT.operation
+    )
+      throw new Error("control-outcome-unconfirmed");
+    return { result, sourceWorkspaceId: evidence.workspaceId };
+  });
+}
+
 /** The caller owns the connection and has reserved both sessions before entering this write. */
 export function commitLeadTransfer(
   database: DatabaseSync,
@@ -160,16 +215,7 @@ export function commitLeadTransfer(
     sessionId === targetSessionId
   )
     throw new Error(REMOTE_ERROR_CODES.invalidLeadRequest);
-  const fingerprint = controlReceiptFingerprint(
-    JSON.stringify([
-      operation,
-      context.deviceId,
-      sessionId,
-      targetSessionId,
-      expectedLeadCreatedAt,
-      expectedRevision,
-    ]),
-  );
+  const fingerprint = leadTransferFingerprint(request, context.deviceId);
   beginManagedLedgerWrite(database);
   try {
     context.assertCurrent();

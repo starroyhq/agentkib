@@ -1,5 +1,6 @@
 import { REMOTE_ERROR_CODES, type ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
-import type { LeadTransferContext } from "./lead-transfer";
+import { readLeadTransferReplay, type LeadTransferContext } from "./lead-transfer";
+import { prepareLeadTransferHandoff, type LeadTransferHandoff } from "./lead-transfer-handoff";
 import type { LeadReportPumps } from "./lead-report-pumps";
 import { prependLeadTransferBriefing, type BriefingEvidence } from "./lead-transfer-briefing";
 import { queueHeldReports } from "../report-delivery";
@@ -50,6 +51,33 @@ export class LeadReportTransfers {
     private readonly adapter: LeadReportTransferAdapter,
     private readonly ready: (leadId: string) => void,
   ) {}
+
+  async handoff(
+    pumps: LeadReportPumps,
+    request: ProjectAgentLeadTransferInput,
+    options: LeadTransferHandoff,
+    evidence: BriefingEvidence,
+    enabled: (
+      lead: Readonly<Lead>,
+      entry: Parameters<Parameters<typeof queueHeldReports>[1]>[0],
+    ) => boolean,
+  ) {
+    const prepared = await prepareLeadTransferHandoff(request, {
+      ...options,
+      currentLead: () => this.registry.get(request.sessionId),
+      transferredReceipt: () =>
+        readLeadTransferReplay(this.registry.dataDir, request, options.authority.deviceId),
+    });
+    if ("replay" in prepared) return { result: prepared.replay, replayed: true };
+    const result = await this.transfer(
+      pumps,
+      request,
+      prepared.context,
+      { ...evidence, cutoffAt: prepared.cutoffAt },
+      enabled,
+    );
+    return { result, replayed: false };
+  }
 
   async transfer(
     pumps: LeadReportPumps,
@@ -198,7 +226,8 @@ export class LeadReportTransfers {
     );
   }
 
-  async recheck(lead: Readonly<Lead>): Promise<void> {
+  async recheck(lead: Readonly<Lead> | null): Promise<void> {
+    if (!lead) return;
     const { sessionId, createdAt } = lead;
     if (
       this.#rechecking.has(sessionId) ||

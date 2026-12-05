@@ -180,7 +180,7 @@ export async function admitSessionAction(
   const requestId = svc.field(body.requestId, 128);
   if (!/^[a-f0-9-]{36}$/i.test(requestId))
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidRequestId);
-  traceHostControlReceived(svc, hash, operation, requestId);
+  traceHostControlReceived(svc, hash, operation, requestId, res);
   if (body.historyReferences !== undefined && !["steer", "queue-add"].includes(operation))
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.historyReferencesNotSupported);
   const replay = await readSessionActionReceipt(svc, {

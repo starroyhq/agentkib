@@ -508,8 +508,16 @@ describe("local runtime diagnostics report", () => {
         row("control-delivery", { ...receipt, requestFingerprint: privateId }),
       ),
     );
-    const result = row("control-delivery", { ...receipt, at: AT + 60, state: "not-dispatched" });
-    await writeFile(previous!, ndjson({ ...result, leaseId: privateId }));
+    const result = row("control-delivery", {
+      ...receipt,
+      at: AT + 60,
+      state: "not-dispatched",
+      transport: "relay",
+    });
+    await writeFile(
+      previous!,
+      ndjson({ ...result, leaseId: privateId, remoteAddress: "192.0.2.1" }),
+    );
 
     const report = await readRuntimeDiagnostics(directory);
     expect(report.trace.counts["control-delivery"]).toBe(53);
@@ -518,6 +526,7 @@ describe("local runtime diagnostics report", () => {
     expect(report.recentControlDelivery[0]).toEqual(result);
     expect(report.recentControlDelivery.at(-1)?.at).toBe(AT + 3);
     expect(JSON.stringify(report)).not.toContain(privateId);
+    expect(JSON.stringify(report)).not.toContain("192.0.2.1");
   });
 
   it("bounds the reported groups and counts the requests omitted from their breakdown", async () => {

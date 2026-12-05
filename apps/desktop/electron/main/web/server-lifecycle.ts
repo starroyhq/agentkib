@@ -33,6 +33,7 @@ import {
   type ConversationResponse,
 } from "./conversation-transport";
 import { snapshotField } from "./catalog-stream";
+import { pairedControlTransport } from "./relay/forwarding";
 import { DEFAULT_RELAY_BROKER, RelayManager } from "./relay/manager";
 import { validateWebConfig } from "./web-access-config";
 import { type WebDevice, type ActionOutcome, digest } from "./service-types";
@@ -82,7 +83,13 @@ export async function start(
   }
   const server = createServer((req, res) => {
     const control = { request: false, dispatched: false, priorUncertain: false };
-    svc.requestTraces.observe(req.method, req.url, res, control);
+    svc.requestTraces.observe(
+      req.method,
+      req.url,
+      res,
+      control,
+      pairedControlTransport(req.socket),
+    );
     void svc.handle(req, res, control).catch((error) => {
       respondControlError(svc, res, control, error);
     });
@@ -116,8 +123,8 @@ export async function start(
       }
       return response.statusCode === 200;
     },
-    dispatch: async (request, response, control) => {
-      svc.requestTraces.observe(request.method, request.url, response, control);
+    dispatch: async (request, response, control, transport) => {
+      svc.requestTraces.observe(request.method, request.url, response, control, transport);
       try {
         await svc.handle(request, response, control);
       } catch (error) {

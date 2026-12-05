@@ -8,6 +8,7 @@ import { BACKEND_INITIALIZE } from "../../../packages/backend/src/migration";
 import { QuotaOwner } from "../../../packages/backend/src/quota";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
+import * as claudeQuota from "../../../packages/backend/src/agents/claude/claude-quota-reader";
 
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
@@ -47,6 +48,31 @@ async function fixture() {
 }
 
 describe("local estimate runtime contract", () => {
+  it("keeps the native account key and organization ID out of the quota IPC reply", async () => {
+    vi.spyOn(claudeQuota, "createClaudeQuotaReader").mockReturnValue(async () => ({
+      state: "ready",
+      sample: {
+        accountKey: "private-account-key",
+        sampledAtMs: Date.now(),
+        identity: {
+          accountEmail: "tester@example.invalid",
+          ...{ organizationId: "private-organization" },
+        },
+        windows: [],
+      },
+    }));
+    const { request } = await fixture();
+    expect((await request(M.refreshQuota, { provider: "claude" })).error).toBeUndefined();
+    const reply = await request(M.quotaSnapshot);
+    expect(reply.result).toMatchObject({
+      backend: "native",
+      providers: [{ identity: { account_email: "tester@example.invalid" } }],
+    });
+    expect(JSON.stringify(reply)).not.toMatch(
+      /private-account-key|private-organization|organizationId|accountKey/,
+    );
+  });
+
   it("routes aggregate reads, independent refreshes and observations", async () => {
     const { request } = await fixture();
     const status = {

@@ -10,6 +10,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/backend/src/agents/codex/codex-quota-reader.ts` | `Compatibility: Older app-servers can read an account without accountSession/list.` | 额度读取在原生支持时核对活跃账号会话和工作区。旧 CLI 仍可用两次官方账号读取核对可见账号。 | 仅有 `account/read` 和 `account/rateLimits/read` 的受支持 Codex CLI。 | 最低受支持 CLI 均能列出活跃账号会话后。 |
+| `packages/backend/src/quota-projection.ts` | `Compatibility: Old collector selectors can reference an opaque account ID.` | 升级时按额度窗口语义匹配旧的菜单栏选择。带账号的选择只在旧显示邮箱能唯一匹配新采样账号时复制，旧选择留作回退。 | 从使用随包额度采集器的版本升级。 | 按 U45 核对受支持的升级、回退来源不再使用旧选择之后。 |
 | `packages/runtime-protocol/src/session-catalog.ts` | `Compatibility: Absent scan hints keep the existing incomplete notice.` | 目录既有 `incompleteSources` 条目可增 `progressOnly: true`，仅影响可用目录的提示。旧客户端忽略该键，仍按旧规则保留目录行。旧宿主、真实失败和无范围截断均不提供该提示证据。 | 未提供该字段的受支持宿主，含 0.37.7；仍受支持的旧桌面、Web 和手机客户端。 | 受支持宿主均提供扫描覆盖提示后，重核无范围截断与缺键夹具，再评估旧宿主分支。 |
 | `packages/backend/src/orchestration-registry.ts` | `Compatibility: An old host applied its default limit as a hard pause.` | 升级后解除默认 25 轮留下的自动暂停，自设上限与人工暂停仍保留。新记录的轮次提醒、职责送达与最后派活信息是可选 JSON 键，旧宿主仍可读取。 | 0.37.6 及更早宿主写出的委派记录。 | 按 U45 保留至 0.38.0（含），且受支持的升级、回退来源都不会再留下默认轮次暂停。 |
 | `packages/backend/src/orchestration-registry.ts` | `Compatibility: Older hosts preserve the optional continuation claim in the lane JSON.` | `lane.continuationClaim` 是可选 JSON 键，与原任务表的续发来源在同一事务中查重并写入。旧记录缺键可读，0.37.6 读取和写回通道时保留该键，账本结构不变。 | 0.37.6 及更早宿主共用的委派记录和托管账本。 | 按 U45 保留至 0.38.0（含），再核对受支持的升级、降级及数据保留范围。 |

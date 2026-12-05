@@ -1,3 +1,4 @@
+import type { NativeQuotaReadResult } from "../../../packages/backend/src/native-quota";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -277,7 +278,7 @@ describe("platform local-cost aggregates", () => {
 function output(value: unknown, success = true) {
   return { bytes: bytes(value), error: "", success, truncated: false, exitCode: success ? 0 : 1 };
 }
-function fixture(providers = ["codex", "claude"]) {
+function fixture() {
   const root = mkdtempSync(path.join(os.tmpdir(), "agentkib-local-costs-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const store = new BackendStore(path.join(root, "agentkib.db"));
@@ -296,7 +297,7 @@ function fixture(providers = ["codex", "claude"]) {
   const config = path.join(root, "config.json");
   writeFileSync(
     config,
-    JSON.stringify({ version: 1, providers: providers.map((id) => ({ id, enabled: true })) }),
+    JSON.stringify({ version: 1, providers: [{ id: "cursor", enabled: true }] }),
   );
   const env = {
     HOME: root,
@@ -308,12 +309,22 @@ function fixture(providers = ["codex", "claude"]) {
     HTTPS_PROXY: "http://127.0.0.1:1",
   };
   const notify = vi.fn();
-  const owner = new QuotaOwner(store, commands, root, env, notify);
+  const reply = (): NativeQuotaReadResult => ({
+    state: "ready",
+    sample: {
+      sampledAtMs: Date.now(),
+      accountKey: null,
+      windows: [],
+    },
+  });
+  const codex = vi.fn(async () => reply());
+  const claude = vi.fn(async () => reply());
+  const owner = new QuotaOwner(store, commands, root, env, notify, { codex, claude });
   cleanups.push(() => {
     owner.stop();
     commands.close();
   });
-  return { root, store, closeStore, commands, run, config, env, notify, owner };
+  return { root, store, closeStore, commands, run, config, env, notify, owner, codex, claude };
 }
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -322,69 +333,7 @@ function deferred<T>() {
   });
   return { promise, resolve };
 }
-const dashboard = (id: string, remaining = 50, known = true) => ({
-  schemaVersion: 1,
-  generatedAt: new Date().toISOString(),
-  staleAfterSeconds: 180,
-  host: { codexBarVersion: "fixture" },
-  providers: [
-    {
-      id,
-      name: id,
-      enabled: true,
-      updatedAt: new Date().toISOString(),
-      accounts: [{ id: "stable-account", label: "Account", active: true, windows: [] }],
-      windows: [
-        {
-          kind: "weekly",
-          label: "Custom window",
-          remainingPercent: remaining,
-          usedPercent: 100 - remaining,
-          usageKnown: known,
-        },
-      ],
-    },
-  ],
-});
-
 describe("independent quota/cost queues and persistence", () => {
-  it("matches upstream default-enabled metadata when provider.enabled is omitted", async () => {
-    const f = fixture();
-    writeFileSync(
-      f.config,
-      JSON.stringify({
-        version: 1,
-        providers: [{ id: "codex" }, { id: "claude" }, { id: "cursor", enabled: false }],
-      }),
-    );
-    expect(await f.owner.status()).toMatchObject({ providers: { codex: { state: "idle" } } });
-    expect(
-      Object.keys(((await f.owner.status()) as { providers: Record<string, unknown> }).providers),
-    ).toEqual(["codex"]);
-    f.run.mockResolvedValue(output(dashboard("codex")));
-    await f.owner.refresh();
-    expect(f.run).toHaveBeenCalledTimes(1);
-  });
-
-  it("persists preparation failures while keeping the last successful quota cache", async () => {
-    const f = fixture(["codex"]);
-    f.run.mockResolvedValue(output(dashboard("codex")));
-    await f.owner.refresh();
-    const before = f.owner.snapshot();
-    writeFileSync(f.config, '{"SYNTHETIC-SECRET invalid-json');
-    await expect(f.owner.refresh()).rejects.toThrow("invalid quota collector configuration");
-    expect(f.run).toHaveBeenCalledTimes(1);
-    expect(await f.owner.status()).toMatchObject({
-      error_key: "errors.quotaUnavailable",
-      error_detail: "invalid quota collector configuration",
-    });
-    expect(f.owner.snapshot()).toMatchObject({
-      providers: (before as { providers: unknown[] }).providers,
-      freshness: "stale",
-    });
-    expect(JSON.stringify(await f.owner.status())).not.toContain("SYNTHETIC-SECRET");
-  });
-
   it("invalidates today's value across local midnight even within the five-minute cache period", async () => {
     const f = fixture();
     vi.useFakeTimers();
@@ -416,110 +365,54 @@ describe("independent quota/cost queues and persistence", () => {
     );
     expect(f.run).toHaveBeenCalledTimes(2);
   });
-  it("never launches more than two quota collectors", async () => {
-    const f = fixture(["codex", "claude", "cursor"]);
-    const pending = new Map<string, ReturnType<typeof deferred<ReturnType<typeof output>>>>();
-    f.run.mockImplementation(async (_program, args) => {
-      const id = args[args.indexOf("--provider") + 1];
-      const value = deferred<ReturnType<typeof output>>();
-      pending.set(id, value);
-      return value.promise;
+  it("publishes native quota independently of a slow cost scan", async () => {
+    const f = fixture();
+    const pendingQuota = deferred<NativeQuotaReadResult>();
+    const pendingCost = deferred<ReturnType<typeof output>>();
+    const scanning = Promise.withResolvers<void>();
+    const published = Promise.withResolvers<void>();
+    const costFinished = Promise.withResolvers<void>();
+    f.notify.mockImplementation((method, update) => {
+      if (method === "quota.updated") published.resolve();
+      if (method === "quota.costUpdated" && update.status.state === "succeeded")
+        costFinished.resolve();
     });
-    const refresh = f.owner.refresh();
-    await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(2));
-    expect(pending.has("cursor")).toBe(false);
-    pending.get("claude")!.resolve(output(dashboard("claude")));
-    await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(3));
-    pending.get("cursor")!.resolve(output(dashboard("cursor")));
-    pending.get("codex")!.resolve(output(dashboard("codex")));
-    await refresh;
-  });
-  it("publishes the fast provider immediately, caps quota concurrency at two and never waits for a slow cost scan", async () => {
-    const f = fixture(["codex", "claude", "cursor"]);
-    const slowQuota = deferred<ReturnType<typeof output>>();
-    const slowCost = deferred<ReturnType<typeof output>>();
-    f.run.mockImplementation(async (_program, args) =>
-      args[0] === "cost"
-        ? slowCost.promise
-        : args[args.indexOf("--provider") + 1] === "codex"
-          ? slowQuota.promise
-          : output(dashboard(args[args.indexOf("--provider") + 1])),
-    );
+    f.codex.mockReturnValueOnce(pendingQuota.promise);
+    f.run.mockImplementationOnce(async () => {
+      scanning.resolve();
+      return pendingCost.promise;
+    });
     await f.owner.refreshCost("codex", true);
-    const all = f.owner.refresh();
-    await vi.waitFor(() =>
-      expect(f.notify).toHaveBeenCalledWith(
-        "quota.updated",
-        expect.objectContaining({
-          providers: expect.arrayContaining([expect.objectContaining({ id: "claude" })]),
-        }),
-      ),
-    );
+    await scanning.promise;
+    const refresh = f.owner.refresh();
+    await published.promise;
+    expect(f.owner.snapshot()).toMatchObject({ providers: [{ id: "claude" }] });
     expect((await f.owner.costStatus("codex")).state).toBe("running");
-    await vi.waitFor(() =>
-      expect(f.run.mock.calls.filter(([, args]) => args[0] === "dashboard")).toHaveLength(3),
-    );
-    slowQuota.resolve(output(dashboard("codex", 75)));
-    await all;
-    const args = f.run.mock.calls
-      .filter(([, args]) => args[0] === "dashboard")
-      .map(([, args]) => args);
-    expect(
-      args.every((entry) => entry.includes("--no-local-costs") && entry.includes("--provider")),
-    ).toBe(true);
+    expect(f.run.mock.calls[0][1][0]).toBe("cost");
+    expect(f.run.mock.calls[0][2]?.env?.CODEXBAR_CONFIG).toBeUndefined();
+    pendingQuota.resolve({
+      state: "ready",
+      sample: {
+        sampledAtMs: Date.now(),
+        accountKey: null,
+        windows: [{ kind: "session", usedPercent: 0, resetAtMs: null }],
+      },
+    });
+    await refresh;
+    expect(f.run).toHaveBeenCalledTimes(1);
     expect(f.owner.snapshot()).toMatchObject({
       providers: expect.arrayContaining([
         expect.objectContaining({
           id: "codex",
-          accounts: [expect.objectContaining({ id: "stable-account" })],
+          windows: [expect.objectContaining({ used_percent: 0, remaining_percent: 100 })],
         }),
       ]),
     });
-    slowCost.resolve(output([swift()]));
-    await vi.waitFor(async () =>
-      expect((await f.owner.costStatus("codex")).state).toBe("succeeded"),
-    );
-  });
-  it("deduplicates the same provider and retains valid zero/unknown windows", async () => {
-    const f = fixture(["codex"]);
-    const pending = deferred<ReturnType<typeof output>>();
-    f.run.mockReturnValue(pending.promise);
-    const first = f.owner.refresh("codex");
-    const second = f.owner.refresh("codex");
-    await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(1));
-    pending.resolve(output(dashboard("codex", 0)));
-    await Promise.all([first, second]);
-    expect(f.owner.snapshot()).toMatchObject({
-      providers: [{ windows: [{ remaining_percent: 0, usage_known: true }] }],
-    });
-    f.run.mockResolvedValue(output(dashboard("codex", 100, false)));
-    await f.owner.refresh("codex");
-    expect(f.owner.snapshot()).toMatchObject({
-      providers: [
-        { windows: [{ remaining_percent: null, used_percent: null, usage_known: false }] },
-      ],
-    });
+    pendingCost.resolve(output([swift()]));
+    await costFinished.promise;
+    expect((await f.owner.costStatus("codex")).state).toBe("succeeded");
   });
 
-  it("does not let an old quota process overwrite a newer configuration", async () => {
-    const f = fixture(["codex"]);
-    const old = deferred<ReturnType<typeof output>>();
-    const current = deferred<ReturnType<typeof output>>();
-    f.run.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
-    const first = f.owner.refresh("codex");
-    await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(1));
-    f.env.CODEX_HOME = path.join(f.root, "new-native-root");
-    const second = f.owner.refresh("codex");
-    await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(2));
-    current.resolve(output(dashboard("codex", 85)));
-    await second;
-    old.resolve(output(dashboard("codex", 5)));
-    await expect(first).rejects.toThrow("cancelled");
-    expect(f.owner.snapshot()).toMatchObject({
-      providers: [{ windows: [{ remaining_percent: 85 }] }],
-    });
-    expect(await f.owner.status()).toMatchObject({ providers: { codex: { state: "succeeded" } } });
-  });
   it("keeps costs single-flight, prioritizes observation without preempting a scanner, and preserves data on timeout", async () => {
     const f = fixture();
     const pending = deferred<ReturnType<typeof output>>();
@@ -591,19 +484,25 @@ describe("independent quota/cost queues and persistence", () => {
     );
   });
 
-  it("does not write or notify after stopping while quota/cost RPCs are settling", async () => {
-    const f = fixture(["codex"]);
-    const pending = deferred<ReturnType<typeof output>>();
-    f.run.mockReturnValue(pending.promise);
-    const refresh = f.owner.refresh();
+  it("does not write or notify after stopping while quota and cost readers settle", async () => {
+    const f = fixture();
+    const quota = deferred<NativeQuotaReadResult>();
+    const scanning = Promise.withResolvers<void>();
+    const cost = deferred<ReturnType<typeof output>>();
+    f.codex.mockReturnValueOnce(quota.promise);
+    f.run.mockImplementationOnce(async () => {
+      scanning.resolve();
+      return cost.promise;
+    });
+    const refresh = f.owner.refresh("codex");
     await f.owner.refreshCost("codex", true);
-    await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(2));
+    await scanning.promise;
     f.owner.stop();
     f.closeStore();
     f.notify.mockClear();
-    pending.resolve(output(dashboard("codex")));
+    quota.resolve({ state: "unavailable", reason: "unsupported" });
+    cost.resolve(output([swift()]));
     await expect(refresh).rejects.toThrow("cancelled");
-    await new Promise((resolve) => setTimeout(resolve, 10));
     expect(f.notify).not.toHaveBeenCalled();
   });
 
@@ -676,7 +575,7 @@ describe("independent quota/cost queues and persistence", () => {
       }),
     ).rejects.toThrow("output exceeds");
   });
-  it.each(["config", "timezone", "root"] as const)(
+  it.each(["timezone", "root"] as const)(
     "isolates %s changes and never saves a late response in the new scope",
     async (change) => {
       const f = fixture();
@@ -684,15 +583,6 @@ describe("independent quota/cost queues and persistence", () => {
       f.run.mockReturnValue(pending.promise);
       await f.owner.refreshCost("codex", true);
       const before = await f.owner.costStatus("codex");
-      if (change === "config")
-        writeFileSync(
-          f.config,
-          JSON.stringify({
-            version: 1,
-            providers: [{ id: "codex", enabled: true }],
-            cost: { revision: 2 },
-          }),
-        );
       if (change === "timezone") f.env.TZ = "Asia/Shanghai";
       if (change === "root") f.env.CODEX_HOME = path.join(f.root, "other-codex");
       const after = await f.owner.costStatus("codex");
@@ -718,21 +608,14 @@ describe("independent quota/cost queues and persistence", () => {
       "15",
     );
   });
-  it("records unsupported independent flags without falling back to mixed dashboard collection", async () => {
-    const f = fixture(["codex"]);
-    f.run.mockResolvedValue({
-      bytes: Buffer.alloc(0),
-      error: "unexpected argument --no-local-costs",
-      success: false,
-      truncated: false,
-      exitCode: 2,
-    });
-    await expect(f.owner.refresh()).rejects.toThrow("update collector");
-    expect(f.run).toHaveBeenCalledTimes(1);
-    expect(f.run.mock.calls[0][1]).toContain("--no-local-costs");
-    expect(await f.owner.status()).toMatchObject({
-      error_key: "errors.quotaCollectorUpdateRequired",
-    });
+  it("ignores external collector configuration when scoping local costs", async () => {
+    const f = fixture();
+    const before = (await f.owner.costStatus("codex")).scope_key;
+    writeFileSync(f.config, "unreadable external configuration");
+    expect((await f.owner.costStatus("codex")).scope_key).toBe(before);
+    f.env.CODEXBAR_CONFIG = path.join(f.root, "other.json");
+    expect((await f.owner.costStatus("codex")).scope_key).toBe(before);
+    expect(f.run).not.toHaveBeenCalled();
   });
 
   it("reports an update requirement for an external CLI without independent native costs", async () => {

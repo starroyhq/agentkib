@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { resolveCommand } from "../../command-resolution";
@@ -13,7 +13,7 @@ import type {
   NativeQuotaWindow,
 } from "../../native-quota";
 import { timestamp } from "../../timestamps";
-import { CLAUDE_CONFIG_DIR_VARIABLE } from "./claude-config";
+import { CLAUDE_CONFIG_DIR_VARIABLE, resolveClaudeConfig } from "./claude-config";
 
 const READ_TIMEOUT_MS = 15_000;
 const accountKeySecret = randomBytes(32);
@@ -256,6 +256,8 @@ export function createClaudeQuotaReader(
     let cwd: string | undefined;
     try {
       signal.throwIfAborted();
+      const home = environment.HOME || environment.USERPROFILE || homedir();
+      if (resolveClaudeConfig(environment, home).invalid) return unavailable("unsupported");
       const executable = resolveCommand("claude", environment);
       if (!executable) return unavailable("not-installed");
       const env = Object.fromEntries(

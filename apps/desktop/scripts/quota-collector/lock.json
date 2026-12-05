@@ -1,7 +1,12 @@
 {
   "schemaVersion": 1,
-  "patchRevision": 1,
-  "features": ["dashboard-no-local-costs", "dashboard-provider", "cost-agentkib-native-only"],
+  "patchRevision": 2,
+  "features": [
+    "dashboard-no-local-costs",
+    "dashboard-provider",
+    "cost-agentkib-native-only",
+    "local-cost-only"
+  ],
   "upstreams": {
     "codexbar": {
       "repository": "steipete/CodexBar",
@@ -12,12 +17,13 @@
       "dependencyLock": "Package.resolved",
       "dependencyLockSha256": "6f022ab98d19c71832fd5b1b852a223feb5fd756ac10abae93ca6af5a027f829",
       "patch": "codexbar.patch",
-      "patchSha256": "55873ee4291a320160932b048e5272856afab78dfb3dcd6d98cfc83c4402e0c0",
+      "patchSha256": "29f39e8d9d8e78fa926cc66de8d2cfe574dcb6929aee0f4a12e885f756343de5",
       "patchedFiles": {
-        "Sources/CodexBarCLI/CLICostCommand.swift": "fc56cabce621723df37467130aecfbe1397c6e16270db4a1f4e7492e9f99c29c",
+        "Sources/CodexBarCLI/CLICostCommand.swift": "e3ba4d0452d0f43d58da615ebccbb2e5534e82dc28880b25af8ee9abccdb2295",
         "Sources/CodexBarCLI/CLIDashboardCommand.swift": "f0aac93c9146e27507520aa2d0257deed648b65089467c8d76bec93904f53d20",
         "Sources/CodexBarCore/CostUsageFetcher.swift": "8b2023974b3822eba605116490d27887ad28411b6161df0dbcd76410eadac1d3",
-        "Tests/CodexBarTests/AgentKibDashboardTests.swift": "544214da060e45edeac04942181856e5ed28fa3d70a51ee6554c91cf47c96eba"
+        "Tests/CodexBarTests/AgentKibDashboardTests.swift": "544214da060e45edeac04942181856e5ed28fa3d70a51ee6554c91cf47c96eba",
+        "Sources/CodexBarCLI/CLIEntry.swift": "a7c1df9f6735c2ef3ad963c86f4fbe2e01bea01025c0d02ebafa8f66bd482898"
       },
       "toolchain": {
         "darwin": "Apple Swift version 6.4 (swiftlang-6.4.0.34.1 clang-2100.3.34.1)",
@@ -33,7 +39,7 @@
         "sqliteSha3": "628a44cfe82c66aed1ccbbe85a562d2e33ebe64b3288981ed76285612227934e"
       },
       "xcode": "27.1 (27A9275)",
-      "patchedTreeSha256": "ed83ba5e5afb155b81b59ac197fb49f63e2835a9480469029a592372938d0a31"
+      "patchedTreeSha256": "6f57698aa89dff13556e4cd045b7a8a887d273ea3a4ff8947fa33ab23bed2b6e"
     },
     "win-codexbar": {
       "repository": "nesszer/Win-CodexBar",
@@ -44,21 +50,22 @@
       "dependencyLock": "Cargo.lock",
       "dependencyLockSha256": "e6f299296b6ea92a9ad85ba156c55720bb29f3ef8fd07cf2683533a7b5a45042",
       "patch": "win-codexbar.patch",
-      "patchSha256": "69038ae26618f33aff2d0053a9a8ea728c54adccd706f3ae7b8c45ef8d8772bc",
+      "patchSha256": "96a883179ec0885b2fa12e246323fb3c8bbda1d763454ab2dc309c7e9e276366",
       "patchedFiles": {
-        "rust/src/cli/cost.rs": "d3c7e34e8a7c38922f9b01cffab2887697dcd886c99bf2b0b2d54ba79bf2149a",
+        "rust/src/cli/cost.rs": "b266ab118197da5e14089050a63038542b2cbde33a10275a14db793f5959db14",
         "rust/src/cli/dashboard.rs": "930cc297c8ffd058b1181f218a5147b16bb8118f845685b1605ffe6361efac88",
         "rust/src/cli/serve/dashboard/source.rs": "bc567f8182867d56ca1f29b087d5cd556739dfe9f25ea56543d28e8a6c0fbbf3",
         "rust/src/cost_scanner.rs": "1b12b01321130e51ce74718ab497499d0579b9a7b3813f8694ace6ef5c7f2224",
         "rust/src/cost_scanner/claude_roots.rs": "708a193a14e5ad091030a7bcc8ab2b496fd96d11cd248bf5ceb29b8f68ddeedd",
-        "rust/src/cost_scanner/codex.rs": "83ba57e6c936015194c4767a21bb7194ca14bc5362058f03651f1524f6e6c194",
-        "rust/src/spend_contract.rs": "faddf4013d7472955c41eebc2782dd966f86d192f6139a36fb626fbb22727f3f"
+        "rust/src/cost_scanner/codex.rs": "0819a80ea086a1d59fba1702f70962d753e91427f41470957f8d14b3bdc128f5",
+        "rust/src/spend_contract.rs": "faddf4013d7472955c41eebc2782dd966f86d192f6139a36fb626fbb22727f3f",
+        "rust/src/main.rs": "3dfbd0e5c8aa73edaa1c045f1a80599b0a67976399504a2911c6fcb8c6771236"
       },
       "toolchain": {
         "win32": "rustc 1.92.0"
       },
       "minimumOS": "Windows x64 MSVC",
-      "patchedTreeSha256": "6167faf8a4cc1740edfea4e7529d79c86bfc3d5e3805e441897e1d0b05740ebc"
+      "patchedTreeSha256": "505b37d97d5d7d539b4d53b1432d0962ca6fa31bc3d5fdafcc9b01a4f2faa93e"
     }
   },
   "targets": {

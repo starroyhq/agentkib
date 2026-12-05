@@ -3,7 +3,10 @@ import {
   forgetReleasedWorkerSession,
   retainReleasedWorkerTasks,
 } from "./orchestration/released-worker-tasks";
-import type { ProjectAgentAutoTurnWarning } from "@agentkib/runtime-protocol";
+import type {
+  ProjectAgentAutoTurnWarning,
+  ProjectAgentLeadTransferInput,
+} from "@agentkib/runtime-protocol";
 import type { WorkerRoleDelivery } from "./orchestration/worker-role-delivery";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -49,6 +52,11 @@ import {
 } from "./orchestration/native-report-pairing";
 import type { LaneEndedTurn } from "./orchestration-service";
 import { markUserTodoSourceDeleted } from "./orchestration/deleted-leads";
+import {
+  commitLeadTransfer,
+  type LeadTransferContext,
+  type PrepareLeadTransfer,
+} from "./orchestration/lead-transfer";
 import type { WorkerNotice } from "./orchestration/worker-notice";
 import {
   compactHeldReports,
@@ -1019,6 +1027,27 @@ export class LeadRegistry {
       beforePersist?.();
       return { lead, value: { designated: current === null } };
     });
+  }
+
+  transfer(
+    request: ProjectAgentLeadTransferInput,
+    context: LeadTransferContext,
+    prepare?: PrepareLeadTransfer,
+  ) {
+    this.#assertRoleAdmission(request.sessionId);
+    this.#assertRoleAdmission(request.targetSessionId);
+    const database = this.#open();
+    try {
+      return commitLeadTransfer(
+        database,
+        request,
+        context,
+        (id) => this.#hasWorker(database, id),
+        prepare,
+      );
+    } finally {
+      database.close();
+    }
   }
 
   remove(

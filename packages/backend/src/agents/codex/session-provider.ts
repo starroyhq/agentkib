@@ -27,7 +27,7 @@ import {
   isAcceptedStopAwaitingCompletion,
   isPendingNativeReceipt,
 } from "../../control-receipt";
-import { codexPromptRecorded, codexStopRecorded } from "../../native-control-evidence";
+import { codexReceiptObserved } from "./control-receipt-evidence";
 import type { ConversationImage } from "../../session-events";
 import type { SessionIndex } from "../../session-index";
 import {
@@ -3993,8 +3993,40 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     let record = readManagedRecords(this.host.dataDir, this.host.store).find(
       (item) => item.id === request.sessionId,
     );
-    if (!request.experimentalEnabled || request.runtimeBootId !== this.host.runtimeBootId)
+    let prepared = false;
+    const claim = (workspaceId: string) =>
+      claimManagedCommand(
+        this.host.dataDir,
+        request.requestId,
+        request.sessionId,
+        fingerprint,
+        request.deviceId ?? null,
+        {
+          ...codexCommandEvidence(request, workspaceId),
+          ...(workerRestart ? { operation: "worker-restart", nativeId: record?.native_id } : {}),
+        },
+      );
+    const reject = (reason: string, workspaceId: string) => {
+      if (!prepared) {
+        const prior = claim(workspaceId);
+        if (prior) return prior;
+      }
+      const result = {
+        accepted: false,
+        completed: false,
+        controlOutcome: "not-dispatched",
+        reason,
+        sessionId: request.sessionId,
+        requestId: request.requestId,
+        runtimeBootId: this.host.runtimeBootId,
+      };
+      finishManagedCommand(this.host.dataDir, request.requestId, result);
+      return result;
+    };
+    if (!request.experimentalEnabled || request.runtimeBootId !== this.host.runtimeBootId) {
+      if (workerTurn && record) return reject("stale-or-disabled-control", record.workspace_id);
       throw new Error("stale-or-disabled-control");
+    }
     if (
       !this.#managedRunners.get(request.sessionId)?.session.connected &&
       request.operation === "fork"
@@ -4140,36 +4172,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           request.expectedRevision >= state.mutationRevision &&
           request.expectedRevision <= Number(live.revision)
         : live.revision === request.expectedRevision;
-    let prepared = false;
-    const claim = (workspaceId: string) =>
-      claimManagedCommand(
-        this.host.dataDir,
-        request.requestId,
-        request.sessionId,
-        fingerprint,
-        request.deviceId ?? null,
-        {
-          ...codexCommandEvidence(request, workspaceId),
-          ...(workerRestart ? { operation: "worker-restart", nativeId: record?.native_id } : {}),
-        },
-      );
-    const reject = (reason: string, workspaceId: string) => {
-      if (!prepared) {
-        const prior = claim(workspaceId);
-        if (prior) return prior;
-      }
-      const result = {
-        accepted: false,
-        completed: false,
-        controlOutcome: "not-dispatched",
-        reason,
-        sessionId: request.sessionId,
-        requestId: request.requestId,
-        runtimeBootId: this.host.runtimeBootId,
-      };
-      finishManagedCommand(this.host.dataDir, request.requestId, result);
-      return result;
-    };
     if (!runner?.session.connected || runner.retiring) {
       const inactive = record ?? (await this.#inactiveRecord(request.sessionId));
       const rejectInactive = (reason: string) => reject(reason, inactive.workspace_id);
@@ -4353,7 +4355,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       if (snapshot.reason || !matchesObservedControl(runner.state, snapshot))
         throw new Error("stale-or-disabled-control");
     } catch (error) {
-      if (prepared) return reject(codexControlReason(error), record.workspace_id);
+      if (prepared || workerTurn) return reject(codexControlReason(error), record.workspace_id);
       throw error;
     }
     if (request.operation === "fork")
@@ -6498,10 +6500,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     if (
       (!acceptedStop && !isPendingNativeReceipt(value)) ||
       (value.executionMode !== "codex-managed" && value.executionMode !== "codex-follower") ||
-      !["send", "steer", "queue-start", "stop"].includes(value.operation)
+      !["send", "steer", "queue-add", "queue-start", "stop"].includes(value.operation)
     )
       return value;
     const { sessionId } = value;
+    const requiresLiveTurn = !acceptedStop && value.operation !== "queue-add";
     try {
       const stored = managedRecordSchema.safeParse(readManagedRecord(this.host.dataDir, sessionId));
       const source = await this.#inactiveRecord(sessionId, stored.success ? stored.data : null);
@@ -6513,9 +6516,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         source.archived ||
         this.host.controlSessions.has(sessionId) ||
         this.#startingRunners.has(sessionId) ||
-        // Unknown dispatch needs ownership-aware recovery when the runner lost its turn.
-        // An accepted stop already identifies the dispatched turn even after it went idle.
-        (runner && (runner.retiring || (!acceptedStop && !runner.state.turnId)))
+        (runner && (runner.retiring || (requiresLiveTurn && !runner.state.turnId)))
       )
         return value;
       const cwd = this.#managedCwd(source);
@@ -6527,32 +6528,38 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       )
         return value;
       const file = this.host.sessions.verifiedCodexReadTranscript(nativeId, source.workspace);
-      if (!file?.endsWith(".jsonl")) return value;
-      const turnId = typeof value.turnId === "string" ? value.turnId : undefined;
-      const stop = value.operation === "stop";
-      if (
-        stop
-          ? !turnId || !codexStopRecorded(file, turnId)
-          : (value.operation === "steer" && !turnId) ||
-            !codexPromptRecorded(
-              file,
-              nativeId,
-              value.requestId,
-              value.operation === "steer" ? turnId : undefined,
-            )
-      )
+      const observed = await codexReceiptObserved(value, nativeId, file, (method, params) => {
+        if (runner?.session.connected) return runner.session.request(method, params);
+        const executable = this.#codexReader();
+        if (!executable) throw new Error("codex-cli-unavailable");
+        return this.#codex.request(
+          executable,
+          cwd,
+          this.#assertManagedHome(source),
+          method,
+          params,
+        );
+      });
+      const latest = readManagedRecord(this.host.dataDir, sessionId);
+      const sameBinding =
+        latest?.native_id === nativeId && latest.workspace_id === source.workspace_id;
+      if (!observed || this.host.controlSessions.has(sessionId) || (stored.success && !sameBinding))
         return value;
       if (acceptedStop) return completeAcceptedStopReceipt(this.host.dataDir, deviceId, value);
       const recovered = acceptNativeControlReceipt(
         this.host.dataDir,
         deviceId,
         value,
-        stop ? turnId : undefined,
+        value.operation === "stop" && typeof value.turnId === "string" ? value.turnId : undefined,
       );
       if (!isPendingNativeReceipt(recovered)) {
-        if (runner && !managedSessionHasUnknownCommands(this.host.dataDir, sessionId)) {
-          if (runner.state.restoreReconciledTurn()) runner.persist(runner.state);
-        }
+        if (
+          runner &&
+          this.#managedRunners.get(sessionId) === runner &&
+          !managedSessionHasUnknownCommands(this.host.dataDir, sessionId) &&
+          runner.state.restoreReconciledTurn()
+        )
+          runner.persist(runner.state);
         this.host.publishConversationEvent?.(sessionId, "invalidate", { domains: ["receipts"] });
       }
       return recovered;

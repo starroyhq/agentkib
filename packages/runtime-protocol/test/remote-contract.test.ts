@@ -20,6 +20,7 @@ import {
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
   REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT,
   REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT,
+  REMOTE_PROJECT_AGENT_TRANSFER_CONTRACT,
   REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT,
   REMOTE_USER_TODO_CONTRACT,
   REMOTE_READ_STATE_UPDATE_CONTRACT,
@@ -287,6 +288,28 @@ test("shared event examples cover the optional Worker report contract", () => {
   assert.equal(withRole?.workerRoleLabel, "Validation");
   assert.ok(!WorkerReportPart.required.some((key: string) => key === "workerRoleLabel"));
   assert.equal(WorkerReportPart.properties.workerRoleLabel.type, "string");
+});
+
+test("lead transfer is optional and confirms the original request and new generation", () => {
+  const transfer = REMOTE_PROJECT_AGENT_TRANSFER_CONTRACT;
+  const samples = JSON.parse(
+    readFileSync(new URL("./fixtures/lead-transfer.json", import.meta.url), "utf8"),
+  );
+  assert.equal(REMOTE_ROUTE[transfer.route], "/managed/project-agent");
+  assert.equal(samples.previousOverview.features[transfer.feature], undefined);
+  assert.equal(samples.previousOverview.lead[transfer.revisionField], undefined);
+  assert.equal(samples.overview.features[transfer.feature].available, true);
+  assert.equal(samples.input.operation, transfer.operation);
+  assert.deepEqual(Object.keys(samples.input).sort(), [...transfer.input.required].sort());
+  assert.deepEqual(
+    Object.keys(samples.acknowledgement).sort(),
+    [...transfer.result.required].sort(),
+  );
+  assert.equal(samples.acknowledgement.requestId, samples.input.requestId);
+  assert.equal(samples.acknowledgement.sessionId, samples.input.sessionId);
+  assert.equal(samples.acknowledgement.targetSessionId, samples.input.targetSessionId);
+  assert.equal(samples.acknowledgement.revision, samples.input.expectedRevision + 1);
+  assert.equal(REMOTE_ERROR_CONTRACT.leadTransferred.retry, "after-user-action");
 });
 
 test("user todos extend the optional task summary without changing the previous groups", () => {

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
 import { once } from 'node:events';
 import test from 'node:test';
-import { multipartUpload } from './cos-multipart-upload.mjs';
+import { cosRetryDelay, multipartUpload } from './cos-multipart-upload.mjs';
 
 const MiB = 1024 * 1024;
 const bytes = Buffer.alloc(2 * MiB + 17, 97);
@@ -113,6 +113,56 @@ test('a dropped part retries only the same upload ID and part number with identi
   assert.equal(parts[0].url.search, parts[1].url.search);
   assert.deepEqual(parts[0].body, parts[1].body);
   assert.equal(f.calls.filter(call => call.url.searchParams.has('uploads')).length, 1);
+});
+
+test('HTTP 400 RequestTimeout retries the same part within the existing limit', async t => {
+  let attempts = 0;
+  const f = await fixture(t, (call, req, res) => {
+    if (call.method !== 'PUT' || ++attempts === 3) return false;
+    res.statusCode = 400;
+    res.end('<Error><Code>RequestTimeout</Code><Message>SECRET_RESPONSE</Message></Error>');
+    return true;
+  });
+  const body = Buffer.alloc(MiB, 7);
+  assert.deepEqual(await multipartUpload(params(body), f.options), { parts: 1 });
+  const parts = f.calls.filter(call => call.method === 'PUT');
+  assert.equal(parts.length, 3);
+  for (const part of parts) {
+    assert.equal(part.url.search, parts[0].url.search);
+    assert.equal(part.url.searchParams.get('partNumber'), '1');
+    assert.deepEqual(part.body, body);
+  }
+  assert.deepEqual(f.calls.map(call => call.method), ['POST', 'PUT', 'PUT', 'PUT', 'POST']);
+  assert.equal(f.logs.filter(line => /multipart part 1\/1 .*result=retry .*status=400 code=RequestTimeout/.test(line)).length, 2);
+  assert.doesNotMatch(f.logs.join('\n'), /SECRET|uploadId=/);
+});
+
+test('other HTTP 400 errors stop and only known COS codes reach progress logs', async t => {
+  for (const [code, logged] of [
+    ['BadDigest', 'BadDigest'],
+    ['RequestTimeTooSkewed', 'RequestTimeTooSkewed'],
+    ['InvalidArgument', 'InvalidArgument'],
+    ['SECRETTOKEN', 'MULTIPART_REQUEST_FAILED'],
+  ]) {
+    const f = await fixture(t, (call, req, res) => {
+      if (call.method !== 'PUT') return false;
+      res.statusCode = 400;
+      res.end(`<Error><Code>${code}</Code><Message>SECRET_RESPONSE</Message></Error>`);
+      return true;
+    });
+    await assert.rejects(multipartUpload(params(Buffer.alloc(MiB)), f.options), { statusCode: 400 });
+    assert.deepEqual(f.calls.map(call => call.method), ['POST', 'PUT', 'DELETE']);
+    assert.match(f.logs.join('\n'), new RegExp(`result=failed .*status=400 code=${logged}$`, 'm'));
+    assert.doesNotMatch(f.logs.join('\n'), /SECRET|uploadId=/);
+  }
+});
+
+test('retry delay combines exponential backoff with bounded jitter', t => {
+  let random = 0;
+  t.mock.method(Math, 'random', () => random);
+  assert.deepEqual([cosRetryDelay(1), cosRetryDelay(2)], [250, 500]);
+  random = 0.9999;
+  assert.deepEqual([cosRetryDelay(1), cosRetryDelay(2)], [499, 749]);
 });
 
 test('permission failures do not retry parts and abort only the current upload ID', async t => {

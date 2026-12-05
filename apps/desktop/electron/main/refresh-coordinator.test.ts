@@ -39,6 +39,7 @@ function setup(saved?: QuotaScheduleState, missingCache = false) {
     enabled: true,
     quota: true,
     failQuota: false,
+    quotaReceipt: quotaReceipt as RefreshReceipt,
     busyQuotaReads: 0,
     noCache: missingCache,
     failLocal: false,
@@ -63,23 +64,24 @@ function setup(saved?: QuotaScheduleState, missingCache = false) {
       throw new Error("read failed");
     if (method === M.refreshQuota) {
       if (state.failQuota) throw new Error("all providers failed");
-      return quotaReceipt;
+      return state.quotaReceipt;
     }
     return undefined;
   });
   const save = vi.fn(async (_state: QuotaScheduleState) => undefined);
   const onQuotaSnapshot = vi.fn();
+  const onStatus = vi.fn();
   const coordinator = new ElectronRefreshCoordinator({
     runtime: () => ({ request }) as unknown as DesktopRuntimeHost,
     isMainWindowVisible: () => state.visible,
-    onStatus: vi.fn(),
+    onStatus,
     onQuotaSnapshot,
     loadQuotaSchedule: async () => saved,
     saveQuotaSchedule: save,
   });
   coordinators.push(coordinator);
   coordinator.start();
-  return { coordinator, request, state, save, onQuotaSnapshot };
+  return { coordinator, request, state, save, onQuotaSnapshot, onStatus };
 }
 const calls = (request: ReturnType<typeof vi.fn>, method: string) =>
   request.mock.calls.filter(([value]) => value === method).length;
@@ -173,10 +175,10 @@ describe("energy-aware refresh scheduling", () => {
   it("forwards provider-scoped quota refresh without waiting on another provider", async () => {
     const { coordinator, request } = setup();
     await vi.advanceTimersByTimeAsync(0);
-    let finish!: () => void;
+    let finish!: (value: RefreshReceipt) => void;
     request.mockImplementationOnce(
       () =>
-        new Promise<void>((resolve) => {
+        new Promise<RefreshReceipt>((resolve) => {
           finish = resolve;
         }),
     );
@@ -184,7 +186,7 @@ describe("energy-aware refresh scheduling", () => {
     await vi.advanceTimersByTimeAsync(0);
     await coordinator.requestQuota("codex");
     expect(request).toHaveBeenCalledWith(M.refreshQuota, { provider: "codex" });
-    finish();
+    finish(quotaReceipt);
     await all;
   });
 
@@ -253,6 +255,45 @@ describe("energy-aware refresh scheduling", () => {
       error: REMOTE_ERROR_CODES.queueFull,
       next_allowed_at: expect.any(String),
     });
+  });
+
+  it.each([
+    { state: "failed", completed: 0, disposition: "queued" },
+    { state: "backoff", completed: 0, disposition: "backoff" },
+    { state: "succeeded", completed: 1, disposition: "queued" },
+  ] as const)("preserves aggregate quota $state and its progress", async (result) => {
+    const { coordinator, request, state, save, onStatus } = setup({
+      failures: 0,
+      lastAttemptAt: "2026-09-08T23:50:00.000Z",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const deadline = result.completed === 0 ? "2026-09-09T00:02:00.000Z" : undefined;
+    const actual = {
+      kind: "quota" as const,
+      state: result.state,
+      progress_current: result.completed,
+      progress_total: 2,
+      error: result.state === "failed" ? "Native quota read failed" : undefined,
+      next_allowed_at: deadline,
+    };
+    state.quotaReceipt = { ...quotaReceipt, disposition: result.disposition, status: actual };
+    const reply = await coordinator.requestQuota();
+    expect(reply).toMatchObject({ disposition: result.disposition, status: actual });
+    expect(onStatus).toHaveBeenLastCalledWith(expect.objectContaining(actual));
+    expect(coordinator.statuses().find((job) => job.kind === "quota")).toMatchObject(actual);
+    expect(save.mock.calls.at(-1)?.[0]).toMatchObject({
+      failures: result.state === "failed" ? 1 : 0,
+      lastAttemptAt:
+        result.state === "backoff" ? "2026-09-08T23:50:00.000Z" : "2026-09-09T00:00:00.000Z",
+      nextAllowedAt: deadline,
+    });
+    if (deadline) {
+      await expect(coordinator.requestQuota(undefined, false)).resolves.toMatchObject({
+        disposition: "backoff",
+        status: { next_allowed_at: deadline, progress_current: 0 },
+      });
+      expect(calls(request, M.refreshQuota)).toBe(1);
+    }
   });
 
   it("preserves genuine backoff when a forced retry loses the runtime", async () => {

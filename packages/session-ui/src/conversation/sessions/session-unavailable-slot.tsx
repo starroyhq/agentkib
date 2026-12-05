@@ -128,6 +128,7 @@ export function SessionUnavailableSlot({
   online,
   controlReady,
   hasPendingQueue,
+  inlineQueueRecovery = false,
   busy,
   locale,
   notice,
@@ -152,6 +153,7 @@ export function SessionUnavailableSlot({
   online: boolean;
   controlReady: boolean;
   hasPendingQueue?: boolean;
+  inlineQueueRecovery?: boolean;
   busy: boolean;
   locale: InteractionLocale;
   notice?: string;
@@ -205,6 +207,7 @@ export function SessionUnavailableSlot({
   ]);
   const resuming = resumingScope === scheduleScope;
   const queuePaused =
+    !inlineQueueRecovery &&
     showsPausedSessionQueue(schedule, selectedLive) &&
     access.status === "approved" &&
     access.device?.advancedControl === true &&

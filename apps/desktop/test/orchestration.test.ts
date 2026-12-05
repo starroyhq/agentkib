@@ -524,9 +524,24 @@ it("delivers the remaining Worker reports after deletion empties an open batch",
     undefined,
     "Removed result",
   );
-  expect(subject.registry.get(LEAD)?.reportDeliveries).toHaveLength(1);
+  const removedReport = subject.registry.get(LEAD)?.reportDeliveries?.[0];
+  expect(removedReport).toBeDefined();
   await subject.sessionGone("codex-branch");
   expect(subject.registry.get(LEAD)?.reportDeliveries).toEqual([]);
+  expect(
+    subject.registry
+      .get(LEAD)
+      ?.records.filter(
+        ({ requestId, kind }) =>
+          requestId === removedReport!.reportId && kind === "report-delivery",
+      ),
+  ).toMatchObject([
+    {
+      kind: "report-delivery",
+      outcome: "not-dispatched",
+      reportFailure: { phase: "route", code: "report-authorization-changed" },
+    },
+  ]);
   await subject.laneTurnEnded(WORKER, "kept", "completed", null, undefined, "Kept result");
   expect(send).toHaveBeenCalledOnce();
   expect(send.mock.calls[0]?.[2]).toContain("Kept result");
@@ -559,8 +574,8 @@ it("prunes departed lanes from held reports before delivery", async () => {
   expect(subject.registry.get(LEAD)?.reportDeliveries).toEqual([]);
 });
 
-it.each(["removal", "delivery"] as const)(
-  "retains an opaque report from a departed lane without retrying it (%s)",
+it.each(["removal", "delivery", "both-departed"] as const)(
+  "retains an opaque report and notifies the Lead without delivering its body (%s)",
   async (pruneAt) => {
     const root = directory();
     const { lanes } = host({ managed: async () => true });
@@ -574,16 +589,14 @@ it.each(["removal", "delivery"] as const)(
       text: "Kept Worker result\n\nDeparted Worker result",
       sourceLaneIds: [kept!.id, departed!.id],
     };
-    const next = {
-      reportId: "next-report",
-      text: "Separate authorized report",
-      sourceLaneIds: [kept!.id],
-    };
+    const nextPart = { text: "Separate authorized report", sourceLaneIds: [kept!.id] };
+    const next = { ...nextPart, reportId: "next-report", parts: [nextPart] };
     if (pruneAt === "delivery") subject.removeWorker(LEAD, "codex-branch");
     subject.registry.update(LEAD, (lead) => {
       lead.reportDeliveries = [report, next];
     });
-    if (pruneAt === "removal") subject.removeWorker(LEAD, "codex-branch");
+    if (pruneAt !== "delivery") subject.removeWorker(LEAD, "codex-branch");
+    if (pruneAt === "both-departed") subject.removeWorker(LEAD, WORKER);
 
     expect(send).not.toHaveBeenCalled();
     subject.resume(LEAD, DEVICE);
@@ -601,9 +614,47 @@ it.each(["removal", "delivery"] as const)(
         reportFailure: { phase: "route", code: "report-authorization-changed" },
       },
     ]);
-    expect(send.mock.calls.map(([, , body, , id]) => [body, id])).toEqual([
-      [next.text, next.reportId],
-    ]);
+    const [notice, ...remaining] = send.mock.calls.map(([, , body, , id]) => ({ body, id }));
+    expect(notice?.id).toBeTruthy();
+    expect(notice?.id).not.toBe(report.reportId);
+    expect(notice?.body).toContain("1 legacy report was withheld");
+    expect(notice?.body).not.toContain("Worker result");
+    if (pruneAt === "both-departed") {
+      expect(notice?.body).not.toContain(kept!.name);
+      expect(remaining).toEqual([]);
+    } else {
+      expect(notice?.body).toContain(kept!.name);
+      expect(notice?.body).not.toContain(departed!.name);
+      expect(remaining).toEqual([{ body: next.text, id: next.reportId }]);
+    }
+  },
+);
+
+it.each([
+  { initial: Array.from({ length: 32 }, (_, i) => "old-" + i), repeat: 5000, drop: 1 },
+  { initial: Array.from({ length: 32 }, (_, i) => i + "é".repeat(7999)), repeat: 5700, drop: 2 },
+])(
+  "bounds the report archive by count and UTF-8 bytes ($drop)",
+  async ({ initial, repeat, drop }) => {
+    const { lanes } = host({ managed: async () => true });
+    const subject = service(lanes, directory(), "report-archive-budget");
+    await subject.assignWorkers({ ...OWNER, workers: [WORKER] });
+    const newest = "新".repeat(repeat);
+    subject.registry.update(LEAD, (lead) => {
+      lead.legacyUnconfirmedReports = initial;
+      lead.reportDeliveries = [
+        {
+          reportId: "archive-budget",
+          text: newest,
+          sourceLaneIds: [lead.lanes[0]!.id],
+        },
+      ];
+    });
+    subject.removeWorker(LEAD, WORKER);
+    const retained = subject.registry.get(LEAD)?.legacyUnconfirmedReports ?? [];
+    expect(retained).toHaveLength(initial.length + 1 - drop);
+    expect(retained[0] === initial[drop]).toBe(true);
+    expect(retained.at(-1) === newest).toBe(true);
   },
 );
 

@@ -659,7 +659,7 @@ it.each([
   },
 );
 
-it.each(["all-refused", "earlier-unknown", "after-restart"] as const)(
+it.each(["all-refused", "earlier-unknown", "refused-then-unknown", "after-restart"] as const)(
   "settles an attempted batch after a source leaves (%s)",
   async (mode) => {
     const root = directory();
@@ -667,12 +667,14 @@ it.each(["all-refused", "earlier-unknown", "after-restart"] as const)(
     const refused = () => {
       throw new LeadReportNotDispatched("session-unavailable");
     };
-    const send = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
-    send.mockImplementationOnce(() => {
-      if (mode === "earlier-unknown") throw new Error("control-outcome-unconfirmed");
-      return refused();
-    });
-    send.mockImplementationOnce(refused);
+    const unknown = () => {
+      throw new Error("control-outcome-unconfirmed");
+    };
+    const send = vi
+      .fn<OrchestrationService["sendReport"]>()
+      .mockReturnValue(false)
+      .mockImplementationOnce(mode === "earlier-unknown" ? unknown : refused)
+      .mockImplementationOnce(mode === "refused-then-unknown" ? unknown : refused);
     const before = service(lanes, root, "tried-report", send);
     await before.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
     const [kept, departed] = before.registry.get(LEAD)!.lanes;

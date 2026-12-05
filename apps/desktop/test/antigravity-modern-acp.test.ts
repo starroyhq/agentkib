@@ -20,6 +20,7 @@ import {
   verifyAcpControlIdentity,
 } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
+import * as nativeLaunch from "../../../packages/backend/src/agents/acp/native-launch";
 import * as commands from "../../../packages/backend/src/command-resolution";
 
 const cleanups: (() => void)[] = [];
@@ -164,7 +165,7 @@ readline.createInterface({input:process.stdin}).on('line', (line) => {
       });
       return client;
     });
-  const sessions = new AntigravitySessions(environment);
+  const sessions = new AntigravitySessions(environment, () => 0);
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   cleanups.push(() => sessions.close());
   return {
@@ -185,6 +186,23 @@ readline.createInterface({input:process.stdin}).on('line', (line) => {
 }
 
 describe("Antigravity optional ACP history", () => {
+  it("invalidates a read ticket when policy changes during launch verification", async () => {
+    const cwd = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-acp-read-permit-")));
+    cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+    let revision = 1;
+    const sessions = new AntigravitySessions({}, () => revision, undefined, process.execPath);
+    cleanups.push(() => sessions.close());
+    const prepare = vi
+      .spyOn(nativeLaunch, "prepareAntigravityLaunch")
+      .mockImplementation(async (executable, permit) => {
+        const ticket = nativeLaunch.prepareDevinLaunch(executable, permit);
+        revision = 3;
+        return ticket;
+      });
+    await expect(sessions.list(cwd)).rejects.toThrow("session-unavailable");
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(process.execPath, expect.any(Function));
+  });
+
   it("treats a missing optional server as an empty complete source without spawning a process", async () => {
     const f = fixture();
     f.executableByName.clear();

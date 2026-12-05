@@ -35,6 +35,7 @@ import { planSessionHandoff } from "../../../packages/backend/src/session-handof
 import { SessionIndex } from "../../../packages/backend/src/session-index";
 import { continueNativeImport } from "../../../packages/backend/src/session-native-import-owner";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import type { NativeSession } from "../../../packages/backend/src/session-store";
 import { BackendStore } from "../../../packages/backend/src/store";
 const cleanup: (() => void)[] = [];
@@ -291,7 +292,107 @@ vi.mock(
   },
 );
 
+function antigravityCatalogIndex(backend: BackendStore, readers: SessionReaders) {
+  return new SessionIndex(
+    backend.sessions,
+    {
+      list: (provider, workspace, selection) =>
+        provider === "antigravity"
+          ? readers.list(provider, workspace, selection)
+          : Promise.resolve({ sessions: [], incomplete: false }),
+    },
+    () => true,
+  );
+}
+
 describe("offline Antigravity histories", () => {
+  it("catalog and history respect the live provider toggle and retain cached entries", async () => {
+    const f = fixture();
+    f.add(ID);
+    f.chunk(ID);
+    const data = path.join(f.home, "data");
+    const environment: NodeJS.ProcessEnv = {
+      HOME: f.home,
+      PATH: f.home,
+      AGENTKIB_ANTIGRAVITY_ACP_BIN: process.execPath,
+      ...(process.platform !== "darwin" && { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" }),
+    };
+    const backend = new BackendStore(path.join(data, "agentkib.db"));
+    cleanup.push(() => backend.close());
+    backend.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+      "workspace",
+      f.workspace,
+      "Offline workspace",
+      "healthy",
+      "2026-11-20T00:00:00Z",
+    );
+    backend.sessions.sync("workspace", "antigravity", [
+      {
+        native_ref: "acp-only-session",
+        agent: "antigravity",
+        title: "Cached CLI session",
+        created_at: null,
+        updated_at: null,
+        message_count: null,
+        git_branch: null,
+        archived: false,
+        sidechain: false,
+        availability: "readable",
+        origin: "interactive",
+      },
+    ]);
+    const cachedId = backend.sessions.id("antigravity", "acp-only-session");
+    const policy = new ProviderPolicy(data, environment);
+    const change = (enabled: boolean) => policy.change("antigravity", enabled, () => {});
+    const commands = new Commands();
+    const readers = new SessionReaders(
+      backend.sessions,
+      commands,
+      environment,
+      { profiles: () => [] },
+      undefined,
+      undefined,
+      policy,
+    );
+    const history = new AntigravityHistory(environment, { providerPolicy: policy });
+    cleanup.push(() => {
+      readers.close();
+      commands.close();
+    });
+    const index = antigravityCatalogIndex(backend, readers);
+    cleanup.push(() => index.close());
+    const writer = vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
+    const spawn = vi.spyOn(AntigravityAcp, "spawn").mockImplementation(() => {
+      throw new Error("stop at synthetic ACP launch");
+    });
+    cleanup.push(
+      () => writer.mockRestore(),
+      () => spawn.mockRestore(),
+    );
+    try {
+      change(false);
+      await index.refresh({ workspaceId: "workspace", force: true });
+      index.invalidate();
+      await index.refresh({ workspaceId: "workspace", force: true });
+      expect(backend.sessions.get(cachedId)).toMatchObject({ availability: "metadata-only" });
+      await expect(history.readEvents(ID, null, 20, f.workspace)).resolves.toMatchObject({
+        events: expect.arrayContaining([expect.objectContaining({ content: "Reply\n" })]),
+      });
+      expect(() => history.readHandoff(ID)).toThrow("antigravity-acp-disabled");
+      expect(spawn).not.toHaveBeenCalled();
+
+      change(true);
+      await index.refresh({ workspaceId: "workspace", force: true });
+      expect(spawn).toHaveBeenCalledTimes(1);
+      spawn.mockClear();
+      await history.readEvents(ID, null, 20, f.workspace);
+      expect(spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      await history.close();
+    }
+  });
+
   it.each([false, true])("preserves local history and import with ACP=%s", async (enabled) => {
     const f = fixture();
     for (const nativeId of [ID, SECOND]) {
@@ -348,16 +449,7 @@ describe("offline Antigravity histories", () => {
       readers.close();
       commands.close();
     });
-    const index = new SessionIndex(
-      backend.sessions,
-      {
-        list: (provider, workspace, selection) =>
-          provider === "antigravity"
-            ? readers.list(provider, workspace, selection)
-            : Promise.resolve({ sessions: [], incomplete: false }),
-      },
-      () => true,
-    );
+    const index = antigravityCatalogIndex(backend, readers);
     cleanup.push(() => index.close());
     expect(backend.sessions.status("workspace")).toContainEqual(
       expect.objectContaining({ agent: "antigravity", freshness: "stale", error_key: null }),

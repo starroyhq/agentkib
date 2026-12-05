@@ -42,6 +42,7 @@ import { antigravityLocalRef } from "../../../packages/backend/src/agents/antigr
 import { prepareCursorIdePayload } from "../../../packages/backend/src/cursor-ide-sessions";
 import { stableNativeRef } from "../../../packages/backend/src/session-history";
 import { canonicalize } from "../../../packages/backend/src/paths";
+import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import type { SessionDocument } from "../../../packages/backend/src/session-model";
 import {
   assistant,
@@ -1482,6 +1483,10 @@ describe("complete history search source extraction", () => {
       const f = fixture("antigravity", nativeRef);
       f.input.environment.AGENTKIB_ENABLE_ANTIGRAVITY_ACP = "1";
       f.resolve();
+      vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue({
+        executable: "synthetic",
+        args: ["acp"],
+      });
       vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(
         isLocal ? null : "session-open-elsewhere",
       );
@@ -1493,6 +1498,47 @@ describe("complete history search source extraction", () => {
       expect(replay).not.toHaveBeenCalled();
     },
   );
+
+  it("uses the host policy ledger before attempting ACP replay in search", async () => {
+    const f = fixture("antigravity", "indexed-acp-id");
+    f.input.environment.AGENTKIB_ENABLE_ANTIGRAVITY_ACP = "1";
+    f.input.providerPolicyDataDir = f.root;
+    f.resolve();
+    vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
+    vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue({
+      executable: "synthetic",
+      args: ["acp"],
+    });
+    const local = new Error("local document fixture");
+    const document = vi.spyOn(SessionReaders.prototype, "document").mockRejectedValue(local);
+    const replay = vi.spyOn(AntigravitySessions.prototype, "readReplay").mockResolvedValue({
+      session: {
+        id: f.native.native_ref,
+        workspace: f.project,
+        title: null,
+        created_at: null,
+        updated_at: null,
+      },
+      updates: [
+        {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Synthetic ACP answer" },
+        },
+      ],
+    });
+    const policy = new ProviderPolicy(f.root, f.input.environment);
+    policy.change("antigravity", false, () => {});
+    await expect(f.read()).rejects.toThrow(local);
+    expect(replay).not.toHaveBeenCalled();
+    expect(document).toHaveBeenCalledExactlyOnceWith(f.input.sessionId);
+
+    policy.change("antigravity", true, () => {});
+    await expect(f.read()).resolves.toMatchObject({
+      records: [expect.objectContaining({ content: "Synthetic ACP answer" })],
+    });
+    expect(replay).toHaveBeenCalledTimes(1);
+    expect(document).toHaveBeenCalledTimes(1);
+  });
 
   it("replays ACP updates with full merged messages and tools without resource attachments", async () => {
     const f = fixture("antigravity");

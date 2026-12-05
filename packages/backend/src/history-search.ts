@@ -125,6 +125,7 @@ export class HistorySearch {
           summary,
           workspacePath,
           environment: this.environment,
+          providerPolicyDataDir: this.dataDir,
           profiles: summary.agent === "cursor" ? profiles : [],
           identitySalt: this.store.sessions.identitySalt(),
         };

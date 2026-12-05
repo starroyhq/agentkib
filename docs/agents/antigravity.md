@@ -15,7 +15,7 @@ App／IDE 会话、同时存在于 CLI 与 App／IDE 存储中的会话，以及
 | 组件                   | 已验证版本 | 用途                                                                                 |
 | ---------------------- | ---------- | ------------------------------------------------------------------------------------ |
 | Antigravity CLI        | 1.5.14     | 安装检测、版本检测；`agy acp` 提供会话列表、加载和 CLI 会话控制             |
-| Antigravity ACP server | 1.1.1      | 旧版独立服务：ACP v1 会话列表、加载、续接、发送、停止和逐次审批                      |
+| Antigravity ACP server | 1.1.1      | 旧版独立服务，仅用于读取历史（列出和加载会话）                      |
 | ACP protocol           | v1         | `session/list`、`session/load`、`session/resume`、`session/prompt`、`session/cancel` |
 
 macOS 的 ACP 默认可用。启动和版本探测都会核对实际可执行文件的 Apple Developer ID 签名、Google Team ID 及本机架构。`AGENTKIB_ANTIGRAVITY_ACP_BIN` 只提供查找路径。Windows 和 Linux 继续通过本地记录浏览。

@@ -23,7 +23,8 @@ import { OpenClawSessions } from "./openclaw-sessions";
 import { HermesSessions } from "./hermes-sessions";
 import { OpenCodeSessions } from "./opencode-sessions";
 import { AntigravityHistory } from "./agents/antigravity/antigravity-history";
-import { ANTIGRAVITY_ACP_DISABLED, antigravityAcpEnabled } from "./agents/antigravity/acp-enabled";
+import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
+import type { ProviderPolicy } from "./sessions/provider-policy";
 import { CursorSessions } from "./cursor-sessions";
 import { CursorIdeSessions } from "./cursor-ide-sessions";
 import { DevinSessions } from "./agents/devin/devin-sessions";
@@ -161,6 +162,7 @@ export class SessionReaders {
     readonly cursorBridge: Pick<CursorBridge, "profiles">,
     readonly dsh?: DshSessionSource,
     readonly nativeHistory?: NativeHistoryWork,
+    providerPolicy?: Pick<ProviderPolicy, "launchRevision">,
   ) {
     this.#subagents = new SessionSubagents(store.identitySalt());
     this.#codex = new CodexSessions(env, { retainDatabase: true });
@@ -169,7 +171,7 @@ export class SessionReaders {
     this.#openclaw = new OpenClawSessions(env);
     this.#hermes = new HermesSessions(env);
     this.#opencode = new OpenCodeSessions(commands, env);
-    this.#antigravity = new AntigravityHistory(env);
+    this.#antigravity = new AntigravityHistory(env, { providerPolicy });
     this.#cursor = new CursorSessions(env);
     this.#cursorIde = new CursorIdeSessions(cursorBridge);
     this.#devin = new DevinSessions(env);
@@ -844,7 +846,7 @@ export class SessionReaders {
     const native = listing.sessions.find((candidate) => matches(candidate.native_ref));
     if (!native)
       throw new Error(
-        agent === "antigravity" && !antigravityAcpEnabled(this.env)
+        agent === "antigravity" && !this.#antigravity.canReadAcp
           ? ANTIGRAVITY_ACP_DISABLED
           : "Conversation transcript is no longer available",
       );

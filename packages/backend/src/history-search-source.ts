@@ -25,7 +25,8 @@ import { dshSearchRecords } from "./agents/dsh/dsh-document";
 import { AntigravitySessions } from "./agents/antigravity/antigravity-sessions";
 import { PREFIX as ANTIGRAVITY_LOCAL_REF } from "./agents/antigravity/antigravity-local-history";
 import { AntigravityWriter } from "./agents/antigravity/antigravity-writer";
-import { antigravityAcpEnabled } from "./agents/antigravity/acp-enabled";
+import { antigravityReadPermit } from "./agents/antigravity/acp-enabled";
+import { ProviderPolicy, type SwitchableProvider } from "./sessions/provider-policy";
 import { parseAntigravityReplay } from "./agents/antigravity/antigravity-replay";
 import { stringifyAcpJson } from "./acp-json";
 import { canonicalize, pathIdentity } from "./paths";
@@ -141,7 +142,24 @@ export async function readHistorySearchSource(
       return input.profiles;
     },
   };
-  const readers = new SessionReaders(store, commands, input.environment, bridge);
+  const policyDataDir = input.providerPolicyDataDir;
+  // Search workers must see a policy change even while a signature check is in flight.
+  const providerPolicy =
+    policyDataDir === undefined
+      ? undefined
+      : {
+          launchRevision: (agent: SwitchableProvider) =>
+            new ProviderPolicy(policyDataDir, input.environment).launchRevision(agent),
+        };
+  const readers = new SessionReaders(
+    store,
+    commands,
+    input.environment,
+    bridge,
+    undefined,
+    undefined,
+    providerPolicy,
+  );
   const hash = createHash("sha256");
   const limitations = new Set<string>();
   const seen = new Map<string, string>();
@@ -465,7 +483,8 @@ export async function readHistorySearchSource(
       }
       case "antigravity": {
         const writer = new AntigravityWriter();
-        const provider = new AntigravitySessions(input.environment, undefined, async () => {
+        const permit = antigravityReadPermit(input.environment, providerPolicy);
+        const provider = new AntigravitySessions(input.environment, permit, async () => {
           const refusal = await writer.refusal(true);
           if (refusal) throw new Error(refusal);
         });
@@ -473,7 +492,7 @@ export async function readHistorySearchSource(
         options.signal?.addEventListener("abort", cancel, { once: true });
         try {
           if (
-            !antigravityAcpEnabled(input.environment) ||
+            permit() === undefined ||
             native.native_ref.startsWith(ANTIGRAVITY_LOCAL_REF) ||
             (await writer.refusal(true)) ||
             provider.optionalReadCommand() === null

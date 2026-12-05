@@ -26,7 +26,6 @@ import { AntigravitySessions } from "./agents/antigravity/antigravity-sessions";
 import { PREFIX as ANTIGRAVITY_LOCAL_REF } from "./agents/antigravity/antigravity-local-history";
 import { AntigravityWriter } from "./agents/antigravity/antigravity-writer";
 import { antigravityReadPermit } from "./agents/antigravity/acp-enabled";
-import { ProviderPolicy, type SwitchableProvider } from "./sessions/provider-policy";
 import { parseAntigravityReplay } from "./agents/antigravity/antigravity-replay";
 import { stringifyAcpJson } from "./acp-json";
 import { canonicalize, pathIdentity } from "./paths";
@@ -142,23 +141,12 @@ export async function readHistorySearchSource(
       return input.profiles;
     },
   };
-  const policyDataDir = input.providerPolicyDataDir;
-  // Search workers must see a policy change even while a signature check is in flight.
-  const providerPolicy =
-    policyDataDir === undefined
-      ? undefined
-      : {
-          launchRevision: (agent: SwitchableProvider) =>
-            new ProviderPolicy(policyDataDir, input.environment).launchRevision(agent),
-        };
-  const readers = new SessionReaders(
+  const { readers, providerPolicy } = SessionReaders.forReadWorker(
     store,
     commands,
     input.environment,
     bridge,
-    undefined,
-    undefined,
-    providerPolicy,
+    input.providerPolicyDataDir,
   );
   const hash = createHash("sha256");
   const limitations = new Set<string>();

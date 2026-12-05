@@ -24,7 +24,7 @@ import { HermesSessions } from "./hermes-sessions";
 import { OpenCodeSessions } from "./opencode-sessions";
 import { AntigravityHistory } from "./agents/antigravity/antigravity-history";
 import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
-import type { ProviderPolicy } from "./sessions/provider-policy";
+import { ProviderPolicy, type SwitchableProvider } from "./sessions/provider-policy";
 import { CursorSessions } from "./cursor-sessions";
 import { CursorIdeSessions } from "./cursor-ide-sessions";
 import { DevinSessions } from "./agents/devin/devin-sessions";
@@ -162,7 +162,7 @@ export class SessionReaders {
     readonly cursorBridge: Pick<CursorBridge, "profiles">,
     readonly dsh?: DshSessionSource,
     readonly nativeHistory?: NativeHistoryWork,
-    providerPolicy?: Pick<ProviderPolicy, "launchRevision">,
+    private readonly providerPolicy?: Pick<ProviderPolicy, "dataDir" | "launchRevision">,
   ) {
     this.#subagents = new SessionSubagents(store.identitySalt());
     this.#codex = new CodexSessions(env, { retainDatabase: true });
@@ -200,6 +200,33 @@ export class SessionReaders {
       const reader = getSessionProviderReader(agent);
       if (reader) this.#history.set(agent, reader.history(context));
     }
+  }
+  static forReadWorker(
+    store: SessionReaders["store"],
+    commands: Commands,
+    environment: NodeJS.ProcessEnv,
+    cursorBridge: SessionReaders["cursorBridge"],
+    dataDir?: string,
+  ) {
+    // Workers must see policy changes even while launch verification is in flight.
+    const providerPolicy =
+      dataDir === undefined
+        ? undefined
+        : {
+            dataDir,
+            launchRevision: (agent: SwitchableProvider) =>
+              new ProviderPolicy(dataDir, environment).launchRevision(agent),
+          };
+    const readers = new SessionReaders(
+      store,
+      commands,
+      environment,
+      cursorBridge,
+      undefined,
+      undefined,
+      providerPolicy,
+    );
+    return { readers, providerPolicy };
   }
   #codexRefLoad?: { home: string; pending: Promise<Map<string, string> | undefined> };
 
@@ -1132,6 +1159,7 @@ export class SessionReaders {
           profiles,
           environment: this.env,
           identitySalt: this.store.identitySalt(),
+          providerPolicyDataDir: this.providerPolicy?.dataDir,
           ...(options ? { options } : {}),
         },
         () => {

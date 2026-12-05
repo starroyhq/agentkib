@@ -16,6 +16,6 @@ export function antigravityReadPermit(
   environment: NodeJS.ProcessEnv,
   policy?: Pick<ProviderPolicy, "launchRevision">,
 ) {
-  if (!antigravityAcpEnabled(environment)) return () => undefined;
-  return policy ? () => policy.launchRevision("antigravity") : () => 0;
+  if (!policy || !antigravityAcpEnabled(environment)) return () => undefined;
+  return () => policy.launchRevision("antigravity");
 }

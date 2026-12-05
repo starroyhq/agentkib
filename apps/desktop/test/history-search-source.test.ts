@@ -103,6 +103,7 @@ function fixture(agent: NativeSession["agent"], nativeRef = "synthetic-native") 
     },
     workspacePath: project,
     environment: { HOME: root, USERPROFILE: root, PATH: root },
+    providerPolicyDataDir: root,
     identitySalt,
     profiles: [],
   };
@@ -1502,7 +1503,6 @@ describe("complete history search source extraction", () => {
   it("uses the host policy ledger before attempting ACP replay in search", async () => {
     const f = fixture("antigravity", "indexed-acp-id");
     f.input.environment.AGENTKIB_ENABLE_ANTIGRAVITY_ACP = "1";
-    f.input.providerPolicyDataDir = f.root;
     f.resolve();
     vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
     vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue({

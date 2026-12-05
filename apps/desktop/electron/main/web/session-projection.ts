@@ -22,6 +22,7 @@ import {
   isCodexMode,
   projectClaudeCapabilities,
   projectCodexCapabilities,
+  sessionDeleteRequiresManage,
   type QueueEntry,
 } from "./session-capability-projection";
 import { projectMessageTextLimit, type ConversationResponse } from "./conversation-transport";
@@ -1021,6 +1022,19 @@ async function respondSessionCapabilities(
     lan: svc.options.mode === "lan",
     controlsEnabled: svc.controlsEnabled(sessionId, latest),
     fullAccess: svc.isFullAccess(latest),
+    deleteRestricted:
+      hash !== "desktop-local" &&
+      svc.options.mode !== "lan" &&
+      latest.organize === true &&
+      latest.manage !== true &&
+      stillAllowed &&
+      snapshotField(snapshotField(snapshotField(result, "features"), "delete"), "available") ===
+        true &&
+      sessionDeleteRequiresManage(
+        await svc.scopeCatalog().catch(() => undefined),
+        sessionId,
+        session.workspace_id,
+      ),
   };
   const projected =
     session.agent === "codex"

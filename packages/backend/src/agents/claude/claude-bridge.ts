@@ -7,7 +7,6 @@ import {
   type ClaudeTerminalHandoverSource,
   type ClaudeTerminalExitSource,
 } from "./claude-bridge-connection";
-import type { LeadReportBatch } from "../../orchestration/lead-report-transfer-types";
 import type { VerifyClaudeTerminalLead } from "./claude-terminal-lead";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -149,9 +148,11 @@ import type { ClaudeObservedPermissionMode } from "./claude-managed-runner";
 import type { WorkerObserver } from "../../orchestration-service";
 import {
   terminalReportCandidates,
+  bindOfferedTerminalReportMessage,
   ClaudeBridgeReportStore,
   reconcileTerminalReports,
   recordTerminalReportMessages,
+  pendingTerminalReportTiming,
   type NativeTerminalReport,
   type QueuedReport,
 } from "./claude-bridge-reports";
@@ -2104,21 +2105,16 @@ export class ClaudeBridge {
     return this.#bindings.get(sessionId)?.target.workspaceId ?? null;
   }
 
-  /** Reports waiting for this terminal to take them. */
   queuedReports(sessionId: string): number {
     return this.#reportQueue(sessionId).length;
   }
 
   reportTransferBinding(sessionId: string) {
     const row = this.#bindings.get(sessionId);
-    return (
-      row && {
-        queued: () => this.#reportStore.transferQueued(row.bindingId),
-        check: (id: string, withdraw: boolean, batch: LeadReportBatch) =>
-          this.#reportStore.checkTransfer(row.bindingId, id, withdraw, batch),
-      }
-    );
+    return row && this.#reportStore.transferBinding(row.bindingId);
   }
+  queuedReportTiming = (id: string, pending: ReadonlySet<string>) =>
+    pendingTerminalReportTiming(this.#reportQueue(id), pending);
 
   reportReceipt(sessionId: string, reportId?: string): boolean | undefined {
     if (!reportId) return;
@@ -2134,17 +2130,13 @@ export class ClaudeBridge {
     sessionId: string,
     text: string,
     reportId?: string,
-    options?: Parameters<ClaudeBridgeReportStore["push"]>[4],
+    timing?: QueuedReport["timing"],
+    options?: Parameters<ClaudeBridgeReportStore["push"]>[5],
   ): boolean {
     const row = this.#bindings.get(sessionId);
     if (!row || row.revoked) throw new LeadReportNotDispatched("session-unavailable");
-    const merged = this.#reportStore.push(
-      row.bindingId,
-      text,
-      reportId,
-      () => this.#ownedReports(sessionId),
-      options,
-    );
+    const owned = () => this.#ownedReports(sessionId);
+    const merged = this.#reportStore.push(row.bindingId, text, reportId, owned, timing, options);
     const connection = this.#connections.get(sessionId);
     if (!connection?.leadReportsPaused) connection?.wake?.();
     return merged;
@@ -2257,8 +2249,10 @@ export class ClaudeBridge {
         request.method !== "POST" ||
         request.headers.host !== "localhost" ||
         request.headers.origin
-      )
-        return reply(403, { error: "bridge-request-rejected" });
+      ) {
+        reply(403, { error: "bridge-request-rejected" });
+        return;
+      }
       if (this.#closed) return reply(409, { error: "bridge-lease-expired" });
       let bytes = 0;
       const chunks: Buffer[] = [];
@@ -2570,6 +2564,16 @@ export class ClaudeBridge {
         return;
       }
       connection.lastSeen = Date.now();
+      if (request.url === CLAUDE_BRIDGE_PATHS.reportMessage)
+        return reply(200, {
+          bound: bindOfferedTerminalReportMessage(
+            this.options.dataDir,
+            row.target.sessionId,
+            connection,
+            value,
+            () => this.#reportQueue(row.target.sessionId),
+          ),
+        });
       if (request.url === CLAUDE_BRIDGE_PATHS.events) {
         const input = bridgeEventsSchema.parse(value);
         if (

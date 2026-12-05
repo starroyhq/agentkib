@@ -788,6 +788,14 @@ export class ClaudeHostStateStore {
     return claudeTransferQueuedReports(this.peek(sessionId));
   }
 
+  reportTransferBinding(sessionId: string) {
+    return {
+      queued: () => this.transferQueuedReports(sessionId),
+      check: (reportId: string, requestId: string, withdraw: boolean, batch: LeadReportBatch) =>
+        this.checkTransferredReport(sessionId, reportId, requestId, withdraw, batch),
+    };
+  }
+
   checkTransferredReport(
     sessionId: string,
     reportId: string,

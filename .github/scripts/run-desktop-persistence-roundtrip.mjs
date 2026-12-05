@@ -54,11 +54,15 @@ async function until(description, signal, probe, timeout = 15_000) {
   throw new Error("Timed out waiting for " + description);
 }
 
+function desktopReply(page, route, input) {
+  return page.evaluate(({ route, input }) => window.desktopConversation.request(route, input), {
+    route,
+    input,
+  });
+}
+
 async function desktop(page, route, input) {
-  const reply = await page.evaluate(
-    ({ route, input }) => window.desktopConversation.request(route, input),
-    { route, input },
-  );
+  const reply = await desktopReply(page, route, input);
   assert.equal(
     reply.status ?? reply.statusCode,
     200,
@@ -494,6 +498,18 @@ async function queueOnDisk(context, bindingId) {
   }
 }
 
+function pendingReportBatch(context, fixture) {
+  const db = new DatabaseSync(ledger(context), { readOnly: true });
+  try {
+    const row = db
+      .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+      .get(fixture.lead);
+    return JSON.parse(row.record).reportDeliveries?.find(({ text }) => text.includes(marker("B")));
+  } finally {
+    db.close();
+  }
+}
+
 async function sendAndHoldWorker(context, page, fixture, bridge, name) {
   const hold = fixtureFile(context, "hold-" + name);
   await writeFile(hold, "1", { mode: 0o600 });
@@ -516,6 +532,14 @@ async function sendAndHoldWorker(context, page, fixture, bridge, name) {
     "durable Worker report " + name,
     context.signal,
     async () => {
+      if (name === "B") {
+        const batch = pendingReportBatch(context, fixture);
+        if (!batch) return undefined;
+        assert(Number.isFinite(batch.notBefore) && batch.notBefore > Date.now());
+        assert(!batch.attempted, "Candidate already attempted to send the report batch");
+        fixture.batchDeadline = batch.notBefore;
+        return { id: batch.reportId };
+      }
       const queues = await queueOnDisk(context, fixture.binding.id);
       const items = [...queues.legacy, ...queues.sqlite].filter(({ text }) =>
         text.includes(marker(name)),
@@ -531,24 +555,31 @@ async function sendAndHoldWorker(context, page, fixture, bridge, name) {
   );
 }
 
-async function receive(context, fixture, bridge, names) {
+async function receive(context, fixture, bridge, names, before = null) {
   const expected = names.map((name) => fixture.reports[name]).sort();
-  const entries = await until("all expected terminal reports", context.signal, async () => {
-    const items = await bridge.reports();
-    if (!items.length) return null;
-    fixture.lastOffers = items.map(({ id, text }) => ({
-      id,
-      markers: ["A", "B", "C"].filter((name) => text.includes(marker(name))),
-      probe: /roundtrip-probe-[0-3]/.test(text),
-    }));
-    assert.deepEqual(
-      unique(items.map(({ id }) => id)),
-      expected,
-      "Report was duplicated or lost across the version change",
-    );
-    assert.equal(items.length, expected.length);
-    return items;
-  });
+  const entries = await until(
+    "all expected terminal reports",
+    context.signal,
+    async () => {
+      const items = await bridge.reports();
+      if (before !== null)
+        assert(Date.now() < before, "The old host did not offer the batch before notBefore");
+      if (!items.length) return null;
+      fixture.lastOffers = items.map(({ id, text }) => ({
+        id,
+        markers: ["A", "B", "C"].filter((name) => text.includes(marker(name))),
+        probe: /roundtrip-probe-[0-3]/.test(text),
+      }));
+      assert.deepEqual(
+        unique(items.map(({ id }) => id)),
+        expected,
+        "Report was duplicated or lost across the version change",
+      );
+      assert.equal(items.length, expected.length);
+      return items;
+    },
+    before === null ? undefined : before - Date.now(),
+  );
   for (const item of entries) {
     const name = names.find((name) => fixture.reports[name] === item.id);
     assert.deepEqual(
@@ -601,15 +632,34 @@ async function createManaged(page, workspaceId) {
 async function sendManaged(context, page, id, stage) {
   const message = "roundtrip-probe-" + stage;
   const { bootId } = await desktop(page, "/access");
-  const current = await live(page, id);
-  const sent = await desktop(page, "/send", {
-    agent: "claude-code",
-    sessionId: id,
-    requestId: randomUUID(),
-    bootId,
-    expectedRevision: current.revision,
-    text: message,
-  });
+  const sent = await until(
+    "ordinary session send admission at stage " + stage,
+    context.signal,
+    async () => {
+      const current = await live(page, id);
+      const reply = await desktopReply(page, "/send", {
+        agent: "claude-code",
+        sessionId: id,
+        requestId: randomUUID(),
+        bootId,
+        expectedRevision: current.revision,
+        text: message,
+      });
+      const status = reply.status ?? reply.statusCode;
+      // The old desktop can hold the shared admission slot while draining restored work.
+      // A definite pre-dispatch rejection is safe to try again. An unknown result is not.
+      if (
+        stage === 2 &&
+        status === 409 &&
+        reply.body?.error === "operation_busy" &&
+        reply.body.controlOutcome === "not-dispatched"
+      )
+        return undefined;
+      assert.equal(status, 200, "/send failed: " + reply.body?.error);
+      return reply.body;
+    },
+    5_000,
+  );
   assert(sent.accepted, "Real packaged backend refused a managed send: " + sent.reason);
   const delivered = await until("managed send settled", context.signal, async () => {
     const input = (await turnLog(trace(context))).filter(({ text }) => text === message);
@@ -761,6 +811,15 @@ function hostState(context, id, edit) {
 
 // Pin rare states on an old, real session only after its writer has stopped.
 async function finishStage({ stage, prepared: fixture, ...context }) {
+  if (stage === 2) {
+    // The candidate has exited. The older host must read the still-open batch from disk.
+    const batch = pendingReportBatch(context, fixture);
+    assert.equal(batch?.reportId, fixture.reports.B);
+    assert.equal(batch.notBefore, fixture.batchDeadline);
+    assert(!batch.attempted && Date.now() < batch.notBefore);
+    const { legacy, sqlite } = await queueOnDisk(context, fixture.binding.id);
+    assert(!legacy.concat(sqlite).some(({ id }) => id === batch.reportId));
+  }
   if (stage !== 0) return;
   const work = (kind, status) => ({
     kind,
@@ -885,6 +944,21 @@ async function drive(context, result) {
     fixture.bootIds.push(boot);
     const stats = { stage, version: runtime.app_version, managed: false, connected: false };
     result.stages.push(stats);
+    if (stage === 2) {
+      const downgradeBridge = await terminalBridge(context, fixture, page);
+      await receive(context, fixture, downgradeBridge, ["B"], fixture.batchDeadline);
+      // The extra Worker only opens B's batch. With two Workers the older host
+      // keeps C in memory for its own completion window before persisting it.
+      await local(page, fixture.lead, "lead-worker-remove", { worker: fixture.batchPeer });
+      const { lead } = await local(page, fixture.lead, "lead-status");
+      assert.deepEqual(
+        lead?.workers.map(({ sessionId }) => sessionId),
+        [fixture.worker],
+      );
+      await downgradeBridge.close();
+      assert(!(await local(page, fixture.lead, "bridge-status")).connected);
+      stats.openBatchDelivered = true;
+    }
     stats.readOnlyDevices = await verifyPairings(context, fixture);
     assert.deepEqual(await notificationState(page), fixture.notification);
     if (stage === 1) {
@@ -944,8 +1018,21 @@ async function drive(context, result) {
         "Project Agent assignment was lost across versions",
       );
     }
-    if (stage === 1) await receive(context, fixture, bridge, ["A"]);
-    if (stage === 2) await receive(context, fixture, bridge, ["B"]);
+    if (stage === 1) {
+      await receive(context, fixture, bridge, ["A"]);
+      fixture.batchPeer = await createManaged(page, fixture.workspaceId);
+      const picked = await local(page, fixture.lead, "lead-assign-workers", {
+        workers: [fixture.batchPeer],
+      });
+      assert.deepEqual(
+        picked.lead?.workers.map(({ sessionId }) => sessionId).sort(),
+        [fixture.worker, fixture.batchPeer].sort(),
+      );
+    } else if (stage === 2) {
+      // The earlier downgrade connection accepted the batch. This lease needs
+      // its own tool handshake before it can dispatch the next Worker task.
+      assert.deepEqual(await bridge.reports(), [], "Downgrade reconnect reoffered the batch");
+    }
     if (stage < 3) {
       const name = "ABC"[stage];
       // Report A must come from the old version. Stage 1 writes B and stage 2 writes C.

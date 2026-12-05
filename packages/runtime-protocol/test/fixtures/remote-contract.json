@@ -104,6 +104,10 @@
     }
   },
   "projectAgentOverview": {
+    "withReportWait": {
+      "lead": { "sessionId": "example-lead", "reportWait": { "count": 2, "since": 1796370000000 } }
+    },
+    "beforeReportWait": { "lead": { "sessionId": "example-lead" } },
     "withContinuation": {
       "request": {
         "operation": "continue-worker",
@@ -5558,6 +5562,49 @@
         "body": {
           "error": "turn_unavailable",
           "reason": "turn-ended"
+        }
+      }
+    },
+    "userTodoChanged": {
+      "http": {
+        "status": 409,
+        "body": {
+          "accepted": false,
+          "error": "todo-changed",
+          "reason": "todo-changed"
+        }
+      },
+      "ipc": {
+        "result": {
+          "reason": "todo-changed"
+        }
+      }
+    },
+    "userTodoAlreadyResolved": {
+      "http": {
+        "status": 409,
+        "body": {
+          "accepted": false,
+          "error": "todo-already-resolved",
+          "reason": "todo-already-resolved"
+        }
+      },
+      "ipc": {
+        "result": {
+          "reason": "todo-already-resolved"
+        }
+      }
+    },
+    "userTodoLimitReached": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "todo-limit-reached"
+        }
+      },
+      "ipc": {
+        "result": {
+          "reason": "todo-limit-reached"
         }
       }
     },

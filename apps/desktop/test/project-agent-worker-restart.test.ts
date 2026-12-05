@@ -126,6 +126,7 @@ describe("Project Agent Worker restart", () => {
         expect.stringContaining("restart action accepted"),
         expect.any(Function),
         expect.stringMatching(/^[a-f0-9-]{36}$/),
+        { count: 1, since: now, sourceLaneIds: [service.status(owner.sessionId)!.lanes[0]!.id] },
       );
     },
   );
@@ -201,6 +202,7 @@ describe("Project Agent Worker restart", () => {
       expect.stringContaining("requires user action"),
       expect.any(Function),
       expect.stringMatching(/^[a-f0-9-]{36}$/),
+      { count: 1, since: now, sourceLaneIds: [service.status(owner.sessionId)!.lanes[0]!.id] },
     );
   });
 
@@ -301,6 +303,11 @@ describe("Project Agent Worker restart", () => {
       expect.stringContaining("Requires user action"),
       expect.any(Function),
       expect.stringMatching(/^[a-f0-9-]{36}$/),
+      {
+        count: 1,
+        since: now + hour - 1,
+        sourceLaneIds: [restored.status(owner.sessionId)!.lanes[0]!.id],
+      },
     );
     vi.setSystemTime(now + hour);
     expect(await restart(restored)).toMatchObject({ accepted: true });

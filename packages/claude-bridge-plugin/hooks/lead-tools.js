@@ -3,10 +3,12 @@ export const CLAUDE_BRIDGE_LEAD_TOOLS_REGISTRATION_FEATURE = "lead-tools-registr
 export const CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE = "lead-worker-settings";
 export const CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE = "lead-worker-review";
 export const CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE = "lead-worker-notice";
+export const CLAUDE_BRIDGE_USER_TODO_FEATURE = "lead-user-todo";
 export const WORKER_SETTINGS_TOOL = "worker_settings";
 export const OPTIONAL_LEAD_TOOLS = {
   worker_settings: { feature: CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE, field: "leadWorkerSettings" },
   worker_review: { feature: CLAUDE_BRIDGE_WORKER_REVIEW_FEATURE, field: "leadWorkerReview" },
+  worker_usertodo: { feature: CLAUDE_BRIDGE_USER_TODO_FEATURE, field: "leadUserTodo" },
   worker_notice: { feature: CLAUDE_BRIDGE_WORKER_NOTICE_FEATURE, field: "leadWorkerNotice" },
 };
 
@@ -71,7 +73,8 @@ function leadToolReadOnly(name, input) {
       )
     : name === "worker_list" ||
         name === "worker_read" ||
-        (name === "worker_review" && typeof input.exchange === "string" && input.cancel !== true);
+        (name === "worker_review" && typeof input.exchange === "string" && input.cancel !== true) ||
+        (name === "worker_usertodo" && input.action === "list");
 }
 
 export async function leadToolResult(name, input, call) {

@@ -19,8 +19,13 @@ Native acceptance is tied to each QA report's revision and Agent version. Curren
 
 - When the host dispatches queued work, paired clients can still read session lists, history, and settings. Claude Code terminal conversations keep transcript order when live updates overlap history. Worker role presets include Code Reviewer, Product Manager, and UI/UX Designer.
 
-- In managed Claude Code, inputs precede their tool calls and replies even when history overlaps live updates. Desktop and paired Web approval cards support in-card scrolling for long commands. On macOS, AgentKib can verify that a previous managed writer has exited after the same Mac restarts. [Write-lock recovery steps](UPGRADING.md#updating-to-0377)
+- In managed Claude Code, inputs precede their tool calls and replies even when history overlaps live updates. Desktop and paired Web approval cards support in-card scrolling for long commands. On macOS, AgentKib can verify that a previous managed writer has exited after the same Mac restarts. [Write-lock recovery steps](UPGRADING.md#updating-to-0378)
 - Desktop keeps pasted attachments and long drafts per conversation when switching. Sent images stay stable during live updates on desktop and paired Web. The managed Codex outgoing queue can also be viewed and managed above the composer when permitted.
+
+- In managed Claude Code, desktop and paired Web show the outgoing queue above the composer. Editing preserves line breaks and queue previews show the Worker’s task text. Answered question cards can be expanded to review earlier choices.
+- The desktop Worker assignment dialog refreshes eligibility while open. Desktop lists keep the selected detail during search, filtering, or paging. On desktop and paired Web, typing a draft while reading earlier messages keeps the visible text in place.
+- Project Agents using the default limit get a reminder every 25 consecutive automatic turns and keep delegating. A paired Claude Code terminal can recover Worker tools and reports that have yet to be sent while earlier work is being checked. [Project Agent guide](agents/project-agent.md)
+- Compatible DeepSeek Harness sessions use the AgentKib queue for messages queued from the app. AgentKib asks before an exit or host replacement that would interrupt messages waiting in DeepSeek Harness itself. [DeepSeek Harness guide](agents/deepseek-harness.md)
 
 ### Native session connection
 
@@ -286,8 +291,13 @@ Provider 的认证与来源选择继续由上游采集器及其配置决定，�
 
 - 宿主派发排队任务时，配对设备仍可读取会话列表、历史和设置。Claude Code 终端会话的实时更新与历史重叠时，回复按原记录顺序显示。Worker 职责可选代码审查工程师、产品经理和 UI/UX 设计师预设。
 
-- 托管 Claude Code 的历史与实时更新重叠时，输入仍先于本轮工具调用和回复。桌面和配对网页的审批卡支持在长命令预览框内滚动。macOS 上，AgentKib 可用同一台 Mac 的重启核对旧托管写入者是否退出。[写入锁恢复步骤](UPGRADING.md#更新至-0377)
+- 托管 Claude Code 的历史与实时更新重叠时，输入仍先于本轮工具调用和回复。桌面和配对网页的审批卡支持在长命令预览框内滚动。macOS 上，AgentKib 可用同一台 Mac 的重启核对旧托管写入者是否退出。[写入锁恢复步骤](UPGRADING.md#更新至-0378)
 - 桌面按会话保留粘贴的附件和长草稿，切换会话后仍可继续编辑。已发送图片在桌面和配对网页的实时更新中保持稳定。托管 Codex 的待发队列也可在输入框上方查看，有权限时可以管理。
+
+- 桌面和配对网页在输入框上方显示托管 Claude Code 的待发队列。编辑保留换行，预览显示 Worker 的任务正文。已答提问卡可展开查看选项。
+- 桌面 Worker 指派弹窗打开时会刷新资格。桌面列表搜索、筛选或翻页时保留当前详情。在桌面和配对网页上翻阅读时，输入草稿不会移动可见正文。
+- 项目 Agent 按默认上限每满 25 个连续自动轮次提醒一次，委派继续。已配对的 Claude Code 终端接回主控时，可在早先待办核对期间接回派工工具和从未送出的汇报。[项目 Agent 指南](agents/project-agent.md)
+- 兼容的 DeepSeek Harness 会话可将从应用加入的消息留在 AgentKib 队列。退出或替换后台会中断 DeepSeek Harness 自己的待发消息时，AgentKib 会先询问。[DeepSeek Harness 指南](agents/deepseek-harness.md)
 
 ### 会话历史
 

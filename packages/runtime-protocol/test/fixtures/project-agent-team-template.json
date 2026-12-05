@@ -1,0 +1,1333 @@
+{
+  "capableHost": {
+    "status": "approved",
+    "projectAgentTeamTemplateVersion": 1
+  },
+  "oldHost": {
+    "access": {
+      "status": "approved"
+    },
+    "overview": {
+      "lead": {
+        "sessionId": "lead-p9",
+        "paused": false,
+        "reason": null,
+        "scope": {
+          "workspaceIds": ["workspace-p9"],
+          "policies": [],
+          "maxLanes": 8,
+          "maxAutoTurns": 25,
+          "stallMinutes": 10
+        },
+        "pendingReports": 0,
+        "workers": []
+      }
+    }
+  },
+  "freeOverview": {
+    "lead": {
+      "sessionId": "lead-p9",
+      "paused": false,
+      "reason": null,
+      "scope": {
+        "workspaceIds": ["workspace-p9"],
+        "policies": [],
+        "maxLanes": 8,
+        "maxAutoTurns": 25,
+        "stallMinutes": 10
+      },
+      "pendingReports": 0,
+      "workers": [],
+      "team": {
+        "revision": 0,
+        "teamRevision": 0,
+        "templateId": null,
+        "positions": []
+      }
+    }
+  },
+  "configuredOverview": {
+    "lead": {
+      "sessionId": "lead-p9",
+      "paused": false,
+      "reason": null,
+      "scope": {
+        "workspaceIds": ["workspace-p9"],
+        "policies": [],
+        "maxLanes": 8,
+        "maxAutoTurns": 25,
+        "stallMinutes": 10
+      },
+      "pendingReports": 0,
+      "workers": [
+        {
+          "sessionId": "worker-api",
+          "positionId": "pos-dev-1",
+          "roleId": "backend",
+          "name": "worker-1",
+          "status": "idle",
+          "title": null,
+          "lastReportAt": null,
+          "settings": {
+            "model": {
+              "id": "actual-codex-model",
+              "label": "Current Codex model"
+            },
+            "reasoningEffort": "high",
+            "speed": null,
+            "editable": true
+          }
+        },
+        {
+          "sessionId": "worker-review",
+          "positionId": "pos-review",
+          "roleId": "reviewer",
+          "name": "worker-2",
+          "status": "idle",
+          "title": null,
+          "lastReportAt": null
+        },
+        {
+          "sessionId": "worker-arch",
+          "positionId": "pos-arch",
+          "roleId": "architect",
+          "name": "worker-3",
+          "status": "idle",
+          "title": null,
+          "lastReportAt": null
+        },
+        {
+          "sessionId": "worker-ui",
+          "positionId": "pos-dev-fe",
+          "roleId": "frontend",
+          "name": "worker-4",
+          "status": "idle",
+          "title": null,
+          "lastReportAt": null
+        }
+      ],
+      "team": {
+        "revision": 2,
+        "teamRevision": 5,
+        "templateId": "software-development",
+        "tier": 5,
+        "positions": [
+          {
+            "positionId": "pos-dev-1",
+            "roleId": "backend",
+            "status": "assigned",
+            "sessionId": "worker-api",
+            "worker": "worker-1"
+          },
+          {
+            "positionId": "pos-review",
+            "roleId": "reviewer",
+            "status": "offline",
+            "sessionId": "worker-review",
+            "worker": "worker-2"
+          },
+          {
+            "positionId": "pos-arch",
+            "roleId": "architect",
+            "status": "quota",
+            "sessionId": "worker-arch",
+            "worker": "worker-3",
+            "resetsAt": 1796441400000
+          },
+          {
+            "positionId": "pos-dev-fe",
+            "roleId": "frontend",
+            "status": "paused",
+            "sessionId": "worker-ui",
+            "worker": "worker-4",
+            "temporaryCover": true
+          },
+          {
+            "positionId": "pos-qa",
+            "roleId": "qa",
+            "status": "vacant"
+          }
+        ],
+        "boundary": {
+          "delegate": [
+            {
+              "roleId": "backend",
+              "judgmentIds": ["backend-code"],
+              "workers": ["worker-1"]
+            },
+            {
+              "roleId": "reviewer",
+              "judgmentIds": ["code-review"],
+              "workers": ["worker-2"]
+            },
+            {
+              "roleId": "architect",
+              "judgmentIds": ["architecture"],
+              "workers": ["worker-3"]
+            }
+          ],
+          "cover": [
+            {
+              "roleId": "frontend",
+              "judgmentIds": ["frontend-code"]
+            },
+            {
+              "roleId": "qa",
+              "judgmentIds": ["acceptance"]
+            },
+            {
+              "roleId": "designer",
+              "judgmentIds": ["design"]
+            },
+            {
+              "roleId": "product",
+              "judgmentIds": ["product"]
+            },
+            {
+              "roleId": "release",
+              "judgmentIds": ["release"]
+            }
+          ],
+          "userReserved": [
+            "change-user-rules",
+            "final-product-direction",
+            "irreversible-action",
+            "external-publication",
+            "spending",
+            "high-risk-permission"
+          ]
+        }
+      }
+    }
+  },
+  "readQuery": {
+    "operation": "lead-team-template",
+    "sessionId": "lead-p9"
+  },
+  "settings": {
+    "workspaceId": "workspace-p9",
+    "team": {
+      "revision": 2,
+      "teamRevision": 5,
+      "templateId": "software-development",
+      "tier": 5,
+      "positions": [
+        {
+          "positionId": "pos-dev-1",
+          "roleId": "backend",
+          "status": "assigned",
+          "sessionId": "worker-api",
+          "worker": "worker-1"
+        },
+        {
+          "positionId": "pos-review",
+          "roleId": "reviewer",
+          "status": "offline",
+          "sessionId": "worker-review",
+          "worker": "worker-2"
+        },
+        {
+          "positionId": "pos-arch",
+          "roleId": "architect",
+          "status": "quota",
+          "sessionId": "worker-arch",
+          "worker": "worker-3",
+          "resetsAt": 1796441400000
+        },
+        {
+          "positionId": "pos-dev-fe",
+          "roleId": "frontend",
+          "status": "paused",
+          "sessionId": "worker-ui",
+          "worker": "worker-4",
+          "temporaryCover": true
+        },
+        {
+          "positionId": "pos-qa",
+          "roleId": "qa",
+          "status": "vacant"
+        }
+      ],
+      "boundary": {
+        "delegate": [
+          {
+            "roleId": "backend",
+            "judgmentIds": ["backend-code"],
+            "workers": ["worker-1"]
+          },
+          {
+            "roleId": "reviewer",
+            "judgmentIds": ["code-review"],
+            "workers": ["worker-2"]
+          },
+          {
+            "roleId": "architect",
+            "judgmentIds": ["architecture"],
+            "workers": ["worker-3"]
+          }
+        ],
+        "cover": [
+          {
+            "roleId": "frontend",
+            "judgmentIds": ["frontend-code"]
+          },
+          {
+            "roleId": "qa",
+            "judgmentIds": ["acceptance"]
+          },
+          {
+            "roleId": "designer",
+            "judgmentIds": ["design"]
+          },
+          {
+            "roleId": "product",
+            "judgmentIds": ["product"]
+          },
+          {
+            "roleId": "release",
+            "judgmentIds": ["release"]
+          }
+        ],
+        "userReserved": [
+          "change-user-rules",
+          "final-product-direction",
+          "irreversible-action",
+          "external-publication",
+          "spending",
+          "high-risk-permission"
+        ]
+      }
+    },
+    "templates": [
+      {
+        "templateId": "software-development",
+        "label": "Software development",
+        "builtin": true,
+        "leadSuggestion": {
+          "agent": "claude-code",
+          "model": "opus"
+        },
+        "roles": [
+          {
+            "roleId": "backend",
+            "label": "Backend engineer",
+            "description": "Implement and verify backend services, protocols and tests.",
+            "judgments": [
+              {
+                "id": "backend-code",
+                "label": "Backend implementation"
+              }
+            ]
+          },
+          {
+            "roleId": "reviewer",
+            "label": "Code reviewer",
+            "description": "Review changes and report findings with evidence.",
+            "judgments": [
+              {
+                "id": "code-review",
+                "label": "Code review"
+              }
+            ]
+          },
+          {
+            "roleId": "architect",
+            "label": "Software architect",
+            "description": "Own architecture, storage and interface decisions. Review implementation boundaries.",
+            "judgments": [
+              {
+                "id": "architecture",
+                "label": "Technical structure and contracts"
+              }
+            ]
+          },
+          {
+            "roleId": "frontend",
+            "label": "Frontend engineer",
+            "description": "Implement the interface and interaction design.",
+            "judgments": [
+              {
+                "id": "frontend-code",
+                "label": "Frontend implementation"
+              }
+            ]
+          },
+          {
+            "roleId": "qa",
+            "label": "Test engineer",
+            "description": "Independently verify behavior and report reproducible failures.",
+            "judgments": [
+              {
+                "id": "acceptance",
+                "label": "Independent acceptance"
+              }
+            ]
+          },
+          {
+            "roleId": "designer",
+            "label": "UI/UX designer",
+            "description": "Define interface design, interactions and terminology.",
+            "judgments": [
+              {
+                "id": "design",
+                "label": "Interface and interaction"
+              }
+            ]
+          },
+          {
+            "roleId": "product",
+            "label": "Product manager",
+            "description": "Specify scope, user scenarios and acceptance criteria for the user's decision.",
+            "judgments": [
+              {
+                "id": "product",
+                "label": "Product direction and scope"
+              }
+            ]
+          },
+          {
+            "roleId": "release",
+            "label": "Release engineer",
+            "description": "Prepare release materials and verify builds before authorized release.",
+            "judgments": [
+              {
+                "id": "release",
+                "label": "Build and release verification"
+              }
+            ]
+          }
+        ],
+        "positions": [
+          {
+            "positionId": "pos-dev-1",
+            "roleId": "backend",
+            "suggestion": {
+              "agent": "codex",
+              "effort": "high"
+            }
+          },
+          {
+            "positionId": "pos-review",
+            "roleId": "reviewer",
+            "suggestion": {
+              "agent": "claude-code",
+              "model": "sonnet"
+            }
+          },
+          {
+            "positionId": "pos-arch",
+            "roleId": "architect",
+            "suggestion": {
+              "agent": "claude-code",
+              "model": "opus"
+            }
+          },
+          {
+            "positionId": "pos-dev-fe",
+            "roleId": "frontend",
+            "suggestion": {
+              "agent": "codex",
+              "effort": "medium"
+            }
+          },
+          {
+            "positionId": "pos-qa",
+            "roleId": "qa",
+            "suggestion": {
+              "agent": "codex",
+              "effort": "high"
+            }
+          },
+          {
+            "positionId": "pos-design",
+            "roleId": "designer",
+            "suggestion": {
+              "agent": "claude-code",
+              "model": "opus"
+            }
+          },
+          {
+            "positionId": "pos-pm",
+            "roleId": "product",
+            "suggestion": {
+              "agent": "claude-code",
+              "model": "opus"
+            }
+          },
+          {
+            "positionId": "pos-release",
+            "roleId": "release",
+            "suggestion": {
+              "agent": "codex",
+              "effort": "medium"
+            }
+          }
+        ],
+        "tiers": [
+          {
+            "workers": 2,
+            "positions": ["pos-dev-1", "pos-review"]
+          },
+          {
+            "workers": 3,
+            "positions": ["pos-dev-1", "pos-review", "pos-arch"]
+          },
+          {
+            "workers": 4,
+            "positions": ["pos-dev-1", "pos-review", "pos-arch", "pos-dev-fe"]
+          },
+          {
+            "workers": 5,
+            "positions": ["pos-dev-1", "pos-review", "pos-arch", "pos-dev-fe", "pos-qa"]
+          },
+          {
+            "workers": 6,
+            "positions": [
+              "pos-dev-1",
+              "pos-review",
+              "pos-arch",
+              "pos-dev-fe",
+              "pos-qa",
+              "pos-design"
+            ]
+          },
+          {
+            "workers": 7,
+            "positions": [
+              "pos-dev-1",
+              "pos-review",
+              "pos-arch",
+              "pos-dev-fe",
+              "pos-qa",
+              "pos-design",
+              "pos-pm"
+            ]
+          },
+          {
+            "workers": 8,
+            "positions": [
+              "pos-dev-1",
+              "pos-review",
+              "pos-arch",
+              "pos-dev-fe",
+              "pos-qa",
+              "pos-design",
+              "pos-pm",
+              "pos-release"
+            ]
+          }
+        ],
+        "rules": [
+          {
+            "ruleId": "product-direction",
+            "label": "Product direction",
+            "stages": [
+              {
+                "roles": ["product"]
+              },
+              {
+                "roles": [],
+                "userApproval": true
+              }
+            ]
+          },
+          {
+            "ruleId": "interface",
+            "label": "Interface change",
+            "stages": [
+              {
+                "roles": ["designer"]
+              },
+              {
+                "roles": ["frontend"]
+              },
+              {
+                "roles": ["reviewer"]
+              }
+            ]
+          },
+          {
+            "ruleId": "cross-layer",
+            "label": "Cross-layer feature",
+            "stages": [
+              {
+                "roles": ["product"]
+              },
+              {
+                "roles": ["designer", "architect"]
+              },
+              {
+                "roles": [],
+                "userApproval": true
+              },
+              {
+                "roles": ["frontend", "backend"]
+              },
+              {
+                "roles": ["reviewer"]
+              },
+              {
+                "roles": ["qa"]
+              }
+            ]
+          },
+          {
+            "ruleId": "restructure",
+            "label": "Structural refactor",
+            "stages": [
+              {
+                "roles": ["architect"]
+              },
+              {
+                "roles": ["frontend", "backend"]
+              },
+              {
+                "roles": ["reviewer"]
+              }
+            ]
+          },
+          {
+            "ruleId": "bug-fix",
+            "label": "Bug fix",
+            "stages": [
+              {
+                "roles": ["frontend", "backend"]
+              },
+              {
+                "roles": ["reviewer"]
+              },
+              {
+                "roles": ["qa"]
+              }
+            ]
+          },
+          {
+            "ruleId": "release",
+            "label": "Release preparation",
+            "stages": [
+              {
+                "roles": ["reviewer"]
+              },
+              {
+                "roles": ["qa"]
+              },
+              {
+                "roles": ["release"]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "templateId": "custom-development",
+        "label": "Custom development",
+        "leadSuggestion": {
+          "agent": "claude-code",
+          "model": "opus"
+        },
+        "roles": [
+          {
+            "roleId": "backend",
+            "label": "Backend engineer",
+            "description": "Implement and verify backend services, protocols and tests.",
+            "judgments": [
+              {
+                "id": "backend-code",
+                "label": "Backend implementation"
+              }
+            ]
+          },
+          {
+            "roleId": "reviewer",
+            "label": "Code reviewer",
+            "description": "Review changes and report findings with evidence.",
+            "judgments": [
+              {
+                "id": "code-review",
+                "label": "Code review"
+              }
+            ]
+          },
+          {
+            "roleId": "architect",
+            "label": "Software architect",
+            "description": "Own architecture, storage and interface decisions. Review implementation boundaries.",
+            "judgments": [
+              {
+                "id": "architecture",
+                "label": "Technical structure and contracts"
+              }
+            ]
+          },
+          {
+            "roleId": "frontend",
+            "label": "Frontend engineer",
+            "description": "Implement the interface and interaction design.",
+            "judgments": [
+              {
+                "id": "frontend-code",
+                "label": "Frontend implementation"
+              }
+            ]
+          },
+          {
+            "roleId": "qa",
+            "label": "Test engineer",
+            "description": "Independently verify behavior and report reproducible failures.",
+            "judgments": [
+              {
+                "id": "acceptance",
+                "label": "Independent acceptance"
+              }
+            ]
+          },
+          {
+            "roleId": "designer",
+            "label": "UI/UX designer",
+            "description": "Define interface design, interactions and terminology.",
+            "judgments": [
+              {
+                "id": "design",
+                "label": "Interface and interaction"
+              }
+            ]
+          },
+          {
+            "roleId": "product",
+            "label": "Product manager",
+            "description": "Specify scope, user scenarios and acceptance criteria for the user's decision.",
+            "judgments": [
+              {
+                "id": "product",
+                "label": "Product direction and scope"
+              }
+            ]
+          },
+          {
+            "roleId": "release",
+            "label": "Release engineer",
+            "description": "Prepare release materials and verify builds before authorized release.",
+            "judgments": [
+              {
+                "id": "release",
+                "label": "Build and release verification"
+              }
+            ]
+          }
+        ],
+        "positions": [
+          {
+            "positionId": "pos-dev-1",
+            "roleId": "backend",
+            "suggestion": {
+              "agent": "codex",
+              "effort": "high"
+            }
+          },
+          {
+            "positionId": "pos-review",
+            "roleId": "reviewer",
+            "suggestion": {
+              "agent": "claude-code",
+              "model": "sonnet"
+            }
+          },
+          {
+            "positionId": "pos-arch",
+            "roleId": "architect",
+            "suggestion": {
+              "agent": "claude-code",
+              "model": "opus"
+            }
+          },
+          {
+            "positionId": "pos-dev-fe",
+            "roleId": "frontend",
+            "suggestion": {
+              "agent": "antigravity"
+            }
+          },
+          {
+            "positionId": "pos-qa",
+            "roleId": "qa",
+            "suggestion": {
+              "agent": "future-provider"
+            }
+          },
+          {
+            "positionId": "pos-design",
+            "roleId": "designer",
+            "suggestion": {
+              "agent": "claude-code",
+              "model": "opus"
+            }
+          },
+          {
+            "positionId": "pos-pm",
+            "roleId": "product",
+            "suggestion": {
+              "agent": "claude-code",
+              "model": "opus"
+            }
+          },
+          {
+            "positionId": "pos-release",
+            "roleId": "release",
+            "suggestion": {
+              "agent": "codex",
+              "effort": "medium"
+            }
+          }
+        ],
+        "tiers": [
+          {
+            "workers": 2,
+            "positions": ["pos-dev-1", "pos-review"]
+          },
+          {
+            "workers": 3,
+            "positions": ["pos-dev-1", "pos-review", "pos-arch"]
+          },
+          {
+            "workers": 4,
+            "positions": ["pos-dev-1", "pos-review", "pos-arch", "pos-dev-fe"]
+          },
+          {
+            "workers": 5,
+            "positions": ["pos-dev-1", "pos-review", "pos-arch", "pos-dev-fe", "pos-qa"]
+          },
+          {
+            "workers": 6,
+            "positions": [
+              "pos-dev-1",
+              "pos-review",
+              "pos-arch",
+              "pos-dev-fe",
+              "pos-qa",
+              "pos-design"
+            ]
+          },
+          {
+            "workers": 7,
+            "positions": [
+              "pos-dev-1",
+              "pos-review",
+              "pos-arch",
+              "pos-dev-fe",
+              "pos-qa",
+              "pos-design",
+              "pos-pm"
+            ]
+          },
+          {
+            "workers": 8,
+            "positions": [
+              "pos-dev-1",
+              "pos-review",
+              "pos-arch",
+              "pos-dev-fe",
+              "pos-qa",
+              "pos-design",
+              "pos-pm",
+              "pos-release"
+            ]
+          }
+        ],
+        "rules": [
+          {
+            "ruleId": "product-direction",
+            "label": "Product direction",
+            "stages": [
+              {
+                "roles": ["product"]
+              },
+              {
+                "roles": [],
+                "userApproval": true
+              }
+            ]
+          },
+          {
+            "ruleId": "interface",
+            "label": "Interface change",
+            "stages": [
+              {
+                "roles": ["designer"]
+              },
+              {
+                "roles": ["frontend"]
+              },
+              {
+                "roles": ["reviewer"]
+              }
+            ]
+          },
+          {
+            "ruleId": "cross-layer",
+            "label": "Cross-layer feature",
+            "stages": [
+              {
+                "roles": ["product"]
+              },
+              {
+                "roles": ["designer", "architect"]
+              },
+              {
+                "roles": [],
+                "userApproval": true
+              },
+              {
+                "roles": ["frontend", "backend"]
+              },
+              {
+                "roles": ["reviewer"]
+              },
+              {
+                "roles": ["qa"]
+              }
+            ]
+          },
+          {
+            "ruleId": "restructure",
+            "label": "Structural refactor",
+            "stages": [
+              {
+                "roles": ["architect"]
+              },
+              {
+                "roles": ["frontend", "backend"]
+              },
+              {
+                "roles": ["reviewer"]
+              }
+            ]
+          },
+          {
+            "ruleId": "bug-fix",
+            "label": "Bug fix",
+            "stages": [
+              {
+                "roles": ["frontend", "backend"]
+              },
+              {
+                "roles": ["reviewer"]
+              },
+              {
+                "roles": ["qa"]
+              }
+            ]
+          },
+          {
+            "ruleId": "release",
+            "label": "Release preparation",
+            "stages": [
+              {
+                "roles": ["reviewer"]
+              },
+              {
+                "roles": ["qa"]
+              },
+              {
+                "roles": ["release"]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "suggestions": [
+      {
+        "templateId": "software-development",
+        "positionId": "pos-dev-1",
+        "status": "available"
+      },
+      {
+        "templateId": "software-development",
+        "positionId": "pos-review",
+        "status": "model-unavailable"
+      },
+      {
+        "templateId": "custom-development",
+        "positionId": "pos-dev-fe",
+        "status": "agent-unavailable"
+      },
+      {
+        "templateId": "custom-development",
+        "positionId": "pos-qa",
+        "status": "agent-unregistered"
+      }
+    ]
+  },
+  "assignExisting": {
+    "operation": "lead-assign-workers",
+    "sessionId": "lead-p9",
+    "workers": ["worker-qa"],
+    "teamPosition": {
+      "positionId": "pos-qa",
+      "expectedRevision": 2,
+      "expectedTeamRevision": 5
+    }
+  },
+  "assignNewSession": {
+    "operation": "lead-assign-workers",
+    "sessionId": "lead-p9",
+    "workers": ["created-session-id"],
+    "teamPosition": {
+      "positionId": "pos-qa",
+      "expectedRevision": 2,
+      "expectedTeamRevision": 5
+    }
+  },
+  "replaceOccupied": {
+    "operation": "lead-assign-workers",
+    "sessionId": "lead-p9",
+    "workers": ["different-session"],
+    "teamPosition": {
+      "positionId": "pos-review",
+      "replaceSessionId": "worker-review",
+      "expectedRevision": 2,
+      "expectedTeamRevision": 5
+    }
+  },
+  "saveTier": {
+    "operation": "lead-team-template-save",
+    "sessionId": "lead-p9",
+    "expectedRevision": 2,
+    "expectedTeamRevision": 5,
+    "templateId": "software-development",
+    "tier": 3,
+    "confirmedRemovals": [
+      {
+        "positionId": "pos-dev-fe",
+        "sessionId": "worker-ui"
+      }
+    ]
+  },
+  "setCover": {
+    "operation": "lead-team-template-cover",
+    "sessionId": "lead-p9",
+    "expectedRevision": 2,
+    "expectedTeamRevision": 5,
+    "positionId": "pos-arch",
+    "workerSessionId": "worker-arch",
+    "enabled": true
+  },
+  "saveCustom": {
+    "operation": "lead-team-template-save",
+    "sessionId": "lead-p9",
+    "expectedRevision": 2,
+    "expectedTeamRevision": 5,
+    "templateId": "custom-development",
+    "tier": 5,
+    "confirmedRemovals": [],
+    "template": {
+      "templateId": "custom-development",
+      "label": "Custom development",
+      "leadSuggestion": {
+        "agent": "claude-code",
+        "model": "opus"
+      },
+      "roles": [
+        {
+          "roleId": "backend",
+          "label": "Backend engineer",
+          "description": "Implement and verify backend services, protocols and tests.",
+          "judgments": [
+            {
+              "id": "backend-code",
+              "label": "Backend implementation"
+            }
+          ]
+        },
+        {
+          "roleId": "reviewer",
+          "label": "Code reviewer",
+          "description": "Review changes and report findings with evidence.",
+          "judgments": [
+            {
+              "id": "code-review",
+              "label": "Code review"
+            }
+          ]
+        },
+        {
+          "roleId": "architect",
+          "label": "Software architect",
+          "description": "Own architecture, storage and interface decisions. Review implementation boundaries.",
+          "judgments": [
+            {
+              "id": "architecture",
+              "label": "Technical structure and contracts"
+            }
+          ]
+        },
+        {
+          "roleId": "frontend",
+          "label": "Frontend engineer",
+          "description": "Implement the interface and interaction design.",
+          "judgments": [
+            {
+              "id": "frontend-code",
+              "label": "Frontend implementation"
+            }
+          ]
+        },
+        {
+          "roleId": "qa",
+          "label": "Test engineer",
+          "description": "Independently verify behavior and report reproducible failures.",
+          "judgments": [
+            {
+              "id": "acceptance",
+              "label": "Independent acceptance"
+            }
+          ]
+        },
+        {
+          "roleId": "designer",
+          "label": "UI/UX designer",
+          "description": "Define interface design, interactions and terminology.",
+          "judgments": [
+            {
+              "id": "design",
+              "label": "Interface and interaction"
+            }
+          ]
+        },
+        {
+          "roleId": "product",
+          "label": "Product manager",
+          "description": "Specify scope, user scenarios and acceptance criteria for the user's decision.",
+          "judgments": [
+            {
+              "id": "product",
+              "label": "Product direction and scope"
+            }
+          ]
+        },
+        {
+          "roleId": "release",
+          "label": "Release engineer",
+          "description": "Prepare release materials and verify builds before authorized release.",
+          "judgments": [
+            {
+              "id": "release",
+              "label": "Build and release verification"
+            }
+          ]
+        }
+      ],
+      "positions": [
+        {
+          "positionId": "pos-dev-1",
+          "roleId": "backend",
+          "suggestion": {
+            "agent": "codex",
+            "effort": "high"
+          }
+        },
+        {
+          "positionId": "pos-review",
+          "roleId": "reviewer",
+          "suggestion": {
+            "agent": "claude-code",
+            "model": "sonnet"
+          }
+        },
+        {
+          "positionId": "pos-arch",
+          "roleId": "architect",
+          "suggestion": {
+            "agent": "claude-code",
+            "model": "opus"
+          }
+        },
+        {
+          "positionId": "pos-dev-fe",
+          "roleId": "frontend",
+          "suggestion": {
+            "agent": "antigravity"
+          }
+        },
+        {
+          "positionId": "pos-qa",
+          "roleId": "qa",
+          "suggestion": {
+            "agent": "future-provider"
+          }
+        },
+        {
+          "positionId": "pos-design",
+          "roleId": "designer",
+          "suggestion": {
+            "agent": "claude-code",
+            "model": "opus"
+          }
+        },
+        {
+          "positionId": "pos-pm",
+          "roleId": "product",
+          "suggestion": {
+            "agent": "claude-code",
+            "model": "opus"
+          }
+        },
+        {
+          "positionId": "pos-release",
+          "roleId": "release",
+          "suggestion": {
+            "agent": "codex",
+            "effort": "medium"
+          }
+        }
+      ],
+      "tiers": [
+        {
+          "workers": 2,
+          "positions": ["pos-dev-1", "pos-review"]
+        },
+        {
+          "workers": 3,
+          "positions": ["pos-dev-1", "pos-review", "pos-arch"]
+        },
+        {
+          "workers": 4,
+          "positions": ["pos-dev-1", "pos-review", "pos-arch", "pos-dev-fe"]
+        },
+        {
+          "workers": 5,
+          "positions": ["pos-dev-1", "pos-review", "pos-arch", "pos-dev-fe", "pos-qa"]
+        },
+        {
+          "workers": 6,
+          "positions": ["pos-dev-1", "pos-review", "pos-arch", "pos-dev-fe", "pos-qa", "pos-design"]
+        },
+        {
+          "workers": 7,
+          "positions": [
+            "pos-dev-1",
+            "pos-review",
+            "pos-arch",
+            "pos-dev-fe",
+            "pos-qa",
+            "pos-design",
+            "pos-pm"
+          ]
+        },
+        {
+          "workers": 8,
+          "positions": [
+            "pos-dev-1",
+            "pos-review",
+            "pos-arch",
+            "pos-dev-fe",
+            "pos-qa",
+            "pos-design",
+            "pos-pm",
+            "pos-release"
+          ]
+        }
+      ],
+      "rules": [
+        {
+          "ruleId": "product-direction",
+          "label": "Product direction",
+          "stages": [
+            {
+              "roles": ["product"]
+            },
+            {
+              "roles": [],
+              "userApproval": true
+            }
+          ]
+        },
+        {
+          "ruleId": "interface",
+          "label": "Interface change",
+          "stages": [
+            {
+              "roles": ["designer"]
+            },
+            {
+              "roles": ["frontend"]
+            },
+            {
+              "roles": ["reviewer"]
+            }
+          ]
+        },
+        {
+          "ruleId": "cross-layer",
+          "label": "Cross-layer feature",
+          "stages": [
+            {
+              "roles": ["product"]
+            },
+            {
+              "roles": ["designer", "architect"]
+            },
+            {
+              "roles": [],
+              "userApproval": true
+            },
+            {
+              "roles": ["frontend", "backend"]
+            },
+            {
+              "roles": ["reviewer"]
+            },
+            {
+              "roles": ["qa"]
+            }
+          ]
+        },
+        {
+          "ruleId": "restructure",
+          "label": "Structural refactor",
+          "stages": [
+            {
+              "roles": ["architect"]
+            },
+            {
+              "roles": ["frontend", "backend"]
+            },
+            {
+              "roles": ["reviewer"]
+            }
+          ]
+        },
+        {
+          "ruleId": "bug-fix",
+          "label": "Bug fix",
+          "stages": [
+            {
+              "roles": ["frontend", "backend"]
+            },
+            {
+              "roles": ["reviewer"]
+            },
+            {
+              "roles": ["qa"]
+            }
+          ]
+        },
+        {
+          "ruleId": "release",
+          "label": "Release preparation",
+          "stages": [
+            {
+              "roles": ["reviewer"]
+            },
+            {
+              "roles": ["qa"]
+            },
+            {
+              "roles": ["release"]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

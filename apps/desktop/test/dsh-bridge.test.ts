@@ -1630,7 +1630,11 @@ describe("DeepSeek Harness bridge", () => {
       expect(dsh.ctx.sessionController.updateQueue).toHaveBeenCalledOnce();
       expect(agent.inbox.nextTurn).toEqual([]);
 
-      const live = await web({ operation: "live", experimentalEnabled: true });
+      const live = await vi.waitFor(async () => {
+        const state = await web({ operation: "live", experimentalEnabled: true });
+        expect(state).toMatchObject({ queuedCount: 0 });
+        return state;
+      });
       const edited = await web({
         operation: "queue-update",
         requestId: randomUUID(),
@@ -6318,7 +6322,7 @@ describe("DeepSeek Harness sessions as a Project Agent's workers", () => {
 
 describe("DeepSeek Harness sessions as Project Agents", () => {
   it("registers assigned-worker tools and refuses retired calls through the plugin bridge", async () => {
-    const lead = projectAgentFixture("ak-session-a", "workspace");
+    const lead = projectAgentFixture("ak-session-a", "workspace", "deepseek-harness");
     try {
       const f = await fixture({
         lead: {
@@ -6335,6 +6339,7 @@ describe("DeepSeek Harness sessions as Project Agents", () => {
         "worker_settings",
         "worker_stop",
         "worker_restart",
+        "worker_usertodo",
       ];
       await until(() => f.dsh.toolsOf("session-a").length === expected.length);
       expect(f.dsh.toolsOf("session-a").map(({ name }: { name: string }) => name)).toEqual(
@@ -6344,6 +6349,13 @@ describe("DeepSeek Harness sessions as Project Agents", () => {
       const discovery = JSON.parse(
         readFileSync(path.join(f.agentkibHome, "dsh-bridge", "discovery-v1.json"), "utf8"),
       );
+      const todos = await post(discovery.socketPath, DSH_BRIDGE_PATHS.leadCall, {
+        token,
+        sessionId: "session-a",
+        name: "worker_usertodo",
+        input: { action: "list" },
+      });
+      expect(JSON.parse(todos.text)).toEqual({ accepted: true, count: 0, entries: [] });
       for (const name of ["worker_open", "worker_close", "worker_notice"]) {
         const result = await post(discovery.socketPath, DSH_BRIDGE_PATHS.leadCall, {
           token,

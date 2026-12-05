@@ -57,7 +57,6 @@ export class LeadReportTransfers {
     request: ProjectAgentLeadTransferInput,
     context: LeadTransferContext,
     evidence: BriefingEvidence,
-    seal: () => void,
     enabled: (
       lead: Readonly<Lead>,
       entry: Parameters<Parameters<typeof queueHeldReports>[1]>[0],
@@ -76,21 +75,19 @@ export class LeadReportTransfers {
       const afterProbe = this.registry.get(sessionId);
       if (afterProbe?.createdAt !== source.createdAt || afterProbe.revision !== source.revision)
         throw new Error(REMOTE_ERROR_CODES.staleState);
-      // Sealing is a synchronous local write. Keep its revision separate from the request fingerprint.
-      seal();
-      const sealedRevision = this.registry.get(sessionId)?.revision;
-      if (sealedRevision !== source.revision && sealedRevision !== source.revision + 1)
-        throw new Error(REMOTE_ERROR_CODES.staleState);
-      return this.registry.transfer(
-        request,
-        context,
-        (previous, next, database) => {
-          this.prepare(plan, previous, next, database);
-          if (!next.paused) queueHeldReports(next, (entry) => enabled(next, entry));
-          prependLeadTransferBriefing(next, requestId, previous, evidence);
-        },
-        sealedRevision,
-      );
+      return this.registry.transfer(request, context, (previous, next, database, todos) => {
+        this.prepare(plan, previous, next, database);
+        if (!next.paused) queueHeldReports(next, (entry) => enabled(next, entry));
+        prependLeadTransferBriefing(
+          next,
+          requestId,
+          previous,
+          evidence,
+          database,
+          todos,
+          context.authorizedWorkspaceIds,
+        );
+      });
     });
   }
 

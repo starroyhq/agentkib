@@ -94,6 +94,26 @@ export function antigravityAcpArgs(executable: string): string[] {
   return /^agy(?:\.exe)?$/i.test(path.basename(executable)) ? ["acp"] : [];
 }
 
+const HISTORY_TIMEOUT_MS = 15_000;
+
+export async function boundAntigravityHistoryRecovery<T>(read: () => Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      read(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("Antigravity history recovery timed out")),
+          HISTORY_TIMEOUT_MS,
+        );
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export class AntigravitySessions {
   #clients = new Set<AntigravityAcp>();
   #closed = false;
@@ -116,7 +136,7 @@ export class AntigravitySessions {
     return this.#paging.readEvents(nativeRef, cursor, limit, workspace);
   }
   async readHandoff(nativeRef: string) {
-    const deadline = performance.now() + 15_000,
+    const deadline = performance.now() + HISTORY_TIMEOUT_MS,
       { updates } = await this.readReplay(nativeRef, deadline),
       parsed = parseAntigravityReplay(updates, deadline);
     return {

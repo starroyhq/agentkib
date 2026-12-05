@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import type { Lead } from "../orchestration-registry";
 import { truncateUtf8 } from "../session-event-values";
+import { userTodoChoiceLabel } from "./user-todo-actions";
+import { recentUserTodoDecisions, type StoredUserTodo } from "./user-todo-store";
 
 type BriefingRecord = { text: string; at?: number };
 export type BriefingEvidence = {
@@ -8,7 +11,6 @@ export type BriefingEvidence = {
   reviews: readonly BriefingRecord[];
   pendingReports: number;
   unconfirmedReports: readonly BriefingRecord[];
-  todos: readonly BriefingRecord[];
   historyReference?: string;
   cutoffAt?: number;
 };
@@ -30,10 +32,46 @@ function publicText(value: string): string {
   return truncateUtf8(value.replace(/\s+/g, " ").trim(), 480).content;
 }
 
+const MAX_BRIEFING_ROWS = 8;
+
 function list(label: string, rows: readonly string[]): string {
-  const shown = rows.slice(0, 8).map((row) => "- " + publicText(row));
+  const shown = rows.slice(0, MAX_BRIEFING_ROWS).map((row) => "- " + publicText(row));
   if (rows.length > shown.length) shown.push(`- 另有 ${rows.length - shown.length} 项`);
   return [label, ...shown].join("\n");
+}
+
+function todoBriefingRows(active: readonly StoredUserTodo[], recent: readonly StoredUserTodo[]) {
+  const claimed: string[] = [];
+  const reopened: string[] = [];
+  const blockers: string[] = [];
+  const otherOpen: string[] = [];
+  for (const todo of active) {
+    const prefix = `待办 #${todo.number}：`;
+    if (todo.state === "chosen" && todo.reply?.operation) {
+      const selected = userTodoChoiceLabel(todo);
+      claimed.push(
+        `${prefix}${selected ? `用户选了 ${selected}，` : ""}已发给前任主控，送达待核对`,
+      );
+    } else if (todo.state === "chosen" && todo.reply) {
+      reopened.push(`${prefix}用户刚才的选择没有发出，已退回待选`);
+    } else if (todo.state === "open") {
+      if (todo.urgency === "blocking") blockers.push(`${prefix}阻塞 · ${todo.title}`);
+      else otherOpen.push(prefix + todo.title);
+    }
+  }
+  const decisions = recent.map((todo) => {
+    const choice = userTodoChoiceLabel(todo) ?? todo.title;
+    const delivery =
+      todo.delivery?.state === "accepted"
+        ? todo.delivery.queued
+          ? "已入队"
+          : "已受理"
+        : todo.delivery?.state === "skipped"
+          ? "未回写"
+          : "送达待核对";
+    return `待办 #${todo.number}：已结清 · ${choice} · ${delivery}`;
+  });
+  return [...claimed, ...reopened, ...blockers, ...otherOpen, ...decisions];
 }
 
 /** Add one sealed item. The input contains only the authorized projection of host records. */
@@ -42,6 +80,9 @@ export function prependLeadTransferBriefing(
   requestId: string,
   source: Readonly<Lead>,
   evidence: BriefingEvidence,
+  database: DatabaseSync,
+  todos: readonly StoredUserTodo[],
+  authorizedWorkspaceIds?: readonly string[],
 ): void {
   const reportId = briefingId(requestId);
   const deliveries = (lead.reportDeliveries ??= []);
@@ -57,6 +98,13 @@ export function prependLeadTransferBriefing(
       ({ laneId, outcome, at }) =>
         `${lanesById.get(laneId ?? "") ?? "Worker"} · ${outcome} · ${at}`,
     );
+  const recentDecisions = recentUserTodoDecisions(
+    database,
+    { leadSessionId: source.sessionId, leadCreatedAt: source.createdAt },
+    evidence.cutoffAt,
+    authorizedWorkspaceIds,
+    MAX_BRIEFING_ROWS,
+  );
   const sections = [
     evidence.cutoffAt === undefined ? "主控交接摘要" : "主控交接摘要（分叉点之后）",
     list("职责和范围", [
@@ -83,10 +131,7 @@ export function prependLeadTransferBriefing(
       "旧会话送达待核对",
       evidence.unconfirmedReports.filter(later).map(({ text }) => text),
     ),
-    list(
-      "给用户的待办和近期拍板",
-      evidence.todos.map(({ text }) => text),
-    ),
+    list("给用户的待办和近期拍板", todoBriefingRows(todos, recentDecisions)),
     ...(evidence.historyReference ? [list("旧会话历史", [evidence.historyReference])] : []),
   ];
   const { content, truncated } = truncateUtf8(sections.join("\n\n"), 12_000);

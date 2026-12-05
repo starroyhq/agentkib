@@ -1,3 +1,8 @@
+import {
+  bindReleasedWorkerTurn,
+  forgetReleasedWorkerSession,
+  retainReleasedWorkerTasks,
+} from "./orchestration/released-worker-tasks";
 import type {
   ProjectAgentAutoTurnWarning,
   ProjectAgentLeadTransferInput,
@@ -46,6 +51,7 @@ import {
   sameNativeReportTurn,
 } from "./orchestration/native-report-pairing";
 import type { LaneEndedTurn } from "./orchestration-service";
+import { markUserTodoSourceDeleted } from "./orchestration/deleted-leads";
 import {
   commitLeadTransfer,
   type LeadTransferContext,
@@ -54,6 +60,7 @@ import {
 import type { WorkerNotice } from "./orchestration/worker-notice";
 import {
   compactHeldReports,
+  removeUnattemptedReportParts,
   reportRetryDelay,
   takeHeldReports,
   type ReportDelivery,
@@ -225,6 +232,11 @@ export type Lead = {
   pendingQuitReports?: QuitReport[];
 };
 
+export type LeadReleaseOptions = {
+  expectedCreatedAt?: string;
+  sessionDeleted?: boolean;
+};
+
 type NewLead = Omit<
   Lead,
   | "version"
@@ -271,6 +283,8 @@ function retainReportedTurns(turns: string[], now: number): string[] {
 }
 
 export class LeadRegistry {
+  #deletingSessions = new Map<string, number>();
+
   constructor(
     readonly dataDir: string,
     readonly bootId: string,
@@ -283,6 +297,35 @@ export class LeadRegistry {
     return database;
   }
 
+  /** Keep a deletion admitted until its native work and role cleanup have settled. */
+  admitSessionDelete(sessionId: string, standaloneOnly: boolean): (() => void) | undefined {
+    if (standaloneOnly) {
+      try {
+        const database = this.#open();
+        try {
+          const isLead = database
+            .prepare("SELECT 1 FROM orchestration_leads WHERE session_id=?")
+            .get(sessionId);
+          if (isLead || this.#hasWorker(database, sessionId)) return;
+        } finally {
+          database.close();
+        }
+      } catch {
+        return;
+      }
+    }
+    this.#deletingSessions.set(sessionId, (this.#deletingSessions.get(sessionId) ?? 0) + 1);
+    return () => {
+      const remaining = (this.#deletingSessions.get(sessionId) ?? 1) - 1;
+      if (remaining === 0) this.#deletingSessions.delete(sessionId);
+      else this.#deletingSessions.set(sessionId, remaining);
+    };
+  }
+
+  #assertRoleAdmission(sessionId: string) {
+    if (this.#deletingSessions.has(sessionId)) throw new Error(REMOTE_ERROR_CODES.sessionBusy);
+  }
+
   /**
    * Reads and writes one lead atomically, including any migration from the previous boot.
    */
@@ -293,6 +336,7 @@ export class LeadRegistry {
       database: DatabaseSync,
       unsupportedLanes: unknown[],
     ) => { lead: Lead | null; value: T },
+    deletedSessionId?: string,
   ) {
     const database = this.#open();
     try {
@@ -305,20 +349,25 @@ export class LeadRegistry {
         this.recordsActivationWork && stored ? activationReportKeys(stored.lead) : undefined;
       const previousLanes = stored?.lead.lanes.slice() ?? [];
       const settled: string[] = [];
+      let trimmed = 0;
+      const withdraw = (lane: Lane) => {
+        const tasks = withdrawWorkerQueue(database, sessionId, lane);
+        for (const task of tasks) {
+          settled.push(task.origin);
+          if (task.attempt) settled.push(task.attempt);
+        }
+        if (lane.sessionId !== deletedSessionId)
+          trimmed += retainReleasedWorkerTasks(database, sessionId, lane.id, lane.sessionId);
+        return tasks;
+      };
       if (stored) importReportKeys(database, stored.lead);
       const { lead, value } = fn(stored?.lead ?? null, database, stored?.unsupportedLanes ?? []);
       if (lead === null) {
         if (row) {
-          for (const lane of previousLanes) {
-            for (const task of withdrawWorkerQueue(database, sessionId, lane, {})) {
-              settled.push(task.origin);
-              if (task.attempt) settled.push(task.attempt);
-            }
-          }
+          for (const lane of previousLanes) withdraw(lane);
           database.prepare("DELETE FROM orchestration_leads WHERE session_id=?").run(sessionId);
         }
       } else {
-        if (this.recordsActivationWork) recordActivationReports(database, lead, previousReports);
         lead.pendingReports ??= [];
         if (lead.reason !== "usage-limit" && !lead.reportRetryable && !lead.deliveringReports)
           compactHeldReports(lead, MAX_PENDING_REPORTS);
@@ -332,13 +381,13 @@ export class LeadRegistry {
         );
         if (removedLanes.length) {
           for (const lane of removedLanes) {
-            for (const task of withdrawWorkerQueue(database, sessionId, lane)) {
+            for (const task of withdraw(lane)) {
               addLeadRecord(lead, "send", lane.id, task.origin, "not-dispatched");
-              settled.push(task.origin);
-              if (task.attempt) settled.push(task.attempt);
             }
           }
-          const removed = JSON.stringify(removedLanes.map(({ id }) => id));
+          const removedLaneIds = removedLanes.map(({ id }) => id);
+          removeUnattemptedReportParts(lead, new Set(removedLaneIds));
+          const removed = JSON.stringify(removedLaneIds);
           database
             .prepare(
               "DELETE FROM orchestration_report_keys WHERE lead_id=? AND lane_id IN (SELECT value FROM json_each(?))",
@@ -346,6 +395,7 @@ export class LeadRegistry {
             .run(sessionId, removed);
           removeWorkerTurnSources(database, sessionId, removed);
         }
+        if (this.recordsActivationWork) recordActivationReports(database, lead, previousReports);
         lead.records = lead.records.slice(-MAX_RECORDS);
         database
           .prepare(
@@ -359,7 +409,9 @@ export class LeadRegistry {
             }),
           );
       }
+      if (deletedSessionId) forgetReleasedWorkerSession(database, deletedSessionId);
       database.exec("COMMIT");
+      if (trimmed) console.warn(`AgentKib trimmed ${trimmed} released Worker task identities`);
       for (const id of settled) notifyManagedCommandResolution(this.dataDir, id);
       return value;
     } catch (error) {
@@ -477,13 +529,17 @@ export class LeadRegistry {
   }
 
   /** Changes one lead; `fn` may return null to remove it. Throws `lead-unavailable` when absent. */
-  update<T>(sessionId: string, fn: (lead: Lead) => T): T {
-    return this.#transaction(sessionId, (lead) => {
-      if (!lead) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
-      const value = fn(lead);
-      lead.revision++;
-      return { lead, value };
-    });
+  update<T>(sessionId: string, fn: (lead: Lead) => T, deletedSessionId?: string): T {
+    return this.#transaction(
+      sessionId,
+      (lead) => {
+        if (!lead) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
+        const value = fn(lead);
+        lead.revision++;
+        return { lead, value };
+      },
+      deletedSessionId,
+    );
   }
 
   /** Register a lead send or a host-forwarded message before sending it to its Worker. */
@@ -550,6 +606,7 @@ export class LeadRegistry {
   }
 
   taskStarted(sessionId: string, requestId: string, turnId?: string, updateTitle = true): boolean {
+    if (turnId && bindReleasedWorkerTurn(this.dataDir, sessionId, requestId, turnId)) return false;
     const owner = this.leadOfLane(sessionId);
     if (
       !owner ||
@@ -855,6 +912,7 @@ export class LeadRegistry {
 
   create(lead: NewLead) {
     return this.#transaction(lead.sessionId, (current, database) => {
+      this.#assertRoleAdmission(lead.sessionId);
       if (current) throw new Error(REMOTE_ERROR_CODES.leadExists);
       if (this.#hasWorker(database, lead.sessionId))
         throw new Error(REMOTE_ERROR_CODES.sessionIsAWorker);
@@ -875,6 +933,7 @@ export class LeadRegistry {
     beforePersist?: () => void,
   ): { designated: boolean } {
     return this.#transaction(sessionId, (current, database, unsupportedLanes) => {
+      this.#assertRoleAdmission(sessionId);
       if (this.#hasWorker(database, sessionId))
         throw new Error(REMOTE_ERROR_CODES.sessionIsAWorker);
       let lead = current;
@@ -892,6 +951,7 @@ export class LeadRegistry {
       const sessions = new Set<string>();
       const hasLead = database.prepare("SELECT 1 FROM orchestration_leads WHERE session_id = ?");
       for (const lane of lanes) {
+        this.#assertRoleAdmission(lane.sessionId);
         if (lane.sessionId === sessionId || hasLead.get(lane.sessionId))
           throw new Error("session-is-a-project-agent");
         if (sessions.has(lane.sessionId) || this.#hasWorker(database, lane.sessionId))
@@ -912,8 +972,9 @@ export class LeadRegistry {
     request: ProjectAgentLeadTransferInput,
     context: LeadTransferContext,
     prepare?: PrepareLeadTransfer,
-    sealedRevision?: number,
   ) {
+    this.#assertRoleAdmission(request.sessionId);
+    this.#assertRoleAdmission(request.targetSessionId);
     const database = this.#open();
     try {
       return commitLeadTransfer(
@@ -922,15 +983,35 @@ export class LeadRegistry {
         context,
         (id) => this.#hasWorker(database, id),
         prepare,
-        sealedRevision,
       );
     } finally {
       database.close();
     }
   }
 
-  remove(sessionId: string): boolean {
-    return this.#transaction(sessionId, (lead) => ({ lead: null, value: lead !== null }));
+  remove(
+    sessionId: string,
+    {
+      expectedCreatedAt,
+      sessionDeleted,
+      queueChanged,
+    }: LeadReleaseOptions & { queueChanged?: (worker: string) => void } = {},
+  ): boolean {
+    const workers = this.#transaction(sessionId, (lead, database) => {
+      if (expectedCreatedAt !== undefined) {
+        if (lead?.createdAt !== expectedCreatedAt) return { lead, value: null };
+        // Keep the deletion proof actionable if marking the sources or the release fails.
+        markUserTodoSourceDeleted(database, sessionId);
+      }
+      if (sessionDeleted) forgetReleasedWorkerSession(database, sessionId);
+      return { lead: null, value: lead?.lanes.map((lane) => lane.sessionId) ?? null };
+    });
+    for (const worker of workers ?? []) queueChanged?.(worker);
+    return workers !== null;
+  }
+
+  forgetReleasedSession(sessionId: string): void {
+    this.#transaction(sessionId, (lead) => ({ lead, value: undefined }), sessionId);
   }
 }
 

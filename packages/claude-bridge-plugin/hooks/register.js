@@ -47,10 +47,10 @@ import {
   reportManagedConnection,
 } from "./connection-status.js";
 import {
-  INPUT_MESSAGE_IDS_FEATURE,
+  NATIVE_INPUT_FEATURES,
   inputMessageEvidence,
   inputResultForHost,
-  observeNativePromptAppend,
+  publishNativePromptAppend,
   recordInputMessage,
 } from "./native-input-receipts.js";
 import { appendNativeSteer, outboxItem } from "./outbox.js";
@@ -63,7 +63,7 @@ export { validSend };
 const CLIENT_FEATURES = [
   ...terminalInputFeatures(),
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
-  INPUT_MESSAGE_IDS_FEATURE,
+  ...NATIVE_INPUT_FEATURES,
 ];
 const CLI_VERSION = CLAUDE_BRIDGE_COMPATIBILITY.minimumCliVersion;
 const PLUGIN_VERSION = CLAUDE_BRIDGE_COMPATIBILITY.pluginVersion;
@@ -3281,8 +3281,7 @@ export function register(on) {
     return next(e);
   });
   on("session.append", async ($, e, next) => {
-    observeNativePromptAppend(state, e);
-    state.dirty = true;
+    await publishNativePromptAppend($, state, e, lease);
     return next(e);
   }).catch(async ($, e, next) => {
     if (next.called) throw new Error(next.error.message);

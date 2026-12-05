@@ -108,10 +108,7 @@ export class QuotaOwner {
     const providers = Object.fromEntries(
       nativeQuotaIds.map((id) => {
         const status = this.store.quotaProviderStatus(id);
-        if (status.source !== "native") return [id, { state: "idle" }];
-        const published = { ...status };
-        delete published.selector_migration;
-        return [id, published];
+        return [id, status.source === "native" ? status : { state: "idle" }];
       }),
     );
     const active = Object.values(providers);
@@ -219,17 +216,8 @@ export class QuotaOwner {
       throw new Error(refreshFailed);
     }
 
-    const saved = this.#saved();
     const dataVersion = randomUUID();
     const sample = read.state === "ready" ? projectNativeQuota(id, read.sample) : undefined;
-    const prior = quotaRecords(saved?.providers).find((item) => item.id === id);
-    const migration = migrateQuotaSelectors(
-      this.dataDir,
-      id,
-      prior,
-      previous.selector_migration,
-      sample,
-    );
     const provider = sample ?? {
       id,
       name: nativeQuotaProviders[id],
@@ -240,6 +228,9 @@ export class QuotaOwner {
       windows: [],
     };
     this.store.sql.transaction(() => {
+      const saved = this.#saved();
+      const prior = quotaRecords(saved?.providers).find((item) => item.id === id);
+      migrateQuotaSelectors(this.store.sql, this.dataDir, id, prior, sample);
       this.store.saveQuotaProvider(
         {
           schema_version: 1,
@@ -267,7 +258,6 @@ export class QuotaOwner {
         last_attempt_at: lastAttempt,
         last_success_at: at,
         data_version: dataVersion,
-        ...(migration && { selector_migration: migration }),
       });
     });
     this.notify("quota.updated", this.snapshot());

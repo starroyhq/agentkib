@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { NativeQuotaSample, NativeQuotaWindow } from "./native-quota";
 import {
   normalizeQuotaPreferences,
@@ -6,6 +7,7 @@ import {
   writePreference,
   type QuotaPreferences,
 } from "./preferences";
+import type { Sql } from "./sql";
 
 export type QuotaRecord = Record<string, unknown>;
 export const nativeQuotaProviders = { codex: "Codex", claude: "Claude Code" } as const;
@@ -99,61 +101,88 @@ function profileEmail(record: QuotaRecord | undefined) {
 }
 
 type QuotaSelector = QuotaPreferences["hidden_windows"][number];
+type SelectorEvidence = { id: string; email: string } | { providerWindows: true };
 
 function selectorKey({ account_id, kind, label }: QuotaSelector): string {
-  return JSON.stringify([account_id ?? null, kind, label]);
+  // Key the existing preference selector, independently of native account identity.
+  return createHash("sha256")
+    .update(JSON.stringify([account_id ?? null, kind, label]))
+    .digest("hex");
+}
+
+function uniqueCollectorEmails(previous: QuotaRecord | undefined): Map<string, string> {
+  const accounts = quotaRecords(previous?.accounts).flatMap((account) => {
+    const email = profileEmail(account);
+    return typeof account.id === "string" && email ? [{ id: account.id, email }] : [];
+  });
+  const emailCounts = new Map<string, number>();
+  for (const { email } of accounts) emailCounts.set(email, (emailCounts.get(email) ?? 0) + 1);
+  return new Map(
+    accounts
+      .filter(({ email }) => emailCounts.get(email) === 1)
+      .map(({ id, email }) => [id, email]),
+  );
 }
 
 /** Compatibility: Old collector selectors can reference an opaque account ID. */
 export function migrateQuotaSelectors(
+  sql: Sql,
   dataDir: string,
   id: NativeQuotaProvider,
   previous: QuotaRecord | undefined,
-  storedMigration: unknown,
   sample: ReturnType<typeof projectNativeQuota> | undefined,
-) {
+): void {
+  const hasTable = Boolean(
+    sql.one("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='quota_selector_migration'"),
+  );
   const previousWasNative = previous?.source === "native";
-  if (previousWasNative && !storedMigration) return;
+  const row =
+    previousWasNative && hasTable
+      ? sql.one("SELECT evidence_json FROM quota_selector_migration WHERE provider=?", id)
+      : undefined;
+  if (previousWasNative && !row) return;
+
+  const stored =
+    typeof row?.evidence_json === "string"
+      ? (JSON.parse(row.evidence_json) as Record<string, QuotaRecord>)
+      : undefined;
+  const accounts = previousWasNative ? undefined : uniqueCollectorEmails(previous);
   const prefs = parseQuotaPreferences(readPreferences(dataDir).quota_popover);
-  if (!prefs) return;
-  const selectors = prefs.hidden_windows.filter(({ provider_id }) => provider_id === id);
-  if (!selectors.length) return;
-
-  const migration = storedMigration as QuotaRecord | undefined;
-  const pendingKeys = new Set(Array.isArray(migration?.windows) ? migration.windows : []);
-  const pending = previousWasNative
-    ? selectors.filter((selector) => pendingKeys.has(selectorKey(selector)))
-    : selectors;
-  const accounts = quotaRecords(
-    previousWasNative ? migration?.accounts : previous?.accounts,
-  ).flatMap((account) => {
-    const email = previousWasNative ? account.email : profileEmail(account);
-    return typeof account.id === "string" && typeof email === "string" && email
-      ? [{ id: account.id, email }]
-      : [];
-  });
-  const emailCounts = new Map<string, number>();
-  for (const { email } of accounts) emailCounts.set(email, (emailCounts.get(email) ?? 0) + 1);
-  const eligible = accounts.filter(({ email }) => emailCounts.get(email) === 1);
-  const eligibleIds = new Set(eligible.map(({ id }) => id));
-  const email = profileEmail(sample);
-  const matching = eligible.find((account) => account.email === email);
-
+  const selectors = prefs?.hidden_windows.filter(({ provider_id }) => provider_id === id) ?? [];
+  const entries = new Map(selectors.map((selector) => [selectorKey(selector), selector]));
+  const currentEmail = profileEmail(sample);
   const aliases: QuotaSelector[] = [];
-  const remaining = pending.filter((selector) => {
+  const pending: [string, SelectorEvidence][] = [];
+  for (const [key, selector] of entries) {
     const account = selector.account_id;
-    if (account !== undefined && !eligibleIds.has(account)) return false;
-    if (!sample || (account !== undefined && account !== matching?.id)) return true;
-    const windows = sample.windows.filter(
-      ({ kind, label }) =>
-        selectorSlot(kind, label) === selectorSlot(selector.kind, selector.label),
-    );
-    if (windows.length !== 1) return true;
+    let evidence: SelectorEvidence;
+    if (account === undefined) {
+      if (previousWasNative && stored?.[key]?.providerWindows !== true) continue;
+      evidence = { providerWindows: true };
+    } else {
+      const saved = stored?.[key];
+      const email =
+        previousWasNative && saved?.id === account ? saved.email : accounts?.get(account);
+      if (typeof email !== "string" || !email) continue;
+      evidence = { id: account, email };
+    }
+    const windows =
+      sample && (!("email" in evidence) || evidence.email === currentEmail)
+        ? sample.windows.filter(
+            ({ kind, label }) =>
+              selectorSlot(kind, label) === selectorSlot(selector.kind, selector.label),
+          )
+        : [];
+    if (windows.length !== 1) {
+      pending.push([key, evidence]);
+      continue;
+    }
     const [{ kind, label }] = windows;
-    aliases.push({ provider_id: id, kind, label });
-    return false;
-  });
-  if (aliases.length)
+    const alias = { provider_id: id, kind, label };
+    if (!entries.has(selectorKey(alias))) aliases.push(alias);
+  }
+
+  if (prefs && aliases.length)
     writePreference(
       dataDir,
       "quota_popover",
@@ -162,10 +191,17 @@ export function migrateQuotaSelectors(
         hidden_windows: [...prefs.hidden_windows, ...aliases],
       }),
     );
-  if (!remaining.length) return;
-  const remainingAccounts = new Set(remaining.map(({ account_id }) => account_id));
-  return {
-    accounts: eligible.filter(({ id }) => remainingAccounts.has(id)),
-    windows: remaining.map(selectorKey),
-  };
+  if (pending.length) {
+    if (!hasTable)
+      sql.run(
+        "CREATE TABLE IF NOT EXISTS quota_selector_migration(provider TEXT PRIMARY KEY, evidence_json TEXT NOT NULL)",
+      );
+    sql.run(
+      "INSERT INTO quota_selector_migration(provider,evidence_json) VALUES(?,?) ON CONFLICT(provider) DO UPDATE SET evidence_json=excluded.evidence_json",
+      id,
+      JSON.stringify(Object.fromEntries(pending)),
+    );
+  } else if (hasTable) {
+    sql.run("DELETE FROM quota_selector_migration WHERE provider=?", id);
+  }
 }

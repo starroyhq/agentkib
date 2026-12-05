@@ -379,12 +379,10 @@ it.each(["not-signed-in", "other-account"] as const)(
     });
     expect(JSON.stringify(f.owner.snapshot())).not.toContain(email);
     expect(JSON.stringify(await f.owner.status())).not.toMatch(/tester@|unselected@|matching/);
-    expect(f.store.quotaProviderStatus("claude").selector_migration).toMatchObject({
-      accounts: [
-        { id: legacy.account_id, email },
-        { id: foreign.account_id, email: "different@example.invalid" },
-      ],
-    });
+    expect(Object.values(pendingSelectors(f.store)!)).toEqual([
+      { id: legacy.account_id, email },
+      { id: foreign.account_id, email: "different@example.invalid" },
+    ]);
     f.owner.stop();
     const reopened = new BackendStore(path.join(f.root, "agentkib.db"));
     const owner = new QuotaOwner(reopened, new Commands(), f.root, {}, f.notify, {
@@ -472,6 +470,155 @@ it.each([undefined, "previous-account"])(
     expect(prefs).not.toMatchObject({ hidden_windows: expect.arrayContaining([sessionAlias]) });
   },
 );
+
+const migratedSession = { provider_id: "claude", kind: "session", label: "Session" };
+const oldSession = { ...migratedSession, account_id: "collector-account", label: "5 hours" };
+
+function seedCollectorSnapshot(store: BackendStore, accountEmail: string) {
+  store.saveQuotaSnapshot({
+    backend: "codex-bar-cli",
+    generated_at: new Date(sampledAt).toISOString(),
+    fetched_at: new Date(sampledAt).toISOString(),
+    stale_after_seconds: 180,
+    providers: [
+      {
+        id: "claude",
+        accounts: [
+          {
+            id: oldSession.account_id,
+            account_key: privateKey,
+            identity: { account_email: accountEmail, organization_id: privateOrg },
+          },
+        ],
+      },
+    ],
+  });
+}
+
+function pendingSelectors(store: BackendStore): Record<string, unknown> | undefined {
+  const row = store.sql.one(
+    "SELECT evidence_json FROM quota_selector_migration WHERE provider='claude'",
+  );
+  return row ? JSON.parse(String(row.evidence_json)) : undefined;
+}
+
+it("keeps private selector evidence out of the v0.37.8 status and replaces it after downgrade", async () => {
+  const f = fixture();
+  const allModels = { provider_id: "claude", kind: "weekly", label: "7 days" };
+  const version = () => f.store.sql.one("SELECT value FROM schema_meta WHERE key='schema_version'");
+  const initialVersion = version();
+  const table = () =>
+    f.store.sql.one(
+      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='quota_selector_migration'",
+    );
+  await f.owner.refresh("claude");
+  expect(table()).toBeUndefined();
+  writePreference(f.root, "quota_popover", {
+    hidden_providers: [],
+    hidden_windows: [oldSession, allModels],
+  });
+  seedCollectorSnapshot(f.store, email);
+  f.claude.mockResolvedValueOnce({ state: "unavailable", reason: "not-signed-in" });
+  await f.owner.refresh("claude");
+  expect(version()).toEqual(initialVersion);
+  const evidence = pendingSelectors(f.store);
+  expect(Object.values(evidence!)).toStrictEqual([
+    { id: oldSession.account_id, email },
+    { providerWindows: true },
+  ]);
+  expect(Object.keys(evidence!)).toHaveLength(2);
+  expect(Object.keys(evidence!).every((key) => /^[a-f0-9]{64}$/.test(key))).toBe(true);
+  expect(JSON.stringify(evidence)).not.toMatch(new RegExp(privateOrg + "|" + privateKey));
+  const nextStatus = await f.owner.status();
+  expect(nextStatus).toMatchObject({ providers: { claude: { state: "succeeded" } } });
+
+  // v0.37.8 read the shared provider status verbatim for configured providers.
+  const priorReader = new BackendStore(path.join(f.root, "agentkib.db"), { readOnly: true });
+  try {
+    const oldClaudeStatus = priorReader.quotaProviderStatus("claude");
+    expect(Object.keys(oldClaudeStatus).sort()).toEqual([
+      "data_version",
+      "last_attempt_at",
+      "last_success_at",
+      "source",
+      "state",
+    ]);
+    const oldStatus = priorReader.quotaCollectorStatus({
+      backend: "codex-bar-cli",
+      platform_supported: true,
+      sidecar_available: true,
+      config_source: "environment",
+      running: false,
+    });
+    expect(oldStatus).toMatchObject({ providers: { claude: oldClaudeStatus } });
+    for (const projected of [oldStatus, nextStatus, f.owner.snapshot(), f.notify.mock.calls.at(-1)])
+      expect(JSON.stringify(projected)).not.toMatch(
+        /selector_migration|providerWindows|collector-account|tester@/,
+      );
+  } finally {
+    priorReader.close();
+  }
+  expect(pendingSelectors(f.store)).toEqual(evidence);
+
+  const updatedEmail = "selected-after-downgrade@example.invalid";
+  seedCollectorSnapshot(f.store, updatedEmail);
+  f.claude.mockResolvedValueOnce(ready(updatedEmail, [sessionWindow, weeklyWindow]));
+  await f.owner.refresh("claude");
+  expect(readPreferences(f.root).quota_popover).toMatchObject({
+    hidden_windows: expect.arrayContaining([
+      oldSession,
+      allModels,
+      migratedSession,
+      { ...allModels, label: "Weekly" },
+    ]),
+  });
+  expect(pendingSelectors(f.store)).toBeUndefined();
+});
+
+it("commits selector evidence with the quota snapshot and retries the preference write idempotently", async () => {
+  const f = fixture();
+  seedCollectorSnapshot(f.store, email);
+  writePreference(f.root, "quota_popover", { hidden_providers: [], hidden_windows: [oldSession] });
+  f.claude.mockResolvedValueOnce({ state: "unavailable", reason: "not-signed-in" });
+  await f.owner.refresh("claude");
+  const evidence = pendingSelectors(f.store);
+  const snapshot = f.store.quotaSnapshot();
+  expect(evidence).toBeDefined();
+
+  const save = f.store.saveQuotaProviderStatus.bind(f.store);
+  const failCommit = vi
+    .spyOn(f.store, "saveQuotaProviderStatus")
+    .mockImplementation((id, status) => {
+      if (status.state === "succeeded") throw new Error("fixture interrupted SQL transaction");
+      save(id, status);
+    });
+  await expect(f.owner.refresh("claude")).rejects.toThrow("Native quota read failed");
+  expect(f.store.quotaSnapshot()).toEqual(snapshot);
+  expect(pendingSelectors(f.store)).toStrictEqual(evidence);
+  const written = readPreferences(f.root).quota_popover;
+  expect(written).toMatchObject({ hidden_windows: [migratedSession, oldSession] });
+
+  failCommit.mockRestore();
+  await f.owner.refresh("claude");
+  expect(readPreferences(f.root).quota_popover).toStrictEqual(written);
+  expect(pendingSelectors(f.store)).toBeUndefined();
+});
+
+it("drops pending evidence once the user removes the last old selector", async () => {
+  const f = fixture();
+  seedCollectorSnapshot(f.store, email);
+  writePreference(f.root, "quota_popover", { hidden_providers: [], hidden_windows: [oldSession] });
+  f.claude.mockResolvedValueOnce(ready(email, []));
+  await f.owner.refresh("claude");
+  expect(pendingSelectors(f.store)).toBeDefined();
+
+  writePreference(f.root, "quota_popover", { hidden_providers: [], hidden_windows: [] });
+  f.claude.mockResolvedValueOnce(ready(email, []));
+  await f.owner.refresh("claude");
+  expect(pendingSelectors(f.store)).toBeUndefined();
+  await f.owner.refresh("claude");
+  expect(readPreferences(f.root).quota_popover).toMatchObject({ hidden_windows: [] });
+});
 
 it.each(["json", "markdown"] as const)(
   "shares passphrase protection with %s handoff exports",

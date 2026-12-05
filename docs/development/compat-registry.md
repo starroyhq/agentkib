@@ -11,7 +11,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
 | `packages/backend/src/agents/codex/codex-quota-reader.ts` | `Compatibility: Older app-servers can read an account without accountSession/list.` | 额度读取在原生支持时核对活跃账号会话和工作区。旧 CLI 仍可用两次官方账号读取核对可见账号。 | 仅有 `account/read` 和 `account/rateLimits/read` 的受支持 Codex CLI。 | 最低受支持 CLI 均能列出活跃账号会话后。 |
-| `packages/backend/src/quota-projection.ts` | `Compatibility: Old collector selectors can reference an opaque account ID.` | 升级时按额度窗口语义匹配旧的菜单栏选择。带账号的选择只在旧显示邮箱能唯一匹配新采样账号时复制，旧选择留作回退。未登录或切到其他账号时，仍待核对的选择只保留旧 ID 和邮箱，核对完成即移除。 | 从使用随包额度采集器的版本升级。 | 按 U45 核对受支持的升级、回退来源不再使用旧选择之后。 |
+| `packages/backend/src/quota-projection.ts` | `Compatibility: Old collector selectors can reference an opaque account ID.` | 旧菜单栏选择按语义窗口逐项迁移，带账号的选择还需唯一匹配邮箱。待核对证据只留在内表 `quota_selector_migration`，随样本替换同事务更新。旧宿主忽略此表，若旧宿主重写了采集快照，再升级时按该快照重新取证。旧选择键留作降级。 | 从使用随包额度采集器的版本升级。 | 受支持的升级起点都不再有旧采集器的隐藏设置后，删除表和迁移代码。按 U45 至少保留到 0.38.0（含）。 |
 | `apps/desktop/test/quota-owner.test.ts` | `legacy` | 迁移夹具核对未登录或换号跨重启时保留旧菜单栏选择，核对后尊重用户恢复显示。 | 从使用随包额度采集器的版本升级。 | 随旧菜单栏选择迁移一起移除。 |
 | `packages/runtime-protocol/src/session-catalog.ts` | `Compatibility: Absent scan hints keep the existing incomplete notice.` | 目录既有 `incompleteSources` 条目可增 `progressOnly: true`，仅影响可用目录的提示。旧客户端忽略该键，仍按旧规则保留目录行。旧宿主、真实失败和无范围截断均不提供该提示证据。 | 未提供该字段的受支持宿主，含 0.37.7；仍受支持的旧桌面、Web 和手机客户端。 | 受支持宿主均提供扫描覆盖提示后，重核无范围截断与缺键夹具，再评估旧宿主分支。 |
 | `packages/backend/src/orchestration-registry.ts` | `Compatibility: An old host applied its default limit as a hard pause.` | 升级后解除默认 25 轮留下的自动暂停，自设上限与人工暂停仍保留。新记录的轮次提醒、职责送达与最后派活信息是可选 JSON 键，旧宿主仍可读取。 | 0.37.6 及更早宿主写出的委派记录。 | 按 U45 保留至 0.38.0（含），且受支持的升级、回退来源都不会再留下默认轮次暂停。 |

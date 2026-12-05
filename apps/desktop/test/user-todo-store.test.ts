@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { REMOTE_USER_TODO_CONTRACT } from "@agentkib/runtime-protocol";
 import {
   dispatchManagedCommand,
   finishManagedCommand,
@@ -156,6 +157,39 @@ describe("user todo ledger", () => {
       ],
     });
     expect(reopened.get(saved)).toEqual(record);
+  });
+
+  it("projects every published field of a fully populated todo", () => {
+    const saved = store.write((writes) => {
+      const original = writes.create({
+        ...input("workspace"),
+        kind: "decision",
+        urgency: "blocking",
+        leadNote: "Lead note",
+        blocks: "Release",
+        options: [
+          { id: "a", label: "First", detail: "Public detail" },
+          { id: "b", label: "Second" },
+        ],
+        recommended: { optionId: "a", reason: "Public reason" },
+      });
+      return writes.update(original, original.revision, {
+        state: "done",
+        choice: { text: "Custom answer" },
+        delivery: { state: "accepted", queued: true },
+        closedBy: "user",
+        closedAt: "2026-12-04T01:01:00Z",
+      })!;
+    });
+    const [entry] = projectUserTodoSummary(
+      [new UserTodoStore(root).get(saved)!],
+      () => "active",
+      () => true,
+    ).entries;
+    expect(entry).toMatchObject({ blocks: "Release", choice: { text: "Custom answer" } });
+    expect(Object.keys(entry!).sort()).toEqual(
+      Object.keys(REMOTE_USER_TODO_CONTRACT.schema.$defs.UserTodoEntry.properties).sort(),
+    );
   });
 
   it("rolls back the todo and its command receipt together", () => {

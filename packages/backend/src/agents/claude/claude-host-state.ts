@@ -18,6 +18,12 @@ import {
   finishControlReceiptInTransaction,
   replayControlReceiptInTransaction,
 } from "../../sessions/control-receipts";
+import {
+  enqueuePersonalSend,
+  firstQueueBeforeAutomaticWork,
+  hasPersonalQueuedSend,
+  type PersonalSendAdmission,
+} from "../../sessions/queue-personal-send";
 import type {
   ClaudeObservedPermissionMode,
   ClaudeRunnerOptionsSnapshot,
@@ -29,11 +35,7 @@ import {
   type UsageLimitHit,
 } from "../../usage-limit";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
-import {
-  claudeQueuedReviewAllowed,
-  firstClaudeQueueWork,
-  pausedClaudeWorkerItems,
-} from "./claude-worker-delegation";
+import { claudeQueuedReviewAllowed, pausedClaudeWorkerItems } from "./claude-worker-delegation";
 import type { ClaudeReviewClaim } from "./claude-review-delegation";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
 import {
@@ -322,7 +324,8 @@ function enqueueLeadReport(
     waiting.deviceId === deviceId &&
     Boolean(waiting.workerReportIds?.length) === Boolean(reportIds.length) &&
     typeof waiting.input === "string" &&
-    waiting.input.length + 2 + text.length < 32_000
+    waiting.input.length + 2 + text.length < 32_000 &&
+    !hasPersonalQueuedSend(database, sessionId, state.work.slice(state.work.indexOf(waiting) + 1))
   ) {
     const input = `${waiting.input}\n\n${text}`;
     waiting.input = input;
@@ -709,6 +712,21 @@ export class ClaudeHostStateStore {
     });
   }
 
+  tryQueuePersonalSend(
+    key: string,
+    admission: PersonalSendAdmission,
+    readInput: () => { input: unknown; requiresAttachments: boolean },
+  ) {
+    return this.#transaction(
+      key,
+      (state, database) =>
+        enqueuePersonalSend(database, state, admission, readInput, () =>
+          this.#automaticWorkPaused(key, "report"),
+        ),
+      (result) => result?.appended === true,
+    );
+  }
+
   /** Host-only mutations and their device-bound receipts commit together. */
   command(
     sessionId: string,
@@ -787,9 +805,8 @@ export class ClaudeHostStateStore {
               (work) =>
                 work.kind === kind && work.status === "pending" && !work.requiresUpgradeResume,
             );
-      // The person's queue takes priority over reports, continues and goal steps.
       const queued = !claudeScheduleBlocksWork(state, "queue", now)
-        ? firstClaudeQueueWork(database, sessionId, state.work)
+        ? this.#firstQueue(database, sessionId, state)
         : undefined;
       if (queued) return structuredClone(queued);
       let item = pending("report") ?? pending("continue");
@@ -980,6 +997,12 @@ export class ClaudeHostStateStore {
     );
   }
 
+  #firstQueue(database: DatabaseSync, sessionId: string, state: ClaudeHostState) {
+    return firstQueueBeforeAutomaticWork(database, sessionId, state, () =>
+      this.#automaticWorkPaused(sessionId, "report"),
+    );
+  }
+
   claim(sessionId: string, itemId: string, deviceId: string): ClaudeHostWork {
     return this.update(sessionId, (state, database) => {
       if (state.work.some(unsettledWork)) throw new Error("schedule-paused");
@@ -1000,7 +1023,7 @@ export class ClaudeHostStateStore {
         throw new Error("stale-goal-generation");
       if (item.kind === "goal" && state.goal?.tokenBudget !== null && state.goal?.usageIncomplete)
         throw new Error("usage-unavailable");
-      const firstQueue = firstClaudeQueueWork(database, sessionId, state.work);
+      const firstQueue = this.#firstQueue(database, sessionId, state);
       if (firstQueue && firstQueue.id !== item.id && !claudeScheduleBlocksWork(state, "queue"))
         throw new Error("stale-queue-order");
       item.status = "claimed";

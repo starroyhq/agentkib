@@ -6,6 +6,7 @@ const MiB = 1024 * 1024;
 export const retryableCosStatus = status => [408, 429, 500, 502, 503, 504].includes(status);
 export const retryableCosTransport = code => [
   'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'EAI_AGAIN', 'ETIMEDOUT',
+  'EHOSTUNREACH', 'ENETUNREACH', 'ECONNABORTED', 'UND_ERR_CLOSED',
   'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
   'UND_ERR_BODY_TIMEOUT', 'UND_ERR_RES_CONTENT_LENGTH_MISMATCH',
 ].includes(code);
@@ -16,6 +17,8 @@ export function cosUploadDiagnostic(error) {
   const { code, statusCode } = error;
   const knownCode = retryableCosTransport(code) || [
     'RequestTimeout', 'AccessDenied', 'InternalError', 'InvalidAccessKeyId', 'SignatureDoesNotMatch',
+    'BadDigest', 'InvalidDigest', 'RequestTimeTooSkewed', 'InvalidArgument', 'SlowDown', 'NoSuchBucket',
+    'EntityTooSmall', 'EntityTooLarge', 'InvalidPart', 'InvalidPartOrder',
     'NoSuchUpload', 'EntityAlreadyExists', 'UPLOAD_ABORTED', 'UPLOAD_DEADLINE', 'INVALID_PART_ETAG',
     'INVALID_COS_AUTHORIZATION', 'INVALID_MULTIPART_PARAMETERS', 'INVALID_MULTIPART_RESPONSE',
   ].includes(code);

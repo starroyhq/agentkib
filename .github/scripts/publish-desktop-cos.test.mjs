@@ -201,6 +201,29 @@ test("read retries stop at three or on non-transient HTTP and unsafe diagnostics
   }
 });
 
+for (const code of ["EHOSTUNREACH", "ENETUNREACH", "ECONNABORTED", "UND_ERR_CLOSED"]) {
+  test(`HEAD retries ${code} and reports the cause without leaking its message`, async () => {
+    let attempts = 0;
+    const logs = [];
+    const store = makeStore({}, null, new AbortController().signal, {
+      log: (line) => logs.push(line), wait: async () => {},
+      fetch: async () => {
+        attempts++;
+        throw transportFailure(code);
+      },
+    });
+    await assert.rejects(store.exists("installer"), (error) => {
+      assert.match(error.message, new RegExp(`stage=preflight-object method=HEAD .*attempt=3/3 result=failed .*code=${code}$`));
+      assert.doesNotMatch(error.message, /SECRET|signature=/);
+      return true;
+    });
+    assert.equal(attempts, 3);
+    const output = logs.join("\n");
+    assert.equal(logs.filter((line) => line.includes("result=retry") && line.endsWith(`code=${code}`)).length, 2);
+    assert.doesNotMatch(output, /SECRET|signature=/);
+  });
+}
+
 test("cancellation during a read backoff prevents another request", async () => {
   const controller = new AbortController();
   let attempts = 0;

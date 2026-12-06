@@ -1328,7 +1328,7 @@ export class TypeScriptBackend {
         this.#snapshotHistory = snapshotHistory;
         this.#sessionStream = new SessionStreamHub(
           runtimeBootId,
-          async (sessionId) => {
+          async (sessionId, signal) => {
             if (sessionId === "") {
               const catalog = await this.#requestWebSession({
                 operation: "catalog",
@@ -1345,6 +1345,7 @@ export class TypeScriptBackend {
             const liveValue = await this.#request(RUNTIME_METHODS.sessionRequest, {
               host: { request: { operation: "live", sessionId, experimentalEnabled: true } },
             });
+            signal.throwIfAborted();
             const live =
               liveValue && typeof liveValue === "object" && !Array.isArray(liveValue)
                 ? (liveValue as Record<string, unknown>)
@@ -1354,6 +1355,7 @@ export class TypeScriptBackend {
             const checking = reconcilingSessionSnapshot(live);
             if (checking) return checking;
             const subagents = await this.#readStreamSubagents(sessionId, live);
+            signal.throwIfAborted();
             live.subagents = subagents;
             // Cache the native events. Availability and opaque references are projected on each read.
             const readHistory = async () =>
@@ -1401,6 +1403,7 @@ export class TypeScriptBackend {
                         : JSON.stringify([String(generation), version]);
                     },
                     readHistory,
+                    signal,
                   )
                 : web
                   ? await snapshotHistory.read(
@@ -1412,8 +1415,10 @@ export class TypeScriptBackend {
                         return version;
                       },
                       readHistory,
+                      signal,
                     )
                   : await readHistory();
+            signal.throwIfAborted();
             const follower = this.#webRead?.readFollowerSnapshot(sessionId);
             return {
               live: withSessionActivities(

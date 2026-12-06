@@ -33,6 +33,7 @@ import {
   type SessionCatalogChange,
 } from "./session-catalog-stream";
 import { invalidatesContent } from "./session-history-invalidation";
+import { SessionSnapshotReads, unavailableSessionSnapshot } from "./session-snapshot-reads";
 import { openingInputId, readOpeningHistory } from "./session-stream-opening-history";
 
 const MAX_SUBSCRIPTIONS = 128;
@@ -177,15 +178,7 @@ export function finalizeScopedSubscriptionReply(
 export class SessionStreamHub {
   #sources = new Map<SourceKey, Source>();
   #subscriptions = new Map<string, Subscription>();
-  #snapshotReads = new Map<
-    SourceKey,
-    {
-      source: Source | undefined;
-      historyRevision: number | undefined;
-      promise: Promise<Snapshot>;
-      complete: (snapshot: Snapshot) => void;
-    }
-  >();
+  #snapshotReads: SessionSnapshotReads;
   #opening = new Map<SourceKey, OpeningSource>();
   #pendingSubscriptions = 0;
   #pendingScopes = new Map<string, Set<PendingScope>>();
@@ -195,7 +188,7 @@ export class SessionStreamHub {
 
   constructor(
     private readonly bootId: string,
-    private readonly readSnapshot: (sessionId: string) => Promise<Snapshot>,
+    readSnapshot: (sessionId: string, signal: AbortSignal) => Promise<Snapshot>,
     private readonly notify: (event: SessionStreamEvent, continuationOnly?: true) => void,
     private readonly onSubscribed?: (sessionId: string) => void,
     private readonly catalogScope?: () => ScopeStamp,
@@ -204,6 +197,7 @@ export class SessionStreamHub {
       scope?: ScopeStamp,
     ) => void,
   ) {
+    this.#snapshotReads = new SessionSnapshotReads(readSnapshot);
     this.#timer = setInterval(() => this.#poll(), SNAPSHOT_INTERVAL_MS);
     this.#timer.unref();
   }
@@ -264,7 +258,7 @@ export class SessionStreamHub {
         const read =
           previousSource && !sessionId
             ? Promise.resolve(previousSource.snapshot)
-            : this.#readSnapshot(sessionId, previousSource, key);
+            : this.#snapshotReads.read(sessionId, previousSource, key);
         const snapshot = guard
           ? await read.catch((error: unknown) => {
               seedError = error;
@@ -608,7 +602,7 @@ export class SessionStreamHub {
         : live;
       if (reconciliationOnly && !current) continue;
       const checking = type === "state" && reconcilingSessionSnapshot(current ?? state);
-      if (source.scope && checking) this.#snapshotReads.get(source.key)?.complete(checking);
+      if (source.scope && checking) this.#snapshotReads.complete(source.key, checking);
       this.#publishSource(sessionId, source, type, payload, current, textItem);
     }
   }
@@ -636,7 +630,7 @@ export class SessionStreamHub {
         opening.capabilitiesChanged = true;
     }
     const checking = type === "state" && reconcilingSessionSnapshot(observed);
-    if (checking) this.#snapshotReads.get(key)?.complete(checking);
+    if (checking) this.#snapshotReads.complete(key, checking);
   }
 
   #publishSource(
@@ -807,7 +801,7 @@ export class SessionStreamHub {
     }
     this.#subscriptions.clear();
     this.#sources.clear();
-    this.#snapshotReads.clear();
+    this.#snapshotReads.close();
     this.#opening.clear();
   }
 
@@ -816,40 +810,6 @@ export class SessionStreamHub {
     opening.readers += 1;
     this.#opening.set(key, opening);
     return opening;
-  }
-
-  #readSnapshot(
-    sessionId: string,
-    source: Source | undefined,
-    key = source?.key ?? sessionId,
-  ): Promise<Snapshot> {
-    const historyRevision = source?.historyRevision;
-    const pending = this.#snapshotReads.get(key);
-    if (pending && pending.source === source && pending.historyRevision === historyRevision)
-      return pending.promise;
-
-    // Share overlapping reads only. A published update or retired source must
-    // start a fresh read; reusing its older result could undo a newer event.
-    // Reconciliation can take the provider queue after this read fetched live state.
-    // Its published state can also supply a cold subscriber while history is waiting.
-    let complete!: (snapshot: Snapshot) => void;
-    let fail!: (error: unknown) => void;
-    const promise = new Promise<Snapshot>((resolve, reject) => {
-      complete = resolve;
-      fail = reject;
-    });
-    const read = { source, historyRevision, promise, complete };
-    this.#snapshotReads.set(key, read);
-    const release = () => {
-      if (this.#snapshotReads.get(key) === read) this.#snapshotReads.delete(key);
-    };
-    void read.promise.then(release, release);
-    try {
-      void this.readSnapshot(sessionId).then(complete, fail);
-    } catch (error) {
-      fail(error);
-    }
-    return read.promise;
   }
 
   #poll(): void {
@@ -883,12 +843,12 @@ export class SessionStreamHub {
 
   async #pollSource(sessionId: string, source: Source, forceCatalog = false): Promise<void> {
     const started = performance.now();
+    const historyRevision = source.historyRevision;
     let retryDelay = 0;
     source.polling = true;
     source.catalog?.beginRead(this.catalogScope?.());
     try {
-      const historyRevision = source.historyRevision;
-      const read = await this.#readSnapshot(sessionId, source);
+      const read = await this.#snapshotReads.read(sessionId, source);
       if (this.#sources.get(source.key) !== source || !this.#available(source)) return;
       source.pollFailures = 0;
       if (source.catalog) {
@@ -934,6 +894,15 @@ export class SessionStreamHub {
       if (!sessionId) {
         source.nextPollAt = Date.now() + retryDelay;
         if (forceCatalog) source.catalog?.invalidate(source.nextPollAt);
+      } else if (
+        failures >= 3 &&
+        this.#sources.get(source.key) === source &&
+        source.historyRevision === historyRevision &&
+        this.#available(source) &&
+        (!source.scope || this.#currentScope(source.scope.guard))
+      ) {
+        const unavailable = unavailableSessionSnapshot(source.snapshot);
+        if (unavailable) this.#publishReadSnapshot(sessionId, source, unavailable);
       }
     } finally {
       // A successful scope recheck can request an immediate read during this poll.

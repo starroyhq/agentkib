@@ -92,6 +92,7 @@ const providerRegistration =
  * The Provider registry wires every Agent's readers; the backend entry may import each Agent's
  * session-provider. Re-exporting an Agent's code through either file still counts.
  */
+const assemblyFiles = new Set([providerRegistry, backendEntry]);
 const assemblyAllows = (file, target, reexport) =>
   !reexport &&
   (file === providerRegistry || (file === backendEntry && providerRegistration.test(target)));
@@ -199,33 +200,46 @@ export function scanSource(file, source) {
       : specifiers?.length
         ? specifiers.filter((part) => (part.importKind ?? part.exportKind) !== "type").length
         : 1;
-  const record = (specifier, start, names, dynamic = false, reexport = false) =>
-    imports.push({ specifier, start, names, type: names === 0, dynamic, reexport });
+  /** A module path written as a string, or as a template literal without placeholders. */
+  const modulePath = (node) =>
+    node?.type === "Literal" && typeof node.value === "string"
+      ? node.value
+      : node?.type === "TemplateLiteral" && node.expressions.length === 0
+        ? node.quasis[0].value.cooked
+        : undefined;
+  const record = (specifier, start, names, flags = {}) =>
+    imports.push({ specifier, start, names, type: names === 0, ...flags });
+  // Local runtime bindings and the module each was imported from.
+  const importedFrom = new Map();
   walk(program, (node) => {
     if (checkLaunch && processImport(node)) processImports.push(node.start);
-    if (node.type === "ImportDeclaration")
-      record(node.source.value, node.start, runtimeNames(node.importKind, node.specifiers));
-    else if (
-      (node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") &&
-      node.source
-    )
-      record(
-        node.source.value,
-        node.start,
-        runtimeNames(node.exportKind, node.specifiers),
-        false,
-        true,
-      );
-    else if (node.type === "ImportExpression" && typeof node.source?.value === "string")
-      record(node.source.value, node.start, 1, true);
+    if (node.type === "ImportDeclaration") {
+      const names = runtimeNames(node.importKind, node.specifiers);
+      // A namespace import reaches every export of the module.
+      const whole =
+        names > 0 && node.specifiers.some((part) => part.type === "ImportNamespaceSpecifier");
+      record(node.source.value, node.start, names, { whole });
+      for (const part of node.specifiers)
+        if (node.importKind !== "type" && part.importKind !== "type")
+          importedFrom.set(part.local.name, node.source.value);
+    } else if (node.type === "ExportAllDeclaration" && node.source)
+      record(node.source.value, node.start, node.exportKind === "type" ? 0 : 1, {
+        reexport: true,
+        whole: node.exportKind !== "type",
+      });
+    else if (node.type === "ExportNamedDeclaration" && node.source)
+      record(node.source.value, node.start, runtimeNames(node.exportKind, node.specifiers), {
+        reexport: true,
+      });
+    else if (node.type === "ImportExpression" && modulePath(node.source) !== undefined)
+      record(modulePath(node.source), node.start, 1, { dynamic: true, whole: true });
     else if (
       node.type === "CallExpression" &&
       node.callee?.type === "Identifier" &&
       node.callee.name === "require" &&
-      node.arguments[0]?.type === "Literal" &&
-      typeof node.arguments[0].value === "string"
+      modulePath(node.arguments[0]) !== undefined
     )
-      record(node.arguments[0].value, node.start, 1);
+      record(modulePath(node.arguments[0]), node.start, 1, { whole: true });
     if (
       countAgentJudgments &&
       ((node.type === "BinaryExpression" &&
@@ -248,6 +262,26 @@ export function scanSource(file, source) {
       increment(markers, "identifier", name, node.start);
     }
   });
+  // Exports without a source that hand on an imported name: export { a }, export default a,
+  // export const b = a.c.
+  const handedOn = (expression) => {
+    while (expressionWrappers.has(expression?.type)) expression = expression.expression;
+    if (expression?.type === "MemberExpression") return handedOn(expression.object);
+    return expression?.type === "Identifier" ? importedFrom.get(expression.name) : undefined;
+  };
+  for (const statement of program.body) {
+    const sources = [];
+    if (statement.type === "ExportNamedDeclaration" && !statement.source) {
+      if (statement.exportKind !== "type")
+        for (const part of statement.specifiers ?? [])
+          if (part.exportKind !== "type") sources.push(importedFrom.get(part.local.name));
+      for (const declaration of statement.declaration?.declarations ?? [])
+        sources.push(handedOn(declaration.init));
+    } else if (statement.type === "ExportDefaultDeclaration")
+      sources.push(handedOn(statement.declaration));
+    for (const source of sources)
+      if (source) record(source, statement.start, 1, { reexport: true, localExport: true });
+  }
   for (const comment of countMarkers ? comments : []) {
     // JSDoc prefixes and indentation do not identify a compatibility branch.
     let position = comment.start + 2; // Skip the opening // or /*.
@@ -380,19 +414,29 @@ export function dependencyFacts(files) {
     const from = packageOf(file);
     const side = desktopSide(file);
     const ownAgent = agentOf(file);
-    for (const { specifier, start, type, dynamic, reexport, names = type ? 0 : 1 } of imports) {
+    for (const entry of imports) {
+      const { specifier, start, type, dynamic, reexport, whole, localExport } = entry;
+      // Handing on an imported name only matters where the import itself was not counted.
+      if (localExport && !assemblyFiles.has(file)) continue;
       const target = importTarget(file, specifier, known, exports);
       if (!target) continue;
       const to = packageOf(target);
-      if (packageViolation(from, to)) add(packageDirection, `${file} -> ${to}`, start);
+      if (!localExport && packageViolation(from, to))
+        add(packageDirection, `${file} -> ${to}`, start);
       if (type) continue;
       const targetSide = desktopSide(target);
-      if (side && targetSide && side !== targetSide) add(desktopRuntime, file, start);
-      // Each runtime name counts, so widening an existing import is also new coupling.
+      if (!localExport && side && targetSide && side !== targetSide)
+        add(desktopRuntime, file, start);
+      // Each runtime name counts, so widening an existing import is also new coupling. A whole
+      // module reaches every export, so it has its own key with no recorded allowance.
       const agent = agentOf(target);
-      if (agent && agent !== ownAgent && (ownAgent || !assemblyAllows(file, target, reexport)))
-        for (let name = 0; name < names; name++)
-          add(agentCoupling, `${file} -> agents/${agent}`, start);
+      if (agent && agent !== ownAgent && (ownAgent || !assemblyAllows(file, target, reexport))) {
+        if (whole) add(agentCoupling, `${file} -> agents/${agent} *`, start);
+        else
+          for (let name = 0; name < (entry.names ?? 1); name++)
+            add(agentCoupling, `${file} -> agents/${agent}`, start);
+      }
+      if (localExport) continue;
       if (!dynamic && file.startsWith(backendSource) && known.has(target) && productFile(target))
         edges.set(file, [...(edges.get(file) ?? []), target]);
     }
@@ -585,7 +629,9 @@ export function violations(files, baseline, registry, movedMarkers = new Set()) 
     const limit = baseline.agentCoupling?.[key] ?? 0;
     if (positions.length > limit)
       errors.push(
-        `${line(key, positions, limit)}: ${key} reaches into another Agent's implementation. Go through the Provider, or move the shared part out of agents/. ${tightenHint}`,
+        key.endsWith(" *")
+          ? `${line(key, positions, limit)}: ${key.slice(0, -2)} imports a whole module of another Agent's implementation. Import the names it uses, go through the Provider, or move the shared part out of agents/. ${tightenHint}`
+          : `${line(key, positions, limit)}: ${key} reaches into another Agent's implementation. Go through the Provider, or move the shared part out of agents/. ${tightenHint}`,
       );
   }
   const topLevelLimit = baseline.backendTopLevel ?? 0;
@@ -843,7 +889,7 @@ function summarize(baseline) {
     `reverse package imports: ${sum(baseline.packageDirection ?? {})}`,
     `desktop src/electron runtime imports: ${sum(baseline.desktopRuntime ?? {})}`,
     `backend cycles: ${(baseline.backendCycles ?? []).length}`,
-    `Agent coupling: ${sum(baseline.agentCoupling ?? {})} in ${Object.keys(baseline.agentCoupling ?? {}).length} files`,
+    `Agent coupling: ${sum(baseline.agentCoupling ?? {})} names in ${new Set(Object.keys(baseline.agentCoupling ?? {}).map((key) => key.split(" -> ")[0])).size} files`,
     `backend top-level files: ${baseline.backendTopLevel ?? 0}`,
   ].join("; ");
 }

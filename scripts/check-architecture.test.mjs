@@ -304,6 +304,38 @@ test("CLI adoption admits Agent comparisons the ownership rule newly counts, and
   assert.match(lint("--base", base).stderr, /baseline grew/);
 });
 
+test("CLI rejects raising any counted dependency section over the base", (t) => {
+  const { lint, write, writeBaseline, commit } = gitFixture(t);
+  const coupled = "packages/backend/src/sessions/quota.ts";
+  const renderer = "apps/desktop/src/status.ts";
+  const protocol = "packages/runtime-protocol/src/bridge.ts";
+  write("packages/backend/src/agents/claude/limits.ts", "export const read = 1;");
+  write(coupled, 'import { read } from "../agents/claude/limits";');
+  write("apps/desktop/electron/main/codes.ts", "export const codes = 1;");
+  write(renderer, 'import { codes } from "../electron/main/codes";');
+  write("packages/claude-bridge-plugin/src/frame.ts", "export const frame = 1;");
+  write(protocol, 'import { frame } from "../../claude-bridge-plugin/src/frame";');
+  const recorded = {
+    ...empty,
+    packageDirection: { [`${protocol} -> packages/claude-bridge-plugin`]: 1 },
+    desktopRuntime: { [renderer]: 1 },
+    backendCycles: [],
+    agentCoupling: { [`${coupled} -> agents/claude`]: 1 },
+    backendTopLevel: 0,
+  };
+  writeBaseline(recorded);
+  const base = commit();
+  assert.equal(lint("--base", base).status, 0);
+  for (const [section, key] of [
+    ["agentCoupling", `${coupled} -> agents/claude`],
+    ["packageDirection", `${protocol} -> packages/claude-bridge-plugin`],
+    ["desktopRuntime", renderer],
+  ]) {
+    writeBaseline({ ...recorded, [section]: { ...recorded[section], [key]: 2 } });
+    assert.match(lint("--base", base).stderr, /baseline grew/, section);
+  }
+});
+
 test("CLI reads package manifests to resolve backend subpath imports", (t) => {
   const { lint, write, writeBaseline } = gitFixture(t);
   write(
@@ -603,7 +635,7 @@ test("limits one Agent reaching into another and shared code reaching into an Ag
   );
   assert.equal(forwarded.length, 2);
   assert.match(forwarded.join("\n"), /providers\.ts:1: .* -> agents\/codex reaches/);
-  assert.match(forwarded.join("\n"), /index\.ts:3: .* -> agents\/codex reaches/);
+  assert.match(forwarded.join("\n"), /index\.ts:3: .* -> agents\/codex imports a whole module/);
   const reached = none(
     { ...sources, [shared]: 'import { find } from "../agents/codex/executable";' },
     baseline,
@@ -653,6 +685,120 @@ test("counts each runtime name, app imports through backend subpaths, and not th
   );
   assert.equal(app.length, 1);
   assert.match(app[0], /^apps\/desktop\/electron\/main\/index\.ts:1: .* -> agents\/claude/);
+});
+
+test("a whole-module import counts as reaching all of an Agent, however it is written", () => {
+  const shared = "packages/backend/src/sessions/web-read.ts";
+  const target = "packages/backend/src/agents/claude/claude-host-state.ts";
+  const sources = {
+    [target]: "export const hostState = 1, boot = 2;",
+    [shared]: 'import { hostState, boot } from "../agents/claude/claude-host-state";',
+  };
+  const baseline = captureBaseline(scan(sources));
+  assert.deepEqual(baseline.agentCoupling, { [`${shared} -> agents/claude`]: 2 });
+  for (const source of [
+    'import * as c from "../agents/claude/claude-host-state";',
+    'import boot, * as c from "../agents/claude/claude-host-state";',
+    'export * from "../agents/claude/claude-host-state";',
+    'export * as c from "../agents/claude/claude-host-state";',
+    'const c = await import("../agents/claude/claude-host-state");',
+    "const c = await import(`../agents/claude/claude-host-state`);",
+    'const c = require("../agents/claude/claude-host-state");',
+  ]) {
+    const files = scan({ ...sources, [shared]: source });
+    const errors = violations(files, baseline, new Map());
+    assert.equal(errors.length, 1, source);
+    assert.match(errors[0], /web-read\.ts:1: .* -> agents\/claude imports a whole module/, source);
+    // Tightening cannot turn the switch into recorded progress.
+    const tightened = tightenedBaseline(baseline, captureBaseline(files));
+    assert.equal(violations(files, tightened, new Map()).length, 1, source);
+  }
+  assert.deepEqual(
+    none({ ...sources, [shared]: 'import type * as C from "../agents/claude/claude-host-state";' }),
+    [],
+  );
+});
+
+test("assembly files hand on imported Agent code only as counted exports", () => {
+  const executable = "packages/backend/src/agents/codex/executable.ts";
+  const registry = "packages/backend/src/sessions/providers.ts";
+  const entry = "packages/backend/src/index.ts";
+  const sources = {
+    [executable]: "export const find = 1;",
+    "packages/backend/src/agents/claude/session-provider.ts": "export const provider = 1;",
+    [registry]: 'import { find } from "../agents/codex/executable";\nregister(find);',
+    [entry]: 'import { provider } from "./agents/claude/session-provider";\nstart(provider);',
+  };
+  const topLevel = { ...empty, backendTopLevel: 1 };
+  assert.deepEqual(none(sources, topLevel), []);
+  for (const [file, source] of [
+    [registry, 'import { find } from "../agents/codex/executable";\nexport { find };'],
+    [registry, 'import { find as f } from "../agents/codex/executable";\nexport { f as find };'],
+    [
+      registry,
+      'import { find } from "../agents/codex/executable";\nexport const findCodex = find;',
+    ],
+    [
+      registry,
+      'import * as codex from "../agents/codex/executable";\nexport const find = codex.find;',
+    ],
+    [registry, 'import { find } from "../agents/codex/executable";\nexport default find;'],
+    [entry, 'import { provider } from "./agents/claude/session-provider";\nexport { provider };'],
+  ]) {
+    const errors = none({ ...sources, [file]: source }, topLevel);
+    assert.equal(errors.length, 1, source);
+    assert.match(errors[0], /:2: .* -> agents\/(codex|claude) /, source);
+  }
+  // Elsewhere the import itself is already counted; handing it on adds nothing.
+  const shared = "packages/backend/src/sessions/web-read.ts";
+  const forwarded = 'import { find } from "../agents/codex/executable";\nexport { find };';
+  assert.deepEqual(captureBaseline(scan({ ...sources, [shared]: forwarded })).agentCoupling, {
+    [`${shared} -> agents/codex`]: 1,
+  });
+});
+
+test("tightening lowers the counted dependency sections to what is left", () => {
+  const baseline = {
+    ...empty,
+    packageDirection: {
+      "packages/ui/src/a.ts -> packages/web-client": 3,
+      "packages/ui/src/b.ts -> packages/backend": 1,
+    },
+    desktopRuntime: { "apps/desktop/src/a.ts": 2, "apps/desktop/src/b.ts": 1 },
+    agentCoupling: {
+      "packages/backend/src/a.ts -> agents/codex": 4,
+      "packages/backend/src/b.ts -> agents/claude": 2,
+    },
+  };
+  const actual = {
+    ...empty,
+    packageDirection: { "packages/ui/src/a.ts -> packages/web-client": 1 },
+    desktopRuntime: { "apps/desktop/src/a.ts": 1 },
+    agentCoupling: {
+      "packages/backend/src/a.ts -> agents/codex": 2,
+      "packages/backend/src/c.ts -> agents/dsh": 5,
+    },
+  };
+  const tightened = tightenedBaseline(baseline, actual);
+  assert.deepEqual(tightened.packageDirection, {
+    "packages/ui/src/a.ts -> packages/web-client": 1,
+  });
+  assert.deepEqual(tightened.desktopRuntime, { "apps/desktop/src/a.ts": 1 });
+  assert.deepEqual(tightened.agentCoupling, { "packages/backend/src/a.ts -> agents/codex": 2 });
+});
+
+test("backend and session-ui must not depend on the apps", () => {
+  for (const [file, source] of [
+    [
+      "packages/backend/src/sessions/read.ts",
+      'import { App } from "../../../../apps/desktop/src/App";',
+    ],
+    ["packages/session-ui/src/view.tsx", 'import { route } from "@agentkib/web";'],
+  ]) {
+    const errors = none({ [file]: source, "apps/desktop/src/App.tsx": "export const App = 1;" });
+    assert.equal(errors.length, 1, file);
+    assert.match(errors[0], /must not depend on apps\//, file);
+  }
 });
 
 test("caps the number of top-level backend files", () => {

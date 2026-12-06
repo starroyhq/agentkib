@@ -33,7 +33,11 @@ import {
   type SessionCatalogChange,
 } from "./session-catalog-stream";
 import { invalidatesContent } from "./session-history-invalidation";
-import { SessionSnapshotReads, unavailableSessionSnapshot } from "./session-snapshot-reads";
+import {
+  SessionSnapshotCapacityError,
+  SessionSnapshotReads,
+  unavailableSessionSnapshot,
+} from "./session-snapshot-reads";
 import { openingInputId, readOpeningHistory } from "./session-stream-opening-history";
 
 const MAX_SUBSCRIPTIONS = 128;
@@ -883,7 +887,11 @@ export class SessionStreamHub {
       this.#flushProgress(sessionId, source);
       source.historyRevision += 1;
       this.#publishReadSnapshot(sessionId, source, snapshot);
-    } catch {
+    } catch (error) {
+      if (error instanceof SessionSnapshotCapacityError) {
+        retryDelay = MAX_SNAPSHOT_RETRY_MS;
+        return;
+      }
       // Persistent provider errors should not spend a poll every 250 ms.
       const failures = (source.pollFailures ?? 0) + 1;
       source.pollFailures = failures;

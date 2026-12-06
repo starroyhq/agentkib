@@ -178,6 +178,75 @@ describe("session stream snapshot reads", () => {
     second.resolve(snapshot());
   });
 
+  it("shares two live read slots across independently authorized views of one session", async () => {
+    vi.useFakeTimers();
+    const first = deferred<Snapshot>();
+    const second = deferred<Snapshot>();
+    const blocked = vi
+      .fn<(signal: AbortSignal) => Promise<Snapshot>>()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockResolvedValue(snapshot("blocked"));
+    const hub = new SessionStreamHub("boot", (id, signal) =>
+      id === "blocked" ? blocked(signal) : Promise.resolve(snapshot(id)),
+    );
+    hubs.push(hub);
+    const open = () =>
+      hub.subscribe("blocked", undefined, {
+        workspaceId: "approved-workspace",
+        current: () => true,
+        check: async () => true,
+      });
+    const expired = [open(), open()].map((opening) =>
+      expect(opening).rejects.toThrow(REMOTE_ERROR_CODES.deadlineExceeded),
+    );
+    await expect(open()).rejects.toThrow(REMOTE_ERROR_CODES.queueFull);
+    expect(blocked).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await Promise.all(expired);
+    expect(blocked.mock.calls.map(([signal]) => signal.aborted)).toEqual([true, true]);
+    await expect(open()).rejects.toThrow(REMOTE_ERROR_CODES.queueFull);
+    const healthy = await hub.subscribe("healthy");
+    expect(healthy.events[0]?.payload.live).toEqual(snapshot("healthy").live);
+
+    first.resolve(snapshot("blocked"));
+    await first.promise;
+    const recovered = await open();
+    expect(recovered.events[0]?.payload.live).toEqual(snapshot("blocked").live);
+    expect(blocked).toHaveBeenCalledTimes(3);
+    second.resolve(snapshot("blocked"));
+  });
+
+  it("backs off a healthy poll during global read exhaustion without publishing unavailability", async () => {
+    vi.useFakeTimers();
+    const stuck = deferred<Snapshot>();
+    const healthy = vi.fn().mockResolvedValue(snapshot("healthy"));
+    const { hub, notify } = createHub((id) => (id === "healthy" ? healthy() : stuck.promise));
+    const first = expect(hub.subscribe("first")).rejects.toThrow(
+      REMOTE_ERROR_CODES.deadlineExceeded,
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    await first;
+    await hub.subscribe("healthy");
+    const stale = Array.from({ length: 127 }, (_, i) =>
+      expect(hub.subscribe(`stuck-${i}`)).rejects.toThrow(REMOTE_ERROR_CODES.deadlineExceeded),
+    );
+    await vi.advanceTimersByTimeAsync(30_000);
+    await Promise.all(stale);
+    expect(healthy).toHaveBeenCalledTimes(1);
+    expect(notify).not.toHaveBeenCalled();
+
+    healthy.mockResolvedValue({ ...snapshot("healthy"), items: [{ id: "recovered" }] });
+    stuck.resolve(snapshot());
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(notify).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "snapshot",
+        payload: expect.objectContaining({ items: [{ id: "recovered" }] }),
+      }),
+    );
+  });
+
   it.each(["history", "scope validation", "input in first page"])(
     "keeps a delivered queued Codex input before its tools and reply during %s",
     async (phase) => {

@@ -4,12 +4,13 @@ import {
   type RemoteErrorCode,
 } from "@agentkib/runtime-protocol";
 import { recordSessionSnapshotRead } from "./local-runtime-activity";
+import type { SessionSnapshotReadTrace } from "./local-runtime-trace";
 import type { SessionStreamSnapshot } from "./session-stream-reconciliation";
 
 const SLOW_READ_MS = 2_000;
 const READ_TIMEOUT_MS = 10_000;
-const MAX_DETACHED_PER_SESSION = 2;
-const MAX_DETACHED_READS = 128;
+const MAX_READS_PER_SESSION = 2;
+const MAX_OUTSTANDING_READS = 128;
 
 type Key = string | symbol;
 type Source = { key: Key; historyRevision: number; pollFailures?: number };
@@ -23,14 +24,11 @@ type Pending = {
   cancel(): void;
 };
 
-export type SessionSnapshotReadTrace = {
-  kind: "session-snapshot-read";
-  session: string;
-  phase: "slow" | "failed" | "recovered";
-  durationMs: number;
-  consecutiveFailures: number;
-  reason?: RemoteErrorCode;
-};
+export class SessionSnapshotCapacityError extends Error {
+  constructor() {
+    super(REMOTE_ERROR_CODES.queueFull);
+  }
+}
 
 function readReason(error: unknown): RemoteErrorCode {
   const reason = error instanceof Error ? error.message : error;
@@ -40,8 +38,8 @@ function readReason(error: unknown): RemoteErrorCode {
 export class SessionSnapshotReads {
   #pending = new Map<Key, Pending>();
   #active = new Set<Pending>();
-  #detached = new Map<string, number>();
-  #detachedCount = 0;
+  #outstanding = new Map<string, number>();
+  #outstandingCount = 0;
 
   constructor(private readonly load: Read) {}
 
@@ -50,8 +48,8 @@ export class SessionSnapshotReads {
     const prior = this.#pending.get(key);
     if (prior && prior.source === source && prior.revision === revision) return prior.promise;
 
-    // A read that does not honor cancellation may still settle. Give retry one
-    // extra slot without creating unbounded detached work across scope changes.
+    // Slots belong to the actual read, even after its subscriber times out.
+    // Every authorization view of one session shares the same two slots.
     const started = performance.now();
     const failures = source?.pollFailures ?? 0;
     const trace = (phase: SessionSnapshotReadTrace["phase"], reason?: RemoteErrorCode) => {
@@ -64,14 +62,13 @@ export class SessionSnapshotReads {
         ...(reason && { reason }),
       });
     };
-    if (
-      id &&
-      ((this.#detached.get(id) ?? 0) >= MAX_DETACHED_PER_SESSION ||
-        this.#detachedCount >= MAX_DETACHED_READS)
-    ) {
+    const outstanding = this.#outstanding.get(id) ?? 0;
+    if (id && outstanding >= MAX_READS_PER_SESSION) {
       trace("failed", REMOTE_ERROR_CODES.queueFull);
       return Promise.reject(new Error(REMOTE_ERROR_CODES.queueFull));
     }
+    if (id && this.#outstandingCount >= MAX_OUTSTANDING_READS)
+      return Promise.reject(new SessionSnapshotCapacityError());
 
     const controller = new AbortController();
     let resolve!: (snapshot: Snapshot) => void;
@@ -81,7 +78,6 @@ export class SessionSnapshotReads {
       reject = refuse;
     });
     let running = true;
-    let detached = false;
     const cancel = () => finish(undefined, new Error("session-stream-unavailable"), true);
     const expire = () => finish(undefined, new Error(REMOTE_ERROR_CODES.deadlineExceeded));
     const complete = (value: Snapshot) => {
@@ -98,11 +94,6 @@ export class SessionSnapshotReads {
       if (timeout) clearTimeout(timeout);
       if (slow) clearTimeout(slow);
       if (this.#pending.get(key) === pending) this.#pending.delete(key);
-      if (id && running) {
-        detached = true;
-        this.#detached.set(id, (this.#detached.get(id) ?? 0) + 1);
-        this.#detachedCount++;
-      }
       if (snapshot) {
         if (failures) trace("recovered");
         resolve(snapshot);
@@ -114,6 +105,10 @@ export class SessionSnapshotReads {
     };
     this.#pending.set(key, pending);
     this.#active.add(pending);
+    if (id) {
+      this.#outstanding.set(id, outstanding + 1);
+      this.#outstandingCount++;
+    }
     let task;
     try {
       task = this.load(id, controller.signal);
@@ -122,11 +117,11 @@ export class SessionSnapshotReads {
     }
     const settled = () => {
       running = false;
-      if (!detached) return;
-      const remaining = (this.#detached.get(id) ?? 1) - 1;
-      if (remaining) this.#detached.set(id, remaining);
-      else this.#detached.delete(id);
-      this.#detachedCount--;
+      if (!id) return;
+      const remaining = this.#outstanding.get(id)! - 1;
+      if (remaining) this.#outstanding.set(id, remaining);
+      else this.#outstanding.delete(id);
+      this.#outstandingCount--;
     };
     void task.then(
       (value) => {

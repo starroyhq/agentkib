@@ -11,6 +11,7 @@ import {
   type DelegationAuthorizationSource,
   type LocalRuntimeTraceContext,
   type LocalRuntimeTraceEvent,
+  type SessionSnapshotReadTrace,
 } from "./local-runtime-trace";
 import { BACKEND_INITIALIZE } from "./migration";
 import { hrtimeMs, LOCAL_RUNTIME_POWER, LOCAL_RUNTIME_SCOPE_SHADOW } from "./local-runtime-ipc";
@@ -21,7 +22,6 @@ import {
 import { PROJECT_AGENT_LOCAL_OWNER } from "./orchestration-request";
 import { isSessionMethod } from "./sessions/routing";
 import type { RuntimeMethodTracePolicy } from "./runtime-methods";
-import type { SessionSnapshotReadTrace } from "./session-snapshot-reads";
 import { observeSqliteLockAcquisition } from "./sqlite-lock-timing";
 
 const HEARTBEAT_MS = 100;

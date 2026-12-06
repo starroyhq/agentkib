@@ -15,6 +15,7 @@ const RECENT_FAILURES = 50;
 const RECENT_DELEGATION_PAUSES = 50;
 const RECENT_CONTROL_DELIVERY = 50;
 const RECENT_READ_DEADLINES = 50;
+const RECENT_SNAPSHOT_READS = 50;
 const RECENT_EVENT_LOOP_DELAYS = 60;
 const REQUEST_GROUPS = 32;
 const REQUEST_OUTCOME_GROUPS = 128;
@@ -23,6 +24,7 @@ type Stall = Extract<LocalRuntimeTraceRow, { kind: "stall" }>;
 type DelegationPause = Extract<LocalRuntimeTraceRow, { kind: "delegation-pause" }>;
 type ControlDelivery = Extract<LocalRuntimeTraceRow, { kind: "control-delivery" }>;
 type ReadDeadline = Extract<LocalRuntimeTraceRow, { kind: "read-deadline" }>;
+type SnapshotRead = Extract<LocalRuntimeTraceRow, { kind: "session-snapshot-read" }>;
 type EventLoopDelay = Extract<LocalRuntimeTraceRow, { kind: "event-loop-delay" }>;
 type Request = Extract<LocalRuntimeTraceRow, { kind: "request" }>;
 type Sqlite = Extract<LocalRuntimeTraceRow, { kind: "sqlite" }>;
@@ -143,6 +145,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
   const recentControlDelivery: ControlDelivery[] = [];
   const recentDelegationPauses: DelegationPause[] = [];
   const recentReadDeadlines: ReadDeadline[] = [];
+  const recentSnapshotReads: SnapshotRead[] = [];
   const recentEventLoopDelays: EventLoopDelay[] = [];
   const requests = new Map<string, RequestSummary>();
   const requestOutcomes = new Map<string, RequestOutcomeSummary>();
@@ -165,6 +168,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     push: 0,
     "delegation-pause": 0,
     "read-deadline": 0,
+    "session-snapshot-read": 0,
     "session-scope-shadow": 0,
     "runtime-shell-environment": 0,
     "catalog-read-stage": 0,
@@ -212,6 +216,8 @@ export async function readRuntimeDiagnostics(dataDir: string) {
           keepRecent(recentControlDelivery, row, RECENT_CONTROL_DELIVERY);
         if (row.kind === "read-deadline")
           keepRecent(recentReadDeadlines, row, RECENT_READ_DEADLINES);
+        if (row.kind === "session-snapshot-read")
+          keepRecent(recentSnapshotReads, row, RECENT_SNAPSHOT_READS);
         if (row.kind === "event-loop-delay")
           keepRecent(recentEventLoopDelays, row, RECENT_EVENT_LOOP_DELAYS);
         if (row.kind === "dropped") droppedRecords += row.count;
@@ -322,6 +328,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     recentControlDelivery,
     recentDelegationPauses,
     recentReadDeadlines,
+    recentSnapshotReads,
     recentEventLoopDelays,
     trace: {
       filesRead: seenFiles.size,

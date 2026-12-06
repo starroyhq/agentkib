@@ -43,7 +43,6 @@ import {
 } from "./migration";
 import { isReparseOrSymlinkAsync } from "./native-files";
 import { isSessionOperation } from "./sessions/routing";
-import type { SessionSnapshotReadTrace } from "./session-snapshot-reads";
 
 export type { CatalogReadCaller } from "./catalog-read-trace";
 
@@ -264,6 +263,15 @@ const claudeOwnerProbeFailures = [
   "supplement-timeout",
 ] as const;
 export type ClaudeOwnerProbeFailure = (typeof claudeOwnerProbeFailures)[number];
+
+export type SessionSnapshotReadTrace = {
+  kind: "session-snapshot-read";
+  session: string;
+  phase: "slow" | "failed" | "recovered";
+  durationMs: number;
+  consecutiveFailures: number;
+  reason?: RemoteErrorCode;
+};
 
 const reviewObservations = ["advanced", "finished", "no-verdict", "duplicate", "late"] as const;
 

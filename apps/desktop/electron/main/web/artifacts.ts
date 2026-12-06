@@ -19,6 +19,12 @@ import {
   type RemoteErrorCode,
 } from "@agentkib/runtime-protocol";
 import { DESKTOP_ARTIFACT_ORIGIN } from "../desktop-artifact-protocol";
+import {
+  hasPdfHeader,
+  isArtifactRasterExtension,
+  verifyArtifactRaster,
+} from "./artifact-file-format";
+import { copyArtifactForOpening } from "./artifact-open-copy";
 import { HttpError } from "./http-error";
 import type { WorkspaceFileLease } from "./workspace-file-scope";
 
@@ -776,6 +782,47 @@ export class ArtifactService {
     const path = inside(aliasRelative) ? aliasRelative : relative(binding.root, absolute);
     return inside(path) ? path.split(sep).join("/") : undefined;
   }
+  async pathForDesktopReveal(scope: ArtifactScope, artifactId: string, lease?: WorkspaceFileLease) {
+    const record = await this.record(scope, artifactId, lease);
+    const { file } = await this.inspect(record, record.path);
+    await this.check(record, lease);
+    if (lease) await lease.confirm();
+    return file;
+  }
+
+  async copyForDesktopOpen(
+    scope: ArtifactScope,
+    artifactId: string,
+    expectedRevision: string,
+    directory: string,
+    lease?: WorkspaceFileLease,
+  ): Promise<string> {
+    const record = await this.record(scope, artifactId, lease);
+    const extension = extname(record.path).toLowerCase();
+    if (extension !== ".pdf" && !isArtifactRasterExtension(extension))
+      reject(400, REMOTE_ERROR_CODES.artifactNotFile);
+    const opened = await this.openFile(record, record.path, expectedRevision, lease);
+    try {
+      if (opened.size > 200 * 1024 * 1024) reject(413, REMOTE_ERROR_CODES.artifactTooLarge);
+      if (extension === ".pdf") {
+        if (!(await hasPdfHeader(opened.handle))) reject(400, REMOTE_ERROR_CODES.artifactNotFile);
+      } else {
+        const format = await verifyArtifactRaster(opened.handle, extension);
+        if (format === "invalid") reject(400, REMOTE_ERROR_CODES.artifactNotFile);
+        if (format === "oversized") reject(413, REMOTE_ERROR_CODES.artifactTooLarge);
+      }
+      if (!opened.size) reject(400, REMOTE_ERROR_CODES.artifactNotFile);
+      const path = await copyArtifactForOpening(opened.handle, opened.size, directory, extension);
+      if (revisionOf(await opened.handle.stat()) !== expectedRevision)
+        reject(409, REMOTE_ERROR_CODES.artifactChanged);
+      await this.check(record, lease);
+      if (lease) await lease.confirm();
+      return path;
+    } finally {
+      await opened.handle.close();
+    }
+  }
+
   async issueTicket(
     scope: ArtifactScope,
     input: ArtifactTicketOptions,
@@ -874,7 +921,18 @@ export class ArtifactService {
       revision = hash.digest("hex");
     } else {
       const opened = await this.openFile(record, record.path, revision, lease);
-      await opened.handle.close();
+      try {
+        const extension = extname(record.path).toLowerCase();
+        if (!input.download && isArtifactRasterExtension(extension)) {
+          const validity = await verifyArtifactRaster(opened.handle, extension);
+          if (validity === "invalid") reject(400, REMOTE_ERROR_CODES.artifactNotFile);
+          if (validity === "oversized") reject(413, REMOTE_ERROR_CODES.artifactTooLarge);
+          if (revisionOf(await opened.handle.stat()) !== revision)
+            reject(409, REMOTE_ERROR_CODES.artifactChanged);
+        }
+      } finally {
+        await opened.handle.close();
+      }
     }
     await this.check(record, lease);
     if (lease) await lease.confirm();

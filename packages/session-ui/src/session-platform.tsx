@@ -122,6 +122,12 @@ type DesktopSessionOperations = {
   confirmWorkspaceResume?: ConfirmWorkspaceResume;
   readClipboardFiles?(): Promise<File[] | undefined>;
   openExternal(url: string): Promise<void>;
+  artifactAction?(
+    request: { sessionId: string } & (
+      | ({ action: "reveal" } & ({ reference: string } | { artifactId: string }))
+      | { action: "open"; artifactId: string; revision: string }
+    ),
+  ): Promise<void>;
   components: {
     DialogDescription: ComponentType<Dialog.Description.Props>;
     Switch: ComponentType<Switch.Root.Props & { size?: "sm" | "default" }>;
@@ -152,6 +158,8 @@ type SharedSessionPlatform = {
   };
   preview: {
     canOpen(access: Access | null | undefined): boolean;
+    /** The UI and artifact host ship together with raster ticket verification. */
+    bundledArtifactHost?: boolean;
     Panel: ComponentType<{
       client: WebClient;
       locale: InteractionLocale;

@@ -20,6 +20,7 @@ import { attachHostScopeReplica, catalogScopeReader } from "./web/scope-runtime"
 import { acceptanceSession } from "./web/acceptance";
 import { ConversationHub } from "./conversation-hub";
 import { registerConversationIpc } from "./ipc/conversation";
+import { registerArtifactActions } from "./ipc/artifact-actions";
 import { readClipboardAttachments } from "./clipboard-attachments";
 import { requireRemoteRequest } from "./ipc/remote-validation";
 import {
@@ -588,6 +589,7 @@ async function startApplication(): Promise<void> {
   if (usesSharedRuntime) lanWebAccess.setSharedRuntimePrimary(false);
   await lanWebAccess.initialize();
   registerConversationIpc({ service: webAccess, hub: conversationHub, assertTrustedRenderer });
+  registerArtifactActions(handle, () => mainWindow, webAccess);
   sessionSource = traySessionSource(
     webAccess,
     conversationHub,

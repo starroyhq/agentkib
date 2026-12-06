@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer, request, type Server } from "node:http";
-import { link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REMOTE_ERROR_CODES, type ScopeRegistry } from "@agentkib/runtime-protocol";
@@ -119,6 +119,60 @@ describe("authorized project artifacts", () => {
     const head = await fetch(first.url, { method: "HEAD" });
     expect(head.status).toBe(200);
   });
+  it("checks the raster header and pixel budget before issuing a preview ticket", async () => {
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHFoAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const large = Buffer.from(png);
+    large.writeUInt32BE(11_000, 16);
+    large.writeUInt32BE(11_000, 20);
+    await writeFile(join(root, "valid.png"), png);
+    await writeFile(join(root, "oversized.png"), large);
+    await writeFile(join(root, "wrong-format.png"), "synthetic text fixture");
+    const valid = await service.issueTicket(scope, { artifactId: (await entry("valid.png")).id });
+    expect((await http(valid.url)).body).toEqual(png);
+    for (const [name, code] of [
+      ["oversized.png", REMOTE_ERROR_CODES.artifactTooLarge],
+      ["wrong-format.png", REMOTE_ERROR_CODES.artifactNotFile],
+    ] as const) {
+      const item = await entry(name);
+      await expect(service.issueTicket(scope, { artifactId: item.id })).rejects.toMatchObject({
+        code,
+      });
+      const download = await service.issueTicket(scope, { artifactId: item.id, download: true });
+      expect((await http(download.url)).headers["content-disposition"]).toMatch(/^attachment/);
+    }
+  });
+
+  it("copies a verified revision to a private file for opening without modifying the original", async () => {
+    const destination = await mkdtemp(join(directory, "copy-"));
+    const pdf = "%PDF-1.7\nSynthetic document header";
+    await writeFile(join(root, "draft.PDF"), pdf, { mode: 0o755 });
+    const file = await entry("draft.PDF");
+    await expect(
+      service.copyForDesktopOpen(scope, file.id, "different-revision", destination),
+    ).rejects.toMatchObject({ code: REMOTE_ERROR_CODES.artifactChanged });
+    const copied = await service.copyForDesktopOpen(scope, file.id, file.revision, destination);
+    expect(copied).toBe(join(destination, "preview.pdf"));
+    expect(await readFile(copied, "utf8")).toBe(pdf);
+    if (process.platform !== "win32") expect((await stat(copied)).mode & 0o777).toBe(0o600);
+    await writeFile(copied, "sandbox edits");
+    expect(await readFile(join(root, "draft.PDF"), "utf8")).toBe(pdf);
+  });
+
+  it("denies default application opening for unsupported and mislabeled artifacts", async () => {
+    const destination = await mkdtemp(join(directory, "copy-"));
+    await writeFile(join(root, "draft.html"), "test fixture");
+    await writeFile(join(root, "draft.pdf"), "test fixture");
+    for (const name of ["draft.html", "draft.pdf"]) {
+      const item = await entry(name);
+      await expect(
+        service.copyForDesktopOpen(scope, item.id, item.revision, destination),
+      ).rejects.toMatchObject({ code: REMOTE_ERROR_CODES.artifactNotFile });
+    }
+  });
+
   it("lists opaque scoped ids and hides sensitive, linked and special paths", async () => {
     await writeFile(join(root, "report.txt"), "safe");
     await writeFile(join(root, ".env"), "KEY=secret");

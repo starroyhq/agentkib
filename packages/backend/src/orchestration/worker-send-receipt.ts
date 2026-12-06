@@ -36,14 +36,15 @@ export async function readWorkerSendReceipt(
     );
   };
   if (!stillAssigned()) return refuse(codes.workerNotAssigned);
+  const recordedRefusal = lead.records.some(
+    (row) =>
+      row.kind === "send" &&
+      row.outcome === "refused" &&
+      row.laneId === lane.id &&
+      row.requestId === requestId,
+  );
   const registered =
-    lead.records.some(
-      (row) =>
-        row.kind === "send" &&
-        row.outcome === "refused" &&
-        row.laneId === lane.id &&
-        row.requestId === requestId,
-    ) ||
+    recordedRefusal ||
     withManagedLedgerReader(
       registry.dataDir,
       (database) =>
@@ -70,7 +71,13 @@ export async function readWorkerSendReceipt(
       : original;
   if (!stillAssigned()) return refuse(codes.workerNotAssigned);
   const status = isObject(receipt) && matches(receipt) ? receipt.status : undefined;
-  const outcome = status === "accepted" || status === "not-dispatched" ? status : "unknown";
+  // The lead can refuse a send before the provider creates a receipt.
+  const outcome =
+    status === "accepted" || status === "not-dispatched"
+      ? status
+      : recordedRefusal && !original.found
+        ? "not-dispatched"
+        : "unknown";
   return {
     text: JSON.stringify({ worker: lane.name, receipt: { requestId, controlOutcome: outcome } }),
   };

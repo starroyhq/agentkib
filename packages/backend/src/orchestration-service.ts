@@ -2505,7 +2505,19 @@ export class OrchestrationService {
         check: "queue-scope-unavailable",
       });
       if (trace) recordLocalRuntimeTrace(trace);
-      return refuse(REMOTE_ERROR_CODES.staleClaudeRevision, { requestId, operation });
+      revalidate();
+      const recorded = recordWorkerControl(
+        this.registry,
+        lead.sessionId,
+        lane.id,
+        "send",
+        requestId,
+        REMOTE_CONTROL_OUTCOMES.notDispatched,
+      );
+      return refuse(REMOTE_ERROR_CODES.staleClaudeRevision, {
+        operation,
+        ...(recorded && { requestId }),
+      });
     }
     const generation = !review && lane.role ? workerRoleGeneration(live) : null;
     const events = generation

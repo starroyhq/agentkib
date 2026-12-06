@@ -5054,6 +5054,15 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         accepted: false,
         controlOutcome: "not-dispatched",
         reason: "stale-Claude-revision",
+        requestId: expect.any(String),
+      });
+      const receipt = await authority.call(lead, "worker_read", {
+        worker: brief.reviewer,
+        requestId: result.requestId,
+      });
+      expect(JSON.parse(receipt.text), receipt.text).toMatchObject({
+        worker: brief.reviewer,
+        receipt: { requestId: result.requestId, controlOutcome: "not-dispatched" },
       });
       const trace = readFileSync(localRuntimeTracePaths(f.root)[0]!, "utf8");
       expect(trace).toContain('"check":"queue-scope-unavailable"');

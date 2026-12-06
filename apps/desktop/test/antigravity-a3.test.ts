@@ -862,7 +862,7 @@ it.each(["healthy native lookup", "transient native lookup failure"] as const)(
   },
 );
 
-it.each(["unavailable", "incomplete", "not-matched"] as const)(
+it.each(["unavailable", "missing-cli", "incomplete", "not-matched"] as const)(
   "reports native directory result %s before a request is issued",
   async (result) => {
     const f = await fixture({ offlineLead: true });
@@ -871,7 +871,12 @@ it.each(["unavailable", "incomplete", "not-matched"] as const)(
     await run.assign();
     list.mockClear();
     if (result === "unavailable") list.mockRejectedValue(new Error("private native response"));
-    else list.mockResolvedValue({ sessions: [], incomplete: result === "incomplete" });
+    else
+      list.mockResolvedValue({
+        sessions: [],
+        incomplete: result === "incomplete",
+        ...(result === "missing-cli" && { noExecutable: true }),
+      });
 
     const diagnostics = startLocalRuntimeDiagnostics(f.root);
     try {
@@ -906,7 +911,11 @@ it.each(["unavailable", "incomplete", "not-matched"] as const)(
         result: "refused",
         durationMs: expect.any(Number),
       }),
-      expect.objectContaining({ stage: "native-list", result, durationMs: expect.any(Number) }),
+      expect.objectContaining({
+        stage: "native-list",
+        result: result === "missing-cli" ? "unavailable" : result,
+        durationMs: expect.any(Number),
+      }),
     ]);
     const [row] = recentAntigravityAdmissions;
     expect(parseLocalRuntimeTraceRow({ ...row, sessionId: f.workerId, path: f.root })).toEqual(row);

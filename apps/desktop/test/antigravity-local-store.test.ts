@@ -641,7 +641,7 @@ describe("offline Antigravity histories", () => {
         warnings: ["history.warning.partial"],
       });
     await expect(readers.events({ sessionId: ids[2] })).rejects.toThrow(
-      !enabled ? "antigravity-acp-disabled" : "session-unavailable",
+      !enabled ? "antigravity-acp-disabled" : "antigravity-acp-list",
     );
     const texts = ["你好\n", "Reply\n", "Second", "Done"];
     const target = path.join(f.home, "opencode");

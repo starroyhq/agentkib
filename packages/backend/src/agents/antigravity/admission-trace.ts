@@ -13,7 +13,12 @@ export function traceAntigravityAdmission(
 }
 
 export function traceAntigravityListCheck<T>(
-  stage: "list-permit" | "list-identity",
+  stage:
+    | "list-permit"
+    | "list-ticket-permit"
+    | "list-ticket-identity"
+    | "list-spawn-permit"
+    | "list-spawn-identity",
   check: () => T,
   trace: boolean,
 ): T {

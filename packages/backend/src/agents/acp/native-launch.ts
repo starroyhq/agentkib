@@ -43,7 +43,7 @@ function executableIdentity(candidate: string): FileIdentity {
 
 function identify(candidate: string, permit: ReadPermit, traceList = false): NativeLaunchClaim {
   const revision = traceAntigravityListCheck(
-    "list-permit",
+    "list-ticket-permit",
     () => {
       const revision = permit();
       if (revision === undefined) throw new Error("session-unavailable");
@@ -52,7 +52,7 @@ function identify(candidate: string, permit: ReadPermit, traceList = false): Nat
     traceList,
   );
   const executable = traceAntigravityListCheck(
-    "list-identity",
+    "list-ticket-identity",
     () => executableIdentity(candidate),
     traceList,
   );
@@ -67,14 +67,14 @@ function issue(claim: NativeLaunchClaim): AcpLaunchTicket {
 
 function assertClaim(claim: NativeLaunchClaim): string {
   traceAntigravityListCheck(
-    "list-permit",
+    "list-spawn-permit",
     () => {
       if (claim.permit() !== claim.revision) throw new Error("session-unavailable");
     },
     !!claim.traceList,
   );
   return traceAntigravityListCheck(
-    "list-identity",
+    "list-spawn-identity",
     () => {
       const actual = executableIdentity(claim.executable.path);
       if (actual.path !== claim.executable.path || actual.version !== claim.executable.version)

@@ -881,7 +881,8 @@ export class SessionReaders {
     if (!native) {
       if (!antigravity) throw new Error("Conversation transcript is no longer available");
       if (!this.#antigravity.canReadAcp) throw new Error(ANTIGRAVITY_ACP_DISABLED);
-      if (listing.incomplete) throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
+      if (listing.incomplete || ("noExecutable" in listing && listing.noExecutable === true))
+        throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
       throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
     }
     return { summary, native, workspace };

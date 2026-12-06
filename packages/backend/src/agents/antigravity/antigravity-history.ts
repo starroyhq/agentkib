@@ -85,7 +85,7 @@ export class AntigravityHistory {
   async list(
     workspace: string,
     matches?: (nativeRef: string) => boolean,
-  ): Promise<NativeListing & { retainUnlisted?: true }> {
+  ): Promise<NativeListing & { retainUnlisted?: true; noExecutable?: true }> {
     const listing = await this.#history.read("records", [workspace]);
     const unique = new Map<string, AntigravityLocalRecord>();
     for (const record of listing.records) {
@@ -157,7 +157,7 @@ export class AntigravityHistory {
       });
       return {
         sessions: [...local, ...byId.values()],
-        ...(acp.noExecutable && { retainUnlisted: true as const }),
+        ...(acp.noExecutable && { retainUnlisted: true as const, noExecutable: true as const }),
         incomplete: listing.incomplete || acp.incomplete,
         ...(issues.length ? { issues } : {}),
       };

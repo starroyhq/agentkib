@@ -4930,6 +4930,24 @@ describe("Project Agent supervision", () => {
     },
   );
 
+  it("sends once after the announced Devin reset when the Provider skips quota refresh", async () => {
+    const refresh = vi.fn<NonNullable<LaneHost["refreshWorkerUsageLimit"]>>(async () => undefined);
+    const { orchestration, lives, calls } = await supervised({
+      agent: "devin",
+      refreshWorkerUsageLimit: refresh,
+    });
+    lives.set(WORKER, {
+      status: "idle",
+      sendEnabled: true,
+      usageLimit: { kind: "weekly", resetsAt: now - 10_000, continueAt: null },
+    });
+    expect(
+      parse(await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "next" })),
+    ).toMatchObject({ accepted: true, operation: "send" });
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(WORKER);
+    expect(calls).toEqual([expect.objectContaining({ sessionId: WORKER, operation: "send" })]);
+  });
+
   it("does not send on an expired marker when account limits cannot be verified", async () => {
     const refresh = vi.fn(async () => false);
     const { orchestration, lives, calls } = await supervised({ refreshWorkerUsageLimit: refresh });

@@ -13,6 +13,7 @@ import {
 } from "../../usage-limit";
 import { usageLimitAccountChanged } from "../../sessions/usage-limit-account";
 import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
+import { claudeAuthPause } from "./claude-dispatch-auth";
 
 export type TaskStartObserver = (
   sessionId: string,
@@ -395,6 +396,7 @@ export function resumeClaudeScheduleControl(
 
 /** System observations leave an explicit pause in place. */
 export function setClaudeSchedulePause(state: ClaudeHostState, reason: string): boolean {
+  if (reason === claudeAuthPause && globallyPaused(state)) return false;
   const isSystem = (value: string | null) =>
     value !== null &&
     (value === "usage-limit" ||

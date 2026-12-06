@@ -217,6 +217,7 @@ const crypto = require('node:crypto');
 const args = process.argv.slice(2);
 if (args.includes('--version')) { console.log('2.1.286 (Claude Code)'); process.exit(0); }
 if (args[0] === 'agents' && args[1] === '--json') { console.log('[]'); process.exit(0); }
+if (args[0] === 'auth' && args[1] === 'status') { console.log('{"loggedIn":true}'); process.exit(0); }
 const log = value => fs.appendFileSync(process.env.PARITY_LOG, JSON.stringify(value) + '\n');
 log({ args, cwd: process.cwd() });
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');

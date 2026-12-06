@@ -35,7 +35,13 @@ it.skipIf(!["darwin", "linux"].includes(process.platform))(
       run: vi.fn(async (command: string, args: string[]) => ({
         success: true,
         bytes: Buffer.from(
-          command === "/bin/ps" ? "" : args[0] === "agents" ? "[]\n" : "2.1.311 (Claude Code)\n",
+          command === "/bin/ps"
+            ? ""
+            : args[0] === "agents"
+              ? "[]\n"
+              : args[0] === "auth"
+                ? '{"loggedIn":true}'
+                : "2.1.311 (Claude Code)\n",
         ),
       })),
     } as unknown as Commands;

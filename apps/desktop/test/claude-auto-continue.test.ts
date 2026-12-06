@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { claudeWorkerControlInput } from "../../../packages/backend/src/agents/claude/claude-host-control-input";
 import type { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
@@ -230,11 +231,20 @@ child.on("exit", (code) => process.exit(code ?? 1));
       stateListeners.add(listener);
     });
   let commandsClosed = false;
+  const loggedIn = vi.fn(() => true);
   const makeCommands = (closed: () => boolean) =>
     ({
       close: vi.fn(),
       run: vi.fn(async (command: string, args: string[]) => {
         if (closed()) throw new Error("Backend command supervisor is closed");
+        if (args.join(" ") === "auth status --json") {
+          const signedIn = loggedIn();
+          return {
+            success: signedIn,
+            exitCode: signedIn ? 0 : 1,
+            bytes: Buffer.from(JSON.stringify({ loggedIn: signedIn })),
+          };
+        }
         return {
           success: true,
           bytes:
@@ -430,6 +440,7 @@ child.on("exit", (code) => process.exit(code ?? 1));
     frames,
     startExternal,
     resultGate,
+    loggedIn,
     events,
     nextState,
   };
@@ -962,6 +973,35 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       ).toEqual([turnId, requestId]);
     });
 
+    it("withholds a quit continuation when the native login is gone", async () => {
+      const f = fixture({ quitSettings: true, quitContinuationPending: () => true });
+      const { id, nativeId } = f.create();
+      const turnId = await running(f, id);
+      await f.control(id, "queue-add", { text: "Already queued" });
+      updateNativeHistoryAtStop(f, nativeId, {
+        type: "assistant",
+        message: { role: "assistant", content: "Last progress before exit" },
+      });
+      const evidence = await f.owner.interruptForQuit(id, turnId);
+      expect(evidence).toMatchObject({ resumeQueue: true });
+      const owner = await f.reopen();
+      const before = f.frames();
+      f.loggedIn.mockReturnValue(false);
+      const note = vi.fn();
+
+      await expect(
+        owner.resumeAfterQuit(id, evidence!, randomUUID(), continuation, note),
+      ).resolves.toBe("manual-required");
+      expect(note).toHaveBeenCalledExactlyOnceWith(codes.accountUnavailable);
+      await expect(owner.checkAfterQuit(id, { ...evidence, manualOnly: true })).resolves.toBe(
+        "open-session",
+      );
+      expect(f.frames()).toEqual(before);
+      await expect(owner.request({ operation: "schedule-list" })).resolves.toMatchObject({
+        sessions: [expect.objectContaining({ sessionId: id, paused: true, next: null })],
+      });
+    });
+
     it("holds the scheduler behind an automatic quit ticket and resumes the same native session once", async () => {
       let pendingTicketSession: string | undefined;
       const results = new Map<string, ReturnType<typeof deferred>>();
@@ -1184,6 +1224,27 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 describe.skipIf(!["darwin", "linux"].includes(process.platform))(
   "managed Claude Worker restart",
   () => {
+    it("records a delegated send as not dispatched without starting a signed-out runner", async () => {
+      const f = fixture();
+      const { id } = f.create();
+      f.loggedIn.mockReturnValue(false);
+      const requestId = randomUUID();
+
+      await expect(
+        f.control(id, "send", claudeWorkerControlInput({ operation: "send", requestId })),
+      ).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        error: codes.accountUnavailable,
+      });
+      expect(f.frames()).toEqual([]);
+      expect(f.loggedIn).toHaveBeenCalledOnce();
+      expect(new ClaudeHostStateStore(f.root, f.owner.bootId).peek(id)).toMatchObject({
+        paused: true,
+        reason: "claude-auth-failed",
+      });
+    });
+
     it("reconciles a cold Worker during catch-up and sends only the next delegation", async () => {
       const f = fixture();
       const { id, nativeId } = f.create();
@@ -1623,6 +1684,51 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         );
         expect(retained.hasWorker).toBe(false);
         expect(f.frames()).toEqual(before);
+      },
+    );
+
+    it.each(["prepare", "dispatch"])(
+      "holds the queue when login is lost before %s",
+      async (when) => {
+        const f = fixture();
+        const { id } = f.create();
+        await f.control(id, "queue-add", { text: "Keep the queued message" });
+        const { sessions } = (await f.owner.request({
+          operation: "schedule-list",
+          sessionId: id,
+        })) as { sessions: Array<{ next: Record<string, unknown>; revision: number }> };
+        const { next, revision } = sessions[0]!;
+        const prepare = () =>
+          f.owner.request({
+            operation: "schedule-prepare",
+            sessionId: id,
+            ...next,
+            runtimeBootId: f.owner.bootId,
+            expectedRevision: revision,
+          });
+        if (when === "prepare") {
+          f.loggedIn.mockReturnValue(false);
+          await expect(prepare()).rejects.toThrow(codes.accountUnavailable);
+          expect(f.frames()).toEqual([]);
+        } else {
+          const {
+            accepted: _accepted,
+            expiresAt: _expiresAt,
+            ...permit
+          } = (await prepare()) as Record<string, unknown>;
+          expect(permit.permitId).toEqual(expect.any(String));
+          const before = f.frames();
+          f.loggedIn.mockReturnValue(false);
+          await expect(
+            f.owner.request({ operation: "schedule-dispatch", ...permit }),
+          ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+          expect(f.frames()).toEqual(before);
+        }
+        expect(new ClaudeHostStateStore(f.root, f.owner.bootId).peek(id)).toMatchObject({
+          paused: true,
+          reason: "claude-auth-failed",
+          work: [{ id: next.itemId, status: "pending", input: "Keep the queued message" }],
+        });
       },
     );
 

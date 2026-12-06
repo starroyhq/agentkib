@@ -877,6 +877,112 @@ describe("production transcript identity", () => {
     expect(endedToggle).not.toHaveTextContent("次工具调用");
   });
 
+  it("prefers a still-running tool over a later completed parallel tool in the same running segment", () => {
+    const turnId = "parallel-turn";
+    const stillRunning: ConversationEvent = {
+      ...event("slow-bash", "tool-summary", turnId),
+      tool_name: "Bash",
+      tool_status: "running",
+      tool: { kind: "execute", title: "pnpm build" },
+    };
+    const finishedLater: ConversationEvent = {
+      ...event("fast-read", "tool-summary", turnId),
+      tool_name: "Read",
+      tool_status: "completed",
+      tool: { kind: "read", title: "README.md" },
+    };
+
+    render(
+      <SessionTranscript
+        {...props}
+        locale="zh-CN"
+        labels={{ ...props.labels, process: "执行过程", tools: "次工具调用" }}
+        activeTurnId={turnId}
+        events={[event("u", "user-message", turnId), stillRunning, finishedLater]}
+      />,
+    );
+
+    const toggle = screen.getByRole("button", { name: "运行 pnpm build" });
+    expect(toggle).toHaveAttribute("data-process-state", "running");
+    expect(toggle).not.toHaveTextContent("README.md");
+  });
+
+  it("does not keep stale in-progress tools shown as running once a turn has answered or a later turn exists", () => {
+    const staleTool: ConversationEvent = {
+      ...event("stale-bash", "tool-summary", "old-turn"),
+      tool_name: "Bash",
+      tool_status: "in-progress",
+      tool: { kind: "execute", title: "npm run dev" },
+    };
+
+    // Case 1: Agent omits turn_meta, tool stayed in-progress, assistant answered, and a newer turn followed.
+    const view = render(
+      <SessionTranscript
+        {...props}
+        locale="zh-CN"
+        labels={{ ...props.labels, process: "执行过程", tools: "次工具调用" }}
+        events={[
+          event("u1", "user-message", "old-turn"),
+          staleTool,
+          { ...event("a1", "agent-message", "old-turn"), content: "第一轮已完成。" },
+          event("u2", "user-message", "new-turn"),
+          { ...event("a2", "agent-message", "new-turn"), content: "第二轮已完成。" },
+        ]}
+      />,
+    );
+    const oldToggle = screen.getByRole("button", { name: "执行过程" });
+    expect(oldToggle).toHaveAttribute("data-process-state", "ended");
+    expect(oldToggle).not.toHaveTextContent("npm run dev");
+
+    // Case 2: Single turn without turn_meta or a newer turn, but assistant already gave a final answer.
+    view.rerender(
+      <SessionTranscript
+        {...props}
+        locale="zh-CN"
+        labels={{ ...props.labels, process: "执行过程", tools: "次工具调用" }}
+        events={[
+          event("u1", "user-message", "old-turn"),
+          staleTool,
+          { ...event("a1", "agent-message", "old-turn"), content: "已处理完毕。" },
+        ]}
+      />,
+    );
+    const answeredToggle = screen.getByRole("button", { name: "执行过程" });
+    expect(answeredToggle).toHaveAttribute("data-process-state", "ended");
+    expect(answeredToggle).not.toHaveTextContent("npm run dev");
+
+    // Case 3: Older turn had no answer at all, tool stayed in-progress, and a newer turn is now active.
+    const newerRunningTool: ConversationEvent = {
+      ...event("new-read", "tool-summary", "new-turn"),
+      tool_name: "Read",
+      tool_status: "running",
+      tool: { kind: "read", title: "src/index.ts" },
+    };
+    view.rerender(
+      <SessionTranscript
+        {...props}
+        locale="zh-CN"
+        labels={{ ...props.labels, process: "执行过程", tools: "次工具调用" }}
+        activeTurnId="new-turn"
+        events={[
+          event("u1", "user-message", "old-turn"),
+          staleTool,
+          event("u2", "user-message", "new-turn"),
+          newerRunningTool,
+        ]}
+      />,
+    );
+    const toggles = Array.from(
+      view.container.querySelectorAll<HTMLButtonElement>("[data-process-state]"),
+    );
+    expect(toggles).toHaveLength(2);
+    expect(toggles[0]).toHaveAttribute("data-process-state", "ended");
+    expect(toggles[0]).toHaveTextContent("执行过程");
+    expect(toggles[0]).not.toHaveTextContent("npm run dev");
+    expect(toggles[1]).toHaveAttribute("data-process-state", "running");
+    expect(toggles[1]).toHaveAccessibleName("读取 src/index.ts");
+  });
+
   it.each([
     ["zh-CN", "显示更多", "收起"],
     ["zh-Hant", "顯示更多", "收合"],
@@ -908,7 +1014,7 @@ describe("production transcript identity", () => {
       const shortWithTwelveNewlines = Array.from({ length: 12 }, (_, i) => `L${i + 1}`).join("\n");
       const longAssistantReply = "Long assistant reply that exceeds ten rendered lines.";
 
-      let userLongHeight = 288; // 12 rendered lines at 24px -> collapses (> 240 + 2)
+      let userLongHeight = 264; // 11 rendered lines at 24px -> collapses (> 240 + 2)
       const scrollHeightSpy = vi
         .spyOn(HTMLElement.prototype, "scrollHeight", "get")
         .mockImplementation(function (this: HTMLElement) {

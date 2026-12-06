@@ -97,6 +97,15 @@ function isClaudeUpdateSummary(event: ConversationEvent | undefined): boolean {
   );
 }
 
+function isAnswerReplyEvent(event: ConversationEvent): boolean {
+  return (
+    event.kind === "agent-message" &&
+    event.message_phase !== "commentary" &&
+    !event.questionnaire &&
+    !isClaudeUpdateSummary(event)
+  );
+}
+
 function messageRoleOf(event: ConversationEvent): TranscriptMessage["role"] {
   if (event.kind === "compaction-boundary") return "boundary";
   if (isWorkerReportEvent(event)) return "report";
@@ -625,6 +634,7 @@ function MessageRows({
 
 function MessageBlock({
   message,
+  isLatestMessage,
   activeTurnIds,
   messageReceiptPhases,
   recoverPending,
@@ -640,6 +650,7 @@ function MessageBlock({
   onOpenSession,
 }: {
   message: TranscriptMessage;
+  isLatestMessage: boolean;
   activeTurnIds: ReadonlySet<string>;
   messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
   recoverPending?: readonly PendingSend[];
@@ -701,15 +712,7 @@ function MessageBlock({
       segment.events.some((event) => !event.questionnaire && !isClaudeUpdateSummary(event)),
   );
   const hasAnswerReply = message.segments.some(
-    (segment) =>
-      segment.kind === "event" &&
-      segment.events.some(
-        (event) =>
-          event.kind === "agent-message" &&
-          event.message_phase !== "commentary" &&
-          !event.questionnaire &&
-          !isClaudeUpdateSummary(event),
-      ),
+    (segment) => segment.kind === "event" && segment.events.some(isAnswerReplyEvent),
   );
   const blocks = messageActionGroups(message.segments);
   const fileActivity = message.fileActivity && (
@@ -761,7 +764,7 @@ function MessageBlock({
                 {copy.failed}
               </p>
             )}
-            {blocks.map((group) => {
+            {blocks.map((group, blockIndex) => {
               if (group.kind === "message") {
                 const event = group.events[0];
                 const eventId = event.id;
@@ -818,9 +821,19 @@ function MessageBlock({
               const open = openProcesses[segment.key] ?? segment.defaultOpen;
               const bodyId = `process-${processId}-${segment.key}`;
               const hasActiveTool = segment.events.some(isActiveToolEvent);
+              const isLastProcess = segment.key === lastProcess;
+              const hasFollowingAnswer = blocks
+                .slice(blockIndex + 1)
+                .some((later) => later.kind === "message" && later.events.some(isAnswerReplyEvent));
               const isRunning =
                 !segment.outcome &&
-                (hasActiveTool || (messageTurnActive && segment.key === lastProcess));
+                (messageTurnActive
+                  ? hasActiveTool || isLastProcess
+                  : activeTurnIds.size === 0 &&
+                    isLatestMessage &&
+                    isLastProcess &&
+                    !hasFollowingAnswer &&
+                    hasActiveTool);
               const activeStep = isRunning ? currentProcessStep(segment.events) : undefined;
               const stepHeading = activeStep
                 ? toolStepHeading(activeStep, locale, labels.unknownTool)
@@ -1199,10 +1212,11 @@ export function SessionTranscript({
           {earlierLabel}
         </Button>
       )}
-      {current.messages.map((message) => (
+      {current.messages.map((message, index) => (
         <Fragment key={message.id}>
           <MessageBlock
             message={message}
+            isLatestMessage={index === current.messages.length - 1}
             activeTurnIds={activeTurnIds}
             messageReceiptPhases={messageReceiptPhases}
             recoverPending={[

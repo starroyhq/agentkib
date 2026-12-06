@@ -4931,16 +4931,27 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 
         const requestId = randomUUID();
         const revision = (await live(sessionId)).revision;
-        const submit = () =>
+        const submit = (allowQueue = scenario !== "legacy") =>
           send(sessionId, "continue", {
             requestId,
             expectedRevision: revision,
-            ...(scenario !== "legacy" && { allowQueue: true }),
+            ...(allowQueue && { allowQueue: true }),
           });
         if (scenario === "legacy" || scenario === "old-runtime") {
+          let direct: Awaited<ReturnType<typeof submit>> | undefined;
           await awaitTurnResult(sessionId, async () => {
-            expect(await submit()).toMatchObject({ status: 200 });
+            direct = await submit();
+            expect(direct).toMatchObject({ status: 200, body: { accepted: true } });
+            expect(direct.body.status).not.toBe("queued");
           });
+          if (scenario === "legacy") {
+            const beforeReplay = host.read(sessionId).work;
+            expect(beforeReplay.map(({ input }) => input)).toEqual(["older first", "older second"]);
+            const replay = await submit(true);
+            expect(replay.status).toBe(200);
+            expect(replay.body).toEqual(direct!.body);
+            expect(host.read(sessionId).work).toEqual(beforeReplay);
+          }
           expect(nativeUserInputs()).toEqual(["first turn", "continue"]);
           return;
         }
@@ -4979,13 +4990,15 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             queuedSubmission: { clientUserMessageId: requestId, status: "pending" },
           },
         });
+        const replay = await submit(false);
+        expect(replay.status).toBe(200);
+        expect(replay.body).toEqual(result.body);
         expect(nativeUserInputs()).toEqual(["first turn"]);
         expect(host.read(sessionId).work.map((item) => item.input)).toEqual([
           "older first",
           "older second",
           "continue",
         ]);
-        expect((await submit()).body).toEqual(result.body);
         for (let index = 0; index < 3; index++) await awaitScheduledResult(sessionId);
         expect(nativeUserInputs()).toEqual([
           "first turn",

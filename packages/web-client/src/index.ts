@@ -407,7 +407,6 @@ export interface Access extends SessionStateAccessFields {
     accountId?: string;
   };
   historySearch?: true;
-  /** Additive descriptions and bound decisions for paired clients. */
   pendingInteractions?: { version: typeof REMOTE_FEATURE_VERSIONS.pendingInteractions };
   historySearchScope?: string;
   /**
@@ -682,6 +681,7 @@ export type ControlReceipt =
         recovery?: "orphaned-claude-command";
         /** Verified replacement row, or null when the preview must stop waiting for one. */
         nativeMessageId?: string | null;
+        queuedSubmission?: import("@agentkib/runtime-protocol").QueuedSendAck["queuedSubmission"];
         status?: string;
         reason?: string;
         error?: string;

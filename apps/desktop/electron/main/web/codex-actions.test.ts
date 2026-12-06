@@ -229,6 +229,31 @@ it("keeps the operation in the legacy path authoritative", async () => {
   );
   expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "delete" }));
 });
+it.each(["/codex/queue-add", "/managed/action"])(
+  "accepts the queue opt-in on %s without forwarding it or changing the acknowledgement",
+  async (route) => {
+    await pair({ advancedControl: true });
+    const request = { ...action(), operation: "queue-add", allowQueue: true };
+    const result = await http(route, request);
+    expect(result.status).toBe(200);
+    expect(result.data).not.toHaveProperty("status", "queued");
+    const calls = runtime.mock.calls
+      .map(([input]) => input as Record<string, unknown>)
+      .filter((input) => input.operation === "queue-add");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).not.toHaveProperty("allowQueue");
+    for (const allowQueue of [false, "true"]) {
+      const invalid = await http(route, { ...request, requestId: randomUUID(), allowQueue });
+      expect(invalid).toMatchObject({ status: 400, data: { error: "invalid_input" } });
+    }
+    expect(
+      runtime.mock.calls.filter(
+        ([input]) => (input as Record<string, unknown>).operation === "queue-add",
+      ),
+    ).toHaveLength(1);
+  },
+);
+
 it.each(["delete", "compact", "terminals-clean", "usage-limit-cancel", "usage-limit-continue"])(
   "rejects the retired Codex %s alias without dispatching",
   async (operation) => {

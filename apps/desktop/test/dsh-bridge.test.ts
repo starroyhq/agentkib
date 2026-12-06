@@ -1275,7 +1275,7 @@ describe("DeepSeek Harness host queue dispatch", () => {
     expect(followup).not.toHaveBeenCalled();
     expect(native).not.toHaveBeenCalled();
     const routedQueue = new DshHostQueue(queue, f.bridge);
-    const optedIn = {
+    const queuedSend = {
       operation: "send",
       sessionId,
       deviceId,
@@ -1283,21 +1283,20 @@ describe("DeepSeek Harness host queue dispatch", () => {
       runtimeBootId: scope().runtimeBootId,
       expectedRevision: scope().revision,
       experimentalEnabled: true,
-      allowQueue: true,
       text: "send behind the waiting item",
     };
-    const queued = await routedQueue.request(optedIn);
+    const queued = await routedQueue.request({ ...queuedSend, allowQueue: true });
     expect(queued).toMatchObject({
       accepted: true,
       completed: false,
       status: "queued",
-      requestId: optedIn.requestId,
-      queuedSubmission: { status: "pending", clientUserMessageId: optedIn.requestId },
+      requestId: queuedSend.requestId,
+      queuedSubmission: { status: "pending", clientUserMessageId: queuedSend.requestId },
     });
-    await expect(routedQueue.request(optedIn)).resolves.toEqual(queued);
+    await expect(routedQueue.request(queuedSend)).resolves.toEqual(queued);
     expect(queue.list(sessionId).data.map(({ text }) => text)).toEqual([
       "queued safely",
-      optedIn.text,
+      queuedSend.text,
     ]);
     expect(followup).not.toHaveBeenCalled();
     const [scheduled] = await queue.scheduleList();
@@ -1314,7 +1313,20 @@ describe("DeepSeek Harness host queue dispatch", () => {
       queue.schedule({ ...claim, operation: "schedule-dispatch", permitId }),
     ).resolves.toMatchObject({ controlOutcome: "accepted" });
     expect(followup).toHaveBeenCalledTimes(1);
-    expect(queue.list(sessionId).data).toMatchObject([{ text: optedIn.text }]);
+    expect(queue.list(sessionId).data).toMatchObject([{ text: queuedSend.text }]);
+    const waiting = queue.list(sessionId).data;
+    const directSend = {
+      ...queuedSend,
+      requestId: randomUUID(),
+      expectedRevision: scope().revision,
+      text: "send directly without an opt-in",
+    };
+    const direct = await routedQueue.request(directSend);
+    expect(direct).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+    expect(direct).not.toHaveProperty("queuedSubmission");
+    await expect(routedQueue.request({ ...directSend, allowQueue: true })).resolves.toEqual(direct);
+    expect(queue.list(sessionId).data).toEqual(waiting);
+    expect(f.dsh.prompts.map(({ requestId }) => requestId)).toEqual([directSend.requestId]);
   });
 
   it("keeps a lost idle-prompt receipt unknown when the native record has no matching input", async () => {

@@ -152,7 +152,16 @@ it("refreshes the queue and clears the send preview as soon as the host queues t
   const stop = subscribeSessionInvalidation(host.client, invalidated);
   try {
     await act(async () => result.current.setMessage("Behind the waiting messages"));
-    host.request.mockResolvedValueOnce({ accepted: true, status: "queued" });
+    host.request.mockImplementationOnce(async (_path, input) => ({
+      accepted: true,
+      completed: false,
+      status: "queued",
+      queuedSubmission: {
+        id: "queue-entry",
+        status: "pending",
+        clientUserMessageId: (input as { requestId: string }).requestId,
+      },
+    }));
     await act(async () => result.current.control("send"));
     expect(result.current.message).toBe("");
     expect(result.current.pendingSend).toBeUndefined();
@@ -167,6 +176,37 @@ it("refreshes the queue and clears the send preview as soon as the host queues t
     stop();
   }
 });
+
+it.each([undefined, 1] as const)(
+  "handles the ordinary send acknowledgement with or without queue version %s",
+  async (sendQueueVersion) => {
+    const host = baseFixture(baseIdle("original"), "codex");
+    vi.mocked(host.client.access).mockResolvedValue({
+      ...(await host.client.access()),
+      sendQueueVersion,
+    });
+    const { result } = await open(host);
+    const invalidated = vi.fn();
+    const stop = subscribeSessionInvalidation(host.client, invalidated);
+    try {
+      await act(async () => result.current.setMessage("Send normally"));
+      host.request.mockResolvedValueOnce({ accepted: true });
+      await act(async () => result.current.control("send"));
+      expect(result.current.message).toBe("");
+      expect(result.current.pendingSend).toBeUndefined();
+      expect(result.current.notice).toBe("accepted");
+      expect(readPending(host.scope)).toEqual([]);
+      expect(invalidated).not.toHaveBeenCalledWith("original", ["queue"]);
+      expect(host.request).toHaveBeenCalledTimes(1);
+      const [path, body] = host.request.mock.calls[0]!;
+      expect(path).toBe("send");
+      if (sendQueueVersion) expect(body).toHaveProperty("allowQueue", true);
+      else expect(body).not.toHaveProperty("allowQueue");
+    } finally {
+      stop();
+    }
+  },
+);
 
 it("dispatches locked queue deletion while an earlier write is still being reconciled", async () => {
   streamFixture.ready = false;

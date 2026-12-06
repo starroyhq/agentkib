@@ -88,7 +88,16 @@ describe("request-bound user previews", () => {
           operation: "send",
           status: "accepted",
           completionObserved: false,
-          ack: { accepted: true, status: "queued" },
+          ack: {
+            accepted: true,
+            completed: false,
+            status: "queued",
+            queuedSubmission: {
+              id: "queued-a",
+              clientUserMessageId: a.requestId,
+              status: "pending",
+            },
+          },
         },
       ),
     );

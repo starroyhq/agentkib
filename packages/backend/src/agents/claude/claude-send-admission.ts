@@ -75,6 +75,7 @@ export function claudeNativeControlFingerprint(value: Record<string, unknown>): 
     schedulePermitId: _permit,
     sendAdmission: _admission,
     sendClaimSequence: _claimSequence,
+    // The acknowledgement format is negotiated independently of the original input.
     allowQueue: _allowQueue,
     ...logical
   } = value;

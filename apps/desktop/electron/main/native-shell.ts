@@ -237,8 +237,17 @@ export class ElectronNativeShell {
     if (!popover || popover.isDestroyed() || !kind) return;
     const desired = this.popoverMaterial();
     if (kind === "glass") {
-      // Never mix vibrancy or opaque backing onto a transparent glass window; switch renderer
-      // palette immediately and defer window-kind replacement until the next open.
+      if (popoverWindowKind(desired) !== "glass") {
+        // While initial loadURL is in flight, let #ensurePopoverWindow's post-load material
+        // re-check tear down and replace the window inside the same serialized creation.
+        if (this.#popoverCreating) return;
+        const wasVisible = popover.isVisible();
+        // Immediately detach NSGlassEffectView and tear down the transparent glass window on
+        // reduced transparency / increased contrast; if visible, rebuild as a solid window now.
+        this.#teardownPopoverWindow();
+        if (wasVisible) void this.#reopenPopoverAfterMaterialChange();
+        return;
+      }
       if (desired !== this.#popoverMaterial) {
         this.#popoverMaterial = desired;
         popover.webContents.send("agentkib:popover-material-changed", desired);
@@ -697,6 +706,16 @@ export class ElectronNativeShell {
   #destroyPopoverWindow(): void {
     this.#popoverCreating = undefined;
     this.#teardownPopoverWindow();
+  }
+
+  async #reopenPopoverAfterMaterialChange(): Promise<void> {
+    const popover = await this.#getPopover();
+    if (this.#destroyed || !popover || popover.isDestroyed() || this.#popover !== popover) return;
+    if (popover.isVisible()) return;
+    this.syncPopoverAppearance();
+    this.#placePopover(popover);
+    popover.show();
+    popover.focus();
   }
 
   async #togglePopover(trayBounds: Rectangle): Promise<void> {

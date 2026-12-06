@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -728,6 +730,39 @@ describe("popover material hook", () => {
         configurable: true,
         value: originalMatchMedia,
       });
+    }
+  });
+
+  it("uses 100% opaque hex status badge tokens in solid and accessibility media modes with zero backdrop-filter", () => {
+    const css = readFileSync(path.resolve(import.meta.dirname, "menubar-popover.css"), "utf8");
+    expect(css).not.toMatch(/backdrop-filter\s*:/);
+
+    const solidLight = css.match(
+      /\.menubar-popover\[data-material="solid"\]\s*\{([\s\S]*?)\}/,
+    )?.[1];
+    const solidDark = css.match(
+      /:root\[data-theme="dark"\]\s+\.menubar-popover\[data-material="solid"\]\s*\{([\s\S]*?)\}/,
+    )?.[1];
+    const mediaBlock = css.match(
+      /@media\s*\(prefers-reduced-transparency:\s*reduce\)[^{]*\{([\s\S]*?)\n\}/,
+    )?.[1];
+    const mediaLight = mediaBlock?.match(/\n\s*\.menubar-popover\s*\{([\s\S]*?)\}/)?.[1];
+    const mediaDark = mediaBlock?.match(
+      /:root\[data-theme="dark"\]\s+\.menubar-popover\s*\{([\s\S]*?)\}/,
+    )?.[1];
+
+    const opaqueStatusTokens = [
+      "--mb-waiting-bg",
+      "--mb-waiting-border",
+      "--mb-success-bg",
+      "--mb-danger-bg",
+      "--mb-danger-border",
+    ];
+    for (const block of [solidLight, solidDark, mediaLight, mediaDark]) {
+      expect(block).toBeTruthy();
+      for (const token of opaqueStatusTokens) {
+        expect(block).toMatch(new RegExp(`${token}:\\s*#[0-9a-fA-F]{6};`));
+      }
     }
   });
 });

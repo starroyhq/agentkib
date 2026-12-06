@@ -947,7 +947,7 @@ describe("menu bar icon and popover", () => {
     }
   });
 
-  it("defers cross-kind glass<->solid rebuild until hidden, skips vibrancy/opaque on glass, and coalesces multiple theme updates", async () => {
+  it("immediately detaches native glass and swaps to a solid window when reduced transparency or increased contrast turns on while visible, while coalescing burst updates and deferring solid->glass", async () => {
     electron.osRelease = "25.0.0";
     electron.systemVersion = "26.1";
     const glassBridge: MacMenubarGlassBridge = {
@@ -962,48 +962,91 @@ describe("menu bar icon and popover", () => {
     const countAfterGlassOpen = electron.windows.length;
     electron.send.mockClear();
 
-    // While visible, enabling reduced transparency updates renderer palette only — no rebuild, no setVibrancy, no opaque background.
+    // Hold the replacement solid window's loadURL so burst theme updates arrive during rebuild.
+    let releaseSolidLoad!: () => void;
+    electron.loadURLHook = () =>
+      new Promise<void>((resolve) => {
+        releaseSolidLoad = resolve;
+      });
+
+    // While visible, enabling reduced transparency immediately detaches NSGlassEffectView and tears
+    // down the transparent window without ever calling setVibrancy or setBackgroundColor on it.
+    const solidShow = electron.waitForNextShow();
     electron.reducedTransparency = true;
     electron.emitThemeUpdate();
-    expect(glassWin.destroyed).toBe(false);
-    expect(glassWin.visible).toBe(true);
+    expect(glassWin.destroyed).toBe(true);
     expect(glassWin.setVibrancy).not.toHaveBeenCalled();
     expect(glassWin.setBackgroundColor).not.toHaveBeenCalled();
-    expect(electron.send).toHaveBeenLastCalledWith("agentkib:popover-material-changed", "solid");
-    expect(electron.windows.length).toBe(countAfterGlassOpen);
+    expect(glassBridge.detach).toHaveBeenCalledTimes(1);
+    expect(glassBridge.detach).toHaveBeenCalledWith(glassWin);
+    expect(electron.windows.length).toBe(countAfterGlassOpen + 1);
 
-    // Hide the glass window and fire multiple theme updates; rebuild must NOT run until next open.
-    glassWin.hide();
-    electron.emitThemeUpdate();
+    // Burst dark/light/contrast updates while loading update the replacement in place without rebuilding again.
     electron.dark = true;
     electron.emitThemeUpdate();
     electron.dark = false;
     electron.emitThemeUpdate();
-    expect(glassWin.destroyed).toBe(false);
-    expect(electron.windows.length).toBe(countAfterGlassOpen);
+    expect(electron.windows.length).toBe(countAfterGlassOpen + 1);
 
-    // Next open performs exactly one cross-kind rebuild to a standard solid window.
+    releaseSolidLoad();
+    const solidWin = await solidShow;
+    expect(solidWin.visible).toBe(true);
+    expect(solidWin.options.transparent).toBeUndefined();
+    expect(solidWin.options).toMatchObject({
+      roundedCorners: true,
+      backgroundColor: "#ffffff",
+    });
+
+    // Turning reduced transparency off while standard solid window is visible never leaks "glass" to it;
+    // the solid->glass upgrade stays deferred until the next hidden open.
+    electron.send.mockClear();
+    electron.reducedTransparency = false;
+    electron.emitThemeUpdate();
+    expect(solidWin.destroyed).toBe(false);
+    expect(electron.send).not.toHaveBeenCalled();
+    expect(shell.activePopoverMaterial()).toBe("solid");
+
+    // Reopen as glass, then verify enabling increased contrast while visible also immediately detaches and swaps to solid.
+    solidWin.hide();
+    electron.loadURLHook = undefined;
     const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1_000);
     try {
-      const solidShow = electron.waitForNextShow();
+      const glassAgainShow = electron.waitForNextShow();
       tray.handlers.get("click")!({}, tray.getBounds());
-      const solidWin = await solidShow;
-      expect(glassWin.destroyed).toBe(true);
-      expect(glassBridge.detach).toHaveBeenCalledWith(glassWin);
-      expect(electron.windows.length).toBe(countAfterGlassOpen + 1);
-      expect(solidWin.options.transparent).toBeUndefined();
-      expect(solidWin.options).toMatchObject({
+      const glassWin2 = await glassAgainShow;
+      expect(glassWin2.options.transparent).toBe(true);
+
+      const contrastSolidShow = electron.waitForNextShow();
+      electron.highContrast = true;
+      electron.emitThemeUpdate();
+      expect(glassWin2.destroyed).toBe(true);
+      expect(glassBridge.detach).toHaveBeenCalledWith(glassWin2);
+      const contrastSolidWin = await contrastSolidShow;
+      expect(contrastSolidWin.visible).toBe(true);
+      expect(contrastSolidWin.options.transparent).toBeUndefined();
+      expect(contrastSolidWin.options).toMatchObject({
         roundedCorners: true,
         backgroundColor: "#ffffff",
       });
 
-      // Turning reduced transparency off while standard solid window is visible never leaks "glass" to it.
-      electron.send.mockClear();
-      electron.reducedTransparency = false;
+      // Hidden glass window detaches immediately when reduced transparency turns on without eagerly creating a window.
+      contrastSolidWin.hide();
+      electron.highContrast = false;
+      nowSpy.mockReturnValue(Date.now() + 2_000);
+      const glassThirdShow = electron.waitForNextShow();
+      tray.handlers.get("click")!({}, tray.getBounds());
+      const glassWin3 = await glassThirdShow;
+      glassWin3.hide();
+      const countBeforeHiddenSwitch = electron.windows.length;
+      electron.reducedTransparency = true;
       electron.emitThemeUpdate();
-      expect(solidWin.destroyed).toBe(false);
-      expect(electron.send).not.toHaveBeenCalled();
-      expect(shell.activePopoverMaterial()).toBe("solid");
+      electron.dark = true;
+      electron.emitThemeUpdate();
+      electron.dark = false;
+      electron.emitThemeUpdate();
+      expect(glassWin3.destroyed).toBe(true);
+      expect(glassBridge.detach).toHaveBeenCalledWith(glassWin3);
+      expect(electron.windows.length).toBe(countBeforeHiddenSwitch);
     } finally {
       nowSpy.mockRestore();
       shell.destroy();

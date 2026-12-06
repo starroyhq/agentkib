@@ -463,7 +463,7 @@ describe("Claude settings preparation", () => {
     render(<SessionComposerControls session={state} {...props} />);
     await waitFor(() => expect(state.client.sessionGoals).toHaveBeenCalled());
     expect(
-      await screen.findByRole("button", { name: "Select reasoning effort: Opus · Maximum" }),
+      await screen.findByRole("button", { name: "Select reasoning effort: Opus · Max" }),
     ).toBeVisible();
     expect(state.client.prepareSessionSettings).not.toHaveBeenCalled();
     expect(state.runSessionAction).not.toHaveBeenCalled();

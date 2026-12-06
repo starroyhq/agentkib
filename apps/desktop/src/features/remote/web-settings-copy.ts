@@ -119,7 +119,7 @@ export const webSettingsCopy = {
     advancedControl: "允許執行中追加及原生佇列",
     organize: "允許重新命名及封存對話",
     settings: "允許修改任務模型及模式",
-    extendedApproval: "允許原生延伸核准（含工作階段及永久規則）",
+    extendedApproval: "允許原生延伸核准（含對話及永久規則）",
     accept: "確認授權",
     reject: "拒絕",
     revoke: "撤銷",

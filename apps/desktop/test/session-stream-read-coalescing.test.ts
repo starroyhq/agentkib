@@ -217,6 +217,52 @@ describe("session stream snapshot reads", () => {
     second.resolve(snapshot("blocked"));
   });
 
+  it.each([0, 2_000])(
+    "refreshes all three independent views without reporting contention as a failure (%i ms)",
+    async (delay) => {
+      vi.useFakeTimers();
+      const trace = vi.spyOn(activity, "recordSessionSnapshotRead");
+      let refreshing = false;
+      let revision = 0;
+      const { hub, notify } = createHub(async () => {
+        const next = {
+          ...snapshot(),
+          live: { ...snapshot().live, revision: ++revision, sendEnabled: true },
+        };
+        if (refreshing && delay) await new Promise((resolve) => setTimeout(resolve, delay));
+        return next;
+      });
+      try {
+        const subscriptions = [];
+        for (let view = 0; view < 3; view++)
+          subscriptions.push(
+            await hub.subscribe("session", undefined, {
+              workspaceId: "approved-workspace",
+              current: () => true,
+              check: async () => true,
+            }),
+          );
+        refreshing = true;
+        await vi.advanceTimersByTimeAsync(20_000);
+
+        const snapshots = notify.mock.calls
+          .map(([event]) => event)
+          .filter((event) => event.type === "snapshot");
+        expect(snapshots.every(({ payload }) => payload.live.sendEnabled === true)).toBe(true);
+        expect(trace).not.toHaveBeenCalledWith(
+          "session",
+          expect.objectContaining({ phase: "failed" }),
+        );
+        for (const { subscriptionId } of subscriptions)
+          expect(
+            snapshots.filter((event) => event.subscriptionId === subscriptionId).length,
+          ).toBeGreaterThan(1);
+      } finally {
+        trace.mockRestore();
+      }
+    },
+  );
+
   it("backs off a healthy poll during global read exhaustion without publishing unavailability", async () => {
     vi.useFakeTimers();
     const stuck = deferred<Snapshot>();

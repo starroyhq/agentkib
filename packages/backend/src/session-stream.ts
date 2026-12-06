@@ -102,6 +102,7 @@ interface Source {
   catalog?: SessionCatalogStream;
   catalogActivityTimer?: ReturnType<typeof setTimeout>;
   polling?: boolean;
+  waitingForReadSlotSince?: number;
   pollFailures?: number;
   removedItemIds: Set<string>;
   removedTurnIds: Set<string>;
@@ -819,16 +820,19 @@ export class SessionStreamHub {
   #poll(): void {
     if (this.#closed) return;
     const now = Date.now();
-    for (const source of this.#sources.values()) {
+    // A view waiting for a session slot keeps its place across polls and scope rechecks.
+    const sources = [...this.#sources.values()].sort(
+      (a, b) => (a.waitingForReadSlotSince ?? now) - (b.waitingForReadSlotSince ?? now),
+    );
+    for (const source of sources) {
       const { sessionId, scope } = source;
       if (scope && scope.nextCheck <= now) this.#recheckScope(source);
       if (source.polling || !this.#available(source)) continue;
       const pending = source.catalog?.take(source.snapshot.live, now, this.catalogScope?.());
       if (pending && typeof pending === "object") this.#publishCatalogChange(source, pending);
       if (typeof pending !== "string" && source.nextPollAt > now) continue;
-      source.nextPollAt = now + (sessionId ? SNAPSHOT_INTERVAL_MS : CATALOG_RECONCILE_MS);
       // A slow provider read occupies only its own session's poll slot.
-      void this.#pollSource(sessionId, source, pending === "refresh");
+      void this.#pollSource(sessionId, source, now, pending === "refresh");
     }
   }
 
@@ -845,14 +849,21 @@ export class SessionStreamHub {
     this.#broadcastLatest(source, continuationOnly);
   }
 
-  async #pollSource(sessionId: string, source: Source, forceCatalog = false): Promise<void> {
+  async #pollSource(
+    sessionId: string,
+    source: Source,
+    now: number,
+    forceCatalog: boolean,
+  ): Promise<void> {
     const started = performance.now();
     const historyRevision = source.historyRevision;
     let retryDelay = 0;
+    source.nextPollAt = now + (sessionId ? SNAPSHOT_INTERVAL_MS : CATALOG_RECONCILE_MS);
     source.polling = true;
     source.catalog?.beginRead(this.catalogScope?.());
     try {
       const read = await this.#snapshotReads.read(sessionId, source);
+      source.waitingForReadSlotSince = undefined;
       if (this.#sources.get(source.key) !== source || !this.#available(source)) return;
       source.pollFailures = 0;
       if (source.catalog) {
@@ -889,9 +900,13 @@ export class SessionStreamHub {
       this.#publishReadSnapshot(sessionId, source, snapshot);
     } catch (error) {
       if (error instanceof SessionSnapshotCapacityError) {
-        retryDelay = MAX_SNAPSHOT_RETRY_MS;
+        if (error.scope === "session") {
+          source.waitingForReadSlotSince ??= now;
+          source.nextPollAt = Math.min(source.nextPollAt, now);
+        } else retryDelay = MAX_SNAPSHOT_RETRY_MS;
         return;
       }
+      source.waitingForReadSlotSince = undefined;
       // Persistent provider errors should not spend a poll every 250 ms.
       const failures = (source.pollFailures ?? 0) + 1;
       source.pollFailures = failures;
@@ -913,8 +928,8 @@ export class SessionStreamHub {
         if (unavailable) this.#publishReadSnapshot(sessionId, source, unavailable);
       }
     } finally {
-      // A successful scope recheck can request an immediate read during this poll.
-      if (sessionId && source.nextPollAt !== 0) {
+      // A scope recheck or a waiting view can keep the source due for the next poll.
+      if (sessionId && source.nextPollAt > now) {
         const elapsedDelay = Math.min(2_000, Math.ceil((performance.now() - started) * 4));
         const nextPollAt = Date.now() + Math.max(elapsedDelay, retryDelay);
         source.nextPollAt = Math.max(source.nextPollAt, nextPollAt);

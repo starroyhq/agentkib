@@ -16,6 +16,7 @@ type Key = string | symbol;
 type Source = { key: Key; historyRevision: number; pollFailures?: number };
 type Snapshot = SessionStreamSnapshot;
 type Read = (id: string, signal: AbortSignal) => Promise<Snapshot>;
+type ReadSlot = { deadline: number };
 type Pending = {
   source: Source | undefined;
   revision: number | undefined;
@@ -25,7 +26,7 @@ type Pending = {
 };
 
 export class SessionSnapshotCapacityError extends Error {
-  constructor() {
+  constructor(readonly scope: "session" | "global") {
     super(REMOTE_ERROR_CODES.queueFull);
   }
 }
@@ -38,7 +39,7 @@ function readReason(error: unknown): RemoteErrorCode {
 export class SessionSnapshotReads {
   #pending = new Map<Key, Pending>();
   #active = new Set<Pending>();
-  #outstanding = new Map<string, number>();
+  #outstanding = new Map<string, Set<ReadSlot>>();
   #outstandingCount = 0;
 
   constructor(private readonly load: Read) {}
@@ -62,13 +63,16 @@ export class SessionSnapshotReads {
         ...(reason && { reason }),
       });
     };
-    const outstanding = this.#outstanding.get(id) ?? 0;
-    if (id && outstanding >= MAX_READS_PER_SESSION) {
+    const slots = this.#outstanding.get(id) ?? new Set<ReadSlot>();
+    if (slots.size >= MAX_READS_PER_SESSION) {
+      if ([...slots].some(({ deadline }) => deadline > started))
+        return Promise.reject(new SessionSnapshotCapacityError("session"));
       trace("failed", REMOTE_ERROR_CODES.queueFull);
       return Promise.reject(new Error(REMOTE_ERROR_CODES.queueFull));
     }
     if (id && this.#outstandingCount >= MAX_OUTSTANDING_READS)
-      return Promise.reject(new SessionSnapshotCapacityError());
+      return Promise.reject(new SessionSnapshotCapacityError("global"));
+    const slot = { deadline: started + READ_TIMEOUT_MS };
 
     const controller = new AbortController();
     let resolve!: (snapshot: Snapshot) => void;
@@ -81,7 +85,7 @@ export class SessionSnapshotReads {
     const cancel = () => finish(undefined, new Error("session-stream-unavailable"), true);
     const expire = () => finish(undefined, new Error(REMOTE_ERROR_CODES.deadlineExceeded));
     const complete = (value: Snapshot) => {
-      if (id && performance.now() - started >= READ_TIMEOUT_MS) expire();
+      if (id && performance.now() >= slot.deadline) expire();
       else finish(value);
     };
     const pending: Pending = { source, revision, promise, complete, cancel };
@@ -106,7 +110,8 @@ export class SessionSnapshotReads {
     this.#pending.set(key, pending);
     this.#active.add(pending);
     if (id) {
-      this.#outstanding.set(id, outstanding + 1);
+      slots.add(slot);
+      this.#outstanding.set(id, slots);
       this.#outstandingCount++;
     }
     let task;
@@ -118,9 +123,8 @@ export class SessionSnapshotReads {
     const settled = () => {
       running = false;
       if (!id) return;
-      const remaining = this.#outstanding.get(id)! - 1;
-      if (remaining) this.#outstanding.set(id, remaining);
-      else this.#outstanding.delete(id);
+      slots.delete(slot);
+      if (!slots.size) this.#outstanding.delete(id);
       this.#outstandingCount--;
     };
     void task.then(

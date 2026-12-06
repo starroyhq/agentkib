@@ -98,12 +98,28 @@ export function quotaSample(
   provider?: QuotaProvider,
   account?: QuotaAccount,
 ) {
-  const measuredAt = account?.updated_at ?? provider?.updated_at ?? provider?.fetched_at;
+  const sourceMeasuredAt = provider?.updated_at ?? provider?.fetched_at;
+  const measuredAt = account?.updated_at ?? sourceMeasuredAt;
+  const staleAfter = snapshot.stale_after_seconds * 1000;
+  const staleAt = Date.parse(measuredAt ?? snapshot.generated_at) + staleAfter;
+  const freshness: QuotaSnapshot["freshness"] =
+    provider?.refresh_state === "failed"
+      ? "stale"
+      : sourceMeasuredAt
+        ? "fresh"
+        : snapshot.freshness;
+
   return {
-    measuredAt: measuredAt ?? snapshot.fetched_at,
-    staleAt: Date.parse(measuredAt ?? snapshot.generated_at) + snapshot.stale_after_seconds * 1000,
-    failed: provider?.refresh_state === "failed" || (!measuredAt && snapshot.freshness !== "fresh"),
+    measuredAt,
+    staleAt: sourceMeasuredAt
+      ? Math.min(staleAt, Date.parse(sourceMeasuredAt) + staleAfter)
+      : staleAt,
+    freshness,
   };
+}
+
+export function quotaFreshness(sample: ReturnType<typeof quotaSample>, now: number) {
+  return sample.freshness === "fresh" && !(sample.staleAt > now) ? "stale" : sample.freshness;
 }
 
 export function quotaSeverity(remaining: number): QuotaSeverity {

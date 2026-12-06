@@ -189,6 +189,37 @@ describe("quota navigation's independent agent remaining values", () => {
     expect(exhausted.used_percent).toBe(104);
   });
 
+  it.each(["source", "account"] as const)(
+    "keeps a successful Claude sample with an aged %s stale after refreshing Codex",
+    (aged) => {
+      const fresh = new Date().toISOString();
+      const old = new Date(Date.now() - 600_000).toISOString();
+      const codex = { ...provider("codex", [quotaWindow(62)]), updated_at: old };
+      const claude = {
+        ...provider(
+          "claude-code",
+          [],
+          [{ ...account("claude-work", 29), updated_at: aged === "account" ? old : fresh }],
+        ),
+        updated_at: aged === "source" ? old : fresh,
+        refresh_state: "succeeded" as const,
+      };
+      const view = render(button(snapshot([codex, claude], { age: 600_000 })));
+      const navigation = screen.getByRole("button", { name: "Quota" });
+      expect(navigation).toHaveAccessibleDescription(
+        "Codex: 62% remaining · Lowest remaining · Stale data; Claude Code: 29% remaining · Lowest remaining · Stale data",
+      );
+
+      view.rerender(
+        button(snapshot([{ ...codex, windows: [quotaWindow(81)], updated_at: fresh }, claude])),
+      );
+
+      expect(navigation).toHaveAccessibleDescription(
+        "Codex: 81% remaining · Lowest remaining; Claude Code: 29% remaining · Lowest remaining · Stale data",
+      );
+    },
+  );
+
   it("keeps exact exhausted and full values, then updates the same mounted navigation button", () => {
     const view = render(
       button(

@@ -3,7 +3,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import type { QuotaProvider, QuotaSnapshot } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { cn } from "cn";
-import { flattenQuotaWindows, quotaRemaining, quotaSample } from "./quota";
+import { flattenQuotaWindows, quotaFreshness, quotaRemaining, quotaSample } from "./quota";
 import { useQuotaClock } from "./QuotaDisplay";
 
 const agents = [
@@ -67,7 +67,7 @@ export function QuotaNavigationButton({
   const now = useQuotaClock(NaN, Number.isFinite(nextExpiry) ? nextExpiry : NaN);
   const segments = sampled.map(({ sample, item, ...agent }) => {
     const remaining = item?.remaining;
-    const stale = !!sample && (sample.failed || !(sample.staleAt > now));
+    const stale = !!sample && quotaFreshness(sample, now) !== "fresh";
     return {
       ...agent,
       item,

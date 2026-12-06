@@ -13,6 +13,7 @@ import {
   compareQuotaProviders,
   isQuotaProviderSupported,
   lowestRemaining,
+  quotaFreshness,
   quotaSeverity,
   quotaRemaining,
   quotaSample,
@@ -158,7 +159,7 @@ export function QuotaPanel({
   const windows = visibleQuotaWindows(provider, preferences);
   const sample = quotaSample(snapshot, provider);
   const now = useQuotaClock(NaN, sample.staleAt);
-  const stale = sample.failed || !(sample.staleAt > now);
+  const stale = quotaFreshness(sample, now) !== "fresh";
   return (
     <section
       aria-label={provider.name}
@@ -173,7 +174,9 @@ export function QuotaPanel({
             stale && "text-[var(--mb-waiting)]",
           )}
         >
-          {stale ? tr("quota.freshness.stale") : formatRelativeTime(sample.measuredAt)}
+          {stale
+            ? tr("quota.freshness.stale")
+            : formatRelativeTime(sample.measuredAt ?? snapshot.fetched_at)}
         </span>
         <Button
           variant="bare"
@@ -219,7 +222,7 @@ function QuotaBar({
   const known = displayRemaining !== undefined;
   const remaining = displayRemaining ?? 0;
   const severity = known ? quotaSeverity(remaining) : undefined;
-  const stale = sample.failed || !(sample.staleAt > now);
+  const stale = quotaFreshness(sample, now) !== "fresh";
   const reset =
     !Number.isFinite(resetAt) || resetAt <= now
       ? undefined

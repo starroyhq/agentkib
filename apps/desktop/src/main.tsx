@@ -49,6 +49,7 @@ async function bootstrap() {
   await initializeI18n(locale);
   // The menu bar popover is its own window with the same bundle; it has no router.
   const popover = new URLSearchParams(window.location.search).get("surface") === "menubar";
+  if (popover) document.documentElement.dataset.surface = "menubar";
   const app = popover ? <MenuBarPopover /> : <RouterProvider router={createAppRouter()} />;
   createRoot(document.getElementById("root")!).render(
     <StrictMode>

@@ -962,6 +962,7 @@ function registerShellIpc(): void {
     if (typeof height !== "number") throw new TypeError("height must be a number");
     nativeShell?.resizePopover(event.sender, height);
   });
+  handle("agentkib:shell:popover-material", () => nativeShell?.popoverMaterial() ?? "solid");
   handle("agentkib:shell:quit", async (event, input: unknown) => {
     const trusted =
       event.sender === mainWindow?.webContents && event.senderFrame === event.sender.mainFrame;

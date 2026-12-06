@@ -385,9 +385,6 @@
     "apps/desktop/src/features/mcp/mcp-targets.ts": {
       "comment: Empty targets retain the legacy all-Agents meaning; deselecting the last target": 1
     },
-    "apps/desktop/src/features/menubar/menubar-new-session.tsx": {
-      "identifier: newSessionPermissionFallbackTitle": 2
-    },
     "apps/desktop/src/features/remote/WebAccessSettings.test.tsx": {
       "identifier: legacyUrl": 2
     },

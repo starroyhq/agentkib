@@ -36,7 +36,7 @@
     }
 
     & .reader-composer {
-      box-shadow: inset 0 1px var(--border);
+      border-top: 1px solid var(--border);
     }
 
     & [data-slot="session-image-preview-close"] {
@@ -50,9 +50,9 @@
 
     & .session-index-list {
       mask-image: none;
-      box-shadow:
-        inset 0 clamp(0px, var(--session-index-top, 0px), 1px) var(--border),
-        inset 0 calc(-1 * clamp(0px, var(--session-index-bottom, 0px), 1px)) var(--border);
+      border-block: solid var(--border);
+      border-block-width: clamp(0px, var(--session-index-top, 0px), 1px)
+        clamp(0px, var(--session-index-bottom, 0px), 1px);
     }
 
     & .aui-table-scroll {
@@ -89,13 +89,16 @@
 }
 
 @media (prefers-contrast: more), (forced-colors: active) {
-  html:root:not([data-surface="menubar"]) {
+  /* Outrank the desktop palette selectors with both theme attributes. */
+  html:root[data-theme]:not([data-surface="menubar"]) {
     --border: color-mix(in srgb, var(--foreground) 65%, var(--background));
     --border-subtle: var(--border);
     --input: var(--border);
     --sidebar-border: var(--border);
     --muted-foreground: var(--foreground);
+  }
 
+  html:root:not([data-surface="menubar"]) {
     /* Inset outlines add the edge without shifting a card or taking over focus rings. */
     &
       :where(

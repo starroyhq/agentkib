@@ -116,6 +116,8 @@ test("fails the first matching requests as often as the rule says, then replies"
   const log = readFileSync(path.join(root, "loopback-requests.jsonl"), "utf8");
   assert.equal(log.trim().split("\n").length, 3);
   assert.doesNotMatch(log, /SYNTH-REPORT-1|SYNTH-EARLIER-TURN/);
+  assert.equal(server.address, "127.0.0.1");
+  assert.equal(server.url, `http://127.0.0.1:${server.port}`);
   assert.equal(readFileSync(path.join(root, "model-port"), "utf8"), String(server.port));
   if (process.platform !== "win32") {
     assert.equal(statSync(path.join(root, "model-port")).mode & 0o777, 0o600);
@@ -287,6 +289,8 @@ test("rejects invalid rules", (t) => {
     { rules: [{ id: "a", match: "x", fail: { status: 200 } }] },
     { rules: [{ id: "a", match: "x", fail: { status: 500, times: 0 } }] },
     { rules: [{ id: "a", match: "x", hold: { until: "../outside" } }] },
+    { rules: [{ id: "a", match: "x", hold: { until: "." } }] },
+    { rules: [{ id: "a", match: "x", hold: { until: ".." } }] },
     { rules: [{ id: "a", match: "x", delayMs: 600_001 }] },
     { rules: [{ id: "a", match: "x", reply: "y", tool: { name: "worker_send", input: {} } }] },
     { rules: [{ id: "a", match: "x", when: { stream: "yes" } }] },
@@ -305,7 +309,11 @@ test("rejects invalid rules", (t) => {
 test("only runs inside a canonical temporary sandbox", async (t) => {
   const root = sandbox(t);
   assert.equal(assertSandboxRoot(root), root);
-  assert.throws(() => assertSandboxRoot(process.cwd()), /canonical temporary sandbox/);
+  // The filesystem root is never a temporary directory, wherever the checkout lives.
+  assert.throws(
+    () => assertSandboxRoot(path.parse(process.cwd()).root),
+    /canonical temporary sandbox/,
+  );
   const link = path.join(sandbox(t), "link");
   symlinkSync(root, link, "junction");
   assert.throws(() => assertSandboxRoot(link), /canonical temporary sandbox/);
@@ -327,12 +335,19 @@ test(
     const cli = path.join(root, "cli.cjs");
     writeFileSync(
       cli,
-      `#!${process.execPath}\nconst e = process.env;\nconsole.log(JSON.stringify({args: process.argv.slice(2), base: e.ANTHROPIC_BASE_URL, token: e.ANTHROPIC_AUTH_TOKEN, key: e.ANTHROPIC_API_KEY ?? null, traffic: e.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC}));\n`,
+      `#!${process.execPath}\nconst e = process.env;\nconsole.log(JSON.stringify({args: process.argv.slice(2), base: e.ANTHROPIC_BASE_URL, token: e.ANTHROPIC_AUTH_TOKEN, key: e.ANTHROPIC_API_KEY ?? null, oauth: e.CLAUDE_CODE_OAUTH_TOKEN ?? null, traffic: e.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, memory: e.CLAUDE_CODE_DISABLE_AUTO_MEMORY, updater: e.DISABLE_AUTOUPDATER, toolSearch: e.ENABLE_TOOL_SEARCH}));\n`,
       { mode: 0o700 },
     );
     assert.throws(
       () => writeLoopbackClaude({ root, bin, claude: path.join(bin, "claude") }),
       /outside the wrapper/,
+    );
+    // A home outside this sandbox would let the real CLI read a real ~/.claude.
+    const otherHome = path.join(sandbox(t), "home");
+    mkdirSync(path.join(otherHome, ".claude"), { recursive: true });
+    assert.throws(
+      () => writeLoopbackClaude({ root, bin, claude: cli, home: otherHome }),
+      /bin and home must be canonical folders in the sandbox/,
     );
     const wrapper = writeLoopbackClaude({ root, bin, claude: cli });
     assert.equal(wrapper, path.join(bin, "claude"));
@@ -341,6 +356,7 @@ test(
       HOME: home,
       CLAUDE_CONFIG_DIR: path.join(home, ".claude"),
       ANTHROPIC_API_KEY: "must-not-pass",
+      CLAUDE_CODE_OAUTH_TOKEN: "must-not-pass",
     };
     const run = (env) => spawnSync(wrapper, ["--print", "it's quoted"], { env, encoding: "utf8" });
     assert.equal(run(environment).status, 70);
@@ -352,7 +368,11 @@ test(
       base: "http://127.0.0.1:43210",
       token: "agentkib-loopback",
       key: null,
+      oauth: null,
       traffic: "1",
+      memory: "1",
+      updater: "1",
+      toolSearch: "false",
     });
     const elsewhere = run({ ...environment, HOME: root });
     assert.equal(elsewhere.status, 70);

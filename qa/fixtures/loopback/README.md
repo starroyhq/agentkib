@@ -4,7 +4,8 @@
 
 - `startClaudeLoopback({ root })` 启动服务，把端口写到 `<root>/model-port`。调用端负责 `close()`，它会结束挂起的请求再停服务。也可以单独运行 `node qa/fixtures/loopback/claude-loopback.mjs <root> [--control <file>]`，收到 SIGINT 或 SIGTERM 时退出。
 - `writeLoopbackClaude({ root, bin, claude })` 写出 `<bin>/claude`，`claude` 是真 CLI 的绝对路径。包装要求 `HOME` 是 `<root>/home`、`CLAUDE_CONFIG_DIR` 是 `<root>/home/.claude`，否则以 70 退出。它去掉 `ANTHROPIC_API_KEY` 和 `CLAUDE_CODE_OAUTH_TOKEN`，把 CLI 指向回环，再 `exec` 真 CLI。`bin` 要放在沙盒 `PATH` 的最前面。
-- 沙盒根目录必须是临时目录下的规范路径，先取 `realpath`。用 `.github/scripts/desktop-acceptance-launch.mjs` 时，在 `prepare` 回调里传 `context.scratch` 和 `context.fixtureBin`。
+- 沙盒根目录必须是临时目录下的规范路径，先取 `realpath`。
+- **真 CLI 只在 `sandbox-exec` 沙盒里用**，例如 `.github/scripts/desktop-acceptance-launch.mjs`：在 `prepare` 回调里传 `context.scratch` 和 `context.fixtureBin`。包装只管 `HOME`、`CLAUDE_CONFIG_DIR` 和两个凭据变量。钥匙串、出网、切换供应商和代理的环境变量、系统级 managed settings、工作目录里的项目 `.claude/`，都靠启动器的白名单环境和 `sandbox-exec` 挡。
 
 ## 控制文件
 
@@ -37,7 +38,7 @@
 - `fail` 让前 `times` 次匹配返回这个状态码，之后正常回复；不写 `times` 就一直失败。
   - 默认带 `x-should-retry: false`，CLI 不会自己重试；写 `retry: true` 时改为 `true`。
   - 次数按规则 ID 记在服务内存里，服务重启后从头算。
-- `hold` 等 `<root>/<until>` 出现再回复。
+- `hold` 等 `<root>/<until>` 出现再回复。`until` 是沙盒根目录里的单个文件名，不能只由点组成。
   - 等待发生在响应头之前，所以 CLI 一帧也收不到。
   - 超过 `timeoutMs` 回 504。默认 120 秒，最多 600 秒。
   - 客户端断开后不再等。

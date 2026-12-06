@@ -27,7 +27,8 @@ const errorTypes = {
   529: "overloaded_error",
 };
 const ruleId = /^[A-Za-z0-9._-]{1,64}$/;
-const fileName = /^[A-Za-z0-9._-]{1,128}$/;
+// A file name in the sandbox root; "." and ".." would always exist.
+const fileName = /^(?!\.+$)[A-Za-z0-9._-]{1,128}$/;
 
 const within = (base, entry) => entry.startsWith(base + path.sep);
 
@@ -300,11 +301,12 @@ export async function startClaudeLoopback({
     server.once("error", reject);
     server.listen(0, host, resolve);
   });
-  const { port } = server.address();
+  const { address, port } = server.address();
   writeFileSync(path.join(sandbox, "model-port"), String(port), { mode: 0o600 });
   return {
+    address,
     port,
-    url: `http://${host}:${port}`,
+    url: `http://${address}:${port}`,
     requests: context.requests,
     close: () =>
       new Promise((resolve) => {

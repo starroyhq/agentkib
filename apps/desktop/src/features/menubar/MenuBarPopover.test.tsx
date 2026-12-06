@@ -9,8 +9,10 @@ import { initializeI18n, tr } from "@/core/i18n";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import type { HomeReplies } from "@/features/home/home-replies";
 import { homeSessionGroups } from "@/features/home/home-sessions";
-import { formatElapsed, MenuBarSessions } from "./menubar-sessions";
-import { MenuBarRemote } from "./menubar-remote";
+import { filterMenuBarReview, MenuBarSessions, summarizeMenuBarRunning } from "./menubar-sessions";
+import { MenuBarRemote, MenuBarRemotePill, useMenuBarRemote } from "./menubar-remote";
+import { usePopoverMaterial } from "./use-popover";
+import type { PopoverMaterial } from "../../../electron/api";
 import type { WebAdminStatus } from "../../../electron/main/web/service";
 import type {
   DesktopAccountRequest,
@@ -42,6 +44,17 @@ function session(
     sidechain: false,
     availability: "readable",
     ...extra,
+  };
+}
+
+function unreadResult(outcome: "completed" | "failed" = "completed") {
+  return {
+    source: "agentkib" as const,
+    status: "unread" as const,
+    freshness: "current" as const,
+    version: "1",
+    firstUnread: { type: "result" as const, resultId: "r", turnId: "t" },
+    latestResult: { id: "r", turnId: "t", itemId: null, outcome, completedAt: null },
   };
 }
 
@@ -98,14 +111,7 @@ const appRunSession = session("codex-app", "Check the nightly retries", {
   externalTurn: { status: "running", startedAt: "2026-11-11T09:55:48.000Z" },
 });
 const doneSession = session("done", "Tidy the release notes", {
-  readState: {
-    source: "agentkib",
-    status: "unread",
-    freshness: "current",
-    version: "1",
-    firstUnread: { type: "result", resultId: "r", turnId: "t" },
-    latestResult: { id: "r", turnId: "t", itemId: null, outcome: "completed", completedAt: null },
-  },
+  readState: unreadResult("completed"),
 });
 
 function renderSessions(
@@ -113,22 +119,22 @@ function renderSessions(
   {
     value,
     expanded,
-    now = Date.parse("2026-11-11T10:00:00.000Z"),
-  }: { value?: HomeReplies; expanded?: string; now?: number } = {},
+    runningExpanded,
+  }: { value?: HomeReplies; expanded?: string; runningExpanded?: boolean } = {},
 ) {
   const props = { onExpand: vi.fn(), onOpen: vi.fn() };
-  render(
+  const rendered = render(
     <MenuBarSessions
       groups={homeSessionGroups(sessions, { recent: 0 })}
       describe={(item) => ({ title: item.title ?? item.id, workspace: workspace.name })}
       replies={value}
       workspacePath={() => workspace.path}
-      now={now}
       expanded={expanded}
+      runningExpanded={runningExpanded}
       {...props}
     />,
   );
-  return props;
+  return { ...props, unmount: rendered.unmount };
 }
 
 const home = homeSessionCopy("en-US");
@@ -140,7 +146,7 @@ describe("menu bar sessions", () => {
   beforeAll(() => initializeI18n("en-US"));
   afterEach(cleanup);
 
-  it("lists what waits, then what runs, then unread results", () => {
+  it("lists what waits, a collapsed 1-line running summary, and unread results", () => {
     renderSessions([doneSession, runningSession, questionSession, approvalSession]);
     const regions = screen
       .getAllByRole("region")
@@ -152,32 +158,210 @@ describe("menu bar sessions", () => {
     expect(
       within(group(home.needsYou)).getByRole("button", { name: /Fix the login timeout/ }),
     ).toHaveTextContent(`northstar-api · ${card.waitingApproval}`);
+
+    const inProgress = group(home.inProgress);
+    const summaryButton = within(inProgress).getByRole("button", {
+      name: tr("menubar.runningSummary", { count: 1 }),
+    });
+    expect(summaryButton).toHaveAttribute("aria-expanded", "false");
+    expect(within(inProgress).queryByText("Refactor the canvas drag")).not.toBeInTheDocument();
+
+    fireEvent.click(summaryButton);
+    expect(summaryButton).toHaveAttribute("aria-expanded", "true");
     expect(
-      within(group(home.inProgress)).getByRole("button", { name: /Refactor the canvas drag/ }),
+      within(inProgress).getByRole("button", { name: /Refactor the canvas drag/ }),
     ).toHaveTextContent(`northstar-api · ${tr("menubar.placeTerminal")}`);
+
     expect(
       within(group(read.pending)).getByRole("button", { name: /Tidy the release notes/ }),
     ).toHaveTextContent(`northstar-api · ${read.completed}`);
   });
 
-  it("counts a running turn's time to the second", () => {
-    renderSessions([appRunSession]);
-    expect(
-      within(group(home.inProgress)).getByRole("button", { name: /Check the nightly retries/ }),
-    ).toHaveTextContent(`Codex · ${formatElapsed(4 * 60_000 + 12_000, tr)}`);
-    expect(formatElapsed(4 * 60_000 + 12_000, tr)).toBe("4m 12s");
-    expect(formatElapsed(42_000, tr)).toBe("42s");
-    expect(formatElapsed(2 * 3_600_000 + 5 * 60_000, tr)).toBe("2h 5m");
+  it("hides in-progress completely when 0 sessions run and shows lead/worker breakdown for 5 mixed sessions", () => {
+    const { unmount } = renderSessions([doneSession]);
+    expect(screen.queryByRole("region", { name: home.inProgress })).not.toBeInTheDocument();
+    unmount();
+
+    const mixed = [
+      session("lead-1", "Coordinate release", {
+        continuation: { status: "running", executionLocation: "agentkib" },
+        orchestration: { role: "lead", workers: 4, paused: false },
+      }),
+      ...Array.from({ length: 4 }, (_, index) =>
+        session(`worker-${index + 1}`, `Worker lane ${index + 1}`, {
+          continuation: { status: "running", executionLocation: "agentkib" },
+          orchestration: { role: "worker", leadId: "lead-1", name: `worker-${index + 1}` },
+        }),
+      ),
+    ];
+    expect(summarizeMenuBarRunning(mixed.map((item) => ({ session: item })))).toEqual({
+      total: 5,
+      leads: 1,
+      workers: 4,
+      hasBreakdown: true,
+    });
+
+    renderSessions(mixed);
+    const inProgress = group(home.inProgress);
+    const toggle = within(inProgress).getByRole("button", {
+      name: /Running 5 sessions/,
+    });
+    expect(toggle).toHaveTextContent("Running 5 sessions");
+    expect(toggle).toHaveTextContent("1 Project Agent · 4 Worker");
+    fireEvent.click(toggle);
+    // Expanded preview is capped at 3 items.
+    expect(within(inProgress).getAllByRole("listitem")).toHaveLength(3);
   });
 
-  it("formats elapsed durations compactly in zh-CN", async () => {
-    await initializeI18n("zh-CN");
+  it("omits running breakdown when only one session role is active", () => {
+    const workersOnly = Array.from({ length: 4 }, (_, index) =>
+      session(`worker-only-${index + 1}`, `Worker task ${index + 1}`, {
+        continuation: { status: "running", executionLocation: "agentkib" },
+        orchestration: { role: "worker", leadId: "lead-1", name: `worker-${index + 1}` },
+      }),
+    );
+    const { unmount } = renderSessions(workersOnly);
+    const workersToggle = within(group(home.inProgress)).getByRole("button", {
+      name: /Running 4 sessions/,
+    });
+    expect(workersToggle).toHaveTextContent(/^Running 4 sessions$/);
+    expect(workersToggle).not.toHaveTextContent(/Project Agent|Worker/);
+    unmount();
+
+    const leadsOnly = [
+      session("lead-a", "Lead A", {
+        continuation: { status: "running", executionLocation: "agentkib" },
+        orchestration: { role: "lead", workers: 0, paused: false },
+      }),
+      session("lead-b", "Lead B", {
+        continuation: { status: "running", executionLocation: "agentkib" },
+        orchestration: { role: "lead", workers: 0, paused: false },
+      }),
+    ];
+    renderSessions(leadsOnly);
+    const leadsToggle = within(group(home.inProgress)).getByRole("button", {
+      name: /Running 2 sessions/,
+    });
+    expect(leadsToggle).toHaveTextContent(/^Running 2 sessions$/);
+    expect(leadsToggle).not.toHaveTextContent(/Project Agent|Worker/);
+  });
+
+  it("matches ui-terminology Project Agent and Worker labels across all four locales", async () => {
     try {
-      expect(formatElapsed(27_000, tr)).toBe("27s");
-      expect(formatElapsed(4 * 60_000 + 12_000, tr)).toBe("4m 12s");
-      expect(formatElapsed(2 * 3_600_000 + 5 * 60_000, tr)).toBe("2h 5m");
+      await initializeI18n("zh-CN");
+      expect(tr("menubar.runningBreakdown", { leads: 1, workers: 4 })).toBe(
+        "1 项目 Agent · 4 Worker",
+      );
+      await initializeI18n("zh-Hant");
+      expect(tr("menubar.runningBreakdown", { leads: 1, workers: 4 })).toBe(
+        "1 專案 Agent · 4 Worker",
+      );
+      await initializeI18n("en-US");
+      expect(tr("menubar.runningBreakdown", { leads: 1, workers: 4 })).toBe(
+        "1 Project Agent · 4 Worker",
+      );
+      await initializeI18n("ja-JP");
+      expect(tr("menubar.runningBreakdown", { leads: 1, workers: 4 })).toBe(
+        "1 プロジェクト Agent · 4 ワーカー",
+      );
     } finally {
       await initializeI18n("en-US");
+    }
+  });
+
+  it("drops ordinary completed workers from review, keeps leads, standalone and failed workers, and caps at 3", () => {
+    const workerDone1 = session("worker-done-1", "Background worker finished 1", {
+      readState: unreadResult("completed"),
+      orchestration: { role: "worker", leadId: "lead-1", name: "api" },
+    });
+    const workerDone2 = session("worker-done-2", "Background worker finished 2", {
+      readState: unreadResult("completed"),
+      orchestration: { role: "worker", leadId: "lead-1", name: "ui" },
+    });
+    const workerFailed = session("worker-failed", "Worker build failed", {
+      updated_at: "2026-11-11T10:05:00.000Z",
+      readState: unreadResult("failed"),
+      orchestration: { role: "worker", leadId: "lead-1", name: "tests" },
+    });
+    const leadDone = session("lead-done", "Lead summary ready", {
+      updated_at: "2026-11-11T10:04:00.000Z",
+      readState: unreadResult("completed"),
+      orchestration: { role: "lead", workers: 3, paused: false },
+    });
+    const standalone1 = session("s1", "Standalone review 1", {
+      updated_at: "2026-11-11T10:03:00.000Z",
+      readState: unreadResult("completed"),
+    });
+    const standalone2 = session("s2", "Standalone review 2", {
+      updated_at: "2026-11-11T10:02:00.000Z",
+      readState: unreadResult("completed"),
+    });
+
+    const groups = homeSessionGroups(
+      [workerDone1, workerDone2, workerFailed, leadDone, standalone1, standalone2],
+      { recent: 0 },
+    );
+    expect(filterMenuBarReview(groups.review).map((item) => item.session.id)).toEqual([
+      "worker-failed",
+      "lead-done",
+      "s1",
+      "s2",
+    ]);
+
+    renderSessions([workerDone1, workerDone2, workerFailed, leadDone, standalone1, standalone2]);
+    const reviewRegion = group(read.pending);
+    expect(within(reviewRegion).getByRole("heading")).toHaveTextContent(`${read.pending}4`);
+    const items = within(reviewRegion).getAllByRole("listitem");
+    expect(items).toHaveLength(3);
+    expect(within(reviewRegion).getByText("Worker build failed")).toBeInTheDocument();
+    expect(within(reviewRegion).getByText("Lead summary ready")).toBeInTheDocument();
+    expect(within(reviewRegion).getByText("Standalone review 1")).toBeInTheDocument();
+    expect(within(reviewRegion).queryByText("Standalone review 2")).not.toBeInTheDocument();
+    expect(
+      within(reviewRegion).queryByText("Background worker finished 1"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(reviewRegion).queryByText("Background worker finished 2"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("hides the review section entirely when only ordinary completed workers are unread", () => {
+    const workerDone = session("worker-only", "Quiet worker", {
+      readState: unreadResult("completed"),
+      orchestration: { role: "worker", leadId: "lead-1", name: "api" },
+    });
+    renderSessions([workerDone]);
+    expect(screen.queryByRole("region", { name: read.pending })).not.toBeInTheDocument();
+  });
+
+  it("omits AgentKib location on AgentKib-managed running rows and shows non-ticking relative time", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(Date.parse("2026-11-11T10:00:00.000Z"));
+      const managedRun = session("managed-run", "Run background verification", {
+        updated_at: "2026-11-11T09:56:00.000Z",
+        continuation: { status: "running", executionLocation: "agentkib" },
+      });
+      renderSessions([managedRun, runningSession, appRunSession], { runningExpanded: true });
+      const inProgress = group(home.inProgress);
+
+      const managedRow = within(inProgress).getByRole("button", {
+        name: /Run background verification/,
+      });
+      expect(managedRow).toHaveTextContent("northstar-api · 4 minutes ago");
+      expect(managedRow).not.toHaveTextContent("AgentKib");
+
+      const terminalRow = within(inProgress).getByRole("button", {
+        name: /Refactor the canvas drag/,
+      });
+      expect(terminalRow).toHaveTextContent(`northstar-api · ${tr("menubar.placeTerminal")}`);
+
+      const externalRow = within(inProgress).getByRole("button", {
+        name: /Check the nightly retries/,
+      });
+      expect(externalRow).toHaveTextContent("northstar-api · Codex · 4 minutes ago");
+    } finally {
+      vi.useRealTimers();
     }
   });
 
@@ -197,12 +381,28 @@ describe("menu bar sessions", () => {
     }
   });
 
-  it("answers the open approval in one click and folds once nothing waits", async () => {
+  it("answers the open approval in one click, keeps compact 1-line layout with Deny before primary Allow once, and folds once nothing waits", async () => {
     const { value, live } = replies();
     live.mockResolvedValueOnce(waiting).mockResolvedValueOnce({ ...waiting, approvals: [] });
     const props = renderSessions([approvalSession], { value, expanded: "approval" });
     expect(await screen.findByText("pnpm test --filter auth")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: card.allowOnce }));
+    // Compact approval card omits the redundant question heading when a command block is shown.
+    expect(screen.queryByText(/to run this command/i)).not.toBeInTheDocument();
+
+    const moreButton = screen.getByRole("button", { name: card.moreOptions });
+    const denyButton = screen.getByRole("button", { name: card.deny });
+    const allowButton = screen.getByRole("button", { name: card.allowOnce });
+    // Order: More options (left) -> Deny -> Allow once (primary, right).
+    expect(
+      moreButton.compareDocumentPosition(denyButton) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      denyButton.compareDocumentPosition(allowButton) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(allowButton).toHaveClass("bg-primary");
+    expect(denyButton).not.toHaveClass("bg-primary");
+
+    fireEvent.click(allowButton);
     await waitFor(() =>
       expect(value.reply).toHaveBeenCalledWith(approvalSession, {
         kind: "approve",
@@ -254,9 +454,9 @@ describe("menu bar sessions", () => {
     expect(props.onOpen).not.toHaveBeenCalled();
   });
 
-  it("stops a running turn from its row, which waits for the list to drop it", async () => {
+  it("stops a running turn from its expanded row, which waits for the list to drop it", async () => {
     const { value } = replies();
-    renderSessions([runningSession], { value });
+    renderSessions([runningSession], { value, runningExpanded: true });
     const stop = screen.getByRole("button", { name: tr("menubar.stop") });
     fireEvent.click(stop);
     await waitFor(() => expect(value.stop).toHaveBeenCalledWith(runningSession));
@@ -265,7 +465,7 @@ describe("menu bar sessions", () => {
 
   it("says when a turn cannot be stopped from here", async () => {
     const { value } = replies({ stop: vi.fn(async () => ({ status: "gone" as const })) });
-    renderSessions([runningSession], { value });
+    renderSessions([runningSession], { value, runningExpanded: true });
     fireEvent.click(screen.getByRole("button", { name: tr("menubar.stop") }));
     expect(await screen.findByRole("alert")).toHaveTextContent(tr("menubar.stopElsewhere"));
     expect(screen.getByRole("button", { name: tr("menubar.stop") })).toBeEnabled();
@@ -273,7 +473,7 @@ describe("menu bar sessions", () => {
 
   it("offers no stop for a turn another app runs", () => {
     const { value } = replies();
-    renderSessions([appRunSession], { value });
+    renderSessions([appRunSession], { value, runningExpanded: true });
     expect(screen.queryByRole("button", { name: tr("menubar.stop") })).not.toBeInTheDocument();
   });
 });
@@ -295,6 +495,11 @@ function remoteStatus(
   } as unknown as WebAdminStatus;
 }
 
+function RemotePillHarness({ status, onClick }: { status?: WebAdminStatus; onClick: () => void }) {
+  const remote = useMenuBarRemote(status, vi.fn(), vi.fn());
+  return <MenuBarRemotePill remote={remote} onClick={onClick} />;
+}
+
 describe("menu bar remote access", () => {
   const request = vi.fn();
   beforeAll(() => initializeI18n("en-US"));
@@ -305,14 +510,36 @@ describe("menu bar remote access", () => {
   afterEach(cleanup);
 
   it("stays out until remote access has been set up", () => {
-    const { container } = render(
+    const { container: menuContainer } = render(
       <MenuBarRemote
         status={remoteStatus(undefined)}
         onChanged={vi.fn()}
         onOpenSettings={vi.fn()}
       />,
     );
-    expect(container).toBeEmptyDOMElement();
+    expect(menuContainer).toBeEmptyDOMElement();
+
+    const { container: pillContainer } = render(
+      <RemotePillHarness status={remoteStatus(undefined)} onClick={vi.fn()} />,
+    );
+    expect(pillContainer).toBeEmptyDOMElement();
+  });
+
+  it("renders a compact device count pill when ready and an amber interrupted pill on disconnect", () => {
+    const onClick = vi.fn();
+    const { rerender } = render(
+      <RemotePillHarness status={remoteStatus({}, "ready")} onClick={onClick} />,
+    );
+    const onlinePill = screen.getByRole("button", { name: /Remote access/ });
+    expect(onlinePill).toHaveTextContent("1 device");
+    expect(onlinePill).not.toHaveClass("menubar-pill-warning");
+    fireEvent.click(onlinePill);
+    expect(onClick).toHaveBeenCalledOnce();
+
+    rerender(<RemotePillHarness status={remoteStatus({}, "offline")} onClick={onClick} />);
+    const interruptedPill = screen.getByRole("button", { name: /Remote access/ });
+    expect(interruptedPill).toHaveTextContent(tr("menubar.remoteInterrupted"));
+    expect(interruptedPill).toHaveClass("menubar-pill-warning");
   });
 
   it("says how remote access is doing and pauses it with the switch", async () => {
@@ -416,5 +643,83 @@ describe("menu bar remote access", () => {
       }),
     );
     await waitFor(() => expect(onOpenSettings).toHaveBeenCalled());
+  });
+});
+
+function MaterialHarness() {
+  const material = usePopoverMaterial();
+  return <output data-testid="material">{material}</output>;
+}
+
+describe("popover material hook", () => {
+  afterEach(() => {
+    cleanup();
+    delete document.documentElement.dataset.popoverMaterial;
+  });
+
+  it("syncs native material from Electron and forces solid when prefers-reduced-transparency matches", async () => {
+    let publish: ((next: PopoverMaterial) => void) | undefined;
+    const unsubscribe = vi.fn();
+    const mediaListeners = new Set<() => void>();
+    let reduced = false;
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: (media: string) => ({
+        media,
+        get matches() {
+          return media.includes("prefers-reduced-transparency") ? reduced : false;
+        },
+        onchange: null,
+        addListener() {},
+        removeListener() {},
+        addEventListener(_event: string, listener: () => void) {
+          mediaListeners.add(listener);
+        },
+        removeEventListener(_event: string, listener: () => void) {
+          mediaListeners.delete(listener);
+        },
+        dispatchEvent: () => false,
+      }),
+    });
+    const prevDesktop = window.agentkibDesktop;
+    Object.assign(window.agentkibDesktop as object, {
+      platform: "darwin",
+      shell: { popoverMaterial: vi.fn(async () => "vibrancy" as const) },
+      events: {
+        ...(prevDesktop as { events?: Record<string, unknown> }).events,
+        onPopoverMaterialChanged: (listener: (next: PopoverMaterial) => void) => {
+          publish = listener;
+          return unsubscribe;
+        },
+      },
+    });
+    try {
+      const { unmount } = render(<MaterialHarness />);
+      await waitFor(() => expect(screen.getByTestId("material")).toHaveTextContent("vibrancy"));
+      expect(document.documentElement.dataset.popoverMaterial).toBe("vibrancy");
+
+      act(() => publish?.("solid"));
+      expect(screen.getByTestId("material")).toHaveTextContent("solid");
+      expect(document.documentElement.dataset.popoverMaterial).toBe("solid");
+
+      act(() => publish?.("acrylic"));
+      expect(screen.getByTestId("material")).toHaveTextContent("acrylic");
+
+      reduced = true;
+      act(() => {
+        for (const listener of mediaListeners) listener();
+      });
+      expect(screen.getByTestId("material")).toHaveTextContent("solid");
+      expect(document.documentElement.dataset.popoverMaterial).toBe("solid");
+
+      unmount();
+      expect(unsubscribe).toHaveBeenCalledOnce();
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        value: originalMatchMedia,
+      });
+    }
   });
 });

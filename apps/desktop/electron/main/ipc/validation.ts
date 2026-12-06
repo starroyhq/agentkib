@@ -132,6 +132,9 @@ export function requireMainWindowRequest(value: unknown): AppNavigationRequest {
   const sessionId = optionalString(request.session_id, "session_id");
   if (sessionId !== undefined && (page !== "sessions" || sessionId.length > 256))
     throw new Error("session_id is invalid");
+  const turnId = optionalString(request.turn_id, "turn_id");
+  if (turnId !== undefined && (!sessionId || page !== "sessions" || turnId.length > 256))
+    throw new Error("turn_id is invalid");
   const draft = request.draft === undefined ? undefined : requireText(request.draft, "draft");
   if (draft !== undefined && (!sessionId || draft.length > MAX_DRAFT_LENGTH))
     throw new Error("draft is invalid");
@@ -145,6 +148,7 @@ export function requireMainWindowRequest(value: unknown): AppNavigationRequest {
     page: page as AppNavigationRequest["page"],
     configure_popover: false,
     ...(sessionId === undefined ? {} : { session_id: sessionId }),
+    ...(turnId === undefined ? {} : { turn_id: turnId }),
     ...(draft === undefined ? {} : { draft }),
     ...(provider === undefined ? {} : { provider }),
     ...(section === undefined

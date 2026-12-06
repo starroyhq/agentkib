@@ -5,13 +5,14 @@ import path from "node:path";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Approval, Live } from "@agentkib/web-client";
+import type { Approval, Live, UserTodoEntry } from "@agentkib/web-client";
 import { homeSessionCopy, interactionCardCopy, readStateCopy } from "@agentkib/session-ui";
 import { initializeI18n, tr } from "@/core/i18n";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import type { HomeReplies } from "@/features/home/home-replies";
 import { homeSessionGroups } from "@/features/home/home-sessions";
 import { filterMenuBarReview, MenuBarSessions, summarizeMenuBarRunning } from "./menubar-sessions";
+import { isInlinePopoverTodo, selectMenuBarTodos, type MenuBarTodosModel } from "./menubar-todos";
 import { MenuBarRemote, MenuBarRemotePill, useMenuBarRemote } from "./menubar-remote";
 import { usePopoverMaterial } from "./use-popover";
 import type { PopoverMaterial } from "../../../electron/api";
@@ -789,5 +790,121 @@ describe("popover material hook", () => {
       expect(contrastLight).toMatch(new RegExp(`${token}:\\s*#475569;`));
       expect(contrastDark).toMatch(new RegExp(`${token}:\\s*#94a3b8;`));
     }
+  });
+});
+
+function makeTodo(id: string, number: number, extra: Partial<UserTodoEntry> = {}): UserTodoEntry {
+  return {
+    id,
+    workspaceId: workspace.id,
+    number,
+    revision: 1,
+    title: `Todo #${number}`,
+    kind: "decision",
+    body: "Choose how to resolve conflict",
+    options: [
+      { id: "a", label: "Merge changes" },
+      { id: "b", label: "Keep local" },
+    ],
+    urgency: "blocking",
+    source: { state: "active", sessionId: "lead-1", turnId: "turn-4" },
+    state: "open",
+    deferred: false,
+    createdAt: "2026-12-06T09:00:00.000Z",
+    updatedAt: "2026-12-06T09:00:00.000Z",
+    ...extra,
+  };
+}
+
+describe("menu bar P13 todos selector and priority group", () => {
+  beforeAll(() => initializeI18n("en-US"));
+  afterEach(cleanup);
+
+  it("filters out deferred and closed todos, sorts blocking before normal and newest first", () => {
+    const normalOld = makeTodo("normal-old", 10, {
+      urgency: "normal",
+      updatedAt: "2026-12-06T08:00:00.000Z",
+    });
+    const normalNew = makeTodo("normal-new", 11, {
+      urgency: "normal",
+      updatedAt: "2026-12-06T10:00:00.000Z",
+    });
+    const blockingOld = makeTodo("blocking-old", 12, {
+      urgency: "blocking",
+      updatedAt: "2026-12-06T08:30:00.000Z",
+    });
+    const blockingChosen = makeTodo("blocking-chosen", 13, {
+      urgency: "blocking",
+      state: "chosen",
+      updatedAt: "2026-12-06T11:00:00.000Z",
+    });
+    const deferredTodo = makeTodo("deferred", 14, { deferred: true });
+    const doneTodo = makeTodo("done", 15, { state: "done" });
+
+    expect(
+      selectMenuBarTodos([
+        normalOld,
+        deferredTodo,
+        doneTodo,
+        blockingOld,
+        normalNew,
+        blockingChosen,
+      ]).map(({ id }) => id),
+    ).toEqual(["blocking-chosen", "blocking-old", "normal-new", "normal-old"]);
+
+    expect(isInlinePopoverTodo(blockingOld)).toBe(true);
+    expect(isInlinePopoverTodo(blockingChosen)).toBe(false);
+    expect(isInlinePopoverTodo(makeTodo("act", 16, { kind: "action", options: undefined }))).toBe(
+      false,
+    );
+    expect(isInlinePopoverTodo(makeTodo("no-opts", 17, { options: [] }))).toBe(false);
+  });
+
+  it("merges approvals and P13 todos into one priority section with combined count and ordering", () => {
+    const blockingTodo = makeTodo("t-block", 12, {
+      title: "Offline merge strategy",
+      urgency: "blocking",
+      updatedAt: "2026-12-06T09:00:00.000Z",
+    });
+    const normalTodo = makeTodo("t-normal", 13, {
+      title: "Run database migration",
+      kind: "action",
+      options: undefined,
+      urgency: "normal",
+      updatedAt: "2026-12-06T10:00:00.000Z",
+    });
+    const todosModel: MenuBarTodosModel = {
+      entries: selectMenuBarTodos([normalTodo, blockingTodo]),
+      canWrite: true,
+      busy: new Set(),
+      feedback: new Map(),
+      sourceSession: () => undefined,
+      workspaceName: () => workspace.name,
+      onChoose: vi.fn(),
+      onOpenSource: vi.fn(),
+    };
+    const groups = homeSessionGroups([approvalSession], { recent: 0 });
+    render(
+      <MenuBarSessions
+        groups={groups}
+        todos={todosModel}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+
+    const prioritySection = screen.getByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    expect(within(prioritySection).getByRole("heading")).toHaveTextContent(
+      `${tr("menubar.needsYouWithTodos")}3`,
+    );
+    const items = within(prioritySection).getAllByRole("listitem");
+    expect(items).toHaveLength(3);
+    expect(items[0]).toHaveTextContent("Fix the login timeout");
+    expect(items[1]).toHaveTextContent("#12 Offline merge strategy");
+    expect(items[2]).toHaveTextContent("#13 Run database migration");
   });
 });

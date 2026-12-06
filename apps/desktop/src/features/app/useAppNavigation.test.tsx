@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 
 import { deferred } from "@/test/deferred";
-import type { ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { UserTodoProvider, useUserTodos, useUserTodoSourceJump } from "@agentkib/session-ui";
+import { WebClient, type Access } from "@agentkib/web-client";
 import { toast } from "sonner";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { initializeI18n, tr } from "@/core/i18n";
@@ -453,6 +455,112 @@ describe("useAppNavigation guards", () => {
       text: "Fix the login timeout",
       send: true,
     });
+  });
+
+  it("bridges cross-window session + turn_id requests into user-todo source-jump and opens the session cleanly when the turn is missing", async () => {
+    const empty = { entries: [], count: 0 };
+    const transport = vi.fn(async (url: string | URL | Request) => {
+      const path = new URL(typeof url === "string" ? url : url.toString(), "https://fixture.test");
+      if (path.pathname.endsWith("/catalog")) {
+        return Response.json({
+          taskSummary: {
+            version: "v1",
+            coverage: { complete: true, sources: [] },
+            groups: {
+              pendingApproval: empty,
+              pendingAnswer: empty,
+              running: empty,
+              needsReview: empty,
+              failed: empty,
+              completed: empty,
+            },
+            userTodos: { entries: [], count: 0 },
+          },
+        });
+      }
+      throw new Error(`Unexpected route: ${path.pathname}`);
+    });
+    const client = new WebClient(transport);
+    const access = {
+      status: "approved",
+      taskSummaryVersion: 1,
+      protocolVersion: 2,
+      device: { id: "desktop", send: true },
+    } as Access;
+    testDoubles.refreshCatalog.mockResolvedValue([
+      {
+        id: "s-todo",
+        agent: "claude-code",
+        workspace_id: "w",
+        title: "Lead thread",
+        availability: "readable",
+        archived: false,
+        sidechain: false,
+      },
+    ]);
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <UserTodoProvider client={client} access={access}>
+        {children}
+      </UserTodoProvider>
+    );
+
+    const viewport = document.createElement("div");
+    const { result, rerender } = renderHook(
+      ({ inspectTranscript }: { inspectTranscript: boolean }) => {
+        const nav = useAppNavigation();
+        const todos = useUserTodos();
+        const viewportRef = useRef<HTMLDivElement | null>(null);
+        viewportRef.current = inspectTranscript ? viewport : null;
+        useUserTodoSourceJump({
+          sessionId: "s-todo",
+          viewportRef,
+          ready: inspectTranscript,
+          cursor: null,
+        });
+        return { nav, todos };
+      },
+      { wrapper, initialProps: { inspectTranscript: false } },
+    );
+
+    await waitFor(() => expect(result.current.todos?.snapshot).toBeDefined());
+
+    act(() => {
+      useAppStore.getState().setNavigationRequest({
+        page: "sessions",
+        session_id: "s-todo",
+        turn_id: "turn-missing",
+        configure_popover: false,
+      });
+    });
+
+    await waitFor(() =>
+      expect(testDoubles.navigate).toHaveBeenCalledWith({
+        to: "/sessions",
+        search: { sessionId: "s-todo" },
+      }),
+    );
+    expect(result.current.todos?.sourceJump).toMatchObject({
+      sessionId: "s-todo",
+      turnId: "turn-missing",
+    });
+
+    // When the opened session transcript does not contain turn-missing, source-jump finishes
+    // cleanly and leaves the session open without error.
+    rerender({ inspectTranscript: true });
+    await waitFor(() => expect(result.current.todos?.sourceJump).toBeUndefined());
+    expect(testDoubles.navigate).toHaveBeenCalledTimes(1);
+
+    // Subsequent session request without turn_id does not arm source-jump.
+    act(() => {
+      useAppStore.getState().setNavigationRequest({
+        page: "sessions",
+        session_id: "s-todo",
+        configure_popover: false,
+      });
+    });
+    await waitFor(() => expect(testDoubles.navigate).toHaveBeenCalledTimes(2));
+    expect(result.current.todos?.sourceJump).toBeUndefined();
   });
 
   it.each(["en-US", "zh-CN", "zh-Hant", "ja-JP"] as const)(

@@ -1233,6 +1233,8 @@ export interface AppNavigationRequest {
   configure_popover?: boolean;
   /** With page "sessions": the session to open, once the session list has it. */
   session_id?: string;
+  /** With page "sessions" and `session_id`: the turn to scroll to via source-jump. */
+  turn_id?: string;
   /** The first message of a session the menu bar just created; that session's composer sends it. */
   draft?: string;
 }

@@ -88,6 +88,9 @@ describe("main window requests from the menu bar popover", () => {
     expect(
       requireMainWindowRequest({ page: "sessions", session_id: "s1", draft: "Fix it" }),
     ).toEqual({ page: "sessions", session_id: "s1", draft: "Fix it", configure_popover: false });
+    expect(
+      requireMainWindowRequest({ page: "sessions", session_id: "s1", turn_id: "turn-9" }),
+    ).toEqual({ page: "sessions", session_id: "s1", turn_id: "turn-9", configure_popover: false });
     expect(requireMainWindowRequest({ page: "quota", provider: "codex" })).toEqual({
       page: "quota",
       provider: "codex",
@@ -103,7 +106,12 @@ describe("main window requests from the menu bar popover", () => {
   it.each([
     [{ page: "workspaces" }],
     [{ page: "home", session_id: "s1" }],
+    [{ page: "home", session_id: "s1", turn_id: "turn-9" }],
     [{ page: "sessions", draft: "text without a session" }],
+    [{ page: "sessions", turn_id: "turn-only-without-session" }],
+    [{ page: "sessions", session_id: "s1", turn_id: "" }],
+    [{ page: "sessions", session_id: "s1", turn_id: 123 }],
+    [{ page: "sessions", session_id: "s1", turn_id: "x".repeat(257) }],
     [{ page: "sessions", session_id: "x".repeat(257) }],
     [{ page: "sessions", session_id: "s1", draft: "x".repeat(100_001) }],
     [{ page: "settings", settings_section: "accounts" }],

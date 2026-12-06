@@ -21,6 +21,7 @@ import type { ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import type { HomeReplies } from "@/features/home/home-replies";
 import { sessionReason } from "@/features/sessions/conversation/session-copy";
+import { MenuBarTodoItem, todoExpansionKey, type MenuBarTodosModel } from "./menubar-todos";
 
 type Session = ConversationSessionSummary;
 type Tone = "waiting" | "running" | "success" | "failed" | "neutral";
@@ -83,12 +84,13 @@ export function summarizeMenuBarRunning<S extends Session>(running: readonly { s
 
 /**
  * The slimmed popover session list (P24 Option 1 + D26):
- * 1) Needs you (first approval card expandable in place; ready for P13 todos once #840 lands)
+ * 1) Needs you · To-dos (realtime approvals/questions merged with active P13 user todos)
  * 2) In progress (collapsed to 1 compact summary row; click expands up to 3 rows; 0px when idle)
  * 3) Review (filtered to exclude ordinary completed Workers, capped at 3 rows; 0px when empty)
  */
 export function MenuBarSessions({
   groups,
+  todos,
   describe,
   replies,
   workspacePath,
@@ -99,16 +101,18 @@ export function MenuBarSessions({
   onOpen,
 }: {
   groups: HomeListGroups<Session>;
+  /** Active P13 user todos merged into the top priority section. */
+  todos?: MenuBarTodosModel;
   describe: (session: Session) => MenuBarRowText;
   /** Answers and stops from the popover; without it every row opens its session. */
   replies?: HomeReplies;
   workspacePath: (session: Session) => string | undefined;
-  /** The approval row open as a card. */
+  /** The approval row or inline todo currently open as a card. */
   expanded?: string;
   /** Whether the 1-line in-progress summary is expanded inline (up to 3 rows). */
   runningExpanded?: boolean;
   onToggleRunning?: () => void;
-  onExpand: (sessionId: string | undefined) => void;
+  onExpand: (id: string | undefined) => void;
   onOpen: (session: Session) => void;
 }) {
   const { locale, tr, formatRelativeTime } = useI18n();
@@ -140,6 +144,9 @@ export function MenuBarSessions({
         ? agentName(session.agent)
         : undefined;
 
+  const todoEntries = todos?.entries ?? [];
+  const priorityCount = groups.needsYou.length + todoEntries.length;
+  const priorityTitle = todoEntries.length > 0 ? tr("menubar.needsYouWithTodos") : t.needsYou;
   const runningSummary = summarizeMenuBarRunning(groups.running);
   const visibleRunning = groups.running.slice(0, MAX_POPOVER_RUNNING_PREVIEW);
   const filteredReview = filterMenuBarReview(groups.review);
@@ -147,9 +154,8 @@ export function MenuBarSessions({
 
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-2 px-3 pb-2 pt-0.5">
-      {/* Priority slot: approvals/questions today; P13 user todos connect here once #840 lands. */}
-      {groups.needsYou.length > 0 && (
-        <Group title={t.needsYou} count={groups.needsYou.length} badgeTone="waiting">
+      {priorityCount > 0 && (
+        <Group title={priorityTitle} count={priorityCount} badgeTone="waiting">
           <ul className="grid gap-1.5">
             {groups.needsYou.map(({ session, need }) => {
               const text = describe(session);
@@ -189,6 +195,17 @@ export function MenuBarSessions({
                 </li>
               );
             })}
+            {todos &&
+              todoEntries.map((todo) => (
+                <li key={todoExpansionKey(todo.id)}>
+                  <MenuBarTodoItem
+                    todo={todo}
+                    model={todos}
+                    expanded={expanded === todoExpansionKey(todo.id)}
+                    onExpand={onExpand}
+                  />
+                </li>
+              ))}
           </ul>
         </Group>
       )}

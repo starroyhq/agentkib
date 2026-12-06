@@ -904,6 +904,7 @@
   "tray.tooltipNeedsYou": "{{appName}} · Needs you: {{count}}",
   "tray.tooltipRunning": "{{appName}} · {{count}} running",
   "menubar.new": "New",
+  "menubar.needsYouWithTodos": "Needs you · To-dos",
   "menubar.settings": "Settings…",
   "menubar.remote": "Remote access",
   "menubar.remoteCount_one": "{{count}} device",

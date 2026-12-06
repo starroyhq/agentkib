@@ -21,6 +21,16 @@ import { useSessionViewStore } from "@/features/sessions/session-view-store";
 import { useAppStore } from "@/stores/app-store";
 
 function RootLayout() {
+  return (
+    <DesktopConversationWindowProvider>
+      <DesktopUserTodoProvider>
+        <RootLayoutShell />
+      </DesktopUserTodoProvider>
+    </DesktopConversationWindowProvider>
+  );
+}
+
+function RootLayoutShell() {
   const { tr } = useI18n();
   const matches = useMatches();
   const route = useMemo(() => routeFromMatches(matches), [matches]);
@@ -62,11 +72,7 @@ function RootLayout() {
           <AppRuntimeBridge atHome={route.kind === "global" && route.page === "home"} />
           <RemoteCatalogBridge />
           <SidebarPanelProvider>
-            <DesktopConversationWindowProvider>
-              <DesktopUserTodoProvider>
-                <Outlet />
-              </DesktopUserTodoProvider>
-            </DesktopConversationWindowProvider>
+            <Outlet />
           </SidebarPanelProvider>
           <GlobalSearchDialog
             open={searchOpen}

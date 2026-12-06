@@ -17,6 +17,10 @@ function priority(todo: UserTodoEntry) {
   return todo.urgency === "blocking" ? 0 : 1;
 }
 
+export function compareUserTodos(a: UserTodoEntry, b: UserTodoEntry) {
+  return priority(a) - priority(b) || b.updatedAt.localeCompare(a.updatedAt);
+}
+
 function Cards({
   entries,
   locale,
@@ -86,7 +90,7 @@ export function UserTodoList({
       ({ source }) =>
         !sourceSessionId || (source.state === "active" && source.sessionId === sourceSessionId),
     )
-    .sort((a, b) => priority(a) - priority(b) || b.updatedAt.localeCompare(a.updatedAt));
+    .sort(compareUserTodos);
   if (!entries.length) {
     return showEmpty ? (
       <p className="px-1 py-2 text-sm text-muted-foreground">

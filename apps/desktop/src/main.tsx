@@ -5,6 +5,8 @@ import { RouterProvider } from "@tanstack/react-router";
 import { AppDialogProvider } from "@/components/AppDialogProvider";
 import { MenuBarPopover } from "@/features/menubar/MenuBarPopover";
 import { WebPairingPrompt } from "@/features/remote/WebPairingPrompt";
+import { DesktopConversationWindowProvider } from "@/features/sessions/DesktopConversationWindow";
+import { DesktopUserTodoProvider } from "@/features/sessions/DesktopUserTodoProvider";
 import { cachedEffectiveLocale, initializeI18n } from "./core/i18n";
 import { applyPlatformAttribute } from "./core/platform";
 import { desktopApi } from "./core/desktop";
@@ -50,7 +52,15 @@ async function bootstrap() {
   // The menu bar popover is its own window with the same bundle; it has no router.
   const popover = new URLSearchParams(window.location.search).get("surface") === "menubar";
   if (popover) document.documentElement.dataset.surface = "menubar";
-  const app = popover ? <MenuBarPopover /> : <RouterProvider router={createAppRouter()} />;
+  const app = popover ? (
+    <DesktopConversationWindowProvider>
+      <DesktopUserTodoProvider>
+        <MenuBarPopover />
+      </DesktopUserTodoProvider>
+    </DesktopConversationWindowProvider>
+  ) : (
+    <RouterProvider router={createAppRouter()} />
+  );
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
       <QueryClientProvider client={queryClient}>

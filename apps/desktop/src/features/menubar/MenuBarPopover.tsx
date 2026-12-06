@@ -3,7 +3,8 @@ import { Button } from "@agentkib/ui/button";
 import { useQueryClient } from "@tanstack/react-query";
 import { Check, ExternalLink, MoreHorizontal, Plus, Power, Settings } from "lucide-react";
 import { SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
-import { homeSessionCopy } from "@agentkib/session-ui";
+import { homeSessionCopy, publishUserTodoUpdate, useUserTodos } from "@agentkib/session-ui";
+import type { UserTodoEntry } from "@agentkib/web-client";
 import { cn } from "cn";
 import { Skeleton } from "@/components/ui/skeleton";
 import { hasDesktopConversation } from "@/core/conversation-bridge";
@@ -23,12 +24,14 @@ import {
   useQuotaSnapshot,
 } from "@/features/quota/quota-query";
 import { useConversationCatalog } from "@/features/sessions/conversation-catalog";
+import { useDesktopConversationWindow } from "@/features/sessions/DesktopConversationWindow";
 import { sessionGroupLabels } from "@/features/sessions/session-catalog";
 import { sessionTitlePreview } from "@/features/sessions/session-preview-titles";
 import { displaySessionTitle } from "@/features/workspace/session-title";
 import { QuotaPanel, QuotaRing, quotaRingProviders } from "./menubar-quota";
 import { MenuBarRemoteMenuItem, MenuBarRemotePill, useMenuBarRemote } from "./menubar-remote";
 import { filterMenuBarReview, MenuBarSessions } from "./menubar-sessions";
+import { selectMenuBarTodos, type MenuBarTodosModel } from "./menubar-todos";
 import {
   usePopoverHeight,
   usePopoverMaterial,
@@ -60,6 +63,8 @@ export function MenuBarPopover() {
   const controlled = hasDesktopConversation();
   const catalog = useConversationCatalog(open && indexEnabled, indexEnabled);
   const replies = useHomeReplies(catalog.sessions);
+  const userTodos = useUserTodos();
+  const windowClient = useDesktopConversationWindow()?.client;
   const queryClient = useQueryClient();
   const workspacesQuery = useHomeWorkspaces();
   const workspaces = useMemo(() => workspacesQuery.data ?? [], [workspacesQuery.data]);
@@ -90,12 +95,13 @@ export function MenuBarPopover() {
     },
   );
 
-  // Each opening reads workspaces and remote status again; sessions follow the catalog while open.
+  // Each opening reads workspaces, remote status, and user todos again; sessions follow the catalog while open.
   useEffect(() => {
     if (!open) return;
     void queryClient.invalidateQueries({ queryKey: homeKeys.workspaces() });
     void queryClient.invalidateQueries({ queryKey: homeKeys.remoteStatus() });
-  }, [open, queryClient]);
+    if (indexEnabled && windowClient) publishUserTodoUpdate(windowClient, "refresh");
+  }, [indexEnabled, open, queryClient, windowClient]);
 
   // Escape closes nested overlays (`⋯` menu, then quota panel) before hiding the popover.
   useEffect(() => {
@@ -157,6 +163,10 @@ export function MenuBarPopover() {
   }, [catalog.sessions, replies.unconfirmed, replies.answered]);
 
   const filteredReview = useMemo(() => filterMenuBarReview(groups.review), [groups.review]);
+  const activeTodos = useMemo(
+    () => (indexEnabled ? selectMenuBarTodos(userTodos?.summary?.entries ?? []) : []),
+    [indexEnabled, userTodos?.summary?.entries],
+  );
 
   const labels = useMemo(
     () =>
@@ -193,7 +203,39 @@ export function MenuBarPopover() {
 
   const openSession = (session: Session) =>
     openMain({ page: "sessions", session_id: session.id, configure_popover: false });
-  const attention = groups.needsYou.length + groups.running.length + filteredReview.length;
+  const openTodoSource = (todo: UserTodoEntry) => {
+    if (todo.source.state !== "deleted" && todo.source.sessionId) {
+      const turnId = todo.source.turnId?.trim();
+      openMain({
+        page: "sessions",
+        session_id: todo.source.sessionId,
+        ...(turnId ? { turn_id: turnId } : {}),
+        configure_popover: false,
+      });
+      return;
+    }
+    openMain({ page: "home", configure_popover: false });
+  };
+  const todosModel: MenuBarTodosModel | undefined =
+    userTodos && activeTodos.length > 0
+      ? {
+          entries: activeTodos,
+          canWrite: userTodos.canWrite,
+          busy: userTodos.busy,
+          feedback: userTodos.feedback,
+          sourceSession: (todo) =>
+            todo.source.sessionId
+              ? catalog.sessions.find(({ id }) => id === todo.source.sessionId)
+              : undefined,
+          workspaceName: (todo) => workspaces.find(({ id }) => id === todo.workspaceId)?.name,
+          onChoose: (todo, optionId) => {
+            void userTodos.mutate(todo, { action: "choose", optionId });
+          },
+          onOpenSource: openTodoSource,
+        }
+      : undefined;
+  const attention =
+    groups.needsYou.length + activeTodos.length + groups.running.length + filteredReview.length;
 
   let content: ReactNode;
   if (!runtime) content = <Placeholder />;
@@ -218,6 +260,7 @@ export function MenuBarPopover() {
     content = (
       <MenuBarSessions
         groups={groups}
+        todos={todosModel}
         describe={describe}
         replies={controlled ? replies : undefined}
         workspacePath={(session) => workspaces.find(({ id }) => id === session.workspace_id)?.path}

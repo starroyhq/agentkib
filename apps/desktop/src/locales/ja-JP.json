@@ -904,6 +904,7 @@
   "tray.tooltipNeedsYou": "{{appName}} · 対応が必要 {{count}} 件",
   "tray.tooltipRunning": "{{appName}} · {{count}} 件実行中",
   "menubar.new": "新規",
+  "menubar.needsYouWithTodos": "対応が必要 · やること",
   "menubar.settings": "設定…",
   "menubar.remote": "リモートアクセス",
   "menubar.remoteCount_one": "{{count}} 台",

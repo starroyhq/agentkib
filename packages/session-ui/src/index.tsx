@@ -128,7 +128,12 @@ export {
 } from "./conversation/sessions/session-composer-controls";
 export { PendingCenter, type PendingCenterCopy } from "./conversation/sessions/pending-center";
 export { UserTodoProvider, useUserTodos } from "./user-todo/use-user-todos";
-export { UserTodoHome, UserTodoList } from "./user-todo/user-todo-section";
+export {
+  userTodoReceiptWord,
+  type UserTodoAction,
+  type UserTodoFeedback,
+} from "./user-todo/user-todo-card";
+export { compareUserTodos, UserTodoHome, UserTodoList } from "./user-todo/user-todo-section";
 export { useUserTodoSourceJump } from "./user-todo/use-user-todo-source-jump";
 export { userTodoCopy } from "./user-todo/user-todo-copy";
 export { publishUserTodoUpdate } from "./user-todo/user-todo-observation";

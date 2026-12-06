@@ -41,7 +41,7 @@ const primary = `${button} bg-primary text-primary-foreground enabled:hover:bg-p
 const badge = "rounded-full px-1.5 py-0.5 text-[11px] font-medium";
 const caution = "text-amber-800 dark:text-amber-300";
 
-function receiptWord(
+export function userTodoReceiptWord(
   todo: UserTodoEntry,
   copy: ReturnType<typeof userTodoCopy>,
   feedback?: UserTodoFeedback,
@@ -195,7 +195,7 @@ export function UserTodoCard({
   const blocked = todo.urgency === "blocking" && !todo.deferred && open;
   const unknown = feedback === "unknown" || todo.delivery?.state === "unknown";
   const disabled = !canWrite || busy || unknown || feedback === "defer-unconfirmed";
-  const status = receiptWord(todo, copy, feedback);
+  const status = userTodoReceiptWord(todo, copy, feedback);
   const showSource = todo.source.state !== "deleted" && !!todo.source.sessionId;
   const canOpenSource = showSource && onOpenSource;
   const content =

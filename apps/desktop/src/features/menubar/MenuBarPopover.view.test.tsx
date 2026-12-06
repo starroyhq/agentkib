@@ -1,11 +1,21 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { homeSessionCopy } from "@agentkib/session-ui";
+import { homeSessionCopy, userTodoCopy, UserTodoProvider } from "@agentkib/session-ui";
+import {
+  REMOTE_CONTROL_OUTCOMES,
+  REMOTE_ERROR_CODES,
+  WebClient,
+  type Access,
+  type ConversationTaskSummary,
+  type UserTodoEntry,
+  type UserTodoMutationRequest,
+} from "@agentkib/web-client";
 import { initializeI18n, tr } from "@/core/i18n";
+import { deferred } from "@/test/deferred";
 import type { ConversationSessionSummary, QuotaSnapshot } from "@/core/types";
 import type { PopoverMaterial } from "../../../electron/api";
 import type { WebAdminStatus } from "../../../electron/main/web/service";
@@ -40,7 +50,16 @@ vi.mock("@/features/sessions/conversation-catalog", () => ({
 }));
 vi.mock("@/features/home/home-replies", () => ({
   useHomeReplies: () => ({
-    client: {},
+    client: {
+      live: vi.fn(async (sessionId: string) => ({
+        sessionId,
+        status: "waiting-approval",
+        revision: 1,
+        sendEnabled: false,
+        approvals: [],
+        questions: [],
+      })),
+    },
     unconfirmed: new Set(),
     answered: new Set(),
     reply: vi.fn(),
@@ -331,5 +350,376 @@ describe("menu bar popover", () => {
     state.material = "solid";
     renderPopover();
     expect(screen.getByRole("main")).toHaveAttribute("data-material", "solid");
+  });
+});
+
+const todoCopy = userTodoCopy("en-US");
+
+function todoEntry(extra: Partial<UserTodoEntry> = {}): UserTodoEntry {
+  return {
+    id: "todo-12",
+    workspaceId: "workspace",
+    number: 12,
+    revision: 1,
+    title: "Offline merge strategy",
+    kind: "decision",
+    body: "Pick how to reconcile conflicting ledger edits.",
+    options: [
+      { id: "merge", label: "Merge changes", detail: "Keep non-overlapping fields" },
+      { id: "local", label: "Keep local" },
+    ],
+    recommended: { optionId: "merge", reason: "Avoids data loss" },
+    urgency: "blocking",
+    source: { state: "active", sessionId: "lead-1", turnId: "turn-42" },
+    state: "open",
+    deferred: false,
+    createdAt: "2026-12-06T09:00:00.000Z",
+    updatedAt: "2026-12-06T09:00:00.000Z",
+    ...extra,
+  };
+}
+
+function todoProjection(entries: UserTodoEntry[], version = "v1"): ConversationTaskSummary {
+  const empty = { entries: [], count: 0 };
+  return {
+    version,
+    coverage: { complete: true, sources: [] },
+    groups: {
+      pendingApproval: empty,
+      pendingAnswer: empty,
+      running: empty,
+      needsReview: empty,
+      failed: empty,
+      completed: empty,
+    },
+    userTodos: {
+      entries,
+      count: entries.filter((entry) => entry.state === "open" && !entry.deferred).length,
+    },
+  };
+}
+
+function todoAccess(send = true): Access {
+  return {
+    status: "approved",
+    csrfToken: "csrf-fixture",
+    taskSummaryVersion: 1,
+    protocolVersion: 2,
+    device: { id: "desktop", send },
+  } as Access;
+}
+
+async function renderPopoverWithTodos(
+  initialEntries: UserTodoEntry[],
+  {
+    access = todoAccess(true),
+    mutate,
+  }: {
+    access?: Access;
+    mutate?: (request: UserTodoMutationRequest) => Promise<Response>;
+  } = {},
+) {
+  let snapshot = todoProjection(initialEntries, "v1");
+  const mutations = vi.fn(
+    mutate ??
+      (async (request: UserTodoMutationRequest) =>
+        Response.json({
+          accepted: true,
+          todo: { ...initialEntries[0]!, state: "done", revision: request.revision + 1 },
+        })),
+  );
+  const transport = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+    const path = new URL(typeof url === "string" ? url : url.toString(), "https://fixture.test");
+    if (path.pathname.endsWith("/access")) return Response.json(access);
+    if (path.pathname.endsWith("/catalog")) return Response.json({ taskSummary: snapshot });
+    if (path.pathname.endsWith("/user-todo") && init?.method === "POST") {
+      return mutations(JSON.parse(String(init.body)) as UserTodoMutationRequest);
+    }
+    throw new Error(`Unexpected route: ${path.pathname}`);
+  });
+  const client = new WebClient(transport);
+  await client.access();
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <UserTodoProvider client={client} access={access}>
+        <MenuBarPopover />
+      </UserTodoProvider>
+    </QueryClientProvider>,
+  );
+  return {
+    mutations,
+    setEntries(entries: UserTodoEntry[], version: string) {
+      snapshot = todoProjection(entries, version);
+    },
+  };
+}
+
+describe("menu bar popover P13 user todos", () => {
+  beforeAll(() => initializeI18n("en-US"));
+  beforeEach(() => {
+    state.indexEnabled = true;
+    state.material = "vibrancy";
+    state.sessions = [];
+    state.snapshot = undefined;
+    state.remote = undefined;
+    for (const fn of Object.values(shell)) fn.mockClear();
+    Object.assign(window.agentkibDesktop as object, { shell });
+  });
+  afterEach(cleanup);
+
+  it("merges approvals and active todos in one priority group, and keeps Needs you heading when 0 todos exist", async () => {
+    state.sessions = [
+      {
+        id: "approval-1",
+        workspace_id: "workspace",
+        agent: "codex",
+        title: "Fix CSV timezone export",
+        updated_at: "2026-12-06T09:00:00.000Z",
+        archived: false,
+        sidechain: false,
+        availability: "readable",
+        continuation: { status: "awaiting-approval" },
+      },
+    ];
+    await renderPopoverWithTodos([
+      todoEntry({
+        id: "todo-normal",
+        number: 13,
+        title: "Review release notes",
+        urgency: "normal",
+        updatedAt: "2026-12-06T10:00:00.000Z",
+      }),
+      todoEntry({
+        id: "todo-blocking",
+        number: 12,
+        title: "Offline merge strategy",
+        urgency: "blocking",
+        updatedAt: "2026-12-06T09:00:00.000Z",
+      }),
+      todoEntry({
+        id: "todo-deferred",
+        number: 14,
+        title: "Deferred cleanup",
+        deferred: true,
+      }),
+    ]);
+
+    const prioritySection = await screen.findByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    expect(within(prioritySection).getByRole("heading")).toHaveTextContent(
+      `${tr("menubar.needsYouWithTodos")}3`,
+    );
+    const items = within(prioritySection).getAllByRole("listitem");
+    expect(items).toHaveLength(3);
+    expect(items[0]).toHaveTextContent("Fix CSV timezone export");
+    expect(items[1]).toHaveTextContent("#12 Offline merge strategy");
+    expect(items[2]).toHaveTextContent("#13 Review release notes");
+
+    cleanup();
+    await renderPopoverWithTodos([]);
+    const approvalOnlySection = await screen.findByRole("region", { name: home.needsYou });
+    expect(within(approvalOnlySection).getByRole("heading")).toHaveTextContent(`${home.needsYou}1`);
+  });
+
+  it("resolves a single-choice todo inline with anti-double-click protection and clears it on success", async () => {
+    const decision = todoEntry();
+    const pending = deferred<Response>();
+    const harness = await renderPopoverWithTodos([decision], {
+      mutate: async () => pending.promise,
+    });
+
+    const row = await screen.findByRole("button", { name: /#12 Offline merge strategy/ });
+    expect(screen.getByRole("heading", { name: /Needs you · To-dos/ })).toHaveTextContent("1");
+    fireEvent.click(row);
+
+    const mergeOption = screen.getByRole("button", { name: /Merge changes/ });
+    const submit = screen.getByRole("button", { name: todoCopy.submit });
+    expect(submit).toBeDisabled();
+
+    fireEvent.click(mergeOption);
+    expect(submit).toBeEnabled();
+
+    // Rapid double click only dispatches one mutation.
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+    await waitFor(() => expect(harness.mutations).toHaveBeenCalledTimes(1));
+    expect(submit).toBeDisabled();
+
+    harness.setEntries([], "v2");
+    pending.resolve(
+      Response.json({
+        accepted: true,
+        todo: {
+          ...decision,
+          state: "done",
+          revision: 2,
+          updatedAt: "2026-12-06T09:05:00.000Z",
+          choice: { optionId: "merge" },
+        },
+      }),
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: home.allClear })).toBeInTheDocument(),
+    );
+  });
+
+  it("shows explicit not-delivered receipt and allows retry without losing selection", async () => {
+    const decision = todoEntry();
+    let attempt = 0;
+    const harness = await renderPopoverWithTodos([decision], {
+      mutate: async (request) => {
+        attempt += 1;
+        if (attempt === 1) {
+          const bounced: UserTodoEntry = {
+            ...decision,
+            state: "open",
+            revision: request.revision + 1,
+            updatedAt: "2026-12-06T09:01:00.000Z",
+            delivery: { state: "not-dispatched" },
+          };
+          harness.setEntries([bounced], "v2");
+          return Response.json({ accepted: true, todo: bounced });
+        }
+        return Response.json(
+          {
+            error: "Session busy",
+            code: REMOTE_ERROR_CODES.invalidInput,
+            controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+          },
+          { status: 400 },
+        );
+      },
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: /#12 Offline merge strategy/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Merge changes/ }));
+    fireEvent.click(screen.getByRole("button", { name: todoCopy.submit }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(todoCopy.notDelivered),
+    );
+    // Selection stays active and submit remains retryable on explicit not-dispatched.
+    const submit = screen.getByRole("button", { name: todoCopy.submit });
+    expect(submit).toBeEnabled();
+
+    fireEvent.click(submit);
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(todoCopy.saveFailed));
+    expect(harness.mutations).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: todoCopy.submit })).toBeEnabled();
+  });
+
+  it("freezes submission and never auto-replays when outcome is unknown (delivery or network error, U118)", async () => {
+    const decision = todoEntry();
+    const harness = await renderPopoverWithTodos([decision], {
+      mutate: async (request) => {
+        const uncertain: UserTodoEntry = {
+          ...decision,
+          state: "chosen",
+          revision: request.revision + 1,
+          updatedAt: "2026-12-06T09:02:00.000Z",
+          choice: { optionId: "merge" },
+          delivery: { state: "unknown" },
+        };
+        harness.setEntries([uncertain], "v2");
+        return Response.json({ accepted: true, todo: uncertain });
+      },
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: /#12 Offline merge strategy/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Merge changes/ }));
+    fireEvent.click(screen.getByRole("button", { name: todoCopy.submit }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(todoCopy.chosenUnconfirmed),
+    );
+    expect(screen.queryByRole("button", { name: todoCopy.submit })).not.toBeInTheDocument();
+    expect(harness.mutations).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: todoCopy.viewSource })).toBeEnabled();
+
+    cleanup();
+    const networkHarness = await renderPopoverWithTodos([decision], {
+      mutate: async () => {
+        throw new Error("connection dropped");
+      },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: /#12 Offline merge strategy/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Merge changes/ }));
+    fireEvent.click(screen.getByRole("button", { name: todoCopy.submit }));
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(todoCopy.chosenUnconfirmed),
+    );
+    expect(screen.queryByRole("button", { name: todoCopy.submit })).not.toBeInTheDocument();
+    expect(networkHarness.mutations).toHaveBeenCalledTimes(1);
+  });
+
+  it("jumps to the main window source turn for non-inline todos and View thread, or home when source is deleted", async () => {
+    const decision = todoEntry({ id: "todo-inline", number: 12 });
+    const actionTodo = todoEntry({
+      id: "todo-action",
+      number: 13,
+      title: "Run production migration",
+      kind: "action",
+      options: undefined,
+      urgency: "normal",
+      source: { state: "active", sessionId: "lead-2", turnId: "turn-99" },
+    });
+    const deletedSourceTodo = todoEntry({
+      id: "todo-orphan",
+      number: 14,
+      title: "Verify backup export",
+      kind: "action",
+      options: undefined,
+      urgency: "normal",
+      source: { state: "deleted" },
+    });
+    await renderPopoverWithTodos([decision, actionTodo, deletedSourceTodo]);
+
+    fireEvent.click(await screen.findByRole("button", { name: /#13 Run production migration/ }));
+    expect(shell.openMain).toHaveBeenLastCalledWith({
+      page: "sessions",
+      session_id: "lead-2",
+      turn_id: "turn-99",
+      configure_popover: false,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /#14 Verify backup export/ }));
+    expect(shell.openMain).toHaveBeenLastCalledWith({
+      page: "home",
+      configure_popover: false,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /#12 Offline merge strategy/ }));
+    fireEvent.click(screen.getByRole("button", { name: todoCopy.viewSource }));
+    expect(shell.openMain).toHaveBeenLastCalledWith({
+      page: "sessions",
+      session_id: "lead-1",
+      turn_id: "turn-42",
+      configure_popover: false,
+    });
+  });
+
+  it("disables controls without reason copy when read-only and hides todos when unauthorized or deferred-only", async () => {
+    await renderPopoverWithTodos([todoEntry()], { access: todoAccess(false) });
+
+    fireEvent.click(await screen.findByRole("button", { name: /#12 Offline merge strategy/ }));
+    expect(screen.getByRole("button", { name: /Merge changes/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: todoCopy.submit })).toBeDisabled();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+    cleanup();
+    await renderPopoverWithTodos([todoEntry()], {
+      access: { status: "unpaired" } as unknown as Access,
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: home.allClear })).toBeInTheDocument(),
+    );
+
+    cleanup();
+    await renderPopoverWithTodos([todoEntry({ deferred: true })]);
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: home.allClear })).toBeInTheDocument(),
+    );
   });
 });

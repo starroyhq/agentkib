@@ -61,6 +61,20 @@ test("exempts Agent implementation directories and the central Provider declarat
     0,
   );
   assert.equal(
+    scanSource("packages/session-ui/src/agents/claude-code/turn-notice.tsx", text).agentJudgments
+      .length,
+    0,
+  );
+  // Shared code under an agents/ folder still counts: the ACP layer, backend agents/ top-level
+  // files, shared session-ui dispatch and the desktop Agents feature.
+  for (const shared of [
+    "packages/backend/src/agents/acp/native-launch.ts",
+    "packages/backend/src/agents/project-agent-role-adapters.ts",
+    "packages/session-ui/src/agents/session-approvals.ts",
+    "apps/desktop/src/features/agents/agent-capabilities.ts",
+  ])
+    assert.equal(scanSource(shared, text).agentJudgments.length, 1, shared);
+  assert.equal(
     scanSource("packages/runtime-protocol/src/session-providers.ts", text).agentJudgments.length,
     0,
   );
@@ -268,6 +282,26 @@ test("CLI uses the trusted Git tree for adoption and blocks raised limits or rem
   writeBaseline(empty);
   write(registry, table(""));
   assert.match(lint("--base", shrunk).stderr, /register identifier: legacyMode/);
+});
+
+test("CLI adoption admits Agent comparisons the ownership rule newly counts, and no more", (t) => {
+  const { lint, write, writeBaseline, commit } = gitFixture(t);
+  const feature = "apps/desktop/src/features/agents/agent-policy.ts";
+  write(feature, 'if (agent === "codex") open();');
+  writeBaseline(empty);
+  const base = commit();
+  const dependencies = {
+    packageDirection: {},
+    desktopRuntime: {},
+    backendCycles: [],
+    agentCoupling: {},
+    backendTopLevel: 0,
+  };
+  writeBaseline({ ...empty, ...dependencies, agent: { [feature]: 1 } });
+  const adopted = lint("--base", base);
+  assert.equal(adopted.status, 0, adopted.stderr);
+  writeBaseline({ ...empty, ...dependencies, agent: { [feature]: 2 } });
+  assert.match(lint("--base", base).stderr, /baseline grew/);
 });
 
 test("CLI reads package manifests to resolve backend subpath imports", (t) => {
@@ -540,18 +574,36 @@ test("limits one Agent reaching into another and shared code reaching into an Ag
   const devin = "packages/backend/src/agents/devin/devin-executable.ts";
   const codex = "packages/backend/src/agents/codex/executable.ts";
   const shared = "packages/backend/src/sessions/web-read.ts";
+  const entry = "packages/backend/src/index.ts";
+  const registry = "packages/backend/src/sessions/providers.ts";
   const sources = {
     [codex]: "export const find = 1;",
     [devin]: 'import { find } from "../codex/executable";',
     "packages/backend/src/agents/codex/other.ts": 'import { find } from "./executable";',
-    "packages/backend/src/index.ts": 'import { find } from "./agents/codex/executable";',
-    "packages/backend/src/sessions/providers.ts":
-      'import { find } from "../agents/codex/executable";',
+    "packages/backend/src/agents/codex/session-provider.ts": "export const provider = 1;",
+    [entry]:
+      'import { provider } from "./agents/codex/session-provider";\nimport { find } from "./agents/codex/executable";',
+    [registry]: 'import { find } from "../agents/codex/executable";',
     [shared]: 'import type { Find } from "../agents/codex/executable";',
   };
   const baseline = captureBaseline(scan(sources));
-  assert.deepEqual(baseline.agentCoupling, { [`${devin} -> agents/codex`]: 1 });
+  assert.deepEqual(baseline.agentCoupling, {
+    [`${devin} -> agents/codex`]: 1,
+    [`${entry} -> agents/codex`]: 1,
+  });
   assert.deepEqual(none(sources, baseline), []);
+  // Re-exporting an Agent's code through either assembly file counts.
+  const forwarded = none(
+    {
+      ...sources,
+      [registry]: 'export { find } from "../agents/codex/executable";',
+      [entry]: sources[entry] + '\nexport * from "./agents/codex/session-provider";',
+    },
+    baseline,
+  );
+  assert.equal(forwarded.length, 2);
+  assert.match(forwarded.join("\n"), /providers\.ts:1: .* -> agents\/codex reaches/);
+  assert.match(forwarded.join("\n"), /index\.ts:3: .* -> agents\/codex reaches/);
   const reached = none(
     { ...sources, [shared]: 'import { find } from "../agents/codex/executable";' },
     baseline,

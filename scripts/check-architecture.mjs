@@ -78,11 +78,23 @@ const agentOf = (file) => {
   const agent = backendAgents.exec(file)?.[1];
   return sharedAgentCode.has(agent) ? undefined : agent;
 };
-/** Files whose job is to wire every Agent's implementation into the runtime. */
-const agentAssembly = new Set([
-  "packages/backend/src/index.ts",
-  "packages/backend/src/sessions/providers.ts",
-]);
+const sessionUiAgents = /^packages\/session-ui\/src\/agents\/([^/]+)\//;
+/** Only files that belong to one Agent may compare Agent names. */
+const ownedByAgent = (file) => {
+  const agent = agentOf(file) ?? sessionUiAgents.exec(file)?.[1];
+  return sharedAgentCode.has(agent) ? undefined : agent;
+};
+const providerRegistry = "packages/backend/src/sessions/providers.ts";
+const backendEntry = "packages/backend/src/index.ts";
+const providerRegistration =
+  /^packages\/backend\/src\/agents\/[^/]+\/session-provider(?:\.[cm]?[jt]sx?)?$/;
+/**
+ * The Provider registry wires every Agent's readers; the backend entry may import each Agent's
+ * session-provider. Re-exporting an Agent's code through either file still counts.
+ */
+const assemblyAllows = (file, target, reexport) =>
+  !reexport &&
+  (file === providerRegistry || (file === backendEntry && providerRegistration.test(target)));
 const dependencySections = [
   "packageDirection",
   "desktopRuntime",
@@ -175,7 +187,7 @@ export function scanSource(file, source) {
     typeScriptFile.test(file) &&
     file !== providerDeclaration &&
     !generatedContracts.has(file) &&
-    !file.split("/").includes("agents");
+    !ownedByAgent(file);
   const countMarkers = workspaceSource.test(file);
   const identifierPositions = new Set();
   const checkLaunch =
@@ -187,8 +199,8 @@ export function scanSource(file, source) {
       : specifiers?.length
         ? specifiers.filter((part) => (part.importKind ?? part.exportKind) !== "type").length
         : 1;
-  const record = (specifier, start, names, dynamic = false) =>
-    imports.push({ specifier, start, names, type: names === 0, dynamic });
+  const record = (specifier, start, names, dynamic = false, reexport = false) =>
+    imports.push({ specifier, start, names, type: names === 0, dynamic, reexport });
   walk(program, (node) => {
     if (checkLaunch && processImport(node)) processImports.push(node.start);
     if (node.type === "ImportDeclaration")
@@ -197,7 +209,13 @@ export function scanSource(file, source) {
       (node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") &&
       node.source
     )
-      record(node.source.value, node.start, runtimeNames(node.exportKind, node.specifiers));
+      record(
+        node.source.value,
+        node.start,
+        runtimeNames(node.exportKind, node.specifiers),
+        false,
+        true,
+      );
     else if (node.type === "ImportExpression" && typeof node.source?.value === "string")
       record(node.source.value, node.start, 1, true);
     else if (
@@ -362,7 +380,7 @@ export function dependencyFacts(files) {
     const from = packageOf(file);
     const side = desktopSide(file);
     const ownAgent = agentOf(file);
-    for (const { specifier, start, type, dynamic, names = type ? 0 : 1 } of imports) {
+    for (const { specifier, start, type, dynamic, reexport, names = type ? 0 : 1 } of imports) {
       const target = importTarget(file, specifier, known, exports);
       if (!target) continue;
       const to = packageOf(target);
@@ -372,7 +390,7 @@ export function dependencyFacts(files) {
       if (side && targetSide && side !== targetSide) add(desktopRuntime, file, start);
       // Each runtime name counts, so widening an existing import is also new coupling.
       const agent = agentOf(target);
-      if (agent && agent !== ownAgent && (ownAgent || !agentAssembly.has(file)))
+      if (agent && agent !== ownAgent && (ownAgent || !assemblyAllows(file, target, reexport)))
         for (let name = 0; name < names; name++)
           add(agentCoupling, `${file} -> agents/${agent}`, start);
       if (!dynamic && file.startsWith(backendSource) && known.has(target) && productFile(target))
@@ -688,8 +706,12 @@ function revisionBaseline(root, tree) {
     files.set(file, contents.toString("utf8", head + 1, head + 1 + size));
     offset = head + size + 2;
   }
-  // A base adopted before the dependency sections existed is measured for those sections.
-  return { ...captureBaseline(scanFiles(files)), ...recorded };
+  // A base adopted before the dependency sections existed is measured for those sections, and
+  // for Agent comparisons in files that the ownership rule counts and the recorded budget skipped.
+  const measured = captureBaseline(scanFiles(files));
+  return recorded
+    ? { ...measured, ...recorded, agent: { ...measured.agent, ...recorded.agent } }
+    : measured;
 }
 
 function checkBaselineGrowth(root, base, baseline, files) {

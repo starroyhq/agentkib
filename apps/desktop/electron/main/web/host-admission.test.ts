@@ -63,6 +63,8 @@ async function fixture({
   claudeFollowerMode = false,
   claudeLive,
   antigravitySettings,
+  onSettingsRead,
+  onAcpCapabilityRead,
   onSendWait,
   onDispatch,
   claudeQueueRefusal,
@@ -85,6 +87,8 @@ async function fixture({
     turnId?: string;
   };
   antigravitySettings?: Record<string, unknown>;
+  onSettingsRead?: () => Promise<void>;
+  onAcpCapabilityRead?: () => Promise<void>;
   onSendWait?: (input: HostSessionRequest["host"]["request"]) => Promise<void>;
   onDispatch?: (input: HostSessionRequest["host"]["request"]) => Promise<void> | undefined;
   claudeQueueRefusal?: "correlated" | "wrong-runtime";
@@ -113,6 +117,8 @@ async function fixture({
     })),
   );
   const hostDispatches: HostSessionRequest["host"][] = [];
+  let settingsReads = 0;
+  let acpCapabilityReads = 0;
   const queues = new Map<string, Record<string, unknown>[]>();
   const queueReads: Record<string, unknown>[] = [];
   const queueReceipts = new Map<
@@ -171,14 +177,21 @@ async function fixture({
       if (input.operation === "events")
         return { events: [{ id: "fixture-event", kind: "user-message", content: "Fixture" }] };
       if (input.operation === "settings-state") {
-        if (session.executionMode === "acp-managed" && antigravitySettings)
+        if (session.executionMode === "acp-managed" && antigravitySettings) {
+          settingsReads++;
+          await onSettingsRead?.();
           return antigravitySettings;
+        }
         return { current: { model: "fixture-model" } };
       }
       if (input.operation === "usage") return {};
       if (input.operation === "read-state") return { version: "fixture-version" };
       if (input.operation === "read-state-update") return { version: "fixture-updated" };
-      if (input.operation === "capabilities")
+      if (input.operation === "capabilities") {
+        if (session.executionMode === "acp-managed") {
+          acpCapabilityReads++;
+          await onAcpCapabilityRead?.();
+        }
         return {
           executionMode: session.executionMode,
           features: {
@@ -195,6 +208,7 @@ async function fixture({
           },
           ...(queues.has(session.id) && { ownerWaitQueue: true }),
         };
+      }
       if (input.operation === "queue-list") {
         queueReads.push(input);
         return { data: queues.get(session.id) ?? [] };
@@ -365,6 +379,7 @@ async function fixture({
       await approveLegacyBrowser(service, cookie!, {
         send: kind !== "queue-only",
         advancedControl: kind !== "send-only",
+        settings: antigravitySettings !== undefined,
       });
     }
     const paired = await http("/access");
@@ -412,28 +427,39 @@ async function fixture({
       if (!session) throw new Error("unknown-fixture-session");
       session.workspace_id = workspaceId;
     },
+    get acpCapabilityReads() {
+      return acpCapabilityReads;
+    },
+    get settingsReads() {
+      return settingsReads;
+    },
     get dispatched() {
       return hostDispatches.map(({ request }) => request);
     },
   };
 }
 
+function acpSettingsFixture() {
+  return {
+    available: true,
+    sessionId: "antigravity:allowed",
+    workspaceId: "allowed",
+    executionMode: "acp-managed",
+    runtimeBootId: "fixture-runtime",
+    revision: 12,
+    settingsRevisionFloor: 4,
+    settingsScope: randomUUID(),
+    current: { model: "neon" },
+    models: [{ id: "hydrogen" }],
+    permissionModes: [{ id: "turbo" }, { id: "plan" }],
+    writable: { model: { available: true }, permissionMode: { available: true } },
+  };
+}
+
 describe("host session-control admission by provider and device", () => {
   it("uses the assembled Antigravity settings snapshot after the live revision advances", async () => {
-    const settingsScope = randomUUID();
-    const settings = {
-      available: true,
-      sessionId: "antigravity:allowed",
-      workspaceId: "allowed",
-      executionMode: "acp-managed",
-      runtimeBootId: "fixture-runtime",
-      revision: 12,
-      settingsRevisionFloor: 4,
-      settingsScope,
-      current: { model: "neon" },
-      models: [{ id: "hydrogen" }],
-      writable: { model: { available: true } },
-    };
+    const settings = acpSettingsFixture();
+    const settingsScope = settings.settingsScope;
     const host = await fixture({ antigravitySettings: settings });
     const device = await host.device("full");
     const options = { model: "hydrogen", text: undefined, expectedRevision: 4 };
@@ -468,6 +494,73 @@ describe("host session-control admission by provider and device", () => {
     expect(await submit({ expectedRevision: 12 })).toMatchObject(refused);
     expect(host.dispatched).toHaveLength(1);
   });
+
+  it.each([{ restoreDefaults: true }, { permissionMode: "turbo" }])(
+    "rejects full-access Antigravity settings before reading native state (%j)",
+    async (body) => {
+      const host = await fixture({ antigravitySettings: acpSettingsFixture() });
+      const device = await host.device("restricted");
+      const submit = (fields: Record<string, unknown>) =>
+        device.control(providers[4], "allowed", "settings", "/managed/action", {
+          text: undefined,
+          ...fields,
+        });
+      expect(await submit(body)).toMatchObject({
+        status: 403,
+        body: { error: "permission_denied", controlOutcome: "not-dispatched" },
+      });
+      expect(host.settingsReads).toBe(0);
+      expect(host.acpCapabilityReads).toBe(0);
+      expect(host.dispatched).toEqual([]);
+
+      expect(await submit({ permissionMode: "plan" })).toMatchObject({ status: 200 });
+      expect(host.settingsReads).toBe(1);
+      expect(host.dispatched).toMatchObject([{ permissionMode: "plan" }]);
+    },
+  );
+
+  it.each(["capabilities", "settings-state"] as const)(
+    "rechecks a revoked Antigravity settings grant after %s",
+    async (phase) => {
+      const started = deferred();
+      const finish = deferred();
+      const interruptRead = () => {
+        started.resolve();
+        return finish.promise;
+      };
+      const host = await fixture({
+        antigravitySettings: acpSettingsFixture(),
+        ...(phase === "capabilities"
+          ? { onAcpCapabilityRead: interruptRead }
+          : { onSettingsRead: interruptRead }),
+      });
+      const device = await host.device("full");
+      const pending = device.control(providers[4], "allowed", "settings", "/managed/action", {
+        text: undefined,
+        permissionMode: "turbo",
+      });
+      try {
+        await Promise.race([
+          started.promise,
+          pending.then(() => {
+            throw new Error("Expected an ACP read");
+          }),
+        ]);
+        await host.service.request({ operation: "revoke", id: device.id });
+        finish.resolve();
+        expect(await pending).toMatchObject({
+          status: 401,
+          body: { error: "access_ended", controlOutcome: "not-dispatched" },
+        });
+        expect(host.acpCapabilityReads).toBe(1);
+        expect(host.settingsReads).toBe(phase === "capabilities" ? 0 : 1);
+        expect(host.dispatched).toEqual([]);
+      } finally {
+        finish.resolve();
+        await pending;
+      }
+    },
+  );
 
   it("does not dispatch a semantic send if the paired device is revoked during the wait", async () => {
     const started = deferred();

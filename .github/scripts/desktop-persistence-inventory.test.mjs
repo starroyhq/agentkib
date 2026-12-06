@@ -34,35 +34,21 @@ test("accepts registered filenames, exact dynamic IDs, and fixed Chromium famili
   });
 });
 
-test("counts only known Chromium atomic-write files at the profile root", async (t) => {
+test("counts only the Chromium network atomic-write file at the profile root", async (t) => {
   const roots = await fixture(t);
-  const temporaryFiles = [
-    ".ai.agentkib.Network Persistent State.X2nae4",
-    ".ai.agentkib.Local State.OiKDhK",
-  ];
-  for (const temporary of temporaryFiles) await file(roots.profileDir, temporary);
+  const temporary = ".ai.agentkib.Network Persistent State.X2nae4";
+  await file(roots.profileDir, temporary);
   assert.deepEqual((await verifyDesktopPersistenceInventory(roots)).profile, {
     files: 0,
     opaqueDirectories: 0,
-    engineEntries: 2,
+    engineEntries: 1,
   });
-  for (const temporary of temporaryFiles) {
-    const nested = "web/" + temporary;
-    await file(roots.profileDir, nested);
-    await assert.rejects(verifyDesktopPersistenceInventory(roots), {
-      message: `Unregistered persistence entry profile/${JSON.stringify(nested)}`,
-    });
-    await rm(path.join(roots.profileDir, nested));
-  }
-  for (const temporary of temporaryFiles) {
-    const link = path.join(roots.profileDir, temporary);
-    await rm(link);
-    await symlink(path.join(roots.profileDir, "missing"), link);
-    await assert.rejects(verifyDesktopPersistenceInventory(roots), {
-      message: `Unregistered persistence entry profile/${JSON.stringify(temporary)}`,
-    });
-    await rm(link);
-  }
+  await file(roots.profileDir, "web/" + temporary);
+  await assert.rejects(verifyDesktopPersistenceInventory(roots), /web\/\.ai\.agentkib/);
+  await rm(path.join(roots.profileDir, "web"), { recursive: true });
+  await rm(path.join(roots.profileDir, temporary));
+  await symlink(path.join(roots.profileDir, "missing"), path.join(roots.profileDir, temporary));
+  await assert.rejects(verifyDesktopPersistenceInventory(roots), /Network Persistent State/);
 });
 
 test("rejects a new file in the registered profile web family", async (t) => {

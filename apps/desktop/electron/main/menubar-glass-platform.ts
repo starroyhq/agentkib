@@ -169,22 +169,50 @@ export function createMacMenubarGlassBridge(
     return dir ? path.join(dir, CRASH_GUARD_FILENAME) : undefined;
   };
 
+  const writeCrashMarker = (file: string): boolean => {
+    try {
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ version: getAppVersion() }), "utf8");
+      return true;
+    } catch {
+      try {
+        rmSync(file, { force: true });
+      } catch {
+        // Best-effort cleanup of a partial marker file.
+      }
+      return false;
+    }
+  };
+
   const inspectCrashGuard = (): boolean => {
     if (initializedCrashGuard) return disabledByCrashGuard;
     initializedCrashGuard = true;
     const file = markerPath();
     if (!file || !existsSync(file)) return false;
     try {
-      const parsed = JSON.parse(readFileSync(file, "utf8")) as { version?: unknown };
-      if (parsed.version === getAppVersion()) {
+      const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
+      const version =
+        parsed &&
+        typeof parsed === "object" &&
+        typeof (parsed as { version?: unknown }).version === "string"
+          ? (parsed as { version: string }).version
+          : undefined;
+      if (!version) {
+        // Unreadable or malformed marker shape: disable for this version and rewrite so upgrade recovers.
+        disabledByCrashGuard = true;
+        writeCrashMarker(file);
+        return true;
+      }
+      if (version === getAppVersion()) {
         disabledByCrashGuard = true;
         return true;
       }
       // A newer app version gets a fresh attempt after removing the older version's marker.
       rmSync(file, { force: true });
     } catch {
-      // Unreadable marker from a crash: stay safe for the current launch.
+      // Corrupt marker from a crash or interrupted write: disable for this version and rewrite so upgrade recovers.
       disabledByCrashGuard = true;
+      writeCrashMarker(file);
       return true;
     }
     return false;
@@ -198,29 +226,17 @@ export function createMacMenubarGlassBridge(
     return true;
   };
 
-  const ensureLibrary = (): MenubarGlassNativeLibrary | undefined => {
-    if (!isEligible()) return undefined;
-    if (!loaded) {
-      loaded = true;
-      library = loadLibrary();
-    }
-    return library;
-  };
-
   const runGuarded = (call: (lib: MenubarGlassNativeLibrary) => number): boolean => {
-    const lib = ensureLibrary();
-    if (!lib) return false;
+    if (!isEligible()) return false;
     const file = markerPath();
-    if (file) {
-      try {
-        mkdirSync(path.dirname(file), { recursive: true });
-        writeFileSync(file, JSON.stringify({ version: getAppVersion() }), "utf8");
-      } catch {
-        return false;
-      }
-    }
+    if (file && !writeCrashMarker(file)) return false;
     try {
-      return call(lib) === 1;
+      if (!loaded) {
+        loaded = true;
+        library = loadLibrary();
+      }
+      if (!library) return false;
+      return call(library) === 1;
     } catch {
       return false;
     } finally {

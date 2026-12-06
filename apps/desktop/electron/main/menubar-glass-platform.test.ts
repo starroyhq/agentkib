@@ -84,8 +84,9 @@ describe("macOS 26 menubar native glass platform bridge", () => {
     expect(loadLibrary).not.toHaveBeenCalled();
   });
 
-  it("writes a userData crash-guard marker around native calls and reads handles freshly each call", () => {
+  it("writes a userData crash-guard marker around library load and native calls, reading handles freshly each call", () => {
     const markerFile = path.join(userDataDir, "menubar-glass-probe.json");
+    let markerDuringLoad: string | undefined;
     let markerDuringAttach: string | undefined;
     const nativeLib: MenubarGlassNativeLibrary = {
       attach: vi.fn(() => {
@@ -94,7 +95,10 @@ describe("macOS 26 menubar native glass platform bridge", () => {
       }),
       detach: vi.fn(() => 1),
     };
-    const loadLibrary = vi.fn(() => nativeLib);
+    const loadLibrary = vi.fn(() => {
+      markerDuringLoad = readFileSync(markerFile, "utf8");
+      return nativeLib;
+    });
     const bridge = createMacMenubarGlassBridge({
       platform: "darwin",
       systemVersion: () => "26.0",
@@ -118,6 +122,7 @@ describe("macOS 26 menubar native glass platform bridge", () => {
 
     expect(bridge.isEligible()).toBe(true);
     expect(bridge.attach(win)).toBe(true);
+    expect(JSON.parse(markerDuringLoad ?? "{}")).toEqual({ version: "0.37.9" });
     expect(JSON.parse(markerDuringAttach ?? "{}")).toEqual({ version: "0.37.9" });
     expect(existsSync(markerFile)).toBe(false);
     expect(nativeLib.attach).toHaveBeenCalledWith(0x1000n, 101, POPOVER_GLASS_CORNER_RADIUS, 0);
@@ -170,6 +175,77 @@ describe("macOS 26 menubar native glass platform bridge", () => {
     expect(existsSync(markerFile)).toBe(false);
   });
 
+  it.each(["{", "", "{}"])(
+    "rewrites a corrupt crash marker (%j) to the current version so glass stays off this version and recovers on upgrade",
+    (corrupt) => {
+      const markerFile = path.join(userDataDir, "menubar-glass-probe.json");
+      writeFileSync(markerFile, corrupt, "utf8");
+
+      const firstLoader = vi.fn();
+      const firstBridge = createMacMenubarGlassBridge({
+        platform: "darwin",
+        systemVersion: () => "26.1",
+        env: {},
+        appVersion: () => "0.37.9",
+        userDataDir: () => userDataDir,
+        loadLibrary: firstLoader,
+      });
+      expect(firstBridge.isEligible()).toBe(false);
+      expect(firstLoader).not.toHaveBeenCalled();
+      expect(JSON.parse(readFileSync(markerFile, "utf8"))).toEqual({ version: "0.37.9" });
+
+      // Second launch on the same version still stays safe.
+      const secondBridge = createMacMenubarGlassBridge({
+        platform: "darwin",
+        systemVersion: () => "26.1",
+        env: {},
+        appVersion: () => "0.37.9",
+        userDataDir: () => userDataDir,
+        loadLibrary: firstLoader,
+      });
+      expect(secondBridge.isEligible()).toBe(false);
+      expect(firstLoader).not.toHaveBeenCalled();
+
+      // Upgrading to a new version clears the marker and re-enables native glass.
+      const upgradedLib: MenubarGlassNativeLibrary = {
+        attach: vi.fn(() => 1),
+        detach: vi.fn(() => 1),
+      };
+      const upgradedLoader = vi.fn(() => upgradedLib);
+      const upgradedBridge = createMacMenubarGlassBridge({
+        platform: "darwin",
+        systemVersion: () => "26.1",
+        env: {},
+        appVersion: () => "0.38.0",
+        userDataDir: () => userDataDir,
+        loadLibrary: upgradedLoader,
+      });
+      expect(upgradedBridge.isEligible()).toBe(true);
+      expect(existsSync(markerFile)).toBe(false);
+      expect(upgradedBridge.attach(fakeWindow(0x1234n, "window:42:0"))).toBe(true);
+      expect(upgradedLoader).toHaveBeenCalledOnce();
+      expect(existsSync(markerFile)).toBe(false);
+    },
+  );
+
+  it("refuses to load the dylib when writing the crash-guard marker fails", () => {
+    const blockedPath = path.join(userDataDir, "not-a-dir");
+    writeFileSync(blockedPath, "occupied", "utf8");
+    const loadLibrary = vi.fn();
+    const bridge = createMacMenubarGlassBridge({
+      platform: "darwin",
+      systemVersion: () => "26.1",
+      env: {},
+      appVersion: () => "0.37.9",
+      userDataDir: () => blockedPath,
+      loadLibrary,
+    });
+
+    expect(bridge.isEligible()).toBe(true);
+    expect(bridge.attach(fakeWindow(0x1234n, "window:42:0"))).toBe(false);
+    expect(loadLibrary).not.toHaveBeenCalled();
+  });
+
   it("rejects destroyed windows and malformed handles before invoking native code", () => {
     const nativeLib: MenubarGlassNativeLibrary = {
       attach: vi.fn(() => 1),
@@ -191,7 +267,7 @@ describe("macOS 26 menubar native glass platform bridge", () => {
     expect(nativeLib.attach).not.toHaveBeenCalled();
   });
 
-  it("safely returns 0 from the compiled macOS dylib for invalid handles and window numbers", () => {
+  it("returns 0 from the compiled macOS dylib when NSApp is unavailable in the test process", () => {
     const dylibPath = path.resolve(
       import.meta.dirname,
       "../../dist-electron/native/menubar-glass.dylib",

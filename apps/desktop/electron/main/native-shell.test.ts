@@ -1064,6 +1064,51 @@ describe("menu bar icon and popover", () => {
     shell2.destroy();
   });
 
+  it("keeps the in-flight creation serialized across glass attach failure rebuild so a second click joins without showing early", async () => {
+    electron.osRelease = "25.0.0";
+    electron.systemVersion = "26.1";
+    const glassBridge: MacMenubarGlassBridge = {
+      isEligible: vi.fn(() => true),
+      attach: vi.fn(() => false),
+      detach: vi.fn(() => false),
+    };
+    const { shell, tray } = startTray("darwin", { menubarGlass: glassBridge });
+
+    let loadCalls = 0;
+    let releaseVibrancyLoad!: () => void;
+    electron.loadURLHook = () => {
+      loadCalls += 1;
+      if (loadCalls === 1) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        releaseVibrancyLoad = resolve;
+      });
+    };
+
+    const shown = electron.waitForNextShow();
+    // First click creates glass window, attach fails, and rebuilds a vibrancy window whose loadURL stays pending.
+    tray.handlers.get("click")!({}, tray.getBounds());
+    await vi.waitFor(() => expect(loadCalls).toBe(2));
+
+    const vibrancyWin = electron.windows.at(-1)!;
+    expect(vibrancyWin.options.vibrancy).toBe("popover");
+    expect(vibrancyWin.showCount).toBe(0);
+
+    // Second click during the vibrancy rebuild must join the same in-flight creation and not show early.
+    tray.handlers.get("click")!({}, tray.getBounds());
+    await Promise.resolve();
+    expect(vibrancyWin.showCount).toBe(0);
+    expect(vibrancyWin.visible).toBe(false);
+
+    releaseVibrancyLoad();
+    const win = await shown;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(win).toBe(vibrancyWin);
+    expect(win.visible).toBe(true);
+    expect(win.showCount).toBe(1);
+    shell.destroy();
+  });
+
   it("immediately destroys a glass popover on GPU crash and opens a solid window next time", async () => {
     electron.osRelease = "25.0.0";
     electron.systemVersion = "26.1";

@@ -678,9 +678,8 @@ export class ElectronNativeShell {
     return desired;
   }
 
-  #destroyPopoverWindow(): void {
+  #teardownPopoverWindow(): void {
     this.#popoverGeneration += 1;
-    this.#popoverCreating = undefined;
     const popover = this.#popover;
     const kind = this.#popoverKind;
     this.#popover = undefined;
@@ -691,6 +690,11 @@ export class ElectronNativeShell {
       if (kind === "glass") this.#glass.detach(popover);
       popover.destroy();
     }
+  }
+
+  #destroyPopoverWindow(): void {
+    this.#popoverCreating = undefined;
+    this.#teardownPopoverWindow();
   }
 
   async #togglePopover(trayBounds: Rectangle): Promise<void> {
@@ -746,7 +750,7 @@ export class ElectronNativeShell {
     const kind = popoverWindowKind(material);
     if (this.#popover && !this.#popover.isDestroyed()) {
       if (this.#popoverKind === kind || this.#popover.isVisible()) return this.#popover;
-      this.#destroyPopoverWindow();
+      this.#teardownPopoverWindow();
     }
 
     const generation = ++this.#popoverGeneration;
@@ -820,7 +824,7 @@ export class ElectronNativeShell {
     try {
       await popover.loadURL(this.#options.rendererUrl("menubar"));
     } catch {
-      if (this.#popover === popover) this.#destroyPopoverWindow();
+      if (this.#popover === popover) this.#teardownPopoverWindow();
       else if (!popover.isDestroyed()) popover.destroy();
       return undefined;
     }
@@ -840,11 +844,11 @@ export class ElectronNativeShell {
       const attached = this.#glass.attach(popover, POPOVER_GLASS_CORNER_RADIUS);
       if (!attached) {
         this.#glassFailed = true;
-        this.#destroyPopoverWindow();
+        this.#teardownPopoverWindow();
         return this.#ensurePopoverWindow();
       }
       if (popoverWindowKind(this.popoverMaterial()) !== "glass") {
-        this.#destroyPopoverWindow();
+        this.#teardownPopoverWindow();
         return this.#ensurePopoverWindow();
       }
       if (typeof popover.invalidateShadow === "function") popover.invalidateShadow();

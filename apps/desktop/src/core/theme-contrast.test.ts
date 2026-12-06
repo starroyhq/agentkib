@@ -1,11 +1,14 @@
 // @vitest-environment node
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 type Color = [number, number, number, number];
 type Palette = Record<string, string>;
 
 const desktopCss = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+const desktopTokensCss = readFileSync(new URL("../theme-tokens.css", import.meta.url), "utf8");
 const webCss = readFileSync(new URL("../../../web/src/style.css", import.meta.url), "utf8");
 const conversationCss = readFileSync(
   new URL("../features/sessions/conversation/conversation.css", import.meta.url),
@@ -41,6 +44,9 @@ function rule(css: string, selector: string): Record<string, string> {
 }
 
 const desktopBlocks = blocks(desktopCss);
+const desktopTokenDefaults = blocks(desktopTokensCss).find(
+  (block) => block.selector === ":root",
+)!.values;
 const root = desktopBlocks.find((block) => block.selector === ":root")!.values;
 const desktopPalettes = ["vtron", "minimal-neutral", "claude", "sakura", "ocean-breeze"].flatMap(
   (accent) =>
@@ -59,7 +65,13 @@ const desktopPalettes = ["vtron", "minimal-neutral", "claude", "sakura", "ocean-
       )?.values;
       return {
         name: `desktop/${accent}/${mode}`,
-        palette: { ...root, ...modeColors, ...base, ...own },
+        palette: {
+          ...desktopTokenDefaults,
+          ...root,
+          ...modeColors,
+          ...base,
+          ...own,
+        },
       };
     }),
 );
@@ -80,6 +92,66 @@ const webPalettes = ["neutral", "violet", "green"].flatMap((accent) =>
     },
   })),
 );
+
+function rendererSources(relativeRoot: string) {
+  const root = fileURLToPath(new URL(relativeRoot, import.meta.url));
+  return readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isFile() && /\.(css|tsx?)$/.test(entry.name) && !/\.(test|spec)\./.test(entry.name),
+    )
+    .map((entry) => {
+      const path = join(entry.parentPath, entry.name);
+      return { path, source: readFileSync(path, "utf8").replace(/\/\*[\s\S]*?\*\//g, "") };
+    });
+}
+
+it("defines shared component color tokens in every desktop and Web palette", () => {
+  const palettes = [...desktopPalettes, ...webPalettes];
+  const sharedSources = [
+    ...rendererSources("../../../../packages/session-ui/src/"),
+    ...rendererSources("../../../../packages/ui/src/"),
+  ];
+  const localTokens = new Set<string>();
+  for (const { source } of [
+    ...sharedSources,
+    ...rendererSources("../"),
+    ...rendererSources("../../../web/src/"),
+  ]) {
+    for (const [, token] of source.matchAll(/(--[\w-]+)["']?\s*:/g)) localTokens.add(token);
+  }
+
+  const paletteTokens = new Set(palettes.flatMap(({ palette }) => Object.keys(palette)));
+  const required = new Map<string, string>();
+  for (const { path, source } of sharedSources) {
+    const colors = [
+      ...source.matchAll(
+        /\b(?:bg|text|border|ring(?:-offset)?|outline|fill|stroke|decoration|shadow|accent|caret|divide|from|via|to)-\[((?:color:)?(?:var|color-mix)\([^\s\]]+)\]/g,
+      ),
+      ...source.matchAll(
+        /(?:^|[;{}\n])\s*(?:color|background(?:-color)?|border-color|outline-color|fill|stroke|box-shadow)\s*:\s*((?:var|color-mix)\([^;{}]+)/g,
+      ),
+    ].map((match) => match[1]);
+    for (const [, token] of source.matchAll(/var\(\s*(--[\w-]+)/g)) {
+      if (paletteTokens.has(token)) required.set(token, path);
+    }
+    // A var used as a color must still be found when both themes lack it. Locally set
+    // values such as syntax highlighting and the desktop filter edge are component styles.
+    for (const color of colors) {
+      for (const [, token] of color.matchAll(/var\(\s*(--[\w-]+)/g)) {
+        if (!localTokens.has(token)) required.set(token, path);
+      }
+    }
+  }
+
+  expect(
+    [...required].flatMap(([token, path]) =>
+      palettes
+        .filter(({ palette }) => !Object.hasOwn(palette, token))
+        .map(({ name }) => `${name} is missing ${token} used in ${path}`),
+    ),
+  ).toEqual([]);
+});
 
 function mix(first: Color, second: Color, amount: number): Color {
   const alpha = first[3] * amount + second[3] * (1 - amount);
@@ -178,15 +250,7 @@ for (const { name, palette } of [...desktopPalettes, ...webPalettes]) {
         check("--tab-inactive-foreground", background);
         check("--destructive-text", background);
         check("--destructive-text", over(mix(get("--destructive"), [0, 0, 0, 0], 0.1), background));
-        if (palette["--destructive-soft-hover"]) {
-          check("--destructive-text", over(get("--destructive-soft-hover"), background));
-        } else {
-          // Web destructive menu items use a 20% focus surface in dark mode.
-          check(
-            "--destructive-text",
-            over(mix(get("--destructive"), [0, 0, 0, 0], 0.2), background),
-          );
-        }
+        check("--destructive-text", over(get("--destructive-soft-hover"), background));
         check("--primary-foreground", get("--primary"));
         check("--primary-foreground", over(get("--primary-hover"), background));
         check("--primary-foreground", over(get("--primary-hover-strong"), background));
@@ -209,14 +273,10 @@ for (const { name, palette } of [...desktopPalettes, ...webPalettes]) {
     }
 
     it("keeps selected text readable", () => {
-      const background = get(
-        palette["--primary-selected-bg"] ? "--primary-selected-bg" : "--accent",
-      );
+      const desktopSelection = name.startsWith("desktop/");
+      const background = get(desktopSelection ? "--primary-selected-bg" : "--accent");
       expect(
-        contrast(
-          get(palette["--primary-selected-bg"] ? "--primary-text" : "--accent-foreground"),
-          background,
-        ),
+        contrast(get(desktopSelection ? "--primary-text" : "--accent-foreground"), background),
       ).toBeGreaterThanOrEqual(4.5);
       expect(contrast(get("--accent-foreground"), get("--accent"))).toBeGreaterThanOrEqual(4.5);
       if (palette["--sidebar-accent"]) {

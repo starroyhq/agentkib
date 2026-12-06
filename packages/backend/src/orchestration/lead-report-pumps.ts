@@ -39,12 +39,14 @@ export class LeadReportPumps {
     for (const id of sessions) this.#transferring.add(id);
     const deadline = performance.now() + TRANSFER_FENCE_MS;
     const busy = new Error(REMOTE_ERROR_CODES.operationBusy);
-    const timeout = Promise.withResolvers<never>();
     let expired = false;
-    const timer = setTimeout(() => {
-      expired = true;
-      timeout.reject(busy);
-    }, TRANSFER_FENCE_MS);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        expired = true;
+        reject(busy);
+      }, TRANSFER_FENCE_MS);
+    });
     const assertWithinDeadline = () => {
       if (expired || performance.now() >= deadline) throw busy;
     };
@@ -54,7 +56,7 @@ export class LeadReportPumps {
       return prepare(assertWithinDeadline);
     };
     try {
-      return await Promise.race([run(), timeout.promise]);
+      return await Promise.race([run(), timeout]);
     } finally {
       clearTimeout(timer);
       for (const id of sessions) this.#transferring.delete(id);

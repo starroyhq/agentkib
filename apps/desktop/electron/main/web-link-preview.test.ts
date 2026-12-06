@@ -9,10 +9,6 @@ vi.mock("electron", async () => {
     on: vi.fn(events.on.bind(events)),
     emit: events.emit.bind(events),
     removeAllListeners: () => events.removeAllListeners(),
-    setPermissionCheckHandler: vi.fn(),
-    setPermissionRequestHandler: vi.fn(),
-    setDevicePermissionHandler: vi.fn(),
-    setDisplayMediaRequestHandler: vi.fn(),
     webRequest: { onBeforeRequest: vi.fn(), onHeadersReceived: vi.fn() },
   };
   const views: FakeView[] = [];
@@ -65,10 +61,6 @@ const native = fakes as unknown as {
     setVisible: ReturnType<typeof vi.fn>;
   }[];
   previewSession: {
-    setPermissionCheckHandler: ReturnType<typeof vi.fn>;
-    setPermissionRequestHandler: ReturnType<typeof vi.fn>;
-    setDevicePermissionHandler: ReturnType<typeof vi.fn>;
-    setDisplayMediaRequestHandler: ReturnType<typeof vi.fn>;
     webRequest: {
       onBeforeRequest: ReturnType<typeof vi.fn>;
       onHeadersReceived: ReturnType<typeof vi.fn>;
@@ -140,7 +132,20 @@ describe("isolated desktop link preview", () => {
     expect(native.views[0].webContents.loadURL).toHaveBeenCalledWith(address);
   });
 
-  it("uses a standalone in-memory session with restrictive permissions and no native popup", () => {
+  it("rejects a child frame of the main window even when the sender is the main WebContents", () => {
+    const f = fixture();
+    const child = { parent: f.frame } as unknown as NonNullable<IpcMainInvokeEvent["senderFrame"]>;
+
+    expect(() =>
+      f.dispatch(
+        { sender: f.owner.webContents, senderFrame: child },
+        { kind: "open", url: address },
+      ),
+    ).toThrow("Web preview requires the main renderer");
+    expect(native.views).toHaveLength(0);
+  });
+
+  it("uses a sandboxed in-memory session with no native popup", () => {
     fixture().open(address);
     expect(native.session.fromPartition).toHaveBeenCalledWith("agentkib-link-panel", {
       cache: false,
@@ -165,14 +170,9 @@ describe("isolated desktop link preview", () => {
     expect(view.webContents.setWindowOpenHandler.mock.lastCall?.[0]({ url: address })).toEqual({
       action: "deny",
     });
-    const deny = native.previewSession;
-    expect(deny.setPermissionCheckHandler.mock.lastCall?.[0]()).toBe(false);
-    expect(deny.setDevicePermissionHandler.mock.lastCall?.[0]()).toBe(false);
+    const previewSession = native.previewSession;
     const answer = vi.fn();
-    deny.setPermissionRequestHandler.mock.lastCall?.[0](undefined, "openExternal", answer);
-    deny.setDisplayMediaRequestHandler.mock.lastCall?.[0]({}, answer);
-    expect(answer.mock.calls).toEqual([[false], [null]]);
-    const headers = deny.webRequest.onHeadersReceived.mock.lastCall?.[0];
+    const headers = previewSession.webRequest.onHeadersReceived.mock.lastCall?.[0];
     headers(
       {
         resourceType: "mainFrame",
@@ -187,7 +187,7 @@ describe("isolated desktop link preview", () => {
       },
     });
     const cancel = vi.fn();
-    deny.emit("will-download", { preventDefault: cancel });
+    previewSession.emit("will-download", { preventDefault: cancel });
     expect(cancel).toHaveBeenCalledOnce();
     view.webContents.emit("dom-ready");
     expect(view.webContents.executeJavaScriptInIsolatedWorld).toHaveBeenCalledWith(1001, [

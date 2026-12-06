@@ -66,12 +66,6 @@ function allowedFrameNavigation(value: string, main: boolean, reservedPorts: rea
 }
 
 function configurePreviewSession(target: Session, reservedPorts: ReservedPorts): void {
-  target.setPermissionCheckHandler(() => false);
-  target.setPermissionRequestHandler((_sender, _permission, answer) => answer(false));
-  target.setDevicePermissionHandler(() => false);
-  target.setDisplayMediaRequestHandler((_request, answer) => answer(null), {
-    useSystemPicker: false,
-  });
   target.on("select-hid-device", (event, _details, select) => {
     event.preventDefault();
     select();

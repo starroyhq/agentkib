@@ -142,9 +142,7 @@ describe("composer model picker", () => {
       <ComposerModelPicker
         {...props}
         terminalModel
-        settings={undefined}
-        selection={undefined}
-        displayFallback={{ modelId: "sol", name: "GPT Sol", effort: "high" }}
+        reportedSettings={{ modelId: "sol", effort: "high" }}
       />,
     );
     const trigger = screen.getByRole("button", { name: "Model: GPT Sol" });

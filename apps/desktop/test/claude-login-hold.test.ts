@@ -250,6 +250,35 @@ it("refuses an older signed-in result after a confirmed sign-out in the same sco
   );
 });
 
+it("fences older dispatches when a confirmed sign-out is superseded for reporting", async () => {
+  const current = fixture();
+  const first = Promise.withResolvers<CommandOutput>();
+  const middle = Promise.withResolvers<CommandOutput>();
+  const last = Promise.withResolvers<CommandOutput>();
+  current.run
+    .mockReturnValueOnce(first.promise)
+    .mockReturnValueOnce(middle.promise)
+    .mockReturnValueOnce(last.promise);
+
+  const older = current.gate.require(executable, target);
+  const superseded = current.gate.require(executable, { ...target, id: "session-b" });
+  const latest = current.gate.require(executable, { ...target, id: "session-c" });
+  middle.resolve(cliStatus({ loggedIn: false }, 1));
+  await expect(superseded).rejects.toThrow(REMOTE_ERROR_CODES.accountUnavailable);
+  expect(current.observeLogin).not.toHaveBeenCalled();
+
+  first.resolve(cliStatus(subscription));
+  await expect(older).rejects.toThrow(REMOTE_ERROR_CODES.accountUnavailable);
+  expect(current.observeLogin).not.toHaveBeenCalled();
+
+  last.resolve(cliStatus(subscription));
+  await expect(latest).resolves.toBeUndefined();
+  expect(current.observeLogin).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ state: "signed-in", probeGeneration: 3, sessionId: "session-c" }),
+  );
+  expect(current.host.pause).not.toHaveBeenCalled();
+});
+
 it("does not let a delayed signed-in probe change a later hold generation", async () => {
   const current = fixture();
   const scope = current.gate.scope(target.home);

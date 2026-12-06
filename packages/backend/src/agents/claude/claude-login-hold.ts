@@ -112,6 +112,7 @@ export class ClaudeLoginGate {
   }
 
   holdsPersonalSend(target: ClaudeLoginTarget): boolean {
+    if (!this.enabled) return false;
     const host = this.host.peek(target.id);
     return this.blocked(target) || (host?.paused === true && host.reason === claudeAuthPause);
   }
@@ -351,9 +352,9 @@ export class ClaudeLoginGate {
       (this.current(scope)?.generation ?? null) !== observation.holdGeneration
     )
       return "unknown";
+    // A confirmed sign-out fences older checks even if a newer probe owns publication.
+    if (status.state === "signed-out") this.#lastAuthFailure.set(scope, probeGeneration);
     const publish = this.#seen.get(scope) === probeGeneration;
-    // Parallel successful checks are valid for their own calls. Only the latest probe
-    // publishes, and a confirmed sign-out or native authentication failure fences old checks.
     if (!publish && status.state !== "signed-in") return "unknown";
     if (status.state === "signed-in") {
       const accountKey =
@@ -381,7 +382,6 @@ export class ClaudeLoginGate {
         return "unknown";
     } else if (status.state === "signed-out") {
       this.#external.delete(target.id);
-      this.#lastAuthFailure.set(scope, probeGeneration);
       this.coordinator!.observeLogin({ ...observation, state: "signed-out" });
     } else {
       if (status.state === "external") this.#external.add(target.id);

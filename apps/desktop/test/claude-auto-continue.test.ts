@@ -521,7 +521,35 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(state.work[0]!.requestId).not.toBe(next.requestId);
     });
 
-    const holdCases = ["scope hold", "manual and scope hold", "stored login pause"] as const;
+    it.each([false, true])(
+      "still sends from a saved login pause without a coordinator (allowQueue: %s)",
+      async (allowQueue) => {
+        const f = fixture();
+        const { id } = f.create();
+        const store = new ClaudeHostStateStore(f.root, f.owner.bootId);
+        store.pause(id, "claude-auth-failed");
+        expect(store.peek(id)).toMatchObject({ paused: true, reason: "claude-auth-failed" });
+        f.loggedIn.mockReturnValue(true);
+
+        const result = await f.control(id, "send", {
+          text: "send after login",
+          ...(allowQueue && { allowQueue: true }),
+        });
+        expect(result).toMatchObject({ accepted: true });
+        expect(result).not.toHaveProperty("status", "queued");
+        expect(store.peek(id)?.work).toEqual([]);
+        await expect
+          .poll(() => f.frames().filter((frame) => frame.type === "user"))
+          .toMatchObject([{ message: { content: "send after login" } }]);
+      },
+    );
+
+    const holdCases = [
+      "scope hold",
+      "manual and scope hold",
+      "unknown queue item and scope hold",
+      "stored login pause",
+    ] as const;
     it.each(holdCases)("queues a person's send during %s", async (scenario) => {
       let scope: string | undefined;
       let hold: ClaudeLoginHold | null = null;
@@ -547,6 +575,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         await f.control(second, "queue-add", { text: "existing personal input" });
         await f.control(second, "queue-pause");
       }
+      if (scenario === "unknown queue item and scope hold")
+        await f.control(second, "queue-add", { text: "unconfirmed previous input" });
       await f.control(first, "queue-add", { text: "first session work" });
       const prepared = (await f.owner.request({
         operation: "schedule-list",
@@ -568,6 +598,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       if (scenario === "stored login pause") {
         hold = null;
         store.pause(second, "claude-auth-failed");
+      }
+      if (scenario === "unknown queue item and scope hold") {
+        store.update(second, (state) => {
+          state.work[0]!.status = "unknown";
+        });
+        expect(store.peek(second)?.work).toMatchObject([
+          { status: "unknown", input: "unconfirmed previous input" },
+        ]);
       }
       const before = store.peek(second);
       const live = await f.owner.live(second, true);

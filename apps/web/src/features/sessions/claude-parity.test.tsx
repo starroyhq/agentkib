@@ -1862,8 +1862,11 @@ describe("Claude Remote parity", () => {
       expect(host.state.mutations).toHaveLength(0);
       expect(queue.queryByLabelText(copy.text)).not.toBeInTheDocument();
       const firstPending = hidesDispatched ? 0 : 1;
-      await waitFor(() => expect(edits[firstPending]).toBeEnabled());
-      expect(deletes[firstPending]).toBeEnabled();
+      await waitFor(() => {
+        for (const button of [...edits.slice(firstPending), ...deletes.slice(firstPending)]) {
+          expect(button).toBeEnabled();
+        }
+      });
       const [first, reorder] = moveUp.slice(firstPending);
       expect(first).toBeDisabled();
       expect(first).not.toHaveAttribute("title");

@@ -197,6 +197,59 @@ it("keeps an unverified sign-out from pausing a Claude session", async () => {
   );
 });
 
+it("admits parallel signed-in probes without publishing a superseded observation", async () => {
+  const current = fixture();
+  const delayed = Promise.withResolvers<CommandOutput>();
+  current.run.mockReturnValueOnce(delayed.promise).mockResolvedValueOnce(cliStatus(subscription));
+  const older = current.gate.require(executable, target);
+  const newer = current.gate.require(executable, {
+    ...target,
+    id: "session-b",
+    workspace: path.join(directory, "workspace-b"),
+  });
+  await newer;
+  delayed.resolve(cliStatus(subscription));
+  await older;
+
+  expect(current.observeLogin).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ state: "signed-in", probeGeneration: 2, sessionId: "session-b" }),
+  );
+});
+
+it("does not admit a probe superseded by a native authentication failure", async () => {
+  const current = fixture();
+  const delayed = Promise.withResolvers<CommandOutput>();
+  current.run.mockReturnValueOnce(delayed.promise);
+  const older = current.gate.require(executable, target);
+  const refused = expect(older).rejects.toThrow(REMOTE_ERROR_CODES.accountUnavailable);
+  expect(
+    current.gate.failure(target, { turnId: "turn-a", deviceId: "device-a" }, "before-execution"),
+  ).toBe(true);
+  delayed.resolve(cliStatus(subscription));
+  await refused;
+  expect(current.observeLogin).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ state: "authentication-failed", probeGeneration: 2 }),
+  );
+});
+
+it("refuses an older signed-in result after a confirmed sign-out in the same scope", async () => {
+  const current = fixture();
+  const delayed = Promise.withResolvers<CommandOutput>();
+  current.run
+    .mockReturnValueOnce(delayed.promise)
+    .mockResolvedValueOnce(cliStatus({ loggedIn: false }, 1));
+  const older = current.gate.require(executable, target);
+  const refused = expect(older).rejects.toThrow(REMOTE_ERROR_CODES.accountUnavailable);
+  await expect(current.gate.require(executable, { ...target, id: "session-b" })).rejects.toThrow(
+    REMOTE_ERROR_CODES.accountUnavailable,
+  );
+  delayed.resolve(cliStatus(subscription));
+  await refused;
+  expect(current.observeLogin).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ state: "signed-out", probeGeneration: 2 }),
+  );
+});
+
 it("does not let a delayed signed-in probe change a later hold generation", async () => {
   const current = fixture();
   const scope = current.gate.scope(target.home);

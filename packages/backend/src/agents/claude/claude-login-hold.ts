@@ -66,6 +66,7 @@ const recoveryDelays = [1_000, 3_000, 10_000, 30_000] as const;
 export class ClaudeLoginGate {
   #probeGeneration = 0;
   #seen = new Map<string, number>();
+  #lastAuthFailure = new Map<string, number>();
   #external = new Set<string>();
   #recoveries = new Map<string, { generation: string; turnId: string; requestId: string }>();
   #probe?: { scope: string; generation: string; attempt: number; nextAt: number };
@@ -108,6 +109,21 @@ export class ClaudeLoginGate {
       !member ||
       (!!member.interrupted && itemId !== claudeLoginContinuationId(member.interrupted.turnId))
     );
+  }
+
+  holdsPersonalSend(target: ClaudeLoginTarget): boolean {
+    const host = this.host.peek(target.id);
+    return this.blocked(target) || (host?.paused === true && host.reason === claudeAuthPause);
+  }
+
+  applyResumeAvailability(
+    target: ClaudeLoginTarget | null,
+    features: Record<string, { available: boolean; reason?: unknown }>,
+  ): void {
+    if (!target || !this.blocked(target)) return;
+    for (const operation of ["queue-resume", "goal-resume"])
+      if (features[operation]?.available)
+        features[operation] = { available: false, reason: claudeAuthPause };
   }
 
   generation(target: ClaudeLoginTarget): string | null {
@@ -267,6 +283,7 @@ export class ClaudeLoginGate {
     const scope = this.scope(target.home);
     const probeGeneration = ++this.#probeGeneration;
     this.#seen.set(scope, probeGeneration);
+    this.#lastAuthFailure.set(scope, probeGeneration);
     this.coordinator.observeLogin({
       ...this.#observation(target, scope, probeGeneration),
       state: "authentication-failed",
@@ -330,17 +347,15 @@ export class ClaudeLoginGate {
     const observation = this.#observation(target, scope, probeGeneration);
     const status = await readClaudeLoginStatus(this.runtime, executable, target.workspace);
     if (
-      this.#seen.get(scope) !== probeGeneration ||
+      (this.#lastAuthFailure.get(scope) ?? 0) > probeGeneration ||
       (this.current(scope)?.generation ?? null) !== observation.holdGeneration
     )
       return "unknown";
-    if (status.state === "external") this.#external.add(target.id);
-    else if (status.state !== "unknown") this.#external.delete(target.id);
-    if (status.state === "external" || status.state === "unknown") {
-      this.coordinator!.observeLogin({ ...observation, state: "unknown" });
-    } else if (status.state === "signed-out") {
-      this.coordinator!.observeLogin({ ...observation, state: "signed-out" });
-    } else {
+    const publish = this.#seen.get(scope) === probeGeneration;
+    // Parallel successful checks are valid for their own calls. Only the latest probe
+    // publishes, and a confirmed sign-out or native authentication failure fences old checks.
+    if (!publish && status.state !== "signed-in") return "unknown";
+    if (status.state === "signed-in") {
       const accountKey =
         status.account &&
         `v1:${createHmac("sha256", this.salt())
@@ -354,13 +369,23 @@ export class ClaudeLoginGate {
           )
           .digest("hex")}`;
       const hold = this.current(scope);
-      this.coordinator!.observeLogin({
-        ...observation,
-        state: "signed-in",
-        ...(accountKey && { accountKey }),
-      });
+      if (publish) {
+        this.#external.delete(target.id);
+        this.coordinator!.observeLogin({
+          ...observation,
+          state: "signed-in",
+          ...(accountKey && { accountKey }),
+        });
+      }
       if (hold?.state === "resuming" && hold.accountKey && accountKey !== hold.accountKey)
         return "unknown";
+    } else if (status.state === "signed-out") {
+      this.#external.delete(target.id);
+      this.#lastAuthFailure.set(scope, probeGeneration);
+      this.coordinator!.observeLogin({ ...observation, state: "signed-out" });
+    } else {
+      if (status.state === "external") this.#external.add(target.id);
+      this.coordinator!.observeLogin({ ...observation, state: "unknown" });
     }
     if (status.state === "external" && observation.holdGeneration !== null) return "unknown";
     return status.state;

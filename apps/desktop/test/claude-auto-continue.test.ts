@@ -521,7 +521,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(state.work[0]!.requestId).not.toBe(next.requestId);
     });
 
-    it("holds a second session and appends a person's send with a replayable receipt", async () => {
+    const holdCases = ["scope hold", "manual and scope hold", "stored login pause"] as const;
+    it.each(holdCases)("queues a person's send during %s", async (scenario) => {
       let scope: string | undefined;
       let hold: ClaudeLoginHold | null = null;
       const userSent = vi.fn();
@@ -542,6 +543,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       });
       const first = f.create().id;
       const second = f.create().id;
+      if (scenario === "manual and scope hold") {
+        await f.control(second, "queue-add", { text: "existing personal input" });
+        await f.control(second, "queue-pause");
+      }
       await f.control(first, "queue-add", { text: "first session work" });
       const prepared = (await f.owner.request({
         operation: "schedule-list",
@@ -560,6 +565,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         }),
       ).rejects.toThrow(codes.accountUnavailable);
       const store = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      if (scenario === "stored login pause") {
+        hold = null;
+        store.pause(second, "claude-auth-failed");
+      }
+      const before = store.peek(second);
       const live = await f.owner.live(second, true);
       const send = {
         operation: "send",
@@ -576,7 +586,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         controlOutcome: "not-dispatched",
         error: codes.accountUnavailable,
       });
-      expect(store.peek(second)?.work ?? []).toEqual([]);
+      expect(store.peek(second)?.work ?? []).toEqual(before?.work ?? []);
+      if (scenario === "manual and scope hold")
+        expect(before).toMatchObject({ paused: true, reason: "user-paused" });
 
       const response = await f.owner.request({ ...send, allowQueue: true });
       expect(response).toMatchObject({
@@ -598,23 +610,27 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       ).toMatchObject({ status: "accepted", ack: response });
       expect(await f.owner.request(send)).toEqual(response);
       expect(store.peek(second)?.work).toMatchObject([
+        ...(before?.work ?? []),
         { status: "pending", input: "keep me queued", originRequestId: send.requestId },
       ]);
 
-      expect((await f.owner.live(second, true)).schedule).toMatchObject({
-        paused: true,
-        reason: "claude-auth-failed",
-      });
-
-      store.pause(second, "usage-limit");
-      await expect(
-        f.control(second, "send", { text: "keep both holds", allowQueue: true }),
-      ).resolves.toMatchObject({ status: "queued" });
-      expect(store.peek(second)).toMatchObject({
-        paused: true,
-        reason: "usage-limit",
-        work: [{ input: "keep me queued" }, { input: "keep both holds" }],
-      });
+      expect((await f.owner.live(second, true)).schedule).toMatchObject({ paused: true });
+      if (before?.paused) {
+        const stored = store.peek(second);
+        expect(stored).toMatchObject({ paused: true, reason: before.reason });
+        expect(stored?.userScheduleStopped).toBe(before.userScheduleStopped);
+      }
+      if (scenario === "scope hold") {
+        store.pause(second, "usage-limit");
+        await expect(
+          f.control(second, "send", { text: "keep both holds", allowQueue: true }),
+        ).resolves.toMatchObject({ status: "queued" });
+        expect(store.peek(second)).toMatchObject({
+          paused: true,
+          reason: "usage-limit",
+          work: [{ input: "keep me queued" }, { input: "keep both holds" }],
+        });
+      }
 
       // The account's own persisted pause also accepts a tail input and remains paused.
       const heldBefore = store.peek(first);
@@ -635,6 +651,39 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         });
       expect(userSent).not.toHaveBeenCalled();
       expect(f.frames()).toEqual([]);
+    });
+
+    it("projects queue and goal resume as unavailable during a scoped login hold", async () => {
+      let hold: ClaudeLoginHold | null = null;
+      const f = fixture({
+        login: { loginHold: () => hold, observeLogin: () => {} },
+      });
+      const { id } = f.create();
+      await f.control(id, "queue-add", { text: "pending" });
+      await f.control(id, "goal-set", { goal: { objective: "Finish setup" } });
+      await f.control(id, "goal-pause");
+      await f.control(id, "queue-pause");
+      const capabilities = () => f.owner.capabilities(id, true);
+      expect(await capabilities()).toMatchObject({
+        features: { "queue-resume": { available: true }, "goal-resume": { available: true } },
+      });
+
+      hold = {
+        generation: "hold-a",
+        state: "held",
+        sessions: [{ sessionId: id, workspaceId: "workspace" }],
+      };
+      expect(await capabilities()).toMatchObject({
+        features: {
+          "queue-resume": { available: false, reason: "claude-auth-failed" },
+          "goal-resume": { available: false, reason: "claude-auth-failed" },
+        },
+      });
+      for (const operation of ["queue-resume", "goal-resume"])
+        await expect(f.control(id, operation)).rejects.toMatchObject({
+          message: codes.accountUnavailable,
+          result: { accepted: false, controlOutcome: "not-dispatched" },
+        });
     });
 
     it("refuses a prepared dispatch from before the current login generation", async () => {

@@ -1210,7 +1210,7 @@ export class ClaudeManagedReadOwner {
       );
       if (content === undefined) throw new Error("missing-input");
       validateClaudeContent(content);
-      const loginHeld = personalSend && this.#login.blocked(record);
+      const loginHeld = personalSend && this.#login.holdsPersonalSend(record);
       if (person && !terminalAdoption && value.allowQueue === true) {
         if (this.#scheduleGeneration(undefined, value.deviceId) !== grantAtAdmission)
           throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.authorizationChanged);
@@ -6279,6 +6279,7 @@ export class ClaudeManagedReadOwner {
             },
       ]),
     );
+    this.#login.applyResumeAvailability(record, features);
     const missingHistory = live.reason === CLAUDE_HISTORY_MISSING;
     if (missingHistory && record && !this.#protectProjectAgentRecord(record))
       features.archive = { available: controls };

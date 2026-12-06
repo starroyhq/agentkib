@@ -3,7 +3,6 @@ import {
   pendingQueueReport,
   type PersonalSendQueuePolicy,
 } from "../../sessions/queue-personal-send";
-import { claudeAuthPause } from "./claude-dispatch-auth";
 import {
   claudeScheduleBlocksWork,
   claudeUserScheduleStopped,
@@ -37,8 +36,8 @@ export function claudePersonalSendQueuePolicy(
 
 // Accept future work without resuming either the login hold or a pending quota recovery.
 export const claudeLoginHoldSendQueuePolicy: PersonalSendQueuePolicy = {
-  allowsWhilePaused: (state) => state.reason === claudeAuthPause || state.reason === "usage-limit",
-  blocks: claudeUserScheduleStopped,
+  preservePause: true,
+  allowsWhilePaused: () => true,
   requiresQueue: () => true,
   storageLimitReason: REMOTE_ERROR_CODES.queueLimit,
 };

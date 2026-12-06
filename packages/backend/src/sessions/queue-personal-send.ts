@@ -25,6 +25,7 @@ export type PersonalSendAdmission = {
 };
 
 export type PersonalSendQueuePolicy = {
+  preservePause?: true;
   allowsWhilePaused?: (state: ClaudeHostState) => boolean;
   blocks?: (state: ClaudeHostState) => boolean;
   requiresQueue?: (unpaused: ClaudeHostState, sessionId: string) => boolean;
@@ -115,7 +116,7 @@ export function enqueuePersonalSend(
   if (
     (state.paused && !wasPaused) ||
     policy.blocks?.(state) ||
-    claudeScheduleBlocksWork(unpaused, "queue")
+    (!policy.preservePause && claudeScheduleBlocksWork(unpaused, "queue"))
   )
     return;
 

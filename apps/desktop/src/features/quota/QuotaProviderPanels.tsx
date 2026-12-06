@@ -65,10 +65,11 @@ export function ProviderTabs({
                     <em
                       className={cn(
                         "text-[13px] font-bold not-italic",
-                        isActive && "text-primary-text",
+                        isActive && remaining !== 0 && "text-primary-text",
                         !isActive && severity === "healthy" && "text-green-600",
                         !isActive && severity === "warning" && "text-amber-600",
-                        !isActive && severity === "danger" && "text-destructive-text",
+                        (remaining === 0 || (!isActive && severity === "danger")) &&
+                          "text-destructive-text",
                       )}
                     >
                       {Math.round(remaining)}%

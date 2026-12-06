@@ -171,6 +171,24 @@ describe("quota navigation's independent agent remaining values", () => {
     },
   );
 
+  it("keeps Claude exhausted and stale after a fresh Codex refresh", () => {
+    const fresh = new Date().toISOString();
+    const old = new Date(Date.now() - 600_000).toISOString();
+    const exhausted = { ...quotaWindow(0), used_percent: 104, usage_known: true };
+    render(
+      button(
+        snapshot([
+          { ...provider("codex", [quotaWindow(81)]), updated_at: fresh },
+          { ...provider("claude-code", [exhausted]), updated_at: old, refresh_state: "failed" },
+        ]),
+      ),
+    );
+    expect(screen.getByRole("button", { name: "Quota" })).toHaveAccessibleDescription(
+      "Codex: 81% remaining · Lowest remaining; Claude Code: 0% remaining · Lowest remaining · Stale data",
+    );
+    expect(exhausted.used_percent).toBe(104);
+  });
+
   it("keeps exact exhausted and full values, then updates the same mounted navigation button", () => {
     const view = render(
       button(

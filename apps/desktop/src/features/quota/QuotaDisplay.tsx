@@ -3,7 +3,7 @@ import { Button } from "@agentkib/ui/button";
 import { Gauge } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { quotaSeverity, type QuotaDisplayWindow } from "@/features/quota/quota";
+import { quotaRemaining, quotaSeverity, type QuotaDisplayWindow } from "@/features/quota/quota";
 import type { AgentKind, QuotaProvider, QuotaSnapshot } from "@/core/types";
 import { AgentIcon } from "@/features/agents/AgentIcon";
 import { cn } from "cn";
@@ -37,9 +37,9 @@ export function QuotaWindowRow({
     : NaN;
   const now = useQuotaClock(resetAt, staleAt);
   const stale = snapshot && (snapshot.freshness !== "fresh" || !(staleAt > now));
-  const known =
-    item.window.usage_known !== false && typeof item.window.remaining_percent === "number";
-  const remaining = item.window.remaining_percent ?? 0;
+  const displayRemaining = quotaRemaining(item.window);
+  const known = displayRemaining !== undefined;
+  const remaining = displayRemaining ?? 0;
   const severity = known ? quotaSeverity(remaining) : undefined;
   const content = (
     <>

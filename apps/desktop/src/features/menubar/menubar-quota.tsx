@@ -14,6 +14,8 @@ import {
   isQuotaProviderSupported,
   lowestRemaining,
   quotaSeverity,
+  quotaRemaining,
+  quotaSample,
   visibleQuotaWindows,
 } from "@/features/quota/quota";
 import { relativeReset, useQuotaClock } from "@/features/quota/QuotaDisplay";
@@ -61,7 +63,7 @@ export function QuotaRing({
   const { tr } = useI18n();
   const remaining = lowestRemaining(provider);
   const known = remaining !== undefined;
-  const value = known ? Math.min(100, Math.max(0, remaining)) : 0;
+  const value = remaining ?? 0;
   const agent = providerAgent(provider);
   const radius = 12;
   const length = 2 * Math.PI * radius;
@@ -88,9 +90,9 @@ export function QuotaRing({
           r={radius}
           fill="none"
           strokeWidth="2.5"
-          className="stroke-border"
+          className={known && value === 0 ? "stroke-[var(--red)]" : "stroke-border"}
         />
-        {known && (
+        {known && value > 0 && (
           <circle
             cx="15"
             cy="15"
@@ -136,6 +138,9 @@ export function QuotaPanel({
   const { tr, formatRelativeTime } = useI18n();
   const agent = providerAgent(provider);
   const windows = visibleQuotaWindows(provider, preferences);
+  const sample = quotaSample(snapshot, provider);
+  const now = useQuotaClock(NaN, sample.staleAt);
+  const stale = sample.failed || !(sample.staleAt > now);
   return (
     <section
       aria-label={provider.name}
@@ -144,15 +149,8 @@ export function QuotaPanel({
       <div className="flex items-center gap-2">
         {agent && <AgentMark agent={agent} size={16} />}
         <h2 className="min-w-0 flex-1 truncate text-sm font-semibold">{provider.name}</h2>
-        <span
-          className={cn(
-            "text-xs text-muted-foreground",
-            snapshot.freshness === "stale" && "text-[var(--amber)]",
-          )}
-        >
-          {snapshot.freshness === "stale"
-            ? tr("quota.freshness.stale")
-            : formatRelativeTime(snapshot.fetched_at)}
+        <span className={cn("text-xs text-muted-foreground", stale && "text-[var(--amber)]")}>
+          {stale ? tr("quota.freshness.stale") : formatRelativeTime(sample.measuredAt)}
         </span>
         <Button
           variant="bare"
@@ -166,7 +164,7 @@ export function QuotaPanel({
         </Button>
       </div>
       {windows.map((item) => (
-        <QuotaBar key={item.key} item={item} snapshot={snapshot} />
+        <QuotaBar key={item.key} item={item} snapshot={snapshot} provider={provider} />
       ))}
       {error && <p className="text-xs text-[var(--amber)]">{error}</p>}
       <Button
@@ -181,20 +179,34 @@ export function QuotaPanel({
   );
 }
 
-function QuotaBar({ item, snapshot }: { item: QuotaDisplayWindow; snapshot: QuotaSnapshot }) {
+function QuotaBar({
+  item,
+  snapshot,
+  provider,
+}: {
+  item: QuotaDisplayWindow;
+  snapshot: QuotaSnapshot;
+  provider: QuotaProvider;
+}) {
   const { tr } = useI18n();
   const resetAt = item.window.reset_at ? Date.parse(item.window.reset_at) : NaN;
-  const staleAt = Date.parse(snapshot.generated_at) + snapshot.stale_after_seconds * 1000;
-  const now = useQuotaClock(resetAt, staleAt);
-  const known =
-    item.window.usage_known !== false && typeof item.window.remaining_percent === "number";
-  const remaining = known ? Math.min(100, Math.max(0, item.window.remaining_percent!)) : 0;
+  const sample = quotaSample(snapshot, provider, item.account);
+  const now = useQuotaClock(resetAt, sample.staleAt);
+  const displayRemaining = quotaRemaining(item.window);
+  const known = displayRemaining !== undefined;
+  const remaining = displayRemaining ?? 0;
+  const stale = sample.failed || !(sample.staleAt > now);
   const reset =
     !Number.isFinite(resetAt) || resetAt <= now
       ? undefined
       : tr("quota.resets", { time: relativeReset(resetAt - now, tr) });
   const detail = known
-    ? [tr("quota.remaining", { value: Math.round(remaining) }), reset].filter(Boolean).join(" · ")
+    ? [
+        tr("quota.remaining", { value: Math.round(remaining) }),
+        stale ? tr("quota.freshness.stale") : reset,
+      ]
+        .filter(Boolean)
+        .join(" · ")
     : tr("quota.unavailable");
   return (
     <div className="grid gap-1.5">
@@ -203,7 +215,14 @@ function QuotaBar({ item, snapshot }: { item: QuotaDisplayWindow; snapshot: Quot
           {item.accountLabel ? `${item.accountLabel} · ` : ""}
           {item.window.label || tr(`quota.window.${item.window.kind}`)}
         </span>
-        <span className="shrink-0 text-xs text-muted-foreground">{detail}</span>
+        <span
+          className={cn(
+            "shrink-0 text-xs text-muted-foreground",
+            known && remaining === 0 && "text-destructive-text",
+          )}
+        >
+          {detail}
+        </span>
       </div>
       <div
         className="h-1.5 overflow-hidden rounded-full bg-muted"

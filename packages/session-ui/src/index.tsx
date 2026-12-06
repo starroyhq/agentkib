@@ -495,6 +495,7 @@ export {
 } from "./session-controller-history";
 export { SessionInteractionDock } from "./session-interaction-dock";
 export { catalogCopy, catalogCopyForSurface } from "./catalog-copy";
+export { ProjectSessionOverflow, useDirectoryFocusedSession } from "./project-session-overflow";
 export { worktreeCopy, worktreeLabel, worktreeChip } from "./worktree-copy";
 export {
   OrchestrationIcon,

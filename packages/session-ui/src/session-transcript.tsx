@@ -636,6 +636,7 @@ function MessageBlock({
   message,
   isLatestMessage,
   activeTurnIds,
+  hasMatchedActiveTurn,
   messageReceiptPhases,
   recoverPending,
   labels,
@@ -652,6 +653,7 @@ function MessageBlock({
   message: TranscriptMessage;
   isLatestMessage: boolean;
   activeTurnIds: ReadonlySet<string>;
+  hasMatchedActiveTurn: boolean;
   messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
   recoverPending?: readonly PendingSend[];
   labels: ReaderLabels;
@@ -829,7 +831,7 @@ function MessageBlock({
                 !segment.outcome &&
                 (messageTurnActive
                   ? hasActiveTool || isLastProcess
-                  : activeTurnIds.size === 0 &&
+                  : !hasMatchedActiveTurn &&
                     isLatestMessage &&
                     isLastProcess &&
                     !hasFollowingAnswer &&
@@ -1189,6 +1191,15 @@ export function SessionTranscript({
     if (activeTurnId && liveTurnId) ids.add(liveTurnId);
     return ids;
   }, [activeTurnId, liveTurnId]);
+  const hasMatchedActiveTurn = useMemo(
+    () =>
+      activeTurnIds.size > 0 &&
+      current.messages.some(
+        (message) =>
+          message.role === "assistant" && !!message.turnId && activeTurnIds.has(message.turnId),
+      ),
+    [activeTurnIds, current.messages],
+  );
   const earlierProcessKey =
     hasEarlier &&
     historyDetailTurnId &&
@@ -1218,6 +1229,7 @@ export function SessionTranscript({
             message={message}
             isLatestMessage={index === current.messages.length - 1}
             activeTurnIds={activeTurnIds}
+            hasMatchedActiveTurn={hasMatchedActiveTurn}
             messageReceiptPhases={messageReceiptPhases}
             recoverPending={[
               ...(pendingMessagePreviews ?? []),

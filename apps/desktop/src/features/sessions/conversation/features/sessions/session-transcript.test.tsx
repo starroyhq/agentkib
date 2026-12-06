@@ -981,6 +981,165 @@ describe("production transcript identity", () => {
     expect(toggles[0]).not.toHaveTextContent("npm run dev");
     expect(toggles[1]).toHaveAttribute("data-process-state", "running");
     expect(toggles[1]).toHaveAccessibleName("读取 src/index.ts");
+
+    // Case 4 (K2): Without activeTurnId, an older turn with an in-progress tool and no reply ends once a newer turn appears.
+    view.rerender(
+      <SessionTranscript
+        {...props}
+        locale="zh-CN"
+        labels={{ ...props.labels, process: "执行过程", tools: "次工具调用" }}
+        events={[
+          event("u1", "user-message", "old-turn"),
+          staleTool,
+          event("u2", "user-message", "new-turn"),
+          { ...event("a2", "agent-message", "new-turn"), content: "新轮次回复。" },
+        ]}
+      />,
+    );
+    const k2Toggle = screen.getByRole("button", { name: "执行过程" });
+    expect(k2Toggle).toHaveAttribute("data-process-state", "ended");
+    expect(k2Toggle).not.toHaveTextContent("npm run dev");
+  });
+
+  it("keeps the latest active tool running when activeTurnId does not match any assistant turn_id (empty or native prompt UUID)", () => {
+    const staleOldTool: ConversationEvent = {
+      ...event("old-bash", "tool-summary", "older-native-uuid"),
+      tool_name: "Bash",
+      tool_status: "in-progress",
+      tool: { kind: "execute", title: "old command" },
+    };
+    const emptyTurnIdTool: ConversationEvent = {
+      ...event("untagged-grep", "tool-summary"),
+      turn_id: undefined,
+      tool_name: "Grep",
+      tool_status: "in-progress",
+      tool: { kind: "search", title: "claude-bridge" },
+    };
+    const nativeUuidTool: ConversationEvent = {
+      ...event("native-read", "tool-summary", "native-prompt-uuid"),
+      tool_name: "Read",
+      tool_status: "running",
+      tool: { kind: "read", title: "src/session-event-parser.ts" },
+    };
+
+    // P1: activeTurnId reported by host, latest tool row has empty turn_id.
+    const view = render(
+      <SessionTranscript
+        {...props}
+        locale="zh-CN"
+        labels={{ ...props.labels, process: "执行过程", tools: "次工具调用" }}
+        activeTurnId="plugin-turn-1"
+        events={[
+          event("u-old", "user-message", "older-native-uuid"),
+          staleOldTool,
+          event("u-now", "user-message", "plugin-turn-1"),
+          emptyTurnIdTool,
+        ]}
+      />,
+    );
+    let toggles = Array.from(
+      view.container.querySelectorAll<HTMLButtonElement>("[data-process-state]"),
+    );
+    expect(toggles).toHaveLength(2);
+    expect(toggles[0]).toHaveAttribute("data-process-state", "ended");
+    expect(toggles[1]).toHaveAttribute("data-process-state", "running");
+    expect(toggles[1]).toHaveAccessibleName("搜索 claude-bridge");
+
+    // P2: activeTurnId reported by host, latest native tool row carries a mismatched native prompt UUID.
+    view.rerender(
+      <SessionTranscript
+        {...props}
+        locale="zh-CN"
+        labels={{ ...props.labels, process: "执行过程", tools: "次工具调用" }}
+        activeTurnId="plugin-turn-2"
+        events={[
+          event("u-old", "user-message", "older-native-uuid"),
+          staleOldTool,
+          event("u-native", "user-message", "native-prompt-uuid"),
+          nativeUuidTool,
+        ]}
+      />,
+    );
+    toggles = Array.from(
+      view.container.querySelectorAll<HTMLButtonElement>("[data-process-state]"),
+    );
+    expect(toggles).toHaveLength(2);
+    expect(toggles[0]).toHaveAttribute("data-process-state", "ended");
+    expect(toggles[1]).toHaveAttribute("data-process-state", "running");
+    expect(toggles[1]).toHaveAccessibleName("读取 src/session-event-parser.ts");
+  });
+
+  it("handles split process segments in the same message differently depending on whether activeTurnId matches (K4 and K6)", () => {
+    const turnId = "split-turn";
+    const firstRunningTool: ConversationEvent = {
+      ...event("first-running", "tool-summary", turnId),
+      tool_name: "Bash",
+      tool_status: "in-progress",
+      tool: { kind: "execute", title: "pnpm lint" },
+    };
+    const updateSummary: ConversationEvent = {
+      ...event("summary-between", "agent-message", turnId),
+      content: "正在继续检查。",
+      message_phase: "commentary",
+      claude_update_summary: true,
+    };
+    const secondRunningTool: ConversationEvent = {
+      ...event("second-running", "tool-summary", turnId),
+      tool_name: "Read",
+      tool_status: "running",
+      tool: { kind: "read", title: "packages/session-ui/src/session-transcript.tsx" },
+    };
+    const secondDoneTool: ConversationEvent = {
+      ...secondRunningTool,
+      tool_status: "completed",
+    };
+
+    // K4: Without activeTurnId, only the last process segment in the latest message stays running.
+    const view = render(
+      <SessionTranscript
+        {...props}
+        locale="zh-CN"
+        labels={{ ...props.labels, process: "执行过程", tools: "次工具调用" }}
+        events={[
+          event("u-split", "user-message", turnId),
+          firstRunningTool,
+          updateSummary,
+          secondRunningTool,
+        ]}
+      />,
+    );
+    let toggles = Array.from(
+      view.container.querySelectorAll<HTMLButtonElement>("[data-process-state]"),
+    );
+    expect(toggles).toHaveLength(2);
+    expect(toggles[0]).toHaveAttribute("data-process-state", "ended");
+    expect(toggles[0]).toHaveTextContent("执行过程");
+    expect(toggles[1]).toHaveAttribute("data-process-state", "running");
+    expect(toggles[1]).toHaveAccessibleName("读取 packages/session-ui/src/session-transcript.tsx");
+
+    // K6: When activeTurnId matches this turn, an earlier process segment with an active tool stays running alongside the latest segment.
+    view.rerender(
+      <SessionTranscript
+        {...props}
+        locale="zh-CN"
+        labels={{ ...props.labels, process: "执行过程", tools: "次工具调用" }}
+        activeTurnId={turnId}
+        events={[
+          event("u-split", "user-message", turnId),
+          firstRunningTool,
+          updateSummary,
+          secondDoneTool,
+        ]}
+      />,
+    );
+    toggles = Array.from(
+      view.container.querySelectorAll<HTMLButtonElement>("[data-process-state]"),
+    );
+    expect(toggles).toHaveLength(2);
+    expect(toggles[0]).toHaveAttribute("data-process-state", "running");
+    expect(toggles[0]).toHaveAccessibleName("运行 pnpm lint");
+    expect(toggles[1]).toHaveAttribute("data-process-state", "running");
+    expect(toggles[1]).toHaveAccessibleName("读取 packages/session-ui/src/session-transcript.tsx");
   });
 
   it.each([

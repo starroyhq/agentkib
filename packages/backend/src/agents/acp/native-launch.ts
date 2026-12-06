@@ -1,7 +1,10 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { realpathSync, statSync } from "node:fs";
 import path from "node:path";
-import { ANTIGRAVITY_ACP_DISABLED } from "../antigravity/acp-enabled";
+import {
+  ANTIGRAVITY_ACP_DISABLED,
+  antigravityWriteEvidenceReady,
+} from "../antigravity/acp-enabled";
 
 const ticketBrand = Symbol("ACP launch ticket");
 export type AcpLaunchTicket = { readonly [ticketBrand]: true };
@@ -84,8 +87,6 @@ export async function prepareAntigravityLaunch(
   return issue(claim);
 }
 
-// The launch proof is ready. Write control also needs evidence about App and IDE ownership.
-const antigravityWriteEvidenceReady = false;
 export async function prepareAntigravityControlLaunch(
   candidate: string,
   permit?: ReadPermit,

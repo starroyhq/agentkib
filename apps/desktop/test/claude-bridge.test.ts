@@ -2472,49 +2472,55 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       ).status,
     ).toBe(401);
   });
-  it("correlates a bridge offer with the native revision refusal without logging the command", async () => {
-    const f = await fixture();
-    const diagnostics = startLocalRuntimeDiagnostics(f.options.dataDir);
-    const input = f.control("send", { text: "private bridge trace fixture" });
-    try {
-      const result = f.bridge.request(input);
-      const [command] = (await f.poll()).body.commands;
-      expect(command.requestId).toBe(input.requestId);
-      await f.post("/v1/results", {
-        commandId: command.commandId,
-        status: "rejected",
-        reason: "revision-conflict",
-        revision: 1,
+  it.each(["revision-conflict", "other-rejection", "not-polled"] as const)(
+    "traces a bridge refusal without logging the command (%s)",
+    async (reason) => {
+      const offeredToTerminal = reason !== "not-polled";
+      const f = await fixture(offeredToTerminal ? 1_000 : 100);
+      const diagnostics = startLocalRuntimeDiagnostics(f.options.dataDir);
+      const input = f.control("send", { text: "private bridge trace fixture" });
+      try {
+        const result = f.bridge.request(input);
+        if (offeredToTerminal) {
+          const [command] = (await f.poll()).body.commands;
+          expect(command.requestId).toBe(input.requestId);
+          await f.post("/v1/results", {
+            commandId: command.commandId,
+            status: "rejected",
+            ...(reason === "revision-conflict" && { reason }),
+            revision: 1,
+          });
+        }
+        expect(await result).toMatchObject({ controlOutcome: "not-dispatched" });
+        expect((await f.poll()).body.commands).toEqual([]);
+      } finally {
+        await diagnostics.close();
+      }
+      const trace = readFileSync(localRuntimeTracePaths(f.options.dataDir)[0]!, "utf8");
+      expect(trace).not.toContain(input.requestId);
+      expect(trace).not.toContain(input.text);
+      const offers = trace
+        .trim()
+        .split("\n")
+        .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)))
+        .filter((event) => event?.kind === "control-delivery");
+      const offered = controlDeliveryTrace(input.requestId, {
+        stage: "bridge",
+        operation: "send",
+        state: "offered",
       });
-      expect(await result).toMatchObject({ controlOutcome: "not-dispatched" });
-      expect((await f.poll()).body.commands).toEqual([]);
-    } finally {
-      await diagnostics.close();
-    }
-    const trace = readFileSync(localRuntimeTracePaths(f.options.dataDir)[0]!, "utf8");
-    expect(trace).not.toContain(input.requestId);
-    expect(trace).not.toContain(input.text);
-    const offers = trace
-      .trim()
-      .split("\n")
-      .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)))
-      .filter((event) => event?.kind === "control-delivery");
-    const offered = controlDeliveryTrace(input.requestId, {
-      stage: "bridge",
-      operation: "send",
-      state: "offered",
-    });
-    expect(offers).toEqual([
-      { v: 1, at: expect.any(Number), ...offered },
-      {
-        v: 1,
-        at: expect.any(Number),
-        ...offered,
-        state: "not-dispatched",
-        revisionChanged: true,
-      },
-    ]);
-  });
+      expect(offers).toEqual([
+        ...(offeredToTerminal ? [{ v: 1, at: expect.any(Number), ...offered }] : []),
+        {
+          v: 1,
+          at: expect.any(Number),
+          ...offered,
+          state: "not-dispatched",
+          ...(reason === "revision-conflict" && { revisionChanged: true }),
+        },
+      ]);
+    },
+  );
   it("dispatches at most once and returns an identical persistent receipt", async () => {
     const f = await fixture();
     const input = f.control();
@@ -4590,6 +4596,29 @@ describe.skipIf(process.platform === "win32")(
       expect(f.bridge.leadToolsReady(f.target.sessionId)).toBe(true);
       const call = await f.post("/v1/lead-call", { name: "worker_notice", input: { text: null } });
       expect(JSON.parse(call.body.text)).toEqual({ accepted: true, notice: null });
+    });
+
+    it("offers a briefing and regular report batches as separate native inputs", async () => {
+      const lead = terminalLead();
+      const f = await fixture(1000, lead.lead);
+      const sessionId = f.target.sessionId;
+      lead.setLeading(true);
+      expect(f.bridge.queueReport(sessionId, "Earlier")).toBe(false);
+      expect(
+        f.bridge.queueReport(sessionId, "Briefing", undefined, undefined, { independent: true }),
+      ).toBe(false);
+      expect(f.bridge.queueReport(sessionId, "Later")).toBe(false);
+      expect(f.bridge.queueReport(sessionId, "Alias")).toBe(true);
+      const binding = f.bridge.reportTransferBinding(sessionId)!;
+      const [first, briefing, last] = binding.queued();
+      expect(binding.check(last!.id, true, { ...last!, text: "Changed" })).toBe("unknown");
+      expect(briefing?.independent).toBe(true);
+      expect((await leadPoll(f)).body.lead.reports).toEqual([
+        { id: first!.id, text: "Earlier" },
+        { id: briefing!.id, text: "Briefing" },
+        { id: last!.id, text: "Later\n\nAlias" },
+      ]);
+      expect(binding.check(last!.id, true, last!)).toBe("unknown");
     });
 
     it("offers user todos only to a terminal that claims the capability on this lease", async () => {

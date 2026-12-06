@@ -1,6 +1,6 @@
 # 项目 Agent
 
-Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体条件见[设定](#设定)。Devin 的两种角色仍待用真实账号验收。Antigravity 当前仅提供只读会话。项目 Agent 可以给用户指派的 Worker 派任务、读取状态和回复、停止当前一轮。项目 Agent 无法自行新建或接管会话，也无法移出 Worker。Worker 全部由用户指派和移出。AgentKib 把轮次结果、等待处理和查活异常汇报给项目 Agent。多个 Worker 正常完成时先合并汇报，等待处理或异常可直接触发汇报。
+Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体条件见[设定](#设定)。Devin 的两种角色仍待用真实账号验收。在 macOS 上，可指派归属已核实的 Antigravity CLI 独有会话为 Worker。项目 Agent 可以给用户指派的 Worker 派任务、读取状态和回复、停止当前一轮。项目 Agent 无法自行新建或接管会话，也无法移出 Worker。Worker 全部由用户指派和移出。AgentKib 把轮次结果、等待处理和查活异常汇报给项目 Agent。多个 Worker 正常完成时先合并汇报，等待处理或异常可直接触发汇报。
 
 2026-11-15 用真实登录做了端到端验收（Claude Code 2.1.323 的 Haiku 5.5、Codex 0.167.0 的 gpt-6-luna 分别作项目 Agent，Worker 都是 gpt-6-luna），记录见 [`qa/project-agent-acceptance-2026-11-15.md`](../../qa/project-agent-acceptance-2026-11-15.md)。
 
@@ -26,7 +26,7 @@ Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体
 
 同一个面板列出 Worker（名称、状态、当前任务、最近一次汇报），可以打开 Worker 的会话、暂停和恢复委派、修改设定、取消项目 Agent。取消后 Worker 会话保留为普通会话。
 
-- **每个 Worker**可以由用户停止当前一轮，委派暂停时也可以。AgentKib 以操作设备的名义停止这一轮，项目 Agent 照常收到“用户直接停止了它”的汇报。用户点“移出”后，会话保留为普通会话，正在运行的一轮照常完成，之后不再汇报，也不再占名额。用户删除 Worker 会话时，该会话自动移出。用户删除项目 Agent 会话时，该项目 Agent 随之取消。
+- **每个 Worker**可以由用户停止当前一轮，委派暂停时也可以。AgentKib 以操作设备的名义停止这一轮，项目 Agent 照常收到“用户直接停止了它”的汇报。用户点“移出”后，会话保留为普通会话，正在运行的一轮照常完成，该会话不再占名额。旧任务的普通汇报不会交给新主控，已经结束的协作审查仍向原主控汇报结局。用户删除 Worker 会话时，该会话自动移出。用户删除项目 Agent 会话时，该项目 Agent 随之取消。
 - **修改设定**时，表单带出当前值。新的代批、代答和连续轮次设置保存后，修改设定的设备从此为这个项目 Agent 负责，和恢复委派一样。如果代批、代答的范围发生变化，由 AgentKib 运行的 Claude Code 项目 Agent 在下一次发送、进程空闲时换新进程，Codex 项目 Agent 在线程空闲时重新启动，Devin 项目 Agent 在下一轮加载工具。终端里的 Claude Code 和 DeepSeek Harness 通过各自的插件轮询接收更新。
 
 在桌面或配对网页编辑 Worker 职责时，可以用代码审查工程师、产品经理或 UI/UX 设计师等预设填写标签和说明，再按任务调整。
@@ -47,7 +47,7 @@ Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体
 | 终端中的 Claude Code | 需要已连接的终端插件支持 Worker 工具注册。 | 运行时由已连接的终端插件接收任务。终端退出且 AgentKib 核实会话可发送后，可以直接指派。首次派工时由 AgentKib 接管。没有终端桥接绑定的会话沿用已选的模型和推理强度，首次派工采用转录里最后核实的权限和 AgentKib 已保存权限中较严格的一档。终端运行时的审批、提问和进程重启由用户处理。 |
 | DeepSeek Harness | 在线执行端需要具备会话控制和负责人工具。离线时需要 AgentKib 能安全启动 DSH。 | 由已核验的插件控制，或在核实没有外部写入者后由 AgentKib 启动。 |
 | Devin ACP | 待真实账号验收。未登录时不可设定。 | 待真实账号验收。未登录时不可指派。 |
-| Antigravity | ACP 控制已停用。 | ACP 控制已停用。 |
+| Antigravity | 暂不可设定。 | macOS 上可指派归属已确认且只存于 CLI 的会话。派发前须退出 Antigravity App、IDE 和外部 `agy`。 |
 
 完成和等待按执行端核验过的事件汇报。能核实终态和轮次身份的记录可以补报。Devin 的现有终态补报限于 AgentKib 已持久化且指派后开始的轮次。项目 Agent 存档沿用版本 1。
 
@@ -86,7 +86,7 @@ Worker 空闲且上一件任务确认被打断时，用户可在项目 Agent 面
 
 工具的回执和拒绝原因都是固定的代码，例如 `delegation-paused`、`approval-not-delegated` 和 `codex-owner-busy`（Worker 正被 Codex 应用占用）。项目 Agent 只能操作用户指派给自己的 Worker。旧会话若仍调用 `worker_open` 或 `worker_close`，主机会返回 `tool-not-offered`。
 
-Worker 写操作回执的 `controlOutcome` 区分 `accepted`、`not-dispatched` 和 `unknown`。只有明确未派发时才可按原因处理并考虑重试。结果未知时用原 `requestId` 核对，保留已有的 `outcome: "unknown"`。`worker_list` 和 `worker_read` 在实时状态暂时读不到时返回原因，`worker_read` 用 `repliesReason` 单独标记回复读取失败。
+Worker 写操作回执的 `controlOutcome` 区分 `accepted`、`not-dispatched` 和 `unknown`。只有明确未派发时才可按原因处理并考虑重试。结果未知时，用原来的 `worker` 和 `requestId` 调用 `worker_read`，以 `receipt.controlOutcome` 核对原派工。Codex 的原生队列或会话已记录该请求时可确认接收。没有证据时仍显示 `unknown`，请勿重发。`worker_list` 和 `worker_read` 在实时状态暂时读不到时返回原因，`worker_read` 用 `repliesReason` 单独标记回复读取失败。
 
 `worker_list` 可附带 `host`，包括主机的 1 分钟负载、可用逻辑 CPU 数、macOS 系统内存压力、当前后台过去 10 分钟观测到的卡顿次数和最长时长，以及已确认正在执行的会话数。无系统内存压力读数时显示 `unknown`。等级为 `normal`、`strained` 或 `severe`。会话数仅供参考。主机吃紧或严重时，项目 Agent 提醒用户并建议暂停或停止哪些 Worker，由用户决定和操作。
 
@@ -140,6 +140,8 @@ Claude 主控的旧托管写入仍待核对，或旧托管进程已退出、只�
   - **默认提醒**：第 25、50、75 轮各提醒一次，委派照常进行。用户发消息后重新计数。
   - **达到自设上限或 10 分钟内已自动启动 30 轮时**：暂停下一次自动启动，以设定项目 Agent 的设备的名义停下自己开始的轮次。Claude Code 自己开始的这一轮被停止（进程和后台任务保留）。Codex 的目标暂停，正在跑的这一轮照常结束：中途停止可能正好碰上这一轮结束，会话就落入“结果待核对”（Codex 0.167.0 实测）。DSH 的这一轮被停止，DSH 随之暂停目标（DSH 0.2.2-rc.2 实测）。说明原因的地方：由 AgentKib 运行的 Claude Code 在输入框上方，终端里的在终端里，其余在面板和“需要你处理”里。
   - **清零**：用户在项目 Agent 会话里发一条消息即清零并继续，在 AgentKib 里发送、在终端里输入或在 DSH 自己的窗口里输入都算。
+
+遇到混有离队 Worker 正文且无法拆分的旧汇报，主控收到一条独立的扣留消息。之后 Worker 离队、停用 Agent 或移出工作区也不会挡住这条消息。消息省略旧汇报正文，原文保留在本机留档。留档追加时最多保留最新 32 篇完整正文、合计最多 512,000 个 UTF-8 字节。已尝试派发且结果仍不明的旧汇报保留原记录供核对，仅在能确认此前始终未派发时才允许重新安排仍有权送达的片段。
 
 ### Worker 查活
 

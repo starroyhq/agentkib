@@ -11,6 +11,8 @@ import {
   SessionActivityButton,
   SessionHeaderStatus,
   subscribeSessionForegroundRefresh,
+  useUserTodos,
+  userTodoCopy,
 } from "@agentkib/session-ui";
 import { WebHistorySearchTrigger } from "@/features/conversation/features/history/web-history-search";
 import { Outlet, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
@@ -95,7 +97,14 @@ function WorkspaceShell() {
   const home = homeSessionCopy(locale);
   const attention = useHomeAttention();
   const needsYou = attention?.groups.needsYou.length ?? 0;
-  const homeLabel = needsYou ? `${home.home} · ${home.needsYou} ${needsYou}` : home.home;
+  const todoCount = useUserTodos()?.summary?.count ?? 0;
+  const homeLabel = [
+    home.home,
+    needsYou ? `${home.needsYou} ${needsYou}` : undefined,
+    todoCount ? `${userTodoCopy(locale).groupTitle} ${todoCount}` : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   // At phone width the home and the directory take turns; wider screens show both.
   const [phoneView, setPhoneView] = useState<"home" | "all">("home");
   const [newTarget, setNewTarget] = useState<Partial<NewSessionTarget>>();
@@ -294,6 +303,15 @@ function WorkspaceShell() {
               onNavigate={(sessionId) => {
                 void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
               }}
+              onNavigateTodoSource={(sessionId) => {
+                if (
+                  !sessions.some(
+                    ({ id, availability }) => id === sessionId && availability === "readable",
+                  )
+                )
+                  void refresh(false, true);
+                void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
+              }}
             />
             {reading ? (
               <>
@@ -406,12 +424,12 @@ function WorkspaceShell() {
               >
                 <House className="size-4" aria-hidden="true" />
                 <span className="min-w-0 truncate">{home.home}</span>
-                {needsYou > 0 && (
+                {needsYou + todoCount > 0 && (
                   <span
                     aria-hidden="true"
                     className="absolute end-3 grid h-5 min-w-5 place-items-center rounded-full bg-amber-600 px-1 text-[11px] font-semibold tabular-nums text-white"
                   >
-                    {needsYou}
+                    {needsYou + todoCount}
                   </span>
                 )}
               </Button>

@@ -41,6 +41,30 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-03710"></a>
+
+### Updating to 0.37.10
+
+- **Antigravity Workers on macOS.** Install and sign in to the official CLI. Quit Antigravity App, its IDE and external `agy` processes. In AgentKib, create an Antigravity session or open a verified CLI-only session, then assign it from the Project Agent panel. App/IDE and dual-store sessions remain read-only, and Antigravity cannot be a Project Agent. [Antigravity guide](agents/antigravity.md)
+- **Existing Antigravity work.** Review the outgoing queue and choose **Resume** for the work you want to send. The update pauses pending work that predates activation and makes existing quota continuations manual. Reports held for an existing Project Agent require **Resume delegation** in its panel. Already accepted or unconfirmed inputs are never replayed by the update.
+- **Going back to 0.37.9.** Finish active turns, quit AgentKib, and back up its data before reinstalling. The older host has no Antigravity write or assignment entry point. When you return to 0.37.10, review pending work before resuming.
+
+<a id="updating-to-0379"></a>
+
+### Updating to 0.37.9
+
+Use the normal update path from 0.37.8. Before reinstalling 0.37.8, finish active turns, let any pending Worker reports settle, quit AgentKib, and back up its application-data directory.
+
+#### Going back to 0.37.8
+
+- **Project Agent to-dos.** 0.37.8 leaves the local to-do records and their newer fields on disk. The tools, to-do fields in responses, and reconciliation of pending responses are unavailable. After reinstalling 0.37.9, the to-do service can read the records again and check responses against their original receipts.
+- **Worker reports.** 0.37.8 reads the existing local report archive. Any bodies it adds are subject to the older retention behavior. When 0.37.9 adds to the archive, it keeps at most the latest 32 complete bodies within 512,000 UTF-8 bytes. Bodies already removed stay gone. 0.37.8 can send an already queued batch with its original ID before the newer batching window would have closed.
+- **Sending diagnostics.** 0.37.8 skips the new sending-diagnostic records when reading and exporting a trace. Older diagnostic categories still work. An export from 0.37.8 omits short request fingerprints and direct or relay labels. Export from 0.37.9 before rolling back if you need those details.
+
+#### Known limits
+
+Account relay was untested end to end because a test account was unavailable. In 0.37.9, only the explicit queue action appends a user message to the queue. Ordinary Send keeps its existing behavior.
+
 <a id="updating-to-0378"></a>
 
 ### Updating to 0.37.8
@@ -164,6 +188,30 @@ AgentKib v0.3.1 是首个包含应用内更新器的版本。从 v0.3.0 或更�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-03710"></a>
+
+### 更新至 0.37.10
+
+- **macOS 上的 Antigravity Worker。** 安装并登录官方 CLI，退出 Antigravity App、IDE 和外部 `agy`。在 AgentKib 新建 Antigravity 会话，或打开归属已核实的 CLI 独有会话，再从项目 Agent 面板指派。App／IDE 会话和同时存在于两类存储中的会话仅供浏览。Antigravity 暂不可担任项目 Agent。[Antigravity 指南](agents/antigravity.md)
+- **遗留的 Antigravity 工作。** 请核对遗留队列，在会话内点「恢复」继续需要发送的项。升级会暂停激活前的待发项，把已有额度续跑转为手动。已停放的汇报需要在项目 Agent 面板恢复委派。已接受或结果未确认的旧项不会由升级重发。
+- **退回 0.37.9。** 等当前轮次完成，退出 AgentKib 并备份数据，再安装旧包。旧宿主没有 Antigravity 写入与指派入口。升回 0.37.10 后，请先检查遗留工作再恢复。
+
+<a id="更新至-0379"></a>
+
+### 更新至 0.37.9
+
+从 0.37.8 按常规方式更新。需要退回 0.37.8 时，先等正在运行的轮次和待投 Worker 汇报结清，再退出 AgentKib 并备份应用数据目录。
+
+#### 退回 0.37.8 后
+
+- **项目 Agent 待办。** 0.37.8 会把本机待办记录和新增字段留在盘上。待办工具、回包里的待办字段和未结答复的核对功能均不可用。重新升级到 0.37.9 后，待办服务可重新读取记录，按原回执核对答复。
+- **Worker 汇报。** 0.37.8 可读取现有本机留档，追加正文时沿用旧规则。0.37.9 在追加时保留最新的完整正文，最多 32 篇、合计最多 512,000 个 UTF-8 字节。已经淘汰的正文无法恢复。旧版仍可用原报告号投递已排好的批次，可能早于新版合批窗口结束。
+- **发送诊断。** 0.37.8 会跳过新格式的发送诊断记录，原有诊断类别仍可使用。旧版导出不含短请求指纹及直连、中继标记。需要这些读数时，请在回退前用 0.37.9 导出。
+
+#### 已知限制
+
+账号中继端到端未验，原因是缺测试账号。0.37.9 仍由显式排队操作把用户消息排到队尾，普通「发送」沿用原有行为。
 
 <a id="更新至-0378"></a>
 

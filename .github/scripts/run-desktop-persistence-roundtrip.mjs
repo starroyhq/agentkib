@@ -555,16 +555,32 @@ async function sendAndHoldWorker(context, page, fixture, bridge, name) {
   );
 }
 
-async function receive(context, fixture, bridge, names, before = null) {
+async function receive(context, fixture, bridge, names, { before, notBefore } = {}) {
+  let offeredAt;
+  let observedEmptyBeforeDeadline = false;
   const expected = names.map((name) => fixture.reports[name]).sort();
+  const timeout =
+    before !== undefined
+      ? before - Date.now()
+      : notBefore !== undefined
+        ? Math.max(0, notBefore - Date.now()) + 15_000
+        : undefined;
   const entries = await until(
     "all expected terminal reports",
     context.signal,
     async () => {
       const items = await bridge.reports();
-      if (before !== null)
-        assert(Date.now() < before, "The old host did not offer the batch before notBefore");
-      if (!items.length) return null;
+      offeredAt = Date.now();
+      if (before !== undefined)
+        assert(offeredAt < before, "The old host did not offer the batch before notBefore");
+      if (!items.length) {
+        if (notBefore !== undefined && offeredAt < notBefore) observedEmptyBeforeDeadline = true;
+        return null;
+      }
+      if (notBefore !== undefined) {
+        assert(offeredAt >= notBefore, "The old host offered the batch before notBefore");
+        assert(observedEmptyBeforeDeadline, "No empty outbox read completed before notBefore");
+      }
       fixture.lastOffers = items.map(({ id, text }) => ({
         id,
         markers: ["A", "B", "C"].filter((name) => text.includes(marker(name))),
@@ -578,7 +594,7 @@ async function receive(context, fixture, bridge, names, before = null) {
       assert.equal(items.length, expected.length);
       return items;
     },
-    before === null ? undefined : before - Date.now(),
+    timeout,
   );
   for (const item of entries) {
     const name = names.find((name) => fixture.reports[name] === item.id);
@@ -606,6 +622,7 @@ async function receive(context, fixture, bridge, names, before = null) {
   }
   assert.deepEqual(await bridge.reports(expected), []);
   assert.deepEqual(await bridge.reports(), []);
+  return offeredAt;
 }
 
 async function live(page, id) {
@@ -839,7 +856,10 @@ async function finishStage({ stage, prepared: fixture, ...context }) {
   hostState(context, fixture.heldSession, (state) => {
     state.paused = true;
     state.reason = "user-paused";
-    state.work.push(work("report", "pending"), work("queue", "unknown"));
+    const held = work("queue", "unknown");
+    fixture.heldQueueId = held.id;
+    fixture.heldQueueRequestId = held.requestId;
+    state.work.push(work("report", "pending"), held);
     state.usageLimit = {
       agent: "claude-code",
       kind: "weekly",
@@ -875,12 +895,37 @@ async function finishStage({ stage, prepared: fixture, ...context }) {
   );
 }
 
-async function verifyHeldState(context, page, fixture) {
+function heldQueueEvidence(context, fixture) {
   const state = hostState(context, fixture.heldSession);
+  const held = state.work.find(({ id }) => id === fixture.heldQueueId);
+  return {
+    status: held?.status ?? null,
+    kind: held?.kind ?? null,
+    sameRequest: held?.requestId === fixture.heldQueueRequestId,
+    unconfirmed: held?.outcomeUnconfirmed === true,
+    resumeRequired: state.queueResumeRequired === true,
+    paused: state.paused,
+    reason: state.reason,
+    clearedInput: held?.input === "",
+  };
+}
+
+async function verifyHeldState(context, page, fixture, stats) {
+  const state = hostState(context, fixture.heldSession);
+  const queue = heldQueueEvidence(context, fixture);
+  stats.heldQueueEvidence = queue;
+  stats.heldQueueNativeWrites = (await turnLog(trace(context))).filter(
+    ({ text }) => typeof text === "string" && text.includes("Synthetic held queue"),
+  ).length;
   assert.equal(state.paused, true);
   assert.equal(state.reason, "user-paused");
   assert(state.work.some(({ kind, status }) => kind === "report" && status === "pending"));
-  assert(state.work.some(({ kind, status }) => kind === "queue" && status === "unknown"));
+  assert(queue.kind === "queue" && queue.sameRequest && queue.unconfirmed);
+  assert(
+    queue.status === "unknown" ||
+      (queue.status === "cancelled" && queue.resumeRequired && queue.clearedInput),
+  );
+  assert.equal(stats.heldQueueNativeWrites, 0);
   assert.equal(state.usageLimit?.resetsAt, fixture.limitReset);
   const entries = await page.evaluate(() => window.agentkibDesktop.home.interruptedQuitWork(true));
   assert(entries.some(({ id, status }) => id === fixture.quitId && status === "unknown"));
@@ -946,7 +991,19 @@ async function drive(context, result) {
     result.stages.push(stats);
     if (stage === 2) {
       const downgradeBridge = await terminalBridge(context, fixture, page);
-      await receive(context, fixture, downgradeBridge, ["B"], fixture.batchDeadline);
+      const stableVersion = /^(\d+)\.(\d+)\.(\d+)$/.exec(runtime.app_version);
+      assert(stableVersion, "Expected a stable downgrade version");
+      const [major, minor, patch] = stableVersion.slice(1).map(Number);
+      const respectsDeadline = major > 0 || minor > 37 || (minor === 37 && patch >= 9);
+      const planned = fixture.batchDeadline;
+      const offeredAt = await receive(
+        context,
+        fixture,
+        downgradeBridge,
+        ["B"],
+        respectsDeadline ? { notBefore: planned } : { before: planned },
+      );
+      stats.openBatchDelayMs = offeredAt - planned;
       // The extra Worker only opens B's batch. With two Workers the older host
       // keeps C in memory for its own completion window before persisting it.
       await local(page, fixture.lead, "lead-worker-remove", { worker: fixture.batchPeer });
@@ -969,7 +1026,7 @@ async function drive(context, result) {
       await saveNotificationPolicy(page, next);
       fixture.notification = next;
     }
-    if (stage > 0) stats.heldState = await verifyHeldState(context, page, fixture);
+    if (stage > 0) stats.heldState = await verifyHeldState(context, page, fixture, stats);
     if (stage === 1) {
       stats.restartHandover = await adoptWorkerAfterRestart(context, page, fixture);
       stats.returnedTerminal = true;

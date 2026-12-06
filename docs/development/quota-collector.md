@@ -1,6 +1,8 @@
 # 额度与本机费用采集器
 
-桌面额度和费用采用两条独立路径。额度只读 dashboard 的配额、多账号 ID、窗口标签和未知值；本机费用只扫描原生 Codex / Claude Code 日志。费用是日志用量乘以公开 API 标价的 USD 估算，与额度页面当前登录账号、订阅账单和实际扣款无关。
+桌面额度由宿主通过 Codex app-server 的 `account/rateLimits/read` 和 Claude Code CLI 的结构化 `/usage` 读取。每次成功替换该来源的整份样本。暂时读失败保留原采样时间，失败状态单独记并退避。确认未登录或不支持后，仅保存该状态。账号邮件只进入桌面本机快照，组织 ID 和进程内账号键不进入快照、IPC 或诊断。
+
+本机费用只扫描原生 Codex / Claude Code 日志。费用是日志用量乘以公开 API 标价的 USD 估算，与额度页面当前登录账号、订阅账单和实际扣款无关。
 
 ## 固定源码与补丁
 
@@ -11,20 +13,19 @@
 | macOS arm64 / x64 | CodexBar 0.83.0     | `348e2fa8d36ae8e452739ca07a79e83ab9d25e98` | Xcode 27.1 (`27A9275`)，Apple Swift 6.4 (`swiftlang-6.4.0.34.1`)                       |
 | Linux arm64 / x64 | CodexBar 0.83.0     | 同上                                       | Swift 6.3.3，`swift-6.3.3-RELEASE_static-linux-0.1.0`，musl 1.2.5，固定 SQLite 3530400 |
 | Windows x64       | Win-CodexBar 0.70.0 | `f0b45ed422513eaf3e58ef0e321e1b02424547be` | Rust 1.92.0，MSVC，`Cargo.lock`                                                        |
-| Windows ARM64     | 不支持额度采集      | —                                          | 不打包、不调用 x64 替代品                                                              |
+| Windows ARM64     | 不支持本机费用采集  | —                                          | 不打包、不调用 x64 替代品                                                              |
 
 Linux 的资源名继续沿用 `*-unknown-linux-gnu`，实际 CLI 使用上游静态 musl 构建方式；不因此提高到 glibc 2.39。macOS CLI 延续上游 macOS 14 最低要求，不改变 AgentKib 主程序的最低系统版本。
 
-两个补丁均保持默认调用行为，新增以下选项：
+从补丁版本 2 起，CLI 启动时仅接受宿主使用的固定命令：
 
 ```sh
-dashboard --no-local-costs --provider codex --identity full --timeout 25
-cost --provider codex --format json --days 30 --provider-native-only --agentkib-native-only
+cost --provider codex --days 30 --provider-native-only --agentkib-native-only --format json --json-only
 ```
 
-Swift 可另带 `--json-only`，Windows 不带。`dashboard --no-local-costs` 不调用独立费用采集函数；`--provider` 在采集前过滤，继续使用原 dashboard 投影和多账号逻辑。
+Provider 可以是 `codex` 或 `claude`，Windows 省略末尾的 `--json-only`。启动检查拒绝旧额度、Cookie 和其他命令，并且费用路径不载入用户的 CodexBar 配置。原系统钥匙串条目交由其所有者管理。
 
-`--agentkib-native-only` 只接受 Codex 或 Claude 单一 Provider，使用机器本地自然日，排除 Pi / OMP、OpenCodex / OpenCode、额外自定义与 WSL 导入目录、Claude Desktop / swap 历史和 Windows 自定义价格。结果每个 Provider 带有 `agentkibNativeOnly: true`，后端验证此标记。上游已有的 `--provider-native-only` 和所有未指定新增选项的行为保持原样。
+`--agentkib-native-only` 使用机器本地自然日，排除 Pi / OMP、OpenCodex / OpenCode、额外自定义与 WSL 导入目录、Claude Desktop / swap 历史和 Windows 自定义价格。结果每个 Provider 带有 `agentkibNativeOnly: true`，后端验证此标记。
 
 `AGENTKIB_COST_CACHE` 由电脑后端指定为当前日志根、配置、时区范围的独立目录；刷新沿用上游增量缓存，不传 `--refresh`。范围标记或新选项不受支持时保留缓存并报告更新采集器，不退回混合采集。
 
@@ -46,11 +47,11 @@ node apps/desktop/scripts/quota-collector/verify.mjs --source-tests
 
 可用 `AGENTKIB_QUOTA_BUILD_CACHE` 调整构建缓存目录，或通过 `AGENTKIB_QUOTA_SOURCE_ARCHIVE` 提供离线源码 archive（仍验证锁定 SHA-256）。不接受用任意外部二进制替代已锁定的 patched CLI。`--rebuild` 强制按源码重新构建，不影响费用日志缓存。
 
-CI 的 `Patched quota collector acceptance` 工作流构建全部受支持目标。macOS 使用公开 `xcode-27` arm64 runner 上固定的 Xcode 27.1，同时构建两个架构；Electron 原有 macOS 15 打包 runner 只接收经清单校验的 artifact，不依赖其旧 Swift。发布流程先通过该工作流，再打包签名。Windows ARM64 继续明确不支持采集。
+CI 的 `Patched quota collector acceptance` 工作流构建全部受支持目标。macOS 使用公开 `xcode-27` arm64 runner 上固定的 Xcode 27.1，同时构建两个架构；Electron 原有 macOS 15 打包 runner 只接收经清单校验的 artifact，不依赖其旧 Swift。发布流程先通过该工作流，再打包签名。Windows ARM64 的额度使用原生 CLI，费用采集器仍无对应构建。
 
 ## 隔离验收与限制
 
-`verify.mjs` 创建临时 HOME、CODEX_HOME、CLAUDE_CONFIG_DIR、配置与费用缓存；只写合成会话，不继承 provider 凭据，使用不可达代理阻止定价网络调用。核对 Codex 110 Token、Claude 135 Token、真实每日结果、范围标记，以及额外 swap 历史不被统计；结束后删除临时目录。可用 `AGENTKIB_QUOTA_FIXTURE_OUTPUT` 保留合成 JSON，供后端解析回归使用。
+`verify.mjs` 创建临时 HOME、CODEX_HOME、CLAUDE_CONFIG_DIR、配置与费用缓存；只写合成会话，使用不可达代理阻止定价网络调用。先核对旧命令都被拒绝，再验证外部配置即使无效也能正常统计 Codex 110 Token、Claude 135 Token、每日结果和范围标记。额外 swap 历史不计入。可用 `AGENTKIB_QUOTA_FIXTURE_OUTPUT` 保留合成 JSON，供后端解析回归使用。
 
 `--source-tests` 在 macOS 运行实际 dashboard producer、原稳定多账号与未知窗口测试，检查禁用费用后调用次数为零及默认行为保留；Windows 运行对应 Rust producer / dashboard 投影测试。Swift 上游测试依赖 `DEBUG` 测试 hook，应使用 debug 测试配置，不能以 release 编译的测试失败归咎于生产采集器。Linux 运行真实隔离 CLI，公共 Swift producer 的源码测试在 macOS 执行。
 

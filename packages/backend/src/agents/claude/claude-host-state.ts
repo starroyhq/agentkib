@@ -1,3 +1,15 @@
+import { claudeScheduleCandidateIds } from "./claude-schedule-candidates";
+import {
+  claudeTransferQueuedReports,
+  claudeTransferReportState,
+  peekClaudeHostState,
+  readManagedClaudeReportReplay,
+} from "./claude-lead-report-transfer";
+import {
+  type LeadReportBatch,
+  type LeadReportTransferState,
+} from "../../orchestration/lead-report-transfer-types";
+import type { LeadReportOptions } from "../../report-delivery";
 import { randomUUID } from "node:crypto";
 import {
   REMOTE_CONTROL_OUTCOMES,
@@ -40,7 +52,6 @@ import { traceClaudeAdmissionRefusal } from "./claude-control-trace";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
 import {
   active,
-  activeWorkStatuses,
   canRecoverClaudeSchedulePause,
   changedClaudeSchedule,
   checkClaudeQueueUpgrade,
@@ -57,7 +68,6 @@ import {
   resetScheduleWork,
   retireLegacyArchive,
   retireScheduleWork,
-  scheduleRecheckReasons,
   stopClaudeUserSchedule,
   settlePreparedScheduleReceipt,
   setClaudeSchedulePause,
@@ -85,54 +95,6 @@ import {
   terminalReportReplay,
 } from "./claude-terminal-handback";
 import { z } from "zod";
-
-/** Evidence owned by the managed route, read without creating or settling a receipt. */
-export function readManagedClaudeReportReplay(
-  dataDir: string,
-  sessionId: string,
-  reportId?: string,
-): boolean | undefined {
-  if (!reportId) return;
-  return (
-    withManagedLedgerReader(dataDir, (database) => {
-      if (database.prepare("SELECT 1 FROM sqlite_master WHERE name='managed_commands'").get()) {
-        const row = database
-          .prepare("SELECT * FROM managed_commands WHERE request_id=?")
-          .get(reportId) as
-          | {
-              session_id: string;
-              phase: string;
-              evidence?: string | null;
-              result: string | null;
-            }
-          | undefined;
-        if (row?.session_id === sessionId && row.phase === "resolved") {
-          const evidence = receiptObject(row.evidence ?? null);
-          const result = receiptObject(row.result);
-          if (
-            evidence?.operation === "orchestration-report" &&
-            evidence.executionMode === "claude-managed" &&
-            result?.accepted === true &&
-            result.controlOutcome === "accepted"
-          )
-            return result.merged === true;
-        }
-      }
-      const state = peekClaudeHostState(database, sessionId);
-      return state ? terminalReportReplay(state, reportId) : undefined;
-    }) ?? undefined
-  );
-}
-
-function peekClaudeHostState(database: DatabaseSync, sessionId: string): ClaudeHostState | null {
-  if (!database.prepare("SELECT 1 FROM sqlite_master WHERE name='claude_host_states'").get())
-    return null;
-  const row = database
-    .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
-    .get(sessionId) as { record: string } | undefined;
-  if (!row) return null;
-  return JSON.parse(row.record) as ClaudeHostState;
-}
 
 const localTitleRequest = z.strictObject({
   operation: z.literal("rename"),
@@ -240,6 +202,8 @@ export type ClaudeHostWork = {
   usage: Record<string, unknown> | null;
   /** Delivery IDs in the order in which their text was appended to this report. */
   workerReportIds?: readonly string[];
+  // Compatibility: Older managed work can merge independent reports.
+  independentReport?: true;
 };
 type TerminalReportImport = {
   deviceId: string;
@@ -318,7 +282,7 @@ function importTerminalReportBatches(
   let imported = false;
   const imports = (state.terminalReportImports ??= Object.create(null));
   const owned = hostReportIds(state.work);
-  for (const { id, text, mergedIds = [] } of reports) {
+  for (const { id, text, mergedIds = [], independent } of reports) {
     const reportIds = [id, ...mergedIds];
     if (reportIds.every((reportId) => owned.has(reportId))) continue;
     const batchIds = new Set(reportIds);
@@ -332,7 +296,16 @@ function importTerminalReportBatches(
         work.workerReportIds.some((id) => !batchIds.has(id)),
     );
     const workId = state.work.some((work) => work.id === id) ? randomUUID() : id;
-    enqueueLeadReport(state, database, sessionId, reportDeviceId, text, reportIds, workId);
+    enqueueLeadReport(
+      state,
+      database,
+      sessionId,
+      reportDeviceId,
+      text,
+      reportIds,
+      workId,
+      independent,
+    );
     imported = true;
     for (const reportId of reportIds) owned.add(reportId);
     imports[id] = {
@@ -592,47 +565,8 @@ export class ClaudeHostStateStore {
     observeScheduledStart(this, sessionId, requestId, notify);
   }
 
-  /** A read-only shortlist. The session owner still validates the row and its live state. */
   scheduleCandidateIds(): string[] {
-    return (
-      withManagedLedgerReader(this.dataDir, (database) => {
-        if (!database.prepare("SELECT 1 FROM sqlite_master WHERE name='claude_host_states'").get())
-          return [];
-        const limit = 20_000;
-        // Serial providers share the table with colon-delimited keys, which cannot name a
-        // managed Claude record. Malformed JSON must not suppress unrelated work.
-        const rows = database
-          .prepare(`
-            SELECT session_id
-            FROM claude_host_states
-            WHERE instr(session_id, ':') = 0
-              AND CASE WHEN json_valid(record) THEN
-                json_extract(record, '$.version') = 1 AND (
-                  json_extract(record, '$.goal.status') = 'active'
-                  OR (json_extract(record, '$.paused') = 1 AND (
-                    json_extract(record, '$.reason') IN (${[...scheduleRecheckReasons].map(() => "?").join(",")})
-                    OR (json_extract(record, '$.reason') = 'usage-limit'
-                      AND json_type(record, '$.usageLimit.continueAt') IN ('integer', 'real')
-                      AND json_type(record, '$.usageLimit.manual') = 'null')
-                  ))
-                  OR EXISTS (
-                    SELECT 1 FROM json_each(record, '$.work') AS item
-                    WHERE CASE WHEN item.type = 'object'
-                      THEN json_extract(item.value, '$.status') IN (${activeWorkStatuses.map(() => "?").join(",")})
-                    END
-                  )
-                )
-              END
-            ORDER BY session_id
-            LIMIT ?
-          `)
-          .all(...scheduleRecheckReasons, ...activeWorkStatuses, limit + 1);
-        if (rows.length > limit) throw new Error("Claude managed schedule exceeds limit");
-        return rows.flatMap(({ session_id }) =>
-          typeof session_id === "string" ? [session_id] : [],
-        );
-      }) ?? []
-    );
+    return claudeScheduleCandidateIds(this.dataDir);
   }
 
   keysWithPrefix(prefix: string): string[] {
@@ -764,7 +698,10 @@ export class ClaudeHostStateStore {
         state.goal?.status === "active" && !claudeScheduleBlocksWork(state, "goal", now)
           ? state.goal
           : null;
-      if ((!item && !goal) || this.#automaticWorkPaused(sessionId, item?.kind ?? "goal"))
+      if (
+        (!item && !goal) ||
+        (!item?.independentReport && this.#automaticWorkPaused(sessionId, item?.kind ?? "goal"))
+      )
         return null;
       if (!item && goal) {
         if (goal.tokenBudget !== null && goal.usageIncomplete) {
@@ -810,22 +747,82 @@ export class ClaudeHostStateStore {
     });
   }
 
+  transferQueuedReports(sessionId: string): LeadReportBatch[] {
+    return claudeTransferQueuedReports(this.peek(sessionId));
+  }
+
+  reportTransferBinding(sessionId: string) {
+    return {
+      queued: () => this.transferQueuedReports(sessionId),
+      check: (reportId: string, requestId: string, withdraw: boolean, batch: LeadReportBatch) =>
+        this.checkTransferredReport(sessionId, reportId, requestId, withdraw, batch),
+    };
+  }
+
+  checkTransferredReport(
+    sessionId: string,
+    reportId: string,
+    requestId: string,
+    withdraw: boolean,
+    expected: LeadReportBatch,
+  ): LeadReportTransferState {
+    const stateOf = (state: ClaudeHostState | null, duringWrite = false) =>
+      claudeTransferReportState(state, reportId, expected, () =>
+        duringWrite ||
+        readManagedClaudeReportReplay(this.dataDir, sessionId, reportId, requestId) !== undefined
+          ? "unknown"
+          : "clear",
+      );
+    const status = stateOf(this.peek(sessionId));
+    if (typeof status === "string") return status;
+    if (!withdraw) return "withdrawable";
+    return this.#transaction(
+      sessionId,
+      (state) => {
+        const current = stateOf(state, true);
+        if (typeof current === "string") return current;
+        current.status = "cancelled";
+        state.revision++;
+        return "clear" as const;
+      },
+      (result) => result === "clear",
+    );
+  }
+
   /**
    * Queues a report for a lead, sent as its own turn once the lead is idle, on behalf of the
    * device that made it a lead. Reports not yet picked up are sent as one message.
    */
-  addReport(sessionId: string, deviceId: string, text: string, reportId?: string): boolean {
+  addReport(
+    sessionId: string,
+    deviceId: string,
+    text: string,
+    reportId?: string,
+    options?: LeadReportOptions,
+  ): boolean {
     if (!validClaudeDeviceId(deviceId) || !text.trim()) throw new Error("invalid-report");
+    const requestId = options?.requestId ?? reportId;
     const fingerprint = reportId
       ? controlReceiptFingerprint(
-          JSON.stringify(["orchestration-report", sessionId, deviceId, text]),
+          JSON.stringify([
+            "orchestration-report",
+            sessionId,
+            deviceId,
+            text,
+            ...(options?.independent ? [true] : []),
+          ]),
         )
       : undefined;
     return this.#transaction(sessionId, (state, database) => {
       if (reportId && fingerprint) {
         const imported = terminalReportReplay(state, reportId, deviceId);
         if (imported !== undefined) return imported;
-        const previous = replayControlReceiptInTransaction(database, reportId, fingerprint, false);
+        const previous = replayControlReceiptInTransaction(
+          database,
+          requestId!,
+          fingerprint,
+          false,
+        );
         if (previous) return previous.merged === true;
       }
       state.revision++;
@@ -835,11 +832,13 @@ export class ClaudeHostStateStore {
         sessionId,
         deviceId,
         text,
-        reportId ? [reportId] : [],
+        options?.reportIds ?? (reportId ? [reportId] : []),
+        undefined,
+        options?.independent,
       );
-      if (reportId && fingerprint)
+      if (requestId && fingerprint)
         finishControlReceiptInTransaction(database, {
-          requestId: reportId,
+          requestId,
           sessionId,
           deviceId,
           fingerprint,
@@ -964,7 +963,7 @@ export class ClaudeHostStateStore {
         throw new Error("stale-schedule-item");
       if (
         item.requiresUpgradeResume ||
-        this.#automaticWorkPaused(sessionId, item.kind) ||
+        (!item.independentReport && this.#automaticWorkPaused(sessionId, item.kind)) ||
         claudeScheduleBlocksWork(state, item.kind) ||
         pausedClaudeWorkerItems(database, sessionId, [item]).has(item.id)
       )
@@ -994,7 +993,7 @@ export class ClaudeHostStateStore {
         !item ||
         item.status !== "claimed" ||
         item.requiresUpgradeResume ||
-        this.#automaticWorkPaused(sessionId, item.kind) ||
+        (!item.independentReport && this.#automaticWorkPaused(sessionId, item.kind)) ||
         claudeScheduleBlocksWork(state, item.kind) ||
         pausedClaudeWorkerItems(database, sessionId, [item]).has(item.id)
       )

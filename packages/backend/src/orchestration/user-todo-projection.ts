@@ -1,12 +1,57 @@
-import type { UserTodoSource, UserTodoSummary } from "@agentkib/runtime-protocol";
+import type { UserTodoEntry, UserTodoSource, UserTodoSummary } from "@agentkib/runtime-protocol";
 import type { StoredUserTodo } from "./user-todo-store";
+
+/** Read newer local records without copying private fields into the closed wire shape. */
+function todoEntry(row: StoredUserTodo, source: UserTodoSource): UserTodoEntry {
+  const { leadNote, blocks, options, recommended, choice, delivery, closedBy, closedAt } = row;
+  return {
+    id: row.id,
+    workspaceId: row.workspaceId,
+    number: row.number,
+    revision: row.revision,
+    kind: row.kind,
+    title: row.title,
+    body: row.body,
+    urgency: row.urgency,
+    source,
+    state: row.state,
+    deferred: row.deferred,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    ...(leadNote !== undefined && { leadNote }),
+    ...(blocks !== undefined && { blocks }),
+    ...(options && {
+      options: options.map(({ id, label, detail }) => ({
+        id,
+        label,
+        ...(detail !== undefined && { detail }),
+      })),
+    }),
+    ...(recommended && {
+      recommended: { optionId: recommended.optionId, reason: recommended.reason },
+    }),
+    ...(choice && {
+      choice: "optionId" in choice ? { optionId: choice.optionId } : { text: choice.text },
+    }),
+    ...(delivery && {
+      delivery: {
+        state: delivery.state,
+        ...(delivery.reason !== undefined && { reason: delivery.reason }),
+        ...(delivery.queued !== undefined && { queued: delivery.queued }),
+      },
+    }),
+    ...(closedBy !== undefined && { closedBy }),
+    ...(closedAt !== undefined && { closedAt }),
+  };
+}
 
 export function projectUserTodoSummary(
   rows: readonly StoredUserTodo[],
   sourceState: (origin: StoredUserTodo["origin"]) => UserTodoSource["state"],
   canReadSession: (sessionId: string) => boolean,
 ): UserTodoSummary {
-  const entries = rows.map(({ origin, reply: _reply, blockingNoticeIssued: _notice, ...entry }) => {
+  const entries = rows.map((row) => {
+    const { origin } = row;
     const state = sourceState(origin);
     const source: UserTodoSource = { state };
     if (state !== "deleted" && canReadSession(origin.leadSessionId)) {
@@ -17,7 +62,7 @@ export function projectUserTodoSummary(
       const { label, sessionId } = origin.onBehalfOf;
       source.onBehalfOf = { label, ...(sessionId && canReadSession(sessionId) && { sessionId }) };
     }
-    return { ...entry, source };
+    return todoEntry(row, source);
   });
   return {
     count: entries.filter(({ state, deferred }) => state === "open" && !deferred).length,

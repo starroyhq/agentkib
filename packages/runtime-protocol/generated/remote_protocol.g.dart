@@ -1374,6 +1374,120 @@ abstract final class AgentKibRemoteContract {
     },
   };
 
+  static const remoteProjectAgentTransferContract = {
+    "operation": "lead-transfer",
+    "feature": "lead-transfer",
+    "revisionField": "transferRevision",
+    "route": "managedProjectAgent",
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operation",
+        "sessionId",
+        "targetSessionId",
+        "requestId",
+        "expectedRevision",
+        "expectedLeadCreatedAt",
+      ],
+      "properties": {
+        "operation": {
+          "const": "lead-transfer",
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+        },
+        "targetSessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+        },
+        "requestId": {
+          "type": "string",
+          "format": "uuid",
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1,
+        },
+        "expectedLeadCreatedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+        },
+      },
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "accepted",
+        "completed",
+        "controlOutcome",
+        "requestId",
+        "sessionId",
+        "targetSessionId",
+        "revision",
+        "createdAt",
+      ],
+      "properties": {
+        "accepted": {
+          "const": true,
+        },
+        "completed": {
+          "const": true,
+        },
+        "controlOutcome": {
+          "const": "accepted",
+        },
+        "requestId": {
+          "type": "string",
+          "format": "uuid",
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+        },
+        "targetSessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+        },
+        "createdAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+        },
+      },
+    },
+    "revision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "revision",
+        "createdAt",
+      ],
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+        },
+        "createdAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+        },
+      },
+    },
+  };
+
   static const remoteProjectAgentReviewsContract = {
     "container": "lead",
     "field": "reviews",
@@ -4109,6 +4223,7 @@ abstract final class AgentKibRemoteContract {
     "leadNotControllable": "lead-not-controllable",
     "leadRequiresManagedClaude": "lead-requires-managed-claude",
     "leadToolsUnavailable": "lead-tools-unavailable",
+    "leadTransferred": "lead-transferred",
     "leadUnavailable": "lead-unavailable",
     "livePreviewCrossSite": "live_preview_cross_site",
     "livePreviewDenied": "live_preview_denied",
@@ -7684,6 +7799,18 @@ abstract final class AgentKibRemoteContract {
         "kind": "rpc",
         "rpcCode": -32000,
         "detail": "lead-tools-unavailable",
+      },
+    },
+    "leadTransferred": {
+      "code": "lead-transferred",
+      "retry": "after-user-action",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "lead-transferred",
       },
     },
     "leadUnavailable": {

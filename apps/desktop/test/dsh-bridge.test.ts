@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { createHash, randomUUID } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { EventEmitter, once } from "node:events";
 import {
   mkdirSync,
@@ -11,6 +12,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -3322,16 +3324,39 @@ describe("DeepSeek Harness bridge", () => {
     const page = await f.bridge.events("session-a", null, 1);
     expect(page.events).toMatchObject([{ content: "next" }]);
     expect(page.next_cursor).toBe("dsh-v1:1");
-    const older = await f.bridge.events("session-a", page.next_cursor, 1);
+    // A history reply can arrive before the plugin's next poll reaches the host.
+    // Exercise the dropped-poll path only once the host is actually holding the poll.
+    const requests = channel("http.server.request.start");
+    let poll: { request: IncomingMessage; response: ServerResponse } | undefined;
+    const observePoll = (event: unknown) => {
+      const exchange = event as NonNullable<typeof poll>;
+      if (exchange.request.url === DSH_BRIDGE_PATHS.poll) poll = exchange;
+    };
+    requests.subscribe(observePoll);
+    const older = await (async () => {
+      try {
+        const previous = await f.bridge.events("session-a", page.next_cursor, 1);
+        await until(
+          () =>
+            poll?.request.readableEnded && !poll.response.writableEnded && !poll.response.destroyed,
+        );
+        return previous;
+      } finally {
+        requests.unsubscribe(observePoll);
+      }
+    })();
     expect(older.events).toMatchObject([{ content: "hello" }]);
-    const disconnected = Promise.withResolvers<void>();
-    f.publish.mockImplementation((id, type, payload) => {
-      if (id === "ak-session-a" && type === "state" && payload.reason === "dsh-runtime-offline")
-        disconnected.resolve();
-    });
     f.plugin.close();
-    // The dropped poll is noticed within the grace period, long before OFFLINE_MS.
-    await disconnected.promise;
+    await vi.waitFor(
+      () =>
+        expect(f.publish).toHaveBeenCalledWith(
+          "ak-session-a",
+          "state",
+          expect.objectContaining({ reason: "dsh-runtime-offline" }),
+          expect.anything(),
+        ),
+      { timeout: 5000 },
+    );
     expect(f.bridge.list(f.workspace).sessions).toEqual([
       expect.objectContaining({ native_ref: "session-a", availability: "readable" }),
     ]);
@@ -3347,11 +3372,7 @@ describe("DeepSeek Harness bridge", () => {
     await expect(f.bridge.events("session-a", "dsh-v1:0", 1)).rejects.toThrow(
       "dsh-runtime-offline",
     );
-    const refreshed = Promise.withResolvers<void>();
-    f.publish.mockImplementation((id, type, payload) => {
-      if (id === "ak-session-a" && type === "invalidate" && payload.domains.includes("history"))
-        refreshed.resolve();
-    });
+    f.publish.mockClear();
     const again = createBridge(f.dsh.ctx, {
       roots: [f.agentkibHome],
       dshVersion: "0.2.1-rc.5",
@@ -3359,7 +3380,16 @@ describe("DeepSeek Harness bridge", () => {
       debounceMs: 10,
     });
     cleanups.push(() => again.close());
-    await refreshed.promise;
+    await vi.waitFor(
+      () =>
+        expect(f.publish).toHaveBeenCalledWith(
+          "ak-session-a",
+          "invalidate",
+          expect.objectContaining({ domains: expect.arrayContaining(["history"]) }),
+          expect.anything(),
+        ),
+      { timeout: 5000 },
+    );
     expect(f.bridge.live("ak-session-a", true).executionLocation).toBe("external");
     await expect(f.bridge.events("session-a", null, 1)).resolves.toEqual(page);
   });

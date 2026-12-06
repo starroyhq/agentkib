@@ -89,6 +89,7 @@ type ReaderSession = ReadState["session"] &
     earlier?: History["loadEarlier"];
     historyDetailTurnId?: string;
     loadingEarlier?: boolean;
+    historyPaginationReady?: boolean;
     canSend: boolean;
     message: string;
     setMessage: (value: string) => void;
@@ -434,6 +435,7 @@ export function SessionReader({
         labels={t}
         jumpLabel={webLayoutCopy[locale].jumpToLatest}
         viewportRef={scroll}
+        sourceJumpEnabled
         agentMark={agentMark}
         onOpenSession={onOpenSession ?? session.choose}
         Transcript={Transcript}
@@ -456,6 +458,7 @@ export function SessionReader({
           messageReceiptPhases,
           detailTurnId: historyDetailTurnId,
           loadingEarlier: busy || loadingEarlier,
+          paginationReady: session.historyPaginationReady,
           loadEarlier: earlier,
           onRetryHistory: () => void session.refresh(true, true),
           imageLoader,

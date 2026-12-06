@@ -1,3 +1,4 @@
+import type { LeadReportTarget } from "./orchestration/lead-report-transfer-types";
 import { randomUUID } from "node:crypto";
 import {
   REMOTE_ERROR_CODES,
@@ -92,9 +93,17 @@ export type ReportPart = {
   meta?: WorkerReportPart;
 };
 
+export type LeadReportOptions = {
+  independent?: true;
+  requestId?: string;
+  reportIds?: readonly string[];
+};
+
 export type ReportDelivery = {
   reportId: string;
   text: string;
+  /** Compatibility: Older hosts ignore the briefing marker and send it in queue order. */
+  kind?: "lead-briefing";
   occurredAt?: number;
   /** Unattempted parts can be interleaved with native completions discovered during a hold. */
   parts?: ReportPart[];
@@ -105,6 +114,8 @@ export type ReportDelivery = {
   /** Original batching deadline, retained after sealing for overdue report notifications. */
   batchDeadline?: number;
   attempted?: true;
+  // Compatibility: Older hosts cannot check a transferred report against its original target.
+  verifyTarget?: LeadReportTarget & { reportIds?: readonly string[] };
   attempts?: number;
   retryAt?: number;
   failure?: ReportFailure;
@@ -231,18 +242,15 @@ function setReportParts(report: ReportDelivery, parts: ReportPart[], text: strin
 export function removeUnattemptedReportParts(
   lead: Lead,
   removedLaneIds: ReadonlySet<string>,
-): ReportDelivery[] {
-  const retained: ReportDelivery[] = [];
-  if (!lead.reportDeliveries?.length) return retained;
-  lead.reportDeliveries = lead.reportDeliveries.filter((report) => {
+  settle: (report: ReportDelivery) => ReportDelivery[],
+): void {
+  if (!lead.reportDeliveries?.length) return;
+  lead.reportDeliveries = lead.reportDeliveries.flatMap((report) => {
     // Attempts keep their original receipt payload.
-    if (report.attempted || report.quitLaneId) return true;
+    if (report.attempted || report.quitLaneId) return [report];
     const removedSource = report.sourceLaneIds?.some((id) => removedLaneIds.has(id));
     // Without separate parts, the body cannot be split by source.
-    if (!report.parts?.length) {
-      if (removedSource) retained.push(report);
-      return !removedSource;
-    }
+    if (!report.parts?.length) return removedSource ? settle(report) : [report];
     const originalParts = report.parts;
     const parts = originalParts.flatMap((part) => {
       const remainingLanes = part.sourceLaneIds?.filter((id) => !removedLaneIds.has(id));
@@ -255,8 +263,8 @@ export function removeUnattemptedReportParts(
       parts.length === originalParts.length &&
       parts.every((part, i) => part === originalParts[i])
     )
-      return true;
-    if (!parts.length) return false;
+      return [report];
+    if (!parts.length) return settle(report);
     setReportParts(
       report,
       parts,
@@ -265,9 +273,22 @@ export function removeUnattemptedReportParts(
         (index) => reportIsUrgent(parts[index]!),
       ),
     );
-    return true;
+    return [report];
   });
-  return retained;
+}
+
+export function withheldReportNotice(lead: Lead, report: ReportDelivery): ReportDelivery {
+  const reminders = lead.lanes
+    .filter((lane) => report.sourceLaneIds?.includes(lane.id))
+    .map((lane) => `Ask ${lane.name} to report again if needed.`);
+  return deliveryOf({
+    text: [
+      "[AgentKib report] 1 legacy report was withheld because it included content from a removed Worker.",
+      ...reminders,
+    ].join("\n\n"),
+    occurredAt: report.occurredAt,
+    urgent: true,
+  });
 }
 
 /** Never include an exception's text in the orchestration journal. */
@@ -400,6 +421,8 @@ export function queueHeldReports(lead: Lead, enabled: (delivery: ReportPart) => 
     !waiting ||
     waiting.quitLaneId ||
     waiting.attempted ||
+    waiting.verifyTarget ||
+    waiting.kind === "lead-briefing" ||
     waiting.failure?.code !== "usage-limit" ||
     !enabled(waiting)
   )
@@ -451,7 +474,11 @@ export function orderUsageBacklog(lead: Lead, canMerge: (entry: ReportDelivery) 
   // Sort newly released parts around those batches without reopening any existing payload.
   const time = (report: ReportDelivery) =>
     report.attempted ? Number.MIN_SAFE_INTEGER : (report.occurredAt ?? Number.MIN_SAFE_INTEGER);
-  const ordered = [...deliveries, ...held].sort((a, b) => time(a) - time(b));
+  const standalone = ({ kind, verifyTarget }: ReportDelivery) =>
+    kind === "lead-briefing" || verifyTarget !== undefined;
+  const ordered = [...deliveries.filter((entry) => !standalone(entry)), ...held].sort(
+    (a, b) => time(a) - time(b),
+  );
   const batches: ReportDelivery[] = [];
   for (const entry of ordered) {
     const last = batches.at(-1);
@@ -472,16 +499,59 @@ export function orderUsageBacklog(lead: Lead, canMerge: (entry: ReportDelivery) 
       batches.push(entry);
     }
   }
-  lead.reportDeliveries = batches;
+  lead.reportDeliveries = [...deliveries.filter(standalone), ...batches];
 }
 
-// Immediate singleton notices never entered a timing window. If quota was detected
-// before an attempt, retain their existing release path with the unsent quota backlog.
+export function nextLeadReport(
+  deliveries: readonly ReportDelivery[] | undefined,
+  due: (report: ReportDelivery) => boolean,
+  allowRegular: boolean,
+): ReportDelivery | undefined {
+  const briefing = deliveries?.find(
+    ({ kind, verifyTarget }) => kind === "lead-briefing" && !verifyTarget,
+  );
+  if (briefing) return due(briefing) ? briefing : undefined;
+  const ready = (report: ReportDelivery) => !report.verifyTarget && due(report);
+  return (
+    deliveries?.find((report) => report.quitLaneId && ready(report)) ??
+    (allowRegular ? deliveries?.find(ready) : undefined)
+  );
+}
+
+export function selectLeadReportForDispatch(
+  lead: Lead,
+  options: {
+    now: number;
+    usageReady: boolean;
+    regular: boolean;
+    enabled: (report: ReportDelivery) => boolean;
+    upgrading: (lane: Lead["lanes"][number]) => boolean;
+  },
+) {
+  const due = (entry: ReportDelivery) =>
+    (lead.reason !== "user-paused" || entry.kind === "lead-briefing") &&
+    options.enabled(entry) &&
+    // Let a Worker report its upgrade exit before any later ordinary completion.
+    (entry.quitLaneId ||
+      !lead.lanes.some(
+        (lane) => entry.sourceLaneIds?.includes(lane.id) && options.upgrading(lane),
+      )) &&
+    ((entry.retryAt ?? 0) <= options.now ||
+      (options.usageReady && entry.failure?.code === "usage-limit"));
+  const deliveries = lead.reportDeliveries;
+  const open = openReportBatch(lead);
+  const ready = open ? deliveries?.slice(0, deliveries.indexOf(open)) : deliveries;
+  return nextLeadReport(ready, (entry) => !!due(entry), options.regular);
+}
+
+// Immediate Worker reports can rejoin the unsent quota backlog. Keep source-less
+// Lead notices separate so that Worker routing and provider checks cannot block them.
 function mergeableQuotaRefusal(report: ReportDelivery): boolean {
   const parts = report.parts;
   return (
     !report.attempted &&
     !report.quitLaneId &&
+    Boolean(report.sourceLaneIds?.length) &&
     report.failure?.code === "usage-limit" &&
     parts?.length === 1 &&
     reportIsUrgent(parts[0]!)

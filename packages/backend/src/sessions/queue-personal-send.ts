@@ -205,11 +205,14 @@ export function enqueueLeadReport(
   text: string,
   reportIds: readonly string[],
   sourceId?: string,
+  independent?: true,
 ) {
   // Appending to an earlier batch would let this report overtake the tail.
   const waiting = state.work.filter((work) => work.kind === "report" && active(work)).at(-1);
   if (
     waiting?.status === "pending" &&
+    !waiting.independentReport &&
+    !independent &&
     waiting.deviceId === deviceId &&
     Boolean(waiting.workerReportIds?.length) === Boolean(reportIds.length) &&
     typeof waiting.input === "string" &&
@@ -244,6 +247,7 @@ export function enqueueLeadReport(
     report: null,
     usage: null,
     ...(reportIds.length ? { workerReportIds: [...reportIds] } : {}),
+    ...(independent && { independentReport: independent }),
   });
   bindWorkerReportMessageInTransaction(
     database,

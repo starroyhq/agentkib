@@ -25,6 +25,7 @@ import {
 import { workerObserver } from "../../../packages/backend/src/orchestration-worker-observer";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../packages/backend/src/session-store";
+import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 
@@ -209,7 +210,15 @@ async function fixture(leadFixture = false, loadHistory = false) {
   };
   const commands = new Commands();
   cleanups.push(() => commands.close());
-  const readers = new SessionReaders(store.sessions, commands, environment, { profiles: () => [] });
+  const readers = new SessionReaders(
+    store.sessions,
+    commands,
+    environment,
+    { profiles: () => [] },
+    undefined,
+    undefined,
+    new ProviderPolicy(root, environment),
+  );
   cleanups.push(() => readers.close());
   const outsideWriter = vi.spyOn(readers.antigravityWriter, "refusal").mockResolvedValue(null);
   const trajectory = vi

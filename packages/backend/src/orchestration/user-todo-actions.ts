@@ -28,11 +28,11 @@ type RecordedAction =
   | { accepted: true }
   | Pick<Extract<UserTodoMutationResult, { accepted: false }>, "accepted" | "reason">;
 
-function choiceText(todo: StoredUserTodo) {
-  const choice = todo.choice!;
-  const text =
-    "text" in choice ? choice.text : todo.options?.find(({ id }) => id === choice.optionId)?.label;
-  return "待办 #" + todo.number + "：" + text;
+export function userTodoChoiceLabel({ choice, options }: StoredUserTodo): string | undefined {
+  if (!choice) return;
+  return "text" in choice
+    ? choice.text
+    : (options?.find(({ id }) => id === choice.optionId)?.label ?? choice.optionId);
 }
 
 export function mutateUserTodo(
@@ -118,7 +118,7 @@ export function mutateUserTodo(
           requestId: next.reply.requestId,
           sessionId: next.origin.leadSessionId,
           workspaceId: next.workspaceId,
-          text: choiceText(next),
+          text: "待办 #" + next.number + "：" + userTodoChoiceLabel(next),
         };
       result = { accepted: true };
       writes.prune(todo.workspaceId, now);
@@ -165,7 +165,7 @@ export function bindUserTodoReply(
     return !!writes.update(
       todo,
       todo.revision,
-      { reply: { ...todo.reply, operation } },
+      { reply: { ...todo.reply, operation, targetSessionId: todo.origin.leadSessionId } },
       undefined,
       false,
     );
@@ -183,7 +183,7 @@ export function settleUserTodoReply(
   const proof =
     reply.operation &&
     readUserTodoDeliveryReceipt(service.dataDir, {
-      sessionId: todo.origin.leadSessionId,
+      sessionId: reply.targetSessionId ?? todo.origin.leadSessionId,
       operation: reply.operation,
       deviceId: reply.deviceId,
       requestId: reply.requestId,

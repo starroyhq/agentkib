@@ -233,7 +233,7 @@ export async function handleControlPost(
     !/^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i.test(requestId)
   )
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidInput);
-  traceHostControlReceived(svc, hash, operation, requestId);
+  traceHostControlReceived(svc, hash, operation, requestId, res);
   const pushSubscription =
     body.pushActionToken === undefined ? undefined : pushActionSubscription(svc, hash);
   const pushAction =

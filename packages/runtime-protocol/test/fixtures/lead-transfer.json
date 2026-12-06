@@ -1,0 +1,32 @@
+{
+  "previousOverview": {
+    "lead": { "sessionId": "lead-source", "workers": [] },
+    "features": {}
+  },
+  "overview": {
+    "lead": {
+      "sessionId": "lead-source",
+      "workers": [],
+      "transferRevision": { "revision": 37, "createdAt": "2026-12-04T12:00:00.000Z" }
+    },
+    "features": { "lead-transfer": { "available": true } }
+  },
+  "input": {
+    "operation": "lead-transfer",
+    "sessionId": "lead-source",
+    "targetSessionId": "lead-target",
+    "requestId": "6c3d2427-1769-4a92-bcd2-ea75d89f4660",
+    "expectedRevision": 37,
+    "expectedLeadCreatedAt": "2026-12-04T12:00:00.000Z"
+  },
+  "acknowledgement": {
+    "accepted": true,
+    "completed": true,
+    "controlOutcome": "accepted",
+    "sessionId": "lead-source",
+    "targetSessionId": "lead-target",
+    "requestId": "6c3d2427-1769-4a92-bcd2-ea75d89f4660",
+    "revision": 38,
+    "createdAt": "2026-12-04T13:00:00.000Z"
+  }
+}

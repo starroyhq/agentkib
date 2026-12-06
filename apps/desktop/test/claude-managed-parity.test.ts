@@ -5032,44 +5032,61 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       ).toEqual([firstTurnId, permit.requestId]);
     });
 
-    it("refuses a managed Worker queue-add without the original queue scope", async () => {
-      const f = fixture("2.1.286", 0, "queue-append");
-      const { sessionId } = await create(f.owner);
-      const { lead, authority, nativeControl, brief } = await workerReviewFixture(f, sessionId);
-      const firstTurnId = randomUUID();
-      await control(f.owner, sessionId, "send", { requestId: firstTurnId, text: "First turn" });
-      await f.waitForResultGate(firstTurnId);
-      const live = f.owner.live.bind(f.owner);
-      expect(await live(sessionId, true)).toMatchObject({ status: "running" });
-      vi.spyOn(f.owner, "live").mockImplementation(async (...args) => ({
-        ...(await live(...args)),
-        queueAppendScope: null,
-      }));
-      const diagnostics = startLocalRuntimeDiagnostics(f.root);
-      const response = await authority
-        .call(lead, "worker_send", { worker: brief.reviewer, text: "Keep out of the queue" })
-        .finally(() => diagnostics.close());
-      const result = JSON.parse(response.text);
-      expect(result, JSON.stringify(result)).toMatchObject({
-        accepted: false,
-        controlOutcome: "not-dispatched",
-        reason: "stale-Claude-revision",
-        requestId: expect.any(String),
-      });
-      const receipt = await authority.call(lead, "worker_read", {
-        worker: brief.reviewer,
-        requestId: result.requestId,
-      });
-      expect(JSON.parse(receipt.text), receipt.text).toMatchObject({
-        worker: brief.reviewer,
-        receipt: { requestId: result.requestId, controlOutcome: "not-dispatched" },
-      });
-      const trace = readFileSync(localRuntimeTracePaths(f.root)[0]!, "utf8");
-      expect(trace).toContain('"check":"queue-scope-unavailable"');
-      expect(trace).not.toContain(result.requestId);
-      expect(nativeControl).not.toHaveBeenCalled();
-      expect(new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId).work).toEqual([]);
-    });
+    it.each([
+      [undefined, "workspace", "stale-Claude-revision"],
+      ["unregistered-owner-reason", "workspace", "stale-Claude-revision"],
+      ["claude-owner-busy", "workspace", "claude-owner-busy"],
+      ["claude-owner-check-unavailable", "workspace", "claude-owner-check-unavailable"],
+      ["control-outcome-unconfirmed", "workspace", "control-outcome-unconfirmed"],
+      ["claude-owner-busy", "other-workspace", "workspace-not-allowed"],
+    ] as const)(
+      "refuses a managed Worker queue-add without the original queue scope (reason %s, workspace %s)",
+      async (reason, workspaceId, expectedReason) => {
+        const f = fixture("2.1.286", 0, "queue-append");
+        const { sessionId } = await create(f.owner);
+        const { lead, authority, nativeControl, brief } = await workerReviewFixture(f, sessionId);
+        const firstTurnId = randomUUID();
+        await control(f.owner, sessionId, "send", { requestId: firstTurnId, text: "First turn" });
+        await f.waitForResultGate(firstTurnId);
+        const live = f.owner.live.bind(f.owner);
+        expect(await live(sessionId, true)).toMatchObject({ status: "running" });
+        vi.spyOn(f.owner, "live").mockImplementation(async (...args) => ({
+          ...(await live(...args)),
+          queueAppendScope: null,
+          sendEnabled: false,
+          reason,
+          workspaceId,
+        }));
+        const diagnostics = startLocalRuntimeDiagnostics(f.root);
+        const response = await authority
+          .call(lead, "worker_send", { worker: brief.reviewer, text: "Keep out of the queue" })
+          .finally(() => diagnostics.close());
+        const result = JSON.parse(response.text);
+        expect(result, JSON.stringify(result)).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: expectedReason,
+        });
+        if (workspaceId === "workspace") {
+          expect(result.requestId).toEqual(expect.any(String));
+          const receipt = await authority.call(lead, "worker_read", {
+            worker: brief.reviewer,
+            requestId: result.requestId,
+          });
+          expect(JSON.parse(receipt.text), receipt.text).toMatchObject({
+            worker: brief.reviewer,
+            receipt: { requestId: result.requestId, controlOutcome: "not-dispatched" },
+          });
+          const trace = readFileSync(localRuntimeTracePaths(f.root)[0]!, "utf8");
+          expect(trace).toContain('"check":"queue-scope-unavailable"');
+          expect(trace).not.toContain(result.requestId);
+        } else {
+          expect(result).not.toHaveProperty("requestId");
+        }
+        expect(nativeControl).not.toHaveBeenCalled();
+        expect(new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId).work).toEqual([]);
+      },
+    );
 
     it.each(["pause", "remove"] as const)(
       "refuses scoped Worker queue-add if the Lead takes action to %s before admission",

@@ -2499,13 +2499,14 @@ export class OrchestrationService {
         ? live.queueAppendScope
         : null;
     if (managedQueueAppend && !queueAppendScope) {
+      revalidate();
+      if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
       const trace = controlDeliveryTrace(requestId, {
         stage: "claude-admission",
         operation,
         check: "queue-scope-unavailable",
       });
       if (trace) recordLocalRuntimeTrace(trace);
-      revalidate();
       const recorded = recordWorkerControl(
         this.registry,
         lead.sessionId,
@@ -2514,10 +2515,10 @@ export class OrchestrationService {
         requestId,
         REMOTE_CONTROL_OUTCOMES.notDispatched,
       );
-      return refuse(REMOTE_ERROR_CODES.staleClaudeRevision, {
-        operation,
-        ...(recorded && { requestId }),
-      });
+      return refuse(
+        workerToolReason(workerReason(live)) ?? REMOTE_ERROR_CODES.staleClaudeRevision,
+        { operation, ...(recorded && { requestId }) },
+      );
     }
     const generation = !review && lane.role ? workerRoleGeneration(live) : null;
     const events = generation

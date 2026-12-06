@@ -65,6 +65,25 @@ test("counts only known Chromium atomic-write files at the profile root", async 
   }
 });
 
+for (const name of [
+  ".ai.agentkib.Local State.OiKDh",
+  ".ai.agentkib.Local State.OiKDhKz",
+  ".ai.agentkib.Local State.OiK-hK",
+  ".ai.agentkib.Local State.OiKDhK.bak",
+  ".other.app.Local State.OiKDhK",
+  "Local State.OiKDhK",
+  ".ai.agentkib.Local Statex.OiKDhK",
+  ".ai.agentkib.Preferences.OiKDhK",
+]) {
+  test(`rejects the unregistered Chromium lookalike ${name}`, async (t) => {
+    const roots = await fixture(t);
+    await file(roots.profileDir, name);
+    await assert.rejects(verifyDesktopPersistenceInventory(roots), {
+      message: `Unregistered persistence entry profile/${JSON.stringify(name)}`,
+    });
+  });
+}
+
 test("rejects a new file in the registered profile web family", async (t) => {
   const roots = await fixture(t);
   await file(roots.profileDir, "web/new-state.json");

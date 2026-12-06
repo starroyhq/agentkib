@@ -143,6 +143,7 @@ export function validateSessionActionSnapshot(
     body: Record<string, unknown>;
     workspaceId: string;
     sessionId?: string;
+    hash?: string;
   },
   snapshot: SessionActionSnapshot,
   policy: ProviderValidation,
@@ -153,6 +154,15 @@ export function validateSessionActionSnapshot(
   const append = policy.appendToCurrentQueue === true;
   if (append && snapshot.workspaceId && snapshot.workspaceId !== workspaceId)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+  // This proof is carried only by the bundled desktop renderer, through trusted local IPC.
+  const desktopQueueBoot =
+    operation === "queue-add" && action.hash === "desktop-local"
+      ? body.desktopQueueRuntimeBootId
+      : undefined;
+  if (desktopQueueBoot !== undefined && desktopQueueBoot !== snapshot.runtimeBootId) {
+    onQueueRefusal?.("boot-mismatch");
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
+  }
   const suppliedScope = operation === "queue-add" ? body.expectedQueueAppendScope : undefined;
   const queueBindingMatches =
     snapshot.workspaceId === workspaceId &&
@@ -217,6 +227,7 @@ export function validateSessionActionSnapshot(
         onQueueRefusal("scope-missing");
       else if (suppliedScope !== undefined && !queueAppendScope)
         onQueueRefusal(snapshot.queueAppendScope ? "scope-mismatch" : "scope-unavailable");
+      else if (Number(body.expectedRevision) > snapshot.revision) onQueueRefusal("revision-ahead");
       else onQueueRefusal("revision-mismatch");
     }
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);

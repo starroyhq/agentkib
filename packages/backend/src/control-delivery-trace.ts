@@ -26,6 +26,8 @@ const hostQueueAdmissionChecks = [
   "scope-unavailable",
   "scope-mismatch",
   "revision-mismatch",
+  "revision-ahead",
+  "boot-mismatch",
   "binding-unavailable",
   "runtime-unavailable",
 ] as const;

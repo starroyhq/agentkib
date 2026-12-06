@@ -34,6 +34,16 @@ export function sessionActionOutcomeUnknown(live?: Live, capabilities?: SessionC
   );
 }
 
+export function queueAppendEvidence(live: Live, desktop: boolean) {
+  return {
+    ...(live.queueAppendScope && { expectedQueueAppendScope: live.queueAppendScope }),
+    ...(desktop &&
+      live.executionMode === "claude-managed" && {
+        desktopQueueRuntimeBootId: live.runtimeBootId ?? null,
+      }),
+  };
+}
+
 export function matchesQueueAppendState(previous: Live, next?: Live): next is Live {
   return (
     !!next &&

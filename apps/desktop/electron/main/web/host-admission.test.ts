@@ -79,6 +79,7 @@ async function fixture({
     workspaceId?: string;
     status?: string;
     revision?: number;
+    runtimeBootId?: string;
     executionLocation?: "agentkib" | "external" | null;
     ownershipReason?: string | null;
     queueAppendScope?: string | null;
@@ -838,11 +839,56 @@ describe("host session-control admission by provider and device", () => {
     ]);
   });
 
+  it("rejects an unscoped desktop click when a restarted runtime has the same revision", async () => {
+    const trace = vi.fn<(event: LocalRuntimeTraceEvent) => void>();
+    const claudeLive = { revision: 4, status: "running", runtimeBootId: "original-runtime" };
+    const host = await fixture({ traceRequest: trace, claudeLive });
+    const access = await host.service.localRequest("/access");
+    const sessionId = "claude-code:allowed";
+    const click = await host.service.localRequest(
+      `/live?sessionId=${encodeURIComponent(sessionId)}`,
+    );
+    expect(click).toMatchObject({ body: { revision: 4, runtimeBootId: "original-runtime" } });
+    claudeLive.runtimeBootId = "restarted-runtime";
+    const requestId = randomUUID();
+    const input = {
+      operation: "queue-add",
+      sessionId,
+      requestId,
+      text: "Keep the input on the original runtime",
+      bootId: (access.body as { bootId: string }).bootId,
+      expectedRevision: 4,
+      desktopQueueRuntimeBootId: (click.body as { runtimeBootId: string }).runtimeBootId,
+    };
+    expect(await host.service.localRequest("/managed/action", input)).toMatchObject(stale);
+    expect(host.dispatched).toEqual([]);
+    const arrival = controlDeliveryTrace(requestId, {
+      stage: "host-received",
+      operation: "queue-add",
+      source: "desktop",
+    })!;
+    expect(trace).toHaveBeenCalledWith({
+      kind: "control-delivery",
+      stage: "host-queue-admission",
+      operation: "queue-add",
+      requestFingerprint: arrival.requestFingerprint,
+      check: "boot-mismatch",
+    });
+    expect(
+      await host.service.localRequest("/managed/action", {
+        ...input,
+        requestId: randomUUID(),
+        desktopQueueRuntimeBootId: claudeLive.runtimeBootId,
+      }),
+    ).toMatchObject({ status: 200, body: { accepted: true } });
+    expect(host.dispatched).toHaveLength(1);
+  });
+
   it.each([
     ["scope-missing", undefined, undefined, 3],
     ["scope-unavailable", claudeQueueAppendScope, null, 3],
     ["scope-mismatch", "b".repeat(64), undefined, 4],
-    ["revision-mismatch", claudeQueueAppendScope, undefined, 5],
+    ["revision-ahead", claudeQueueAppendScope, undefined, 5],
   ] as const)(
     "correlates a desktop queue refusal with %s",
     async (check, scope, hostScope, expectedRevision) => {
@@ -868,6 +914,7 @@ describe("host session-control admission by provider and device", () => {
         ...(scope && { expectedQueueAppendScope: scope }),
       });
       expect(response).toMatchObject(stale);
+      expect(response.body).toEqual(stale.body);
       expect(host.dispatched).toEqual([]);
       const arrival = controlDeliveryTrace(requestId, {
         stage: "host-received",

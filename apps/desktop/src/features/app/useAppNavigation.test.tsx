@@ -2,10 +2,16 @@
 
 import { deferred } from "@/test/deferred";
 import { useRef, type ReactNode } from "react";
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, render, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { UserTodoProvider, useUserTodos, useUserTodoSourceJump } from "@agentkib/session-ui";
-import { WebClient, type Access } from "@agentkib/web-client";
+import {
+  publishUserTodoUpdate,
+  UserTodoProvider,
+  useUserTodos,
+  useUserTodoSourceJump,
+} from "@agentkib/session-ui";
+import { WebClient, type Access, type ConversationTaskSummary } from "@agentkib/web-client";
+import { UserTodoNavigationBridge } from "@/features/sessions/UserTodoNavigationBridge";
 import { toast } from "sonner";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { initializeI18n, tr } from "@/core/i18n";
@@ -457,26 +463,25 @@ describe("useAppNavigation guards", () => {
     });
   });
 
-  it("bridges cross-window session + turn_id requests into user-todo source-jump and opens the session cleanly when the turn is missing", async () => {
+  it("bridges cross-window session + turn_id requests via UserTodoNavigationBridge without re-rendering the outer shell on task summary updates", async () => {
     const empty = { entries: [], count: 0 };
+    const makeSummary = (version: string, runningCount: number): ConversationTaskSummary => ({
+      version,
+      coverage: { complete: true, sources: [] },
+      groups: {
+        pendingApproval: empty,
+        pendingAnswer: empty,
+        running: { entries: [], count: runningCount },
+        needsReview: empty,
+        failed: empty,
+        completed: empty,
+      },
+      userTodos: { entries: [], count: 0 },
+    });
     const transport = vi.fn(async (url: string | URL | Request) => {
       const path = new URL(typeof url === "string" ? url : url.toString(), "https://fixture.test");
       if (path.pathname.endsWith("/catalog")) {
-        return Response.json({
-          taskSummary: {
-            version: "v1",
-            coverage: { complete: true, sources: [] },
-            groups: {
-              pendingApproval: empty,
-              pendingAnswer: empty,
-              running: empty,
-              needsReview: empty,
-              failed: empty,
-              completed: empty,
-            },
-            userTodos: { entries: [], count: 0 },
-          },
-        });
+        return Response.json({ taskSummary: makeSummary("v0", 0) });
       }
       throw new Error(`Unexpected route: ${path.pathname}`);
     });
@@ -497,34 +502,60 @@ describe("useAppNavigation guards", () => {
         archived: false,
         sidechain: false,
       },
+      {
+        id: "s-other",
+        agent: "codex",
+        workspace_id: "w",
+        title: "Other thread",
+        availability: "readable",
+        archived: false,
+        sidechain: false,
+      },
     ]);
 
-    const wrapper = ({ children }: { children: ReactNode }) => (
-      <UserTodoProvider client={client} access={access}>
-        {children}
-      </UserTodoProvider>
-    );
-
     const viewport = document.createElement("div");
-    const { result, rerender } = renderHook(
-      ({ inspectTranscript }: { inspectTranscript: boolean }) => {
-        const nav = useAppNavigation();
-        const todos = useUserTodos();
-        const viewportRef = useRef<HTMLDivElement | null>(null);
-        viewportRef.current = inspectTranscript ? viewport : null;
-        useUserTodoSourceJump({
-          sessionId: "s-todo",
-          viewportRef,
-          ready: inspectTranscript,
-          cursor: null,
-        });
-        return { nav, todos };
-      },
-      { wrapper, initialProps: { inspectTranscript: false } },
-    );
+    let shellRenders = 0;
+    let latestTodos: ReturnType<typeof useUserTodos>;
 
-    await waitFor(() => expect(result.current.todos?.snapshot).toBeDefined());
+    function TranscriptProbe({ inspectTranscript }: { inspectTranscript: boolean }) {
+      const todos = useUserTodos();
+      latestTodos = todos;
+      const viewportRef = useRef<HTMLDivElement | null>(null);
+      viewportRef.current = inspectTranscript ? viewport : null;
+      useUserTodoSourceJump({
+        sessionId: "s-todo",
+        viewportRef,
+        ready: inspectTranscript,
+        cursor: null,
+      });
+      return null;
+    }
 
+    function Shell({ inspectTranscript }: { inspectTranscript: boolean }) {
+      shellRenders += 1;
+      useAppNavigation();
+      return (
+        <UserTodoProvider client={client} access={access}>
+          <UserTodoNavigationBridge />
+          <TranscriptProbe inspectTranscript={inspectTranscript} />
+        </UserTodoProvider>
+      );
+    }
+
+    const { rerender } = render(<Shell inspectTranscript={false} />);
+    await waitFor(() => expect(latestTodos?.snapshot?.version).toBe("v0"));
+
+    // Task summary updates (e.g. running count changing) must NOT re-render the outer navigation shell.
+    const rendersBeforeSummary = shellRenders;
+    for (let i = 1; i <= 5; i += 1) {
+      act(() => {
+        publishUserTodoUpdate(client, { taskSummary: makeSummary(`v${i}`, i) });
+      });
+    }
+    expect(latestTodos?.snapshot?.version).toBe("v5");
+    expect(shellRenders).toBe(rendersBeforeSummary);
+
+    // Cross-window session + turn_id request arms source-jump via the inner bridge and opens the session.
     act(() => {
       useAppStore.getState().setNavigationRequest({
         page: "sessions",
@@ -540,27 +571,51 @@ describe("useAppNavigation guards", () => {
         search: { sessionId: "s-todo" },
       }),
     );
-    expect(result.current.todos?.sourceJump).toMatchObject({
-      sessionId: "s-todo",
-      turnId: "turn-missing",
-    });
+    await waitFor(() =>
+      expect(latestTodos?.sourceJump).toMatchObject({
+        sessionId: "s-todo",
+        turnId: "turn-missing",
+      }),
+    );
 
     // When the opened session transcript does not contain turn-missing, source-jump finishes
     // cleanly and leaves the session open without error.
-    rerender({ inspectTranscript: true });
-    await waitFor(() => expect(result.current.todos?.sourceJump).toBeUndefined());
+    rerender(<Shell inspectTranscript={true} />);
+    await waitFor(() => expect(latestTodos?.sourceJump).toBeUndefined());
     expect(testDoubles.navigate).toHaveBeenCalledTimes(1);
 
-    // Subsequent session request without turn_id does not arm source-jump.
+    // Re-arm a pending source-jump while not inspecting, then send a session request without turn_id
+    // to confirm the bridge clears stale source-jump state.
+    rerender(<Shell inspectTranscript={false} />);
     act(() => {
       useAppStore.getState().setNavigationRequest({
         page: "sessions",
         session_id: "s-todo",
+        turn_id: "turn-active",
         configure_popover: false,
       });
     });
-    await waitFor(() => expect(testDoubles.navigate).toHaveBeenCalledTimes(2));
-    expect(result.current.todos?.sourceJump).toBeUndefined();
+    await waitFor(() =>
+      expect(latestTodos?.sourceJump).toMatchObject({
+        sessionId: "s-todo",
+        turnId: "turn-active",
+      }),
+    );
+
+    act(() => {
+      useAppStore.getState().setNavigationRequest({
+        page: "sessions",
+        session_id: "s-other",
+        configure_popover: false,
+      });
+    });
+    await waitFor(() => expect(latestTodos?.sourceJump).toBeUndefined());
+    await waitFor(() =>
+      expect(testDoubles.navigate).toHaveBeenLastCalledWith({
+        to: "/sessions",
+        search: { sessionId: "s-other" },
+      }),
+    );
   });
 
   it.each(["en-US", "zh-CN", "zh-Hant", "ja-JP"] as const)(

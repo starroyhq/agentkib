@@ -1,10 +1,8 @@
-import { useState } from "react";
 import { ChevronRight, ListTodo } from "lucide-react";
 import { AgentMark } from "@agentkib/agent-identity";
 import {
   compareUserTodos,
-  userTodoCopy,
-  userTodoReceiptWord,
+  useUserTodoItemState,
   type UserTodoFeedback,
 } from "@agentkib/session-ui";
 import { Button } from "@agentkib/ui/button";
@@ -63,56 +61,31 @@ export function MenuBarTodoItem({
   onExpand: (id: string | undefined) => void;
 }) {
   const { locale } = useI18n();
-  const copy = userTodoCopy(locale);
-  const [draft, setDraft] = useState<{
-    revision: number;
-    content: string;
-    pickedAfterConflict: boolean;
-    optionId: string;
-  }>();
-
   const feedbackEntry = model.feedback.get(todo.id);
-  const feedback = feedbackEntry?.status;
   const busy = model.busy.has(todo.id) || Boolean(feedbackEntry?.awaitingSnapshot);
-  const open = todo.state === "open";
-  const unknown = feedback === "unknown" || todo.delivery?.state === "unknown";
-  const blocked = todo.urgency === "blocking" && !todo.deferred && open;
-  const disabled = !model.canWrite || busy || unknown || feedback === "defer-unconfirmed";
-  const status = userTodoReceiptWord(todo, copy, feedback);
+  const {
+    copy,
+    open,
+    blocked,
+    unknown,
+    disabled,
+    status,
+    showSource,
+    draft,
+    setDraft,
+    canChoose,
+    chosenLabel,
+  } = useUserTodoItemState({
+    todo,
+    locale,
+    canWrite: model.canWrite,
+    busy,
+    feedback: feedbackEntry?.status,
+  });
+
   const canInline = isInlinePopoverTodo(todo);
   const inlineOpen = expanded && (canInline || todo.state === "chosen" || unknown);
-  const showSource = todo.source.state !== "deleted" && Boolean(todo.source.sessionId);
-
-  const content =
-    draft || open
-      ? JSON.stringify([
-          todo.id,
-          todo.title,
-          todo.body,
-          todo.leadNote,
-          todo.options,
-          todo.recommended,
-          todo.source.sessionId,
-        ])
-      : "";
-  // Host increments revision when returning a rejected dispatch to open; keep the draft option.
-  const currentOptionId =
-    draft?.content === content &&
-    (feedback !== "changed" || draft.pickedAfterConflict) &&
-    (draft.revision === todo.revision ||
-      (todo.delivery?.state === "not-dispatched" && feedback !== "changed"))
-      ? draft.optionId
-      : undefined;
-  const canChoose =
-    currentOptionId !== undefined &&
-    Boolean(todo.options?.some(({ id }) => id === currentOptionId));
-  const chosenOptionId =
-    todo.choice && "optionId" in todo.choice ? todo.choice.optionId : currentOptionId;
-  const chosenLabel =
-    todo.choice && "text" in todo.choice
-      ? todo.choice.text
-      : todo.options?.find((option) => option.id === chosenOptionId)?.label;
-
+  const currentOptionId = draft && "optionId" in draft ? draft.optionId : undefined;
   const source = model.sourceSession(todo);
   const workspace = model.workspaceName(todo);
   const kindLabel = copy.kind[todo.kind];
@@ -201,14 +174,7 @@ export function MenuBarTodoItem({
                         ? "bg-primary/[0.08] dark:bg-primary/[0.16]"
                         : "enabled:hover:bg-[var(--mb-tile-hover)]",
                     )}
-                    onClick={() =>
-                      setDraft({
-                        revision: todo.revision,
-                        content,
-                        optionId: option.id,
-                        pickedAfterConflict: feedback === "changed",
-                      })
-                    }
+                    onClick={() => setDraft({ optionId: option.id })}
                   >
                     <span
                       aria-hidden="true"

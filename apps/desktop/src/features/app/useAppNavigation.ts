@@ -15,7 +15,7 @@ import type { SettingsSection, SettingsTarget } from "@/features/settings/Settin
 import { refreshAgentTools } from "@/features/settings/agent-tools-query";
 import { requestSessionRefresh } from "@/features/sessions/session-refresh";
 import { refreshConversationCatalog } from "@/features/sessions/conversation-catalog";
-import { offerNewSessionDraft, useUserTodos } from "@agentkib/session-ui";
+import { offerNewSessionDraft } from "@agentkib/session-ui";
 import { findListedSession } from "@/features/sessions/open-listed-session";
 import { prepareSessionNavigation } from "@/features/sessions/session-view-store";
 import { withAsyncCleanup } from "@/lib/utils";
@@ -45,7 +45,6 @@ export type { AppSearch, GlobalPage, Page, ParsedRoute } from "./app-route";
 export function useAppNavigation(activeRoute?: ParsedRoute) {
   const { localizeMessage, tr } = useI18n();
   const dialogs = useAppDialogs();
-  const userTodos = useUserTodos();
   const navigate = useNavigate();
   const location = useLocation();
   usePageMessageScope(location.href ?? location.pathname);
@@ -543,9 +542,7 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
       const { session_id: sessionId, draft, turn_id: turnId } = navigationRequest;
       setNavigationRequest(undefined);
       if (draft !== undefined) offerNewSessionDraft(sessionId, { text: draft, files: [] });
-      if (turnId !== undefined || userTodos?.sourceJump) {
-        userTodos?.navigateToSource({ sessionId, turnId });
-      }
+      useAppStore.getState().setTodoSourceJumpRequest({ sessionId, turnId });
       void findListedSession(sessionId).then((session) => {
         if (session) prepareSessionNavigation(session);
         void navigate({ to: "/sessions", search: { sessionId } as never });
@@ -571,7 +568,6 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
     openSettings,
     setNavigationRequest,
     setQuotaConfigureRequest,
-    userTodos,
   ]);
 
   const selectProject = async () => {

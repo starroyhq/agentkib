@@ -17,20 +17,11 @@ import { useAppShortcuts } from "@/features/app/useAppShortcuts";
 import { RemoteCatalogBridge } from "@/features/remote/remote-catalog-store";
 import { DesktopConversationWindowProvider } from "@/features/sessions/DesktopConversationWindow";
 import { DesktopUserTodoProvider } from "@/features/sessions/DesktopUserTodoProvider";
+import { UserTodoNavigationBridge } from "@/features/sessions/UserTodoNavigationBridge";
 import { useSessionViewStore } from "@/features/sessions/session-view-store";
 import { useAppStore } from "@/stores/app-store";
 
 function RootLayout() {
-  return (
-    <DesktopConversationWindowProvider>
-      <DesktopUserTodoProvider>
-        <RootLayoutShell />
-      </DesktopUserTodoProvider>
-    </DesktopConversationWindowProvider>
-  );
-}
-
-function RootLayoutShell() {
   const { tr } = useI18n();
   const matches = useMatches();
   const route = useMemo(() => routeFromMatches(matches), [matches]);
@@ -72,7 +63,12 @@ function RootLayoutShell() {
           <AppRuntimeBridge atHome={route.kind === "global" && route.page === "home"} />
           <RemoteCatalogBridge />
           <SidebarPanelProvider>
-            <Outlet />
+            <DesktopConversationWindowProvider>
+              <DesktopUserTodoProvider>
+                <UserTodoNavigationBridge />
+                <Outlet />
+              </DesktopUserTodoProvider>
+            </DesktopConversationWindowProvider>
           </SidebarPanelProvider>
           <GlobalSearchDialog
             open={searchOpen}

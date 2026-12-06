@@ -96,6 +96,7 @@ import { registerUpdateIpc } from "./app-updates";
 import { allowLocalPreviewFraming } from "./live-preview-frames";
 import { registerRendererProtocol } from "./renderer-protocol";
 import { DesktopLivePreview } from "./desktop-live-preview";
+import { DesktopWebLinkPreview } from "./web-link-preview";
 import {
   desktopArtifactScheme,
   registerDesktopArtifactProtocol,
@@ -128,6 +129,10 @@ const isDevelopmentApp = process.env.AGENTKIB_DEV === "1" || !app.isPackaged;
 const updatesManagedByStore = process.windowsStore === true;
 const devServerUrl = process.env.ELECTRON_RENDERER_URL ?? process.env.VITE_DEV_SERVER_URL;
 const desktopLivePreview = new DesktopLivePreview();
+const desktopWebLinkPreview = new DesktopWebLinkPreview(() => [
+  ...(webAccess?.previewPorts() ?? []),
+  ...(lanWebAccess?.previewPorts() ?? []),
+]);
 const appDisplayName = isDevelopmentApp ? "AgentKib Dev" : "AgentKib";
 const appFlavor = isDevelopmentApp ? "ai.agentkib.dev" : "ai.agentkib";
 app.setName(appDisplayName);
@@ -917,6 +922,12 @@ function sendRendererEvent(channel: string, payload: unknown): void {
 }
 
 function registerShellIpc(): void {
+  desktopWebLinkPreview.register(handle, () => mainWindow);
+  desktopLivePreview.register(
+    handle,
+    () => mainWindow,
+    (port) => webAccess?.previewPorts().includes(port) === false,
+  );
   handle("agentkib:paths:display-context", () => ({ homeDirectory: homedir() }));
   handle("agentkib:shell:open-directory", async (_event, title: unknown) => {
     const window = mainWindow;
@@ -933,14 +944,6 @@ function registerShellIpc(): void {
       throw new Error("Only HTTP(S) external URLs are supported");
     }
     await shell.openExternal(target.toString());
-  });
-  handle("agentkib:shell:prepare-live-preview", (event, value: unknown) => {
-    if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame)
-      throw new Error("Local preview requires the main renderer");
-    return desktopLivePreview.open(
-      requireText(value, "url"),
-      (port) => webAccess?.previewPorts().includes(port) === false,
-    );
   });
   handle("agentkib:shell:open-files-and-folders-settings", () => {
     const settingsUrl =

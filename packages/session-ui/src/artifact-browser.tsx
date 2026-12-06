@@ -38,6 +38,7 @@ import type { Tabs as TabsPrimitive } from "@base-ui/react/tabs";
 import { artifactCopy } from "./artifact-copy";
 import { LoadingSkeleton } from "./loading-feedback";
 import { ArtifactPanel, type ArtifactPanelProps } from "./artifact-panel";
+import type { TranscriptPreviewRequest } from "./transcript-file-links";
 import type { InteractionLocale } from "./interaction-model";
 import { useSessionPlatform } from "./session-platform";
 import type { SessionSurface } from "./session-surface-copy";
@@ -70,6 +71,7 @@ export interface ArtifactBrowserControls {
   onOpenChange?: (open: boolean) => void;
   showTrigger?: boolean;
   reference?: { serial: number; path: string };
+  linkRequest?: TranscriptPreviewRequest;
 }
 
 export type SessionArtifactBrowserProps = ArtifactBrowserControls & {
@@ -102,7 +104,14 @@ export function SessionArtifactBrowser({ session, ...controls }: SessionArtifact
       components={{ ...components, ArtifactPanel }}
       livePreview={
         preview.canOpen(access) ? (
-          <preview.Panel client={client} locale={locale} page={page} live={live} />
+          <preview.Panel
+            client={client}
+            locale={locale}
+            page={page}
+            live={live}
+            linkRequest={controls.linkRequest}
+            onClose={() => controls.onOpenChange?.(false)}
+          />
         ) : undefined
       }
     />
@@ -127,6 +136,7 @@ export function ArtifactBrowser({
   onOpenChange,
   showTrigger = true,
   reference,
+  linkRequest,
   session,
   surface,
   components,
@@ -176,7 +186,13 @@ export function ArtifactBrowser({
   const [workspaceId, setWorkspaceId] = useState("");
   const previewAllowed = livePreview != null;
   const views = previewAllowed ? VIEWS : VIEWS.filter((view) => view !== "preview");
-  const [selectedTab, setTab] = useState<(typeof VIEWS)[number]>("artifacts");
+  const [selectedTab, setTab] = useState<(typeof VIEWS)[number]>(
+    linkRequest ? "preview" : "artifacts",
+  );
+  const linkSequence = linkRequest?.sequence;
+  useEffect(() => {
+    if (linkSequence !== undefined) setTab("preview");
+  }, [linkSequence]);
   const tab = selectedTab === "preview" && !previewAllowed ? "artifacts" : selectedTab;
   const fileView = tab === "artifacts" || tab === "files";
   const [listing, setListing] = useState<ArtifactListing>();

@@ -5,10 +5,12 @@ import { effectiveLeadScope, type Lead } from "../orchestration-registry";
 import { reconcileUserTodoReplies } from "./user-todo-actions";
 import { readUserTodoHistory, readUserTodoTool } from "./user-todo-input";
 import { projectUserTodoSummary } from "./user-todo-projection";
+import { HostLoginTodos, type HostLoginAction } from "./user-todo-login";
 import {
   activeUserTodosByLead,
   UserTodoStore,
   type NewUserTodo,
+  type UserTodoLeadOrigin,
   type StoredUserTodo,
 } from "./user-todo-store";
 
@@ -35,13 +37,14 @@ function assertOptions(todo: Pick<NewUserTodo, "kind" | "options" | "recommended
 type UserTodoHost = {
   session: (sessionId: string) => { workspaceId: string } | null;
   changed: () => void;
-  urgent?: (todo: StoredUserTodo) => void;
+  urgent?: (todo: StoredUserTodo & { origin: UserTodoLeadOrigin }) => void;
 };
 
 type SourceLinks = readonly string[] | "candidates";
 
 export class UserTodoService {
   readonly store: UserTodoStore;
+  readonly loginTodos: HostLoginTodos;
   #lastReconcile?: number;
 
   constructor(
@@ -50,6 +53,7 @@ export class UserTodoService {
     readonly bootId: string = randomUUID(),
   ) {
     this.store = new UserTodoStore(dataDir);
+    this.loginTodos = new HostLoginTodos(this.store, host.changed);
   }
 
   #project(
@@ -62,7 +66,9 @@ export class UserTodoService {
       sourceLinks && sourceLinks !== "candidates" ? new Set(sourceLinks) : undefined;
     const generations = this.store.leadGenerations([
       ...new Set(
-        rows.filter(({ origin }) => !origin.deleted).map(({ origin }) => origin.leadSessionId),
+        rows.flatMap(({ origin }) =>
+          "host" in origin || origin.deleted ? [] : [origin.leadSessionId],
+        ),
       ),
     ]);
     return projectUserTodoSummary(
@@ -99,6 +105,18 @@ export class UserTodoService {
     sourceLinks?: "candidates",
   ): UserTodoEntry {
     return this.#project([todo], workspaces, sourceLinks).entries[0]!;
+  }
+
+  /** Local desktop projection. The remote summary and history use entry or #project. */
+  desktopEntry(
+    todo: StoredUserTodo,
+    workspaces: readonly string[],
+  ): UserTodoEntry & { hostAction?: HostLoginAction } {
+    if (!workspaces.includes(todo.workspaceId))
+      throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
+    const entry = this.entry(todo, workspaces);
+    const hostAction = this.loginTodos.localAction(todo);
+    return hostAction ? { ...entry, hostAction } : entry;
   }
 
   history(input: unknown, workspaces: readonly string[], sourceLinks?: "candidates") {
@@ -227,7 +245,7 @@ export class UserTodoService {
       )!;
     });
     if (changed) this.host.changed();
-    if (notify) this.host.urgent?.(todo);
+    if (notify && !("host" in todo.origin)) this.host.urgent?.({ ...todo, origin: todo.origin });
     return {
       accepted: true,
       todo: this.entry(todo, effectiveLeadScope(lead, workspaceId, []).workspaceIds),

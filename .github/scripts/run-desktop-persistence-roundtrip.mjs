@@ -187,12 +187,13 @@ async function terminalBridge(context, fixture, page) {
   });
   assert((await local(page, fixture.lead, "bridge-status")).connected);
   return {
-    async reports(takenReports = []) {
+    async reports(takenReports = [], claims = {}) {
       const result = await post("/v1/commands", {
         afterCommandId: null,
         waitMs: 0,
         takenReports,
         leadTools: true,
+        ...claims,
       });
       return result.lead?.reports ?? [];
     },
@@ -202,6 +203,61 @@ async function terminalBridge(context, fixture, page) {
     },
     close: () => event({ type: "invalidated", reason: "native-session-ended", revision: 2 }),
   };
+}
+
+async function seedHostLoginTodo(context, bridge, fixture) {
+  await bridge.reports([], { leadUserTodo: true });
+  const title = "Claude Code 未登录";
+  const result = await bridge.call("worker_usertodo", {
+    action: "add",
+    kind: "action",
+    title,
+    body: "1 个会话已暂停",
+  });
+  const id = result.todo?.id;
+  assert(result.accepted && id, "candidate did not initialize the todo ledger");
+  const db = new DatabaseSync(ledger(context));
+  try {
+    const { record } = db.prepare("SELECT record FROM user_todos WHERE id=?").get(id);
+    const todo = JSON.parse(record);
+    const origin = {
+      host: { kind: "login", agent: "claude-code", scope: "a".repeat(64), hold: randomUUID() },
+    };
+    db.prepare("UPDATE user_todos SET record=? WHERE id=?").run(
+      JSON.stringify({ ...todo, origin, urgency: "blocking" }),
+      id,
+    );
+    fixture.hostLoginTodo = { id, origin, title, revision: todo.revision };
+  } finally {
+    db.close();
+  }
+}
+
+async function verifyHostLoginTodo(context, page, fixture, unsupportedWriter) {
+  const { id, origin, title, revision } = fixture.hostLoginTodo;
+  const { taskSummary } = await desktop(page, "/catalog?taskSummary=1");
+  const todo = taskSummary.userTodos.entries.find((entry) => entry.id === id);
+  assert.equal(todo?.title, title);
+  assert.equal(todo.revision, revision);
+  assert.deepEqual(todo.source, { state: "active" });
+  assert(!Object.hasOwn(todo, "origin") && !Object.hasOwn(todo, "hostAction"));
+  if (!unsupportedWriter) return;
+  const refused = await desktopReply(page, "/user-todo", {
+    action: "close",
+    id,
+    revision,
+    requestId: randomUUID(),
+  });
+  assert((refused.status ?? refused.statusCode) >= 400, "old host unexpectedly closed the item");
+  const db = new DatabaseSync(ledger(context), { readOnly: true });
+  try {
+    const row = db.prepare("SELECT state, revision, record FROM user_todos WHERE id=?").get(id);
+    assert.equal(row.state, "open");
+    assert.equal(row.revision, revision);
+    assert.deepEqual(JSON.parse(row.record).origin, origin);
+  } finally {
+    db.close();
+  }
 }
 
 async function terminalTranscript(home, workspace, transcripts, title) {
@@ -995,6 +1051,8 @@ async function drive(context, result) {
       assert(stableVersion, "Expected a stable downgrade version");
       const [major, minor, patch] = stableVersion.slice(1).map(Number);
       const respectsDeadline = major > 0 || minor > 37 || (minor === 37 && patch >= 9);
+      await verifyHostLoginTodo(context, page, fixture, major === 0);
+      stats.hostLoginTodoPreserved = true;
       const planned = fixture.batchDeadline;
       const offeredAt = await receive(
         context,
@@ -1077,6 +1135,7 @@ async function drive(context, result) {
     }
     if (stage === 1) {
       await receive(context, fixture, bridge, ["A"]);
+      await seedHostLoginTodo(context, bridge, fixture);
       fixture.batchPeer = await createManaged(page, fixture.workspaceId);
       const picked = await local(page, fixture.lead, "lead-assign-workers", {
         workers: [fixture.batchPeer],
@@ -1096,6 +1155,17 @@ async function drive(context, result) {
       await sendAndHoldWorker(context, page, fixture, bridge, name);
       stats.reportPersisted = name;
     } else {
+      await verifyHostLoginTodo(context, page, fixture, false);
+      const { id, revision } = fixture.hostLoginTodo;
+      const closed = await desktop(page, "/user-todo", {
+        action: "close",
+        id,
+        revision,
+        requestId: randomUUID(),
+      });
+      assert.equal(closed.accepted, true);
+      assert.equal(closed.todo?.state, "done");
+      stats.hostLoginTodoClosedAfterUpgrade = true;
       try {
         await receive(context, fixture, bridge, ["C"]);
       } finally {

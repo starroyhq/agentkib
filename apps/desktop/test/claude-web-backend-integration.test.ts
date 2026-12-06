@@ -5022,6 +5022,54 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it("releases held Lead reports behind the person's newly queued send", async () => {
+      const sessionId = await createReportLead();
+      const current = await live(sessionId);
+      const registry = new LeadRegistry(data, current.runtimeBootId);
+      const host = new ClaudeHostStateStore(data, current.runtimeBootId);
+      const reportText = "Worker report held by the Project Agent";
+      expect(await action(sessionId, "queue-add", { text: "Older input" })).toMatchObject({
+        status: 200,
+      });
+      host.pause(sessionId, "usage-limit");
+      registry.update(sessionId, (lead) => {
+        lead.scope.maxAutoTurns = 2;
+        lead.autoTurns = 2;
+        lead.paused = true;
+        lead.reason = "auto-turn-limit";
+        lead.pendingReports.push(reportText);
+      });
+      expect(registry.get(sessionId)).toMatchObject({ paused: true, pendingReports: [reportText] });
+
+      const reportQueued = Promise.withResolvers<void>();
+      const addReport = ClaudeHostStateStore.prototype.addReport;
+      const report = vi
+        .spyOn(ClaudeHostStateStore.prototype, "addReport")
+        .mockImplementation(function (this: ClaudeHostStateStore, ...args) {
+          const merged = addReport.apply(this, args);
+          if (args[0] === sessionId && args[2] === reportText) reportQueued.resolve();
+          return merged;
+        });
+      try {
+        const submitted = await send(sessionId, "Continue after older input", { allowQueue: true });
+        expect(submitted).toMatchObject({ status: 200, body: { status: "queued" } });
+        expect(registry.get(sessionId)).toMatchObject({
+          paused: false,
+          reason: null,
+          autoTurns: 0,
+          pendingReports: [],
+        });
+        await reportQueued.promise;
+        const expected = ["Older input", "Continue after older input", reportText];
+        expect(host.read(sessionId).work.map(({ input }) => input)).toEqual(expected);
+        expect(nativeUserInputs()).toEqual([]);
+        for (const _ of expected) await awaitScheduledResult(sessionId);
+        expect(nativeUserInputs()).toEqual(expected);
+      } finally {
+        report.mockRestore();
+      }
+    });
+
     it.each([
       "user",
       "empty-user-pause",

@@ -43,6 +43,17 @@ async function verifyRevealTarget(target: string) {
   if (!info.isFile() && !info.isDirectory()) throw new Error("artifact_not_found");
 }
 
+function tryRemoveOpenCopy(directory: string): boolean {
+  try {
+    rmSync(directory, { recursive: true, force: true });
+    return true;
+  } catch {
+    // A default viewer can keep the copy locked after we hand it over.
+    // Leave that directory for the next cleanup without keeping the others or blocking opens.
+    return false;
+  }
+}
+
 export function registerArtifactActions(
   handle: IpcRegistrar["handle"],
   currentWindow: () => BrowserWindow | undefined,
@@ -59,7 +70,7 @@ export function registerArtifactActions(
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("artifact_open_unavailable");
     for (const entry of await readdir(root, { withFileTypes: true })) {
       if (entry.isDirectory() && /^open-[a-z0-9]{6}$/i.test(entry.name))
-        rmSync(join(root, entry.name), { recursive: true, force: true });
+        tryRemoveOpenCopy(join(root, entry.name));
     }
   };
   const startStorage = () => {
@@ -71,7 +82,7 @@ export function registerArtifactActions(
   };
   void startStorage().catch(() => undefined);
   app.on("will-quit", () => {
-    for (const directory of copies) rmSync(directory, { recursive: true, force: true });
+    for (const directory of copies) tryRemoveOpenCopy(directory);
   });
   handle("agentkib:shell:artifact-action", async (event, request) => {
     const window = currentWindow();
@@ -130,10 +141,7 @@ export function registerArtifactActions(
       const copy = await artifacts.copyForDesktopOpen(scope, id, expected, directory, lease);
       if (await shell.openPath(copy)) throw new Error("artifact_open_unavailable");
     } catch (error) {
-      if (directory) {
-        copies.delete(directory);
-        rmSync(directory, { recursive: true, force: true });
-      }
+      if (directory && tryRemoveOpenCopy(directory)) copies.delete(directory);
       throw error;
     } finally {
       active = false;

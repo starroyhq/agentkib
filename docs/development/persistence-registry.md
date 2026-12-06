@@ -67,6 +67,7 @@
 | `profile` | `account/refresh.enc`                             | `account/service.ts`                                       | 系统加密的刷新数据，不可解密时需要重新登录。                                                   |
 | `profile` | `Local Storage/**`                                | Electron Chromium、窗口会话与偏好存储                      | 由 Chromium 管理文件格式，应用按各项校验。记录回执引用和显示偏好。                             |
 | `profile` | `Session Storage/**`                              | Electron Chromium                                          | 由 Chromium 管理文件格式，保存窗口生命周期内的状态。                                           |
+| `profile` | `artifact-open/**`                                 | `ipc/artifact-actions.ts`                                  | 系统默认应用打开用的私有临时副本，可丢弃。启动和退出时清理，被系统占用时留到下次。旧版忽略。     |
 | `profile` | `Local State`                                     | Electron Chromium                                          | 引擎 profile 状态。                                                                            |
 | `profile` | `Preferences`                                     | Electron Chromium                                          | 引擎 profile 偏好。                                                                            |
 

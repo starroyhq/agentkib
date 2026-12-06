@@ -1,5 +1,5 @@
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
-import type { LeadTransferContext } from "./orchestration/lead-transfer";
+import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
 import type { LaneHost } from "./orchestration/lane-host";
 export type { LaneHost } from "./orchestration/lane-host";
 import { LeadReportTransfers } from "./orchestration/lead-report-transfer";
@@ -682,25 +682,28 @@ export class OrchestrationService {
   /** Internal staging only. The public transfer route still requires separate approval. */
   async transferLeadReports(
     request: ProjectAgentLeadTransferInput,
-    context: LeadTransferContext,
+    handoff: LeadTransferHandoff,
     evidence: BriefingEvidence,
   ) {
     const reports = this.#reportTransfers;
     if (!reports) throw new Error(REMOTE_ERROR_CODES.orchestrationUnavailable);
     const { sessionId, targetSessionId } = request;
-    const result = await reports.transfer(
+    const { result, replayed } = await reports.handoff(
       this.#reportPumps,
       request,
-      context,
+      handoff,
       evidence,
       (lead, entry) => this.#enabledReport(lead, entry),
     );
+    if (replayed && this.registry.get(targetSessionId)?.createdAt !== result.createdAt)
+      return result;
     if (!this.registry.get(sessionId)) await this.#clearLeadState(sessionId);
+    const target = this.registry.get(targetSessionId);
+    if (target?.createdAt !== result.createdAt) return result;
     this.lanes.leadTransferred?.(sessionId, targetSessionId);
     this.delegationChanged();
     this.#kickReports(targetSessionId);
-    const target = this.registry.get(targetSessionId);
-    if (target) void reports.recheck(target).catch(() => undefined);
+    void reports.recheck(target).catch(() => undefined);
     return result;
   }
 
@@ -879,7 +882,7 @@ export class OrchestrationService {
 
   async #checkReportRecovery(sessionId: string): Promise<void> {
     const current = this.registry.get(sessionId);
-    if (current) void this.#reportTransfers?.recheck(current).catch(() => undefined);
+    void this.#reportTransfers?.recheck(current).catch(() => undefined);
     if (current?.reason !== "usage-limit") return;
     if (this.#endedUsageHolds.delete(sessionId)) {
       this.#releaseUsageHold(sessionId, Date.now());
@@ -2132,7 +2135,7 @@ export class OrchestrationService {
       if (name === "worker_open" || name === "worker_close") return refuse("tool-not-offered");
       if (!this.#enabledLead(leadId)) return refuse("not-a-project-agent");
       const lead = this.registry.get(leadId);
-      if (!lead) return refuse("not-a-project-agent");
+      if (!lead) return refuse(this.registry.missingLeadToolReason(leadId));
       if (name === userTodoTool.name) return text(this.userTodos.tool(lead, input));
       const mutating = !workerToolReadOnly(name, input);
       const cancelReview =

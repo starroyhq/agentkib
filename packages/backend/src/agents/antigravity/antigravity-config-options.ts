@@ -91,18 +91,6 @@ export function antigravityChoices(options: readonly Record<string, unknown>[]) 
   };
 }
 
-/** Only current writable values determine whether a config notification changed settings. */
-export function antigravitySettingsKey(
-  confirmed: readonly Record<string, unknown>[],
-  except?: string,
-): string {
-  return JSON.stringify(
-    ["model", "thought_level", "mode"]
-      .filter((id) => id !== except)
-      .map((id) => confirmed.find((entry) => entry.id === id)?.currentValue ?? null),
-  );
-}
-
 export type AntigravityOptionWrite = { id: string; value: string };
 
 export function antigravityOptionsChanged(
@@ -110,7 +98,13 @@ export function antigravityOptionsChanged(
   after: readonly Record<string, unknown>[],
   own?: AntigravityOptionWrite,
 ): boolean {
-  if (own && after.find(({ id }) => id === own.id)?.currentValue === own.value)
-    return antigravitySettingsKey(before, own.id) !== antigravitySettingsKey(after, own.id);
-  return antigravitySettingsKey(before) !== antigravitySettingsKey(after);
+  const current = (options: readonly Record<string, unknown>[], id: string) =>
+    options.find((entry) => entry.id === id)?.currentValue ?? null;
+  const confirmedWrite = own && current(after, own.id) === own.value ? own.id : undefined;
+  return ["model", "thought_level", "mode"].some((id) => {
+    // A model confirmation can include a reset of its own reasoning effort.
+    if (id === confirmedWrite || (id === "thought_level" && confirmedWrite === "model"))
+      return false;
+    return current(before, id) !== current(after, id);
+  });
 }

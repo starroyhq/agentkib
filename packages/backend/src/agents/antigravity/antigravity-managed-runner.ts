@@ -409,11 +409,16 @@ export class AntigravityManagedRunner {
         const result = await new Promise<unknown>((resolve, reject) =>
           this.#pendingResponses.set(acpIdText(request), { resolve, reject }),
         );
-        this.#settingWrite = undefined;
+        const priorOptions = this.#confirmedConfig;
         this.#readConfig(result);
         this.#verifySettings({ [id]: value });
+        if (antigravityOptionsChanged(priorOptions, this.#confirmedConfig, this.#settingWrite))
+          throw new AcpUndispatchedError("stale-or-disabled-control");
+        this.#settingWrite = undefined;
       }
       this.#verifySettings(expected);
+      if (floor !== this.#settingsRevisionFloor)
+        throw new AcpUndispatchedError("stale-or-disabled-control");
       if (this.#expectedSettings) this.#expectedSettings = expected;
     } finally {
       this.#settingWrite = undefined;

@@ -39,6 +39,7 @@ type View = Record<string, unknown>;
 const deviceId = "local-test";
 const workspaceId = "fixture";
 const worker = { worker: "worker-1" };
+const effortChoices = ["low", "medium", "high"].map((value) => ({ value, name: value }));
 
 function matching<T>(items: T[], events: EventEmitter, predicate: (item: T) => boolean) {
   const current = items.find(predicate);
@@ -68,7 +69,9 @@ function acpPeer(
       options:
         id === "mode"
           ? ["request-review", "plan", "turbo"].map((value) => ({ value, name: value }))
-          : [],
+          : id === "thought_level"
+            ? effortChoices
+            : [],
     }));
   const incoming = new PassThrough();
   const outgoing = new PassThrough().setEncoding("utf8");
@@ -1040,12 +1043,22 @@ describe("Antigravity A3 over isolated ACP", () => {
 
   it.each([
     "own confirmation",
+    "model resets effort in a notification and response",
+    "model resets effort in the response only",
     "native conversation change",
     "native mode change",
+    "native mode change in the setter response",
+    "native conversation change during the last setter",
     "native trajectory change",
+    "caller revokes permission after the first setter",
   ] as const)("rechecks every setter after %s", async (scenario) => {
     const f = await fixture();
-    const nativeOptions = (model: string, mode: string) => [
+    const resetsEffort = scenario.startsWith("model resets effort");
+    const changeInLastSetter = scenario === "native conversation change during the last setter";
+    if (resetsEffort) f.setNativeConfig({ thought_level: "high" });
+    let revoked = false;
+    const nativeOptions = (model: string, mode: string, effort?: string) => [
+      ...(effort ? [{ id: "thought_level", currentValue: effort, options: effortChoices }] : []),
       {
         id: "model",
         currentValue: model,
@@ -1058,9 +1071,16 @@ describe("Antigravity A3 over isolated ACP", () => {
       },
     ];
     f.setConfigureBehavior((id, config) => {
-      if (id !== "model" || config.model !== "new-model") return;
+      if (id !== (changeInLastSetter ? "mode" : "model") || config.model !== "new-model") return;
       const peer = f.peer("test-worker");
-      if (scenario === "native conversation change")
+      if (resetsEffort) config.thought_level = "medium";
+      if (scenario === "model resets effort in the response only") return;
+      if (scenario === "native mode change in the setter response") {
+        config.mode = "turbo";
+        return;
+      }
+      if (scenario === "caller revokes permission after the first setter") revoked = true;
+      if (scenario === "native conversation change" || changeInLastSetter)
         peer.update({
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "Unrelated native output" },
@@ -1071,7 +1091,7 @@ describe("Antigravity A3 over isolated ACP", () => {
       else
         peer.update({
           sessionUpdate: "config_option_update",
-          configOptions: nativeOptions(config.model, config.mode!),
+          configOptions: nativeOptions(config.model, config.mode!, config.thought_level),
         });
     });
     const run = f.makeRuntime("settings-per-write");
@@ -1086,23 +1106,48 @@ describe("Antigravity A3 over isolated ACP", () => {
     );
     peer.update({
       sessionUpdate: "config_option_update",
-      configOptions: nativeOptions("native-model", "request-review"),
+      configOptions: nativeOptions(
+        "native-model",
+        "request-review",
+        resetsEffort ? "high" : undefined,
+      ),
     });
     const clicked = await advanced;
     const requestId = randomUUID();
-    const result = await run.direct(f.workerId, "settings", {
-      model: "new-model",
-      permissionMode: "plan",
-      requestId,
-      expectedRevision: clicked.revision,
-      expectedSettingsScope: settings.settingsScope,
+    const checkGrant = vi.fn(() => {
+      if (revoked) throw new Error("permission_denied");
     });
+    const result = await run.web.managedControl(
+      {
+        operation: "settings",
+        sessionId: f.workerId,
+        deviceId,
+        experimentalEnabled: true,
+        runtimeBootId: clicked.runtimeBootId,
+        model: "new-model",
+        ...(resetsEffort && { effort: "low" }),
+        permissionMode: "plan",
+        requestId,
+        expectedRevision: clicked.revision,
+        expectedSettingsScope: settings.settingsScope,
+      },
+      true,
+      { beforeAcpDispatch: checkGrant },
+    );
     const writes = peer.frames
       .filter(({ method }) => method === "session/set_config_option")
       .map(({ params }) => params?.configId);
-    if (scenario === "own confirmation") {
+    if (scenario === "own confirmation" || resetsEffort) {
       expect(result).toMatchObject({ accepted: true, completed: true });
-      expect(writes).toEqual(["model", "mode"]);
+      expect(writes).toEqual(resetsEffort ? ["model", "thought_level", "mode"] : ["model", "mode"]);
+      const persisted = JSON.parse(
+        await readFile(join(f.root, "antigravity-session-settings.json"), "utf8"),
+      );
+      expect(persisted["test-worker"]).toEqual({
+        model: "new-model",
+        ...(resetsEffort && { thought_level: "low" }),
+        mode: "plan",
+      });
     } else {
       expect(result).toMatchObject({
         accepted: false,
@@ -1110,13 +1155,46 @@ describe("Antigravity A3 over isolated ACP", () => {
         reason:
           scenario === "native trajectory change"
             ? "session-open-elsewhere"
-            : "stale-or-disabled-control",
+            : revoked
+              ? "permission_denied"
+              : "stale-or-disabled-control",
       });
-      expect(writes).toEqual(["model"]);
+      expect(writes).toEqual(changeInLastSetter ? ["model", "mode"] : ["model"]);
       expect(receipt(f.root, requestId)).toMatchObject({ status: "unknown", ack: result });
     }
+    expect(checkGrant).toHaveBeenCalledTimes(writes.length + Number(revoked));
     expect(peer.prompts()).toEqual([]);
   });
+
+  it.each([true, false])(
+    "keeps the restricted native policy with settings scope %s",
+    async (scoped) => {
+      const f = await fixture();
+      const run = f.makeRuntime("restricted-native-settings");
+      const settings = await run.web.sessionProviderSettingsState({
+        operation: "settings-state",
+        sessionId: f.workerId,
+      });
+      const result = await run.direct(
+        f.workerId,
+        "settings",
+        {
+          permissionMode: "turbo",
+          expectedRevision: settings.revision,
+          ...(scoped && { expectedSettingsScope: settings.settingsScope }),
+        },
+        true,
+      );
+      expect(result).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "permission_denied",
+      });
+      expect(
+        f.peer("test-worker").frames.filter(({ method }) => method === "session/set_config_option"),
+      ).toEqual([]);
+    },
+  );
 
   it.each([
     "display updates",

@@ -6,6 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  validateSessionActionSnapshot,
+  type SessionActionSnapshot,
+} from "../electron/main/web/session-control-reasons";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
@@ -228,6 +232,7 @@ async function fixture(leadFixture = false, loadHistory = false) {
     .spyOn(AntigravityLocalStore.prototype, "trajectoryVersion")
     .mockReturnValue({
       cli: "fixture-v1",
+      cliDatabaseIdentity: "fixture-cli-db",
       appIde: null,
     });
   vi.spyOn(readers, "antigravityControlExecutable").mockReturnValue(
@@ -378,7 +383,8 @@ async function fixture(leadFixture = false, loadHistory = false) {
     beforeResolve: (barrier: typeof beforeResolve) => {
       beforeResolve = barrier;
     },
-    updateCliVersion: (cli: string) => trajectory.mockReturnValue({ cli, appIde: null }),
+    updateCliVersion: (cli: string, cliDatabaseIdentity = "fixture-cli-db") =>
+      trajectory.mockReturnValue({ cli, cliDatabaseIdentity, appIde: null }),
     setConfigureBehavior: (behavior: Parameters<typeof acpPeer>[2]) => {
       afterConfigure = behavior;
     },
@@ -1253,6 +1259,81 @@ describe("Antigravity A3 over isolated ACP", () => {
     },
   );
 
+  it("admits a settings click when the CLI WAL changes and reloads only for the next turn", async () => {
+    const f = await fixture();
+    const run = f.makeRuntime("settings-with-new-wal");
+    const readSettings = () =>
+      run.web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.workerId });
+    const mounted = await readSettings();
+    const resident = f.peer("test-worker");
+    const choicesPublished = run.waitLive(
+      f.workerId,
+      (live) => Number(live.revision) > Number(mounted.revision),
+    );
+    resident.update({
+      sessionUpdate: "config_option_update",
+      configOptions: [
+        {
+          id: "model",
+          currentValue: "native-model",
+          options: [{ value: "native-model" }, { value: "new-model" }],
+        },
+        {
+          id: "mode",
+          currentValue: "request-review",
+          options: [{ value: "request-review" }, { value: "plan" }],
+        },
+      ],
+    });
+    await choicesPublished;
+    const form = await readSettings();
+    const live = await run.live(f.workerId);
+    expect(live.revision).toBe(form.revision);
+    expect(live.status).toBe("idle");
+    f.updateCliVersion("same-database-new-wal-stat");
+    const admission = await readSettings();
+    const body = { expectedRevision: form.revision, model: "new-model", permissionMode: "plan" };
+    validateSessionActionSnapshot(
+      { operation: "settings", body, workspaceId, sessionId: f.workerId },
+      admission as unknown as SessionActionSnapshot,
+      { available: true },
+      "acp-managed",
+    );
+    expect(admission.settingsScope).toBe(form.settingsScope);
+    expect(admission.settingsRevisionFloor).toBe(form.settingsRevisionFloor);
+    expect(f.peers).toEqual([resident]);
+
+    const result = await run.direct(f.workerId, "settings", {
+      ...body,
+      expectedSettingsScope: admission.settingsScope,
+    });
+    expect(result).toMatchObject({ accepted: true, completed: true });
+    expect(
+      resident.frames
+        .filter(({ method }) => method === "session/set_config_option")
+        .map(({ params }) => [params?.configId, params?.value]),
+    ).toEqual([
+      ["model", "new-model"],
+      ["mode", "plan"],
+    ]);
+    expect(await readSettings()).toMatchObject({
+      settingsScope: form.settingsScope,
+      current: { model: "new-model", permissionMode: "plan" },
+    });
+    expect(f.peers).toEqual([resident]);
+
+    expect(
+      await run.direct(f.workerId, "send", { text: "First turn after settings" }),
+    ).toMatchObject({
+      accepted: true,
+    });
+    const reloaded = f.peer("test-worker");
+    expect(reloaded).not.toBe(resident);
+    expect(resident.prompts()).toEqual([]);
+    expect(reloaded.prompts()).toHaveLength(1);
+    reloaded.finish(reloaded.prompts()[0]!.id);
+  });
+
   it.each([
     "display updates",
     "settings change",
@@ -1299,7 +1380,7 @@ describe("Antigravity A3 over isolated ACP", () => {
       await update({ sessionUpdate: "current_mode_update", currentModeId: "plan" });
       await update({ sessionUpdate: "current_mode_update", currentModeId: "request-review" });
     } else if (change.startsWith("target replacement")) {
-      f.updateCliVersion("target-replaced");
+      f.updateCliVersion("target-replaced", "replacement-cli-db");
       expect((await readSettings()).settingsScope).not.toBe(settings.settingsScope);
     } else if (change === "Worker assignment") {
       expect(await run.assign()).toMatchObject({ designated: true });

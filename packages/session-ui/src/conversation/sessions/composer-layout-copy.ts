@@ -1,4 +1,4 @@
-import { composerEffortText } from "../../composer-model-copy";
+import { composerModelCopy } from "../../composer-model-copy";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 
 const copy = {
@@ -92,6 +92,7 @@ export function composerSettingsStatus(
 
 const terms: Record<Locale, Record<string, string>> = {
   "zh-CN": {
+    ...composerModelCopy["zh-CN"].efforts,
     file: "文件",
     directory: "文件夹",
     skill: "技能",
@@ -108,6 +109,7 @@ const terms: Record<Locale, Record<string, string>> = {
     usageLimited: "用量受限",
   },
   "zh-Hant": {
+    ...composerModelCopy["zh-Hant"].efforts,
     file: "檔案",
     directory: "資料夾",
     skill: "技能",
@@ -124,6 +126,7 @@ const terms: Record<Locale, Record<string, string>> = {
     usageLimited: "用量受限",
   },
   "en-US": {
+    ...composerModelCopy["en-US"].efforts,
     file: "File",
     directory: "Folder",
     skill: "Skill",
@@ -140,6 +143,7 @@ const terms: Record<Locale, Record<string, string>> = {
     usageLimited: "Usage limited",
   },
   "ja-JP": {
+    ...composerModelCopy["ja-JP"].efforts,
     file: "ファイル",
     directory: "フォルダー",
     skill: "スキル",
@@ -157,7 +161,5 @@ const terms: Record<Locale, Record<string, string>> = {
   },
 };
 export function composerTerm(locale: Locale, term: string) {
-  return Object.hasOwn(terms[locale], term)
-    ? terms[locale][term]
-    : composerEffortText(locale, term);
+  return terms[locale][term] ?? term;
 }

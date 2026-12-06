@@ -187,6 +187,7 @@ import {
 } from "./claude-handover-model-state";
 import { claudeResumeCommand } from "./claude-resume-command";
 import { canRecoverClaudeFork, verifiedClaudeForkCutoff } from "./claude-steering-receipts";
+import { prepareClaudeLeadFork } from "./claude-lead-fork-evidence";
 import { projectClaudeSteeringRecovery } from "./claude-steering";
 import {
   ClaudeTranscriptProofs,
@@ -4866,8 +4867,9 @@ export class ClaudeManagedReadOwner {
     return this.#hostState.addReport(...args);
   }
 
+  readonly leadForkEvidence = (input: Parameters<typeof prepareClaudeLeadFork>[1]) =>
+    prepareClaudeLeadFork(this.dataDir, input, (id) => this.#load(id), this.sessions);
   readonly reportTransferBinding = (id: string) => this.#hostState.reportTransferBinding(id);
-
   /** Reports waiting to start a turn of this session, or starting it now (read only). */
   queuedReports(id: string): number {
     return (

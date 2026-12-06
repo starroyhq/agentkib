@@ -23,7 +23,6 @@ import {
   writeSync,
 } from "node:fs";
 import path from "node:path";
-import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   claudeContinuationTiming,

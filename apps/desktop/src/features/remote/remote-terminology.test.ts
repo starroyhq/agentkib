@@ -179,7 +179,7 @@ describe("remote connection terminology", () => {
 
   it.each([
     ["zh-CN", "会话请求失败。", "请求失败，请重试。"],
-    ["zh-Hant", "工作階段請求失敗。", "請求失敗，請重試。"],
+    ["zh-Hant", "對話請求失敗。", "請求失敗，請重試。"],
     ["en-US", "The session request failed.", "Request failed. Try again."],
     [
       "ja-JP",

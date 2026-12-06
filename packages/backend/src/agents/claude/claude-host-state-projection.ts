@@ -178,17 +178,19 @@ export function projectClaudeManagedHistory(
   const firstTurn = runner?.firstTurnItems() ?? [];
   const native = history?.events ?? [];
   let events: Array<Record<string, unknown> | (typeof native)[number]> = native;
+  let pendingFirstTurn = false;
   if (firstTurn.length && (!history || history.next_cursor === null)) {
     const ids = new Set(native.map((item) => item.id));
     const pending = firstTurn.filter((item) => !ids.has(String(item.id)));
-    if (pending.length)
+    if (pending.length) {
+      pendingFirstTurn = true;
       // The verified file may already have the prompt and still be waiting for its reply.
       events = [
         ...pending.filter((item) => item.kind === "user-message"),
         ...native,
         ...pending.filter((item) => item.kind === "agent-message"),
       ].slice(-count);
-    else runner?.forgetFirstTurnItems();
+    } else runner?.forgetFirstTurnItems();
   }
   // A reader joining after the upsert can show the same user row while the transcript
   // catches up. Keep the native cursor and let a verified row with that UUID win.
@@ -198,7 +200,13 @@ export function projectClaudeManagedHistory(
     const index = turnStart < 0 ? events.length : turnStart;
     events = [...events.slice(0, index), input, ...events.slice(index)];
   }
-  return history ? { ...history, events } : { events, warnings: [] };
+  if (history && !pendingFirstTurn) return { ...history, events };
+  // A first turn assembled from live items does not establish a native page boundary.
+  return {
+    events,
+    warnings: history?.warnings ?? [],
+    ...(history?.block_source_scope && { block_source_scope: history.block_source_scope }),
+  };
 }
 
 export function readClaudeSettingsInput(

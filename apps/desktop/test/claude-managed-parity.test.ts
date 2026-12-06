@@ -219,7 +219,9 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const assistant=crypto.randomUUID();
   const file=process.env.CLAUDE_CONFIG_DIR+'/'+frame.session_id+'.jsonl';
   const previous=fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line)).filter(row=>row.type==='assistant').at(-1)?.uuid:undefined;
-  fs.appendFileSync(file, JSON.stringify({type:'user',uuid:frame.uuid,parentUuid:previous,sessionId:frame.session_id,cwd:process.cwd(),timestamp:new Date().toISOString(),message:frame.message})+'\n');
+  const delayTranscript = mode==='queue-append-late-history' && previous !== undefined;
+  const appendUser = () => fs.appendFileSync(file, JSON.stringify({type:'user',uuid:frame.uuid,parentUuid:previous,sessionId:frame.session_id,cwd:process.cwd(),timestamp:new Date().toISOString(),message:frame.message})+'\n');
+  if(!delayTranscript) appendUser();
   if(mode==='writer-cleanup-admission' && frame.message.content==='Unfinished native turn') {
    finishWithoutResult(frame.uuid);
    return;
@@ -280,9 +282,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   }
   const inputs = mode==='steer'?[firstSteerTurn,frame.uuid]:mode==='steer-rollover'||gatedTurn?[frame.uuid]:[];
   if(inputs.length) send({type:'system',subtype:'status',status:'requesting',user_message_uuids:inputs});
-  fs.appendFileSync(file, JSON.stringify({type:'assistant',uuid:assistant,parentUuid:frame.uuid,sessionId:frame.session_id,cwd:process.cwd(),timestamp:new Date().toISOString(),message:{role:'assistant',stop_reason:'end_turn',content:[{type:'text',text:'Synthetic complete'}]}})+'\n');
+  const appendReply = () => fs.appendFileSync(file, JSON.stringify({type:'assistant',uuid:assistant,parentUuid:frame.uuid,sessionId:frame.session_id,cwd:process.cwd(),timestamp:new Date().toISOString(),message:{role:'assistant',stop_reason:'end_turn',content:[{type:'text',text:'Synthetic complete'}]}})+'\n');
+  if(!delayTranscript) appendReply();
   send({type:'assistant',uuid:assistant,parent_tool_use_id:null,message:{id:assistant,model:'fixture-model',usage:{input_tokens:10},content:[]}});
   const finish=()=>{
+   if(delayTranscript) { appendUser(); appendReply(); }
    result(inputs);
    for(const uuid of inputs) lifecycle(uuid,'completed');
   };
@@ -290,7 +294,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
    send({type:'stream_event',parent_tool_use_id:null,event:{type:'content_block_delta',index:0,
      delta:{type:'text_delta',text:'Synthetic streamed progress'}}});
   });
-  if(mode==='queue-append'||gatedTurn) afterInputGate(frame.uuid, finish);
+  if(['queue-append','queue-append-late-history'].includes(mode)||gatedTurn) afterInputGate(frame.uuid, finish);
   else if(mode==='steer-rollover') {
    const gate = process.env.PARITY_RESULT_GATE;
    const release = () => {
@@ -4961,10 +4965,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       async (publication) => {
         const firstTurnId = randomUUID();
         const firstFinished = deferred<void>();
-        const f = fixture("2.1.286", 0, "queue-append", (live) => {
+        const f = fixture("2.1.286", 0, "queue-append-late-history", (live) => {
           if (live.status === "idle" && live.turnId === firstTurnId) firstFinished.resolve();
         });
-        const { sessionId } = await create(f.owner);
+        const { sessionId, sourceSessionId } = await create(f.owner);
         await control(f.owner, sessionId, "send", { requestId: firstTurnId, text: "First turn" });
         await f.waitForResultGate(firstTurnId);
         const content = "Next queued message";
@@ -4973,6 +4977,22 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         await firstFinished.promise;
 
         const permit = await prepare(f.owner, sessionId);
+        const readHistory = () => f.owner.events(sessionId, null, 20, false);
+        const canonical = {
+          id: permit.requestId,
+          kind: "user-message" as const,
+          timestamp: new Date().toISOString(),
+          content,
+          tool_name: null,
+          tool_status: null,
+          duration_ms: null,
+          attachment_count: 0,
+          truncated: false,
+        };
+        const first = { ...canonical, id: firstTurnId, content: "First turn" };
+        const firstPage = { events: [first], next_cursor: null, warnings: [] };
+        f.nativeEvents.mockResolvedValue(firstPage);
+        expect(await readHistory()).toEqual(firstPage);
         const beforeStdin = deferred<void>();
         const allowStdin = deferred<void>();
         const writeStdin = claudeSendTrace.writeClaudeStdin;
@@ -4993,6 +5013,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             if (type === "item-upsert" && payload.id === permit.requestId)
               throw new Error("Synthetic publication failure");
           });
+        let unpublishedVersion: string | null = null;
+        const originalTranscript = readFileSync(f.transcript(sourceSessionId), "utf8");
         const sending = dispatch(f.owner, permit);
         try {
           await Promise.race([
@@ -5001,6 +5023,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               throw new Error("Dispatch finished before the stdin gate");
             }),
           ]);
+          const recentPage = { events: [], next_cursor: "older", warnings: [] };
+          f.nativeEvents.mockResolvedValue(recentPage);
+          expect(await readHistory()).toEqual(recentPage);
+          unpublishedVersion = await f.owner.historyVersion(sessionId);
+          expect(unpublishedVersion).toEqual(expect.any(String));
           // The public route is serialized with dispatch. Inspect the same projection while
           // stdin is held, and read the public route again after the dispatch can finish.
           const hostState = new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId);
@@ -5042,20 +5069,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         expect(await queue()).toMatchObject({
           data: [{ id: itemId, status: publication === "published" ? "dispatched" : "claimed" }],
         });
+        expect(readFileSync(f.transcript(sourceSessionId), "utf8")).toBe(originalTranscript);
+        const publishedVersion = await f.owner.historyVersion(sessionId);
         if (publication === "published") {
-          const readHistory = () => f.owner.events(sessionId, null, 20, false);
-          const canonical = {
-            id: permit.requestId,
-            kind: "user-message" as const,
-            timestamp: new Date().toISOString(),
-            content,
-            tool_name: null,
-            tool_status: null,
-            duration_ms: null,
-            attachment_count: 0,
-            truncated: false,
-          };
-          const first = { ...canonical, id: firstTurnId, content: "First turn" };
+          expect(publishedVersion).not.toBe(unpublishedVersion);
           const reply = {
             ...canonical,
             id: randomUUID(),
@@ -5070,6 +5087,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           });
           expect(await readHistory()).toMatchObject({
             events: [first, expect.objectContaining({ id: permit.requestId, content }), reply],
+            next_cursor: null,
           });
           expect(await f.owner.events(sessionId, null, 20)).toEqual({
             events: [first, reply],
@@ -5086,7 +5104,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             next_cursor: null,
             warnings: [],
           });
-        }
+        } else expect(publishedVersion).toBe(unpublishedVersion);
         f.releaseResult(permit.requestId);
       },
     );
@@ -7326,6 +7344,16 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         ).rejects.toThrow("schedule-permit-unavailable");
         await expect(dispatch(restarted, permit)).resolves.toMatchObject({ accepted: true });
         await workDone.promise;
+        if (kind === "continue")
+          expect(
+            f.conversationPublished.mock.calls.some(
+              ([id, type, item]) =>
+                id === sessionId &&
+                type === "item-upsert" &&
+                item.id === workInput &&
+                item.kind === "user-message",
+            ),
+          ).toBe(false);
         expect(await next(restarted, sessionId)).toMatchObject({ next: null });
         expect(await restarted.request({ operation: "schedule-list" })).toEqual({ sessions: [] });
         const frames = f.frames().filter(({ type }) => type === "user");

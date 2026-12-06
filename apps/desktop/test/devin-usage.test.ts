@@ -105,7 +105,7 @@ describe("Devin's /usage panel", () => {
  * A stand-in for Devin's interactive CLI in a pseudo-terminal: it marks itself idle as Devin
  * does (OSC 7501), answers `/usage` typed and then entered, and logs the keys it got.
  */
-function fakeRepl(mode: "panel" | "trust" | "silent" | "logged-out" | "logged-out-start") {
+function fakeRepl(mode: "panel" | "silent" | "logged-out" | "logged-out-start") {
   const root = mkdtempSync(path.join(tmpdir(), "agentkib-devin-usage-"));
   roots.push(root);
   const log = path.join(root, "keys.log");
@@ -119,8 +119,7 @@ writeFileSync(${JSON.stringify(path.join(root, "pid"))}, String(process.pid));
 log("start " + process.stdin.isTTY + " " + process.stdout.columns);
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
 const mode = ${JSON.stringify(mode)};
-if (mode === "trust") out(" Do you trust the authors of this directory?\\n 1 Yes, trust\\n 2 No, exit\\n");
-else if (mode === "logged-out-start") {
+if (mode === "logged-out-start") {
   process.stdout.write(" Not logged in.\\n", () => process.exit(0));
 }
 else if (mode !== "silent") out(${JSON.stringify(STATUS_LINE)} + "\\u001b]7501;state=idle:app=devin\\u001b\\\\");
@@ -161,8 +160,25 @@ const ended = async (alive: () => boolean) => {
   return !alive();
 };
 
-// macOS's BSD `script` and util-linux's are the pseudo-terminals AgentKib uses. Each test starts
-// Node in one, which a busy machine may take a while to do.
+function fakeTerminal() {
+  const terminal = new childProcesses.ChildProcess();
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  Object.assign(terminal, { stdin, stdout });
+  const spawn = vi.spyOn(childProcesses, "spawn").mockReturnValue(terminal);
+  syncBuiltinESMExports();
+  return {
+    terminal,
+    stdin,
+    stdout,
+    restore: () => {
+      spawn.mockRestore();
+      syncBuiltinESMExports();
+    },
+  };
+}
+
+// The fake CLI fixtures start Node in macOS's BSD `script` or Linux's util-linux `script`.
 describe.runIf(["darwin", "linux"].includes(process.platform))(
   "reading /usage",
   { timeout: 20_000 },
@@ -177,12 +193,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     });
 
     it("reads the final panel when the child exits before stdout drains", async () => {
-      const terminal = new childProcesses.ChildProcess();
-      const stdin = new PassThrough();
-      const stdout = new PassThrough();
-      Object.assign(terminal, { stdin, stdout });
-      const spawn = vi.spyOn(childProcesses, "spawn").mockReturnValue(terminal);
-      syncBuiltinESMExports();
+      const { terminal, stdin, stdout, restore } = fakeTerminal();
       try {
         stdin.on("data", (chunk) => {
           if (chunk.toString("utf8") !== "\r") return;
@@ -196,20 +207,30 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
           expect.objectContaining({ label: "Weekly", usedPercent: 66 }),
         ]);
       } finally {
-        spawn.mockRestore();
-        syncBuiltinESMExports();
+        restore();
       }
     });
 
     it("never answers a question Devin asks first, such as trusting the folder", async () => {
-      const devin = fakeRepl("trust");
+      const { terminal, stdin, stdout, restore } = fakeTerminal();
+      const processGroup = 12345;
+      Object.assign(terminal, { pid: processGroup });
+      const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+      const write = vi.spyOn(stdin, "write");
       const trace = vi.spyOn(runtimeDiagnostics, "recordLocalRuntimeTrace");
-      expect(await readDevinUsage(devin.executable, devin.root, { ...process.env })).toBeNull();
-      expect(trace).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ kind: "devin-usage-probe", stage: "workspace-trust-required" }),
-      );
-      expect(devin.keys()).not.toContain("keys");
-      expect(await ended(devin.alive)).toBe(true);
+      try {
+        const read = readDevinUsage("fixture-devin", tmpdir(), {});
+        stdout.write(" Do you trust the authors of this directory?\n 1 Yes, trust\n 2 No, exit\n");
+        await expect(read).resolves.toBeNull();
+        expect(trace).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ kind: "devin-usage-probe", stage: "workspace-trust-required" }),
+        );
+        expect(write).not.toHaveBeenCalled();
+        expect(stdin.writableEnded).toBe(true);
+        expect(kill).toHaveBeenCalledExactlyOnceWith(-processGroup, "SIGKILL");
+      } finally {
+        restore();
+      }
     });
 
     it("gives up in time when Devin never takes input", async () => {

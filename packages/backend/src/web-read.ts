@@ -811,10 +811,10 @@ export class WebReadRequests {
         ].includes(String(value.operation))
       )
         return this.#serialQueue.control(value, delegated);
-      if (value.operation === "settings" && "updateSettings" in provider)
-        return provider.updateSettings(value);
       if (provider === this.#antigravity)
         return this.#antigravity.control(value, beforeAcpDispatch, restrictNativePolicy);
+      if (value.operation === "settings" && "updateSettings" in provider)
+        return provider.updateSettings(value);
       return provider === this.#codex
         ? this.#codex.control(value, restrictNativePolicy)
         : provider.control(value);

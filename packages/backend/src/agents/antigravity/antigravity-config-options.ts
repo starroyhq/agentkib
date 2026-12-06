@@ -90,3 +90,37 @@ export function antigravityChoices(options: readonly Record<string, unknown>[]) 
     }),
   };
 }
+
+export type AntigravityOptionWrite = { id: string; value: string; modelEchoSeen?: true };
+
+export function antigravityObserveModelEcho(
+  update: Record<string, unknown>,
+  confirmedModel: string | undefined,
+  own?: AntigravityOptionWrite,
+): boolean {
+  const model = update.currentModelId;
+  if (update.sessionUpdate !== "current_model_update" || typeof model !== "string") return false;
+  if (own?.id === "model" && model === own.value) {
+    own.modelEchoSeen = true;
+    return true;
+  }
+  // A return to the previously confirmed model contradicts an already observed target echo.
+  return !own?.modelEchoSeen && model === confirmedModel;
+}
+
+export function antigravityOptionsChanged(
+  before: readonly Record<string, unknown>[],
+  after: readonly Record<string, unknown>[],
+  own?: AntigravityOptionWrite,
+): boolean {
+  const current = (options: readonly Record<string, unknown>[], id: string) =>
+    options.find((entry) => entry.id === id)?.currentValue ?? null;
+  const confirmedWrite = own && current(after, own.id) === own.value ? own.id : undefined;
+  const confirmedModelChange =
+    confirmedWrite === "model" && current(before, "model") !== current(after, "model");
+  return ["model", "thought_level", "mode"].some((id) => {
+    // Only the frame that confirms the model change can also reset its reasoning effort.
+    if (id === confirmedWrite || (id === "thought_level" && confirmedModelChange)) return false;
+    return current(before, id) !== current(after, id);
+  });
+}

@@ -649,6 +649,29 @@ describe("menu bar popover P13 user todos", () => {
     expect(scroller).toHaveAttribute("data-scroll-fade", "none");
   });
 
+  it("disables scroll fade masks and keeps the solid footer separator class in solid accessibility mode", () => {
+    state.material = "solid";
+    renderPopover();
+    const scroller = document.querySelector<HTMLDivElement>(".menubar-scroll");
+    const footer = document.querySelector<HTMLElement>("footer");
+    expect(scroller).not.toBeNull();
+    expect(footer).toHaveClass("menubar-footer");
+
+    let metrics = { scrollTop: 0, clientHeight: 360, scrollHeight: 520 };
+    Object.defineProperties(scroller!, {
+      scrollTop: { configurable: true, get: () => metrics.scrollTop },
+      clientHeight: { configurable: true, get: () => metrics.clientHeight },
+      scrollHeight: { configurable: true, get: () => metrics.scrollHeight },
+    });
+
+    fireEvent(window, new Event("resize"));
+    expect(scroller).toHaveAttribute("data-scroll-fade", "none");
+
+    metrics = { scrollTop: 48, clientHeight: 360, scrollHeight: 520 };
+    fireEvent.scroll(scroller!);
+    expect(scroller).toHaveAttribute("data-scroll-fade", "none");
+  });
+
   it("resolves a single-choice todo inline with anti-double-click protection and clears it on success", async () => {
     const decision = todoEntry();
     const pending = deferred<Response>();

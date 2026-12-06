@@ -266,6 +266,7 @@ export function MenuBarPopover() {
   const bottom = useRef<HTMLElement>(null);
   usePopoverHeight(top, list, bottom, menuRef, menuOpen);
   const scrollFade = useScrollFade(scroll, list, opened);
+  const effectiveScrollFade: ScrollFade = material === "solid" ? "none" : scrollFade;
 
   const openSession = (session: Session) =>
     openMain({ page: "sessions", session_id: session.id, configure_popover: false });
@@ -465,13 +466,13 @@ export function MenuBarPopover() {
 
       <div
         ref={scroll}
-        data-scroll-fade={scrollFade}
+        data-scroll-fade={effectiveScrollFade}
         className="menubar-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain"
       >
         <div ref={list}>{content}</div>
       </div>
 
-      <footer ref={bottom} className="flex items-center gap-2 px-3 pb-2.5 pt-1">
+      <footer ref={bottom} className="menubar-footer flex items-center gap-2 px-3 pb-2.5 pt-1">
         <Button
           variant="bare"
           size="content"

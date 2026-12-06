@@ -801,6 +801,35 @@ describe("popover material hook", () => {
       expect(contrastLight).toMatch(new RegExp(`${token}:\\s*#475569;`));
       expect(contrastDark).toMatch(new RegExp(`${token}:\\s*#94a3b8;`));
     }
+
+    // MB-2 / MB-3 / MB-4: near-solid content cards (88% light / 86% dark), lightly translucent
+    // header pills, and 100% solid overflow menu in glass mode.
+    const glassLight = css.match(
+      /\n\n\.menubar-popover\[data-material="glass"\]\s*\{([\s\S]*?)\}/,
+    )?.[1];
+    const glassDark = css.match(
+      /:root\[data-theme="dark"\]\s+\.menubar-popover\[data-material="glass"\]\s*\{([\s\S]*?)\}/,
+    )?.[1];
+    expect(glassLight).toMatch(/--mb-tile-bg:\s*rgba\(255,\s*255,\s*255,\s*0\.88\);/);
+    expect(glassLight).toMatch(/--mb-pill-bg:\s*rgba\(255,\s*255,\s*255,\s*0\.72\);/);
+    expect(glassLight).toMatch(/--mb-menu-bg:\s*#ffffff;/);
+    expect(glassDark).toMatch(/--mb-tile-bg:\s*rgba\(28,\s*31,\s*38,\s*0\.86\);/);
+    expect(glassDark).toMatch(/--mb-pill-bg:\s*rgba\(38,\s*41,\s*50,\s*0\.28\);/);
+    expect(glassDark).toMatch(/--mb-menu-bg:\s*#1e2128;/);
+
+    // MB-5: solid and reduced-transparency/high-contrast modes disable mask-image and separate the footer with a 1px solid line.
+    expect(css).toMatch(
+      /\.menubar-popover\[data-material="solid"\]\s+\.menubar-scroll\[data-scroll-fade\]\s*\{[^}]*mask-image:\s*none;/,
+    );
+    expect(css).toMatch(
+      /\.menubar-popover\[data-material="solid"\]\s+\.menubar-footer\s*\{[^}]*border-top:\s*1px solid var\(--mb-divider\);/,
+    );
+    expect(css).toMatch(
+      /@media\s*\(prefers-reduced-transparency:\s*reduce\)[\s\S]*\.menubar-popover\s+\.menubar-scroll\[data-scroll-fade\]\s*\{[^}]*mask-image:\s*none;/,
+    );
+    expect(css).toMatch(
+      /@media\s*\(prefers-reduced-transparency:\s*reduce\)[\s\S]*\.menubar-popover\s+\.menubar-footer\s*\{[^}]*border-top:\s*1px solid var\(--mb-divider\);/,
+    );
   });
 });
 

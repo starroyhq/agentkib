@@ -168,7 +168,7 @@ export function MenuBarTodoItem({
             <div
               role="group"
               aria-label={todo.title}
-              className="divide-y divide-[var(--mb-divider)] overflow-hidden rounded-lg border border-[var(--mb-tile-border)] bg-[var(--mb-pill-bg)]"
+              className="divide-y divide-[var(--mb-divider)] overflow-hidden rounded-lg border border-[var(--mb-tile-border)] bg-[var(--mb-tile-bg)]"
             >
               {todo.options.map((option, index) => {
                 const checked = currentOptionId === option.id;

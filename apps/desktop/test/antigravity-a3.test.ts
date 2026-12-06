@@ -1045,6 +1045,8 @@ describe("Antigravity A3 over isolated ACP", () => {
     "own confirmation",
     "model resets effort in a notification and response",
     "model resets effort in the response only",
+    "native effort notification after model confirmation",
+    "native effort in the response after model confirmation",
     "native conversation change",
     "native mode change",
     "native mode change in the setter response",
@@ -1054,8 +1056,10 @@ describe("Antigravity A3 over isolated ACP", () => {
   ] as const)("rechecks every setter after %s", async (scenario) => {
     const f = await fixture();
     const resetsEffort = scenario.startsWith("model resets effort");
+    const effortChangesAfterConfirmation = scenario.startsWith("native effort ");
+    const includesEffort = resetsEffort || effortChangesAfterConfirmation;
     const changeInLastSetter = scenario === "native conversation change during the last setter";
-    if (resetsEffort) f.setNativeConfig({ thought_level: "high" });
+    if (includesEffort) f.setNativeConfig({ thought_level: "high" });
     let revoked = false;
     const nativeOptions = (model: string, mode: string, effort?: string) => [
       ...(effort ? [{ id: "thought_level", currentValue: effort, options: effortChoices }] : []),
@@ -1073,7 +1077,12 @@ describe("Antigravity A3 over isolated ACP", () => {
     f.setConfigureBehavior((id, config) => {
       if (id !== (changeInLastSetter ? "mode" : "model") || config.model !== "new-model") return;
       const peer = f.peer("test-worker");
-      if (resetsEffort) config.thought_level = "medium";
+      const notifyOptions = () =>
+        peer.update({
+          sessionUpdate: "config_option_update",
+          configOptions: nativeOptions(config.model, config.mode!, config.thought_level),
+        });
+      if (includesEffort) config.thought_level = "medium";
       if (scenario === "model resets effort in the response only") return;
       if (scenario === "native mode change in the setter response") {
         config.mode = "turbo";
@@ -1088,11 +1097,11 @@ describe("Antigravity A3 over isolated ACP", () => {
       else if (scenario === "native mode change")
         peer.update({ sessionUpdate: "current_mode_update", currentModeId: "turbo" });
       else if (scenario === "native trajectory change") f.updateCliVersion("new-trajectory");
-      else
-        peer.update({
-          sessionUpdate: "config_option_update",
-          configOptions: nativeOptions(config.model, config.mode!, config.thought_level),
-        });
+      else notifyOptions();
+      if (effortChangesAfterConfirmation) {
+        config.thought_level = "high";
+        if (scenario === "native effort notification after model confirmation") notifyOptions();
+      }
     });
     const run = f.makeRuntime("settings-per-write");
     const settings = await run.web.sessionProviderSettingsState({
@@ -1109,7 +1118,7 @@ describe("Antigravity A3 over isolated ACP", () => {
       configOptions: nativeOptions(
         "native-model",
         "request-review",
-        resetsEffort ? "high" : undefined,
+        includesEffort ? "high" : undefined,
       ),
     });
     const clicked = await advanced;
@@ -1125,7 +1134,7 @@ describe("Antigravity A3 over isolated ACP", () => {
         experimentalEnabled: true,
         runtimeBootId: clicked.runtimeBootId,
         model: "new-model",
-        ...(resetsEffort && { effort: "low" }),
+        ...(includesEffort && { effort: "low" }),
         permissionMode: "plan",
         requestId,
         expectedRevision: clicked.revision,

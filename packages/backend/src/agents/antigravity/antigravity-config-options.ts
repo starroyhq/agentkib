@@ -101,10 +101,11 @@ export function antigravityOptionsChanged(
   const current = (options: readonly Record<string, unknown>[], id: string) =>
     options.find((entry) => entry.id === id)?.currentValue ?? null;
   const confirmedWrite = own && current(after, own.id) === own.value ? own.id : undefined;
+  const confirmedModelChange =
+    confirmedWrite === "model" && current(before, "model") !== current(after, "model");
   return ["model", "thought_level", "mode"].some((id) => {
-    // A model confirmation can include a reset of its own reasoning effort.
-    if (id === confirmedWrite || (id === "thought_level" && confirmedWrite === "model"))
-      return false;
+    // Only the frame that confirms the model change can also reset its reasoning effort.
+    if (id === confirmedWrite || (id === "thought_level" && confirmedModelChange)) return false;
     return current(before, id) !== current(after, id);
   });
 }

@@ -122,8 +122,8 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     const scope = f.queue.scope(f.sessionId)!;
     if (reason) f.queue.stateStore.pause(scope.key, reason);
     const requestId = randomUUID();
-    const accepted = f.queue.stateStore.tryQueuePersonalSend(
-      scope.key,
+    const accepted = f.queue.tryQueuePersonalSend(
+      scope,
       {
         sessionId: f.sessionId,
         requestId,
@@ -132,9 +132,9 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
         runtimeBootId: f.queue.bootId,
         expectedRevision: 4,
         workspaceId: scope.workspaceId,
-        executionMode: "dsh-follower",
+        receiptEvidence: { executionMode: "dsh-follower" },
       },
-      () => ({ input: "New message", requiresAttachments: false }),
+      { input: "New message", requiresAttachments: false },
     );
     if (reason) {
       expect(accepted).toBeUndefined();
@@ -145,7 +145,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       });
       return;
     }
-    expect(accepted?.ack).toMatchObject({ status: "queued", requestId });
+    expect(accepted).toMatchObject({ status: "queued", requestId });
     await f.queue.schedule(await f.prepare());
     await f.queue.schedule(await f.prepare());
     expect(f.requests.map(({ text, deviceId }) => [text, deviceId])).toEqual([

@@ -3,12 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { bindWorkerReportMessageInTransaction } from "../worker-report-ledger";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
-import {
-  active,
-  claudeScheduleBlocksWork,
-  claudeUserScheduleStopped,
-  clearClaudeSchedulePause,
-} from "../agents/claude/claude-schedule-recovery";
+import { active, claudeScheduleBlocksWork } from "../agents/claude/claude-schedule-recovery";
 import {
   firstClaudeQueueWork,
   pausedClaudeWorkerItems,
@@ -26,9 +21,15 @@ export type PersonalSendAdmission = {
   runtimeBootId: string;
   workspaceId: string;
   expectedRevision: number;
-  executionMode: "claude-managed" | "dsh-follower";
-  historyInputHash?: string;
-  publicInputHash?: string;
+  receiptEvidence: Record<string, unknown>;
+};
+
+export type PersonalSendQueuePolicy = {
+  resumes?: (state: ClaudeHostState) => boolean;
+  blocks?: (state: ClaudeHostState) => boolean;
+  hasEarlierWork?: (unpaused: ClaudeHostState, sessionId: string) => boolean;
+  storageLimitReason?: string;
+  afterQueue?: (state: ClaudeHostState, resumed: boolean) => void;
 };
 
 /** Binding already validated by the sending provider, before admitting its native operation. */
@@ -36,7 +37,7 @@ export function personalSendAdmission(
   value: Record<string, unknown>,
   fingerprint: string,
   workspaceId: string,
-  executionMode: PersonalSendAdmission["executionMode"],
+  receiptEvidence: Record<string, unknown>,
 ): PersonalSendAdmission {
   return {
     sessionId: String(value.sessionId),
@@ -46,9 +47,13 @@ export function personalSendAdmission(
     expectedRevision: Number(value.expectedRevision),
     workspaceId,
     fingerprint,
-    executionMode,
-    ...(typeof value.historyInputHash === "string" && { historyInputHash: value.historyInputHash }),
-    ...(typeof value.publicInputHash === "string" && { publicInputHash: value.publicInputHash }),
+    receiptEvidence: {
+      ...receiptEvidence,
+      ...(typeof value.historyInputHash === "string" && {
+        historyInputHash: value.historyInputHash,
+      }),
+      ...(typeof value.publicInputHash === "string" && { publicInputHash: value.publicInputHash }),
+    },
   };
 }
 
@@ -90,18 +95,26 @@ export function enqueuePersonalSend(
   state: ClaudeHostState,
   admission: PersonalSendAdmission,
   readInput: () => { input: unknown; requiresAttachments: boolean },
-  reportsPaused?: (sessionId: string) => boolean,
+  policy: PersonalSendQueuePolicy,
 ): { ack: Record<string, unknown>; appended: boolean } | undefined {
-  const { sessionId, requestId, deviceId, runtimeBootId, fingerprint, ...evidence } = admission;
+  const {
+    sessionId,
+    requestId,
+    deviceId,
+    runtimeBootId,
+    fingerprint,
+    receiptEvidence,
+    workspaceId,
+    expectedRevision,
+  } = admission;
   const previous = replayControlReceiptInTransaction(database, requestId, fingerprint, false);
   if (previous) return { ack: previous, appended: false };
 
-  const claude = evidence.executionMode === "claude-managed";
-  const resumeQuota = claude && state.paused && state.reason === "usage-limit";
+  const resumes = state.paused && policy.resumes?.(state) === true;
   const resumed = { ...state, paused: false };
   if (
-    (state.paused && !resumeQuota) ||
-    (claude && claudeUserScheduleStopped(state)) ||
+    (state.paused && !resumes) ||
+    policy.blocks?.(state) ||
     claudeScheduleBlocksWork(resumed, "queue")
   )
     return;
@@ -113,12 +126,8 @@ export function enqueuePersonalSend(
       !item.requiresUpgradeResume,
   );
   const held = pausedClaudeWorkerItems(database, sessionId, waiting);
-  const earlierReport =
-    claude &&
-    !claudeScheduleBlocksWork(resumed, "report") &&
-    pendingReport(state) &&
-    !reportsPaused?.(sessionId);
-  if (!earlierReport && !waiting.some(({ id }) => !held.has(id))) return;
+  if (!policy.hasEarlierWork?.(resumed, sessionId) && !waiting.some(({ id }) => !held.has(id)))
+    return;
   if (state.work.some(({ id }) => id === requestId))
     throw new Error(REMOTE_ERROR_CODES.invalidInput);
   if (state.work.filter(active).length >= 100) throw new Error(REMOTE_ERROR_CODES.queueLimit);
@@ -127,16 +136,9 @@ export function enqueuePersonalSend(
   const queuedSubmission = appendSessionQueueInput(
     state,
     { ...readInput(), id: requestId, originRequestId: requestId, deviceId },
-    claude ? REMOTE_ERROR_CODES.queueLimit : undefined,
+    policy.storageLimitReason,
   );
-  if (claude) {
-    state.usageLimit = null;
-    if (resumeQuota) clearClaudeSchedulePause(state);
-    if (state.goal?.status === "active") {
-      state.goal.status = "paused";
-      state.goal.reason = "user-message";
-    }
-  }
+  policy.afterQueue?.(state, resumes);
   state.revision++;
 
   const ack = {
@@ -154,13 +156,19 @@ export function enqueuePersonalSend(
     requestId,
     deviceId,
     fingerprint,
-    evidence: { ...evidence, runtimeBootId, operation: "send" },
+    evidence: {
+      ...receiptEvidence,
+      workspaceId,
+      expectedRevision,
+      runtimeBootId,
+      operation: "send",
+    },
     result: ack,
   });
   return { ack, appended: true };
 }
 
-const pendingReport = (state: ClaudeHostState) =>
+export const pendingQueueReport = (state: ClaudeHostState) =>
   state.work.find(
     (work) => work.kind === "report" && work.status === "pending" && !work.requiresUpgradeResume,
   );
@@ -174,7 +182,7 @@ export function firstQueueBeforeAutomaticWork(
 ): ClaudeHostWork | undefined {
   const queued = firstClaudeQueueWork(database, sessionId, state.work);
   if (!queued?.originRequestId || claudeScheduleBlocksWork(state, "report")) return queued;
-  const report = pendingReport(state);
+  const report = pendingQueueReport(state);
   if (!report || state.work.indexOf(report) > state.work.indexOf(queued)) return queued;
   return hasPersonalQueuedSend(database, sessionId, [queued]) && !reportsPaused?.(sessionId)
     ? report

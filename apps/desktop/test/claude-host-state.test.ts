@@ -71,7 +71,7 @@ it("commits two devices' queued sends in ledger order and replays the same recei
     runtimeBootId: store.bootId,
     expectedRevision: 2,
     workspaceId: "workspace",
-    executionMode: "claude-managed" as const,
+    receiptEvidence: { executionMode: "claude-managed" },
   };
   const second = {
     ...admission,
@@ -125,7 +125,7 @@ it("rejects a queued send whose request ID already identifies a queue item", asy
         runtimeBootId: store.bootId,
         expectedRevision: before.revision,
         workspaceId: "workspace",
-        executionMode: "claude-managed",
+        receiptEvidence: { executionMode: "claude-managed" },
       },
       readInput,
     ),
@@ -154,7 +154,7 @@ it.each([true, false])(
           runtimeBootId: store.bootId,
           expectedRevision: 2,
           workspaceId: "workspace",
-          executionMode: "claude-managed",
+          receiptEvidence: { executionMode: "claude-managed" },
         },
         () => ({ input: "Personal message", requiresAttachments: false }),
       ),

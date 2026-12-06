@@ -40,8 +40,11 @@ export function queueDshPlainSend(
   // Slash commands are evaluated by DSH's own registry on the direct prompt path.
   if (command.content.some((part) => part.type === "text" && part.text.trimStart().startsWith("/")))
     return;
-  return queue(personalSendAdmission(value, fingerprint, live.workspaceId, "dsh-follower"), {
-    input: Array.isArray(value.input) ? command.content : (value.text ?? value.input),
-    requiresAttachments: Array.isArray(value.input),
-  });
+  return queue(
+    personalSendAdmission(value, fingerprint, live.workspaceId, { executionMode: "dsh-follower" }),
+    {
+      input: Array.isArray(value.input) ? command.content : (value.text ?? value.input),
+      requiresAttachments: Array.isArray(value.input),
+    },
+  );
 }

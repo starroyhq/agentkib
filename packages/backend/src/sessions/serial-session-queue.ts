@@ -440,7 +440,7 @@ export class SerialSessionQueue {
       admission.runtimeBootId !== (scope.runtimeBootId ?? this.bootId)
     )
       throw new Error("session-workspace-mismatch");
-    return this.#store.tryQueuePersonalSend(scope.key, admission, () => input)?.ack;
+    return this.#store.tryQueuePersonalSend(scope.key, admission, () => input, {})?.ack;
   }
 
   #releasePermit(id: string, permit: Permit): void {

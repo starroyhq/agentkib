@@ -1328,6 +1328,84 @@ describe("DeepSeek Harness host queue dispatch", () => {
     expect(f.dsh.prompts.map(({ requestId }) => requestId)).toEqual([directSend.requestId]);
   });
 
+  it.each(["quota recovery", "slash command"] as const)(
+    "dispatches a DSH %s directly while the host queue has a waiting item",
+    async (scenario) => {
+      const f = await fixture({
+        setupDsh(dsh) {
+          const agent = dsh.ctx.agents.get("session-a");
+          agent.session.header = { id: "session-a" };
+          agent.session.eventAt = () => undefined;
+          agent.runMaintenance = async (run: (signal: AbortSignal) => unknown) =>
+            run(new AbortController().signal);
+          dsh.ctx.attachments = { admitPromptContent: async (parts: unknown[]) => parts };
+        },
+      });
+      const sessionId = "ak-session-a";
+      const live = () => f.bridge.live(sessionId, true);
+      const queue = new SerialSessionQueue(
+        path.join(f.root, "data"),
+        "serial-runtime",
+        () => ({
+          agent: "deepseek-harness",
+          nativeId: "session-a",
+          workspaceId: "workspace",
+          runtimeBootId: String(live().runtimeBootId),
+        }),
+        async () => live(),
+        (request, admitted) => f.bridge.dispatchIdlePrompt(request, admitted),
+      );
+      const routedQueue = new DshHostQueue(queue, f.bridge);
+      const control = (operation: string, text: string, extra: Record<string, unknown> = {}) =>
+        routedQueue.request({
+          operation,
+          sessionId,
+          requestId: randomUUID(),
+          deviceId: "device-1",
+          runtimeBootId: live().runtimeBootId,
+          expectedRevision: live().revision,
+          experimentalEnabled: true,
+          text,
+          ...extra,
+        });
+      expect(f.bridge.supportsIdlePrompt(sessionId)).toBe(true);
+      await expect(control("queue-add", "Already waiting")).resolves.toMatchObject({
+        accepted: true,
+      });
+      const waiting = queue.list(sessionId).data;
+      expect(waiting).toMatchObject([{ text: "Already waiting" }]);
+
+      if (scenario === "quota recovery") {
+        await expect(f.control("send", { text: "go" })).resolves.toMatchObject({ accepted: true });
+        const quotaReported = Promise.withResolvers<void>();
+        f.publish.mockImplementation((id, type, _payload, state) => {
+          if (id === sessionId && type === "state" && state.usageLimit?.kind === "quota")
+            quotaReported.resolve();
+        });
+        const agent = f.dsh.sessions.get("session-a")!.agent;
+        f.dsh.append("session-a", "turn/end", {
+          turn: 1,
+          reason: { kind: "error", error: { code: "ACCOUNT_QUOTA", message: "Quota exhausted." } },
+        });
+        agent.status = "idle";
+        f.dsh.emit("agent/status", { agent, status: "idle" });
+        await quotaReported.promise;
+      }
+
+      const text = scenario === "quota recovery" ? "Continue after quota reset" : "/plan";
+      const result = await control("send", text, { allowQueue: true });
+      expect(result).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      expect(result).not.toHaveProperty("queuedSubmission");
+      expect(queue.list(sessionId).data).toEqual(waiting);
+      if (scenario === "quota recovery") {
+        expect(f.dsh.prompts.at(-1)?.content).toEqual([{ type: "text", text }]);
+      } else {
+        expect(f.dsh.executed).toEqual([text]);
+        expect(f.dsh.prompts).toEqual([]);
+      }
+    },
+  );
+
   it("keeps a lost idle-prompt receipt unknown when the native record has no matching input", async () => {
     const followup = vi.fn(() => {
       throw new Error("native listener did not acknowledge");

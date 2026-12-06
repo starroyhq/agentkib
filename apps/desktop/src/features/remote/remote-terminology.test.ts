@@ -82,7 +82,7 @@ const safetyWording = [
     locale: "zh-Hant",
     network: ["共用進階設定", "選擇並儲存", "區域網路介面", "才能在此對話框開啟區域網路直連"],
     openNetworkSettings: "開啟共用網路設定",
-    scope: ["全部既有", "日後新增", "工作區", "任務控制", "審批", "上傳"],
+    scope: ["全部既有", "日後新增", "工作區", "任務控制", "核准", "上傳"],
   },
   {
     locale: "en-US",

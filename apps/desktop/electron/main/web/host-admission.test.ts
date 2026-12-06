@@ -495,6 +495,31 @@ describe("host session-control admission by provider and device", () => {
     expect(host.dispatched).toHaveLength(1);
   });
 
+  it("keeps exact ACP settings revisions when the runtime omits the watermark", async () => {
+    const {
+      settingsScope: _scope,
+      settingsRevisionFloor: _floor,
+      ...settings
+    } = acpSettingsFixture();
+    const host = await fixture({ antigravitySettings: settings });
+    const device = await host.device("full");
+    const submit = () =>
+      device.control(providers[4], "allowed", "settings", "/managed/action", {
+        text: undefined,
+        model: "hydrogen",
+      });
+    expect(await submit()).toMatchObject({
+      status: 409,
+      body: { error: "stale_state", controlOutcome: "not-dispatched" },
+    });
+    expect(host.dispatched).toEqual([]);
+
+    settings.revision = 4;
+    expect(await submit()).toMatchObject({ status: 200 });
+    expect(host.dispatched).toHaveLength(1);
+    expect(host.dispatched[0]).not.toHaveProperty("expectedSettingsScope");
+  });
+
   it.each([{ restoreDefaults: true }, { permissionMode: "turbo" }])(
     "rejects full-access Antigravity settings before reading native state (%j)",
     async (body) => {

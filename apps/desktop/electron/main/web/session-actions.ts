@@ -555,6 +555,7 @@ async function prepareSessionAction(
     ? await svc.runtime(settingsWriteStateRequest(sessionId, capabilities.executionMode, body))
     : undefined;
   const acpSettings = settingsSnapshot as Partial<SessionActionSnapshot> | undefined;
+  // Compatibility: Without a settings watermark, read the live snapshot separately.
   const snapshot = (
     acpSettings?.settingsRevisionFloor !== undefined
       ? acpSettings

@@ -92,10 +92,25 @@ export function antigravityChoices(options: readonly Record<string, unknown>[]) 
 }
 
 /** Only current writable values determine whether a config notification changed settings. */
-export function antigravitySettingsKey(confirmed: readonly Record<string, unknown>[]): string {
+export function antigravitySettingsKey(
+  confirmed: readonly Record<string, unknown>[],
+  except?: string,
+): string {
   return JSON.stringify(
-    ["model", "thought_level", "mode"].map(
-      (id) => confirmed.find((entry) => entry.id === id)?.currentValue ?? null,
-    ),
+    ["model", "thought_level", "mode"]
+      .filter((id) => id !== except)
+      .map((id) => confirmed.find((entry) => entry.id === id)?.currentValue ?? null),
   );
+}
+
+export type AntigravityOptionWrite = { id: string; value: string };
+
+export function antigravityOptionsChanged(
+  before: readonly Record<string, unknown>[],
+  after: readonly Record<string, unknown>[],
+  own?: AntigravityOptionWrite,
+): boolean {
+  if (own && after.find(({ id }) => id === own.id)?.currentValue === own.value)
+    return antigravitySettingsKey(before, own.id) !== antigravitySettingsKey(after, own.id);
+  return antigravitySettingsKey(before) !== antigravitySettingsKey(after);
 }

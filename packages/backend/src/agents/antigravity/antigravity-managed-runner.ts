@@ -3,7 +3,8 @@ import {
   antigravityConfigOptionsOf,
   antigravityModeUpdate,
   antigravityOptionChoices,
-  antigravitySettingsKey,
+  antigravityOptionsChanged,
+  type AntigravityOptionWrite,
   antigravitySettingsInOrder,
 } from "./antigravity-config-options";
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
@@ -134,6 +135,7 @@ export class AntigravityManagedRunner {
   #onIdle?: () => void;
   #onNativeMode?: (mode: string) => void;
   #settingOptions = false;
+  #settingWrite?: AntigravityOptionWrite;
   /** Requests whose answers a caller awaits while the event pump reads them. */
   #pendingResponses = new Map<
     string,
@@ -382,39 +384,51 @@ export class AntigravityManagedRunner {
   async setOptions(
     changes: Record<string, string>,
     expectedRevision: number,
-    beforeDispatch?: () => void,
+    beforeDispatch?: (id: string, value: string) => void,
+    allowDisplayDrift = false,
   ): Promise<void> {
     this.#checkRevision(expectedRevision);
-    if (
-      this.#status !== "idle" ||
-      this.#turnId !== null ||
-      this.#recoveringHistory ||
-      this.#settingOptions
-    )
-      throw new Error("session-busy");
+    if (!this.#idleForWrite()) throw new Error("session-busy");
     const expected = { ...this.#expectedSettings, ...changes };
-    if (Object.entries(expected).every(([id, value]) => this.option(id) === value)) {
-      if (this.#expectedSettings) this.#expectedSettings = expected;
-      return;
-    }
-    beforeDispatch?.();
+    const floor = this.#settingsRevisionFloor;
+    let written = false;
     this.#settingOptions = true;
     try {
       for (const [id, value] of antigravitySettingsInOrder(expected)) {
         if (this.option(id) === value) continue;
-        this.#confirmedConfig = [];
-        const request = await this.client.setConfigOption(this.sessionId, id, value);
+        const request = await this.client.setConfigOption(this.sessionId, id, value, () => {
+          if (
+            floor !== this.#settingsRevisionFloor ||
+            (!written && !allowDisplayDrift && expectedRevision !== this.#revision)
+          )
+            throw new AcpUndispatchedError("stale-or-disabled-control");
+          beforeDispatch?.(id, value);
+          written = true;
+          this.#settingWrite = { id, value };
+        });
         const result = await new Promise<unknown>((resolve, reject) =>
           this.#pendingResponses.set(acpIdText(request), { resolve, reject }),
         );
+        this.#settingWrite = undefined;
         this.#readConfig(result);
+        this.#verifySettings({ [id]: value });
       }
       this.#verifySettings(expected);
       if (this.#expectedSettings) this.#expectedSettings = expected;
     } finally {
+      this.#settingWrite = undefined;
       this.#settingOptions = false;
-      this.invalidateSettingsScope();
+      if (written) this.invalidateSettingsScope();
     }
+  }
+
+  #idleForWrite(): boolean {
+    return (
+      this.#status === "idle" &&
+      this.#turnId === null &&
+      !this.#recoveringHistory &&
+      !this.#settingOptions
+    );
   }
 
   invalidateSettingsScope(): void {
@@ -447,13 +461,7 @@ export class AntigravityManagedRunner {
         { ...this.#usage, reportGeneration: this.#usageGeneration },
         this.#revision,
       ),
-      sendEnabled:
-        !this.#closed &&
-        this.#status === "idle" &&
-        this.#turnId === null &&
-        !this.#recoveringHistory &&
-        !this.#settingOptions &&
-        !this.#liveCompactionIds.size,
+      sendEnabled: !this.#closed && this.#idleForWrite() && !this.#liveCompactionIds.size,
       stopEnabled:
         !this.#closed &&
         this.#turnId !== null &&
@@ -502,13 +510,7 @@ export class AntigravityManagedRunner {
       throw new Error("invalid Antigravity prompt");
     this.#checkRevision(expectedRevision);
     if (this.#liveCompactionIds.size) throw new AcpUndispatchedError();
-    if (
-      this.#status !== "idle" ||
-      this.#turnId !== null ||
-      this.#recoveringHistory ||
-      this.#settingOptions
-    )
-      throw new Error("session-busy");
+    if (!this.#idleForWrite()) throw new Error("session-busy");
     this.#turnId = DISPATCHING_TURN_ID;
     this.#status = "running";
     this.#pendingUsage();
@@ -701,9 +703,7 @@ export class AntigravityManagedRunner {
       const configChanged =
         update.sessionUpdate === "config_option_update" ||
         update.sessionUpdate === "current_mode_update";
-      const priorOptions = configChanged
-        ? antigravitySettingsKey(this.#confirmedConfig)
-        : undefined;
+      const priorOptions = this.#confirmedConfig;
       const displayOnly =
         ["available_commands_update", "usage_update", "session_info_update"].includes(
           String(update.sessionUpdate),
@@ -712,10 +712,9 @@ export class AntigravityManagedRunner {
           !!this.option("model") &&
           update.currentModelId === this.option("model"));
       this.#applyUpdate(update, replay);
-      settingsChanged =
-        priorOptions === undefined
-          ? !displayOnly
-          : priorOptions !== antigravitySettingsKey(this.#confirmedConfig);
+      settingsChanged = configChanged
+        ? antigravityOptionsChanged(priorOptions, this.#confirmedConfig, this.#settingWrite)
+        : !displayOnly;
       if (event.update.sessionUpdate === "plan") {
         // Load/replay does not identify the prompt a plan belongs to.
         if (

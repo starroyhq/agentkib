@@ -967,10 +967,162 @@ it("reports the observed terminal once when history recovery reaches its deadlin
 });
 
 describe("Antigravity A3 over isolated ACP", () => {
+  it("rejects an unscoped old revision after an option is removed", async () => {
+    const f = await fixture();
+    const run = f.makeRuntime("direct-settings-removal");
+    await run.web.sessionProviderSettingsState({
+      operation: "settings-state",
+      sessionId: f.workerId,
+    });
+    const peer = f.peer("test-worker");
+    const updateModels = async (models: string[]) => {
+      const current = await run.live(f.workerId);
+      const advanced = run.waitLive(
+        f.workerId,
+        (live) => Number(live.revision) > Number(current.revision),
+      );
+      peer.update({
+        sessionUpdate: "config_option_update",
+        configOptions: [
+          {
+            id: "model",
+            currentValue: "native-model",
+            options: models.map((value) => ({ value })),
+          },
+          { id: "mode", currentValue: "request-review", options: [{ value: "request-review" }] },
+        ],
+      });
+      return advanced;
+    };
+    const clicked = await updateModels(["native-model", "removed-model"]);
+    await updateModels(["native-model"]);
+    expect(
+      await run.direct(f.workerId, "settings", {
+        model: "removed-model",
+        expectedRevision: clicked.revision,
+      }),
+    ).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "stale-or-disabled-control",
+    });
+    expect(peer.frames.filter(({ method }) => method === "session/set_config_option")).toEqual([]);
+  });
+
+  it("invalidates the old settings revision when assignment and release happen between reads", async () => {
+    const f = await fixture(true);
+    const run = f.makeRuntime("settings-role-roundtrip");
+    const settings = await run.web.sessionProviderSettingsState({
+      operation: "settings-state",
+      sessionId: f.workerId,
+    });
+    const peer = f.peer("test-worker");
+    expect(await run.assign()).toMatchObject({ designated: true });
+    expect(await run.orchestration.release(f.leadId)).toBe(true);
+    const advanced = run.waitLive(
+      f.workerId,
+      (live) => Number(live.revision) === Number(settings.revision) + 3,
+    );
+    peer.update({ sessionUpdate: "available_commands_update", availableCommands: [] });
+    const result = await run.direct(f.workerId, "settings", {
+      permissionMode: "plan",
+      expectedRevision: settings.revision,
+      expectedSettingsScope: settings.settingsScope,
+    });
+    expect(result).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "stale-or-disabled-control",
+    });
+    expect(peer.frames.filter(({ method }) => method === "session/set_config_option")).toEqual([]);
+    await advanced;
+  });
+
+  it.each([
+    "own confirmation",
+    "native conversation change",
+    "native mode change",
+    "native trajectory change",
+  ] as const)("rechecks every setter after %s", async (scenario) => {
+    const f = await fixture();
+    const nativeOptions = (model: string, mode: string) => [
+      {
+        id: "model",
+        currentValue: model,
+        options: [{ value: "native-model" }, { value: "new-model" }],
+      },
+      {
+        id: "mode",
+        currentValue: mode,
+        options: [{ value: "request-review" }, { value: "plan" }, { value: "turbo" }],
+      },
+    ];
+    f.setConfigureBehavior((id, config) => {
+      if (id !== "model" || config.model !== "new-model") return;
+      const peer = f.peer("test-worker");
+      if (scenario === "native conversation change")
+        peer.update({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Unrelated native output" },
+        });
+      else if (scenario === "native mode change")
+        peer.update({ sessionUpdate: "current_mode_update", currentModeId: "turbo" });
+      else if (scenario === "native trajectory change") f.updateCliVersion("new-trajectory");
+      else
+        peer.update({
+          sessionUpdate: "config_option_update",
+          configOptions: nativeOptions(config.model, config.mode!),
+        });
+    });
+    const run = f.makeRuntime("settings-per-write");
+    const settings = await run.web.sessionProviderSettingsState({
+      operation: "settings-state",
+      sessionId: f.workerId,
+    });
+    const peer = f.peer("test-worker");
+    const advanced = run.waitLive(
+      f.workerId,
+      (live) => Number(live.revision) > Number(settings.revision),
+    );
+    peer.update({
+      sessionUpdate: "config_option_update",
+      configOptions: nativeOptions("native-model", "request-review"),
+    });
+    const clicked = await advanced;
+    const requestId = randomUUID();
+    const result = await run.direct(f.workerId, "settings", {
+      model: "new-model",
+      permissionMode: "plan",
+      requestId,
+      expectedRevision: clicked.revision,
+      expectedSettingsScope: settings.settingsScope,
+    });
+    const writes = peer.frames
+      .filter(({ method }) => method === "session/set_config_option")
+      .map(({ params }) => params?.configId);
+    if (scenario === "own confirmation") {
+      expect(result).toMatchObject({ accepted: true, completed: true });
+      expect(writes).toEqual(["model", "mode"]);
+    } else {
+      expect(result).toMatchObject({
+        accepted: false,
+        controlOutcome: "unknown",
+        reason:
+          scenario === "native trajectory change"
+            ? "session-open-elsewhere"
+            : "stale-or-disabled-control",
+      });
+      expect(writes).toEqual(["model"]);
+      expect(receipt(f.root, requestId)).toMatchObject({ status: "unknown", ack: result });
+    }
+    expect(peer.prompts()).toEqual([]);
+  });
+
   it.each([
     "display updates",
     "settings change",
     "target replacement",
+    "target replacement without a settings scope",
     "completed turn",
     "Worker assignment",
     "change before native write",
@@ -990,7 +1142,9 @@ describe("Antigravity A3 over isolated ACP", () => {
     const sendOption = {
       permissionMode: "plan",
       expectedRevision: initial.revision,
-      expectedSettingsScope: settings.settingsScope,
+      expectedSettingsScope: change.endsWith("without a settings scope")
+        ? undefined
+        : settings.settingsScope,
     };
     const update = async (update: View) => {
       const current = await run.live(f.workerId);
@@ -1009,7 +1163,7 @@ describe("Antigravity A3 over isolated ACP", () => {
       // A→B→A still invalidates the earlier request.
       await update({ sessionUpdate: "current_mode_update", currentModeId: "plan" });
       await update({ sessionUpdate: "current_mode_update", currentModeId: "request-review" });
-    } else if (change === "target replacement") {
+    } else if (change.startsWith("target replacement")) {
       f.updateCliVersion("target-replaced");
       expect((await readSettings()).settingsScope).not.toBe(settings.settingsScope);
     } else if (change === "Worker assignment") {

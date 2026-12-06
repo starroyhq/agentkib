@@ -76,6 +76,7 @@ export function settingsRevisionMatches(
   floor: unknown,
 ): boolean {
   if (typeof expected !== "number" || !Number.isSafeInteger(expected) || expected < 0) return false;
+  // Compatibility: Settings without a watermark require an exact revision.
   if (floor === undefined) return expected === current;
   return (
     typeof floor === "number" &&

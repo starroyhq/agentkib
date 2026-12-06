@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { WebClient, type Access } from "@agentkib/web-client";
+import { ApiError, WebClient, type Access } from "@agentkib/web-client";
 import { createSessionImageScope } from "@agentkib/session-ui";
 import {
   InlineArtifactImageCache,
@@ -38,14 +38,28 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function imageResponse(revision: string) {
-  return new Response(new Uint8Array([1, 2, 3]), {
-    headers: {
-      "Content-Type": "image/webp",
-      "Content-Length": "3",
-      ETag: `"${revision}"`,
-    },
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((accept, fail) => {
+    resolve = accept;
+    reject = fail;
   });
+  return { promise, resolve, reject };
+}
+
+function imageResponse(
+  revision: string,
+  rewriteHeaders?: (headers: Headers) => void,
+  body: BodyInit = new Uint8Array([1, 2, 3]),
+) {
+  const headers = new Headers({
+    "Content-Type": "image/webp",
+    "Content-Length": "3",
+    ETag: `"${revision}"`,
+  });
+  rewriteHeaders?.(headers);
+  return new Response(body, { headers });
 }
 
 function setup() {
@@ -71,15 +85,21 @@ function setup() {
       },
     };
   });
-  const fetch = vi.fn(async () => imageResponse(revision));
+  const fetch = vi.fn<(url: string, options: RequestInit) => Promise<Response>>(async () =>
+    imageResponse(revision),
+  );
   vi.stubGlobal("fetch", fetch);
-  const scope = images.createSessionImageLoader(
-    client,
-    access,
-    "session",
-    true,
-    () => true,
-  ).inlineArtifactScope!;
+  function forSession(sessionId: string) {
+    const scope = images.createSessionImageLoader(
+      client,
+      access,
+      sessionId,
+      true,
+      () => true,
+    ).inlineArtifactScope!;
+    return (path = "image.jpg", signal = new AbortController().signal) =>
+      loadInlineFileImage(client, "workspace", sessionId, path, signal, scope);
+  }
   return {
     client,
     images,
@@ -87,15 +107,8 @@ function setup() {
     fetch,
     stop,
     setRevision: (next: string) => (revision = next),
-    load: (path = "image.jpg") =>
-      loadInlineFileImage(
-        client,
-        "workspace",
-        "session",
-        path,
-        new AbortController().signal,
-        scope,
-      ),
+    forSession,
+    load: forSession("session"),
   };
 }
 
@@ -151,18 +164,182 @@ it.each(["file grant", "host", "logout"] as const)(
   },
 );
 
-it("withdraws warm images when preview content reports that artifact authority changed", async () => {
-  const { load, fetch, setRevision, stop } = setup();
+it.each([
+  [401, "request_failed"],
+  [403, "access_ended"],
+  [403, "artifact_access_changed"],
+  [403, "artifact_access_denied"],
+] as const)("withdraws warm images on preview access failure %i %s", async (status, code) => {
+  const { client, images, load, forSession, fetch, stop } = setup();
   try {
-    const image = (await load())!;
-    setRevision("rev-2");
-    fetch.mockResolvedValueOnce(
-      Response.json({ code: "artifact_access_changed" }, { status: 403 }),
-    );
-    await expect(load()).rejects.toMatchObject({ code: "artifact_access_changed" });
+    const image = (await forSession("other-session")())!;
+    fetch.mockResolvedValueOnce(Response.json({ code }, { status }));
+    await expect(load()).rejects.toMatchObject({ status, code });
     expect(image.snapshot()).toBeUndefined();
+    expect(images.sessionImageAccessState(client)).toBe("verifying");
     expect(revoke).toHaveBeenCalledExactlyOnceWith("blob:image-1");
   } finally {
+    stop();
+  }
+});
+
+it.each(["workspace_not_authorized", "session_workspace_mismatch", "artifact_sensitive_path"])(
+  "keeps another session's image when resolving a reference fails with %s",
+  async (code) => {
+    const { client, images, load, forSession, request, fetch, stop } = setup();
+    try {
+      const readOther = forSession("other-session");
+      const image = (await readOther())!;
+      request.mockRejectedValueOnce(new ApiError(403, code));
+      await expect(load()).rejects.toMatchObject({ status: 403, code });
+      expect(image.snapshot()).toBe("blob:image-1");
+      expect(images.sessionImageAccessState(client)).toBe("verified");
+      expect(await readOther()).toBe(image);
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(revoke).not.toHaveBeenCalled();
+    } finally {
+      stop();
+    }
+  },
+);
+
+it.each([
+  { omitted: ["ETag"] },
+  { omitted: ["Content-Length"] },
+  { omitted: ["ETag", "Content-Length"] },
+])("accepts a preview when relay headers are absent: $omitted", async ({ omitted }) => {
+  const { load, fetch, stop } = setup();
+  try {
+    fetch.mockResolvedValueOnce(
+      imageResponse("rev-1", (headers) => {
+        for (const name of omitted) headers.delete(name);
+      }),
+    );
+    expect((await load())?.snapshot()).toBe("blob:image-1");
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ size: 3, type: "image/webp" }));
+  } finally {
+    stop();
+  }
+});
+
+it("accepts a weak ETag carrying the same revision", async () => {
+  const { load, fetch, stop } = setup();
+  try {
+    fetch.mockResolvedValueOnce(
+      imageResponse("rev-1", (headers) => headers.set("ETag", 'W/"rev-1"')),
+    );
+    expect((await load())?.snapshot()).toBe("blob:image-1");
+  } finally {
+    stop();
+  }
+});
+
+it.each([
+  ["ETag", '"wrong-revision"'],
+  ["ETag", 'W/"wrong-revision"'],
+  ["ETag", ""],
+  ["Content-Length", "4"],
+  ["Content-Length", ""],
+  ["Content-Type", "text/html"],
+])("rejects and does not cache a preview with %s set to %j", async (name, value) => {
+  const { load, fetch, stop } = setup();
+  try {
+    fetch.mockResolvedValueOnce(imageResponse("rev-1", (headers) => headers.set(name, value)));
+    await expect(load()).rejects.toThrow("invalid-image-response");
+    expect(create).not.toHaveBeenCalled();
+    expect((await load())?.snapshot()).toBe("blob:image-1");
+    expect(fetch).toHaveBeenCalledTimes(2);
+  } finally {
+    stop();
+  }
+});
+
+it("checks the actual byte count when Content-Length is omitted", async () => {
+  const { load, fetch, stop } = setup();
+  try {
+    fetch.mockResolvedValueOnce(
+      imageResponse("rev-1", (headers) => headers.delete("Content-Length"), new Uint8Array([1, 2])),
+    );
+    await expect(load()).rejects.toThrow("invalid-image-size");
+    expect(create).not.toHaveBeenCalled();
+  } finally {
+    stop();
+  }
+});
+
+it("stops reading as soon as the preview exceeds the expected byte count", async () => {
+  const { load, fetch, stop } = setup();
+  try {
+    const response = imageResponse("rev-1", undefined, new Uint8Array([1, 2, 3, 4]));
+    const body = response.body!;
+    const reader = body.getReader();
+    vi.spyOn(body, "getReader").mockReturnValue(reader);
+    const read = vi.spyOn(reader, "read");
+    const cancel = vi.spyOn(reader, "cancel");
+    fetch.mockResolvedValueOnce(response);
+    await expect(load()).rejects.toThrow("invalid-image-size");
+    expect(read).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(create).not.toHaveBeenCalled();
+  } finally {
+    stop();
+  }
+});
+
+it("aborts the transfer when the last reader leaves", async () => {
+  const { load, fetch, stop } = setup();
+  const reader = new AbortController();
+  const started = deferred<AbortSignal>();
+  const transfer = deferred<Response>();
+  fetch.mockImplementation(async (_url, { signal }) => {
+    const active = signal!;
+    active.addEventListener("abort", () => transfer.reject(active.reason), { once: true });
+    started.resolve(active);
+    return transfer.promise;
+  });
+  try {
+    const pending = load("image.jpg", reader.signal);
+    const active = await started.promise;
+    reader.abort();
+    expect(await pending).toBeUndefined();
+    expect(active.aborted).toBe(true);
+    expect(create).not.toHaveBeenCalled();
+  } finally {
+    transfer.resolve(imageResponse("rev-1"));
+    stop();
+  }
+});
+
+it("holds the two preview slots until their downloads finish", async () => {
+  const { forSession, fetch, stop } = setup();
+  const bothStarted = deferred<void>();
+  const finish = deferred<void>();
+  fetch.mockImplementation(async () => {
+    const body = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        await finish.promise;
+        controller.enqueue(new Uint8Array([1, 2, 3]));
+        controller.close();
+      },
+    });
+    if (fetch.mock.calls.length === 2) bothStarted.resolve();
+    return imageResponse("rev-1", undefined, body);
+  });
+  const loads = Promise.all(["first", "second", "third"].map((session) => forSession(session)()));
+  try {
+    await bothStarted.promise;
+    // Let the third request finish its resolve and ticket microtasks.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(fetch).toHaveBeenCalledTimes(2);
+    finish.resolve();
+    expect((await loads).map((image) => image?.snapshot())).toEqual([
+      "blob:image-1",
+      "blob:image-2",
+      "blob:image-3",
+    ]);
+  } finally {
+    finish.resolve();
+    await loads;
     stop();
   }
 });

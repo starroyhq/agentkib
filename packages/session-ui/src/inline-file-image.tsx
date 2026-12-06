@@ -105,10 +105,13 @@ async function downloadImage(
   if (!response.ok)
     throw decodeApiError(response.status, await response.json().catch(() => undefined));
   const type = response.headers.get("Content-Type") ?? "";
+  // Relays can omit these headers or forward the same revision as a weak ETag.
+  const etag = response.headers.get("ETag")?.replace(/^W\//, "");
+  const length = response.headers.get("Content-Length");
   if (
     !MIME_TYPES.has(type) ||
-    response.headers.get("ETag") !== `"${artifact.revision}"` ||
-    Number(response.headers.get("Content-Length")) !== artifact.size ||
+    (etag !== undefined && etag !== `"${artifact.revision}"`) ||
+    (length !== null && Number(length) !== artifact.size) ||
     !response.body
   ) {
     await response.body?.cancel();
@@ -174,7 +177,13 @@ export async function loadInlineFileImage(
     } catch (error) {
       if (signal.aborted || !scope.isCurrent()) return;
       if (!(error instanceof ApiError)) throw error;
-      if (error.status === 401 || error.status === 403) scope.invalidate();
+      if (
+        error.status === 401 ||
+        error.code === "access_ended" ||
+        error.code === "artifact_access_changed" ||
+        error.code === "artifact_access_denied"
+      )
+        scope.invalidate();
       if (attempt) throw error;
       if (error.status === 429) await afterTicketBusy(signal);
       else if (error.status !== 409) throw error;

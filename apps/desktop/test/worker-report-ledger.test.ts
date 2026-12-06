@@ -7,6 +7,7 @@ import { MessageLeadReports } from "../../../packages/backend/src/message-lead-r
 import {
   bindWorkerReportMessage,
   projectWorkerReports,
+  readWorkerReportWaitTimings,
   rememberWorkerReport,
 } from "../../../packages/backend/src/worker-report-ledger";
 
@@ -56,7 +57,17 @@ describe("Worker report delivery projection", () => {
   }
 
   it("requires both the native message identity and matching delivered content in the same lead", () => {
-    remember("report-a", first, complete);
+    rememberWorkerReport(dataDir, lead, {
+      reportId: "report-a",
+      text: first,
+      batchDeadline: 60_000,
+      parts: [{ text: first, meta: complete, occurredAt: 1_000, sourceLaneIds: ["origin-lane"] }],
+    });
+    const ids = new Set(["report-a", "missing"]);
+    expect(readWorkerReportWaitTimings(dataDir, lead, ids)).toEqual(
+      new Map([["report-a", [{ count: 1, since: 60_000, sourceLaneIds: ["origin-lane"] }]]]),
+    );
+    expect(readWorkerReportWaitTimings(dataDir, "another-lead", ids).size).toBe(0);
     const text = `${first}\n\n[AgentKib report ID: report-a]`;
     bindWorkerReportMessage(
       dataDir,

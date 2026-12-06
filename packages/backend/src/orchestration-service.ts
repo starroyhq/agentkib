@@ -405,6 +405,7 @@ export class OrchestrationService {
       (lead) => this.#sortAvailableUsageReports(lead),
     );
     this.#notifications = new OrchestrationNotifications({
+      dataDir: this.registry.dataDir,
       leads: () => this.registry.list(),
       lead: (id) => this.registry.get(id),
       workspace: (id) => this.lanes.session(id)?.workspaceId,

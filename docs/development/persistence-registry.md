@@ -88,7 +88,7 @@
 | `quota_selector_migration` | `quota-projection.ts` | 按需创建内部表，不升共享 `schema_version`。每来源一行，按旧偏好选择的摘要分开记录，证据值仅含旧账号 ID 和邮箱，或「窗口不分账号」标记。随样本替换在同一事务写入，选择匹配后逐项清除，整行迁完就删。旧宿主及状态、快照和诊断回包不读取此表。受支持的升级起点已无旧选择后，按 U45 删除，至少保留到 0.38.0（含）。 |
 | `claude_terminal_report_queues`、`claude_report_admissions`、`claude_report_handbacks` | `claude-report-delivery-ledger.ts`、`claude-bridge-reports.ts` | 新增表。0.37.2 只读每绑定的旧 JSON；再次升级要接收旧版写下的报表并按标识去重。可选的 `timing` 记汇报数、起算时间和来源范围。旧版照常投递，重写时可能丢失提醒计时。 |
 | `conversation_read_*`、`claude_turn_meta`                                              | `read-state-ledger.ts`、`managed-ledger.ts`                    | 可补表和列，主要影响已读、终态和用时统计。                                           |
-| `worker_report_*`                                                                      | `managed-ledger.ts`、`orchestration-service.ts`                | 可补表和列，主要影响报告卡和回放。                                                   |
+| `worker_report_*` | `worker-report-ledger.ts`、`orchestration-service.ts` | `worker_report_deliveries.view` 的可选 `waitTimings` 在现有 JSON 中保存每条报告交付时的来源通道和可投时间。旧版本能读取原报告视图。此字段只供宿主读取，由报告 ID 关联仍在待发的托管报告，不进入报告卡或回包。 |
 | `managed_sessions`                                                                     | `agents/codex/managed-records.ts`                              | 未知键按现有 schema 丢弃，未知枚举可能仅该会话不可用。                               |
 | `managed_usage_limits`                                                                 | `managed-ledger.ts`                                            | 保存额度保持，字段校验不符时旧版可能读取为无保持。                                   |
 | `provider_activation_work` | `provider-policy-work.ts`、`provider-activation-work.ts` | Provider 激活隔离的旁表。0.37.4 忽略该表，仍能读镜像的队列暂停和额度保持；停放的汇报留在该版不消费的字段里。再次启用时按新出现的条目重做隔离。 |

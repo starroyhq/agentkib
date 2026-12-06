@@ -44,7 +44,11 @@ export function leadReportWait(
     unavailableSince: number | undefined;
     manualQuota(): boolean;
     terminalWait(): readonly ReportDeliveryTiming[];
-    managedWait?: { since: number; reports: readonly ManagedQueuedReport[] };
+    managedWait?: {
+      since: number;
+      reports: readonly ManagedQueuedReport[];
+      timings(ids: ReadonlySet<string>): ReadonlyMap<string, readonly ReportDeliveryTiming[]>;
+    };
   },
   visibleLaneIds?: ReadonlySet<string>,
 ): LeadReportWait | undefined {
@@ -61,17 +65,22 @@ export function leadReportWait(
   let count = 0;
   let since = Infinity;
   const add = (timing: ReportDeliveryTiming | undefined, blockedSince?: number) => {
-    if (!timing || !visible(timing.sourceLaneIds)) return;
+    if (!timing || !visible(timing.sourceLaneIds)) return false;
     since = Math.min(since, Math.max(timing.since, blockedSince ?? -Infinity));
     count += timing.count;
+    return true;
   };
+  const counted = new Set<string>();
   for (const report of reports) {
     const blocked =
       manualQuota ||
       report.failure?.code === "session-unavailable" ||
       (report.failure?.code === "usage-limit" && report.failure.resumeWhen === "user");
-    if (blocked || unavailableSince !== undefined)
-      add(reportDeliveryTiming(report), blocked ? undefined : unavailableSince);
+    if (
+      (blocked || unavailableSince !== undefined) &&
+      add(reportDeliveryTiming(report), blocked ? undefined : unavailableSince)
+    )
+      counted.add(report.reportId);
   }
   if (manualQuota)
     for (const parts of lead.pendingReportParts ?? [])
@@ -82,38 +91,20 @@ export function leadReportWait(
     for (const timing of availability.terminalWait())
       add(timing, manualQuota ? undefined : unavailableSince);
   const managed = availability.managedWait;
-  if (managed)
-    for (const timing of pendingManagedReportTiming(lead, managed.reports))
-      add(timing, managed.since);
-  return count ? { count, since } : undefined;
-}
-
-function pendingManagedReportTiming(
-  lead: Lead,
-  queued: readonly ManagedQueuedReport[],
-): ReportDeliveryTiming[] {
-  const byId = new Map<string, ReportDeliveryTiming[]>();
-  for (const { kind, requestId, at, laneId } of lead.records) {
-    const since = Date.parse(at);
-    if (kind !== "report" || !requestId || !Number.isFinite(since)) continue;
-    const timings = byId.get(requestId) ?? [];
-    timings.push({ count: 1, since, ...(laneId && { sourceLaneIds: [laneId] }) });
-    byId.set(requestId, timings);
+  if (managed) {
+    const ids = new Set(managed.reports.flatMap(({ reportIds }) => reportIds ?? []));
+    const timings = managed.timings(ids);
+    for (const { since: queuedAt, reportIds } of managed.reports) {
+      if (!reportIds?.length) add({ count: 1, since: queuedAt }, managed.since);
+      for (const id of reportIds ?? []) {
+        if (counted.has(id)) continue;
+        counted.add(id);
+        const entries = timings.get(id);
+        // Compatibility: Reports without recorded delivery timing count locally only.
+        for (const timing of entries?.length ? entries : [{ count: 1, since: queuedAt }])
+          add(timing, Math.max(queuedAt, managed.since));
+      }
+    }
   }
-  const seen = new Set(lead.reportDeliveries?.map(({ reportId }) => reportId));
-  return queued.flatMap(({ since, reportIds }) =>
-    !reportIds?.length
-      ? [{ count: 1, since }]
-      : reportIds.flatMap((id) => {
-          if (seen.has(id)) return [];
-          seen.add(id);
-          const timings = byId.get(id);
-          // Older reports without assignment evidence are counted locally only.
-          return (
-            timings?.map((timing) => ({ ...timing, since: Math.max(since, timing.since) })) ?? [
-              { count: 1, since },
-            ]
-          );
-        }),
-  );
+  return count ? { count, since } : undefined;
 }

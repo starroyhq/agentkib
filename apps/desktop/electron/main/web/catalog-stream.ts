@@ -147,6 +147,11 @@ function projectRemoteRow<T>(session: T): T {
     string,
     unknown
   >;
+  const role = row.orchestration;
+  if (role && typeof role === "object" && "reportWait" in role) {
+    const { reportWait: _localWait, ...remoteRole } = role;
+    row.orchestration = remoteRole;
+  }
   return {
     ...row,
     projectAgent: registration?.projectAgent ?? { lead: false, worker: false },

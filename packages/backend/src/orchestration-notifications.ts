@@ -7,6 +7,7 @@ import {
   type QueuedReportTiming,
 } from "./orchestration/lead-report-wait";
 import { waitingItems } from "./worker-report-parts";
+import { readWorkerReportWaitTimings } from "./worker-report-ledger";
 
 /** A session's part in delegation, as session lists show it. */
 export type SessionRole =
@@ -67,6 +68,7 @@ type Watch = {
 };
 
 type NotificationSource = {
+  dataDir: string;
   leads(): Lead[];
   lead(id: string): Lead | null;
   workspace(id: string): string | null | undefined;
@@ -257,7 +259,12 @@ export class OrchestrationNotifications {
       if (managed?.stoppedReports) {
         const since = this.#managedBlockedSince.get(id) ?? Date.now();
         this.#managedBlockedSince.set(id, since);
-        managedWait = { since, reports: managed.stoppedReports };
+        managedWait = {
+          since,
+          reports: managed.stoppedReports,
+          timings: (ids: ReadonlySet<string>) =>
+            readWorkerReportWaitTimings(this.source.dataDir, id, ids),
+        };
       } else this.#managedBlockedSince.delete(id);
       return leadReportWait(
         lead,

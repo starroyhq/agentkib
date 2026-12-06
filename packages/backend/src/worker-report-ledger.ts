@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { WorkerReportPart, WorkerReportView } from "@agentkib/runtime-protocol";
 import { openManagedLedger, withManagedLedgerReader } from "./managed-ledger";
 import type { ReportDelivery } from "./report-delivery";
+import { reportDeliveryTiming, type ReportDeliveryTiming } from "./orchestration/lead-report-wait";
 
 type WorkerReportProof = {
   type: "native-message" | "request";
@@ -42,6 +43,18 @@ function write<T>(dataDir: string, operation: (database: DatabaseSync) => T): T 
   }
 }
 
+function reportWaitTimings(delivery: ReportDelivery): ReportDeliveryTiming[] | undefined {
+  const timing = reportDeliveryTiming(delivery);
+  if (!timing) return;
+  return delivery.parts?.length
+    ? delivery.parts.map((part) => ({
+        count: 1,
+        since: Math.max(timing.since, part.occurredAt ?? timing.since),
+        sourceLaneIds: part.sourceLaneIds,
+      }))
+    : [timing];
+}
+
 export function rememberWorkerReport(
   dataDir: string,
   sessionId: string,
@@ -49,8 +62,9 @@ export function rememberWorkerReport(
 ): void {
   const parts = delivery.parts?.every(({ meta }) => meta) ? delivery.parts : undefined;
   // The request proof is needed for transfer even when there is no structured report card.
-  const view: WorkerReportView = {
+  const view = {
     reportId: delivery.reportId,
+    waitTimings: reportWaitTimings(delivery),
     parts: parts?.map(({ meta }) => meta!) ?? [],
     ...(parts?.map(({ text }) => text).join("\n\n") !== delivery.text
       ? { omittedDetails: true }
@@ -62,6 +76,52 @@ export function rememberWorkerReport(
       .prepare("INSERT OR IGNORE INTO worker_report_deliveries VALUES(?,?,?)")
       .run(sessionId, delivery.reportId, JSON.stringify(view));
   });
+}
+
+/** Read only delivery metadata for IDs still in the host queue. */
+export function readWorkerReportWaitTimings(
+  dataDir: string,
+  sessionId: string,
+  ids: ReadonlySet<string>,
+): ReadonlyMap<string, readonly ReportDeliveryTiming[]> {
+  const timings = new Map<string, ReportDeliveryTiming[]>();
+  if (!ids.size) return timings;
+  try {
+    withManagedLedgerReader(dataDir, (database) => {
+      const rows = database
+        .prepare(`SELECT report_id AS id, json_extract(view, '$.waitTimings') AS timing
+          FROM worker_report_deliveries
+          WHERE session_id=? AND report_id IN (SELECT value FROM json_each(?))
+            AND CASE WHEN json_valid(view) THEN json_type(view, '$.waitTimings')='array' END`)
+        .all(sessionId, JSON.stringify([...ids]));
+      for (const { id, timing } of rows) {
+        if (typeof id !== "string" || typeof timing !== "string") continue;
+        const parts: unknown = JSON.parse(timing);
+        if (!Array.isArray(parts) || !parts.length) continue;
+        timings.set(
+          id,
+          parts.flatMap((part) => {
+            if (
+              !item(part) ||
+              !Number.isFinite(part.since) ||
+              !Number.isSafeInteger(part.count) ||
+              Number(part.count) <= 0
+            )
+              return [];
+            const sourceLaneIds =
+              Array.isArray(part.sourceLaneIds) &&
+              part.sourceLaneIds.every((lane) => typeof lane === "string")
+                ? part.sourceLaneIds
+                : undefined;
+            return [{ since: Number(part.since), count: Number(part.count), sourceLaneIds }];
+          }),
+        );
+      }
+    });
+  } catch {
+    return new Map();
+  }
+  return timings;
 }
 
 export function bindWorkerReportMessageInTransaction(
@@ -207,6 +267,7 @@ export function transferWorkerReportViews(
       id,
       JSON.stringify({
         reportId: id,
+        ...(id === report.reportId && { waitTimings: reportWaitTimings(report) }),
         parts: id === report.reportId ? (report.parts ?? []).flatMap(({ meta }) => meta ?? []) : [],
       }),
     );

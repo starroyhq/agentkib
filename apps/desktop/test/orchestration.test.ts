@@ -1,3 +1,5 @@
+import { projectCatalog } from "../../../packages/backend/src/sessions/scoped-catalog";
+import { projectCatalogForClient, scopeCatalogPatch } from "../electron/main/web/catalog-stream";
 import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
@@ -421,7 +423,14 @@ it("counts an old terminal queue only from the observed outage and starts a new 
   expect(reopened.notificationReportWait(LEAD)).toBeUndefined();
 });
 
-it("reports a managed Lead's stopped backlog across restart, then delivers it once in order", async () => {
+it.each([
+  "scoped catalog",
+  "scoped patch",
+  "unblocked duplicate",
+  "fresh held report",
+  "merged eligibility",
+  "restart",
+] as const)("review managed report wait: %s", async (finding) => {
   vi.useFakeTimers({ toFake: ["Date"] });
   const start = Date.parse("2026-12-06T08:30:00Z");
   vi.setSystemTime(start);
@@ -454,7 +463,8 @@ it("reports a managed Lead's stopped backlog across restart, then delivers it on
     store.addReport(LEAD, DEVICE, "Last failed report");
     const failing = dispatch();
     store.addReport(LEAD, DEVICE, "Old pending report without a source");
-    await first.laneTurnEnded(WORKER, "local-turn", "failed", 20, undefined, "Local report");
+    if (finding !== "merged eligibility")
+      await first.laneTurnEnded(WORKER, "local-turn", "failed", 20, undefined, "Local report");
     await first.laneTurnEnded(
       "codex-branch",
       "remote-turn",
@@ -468,12 +478,38 @@ it("reports a managed Lead's stopped backlog across restart, then delivers it on
     const queued = () => store.peek(LEAD)?.work.filter(({ status }) => status === "pending");
     const pending = queued()!;
     expect(pending).toHaveLength(2);
-    expect(pending[1]?.workerReportIds).toHaveLength(2);
+    expect(pending[1]?.workerReportIds).toHaveLength(finding === "merged eligibility" ? 1 : 2);
 
     const blockedAt = start + 120_000;
     vi.setSystemTime(blockedAt);
     complete(failing.requestId, false);
     expect(store.next(LEAD)).toBeNull();
+    if (finding === "merged eligibility") {
+      expect(first.notificationReportWait(LEAD)).toEqual({ count: 2, since: blockedAt });
+      expect(first.notificationReportWait(LEAD, ["w1"])).toBeUndefined();
+      const later = blockedAt + 60_000;
+      vi.setSystemTime(later);
+      await first.laneTurnEnded(
+        WORKER,
+        "batched-later",
+        "completed",
+        20,
+        undefined,
+        "Later scoped report",
+      );
+      const entry = first.status(LEAD)?.reportDeliveries?.[0];
+      const ready = entry?.notBefore;
+      expect(ready).toBe(later + 60_000);
+      vi.setSystemTime(ready!);
+      await first.catchUp(ready!);
+      expect(first.status(LEAD)?.reportDeliveries).toEqual([]);
+      expect(queued()?.[1]).toMatchObject({
+        createdAt: pending[1]!.createdAt,
+        workerReportIds: [...pending[1]!.workerReportIds!, entry!.reportId],
+      });
+      expect(first.notificationReportWait(LEAD, ["w1"])).toEqual({ count: 1, since: ready });
+      return;
+    }
     expect(first.roles().get(LEAD)).toMatchObject({
       role: "lead",
       requiresUser: true,
@@ -485,6 +521,73 @@ it("reports a managed Lead's stopped backlog across restart, then delivers it on
       since: blockedAt,
     });
     expect(first.notificationReportWait(LEAD, ["w2"])).toBeUndefined();
+    if (finding === "scoped catalog" || finding === "scoped patch") {
+      const rows = [
+        { id: LEAD, workspace_id: "w1", agent: "claude-code" },
+        { id: WORKER, workspace_id: "w1", agent: "codex" },
+        { id: "codex-branch", workspace_id: "w2", agent: "codex" },
+      ];
+      const scope = ["w1"];
+      const registrations = ["w1", "w2"].map((id) => ({ id, name: id, path: "/" + id }));
+      const { sessions } = projectCatalogRoles(rows, first);
+      const scoped = projectCatalog(
+        { workspaces: registrations, sessions },
+        { workspaces: new Set(scope) },
+        registrations,
+      );
+      type PatchRow = NonNullable<
+        Parameters<typeof scopeCatalogPatch>[0]["updates"][number]["row"]
+      >;
+      const localRow = sessions[0] as PatchRow;
+      const leadRow =
+        finding === "scoped catalog"
+          ? (projectCatalogForClient(scoped, true) as { sessions: unknown[] }).sessions[0]
+          : scopeCatalogPatch(
+              { updates: [{ workspaceId: "w1", auxiliary: false, row: localRow }] },
+              scope,
+              false,
+              2,
+            )?.updates[0]?.row;
+      expect(localRow).toMatchObject({
+        orchestration: { reportWait: { count: 3, since: blockedAt } },
+      });
+      expect(leadRow).toMatchObject({ id: LEAD, orchestration: { role: "lead" } });
+      expect(leadRow).not.toHaveProperty("orchestration.reportWait");
+      expect(first.notificationReportWait(LEAD, scope)).toEqual({ count: 1, since: blockedAt });
+      return;
+    }
+    if (finding === "fresh held report") {
+      first.pause(LEAD, "user-paused");
+      await first.laneTurnEnded(
+        WORKER,
+        "while-user-held",
+        "failed",
+        20,
+        undefined,
+        "Fresh held report",
+      );
+      expect(first.status(LEAD)?.pendingReports).toEqual([
+        expect.stringContaining("Fresh held report"),
+      ]);
+      expect(first.status(LEAD)?.records).toContainEqual(
+        expect.objectContaining({
+          kind: "report",
+          requestId: null,
+          outcome: "while-user-held",
+        }),
+      );
+      first.resume(LEAD, DEVICE);
+      await first.catchUp();
+      expect(first.status(LEAD)?.reportDeliveries).toEqual([]);
+      expect(
+        queued()
+          ?.flatMap(({ input }) => input)
+          .join("\n"),
+      ).toContain("Fresh held report");
+      expect(store.next(LEAD)).toBeNull();
+      expect(first.notificationReportWait(LEAD, ["w1"])).toEqual({ count: 2, since: blockedAt });
+      return;
+    }
     const [lane] = first.status(LEAD)!.lanes;
     first.registry.update(LEAD, (lead) => {
       lead.reportDeliveries = [
@@ -493,7 +596,9 @@ it("reports a managed Lead's stopped backlog across restart, then delivers it on
           sourceLaneIds: [lane!.id],
           occurredAt: blockedAt,
           text: "Same report while the routing result settles",
-          failure: { phase: "route", code: "session-unavailable" },
+          ...(finding === "restart" && {
+            failure: { phase: "route", code: "session-unavailable" },
+          }),
         },
       ];
     });

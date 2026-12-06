@@ -58,7 +58,7 @@ export class ProviderPolicy {
   #retryReadAt = 0;
 
   constructor(
-    private readonly dataDir: string,
+    readonly dataDir: string,
     environment: NodeJS.ProcessEnv,
   ) {
     this.#forced = new Set(environment[ENVIRONMENT_KEY]?.split(",").map((id) => id.trim()));

@@ -36,6 +36,7 @@ export type UserTodoReply = {
   deviceId: string;
   requestId: string;
   operation?: "send" | "queue-add";
+  targetSessionId?: string;
 };
 
 export type StoredUserTodo = Omit<UserTodoEntry, "source"> & {
@@ -60,6 +61,7 @@ export type NewUserTodo = Pick<
 >;
 
 type UserTodoKey = Pick<StoredUserTodo, "id" | "workspaceId">;
+export type UserTodoOwner = Pick<UserTodoOrigin, "leadSessionId" | "leadCreatedAt">;
 export type UserTodoPatch = Partial<
   Omit<StoredUserTodo, keyof UserTodoKey | "number" | "revision" | "createdAt" | "updatedAt">
 >;
@@ -72,6 +74,54 @@ function hasUserTodos(database: DatabaseSync): boolean {
 }
 
 const decode = ({ record }: Row): StoredUserTodo => JSON.parse(record) as StoredUserTodo;
+
+const sourceMatch = `json_extract(record,'$.origin.leadSessionId')=?
+  AND json_extract(record,'$.origin.leadCreatedAt')=?
+  AND json_extract(record,'$.origin.deleted') IS NULL`;
+
+export function activeUserTodosByLead(
+  database: DatabaseSync,
+  origin: UserTodoOwner,
+): StoredUserTodo[] {
+  if (!hasUserTodos(database)) return [];
+  const rows = database
+    .prepare(`SELECT id, workspace_id, record FROM user_todos
+      WHERE state IN ('open','chosen') AND ${sourceMatch}
+      ORDER BY workspace_id, number DESC, id`)
+    .all(origin.leadSessionId, origin.leadCreatedAt) as (Row & {
+    id: string;
+    workspace_id: string;
+  })[];
+  return rows.map((row) => ({ ...decode(row), id: row.id, workspaceId: row.workspace_id }));
+}
+
+export function recentUserTodoDecisions(
+  database: DatabaseSync,
+  origin: UserTodoOwner,
+  cutoffAt: number | undefined,
+  workspaceIds: readonly string[] | undefined,
+  limit: number,
+): StoredUserTodo[] {
+  if (!hasUserTodos(database)) return [];
+  const cutoff = cutoffAt === undefined ? null : new Date(cutoffAt).toISOString();
+  const workspaces = workspaceIds ? JSON.stringify(workspaceIds) : null;
+  const rows = database
+    .prepare(`SELECT record FROM user_todos WHERE state='done' AND ${sourceMatch}
+      AND json_extract(record,'$.kind') IN ('decision','authorize')
+      AND (? IS NULL OR json_extract(record,'$.closedAt')>?)
+      AND (? IS NULL OR workspace_id IN (SELECT value FROM json_each(?)))
+      ORDER BY json_extract(record,'$.closedAt') DESC, id LIMIT ?`)
+    .all(
+      origin.leadSessionId,
+      origin.leadCreatedAt,
+      cutoff,
+      cutoff,
+      workspaces,
+      workspaces,
+      limit,
+    ) as Row[];
+  return rows.map(decode);
+}
 
 function readTodo(database: DatabaseSync, { workspaceId, id }: UserTodoKey) {
   const row = database
@@ -88,14 +138,15 @@ export class UserTodoWrites {
     return readTodo(this.database, key);
   }
 
-  activeByLead(workspaceId: string, origin: UserTodoOrigin): StoredUserTodo[] {
-    const rows = this.database
-      .prepare(`SELECT record FROM user_todos WHERE workspace_id=? AND state IN ('open','chosen')
-        AND json_extract(record,'$.origin.leadSessionId')=?
-        AND json_extract(record,'$.origin.leadCreatedAt')=?
-        ORDER BY number DESC`)
-      .all(workspaceId, origin.leadSessionId, origin.leadCreatedAt) as Row[];
-    return rows.map(decode);
+  activeByLead(origin: UserTodoOwner): StoredUserTodo[] {
+    return activeUserTodosByLead(this.database, origin);
+  }
+
+  getByLead(id: string, origin: UserTodoOwner): StoredUserTodo | undefined {
+    const row = this.database
+      .prepare(`SELECT record FROM user_todos WHERE id=? AND state<>'pruned' AND ${sourceMatch}`)
+      .get(id, origin.leadSessionId, origin.leadCreatedAt) as Row | undefined;
+    return row && decode(row);
   }
 
   prune(workspaceId: string, now: Date): void {

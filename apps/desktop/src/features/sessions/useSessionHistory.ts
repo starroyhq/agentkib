@@ -89,6 +89,7 @@ export function useSessionHistory(
     warnings,
     loading: !!sessionId && query.isPending,
     loadingEarlier: !!sessionId && (earlierScope === scope || query.isFetchingNextPage),
+    paginationReady: query.fetchStatus === "idle",
     nextCursor,
     historyDetailTurnId,
     rawError: rawError ?? "",

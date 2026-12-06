@@ -10,8 +10,13 @@ import {
 import { AntigravityHistoryWorker } from "./antigravity-history-worker";
 import type { NativeSession } from "../../session-store";
 import type { NativeListing } from "../../sessions/history-provider";
+import type { ProviderPolicy } from "../../sessions/provider-policy";
 import { AntigravityWriter } from "./antigravity-writer";
-import { ANTIGRAVITY_ACP_DISABLED, antigravityAcpEnabled } from "./acp-enabled";
+import {
+  ANTIGRAVITY_ACP_DISABLED,
+  antigravityAcpEnabled,
+  antigravityReadPermit,
+} from "./acp-enabled";
 
 export { antigravityLocalRef };
 
@@ -19,9 +24,17 @@ export class AntigravityHistory {
   readonly writer = new AntigravityWriter();
   #acp: AntigravitySessions;
   #acpEnabled: boolean;
+  #readPermit: () => number | undefined;
   #history: AntigravityHistoryWorker;
-  constructor(env: NodeJS.ProcessEnv, options: { workerFilename?: string } = {}) {
-    this.#acp = new AntigravitySessions(env, undefined, async () => {
+  constructor(
+    env: NodeJS.ProcessEnv,
+    options: {
+      workerFilename?: string;
+      providerPolicy?: Pick<ProviderPolicy, "launchRevision">;
+    } = {},
+  ) {
+    this.#readPermit = antigravityReadPermit(env, options.providerPolicy);
+    this.#acp = new AntigravitySessions(env, this.#readPermit, async () => {
       const reason = await this.writer.refusal(true);
       if (reason) throw new Error(reason);
     });
@@ -37,8 +50,11 @@ export class AntigravityHistory {
     if (!this.#acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     return this.#acp.controlExecutable();
   }
+  get canReadAcp() {
+    return this.#readPermit() !== undefined;
+  }
   readHandoff(ref: string) {
-    if (!this.#acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
+    if (!this.canReadAcp) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (ref.startsWith(PREFIX)) throw new Error("Antigravity local history is read-only");
     return this.writer.refusal(true).then((reason) => {
       if (reason) throw new Error(reason);
@@ -50,9 +66,9 @@ export class AntigravityHistory {
     source: Parameters<AntigravitySessions["readDocument"]>[1],
     workspace?: string,
   ) {
-    if (this.#acpEnabled && ref.startsWith(PREFIX) && !workspace)
+    if (this.canReadAcp && ref.startsWith(PREFIX) && !workspace)
       throw new Error("Antigravity local history cannot be exported as complete history");
-    if (this.#acpEnabled && !ref.startsWith(PREFIX) && !(await this.writer.refusal(true))) {
+    if (this.canReadAcp && !ref.startsWith(PREFIX) && !(await this.writer.refusal(true))) {
       try {
         return await this.#acp.readDocument(ref, source, workspace);
       } catch (error) {
@@ -65,7 +81,10 @@ export class AntigravityHistory {
       document.losses.push({ code: "source-content-truncated", count: 1 });
     return document;
   }
-  async list(workspace: string, matches?: (nativeRef: string) => boolean): Promise<NativeListing> {
+  async list(
+    workspace: string,
+    matches?: (nativeRef: string) => boolean,
+  ): Promise<NativeListing & { retainUnlisted?: true }> {
     const listing = await this.#history.read("records", [workspace]);
     const unique = new Map<string, AntigravityLocalRecord>();
     for (const record of listing.records) {
@@ -88,33 +107,39 @@ export class AntigravityHistory {
       cwd: record.workspace,
       availability: record.availability,
     }));
-    if (!this.#acpEnabled || (await this.writer.refusal()))
-      return {
-        sessions,
-        incomplete: listing.incomplete || this.#acpEnabled,
-        ...(listing.issues.length ? { issues: listing.issues } : {}),
-      };
+    const localListing = (acpEnabled: boolean) => ({
+      sessions,
+      incomplete: listing.incomplete || acpEnabled,
+      ...(!acpEnabled && { retainUnlisted: true as const }),
+      ...(listing.issues.length ? { issues: listing.issues } : {}),
+    });
+    if (!this.canReadAcp) return localListing(false);
+    if (await this.writer.refusal()) return localListing(this.canReadAcp);
     try {
       const acp = await this.#acp.list(workspace);
       const issues = [...listing.issues, ...(acp.issues ?? [])];
-      // The CLI's `agy acp` shares the Antigravity App's sessions: one it lists is the same
-      // conversation, controlled through ACP, so its read-only App copy is not listed twice.
-      const served = new Set(acp.sessions.map((session) => session.native_ref.toLowerCase()));
-      const requestedByAcp = !!matches && acp.sessions.some((row) => matches(row.native_ref));
+      // Compatibility: prefer the existing catalog alias for a native ID also listed by ACP.
+      const byId = new Map(
+        acp.sessions.map((session) => [session.native_ref.toLowerCase(), session]),
+      );
+      const local = sessions.filter(({ native_ref }) => {
+        const id = native_ref.startsWith(PREFIX)
+          ? parseRef(native_ref).id
+          : native_ref.toLowerCase();
+        const acpSession = byId.get(id);
+        if (!acpSession) return true;
+        if (!matches?.(native_ref) || matches(acpSession.native_ref)) return false;
+        byId.delete(id);
+        return true;
+      });
       return {
-        sessions: [
-          ...sessions.filter((session) => {
-            const nativeRef = session.native_ref.startsWith(PREFIX)
-              ? parseRef(session.native_ref).id
-              : session.native_ref.toLowerCase();
-            return !served.has(nativeRef) || (!!matches?.(session.native_ref) && !requestedByAcp);
-          }),
-          ...acp.sessions,
-        ],
+        sessions: [...local, ...byId.values()],
+        ...(acp.noExecutable && { retainUnlisted: true as const }),
         incomplete: listing.incomplete || acp.incomplete,
         ...(issues.length ? { issues } : {}),
       };
     } catch {
+      if (!this.canReadAcp) return localListing(false);
       return {
         sessions,
         incomplete: true,
@@ -140,7 +165,7 @@ export class AntigravityHistory {
   async readEvents(ref: string, cursor: string | null, limit: number, workspace?: string) {
     if (
       !ref.startsWith(PREFIX) &&
-      this.#acpEnabled &&
+      this.canReadAcp &&
       !cursor?.startsWith("antigravity-local-v1-")
     ) {
       const reason = await this.writer.refusal(true);
@@ -154,13 +179,7 @@ export class AntigravityHistory {
         throw new Error(reason);
       }
     }
-    // A fallback starts a local snapshot. Keep its cursor bound to that source.
-    return this.#history.read("readEvents", [
-      ref,
-      cursor,
-      limit,
-      workspace,
-      this.#acpEnabled && ref.startsWith(PREFIX),
-    ]);
+    // Compatibility: existing App/IDE aliases resolve locally across storage surfaces.
+    return this.#history.read("readEvents", [ref, cursor, limit, workspace, false]);
   }
 }

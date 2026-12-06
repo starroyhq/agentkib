@@ -1,0 +1,77 @@
+import { z } from "zod";
+import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
+import { readControlReceipt } from "../control-receipt";
+import { withManagedLedgerReader } from "../managed-ledger";
+import type { Lane, Lead } from "../orchestration-registry";
+import type { OrchestrationService } from "../orchestration-service";
+import { workerRefusal as refuse } from "../orchestration-tool-results";
+import { hasWorkerTasksTable } from "../orchestration-turn-sources";
+import { isObject } from "../orchestration-worker-state";
+
+type Context = Pick<OrchestrationService, "registry" | "lanes">;
+
+export async function readWorkerSendReceipt(
+  { registry, lanes }: Context,
+  lead: Lead,
+  lane: Lane,
+  input: unknown,
+) {
+  const parsed = z.uuid().safeParse(input);
+  if (!parsed.success) return refuse(codes.invalidRequestDetail);
+  const requestId = parsed.data;
+  const stillAssigned = () => {
+    const current = registry.get(lead.sessionId);
+    return (
+      current?.createdAt === lead.createdAt &&
+      current.deviceId === lead.deviceId &&
+      current.reason !== "authorization-changed" &&
+      lanes.providerEnabled?.(lane.agent) !== false &&
+      lanes.session(lane.sessionId)?.workspaceId === lane.workspaceId &&
+      current.lanes.some(
+        (worker) =>
+          worker.id === lane.id &&
+          worker.sessionId === lane.sessionId &&
+          worker.workspaceId === lane.workspaceId,
+      )
+    );
+  };
+  if (!stillAssigned()) return refuse(codes.workerNotAssigned);
+  const registered =
+    lead.records.some(
+      (row) =>
+        row.kind === "send" &&
+        row.outcome === "refused" &&
+        row.laneId === lane.id &&
+        row.requestId === requestId,
+    ) ||
+    withManagedLedgerReader(
+      registry.dataDir,
+      (database) =>
+        hasWorkerTasksTable(database) &&
+        database
+          .prepare(
+            "SELECT 1 FROM orchestration_worker_tasks WHERE lead_id=? AND lane_id=? AND request_id=? AND source IN ('worker-send','host-forwarded')",
+          )
+          .get(lead.sessionId, lane.id, requestId) !== undefined,
+    );
+  if (!registered) return refuse(codes.sessionUnavailable);
+
+  const original = readControlReceipt(registry.dataDir, { requestId, deviceId: lead.deviceId });
+  const matches = (value: unknown) =>
+    isObject(value) &&
+    value.found === true &&
+    value.requestId === requestId &&
+    value.sessionId === lane.sessionId &&
+    value.workspaceId === lane.workspaceId &&
+    ["send", "queue-add", "steer"].includes(String(value.operation));
+  const receipt =
+    matches(original) && "status" in original && original.status === "unknown"
+      ? ((await lanes.workerReceipt?.(original, lead.deviceId)) ?? original)
+      : original;
+  if (!stillAssigned()) return refuse(codes.workerNotAssigned);
+  const status = isObject(receipt) && matches(receipt) ? receipt.status : undefined;
+  const outcome = status === "accepted" || status === "not-dispatched" ? status : "unknown";
+  return {
+    text: JSON.stringify({ worker: lane.name, receipt: { requestId, controlOutcome: outcome } }),
+  };
+}

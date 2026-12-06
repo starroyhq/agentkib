@@ -302,6 +302,8 @@ export interface HomeSessionListProps<S extends { id: string; pinned?: boolean }
   agentMark?: (session: S) => ReactNode;
   /** Optional management, beside the session button so it does not open the row. */
   rowMenu?: (session: S) => ReactNode;
+  /** The separate user to-do group, immediately after the waiting sessions. */
+  afterNeedsYou?: ReactNode;
   /** Recent sessions below the groups and the link to all of them; left out when absent. */
   recent?: { limit: number; label: "viewAll" | "allSessions"; onShowAll: () => void };
   /** The session whose waiting request is open in its row. */
@@ -325,6 +327,7 @@ export function HomeSessionList<S extends { id: string; pinned?: boolean }>({
   describe,
   agentMark,
   rowMenu,
+  afterNeedsYou,
   recent,
   expanded,
   onToggle,
@@ -362,99 +365,113 @@ export function HomeSessionList<S extends { id: string; pinned?: boolean }>({
   const recentRows = recent ? groups.recent.slice(0, recent.limit) : [];
   const pinMark = (session: S) => session.pinned === true && <SessionPinnedMark locale={locale} />;
 
-  return (
-    <div className={wide ? "grid gap-5" : "grid gap-3"}>
-      {attention ? (
-        <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
-          <Group title={t.needsYou} count={groups.needsYou.length}>
-            {groups.needsYou.map(({ session, need }) => {
-              const text = describe(session);
-              // Only an approval or a question can be answered in place.
-              const inline =
-                (need === "approval" || need === "question") && !!onToggle && !!renderCard;
-              const open = inline && expanded === session.id;
-              return (
-                <Row
-                  key={session.id}
-                  layout={layout}
-                  icon={NEED_ICONS[need]}
-                  tone="waiting"
-                  title={text.title}
-                  menu={rowMenu?.(session)}
-                  pinMark={pinMark(session)}
-                  status={needLabels[need]}
-                  statusIcon={NEED_ICONS[need]}
-                  meta={
-                    wide
-                      ? join([text.agent, text.workspace, text.time])
-                      : join([text.agent, text.workspace])
-                  }
-                  expanded={inline ? open : undefined}
-                  onClick={() => (inline ? onToggle(session) : onOpen(session))}
+  const needsYou = (
+    <Group title={t.needsYou} count={groups.needsYou.length}>
+      {groups.needsYou.map(({ session, need }) => {
+        const text = describe(session);
+        // Only an approval or a question can be answered in place.
+        const inline = (need === "approval" || need === "question") && !!onToggle && !!renderCard;
+        const open = inline && expanded === session.id;
+        return (
+          <Row
+            key={session.id}
+            layout={layout}
+            icon={NEED_ICONS[need]}
+            tone="waiting"
+            title={text.title}
+            menu={rowMenu?.(session)}
+            pinMark={pinMark(session)}
+            status={needLabels[need]}
+            statusIcon={NEED_ICONS[need]}
+            meta={
+              wide
+                ? join([text.agent, text.workspace, text.time])
+                : join([text.agent, text.workspace])
+            }
+            expanded={inline ? open : undefined}
+            onClick={() => (inline ? onToggle(session) : onOpen(session))}
+          >
+            {open && (
+              <div className="grid max-w-3xl gap-2 px-3 pb-3 sm:px-5">
+                {renderCard(session, need)}
+                <button
+                  type="button"
+                  className={`justify-self-end rounded-md px-1 text-xs font-medium text-primary-text underline-offset-4 hover:underline ${focusRing}`}
+                  onClick={() => onOpen(session)}
                 >
-                  {open && (
-                    <div className="grid max-w-3xl gap-2 px-3 pb-3 sm:px-5">
-                      {renderCard(session, need)}
-                      <button
-                        type="button"
-                        className={`justify-self-end rounded-md px-1 text-xs font-medium text-primary-text underline-offset-4 hover:underline ${focusRing}`}
-                        onClick={() => onOpen(session)}
-                      >
-                        {t.openSession}
-                      </button>
-                    </div>
-                  )}
-                </Row>
-              );
-            })}
-          </Group>
-          <Group title={t.inProgress} count={groups.running.length}>
-            {groups.running.map(({ session, place, startedAt }) => {
-              const text = describe(session);
-              const duration = startedAt ? formatRunningTime(startedAt, locale) : undefined;
-              const time = duration ? t.runningFor.replace("{duration}", duration) : text.time;
-              return (
-                <Row
-                  key={session.id}
-                  layout={layout}
-                  icon="loader"
-                  spin
-                  tone="running"
-                  title={text.title}
-                  menu={rowMenu?.(session)}
-                  pinMark={pinMark(session)}
-                  status={placeLabel(place, text.agent)}
-                  statusIcon={PLACE_ICONS[place]}
-                  meta={wide ? join([text.agent, text.workspace, time]) : join([time])}
-                  onClick={() => onOpen(session)}
-                />
-              );
-            })}
-          </Group>
-          <Group title={read.pending} count={groups.review.length}>
-            {groups.review.map(({ session, result }) => {
-              const text = describe(session);
-              return (
-                <Row
-                  key={session.id}
-                  layout={layout}
-                  icon={RESULTS[result].icon}
-                  tone={RESULTS[result].tone}
-                  title={text.title}
-                  menu={rowMenu?.(session)}
-                  pinMark={pinMark(session)}
-                  status={resultLabels[result]}
-                  statusIcon={RESULTS[result].tag}
-                  meta={
-                    wide
-                      ? join([text.agent, text.workspace, text.time])
-                      : join([text.agent, text.time])
-                  }
-                  onClick={() => onOpen(session)}
-                />
-              );
-            })}
-          </Group>
+                  {t.openSession}
+                </button>
+              </div>
+            )}
+          </Row>
+        );
+      })}
+    </Group>
+  );
+  const otherAttention = groups.review.length + groups.running.length;
+  const groupClass =
+    "divide-y divide-border overflow-hidden rounded-xl border border-border bg-card";
+  const listClass = wide ? "grid gap-5" : "grid gap-3";
+
+  return (
+    <div className={listClass}>
+      {attention || afterNeedsYou ? (
+        <div className={afterNeedsYou ? listClass : groupClass}>
+          {groups.needsYou.length > 0 && (
+            <div className={afterNeedsYou ? groupClass : undefined}>{needsYou}</div>
+          )}
+          {afterNeedsYou}
+          {otherAttention > 0 && (
+            <div className={afterNeedsYou ? groupClass : "divide-y divide-border"}>
+              <Group title={t.inProgress} count={groups.running.length}>
+                {groups.running.map(({ session, place, startedAt }) => {
+                  const text = describe(session);
+                  const duration = startedAt ? formatRunningTime(startedAt, locale) : undefined;
+                  const time = duration ? t.runningFor.replace("{duration}", duration) : text.time;
+                  return (
+                    <Row
+                      key={session.id}
+                      layout={layout}
+                      icon="loader"
+                      spin
+                      tone="running"
+                      title={text.title}
+                      menu={rowMenu?.(session)}
+                      pinMark={pinMark(session)}
+                      status={placeLabel(place, text.agent)}
+                      statusIcon={PLACE_ICONS[place]}
+                      meta={wide ? join([text.agent, text.workspace, time]) : join([time])}
+                      onClick={() => onOpen(session)}
+                    />
+                  );
+                })}
+              </Group>
+              <Group title={read.pending} count={groups.review.length}>
+                {groups.review.map(({ session, result }) => {
+                  const text = describe(session);
+                  return (
+                    <Row
+                      key={session.id}
+                      layout={layout}
+                      icon={RESULTS[result].icon}
+                      tone={RESULTS[result].tone}
+                      title={text.title}
+                      menu={rowMenu?.(session)}
+                      pinMark={pinMark(session)}
+                      status={resultLabels[result]}
+                      statusIcon={RESULTS[result].tag}
+                      meta={
+                        wide
+                          ? join([text.agent, text.workspace, text.time])
+                          : join([text.agent, text.time])
+                      }
+                      onClick={() => onOpen(session)}
+                    />
+                  );
+                })}
+              </Group>
+            </div>
+          )}
         </div>
       ) : (
         <div className="grid justify-items-center gap-2 rounded-xl border border-border bg-card px-6 py-9 text-center">

@@ -1,4 +1,5 @@
 import { prepareAntigravityLaunch } from "../acp/native-launch";
+import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -123,9 +124,10 @@ export class AntigravitySessions {
     replay: (ref, deadline, workspace) => this.readReplay(ref, deadline, workspace),
   });
   constructor(
-    readonly env: NodeJS.ProcessEnv = process.env,
-    readonly executable?: string,
+    readonly env: NodeJS.ProcessEnv,
+    private readonly launchRevision: () => number | undefined,
     private readonly beforeReplay?: () => Promise<void>,
+    readonly executable?: string,
   ) {}
   close(): void {
     this.#closed = true;
@@ -179,20 +181,19 @@ export class AntigravitySessions {
         executable: this.#verifiedExecutable(explicit),
         args: /^agy(?:\.exe)?$/i.test(path.basename(explicit)) ? ["acp"] : [],
       };
+    const cli = resolveCommand("agy", this.env);
+    if (cli !== null) return { executable: this.#verifiedExecutable(cli), args: ["acp"] };
     for (const name of ["agy_acp_server.par", "agy_acp_server.exe"]) {
       const resolved = resolveCommand(name, this.env);
       if (resolved !== null) return { executable: this.#verifiedExecutable(resolved), args: [] };
     }
-    const cli = resolveCommand("agy", this.env);
-    if (cli !== null) return { executable: this.#verifiedExecutable(cli), args: ["acp"] };
     return null;
   }
-  /**
-   * The ACP server sessions are controlled through. The CLI's `agy acp` is started with `acp`
-   * (`antigravityAcpArgs`); control still requires the identity check when it connects.
-   */
+  /** Control uses the CLI. The standalone server supports historical reads. */
   controlExecutable(): string {
-    return this.#command().executable;
+    const command = this.#command();
+    if (!command.args.length) throw new Error("antigravity-cli-unavailable");
+    return command.executable;
   }
   #verifiedExecutable(value: string): string {
     if (!path.isAbsolute(value))
@@ -209,12 +210,15 @@ export class AntigravitySessions {
       throw new Error("antigravity-cli-unavailable");
     return command;
   }
-  async list(workspace: string, deadline = performance.now() + 30_000): Promise<NativeListing> {
+  async list(
+    workspace: string,
+    deadline = performance.now() + 30_000,
+  ): Promise<NativeListing & { noExecutable?: true }> {
     const command = this.optionalReadCommand();
     // ACP is optional; its absence is not a failed history scan. Locally stored
     // App/IDE sessions are indexed independently of this provider.
-    if (command === null) return { sessions: [], incomplete: false };
-    const collected = await this.#collect(command, workspace, deadline);
+    if (command === null) return { sessions: [], incomplete: false, noExecutable: true };
+    const collected = await this.#collect(command, workspace, deadline, this.#readPermit());
     return {
       incomplete: collected.issues.some((issue) => issue.scope === "workspace"),
       ...(collected.issues.length ? { issues: collected.issues } : {}),
@@ -240,8 +244,16 @@ export class AntigravitySessions {
     deadline = performance.now() + 30_000,
     workspace?: string,
   ): Promise<AntigravitySession> {
+    return this.#resolve(nativeRef, deadline, workspace, this.#readPermit());
+  }
+  async #resolve(
+    nativeRef: string,
+    deadline: number,
+    workspace: string | undefined,
+    permit: () => number | undefined,
+  ): Promise<AntigravitySession> {
     validateRef(nativeRef);
-    const collected = await this.#collect(this.#command(), workspace ?? null, deadline),
+    const collected = await this.#collect(this.#command(), workspace ?? null, deadline, permit),
       sessions = collected.sessions.filter((session) => session.id === nativeRef);
     if (sessions.length !== 1) throw new Error("Antigravity session is unavailable or ambiguous");
     return sessions[0]!;
@@ -251,12 +263,14 @@ export class AntigravitySessions {
     deadline = performance.now() + 15_000,
     workspace?: string,
   ): Promise<{ session: AntigravitySession; updates: Record<string, unknown>[] }> {
-    const session = await this.resolve(nativeRef, deadline, workspace),
-      client = await this.#connect(this.#command(), session.workspace, deadline);
+    const permit = this.#readPermit();
+    const session = await this.#resolve(nativeRef, deadline, workspace, permit),
+      client = await this.#connect(this.#command(), session.workspace, deadline, permit);
     try {
       if (!client.compatibility!.loadSession)
         throw new Error("Antigravity ACP does not support session/load");
       await this.beforeReplay?.();
+      if (permit() === undefined) throw new Error(ANTIGRAVITY_ACP_DISABLED);
       const request = await client.loadSession(session.id, session.workspace),
         replayDeadline = Math.min(deadline, performance.now() + 10_000),
         updates: Record<string, unknown>[] = [];
@@ -288,11 +302,16 @@ export class AntigravitySessions {
       this.#release(client);
     }
   }
-  async #collect(command: AntigravityReadCommand, workspace: string | null, deadline: number) {
+  async #collect(
+    command: AntigravityReadCommand,
+    workspace: string | null,
+    deadline: number,
+    permit: () => number | undefined,
+  ) {
     const filter = workspace === null ? null : canonicalize(workspace),
       filterIdentity = filter === null ? null : lexicalPathIdentity(filter),
       cwd = filter ?? canonicalize(process.cwd()),
-      client = await this.#connect(command, cwd, deadline);
+      client = await this.#connect(command, cwd, deadline, permit);
     try {
       if (!client.compatibility!.listSessions)
         throw new Error("Antigravity ACP does not support session/list");
@@ -357,14 +376,21 @@ export class AntigravitySessions {
       this.#release(client);
     }
   }
+  #readPermit() {
+    if (this.#closed) throw new Error("Antigravity session provider is closed");
+    const revision = this.launchRevision();
+    if (revision === undefined) throw new Error(ANTIGRAVITY_ACP_DISABLED);
+    return () => (!this.#closed && this.launchRevision() === revision ? revision : undefined);
+  }
   async #connect(
     command: AntigravityReadCommand,
     cwd: string,
     deadline: number,
+    permit: () => number | undefined,
   ): Promise<AntigravityAcp> {
     const timeout = Math.min(10_000, deadline - performance.now());
     if (timeout <= 0) throw new Error("Antigravity ACP operation timed out before connection");
-    const ticket = await prepareAntigravityLaunch(command.executable);
+    const ticket = await prepareAntigravityLaunch(command.executable, permit);
     if (this.#closed) throw new Error("Antigravity session provider is closed");
     const client = AntigravityAcp.spawn(ticket, command.args, canonicalize(cwd), this.env, {
       timeout,

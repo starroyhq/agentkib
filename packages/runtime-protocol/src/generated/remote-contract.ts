@@ -30,6 +30,7 @@ export const REMOTE_VERSIONS = {
     projectAgentTeamTemplateVersion: 1,
     taskSummaryVersion: 1,
     sendAdmissionVersion: 1,
+    sendQueueVersion: 1,
     approvalRulesVersion: 1,
     approvalAuditVersion: 1,
     pushPolicyVersion: 2,
@@ -51,6 +52,7 @@ export const REMOTE_FEATURE_VERSIONS = {
   projectAgentTeamTemplateVersion: 1,
   taskSummaryVersion: 1,
   sendAdmissionVersion: 1,
+  sendQueueVersion: 1,
   approvalRulesVersion: 1,
   approvalAuditVersion: 1,
   pushPolicyVersion: 2,
@@ -79,6 +81,7 @@ export const REMOTE_CAPABILITIES = {
     projectAgentTeamTemplateVersion: "projectAgentTeamTemplateVersion",
     taskSummaryVersion: "taskSummaryVersion",
     sendAdmissionVersion: "sendAdmissionVersion",
+    sendQueueVersion: "sendQueueVersion",
     approvalRulesVersion: "approvalRulesVersion",
     approvalAuditVersion: "approvalAuditVersion",
     pushPolicyVersion: "pushPolicyVersion",
@@ -237,6 +240,63 @@ export const REMOTE_HEADERS = {
 export const REMOTE_CONTROL_OUTCOMES = {
   notDispatched: "not-dispatched",
   unknown: "unknown",
+} as const;
+
+export const REMOTE_SEND_QUEUE_CONTRACT = {
+  operations: ["send", "queue-add"],
+  requestFields: {
+    type: "object",
+    additionalProperties: false,
+    required: [],
+    properties: {
+      allowQueue: {
+        const: true,
+        description:
+          "Opt in only when access advertises sendQueueVersion 1. Omission keeps the existing send behavior.",
+      },
+    },
+  },
+  queuedAck: {
+    type: "object",
+    required: ["requestId", "accepted", "completed", "status", "queuedSubmission"],
+    properties: {
+      requestId: {
+        type: "string",
+        description:
+          "Original client request ID, also used to reconcile or replay this acknowledgement.",
+      },
+      accepted: {
+        const: true,
+      },
+      completed: {
+        const: false,
+      },
+      status: {
+        const: "queued",
+        description: "The host durably owns the input. No native dispatch has been confirmed.",
+      },
+      queuedSubmission: {
+        type: "object",
+        required: ["id", "clientUserMessageId", "status"],
+        properties: {
+          id: {
+            type: "string",
+            minLength: 1,
+          },
+          clientUserMessageId: {
+            type: "string",
+            description: "Matches the original client request ID, not the future dispatch attempt.",
+          },
+          requestId: {
+            type: "string",
+          },
+          status: {
+            const: "pending",
+          },
+        },
+      },
+    },
+  },
 } as const;
 
 export const REMOTE_NOTIFICATION_POLICY_CONTRACT = {
@@ -1140,6 +1200,117 @@ export const REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT = {
         type: "integer",
         minimum: 0,
         description: "Expiry as Unix epoch milliseconds.",
+      },
+    },
+  },
+} as const;
+
+export const REMOTE_PROJECT_AGENT_TRANSFER_CONTRACT = {
+  operation: "lead-transfer",
+  feature: "lead-transfer",
+  revisionField: "transferRevision",
+  route: "managedProjectAgent",
+  input: {
+    type: "object",
+    additionalProperties: false,
+    required: [
+      "operation",
+      "sessionId",
+      "targetSessionId",
+      "requestId",
+      "expectedRevision",
+      "expectedLeadCreatedAt",
+    ],
+    properties: {
+      operation: {
+        const: "lead-transfer",
+      },
+      sessionId: {
+        type: "string",
+        minLength: 1,
+        maxLength: 256,
+      },
+      targetSessionId: {
+        type: "string",
+        minLength: 1,
+        maxLength: 256,
+      },
+      requestId: {
+        type: "string",
+        format: "uuid",
+      },
+      expectedRevision: {
+        type: "integer",
+        minimum: 1,
+      },
+      expectedLeadCreatedAt: {
+        type: "string",
+        minLength: 1,
+        maxLength: 64,
+      },
+    },
+  },
+  result: {
+    type: "object",
+    additionalProperties: false,
+    required: [
+      "accepted",
+      "completed",
+      "controlOutcome",
+      "requestId",
+      "sessionId",
+      "targetSessionId",
+      "revision",
+      "createdAt",
+    ],
+    properties: {
+      accepted: {
+        const: true,
+      },
+      completed: {
+        const: true,
+      },
+      controlOutcome: {
+        const: "accepted",
+      },
+      requestId: {
+        type: "string",
+        format: "uuid",
+      },
+      sessionId: {
+        type: "string",
+        minLength: 1,
+        maxLength: 256,
+      },
+      targetSessionId: {
+        type: "string",
+        minLength: 1,
+        maxLength: 256,
+      },
+      revision: {
+        type: "integer",
+        minimum: 1,
+      },
+      createdAt: {
+        type: "string",
+        minLength: 1,
+        maxLength: 64,
+      },
+    },
+  },
+  revision: {
+    type: "object",
+    additionalProperties: false,
+    required: ["revision", "createdAt"],
+    properties: {
+      revision: {
+        type: "integer",
+        minimum: 1,
+      },
+      createdAt: {
+        type: "string",
+        minLength: 1,
+        maxLength: 64,
       },
     },
   },
@@ -3659,6 +3830,7 @@ export const REMOTE_ERROR_CODES = {
   leadNotControllable: "lead-not-controllable",
   leadRequiresManagedClaude: "lead-requires-managed-claude",
   leadToolsUnavailable: "lead-tools-unavailable",
+  leadTransferred: "lead-transferred",
   leadUnavailable: "lead-unavailable",
   livePreviewCrossSite: "live_preview_cross_site",
   livePreviewDenied: "live_preview_denied",
@@ -7236,6 +7408,18 @@ export const REMOTE_ERROR_CONTRACT = {
       detail: "lead-tools-unavailable",
     },
   },
+  leadTransferred: {
+    code: "lead-transferred",
+    retry: "after-user-action",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "rpc",
+      rpcCode: -32000,
+      detail: "lead-transferred",
+    },
+  },
   leadUnavailable: {
     code: "lead-unavailable",
     retry: "unclassified",
@@ -9902,6 +10086,31 @@ export type ProjectAgentReviewSummary = {
   createdAt: string;
 };
 
+export type ProjectAgentLeadTransferInput = {
+  operation: "lead-transfer";
+  sessionId: string;
+  targetSessionId: string;
+  requestId: string;
+  expectedRevision: number;
+  expectedLeadCreatedAt: string;
+};
+
+export type ProjectAgentLeadTransferResult = {
+  accepted: true;
+  completed: true;
+  controlOutcome: "accepted";
+  requestId: string;
+  sessionId: string;
+  targetSessionId: string;
+  revision: number;
+  createdAt: string;
+};
+
+export type ProjectAgentLeadTransferRevision = {
+  revision: number;
+  createdAt: string;
+};
+
 export type UserTodoKind = "decision" | "authorize" | "action" | "forward";
 
 export type UserTodoOption = {
@@ -10066,6 +10275,27 @@ export type SessionQuestionReplyFields = {
 };
 
 export type ConversationReadStateMark = "read" | "unread";
+
+export type SendQueueRequestFields = {
+  /** Opt in only when access advertises sendQueueVersion 1. Omission keeps the existing send behavior. */
+  allowQueue?: true;
+};
+
+export type QueuedSendAck = {
+  /** Original client request ID, also used to reconcile or replay this acknowledgement. */
+  requestId: string;
+  accepted: true;
+  completed: false;
+  /** The host durably owns the input. No native dispatch has been confirmed. */
+  status: "queued";
+  queuedSubmission: {
+    id: string;
+    /** Matches the original client request ID, not the future dispatch attempt. */
+    clientUserMessageId: string;
+    requestId?: string;
+    status: "pending";
+  };
+};
 
 export type ConversationBlockIdentity = {
   /** Opaque transcript generation within this runtime. */

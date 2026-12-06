@@ -28,6 +28,7 @@ import {
   mergeCatalogSessions,
   retryStaleCatalogRead,
   SESSION_CATALOG_RUNTIME_CHANGED,
+  SESSION_CATALOG_TODOS_CHANGED,
   type IncompleteSessionSource,
 } from "./session-query";
 
@@ -616,6 +617,7 @@ export function useConversationCatalog(enabled: boolean, indexEnabled = enabled)
               (event.type === "invalidate" && event.payload.domains.includes("catalog")))
           ) {
             const patch = event.type === "invalidate" && conversationCatalogPatch(event.payload);
+            if (!patch) window.dispatchEvent(new Event(SESSION_CATALOG_TODOS_CHANGED));
             if (patch) applyCatalogPatch(patch);
             else if (event.type !== "snapshot" || !pending) scheduleCatalogRefresh();
           }

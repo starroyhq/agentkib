@@ -1,3 +1,9 @@
+import type { LeadReportOptions } from "../../report-delivery";
+import {
+  leadReportBatchMatches,
+  type LeadReportBatch,
+  type LeadReportTransferState,
+} from "../../orchestration/lead-report-transfer-types";
 import { CLAUDE_BRIDGE_REPORT_FIRST_FRAME_FEATURE } from "@agentkib/runtime-protocol";
 import type { Connection } from "./claude-bridge-connection";
 import { randomUUID } from "node:crypto";
@@ -50,6 +56,26 @@ export function canOfferTerminalReport(text: string, nativeReceipts: boolean): b
     (nativeReceipts ? text.length <= MAX_REPORT_TEXT : fitsTerminalReport(text))
   );
 }
+export function terminalReportCandidates(
+  queue: QueuedReport[],
+  nativeReceipts: boolean,
+  reason: string | null,
+  toolsOnly: boolean,
+) {
+  const paused =
+    reason === "user-paused" ||
+    reason === "authorization-changed" ||
+    (toolsOnly && reason !== null);
+  const briefingAllowed = reason !== "authorization-changed" && reason !== "usage-limit";
+  return queue.filter(
+    (report) =>
+      (report.independent ? briefingAllowed : !paused) &&
+      (report.offered
+        ? (report.nativeReceipt === true) === nativeReceipts
+        : canOfferTerminalReport(report.text, nativeReceipts)),
+  );
+}
+
 export const reportQueueSchema = z
   .array(
     z.object({
@@ -57,6 +83,8 @@ export const reportQueueSchema = z
       text: z.string().max(MAX_REPORT_TEXT),
       offered: z.literal(true).optional(),
       nativeReceipt: z.literal(true).optional(),
+      // Compatibility: Older bridge queues strip the independent marker.
+      independent: z.literal(true).optional(),
       mergedIds: z.array(uuid).max(MAX_MERGED_REPORT_IDS).optional(),
       timing: z
         .object({
@@ -77,7 +105,12 @@ export type QueuedReport = z.infer<typeof reportQueueSchema>[number];
 
 export type NativeTerminalReport = { messageId: string; text?: string };
 
-export type ReturnedTerminalReport = { id: string; text: string; mergedIds?: readonly string[] };
+export type ReturnedTerminalReport = {
+  id: string;
+  text: string;
+  mergedIds?: readonly string[];
+  independent?: true;
+};
 export type StoreReturnedTerminalReports = (reports: readonly ReturnedTerminalReport[]) => {
   moved: ReadonlySet<ReturnedTerminalReport>;
   remaining: boolean;
@@ -213,6 +246,7 @@ export class ClaudeBridgeReportStore {
     reportId?: string,
     owned?: () => ReadonlySet<string>,
     timing?: ReportDeliveryTiming,
+    options?: LeadReportOptions,
   ): boolean {
     if (!fitsTerminalReport(text)) throw new LeadReportNotDispatched("report-too-long");
     if (reportId !== undefined && !uuid.safeParse(reportId).success)
@@ -235,19 +269,38 @@ export class ClaudeBridgeReportStore {
       merged =
         !!last &&
         !last.offered &&
+        !last.independent &&
+        !options?.independent &&
         (!reportId || (last.mergedIds?.length ?? 0) < MAX_MERGED_REPORT_IDS) &&
         fitsTerminalReport(combined);
-      if (merged && last) {
+      const aliases = [...new Set(options?.reportIds ?? [])].filter((id) => id !== reportId);
+      if (
+        aliases.length > MAX_MERGED_REPORT_IDS ||
+        aliases.some((id) => !uuid.safeParse(id).success)
+      )
+        throw new LeadReportNotDispatched("report-id-conflict");
+      if (
+        merged &&
+        last &&
+        aliases.length + (last.mergedIds?.length ?? 0) + (reportId ? 1 : 0) <= MAX_MERGED_REPORT_IDS
+      ) {
         queued[queued.length - 1] = {
           ...last,
           text: combined,
           ...(timing && { timing: mergeReportTiming(last.timing, timing) }),
-          ...(reportId ? { mergedIds: [...(last.mergedIds ?? []), reportId] } : {}),
+          ...(reportId ? { mergedIds: [...(last.mergedIds ?? []), reportId, ...aliases] } : {}),
         };
       } else {
         if (queued.length >= MAX_QUEUED_REPORTS)
           throw new LeadReportNotDispatched("report-queue-full");
-        queued.push({ id: reportId ?? randomUUID(), text, ...(timing && { timing }) });
+        merged = false;
+        queued.push({
+          id: reportId ?? randomUUID(),
+          text,
+          ...(timing && { timing }),
+          ...(options?.independent && { independent: true as const }),
+          ...(aliases.length && { mergedIds: aliases }),
+        });
       }
       this.saveQueue(bindingId, queued);
     } catch (error) {
@@ -262,13 +315,17 @@ export class ClaudeBridgeReportStore {
     restore: (reports: readonly ReturnedTerminalReport[]) => boolean,
     owned: () => ReadonlySet<string>,
   ): void {
-    const queue = this.queue(bindingId, owned);
-    this.restore(
-      bindingId,
-      queue,
-      queue.filter(({ offered }) => !offered),
-      restore,
-    );
+    try {
+      const queue = this.queue(bindingId, owned);
+      this.restore(
+        bindingId,
+        queue,
+        queue.filter(({ offered }) => !offered),
+        restore,
+      );
+    } catch {
+      // Keep the bridge copy if the receiving transaction failed.
+    }
   }
 
   restore(
@@ -298,6 +355,39 @@ export class ClaudeBridgeReportStore {
       bindingId,
       queue.filter(({ id }) => !removed.has(id)),
     );
+  }
+
+  transferQueued(bindingId: string): readonly LeadReportBatch[] {
+    return this.queue(bindingId);
+  }
+
+  transferBinding(bindingId: string) {
+    return {
+      queued: () => this.transferQueued(bindingId),
+      check: (id: string, withdraw: boolean, batch: LeadReportBatch) =>
+        this.checkTransfer(bindingId, id, withdraw, batch),
+    };
+  }
+
+  checkTransfer(
+    bindingId: string,
+    reportId: string,
+    withdraw: boolean,
+    expected: LeadReportBatch,
+  ): LeadReportTransferState {
+    const receipts = this.receipts(bindingId);
+    const ids = [reportId, ...(expected.mergedIds ?? [])];
+    if (ids.every((id) => receipts.has(id))) return "delivered";
+    if (ids.some((id) => receipts.has(id))) return "unknown";
+    const queue = this.queue(bindingId);
+    const report = queue.find(
+      ({ id, mergedIds }) => id === reportId || mergedIds?.includes(reportId),
+    );
+    if (!report) return "clear";
+    if (report.offered || !leadReportBatchMatches(expected, report)) return "unknown";
+    if (!withdraw) return "withdrawable";
+    this.remove(bindingId, queue, [report]);
+    return "clear";
   }
 
   offer(
@@ -370,6 +460,7 @@ export function appendReturnedTerminalReports(
     const batch: QueuedReport = {
       id: report.id,
       text: report.text,
+      ...(report.independent && { independent: report.independent }),
       ...(aliases.length ? { mergedIds: [...aliases] } : {}),
     };
     next.push(batch);

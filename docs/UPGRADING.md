@@ -41,6 +41,14 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-03710"></a>
+
+### Updating to 0.37.10
+
+- **Antigravity Workers on macOS.** Install and sign in to the official CLI. Quit Antigravity App, its IDE and external `agy` processes. In AgentKib, create an Antigravity session or open a verified CLI-only session, then assign it from the Project Agent panel. App/IDE and dual-store sessions remain read-only, and Antigravity cannot be a Project Agent. [Antigravity guide](agents/antigravity.md)
+- **Existing Antigravity work.** Review the outgoing queue and choose **Resume** for the work you want to send. The update pauses pending work that predates activation and makes existing quota continuations manual. Reports held for an existing Project Agent require **Resume delegation** in its panel. Already accepted or unconfirmed inputs are never replayed by the update.
+- **Going back to 0.37.9.** Finish active turns, quit AgentKib, and back up its data before reinstalling. The older host has no Antigravity write or assignment entry point. When you return to 0.37.10, review pending work before resuming.
+
 <a id="updating-to-0379"></a>
 
 ### Updating to 0.37.9
@@ -180,6 +188,14 @@ AgentKib v0.3.1 是首个包含应用内更新器的版本。从 v0.3.0 或更�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-03710"></a>
+
+### 更新至 0.37.10
+
+- **macOS 上的 Antigravity Worker。** 安装并登录官方 CLI，退出 Antigravity App、IDE 和外部 `agy`。在 AgentKib 新建 Antigravity 会话，或打开归属已核实的 CLI 独有会话，再从项目 Agent 面板指派。App／IDE 会话和同时存在于两类存储中的会话仅供浏览。Antigravity 暂不可担任项目 Agent。[Antigravity 指南](agents/antigravity.md)
+- **遗留的 Antigravity 工作。** 请核对遗留队列，在会话内点「恢复」继续需要发送的项。升级会暂停激活前的待发项，把已有额度续跑转为手动。已停放的汇报需要在项目 Agent 面板恢复委派。已接受或结果未确认的旧项不会由升级重发。
+- **退回 0.37.9。** 等当前轮次完成，退出 AgentKib 并备份数据，再安装旧包。旧宿主没有 Antigravity 写入与指派入口。升回 0.37.10 后，请先检查遗留工作再恢复。
 
 <a id="更新至-0379"></a>
 

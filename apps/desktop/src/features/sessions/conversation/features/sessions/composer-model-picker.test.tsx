@@ -213,6 +213,34 @@ describe("composer model picker", () => {
     },
   );
 
+  it.each([
+    ["en-US", "Max"],
+    ["zh-CN", "最高"],
+    ["zh-Hant", "最高"],
+    ["ja-JP", "最大"],
+  ] as const)(
+    "renders the max reasoning effort label as %s -> %s consistently across picker and terms",
+    async (locale, expected) => {
+      const value = settings();
+      value.current = { modelId: "sol", effort: "max" };
+      value.options.models[0]!.efforts = ["low", "medium", "high", "max"];
+      props.locale = locale;
+      props.settings = value;
+      props.selection = { modelId: "sol", effort: "max" };
+      render(<ComposerModelPicker {...props} />);
+
+      expect(composerTerm(locale, "max")).toBe(expected);
+      const trigger = screen.getByRole("button", {
+        name: `${composerModelCopy[locale].chooseEffort}: GPT Sol · ${expected}`,
+      });
+      expect(trigger).toBeVisible();
+      const popup = await openPicker();
+      expect(
+        within(popup).getByRole("slider", { name: composerModelCopy[locale].chooseEffort }),
+      ).toHaveAttribute("aria-valuetext", expected);
+    },
+  );
+
   it("keeps a single effort and the service tier visible without disabled-reason tooltips", async () => {
     const catalog = settings();
     catalog.options.models[0].efforts = ["high"];

@@ -4857,17 +4857,16 @@ export class ClaudeManagedReadOwner {
     }
   }
 
-  /**
-   * Queues a lead's report from its lanes; it is sent as a turn of its own once the session is
-   * idle, after the person's own queued messages (`ClaudeHostStateStore.addReport`).
-   */
-  /** Returns whether it joined a report still waiting, so that no new turn is needed. */
-  queueReport(id: string, deviceId: string, text: string, reportId?: string): boolean {
+  /** Queues a report after the person's messages. True if it joins a waiting report. */
+  queueReport(...args: Parameters<ClaudeHostStateStore["addReport"]>): boolean {
+    const [id] = args;
     const record = sessionIdPattern.test(id) ? this.#load(id) : null;
     if (!record || this.#missingHistory.confirmed(record))
       throw new LeadReportNotDispatched("session-unavailable");
-    return this.#hostState.addReport(id, deviceId, text, reportId);
+    return this.#hostState.addReport(...args);
   }
+
+  readonly reportTransferBinding = (id: string) => this.#hostState.reportTransferBinding(id);
 
   /** Reports waiting to start a turn of this session, or starting it now (read only). */
   queuedReports(id: string): number {

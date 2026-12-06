@@ -35,6 +35,7 @@ abstract final class AgentKibRemoteContract {
       "projectAgentTeamTemplateVersion": 1,
       "taskSummaryVersion": 1,
       "sendAdmissionVersion": 1,
+      "sendQueueVersion": 1,
       "approvalRulesVersion": 1,
       "approvalAuditVersion": 1,
       "pushPolicyVersion": 2,
@@ -56,6 +57,7 @@ abstract final class AgentKibRemoteContract {
     "projectAgentTeamTemplateVersion": 1,
     "taskSummaryVersion": 1,
     "sendAdmissionVersion": 1,
+    "sendQueueVersion": 1,
     "approvalRulesVersion": 1,
     "approvalAuditVersion": 1,
     "pushPolicyVersion": 2,
@@ -84,6 +86,7 @@ abstract final class AgentKibRemoteContract {
       "projectAgentTeamTemplateVersion": "projectAgentTeamTemplateVersion",
       "taskSummaryVersion": "taskSummaryVersion",
       "sendAdmissionVersion": "sendAdmissionVersion",
+      "sendQueueVersion": "sendQueueVersion",
       "approvalRulesVersion": "approvalRulesVersion",
       "approvalAuditVersion": "approvalAuditVersion",
       "pushPolicyVersion": "pushPolicyVersion",
@@ -258,6 +261,74 @@ abstract final class AgentKibRemoteContract {
   static const remoteControlOutcomes = {
     "notDispatched": "not-dispatched",
     "unknown": "unknown",
+  };
+
+  static const remoteSendQueueContract = {
+    "operations": [
+      "send",
+      "queue-add",
+    ],
+    "requestFields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "allowQueue": {
+          "const": true,
+          "description": "Opt in only when access advertises sendQueueVersion 1. Omission keeps the existing send behavior.",
+        },
+      },
+    },
+    "queuedAck": {
+      "type": "object",
+      "required": [
+        "requestId",
+        "accepted",
+        "completed",
+        "status",
+        "queuedSubmission",
+      ],
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "description": "Original client request ID, also used to reconcile or replay this acknowledgement.",
+        },
+        "accepted": {
+          "const": true,
+        },
+        "completed": {
+          "const": false,
+        },
+        "status": {
+          "const": "queued",
+          "description": "The host durably owns the input. No native dispatch has been confirmed.",
+        },
+        "queuedSubmission": {
+          "type": "object",
+          "required": [
+            "id",
+            "clientUserMessageId",
+            "status",
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "clientUserMessageId": {
+              "type": "string",
+              "description": "Matches the original client request ID, not the future dispatch attempt.",
+            },
+            "requestId": {
+              "type": "string",
+            },
+            "status": {
+              "const": "pending",
+            },
+          },
+        },
+      },
+    },
   };
 
   static const remoteNotificationPolicyContract = {
@@ -1298,6 +1369,120 @@ abstract final class AgentKibRemoteContract {
           "type": "integer",
           "minimum": 0,
           "description": "Expiry as Unix epoch milliseconds.",
+        },
+      },
+    },
+  };
+
+  static const remoteProjectAgentTransferContract = {
+    "operation": "lead-transfer",
+    "feature": "lead-transfer",
+    "revisionField": "transferRevision",
+    "route": "managedProjectAgent",
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operation",
+        "sessionId",
+        "targetSessionId",
+        "requestId",
+        "expectedRevision",
+        "expectedLeadCreatedAt",
+      ],
+      "properties": {
+        "operation": {
+          "const": "lead-transfer",
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+        },
+        "targetSessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+        },
+        "requestId": {
+          "type": "string",
+          "format": "uuid",
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1,
+        },
+        "expectedLeadCreatedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+        },
+      },
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "accepted",
+        "completed",
+        "controlOutcome",
+        "requestId",
+        "sessionId",
+        "targetSessionId",
+        "revision",
+        "createdAt",
+      ],
+      "properties": {
+        "accepted": {
+          "const": true,
+        },
+        "completed": {
+          "const": true,
+        },
+        "controlOutcome": {
+          "const": "accepted",
+        },
+        "requestId": {
+          "type": "string",
+          "format": "uuid",
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+        },
+        "targetSessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+        },
+        "createdAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+        },
+      },
+    },
+    "revision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "revision",
+        "createdAt",
+      ],
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+        },
+        "createdAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
         },
       },
     },
@@ -4038,6 +4223,7 @@ abstract final class AgentKibRemoteContract {
     "leadNotControllable": "lead-not-controllable",
     "leadRequiresManagedClaude": "lead-requires-managed-claude",
     "leadToolsUnavailable": "lead-tools-unavailable",
+    "leadTransferred": "lead-transferred",
     "leadUnavailable": "lead-unavailable",
     "livePreviewCrossSite": "live_preview_cross_site",
     "livePreviewDenied": "live_preview_denied",
@@ -7613,6 +7799,18 @@ abstract final class AgentKibRemoteContract {
         "kind": "rpc",
         "rpcCode": -32000,
         "detail": "lead-tools-unavailable",
+      },
+    },
+    "leadTransferred": {
+      "code": "lead-transferred",
+      "retry": "after-user-action",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "lead-transferred",
       },
     },
     "leadUnavailable": {

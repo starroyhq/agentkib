@@ -1,11 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import { REMOTE_ERROR_CODES, type UserTodoEntry } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
-import type { Lead } from "../orchestration-registry";
+import { effectiveLeadScope, type Lead } from "../orchestration-registry";
 import { reconcileUserTodoReplies } from "./user-todo-actions";
 import { readUserTodoHistory, readUserTodoTool } from "./user-todo-input";
 import { projectUserTodoSummary } from "./user-todo-projection";
-import { UserTodoStore, type NewUserTodo, type StoredUserTodo } from "./user-todo-store";
+import {
+  activeUserTodosByLead,
+  UserTodoStore,
+  type NewUserTodo,
+  type StoredUserTodo,
+} from "./user-todo-store";
 
 export const MAX_OPEN_USER_TODOS = 50;
 
@@ -131,17 +136,13 @@ export class UserTodoService {
     if (!workspaceId) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
     const origin = { leadSessionId: lead.sessionId, leadCreatedAt: lead.createdAt };
     if (input.action === "list") {
-      if (!this.store.readLead((database) => this.#assertLead(database, lead)))
-        throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
-      const rows = this.store
-        .active([workspaceId])
-        .filter(
-          ({ origin: source }) =>
-            source.leadSessionId === origin.leadSessionId &&
-            source.leadCreatedAt === origin.leadCreatedAt &&
-            !source.deleted,
-        );
-      return { accepted: true, ...this.#project(rows, [workspaceId]) };
+      const snapshot = this.store.readLead((database) => ({
+        current: this.#assertLead(database, lead),
+        rows: activeUserTodosByLead(database, origin),
+      }));
+      if (!snapshot) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
+      const workspaces = effectiveLeadScope(snapshot.current, workspaceId, []).workspaceIds;
+      return { accepted: true, ...this.#project(snapshot.rows, workspaces) };
     }
     let notify = false;
     let changed = false;
@@ -150,7 +151,7 @@ export class UserTodoService {
       if (input.action === "add") {
         const { action: _action, onBehalfOf, ...fields } = input;
         assertOptions(fields);
-        const active = writes.activeByLead(workspaceId, origin);
+        const active = writes.activeByLead(origin);
         const duplicate = active.find(
           ({ kind, title, body }) =>
             kind === fields.kind && title === fields.title && body === fields.body,
@@ -182,22 +183,15 @@ export class UserTodoService {
           ...(notify && { blockingNoticeIssued: true }),
         });
       }
-      const key = { id: input.id, workspaceId };
-      const item = writes.get(key);
-      if (
-        !item ||
-        item.origin.deleted ||
-        item.origin.leadSessionId !== lead.sessionId ||
-        item.origin.leadCreatedAt !== lead.createdAt
-      )
-        throw new Error(REMOTE_ERROR_CODES.userTodoChanged);
+      const item = writes.getByLead(input.id, origin);
+      if (!item) throw new Error(REMOTE_ERROR_CODES.userTodoChanged);
       if (item.revision !== input.revision) throw new Error(REMOTE_ERROR_CODES.userTodoChanged);
       changed = true;
       const now = new Date();
       if (input.action === "withdraw") {
         if (item.state !== "open") throw new Error(REMOTE_ERROR_CODES.userTodoAlreadyResolved);
         const next = writes.update(
-          key,
+          item,
           item.revision,
           {
             state: "withdrawn",
@@ -206,7 +200,7 @@ export class UserTodoService {
           },
           now.toISOString(),
         )!;
-        writes.prune(workspaceId, now);
+        writes.prune(item.workspaceId, now);
         return next;
       }
       const { action: _action, id: _id, revision: _revision, ...patch } = input;
@@ -223,7 +217,7 @@ export class UserTodoService {
       // Compatibility: Older blocking todos have no notice marker.
       const noticeIssued = notify || item.urgency === "blocking";
       return writes.update(
-        key,
+        item,
         item.revision,
         {
           ...patch,
@@ -234,7 +228,10 @@ export class UserTodoService {
     });
     if (changed) this.host.changed();
     if (notify) this.host.urgent?.(todo);
-    return { accepted: true, todo: this.entry(todo, [workspaceId]) };
+    return {
+      accepted: true,
+      todo: this.entry(todo, effectiveLeadScope(lead, workspaceId, []).workspaceIds),
+    };
   }
 
   #assertLead(database: DatabaseSync, lead: Lead) {

@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { antigravityAcpEnabled } from "../../../packages/backend/src/agents/antigravity/acp-enabled";
 import {
   prepareAntigravityLaunch,
   prepareAntigravityControlLaunch,
@@ -83,17 +84,23 @@ describe("ACP launch boundary", () => {
     }
   });
 
-  it("keeps Antigravity writes unavailable while native ownership evidence is missing", async () => {
-    await expect(prepareAntigravityControlLaunch("/synthetic/agy", () => 7)).rejects.toThrow(
-      "antigravity-acp-disabled",
-    );
+  it.each([
+    ["darwin", {}, true],
+    ["linux", {}, false],
+    ["win32", {}, false],
+    ["darwin", { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "0" }, false],
+    ["darwin", { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "invalid" }, false],
+    ["linux", { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" }, true],
+  ] as const)("applies the ACP default and overrides on %s with %j", (platform, env, enabled) => {
+    expect(antigravityAcpEnabled(env, platform)).toBe(enabled);
   });
 
-  it("rejects a script instead of running it as an official Antigravity binary", async () => {
-    const cwd = (root = mkdtempSync(path.join(tmpdir(), "agentkib-acp-signature-")));
-    const file = path.join(cwd, "agy");
-    writeFileSync(file, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
-    await expect(prepareAntigravityLaunch(file)).rejects.toThrow(
+  it.each([
+    ["read", prepareAntigravityLaunch],
+    ["control", prepareAntigravityControlLaunch],
+  ] as const)("requires an official Antigravity signature for %s", async (_, prepare) => {
+    const { file } = fixture();
+    await expect(prepare(file)).rejects.toThrow(
       process.platform === "darwin" ? "antigravity-cli-unavailable" : "platform-unsupported",
     );
   });

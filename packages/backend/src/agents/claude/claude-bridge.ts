@@ -148,8 +148,8 @@ import type { ContextUsage } from "../../context-usage";
 import type { ClaudeObservedPermissionMode } from "./claude-managed-runner";
 import type { WorkerObserver } from "../../orchestration-service";
 import {
+  terminalReportCandidates,
   bindOfferedTerminalReportMessage,
-  canOfferTerminalReport,
   ClaudeBridgeReportStore,
   reconcileTerminalReports,
   recordTerminalReportMessages,
@@ -611,15 +611,11 @@ export class ClaudeBridge {
   }
 
   #restoreUnofferedReports(row: Binding): void {
-    try {
-      this.#reportStore.restoreUnoffered(
-        row.bindingId,
-        (reports) => this.options.lead?.restoreManagedReports?.(row.target, reports) === true,
-        () => this.#ownedReports(row.target.sessionId),
-      );
-    } catch {
-      // The bridge copy stays available when the hosted transaction cannot commit.
-    }
+    this.#reportStore.restoreUnoffered(
+      row.bindingId,
+      (reports) => this.options.lead?.restoreManagedReports?.(row.target, reports) === true,
+      () => this.#ownedReports(row.target.sessionId),
+    );
   }
 
   reconcileManagedReports(
@@ -2115,6 +2111,10 @@ export class ClaudeBridge {
     return this.#reportQueue(sessionId).length;
   }
 
+  reportTransferBinding(sessionId: string) {
+    const row = this.#bindings.get(sessionId);
+    return row && this.#reportStore.transferBinding(row.bindingId);
+  }
   queuedReportTiming = (id: string, pending: ReadonlySet<string>) =>
     pendingTerminalReportTiming(this.#reportQueue(id), pending);
 
@@ -2124,11 +2124,18 @@ export class ClaudeBridge {
     return binding && this.#reportStore.receipts(binding.bindingId).get(reportId);
   }
 
-  queueReport(sessionId: string, text: string, reportId?: string, timing?: QueuedReport["timing"]) {
+  /** Queue for the next idle terminal poll. Returns true when merged into a waiting report. */
+  queueReport(
+    sessionId: string,
+    text: string,
+    reportId?: string,
+    timing?: QueuedReport["timing"],
+    options?: Parameters<ClaudeBridgeReportStore["push"]>[5],
+  ): boolean {
     const row = this.#bindings.get(sessionId);
     if (!row || row.revoked) throw new LeadReportNotDispatched("session-unavailable");
     const owned = () => this.#ownedReports(sessionId);
-    const merged = this.#reportStore.push(row.bindingId, text, reportId, owned, timing);
+    const merged = this.#reportStore.push(row.bindingId, text, reportId, owned, timing, options);
     const connection = this.#connections.get(sessionId);
     if (!connection?.leadReportsPaused) connection?.wake?.();
     return merged;
@@ -2251,10 +2258,7 @@ export class ClaudeBridge {
       for await (const raw of request) {
         const chunk = Buffer.from(raw);
         bytes += chunk.length;
-        if (bytes > MAX_BODY) {
-          reply(413, { error: "bridge-body-too-large" });
-          return;
-        }
+        if (bytes > MAX_BODY) return reply(413, { error: "bridge-body-too-large" });
         chunks.push(chunk);
       }
       if (this.#closed) return reply(409, { error: "bridge-lease-expired" });
@@ -2436,10 +2440,7 @@ export class ClaudeBridge {
         reply(401, { error: "bridge-authorization-required" });
         return;
       }
-      if (row.revoked) {
-        reply(410, { error: "bridge-binding-revoked" });
-        return;
-      }
+      if (row.revoked) return reply(410, { error: "bridge-binding-revoked" });
       if (request.url === CLAUDE_BRIDGE_PATHS.reconnect) {
         if ("connectionError" in value) {
           if (
@@ -2643,21 +2644,20 @@ export class ClaudeBridge {
               ),
             !!connection.leadOnly,
           );
-        const reportCandidates = () =>
-          (connection.leadReportsRecovery ? [] : this.#reportQueue(sessionId)).filter((report) =>
-            report.offered
-              ? (report.nativeReceipt === true) === nativeReceipts
-              : canOfferTerminalReport(report.text, nativeReceipts),
+        const reportCandidates = (reason: string | null) =>
+          terminalReportCandidates(
+            connection.leadReportsRecovery ? [] : this.#reportQueue(sessionId),
+            nativeReceipts,
+            reason,
+            !!connection.leadOnly,
           );
         const pauseReason = () => {
           try {
             return this.options.lead?.paused?.(sessionId) ?? null;
           } catch {
-            return "user-paused";
+            return "authorization-changed";
           }
         };
-        const reportsPaused = (reason: string | null) =>
-          reason === "user-paused" || (!!connection.leadOnly && reason !== null);
         // What a terminal Project Agent needs: its tools, and the reports for it to queue.
         const lead = (stopping = false) => {
           if (!connection.leadTools || !this.options.lead) return {};
@@ -2671,12 +2671,12 @@ export class ClaudeBridge {
               ({ evidence }) => evidence?.operation === "handover-terminal",
             );
           const reports =
-            stopping || connection.leadReportsPaused || reportsPaused(paused) || handover
+            stopping || connection.leadReportsPaused || handover
               ? []
               : this.#reportStore.offer(
                   row.bindingId,
                   this.#reportQueue(sessionId),
-                  reportCandidates(),
+                  reportCandidates(paused),
                   nativeOffers,
                 );
           return { lead: { tools, reports, paused, toolsRegistrationId } };
@@ -2701,9 +2701,9 @@ export class ClaudeBridge {
           }
           const now = Date.now();
           const nextReportAt =
-            connection.leadReportsPaused || !connection.leadTools || reportsPaused(pauseReason())
+            connection.leadReportsPaused || !connection.leadTools
               ? Infinity
-              : nextReportOfferAt(reportCandidates(), nativeOffers, now);
+              : nextReportOfferAt(reportCandidates(pauseReason()), nativeOffers, now);
           const waitMs = firstLeadPoll
             ? 0
             : Math.min(input.waitMs, Math.max(0, nextReportAt - now));

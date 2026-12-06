@@ -67,6 +67,7 @@ export {
   SESSION_RESOURCE_LIMIT,
 } from "@agentkib/runtime-protocol";
 import type { ConversationTaskSummary } from "./task-summary";
+export * from "./user-todo";
 import { sessionMessageRequestText } from "./message-text";
 import {
   projectAgentAssignmentPath,
@@ -86,7 +87,6 @@ export type {
   ConversationTaskStreamFields,
   ConversationTaskSummary,
 } from "./task-summary";
-
 import {
   managedAgentOf,
   parseRemoteErrorCode,

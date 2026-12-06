@@ -1,6 +1,6 @@
 # 项目 Agent
 
-Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体条件见[设定](#设定)。Devin 的两种角色仍待用真实账号验收。Antigravity 当前仅提供只读会话。项目 Agent 可以给用户指派的 Worker 派任务、读取状态和回复、停止当前一轮。项目 Agent 无法自行新建或接管会话，也无法移出 Worker。Worker 全部由用户指派和移出。AgentKib 把轮次结果、等待处理和查活异常汇报给项目 Agent。多个 Worker 正常完成时先合并汇报，等待处理或异常可直接触发汇报。
+Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体条件见[设定](#设定)。Devin 的两种角色仍待用真实账号验收。在 macOS 上，可指派归属已核实的 Antigravity CLI 独有会话为 Worker。项目 Agent 可以给用户指派的 Worker 派任务、读取状态和回复、停止当前一轮。项目 Agent 无法自行新建或接管会话，也无法移出 Worker。Worker 全部由用户指派和移出。AgentKib 把轮次结果、等待处理和查活异常汇报给项目 Agent。多个 Worker 正常完成时先合并汇报，等待处理或异常可直接触发汇报。
 
 2026-11-15 用真实登录做了端到端验收（Claude Code 2.1.323 的 Haiku 5.5、Codex 0.167.0 的 gpt-6-luna 分别作项目 Agent，Worker 都是 gpt-6-luna），记录见 [`qa/project-agent-acceptance-2026-11-15.md`](../../qa/project-agent-acceptance-2026-11-15.md)。
 
@@ -47,7 +47,7 @@ Claude Code、Codex 和 DeepSeek Harness 会话可以担任项目 Agent，具体
 | 终端中的 Claude Code | 需要已连接的终端插件支持 Worker 工具注册。 | 运行时由已连接的终端插件接收任务。终端退出且 AgentKib 核实会话可发送后，可以直接指派。首次派工时由 AgentKib 接管。没有终端桥接绑定的会话沿用已选的模型和推理强度，首次派工采用转录里最后核实的权限和 AgentKib 已保存权限中较严格的一档。终端运行时的审批、提问和进程重启由用户处理。 |
 | DeepSeek Harness | 在线执行端需要具备会话控制和负责人工具。离线时需要 AgentKib 能安全启动 DSH。 | 由已核验的插件控制，或在核实没有外部写入者后由 AgentKib 启动。 |
 | Devin ACP | 待真实账号验收。未登录时不可设定。 | 待真实账号验收。未登录时不可指派。 |
-| Antigravity | ACP 控制已停用。 | ACP 控制已停用。 |
+| Antigravity | 暂不可设定。 | macOS 上可指派归属已确认且只存于 CLI 的会话。派发前须退出 Antigravity App、IDE 和外部 `agy`。 |
 
 完成和等待按执行端核验过的事件汇报。能核实终态和轮次身份的记录可以补报。Devin 的现有终态补报限于 AgentKib 已持久化且指派后开始的轮次。项目 Agent 存档沿用版本 1。
 
@@ -86,7 +86,7 @@ Worker 空闲且上一件任务确认被打断时，用户可在项目 Agent 面
 
 工具的回执和拒绝原因都是固定的代码，例如 `delegation-paused`、`approval-not-delegated` 和 `codex-owner-busy`（Worker 正被 Codex 应用占用）。项目 Agent 只能操作用户指派给自己的 Worker。旧会话若仍调用 `worker_open` 或 `worker_close`，主机会返回 `tool-not-offered`。
 
-Worker 写操作回执的 `controlOutcome` 区分 `accepted`、`not-dispatched` 和 `unknown`。只有明确未派发时才可按原因处理并考虑重试。结果未知时用原 `requestId` 核对，保留已有的 `outcome: "unknown"`。`worker_list` 和 `worker_read` 在实时状态暂时读不到时返回原因，`worker_read` 用 `repliesReason` 单独标记回复读取失败。
+Worker 写操作回执的 `controlOutcome` 区分 `accepted`、`not-dispatched` 和 `unknown`。只有明确未派发时才可按原因处理并考虑重试。结果未知时，用原来的 `worker` 和 `requestId` 调用 `worker_read`，以 `receipt.controlOutcome` 核对原派工。Codex 的原生队列或会话已记录该请求时可确认接收。没有证据时仍显示 `unknown`，请勿重发。`worker_list` 和 `worker_read` 在实时状态暂时读不到时返回原因，`worker_read` 用 `repliesReason` 单独标记回复读取失败。
 
 `worker_list` 可附带 `host`，包括主机的 1 分钟负载、可用逻辑 CPU 数、macOS 系统内存压力、当前后台过去 10 分钟观测到的卡顿次数和最长时长，以及已确认正在执行的会话数。无系统内存压力读数时显示 `unknown`。等级为 `normal`、`strained` 或 `severe`。会话数仅供参考。主机吃紧或严重时，项目 Agent 提醒用户并建议暂停或停止哪些 Worker，由用户决定和操作。
 

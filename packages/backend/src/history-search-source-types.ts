@@ -37,6 +37,8 @@ export interface HistorySourceInput {
   summary: NonNullable<ReturnType<SessionStore["get"]>>;
   workspacePath: string;
   environment: NodeJS.ProcessEnv;
+  /** Host-local policy ledger, supplied only by the internal source owner. */
+  providerPolicyDataDir?: string;
   profiles: CursorBridgeContext["profile"][];
   identitySalt: string;
   openClawBinding?: OpenClawHistorySourceBinding;

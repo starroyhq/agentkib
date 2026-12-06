@@ -20,6 +20,7 @@ import {
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
   REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT,
   REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT,
+  REMOTE_PROJECT_AGENT_TRANSFER_CONTRACT,
   REMOTE_PROJECT_AGENT_REVIEWS_CONTRACT,
   REMOTE_USER_TODO_CONTRACT,
   REMOTE_READ_STATE_UPDATE_CONTRACT,
@@ -29,6 +30,7 @@ import {
   REMOTE_ROUTE_BASE,
   REMOTE_ROUTE_SPECS,
   REMOTE_SENT_ATTACHMENT_CONTRACT,
+  REMOTE_SEND_QUEUE_CONTRACT,
   REMOTE_SESSION_QUESTION_CONTRACT,
   REMOTE_SESSION_STATE_CONTRACT,
   REMOTE_VERSIONS,
@@ -39,6 +41,8 @@ import {
   parseSessionState,
   type ConversationBlockIdentity,
   type ProjectAgentNotice,
+  type QueuedSendAck,
+  type SendQueueRequestFields,
   type RemoteErrorRetry,
   type SessionQuestionReplyFields,
   type SessionState,
@@ -58,7 +62,12 @@ import type {
   ConversationEvent,
   ConversationEventPage,
 } from "../../web-client/src/conversation-event.ts";
-import type { ControlReceipt, ProjectAgentState } from "../../web-client/src/index.ts";
+import type {
+  ControlReceipt,
+  ProjectAgentState,
+  SessionActionBody,
+  SessionActionResult,
+} from "../../web-client/src/index.ts";
 import type { ConversationTaskSummary } from "../../web-client/src/task-summary.ts";
 
 const fixture = JSON.parse(
@@ -287,6 +296,28 @@ test("shared event examples cover the optional Worker report contract", () => {
   assert.equal(withRole?.workerRoleLabel, "Validation");
   assert.ok(!WorkerReportPart.required.some((key: string) => key === "workerRoleLabel"));
   assert.equal(WorkerReportPart.properties.workerRoleLabel.type, "string");
+});
+
+test("lead transfer is optional and confirms the original request and new generation", () => {
+  const transfer = REMOTE_PROJECT_AGENT_TRANSFER_CONTRACT;
+  const samples = JSON.parse(
+    readFileSync(new URL("./fixtures/lead-transfer.json", import.meta.url), "utf8"),
+  );
+  assert.equal(REMOTE_ROUTE[transfer.route], "/managed/project-agent");
+  assert.equal(samples.previousOverview.features[transfer.feature], undefined);
+  assert.equal(samples.previousOverview.lead[transfer.revisionField], undefined);
+  assert.equal(samples.overview.features[transfer.feature].available, true);
+  assert.equal(samples.input.operation, transfer.operation);
+  assert.deepEqual(Object.keys(samples.input).sort(), [...transfer.input.required].sort());
+  assert.deepEqual(
+    Object.keys(samples.acknowledgement).sort(),
+    [...transfer.result.required].sort(),
+  );
+  assert.equal(samples.acknowledgement.requestId, samples.input.requestId);
+  assert.equal(samples.acknowledgement.sessionId, samples.input.sessionId);
+  assert.equal(samples.acknowledgement.targetSessionId, samples.input.targetSessionId);
+  assert.equal(samples.acknowledgement.revision, samples.input.expectedRevision + 1);
+  assert.equal(REMOTE_ERROR_CONTRACT.leadTransferred.retry, "after-user-action");
 });
 
 test("user todos extend the optional task summary without changing the previous groups", () => {
@@ -802,6 +833,48 @@ function assertIpc(shape: IpcShape, sample: unknown, code: string) {
     }
   }
 }
+
+test("queue opt-in is negotiated and a queued acknowledgement settles the original request", () => {
+  const wire = fixture.sendQueue as {
+    oldHostAccess: { sendQueueVersion?: never };
+    newHostAccess: { sendQueueVersion: typeof REMOTE_FEATURE_VERSIONS.sendQueueVersion };
+    oldClientSend: SessionActionBody & { allowQueue?: never };
+    optedInSend: SessionActionBody & SendQueueRequestFields;
+    oldClientAck: SessionActionResult;
+    queuedAck: QueuedSendAck;
+    replayedAck: QueuedSendAck;
+    receipt: ControlReceipt;
+  };
+  const { operations, requestFields, queuedAck } = REMOTE_SEND_QUEUE_CONTRACT;
+  const capability = REMOTE_CAPABILITIES.access.sendQueueVersion;
+  assert.equal(wire.oldHostAccess[capability], undefined);
+  assert.equal(wire.newHostAccess[capability], REMOTE_FEATURE_VERSIONS.sendQueueVersion);
+  assert.equal(fixture.access.unpaired[capability], undefined);
+  assert.deepEqual(operations, ["send", "queue-add"]);
+  const { allowQueue, ...originalRequest } = wire.optedInSend;
+  assert.deepEqual(originalRequest, wire.oldClientSend);
+  assert.equal(wire.oldClientSend.allowQueue, undefined);
+  assert.ok(matchesBodySchema({}, requestFields));
+  assert.ok(matchesBodySchema({ allowQueue }, requestFields));
+  assert.ok(!matchesBodySchema({ allowQueue: false }, requestFields));
+  assert.ok(!matchesBodySchema({ allowQueue: "true" }, requestFields));
+
+  assert.ok(matchesBodySchema(wire.queuedAck, queuedAck));
+  assert.ok(!matchesBodySchema(wire.oldClientAck, queuedAck));
+  assert.ok(!matchesBodySchema({ ...wire.queuedAck, completed: true }, queuedAck));
+  assert.ok(!matchesBodySchema({ ...wire.queuedAck, queuedSubmission: null }, queuedAck));
+  assert.equal(wire.queuedAck.requestId, wire.optedInSend.requestId);
+  assert.equal(wire.queuedAck.queuedSubmission.clientUserMessageId, wire.optedInSend.requestId);
+  assert.deepEqual(wire.replayedAck, wire.queuedAck);
+  const receipt = wire.receipt;
+  assert.ok(receipt.found && receipt.recovery === undefined);
+  assert.equal(receipt.operation, "send");
+  assert.equal(receipt.status, "accepted");
+  assert.equal(receipt.completionObserved, false);
+  assert.equal(receipt.sessionId, wire.optedInSend.sessionId);
+  assert.equal(receipt.requestId, wire.optedInSend.requestId);
+  assert.deepEqual(receipt.ack, wire.queuedAck);
+});
 
 type BodySchema = {
   $ref?: string;

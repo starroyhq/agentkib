@@ -28,11 +28,12 @@ import {
   type InteractionQuestionRequest,
 } from "./interaction-model";
 import type { SessionSurface } from "./session-surface-copy";
-
-const questionOptionBase =
-  "group flex w-full items-start gap-2.5 px-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-50";
-const questionGroup =
-  "overflow-hidden rounded-xl border border-border bg-background divide-y divide-border/60";
+import {
+  inactiveQuestionNumber,
+  questionGroup,
+  questionNumber,
+  questionOptionBase,
+} from "./question-option-styles";
 
 type Question = InteractionQuestionRequest["questions"][number];
 
@@ -63,10 +64,6 @@ function QuestionPrompt({
     </div>
   );
 }
-
-const questionNumber =
-  "mt-px inline-flex size-5 shrink-0 items-center justify-center rounded-md border text-[11px] font-medium leading-none tabular-nums";
-const inactiveQuestionNumber = "border-border/80 bg-card text-muted-foreground";
 
 function QuestionPreviewBlock({
   preview,

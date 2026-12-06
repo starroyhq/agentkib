@@ -141,6 +141,15 @@ function EmbeddedShell() {
           onNavigate={(sessionId) => {
             void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
           }}
+          onNavigateTodoSource={(sessionId) => {
+            if (
+              !session.sessions.some(
+                ({ id, availability }) => id === sessionId && availability === "readable",
+              )
+            )
+              void refreshSession(false, true);
+            void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
+          }}
         />
         {session.selected && (
           <>

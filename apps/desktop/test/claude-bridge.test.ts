@@ -4598,6 +4598,29 @@ describe.skipIf(process.platform === "win32")(
       expect(JSON.parse(call.body.text)).toEqual({ accepted: true, notice: null });
     });
 
+    it("offers a briefing and regular report batches as separate native inputs", async () => {
+      const lead = terminalLead();
+      const f = await fixture(1000, lead.lead);
+      const sessionId = f.target.sessionId;
+      lead.setLeading(true);
+      expect(f.bridge.queueReport(sessionId, "Earlier")).toBe(false);
+      expect(
+        f.bridge.queueReport(sessionId, "Briefing", undefined, undefined, { independent: true }),
+      ).toBe(false);
+      expect(f.bridge.queueReport(sessionId, "Later")).toBe(false);
+      expect(f.bridge.queueReport(sessionId, "Alias")).toBe(true);
+      const binding = f.bridge.reportTransferBinding(sessionId)!;
+      const [first, briefing, last] = binding.queued();
+      expect(binding.check(last!.id, true, { ...last!, text: "Changed" })).toBe("unknown");
+      expect(briefing?.independent).toBe(true);
+      expect((await leadPoll(f)).body.lead.reports).toEqual([
+        { id: first!.id, text: "Earlier" },
+        { id: briefing!.id, text: "Briefing" },
+        { id: last!.id, text: "Later\n\nAlias" },
+      ]);
+      expect(binding.check(last!.id, true, last!)).toBe("unknown");
+    });
+
     it("offers user todos only to a terminal that claims the capability on this lease", async () => {
       const lead = projectAgentFixture("indexed-session", "workspace", "claude-code");
       cleanups.push(lead.close);

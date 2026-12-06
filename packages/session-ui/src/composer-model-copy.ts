@@ -77,7 +77,7 @@ export const composerModelCopy = {
       medium: "Medium",
       high: "High",
       xhigh: "Extra high",
-      max: "Maximum",
+      max: "Max",
       ultra: "Ultra",
     },
     chooseEffort: "Select reasoning effort",

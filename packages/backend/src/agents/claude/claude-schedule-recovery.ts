@@ -54,6 +54,7 @@ export function observeScheduledStart(
 
 export type ClaudeSchedulePermit = {
   sessionId: string;
+  generation: string;
   item: ClaudeHostWork;
   expiresAt: number;
   revision: number;

@@ -1688,7 +1688,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     );
 
     it.each(["prepare", "dispatch"])(
-      "holds the queue when login is lost before %s",
+      "checks login once per permit across schedule %s",
       async (when) => {
         const f = fixture();
         const { id } = f.create();
@@ -1710,6 +1710,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           f.loggedIn.mockReturnValue(false);
           await expect(prepare()).rejects.toThrow(codes.accountUnavailable);
           expect(f.frames()).toEqual([]);
+          expect(new ClaudeHostStateStore(f.root, f.owner.bootId).peek(id)).toMatchObject({
+            paused: true,
+            reason: "claude-auth-failed",
+            work: [{ id: next.itemId, status: "pending", input: "Keep the queued message" }],
+          });
         } else {
           const {
             accepted: _accepted,
@@ -1717,18 +1722,20 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             ...permit
           } = (await prepare()) as Record<string, unknown>;
           expect(permit.permitId).toEqual(expect.any(String));
-          const before = f.frames();
+          expect(f.loggedIn).toHaveBeenCalledTimes(1);
           f.loggedIn.mockReturnValue(false);
-          await expect(
-            f.owner.request({ operation: "schedule-dispatch", ...permit }),
-          ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
-          expect(f.frames()).toEqual(before);
+          const dispatch = () => f.owner.request({ operation: "schedule-dispatch", ...permit });
+          await expect(dispatch()).resolves.toMatchObject({ accepted: true });
+          await expect(dispatch()).rejects.toThrow("schedule-permit-unavailable");
+          await expect
+            .poll(() => f.frames().filter((frame) => frame.type === "user"))
+            .toEqual([
+              expect.objectContaining({
+                message: expect.objectContaining({ content: "Keep the queued message" }),
+              }),
+            ]);
         }
-        expect(new ClaudeHostStateStore(f.root, f.owner.bootId).peek(id)).toMatchObject({
-          paused: true,
-          reason: "claude-auth-failed",
-          work: [{ id: next.itemId, status: "pending", input: "Keep the queued message" }],
-        });
+        expect(f.loggedIn).toHaveBeenCalledTimes(1);
       },
     );
 

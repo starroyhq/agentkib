@@ -987,11 +987,12 @@ export class ClaudeManagedReadOwner {
     value: Record<string, any>,
     id: string,
     quit?: QuitEvidence,
+    scheduled?: ClaudeSchedulePermit,
   ): Promise<Record<string, unknown>> {
     return traceClaudeSend(value.operation, async () => {
       const owned = this.#ownerLocks.has(id);
       try {
-        return await this.#controlImpl(value, id, quit);
+        return await this.#controlImpl(value, id, quit, scheduled);
       } catch (error) {
         const reason = error instanceof Error ? error.message : "";
         const refusal = measureClaudeSendStage("receiptMs", () =>
@@ -1012,9 +1013,9 @@ export class ClaudeManagedReadOwner {
     value: Record<string, any>,
     id: string,
     quit?: QuitEvidence,
+    scheduled?: ClaudeSchedulePermit,
   ): Promise<Record<string, unknown>> {
     const operation = value.operation as string;
-    const scheduled = this.#permits.get(value.schedulePermitId);
     const requestId = value.requestId;
     if (!supportsClaudeManagedRunner()) throw new Error("platform-unsupported");
     if (
@@ -1185,7 +1186,7 @@ export class ClaudeManagedReadOwner {
       if (content === undefined) throw new Error("missing-input");
       validateClaudeContent(content);
       executable = await this.#installationExecutable();
-      if (scheduled || quit || isClaudeWorkerControl(value))
+      if (!scheduled && (quit || isClaudeWorkerControl(value)))
         await requireClaudeDispatchAuth(this, executable, record, this.#hostState);
       if (operation === "send" && (await this.#retireForSelectedSettings(id))) {
         existingRunner = undefined;
@@ -1298,9 +1299,8 @@ export class ClaudeManagedReadOwner {
                 const permit = this.#permits.get(value.schedulePermitId);
                 if (
                   !permit ||
-                  permit.sessionId !== id ||
-                  permit.item.requestId !== requestId ||
-                  permit.item.deviceId !== value.deviceId ||
+                  permit !== scheduled ||
+                  permit.generation !== this.#scheduleGeneration(id, value.deviceId) ||
                   permit.expiresAt < Date.now()
                 )
                   throw new ClaudeUndispatchedError();
@@ -2783,8 +2783,9 @@ export class ClaudeManagedReadOwner {
       (!dispatch && value.expectedRevision !== live.revision)
     )
       throw new Error("stale-Claude-revision");
+    const generation = this.#scheduleGeneration(id, value.deviceId);
     if (dispatch) {
-      assertClaudeScheduleDispatchPermit(permit, id, value);
+      assertClaudeScheduleDispatchPermit(permit, id, value, generation);
       try {
         return await this.#control(
           {
@@ -2799,6 +2800,8 @@ export class ClaudeManagedReadOwner {
             schedulePermitId: value.permitId,
           },
           id,
+          undefined,
+          permit,
         );
       } finally {
         this.#permits.delete(value.permitId);
@@ -2807,10 +2810,9 @@ export class ClaudeManagedReadOwner {
     }
     if (live.status !== "idle" || live.activity === "compacting") throw new Error("session-busy");
     if (live.ownershipReason) throw new Error(String(live.ownershipReason));
-    const prepareEpoch = this.#scheduleGeneration(id, value.deviceId);
     const executable = await this.#installationExecutable();
     await requireClaudeDispatchAuth(this, executable, record, this.#hostState);
-    if (prepareEpoch !== this.#scheduleGeneration(id, value.deviceId))
+    if (generation !== this.#scheduleGeneration(id, value.deviceId))
       throw new Error("schedule-paused");
     const item = this.#hostState.claim(id, value.itemId, value.deviceId);
     if (item.requestId !== value.requestId) {
@@ -2845,7 +2847,7 @@ export class ClaudeManagedReadOwner {
       await this.#prepareRunner(this.#load(id)!, options);
       const latest = await this.#live(id, true);
       if (
-        prepareEpoch !== this.#scheduleGeneration(id, value.deviceId) ||
+        generation !== this.#scheduleGeneration(id, value.deviceId) ||
         claudeScheduleBlocksWork(this.#hostState.read(id), item.kind)
       )
         throw new Error("schedule-paused");
@@ -2853,6 +2855,7 @@ export class ClaudeManagedReadOwner {
       const expiresAt = Date.now() + 15_000;
       this.#permits.set(permitId, {
         sessionId: id,
+        generation,
         item,
         expiresAt,
         revision: Number(latest.revision),

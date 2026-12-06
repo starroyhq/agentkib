@@ -884,21 +884,44 @@ describe("host session-control admission by provider and device", () => {
     expect(host.dispatched).toHaveLength(1);
   });
 
+  it("ignores desktop queue runtime evidence sent by a paired device", async () => {
+    const claudeLive = { status: "running", runtimeBootId: "current-runtime" };
+    const host = await fixture({ claudeLive });
+    const device = await host.device("full");
+    const requestId = randomUUID();
+
+    expect(
+      await device.control(providers[1], "allowed", "queue-add", undefined, {
+        requestId,
+        desktopQueueRuntimeBootId: "previous-runtime",
+      }),
+    ).toMatchObject({ status: 200, body: { accepted: true, requestId } });
+    expect(host.dispatched).toEqual([
+      expect.objectContaining({
+        operation: "queue-add",
+        sessionId: "claude-code:allowed",
+        requestId,
+        deviceId: device.id,
+        runtimeBootId: claudeLive.runtimeBootId,
+      }),
+    ]);
+    expect(host.dispatched[0]).not.toHaveProperty("desktopQueueRuntimeBootId");
+  });
+
   it.each([
     ["scope-missing", undefined, undefined, 3],
-    ["scope-unavailable", claudeQueueAppendScope, null, 3],
+    ["scope-unavailable", claudeQueueAppendScope, { queueAppendScope: null }, 3],
     ["scope-mismatch", "b".repeat(64), undefined, 4],
     ["revision-ahead", claudeQueueAppendScope, undefined, 5],
+    ["binding-unavailable", claudeQueueAppendScope, { executionLocation: "external" }, 4],
+    ["runtime-unavailable", claudeQueueAppendScope, { runtimeBootId: undefined }, 4],
   ] as const)(
     "correlates a desktop queue refusal with %s",
-    async (check, scope, hostScope, expectedRevision) => {
+    async (check, scope, hostLive, expectedRevision) => {
       const trace = vi.fn<(event: LocalRuntimeTraceEvent) => void>();
       const host = await fixture({
         traceRequest: trace,
-        claudeLive: {
-          status: "running",
-          ...(hostScope === null && { queueAppendScope: null }),
-        },
+        claudeLive: { status: "running", ...hostLive },
       });
       const access = await host.service.localRequest("/access");
       const requestId = randomUUID();

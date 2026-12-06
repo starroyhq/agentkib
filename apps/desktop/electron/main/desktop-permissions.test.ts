@@ -53,8 +53,13 @@ it("denies permission checks and requests outside the main renderer's copy contr
   expect(browserSession.setPermissionCheckHandler).toHaveBeenCalledTimes(1);
   const checkPreview = other.setPermissionCheckHandler.mock.calls[0]![0]!;
   expect(checkPreview(preview, "clipboard-sanitized-write", origin, request)).toBe(false);
-  expect(other.setDevicePermissionHandler.mock.calls[0]![0]!).toBeTypeOf("function");
+  const askPreview = other.setPermissionRequestHandler.mock.calls[0]![0]!;
+  askPreview(preview, "media", reply, request);
+  expect(reply).toHaveBeenLastCalledWith(false);
+  const device = other.setDevicePermissionHandler.mock.calls[0]![0]!;
+  expect(device({} as Parameters<typeof device>[0])).toBe(false);
   const capture = other.setDisplayMediaRequestHandler.mock.calls[0]![0]!;
-  capture({} as Parameters<typeof capture>[0], reply);
-  expect(reply).toHaveBeenLastCalledWith({});
+  const captureReply = vi.fn();
+  capture({ videoRequested: true } as Parameters<typeof capture>[0], captureReply);
+  expect(captureReply).toHaveBeenCalledExactlyOnceWith(null);
 });

@@ -43,7 +43,7 @@ export function installDesktopPermissions(
       reply(allows(contents, permission, details.isMainFrame, details.requestingUrl)),
     );
     browserSession.setDevicePermissionHandler(() => false);
-    browserSession.setDisplayMediaRequestHandler((_request, reply) => reply({}));
+    browserSession.setDisplayMediaRequestHandler((_request, reply) => reply(null));
   }
 
   configure(defaultSession);

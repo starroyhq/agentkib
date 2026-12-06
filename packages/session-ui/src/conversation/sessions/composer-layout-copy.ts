@@ -148,7 +148,7 @@ const terms: Record<Locale, Record<string, string>> = {
     medium: "Medium",
     high: "High",
     xhigh: "Extra high",
-    max: "Maximum",
+    max: "Max",
     ultra: "Ultra",
     file: "File",
     directory: "Folder",

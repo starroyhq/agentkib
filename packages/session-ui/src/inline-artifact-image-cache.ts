@@ -82,7 +82,9 @@ export class InlineArtifactImageCache {
           added.pending = undefined;
           for (const [oldKey, oldest] of this.entries) {
             if (this.bytes <= this.maxBytes) break;
-            if (oldest.url) this.remove(oldKey, oldest);
+            // Displayed images and downloads still being handed to readers can exceed the budget.
+            if (oldest.url && oldest.listeners.size === 0 && oldest.readers === 0)
+              this.remove(oldKey, oldest);
           }
           if (added.url) return added.image;
         })

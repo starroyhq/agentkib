@@ -180,6 +180,7 @@ export async function loadInlineFileImage(
       if (
         error.status === 401 ||
         error.code === "access_ended" ||
+        error.code === "permission_denied" ||
         error.code === "artifact_access_changed" ||
         error.code === "artifact_access_denied"
       )

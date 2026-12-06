@@ -211,7 +211,7 @@ export function useSlashCommandMenu({
               aria-disabled={option.disabledReason !== undefined || undefined}
               className={`rounded-md px-2 py-1.5 ${
                 option.disabledReason !== undefined
-                  ? "cursor-not-allowed opacity-50"
+                  ? "cursor-not-allowed text-muted-foreground"
                   : position === index
                     ? "cursor-default bg-accent text-accent-foreground"
                     : "cursor-default"

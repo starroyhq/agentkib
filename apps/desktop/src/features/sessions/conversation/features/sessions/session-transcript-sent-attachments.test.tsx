@@ -292,6 +292,12 @@ describe("sent message attachments", () => {
     expect(cards[2]).toHaveTextContent("older-screenshot.png");
     expect(cards[2]).toHaveTextContent("PNG");
     expect(cards[2]).toHaveTextContent("22 KB");
+    const card = within(cards[2] as HTMLElement);
+    expect(card.getByText("22 KB")).toHaveClass("text-muted-foreground");
+    expect(card.getByText("22 KB").closest(".opacity-60")).toBeNull();
+    expect(card.getByText("older-screenshot.png").parentElement).toHaveClass(
+      "text-muted-foreground",
+    );
     expect(within(cards[2] as HTMLElement).queryByRole("button")).toBeNull();
 
     // No redundant attachment count pill when structured attachments cover all items

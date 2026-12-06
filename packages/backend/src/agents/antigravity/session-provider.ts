@@ -4,7 +4,10 @@ import {
   REMOTE_ERROR_CODES,
 } from "@agentkib/runtime-protocol";
 import { antigravityChoices, antigravityOptionChoices } from "./antigravity-config-options";
-import { AntigravityLocalStore } from "./antigravity-local-store";
+import {
+  AntigravityLocalStore,
+  type AntigravityTrajectoryVersion,
+} from "./antigravity-local-store";
 import { prepareAntigravityLaunch } from "../acp/native-launch";
 import { withPersonStop } from "../../sessions/person-stop";
 import { createHash, randomUUID } from "node:crypto";
@@ -151,7 +154,7 @@ type AntigravityRunnerRecord = AntigravityTarget & {
   runner: AntigravityManagedRunner;
   /** The Project Agent worker tools this connection offered, if any. */
   leadUrl: string | null;
-  idleCliVersion: string | null;
+  idleCliVersion: AntigravityTrajectoryVersion;
   settingsScope: string;
   reloadBeforeNextTurn?: boolean;
   controlStarted?: boolean;
@@ -330,7 +333,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const sessionId = typeof value.sessionId === "string" ? value.sessionId : "";
     let record: AntigravityRunnerRecord;
     try {
-      record = await this.#runner(sessionId);
+      record = await this.#runner(sessionId, "settings");
     } catch (error) {
       return {
         available: false,
@@ -571,7 +574,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         workspaceId: request.workspaceId,
         workspace,
         leadUrl: null,
-        idleCliVersion: version.cli,
+        idleCliVersion: version,
         settingsScope: randomUUID(),
       };
       this.#saveSettings(nativeId, runner.confirmedSettings);
@@ -889,7 +892,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
 
   #rememberIdleVersion(record: AntigravityRunnerRecord) {
     try {
-      record.idleCliVersion = this.#trajectoryVersion(record.nativeId).cli;
+      const version = this.#trajectoryVersion(record.nativeId);
+      const attachedDatabase = record.idleCliVersion.cliDatabaseIdentity;
+      if (attachedDatabase !== null && attachedDatabase !== version.cliDatabaseIdentity)
+        record.reloadBeforeNextTurn = true;
+      else record.idleCliVersion = version;
     } catch {
       record.reloadBeforeNextTurn = true;
     }
@@ -986,10 +993,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
 
   async #runner(
     sessionId: string,
-    allowActiveRunner = false,
+    operation: AntigravityControl["operation"],
     attachment?: ControlAttachment,
   ): Promise<AntigravityRunnerRecord> {
-    const target = await this.#target(sessionId, allowActiveRunner);
+    const target = await this.#target(sessionId, operation === "stop" || operation === "approve");
     const { nativeId, workspaceId, workspace } = target;
     // A change of Project Agent tools takes effect by reconnecting between turns.
     const leadTools = this.leadCapable(sessionId)
@@ -1009,10 +1016,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     )
       throw new Error("stale-or-disabled-control");
     if (cached && current) {
-      if (current.sendEnabled && cached.idleCliVersion !== this.#trajectoryVersion(nativeId).cli)
-        cached.reloadBeforeNextTurn = true;
-      if ((cached.leadUrl === leadUrl && !cached.reloadBeforeNextTurn) || current.status !== "idle")
-        return cached;
+      const latest = current.sendEnabled
+        ? this.#trajectoryVersion(nativeId)
+        : cached.idleCliVersion;
+      const sameDatabase = latest.cliDatabaseIdentity === cached.idleCliVersion.cliDatabaseIdentity;
+      if (cached.idleCliVersion.cli !== latest.cli) cached.reloadBeforeNextTurn = true;
+      // Ordinary WAL/DB updates need a history reload before a turn, not before settings.
+      const reloadForTurn =
+        operation !== "settings" && (cached.leadUrl !== leadUrl || cached.reloadBeforeNextTurn);
+      if (current.status !== "idle" || (sameDatabase && !reloadForTurn)) return cached;
     }
     const pending = this.#runnerFlights.get(sessionId);
     if (pending) return pending;
@@ -1128,7 +1140,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         workspaceId,
         workspace,
         leadUrl: leadTools?.url ?? null,
-        idleCliVersion: this.#trajectoryVersion(nativeId).cli,
+        idleCliVersion: this.#trajectoryVersion(nativeId),
         settingsScope: randomUUID(),
       };
       this.#saveSettings(nativeId, runner.confirmedSettings);
@@ -1179,11 +1191,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       expectedRevision: request.expectedRevision,
       scopedSettings,
     };
-    const record = await this.#runner(
-      request.sessionId,
-      request.operation === "stop" || request.operation === "approve",
-      attachment,
-    );
+    const record = await this.#runner(request.sessionId, request.operation, attachment);
     const live = record.runner.snapshot();
     // Only the caller that opened this idle transport can adopt its startup revisions.
     const opened =
@@ -1308,7 +1316,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           : request.text;
         if (prompt === undefined) throw new Error("missing-text");
         const { version, verify } = await this.#promptAdmission(record.nativeId);
-        if (record.idleCliVersion !== version.cli)
+        if (record.idleCliVersion.cli !== version.cli)
           throw new AcpUndispatchedError("session-open-elsewhere");
         await record.runner.send(
           prompt,
@@ -1349,8 +1357,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         );
       } else if (request.operation === "settings") {
         const { version, verify } = await this.#promptAdmission(record.nativeId);
-        if (record.idleCliVersion !== version.cli)
+        if (record.idleCliVersion.cliDatabaseIdentity !== version.cliDatabaseIdentity)
           throw new AcpUndispatchedError("session-open-elsewhere");
+        if (record.idleCliVersion.cli !== version.cli) record.reloadBeforeNextTurn = true;
         const revision = writeRevision();
         if (request.expectedSettingsScope !== undefined) {
           if (!this.acpEnabled) throw new AcpUndispatchedError(ANTIGRAVITY_ACP_DISABLED);

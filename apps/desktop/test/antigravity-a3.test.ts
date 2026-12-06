@@ -1175,6 +1175,50 @@ describe("Antigravity A3 over isolated ACP", () => {
     expect(peer.prompts()).toEqual([]);
   });
 
+  it.each([
+    { announced: "new-model", replyModel: "new-model", rejection: undefined },
+    {
+      announced: "another-model",
+      replyModel: "new-model",
+      rejection: "stale-or-disabled-control",
+    },
+    { announced: "new-model", replyModel: "native-model", rejection: "session-unavailable" },
+  ])(
+    "handles a model-only write announcing $announced before the reply reports $replyModel",
+    async ({ announced, replyModel, rejection }) => {
+      const f = await fixture();
+      f.setConfigureBehavior((id, config) => {
+        if (id !== "model") return;
+        f.peer("test-worker").update({
+          sessionUpdate: "current_model_update",
+          currentModelId: announced,
+        });
+        config.model = replyModel;
+      });
+      const run = f.makeRuntime("model-announcement");
+      const requestId = randomUUID();
+      const result = await run.direct(f.workerId, "settings", { model: "new-model", requestId });
+      expect(result).toMatchObject(
+        rejection
+          ? { accepted: false, controlOutcome: "unknown", reason: rejection }
+          : { accepted: true, completed: true },
+      );
+      const peer = f.peer("test-worker");
+      expect(
+        peer.frames
+          .filter(({ method }) => method === "session/set_config_option")
+          .map(({ params }) => [params?.configId, params?.value]),
+      ).toEqual([["model", "new-model"]]);
+      expect(peer.prompts()).toEqual([]);
+      const persisted = JSON.parse(
+        await readFile(join(f.root, "antigravity-session-settings.json"), "utf8"),
+      );
+      expect(persisted["test-worker"].model).toBe(rejection ? "native-model" : "new-model");
+      if (rejection)
+        expect(receipt(f.root, requestId)).toMatchObject({ status: "unknown", ack: result });
+    },
+  );
+
   it.each([true, false])(
     "keeps the restricted native policy with settings scope %s",
     async (scoped) => {

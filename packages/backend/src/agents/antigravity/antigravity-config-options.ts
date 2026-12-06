@@ -93,6 +93,19 @@ export function antigravityChoices(options: readonly Record<string, unknown>[]) 
 
 export type AntigravityOptionWrite = { id: string; value: string };
 
+export function antigravityModelEcho(
+  update: Record<string, unknown>,
+  confirmedModel: string | undefined,
+  own?: AntigravityOptionWrite,
+): boolean {
+  return (
+    update.sessionUpdate === "current_model_update" &&
+    typeof update.currentModelId === "string" &&
+    (update.currentModelId === confirmedModel ||
+      (own?.id === "model" && update.currentModelId === own.value))
+  );
+}
+
 export function antigravityOptionsChanged(
   before: readonly Record<string, unknown>[],
   after: readonly Record<string, unknown>[],

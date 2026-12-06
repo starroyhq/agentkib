@@ -3,6 +3,7 @@ import {
   antigravityConfigOptionsOf,
   antigravityModeUpdate,
   antigravityOptionChoices,
+  antigravityModelEcho,
   antigravityOptionsChanged,
   type AntigravityOptionWrite,
   antigravitySettingsInOrder,
@@ -712,10 +713,7 @@ export class AntigravityManagedRunner {
       const displayOnly =
         ["available_commands_update", "usage_update", "session_info_update"].includes(
           String(update.sessionUpdate),
-        ) ||
-        (update.sessionUpdate === "current_model_update" &&
-          !!this.option("model") &&
-          update.currentModelId === this.option("model"));
+        ) || antigravityModelEcho(update, this.option("model"), this.#settingWrite);
       this.#applyUpdate(update, replay);
       settingsChanged = configChanged
         ? antigravityOptionsChanged(priorOptions, this.#confirmedConfig, this.#settingWrite)

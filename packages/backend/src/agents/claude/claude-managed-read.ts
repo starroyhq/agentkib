@@ -402,6 +402,7 @@ export type { ClaudeContinuationOptions } from "./claude-continuation-options";
 
 export type ClaudeManagedSessionOperation = (value: Record<string, unknown>) => Promise<unknown>;
 type ClaudeManagedOperation = (value: Record<string, unknown>, sessionId?: string) => unknown;
+type ClaudeControlContext = { quit?: QuitEvidence; scheduled?: ClaudeSchedulePermit };
 type ClaudeManagedOperationScope = {
   value: Record<string, unknown>;
   id: string;
@@ -986,13 +987,12 @@ export class ClaudeManagedReadOwner {
   async #control(
     value: Record<string, any>,
     id: string,
-    quit?: QuitEvidence,
-    scheduled?: ClaudeSchedulePermit,
+    context?: ClaudeControlContext,
   ): Promise<Record<string, unknown>> {
     return traceClaudeSend(value.operation, async () => {
       const owned = this.#ownerLocks.has(id);
       try {
-        return await this.#controlImpl(value, id, quit, scheduled);
+        return await this.#controlImpl(value, id, context);
       } catch (error) {
         const reason = error instanceof Error ? error.message : "";
         const refusal = measureClaudeSendStage("receiptMs", () =>
@@ -1012,8 +1012,7 @@ export class ClaudeManagedReadOwner {
   async #controlImpl(
     value: Record<string, any>,
     id: string,
-    quit?: QuitEvidence,
-    scheduled?: ClaudeSchedulePermit,
+    { quit, scheduled }: ClaudeControlContext = {},
   ): Promise<Record<string, unknown>> {
     const operation = value.operation as string;
     const requestId = value.requestId;
@@ -2800,8 +2799,7 @@ export class ClaudeManagedReadOwner {
             schedulePermitId: value.permitId,
           },
           id,
-          undefined,
-          permit,
+          { scheduled: permit },
         );
       } finally {
         this.#permits.delete(value.permitId);
@@ -5607,7 +5605,7 @@ export class ClaudeManagedReadOwner {
             text,
           },
           sessionId,
-          evidence,
+          { quit: evidence },
         );
         if (result.accepted === true) {
           // Regular scheduler sends still require idle; pending messages stay behind this turn.

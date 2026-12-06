@@ -612,9 +612,9 @@ test("limits one Agent reaching into another and shared code reaching into an Ag
     [codex]: "export const find = 1;",
     [devin]: 'import { find } from "../codex/executable";',
     "packages/backend/src/agents/codex/other.ts": 'import { find } from "./executable";',
-    "packages/backend/src/agents/codex/session-provider.ts": "export const provider = 1;",
+    "packages/backend/src/agents/codex/session-provider.ts": "export class Provider {}",
     [entry]:
-      'import { provider } from "./agents/codex/session-provider";\nimport { find } from "./agents/codex/executable";',
+      'import { Provider } from "./agents/codex/session-provider";\nimport { find } from "./agents/codex/executable";',
     [registry]: 'import { find } from "../agents/codex/executable";',
     [shared]: 'import type { Find } from "../agents/codex/executable";',
   };
@@ -725,9 +725,9 @@ test("assembly files hand on imported Agent code only as counted exports", () =>
   const entry = "packages/backend/src/index.ts";
   const sources = {
     [executable]: "export const find = 1;",
-    "packages/backend/src/agents/claude/session-provider.ts": "export const provider = 1;",
+    "packages/backend/src/agents/claude/session-provider.ts": "export class Provider {}",
     [registry]: 'import { find } from "../agents/codex/executable";\nregister(find);',
-    [entry]: 'import { provider } from "./agents/claude/session-provider";\nstart(provider);',
+    [entry]: 'import { Provider } from "./agents/claude/session-provider";\nstart(Provider);',
   };
   const topLevel = { ...empty, backendTopLevel: 1 };
   assert.deepEqual(none(sources, topLevel), []);
@@ -743,7 +743,7 @@ test("assembly files hand on imported Agent code only as counted exports", () =>
       'import * as codex from "../agents/codex/executable";\nexport const find = codex.find;',
     ],
     [registry, 'import { find } from "../agents/codex/executable";\nexport default find;'],
-    [entry, 'import { provider } from "./agents/claude/session-provider";\nexport { provider };'],
+    [entry, 'import { Provider } from "./agents/claude/session-provider";\nexport { Provider };'],
   ]) {
     const errors = none({ ...sources, [file]: source }, topLevel);
     assert.equal(errors.length, 1, source);
@@ -755,6 +755,45 @@ test("assembly files hand on imported Agent code only as counted exports", () =>
   assert.deepEqual(captureBaseline(scan({ ...sources, [shared]: forwarded })).agentCoupling, {
     [`${shared} -> agents/codex`]: 1,
   });
+});
+
+test("an Agent's session-provider exports only the Provider class it declares", () => {
+  const file = "packages/backend/src/agents/claude/session-provider.ts";
+  const valid = [
+    'import { boot } from "./claude-host-state";',
+    "export type ProviderOptions = { boot: typeof boot };",
+    "export interface ProviderState { ready: boolean }",
+    "export class ClaudeSessionProvider {}",
+  ].join("\n");
+  assert.deepEqual(scanSource(file, valid).providerExports, []);
+  for (const [extra, problem] of [
+    ["export function helper() {}", /may only export its Provider class/],
+    ['export { boot } from "./claude-host-state";', /must not re-export other modules/],
+    ["export { boot };", /may only export its Provider class, declared with export class/],
+    ['export * from "./claude-host-state";', /must not re-export other modules/],
+    ["export const helper = boot;", /may only export its Provider class/],
+    ["export default boot;", /may only export its Provider class/],
+  ]) {
+    const errors = violations(scan({ [file]: `${valid}\n${extra}` }), empty, new Map());
+    assert.equal(errors.length, 1, extra);
+    assert.match(errors[0], /session-provider\.ts:5: an Agent's session-provider /, extra);
+    assert.match(errors[0], problem, extra);
+  }
+  const none = violations(
+    scan({ [file]: valid.replace("export class", "class") }),
+    empty,
+    new Map(),
+  );
+  assert.equal(none.length, 1);
+  assert.match(none[0], /must export exactly one Provider class, found 0/);
+  // Only the registration module itself is held to this; tests and other files are not.
+  assert.deepEqual(
+    scanSource(
+      "packages/backend/src/agents/claude/session-provider.test.ts",
+      `${valid}\nexport const x = 1;`,
+    ).providerExports,
+    [],
+  );
 });
 
 test("tightening lowers the counted dependency sections to what is left", () => {

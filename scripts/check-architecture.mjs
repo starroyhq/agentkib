@@ -178,7 +178,9 @@ export function scanSource(file, source) {
   const processImports = [];
   const markers = new Map();
   const imports = [];
-  if (!jsFamilyFile.test(file)) return { size, agentJudgments, markers, processImports, imports };
+  const providerExports = [];
+  if (!jsFamilyFile.test(file))
+    return { size, agentJudgments, markers, processImports, imports, providerExports };
 
   const { program, comments, errors } = parseSync(file, source, { sourceType: "unambiguous" });
   if (errors.length) {
@@ -294,7 +296,51 @@ export function scanSource(file, source) {
       position += line.length + 1;
     }
   }
-  return { size, agentJudgments, markers, processImports, imports };
+  if (providerRegistration.test(file) && productFile(file))
+    providerExports.push(...providerExportProblems(program));
+  return { size, agentJudgments, markers, processImports, imports, providerExports };
+}
+
+const typeDeclarations = new Set(["TSInterfaceDeclaration", "TSTypeAliasDeclaration"]);
+
+/**
+ * An Agent's session-provider module is the one module the backend entry may import from freely,
+ * so its only runtime export is the Provider class it declares.
+ */
+function providerExportProblems(program) {
+  const problems = [];
+  let classes = 0;
+  for (const statement of program.body) {
+    if (statement.type === "ExportAllDeclaration") {
+      if (statement.exportKind !== "type")
+        problems.push({ start: statement.start, message: "must not re-export other modules" });
+    } else if (statement.type === "ExportNamedDeclaration") {
+      if (statement.exportKind === "type") continue;
+      const declaration = statement.declaration;
+      if (declaration?.type === "ClassDeclaration" && !declaration.declare) classes += 1;
+      else if (declaration && !typeDeclarations.has(declaration.type) && !declaration.declare)
+        problems.push({ start: statement.start, message: "may only export its Provider class" });
+      else if (
+        !declaration &&
+        (statement.specifiers ?? []).some((part) => part.exportKind !== "type")
+      )
+        problems.push({
+          start: statement.start,
+          message: statement.source
+            ? "must not re-export other modules"
+            : "may only export its Provider class, declared with export class",
+        });
+    } else if (statement.type === "ExportDefaultDeclaration") {
+      if (statement.declaration?.type === "ClassDeclaration") classes += 1;
+      else problems.push({ start: statement.start, message: "may only export its Provider class" });
+    }
+  }
+  if (classes !== 1)
+    problems.push({
+      start: 0,
+      message: `must export exactly one Provider class, found ${classes}`,
+    });
+  return problems;
 }
 
 function packageOf(file) {
@@ -639,7 +685,12 @@ export function violations(files, baseline, registry, movedMarkers = new Set()) 
     errors.push(
       `packages/backend/src: ${facts.backendTopLevel} top-level files exceed the ${topLevelLimit}-file budget. Put new files in a directory. ${tightenHint}`,
     );
-  for (const [file, { source, size, agentJudgments, markers, processImports = [] }] of files) {
+  for (const [file, scanned] of files) {
+    const { source, size, agentJudgments, markers, processImports = [] } = scanned;
+    for (const { start, message } of scanned.providerExports ?? [])
+      errors.push(
+        `${file}:${resolvedLine(source, start)}: an Agent's session-provider ${message}. The backend entry imports this module without a budget.`,
+      );
     for (const position of processImports)
       errors.push(
         `${file}:${resolvedLine(source, position)}: ACP adapters must launch through native-launch tickets.`,

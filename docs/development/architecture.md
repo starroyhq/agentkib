@@ -44,7 +44,7 @@ rollout_tmp=$(mktemp "$rollout_dir/session-scope-rollout.XXXXXX") &&
 
 `control-delivery` 行用于对齐收到控制请求、运行时拒绝、Claude 修订准入、终端桥交出命令及回执查询结果。只针对 UUID v4 请求号记录短指纹，取小写请求号的 SHA-256 十六进制前 16 位。桌面和后台可用同一指纹对时，不记录会话、设备、租约或修订原值。`offered` 表示宿主已交给插件轮询响应，原生是否执行仍由回执确认。`missing` 表示这次查询没找到回执，不能据此重发。旧诊断读取器跳过新行，不影响其余记录。
 
-Devin 的 `/usage` 读取失败时记录一条 `devin-usage-probe`，字段为固定失败阶段和已核对的 CLI 数字版本。版本取自同一可执行文件最近一次 ACP 就绪检查。面板、账号、路径和原始错误都不写入诊断。
+Devin 的 `/usage` 读取失败时记录一条 `devin-usage-probe`，字段为固定失败阶段和已核对的 CLI 数字版本。版本取自同一可执行文件最近一次 ACP 就绪检查。诊断报告保留最近 50 条。面板、账号、路径和原始错误都不写入诊断。
 
 配对请求的 `host-received` 和 `receipt` 可带 `transport`。`direct` 对应宿主的配对 TLS 直连入口，`relay` 对应 FRP 中继入口。宿主用进程内回环连接匹配入口，日志只记固定标签。两次记录各取当次请求的入口，所以可以看出发送和查回执之间切换了线路。读不到入口证据时省略该字段。旧行仍可读，`source` 的 `desktop`、`lan` 和 `paired` 口径照旧。
 

@@ -243,7 +243,10 @@ export function readDevinUsage(
   } catch {
     return Promise.resolve(unavailable("spawn-failed"));
   }
-  if (!child) return Promise.resolve(unavailable("pty-unavailable"));
+  if (!child) {
+    const supported = process.platform === "darwin" || process.platform === "linux";
+    return Promise.resolve(unavailable(supported ? "pty-unavailable" : "platform-unsupported"));
+  }
   const terminal = child;
   return new Promise((resolve) => {
     // What Devin shows before `/usage` is typed (only its start is read), and what follows Enter.
@@ -280,10 +283,15 @@ export function readDevinUsage(
       finished = true;
       for (const timer of timers.splice(0)) clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
-      resolve(
-        windows ??
-          unavailable(stage ?? (answer === null ? "terminal-not-ready" : "panel-unrecognized")),
-      );
+      if (windows) resolve(windows);
+      else {
+        const defaultStage = answer === null ? "terminal-not-ready" : "panel-unrecognized";
+        const reportedLoginFailure =
+          !typed &&
+          (stage === undefined || stage === "terminal-exited") &&
+          usageFailure(screenText(screen)) === "not-logged-in";
+        resolve(unavailable(reportedLoginFailure ? "not-logged-in" : (stage ?? defaultStage)));
+      }
       try {
         terminal.stdin?.end();
       } catch {

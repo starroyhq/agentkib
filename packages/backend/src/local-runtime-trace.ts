@@ -268,6 +268,7 @@ const claudeOwnerProbeFailures = [
 export type ClaudeOwnerProbeFailure = (typeof claudeOwnerProbeFailures)[number];
 
 const devinUsageProbeFailures = [
+  "platform-unsupported",
   "pty-unavailable",
   "spawn-failed",
   "workspace-trust-required",

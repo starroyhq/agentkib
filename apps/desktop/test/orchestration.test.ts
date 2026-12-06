@@ -4948,6 +4948,30 @@ describe("Project Agent supervision", () => {
     expect(calls).toEqual([expect.objectContaining({ sessionId: WORKER, operation: "send" })]);
   });
 
+  it("does not send after the announced Devin reset when quota refresh fails", async () => {
+    const refresh = vi.fn(async () => false);
+    const { orchestration, lives, calls } = await supervised({
+      agent: "devin",
+      refreshWorkerUsageLimit: refresh,
+    });
+    const resetsAt = now - 10_000;
+    lives.set(WORKER, {
+      status: "idle",
+      sendEnabled: true,
+      usageLimit: { kind: "weekly", resetsAt, continueAt: null },
+    });
+    expect(
+      parse(await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "next" })),
+    ).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "worker-usage-limited",
+      resetsAt,
+    });
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(WORKER);
+    expect(calls).toEqual([]);
+  });
+
   it("does not send on an expired marker when account limits cannot be verified", async () => {
     const refresh = vi.fn(async () => false);
     const { orchestration, lives, calls } = await supervised({ refreshWorkerUsageLimit: refresh });

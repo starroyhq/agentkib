@@ -14,6 +14,7 @@ const RECENT_STALLS = 50;
 const RECENT_FAILURES = 50;
 const RECENT_DELEGATION_PAUSES = 50;
 const RECENT_CONTROL_DELIVERY = 50;
+const RECENT_DEVIN_USAGE_PROBES = 50;
 const RECENT_READ_DEADLINES = 50;
 const RECENT_EVENT_LOOP_DELAYS = 60;
 const REQUEST_GROUPS = 32;
@@ -22,6 +23,7 @@ const REQUEST_OUTCOME_GROUPS = 128;
 type Stall = Extract<LocalRuntimeTraceRow, { kind: "stall" }>;
 type DelegationPause = Extract<LocalRuntimeTraceRow, { kind: "delegation-pause" }>;
 type ControlDelivery = Extract<LocalRuntimeTraceRow, { kind: "control-delivery" }>;
+type DevinUsageProbe = Extract<LocalRuntimeTraceRow, { kind: "devin-usage-probe" }>;
 type ReadDeadline = Extract<LocalRuntimeTraceRow, { kind: "read-deadline" }>;
 type EventLoopDelay = Extract<LocalRuntimeTraceRow, { kind: "event-loop-delay" }>;
 type Request = Extract<LocalRuntimeTraceRow, { kind: "request" }>;
@@ -141,6 +143,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
   const recentStalls: Stall[] = [];
   const recentFailures: FailureSample[] = [];
   const recentControlDelivery: ControlDelivery[] = [];
+  const recentDevinUsageProbes: DevinUsageProbe[] = [];
   const recentDelegationPauses: DelegationPause[] = [];
   const recentReadDeadlines: ReadDeadline[] = [];
   const recentEventLoopDelays: EventLoopDelay[] = [];
@@ -211,6 +214,8 @@ export async function readRuntimeDiagnostics(dataDir: string) {
           keepRecent(recentDelegationPauses, row, RECENT_DELEGATION_PAUSES);
         if (row.kind === "control-delivery")
           keepRecent(recentControlDelivery, row, RECENT_CONTROL_DELIVERY);
+        if (row.kind === "devin-usage-probe")
+          keepRecent(recentDevinUsageProbes, row, RECENT_DEVIN_USAGE_PROBES);
         if (row.kind === "read-deadline")
           keepRecent(recentReadDeadlines, row, RECENT_READ_DEADLINES);
         if (row.kind === "event-loop-delay")
@@ -321,6 +326,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     recentStalls,
     recentFailures,
     recentControlDelivery,
+    recentDevinUsageProbes,
     recentDelegationPauses,
     recentReadDeadlines,
     recentEventLoopDelays,

@@ -11,9 +11,11 @@ import {
   devinUsageWindows,
   readDevinUsage,
 } from "../../../packages/backend/src/agents/devin/devin-usage";
+import * as runtimeDiagnostics from "../../../packages/backend/src/local-runtime-activity";
 
 const roots: string[] = [];
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -103,7 +105,7 @@ describe("Devin's /usage panel", () => {
  * A stand-in for Devin's interactive CLI in a pseudo-terminal: it marks itself idle as Devin
  * does (OSC 7501), answers `/usage` typed and then entered, and logs the keys it got.
  */
-function fakeRepl(mode: "panel" | "trust" | "silent" | "logged-out") {
+function fakeRepl(mode: "panel" | "trust" | "silent" | "logged-out" | "logged-out-start") {
   const root = mkdtempSync(path.join(tmpdir(), "agentkib-devin-usage-"));
   roots.push(root);
   const log = path.join(root, "keys.log");
@@ -118,6 +120,9 @@ log("start " + process.stdin.isTTY + " " + process.stdout.columns);
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
 const mode = ${JSON.stringify(mode)};
 if (mode === "trust") out(" Do you trust the authors of this directory?\\n 1 Yes, trust\\n 2 No, exit\\n");
+else if (mode === "logged-out-start") {
+  process.stdout.write(" Not logged in.\\n", () => process.exit(0));
+}
 else if (mode !== "silent") out(${JSON.stringify(STATUS_LINE)} + "\\u001b]7501;state=idle:app=devin\\u001b\\\\");
 let typed = "";
 process.stdin.on("data", (chunk) => {
@@ -198,13 +203,18 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
 
     it("never answers a question Devin asks first, such as trusting the folder", async () => {
       const devin = fakeRepl("trust");
+      const trace = vi.spyOn(runtimeDiagnostics, "recordLocalRuntimeTrace");
       expect(await readDevinUsage(devin.executable, devin.root, { ...process.env })).toBeNull();
+      expect(trace).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ kind: "devin-usage-probe", stage: "workspace-trust-required" }),
+      );
       expect(devin.keys()).not.toContain("keys");
       expect(await ended(devin.alive)).toBe(true);
     });
 
     it("gives up in time when Devin never takes input", async () => {
       const devin = fakeRepl("silent");
+      const trace = vi.spyOn(runtimeDiagnostics, "recordLocalRuntimeTrace");
       const started = Date.now();
       expect(
         await readDevinUsage(
@@ -214,14 +224,29 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
           { timeoutMs: 1_500 },
         ),
       ).toBeNull();
+      expect(trace).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ kind: "devin-usage-probe", stage: "terminal-not-ready" }),
+      );
       expect(Date.now() - started).toBeLessThan(5_000);
       expect(devin.keys()).not.toContain("keys");
       expect(await ended(devin.alive)).toBe(true);
     });
 
-    it("reads nothing when /usage has no data for this login", async () => {
-      const devin = fakeRepl("logged-out");
-      expect(await readDevinUsage(devin.executable, devin.root, { ...process.env })).toBeNull();
+    it.each(["logged-out", "logged-out-start"] as const)("reports a %s CLI", async (mode) => {
+      const devin = fakeRepl(mode);
+      const trace = vi.spyOn(runtimeDiagnostics, "recordLocalRuntimeTrace");
+      expect(
+        await readDevinUsage(
+          devin.executable,
+          devin.root,
+          { ...process.env },
+          { timeoutMs: 1_500 },
+        ),
+      ).toBeNull();
+      expect(trace).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ kind: "devin-usage-probe", stage: "not-logged-in" }),
+      );
+      if (mode === "logged-out-start") expect(devin.keys()).not.toContain("keys");
       expect(await ended(devin.alive)).toBe(true);
     });
 

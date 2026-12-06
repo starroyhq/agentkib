@@ -2546,11 +2546,17 @@ export class OrchestrationService {
           reason: REMOTE_ERROR_CODES.workerTaskRegistrationFailed,
         };
       }
-      return defer
-        ? defer.call(this.lanes, request, this.#deferredCodexOwner(lead, lane), desktopOwnerHandoff)
-        : intent
-          ? this.lanes.control(request, intent)
-          : this.lanes.control(request);
+      if (defer)
+        return defer.call(
+          this.lanes,
+          request,
+          this.#deferredCodexOwner(lead, lane),
+          desktopOwnerHandoff,
+        );
+      if (intent) return this.lanes.control(request, intent);
+      if (operation === "send" && live.executionMode === "acp-managed")
+        return this.lanes.control(request, undefined, undefined, revalidate);
+      return this.lanes.control(request);
     });
     const { result } = reply;
     if (result.controlOutcome === "not-dispatched")

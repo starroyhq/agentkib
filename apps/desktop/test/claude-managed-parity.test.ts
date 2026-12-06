@@ -4947,6 +4947,68 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it("queues a Worker task once when the running Claude turn ends after its snapshot", async () => {
+      const firstTurnId = randomUUID();
+      const firstFinished = deferred<void>();
+      const queuedFinished = deferred<void>();
+      let queuedTurnId: string | undefined;
+      const f = fixture("2.1.286", 0, "queue-append", (live) => {
+        if (live.status !== "idle") return;
+        if (live.turnId === firstTurnId) firstFinished.resolve();
+        if (queuedTurnId && live.turnId === queuedTurnId) queuedFinished.resolve();
+      });
+      const { sessionId } = await create(f.owner);
+      const { lead, authority, nativeControl, brief } = await workerReviewFixture(f, sessionId);
+      await control(f.owner, sessionId, "send", { requestId: firstTurnId, text: "First turn" });
+      await f.waitForResultGate(firstTurnId);
+      const running = await f.owner.live(sessionId, true);
+      expect(running.status).toBe("running");
+      expect(running.queueAppendScope).toMatch(/^[a-f0-9]{64}$/);
+
+      nativeControl.mockImplementationOnce(async (request) => {
+        expect(request).toMatchObject({
+          operation: "queue-add",
+          expectedRevision: running.revision,
+        });
+        f.releaseResult(firstTurnId);
+        await firstFinished.promise;
+        const idle = await f.owner.live(sessionId, true);
+        expect(Number(idle.revision)).toBeGreaterThan(Number(running.revision));
+        expect(idle.queueAppendScope).toBe(running.queueAppendScope);
+        return f.owner.request(claudeWorkerControlInput(request));
+      });
+
+      const response = await authority.call(lead, "worker_send", {
+        worker: brief.reviewer,
+        text: "Worker follow-up",
+      });
+      expect(JSON.parse(response.text), response.text).toMatchObject({
+        accepted: true,
+        operation: "queue-add",
+      });
+      expect(nativeControl).toHaveBeenCalledTimes(1);
+      const [request] = nativeControl.mock.calls[0]!;
+      const readQueue = () => new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId).work;
+      expect(readQueue()).toMatchObject([
+        { originRequestId: request.requestId, status: "pending" },
+      ]);
+      await f.owner.request(claudeWorkerControlInput(request));
+      expect(readQueue()).toHaveLength(1);
+      const permit = await prepare(f.owner, sessionId);
+      queuedTurnId = permit.requestId;
+      expect(await dispatch(f.owner, permit)).toMatchObject({ accepted: true });
+      await f.waitForResultGate(permit.requestId);
+      f.releaseResult(permit.requestId);
+      await queuedFinished.promise;
+      expect((await next(f.owner, sessionId)).next).toBeNull();
+      expect(
+        f
+          .frames()
+          .filter(({ type }) => type === "user")
+          .map(({ uuid }) => uuid),
+      ).toEqual([firstTurnId, permit.requestId]);
+    });
+
     it("appends to the same managed queue when a turn has advanced the live revision", async () => {
       const firstTurnId = randomUUID();
       const firstFinished = deferred<void>();

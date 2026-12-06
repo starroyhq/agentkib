@@ -2517,6 +2517,11 @@ export class OrchestrationService {
       deviceId: lead.deviceId,
       runtimeBootId: live.runtimeBootId,
       expectedRevision: live.revision,
+      ...(operation === "queue-add" &&
+        live.executionMode === "claude-managed" &&
+        typeof live.queueAppendScope === "string" && {
+          expectedQueueAppendScope: live.queueAppendScope,
+        }),
       experimentalEnabled: true,
       ...(operation === "steer" || codexWorkerTurn ? { turnId: live.turnId } : {}),
       text: task,

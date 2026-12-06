@@ -132,6 +132,7 @@ function QuestionOptions({
             aria-label={recommended ? `${label} · ${t.recommended}` : label}
             disabled={disabled}
             data-question-option
+            data-session-disabled-action={disabled || undefined}
             tabIndex={disabled ? -1 : undefined}
             className={`${questionOptionBase} ${embedded ? "py-2" : "py-2.5"} ${
               checked

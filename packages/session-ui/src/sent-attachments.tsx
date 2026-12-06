@@ -103,7 +103,7 @@ function SentFileCardBody({
           (classification.badge || sizeLabel) && (
             <div className="flex max-w-full flex-col items-center gap-0.5">
               {classification.badge && (
-                <span className="rounded bg-foreground/[0.07] px-1.5 py-0.5 text-[9px] font-semibold leading-none tracking-wide text-muted-foreground">
+                <span className="text-[9px] font-semibold leading-none tracking-wide text-muted-foreground">
                   {classification.badge}
                 </span>
               )}

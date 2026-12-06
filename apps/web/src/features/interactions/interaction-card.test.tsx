@@ -83,7 +83,9 @@ describe("question card", () => {
     const { answers } = renderQuestion(request);
     expect(screen.getByRole("heading", { name: "选择方案" })).toBeVisible();
     expect(screen.getByText("说明 A")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "方案 A" }));
+    const available = screen.getByRole("button", { name: "方案 A" });
+    expect(available).not.toHaveAttribute("data-session-disabled-action");
+    fireEvent.click(available);
     expect(screen.getByRole("heading", { name: "选择功能" })).toBeVisible();
     expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
     fireEvent.click(screen.getByRole("checkbox", { name: "搜索" }));
@@ -231,7 +233,7 @@ describe("question card", () => {
     const opt1 = within(card).getByRole("button", { name: "7 条都做" });
     expect(opt1).toBeDisabled();
     expect(opt1).toHaveAttribute("tabindex", "-1");
-    expect(opt1).toHaveClass("disabled:text-muted-foreground");
+    expect(opt1).toHaveAttribute("data-session-disabled-action", "true");
     expect(opt1).not.toHaveClass("disabled:opacity-50");
     const preview = within(card).getByText("包含全部调整");
     expect(preview.parentElement).toHaveClass("bg-muted");

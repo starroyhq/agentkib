@@ -129,10 +129,6 @@ const isDevelopmentApp = process.env.AGENTKIB_DEV === "1" || !app.isPackaged;
 const updatesManagedByStore = process.windowsStore === true;
 const devServerUrl = process.env.ELECTRON_RENDERER_URL ?? process.env.VITE_DEV_SERVER_URL;
 const desktopLivePreview = new DesktopLivePreview();
-const desktopWebLinkPreview = new DesktopWebLinkPreview(() => [
-  ...(webAccess?.previewPorts() ?? []),
-  ...(lanWebAccess?.previewPorts() ?? []),
-]);
 const appDisplayName = isDevelopmentApp ? "AgentKib Dev" : "AgentKib";
 const appFlavor = isDevelopmentApp ? "ai.agentkib.dev" : "ai.agentkib";
 app.setName(appDisplayName);
@@ -922,7 +918,10 @@ function sendRendererEvent(channel: string, payload: unknown): void {
 }
 
 function registerShellIpc(): void {
-  desktopWebLinkPreview.register(handle, () => mainWindow);
+  new DesktopWebLinkPreview(() => [
+    ...(webAccess?.previewPorts() ?? []),
+    ...(lanWebAccess?.previewPorts() ?? []),
+  ]).register(handle, () => mainWindow);
   desktopLivePreview.register(
     handle,
     () => mainWindow,

@@ -467,7 +467,7 @@ describe("menu bar popover P13 user todos", () => {
   });
   afterEach(cleanup);
 
-  it("merges approvals and active todos in one priority group, and keeps Needs you heading when 0 todos exist", async () => {
+  it("switches priority group heading dynamically across combined, approval-only, and todo-only states", async () => {
     state.sessions = [
       {
         id: "approval-1",
@@ -520,6 +520,133 @@ describe("menu bar popover P13 user todos", () => {
     await renderPopoverWithTodos([]);
     const approvalOnlySection = await screen.findByRole("region", { name: home.needsYou });
     expect(within(approvalOnlySection).getByRole("heading")).toHaveTextContent(`${home.needsYou}1`);
+
+    cleanup();
+    state.sessions = [];
+    await renderPopoverWithTodos([todoEntry()]);
+    const todoOnlySection = await screen.findByRole("region", { name: todoCopy.groupTitle });
+    expect(within(todoOnlySection).getByRole("heading")).toHaveTextContent(
+      `${todoCopy.groupTitle}1`,
+    );
+  });
+
+  it("expands only one priority card at a time across approvals and todos, and routes overflow to main home", async () => {
+    state.sessions = [
+      {
+        id: "approval-1",
+        workspace_id: "workspace",
+        agent: "codex",
+        title: "Fix CSV timezone export",
+        updated_at: "2026-12-06T09:00:00.000Z",
+        archived: false,
+        sidechain: false,
+        availability: "readable",
+        continuation: { status: "awaiting-approval" },
+      },
+    ];
+    await renderPopoverWithTodos([
+      todoEntry({
+        id: "todo-1",
+        number: 12,
+        title: "Offline merge strategy",
+        urgency: "blocking",
+        updatedAt: "2026-12-06T09:30:00.000Z",
+      }),
+      todoEntry({
+        id: "todo-2",
+        number: 13,
+        title: "Release channel policy",
+        urgency: "normal",
+        updatedAt: "2026-12-06T09:20:00.000Z",
+      }),
+      todoEntry({
+        id: "todo-3",
+        number: 14,
+        title: "Archive old snapshots",
+        urgency: "normal",
+        updatedAt: "2026-12-06T09:10:00.000Z",
+      }),
+      todoEntry({
+        id: "todo-4",
+        number: 15,
+        title: "Hidden fifth priority item",
+        urgency: "normal",
+        updatedAt: "2026-12-06T09:00:00.000Z",
+      }),
+    ]);
+
+    const prioritySection = await screen.findByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    expect(within(prioritySection).getByRole("heading")).toHaveTextContent(
+      `${tr("menubar.needsYouWithTodos")}5`,
+    );
+    expect(within(prioritySection).getAllByRole("listitem")).toHaveLength(4);
+    expect(screen.queryByText(/Hidden fifth priority item/)).not.toBeInTheDocument();
+
+    const approvalButton = within(prioritySection).getByRole("button", {
+      name: /Fix CSV timezone export/,
+    });
+    const firstTodoButton = within(prioritySection).getByRole("button", {
+      name: /#12 Offline merge strategy/,
+    });
+    const secondTodoButton = within(prioritySection).getByRole("button", {
+      name: /#13 Release channel policy/,
+    });
+
+    // First approval starts expanded while todos stay collapsed.
+    expect(approvalButton).toHaveAttribute("aria-expanded", "true");
+    expect(firstTodoButton).toHaveAttribute("aria-expanded", "false");
+    expect(secondTodoButton).toHaveAttribute("aria-expanded", "false");
+
+    // Expanding a todo collapses the approval card.
+    fireEvent.click(firstTodoButton);
+    expect(approvalButton).toHaveAttribute("aria-expanded", "false");
+    expect(firstTodoButton).toHaveAttribute("aria-expanded", "true");
+    expect(secondTodoButton).toHaveAttribute("aria-expanded", "false");
+
+    // Expanding another todo collapses the first todo card.
+    fireEvent.click(secondTodoButton);
+    expect(approvalButton).toHaveAttribute("aria-expanded", "false");
+    expect(firstTodoButton).toHaveAttribute("aria-expanded", "false");
+    expect(secondTodoButton).toHaveAttribute("aria-expanded", "true");
+
+    // Clicking overflow row opens the main window home page.
+    fireEvent.click(
+      within(prioritySection).getByRole("button", {
+        name: tr("menubar.priorityOverflow", { count: 1 }),
+      }),
+    );
+    expect(shell.openMain).toHaveBeenCalledWith({ page: "home", configure_popover: false });
+  });
+
+  it("toggles top and bottom scroll fade masks based on overflow and scroll position", () => {
+    renderPopover();
+    const scroller = document.querySelector<HTMLDivElement>(".menubar-scroll");
+    expect(scroller).not.toBeNull();
+    expect(scroller).toHaveAttribute("data-scroll-fade", "none");
+
+    let metrics = { scrollTop: 0, clientHeight: 360, scrollHeight: 520 };
+    Object.defineProperties(scroller!, {
+      scrollTop: { configurable: true, get: () => metrics.scrollTop },
+      clientHeight: { configurable: true, get: () => metrics.clientHeight },
+      scrollHeight: { configurable: true, get: () => metrics.scrollHeight },
+    });
+
+    fireEvent(window, new Event("resize"));
+    expect(scroller).toHaveAttribute("data-scroll-fade", "bottom");
+
+    metrics = { scrollTop: 48, clientHeight: 360, scrollHeight: 520 };
+    fireEvent.scroll(scroller!);
+    expect(scroller).toHaveAttribute("data-scroll-fade", "both");
+
+    metrics = { scrollTop: 160, clientHeight: 360, scrollHeight: 520 };
+    fireEvent.scroll(scroller!);
+    expect(scroller).toHaveAttribute("data-scroll-fade", "top");
+
+    metrics = { scrollTop: 0, clientHeight: 360, scrollHeight: 320 };
+    fireEvent(window, new Event("resize"));
+    expect(scroller).toHaveAttribute("data-scroll-fade", "none");
   });
 
   it("resolves a single-choice todo inline with anti-double-click protection and clears it on success", async () => {
@@ -530,7 +657,9 @@ describe("menu bar popover P13 user todos", () => {
     });
 
     const row = await screen.findByRole("button", { name: /#12 Offline merge strategy/ });
-    expect(screen.getByRole("heading", { name: /Needs you · To-dos/ })).toHaveTextContent("1");
+    expect(
+      screen.getByRole("heading", { name: new RegExp(todoCopy.groupTitle) }),
+    ).toHaveTextContent("1");
     fireEvent.click(row);
 
     const mergeOption = screen.getByRole("button", { name: /Merge changes/ });

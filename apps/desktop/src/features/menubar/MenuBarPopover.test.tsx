@@ -6,11 +6,17 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Approval, Live, UserTodoEntry } from "@agentkib/web-client";
-import { homeSessionCopy, interactionCardCopy, readStateCopy } from "@agentkib/session-ui";
+import {
+  homeSessionCopy,
+  interactionCardCopy,
+  readStateCopy,
+  userTodoCopy,
+} from "@agentkib/session-ui";
 import { initializeI18n, tr } from "@/core/i18n";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import type { HomeReplies } from "@/features/home/home-replies";
 import { homeSessionGroups } from "@/features/home/home-sessions";
+import { computeScrollFade } from "./MenuBarPopover";
 import { filterMenuBarReview, MenuBarSessions, summarizeMenuBarRunning } from "./menubar-sessions";
 import { isInlinePopoverTodo, selectMenuBarTodos, type MenuBarTodosModel } from "./menubar-todos";
 import { MenuBarRemote, MenuBarRemotePill, useMenuBarRemote } from "./menubar-remote";
@@ -906,5 +912,166 @@ describe("menu bar P13 todos selector and priority group", () => {
     expect(items[0]).toHaveTextContent("Fix the login timeout");
     expect(items[1]).toHaveTextContent("#12 Offline merge strategy");
     expect(items[2]).toHaveTextContent("#13 Run database migration");
+  });
+
+  it("caps the priority group at 4 items with approvals/questions first, keeps real total count, and opens home on overflow click", () => {
+    const onOpenHome = vi.fn();
+    const todos = [1, 2, 3, 4].map((index) =>
+      makeTodo(`t-${index}`, 10 + index, {
+        title: `Todo item ${index}`,
+        urgency: index === 1 ? "blocking" : "normal",
+        updatedAt: `2026-12-06T09:0${index}:00.000Z`,
+      }),
+    );
+    const todosModel: MenuBarTodosModel = {
+      entries: selectMenuBarTodos(todos),
+      canWrite: true,
+      busy: new Set(),
+      feedback: new Map(),
+      sourceSession: () => undefined,
+      workspaceName: () => workspace.name,
+      onChoose: vi.fn(),
+      onOpenSource: vi.fn(),
+    };
+    const groups = homeSessionGroups([approvalSession, questionSession], { recent: 0 });
+    render(
+      <MenuBarSessions
+        groups={groups}
+        todos={todosModel}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+        onOpenHome={onOpenHome}
+      />,
+    );
+
+    const prioritySection = screen.getByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    expect(within(prioritySection).getByRole("heading")).toHaveTextContent(
+      `${tr("menubar.needsYouWithTodos")}6`,
+    );
+    const items = within(prioritySection).getAllByRole("listitem");
+    expect(items).toHaveLength(4);
+    expect(items[0]).toHaveTextContent("Fix the login timeout");
+    expect(items[1]).toHaveTextContent("Write the API docs");
+    expect(items[2]).toHaveTextContent("#11 Todo item 1");
+    expect(items[3]).toHaveTextContent("#14 Todo item 4");
+
+    const overflowButton = within(prioritySection).getByRole("button", {
+      name: tr("menubar.priorityOverflow", { count: 2 }),
+    });
+    fireEvent.click(overflowButton);
+    expect(onOpenHome).toHaveBeenCalledOnce();
+  });
+
+  it("uses dynamic three-way priority headings and hides overflow when at or below 4 items", () => {
+    const todoCopy = userTodoCopy("en-US");
+    const todos = [1, 2, 3, 4, 5].map((index) =>
+      makeTodo(`only-${index}`, 20 + index, {
+        title: `Only todo ${index}`,
+        updatedAt: `2026-12-06T09:0${index}:00.000Z`,
+      }),
+    );
+    const makeModel = (entries: UserTodoEntry[]): MenuBarTodosModel => ({
+      entries: selectMenuBarTodos(entries),
+      canWrite: true,
+      busy: new Set(),
+      feedback: new Map(),
+      sourceSession: () => undefined,
+      workspaceName: () => workspace.name,
+      onChoose: vi.fn(),
+      onOpenSource: vi.fn(),
+    });
+
+    // Todos only with 5 entries -> "To-dos" heading, count 5, 4 visible items, singular overflow ("1 more item ...").
+    render(
+      <MenuBarSessions
+        groups={homeSessionGroups([], { recent: 0 })}
+        todos={makeModel(todos)}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+    const todoOnlySection = screen.getByRole("region", { name: todoCopy.groupTitle });
+    expect(within(todoOnlySection).getByRole("heading")).toHaveTextContent(
+      `${todoCopy.groupTitle}5`,
+    );
+    expect(within(todoOnlySection).getAllByRole("listitem")).toHaveLength(4);
+    expect(
+      within(todoOnlySection).getByRole("button", {
+        name: tr("menubar.priorityOverflow", { count: 1 }),
+      }),
+    ).toBeInTheDocument();
+
+    // Exactly 4 items -> no overflow button.
+    cleanup();
+    render(
+      <MenuBarSessions
+        groups={homeSessionGroups([approvalSession], { recent: 0 })}
+        todos={makeModel(todos.slice(0, 3))}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+    const exactFourSection = screen.getByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    expect(within(exactFourSection).getByRole("heading")).toHaveTextContent(
+      `${tr("menubar.needsYouWithTodos")}4`,
+    );
+    expect(within(exactFourSection).getAllByRole("listitem")).toHaveLength(4);
+    expect(
+      within(exactFourSection).queryByRole("button", { name: /View in main window/i }),
+    ).not.toBeInTheDocument();
+
+    // 5 approvals + 1 todo -> approvals take all 4 slots, title stays combined, real count is 6, overflow is 2.
+    cleanup();
+    const fiveApprovals = [1, 2, 3, 4, 5].map((index) =>
+      session(`app-${index}`, `Approval ${index}`, {
+        continuation: { status: "awaiting-approval" },
+      }),
+    );
+    render(
+      <MenuBarSessions
+        groups={homeSessionGroups(fiveApprovals, { recent: 0 })}
+        todos={makeModel(todos.slice(0, 1))}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+    const heavyApprovalSection = screen.getByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    expect(within(heavyApprovalSection).getByRole("heading")).toHaveTextContent(
+      `${tr("menubar.needsYouWithTodos")}6`,
+    );
+    expect(within(heavyApprovalSection).getAllByRole("listitem")).toHaveLength(4);
+    expect(
+      within(heavyApprovalSection).getByRole("button", {
+        name: tr("menubar.priorityOverflow", { count: 2 }),
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("computes scroll fade mask states for non-overflow, top, middle, and bottom positions", () => {
+    expect(computeScrollFade({ scrollTop: 0, clientHeight: 0, scrollHeight: 0 })).toBe("none");
+    expect(computeScrollFade({ scrollTop: 0, clientHeight: 360, scrollHeight: 360 })).toBe("none");
+    expect(computeScrollFade({ scrollTop: 0, clientHeight: 360, scrollHeight: 361 })).toBe("none");
+    expect(computeScrollFade({ scrollTop: 0, clientHeight: 360, scrollHeight: 520 })).toBe(
+      "bottom",
+    );
+    expect(computeScrollFade({ scrollTop: 40, clientHeight: 360, scrollHeight: 520 })).toBe("both");
+    expect(computeScrollFade({ scrollTop: 160, clientHeight: 360, scrollHeight: 520 })).toBe("top");
+    expect(computeScrollFade({ scrollTop: 159.5, clientHeight: 360, scrollHeight: 520 })).toBe(
+      "top",
+    );
   });
 });

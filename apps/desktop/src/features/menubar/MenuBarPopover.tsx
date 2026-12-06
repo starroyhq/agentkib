@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { Button } from "@agentkib/ui/button";
 import { useQueryClient } from "@tanstack/react-query";
 import { Check, ExternalLink, MoreHorizontal, Plus, Power, Settings } from "lucide-react";
@@ -30,7 +38,11 @@ import { sessionTitlePreview } from "@/features/sessions/session-preview-titles"
 import { displaySessionTitle } from "@/features/workspace/session-title";
 import { QuotaPanel, QuotaRing, quotaRingProviders } from "./menubar-quota";
 import { MenuBarRemoteMenuItem, MenuBarRemotePill, useMenuBarRemote } from "./menubar-remote";
-import { filterMenuBarReview, MenuBarSessions } from "./menubar-sessions";
+import {
+  filterMenuBarReview,
+  MAX_POPOVER_PRIORITY_ITEMS,
+  MenuBarSessions,
+} from "./menubar-sessions";
 import { selectMenuBarTodos, type MenuBarTodosModel } from "./menubar-todos";
 import {
   usePopoverHeight,
@@ -46,6 +58,56 @@ const openMain = (request?: AppNavigationRequest) =>
   void desktopApi()
     .shell.openMain(request)
     .catch(() => undefined);
+
+export type ScrollFade = "none" | "top" | "bottom" | "both";
+
+export function computeScrollFade({
+  scrollTop,
+  clientHeight,
+  scrollHeight,
+}: {
+  scrollTop: number;
+  clientHeight: number;
+  scrollHeight: number;
+}): ScrollFade {
+  if (clientHeight <= 0 || scrollHeight <= clientHeight + 1) return "none";
+  const top = scrollTop > 1;
+  const bottom = scrollTop + clientHeight < scrollHeight - 1;
+  if (top && bottom) return "both";
+  if (top) return "top";
+  if (bottom) return "bottom";
+  return "none";
+}
+
+function useScrollFade(
+  scrollRef: RefObject<HTMLDivElement | null>,
+  contentRef: RefObject<HTMLDivElement | null>,
+  opened: number,
+): ScrollFade {
+  const [fade, setFade] = useState<ScrollFade>("none");
+
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const sync = () => {
+      const next = computeScrollFade(scroller);
+      setFade((current) => (current === next ? current : next));
+    };
+    sync();
+    scroller.addEventListener("scroll", sync, { passive: true });
+    window.addEventListener("resize", sync);
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(sync) : undefined;
+    observer?.observe(scroller);
+    if (contentRef.current) observer?.observe(contentRef.current);
+    return () => {
+      scroller.removeEventListener("scroll", sync);
+      window.removeEventListener("resize", sync);
+      observer?.disconnect();
+    };
+  }, [scrollRef, contentRef, opened]);
+
+  return fade;
+}
 
 /**
  * Slim menu bar popover (P24 Option 1 + D26):
@@ -183,7 +245,9 @@ export function MenuBarPopover() {
   // The first approval opens as a card each time the popover opens, until the person folds it or
   // opens another; a choice holds for the opening it was made in.
   const [expanded, setExpanded] = useState<{ opened: number; id: string | undefined }>();
-  const firstApproval = groups.needsYou.find(({ need }) => need === "approval")?.session.id;
+  const firstApproval = groups.needsYou
+    .slice(0, MAX_POPOVER_PRIORITY_ITEMS)
+    .find(({ need }) => need === "approval")?.session.id;
   const shownExpanded = expanded?.opened === opened ? expanded.id : firstApproval;
   const describe = (session: Session) => ({
     title: displaySessionTitle(session.title, tr, sessionTitlePreview(session.id)),
@@ -197,9 +261,11 @@ export function MenuBarPopover() {
   const quotaBusy = refreshJob?.state === "queued" || refreshJob?.state === "running";
 
   const top = useRef<HTMLDivElement>(null);
+  const scroll = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const bottom = useRef<HTMLElement>(null);
   usePopoverHeight(top, list, bottom, menuRef, menuOpen);
+  const scrollFade = useScrollFade(scroll, list, opened);
 
   const openSession = (session: Session) =>
     openMain({ page: "sessions", session_id: session.id, configure_popover: false });
@@ -269,6 +335,7 @@ export function MenuBarPopover() {
         onToggleRunning={() => setRunningState({ opened, open: !runningExpanded })}
         onExpand={(id) => setExpanded({ opened, id })}
         onOpen={openSession}
+        onOpenHome={() => openMain({ page: "home", configure_popover: false })}
       />
     );
 
@@ -396,7 +463,11 @@ export function MenuBarPopover() {
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+      <div
+        ref={scroll}
+        data-scroll-fade={scrollFade}
+        className="menubar-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain"
+      >
         <div ref={list}>{content}</div>
       </div>
 

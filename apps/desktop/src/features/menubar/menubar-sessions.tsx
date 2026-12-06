@@ -9,6 +9,7 @@ import {
   LoadingSkeleton,
   readStateCopy,
   sessionInteractionItems,
+  userTodoCopy,
   type ApprovalDockItem,
   type HomeListGroups,
   type HomeListNeed,
@@ -26,6 +27,8 @@ import { MenuBarTodoItem, todoExpansionKey, type MenuBarTodosModel } from "./men
 type Session = ConversationSessionSummary;
 type Tone = "waiting" | "running" | "success" | "failed" | "neutral";
 
+/** Max priority items (realtime approvals/questions + P13 todos) rendered before the overflow link. */
+export const MAX_POPOVER_PRIORITY_ITEMS = 4;
 /** Hard cap for unread results rendered in the popover (no long scroll list). */
 export const MAX_POPOVER_REVIEW_ITEMS = 3;
 /** Max running rows shown when the user expands the 1-line in-progress summary. */
@@ -99,6 +102,7 @@ export function MenuBarSessions({
   onToggleRunning,
   onExpand,
   onOpen,
+  onOpenHome,
 }: {
   groups: HomeListGroups<Session>;
   /** Active P13 user todos merged into the top priority section. */
@@ -114,6 +118,7 @@ export function MenuBarSessions({
   onToggleRunning?: () => void;
   onExpand: (id: string | undefined) => void;
   onOpen: (session: Session) => void;
+  onOpenHome?: () => void;
 }) {
   const { locale, tr, formatRelativeTime } = useI18n();
   const [uncontrolledRunningExpanded, setUncontrolledRunningExpanded] = useState(false);
@@ -144,9 +149,23 @@ export function MenuBarSessions({
         ? agentName(session.agent)
         : undefined;
 
+  const todoCopy = userTodoCopy(locale);
   const todoEntries = todos?.entries ?? [];
+  const hasNeedsYou = groups.needsYou.length > 0;
+  const hasTodos = todoEntries.length > 0;
   const priorityCount = groups.needsYou.length + todoEntries.length;
-  const priorityTitle = todoEntries.length > 0 ? tr("menubar.needsYouWithTodos") : t.needsYou;
+  const priorityTitle =
+    hasNeedsYou && hasTodos
+      ? tr("menubar.needsYouWithTodos")
+      : hasTodos
+        ? todoCopy.groupTitle
+        : t.needsYou;
+  const visibleNeedsYou = groups.needsYou.slice(0, MAX_POPOVER_PRIORITY_ITEMS);
+  const visibleTodos = todoEntries.slice(
+    0,
+    Math.max(0, MAX_POPOVER_PRIORITY_ITEMS - visibleNeedsYou.length),
+  );
+  const overflowPriorityCount = priorityCount - visibleNeedsYou.length - visibleTodos.length;
   const runningSummary = summarizeMenuBarRunning(groups.running);
   const visibleRunning = groups.running.slice(0, MAX_POPOVER_RUNNING_PREVIEW);
   const filteredReview = filterMenuBarReview(groups.review);
@@ -157,7 +176,7 @@ export function MenuBarSessions({
       {priorityCount > 0 && (
         <Group title={priorityTitle} count={priorityCount} badgeTone="waiting">
           <ul className="grid gap-1.5">
-            {groups.needsYou.map(({ session, need }) => {
+            {visibleNeedsYou.map(({ session, need }) => {
               const text = describe(session);
               const open = need === "approval" && !!replies && expanded === session.id;
               const row = (
@@ -196,7 +215,7 @@ export function MenuBarSessions({
               );
             })}
             {todos &&
-              todoEntries.map((todo) => (
+              visibleTodos.map((todo) => (
                 <li key={todoExpansionKey(todo.id)}>
                   <MenuBarTodoItem
                     todo={todo}
@@ -207,6 +226,22 @@ export function MenuBarSessions({
                 </li>
               ))}
           </ul>
+          {overflowPriorityCount > 0 && (
+            <Button
+              variant="bare"
+              size="content"
+              className={cn(
+                "menubar-tile-button flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs font-medium text-[var(--mb-ink-muted)] hover:text-[var(--mb-ink)]",
+                focusRing,
+              )}
+              onClick={() => onOpenHome?.()}
+            >
+              <span className="truncate">
+                {tr("menubar.priorityOverflow", { count: overflowPriorityCount })}
+              </span>
+              <Chevron />
+            </Button>
+          )}
         </Group>
       )}
 

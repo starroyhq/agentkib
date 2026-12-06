@@ -205,7 +205,9 @@ describe("production transcript identity", () => {
         tool_status: "inProgress",
       };
       const view = render(<SessionTranscript {...props} events={[tool]} locale={locale} />);
-      fireEvent.click(screen.getByRole("button", { name: /Process/ }));
+      const toggle = screen.getByRole("button", { name: "shell" });
+      expect(toggle).toHaveAttribute("data-process-state", "running");
+      fireEvent.click(toggle);
       const row = view.container.querySelector('[data-event-id="active-tool"]');
       expect(screen.getByRole("button", { name: new RegExp(`shell.*${running}`) })).toBeVisible();
       view.rerender(
@@ -215,6 +217,8 @@ describe("production transcript identity", () => {
           locale={locale}
         />,
       );
+      expect(screen.getByRole("button", { name: "Process" })).toBe(toggle);
+      expect(toggle).toHaveAttribute("data-process-state", "ended");
       expect(screen.getByRole("button", { name: new RegExp(`shell.*${completed}`) })).toBeVisible();
       expect(view.container.querySelector('[data-event-id="active-tool"]')).toBe(row);
     },
@@ -716,7 +720,9 @@ describe("production transcript identity", () => {
       event("active-question", "user-message", active),
       fileEdit("active-edit", active, "src/active.ts", 4),
     ];
-    const view = render(<SessionTranscript {...props} events={history} liveTurnId={active} />);
+    const view = render(
+      <SessionTranscript {...props} events={history} liveTurnId={active} activeTurnId={active} />,
+    );
     const cards = view.container.querySelectorAll<HTMLElement>("[data-turn-file-changes]");
     expect(cards).toHaveLength(1);
     expect(within(cards[0]).getByText("src/applied.ts")).toBeVisible();
@@ -729,10 +735,271 @@ describe("production transcript identity", () => {
       view.container.querySelectorAll<HTMLElement>('[data-message-role="assistant"]'),
     ).at(-1)!;
     const activeToolToggle = within(activeMessage).getByRole("button", {
-      name: /Process · 1 tools/,
+      name: "Edit src/active.ts",
     });
+    expect(activeToolToggle).toHaveAttribute("data-process-state", "running");
     fireEvent.click(activeToolToggle);
-    expect(screen.getByRole("button", { name: /src\/active\.ts/ })).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: /Show details: Edit src\/active\.ts/ }),
+    ).toBeVisible();
     expect(view.container.querySelectorAll("[data-turn-file-changes]")).toHaveLength(1);
   });
+
+  it("shows only the current running step title without tool count or list, holds the last step between calls, and switches to duration only after turn end", () => {
+    const turnId = "live-turn";
+    const readTool: ConversationEvent = {
+      ...event("read-step", "tool-summary", turnId),
+      tool_name: "Read",
+      tool_status: "completed",
+      tool: { kind: "read", title: "src/app.ts" },
+    };
+    const runToolRunning: ConversationEvent = {
+      ...event("run-step", "tool-summary", turnId),
+      tool_name: "Bash",
+      tool_status: "running",
+      tool: {
+        kind: "execute",
+        title: "pnpm test",
+        content: [{ type: "terminal", command: "pnpm test", output: "running..." }],
+      },
+    };
+    const runToolDone: ConversationEvent = {
+      ...runToolRunning,
+      tool_status: "completed",
+    };
+
+    const view = render(
+      <SessionTranscript
+        {...props}
+        locale="zh-CN"
+        labels={{ ...props.labels, process: "执行过程", tools: "次工具调用" }}
+        activeTurnId={turnId}
+        events={[event("u", "user-message", turnId), readTool, runToolRunning]}
+      />,
+    );
+
+    // While running: shows ONLY the active step title, without "执行过程", tool count, or earlier tools.
+    const toggle = screen.getByRole("button", { name: "运行 pnpm test" });
+    expect(toggle).toHaveAttribute("data-process-state", "running");
+    expect(toggle).toHaveTextContent("运行pnpm test");
+    expect(toggle).not.toHaveTextContent("执行过程");
+    expect(toggle).not.toHaveTextContent("次工具调用");
+    expect(toggle).not.toHaveTextContent("src/app.ts");
+
+    // Between tool calls while the turn is still active: keeps showing the latest step title (no flicker).
+    view.rerender(
+      <SessionTranscript
+        {...props}
+        locale="zh-CN"
+        labels={{ ...props.labels, process: "执行过程", tools: "次工具调用" }}
+        activeTurnId={turnId}
+        events={[event("u", "user-message", turnId), readTool, runToolDone]}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "运行 pnpm test" })).toBe(toggle);
+    expect(toggle).toHaveAttribute("data-process-state", "running");
+
+    // Clicking expands the full tool list (both Read and Run).
+    fireEvent.click(toggle);
+    expect(screen.getByText("src/app.ts")).toBeVisible();
+    expect(screen.getByRole("button", { name: "展开详情：运行 pnpm test" })).toBeVisible();
+
+    // After turn finishes with duration_ms: shows ONLY "用时 12 秒", without tool list, while preserving expansion.
+    view.rerender(
+      <SessionTranscript
+        {...props}
+        locale="zh-CN"
+        labels={{ ...props.labels, process: "执行过程", tools: "次工具调用" }}
+        events={[
+          event("u", "user-message", turnId),
+          readTool,
+          runToolDone,
+          {
+            ...event("reply", "agent-message", turnId),
+            content: "完成。",
+            message_phase: "final_answer",
+            turn_meta: { outcome: "completed", duration_ms: 12_000 },
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "用时 12 秒" })).toBe(toggle);
+    expect(toggle).toHaveAttribute("data-process-state", "ended");
+    expect(toggle).toHaveTextContent("用时 12 秒");
+    expect(toggle).not.toHaveTextContent("pnpm test");
+    expect(toggle).not.toHaveTextContent("Read");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("detects a running tool step by tool_status even when activeTurnId is absent, and falls back cleanly on ended turns without duration_ms", () => {
+    const runningTool: ConversationEvent = {
+      ...event("search-step", "tool-summary", "t-no-active-id"),
+      tool_name: "Grep",
+      tool_status: "in-progress",
+      tool: { kind: "search", title: "SessionTranscript" },
+    };
+    const endedTool: ConversationEvent = {
+      ...runningTool,
+      tool_status: "completed",
+    };
+
+    const view = render(
+      <SessionTranscript
+        {...props}
+        locale="zh-CN"
+        labels={{ ...props.labels, process: "执行过程", tools: "次工具调用" }}
+        events={[event("u", "user-message", "t-no-active-id"), runningTool]}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "搜索 SessionTranscript" })).toHaveAttribute(
+      "data-process-state",
+      "running",
+    );
+
+    view.rerender(
+      <SessionTranscript
+        {...props}
+        locale="zh-CN"
+        labels={{ ...props.labels, process: "执行过程", tools: "次工具调用" }}
+        events={[
+          event("u", "user-message", "t-no-active-id"),
+          endedTool,
+          {
+            ...event("a", "agent-message", "t-no-active-id"),
+            content: "找到了。",
+          },
+        ]}
+      />,
+    );
+    const endedToggle = screen.getByRole("button", { name: "执行过程" });
+    expect(endedToggle).toHaveAttribute("data-process-state", "ended");
+    expect(endedToggle).not.toHaveTextContent("SessionTranscript");
+    expect(endedToggle).not.toHaveTextContent("次工具调用");
+  });
+
+  it.each([
+    ["zh-CN", "显示更多", "收起"],
+    ["zh-Hant", "顯示更多", "收合"],
+    ["en-US", "Show more", "Collapse"],
+    ["ja-JP", "もっと見る", "折りたたむ"],
+  ] as const)(
+    "collapses user messages over 10 rendered lines (not newline count) in %s, toggles %s / %s, and keeps assistant messages uncollapsed",
+    async (locale, showMore, collapseLabel) => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+      const originalGetComputedStyle = window.getComputedStyle;
+      vi.spyOn(window, "getComputedStyle").mockImplementation((element) => {
+        const style = originalGetComputedStyle(element);
+        if (element instanceof HTMLElement && element.hasAttribute("data-message-body")) {
+          return new Proxy(style, {
+            get(target, prop) {
+              if (prop === "lineHeight") return "24px";
+              if (prop === "fontSize") return "14px";
+              const value = Reflect.get(target, prop);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+        }
+        return style;
+      });
+
+      const longSingleLineWithoutNewlines =
+        "Single long paragraph without any newline characters that wraps past ten visual lines on screen.";
+      const shortWithTwelveNewlines = Array.from({ length: 12 }, (_, i) => `L${i + 1}`).join("\n");
+      const longAssistantReply = "Long assistant reply that exceeds ten rendered lines.";
+
+      let userLongHeight = 288; // 12 rendered lines at 24px -> collapses (> 240 + 2)
+      const scrollHeightSpy = vi
+        .spyOn(HTMLElement.prototype, "scrollHeight", "get")
+        .mockImplementation(function (this: HTMLElement) {
+          if (!this.hasAttribute("data-message-body")) return 0;
+          const text = this.textContent ?? "";
+          if (text.includes("Single long paragraph")) return userLongHeight;
+          if (text.includes("L12")) return 240; // exactly 10 rendered lines -> stays open despite 12 \n
+          if (text.includes("Long assistant reply")) return 360; // assistant -> never collapses
+          return 48;
+        });
+
+      try {
+        const { container } = render(
+          <SessionTranscript
+            {...props}
+            locale={locale}
+            events={[
+              {
+                ...event("u-long", "user-message", "turn-1"),
+                content: longSingleLineWithoutNewlines,
+              },
+              {
+                ...event("a-long", "agent-message", "turn-1"),
+                content: longAssistantReply,
+                message_phase: "final_answer",
+                turn_meta: { outcome: "completed" },
+              },
+              {
+                ...event("u-ten", "user-message", "turn-2"),
+                content: shortWithTwelveNewlines,
+              },
+            ]}
+          />,
+        );
+
+        const longUserBubble = container.querySelector('[data-event-id="u-long"]')!;
+        const longBody = longUserBubble.querySelector("[data-message-body]")!;
+        expect(longBody).toHaveAttribute("data-user-message-collapsed", "true");
+        const toggle = within(longUserBubble as HTMLElement).getByRole("button", {
+          name: showMore,
+        });
+        expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+        // Exactly 10 rendered lines does NOT collapse even with 12 newline-separated entries.
+        const tenLineBubble = container.querySelector('[data-event-id="u-ten"]')!;
+        expect(tenLineBubble.querySelector("[data-message-body]")).not.toHaveAttribute(
+          "data-user-message-collapsed",
+        );
+        expect(
+          within(tenLineBubble as HTMLElement).queryByRole("button", { name: showMore }),
+        ).toBeNull();
+
+        // Assistant message over 10 lines never collapses.
+        const assistantBubble = container.querySelector('[data-event-id="a-long"]')!;
+        expect(assistantBubble.querySelector("[data-message-body]")).not.toHaveAttribute(
+          "data-user-message-collapsed",
+        );
+
+        // Copy button still copies full text while collapsed.
+        const copyButton = within(longUserBubble.closest("article")!).getByRole("button", {
+          name: /Copy|复制|複製|コピー/,
+        });
+        fireEvent.click(copyButton);
+        await waitFor(() =>
+          expect(writeText).toHaveBeenCalledExactlyOnceWith(longSingleLineWithoutNewlines),
+        );
+
+        // Expand -> label switches to collapseLabel.
+        fireEvent.click(toggle);
+        expect(longBody).toHaveAttribute("data-user-message-collapsed", "false");
+        expect(toggle).toHaveTextContent(collapseLabel);
+        expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+        // Collapse again.
+        fireEvent.click(toggle);
+        expect(longBody).toHaveAttribute("data-user-message-collapsed", "true");
+        expect(toggle).toHaveTextContent(showMore);
+        expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+        // Window widens so rendered height drops to 8 lines -> toggle disappears automatically.
+        userLongHeight = 192;
+        fireEvent(window, new Event("resize"));
+        expect(longBody).not.toHaveAttribute("data-user-message-collapsed");
+        expect(
+          within(longUserBubble as HTMLElement).queryByRole("button", { name: showMore }),
+        ).toBeNull();
+      } finally {
+        scrollHeightSpy.mockRestore();
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 });

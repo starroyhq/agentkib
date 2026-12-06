@@ -544,6 +544,47 @@ export function ToolDetailBody({
   );
 }
 
+export interface ToolStepHeading {
+  kind?: string;
+  text: string;
+  full: string;
+  monospace: boolean;
+}
+
+function normalizeToolEvent(event: ToolEventView) {
+  const nativeMcp = event.tool_name?.match(/^mcp__(.+?)__(.+)$/);
+  const mcp = event.tool?.mcp ?? (nativeMcp && { server: nativeMcp[1]!, tool: nativeMcp[2]! });
+  const tool: ToolDetailView = {
+    ...(event.tool ?? {
+      kind: "other",
+      content: event.content?.trim()
+        ? [{ type: "text", text: event.content, truncated: event.truncated }]
+        : [],
+    }),
+    ...(mcp && { mcp }),
+  };
+  return { mcp, tool };
+}
+
+/** Existing step heading shown on a tool row, reused on the running process bar. */
+export function toolStepHeading(
+  event: ToolEventView,
+  locale: string,
+  unknownTool?: string,
+): ToolStepHeading {
+  const copy = toolDetailCopy(locale);
+  const { mcp, tool } = normalizeToolEvent(event);
+  const text = title(event, tool, copy, unknownTool);
+  const kind = event.tool || mcp ? label(tool, copy) : undefined;
+  const monospace = tool.kind === "execute" || (!tool.mcp && !tool.agent && Boolean(tool.title));
+  return {
+    kind,
+    text,
+    full: [kind, text].filter(Boolean).join(" "),
+    monospace,
+  };
+}
+
 /**
  * One tool row with an optional inline body. Failed rows with details start
  * expanded, like failed processes.
@@ -560,17 +601,7 @@ export function ToolDetailRow({
   unknownTool?: string;
 }) {
   const copy = toolDetailCopy(locale);
-  const nativeMcp = event.tool_name?.match(/^mcp__(.+?)__(.+)$/);
-  const mcp = event.tool?.mcp ?? (nativeMcp && { server: nativeMcp[1]!, tool: nativeMcp[2]! });
-  const tool: ToolDetailView = {
-    ...(event.tool ?? {
-      kind: "other",
-      content: event.content?.trim()
-        ? [{ type: "text", text: event.content, truncated: event.truncated }]
-        : [],
-    }),
-    ...(mcp && { mcp }),
-  };
+  const { mcp, tool } = normalizeToolEvent(event);
   const failed = isFailed(event.tool_status);
   const expandable = hasBody(tool);
   const clippedWithoutPreview =
@@ -584,18 +615,16 @@ export function ToolDetailRow({
       ? terminal.exit_code
       : undefined;
   const changed = counts(tool);
-  const text = title(event, tool, copy, unknownTool);
-  const kind = event.tool || mcp ? label(tool, copy) : undefined;
+  const { kind, text, full: heading, monospace } = toolStepHeading(event, locale, unknownTool);
   const showStatus =
     !!statusLabel && (!event.tool || event.tool_status?.toLowerCase() !== "completed");
-  const monospace = tool.kind === "execute" || (!tool.mcp && !tool.agent && Boolean(tool.title));
   const duration =
     typeof event.duration_ms === "number" && event.duration_ms >= 1000
       ? formatToolDuration(event.duration_ms, locale)
       : undefined;
   // Composed explicitly so the parts stay separated whatever the layout does.
   const name = [
-    [kind, text].filter(Boolean).join(" "),
+    heading,
     ...countWords(changed.added, changed.removed, copy),
     showStatus ? statusLabel : "",
     exitCode !== undefined ? copy.exitCode(exitCode) : "",

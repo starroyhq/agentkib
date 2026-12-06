@@ -1,4 +1,5 @@
 import type { ConversationEvent } from "@agentkib/web-client";
+import { interactionCardCopy, type InteractionLocale } from "./interaction-model";
 import { formatToolDuration, toolDetailCopy } from "./tool-details";
 
 const copies = {
@@ -8,6 +9,7 @@ const copies = {
     failed: "执行失败",
     earlierDetails: "加载此轮更早的过程",
     claudeUpdateSummary: "摘要",
+    showMore: "显示更多",
   },
   "zh-Hant": {
     completed: "已完成",
@@ -15,6 +17,7 @@ const copies = {
     failed: "執行失敗",
     earlierDetails: "載入這一輪更早的過程",
     claudeUpdateSummary: "摘要",
+    showMore: "顯示更多",
   },
   "en-US": {
     completed: "Completed",
@@ -22,6 +25,7 @@ const copies = {
     failed: "Failed",
     earlierDetails: "Load earlier activity for this turn",
     claudeUpdateSummary: "Summary",
+    showMore: "Show more",
   },
   "ja-JP": {
     completed: "完了",
@@ -29,14 +33,23 @@ const copies = {
     failed: "実行失敗",
     earlierDetails: "このターンの以前の処理を読み込む",
     claudeUpdateSummary: "要約",
+    showMore: "もっと見る",
   },
 };
 
+function normalizeTranscriptLocale(locale: string): InteractionLocale {
+  if (locale === "zh-Hant") return "zh-Hant";
+  if (locale.startsWith("zh")) return "zh-CN";
+  if (locale.startsWith("ja")) return "ja-JP";
+  return "en-US";
+}
+
 export function transcriptProcessCopy(locale: string) {
-  if (locale === "zh-Hant") return copies["zh-Hant"];
-  if (locale.startsWith("zh")) return copies["zh-CN"];
-  if (locale.startsWith("ja")) return copies["ja-JP"];
-  return copies["en-US"];
+  const normalized = normalizeTranscriptLocale(locale);
+  return {
+    ...copies[normalized],
+    collapse: interactionCardCopy(normalized).collapse,
+  };
 }
 
 export function transcriptProcessLabel(
@@ -54,39 +67,28 @@ export function transcriptProcessLabel(
   return duration ? toolDetailCopy(locale).worked(duration) : fallback;
 }
 
-function toolDisplayName(event: Pick<ConversationEvent, "kind" | "tool_name" | "tool">): string {
-  if (event.kind !== "tool-summary") return "";
-  const mcpTool = event.tool?.mcp?.tool?.trim();
-  if (mcpTool) return mcpTool;
-  return event.tool_name?.trim() ?? "";
+const activeToolStatuses = new Set(["running", "in-progress", "inprogress", "pending", "queued"]);
+
+export function isActiveToolEvent(event: Pick<ConversationEvent, "kind" | "tool_status">): boolean {
+  return (
+    event.kind === "tool-summary" &&
+    activeToolStatuses.has(event.tool_status?.trim().toLowerCase() ?? "")
+  );
 }
 
-export function processToolSummary(
-  events: readonly Pick<ConversationEvent, "kind" | "tool_name" | "tool">[],
-  locale: string,
-  maxNames = 3,
-): { summary: string; full: string } | undefined {
-  const names: string[] = [];
-  const seen = new Set<string>();
+/**
+ * Picks the active tool step of a running process segment, falling back to the
+ * segment's most recent tool step so the row stays stable between tool calls.
+ */
+export function currentProcessStep<T extends Pick<ConversationEvent, "kind" | "tool_status">>(
+  events: readonly T[],
+): T | undefined {
+  let latestTool: T | undefined;
+  let activeTool: T | undefined;
   for (const event of events) {
-    const name = toolDisplayName(event);
-    if (!name || seen.has(name)) continue;
-    seen.add(name);
-    names.push(name);
+    if (event.kind !== "tool-summary") continue;
+    latestTool = event;
+    if (isActiveToolEvent(event)) activeTool = event;
   }
-  if (!names.length) return undefined;
-  const cjk = locale.startsWith("zh") || locale.startsWith("ja");
-  const separator = cjk ? "、" : ", ";
-  const full = names.join(separator);
-  if (names.length <= maxNames) {
-    return { summary: cjk ? `（${full}）` : `· ${full}`, full };
-  }
-  const head = names.slice(0, maxNames).join(separator);
-  const rest = names.length - maxNames;
-  const summary = locale.startsWith("zh")
-    ? `（${head} 等）`
-    : locale.startsWith("ja")
-      ? `（${head} ほか）`
-      : `· ${head} +${rest}`;
-  return { summary, full };
+  return activeTool ?? latestTool;
 }

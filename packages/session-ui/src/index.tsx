@@ -260,7 +260,8 @@ export {
 export { captureHistoryScrollAnchor } from "./history-scroll-anchor";
 export { MessageActions, messageActionGroups } from "./message-actions";
 export {
-  processToolSummary,
+  currentProcessStep,
+  isActiveToolEvent,
   transcriptProcessCopy,
   transcriptProcessLabel,
 } from "./transcript-process-copy";
@@ -420,6 +421,8 @@ export {
   DiffPreview,
   ToolDetailBody,
   ToolDetailRow,
+  toolStepHeading,
+  type ToolStepHeading,
   TurnFileChanges,
   formatToolDuration,
   isHiddenWrapperTool,
@@ -435,7 +438,11 @@ export {
 
 export { toolStatusLabel } from "./tool-status";
 export { SafeMarkdown } from "./safe-markdown";
-export { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
+export {
+  SessionTranscript,
+  USER_MESSAGE_COLLAPSE_LINES,
+  type SessionTranscriptProps,
+} from "./session-transcript";
 export {
   WorkerReportCard,
   WorkerReportGroup,

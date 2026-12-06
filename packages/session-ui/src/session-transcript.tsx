@@ -4,12 +4,13 @@ import type {
   UserQuestionRequest,
 } from "@agentkib/web-client";
 import { groupConversationEvents, turnFileActivity } from "@agentkib/conversation-state";
-import { ChevronRight, CircleAlert } from "lucide-react";
+import { ChevronDown, ChevronRight, CircleAlert } from "lucide-react";
 import {
   Fragment,
   useId,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type ComponentProps,
   type ReactNode,
@@ -29,10 +30,12 @@ import {
   ToolDetailRow,
   TurnFileChanges,
   isHiddenWrapperTool,
+  toolStepHeading,
   turnDurationOf,
 } from "./tool-details";
 import {
-  processToolSummary,
+  currentProcessStep,
+  isActiveToolEvent,
   transcriptProcessCopy,
   transcriptProcessLabel,
 } from "./transcript-process-copy";
@@ -266,6 +269,110 @@ function projectTranscript(
   return { events, incomplete, messages, nextKey };
 }
 
+export const USER_MESSAGE_COLLAPSE_LINES = 10;
+
+function renderedLineHeight(element: HTMLElement): number {
+  const style = getComputedStyle(element);
+  const parsed = Number.parseFloat(style.lineHeight);
+  if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  const fontSize = Number.parseFloat(style.fontSize);
+  if (Number.isFinite(fontSize) && fontSize > 0) return fontSize * 1.72;
+  return 24;
+}
+
+function CollapsibleUserMessageBody({
+  content,
+  literal,
+  locale,
+}: {
+  content: string;
+  literal: boolean;
+  locale: string;
+}) {
+  const bodyId = useId();
+  const clipRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [collapse, setCollapse] = useState<{ collapsible: boolean; maxHeight: number }>({
+    collapsible: false,
+    maxHeight: 241,
+  });
+
+  useLayoutEffect(() => {
+    const clip = clipRef.current;
+    const inner = contentRef.current;
+    if (!clip || !inner) return;
+    const measure = () => {
+      const lineHeight = renderedLineHeight(clip);
+      const maxHeight = Math.ceil(lineHeight * USER_MESSAGE_COLLAPSE_LINES);
+      const fullHeight = Math.max(clip.scrollHeight, inner.scrollHeight);
+      const collapsible = fullHeight > maxHeight + 2;
+      setCollapse((current) =>
+        current.collapsible === collapsible && current.maxHeight === maxHeight
+          ? current
+          : { collapsible, maxHeight },
+      );
+    };
+    measure();
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : undefined;
+    observer?.observe(clip);
+    observer?.observe(inner);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [content, literal, locale]);
+
+  const collapsed = collapse.collapsible && !expanded;
+  const { showMore: showMoreLabel, collapse: collapseLabel } = transcriptProcessCopy(locale);
+
+  return (
+    <>
+      <div
+        id={bodyId}
+        ref={clipRef}
+        data-message-body
+        data-user-message-collapsed={
+          collapse.collapsible ? (collapsed ? "true" : "false") : undefined
+        }
+        className={`select-text ${collapsed ? "overflow-hidden" : ""}`}
+        style={
+          collapsed
+            ? {
+                maxHeight: `${collapse.maxHeight}px`,
+                WebkitMaskImage:
+                  "linear-gradient(to bottom, #000 calc(100% - 24px), transparent 100%)",
+                maskImage: "linear-gradient(to bottom, #000 calc(100% - 24px), transparent 100%)",
+              }
+            : undefined
+        }
+      >
+        <div ref={contentRef}>
+          <SafeMarkdown text={content} literal={literal} locale={locale} />
+        </div>
+      </div>
+      {collapse.collapsible && (
+        <div className="mt-1.5 flex justify-start">
+          <Button
+            type="button"
+            aria-expanded={expanded}
+            aria-controls={bodyId}
+            className="-ml-1.5 inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => setExpanded((open) => !open)}
+          >
+            <span>{expanded ? collapseLabel : showMoreLabel}</span>
+            <ChevronDown
+              aria-hidden="true"
+              className={`size-3.5 shrink-0 transition-transform ${expanded ? "rotate-180" : ""}`}
+            />
+          </Button>
+        </div>
+      )}
+    </>
+  );
+}
+
 function messageBody(event: ConversationEvent): string {
   if (event.questionnaire) return "";
   return event.kind === "user-message"
@@ -394,11 +501,18 @@ function EventRow({
               : "contents"
           }
         >
-          {hasText && (
-            <div data-message-body className="select-text">
-              <SafeMarkdown text={content} literal={event.cli_output === true} locale={locale} />
-            </div>
-          )}
+          {hasText &&
+            (isUser ? (
+              <CollapsibleUserMessageBody
+                content={content}
+                literal={event.cli_output === true}
+                locale={locale}
+              />
+            ) : (
+              <div data-message-body className="select-text">
+                <SafeMarkdown text={content} literal={event.cli_output === true} locale={locale} />
+              </div>
+            ))}
           {(attachmentCount > 0 || event.truncated) && (
             <div className="mt-2 flex flex-wrap gap-2 text-[11px] text-muted-foreground">
               {attachmentCount > 0 && (
@@ -511,6 +625,7 @@ function MessageRows({
 
 function MessageBlock({
   message,
+  activeTurnIds,
   messageReceiptPhases,
   recoverPending,
   labels,
@@ -525,6 +640,7 @@ function MessageBlock({
   onOpenSession,
 }: {
   message: TranscriptMessage;
+  activeTurnIds: ReadonlySet<string>;
   messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
   recoverPending?: readonly PendingSend[];
   labels: ReaderLabels;
@@ -574,11 +690,26 @@ function MessageBlock({
   const isUser = message.role === "user";
   const turnDuration = isUser ? undefined : (message.durationMs ?? turnDurationOf(message.events));
   const firstProcess = message.segments.find((segment) => segment.kind === "process")?.key;
+  const lastProcess = [...message.segments]
+    .reverse()
+    .find((segment) => segment.kind === "process")?.key;
+  const messageTurnActive = !!message.turnId && activeTurnIds.has(message.turnId);
   const copy = transcriptProcessCopy(locale);
   const hasVisibleReply = message.segments.some(
     (segment) =>
       segment.kind === "event" &&
       segment.events.some((event) => !event.questionnaire && !isClaudeUpdateSummary(event)),
+  );
+  const hasAnswerReply = message.segments.some(
+    (segment) =>
+      segment.kind === "event" &&
+      segment.events.some(
+        (event) =>
+          event.kind === "agent-message" &&
+          event.message_phase !== "commentary" &&
+          !event.questionnaire &&
+          !isClaudeUpdateSummary(event),
+      ),
   );
   const blocks = messageActionGroups(message.segments);
   const fileActivity = message.fileActivity && (
@@ -686,15 +817,24 @@ function MessageBlock({
                 );
               const open = openProcesses[segment.key] ?? segment.defaultOpen;
               const bodyId = `process-${processId}-${segment.key}`;
-              const toolNames = processToolSummary(segment.events, locale);
-              const toolSummary = [
-                !segment.outcome && segment.toolCount > 0
-                  ? `${segment.toolCount} ${labels.tools}`
-                  : "",
-                segment.failedToolCount > 0 && (!segment.outcome || segment.outcome === "failed")
-                  ? `${segment.failedToolCount} ${labels.failed}`
-                  : "",
-              ].filter(Boolean);
+              const hasActiveTool = segment.events.some(isActiveToolEvent);
+              const isRunning =
+                !segment.outcome &&
+                (hasActiveTool || (messageTurnActive && segment.key === lastProcess));
+              const activeStep = isRunning ? currentProcessStep(segment.events) : undefined;
+              const stepHeading = activeStep
+                ? toolStepHeading(activeStep, locale, labels.unknownTool)
+                : undefined;
+              const showFailedCount =
+                !isRunning &&
+                segment.failedToolCount > 0 &&
+                (segment.outcome === "failed" || (!segment.outcome && !hasAnswerReply));
+              const failedLabel = showFailedCount
+                ? `${segment.failedToolCount} ${labels.failed}`
+                : "";
+              const ariaLabel = stepHeading
+                ? stepHeading.full
+                : [label, failedLabel].filter(Boolean).join(" · ");
               return (
                 <div key={segment.key}>
                   <div className={segment.outcome ? "border-b border-border/70 pb-1" : undefined}>
@@ -702,35 +842,36 @@ function MessageBlock({
                       type="button"
                       aria-expanded={open}
                       aria-controls={bodyId}
-                      aria-label={[label, ...toolSummary].join(" · ")}
-                      title={toolNames?.full}
+                      aria-label={ariaLabel}
+                      title={stepHeading?.full}
                       data-history-anchor={segment.key}
+                      data-process-state={isRunning ? "running" : "ended"}
                       data-terminal-turn-id={segment.outcome && message.turnId}
                       data-terminal-outcome={segment.outcome}
                       className="flex h-auto min-h-8 w-fit max-w-full items-center justify-start gap-2 rounded-md px-1.5 py-1 text-left text-sm font-normal text-muted-foreground hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       onClick={() => onToggleProcess(segment.key, open)}
                     >
-                      <span className="shrink-0">{label}</span>
-                      {!segment.outcome && segment.toolCount > 0 && (
-                        <span className="shrink-0">
-                          {segment.toolCount} {labels.tools}
-                        </span>
-                      )}
-                      {toolNames && (
-                        <span
-                          aria-hidden="true"
-                          data-process-tools={toolNames.full}
-                          className="min-w-0 truncate text-xs text-muted-foreground/75"
-                        >
-                          {toolNames.summary}
-                        </span>
-                      )}
-                      {segment.failedToolCount > 0 &&
-                        (!segment.outcome || segment.outcome === "failed") && (
-                          <span className="shrink-0 text-destructive-text">
-                            · {segment.failedToolCount} {labels.failed}
+                      {stepHeading ? (
+                        <>
+                          {stepHeading.kind && (
+                            <span className="shrink-0 font-medium text-muted-foreground">
+                              {stepHeading.kind}
+                            </span>
+                          )}
+                          <span
+                            className={`min-w-0 truncate ${stepHeading.monospace ? "font-mono text-xs" : ""}`}
+                          >
+                            {stepHeading.text}
                           </span>
-                        )}
+                        </>
+                      ) : (
+                        <>
+                          <span className="shrink-0">{label}</span>
+                          {showFailedCount && (
+                            <span className="shrink-0 text-destructive-text">· {failedLabel}</span>
+                          )}
+                        </>
+                      )}
                       <ChevronRight
                         aria-hidden="true"
                         className={`size-3.5 shrink-0 transition-transform ${open ? "rotate-90" : ""}`}
@@ -1029,6 +1170,12 @@ export function SessionTranscript({
         ? lastMessages.find((message) => message.turnId === resultMarker.turnId)
         : undefined))
     : undefined;
+  const activeTurnIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (activeTurnId) ids.add(activeTurnId);
+    if (activeTurnId && liveTurnId) ids.add(liveTurnId);
+    return ids;
+  }, [activeTurnId, liveTurnId]);
   const earlierProcessKey =
     hasEarlier &&
     historyDetailTurnId &&
@@ -1056,6 +1203,7 @@ export function SessionTranscript({
         <Fragment key={message.id}>
           <MessageBlock
             message={message}
+            activeTurnIds={activeTurnIds}
             messageReceiptPhases={messageReceiptPhases}
             recoverPending={[
               ...(pendingMessagePreviews ?? []),

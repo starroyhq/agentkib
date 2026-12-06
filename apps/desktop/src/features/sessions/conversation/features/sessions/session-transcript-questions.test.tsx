@@ -127,7 +127,7 @@ it("keeps the assistant paragraphs in order around a standalone question and too
   const lastParagraph = screen.getByText(after.content!);
   expect(firstParagraph.tagName).toBe("P");
   expect(lastParagraph.tagName).toBe("P");
-  const process = screen.getByRole("button", { name: "Process · 1 tools" });
+  const process = screen.getByRole("button", { name: "Process" });
   const pending = screen.getByRole("region", { name: "Question waiting" });
   expect(
     firstParagraph.compareDocumentPosition(process) & Node.DOCUMENT_POSITION_FOLLOWING,

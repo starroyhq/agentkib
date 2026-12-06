@@ -61,12 +61,24 @@ describe("ConversationTranscript", () => {
     expect(summary).toHaveTextContent("visible update");
     expect(within(summary as HTMLElement).getByText("· Summary")).toBeVisible();
     expect(within(summary as HTMLElement).queryByRole("button")).not.toBeInTheDocument();
-    const order = Array.from(container.querySelectorAll("[data-process-tools], [data-event-id]"));
+    const order = Array.from(container.querySelectorAll("[data-history-anchor], [data-event-id]"));
     expect(
       order.map(
-        (node) => node.getAttribute("data-process-tools") ?? node.getAttribute("data-event-id"),
+        (node) =>
+          node.getAttribute("data-event-id") ??
+          (node.hasAttribute("data-history-anchor") ? "process" : null),
       ),
-    ).toEqual(["prompt", "Read", "visible update", "Write", "answer"]);
+    ).toEqual(["prompt", "process", "visible update", "process", "answer"]);
+    const processButtons = Array.from(
+      container.querySelectorAll<HTMLButtonElement>("[data-history-anchor]"),
+    );
+    expect(processButtons).toHaveLength(2);
+    expect(processButtons[0]).toHaveTextContent("Execution process");
+    expect(processButtons[1]).toHaveTextContent("Execution process");
+    fireEvent.click(processButtons[0]);
+    expect(container.querySelector('[data-event-id="first-tool"]')).toBeVisible();
+    fireEvent.click(processButtons[1]);
+    expect(container.querySelector('[data-event-id="second-tool"]')).toBeVisible();
 
     rerender(
       <ConversationTranscript

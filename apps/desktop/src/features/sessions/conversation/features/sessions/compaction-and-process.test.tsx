@@ -57,8 +57,8 @@ describe("P0-6 compaction boundary rendering", () => {
   });
 });
 
-describe("P1-3 process header tool summary and empty message filtering", () => {
-  it("keeps turn boundaries, drops blank assistant rows, and summarizes tool names in each process heading", () => {
+describe("process header summary and empty message filtering", () => {
+  it("keeps turn boundaries, drops blank assistant rows, and omits tool lists on ended turns", () => {
     const events: ConversationEvent[] = [
       {
         id: "u1",
@@ -98,9 +98,11 @@ describe("P1-3 process header tool summary and empty message filtering", () => {
         id: "a1",
         kind: "agent-message",
         turn_id: "turn-1",
+        message_phase: "final_answer",
         content: "工作区干净，README 已读完。",
         attachment_count: 0,
         truncated: false,
+        turn_meta: { outcome: "completed", duration_ms: 8_000 },
       },
       {
         id: "u2",
@@ -139,8 +141,13 @@ describe("P1-3 process header tool summary and empty message filtering", () => {
     );
 
     expect(container.querySelector('[data-event-id="blank-assistant"]')).toBeNull();
-    const summaries = Array.from(container.querySelectorAll<HTMLElement>("[data-process-tools]"));
-    expect(summaries.map((node) => node.textContent)).toEqual(["（Bash、Read）", "（Bash）"]);
+    const toggles = Array.from(
+      container.querySelectorAll<HTMLButtonElement>("[data-history-anchor]"),
+    );
+    expect(toggles.map((node) => node.textContent)).toEqual(["用时 8 秒", "执行过程"]);
+    expect(container.textContent).not.toContain("Bash");
+    expect(container.textContent).not.toContain("Read");
+    expect(container.textContent).not.toContain("次工具调用");
     expect(screen.getByText("工作区干净，README 已读完。")).toBeVisible();
     expect(screen.getByText("当前分支是 main。")).toBeVisible();
   });

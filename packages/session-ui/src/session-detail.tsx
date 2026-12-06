@@ -408,7 +408,7 @@ export function SessionDetail({
               liveTurnId={live?.transcriptTurnId ?? live?.turnId}
               liveQuestions={live?.questions}
               observesTerminalQuestions={history.observesTerminalQuestions}
-              activeTurnId={turn?.turnId}
+              activeTurnId={turn ? (turn.turnId ?? live?.transcriptTurnId) : undefined}
               incomplete={page.warnings.length > 0}
               labels={labels}
               locale={locale}

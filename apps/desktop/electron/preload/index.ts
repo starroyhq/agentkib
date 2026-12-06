@@ -113,6 +113,8 @@ const desktopApi = Object.freeze({
       subscribe("agentkib:home:quit-work-results-changed", listener),
     onThemeChanged: (listener: (theme: "light" | "dark") => void) =>
       subscribe("agentkib:theme-changed", listener),
+    onPopoverMaterialChanged: (listener: (material: "vibrancy" | "acrylic" | "solid") => void) =>
+      subscribe("agentkib:popover-material-changed", listener),
     onRefreshState: (listener: (status: RefreshJobStatus) => void) =>
       subscribe("agentkib:electron-refresh-state", listener),
     onSkillSyncState: (listener: (status: SkillSyncCoordinatorState) => void) =>
@@ -424,6 +426,7 @@ const desktopApi = Object.freeze({
     openMain: (request?: unknown) => ipcRenderer.invoke("agentkib:shell:open-main", request),
     setPopoverHeight: (height: number) =>
       ipcRenderer.invoke("agentkib:shell:popover-height", height),
+    popoverMaterial: () => ipcRenderer.invoke("agentkib:shell:popover-material"),
     hideWindow: () => ipcRenderer.invoke("agentkib:shell:hide-window"),
     quit: (decision?: QuitWorkDecision) => ipcRenderer.invoke("agentkib:shell:quit", decision),
     cancelQuit: (ticket: string) => ipcRenderer.invoke("agentkib:shell:cancel-quit", ticket),

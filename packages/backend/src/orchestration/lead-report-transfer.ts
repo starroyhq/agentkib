@@ -1,5 +1,6 @@
 import { REMOTE_ERROR_CODES, type ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
-import type { LeadTransferContext } from "./lead-transfer";
+import { readLeadTransferReplay, type LeadTransferContext } from "./lead-transfer";
+import { prepareLeadTransferHandoff, type LeadTransferHandoff } from "./lead-transfer-handoff";
 import type { LeadReportPumps } from "./lead-report-pumps";
 import { prependLeadTransferBriefing, type BriefingEvidence } from "./lead-transfer-briefing";
 import { queueHeldReports } from "../report-delivery";
@@ -51,6 +52,33 @@ export class LeadReportTransfers {
     private readonly ready: (leadId: string) => void,
   ) {}
 
+  async handoff(
+    pumps: LeadReportPumps,
+    request: ProjectAgentLeadTransferInput,
+    options: LeadTransferHandoff,
+    evidence: BriefingEvidence,
+    enabled: (
+      lead: Readonly<Lead>,
+      entry: Parameters<Parameters<typeof queueHeldReports>[1]>[0],
+    ) => boolean,
+  ) {
+    const prepared = await prepareLeadTransferHandoff(request, {
+      ...options,
+      currentLead: () => this.registry.get(request.sessionId),
+      transferredReceipt: () =>
+        readLeadTransferReplay(this.registry.dataDir, request, options.authority.deviceId),
+    });
+    if ("replay" in prepared) return { result: prepared.replay, replayed: true };
+    const result = await this.transfer(
+      pumps,
+      request,
+      prepared.context,
+      { ...evidence, cutoffAt: prepared.cutoffAt },
+      enabled,
+    );
+    return { result, replayed: false };
+  }
+
   async transfer(
     pumps: LeadReportPumps,
     request: ProjectAgentLeadTransferInput,
@@ -62,19 +90,25 @@ export class LeadReportTransfers {
     ) => boolean,
   ) {
     const { sessionId, targetSessionId, requestId } = request;
-    return pumps.quiesce(sessionId, targetSessionId, async () => {
-      context.assertCurrent();
+    return pumps.quiesce(sessionId, targetSessionId, async (assertWithinDeadline) => {
+      const assertCurrent = () => {
+        assertWithinDeadline();
+        context.assertCurrent();
+        assertWithinDeadline();
+      };
+      const guarded = { ...context, assertCurrent };
+      assertCurrent();
       const source = this.registry.get(sessionId);
       if (source?.createdAt !== request.expectedLeadCreatedAt)
-        return this.registry.transfer(request, context);
+        return this.registry.transfer(request, guarded);
       if (source.revision !== request.expectedRevision)
         throw new Error(REMOTE_ERROR_CODES.staleState);
-      const plan = await this.plan(source);
-      context.assertCurrent();
+      const plan = await this.plan(source, assertWithinDeadline);
+      assertCurrent();
       const afterProbe = this.registry.get(sessionId);
       if (afterProbe?.createdAt !== source.createdAt || afterProbe.revision !== source.revision)
         throw new Error(REMOTE_ERROR_CODES.staleState);
-      return this.registry.transfer(request, context, (previous, next, database, todos) => {
+      return this.registry.transfer(request, guarded, (previous, next, database, todos) => {
         this.prepare(plan, previous, next, database);
         if (!next.paused) queueHeldReports(next, (entry) => enabled(next, entry));
         prependLeadTransferBriefing(
@@ -90,8 +124,9 @@ export class LeadReportTransfers {
     });
   }
 
-  async plan(source: Lead): Promise<Plan> {
+  async plan(source: Lead, assertWithinDeadline: () => void): Promise<Plan> {
     const queued = await this.adapter.queued(source.sessionId);
+    assertWithinDeadline();
     const batches: PlannedBatch[] = [];
     const attempted = new Map<string, PlannedBatch["state"]>();
     for (const batch of queued) {
@@ -100,6 +135,7 @@ export class LeadReportTransfers {
         requestId: leadReportRequestId(batch.id, source),
       };
       const state = await this.adapter.check(target, batch.id, source.deviceId, false, batch);
+      assertWithinDeadline();
       batches.push({ batch, target, state });
     }
     for (const report of source.reportDeliveries ?? []) {
@@ -118,6 +154,7 @@ export class LeadReportTransfers {
           reportBatch(report),
         ),
       );
+      assertWithinDeadline();
     }
     return { batches, attempted };
   }
@@ -198,7 +235,8 @@ export class LeadReportTransfers {
     );
   }
 
-  async recheck(lead: Readonly<Lead>): Promise<void> {
+  async recheck(lead: Readonly<Lead> | null): Promise<void> {
+    if (!lead) return;
     const { sessionId, createdAt } = lead;
     if (
       this.#rechecking.has(sessionId) ||

@@ -215,6 +215,8 @@ export interface QuitRequest {
   resumeByDefault?: boolean;
 }
 
+export type PopoverMaterial = "vibrancy" | "acrylic" | "solid";
+
 export interface DesktopApi {
   paths: { displayContext(): Promise<{ homeDirectory: string }> };
   diagnostics: { exportReport(): Promise<void> };
@@ -239,6 +241,9 @@ export interface DesktopApi {
     onQuitRequested(listener: (request: QuitRequest) => void): DesktopEventUnsubscribe;
     onQuitWorkResultsChanged(listener: () => void): DesktopEventUnsubscribe;
     onThemeChanged(listener: (theme: EffectiveTheme) => void): DesktopEventUnsubscribe;
+    onPopoverMaterialChanged?(
+      listener: (material: PopoverMaterial) => void,
+    ): DesktopEventUnsubscribe;
     onRefreshState(listener: (status: RefreshJobStatus) => void): DesktopEventUnsubscribe;
     onSkillSyncState(
       listener: (status: SkillSyncCoordinatorState) => void,
@@ -480,6 +485,8 @@ export interface DesktopApi {
     openMain(request?: AppNavigationRequest): Promise<void>;
     /** The menu bar popover's content height; its window follows within the screen. */
     setPopoverHeight(height: number): Promise<void>;
+    /** Current native material mode applied to the menu bar popover window. */
+    popoverMaterial?(): Promise<PopoverMaterial>;
     hideWindow(): Promise<void>;
     quit(decision?: QuitWorkDecision): Promise<void>;
     cancelQuit(ticket: string): Promise<void>;

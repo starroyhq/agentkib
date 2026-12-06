@@ -81,6 +81,24 @@ describe("conversation code blocks", () => {
     );
   });
 
+  it("identifies inline file references but leaves fenced examples and code expressions alone", () => {
+    const { container } = render(
+      <SafeMarkdown
+        text={
+          "`src/report.txt:12` `console.log` [`source.txt`](out/report.txt)\n\n```\nsrc/example.md\n```"
+        }
+        locale="en-US"
+      />,
+    );
+    expect(
+      [...container.querySelectorAll("[data-local-path]")].map((el) =>
+        el.getAttribute("data-local-path"),
+      ),
+    ).toEqual(["src/report.txt:12", "out/report.txt"]);
+    expect(container.querySelector("pre [data-local-path]")).toBeNull();
+    expect(container.querySelector("p > code")?.textContent).toBe("console.log");
+  });
+
   it("renders local and relative Markdown links as monospace chips and copies on desktop without navigating", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");

@@ -1,4 +1,5 @@
 import { Check, Copy } from "lucide-react";
+import { fileReferencePath, looksLikeFilePath } from "@agentkib/conversation-state";
 import { createContext, useContext, type ReactNode } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -6,25 +7,31 @@ import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import { CodeBlock } from "./code-block";
 import { useClipboardFeedback } from "./message-actions";
 import { useOptionalSessionPlatform } from "./session-platform";
+import { TranscriptFileLinks } from "./transcript-file-links";
 
 const TranscriptLocale = createContext<string | undefined>(undefined);
+const InlineFileLinks = createContext(true);
 
 const localPathCopy = {
   "zh-CN": {
     copy: (path: string) => `复制路径：${path}`,
     copied: "已复制路径",
+    image: "图片",
   },
   "zh-Hant": {
     copy: (path: string) => `複製路徑：${path}`,
     copied: "已複製路徑",
+    image: "圖片",
   },
   "en-US": {
     copy: (path: string) => `Copy path: ${path}`,
     copied: "Path copied",
+    image: "Image",
   },
   "ja-JP": {
     copy: (path: string) => `パスをコピー: ${path}`,
     copied: "パスをコピーしました",
+    image: "画像",
   },
 } as const;
 
@@ -43,60 +50,114 @@ function normalizeLocale(locale?: string): keyof typeof localPathCopy {
   return "en-US";
 }
 
-function extractLocalPath(href: string | undefined): string | null {
-  if (!href) return null;
-  const trimmed = href.trim();
-  if (!trimmed || trimmed.startsWith("#")) return null;
-  if (/^file:\/\//i.test(trimmed)) {
-    const raw = trimmed.replace(/^file:\/\//i, "");
-    try {
-      return decodeURIComponent(raw);
-    } catch {
-      return raw;
-    }
+function pathToCopy(reference: string): string {
+  if (!/^file:\/\//i.test(reference)) return reference;
+  const path = reference.slice("file://".length);
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
   }
-  // Reject all other URI schemes (http, https, mailto, javascript, data, vbscript, etc.).
-  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^[A-Za-z]:[\\/]/.test(trimmed)) {
-    return null;
-  }
-  return trimmed;
 }
 
-function LocalPathChip({ path, children }: { path: string; children: ReactNode }) {
+function LocalPathChip({
+  path,
+  reference,
+  children,
+}: {
+  path: string;
+  reference: string;
+  children: ReactNode;
+}) {
   const locale = useContext(TranscriptLocale);
+  const open = useContext(TranscriptFileLinks);
   const platform = useOptionalSessionPlatform();
   const { feedback, copyText } = useClipboardFeedback();
   const words = localPathCopy[normalizeLocale(locale)];
-
-  if (platform?.kind === "desktop") {
+  const displayedPath = pathToCopy(reference);
+  const copyButton = platform?.kind === "desktop" && (
+    <button
+      type="button"
+      className={open ? "shrink-0 rounded-sm p-0.5 hover:bg-accent" : "aui-local-path"}
+      data-local-path={open ? undefined : displayedPath}
+      title={open ? words.copy(displayedPath) : displayedPath}
+      aria-label={feedback === "copied" ? words.copied : words.copy(displayedPath)}
+      onClick={() => void copyText(displayedPath)}
+    >
+      {!open && <span>{children}</span>}
+      {feedback === "copied" ? (
+        <Check
+          aria-hidden="true"
+          className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400"
+        />
+      ) : (
+        <Copy aria-hidden="true" className="size-3 shrink-0 opacity-60" />
+      )}
+    </button>
+  );
+  if (open) {
     return (
-      <button
-        type="button"
-        className="aui-local-path"
-        data-local-path={path}
-        title={path}
-        aria-label={feedback === "copied" ? words.copied : words.copy(path)}
-        onClick={() => void copyText(path)}
-      >
-        <span>{children}</span>
-        {feedback === "copied" ? (
-          <Check
-            aria-hidden="true"
-            className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400"
-          />
-        ) : (
-          <Copy aria-hidden="true" className="size-3 shrink-0 opacity-60" />
-        )}
-      </button>
+      <span className="aui-local-path gap-1" data-local-path={displayedPath}>
+        <button
+          type="button"
+          className="min-w-0 hover:underline"
+          title={displayedPath}
+          onClick={() => open(path)}
+        >
+          {children}
+        </button>
+        {copyButton}
+      </span>
     );
   }
-
   return (
-    <span className="aui-local-path" data-local-path={path} title={path}>
-      {children}
-    </span>
+    copyButton || (
+      <span className="aui-local-path" data-local-path={displayedPath} title={displayedPath}>
+        {children}
+      </span>
+    )
   );
 }
+
+const MarkdownCode: NonNullable<Components["code"]> = ({ node: _node, children, ...props }) => {
+  const inline = useContext(InlineFileLinks);
+  if (
+    inline &&
+    typeof children === "string" &&
+    !children.includes("\n") &&
+    looksLikeFilePath(children)
+  ) {
+    const path = fileReferencePath(children);
+    if (path)
+      return (
+        <LocalPathChip path={path} reference={children}>
+          {children}
+        </LocalPathChip>
+      );
+  }
+  return <code {...props}>{children}</code>;
+};
+
+const MarkdownImage: NonNullable<Components["img"]> = ({ alt, src }) => {
+  const locale = useContext(TranscriptLocale);
+  const label = alt || localPathCopy[normalizeLocale(locale)].image;
+  const path = src && fileReferencePath(src);
+  if (src && path)
+    return (
+      <LocalPathChip path={path} reference={src}>
+        {label}
+      </LocalPathChip>
+    );
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      className="inline rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground"
+    >
+      {label}
+    </span>
+  );
+};
 
 const MarkdownPre: NonNullable<Components["pre"]> = ({ node, children, ...props }) => {
   const locale = useContext(TranscriptLocale);
@@ -108,7 +169,11 @@ const MarkdownPre: NonNullable<Components["pre"]> = ({ node, children, ...props 
     code.tagName !== "code" ||
     !code.children.every((child) => child.type === "text")
   ) {
-    return <pre {...props}>{children}</pre>;
+    return (
+      <pre {...props}>
+        <InlineFileLinks value={false}>{children}</InlineFileLinks>
+      </pre>
+    );
   }
 
   const names = code.properties.className;
@@ -136,29 +201,25 @@ const markdownComponents: Components = {
       <table {...props}>{children}</table>
     </div>
   ),
-  img: ({ alt }) => (
-    <span
-      role="img"
-      aria-label={alt || "Image omitted"}
-      title={alt || "Image omitted"}
-      className="inline rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground"
-    >
-      {alt || "Image omitted"}
-    </span>
-  ),
+  code: MarkdownCode,
+  img: MarkdownImage,
   a: ({ href, children }) => {
+    const label = <InlineFileLinks value={false}>{children}</InlineFileLinks>;
     if (href && /^https?:\/\//i.test(href)) {
       return (
         <a href={href} target="_blank" rel="noreferrer noopener">
-          {children}
+          {label}
         </a>
       );
     }
-    const localPath = extractLocalPath(href);
-    if (localPath) {
-      return <LocalPathChip path={localPath}>{children}</LocalPathChip>;
-    }
-    return <span>{children}</span>;
+    const path = href && fileReferencePath(href);
+    if (href && path)
+      return (
+        <LocalPathChip path={path} reference={href}>
+          {label}
+        </LocalPathChip>
+      );
+    return <span>{label}</span>;
   },
 };
 
@@ -205,7 +266,7 @@ const literalRemarkPlugins = [remarkGfm, remarkLiteral];
 function safeUrlTransform(url: string): string {
   const trimmed = url.trim();
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  if (extractLocalPath(trimmed)) return trimmed;
+  if (fileReferencePath(trimmed)) return trimmed;
   return "";
 }
 

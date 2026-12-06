@@ -3,6 +3,7 @@ import { isObject, type WorkerLimit } from "./orchestration-worker-state";
 import {
   leadReportWait,
   type LeadReportWait,
+  type ManagedLeadNeedsUser,
   type QueuedReportTiming,
 } from "./orchestration/lead-report-wait";
 import { waitingItems } from "./worker-report-parts";
@@ -74,7 +75,7 @@ type NotificationSource = {
   inAssignedWorkspace(lane: Lane, live?: Live): boolean;
   leadReachable(sessionId: string): boolean;
   leadLimitNeedsUser(sessionId: string): boolean;
-  managedLeadNeedsUser(sessionId: string): boolean | undefined;
+  managedLeadNeedsUser(sessionId: string): ManagedLeadNeedsUser | undefined;
   workerWatch(laneId: string): Watch | undefined;
   queuedReports(sessionId: string): number;
   queuedReportTiming: QueuedReportTiming;
@@ -87,6 +88,7 @@ type NotificationSource = {
 export class OrchestrationNotifications {
   #preparing = new Map<string, Map<string, number>>();
   #unavailableSince = new Map<string, number>();
+  #managedBlockedSince = new Map<string, number>();
 
   constructor(private readonly source: NotificationSource) {}
 
@@ -138,6 +140,7 @@ export class OrchestrationNotifications {
     if (laneId === undefined) {
       this.#preparing.delete(leadId);
       this.#unavailableSince.delete(leadId);
+      this.#managedBlockedSince.delete(leadId);
     } else {
       const preparing = this.#preparing.get(leadId);
       if (preparing?.delete(laneId) && !preparing.size) this.#preparing.delete(leadId);
@@ -147,6 +150,7 @@ export class OrchestrationNotifications {
   clear(): void {
     this.#preparing.clear();
     this.#unavailableSince.clear();
+    this.#managedBlockedSince.clear();
   }
 
   roles(hiddenAssignments?: Set<string>): Map<string, SessionRole> {
@@ -164,6 +168,7 @@ export class OrchestrationNotifications {
       try {
         if (!source.leadEnabled(lead.sessionId)) {
           this.#unavailableSince.delete(lead.sessionId);
+          this.#managedBlockedSince.delete(lead.sessionId);
           // Persisted assignments still require management permission for deletion.
           hiddenAssignments?.add(lead.sessionId);
           for (const lane of lead.lanes) hiddenAssignments?.add(lane.sessionId);
@@ -175,7 +180,7 @@ export class OrchestrationNotifications {
         }
         const managedBlocked = source.managedLeadNeedsUser(lead.sessionId);
         if (managedBlocked) role.requiresUser = true;
-        const wait = this.reportWait(lead);
+        const wait = this.reportWait(lead, undefined, managedBlocked ?? null);
         if (wait) role.reportWait = wait;
       } catch {
         // Failed supervision reads do not erase persisted assignments.
@@ -234,7 +239,11 @@ export class OrchestrationNotifications {
     return this.reportWait(lead, visible);
   }
 
-  reportWait(lead: Lead, visibleLaneIds?: ReadonlySet<string>): LeadReportWait | undefined {
+  reportWait(
+    lead: Lead,
+    visibleLaneIds?: ReadonlySet<string>,
+    knownManaged?: ManagedLeadNeedsUser | null,
+  ): LeadReportWait | undefined {
     try {
       const id = lead.sessionId;
       const unavailableSince = this.source.leadReachable(id)
@@ -242,10 +251,19 @@ export class OrchestrationNotifications {
         : (this.#unavailableSince.get(id) ?? Date.now());
       if (unavailableSince === undefined) this.#unavailableSince.delete(id);
       else this.#unavailableSince.set(id, unavailableSince);
+      const managed =
+        knownManaged === undefined ? this.source.managedLeadNeedsUser(id) : knownManaged;
+      let managedWait;
+      if (managed?.stoppedReports) {
+        const since = this.#managedBlockedSince.get(id) ?? Date.now();
+        this.#managedBlockedSince.set(id, since);
+        managedWait = { since, reports: managed.stoppedReports };
+      } else this.#managedBlockedSince.delete(id);
       return leadReportWait(
         lead,
         {
           unavailableSince,
+          managedWait,
           manualQuota: () => this.source.leadLimitNeedsUser(lead.sessionId),
           terminalWait: () =>
             this.source.queuedReportTiming(

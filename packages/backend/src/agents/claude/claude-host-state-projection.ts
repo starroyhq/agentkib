@@ -9,7 +9,9 @@ import {
   claudeModelOption,
   isClaudePermissionMode,
 } from "@agentkib/runtime-protocol";
+import type { ManagedLeadNeedsUser } from "../../orchestration/lead-report-wait";
 import { stableJson } from "../../sessions/control-admission";
+import { usageLimitView } from "../../usage-limit";
 import { displayNativeHandoverModel } from "./claude-handover-model-state";
 import type { ClaudeRecord } from "./claude-managed-record";
 import type {
@@ -117,6 +119,24 @@ export function projectClaudeManagedLiveSource(
           REMOTE_CONVERSATION_BLOCK_IDENTITY_CONTRACT.projection.value,
       }),
   };
+}
+
+export function projectClaudeLeadNeedsUser(
+  state: ClaudeHostState | null,
+  bootId: string,
+): ManagedLeadNeedsUser | undefined {
+  if (!state) return;
+  if (claudeScheduleNeedsUser(state))
+    return {
+      stoppedReports: state.work.flatMap((work) => {
+        if (work.kind !== "report" || work.status !== "pending" || work.dispatchedAt !== undefined)
+          return [];
+        const since = Date.parse(work.createdAt);
+        return Number.isFinite(since) ? [{ since, reportIds: work.workerReportIds }] : [];
+      }),
+    };
+  const limit = usageLimitView(state.usageLimit, bootId);
+  if (limit !== null && limit.continueAt === null && limit.manual !== null) return {};
 }
 
 export function projectClaudeQueue(

@@ -4,6 +4,8 @@ import type { Lead } from "../orchestration-registry";
 export type LeadReportWait = { count: number; since: number };
 
 export type ReportDeliveryTiming = LeadReportWait & { sourceLaneIds?: string[] };
+export type ManagedQueuedReport = { since: number; reportIds?: readonly string[] };
+export type ManagedLeadNeedsUser = { stoppedReports?: readonly ManagedQueuedReport[] };
 export type QueuedReportTiming = (
   sessionId: string,
   pending: ReadonlySet<string>,
@@ -42,6 +44,7 @@ export function leadReportWait(
     unavailableSince: number | undefined;
     manualQuota(): boolean;
     terminalWait(): readonly ReportDeliveryTiming[];
+    managedWait?: { since: number; reports: readonly ManagedQueuedReport[] };
   },
   visibleLaneIds?: ReadonlySet<string>,
 ): LeadReportWait | undefined {
@@ -78,5 +81,39 @@ export function leadReportWait(
   if (unavailableSince !== undefined || manualQuota)
     for (const timing of availability.terminalWait())
       add(timing, manualQuota ? undefined : unavailableSince);
+  const managed = availability.managedWait;
+  if (managed)
+    for (const timing of pendingManagedReportTiming(lead, managed.reports))
+      add(timing, managed.since);
   return count ? { count, since } : undefined;
+}
+
+function pendingManagedReportTiming(
+  lead: Lead,
+  queued: readonly ManagedQueuedReport[],
+): ReportDeliveryTiming[] {
+  const byId = new Map<string, ReportDeliveryTiming[]>();
+  for (const { kind, requestId, at, laneId } of lead.records) {
+    const since = Date.parse(at);
+    if (kind !== "report" || !requestId || !Number.isFinite(since)) continue;
+    const timings = byId.get(requestId) ?? [];
+    timings.push({ count: 1, since, ...(laneId && { sourceLaneIds: [laneId] }) });
+    byId.set(requestId, timings);
+  }
+  const seen = new Set(lead.reportDeliveries?.map(({ reportId }) => reportId));
+  return queued.flatMap(({ since, reportIds }) =>
+    !reportIds?.length
+      ? [{ count: 1, since }]
+      : reportIds.flatMap((id) => {
+          if (seen.has(id)) return [];
+          seen.add(id);
+          const timings = byId.get(id);
+          // Older reports without assignment evidence are counted locally only.
+          return (
+            timings?.map((timing) => ({ ...timing, since: Math.max(since, timing.since) })) ?? [
+              { count: 1, since },
+            ]
+          );
+        }),
+  );
 }

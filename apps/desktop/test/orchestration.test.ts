@@ -42,6 +42,8 @@ import {
 } from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
 import type { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { projectClaudeLeadNeedsUser } from "../../../packages/backend/src/agents/claude/claude-host-state-projection";
+import { resumeClaudeScheduleControl } from "../../../packages/backend/src/agents/claude/claude-schedule-recovery";
 import {
   claudeWorkerHistoryTurns,
   claudeWorkerUnobservedTurns,
@@ -417,6 +419,120 @@ it("counts an old terminal queue only from the observed outage and starts a new 
     lead.reportDeliveries = [];
   });
   expect(reopened.notificationReportWait(LEAD)).toBeUndefined();
+});
+
+it("reports a managed Lead's stopped backlog across restart, then delivers it once in order", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const start = Date.parse("2026-12-06T08:30:00Z");
+  vi.setSystemTime(start);
+  const root = directory();
+  let store = new ClaudeHostStateStore(root, "managed-reports-first");
+  const { lanes } = host({
+    managed: async () => true,
+    managedLeadNeedsUser: (id) => projectClaudeLeadNeedsUser(store.peek(id), store.bootId),
+  });
+  const deliver: OrchestrationService["sendReport"] = (id, deviceId, text, _, reportId) =>
+    store.addReport(id, deviceId, text, reportId);
+  const first = service(lanes, root, store.bootId, deliver);
+  const dispatch = () => {
+    const item = store.next(LEAD)!;
+    store.claim(LEAD, item.id, item.deviceId);
+    store.dispatched(LEAD, item.id);
+    return item;
+  };
+  const complete = (requestId: string, success: boolean) =>
+    store.complete(LEAD, requestId, { success, usage: null });
+  try {
+    await first.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+    for (const since of [start, start + 5_000]) {
+      vi.setSystemTime(since);
+      store.addReport(LEAD, DEVICE, "Failed report");
+      complete(dispatch().requestId, false);
+      expect(first.notificationReportWait(LEAD)).toBeUndefined();
+    }
+    vi.setSystemTime(start + 15_000);
+    store.addReport(LEAD, DEVICE, "Last failed report");
+    const failing = dispatch();
+    store.addReport(LEAD, DEVICE, "Old pending report without a source");
+    await first.laneTurnEnded(WORKER, "local-turn", "failed", 20, undefined, "Local report");
+    await first.laneTurnEnded(
+      "codex-branch",
+      "remote-turn",
+      "failed",
+      20,
+      undefined,
+      "Remote report",
+    );
+    expect(first.notificationReportWait(LEAD)).toBeUndefined();
+    expect(first.status(LEAD)?.reportDeliveries).toEqual([]);
+    const queued = () => store.peek(LEAD)?.work.filter(({ status }) => status === "pending");
+    const pending = queued()!;
+    expect(pending).toHaveLength(2);
+    expect(pending[1]?.workerReportIds).toHaveLength(2);
+
+    const blockedAt = start + 120_000;
+    vi.setSystemTime(blockedAt);
+    complete(failing.requestId, false);
+    expect(store.next(LEAD)).toBeNull();
+    expect(first.roles().get(LEAD)).toMatchObject({
+      role: "lead",
+      requiresUser: true,
+      reportWait: { count: 3, since: blockedAt },
+    });
+    expect(first.notificationReportWait(LEAD, ["w1"])).toEqual({ count: 1, since: blockedAt });
+    expect(first.notificationReportWait(LEAD, ["w1", "w2"])).toEqual({
+      count: 2,
+      since: blockedAt,
+    });
+    expect(first.notificationReportWait(LEAD, ["w2"])).toBeUndefined();
+    const [lane] = first.status(LEAD)!.lanes;
+    first.registry.update(LEAD, (lead) => {
+      lead.reportDeliveries = [
+        {
+          reportId: pending[1]!.workerReportIds![0]!,
+          sourceLaneIds: [lane!.id],
+          occurredAt: blockedAt,
+          text: "Same report while the routing result settles",
+          failure: { phase: "route", code: "session-unavailable" },
+        },
+      ];
+    });
+    expect(first.notificationReportWait(LEAD)).toEqual({ count: 3, since: blockedAt });
+    first.registry.update(LEAD, (lead) => {
+      lead.reportDeliveries = [];
+    });
+
+    // Successful manual input does not clear a stop for automatic work.
+    vi.setSystemTime(blockedAt + 60_000);
+    store.personSent(LEAD);
+    complete(randomUUID(), true);
+    expect(first.notificationReportWait(LEAD)).toEqual({ count: 3, since: blockedAt });
+    expect(queued()).toEqual(pending);
+
+    await first.close();
+    const restartedAt = blockedAt + 120_000;
+    vi.setSystemTime(restartedAt);
+    store = new ClaudeHostStateStore(root, "managed-reports-restarted");
+    const reopened = service(lanes, root, store.bootId, deliver);
+    expect(reopened.notificationReportWait(LEAD)).toEqual({ count: 3, since: restartedAt });
+    expect(store.next(LEAD)).toBeNull();
+    store.update(LEAD, (state) => resumeClaudeScheduleControl(state, "queue-resume"));
+    expect(reopened.notificationReportWait(LEAD)).toBeUndefined();
+    expect(reopened.roles().get(LEAD)).not.toHaveProperty("requiresUser");
+    for (const report of pending) {
+      const item = dispatch();
+      expect(item).toMatchObject({
+        id: report.id,
+        requestId: report.requestId,
+        input: report.input,
+      });
+      complete(item.requestId, true);
+    }
+    expect(store.next(LEAD)).toBeNull();
+    expect(reopened.notificationReportWait(LEAD)).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("does not count terminal reports still in the host ledger by ID or merged member", () => {

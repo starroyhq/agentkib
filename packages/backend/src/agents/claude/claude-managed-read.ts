@@ -1817,7 +1817,6 @@ export class ClaudeManagedReadOwner {
             observation.itemId,
             observation.replyText,
           );
-          this.#catalogChanged?.();
           this.#hostState.complete(id, result.turnId, {
             success: result.success,
             ...(cancelled ? { cancelled: true } : {}),
@@ -1827,6 +1826,7 @@ export class ClaudeManagedReadOwner {
             deviceId: this.#senders.get(id) ?? null,
             autoContinue: usageLimitAutoContinue(this.dataDir),
           });
+          this.#catalogChanged?.();
           void this.#goalEndpoints
             .get(id)
             ?.close()
@@ -2641,7 +2641,7 @@ export class ClaudeManagedReadOwner {
         : await this.#live(id, true);
     progress.quietRunner = undefined;
     this.#publishConversationEvent?.(id, "state", currentLive, currentLive);
-    if (operation === "rename") this.#catalogChanged?.();
+    if (operation === "rename" || operation === "queue-resume") this.#catalogChanged?.();
     return result;
   }
 

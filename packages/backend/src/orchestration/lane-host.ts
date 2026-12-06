@@ -6,7 +6,7 @@ import type { AssignmentProject } from "../orchestration-assignment-project";
 import type { WorkerRestartLease } from "../orchestration-worker-restart-recovery";
 import type { WorkerEvidenceEvent } from "./worker-role-delivery";
 import type { LeadReportTransferAdapter } from "./lead-report-transfer-types";
-import type { QueuedReportTiming } from "./lead-report-wait";
+import type { ManagedLeadNeedsUser, QueuedReportTiming } from "./lead-report-wait";
 import type {
   DeferredCodexSendOwner,
   LaneEndedTurn,
@@ -57,8 +57,8 @@ export type LaneHost = {
   observe?(sessionId: string): Promise<Record<string, unknown>>;
   /** The provider must recheck delegation before committing a verified terminal handover. */
   autoAdoptTerminalLead?(sessionId: string, canAdopt: () => boolean): Promise<boolean>;
-  /** A managed Claude lead's own queue holds its reports. Read its limit only for attention. */
-  managedLeadNeedsUser?(sessionId: string): boolean;
+  /** Attention and proven pending reports from a managed lead's own queue. */
+  managedLeadNeedsUser?(sessionId: string): ManagedLeadNeedsUser | undefined;
   queuedReportTiming?: QueuedReportTiming;
   /** The latest events of a session, oldest first. */
   events(sessionId: string, limit: number): Promise<Array<Record<string, unknown>>>;

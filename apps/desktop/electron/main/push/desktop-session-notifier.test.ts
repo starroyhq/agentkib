@@ -467,6 +467,48 @@ it.each(["viewing", "quiet"] as const)(
   },
 );
 
+it("times a managed backlog from its projected wait and dismisses it when the queue resumes", () => {
+  const f = fixture();
+  const startedAt = 100_000;
+  const blockedAt = startedAt + 4 * 60_000;
+  let now = startedAt;
+  const notices = new DesktopProjectAgentNotices({
+    platform: f.platform,
+    canDeliver: () => true,
+    openBlockingTodos: async () => new Set(),
+    isViewing: () => false,
+    silent: () => false,
+    locale: () => "zh-CN",
+    now: () => now,
+  });
+  const lead = session("idle", { orchestration: { role: "lead" } });
+  try {
+    now = blockedAt;
+    notices.update([
+      {
+        ...lead,
+        orchestration: {
+          role: "lead",
+          reportWait: { since: blockedAt, count: 8 },
+        },
+      },
+    ]);
+    now = startedAt + LEAD_REPORT_TIMEOUT_MS;
+    notices.refresh();
+    expect(f.platform.show).not.toHaveBeenCalled();
+    now = blockedAt + LEAD_REPORT_TIMEOUT_MS;
+    notices.refresh();
+    expect(f.platform.show).toHaveBeenCalledOnce();
+    expect(f.platform.show.mock.calls[0]?.[0]).toMatchObject({
+      body: expect.stringContaining("8 条汇报待投"),
+    });
+    notices.update([lead]);
+    expect(f.platform.dismiss).toHaveBeenCalledExactlyOnceWith("lead-unreachable:session");
+  } finally {
+    notices.stop();
+  }
+});
+
 it.each(["remote", "archived"] as const)("holds urgent todos on %s catalog rows", async (flag) => {
   vi.useFakeTimers();
   const f = fixture();

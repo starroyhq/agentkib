@@ -112,7 +112,7 @@ import {
 import { ClaudeHostStateStore } from "./agents/claude/claude-host-state";
 import { routeLeadReports } from "./agents/lead-report-routing";
 import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-input";
-import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
+import { projectClaudeLeadNeedsUser } from "./agents/claude/claude-host-state-projection";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { claudeProjectAgentBridge } from "./agents/claude/claude-project-agent-bridge";
@@ -2695,15 +2695,10 @@ export class TypeScriptBackend {
       queuedReportTiming: (id, pending) =>
         this.#claudeBridge?.queuedReportTiming(id, pending) ?? [],
       urgentTodo: (notice) => this.notify(PROJECT_AGENT_URGENT_TODO, notice),
-      managedLeadNeedsUser: (sessionId) => {
-        if (!this.#claudeManaged?.managedWorkspace(sessionId)) return false;
-        const state = claudeHostState.peek(sessionId);
-        const limit = usageLimitView(state?.usageLimit, claudeBootId);
-        return (
-          (limit !== null && limit.continueAt === null && limit.manual !== null) ||
-          (state !== null && claudeScheduleNeedsUser(state))
-        );
-      },
+      managedLeadNeedsUser: (id) =>
+        this.#claudeManaged?.managedWorkspace(id)
+          ? projectClaudeLeadNeedsUser(claudeHostState.peek(id), claudeBootId)
+          : undefined,
       control: (value, intent, interaction, beforeAcpDispatch) => {
         if (typeof value.sessionId !== "string") throw new Error("session-unavailable");
         if (intent === "desktop-owner-handoff") {

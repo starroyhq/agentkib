@@ -436,6 +436,11 @@ export function queueHeldReports(lead: Lead, enabled: (delivery: ReportPart) => 
         ...(delivery.parts ?? [reportPart(delivery)]),
       ];
       waiting.text += "\n\n" + text;
+      if (delivery.batchDeadline !== undefined)
+        waiting.batchDeadline = Math.max(
+          waiting.batchDeadline ?? -Infinity,
+          delivery.batchDeadline,
+        );
       waiting.sourceLaneIds = [
         ...new Set([...(waiting.sourceLaneIds ?? []), ...(delivery.sourceLaneIds ?? [])]),
       ];
@@ -448,6 +453,8 @@ export function queueHeldReports(lead: Lead, enabled: (delivery: ReportPart) => 
 
 export function takeHeldReports(lead: Lead): ReportDelivery[] {
   const parts = lead.pendingReportParts;
+  // Preserve the original report timestamps and record when the held work becomes eligible.
+  const releasedAt = Date.now();
   delete lead.pendingReportParts;
   return lead.pendingReports.splice(0).map((text, index) => {
     const batch = parts?.[index];
@@ -457,6 +464,7 @@ export function takeHeldReports(lead: Lead): ReportDelivery[] {
           text,
           parts: batch,
           occurredAt: batch[0]?.occurredAt,
+          batchDeadline: releasedAt,
           sourceLaneIds: [...new Set(batch.flatMap((part) => part.sourceLaneIds ?? []))],
         }
       : { reportId: randomUUID(), text };
@@ -468,7 +476,12 @@ export function orderUsageBacklog(lead: Lead, canMerge: (entry: ReportDelivery) 
   const deliveries = lead.reportDeliveries ?? [];
   const settled = new Set(deliveries.filter((report) => !mergeableQuotaRefusal(report)));
   const held = takeHeldReports(lead).flatMap((delivery) =>
-    delivery.parts?.length ? delivery.parts.map((part) => deliveryOf(part)) : [delivery],
+    delivery.parts?.length
+      ? delivery.parts.map((part) => ({
+          ...deliveryOf(part),
+          batchDeadline: delivery.batchDeadline,
+        }))
+      : [delivery],
   );
   // Previously sealed batches keep their identity, including batches already offered to a bridge.
   // Sort newly released parts around those batches without reopening any existing payload.
@@ -491,6 +504,8 @@ export function orderUsageBacklog(lead: Lead, canMerge: (entry: ReportDelivery) 
       canAppendReportPart(last, entry.text)
     ) {
       appendReportPart(last, entry.parts?.[0] ?? reportPart(entry));
+      if (entry.batchDeadline !== undefined)
+        last.batchDeadline = Math.max(last.batchDeadline ?? -Infinity, entry.batchDeadline);
       for (const record of lead.records) {
         if (record.kind === "report" && record.requestId === entry.reportId)
           record.requestId = last.reportId;

@@ -65,6 +65,7 @@ on:
       - "packages/backend/src/store.ts"
       - "packages/backend/src/store-migrations.ts"
       - "packages/backend/src/usage-limit.ts"
+      - "packages/backend/src/worker-report-ledger.ts"
 
 permissions:
   contents: read

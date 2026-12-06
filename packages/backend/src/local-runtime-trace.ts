@@ -292,6 +292,7 @@ export type LocalRuntimeTraceEvent =
       device: string;
     }
   | { kind: "worker-review"; observation: (typeof reviewObservations)[number]; count: number }
+  | { kind: "worker-report-wait-read-failed" }
   | { kind: "runtime"; state: "started" }
   | { kind: "runtime-shell-environment"; reason: RuntimeShellEnvironmentFailure }
   | { kind: "event-loop-delay"; samples: number; p50Ms: number; p99Ms: number }
@@ -634,6 +635,8 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
     case "runtime":
       if (value.state === "started") return { kind: "runtime", state: "started" };
       break;
+    case "worker-report-wait-read-failed":
+      return { kind: "worker-report-wait-read-failed" };
     case "worker-review": {
       const observation = reviewObservations.find((entry) => entry === value.observation);
       if (observation && counter(value.count) && value.count > 0)

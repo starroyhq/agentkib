@@ -1917,12 +1917,13 @@ export class OrchestrationService {
           const stillAssigned = this.registry.get(leadId)?.createdAt === lead.createdAt;
           if (
             stillAssigned &&
-            this.registry.update(leadId, (current) => {
+            (this.registry.update(leadId, (current) => {
               current.reportDeliveries = current.reportDeliveries?.filter(
                 ({ reportId }) => reportId !== report.reportId,
               );
               return !merged && countLeadAutoTurn(current);
-            })
+            }) ||
+              this.#notifications.hasStoppedManagedReports(leadId))
           )
             this.delegationChanged();
           traceReportDelivery(started);

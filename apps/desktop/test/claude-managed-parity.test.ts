@@ -40,6 +40,8 @@ import {
   type ClaudeContinuationOptions,
 } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { projectClaudeLeadNeedsUser } from "../../../packages/backend/src/agents/claude/claude-host-state-projection";
+import { projectCatalogRoles } from "../../../packages/backend/src/orchestration-notifications";
 import { ClaudeBridgeReportStore } from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeStartupDiscovery } from "../../../packages/backend/src/agents/claude/claude-startup-discovery";
@@ -381,6 +383,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const attributionChanged = vi.fn();
   const capabilitiesInvalidated = vi.fn();
   const queueInvalidated = vi.fn();
+  const catalogChanged = vi.fn();
   const makeOwner = (
     retainedTerminalUsage?: ClaudeContinuationOptions["retainedTerminalUsage"],
     terminalHandover?: ClaudeContinuationOptions["terminalHandover"],
@@ -410,6 +413,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
             capabilitiesInvalidated(id, payload);
         },
         alias: () => {},
+        catalogChanged,
         attributionChanged,
       },
       {
@@ -436,6 +440,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     attributionChanged,
     capabilitiesInvalidated,
     queueInvalidated,
+    catalogChanged,
     transcript,
     makeOwner,
     owner: makeOwner(),
@@ -8053,6 +8058,53 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         );
       },
     );
+    it("publishes the catalog row without report wait when the user resumes a stopped queue", async () => {
+      const f = fixture();
+      const { sessionId } = await create(f.owner);
+      const { queuedSubmission } = await control(f.owner, sessionId, "queue-add", {
+        text: "Personal queued message",
+      });
+      const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      f.owner.queueReport(sessionId, "browser-device-a", "Already offered to the CLI");
+      f.owner.queueReport(sessionId, "browser-device-b", "Waiting report");
+      host.update(sessionId, (state) => {
+        state.automaticWorkFailures = { count: 3, retryAt: null };
+        state.work.find((work) => work.kind === "report")!.dispatchedAt = Date.now();
+      });
+      const authority = new OrchestrationService(
+        f.root,
+        f.owner.bootId,
+        {
+          control: (request) => f.owner.request(request),
+          live: (id) => f.owner.live(id, true),
+          events: async () => [],
+          session: () => ({ agent: "claude-code", workspaceId: "workspace", title: null }),
+          workspaces: () => [{ id: "workspace", name: "Fixture" }],
+          managedLeadNeedsUser: (id) => projectClaudeLeadNeedsUser(host.peek(id), host.bootId),
+        },
+        () => true,
+      );
+      cleanups.push(() => authority.close());
+      authority.designate({ sessionId, deviceId: "browser-device-a", workspaceId: "workspace" });
+      const catalog = () =>
+        projectCatalogRoles([{ id: sessionId, workspace_id: "workspace" }], authority).sessions;
+      expect(catalog()).toMatchObject([{ orchestration: { reportWait: { count: 1 } } }]);
+      const publications: unknown[][] = [];
+      f.catalogChanged.mockClear();
+      f.catalogChanged.mockImplementation(() => publications.push(catalog()));
+      expect(
+        await control(f.owner, sessionId, "queue-delete", {
+          queuedSubmissionId: queuedSubmission.id,
+        }),
+      ).toMatchObject({ accepted: true });
+      expect(catalog()).toMatchObject([{ orchestration: { reportWait: { count: 1 } } }]);
+      expect(f.catalogChanged).not.toHaveBeenCalled();
+      expect(await control(f.owner, sessionId, "queue-resume")).toMatchObject({ accepted: true });
+      expect(f.catalogChanged).toHaveBeenCalledOnce();
+      expect(publications[0]?.[0]).toMatchObject({ orchestration: { role: "lead" } });
+      expect(publications[0]?.[0]).not.toHaveProperty("orchestration.reportWait");
+    });
+
     it.each(["unknown", "dispatched"] as const)(
       "offers Claude queue resume only after the %s dispatch is retired",
       async (status) => {

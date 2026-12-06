@@ -68,6 +68,7 @@ import { projectCatalogRoles } from "../../../packages/backend/src/orchestration
 import { sessionDeleteRequiresManage } from "../electron/main/web/session-capability-projection";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import type { ReportDelivery } from "../../../packages/backend/src/report-delivery";
+import { rememberWorkerReport } from "../../../packages/backend/src/worker-report-ledger";
 import { workerTaskTerminalKey } from "../../../packages/backend/src/orchestration-worker-task-recovery";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import { serialQueuePrefix } from "../../../packages/backend/src/sessions/worker-queue-withdrawal";
@@ -429,6 +430,8 @@ it.each([
   "unblocked duplicate",
   "fresh held report",
   "merged eligibility",
+  "mixed report",
+  "released eligibility",
   "restart",
 ] as const)("review managed report wait: %s", async (finding) => {
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -463,7 +466,7 @@ it.each([
     store.addReport(LEAD, DEVICE, "Last failed report");
     const failing = dispatch();
     store.addReport(LEAD, DEVICE, "Old pending report without a source");
-    if (finding !== "merged eligibility")
+    if (finding !== "merged eligibility" && finding !== "released eligibility")
       await first.laneTurnEnded(WORKER, "local-turn", "failed", 20, undefined, "Local report");
     await first.laneTurnEnded(
       "codex-branch",
@@ -478,12 +481,57 @@ it.each([
     const queued = () => store.peek(LEAD)?.work.filter(({ status }) => status === "pending");
     const pending = queued()!;
     expect(pending).toHaveLength(2);
-    expect(pending[1]?.workerReportIds).toHaveLength(finding === "merged eligibility" ? 1 : 2);
+    expect(pending[1]?.workerReportIds).toHaveLength(
+      finding === "merged eligibility" || finding === "released eligibility" ? 1 : 2,
+    );
 
     const blockedAt = start + 120_000;
     vi.setSystemTime(blockedAt);
     complete(failing.requestId, false);
     expect(store.next(LEAD)).toBeNull();
+    if (finding === "mixed report") {
+      const lanes = first.status(LEAD)!.lanes;
+      const reportId = randomUUID();
+      const parts = [WORKER, "codex-branch"].map((sessionId) => ({
+        text: "Report part",
+        occurredAt: blockedAt,
+        sourceLaneIds: [lanes.find((lane) => lane.sessionId === sessionId)!.id],
+      }));
+      rememberWorkerReport(root, LEAD, {
+        reportId,
+        text: "Mixed report",
+        occurredAt: blockedAt,
+        parts,
+      });
+      store.addReport(LEAD, DEVICE, "Mixed report", reportId);
+      expect(first.notificationReportWait(LEAD)).toEqual({ count: 5, since: blockedAt });
+      expect(first.notificationReportWait(LEAD, ["w1"])).toEqual({ count: 1, since: blockedAt });
+      expect(first.notificationReportWait(LEAD, ["w1", "w2"])).toEqual({
+        count: 4,
+        since: blockedAt,
+      });
+      return;
+    }
+    if (finding === "released eligibility") {
+      expect(first.notificationReportWait(LEAD)).toEqual({ count: 2, since: blockedAt });
+      first.pause(LEAD, "user-paused");
+      vi.setSystemTime(blockedAt + 60_000);
+      await first.laneTurnEnded(
+        WORKER,
+        "held-later",
+        "failed",
+        20,
+        undefined,
+        "Held scoped report",
+      );
+      const resumedAt = blockedAt + 20 * 60_000;
+      vi.setSystemTime(resumedAt);
+      first.resume(LEAD, DEVICE);
+      await first.catchUp(resumedAt);
+      expect(queued()?.[1]?.workerReportIds).toHaveLength(2);
+      expect(first.notificationReportWait(LEAD, ["w1"])).toEqual({ count: 1, since: resumedAt });
+      return;
+    }
     if (finding === "merged eligibility") {
       expect(first.notificationReportWait(LEAD)).toEqual({ count: 2, since: blockedAt });
       expect(first.notificationReportWait(LEAD, ["w1"])).toBeUndefined();
@@ -500,6 +548,11 @@ it.each([
       const entry = first.status(LEAD)?.reportDeliveries?.[0];
       const ready = entry?.notBefore;
       expect(ready).toBe(later + 60_000);
+      const rows = [{ id: LEAD, workspace_id: "w1", agent: "claude-code" }];
+      const catalogRows: unknown[][] = [];
+      const refreshed = vi.spyOn(first, "delegationChanged").mockImplementation(() => {
+        catalogRows.push(projectCatalogRoles(rows, first).sessions);
+      });
       vi.setSystemTime(ready!);
       await first.catchUp(ready!);
       expect(first.status(LEAD)?.reportDeliveries).toEqual([]);
@@ -508,6 +561,10 @@ it.each([
         workerReportIds: [...pending[1]!.workerReportIds!, entry!.reportId],
       });
       expect(first.notificationReportWait(LEAD, ["w1"])).toEqual({ count: 1, since: ready });
+      expect(refreshed).toHaveBeenCalledOnce();
+      expect(catalogRows[0]).toMatchObject([
+        { orchestration: { reportWait: { count: 3, since: blockedAt } } },
+      ]);
       return;
     }
     expect(first.roles().get(LEAD)).toMatchObject({

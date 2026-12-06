@@ -241,6 +241,14 @@ export class OrchestrationNotifications {
     return this.reportWait(lead, visible);
   }
 
+  hasStoppedManagedReports(sessionId: string): boolean {
+    try {
+      return !!this.source.managedLeadNeedsUser(sessionId)?.stoppedReports?.length;
+    } catch {
+      return false;
+    }
+  }
+
   reportWait(
     lead: Lead,
     visibleLaneIds?: ReadonlySet<string>,

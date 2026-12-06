@@ -2,6 +2,7 @@ import { readWorkerReportTurnSources } from "./orchestration-turn-sources";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { WorkerReportPart, WorkerReportView } from "@agentkib/runtime-protocol";
+import { recordLocalRuntimeTrace } from "./local-runtime-activity";
 import { openManagedLedger, withManagedLedgerReader } from "./managed-ledger";
 import type { ReportDelivery } from "./report-delivery";
 import { reportDeliveryTiming, type ReportDeliveryTiming } from "./orchestration/lead-report-wait";
@@ -98,27 +99,27 @@ export function readWorkerReportWaitTimings(
         if (typeof id !== "string" || typeof timing !== "string") continue;
         const parts: unknown = JSON.parse(timing);
         if (!Array.isArray(parts) || !parts.length) continue;
-        timings.set(
-          id,
-          parts.flatMap((part) => {
-            if (
-              !item(part) ||
-              !Number.isFinite(part.since) ||
-              !Number.isSafeInteger(part.count) ||
-              Number(part.count) <= 0
-            )
-              return [];
-            const sourceLaneIds =
-              Array.isArray(part.sourceLaneIds) &&
-              part.sourceLaneIds.every((lane) => typeof lane === "string")
-                ? part.sourceLaneIds
-                : undefined;
-            return [{ since: Number(part.since), count: Number(part.count), sourceLaneIds }];
-          }),
-        );
+        const entries: ReportDeliveryTiming[] = [];
+        for (const part of parts) {
+          if (
+            !item(part) ||
+            !Number.isFinite(part.since) ||
+            !Number.isSafeInteger(part.count) ||
+            Number(part.count) <= 0
+          )
+            break;
+          const sourceLaneIds =
+            Array.isArray(part.sourceLaneIds) &&
+            part.sourceLaneIds.every((lane) => typeof lane === "string")
+              ? part.sourceLaneIds
+              : undefined;
+          entries.push({ since: Number(part.since), count: Number(part.count), sourceLaneIds });
+        }
+        if (entries.length === parts.length) timings.set(id, entries);
       }
     });
   } catch {
+    recordLocalRuntimeTrace({ kind: "worker-report-wait-read-failed" });
     return new Map();
   }
   return timings;

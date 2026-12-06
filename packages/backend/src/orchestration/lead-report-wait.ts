@@ -101,8 +101,11 @@ export function leadReportWait(
         counted.add(id);
         const entries = timings.get(id);
         // Compatibility: Reports without recorded delivery timing count locally only.
-        for (const timing of entries?.length ? entries : [{ count: 1, since: queuedAt }])
-          add(timing, Math.max(queuedAt, managed.since));
+        const evidence: readonly ReportDeliveryTiming[] = entries?.length
+          ? entries
+          : [{ count: 1, since: queuedAt }];
+        if (evidence.every((timing) => visible(timing.sourceLaneIds)))
+          for (const timing of evidence) add(timing, Math.max(queuedAt, managed.since));
       }
     }
   }

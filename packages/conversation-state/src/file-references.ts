@@ -11,7 +11,7 @@ export function fileReferencePath(
   path = withoutLocation(path);
   if (/^file:/i.test(path)) {
     try {
-      if (!URL.parse(path)) return undefined;
+      if (new URL(path).protocol !== "file:") return undefined;
       path = fromFileUrl?.(path) ?? path;
     } catch {
       return undefined;

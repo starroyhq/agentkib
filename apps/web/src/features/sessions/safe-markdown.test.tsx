@@ -19,6 +19,24 @@ const rendered = (text: string, literal: boolean) =>
 
 afterEach(cleanup);
 
+it("keeps file URL links and images as path chips without URL.parse", () => {
+  const original = Object.getOwnPropertyDescriptor(URL, "parse");
+  Object.defineProperty(URL, "parse", { configurable: true, value: undefined });
+  try {
+    const output = rendered(
+      "[document](file:///project/notes.md) ![diagram](file:///project/diagram.png)",
+      false,
+    );
+    expect(
+      [...output.querySelectorAll("[data-local-path]")].map((chip) => chip.textContent),
+    ).toEqual(["document", "diagram"]);
+    expect(output.querySelector("a, img")).toBeNull();
+  } finally {
+    if (original) Object.defineProperty(URL, "parse", original);
+    else Reflect.deleteProperty(URL, "parse");
+  }
+});
+
 describe("conversation code blocks", () => {
   it("highlights fenced code, keeps wrap during streaming, and copies the original text", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);

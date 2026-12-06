@@ -8357,6 +8357,7 @@ describe("orchestration service", () => {
       revision: 4,
       sendEnabled: false,
       queueEnabled: true,
+      queueAppendScope: "a".repeat(64),
       workerQueue,
     };
     lives.set(session, running);
@@ -8410,6 +8411,7 @@ describe("orchestration service", () => {
       accepted: true,
       operation: "queue-add",
     });
+    expect(controls().at(-1)).toMatchObject({ expectedQueueAppendScope: running.queueAppendScope });
   });
 
   it("keeps the current task title until the exact queued Claude request starts", async () => {

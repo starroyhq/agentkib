@@ -60,7 +60,11 @@ import {
   settledWorkerRestart,
   unknownWorkerRestart,
 } from "./orchestration-worker-restart-recovery";
-import { recordDelegationAuthorizationPause } from "./local-runtime-activity";
+import {
+  recordDelegationAuthorizationPause,
+  recordLocalRuntimeTrace,
+} from "./local-runtime-activity";
+import { controlDeliveryTrace } from "./control-delivery-trace";
 import type { DelegationAuthorizationSource } from "./local-runtime-trace";
 import {
   quitWorkReportMetadata,
@@ -2489,6 +2493,20 @@ export class OrchestrationService {
     if (operation === "send" && live.sendEnabled !== true && !canWait)
       return refuse(workerReason(live) ?? "worker-busy");
     const requestId = review?.delivery.requestId ?? randomUUID();
+    const managedQueueAppend = operation === "queue-add" && live.executionMode === "claude-managed";
+    const queueAppendScope =
+      managedQueueAppend && typeof live.queueAppendScope === "string"
+        ? live.queueAppendScope
+        : null;
+    if (managedQueueAppend && !queueAppendScope) {
+      const trace = controlDeliveryTrace(requestId, {
+        stage: "claude-admission",
+        operation,
+        check: "queue-scope-unavailable",
+      });
+      if (trace) recordLocalRuntimeTrace(trace);
+      return refuse(REMOTE_ERROR_CODES.staleClaudeRevision, { requestId, operation });
+    }
     const generation = !review && lane.role ? workerRoleGeneration(live) : null;
     const events = generation
       ? ((await this.lanes.workerEvidenceEvents?.(lane.sessionId, 50).catch(() => [])) ?? [])
@@ -2517,11 +2535,7 @@ export class OrchestrationService {
       deviceId: lead.deviceId,
       runtimeBootId: live.runtimeBootId,
       expectedRevision: live.revision,
-      ...(operation === "queue-add" &&
-        live.executionMode === "claude-managed" &&
-        typeof live.queueAppendScope === "string" && {
-          expectedQueueAppendScope: live.queueAppendScope,
-        }),
+      ...(queueAppendScope && { expectedQueueAppendScope: queueAppendScope }),
       experimentalEnabled: true,
       ...(operation === "steer" || codexWorkerTurn ? { turnId: live.turnId } : {}),
       text: task,

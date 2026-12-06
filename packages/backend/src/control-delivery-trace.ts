@@ -20,6 +20,7 @@ const admissionChecks = [
   "claim-predecessor-missing",
   "exact-revision-mismatch",
   "queue-scope-mismatch",
+  "queue-scope-unavailable",
 ] as const;
 
 type ControlReceiptTraceState = (typeof receiptStates)[number];

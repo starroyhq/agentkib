@@ -12,8 +12,10 @@ import { desktopApi } from "@/core/desktop";
 import type { WebLinkPreviewRequest, WebLinkPreviewState } from "../../../../electron/api";
 
 const iconClass = "size-8 shrink-0 rounded-md text-muted-foreground";
+const toastOverlaySelector = '[data-sonner-toast]:not([data-visible="false"])';
 const overlaySelector =
-  '[role="alertdialog"], [role="dialog"], [role="menu"], [role="listbox"], [role="tooltip"]';
+  '[role="alertdialog"], [role="dialog"], [role="menu"], [role="listbox"], [role="tooltip"], ' +
+  toastOverlaySelector;
 const navigationWords = {
   "zh-CN": ["后退", "前进", "刷新", "不安全"],
   "zh-Hant": ["上一頁", "下一頁", "重新整理", "不安全"],
@@ -94,15 +96,28 @@ export function DesktopWebLinkPreview({
     if (!node) return;
     let frame = 0;
     let last = "";
-    const sync = () => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        const bounds = visibleUrl ? viewportBounds(node) : null;
-        const key = JSON.stringify([visibleUrl, bounds]);
-        if (key === last) return;
+    const update = () => {
+      const bounds = visibleUrl ? viewportBounds(node) : null;
+      const key = JSON.stringify([visibleUrl, bounds]);
+      if (key !== last) {
         last = key;
         void send({ kind: "bounds", bounds, url: visibleUrl }).catch(() => undefined);
-      });
+      }
+      // An expanding or dismissing toast can cross the viewport between layout changes.
+      if (
+        visibleUrl &&
+        Array.from(document.querySelectorAll(toastOverlaySelector)).some((toast) =>
+          toast.getAnimations?.().some((animation) => animation.playState === "running"),
+        )
+      )
+        frame = requestAnimationFrame(update);
+    };
+    const sync = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(update);
+    };
+    const toastTransition = (event: Event) => {
+      if (event.target instanceof Element && event.target.matches(toastOverlaySelector)) sync();
     };
     const resize = new ResizeObserver(sync);
     resize.observe(node);
@@ -111,11 +126,20 @@ export function DesktopWebLinkPreview({
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["class", "style", "hidden", "data-starting-style", "data-ending-style"],
+      attributeFilter: [
+        "class",
+        "style",
+        "hidden",
+        "data-starting-style",
+        "data-ending-style",
+        "data-sonner-toast",
+        "data-visible",
+      ],
     });
     window.addEventListener("resize", sync);
     window.addEventListener("scroll", sync, true);
     document.addEventListener("visibilitychange", sync);
+    document.addEventListener("transitionrun", toastTransition);
     document.addEventListener("transitionend", sync);
     sync();
     return () => {
@@ -125,6 +149,7 @@ export function DesktopWebLinkPreview({
       window.removeEventListener("resize", sync);
       window.removeEventListener("scroll", sync, true);
       document.removeEventListener("visibilitychange", sync);
+      document.removeEventListener("transitionrun", toastTransition);
       document.removeEventListener("transitionend", sync);
     };
   }, [visibleUrl]);

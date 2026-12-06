@@ -195,6 +195,18 @@ describe("isolated desktop link preview", () => {
     ]);
   });
 
+  it("cancels the native Bluetooth selection before replying to the chooser", () => {
+    fixture().open(address);
+    const preventDefault = vi.fn();
+    const select = vi.fn();
+
+    native.views[0].webContents.emit("select-bluetooth-device", { preventDefault }, [], select);
+
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(preventDefault).toHaveBeenCalledBefore(select);
+    expect(select).toHaveBeenCalledExactlyOnceWith("");
+  });
+
   it("checks navigations and redirects, preserving loopback developer HTTP and WS", () => {
     const f = fixture();
     f.open(address);

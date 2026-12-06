@@ -1051,6 +1051,7 @@ describe("Antigravity A3 over isolated ACP", () => {
     "native mode change",
     "native mode change in the setter response",
     "native conversation change during the last setter",
+    "native model reverts after announcing target",
     "native trajectory change",
     "caller revokes permission after the first setter",
   ] as const)("rechecks every setter after %s", async (scenario) => {
@@ -1096,7 +1097,10 @@ describe("Antigravity A3 over isolated ACP", () => {
         });
       else if (scenario === "native mode change")
         peer.update({ sessionUpdate: "current_mode_update", currentModeId: "turbo" });
-      else if (scenario === "native trajectory change") f.updateCliVersion("new-trajectory");
+      else if (scenario === "native model reverts after announcing target") {
+        peer.update({ sessionUpdate: "current_model_update", currentModelId: "new-model" });
+        peer.update({ sessionUpdate: "current_model_update", currentModelId: "native-model" });
+      } else if (scenario === "native trajectory change") f.updateCliVersion("new-trajectory");
       else notifyOptions();
       if (effortChangesAfterConfirmation) {
         config.thought_level = "high";
@@ -1158,6 +1162,7 @@ describe("Antigravity A3 over isolated ACP", () => {
         mode: "plan",
       });
     } else {
+      expect(writes).toEqual(changeInLastSetter ? ["model", "mode"] : ["model"]);
       expect(result).toMatchObject({
         accepted: false,
         controlOutcome: "unknown",
@@ -1168,7 +1173,6 @@ describe("Antigravity A3 over isolated ACP", () => {
               ? "permission_denied"
               : "stale-or-disabled-control",
       });
-      expect(writes).toEqual(changeInLastSetter ? ["model", "mode"] : ["model"]);
       expect(receipt(f.root, requestId)).toMatchObject({ status: "unknown", ack: result });
     }
     expect(checkGrant).toHaveBeenCalledTimes(writes.length + Number(revoked));

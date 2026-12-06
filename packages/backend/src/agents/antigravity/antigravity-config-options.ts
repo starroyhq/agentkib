@@ -91,19 +91,21 @@ export function antigravityChoices(options: readonly Record<string, unknown>[]) 
   };
 }
 
-export type AntigravityOptionWrite = { id: string; value: string };
+export type AntigravityOptionWrite = { id: string; value: string; modelEchoSeen?: true };
 
-export function antigravityModelEcho(
+export function antigravityObserveModelEcho(
   update: Record<string, unknown>,
   confirmedModel: string | undefined,
   own?: AntigravityOptionWrite,
 ): boolean {
-  return (
-    update.sessionUpdate === "current_model_update" &&
-    typeof update.currentModelId === "string" &&
-    (update.currentModelId === confirmedModel ||
-      (own?.id === "model" && update.currentModelId === own.value))
-  );
+  const model = update.currentModelId;
+  if (update.sessionUpdate !== "current_model_update" || typeof model !== "string") return false;
+  if (own?.id === "model" && model === own.value) {
+    own.modelEchoSeen = true;
+    return true;
+  }
+  // A return to the previously confirmed model contradicts an already observed target echo.
+  return !own?.modelEchoSeen && model === confirmedModel;
 }
 
 export function antigravityOptionsChanged(

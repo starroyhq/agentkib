@@ -14,6 +14,7 @@ import {
 } from "./cursor-native-import";
 import { CursorBridge } from "./cursor-bridge";
 import { ClaudeBridge, type ClaudeBridgeTarget } from "./agents/claude/claude-bridge";
+import type { ClaudeLoginCoordinator } from "./agents/claude/claude-login-hold";
 import { claudeBridgeTranscriptValidator } from "./agents/claude/claude-bridge-input-receipts";
 import { claudeTerminalHandoverCallbacks } from "./agents/claude/claude-lease-recovery";
 import { ClaudeBridgePluginUpdater } from "./agents/claude/claude-bridge-plugin-update";
@@ -372,7 +373,17 @@ export class TypeScriptBackend {
     readonly notify: (method: string, params: unknown) => void = () => {},
     readonly createNativeHistory?: () => NativeHistoryWork,
     readonly catalogCheckoutWorkerFilename?: string,
+    readonly claudeLogin?: ClaudeLoginCoordinator,
   ) {}
+
+  launchClaudeLogin(scope?: string) {
+    if (!this.#claudeManaged) throw new Error("backend-not-ready");
+    return this.#claudeManaged.launchLogin(scope);
+  }
+
+  async applyClaudeLoginRecovery(scope: string, generation: string, id: string) {
+    return (await this.#claudeManaged?.applyLoginRecovery(scope, generation, id)) ?? false;
+  }
 
   /** Cancel producers before draining RPC requests; keep their stores open until they settle. */
   cancelPendingOperations(): void {
@@ -983,6 +994,7 @@ export class TypeScriptBackend {
               this.#sessionIndex ? this.#sessionIndex.forget(ids) : store.sessions.forget(ids),
           },
           {
+            login: this.claudeLogin,
             isSessionObserved: (id) => this.#sessionStream?.hasSubscribers(id) ?? false,
             isCatalogObserved: () => this.#sessionStream?.hasSubscribers("") ?? false,
             isProjectAgentMember: (id) => {

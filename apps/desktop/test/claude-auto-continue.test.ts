@@ -19,6 +19,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import type {
+  ClaudeLoginCoordinator,
+  ClaudeLoginHold,
+} from "../../../packages/backend/src/agents/claude/claude-login-hold";
 import { claudeWorkerControlInput } from "../../../packages/backend/src/agents/claude/claude-host-control-input";
 import type { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
@@ -69,6 +73,7 @@ function fixture(
     changeHistoryDuringResume?: boolean;
     /** Put a launcher on PATH that runs the CLI as its child, as Volta-style shims do. */
     shim?: boolean;
+    login?: ClaudeLoginCoordinator;
   } = {},
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-claude-auto-")));
@@ -147,6 +152,14 @@ if (process.env.AUTO_EXTERNAL === "1") {
           session_id: frame.session_id });
         send({ type: "assistant", uuid: require("node:crypto").randomUUID(), parent_tool_use_id: null,
           message: { model: "synthetic-model", content: [{ type: "text", text: "Quit fixture steer started" }] } });
+        return;
+      }
+      if (frame.message.content === "fixture: revoked before execution") {
+        send({ type: "assistant", parent_tool_use_id: null, error: "authentication_failed",
+          is_api_error_message: true, uuid: require("node:crypto").randomUUID(),
+          message: { model: "<synthetic>", content: [{ type: "text", text: "Signed out" }] } });
+        send({ type: "result", subtype: "success", is_error: true, terminal_reason: "api_error",
+          api_error_status: 401, num_turns: 1, result: "Signed out", user_message_uuid: frame.uuid });
         return;
       }
       if (process.env.AUTO_QUIT_TRANSCRIPT && frame.message.content === "hold result") {
@@ -262,7 +275,10 @@ child.on("exit", (code) => process.exit(code ?? 1));
     new ClaudeManagedReadOwner(
       {
         workspacePath: () => workspace,
-        sessions: { id: (_agent: string, id: string) => id },
+        sessions: {
+          id: (_agent: string, id: string) => id,
+          identitySalt: () => "synthetic-login-salt",
+        },
       } as unknown as BackendStore,
       {
         verifiedClaudeControlTarget: (id: string) => path.join(config, `${id}.jsonl`),
@@ -453,6 +469,235 @@ function deferred() {
   });
   return { promise, resolve };
 }
+
+describe.skipIf(!["darwin", "linux"].includes(process.platform))(
+  "managed Claude login holds",
+  () => {
+    it("places the native opening rejected by authentication back on the queue", async () => {
+      const observed = Promise.withResolvers<string>();
+      let scope = "";
+      let hold: ClaudeLoginHold | null = null;
+      const f = fixture({
+        login: {
+          loginHold: (key) => (key === scope ? hold : null),
+          observeLogin: (event) => {
+            if (event.state !== "authentication-failed") return;
+            scope = event.scope;
+            hold = {
+              generation: "revoked",
+              state: "held",
+              sessions: [{ sessionId: event.sessionId, workspaceId: event.workspaceId }],
+            };
+            observed.resolve(event.phase);
+          },
+        },
+      });
+      const { id } = f.create();
+      await f.control(id, "queue-add", { text: "fixture: revoked before execution" });
+      await f.control(id, "queue-add", { text: "next" });
+      const list = (await f.owner.request({ operation: "schedule-list", sessionId: id })) as {
+        sessions: Array<{ revision: number; next: Record<string, unknown> }>;
+      };
+      const { next, revision } = list.sessions[0]!;
+      const permit = (await f.owner.request({
+        operation: "schedule-prepare",
+        sessionId: id,
+        ...next,
+        expectedRevision: revision,
+        runtimeBootId: f.owner.bootId,
+      })) as Record<string, unknown>;
+      await f.owner.request({ ...permit, operation: "schedule-dispatch" });
+      expect(await observed.promise).toBe("before-execution");
+      const store = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      const state = store.peek(id)!;
+      expect(state).toMatchObject({
+        paused: true,
+        work: [
+          { id: next.itemId, status: "pending", input: "fixture: revoked before execution" },
+          { status: "pending", input: "next" },
+        ],
+      });
+      expect(state.work[0]!.requestId).not.toBe(next.requestId);
+    });
+
+    it("holds a second session and appends a person's send with a replayable receipt", async () => {
+      let scope: string | undefined;
+      let hold: ClaudeLoginHold | null = null;
+      const f = fixture({
+        login: {
+          loginHold: (key) => (key === scope ? hold : null),
+          observeLogin: (event) => {
+            if (event.state !== "signed-out") return;
+            scope = event.scope;
+            hold = {
+              generation: "hold-1",
+              state: "held",
+              sessions: [{ sessionId: event.sessionId, workspaceId: event.workspaceId }],
+            };
+          },
+        },
+      });
+      const first = f.create().id;
+      const second = f.create().id;
+      await f.control(first, "queue-add", { text: "first session work" });
+      const prepared = (await f.owner.request({
+        operation: "schedule-list",
+        sessionId: first,
+      })) as {
+        sessions: Array<{ revision: number; next: Record<string, unknown> }>;
+      };
+      f.loggedIn.mockReturnValue(false);
+      await expect(
+        f.owner.request({
+          operation: "schedule-prepare",
+          sessionId: first,
+          ...prepared.sessions[0]!.next,
+          expectedRevision: prepared.sessions[0]!.revision,
+          runtimeBootId: f.owner.bootId,
+        }),
+      ).rejects.toThrow(codes.accountUnavailable);
+      const live = await f.owner.live(second, true);
+      const send = {
+        operation: "send",
+        sessionId: second,
+        requestId: randomUUID(),
+        deviceId: "agentkib-local-owner",
+        experimentalEnabled: true,
+        runtimeBootId: f.owner.bootId,
+        expectedRevision: live.revision,
+        text: "keep me queued",
+      };
+      const response = await f.owner.request(send);
+      expect(response).toMatchObject({
+        accepted: true,
+        completed: false,
+        queuedSubmission: { status: "pending" },
+      });
+      expect(await f.owner.request(send)).toEqual(response);
+      expect(new ClaudeHostStateStore(f.root, f.owner.bootId).peek(second)?.work).toMatchObject([
+        { status: "pending", input: "keep me queued", originRequestId: send.requestId },
+      ]);
+      const list = await f.owner.request({ operation: "schedule-list", sessionId: second });
+      expect(list).toMatchObject({ sessions: [{ next: null }] });
+      expect(f.frames()).toEqual([]);
+    });
+
+    it("refuses a prepared dispatch from before the current login generation", async () => {
+      let scope = "";
+      let hold: ClaudeLoginHold | null = null;
+      const f = fixture({
+        login: {
+          loginHold: (key) => (key === scope ? hold : null),
+          observeLogin: (event) => {
+            scope = event.scope;
+          },
+        },
+      });
+      const { id } = f.create();
+      await f.control(id, "queue-add", { text: "keep the obsolete permit's item" });
+      const list = (await f.owner.request({ operation: "schedule-list", sessionId: id })) as {
+        sessions: Array<{ revision: number; next: Record<string, unknown> }>;
+      };
+      const { next, revision } = list.sessions[0]!;
+      const permit = (await f.owner.request({
+        operation: "schedule-prepare",
+        sessionId: id,
+        ...next,
+        expectedRevision: revision,
+        runtimeBootId: f.owner.bootId,
+      })) as Record<string, unknown>;
+      expect(permit.accepted).toBe(true);
+      expect(scope).not.toBe("");
+      hold = {
+        generation: "new",
+        state: "resuming",
+        sessions: [{ sessionId: id, workspaceId: "workspace" }],
+      };
+      await expect(
+        f.owner.request({ ...permit, operation: "schedule-dispatch" }),
+      ).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        error: codes.accountUnavailable,
+      });
+      expect(f.frames().filter(({ type }) => type === "user")).toEqual([]);
+    });
+
+    it("rotates a refused opening's dispatch ID without consuming it or moving the next item", async () => {
+      const f = fixture();
+      const { id } = f.create();
+      await f.control(id, "queue-add", { text: "retry this" });
+      await f.control(id, "queue-add", { text: "then this" });
+      const store = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      const first = store.next(id)!;
+      store.claim(id, first.id, first.deviceId);
+      store.dispatched(id, first.id);
+      store.complete(id, first.requestId, {
+        success: false,
+        usage: null,
+        authFailure: "before-execution",
+      });
+      const held = store.peek(id)!;
+      expect(held).toMatchObject({
+        paused: true,
+        reason: "claude-auth-failed",
+        settledRequests: [],
+      });
+      expect(held.work).toMatchObject([
+        { id: first.id, status: "pending", input: "retry this" },
+        { input: "then this" },
+      ]);
+      expect(held.work[0]!.requestId).not.toBe(first.requestId);
+      expect(store.next(id)).toBeNull();
+      store.resumeAfterLogin(id);
+      const retry = store.next(id)!;
+      store.claim(id, retry.id, retry.deviceId);
+      store.dispatched(id, retry.id);
+      store.complete(id, first.requestId, {
+        success: false,
+        usage: null,
+        authFailure: "before-execution",
+      });
+      expect(store.peek(id)).toMatchObject({
+        paused: false,
+        work: [
+          { id: first.id, requestId: retry.requestId, status: "dispatched" },
+          { status: "pending" },
+        ],
+      });
+    });
+
+    it("finishes a partial turn and admits one continuation ahead of later messages after login", async () => {
+      const f = fixture();
+      const { id } = f.create();
+      await f.control(id, "queue-add", { text: "partially performed" });
+      await f.control(id, "queue-add", { text: "wait for continuation" });
+      const store = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      const first = store.next(id)!;
+      store.claim(id, first.id, first.deviceId);
+      store.dispatched(id, first.id);
+      store.complete(id, first.requestId, {
+        success: false,
+        usage: null,
+        authFailure: "after-progress",
+      });
+      expect(store.peek(id)).toMatchObject({
+        paused: true,
+        work: [{ status: "failed", input: "" }, { status: "pending" }],
+      });
+      const interrupted = { turnId: first.requestId, deviceId: first.deviceId };
+      store.resumeAfterLogin(id, interrupted);
+      store.resumeAfterLogin(id, interrupted);
+      const continuation = store.next(id)!;
+      expect(continuation.kind).toBe("continue");
+      expect(store.peek(id)?.work.filter((item) => item.kind === "continue")).toHaveLength(1);
+      store.claim(id, continuation.id, continuation.deviceId);
+      store.dispatched(id, continuation.id);
+      store.complete(id, continuation.requestId, { success: true, usage: null });
+      expect(store.next(id)).toMatchObject({ input: "wait for continuation" });
+    });
+  },
+);
 
 async function stop(child: ChildProcess) {
   if (child.exitCode !== null || child.signalCode !== null) return;

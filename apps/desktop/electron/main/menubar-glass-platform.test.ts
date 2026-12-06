@@ -1,8 +1,9 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrowserWindow } from "electron";
 import type * as Koffi from "koffi";
 import {
@@ -267,33 +268,60 @@ describe("macOS 26 menubar native glass platform bridge", () => {
     expect(nativeLib.attach).not.toHaveBeenCalled();
   });
 
-  it("returns 0 from the compiled macOS dylib when NSApp is unavailable in the test process", () => {
-    const dylibPath = path.resolve(
-      import.meta.dirname,
-      "../../dist-electron/native/menubar-glass.dylib",
-    );
-    if (process.platform !== "darwin" || !existsSync(dylibPath)) return;
-    const requireHere = createRequire(import.meta.url);
-    const koffi = requireHere("koffi") as typeof Koffi;
-    const lib = koffi.load(dylibPath);
-    const attach = lib.func("agentkib_menubar_glass_attach", "int", [
-      "uintptr_t",
-      "int64_t",
-      "double",
-      "int",
-    ]) as (viewHandle: bigint, windowNumber: number, cornerRadius: number, style: number) => number;
-    const detach = lib.func("agentkib_menubar_glass_detach", "int", ["uintptr_t", "int64_t"]) as (
-      viewHandle: bigint,
-      windowNumber: number,
-    ) => number;
+  describe("compiled macOS dylib", () => {
+    let dylibDir: string | undefined;
+    let dylibPath: string | undefined;
 
-    expect(attach(0n, 1, 24, 0)).toBe(0);
-    expect(detach(0n, 1)).toBe(0);
-    expect(attach(0xdeadbeefn, 0, 24, 0)).toBe(0);
-    expect(detach(0xdeadbeefn, 0)).toBe(0);
-    expect(attach(0xdeadbeefn, -1, 24, 0)).toBe(0);
-    expect(detach(0xdeadbeefn, -1)).toBe(0);
-    expect(attach(0xdeadbeefn, 999_999, 24, 0)).toBe(0);
-    expect(detach(0xdeadbeefn, 999_999)).toBe(0);
+    beforeAll(() => {
+      if (process.platform !== "darwin") return;
+      dylibDir = mkdtempSync(path.join(os.tmpdir(), "agentkib-menubar-glass-dylib-"));
+      dylibPath = path.join(dylibDir, "menubar-glass.dylib");
+      const stageScript = path.resolve(
+        import.meta.dirname,
+        "../../scripts/stage-menubar-glass.mjs",
+      );
+      execFileSync(process.execPath, [stageScript, dylibPath], {
+        stdio: "pipe",
+        timeout: 60_000,
+      });
+    }, 60_000);
+
+    afterAll(() => {
+      if (dylibDir) rmSync(dylibDir, { recursive: true, force: true });
+    });
+
+    it.runIf(process.platform === "darwin")(
+      "returns 0 from the compiled macOS dylib when NSApp is unavailable in the test process",
+      () => {
+        expect(dylibPath).toBeTruthy();
+        const requireHere = createRequire(import.meta.url);
+        const koffi = requireHere("koffi") as typeof Koffi;
+        const lib = koffi.load(dylibPath!);
+        const attach = lib.func("agentkib_menubar_glass_attach", "int", [
+          "uintptr_t",
+          "int64_t",
+          "double",
+          "int",
+        ]) as (
+          viewHandle: bigint,
+          windowNumber: number,
+          cornerRadius: number,
+          style: number,
+        ) => number;
+        const detach = lib.func("agentkib_menubar_glass_detach", "int", [
+          "uintptr_t",
+          "int64_t",
+        ]) as (viewHandle: bigint, windowNumber: number) => number;
+
+        expect(attach(0n, 1, 24, 0)).toBe(0);
+        expect(detach(0n, 1)).toBe(0);
+        expect(attach(0xdeadbeefn, 0, 24, 0)).toBe(0);
+        expect(detach(0xdeadbeefn, 0)).toBe(0);
+        expect(attach(0xdeadbeefn, -1, 24, 0)).toBe(0);
+        expect(detach(0xdeadbeefn, -1)).toBe(0);
+        expect(attach(0xdeadbeefn, 999_999, 24, 0)).toBe(0);
+        expect(detach(0xdeadbeefn, 999_999)).toBe(0);
+      },
+    );
   });
 });

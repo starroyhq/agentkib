@@ -155,6 +155,7 @@ export class ElectronNativeShell {
   #frameTimer: ReturnType<typeof setInterval> | undefined;
   #popover: BrowserWindow | undefined;
   #popoverKind: PopoverWindowKind | undefined;
+  #popoverGlassAttached = false;
   #popoverCreating: Promise<BrowserWindow | undefined> | undefined;
   #popoverGeneration = 0;
   #popoverTray: Rectangle | undefined;
@@ -681,13 +682,14 @@ export class ElectronNativeShell {
   #teardownPopoverWindow(): void {
     this.#popoverGeneration += 1;
     const popover = this.#popover;
-    const kind = this.#popoverKind;
+    const glassAttached = this.#popoverGlassAttached;
     this.#popover = undefined;
     this.#popoverKind = undefined;
+    this.#popoverGlassAttached = false;
     this.#popoverMaterial = undefined;
     this.#popoverSolidDark = undefined;
     if (popover && !popover.isDestroyed()) {
-      if (kind === "glass") this.#glass.detach(popover);
+      if (glassAttached) this.#glass.detach(popover);
       popover.destroy();
     }
   }
@@ -791,6 +793,7 @@ export class ElectronNativeShell {
     });
     this.#popover = popover;
     this.#popoverKind = kind;
+    this.#popoverGlassAttached = false;
     this.#popoverMaterial = material;
     this.#popoverSolidDark = material === "solid" ? dark : undefined;
     popover.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -816,6 +819,7 @@ export class ElectronNativeShell {
       if (this.#popover === popover) {
         this.#popover = undefined;
         this.#popoverKind = undefined;
+        this.#popoverGlassAttached = false;
         this.#popoverMaterial = undefined;
         this.#popoverSolidDark = undefined;
       }
@@ -839,6 +843,11 @@ export class ElectronNativeShell {
       return undefined;
     }
 
+    if (popoverWindowKind(this.popoverMaterial()) !== kind) {
+      this.#teardownPopoverWindow();
+      return this.#ensurePopoverWindow();
+    }
+
     if (kind === "glass") {
       // Never show an unbacked transparent window: confirm native glass attached first.
       const attached = this.#glass.attach(popover, POPOVER_GLASS_CORNER_RADIUS);
@@ -847,6 +856,7 @@ export class ElectronNativeShell {
         this.#teardownPopoverWindow();
         return this.#ensurePopoverWindow();
       }
+      this.#popoverGlassAttached = true;
       if (popoverWindowKind(this.popoverMaterial()) !== "glass") {
         this.#teardownPopoverWindow();
         return this.#ensurePopoverWindow();

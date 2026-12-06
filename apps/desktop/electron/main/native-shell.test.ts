@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BrowserWindow, type MenuItemConstructorOptions } from "electron";
-import type { MacMenubarGlassBridge } from "./menubar-glass-platform";
+import { createMacMenubarGlassBridge, type MacMenubarGlassBridge } from "./menubar-glass-platform";
 import {
   ElectronNativeShell,
   isWindows11AcrylicSupported,
@@ -1175,5 +1175,186 @@ describe("menu bar icon and popover", () => {
     }
     expect(electron.windows.filter((win) => !win.destroyed)).toHaveLength(1);
     expect(electron.liveWebContents.size).toBe(1);
+  });
+
+  it("re-checks material after loadURL before attach when reduced transparency turns on mid-load, without poisoning glass recovery", async () => {
+    electron.osRelease = "25.0.0";
+    electron.systemVersion = "26.1";
+    let shouldFailAttach = true;
+    const glassBridge: MacMenubarGlassBridge = {
+      isEligible: vi.fn(() => true),
+      attach: vi.fn(() => !shouldFailAttach),
+      detach: vi.fn(() => true),
+    };
+    const { shell, tray } = startTray("darwin", { menubarGlass: glassBridge });
+
+    let loadCalls = 0;
+    let releaseFirstGlassLoad!: () => void;
+    let releaseSolidLoad!: () => void;
+    electron.loadURLHook = () => {
+      loadCalls += 1;
+      if (loadCalls === 1) {
+        return new Promise<void>((resolve) => {
+          releaseFirstGlassLoad = resolve;
+        });
+      }
+      if (loadCalls === 2) {
+        return new Promise<void>((resolve) => {
+          releaseSolidLoad = resolve;
+        });
+      }
+      return Promise.resolve();
+    };
+
+    const firstShow = electron.waitForNextShow();
+    tray.handlers.get("click")!({}, tray.getBounds());
+    await vi.waitFor(() => expect(loadCalls).toBe(1));
+    const discardedGlassWin = electron.windows.at(-1)!;
+    expect(discardedGlassWin.options.transparent).toBe(true);
+
+    // Enable Reduced Transparency before the initial glass window finishes loading.
+    electron.reducedTransparency = true;
+    electron.emitThemeUpdate();
+    releaseFirstGlassLoad();
+    await vi.waitFor(() => expect(loadCalls).toBe(2));
+
+    // Native attach/detach must never have been invoked on the abandoned unattached glass window.
+    expect(glassBridge.attach).not.toHaveBeenCalled();
+    expect(glassBridge.detach).not.toHaveBeenCalled();
+    expect(discardedGlassWin.destroyed).toBe(true);
+    expect(discardedGlassWin.showCount).toBe(0);
+
+    // A second click while the replacement solid window is loading stays serialized.
+    const solidWin = electron.windows.at(-1)!;
+    tray.handlers.get("click")!({}, tray.getBounds());
+    await Promise.resolve();
+    expect(solidWin.showCount).toBe(0);
+
+    releaseSolidLoad();
+    const shownSolid = await firstShow;
+    expect(shownSolid).toBe(solidWin);
+    expect(shownSolid.options.transparent).toBeUndefined();
+    expect(shownSolid.options.backgroundColor).toBe("#ffffff");
+    expect(shownSolid.showCount).toBe(1);
+
+    // Turning Reduced Transparency back off recovers native glass on the next open.
+    shownSolid.hide();
+    shouldFailAttach = false;
+    electron.reducedTransparency = false;
+    electron.emitThemeUpdate();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1_000);
+    try {
+      const glassShow = electron.waitForNextShow();
+      tray.handlers.get("click")!({}, tray.getBounds());
+      const recoveredGlass = await glassShow;
+      expect(recoveredGlass.options.transparent).toBe(true);
+      expect(glassBridge.attach).toHaveBeenCalledTimes(1);
+      expect(glassBridge.attach).toHaveBeenCalledWith(recoveredGlass, 24);
+    } finally {
+      nowSpy.mockRestore();
+      shell.destroy();
+    }
+  });
+
+  it("rebuilds a loading standard solid window into native glass before first show when reduced transparency turns off mid-load", async () => {
+    electron.osRelease = "25.0.0";
+    electron.systemVersion = "26.1";
+    electron.reducedTransparency = true;
+    const glassBridge: MacMenubarGlassBridge = {
+      isEligible: vi.fn(() => true),
+      attach: vi.fn(() => true),
+      detach: vi.fn(() => true),
+    };
+    const { shell, tray } = startTray("darwin", { menubarGlass: glassBridge });
+
+    let loadCalls = 0;
+    let releaseSolidLoad!: () => void;
+    let releaseGlassLoad!: () => void;
+    electron.loadURLHook = () => {
+      loadCalls += 1;
+      if (loadCalls === 1) {
+        return new Promise<void>((resolve) => {
+          releaseSolidLoad = resolve;
+        });
+      }
+      return new Promise<void>((resolve) => {
+        releaseGlassLoad = resolve;
+      });
+    };
+
+    const firstShow = electron.waitForNextShow();
+    tray.handlers.get("click")!({}, tray.getBounds());
+    await vi.waitFor(() => expect(loadCalls).toBe(1));
+    const discardedSolidWin = electron.windows.at(-1)!;
+    expect(discardedSolidWin.options.transparent).toBeUndefined();
+
+    // Disable Reduced Transparency while the initial solid window is still loading.
+    electron.reducedTransparency = false;
+    electron.emitThemeUpdate();
+    releaseSolidLoad();
+    await vi.waitFor(() => expect(loadCalls).toBe(2));
+
+    expect(discardedSolidWin.destroyed).toBe(true);
+    expect(discardedSolidWin.showCount).toBe(0);
+    expect(glassBridge.detach).not.toHaveBeenCalled();
+
+    // Second click during the replacement glass window load stays serialized.
+    const glassWin = electron.windows.at(-1)!;
+    expect(glassWin.options.transparent).toBe(true);
+    tray.handlers.get("click")!({}, tray.getBounds());
+    await Promise.resolve();
+    expect(glassWin.showCount).toBe(0);
+
+    releaseGlassLoad();
+    const shownGlass = await firstShow;
+    expect(shownGlass).toBe(glassWin);
+    expect(shownGlass.options.transparent).toBe(true);
+    expect(shownGlass.showCount).toBe(1);
+    expect(glassBridge.attach).toHaveBeenCalledTimes(1);
+    expect(glassBridge.attach).toHaveBeenCalledWith(glassWin, 24);
+    shell.destroy();
+    expect(glassBridge.detach).toHaveBeenCalledTimes(1);
+    expect(glassBridge.detach).toHaveBeenCalledWith(glassWin);
+  });
+
+  it("never calls detach or cold-loads the native glass dylib when a GPU crash destroys an unattached glass window during loadURL", async () => {
+    electron.osRelease = "25.0.0";
+    electron.systemVersion = "26.1";
+    const loadLibrary = vi.fn(() => ({
+      attach: vi.fn(() => 1),
+      detach: vi.fn(() => 1),
+    }));
+    const realBridge = createMacMenubarGlassBridge({
+      platform: "darwin",
+      systemVersion: () => "26.1",
+      env: {},
+      appVersion: () => "0.37.9",
+      userDataDir: () => undefined,
+      loadLibrary,
+    });
+    const detachSpy = vi.spyOn(realBridge, "detach");
+    const { shell, tray } = startTray("darwin", { menubarGlass: realBridge });
+
+    let releaseLoad!: () => void;
+    electron.loadURLHook = () =>
+      new Promise<void>((resolve) => {
+        releaseLoad = resolve;
+      });
+
+    tray.handlers.get("click")!({}, tray.getBounds());
+    const inFlightGlassWin = electron.windows.at(-1)!;
+    expect(inFlightGlassWin.options.transparent).toBe(true);
+
+    electron.emitChildProcessGone({ type: "GPU", reason: "crashed" });
+    expect(inFlightGlassWin.destroyed).toBe(true);
+    expect(detachSpy).not.toHaveBeenCalled();
+    expect(loadLibrary).not.toHaveBeenCalled();
+
+    releaseLoad();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(inFlightGlassWin.showCount).toBe(0);
+    expect(loadLibrary).not.toHaveBeenCalled();
+    shell.destroy();
   });
 });

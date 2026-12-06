@@ -3,8 +3,13 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 
 if (process.platform === "darwin") {
-  const target = path.resolve(import.meta.dirname, "../dist-electron/native");
-  mkdirSync(target, { recursive: true });
+  const customOutput = process.argv[2];
+  const outputPath = customOutput
+    ? customOutput.endsWith(".dylib")
+      ? path.resolve(customOutput)
+      : path.join(path.resolve(customOutput), "menubar-glass.dylib")
+    : path.resolve(import.meta.dirname, "../dist-electron/native/menubar-glass.dylib");
+  mkdirSync(path.dirname(outputPath), { recursive: true });
   execFileSync(
     "xcrun",
     [
@@ -24,7 +29,7 @@ if (process.platform === "darwin") {
       "AppKit",
       path.join(import.meta.dirname, "menubar-glass.m"),
       "-o",
-      path.join(target, "menubar-glass.dylib"),
+      outputPath,
     ],
     { stdio: "inherit", timeout: 60_000 },
   );

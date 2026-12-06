@@ -117,8 +117,8 @@ it("reuses bytes across paths and readers of one revision and never re-uses the 
   try {
     const [first, second] = await Promise.all([load(), load("alias/image.jpg")]);
     expect(first?.snapshot()).toBe("blob:image-1");
-    expect(second).toBe(first);
-    expect(await load()).toBe(first);
+    expect(second?.snapshot()).toBe(first?.snapshot());
+    expect((await load())?.snapshot()).toBe(first?.snapshot());
     expect(request.mock.calls.filter(([path]) => path === "artifact-tickets")).toHaveLength(1);
     expect(fetch).toHaveBeenCalledExactlyOnceWith(
       ticketUrl,
@@ -223,7 +223,7 @@ it.each(["workspace_not_authorized", "session_workspace_mismatch", "artifact_sen
       await expect(load()).rejects.toMatchObject({ status: 403, code });
       expect(image.snapshot()).toBe("blob:image-1");
       expect(images.sessionImageAccessState(client)).toBe("verified");
-      expect(await readOther()).toBe(image);
+      expect((await readOther())?.snapshot()).toBe(image.snapshot());
       expect(fetch).toHaveBeenCalledOnce();
       expect(notify).not.toHaveBeenCalled();
       expect(revoke).not.toHaveBeenCalled();
@@ -377,9 +377,13 @@ it("holds the two preview slots until their downloads finish", async () => {
 
 it("evicts the least recently used image among entries with no readers", async () => {
   const cache = new InlineArtifactImageCache(5);
-  const signal = new AbortController().signal;
   const download = () => Promise.resolve(new Blob(["ab"]));
-  const load = (id: string) => cache.load("scope", id, "rev", signal, download);
+  const load = async (id: string) => {
+    const reader = new AbortController();
+    const image = await cache.load("scope", id, "rev", reader.signal, download);
+    reader.abort();
+    return image;
+  };
   const first = await load("first");
   const second = await load("second");
   await load("first");
@@ -428,15 +432,29 @@ it("keeps displayed images over budget and can evict them after they unmount", a
     undefined,
   ]);
   expect(notify).toHaveBeenCalledTimes(2);
+  expect(revoke).toHaveBeenCalledWith("blob:image-4");
 });
 
 it("does not evict the completed download while its reader is waiting", async () => {
   const cache = new InlineArtifactImageCache(3);
-  const signal = new AbortController().signal;
   const transfer = deferred<Blob>();
-  const pending = cache.load("scope", "slow", "rev", signal, () => transfer.promise);
-  const recent = await cache.load("scope", "recent", "rev", signal, async () => new Blob(["ab"]));
+  const recentReader = new AbortController();
+  const pending = cache.load(
+    "scope",
+    "slow",
+    "rev",
+    new AbortController().signal,
+    () => transfer.promise,
+  );
+  const recent = await cache.load(
+    "scope",
+    "recent",
+    "rev",
+    recentReader.signal,
+    async () => new Blob(["ab"]),
+  );
   expect(recent?.snapshot()).toBe("blob:image-1");
+  recentReader.abort();
 
   transfer.resolve(new Blob(["ab"]));
   const completed = await pending;
@@ -445,6 +463,129 @@ it("does not evict the completed download while its reader is waiting", async ()
   expect(revoke).toHaveBeenCalledExactlyOnceWith("blob:image-1");
   cache.clear();
 });
+
+it.each(["download", "cache hit"])(
+  "keeps a %s from result to subscription while another image finishes",
+  async (source) => {
+    const cache = new InlineArtifactImageCache(5);
+    const load = async (id: string, bytes: string, signal = new AbortController().signal) =>
+      (await cache.load("scope", id, "rev", signal, async () => new Blob([bytes])))!;
+    (await load("displayed", "abcd")).subscribe(vi.fn());
+    if (source === "cache hit") {
+      const preload = new AbortController();
+      await load("handoff", "a", preload.signal);
+      preload.abort();
+    }
+    const reader = new AbortController();
+    const handoff = await load("handoff", "a", reader.signal);
+    const other = await load("other", "b");
+    expect(handoff.snapshot()).toBe("blob:image-2");
+    expect(other.snapshot()).toBe("blob:image-3");
+    expect(revoke).not.toHaveBeenCalled();
+
+    const unsubscribe = handoff.subscribe(vi.fn());
+    reader.abort();
+    await load("while displayed", "c");
+    expect(handoff.snapshot()).toBe("blob:image-2");
+
+    unsubscribe();
+    await load("after unmount", "d");
+    expect(handoff.snapshot()).toBeUndefined();
+    expect(revoke).toHaveBeenCalledExactlyOnceWith("blob:image-2");
+    cache.clear();
+  },
+);
+
+it("keeps a shared download reserved for each reader until that reader subscribes or aborts", async () => {
+  const cache = new InlineArtifactImageCache(3);
+  const first = new AbortController();
+  const second = new AbortController();
+  const download = vi.fn(async () => new Blob(["ab"]));
+  const load = async (id: string, signal = new AbortController().signal) =>
+    (await cache.load("scope", id, "rev", signal, download))!;
+  const [shown, waiting] = await Promise.all([
+    load("shared", first.signal),
+    load("shared", second.signal),
+  ]);
+  expect(download).toHaveBeenCalledOnce();
+  shown.subscribe(vi.fn())();
+  shown.subscribe(vi.fn())();
+  first.abort();
+  const other = await load("other");
+  expect(other.snapshot()).toBe("blob:image-2");
+  expect(waiting.snapshot()).toBe("blob:image-1");
+
+  second.abort();
+  await load("next");
+  expect(waiting.snapshot()).toBeUndefined();
+  expect(revoke).toHaveBeenCalledExactlyOnceWith("blob:image-1");
+  cache.clear();
+});
+
+it("releases an image when its scope becomes invalid before it is handed to the view", async () => {
+  const { client, stop } = setup();
+  const cache = new InlineArtifactImageCache(3);
+  const reader = new AbortController();
+  let current = true;
+  let snapshot: (() => string | undefined) | undefined;
+  const load = vi
+    .spyOn(inlineArtifactImageCache, "load")
+    .mockImplementationOnce(async (...args) => {
+      const image = await cache.load(...args);
+      snapshot = image?.snapshot;
+      current = false;
+      return image;
+    });
+  try {
+    await expect(
+      loadInlineFileImage(client, "workspace", "session", "image.jpg", reader.signal, {
+        key: "scope",
+        isCurrent: () => current,
+        invalidate: vi.fn(),
+      }),
+    ).resolves.toBeUndefined();
+    expect(reader.signal.aborted).toBe(false);
+    expect(snapshot?.()).toBe("blob:image-1");
+
+    await cache.load(
+      "other",
+      "next",
+      "rev",
+      new AbortController().signal,
+      async () => new Blob(["a"]),
+    );
+    expect(snapshot?.()).toBeUndefined();
+    expect(revoke).toHaveBeenCalledExactlyOnceWith("blob:image-1");
+  } finally {
+    load.mockRestore();
+    cache.clear();
+    stop();
+  }
+});
+
+it.each(["clear", "discard"])(
+  "%s revokes a delivered image before its readers subscribe",
+  async (operation) => {
+    const cache = new InlineArtifactImageCache(3);
+    const download = vi.fn(async () => new Blob(["ab"]));
+    const load = async () =>
+      (await cache.load("scope", "shared", "rev", new AbortController().signal, download))!;
+    const first = await load();
+    const second = await load();
+    expect(download).toHaveBeenCalledOnce();
+    expect(first.snapshot()).toBe("blob:image-1");
+    expect(second.snapshot()).toBe("blob:image-1");
+
+    if (operation === "clear") cache.clear("scope");
+    else first.discard();
+    expect(first.snapshot()).toBeUndefined();
+    expect(second.snapshot()).toBeUndefined();
+    expect(revoke).toHaveBeenCalledExactlyOnceWith("blob:image-1");
+    expect((await load()).snapshot()).toBe("blob:image-2");
+    expect(download).toHaveBeenCalledTimes(2);
+    cache.clear();
+  },
+);
 
 it("does not store a late download from a cleared scope", async () => {
   const cache = new InlineArtifactImageCache();

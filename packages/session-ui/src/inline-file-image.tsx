@@ -174,6 +174,8 @@ export async function loadInlineFileImage(
           withTicketSlot(transfer, () => downloadImage(client, workspaceId, artifact, transfer)),
       );
       if (!signal.aborted && scope.isCurrent()) return image;
+      image?.release();
+      return;
     } catch (error) {
       if (signal.aborted || !scope.isCurrent()) return;
       if (!(error instanceof ApiError)) throw error;

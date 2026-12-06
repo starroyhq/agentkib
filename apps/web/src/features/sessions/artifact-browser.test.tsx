@@ -161,6 +161,7 @@ describe("ArtifactBrowser", () => {
     const load = vi.fn(async () => ({
       snapshot: () => "blob:fixture",
       subscribe: () => () => undefined,
+      release: vi.fn(),
       discard: vi.fn(),
     }));
     const open = vi.fn();

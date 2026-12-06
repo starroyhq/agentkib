@@ -1,15 +1,15 @@
 export type InlineArtifactImage = {
   snapshot(): string | undefined;
   subscribe(listener: () => void): () => void;
+  release(): void;
   discard(): void;
 };
 
 type Entry = {
   scope: string;
-  image: InlineArtifactImage;
-  pending?: Promise<InlineArtifactImage | undefined>;
+  pending?: Promise<void>;
   abort: AbortController;
-  readers: number;
+  readers: Set<AbortSignal>;
   url?: string;
   bytes: number;
   listeners: Set<() => void>;
@@ -54,16 +54,8 @@ export class InlineArtifactImageCache {
     } else {
       const added: Entry = {
         scope,
-        image: {
-          snapshot: () => added.url,
-          subscribe: (listener) => {
-            added.listeners.add(listener);
-            return () => added.listeners.delete(listener);
-          },
-          discard: () => this.remove(key, added),
-        },
         abort: new AbortController(),
-        readers: 0,
+        readers: new Set(),
         bytes: 0,
         listeners: new Set(),
       };
@@ -82,11 +74,10 @@ export class InlineArtifactImageCache {
           added.pending = undefined;
           for (const [oldKey, oldest] of this.entries) {
             if (this.bytes <= this.maxBytes) break;
-            // Displayed images and downloads still being handed to readers can exceed the budget.
-            if (oldest.url && oldest.listeners.size === 0 && oldest.readers === 0)
+            // Readers keep their reservation until the view subscribes or the read is abandoned.
+            if (oldest.url && oldest.listeners.size === 0 && oldest.readers.size === 0)
               this.remove(oldKey, oldest);
           }
-          if (added.url) return added.image;
         })
         .catch((error: unknown) => {
           this.remove(key, added);
@@ -94,19 +85,47 @@ export class InlineArtifactImageCache {
         });
       entry = added;
     }
-    if (!entry.pending) return entry.image;
+    return this.read(key, entry, signal);
+  }
+
+  private async read(key: string, entry: Entry, signal: AbortSignal) {
     const pending = entry.pending;
-    entry.readers++;
+    const lifetime = AbortSignal.any([signal, entry.abort.signal]);
+    entry.readers.add(lifetime);
+    const release = () => {
+      if (!entry.readers.delete(lifetime)) return;
+      lifetime.removeEventListener("abort", release);
+      if (!entry.readers.size && !entry.url) this.remove(key, entry);
+    };
+    lifetime.addEventListener("abort", release, { once: true });
     try {
-      return await new Promise<InlineArtifactImage | undefined>((resolve, reject) => {
-        const cancel = () => reject(signal.reason);
-        signal.addEventListener("abort", cancel, { once: true });
-        void pending.then(resolve, reject).then(() => signal.removeEventListener("abort", cancel));
-      });
-    } finally {
-      entry.readers--;
-      if (!entry.readers && !entry.url) this.remove(key, entry);
+      if (pending)
+        await new Promise<void>((resolve, reject) => {
+          const cancel = () => reject(signal.reason);
+          signal.addEventListener("abort", cancel, { once: true });
+          void pending
+            .then(resolve, reject)
+            .then(() => signal.removeEventListener("abort", cancel));
+        });
+      signal.throwIfAborted();
+    } catch (error) {
+      release();
+      throw error;
     }
+    if (!entry.url) {
+      release();
+      return;
+    }
+    return {
+      snapshot: () => entry.url,
+      subscribe: (listener) => {
+        entry.listeners.add(listener);
+        release();
+        return () => entry.listeners.delete(listener);
+      },
+      release,
+      discard: () => this.remove(key, entry),
+    } satisfies InlineArtifactImage;
   }
 }
 

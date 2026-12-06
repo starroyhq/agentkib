@@ -291,6 +291,28 @@ function retainReportedTurns(turns: string[], now: number): string[] {
   return recent;
 }
 
+/** The current role identity, independent of report, progress or usage updates. */
+export function orchestrationRoleIdentity(dataDir: string, sessionId: string): string | null {
+  return withManagedLedgerReader(dataDir, (db) => {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='orchestration_leads'").get())
+      return null;
+    const lead = db
+      .prepare(
+        "SELECT json_extract(record, '$.createdAt') AS createdAt FROM orchestration_leads WHERE session_id=?",
+      )
+      .get(sessionId);
+    if (lead) return JSON.stringify(["lead", lead.createdAt]);
+    const worker = db
+      .prepare(`
+      SELECT lead.session_id AS leadId, json_extract(lane.value, '$.id') AS laneId
+      FROM orchestration_leads lead, json_each(lead.record, '$.lanes') lane
+      WHERE CASE WHEN lane.type = 'object' THEN json_extract(lane.value, '$.sessionId') END=? LIMIT 1
+    `)
+      .get(sessionId);
+    return worker ? JSON.stringify(["worker", worker.leadId, worker.laneId]) : null;
+  });
+}
+
 export class LeadRegistry {
   #deletingSessions = new Map<string, number>();
   #refusedReports = new Set<string>();

@@ -511,11 +511,21 @@ async function prepareSessionAction(
             REMOTE_ERROR_CODES.capabilityUnavailable,
           ),
     );
-  const snapshot = (await svc.runtime({
-    operation: "live",
-    sessionId,
-    experimentalEnabled: true,
-  })) as SessionActionSnapshot;
+  // ACP settings-state can attach the native transport. Use its assembled snapshot for both checks.
+  const settingsSnapshot =
+    operation === "settings" && capabilities.executionMode === "acp-managed"
+      ? await svc.runtime(settingsWriteStateRequest(sessionId, capabilities.executionMode, body))
+      : undefined;
+  const acpSettings = settingsSnapshot as Partial<SessionActionSnapshot> | undefined;
+  const snapshot = (
+    acpSettings?.settingsRevisionFloor !== undefined
+      ? acpSettings
+      : await svc.runtime({
+          operation: "live",
+          sessionId,
+          experimentalEnabled: true,
+        })
+  ) as SessionActionSnapshot;
   dispatch.executionMode = snapshot.executionMode;
   const expectedClaudeQueueMode =
     operation === "queue-delete" &&
@@ -675,7 +685,7 @@ async function prepareSessionAction(
       body.resourceIds !== undefined;
     if (usesFullAccessFields) svc.fullAccess(hash);
     const read = settingsWriteStateRequest(sessionId, capabilities.executionMode, body);
-    const state = await svc.runtime(read);
+    const state = settingsSnapshot ?? (await svc.runtime(read));
     const settingFields = [
       "expectedRevision",
       "expectedSettingsScope",
@@ -694,6 +704,9 @@ async function prepareSessionAction(
     if (!settings.available || !settings.settings)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.capabilityUnavailable);
     Object.assign(params, settings.settings);
+    if (acpSettings?.settingsRevisionFloor !== undefined) {
+      params.expectedSettingsScope = acpSettings.settingsScope;
+    }
   }
   if (operation === "goal-set") {
     const objective = svc.field(body.objective, 16_000);

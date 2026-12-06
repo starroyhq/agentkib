@@ -967,6 +967,120 @@ it("reports the observed terminal once when history recovery reaches its deadlin
 });
 
 describe("Antigravity A3 over isolated ACP", () => {
+  it.each([
+    "display updates",
+    "settings change",
+    "target replacement",
+    "completed turn",
+    "Worker assignment",
+    "change before native write",
+    "removed option before native write",
+  ])("revalidates the assembled settings scope across %s", async (change) => {
+    const f = await fixture(change === "Worker assignment");
+    const run = f.makeRuntime("settings-admission");
+    const readSettings = () =>
+      run.web.sessionProviderSettingsState({
+        operation: "settings-state",
+        sessionId: f.workerId,
+      });
+    const settings = await readSettings();
+    const initial = await run.live(f.workerId);
+    expect(initial.revision).toBe(settings.revision);
+    const lane = f.peer("test-worker");
+    const sendOption = {
+      permissionMode: "plan",
+      expectedRevision: initial.revision,
+      expectedSettingsScope: settings.settingsScope,
+    };
+    const update = async (update: View) => {
+      const current = await run.live(f.workerId);
+      const next = run.waitLive(
+        f.workerId,
+        (live) => Number(live.revision) > Number(current.revision),
+      );
+      lane.update(update);
+      await next;
+    };
+    if (change === "display updates") {
+      await update({ sessionUpdate: "available_commands_update", availableCommands: [] });
+      await update({ sessionUpdate: "usage_update", used: 20, size: 500 });
+      await update({ sessionUpdate: "current_mode_update", currentModeId: "request-review" });
+    } else if (change === "settings change") {
+      // A→B→A still invalidates the earlier request.
+      await update({ sessionUpdate: "current_mode_update", currentModeId: "plan" });
+      await update({ sessionUpdate: "current_mode_update", currentModeId: "request-review" });
+    } else if (change === "target replacement") {
+      f.updateCliVersion("target-replaced");
+      expect((await readSettings()).settingsScope).not.toBe(settings.settingsScope);
+    } else if (change === "Worker assignment") {
+      expect(await run.assign()).toMatchObject({ designated: true });
+    } else if (change === "completed turn") {
+      expect(await run.direct(f.workerId, "send", { text: "A newer fixture turn" })).toMatchObject({
+        accepted: true,
+      });
+      const prompt = await lane.prompt();
+      lane.finish(prompt.id);
+      await run.waitLive(f.workerId, (live) => live.completedTurnId === String(prompt.id));
+    }
+    if (change.endsWith("before native write")) {
+      f.outsideWriter.mockImplementation(async (fresh) => {
+        if (fresh) {
+          f.outsideWriter.mockResolvedValue(null);
+          const next = run.waitLive(
+            f.workerId,
+            (live) => Number(live.revision) > Number(initial.revision),
+          );
+          lane.update(
+            change === "removed option before native write"
+              ? {
+                  sessionUpdate: "config_option_update",
+                  configOptions: [
+                    { id: "model", currentValue: "native-model" },
+                    {
+                      id: "mode",
+                      currentValue: "request-review",
+                      options: [{ value: "request-review" }],
+                    },
+                  ],
+                }
+              : { sessionUpdate: "current_mode_update", currentModeId: "turbo" },
+          );
+          await next;
+        }
+        return null;
+      });
+    } else {
+      expect((await readSettings()).revision).toBeGreaterThan(Number(initial.revision));
+    }
+    const setters = () =>
+      f.peers.flatMap((peer) =>
+        peer.frames.filter(({ method }) => method === "session/set_config_option"),
+      );
+    const beforeSubmit = setters().length;
+    const result = await run.direct(f.workerId, "settings", sendOption);
+    const writes = setters().slice(beforeSubmit);
+    if (change === "display updates") {
+      expect(result).toMatchObject({ accepted: true, completed: true });
+      expect(writes.map(({ params }) => [params?.configId, params?.value])).toEqual([
+        ["mode", "plan"],
+      ]);
+      expect(await readSettings()).toMatchObject({ current: { permissionMode: "plan" } });
+    } else {
+      expect(result).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason:
+          change === "removed option before native write"
+            ? "unsupported_permission_mode"
+            : "stale-or-disabled-control",
+      });
+      expect(writes).toEqual([]);
+    }
+    expect(f.peers.flatMap((peer) => peer.prompts())).toHaveLength(
+      change === "completed turn" ? 1 : 0,
+    );
+  });
+
   it.each(["cold attachment", "warm reload"])(
     "dispatches a Worker task once after a %s emits multiple revisions",
     async (scenario) => {

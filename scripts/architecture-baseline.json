@@ -1501,7 +1501,7 @@
   "agentCoupling": {
     "apps/desktop/electron/main/index.ts -> agents/antigravity": 2,
     "packages/backend/src/agent-tools.ts -> agents/devin": 1,
-    "packages/backend/src/agents/acp/native-launch.ts -> agents/antigravity": 2,
+    "packages/backend/src/agents/acp/native-launch.ts -> agents/antigravity": 4,
     "packages/backend/src/agents/antigravity/antigravity-sessions.ts -> agents/codex": 1,
     "packages/backend/src/agents/claude/claude-sessions.ts -> agents/codex": 1,
     "packages/backend/src/agents/devin/devin-executable.ts -> agents/codex": 1,
@@ -1590,7 +1590,7 @@
     "packages/backend/src/store.ts -> agents/codex": 1,
     "packages/backend/src/usage-providers.ts -> agents/claude": 2,
     "packages/backend/src/usage-providers.ts -> agents/devin": 1,
-    "packages/backend/src/web-read.ts -> agents/antigravity": 2,
+    "packages/backend/src/web-read.ts -> agents/antigravity": 4,
     "packages/backend/src/web-read.ts -> agents/codex": 8,
     "packages/backend/src/web-read.ts -> agents/devin": 1,
     "packages/backend/src/web-read.ts -> agents/dsh": 2

@@ -18,7 +18,12 @@ import type { HomeReplies } from "@/features/home/home-replies";
 import { homeSessionGroups } from "@/features/home/home-sessions";
 import { computeScrollFade } from "./MenuBarPopover";
 import { filterMenuBarReview, MenuBarSessions, summarizeMenuBarRunning } from "./menubar-sessions";
-import { isInlinePopoverTodo, selectMenuBarTodos, type MenuBarTodosModel } from "./menubar-todos";
+import {
+  countActionableMenuBarTodos,
+  isInlinePopoverTodo,
+  selectMenuBarTodos,
+  type MenuBarTodosModel,
+} from "./menubar-todos";
 import { MenuBarRemote, MenuBarRemotePill, useMenuBarRemote } from "./menubar-remote";
 import { usePopoverMaterial } from "./use-popover";
 import type { PopoverMaterial } from "../../../electron/api";
@@ -826,7 +831,7 @@ describe("menu bar P13 todos selector and priority group", () => {
   beforeAll(() => initializeI18n("en-US"));
   afterEach(cleanup);
 
-  it("filters out deferred and closed todos, sorts blocking before normal and newest first", () => {
+  it("filters out deferred and closed todos, prioritizes open todos before chosen receipts, then blocking and newest first", () => {
     const normalOld = makeTodo("normal-old", 10, {
       urgency: "normal",
       updatedAt: "2026-12-06T08:00:00.000Z",
@@ -842,21 +847,20 @@ describe("menu bar P13 todos selector and priority group", () => {
     const blockingChosen = makeTodo("blocking-chosen", 13, {
       urgency: "blocking",
       state: "chosen",
+      delivery: { state: "unknown" },
       updatedAt: "2026-12-06T11:00:00.000Z",
     });
     const deferredTodo = makeTodo("deferred", 14, { deferred: true });
     const doneTodo = makeTodo("done", 15, { state: "done" });
 
-    expect(
-      selectMenuBarTodos([
-        normalOld,
-        deferredTodo,
-        doneTodo,
-        blockingOld,
-        normalNew,
-        blockingChosen,
-      ]).map(({ id }) => id),
-    ).toEqual(["blocking-chosen", "blocking-old", "normal-new", "normal-old"]);
+    const all = [normalOld, deferredTodo, doneTodo, blockingOld, normalNew, blockingChosen];
+    expect(selectMenuBarTodos(all).map(({ id }) => id)).toEqual([
+      "blocking-old",
+      "normal-new",
+      "normal-old",
+      "blocking-chosen",
+    ]);
+    expect(countActionableMenuBarTodos(all)).toBe(3);
 
     expect(isInlinePopoverTodo(blockingOld)).toBe(true);
     expect(isInlinePopoverTodo(blockingChosen)).toBe(false);
@@ -1059,6 +1063,99 @@ describe("menu bar P13 todos selector and priority group", () => {
         name: tr("menubar.priorityOverflow", { count: 2 }),
       }),
     ).toBeInTheDocument();
+  });
+
+  it("excludes result-unknown chosen todos from the badge while capping and overflowing by actual row count (M769)", () => {
+    const todoCopy = userTodoCopy("en-US");
+    const onOpenSource = vi.fn();
+    const openBlocking = makeTodo("open-block", 31, {
+      title: "Approve release branch",
+      urgency: "blocking",
+      updatedAt: "2026-12-06T09:00:00.000Z",
+    });
+    const openNormal = makeTodo("open-normal", 32, {
+      title: "Pick staging region",
+      urgency: "normal",
+      updatedAt: "2026-12-06T09:05:00.000Z",
+    });
+    const chosenNewer = makeTodo("chosen-1", 33, {
+      title: "Unconfirmed cache flush",
+      urgency: "blocking",
+      state: "chosen",
+      choice: { optionId: "merge" },
+      delivery: { state: "unknown" },
+      updatedAt: "2026-12-06T11:00:00.000Z",
+    });
+    const chosenOlder = makeTodo("chosen-2", 34, {
+      title: "Unconfirmed index rebuild",
+      urgency: "normal",
+      state: "chosen",
+      choice: { optionId: "merge" },
+      delivery: { state: "unknown" },
+      updatedAt: "2026-12-06T10:30:00.000Z",
+    });
+    const makeModel = (entries: UserTodoEntry[]): MenuBarTodosModel => ({
+      entries: selectMenuBarTodos(entries),
+      canWrite: true,
+      busy: new Set(),
+      feedback: new Map(),
+      sourceSession: () => undefined,
+      workspaceName: () => workspace.name,
+      onChoose: vi.fn(),
+      onOpenSource,
+    });
+
+    // Mixed list: 1 approval + 2 open todos + 2 chosen receipts = 5 actual rows, badge = 3.
+    render(
+      <MenuBarSessions
+        groups={homeSessionGroups([approvalSession], { recent: 0 })}
+        todos={makeModel([chosenOlder, openNormal, chosenNewer, openBlocking])}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+    const mixedSection = screen.getByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    expect(within(mixedSection).getByRole("heading")).toHaveTextContent(
+      `${tr("menubar.needsYouWithTodos")}3`,
+    );
+    const mixedItems = within(mixedSection).getAllByRole("listitem");
+    expect(mixedItems).toHaveLength(4);
+    expect(mixedItems[0]).toHaveTextContent("Fix the login timeout");
+    expect(mixedItems[1]).toHaveTextContent("#31 Approve release branch");
+    expect(mixedItems[2]).toHaveTextContent("#32 Pick staging region");
+    expect(mixedItems[3]).toHaveTextContent("#33 Unconfirmed cache flush");
+    expect(
+      within(mixedSection).getByRole("button", {
+        name: tr("menubar.priorityOverflow", { count: 1 }),
+      }),
+    ).toBeInTheDocument();
+
+    // Chosen receipt only: section stays visible with no count badge, row remains clickable to jump to source.
+    cleanup();
+    render(
+      <MenuBarSessions
+        groups={homeSessionGroups([], { recent: 0 })}
+        todos={makeModel([chosenNewer])}
+        describe={(s) => ({ title: s.title ?? "", workspace: workspace.name })}
+        workspacePath={() => workspace.path}
+        onExpand={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+    const receiptOnlySection = screen.getByRole("region", { name: todoCopy.groupTitle });
+    expect(within(receiptOnlySection).getByRole("heading")).toHaveTextContent(
+      new RegExp(`^${todoCopy.groupTitle}$`),
+    );
+    const receiptRow = within(receiptOnlySection).getByRole("button", {
+      name: /#33 Unconfirmed cache flush/,
+    });
+    expect(receiptRow).toHaveTextContent(todoCopy.chosenUnconfirmed);
+    fireEvent.click(receiptRow);
+    expect(onOpenSource).toHaveBeenCalledWith(chosenNewer);
   });
 
   it("computes scroll fade mask states for non-overflow, top, middle, and bottom positions", () => {

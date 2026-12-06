@@ -29,11 +29,22 @@ export interface MenuBarTodosModel {
   onOpenSource: (todo: UserTodoEntry) => void;
 }
 
-/** Keeps active, non-deferred P13 user todos sorted by urgency (blocking first, newest first). */
+/**
+ * Keeps active, non-deferred P13 user todos sorted with actionable `open` items ahead of
+ * unconfirmed `chosen` receipts, then by urgency (blocking first, newest first).
+ */
 export function selectMenuBarTodos(entries: readonly UserTodoEntry[]): UserTodoEntry[] {
   return entries
     .filter((todo) => !todo.deferred && (todo.state === "open" || todo.state === "chosen"))
-    .sort(compareUserTodos);
+    .sort((a, b) => {
+      const stateOrder = Number(a.state !== "open") - Number(b.state !== "open");
+      return stateOrder || compareUserTodos(a, b);
+    });
+}
+
+/** Counts actionable, non-deferred `open` todos for the popover badge (excludes `chosen` receipts). */
+export function countActionableMenuBarTodos(entries: readonly UserTodoEntry[]): number {
+  return entries.filter((todo) => !todo.deferred && todo.state === "open").length;
 }
 
 /** Only open single-choice decision/authorize todos with options are resolved inline in the popover. */

@@ -757,15 +757,31 @@ describe("menu bar popover P13 user todos", () => {
     });
 
     fireEvent.click(await screen.findByRole("button", { name: /#12 Offline merge strategy/ }));
+    expect(
+      screen.getByRole("heading", { name: new RegExp(todoCopy.groupTitle) }),
+    ).toHaveTextContent(`${todoCopy.groupTitle}1`);
     fireEvent.click(screen.getByRole("button", { name: /Merge changes/ }));
     fireEvent.click(screen.getByRole("button", { name: todoCopy.submit }));
 
     await waitFor(() =>
       expect(screen.getByRole("status")).toHaveTextContent(todoCopy.chosenUnconfirmed),
     );
+    // Result-unknown chosen todo drops out of the badge count while staying rendered with source jump.
+    expect(
+      screen.getByRole("heading", { name: new RegExp(`^${todoCopy.groupTitle}$`) }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: home.allClear })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: todoCopy.submit })).not.toBeInTheDocument();
     expect(harness.mutations).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("button", { name: todoCopy.viewSource })).toBeEnabled();
+    const viewSource = screen.getByRole("button", { name: todoCopy.viewSource });
+    expect(viewSource).toBeEnabled();
+    fireEvent.click(viewSource);
+    expect(shell.openMain).toHaveBeenLastCalledWith({
+      page: "sessions",
+      session_id: "lead-1",
+      turn_id: "turn-42",
+      configure_popover: false,
+    });
 
     cleanup();
     const networkHarness = await renderPopoverWithTodos([decision], {
@@ -781,6 +797,109 @@ describe("menu bar popover P13 user todos", () => {
     );
     expect(screen.queryByRole("button", { name: todoCopy.submit })).not.toBeInTheDocument();
     expect(networkHarness.mutations).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps an unconfirmed chosen receipt visible without a badge and excludes chosen items from mixed popover counts (M769)", async () => {
+    const chosenReceipt = todoEntry({
+      id: "todo-chosen-only",
+      number: 21,
+      title: "Unconfirmed deployment switch",
+      state: "chosen",
+      choice: { optionId: "merge" },
+      delivery: { state: "unknown" },
+      source: { state: "active", sessionId: "lead-7", turnId: "turn-77" },
+    });
+    await renderPopoverWithTodos([chosenReceipt]);
+
+    const receiptOnlySection = await screen.findByRole("region", { name: todoCopy.groupTitle });
+    expect(within(receiptOnlySection).getByRole("heading")).toHaveTextContent(
+      new RegExp(`^${todoCopy.groupTitle}$`),
+    );
+    expect(screen.queryByRole("heading", { name: home.allClear })).not.toBeInTheDocument();
+    const receiptRow = within(receiptOnlySection).getByRole("button", {
+      name: /#21 Unconfirmed deployment switch/,
+    });
+    expect(within(receiptRow).getByRole("status")).toHaveTextContent(todoCopy.chosenUnconfirmed);
+    fireEvent.click(receiptRow);
+    expect(shell.openMain).toHaveBeenLastCalledWith({
+      page: "sessions",
+      session_id: "lead-7",
+      turn_id: "turn-77",
+      configure_popover: false,
+    });
+
+    cleanup();
+    state.sessions = [
+      {
+        id: "approval-1",
+        workspace_id: "workspace",
+        agent: "codex",
+        title: "Fix CSV timezone export",
+        updated_at: "2026-12-06T09:00:00.000Z",
+        archived: false,
+        sidechain: false,
+        availability: "readable",
+        continuation: { status: "awaiting-approval" },
+      },
+    ];
+    await renderPopoverWithTodos([
+      todoEntry({
+        id: "todo-open-1",
+        number: 22,
+        title: "Select migration window",
+        urgency: "normal",
+        updatedAt: "2026-12-06T09:00:00.000Z",
+      }),
+      todoEntry({
+        id: "todo-chosen-1",
+        number: 23,
+        title: "Receipt A",
+        urgency: "blocking",
+        state: "chosen",
+        choice: { optionId: "merge" },
+        delivery: { state: "unknown" },
+        updatedAt: "2026-12-06T11:00:00.000Z",
+      }),
+      todoEntry({
+        id: "todo-chosen-2",
+        number: 24,
+        title: "Receipt B",
+        urgency: "normal",
+        state: "chosen",
+        choice: { optionId: "merge" },
+        delivery: { state: "unknown" },
+        updatedAt: "2026-12-06T10:30:00.000Z",
+      }),
+      todoEntry({
+        id: "todo-chosen-3",
+        number: 25,
+        title: "Receipt C",
+        urgency: "normal",
+        state: "chosen",
+        choice: { optionId: "merge" },
+        delivery: { state: "unknown" },
+        updatedAt: "2026-12-06T10:00:00.000Z",
+      }),
+    ]);
+
+    const mixedSection = await screen.findByRole("region", {
+      name: tr("menubar.needsYouWithTodos"),
+    });
+    // 1 approval + 1 open todo = badge 2; 5 total rows -> 4 visible + 1 overflow.
+    expect(within(mixedSection).getByRole("heading")).toHaveTextContent(
+      `${tr("menubar.needsYouWithTodos")}2`,
+    );
+    const rows = within(mixedSection).getAllByRole("listitem");
+    expect(rows).toHaveLength(4);
+    expect(rows[0]).toHaveTextContent("Fix CSV timezone export");
+    expect(rows[1]).toHaveTextContent("#22 Select migration window");
+    expect(rows[2]).toHaveTextContent("#23 Receipt A");
+    expect(rows[3]).toHaveTextContent("#24 Receipt B");
+    expect(
+      within(mixedSection).getByRole("button", {
+        name: tr("menubar.priorityOverflow", { count: 1 }),
+      }),
+    ).toBeInTheDocument();
   });
 
   it("jumps to the main window source turn for non-inline todos and View thread, or home when source is deleted", async () => {

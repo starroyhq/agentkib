@@ -22,7 +22,12 @@ import type { ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import type { HomeReplies } from "@/features/home/home-replies";
 import { sessionReason } from "@/features/sessions/conversation/session-copy";
-import { MenuBarTodoItem, todoExpansionKey, type MenuBarTodosModel } from "./menubar-todos";
+import {
+  countActionableMenuBarTodos,
+  MenuBarTodoItem,
+  todoExpansionKey,
+  type MenuBarTodosModel,
+} from "./menubar-todos";
 
 type Session = ConversationSessionSummary;
 type Tone = "waiting" | "running" | "success" | "failed" | "neutral";
@@ -153,7 +158,8 @@ export function MenuBarSessions({
   const todoEntries = todos?.entries ?? [];
   const hasNeedsYou = groups.needsYou.length > 0;
   const hasTodos = todoEntries.length > 0;
-  const priorityCount = groups.needsYou.length + todoEntries.length;
+  const priorityRowCount = groups.needsYou.length + todoEntries.length;
+  const priorityBadgeCount = groups.needsYou.length + countActionableMenuBarTodos(todoEntries);
   const priorityTitle =
     hasNeedsYou && hasTodos
       ? tr("menubar.needsYouWithTodos")
@@ -165,7 +171,7 @@ export function MenuBarSessions({
     0,
     Math.max(0, MAX_POPOVER_PRIORITY_ITEMS - visibleNeedsYou.length),
   );
-  const overflowPriorityCount = priorityCount - visibleNeedsYou.length - visibleTodos.length;
+  const overflowPriorityCount = priorityRowCount - visibleNeedsYou.length - visibleTodos.length;
   const runningSummary = summarizeMenuBarRunning(groups.running);
   const visibleRunning = groups.running.slice(0, MAX_POPOVER_RUNNING_PREVIEW);
   const filteredReview = filterMenuBarReview(groups.review);
@@ -173,8 +179,8 @@ export function MenuBarSessions({
 
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-2 px-3 pb-2 pt-0.5">
-      {priorityCount > 0 && (
-        <Group title={priorityTitle} count={priorityCount} badgeTone="waiting">
+      {priorityRowCount > 0 && (
+        <Group title={priorityTitle} count={priorityBadgeCount} badgeTone="waiting">
           <ul className="grid gap-1.5">
             {visibleNeedsYou.map(({ session, need }) => {
               const text = describe(session);
@@ -340,19 +346,20 @@ function Group({
   badgeTone: "waiting" | "success";
   children: ReactNode;
 }) {
-  if (!count) return null;
   return (
     <section aria-label={title} className="grid gap-1.5">
       <h2 className="flex items-center justify-between gap-2 px-0.5 text-xs font-semibold text-[var(--mb-ink)]">
         <span>{title}</span>
-        <span
-          className={cn(
-            "inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 text-[11px] font-semibold tabular-nums leading-none",
-            badgeTone === "waiting" ? "menubar-badge-waiting" : "menubar-badge-success",
-          )}
-        >
-          {count}
-        </span>
+        {count > 0 && (
+          <span
+            className={cn(
+              "inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 text-[11px] font-semibold tabular-nums leading-none",
+              badgeTone === "waiting" ? "menubar-badge-waiting" : "menubar-badge-success",
+            )}
+          >
+            {count}
+          </span>
+        )}
       </h2>
       {children}
     </section>

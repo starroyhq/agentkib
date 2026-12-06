@@ -40,10 +40,13 @@ import {
   type ClaudeContinuationOptions,
 } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { projectClaudeQueue } from "../../../packages/backend/src/agents/claude/claude-host-state-projection";
 import { ClaudeBridgeReportStore } from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { ClaudeStartupDiscovery } from "../../../packages/backend/src/agents/claude/claude-startup-discovery";
 import * as claudeRunnerSpawn from "../../../packages/backend/src/agents/claude/claude-runner-spawn";
+import * as claudeSendTrace from "../../../packages/backend/src/agents/claude/claude-send-trace";
+import type { ClaudeConversationPublisher } from "../../../packages/backend/src/agents/claude/claude-reconciliation-state";
 import {
   ClaudeOwnershipCache,
   ClaudeSessionOwnerProbe,
@@ -366,7 +369,9 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       identitySalt: () => "fixture-salt",
     },
   } as unknown as BackendStore;
+  const nativeEvents = vi.fn<SessionReaders["eventsForNative"]>();
   const sessions = {
+    eventsForNative: nativeEvents,
     verifiedClaudeControlTarget: transcript,
     verifiedClaudeReadSource: (id: string) => ({
       nativeId: id,
@@ -381,6 +386,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const attributionChanged = vi.fn();
   const capabilitiesInvalidated = vi.fn();
   const queueInvalidated = vi.fn();
+  const conversationPublished = vi.fn<ClaudeConversationPublisher>();
   const makeOwner = (
     retainedTerminalUsage?: ClaudeContinuationOptions["retainedTerminalUsage"],
     terminalHandover?: ClaudeContinuationOptions["terminalHandover"],
@@ -395,6 +401,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       randomUUID(),
       {
         publish: (id, type, payload, live) => {
+          conversationPublished(id, type, payload, live);
           if (publish && type === "state") publish(structuredClone(live));
           if (
             type === "invalidate" &&
@@ -436,6 +443,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     attributionChanged,
     capabilitiesInvalidated,
     queueInvalidated,
+    conversationPublished,
+    nativeEvents,
     transcript,
     makeOwner,
     owner: makeOwner(),
@@ -4947,6 +4956,141 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it.each(["published", "publication failed"] as const)(
+      "keeps a later queued turn claimed until its user row is published: %s",
+      async (publication) => {
+        const firstTurnId = randomUUID();
+        const firstFinished = deferred<void>();
+        const f = fixture("2.1.286", 0, "queue-append", (live) => {
+          if (live.status === "idle" && live.turnId === firstTurnId) firstFinished.resolve();
+        });
+        const { sessionId } = await create(f.owner);
+        await control(f.owner, sessionId, "send", { requestId: firstTurnId, text: "First turn" });
+        await f.waitForResultGate(firstTurnId);
+        const content = "Next queued message";
+        await control(f.owner, sessionId, "queue-add", { text: content });
+        f.releaseResult(firstTurnId);
+        await firstFinished.promise;
+
+        const permit = await prepare(f.owner, sessionId);
+        const beforeStdin = deferred<void>();
+        const allowStdin = deferred<void>();
+        const writeStdin = claudeSendTrace.writeClaudeStdin;
+        vi.spyOn(claudeSendTrace, "writeClaudeStdin").mockImplementation(
+          async (stdin, data, user) => {
+            if (user && JSON.parse(data.toString()).uuid === permit.requestId) {
+              beforeStdin.resolve();
+              await allowStdin.promise;
+            }
+            return writeStdin(stdin, data, user);
+          },
+        );
+        const queue = () => f.owner.request({ operation: "queue-list", sessionId });
+        const itemId = permit.itemId;
+        f.conversationPublished.mockClear();
+        if (publication === "publication failed")
+          f.conversationPublished.mockImplementation((_id, type, payload) => {
+            if (type === "item-upsert" && payload.id === permit.requestId)
+              throw new Error("Synthetic publication failure");
+          });
+        const sending = dispatch(f.owner, permit);
+        try {
+          await Promise.race([
+            beforeStdin.promise,
+            sending.then(() => {
+              throw new Error("Dispatch finished before the stdin gate");
+            }),
+          ]);
+          // The public route is serialized with dispatch. Inspect the same projection while
+          // stdin is held, and read the public route again after the dispatch can finish.
+          const hostState = new ClaudeHostStateStore(f.root, f.owner.bootId).read(sessionId);
+          expect(hostState.work).toContainEqual(
+            expect.objectContaining({ id: itemId, status: "dispatched" }),
+          );
+          expect(projectClaudeQueue(hostState, false, firstTurnId)).toMatchObject({
+            data: [{ id: itemId, status: "claimed", actions: { steer: { available: false } } }],
+          });
+          expect(
+            f.conversationPublished.mock.calls.some(
+              ([, , payload]) => payload.id === permit.requestId,
+            ),
+          ).toBe(false);
+        } finally {
+          allowStdin.resolve();
+          await sending;
+        }
+        expect(await sending).toMatchObject({ accepted: true });
+        await f.waitForResultGate(permit.requestId);
+
+        const events = f.conversationPublished.mock.calls;
+        const inputIndex = events.findIndex(
+          ([, type, payload]) => type === "item-upsert" && payload.id === permit.requestId,
+        );
+        expect(inputIndex).toBeGreaterThanOrEqual(0);
+        expect(events[inputIndex]?.[2]).toMatchObject({ kind: "user-message", content });
+        const queueNotifications = events.flatMap(([, type, payload], index) =>
+          type === "invalidate" &&
+          Array.isArray(payload.domains) &&
+          payload.domains.includes("queue")
+            ? [index]
+            : [],
+        );
+        expect(queueNotifications.some((index) => index < inputIndex)).toBe(true);
+        expect(queueNotifications.some((index) => index > inputIndex)).toBe(
+          publication === "published",
+        );
+        expect(await queue()).toMatchObject({
+          data: [{ id: itemId, status: publication === "published" ? "dispatched" : "claimed" }],
+        });
+        if (publication === "published") {
+          const readHistory = () => f.owner.events(sessionId, null, 20, false);
+          const canonical = {
+            id: permit.requestId,
+            kind: "user-message" as const,
+            timestamp: new Date().toISOString(),
+            content,
+            tool_name: null,
+            tool_status: null,
+            duration_ms: null,
+            attachment_count: 0,
+            truncated: false,
+          };
+          const first = { ...canonical, id: firstTurnId, content: "First turn" };
+          const reply = {
+            ...canonical,
+            id: randomUUID(),
+            kind: "agent-message" as const,
+            content: "Native reply",
+            turn_id: permit.requestId,
+          };
+          f.nativeEvents.mockResolvedValue({
+            events: [first, reply],
+            next_cursor: null,
+            warnings: [],
+          });
+          expect(await readHistory()).toMatchObject({
+            events: [first, expect.objectContaining({ id: permit.requestId, content }), reply],
+          });
+          expect(await f.owner.events(sessionId, null, 20)).toEqual({
+            events: [first, reply],
+            next_cursor: null,
+            warnings: [],
+          });
+          f.nativeEvents.mockResolvedValue({
+            events: [first, canonical, reply],
+            next_cursor: null,
+            warnings: [],
+          });
+          expect(await readHistory()).toEqual({
+            events: [first, canonical, reply],
+            next_cursor: null,
+            warnings: [],
+          });
+        }
+        f.releaseResult(permit.requestId);
+      },
+    );
+
     it("appends to the same managed queue when a turn has advanced the live revision", async () => {
       const firstTurnId = randomUUID();
       const firstFinished = deferred<void>();
@@ -8187,14 +8331,16 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         expect(await f.owner.request({ operation: "queue-list", sessionId })).toMatchObject({
           data: [
             { id: claimed, status: "claimed" },
-            { id: dispatched, status: "dispatched" },
+            { id: dispatched, status: "claimed" },
             { id: unknown, status: "unknown" },
           ],
         });
-        expect(host.read(sessionId).work.find((work) => work.id === pending)).toMatchObject({
-          status: "cancelled",
-          input: "",
-        });
+        expect(host.read(sessionId).work).toMatchObject([
+          { id: pending, status: "cancelled", input: "" },
+          { id: claimed, status: "claimed" },
+          { id: dispatched, status: "dispatched" },
+          { id: unknown, status: "unknown" },
+        ]);
         expect(await f.owner.capabilities(sessionId, true)).toMatchObject({
           features: { "queue-delete": { available: false } },
         });

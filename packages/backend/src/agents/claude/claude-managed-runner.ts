@@ -48,7 +48,7 @@ import { ClaudeSubagentState, type ClaudeSubagentSnapshot } from "./claude-subag
 import type { ConversationEvent } from "../../session-events";
 import { CLAUDE_CRON_LIFETIME_MS, ClaudeDurableJobs } from "./claude-durable-jobs";
 import { claudeManagedArgs, SCHEDULING_TOOLS } from "./claude-managed-launch";
-import { claudeUsageLimitHit, type UsageLimitHit } from "../../usage-limit";
+import { claudeUsageLimitHit, isAutoContinueText, type UsageLimitHit } from "../../usage-limit";
 import {
   claudeResultDetails,
   claudeResultError,
@@ -87,6 +87,7 @@ import {
   MAX_LINE,
   MAX_TEXT,
   claudeAssistantSnapshot,
+  claudeSubmittedUserItem,
   finalizeClaudeTextBlocks,
   object,
   parseClaudeFrame,
@@ -1940,6 +1941,7 @@ export class ClaudeManagedRunnerProcess {
   #firstTurnId?: string;
   #firstUserItem?: Record<string, unknown>;
   #firstReplyItem?: Record<string, unknown>;
+  #publishedUserInput?: ConversationEvent & Record<string, unknown>;
   #subagentEpoch = randomUUID();
   readonly #blockEvidence = new ClaudeStreamBlocks();
 
@@ -2267,6 +2269,12 @@ export class ClaudeManagedRunnerProcess {
   /** What was ignored or refused so far, by category. Counts only; for diagnostics and tests. */
   get protocolDiagnostics() {
     return this.state.diagnostics.snapshot();
+  }
+
+  get publishedUserInput() {
+    return this.#publishedUserInput?.id === this.state.turnId
+      ? this.#publishedUserInput
+      : undefined;
   }
 
   /** The first prompt and latest reply, available only while this worker is retained. */
@@ -3469,6 +3477,7 @@ export class ClaudeManagedRunnerProcess {
               : "create-permission-unconfirmed",
         );
       beforeWrite?.();
+      const opensTurn = submitsUserMessage && this.#pendingDispatch !== undefined;
       if (submitsUserMessage) {
         this.#pendingDispatch?.();
         this.#pendingDispatch = undefined;
@@ -3476,7 +3485,7 @@ export class ClaudeManagedRunnerProcess {
       if (firstTurn) this.#firstTurnId = String(frame.uuid);
       await sendTrace.writeClaudeStdin(child.stdin!, data, submitsUserMessage);
       if (submitsUserMessage) this.#wroteUserMessage = true;
-      if (firstTurn) {
+      if (opensTurn) {
         // Use the submitted native UUID. Once Claude writes or replays the message, it
         // replaces this event instead of showing a second bubble.
         try {
@@ -3486,14 +3495,20 @@ export class ClaudeManagedRunnerProcess {
           const content = item?.item.content;
           // Claude supplies the authoritative invocation for slash commands, which can use
           // a different UUID from the submitted frame.
-          if (item && typeof content === "string" && !parseClaudeSlashCommand(content)) {
-            const clipped = truncateUtf8(content);
-            this.#firstUserItem = {
-              ...item.item,
-              content: clipped.content,
-              truncated: clipped.truncated,
-            };
-            this.#emit("item-upsert", this.#firstUserItem, this.state.snapshot());
+          if (
+            item &&
+            typeof content === "string" &&
+            !parseClaudeSlashCommand(content) &&
+            !isAutoContinueText(content)
+          ) {
+            const userItem = claudeSubmittedUserItem(
+              String(frame.uuid),
+              content,
+              Number(item.item.attachment_count),
+            );
+            if (firstTurn) this.#firstUserItem = userItem;
+            this.#emit("item-upsert", userItem, this.state.snapshot());
+            this.#publishedUserInput = userItem;
           }
         } catch {
           // Presentation cannot fail a write that has already reached stdin.

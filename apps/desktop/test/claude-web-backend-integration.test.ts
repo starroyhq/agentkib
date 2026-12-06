@@ -217,7 +217,6 @@ const crypto = require('node:crypto');
 const args = process.argv.slice(2);
 if (args.includes('--version')) { console.log('2.1.286 (Claude Code)'); process.exit(0); }
 if (args[0] === 'agents' && args[1] === '--json') { console.log('[]'); process.exit(0); }
-if (args[0] === 'auth' && args[1] === 'status') { console.log('{"loggedIn":true}'); process.exit(0); }
 const log = value => fs.appendFileSync(process.env.PARITY_LOG, JSON.stringify(value) + '\n');
 log({ args, cwd: process.cwd() });
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');
@@ -707,16 +706,15 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               truncated: false,
               exitCode: 0,
             };
-          // Ownership-source coverage is separate; keep repeated idle probes from spawning Node.
+          // Status admission has dedicated fixtures. Keep read-only probes from spawning Node.
+          const command = args.join(" ");
           if (
             program === join(directory, "bin", "claude") &&
-            args.length === 2 &&
-            args[0] === "agents" &&
-            args[1] === "--json"
+            (command === "agents --json" || command === "auth status --json")
           )
             return {
               success: true,
-              bytes: Buffer.from("[]\n"),
+              bytes: Buffer.from(command === "agents --json" ? "[]\n" : '{"loggedIn":true}'),
               error: "",
               truncated: false,
               exitCode: 0,
@@ -4880,6 +4878,18 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     ] as const)(
       "admits queued Worker tasks according to the %s pause while allowing the person's queue edit",
       async (pause) => {
+        // The queue actions below must run between explicit scans. A scan started by a
+        // timer or a report wake can otherwise reserve the Web admission during the edit.
+        const scheduler = shared.claudeScheduler!;
+        const scanner = scheduler as unknown as {
+          timer?: ReturnType<typeof setTimeout>;
+          arm(delay: number): void;
+        };
+        clearTimeout(scanner.timer);
+        vi.spyOn(scanner, "arm").mockImplementation(() => {});
+        vi.spyOn(scheduler, "wake").mockImplementation(() => {});
+        await scheduler.tick();
+
         const lead = await create();
         const worker = await create();
         const assignment = await rpc("claude.managed", {

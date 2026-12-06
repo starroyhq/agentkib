@@ -4,6 +4,7 @@ import { LeadRegistry } from "../../../packages/backend/src/orchestration-regist
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ClaudeHostStateStore,
@@ -104,6 +105,34 @@ it("commits two devices' queued sends in ledger order and replays the same recei
   expect(replayManagedCommand(directory, admission.requestId, admission.fingerprint)).toEqual(
     accepted?.ack,
   );
+});
+
+it("rejects a queued send whose request ID already identifies a queue item", async () => {
+  const { directory, sessionId, store } = await fixture();
+  const first = queued({ input: "Already waiting" });
+  store.update(sessionId, (state) => state.work.push(first));
+  store.pause(sessionId, "usage-limit");
+  const before = store.read(sessionId);
+  const readInput = vi.fn(() => ({ input: "New message", requiresAttachments: false }));
+  expect(() =>
+    store.tryQueuePersonalSend(
+      sessionId,
+      {
+        sessionId,
+        deviceId: "device-a",
+        requestId: first.id,
+        fingerprint: "colliding-send",
+        runtimeBootId: store.bootId,
+        expectedRevision: before.revision,
+        workspaceId: "workspace",
+        executionMode: "claude-managed",
+      },
+      readInput,
+    ),
+  ).toThrow(REMOTE_ERROR_CODES.invalidInput);
+  expect(readInput).not.toHaveBeenCalled();
+  expect(store.read(sessionId)).toEqual(before);
+  expect(replayManagedCommand(directory, first.id, "colliding-send")).toBeNull();
 });
 
 it.each([true, false])(

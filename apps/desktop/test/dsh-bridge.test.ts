@@ -1293,11 +1293,10 @@ describe("DeepSeek Harness host queue dispatch", () => {
       requestId: queuedSend.requestId,
       queuedSubmission: { status: "pending", clientUserMessageId: queuedSend.requestId },
     });
+    const beforeReplay = queue.list(sessionId).data;
     await expect(routedQueue.request(queuedSend)).resolves.toEqual(queued);
-    expect(queue.list(sessionId).data.map(({ text }) => text)).toEqual([
-      "queued safely",
-      queuedSend.text,
-    ]);
+    expect(queue.list(sessionId).data).toEqual(beforeReplay);
+    expect(beforeReplay.map(({ text }) => text)).toEqual(["queued safely", queuedSend.text]);
     expect(followup).not.toHaveBeenCalled();
     const [scheduled] = await queue.scheduleList();
     const claim = {

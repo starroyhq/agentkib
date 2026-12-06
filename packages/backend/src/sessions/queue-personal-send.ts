@@ -119,6 +119,8 @@ export function enqueuePersonalSend(
     pendingReport(state) &&
     !reportsPaused?.(sessionId);
   if (!earlierReport && !waiting.some(({ id }) => !held.has(id))) return;
+  if (state.work.some(({ id }) => id === requestId))
+    throw new Error(REMOTE_ERROR_CODES.invalidInput);
   if (state.work.filter(active).length >= 100) throw new Error(REMOTE_ERROR_CODES.queueLimit);
 
   // Queue edits can replace originRequestId. The item ID keeps its admission binding.

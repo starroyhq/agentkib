@@ -158,7 +158,11 @@ describe("ArtifactBrowser", () => {
       disconnect() {}
     }
     vi.stubGlobal("IntersectionObserver", Observer);
-    const load = vi.fn(async () => "https://preview.example/p/ticket/image.png");
+    const load = vi.fn(async () => ({
+      snapshot: () => "blob:fixture",
+      subscribe: () => () => undefined,
+      discard: vi.fn(),
+    }));
     const open = vi.fn();
     const pictures = Array.from(
       { length: 7 },
@@ -183,10 +187,7 @@ describe("ArtifactBrowser", () => {
     )!;
     await act(async () => showFirst());
     expect(load.mock.calls).toHaveLength(1);
-    expect(screen.getByRole("img", { name: "Picture 0" })).toHaveAttribute(
-      "src",
-      "https://preview.example/p/ticket/image.png",
-    );
+    expect(screen.getByRole("img", { name: "Picture 0" })).toHaveAttribute("src", "blob:fixture");
     fireEvent.click(screen.getByRole("button", { name: "Picture 6" }));
     expect(open).toHaveBeenCalledExactlyOnceWith("images/image-6.png");
   });

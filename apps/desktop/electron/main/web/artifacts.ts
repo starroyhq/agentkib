@@ -808,8 +808,8 @@ export class ArtifactService {
         if (!(await hasPdfHeader(opened.handle))) reject(400, REMOTE_ERROR_CODES.artifactNotFile);
       } else {
         const format = await verifyArtifactRaster(opened.handle, extension);
-        if (format === "invalid") reject(400, REMOTE_ERROR_CODES.artifactNotFile);
-        if (format === "oversized") reject(413, REMOTE_ERROR_CODES.artifactTooLarge);
+        if (format.status === "invalid") reject(400, REMOTE_ERROR_CODES.artifactNotFile);
+        if (format.status === "oversized") reject(413, REMOTE_ERROR_CODES.artifactTooLarge);
       }
       if (!opened.size) reject(400, REMOTE_ERROR_CODES.artifactNotFile);
       const path = await copyArtifactForOpening(opened.handle, opened.size, directory, extension);
@@ -849,6 +849,7 @@ export class ArtifactService {
     const inspected = await this.inspect(record, record.path);
     if (!inspected.stat.isFile()) reject(400, REMOTE_ERROR_CODES.artifactNotFile);
     const kind = kindFor(record.path);
+    let mime = mimeFor(record.path);
     let entryPath = basename(record.path),
       revision = revisionOf(inspected.stat);
     let sourceRevision = revision;
@@ -924,11 +925,12 @@ export class ArtifactService {
       try {
         const extension = extname(record.path).toLowerCase();
         if (!input.download && isArtifactRasterExtension(extension)) {
-          const validity = await verifyArtifactRaster(opened.handle, extension);
-          if (validity === "invalid") reject(400, REMOTE_ERROR_CODES.artifactNotFile);
-          if (validity === "oversized") reject(413, REMOTE_ERROR_CODES.artifactTooLarge);
+          const format = await verifyArtifactRaster(opened.handle);
+          if (format.status === "invalid") reject(400, REMOTE_ERROR_CODES.artifactNotFile);
+          if (format.status === "oversized") reject(413, REMOTE_ERROR_CODES.artifactTooLarge);
           if (revisionOf(await opened.handle.stat()) !== revision)
             reject(409, REMOTE_ERROR_CODES.artifactChanged);
+          mime = format.mime;
         }
       } finally {
         await opened.handle.close();
@@ -959,7 +961,7 @@ export class ArtifactService {
       revision,
       entryPath,
       filePath: record.path,
-      mime: mimeFor(record.path),
+      mime,
       kind,
       download: !!input.download,
       bundle,
@@ -1050,7 +1052,15 @@ export class ArtifactService {
         error instanceof ArtifactError || error instanceof HttpError
           ? error
           : new ArtifactError(500, REMOTE_ERROR_CODES.artifactUnavailable);
+      const origin = req.headers.origin;
+      const cors =
+        origin &&
+        req.headers.host === new URL(this.previewOrigin).host &&
+        this.frameAncestors().includes(origin)
+          ? { "Access-Control-Allow-Origin": origin, Vary: "Origin" }
+          : {};
       res.writeHead(known.status, {
+        ...cors,
         "Content-Type": "application/json",
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
@@ -1083,23 +1093,15 @@ export class ArtifactService {
     await this.check(ticket, lease);
     const origin = req.headers.origin;
     const presentationOrigin = this.presentationOrigin(ticket.kind, ticket.download);
-    if (
-      origin &&
-      ![
-        "null",
-        this.appOrigin,
-        this.previewOrigin,
-        presentationOrigin,
-        ...this.additionalAppOrigins,
-      ].includes(origin)
-    )
+    const appOrigins = this.frameAncestors();
+    if (origin && !["null", this.previewOrigin, presentationOrigin, ...appOrigins].includes(origin))
       reject(403, REMOTE_ERROR_CODES.artifactInvalidOrigin);
     const bundleFile = ticket.bundle?.get(path);
     if (ticket.bundle ? !bundleFile : path !== ticket.entryPath)
       reject(404, REMOTE_ERROR_CODES.artifactNotFound);
     const mime = bundleFile?.mime ?? ticket.mime;
     const base = `${presentationOrigin}/p/${match[1]}/`;
-    const ancestors = this.frameAncestors().join(" ");
+    const ancestors = appOrigins.join(" ");
     const headers: Record<string, string> = {
       "Cache-Control": "no-store",
       "Referrer-Policy": "no-referrer",

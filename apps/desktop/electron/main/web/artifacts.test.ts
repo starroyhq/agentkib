@@ -5,6 +5,7 @@ import { link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REMOTE_ERROR_CODES, type ScopeRegistry } from "@agentkib/runtime-protocol";
+import { DESKTOP_ARTIFACT_ORIGIN, desktopArtifactResponse } from "../desktop-artifact-protocol";
 import { ArtifactError, ArtifactService, parseByteRange, type ArtifactScope } from "./artifacts";
 import { HostScopeReplica } from "./scope-replica";
 import { readScopeRegistry, workspaceFileLease } from "./workspace-file-scope";
@@ -129,11 +130,13 @@ describe("authorized project artifacts", () => {
     large.writeUInt32BE(11_000, 20);
     await writeFile(join(root, "valid.png"), png);
     await writeFile(join(root, "oversized.png"), large);
+    await writeFile(join(root, "oversized.gif"), large);
     await writeFile(join(root, "wrong-format.png"), "synthetic text fixture");
     const valid = await service.issueTicket(scope, { artifactId: (await entry("valid.png")).id });
     expect((await http(valid.url)).body).toEqual(png);
     for (const [name, code] of [
       ["oversized.png", REMOTE_ERROR_CODES.artifactTooLarge],
+      ["oversized.gif", REMOTE_ERROR_CODES.artifactTooLarge],
       ["wrong-format.png", REMOTE_ERROR_CODES.artifactNotFile],
     ] as const) {
       const item = await entry(name);
@@ -143,6 +146,45 @@ describe("authorized project artifacts", () => {
       const download = await service.issueTicket(scope, { artifactId: item.id, download: true });
       expect((await http(download.url)).headers["content-disposition"]).toMatch(/^attachment/);
     }
+  });
+
+  it("uses the actual raster MIME in both preview transports and still requires a matching extension for opening", async () => {
+    service.clear();
+    service = new ArtifactService({
+      previewOrigin: origin,
+      appOrigin: "http://localhost:1422",
+      desktopAppOrigin: "app://bundle",
+      allowHttpLoopback: true,
+      authorize: async () => ({ root, epoch }),
+    });
+    const webp = Buffer.from(
+      "UklGRiwAAABXRUJQVlA4TB8AAAAvAUAAAB8gEEjaH3qN+RcQFPk/2vwHXyTgBwgR/Q8BAA==",
+      "base64",
+    );
+    await writeFile(join(root, "thumbnail.jpg"), webp);
+    const file = await entry("thumbnail.jpg");
+    const ticket = await service.issueTicket(scope, { artifactId: file.id });
+    expect(ticket.kind).toBe("image");
+    expect(ticket.url).toMatch(`${DESKTOP_ARTIFACT_ORIGIN}/p/`);
+    const response = await http(new URL(ticket.url).pathname, { Origin: "http://localhost:1422" });
+    expect(response).toMatchObject({
+      status: 200,
+      headers: { "content-type": "image/webp", "x-content-type-options": "nosniff" },
+      body: webp,
+    });
+    const native = await desktopArtifactResponse(
+      new Request(ticket.url, { headers: { Origin: "app://bundle" } }),
+      origin,
+    );
+    expect(native.status).toBe(200);
+    expect(native.headers.get("Content-Type")).toBe("image/webp");
+    expect(native.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(Buffer.from(await native.arrayBuffer())).toEqual(webp);
+
+    const destination = await mkdtemp(join(directory, "copy-"));
+    await expect(
+      service.copyForDesktopOpen(scope, file.id, file.revision, destination),
+    ).rejects.toMatchObject({ code: REMOTE_ERROR_CODES.artifactNotFile });
   });
 
   it("copies a verified revision to a private file for opening without modifying the original", async () => {
@@ -704,6 +746,61 @@ describe("authorized project artifacts", () => {
     ).toThrow("invalid_artifact_origin");
     service.setOrigins("https://control.example", origin);
     expect((await http(ticket.url)).status).toBe(410);
+  });
+  it("exposes preview failures only to the configured application origins", async () => {
+    const appOrigin = "https://control.example";
+    const localOrigin = "http://127.0.0.1:1422";
+    const authorize = vi.fn(async () => ({ root, epoch }));
+    service = new ArtifactService({
+      previewOrigin: origin,
+      appOrigin,
+      additionalAppOrigins: [localOrigin],
+      allowHttpLoopback: true,
+      authorize,
+    });
+    const file = join(root, "file.txt");
+    await writeFile(file, "original");
+    const ticket = await service.issueTicket(scope, { artifactId: (await entry("file.txt")).id });
+
+    authorize.mockRejectedValueOnce(new ArtifactError(401, REMOTE_ERROR_CODES.accessEnded));
+    const unauthenticated = await http(ticket.url, { Origin: appOrigin });
+    expect(unauthenticated).toMatchObject({
+      status: 401,
+      headers: { "access-control-allow-origin": appOrigin, vary: "Origin" },
+    });
+    expect(JSON.parse(unauthenticated.body.toString())).toEqual({
+      code: REMOTE_ERROR_CODES.accessEnded,
+    });
+
+    authorize.mockRejectedValueOnce(
+      new ArtifactError(403, REMOTE_ERROR_CODES.workspaceNotAuthorized),
+    );
+    const forbidden = await http(ticket.url, { Origin: localOrigin });
+    expect(forbidden).toMatchObject({
+      status: 403,
+      headers: { "access-control-allow-origin": localOrigin, vary: "Origin" },
+    });
+
+    await writeFile(file, "changed revision");
+    const changed = await http(ticket.url, { Origin: appOrigin });
+    expect(changed).toMatchObject({
+      status: 409,
+      headers: { "access-control-allow-origin": appOrigin, vary: "Origin" },
+    });
+    expect(JSON.parse(changed.body.toString())).toEqual({
+      code: REMOTE_ERROR_CODES.artifactChanged,
+    });
+
+    const untrustedHeaders: Record<string, string>[] = [
+      { Origin: "https://attacker.example" },
+      { Origin: "null" },
+      { Host: "attacker.example", Origin: appOrigin },
+    ];
+    for (const headers of untrustedHeaders) {
+      expect(
+        (await http(ticket.url, headers)).headers["access-control-allow-origin"],
+      ).toBeUndefined();
+    }
   });
   it("honors explicit bundle roots and reports byte limits without publishing a ticket", async () => {
     await mkdir(join(root, "site", "pages"), { recursive: true });

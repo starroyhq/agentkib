@@ -1,13 +1,17 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   ApiError,
+  decodeApiError,
   type ArtifactEntry,
   type ArtifactTicket,
   type WebClient,
 } from "@agentkib/web-client";
+import { inlineArtifactImageCache, type InlineArtifactImage } from "./inline-artifact-image-cache";
+import type { MessageImageLoader } from "./message-image-cache";
 import type { InlineFileImage } from "./transcript-file-links";
 
 const MAX_BYTES = 15 * 1024 * 1024;
+const MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const RASTER = /\.(?:png|jpe?g|webp|gif)$/i;
 const TICKET_TTL = 60_000;
 const TICKET_WAIT = 1000;
@@ -65,53 +69,121 @@ function afterTicketBusy(signal: AbortSignal) {
   });
 }
 
+async function downloadImage(
+  client: WebClient,
+  workspaceId: string,
+  artifact: ArtifactEntry,
+  signal: AbortSignal,
+): Promise<Blob> {
+  signal.throwIfAborted();
+  const { url, kind, revision } = await client.request<ArtifactTicket>(
+    "artifact-tickets",
+    {
+      workspaceId,
+      artifactId: artifact.id,
+      expectedRevision: artifact.revision,
+      ttlMs: TICKET_TTL,
+    },
+    signal,
+  );
+  if (kind !== "image" || revision !== artifact.revision)
+    throw new ApiError(409, "artifact_changed");
+  const target = new URL(url);
+  if (
+    !["http:", "https:"].includes(target.protocol) &&
+    !(target.protocol === "agentkib-artifact:" && target.host === "preview")
+  )
+    throw new Error("invalid-image-ticket");
+
+  const response = await fetch(target.href, {
+    signal,
+    cache: "no-store",
+    credentials: "omit",
+    redirect: "error",
+    referrerPolicy: "no-referrer",
+  });
+  if (!response.ok)
+    throw decodeApiError(response.status, await response.json().catch(() => undefined));
+  const type = response.headers.get("Content-Type") ?? "";
+  if (
+    !MIME_TYPES.has(type) ||
+    response.headers.get("ETag") !== `"${artifact.revision}"` ||
+    Number(response.headers.get("Content-Length")) !== artifact.size ||
+    !response.body
+  ) {
+    await response.body?.cancel();
+    throw new Error("invalid-image-response");
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let bytes = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > artifact.size) throw new Error("invalid-image-size");
+      chunks.push(new Uint8Array(value));
+    }
+    if (bytes !== artifact.size) throw new Error("invalid-image-size");
+    return new Blob(chunks, { type });
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
 export async function loadInlineFileImage(
   client: WebClient,
   workspaceId: string,
   sessionId: string,
   path: string,
   signal: AbortSignal,
-): Promise<string | undefined> {
+  scope: NonNullable<MessageImageLoader["inlineArtifactScope"]>,
+): Promise<InlineArtifactImage | undefined> {
   const query = new URLSearchParams({ workspaceId, sessionId, reference: path });
   for (let attempt = 0; attempt < 2; attempt++) {
-    const { artifact } = await client.request<{ artifact: ArtifactEntry | null }>(
-      `artifacts/resolve?${query}`,
-      undefined,
-      signal,
-    );
-    if (
-      !artifact ||
-      artifact.kind !== "file" ||
-      artifact.previewKind !== "image" ||
-      !RASTER.test(artifact.name) ||
-      artifact.size <= 0 ||
-      artifact.size > MAX_BYTES
-    )
-      return;
+    if (signal.aborted || !scope.isCurrent()) return;
     try {
-      const { url, kind, revision } = await withTicketSlot(signal, () =>
-        client.request<ArtifactTicket>(
-          "artifact-tickets",
-          {
-            workspaceId,
-            artifactId: artifact.id,
-            expectedRevision: artifact.revision,
-            ttlMs: TICKET_TTL,
-          },
-          signal,
-        ),
+      const { artifact } = await client.request<{ artifact: ArtifactEntry | null }>(
+        `artifacts/resolve?${query}`,
+        undefined,
+        signal,
       );
-      if (kind !== "image" || revision !== artifact.revision) continue;
-      const target = URL.parse(url);
-      if (target && ["agentkib-artifact:", "http:", "https:"].includes(target.protocol))
-        return target.href;
+      if (
+        signal.aborted ||
+        !scope.isCurrent() ||
+        !artifact ||
+        artifact.kind !== "file" ||
+        artifact.previewKind !== "image" ||
+        !RASTER.test(artifact.name) ||
+        artifact.size <= 0 ||
+        artifact.size > MAX_BYTES
+      )
+        return;
+      const image = await inlineArtifactImageCache.load(
+        scope.key,
+        artifact.id,
+        artifact.revision,
+        signal,
+        (transfer) =>
+          withTicketSlot(transfer, () => downloadImage(client, workspaceId, artifact, transfer)),
+      );
+      if (!signal.aborted && scope.isCurrent()) return image;
     } catch (error) {
-      if (!(error instanceof ApiError) || attempt) throw error;
+      if (signal.aborted || !scope.isCurrent()) return;
+      if (!(error instanceof ApiError)) throw error;
+      if (error.status === 401 || error.status === 403) scope.invalidate();
+      if (attempt) throw error;
       if (error.status === 429) await afterTicketBusy(signal);
       else if (error.status !== 409) throw error;
     }
   }
 }
+
+const unsubscribe = () => () => undefined;
+const emptySnapshot = () => undefined;
 
 export function InlineFileImageView({
   source,
@@ -127,7 +199,12 @@ export function InlineFileImageView({
   onOpen: () => void;
 }) {
   const target = useRef<HTMLSpanElement>(null);
-  const [url, setUrl] = useState<string>();
+  const [image, setImage] = useState<InlineArtifactImage>();
+  const url = useSyncExternalStore(
+    image?.subscribe ?? unsubscribe,
+    image?.snapshot ?? emptySnapshot,
+    emptySnapshot,
+  );
   useEffect(() => {
     const element = target.current;
     if (!element || typeof IntersectionObserver === "undefined") return;
@@ -136,8 +213,8 @@ export function InlineFileImageView({
       if (!entries.some((entry) => entry.isIntersecting)) return;
       observer.disconnect();
       void source.load(path, abort.signal).then(
-        (url) => {
-          if (!abort.signal.aborted) setUrl(url);
+        (loaded) => {
+          if (!abort.signal.aborted) setImage(loaded);
         },
         () => undefined,
       );
@@ -156,7 +233,7 @@ export function InlineFileImageView({
             src={url}
             alt={alt}
             referrerPolicy="no-referrer"
-            onError={() => setUrl(undefined)}
+            onError={image?.discard}
             className="max-h-64 max-w-full rounded-md object-contain"
           />
         </button>

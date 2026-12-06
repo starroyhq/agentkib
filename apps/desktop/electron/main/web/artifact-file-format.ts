@@ -7,7 +7,19 @@ const JPEG_SOF = new Set([
 const IMAGE_HEADER_LIMIT = 1024 * 1024;
 const MAX_SIDE = 16_384;
 const MAX_PIXELS = 100_000_000;
-const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+
+type RasterMime = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+type RasterVerification =
+  | { status: "invalid" }
+  | { status: "oversized" }
+  | { status: "valid"; mime: RasterMime };
+const IMAGE_EXTENSIONS = new Map<string, RasterMime>([
+  [".png", "image/png"],
+  [".jpg", "image/jpeg"],
+  [".jpeg", "image/jpeg"],
+  [".webp", "image/webp"],
+  [".gif", "image/gif"],
+]);
 
 export function isArtifactRasterExtension(extension: string): boolean {
   return IMAGE_EXTENSIONS.has(extension);
@@ -70,40 +82,55 @@ function webpSize(bytes: Buffer): Size | undefined {
     return [bytes.readUInt16LE(26) & 0x3fff, bytes.readUInt16LE(28) & 0x3fff];
 }
 
-function imageSize(extension: string, bytes: Buffer): Size | undefined {
-  switch (extension) {
-    case ".png":
+function rasterMime(bytes: Buffer): RasterMime | undefined {
+  if (bytes.subarray(0, 8).equals(PNG_SIGNATURE)) return "image/png";
+  if (/^GIF8[79]a$/.test(bytes.toString("latin1", 0, 6))) return "image/gif";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) return "image/jpeg";
+  if (bytes.toString("latin1", 0, 4) === "RIFF" && bytes.toString("latin1", 8, 12) === "WEBP")
+    return "image/webp";
+}
+
+function imageSize(mime: RasterMime, bytes: Buffer): Size | undefined {
+  switch (mime) {
+    case "image/png":
       if (
         bytes.length >= 33 &&
-        bytes.subarray(0, 8).equals(PNG_SIGNATURE) &&
         bytes.readUInt32BE(8) === 13 &&
         bytes.toString("latin1", 12, 16) === "IHDR"
       )
         return [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
       return;
-    case ".gif":
-      if (bytes.length >= 13 && /^GIF8[79]a$/.test(bytes.toString("latin1", 0, 6)))
-        return [bytes.readUInt16LE(6), bytes.readUInt16LE(8)];
+    case "image/gif":
+      if (bytes.length >= 13) return [bytes.readUInt16LE(6), bytes.readUInt16LE(8)];
       return;
-    case ".jpeg":
-    case ".jpg":
+    case "image/jpeg":
       return jpegSize(bytes);
-    case ".webp":
+    case "image/webp":
       return webpSize(bytes);
   }
 }
 
+/** Previews inspect the bytes. Opening in a native app also supplies the expected extension. */
 export async function verifyArtifactRaster(
   handle: FileHandle,
-  extension: string,
-): Promise<"invalid" | "oversized" | "valid"> {
-  const limit = extension === ".jpg" || extension === ".jpeg" ? IMAGE_HEADER_LIMIT : 33;
-  const size = imageSize(extension, await readPrefix(handle, limit));
-  if (!size || !size[0] || !size[1]) return "invalid";
+  expectedExtension?: string,
+): Promise<RasterVerification> {
+  const prefix = await readPrefix(handle, 33);
+  const mime = rasterMime(prefix);
+  if (
+    !mime ||
+    (expectedExtension !== undefined && IMAGE_EXTENSIONS.get(expectedExtension) !== mime)
+  )
+    return { status: "invalid" };
+  const size = imageSize(
+    mime,
+    mime === "image/jpeg" ? await readPrefix(handle, IMAGE_HEADER_LIMIT) : prefix,
+  );
+  if (!size || !size[0] || !size[1]) return { status: "invalid" };
   const [width, height] = size;
   return width > MAX_SIDE || height > MAX_SIDE || width * height > MAX_PIXELS
-    ? "oversized"
-    : "valid";
+    ? { status: "oversized" }
+    : { status: "valid", mime };
 }
 
 export async function hasPdfHeader(handle: FileHandle): Promise<boolean> {

@@ -227,6 +227,7 @@ export function SessionReader({
     },
     [fileScope, setFilesOpen],
   );
+  const inlineArtifactScope = imageLoader?.inlineArtifactScope;
   const fileLinks = useMemo(() => {
     if (!canOpenFile) return;
     const workspaceId = current.workspace_id;
@@ -242,13 +243,21 @@ export function SessionReader({
             );
           }
         : undefined,
-      inlineImage: canLoadInline
-        ? {
-            scope: fileScope,
-            load: (path: string, signal: AbortSignal) =>
-              loadInlineFileImage(client, workspaceId, selected, path, signal),
-          }
-        : undefined,
+      inlineImage:
+        canLoadInline && inlineArtifactScope
+          ? {
+              scope: inlineArtifactScope.key,
+              load: (path: string, signal: AbortSignal) =>
+                loadInlineFileImage(
+                  client,
+                  workspaceId,
+                  selected,
+                  path,
+                  signal,
+                  inlineArtifactScope,
+                ),
+            }
+          : undefined,
     };
   }, [
     canOpenFile,
@@ -261,7 +270,7 @@ export function SessionReader({
     locale,
     kind,
     notifications,
-    fileScope,
+    inlineArtifactScope,
     client,
   ]);
   useEffect(() => {

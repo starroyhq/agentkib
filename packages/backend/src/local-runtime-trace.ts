@@ -269,6 +269,39 @@ export type ClaudeOwnerProbeFailure = (typeof claudeOwnerProbeFailures)[number];
 
 const reviewObservations = ["advanced", "finished", "no-verdict", "duplicate", "late"] as const;
 
+const antigravityAdmissionResults = {
+  "initial-live": ["read", "refused"],
+  eligibility: ["ready", "refused"],
+  "dispatch-check": ["ready", "refused", "skipped"],
+  "native-list": [
+    "matched",
+    "not-matched",
+    "incomplete",
+    "unavailable",
+    "disabled",
+    "writer-refused",
+  ],
+  "list-command": ["ready", "unavailable", "failed"],
+  "list-permit": ["ready", "failed"],
+  "list-identity": ["ready", "failed"],
+  codesign: ["ready", "failed", "timeout"],
+  "list-spawn": ["ready", "failed"],
+  "list-initialize": ["ready", "failed"],
+  "list-rpc": ["ready", "incomplete", "failed"],
+} as const;
+
+export type AntigravityAdmissionResult = {
+  [Stage in keyof typeof antigravityAdmissionResults]: {
+    stage: Stage;
+    result: (typeof antigravityAdmissionResults)[Stage][number];
+  };
+}[keyof typeof antigravityAdmissionResults];
+
+export type AntigravityAdmissionTrace = AntigravityAdmissionResult & {
+  kind: "antigravity-worker-admission";
+  durationMs: number;
+};
+
 export type LocalRuntimeTraceEvent =
   | ({ kind: "request"; durationMs: number; budgetExceeded?: true } & LocalRuntimeTraceContext &
       (LocalRuntimeTraceResult | { stage?: never; outcome?: never; reason?: never }))
@@ -291,6 +324,7 @@ export type LocalRuntimeTraceEvent =
       source: DelegationAuthorizationSource;
       device: string;
     }
+  | AntigravityAdmissionTrace
   | { kind: "worker-review"; observation: (typeof reviewObservations)[number]; count: number }
   | { kind: "runtime"; state: "started" }
   | { kind: "runtime-shell-environment"; reason: RuntimeShellEnvironmentFailure }
@@ -474,6 +508,25 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
   switch (value.kind) {
     case "control-delivery":
       return projectControlDeliveryTrace(value);
+    case "antigravity-worker-admission": {
+      const { stage, result, durationMs } = value;
+      const stages = Object.keys(
+        antigravityAdmissionResults,
+      ) as AntigravityAdmissionTrace["stage"][];
+      const knownStage = stages.find((candidate) => candidate === stage);
+      if (
+        knownStage &&
+        antigravityAdmissionResults[knownStage].some((candidate) => candidate === result) &&
+        duration(durationMs)
+      )
+        return {
+          kind: "antigravity-worker-admission",
+          stage,
+          result,
+          durationMs,
+        } as AntigravityAdmissionTrace;
+      break;
+    }
     case "catalog-read-stage": {
       const stage = catalogReadStages.find((entry) => entry === value.stage);
       if (stage && duration(value.durationMs))

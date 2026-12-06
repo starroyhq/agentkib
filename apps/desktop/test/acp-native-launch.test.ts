@@ -1,6 +1,8 @@
 // @vitest-environment node
+import { ChildProcess, execFile, type ExecFileException } from "node:child_process";
 import {
   copyFileSync,
+  readFileSync,
   mkdtempSync,
   renameSync,
   rmSync,
@@ -10,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { antigravityAcpEnabled } from "../../../packages/backend/src/agents/antigravity/acp-enabled";
 import {
   prepareAntigravityLaunch,
@@ -19,6 +21,14 @@ import {
   spawnVerifiedAcp,
   type AcpLaunchTicket,
 } from "../../../packages/backend/src/agents/acp/native-launch";
+
+import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
+import { localRuntimeTracePaths } from "../../../packages/backend/src/local-runtime-trace";
+
+vi.mock("node:child_process", async (original) => {
+  const childProcess = await original<typeof import("node:child_process")>();
+  return { ...childProcess, execFile: vi.fn(childProcess.execFile) };
+});
 
 let root: string | undefined;
 afterEach(() => {
@@ -94,6 +104,52 @@ describe("ACP launch boundary", () => {
   ] as const)("applies the ACP default and overrides on %s with %j", (platform, env, enabled) => {
     expect(antigravityAcpEnabled(env, platform)).toBe(enabled);
   });
+
+  it.skipIf(process.platform !== "darwin")(
+    "records a timed-out signature check separately without recording its output or target",
+    async () => {
+      const { cwd, file } = fixture();
+      vi.mocked(execFile).mockImplementationOnce((...args) => {
+        const [command] = args;
+        expect(command).toBe("/usr/bin/codesign");
+        const callback = args.at(-1) as (error: ExecFileException) => void;
+        queueMicrotask(() =>
+          callback(
+            Object.assign(new Error("private verifier output"), {
+              killed: true,
+              signal: "SIGKILL" as const,
+              code: null,
+            }),
+          ),
+        );
+        return new ChildProcess();
+      });
+      const diagnostics = startLocalRuntimeDiagnostics(cwd);
+      try {
+        await expect(prepareAntigravityLaunch(file, () => 1, true)).rejects.toThrow(
+          "antigravity-cli-unavailable",
+        );
+      } finally {
+        await diagnostics.close();
+      }
+
+      const trace = readFileSync(localRuntimeTracePaths(cwd)[0]!, "utf8");
+      const parsed = trace
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(parsed).toContainEqual(
+        expect.objectContaining({
+          kind: "antigravity-worker-admission",
+          stage: "codesign",
+          result: "timeout",
+          durationMs: expect.any(Number),
+        }),
+      );
+      expect(trace).not.toContain(file);
+      expect(trace).not.toContain("private verifier output");
+    },
+  );
 
   it.each([
     ["read", prepareAntigravityLaunch],

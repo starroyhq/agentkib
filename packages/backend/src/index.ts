@@ -2588,9 +2588,11 @@ export class TypeScriptBackend {
             intent,
           ),
         );
-      const request = { operation: "live", sessionId, experimentalEnabled: true };
       if (agent === "claude-code")
         return this.#claudeSessionProvider!.workerLive(sessionId, intent);
+      if (intent === "send")
+        return this.#withWebRead((owner) => owner.projectAgentWorkerSendLive(sessionId));
+      const request = { operation: "live", sessionId, experimentalEnabled: true };
       return (await this.#withWebRead((owner) => owner.request(request))) as Record<
         string,
         unknown

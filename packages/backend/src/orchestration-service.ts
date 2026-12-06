@@ -2550,7 +2550,7 @@ export class OrchestrationService {
         ? defer.call(this.lanes, request, this.#deferredCodexOwner(lead, lane), desktopOwnerHandoff)
         : intent
           ? this.lanes.control(request, intent)
-          : this.lanes.control(request);
+          : this.lanes.control(request, undefined, undefined, revalidate);
     });
     const { result } = reply;
     if (result.controlOutcome === "not-dispatched")

@@ -1,4 +1,5 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { traceAntigravityAdmission } from "./admission-trace";
 import { AntigravitySessions } from "./antigravity-sessions";
 import type { AntigravityLocalRecord } from "./antigravity-local-store";
 import {
@@ -113,10 +114,32 @@ export class AntigravityHistory {
       ...(!acpEnabled && { retainUnlisted: true as const }),
       ...(listing.issues.length ? { issues: listing.issues } : {}),
     });
-    if (!this.canReadAcp) return localListing(false);
-    if (await this.writer.refusal()) return localListing(this.canReadAcp);
+    const started = performance.now();
+    const localOnly = !this.canReadAcp
+      ? "disabled"
+      : (await this.writer.refusal())
+        ? "writer-refused"
+        : null;
+    if (localOnly) {
+      traceAntigravityAdmission({ stage: "native-list", result: localOnly }, started);
+      return localListing(this.canReadAcp);
+    }
     try {
       const acp = await this.#acp.list(workspace);
+      if (matches)
+        traceAntigravityAdmission(
+          {
+            stage: "native-list",
+            result: acp.noExecutable
+              ? "unavailable"
+              : acp.sessions.some(({ native_ref }) => matches(native_ref))
+                ? "matched"
+                : acp.incomplete
+                  ? "incomplete"
+                  : "not-matched",
+          },
+          started,
+        );
       const issues = [...listing.issues, ...(acp.issues ?? [])];
       // Compatibility: prefer the existing catalog alias for a native ID also listed by ACP.
       const byId = new Map(
@@ -139,6 +162,7 @@ export class AntigravityHistory {
         ...(issues.length ? { issues } : {}),
       };
     } catch {
+      traceAntigravityAdmission({ stage: "native-list", result: "unavailable" }, started);
       if (!this.canReadAcp) return localListing(false);
       return {
         sessions,

@@ -863,20 +863,27 @@ export class SessionReaders {
       if (!source) throw new Error("Conversation transcript is no longer available");
       return { summary, ...source };
     }
+    const antigravity = agent === "antigravity";
     const matches = (nativeRef: string) => this.store.id(agent, nativeRef) === id;
-    const listing = await this.list(
-      agent as SessionAgent,
-      workspace,
-      agent === "antigravity" ? { matches } : undefined,
-    );
+    let listing;
+    try {
+      listing = await this.list(
+        agent as SessionAgent,
+        workspace,
+        antigravity ? { matches } : undefined,
+      );
+    } catch (error) {
+      if (!antigravity) throw error;
+      throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
+    }
     verifyIndexedBinding(workspace);
     const native = listing.sessions.find((candidate) => matches(candidate.native_ref));
-    if (!native)
-      throw new Error(
-        agent === "antigravity" && !this.#antigravity.canReadAcp
-          ? ANTIGRAVITY_ACP_DISABLED
-          : "Conversation transcript is no longer available",
-      );
+    if (!native) {
+      if (!antigravity) throw new Error("Conversation transcript is no longer available");
+      if (!this.#antigravity.canReadAcp) throw new Error(ANTIGRAVITY_ACP_DISABLED);
+      if (listing.incomplete) throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
+      throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
+    }
     return { summary, native, workspace };
   }
   /** Read a verified local transcript without retaining a client history cursor. */

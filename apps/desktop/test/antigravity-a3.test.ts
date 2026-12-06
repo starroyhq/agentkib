@@ -10,6 +10,7 @@ import {
   validateSessionActionSnapshot,
   type SessionActionSnapshot,
 } from "../electron/main/web/session-control-reasons";
+import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
@@ -17,6 +18,11 @@ import { AntigravitySessionProvider } from "../../../packages/backend/src/agents
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { Commands } from "../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
+import {
+  localRuntimeTracePaths,
+  parseLocalRuntimeTraceRow,
+} from "../../../packages/backend/src/local-runtime-trace";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import {
   leadReportReceiptReader,
@@ -170,7 +176,8 @@ afterEach(async () => {
   }
 });
 
-async function fixture(leadFixture = false, loadHistory = false) {
+async function fixture(leadFixture: boolean | { offlineLead: true } = false, loadHistory = false) {
+  const offlineLead = typeof leadFixture === "object";
   const root = await realpath(await mkdtemp(join(tmpdir(), "agentkib-closed-acp-a3-")));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const workspace = join(root, "workspace");
@@ -185,9 +192,9 @@ async function fixture(leadFixture = false, loadHistory = false) {
     "healthy",
     "2026-12-02T00:00:00Z",
   );
-  const natives = ["test-lead", "test-worker"].map((ref): NativeSession => ({
+  const natives = ["test-lead", "test-worker"].map((ref, index): NativeSession => ({
     native_ref: ref,
-    agent: "antigravity",
+    agent: offlineLead && index === 0 ? "codex" : "antigravity",
     title: ref,
     origin: "interactive",
     created_at: null,
@@ -198,14 +205,23 @@ async function fixture(leadFixture = false, loadHistory = false) {
     sidechain: false,
     availability: "readable",
   }));
-  store.sessions.sync(workspaceId, "antigravity", natives);
+  store.sessions.sync(workspaceId, "antigravity", offlineLead ? natives.slice(1) : natives);
+  if (offlineLead) store.sessions.sync(workspaceId, "codex", natives.slice(0, 1));
   const ids = natives.map((native) => store.sessions.id(native.agent, native.native_ref));
   const [leadId, workerId] = ids;
-  if (leadFixture) {
+  if (leadFixture === true) {
     // Keep the ACP lead transport fixtures available while the product permits only Workers.
     vi.spyOn(AntigravitySessionProvider.prototype, "leadCapable").mockImplementation(
       (sessionId) => sessionId === leadId,
     );
+  }
+  if (offlineLead) {
+    vi.spyOn(WebReadRequests.prototype, "codexLeadReadiness").mockResolvedValue({
+      canDesignate: true,
+      toolsReady: true,
+      requiresAdoption: false,
+      workspaceId,
+    });
   }
   const environment = {
     HOME: root,
@@ -239,8 +255,11 @@ async function fixture(leadFixture = false, loadHistory = false) {
     join(root, "unexecutable-fake-agy"),
   );
   let beforeResolve: ((id: string) => Promise<void>) | undefined;
+  let useNativeResolution = false;
+  const resolveNative = readers.resolve.bind(readers);
   vi.spyOn(readers, "resolve").mockImplementation(async (id) => {
     if (beforeResolve) await beforeResolve(id);
+    if (useNativeResolution) return resolveNative(id);
     const native = natives[ids.indexOf(id)];
     const summary = store.sessions.get(id);
     if (!native || !summary) throw new Error("unknown fixture session");
@@ -303,17 +322,17 @@ async function fixture(leadFixture = false, loadHistory = false) {
       {
         antigravityAcpEnabled: true,
         session,
-        live,
+        live: (id, intent) => (intent === "send" ? web.projectAgentWorkerSendLive(id) : live(id)),
         control: async (request, _intent, _interaction, check) => {
           if (beforeWorkerControl) await beforeWorkerControl(request);
-          return web.managedControl(request, false, { beforeAcpDispatch: check });
+          return web.managedControl(request, false, { delegated: true, beforeAcpDispatch: check });
         },
         projectAgentRole: roles,
         workspaces: () => [{ id: workspaceId, name: "Fixture" }],
         endedTurns: async () => [], // ACP v1 history has no durable terminal outcome.
         events: async () => [],
       },
-      (id) => web.antigravityLeadCapable(id),
+      (id) => (offlineLead ? id === leadId : web.antigravityLeadCapable(id)),
       reports.send.bind(reports),
     );
     web.leadEndpoints((id) => orchestration.leadEndpoint(id));
@@ -363,7 +382,7 @@ async function fixture(leadFixture = false, loadHistory = false) {
         );
       },
       async assign() {
-        expect(await web.prepareAntigravityLead(leadId)).toBe(true);
+        if (!offlineLead) expect(await web.prepareAntigravityLead(leadId)).toBe(true);
         return orchestration.assignWorkers({
           deviceId,
           sessionId: leadId,
@@ -382,6 +401,15 @@ async function fixture(leadFixture = false, loadHistory = false) {
     },
     beforeResolve: (barrier: typeof beforeResolve) => {
       beforeResolve = barrier;
+    },
+    useNativeResolution: () => {
+      useNativeResolution = true;
+      const listing = {
+        sessions: [natives[1]!],
+        incomplete: false,
+      };
+      const list = vi.spyOn(AntigravitySessions.prototype, "list").mockResolvedValue(listing);
+      return { list, listing };
     },
     updateCliVersion: (cli: string, cliDatabaseIdentity = "fixture-cli-db") =>
       trajectory.mockReturnValue({ cli, cliDatabaseIdentity, appIde: null }),
@@ -793,6 +821,157 @@ it("keeps CLI Workers eligible while forbidding an Antigravity lead", async () =
   await expect(run.web.prepareAntigravityLead(f.leadId)).resolves.toBe(false);
   await expect(run.web.antigravityWorkerRefusal(f.workerId)).resolves.toBeNull();
   expect(f.peers).toHaveLength(0);
+});
+
+it.each(["healthy native lookup", "transient native lookup failure"] as const)(
+  "sends once from a newly assigned Codex Lead with %s",
+  async (lookup) => {
+    const f = await fixture({ offlineLead: true });
+    const { list, listing } = f.useNativeResolution();
+    const run = f.makeRuntime("step6");
+    await run.assign();
+    await run.web.sessionProviderSettingsState({
+      operation: "settings-state",
+      sessionId: f.workerId,
+    });
+    expect(await run.invoke("worker_list", {})).toMatchObject({
+      workers: [{ worker: "worker-1", agent: "antigravity", status: "idle" }],
+    });
+    if (lookup === "transient native lookup failure") {
+      let readingEligibility = false;
+      const refusal = run.web.antigravityWorkerRefusal.bind(run.web);
+      vi.spyOn(run.web, "antigravityWorkerRefusal").mockImplementation(async (id, live) => {
+        readingEligibility = true;
+        try {
+          return await refusal(id, live);
+        } finally {
+          readingEligibility = false;
+        }
+      });
+      list.mockImplementation(async () => {
+        if (readingEligibility) throw new Error("antigravity-cli-unavailable");
+        return listing;
+      });
+    }
+
+    const result = await run.invoke("worker_send", { ...worker, text: "Offline step 6 fixture" });
+    expect(result.accepted, JSON.stringify(result)).toBe(true);
+    expect(f.peers.flatMap((peer) => peer.prompts()).map(promptText)).toEqual([
+      "Offline step 6 fixture",
+    ]);
+  },
+);
+
+it.each(["unavailable", "incomplete", "not-matched"] as const)(
+  "reports native directory result %s before a request is issued",
+  async (result) => {
+    const f = await fixture({ offlineLead: true });
+    const { list } = f.useNativeResolution();
+    const run = f.makeRuntime("step6-directory");
+    await run.assign();
+    list.mockClear();
+    if (result === "unavailable") list.mockRejectedValue(new Error("private native response"));
+    else list.mockResolvedValue({ sessions: [], incomplete: result === "incomplete" });
+
+    const diagnostics = startLocalRuntimeDiagnostics(f.root);
+    try {
+      const refusal = await run.invoke("worker_send", { ...worker, text: "Private prompt" });
+      expect(refusal).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: result === "not-matched" ? "session-unavailable" : "antigravity-acp-list",
+      });
+      expect(refusal.requestId).toBeUndefined();
+      expect(list).toHaveBeenCalledTimes(1);
+      expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
+    } finally {
+      await diagnostics.close();
+    }
+
+    const trace = await readFile(localRuntimeTracePaths(f.root)[0]!, "utf8");
+    expect(trace).toContain('"stage":"eligibility"');
+    expect(trace).not.toContain("private native response");
+    expect(trace).not.toContain("Private prompt");
+    expect(trace).not.toContain(f.workerId);
+    expect(trace).not.toContain(f.root);
+    const { recentAntigravityAdmissions } = await readRuntimeDiagnostics(f.root);
+    expect(recentAntigravityAdmissions).toEqual([
+      expect.objectContaining({
+        stage: "eligibility",
+        result: "refused",
+        durationMs: expect.any(Number),
+      }),
+      expect.objectContaining({
+        stage: "initial-live",
+        result: "refused",
+        durationMs: expect.any(Number),
+      }),
+      expect.objectContaining({ stage: "native-list", result, durationMs: expect.any(Number) }),
+    ]);
+    const [row] = recentAntigravityAdmissions;
+    expect(parseLocalRuntimeTraceRow({ ...row, sessionId: f.workerId, path: f.root })).toEqual(row);
+    expect(
+      parseLocalRuntimeTraceRow({ ...row, result: "private native response" }),
+    ).toBeUndefined();
+  },
+);
+
+it("refuses before the prompt when the same listing failure happens during dispatch", async () => {
+  const f = await fixture({ offlineLead: true });
+  const { list } = f.useNativeResolution();
+  const run = f.makeRuntime("step6-dispatch-directory", async () => {
+    list.mockRejectedValue(new Error("antigravity-cli-unavailable"));
+  });
+  await run.assign();
+  list.mockClear();
+  const refusal = await run.invoke("worker_send", { ...worker, text: "Must not reach ACP" });
+  expect(refusal).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "antigravity-acp-list",
+    requestId: expect.any(String),
+  });
+  expect(list).toHaveBeenCalledTimes(2);
+  expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
+});
+
+it("checks for a newly opened App again after the next task passes eligibility", async () => {
+  const f = await fixture({ offlineLead: true });
+  const { list } = f.useNativeResolution();
+  const run = f.makeRuntime("step6-late-app", async () => {
+    f.outsideWriter.mockImplementation(async (fresh) => (fresh ? "session-open-elsewhere" : null));
+  });
+  await run.assign();
+  await run.web.sessionProviderSettingsState({
+    operation: "settings-state",
+    sessionId: f.workerId,
+  });
+  list.mockClear();
+
+  const diagnostics = startLocalRuntimeDiagnostics(f.root);
+  try {
+    const refusal = await run.invoke("worker_send", { ...worker, text: "Must not reach ACP" });
+    expect(refusal).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "session-open-elsewhere",
+      requestId: expect.any(String),
+    });
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(f.outsideWriter).toHaveBeenLastCalledWith(true);
+    expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
+  } finally {
+    await diagnostics.close();
+  }
+  const { recentAntigravityAdmissions } = await readRuntimeDiagnostics(f.root);
+  expect(recentAntigravityAdmissions.map(({ stage, result }) => [stage, result])).toEqual([
+    ["dispatch-check", "refused"],
+    ["native-list", "matched"],
+    ["native-list", "matched"],
+    ["eligibility", "ready"],
+    ["initial-live", "read"],
+    ["native-list", "matched"],
+  ]);
 });
 
 it("rejects the send before the first prompt if a later setter resets the confirmed model", async () => {

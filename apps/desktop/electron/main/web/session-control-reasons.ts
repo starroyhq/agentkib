@@ -12,6 +12,7 @@ import {
   settingsRevisionMatches,
   type ProviderValidation,
 } from "@agentkib/backend/session-control-validation";
+import type { HostQueueAdmissionTraceCheck } from "@agentkib/backend/control-delivery-trace";
 import { correlatedControlOutcome } from "./conversation-transport";
 import { snapshotField } from "./catalog-stream";
 import { HttpError } from "./http-error";
@@ -146,22 +147,25 @@ export function validateSessionActionSnapshot(
   snapshot: SessionActionSnapshot,
   policy: ProviderValidation,
   executionMode?: string,
+  onQueueRefusal?: (check: HostQueueAdmissionTraceCheck) => void,
 ): string | undefined {
   const { operation, body, workspaceId, sessionId } = action;
   const append = policy.appendToCurrentQueue === true;
   if (append && snapshot.workspaceId && snapshot.workspaceId !== workspaceId)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
   const suppliedScope = operation === "queue-add" ? body.expectedQueueAppendScope : undefined;
+  const queueBindingMatches =
+    snapshot.workspaceId === workspaceId &&
+    snapshot.executionMode === executionMode &&
+    (snapshot.executionLocation === "agentkib" || snapshot.executionLocation === null) &&
+    snapshot.ownershipReason === null;
   const queueAppendScope =
     suppliedScope !== undefined &&
     append &&
     typeof suppliedScope === "string" &&
     /^[0-9a-f]{64}$/.test(suppliedScope) &&
     suppliedScope === snapshot.queueAppendScope &&
-    snapshot.workspaceId === workspaceId &&
-    snapshot.executionMode === executionMode &&
-    (snapshot.executionLocation === "agentkib" || snapshot.executionLocation === null) &&
-    snapshot.ownershipReason === null
+    queueBindingMatches
       ? suppliedScope
       : undefined;
   const earlierQueueRevision =
@@ -205,8 +209,18 @@ export function validateSessionActionSnapshot(
     (append && snapshot.executionMode && snapshot.executionMode !== executionMode) ||
     (policy.idleExecutionMode &&
       (snapshot.status !== "idle" || snapshot.executionMode !== policy.idleExecutionMode))
-  )
+  ) {
+    if (operation === "queue-add" && executionMode === "claude-managed" && onQueueRefusal) {
+      if (!snapshot.runtimeBootId) onQueueRefusal("runtime-unavailable");
+      else if (!queueBindingMatches) onQueueRefusal("binding-unavailable");
+      else if (suppliedScope === undefined && Number(body.expectedRevision) < snapshot.revision)
+        onQueueRefusal("scope-missing");
+      else if (suppliedScope !== undefined && !queueAppendScope)
+        onQueueRefusal(snapshot.queueAppendScope ? "scope-mismatch" : "scope-unavailable");
+      else onQueueRefusal("revision-mismatch");
+    }
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
+  }
   return queueAppendScope;
 }
 

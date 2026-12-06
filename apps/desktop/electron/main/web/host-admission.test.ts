@@ -78,9 +78,10 @@ async function fixture({
   claudeLive?: {
     workspaceId?: string;
     status?: string;
+    revision?: number;
     executionLocation?: "agentkib" | "external" | null;
     ownershipReason?: string | null;
-    queueAppendScope?: string;
+    queueAppendScope?: string | null;
     sendAdmissionVersion?: number;
     sendClaimSequence?: number;
     stopEnabled?: boolean;
@@ -802,6 +803,91 @@ describe("host session-control admission by provider and device", () => {
     expect(host.dispatched[0]).not.toHaveProperty("expectedQueueAppendScope");
     expect(host.dispatched[0]).not.toHaveProperty("expectedQueueWorkspaceId");
   });
+
+  it("passes the original desktop queue scope through a newer host preflight", async () => {
+    const claudeLive = { revision: 4, status: "running" };
+    const host = await fixture({ claudeLive });
+    const access = await host.service.localRequest("/access");
+    const sessionId = "claude-code:allowed";
+    const click = await host.service.localRequest(
+      `/live?sessionId=${encodeURIComponent(sessionId)}`,
+    );
+    expect(click).toMatchObject({
+      status: 200,
+      body: { status: "running", revision: 4, queueAppendScope: claudeQueueAppendScope },
+    });
+    claudeLive.revision++;
+    const requestId = randomUUID();
+    expect(
+      await host.service.localRequest("/managed/action", {
+        operation: "queue-add",
+        sessionId,
+        requestId,
+        text: "Queue for the next turn",
+        bootId: (access.body as { bootId: string }).bootId,
+        expectedRevision: (click.body as { revision: number }).revision,
+        expectedQueueAppendScope: (click.body as { queueAppendScope: string }).queueAppendScope,
+      }),
+    ).toMatchObject({ status: 200, body: { accepted: true } });
+    expect(host.dispatched).toEqual([
+      expect.objectContaining({
+        requestId,
+        expectedRevision: 4,
+        expectedQueueAppendScope: claudeQueueAppendScope,
+      }),
+    ]);
+  });
+
+  it.each([
+    ["scope-missing", undefined, undefined, 3],
+    ["scope-unavailable", claudeQueueAppendScope, null, 3],
+    ["scope-mismatch", "b".repeat(64), undefined, 4],
+    ["revision-mismatch", claudeQueueAppendScope, undefined, 5],
+  ] as const)(
+    "correlates a desktop queue refusal with %s",
+    async (check, scope, hostScope, expectedRevision) => {
+      const trace = vi.fn<(event: LocalRuntimeTraceEvent) => void>();
+      const host = await fixture({
+        traceRequest: trace,
+        claudeLive: {
+          status: "running",
+          ...(hostScope === null && { queueAppendScope: null }),
+        },
+      });
+      const access = await host.service.localRequest("/access");
+      const requestId = randomUUID();
+      const sessionId = "claude-code:allowed";
+      const text = "private fixture input";
+      const response = await host.service.localRequest("/managed/action", {
+        operation: "queue-add",
+        sessionId,
+        requestId,
+        text,
+        bootId: (access.body as { bootId: string }).bootId,
+        expectedRevision,
+        ...(scope && { expectedQueueAppendScope: scope }),
+      });
+      expect(response).toMatchObject(stale);
+      expect(host.dispatched).toEqual([]);
+      const arrival = controlDeliveryTrace(requestId, {
+        stage: "host-received",
+        operation: "queue-add",
+        source: "desktop",
+      })!;
+      expect(trace.mock.calls.filter(([row]) => row.kind === "control-delivery")).toEqual([
+        [arrival],
+        [
+          {
+            kind: "control-delivery",
+            stage: "host-queue-admission",
+            operation: "queue-add",
+            requestFingerprint: arrival.requestFingerprint,
+            check,
+          },
+        ],
+      ]);
+    },
+  );
 
   it("rejects an original queue scope after both current reads see a different workspace", async () => {
     const claudeLive = { status: "running", queueAppendScope: claudeQueueAppendScope };

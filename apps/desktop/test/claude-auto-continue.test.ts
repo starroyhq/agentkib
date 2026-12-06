@@ -74,6 +74,7 @@ function fixture(
     /** Put a launcher on PATH that runs the CLI as its child, as Volta-style shims do. */
     shim?: boolean;
     login?: ClaudeLoginCoordinator;
+    userSent?: (sessionId: string) => void;
   } = {},
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-claude-auto-")));
@@ -523,7 +524,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     it("holds a second session and appends a person's send with a replayable receipt", async () => {
       let scope: string | undefined;
       let hold: ClaudeLoginHold | null = null;
+      const userSent = vi.fn();
       const f = fixture({
+        userSent,
         login: {
           loginHold: (key) => (key === scope ? hold : null),
           observeLogin: (event) => {
@@ -556,6 +559,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           runtimeBootId: f.owner.bootId,
         }),
       ).rejects.toThrow(codes.accountUnavailable);
+      const store = new ClaudeHostStateStore(f.root, f.owner.bootId);
       const live = await f.owner.live(second, true);
       const send = {
         operation: "send",
@@ -567,18 +571,69 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         expectedRevision: live.revision,
         text: "keep me queued",
       };
-      const response = await f.owner.request(send);
+      await expect(f.owner.request({ ...send, requestId: randomUUID() })).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        error: codes.accountUnavailable,
+      });
+      expect(store.peek(second)?.work ?? []).toEqual([]);
+
+      const response = await f.owner.request({ ...send, allowQueue: true });
       expect(response).toMatchObject({
         accepted: true,
         completed: false,
-        queuedSubmission: { status: "pending" },
+        controlOutcome: "accepted",
+        status: "queued",
+        queuedSubmission: {
+          id: send.requestId,
+          clientUserMessageId: send.requestId,
+          status: "pending",
+        },
       });
+      expect(
+        readControlReceipt(f.root, {
+          requestId: send.requestId,
+          deviceId: send.deviceId,
+        }),
+      ).toMatchObject({ status: "accepted", ack: response });
       expect(await f.owner.request(send)).toEqual(response);
-      expect(new ClaudeHostStateStore(f.root, f.owner.bootId).peek(second)?.work).toMatchObject([
+      expect(store.peek(second)?.work).toMatchObject([
         { status: "pending", input: "keep me queued", originRequestId: send.requestId },
       ]);
-      const list = await f.owner.request({ operation: "schedule-list", sessionId: second });
-      expect(list).toMatchObject({ sessions: [{ next: null }] });
+
+      expect((await f.owner.live(second, true)).schedule).toMatchObject({
+        paused: true,
+        reason: "claude-auth-failed",
+      });
+
+      store.pause(second, "usage-limit");
+      await expect(
+        f.control(second, "send", { text: "keep both holds", allowQueue: true }),
+      ).resolves.toMatchObject({ status: "queued" });
+      expect(store.peek(second)).toMatchObject({
+        paused: true,
+        reason: "usage-limit",
+        work: [{ input: "keep me queued" }, { input: "keep both holds" }],
+      });
+
+      // The account's own persisted pause also accepts a tail input and remains paused.
+      const heldBefore = store.peek(first);
+      const whilePaused = await f.control(first, "send", {
+        text: "keep the pause",
+        allowQueue: true,
+      });
+      expect(whilePaused).toMatchObject({ status: "queued" });
+      expect(heldBefore).toMatchObject({ paused: true, reason: "claude-auth-failed" });
+      expect(store.peek(first)).toMatchObject({
+        paused: true,
+        reason: "claude-auth-failed",
+        work: [{ input: "first session work" }, { input: "keep the pause" }],
+      });
+      for (const sessionId of [first, second])
+        expect(await f.owner.request({ operation: "schedule-list", sessionId })).toMatchObject({
+          sessions: [{ next: null }],
+        });
+      expect(userSent).not.toHaveBeenCalled();
       expect(f.frames()).toEqual([]);
     });
 

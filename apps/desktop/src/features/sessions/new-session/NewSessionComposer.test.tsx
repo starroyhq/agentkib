@@ -26,7 +26,6 @@ import { initializeI18n } from "@/core/i18n";
 import type { ConversationSessionSummary } from "@/core/types";
 import { composerLayoutCopy } from "@agentkib/session-ui";
 import { desktopNewSessionDraft } from "./desktop-new-session-draft";
-import { MenuBarNewSession } from "@/features/menubar/menubar-new-session";
 import { NewSessionComposer, type NewSessionComposerProps } from "./NewSessionComposer";
 import { useOpenWhenListed } from "./use-open-when-listed";
 
@@ -547,45 +546,6 @@ describe("NewSessionComposer", () => {
       mainChannel.close();
       menuChannel.close();
     }
-  });
-
-  it("uses the same draft in the menu bar and opens the full composer for attachments", async () => {
-    renderComposer();
-    await write("Continue in the menu bar");
-    fireEvent.change(screen.getByLabelText("Add files", { selector: "input" }), {
-      target: { files: [new File(["screenshot"], "screen.png", { type: "image/png" })] },
-    });
-
-    cleanup();
-    const openComposer = vi.fn();
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <MenuBarNewSession
-          workspaces={workspaces.map((workspace) => ({
-            ...workspace,
-            path: `/demo/${workspace.name}`,
-            status: "healthy",
-            asset_count: 0,
-            warning_count: 0,
-            sources: [],
-          }))}
-          notInstalled={new Set()}
-          onCreated={vi.fn()}
-          onOpenComposer={openComposer}
-        />
-      </QueryClientProvider>,
-    );
-    const menuMessage = screen.getByRole("textbox", { name: "New session" });
-    expect(menuMessage).toHaveValue("Continue in the menu bar");
-    fireEvent.change(menuMessage, { target: { value: "Updated in the menu bar" } });
-    fireEvent.keyDown(menuMessage, { key: "Enter" });
-    expect(openComposer).toHaveBeenCalledOnce();
-    expect(doubles.client.managedAction).not.toHaveBeenCalled();
-
-    cleanup();
-    renderComposer();
-    expect(message()).toHaveValue("Updated in the menu bar");
-    expect(screen.getByRole("button", { name: "Remove screen.png" })).toBeVisible();
   });
 
   it("starts a Codex session with the chosen permission and hands it the first message", async () => {

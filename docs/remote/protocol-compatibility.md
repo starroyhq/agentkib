@@ -47,6 +47,14 @@ HTTP 失败携带固定错误码。控制请求可附带 `controlOutcome`，以�
 
 CI 把错误条目与基准提交逐项对比。只有内容未变且仍未分类的既有条目可以保留 `unclassified`，因此它的总数只能减少。新增或修改的条目需要已核实的恢复条件，已分类条目不能改回 `unclassified`。
 
+### 发送可入队
+
+获授权设备在 `/access` 读到 `sendQueueVersion: 1` 后，可在 `send` 携带 `allowQueue: true`。桌面和 Web 每次发送都按该标志声明能力。具备能力的运行时按会话状态决定直接派发或原子地追加队尾。字段缺失则照常发送。无法确认运行时支持时，宿主省略能力标志，并沿用现有发送路径。
+
+`queue-add` 也接受 `allowQueue: true`。第一阶段 Web 主机在转交运行时前丢弃该字段，操作沿用原有回执。两条路由都只接受字面值 `true` 或省略该字段。
+
+直接发送仍可返回原有回执。只有带有效 `queuedSubmission` 的 `status: "queued"` 回执表示宿主已收下待发项，客户端结束发送预览并刷新待发队列。查原请求时，外层仍是 `status: "accepted"`，已排队回执在 `ack` 内。普通回执按原有发送路径结清。同一原请求号重放返回原回执，`allowQueue` 不参与输入指纹。结果未知时只核对原请求。
+
 ### 流重连和限流
 
 SSE 握手继续使用原 HTTP 状态和错误码。Web 客户端以 `ApiError.retryAfterMs` 提供响应中的 `Retry-After`，支持秒数和 HTTP 日期。普通 API 的 429 也提供该字段，调用仍只发送一次。

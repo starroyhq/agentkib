@@ -77,6 +77,11 @@ import {
 } from "./claude-host-state-projection";
 import { claudeProjectSkills, claudeResourceInput } from "./claude-resource-input";
 import {
+  claudeLoginHoldSendQueuePolicy,
+  pauseClaudeGoalForUserMessage,
+} from "./claude-personal-send-queue-policy";
+import { personalSendAdmission } from "../../sessions/queue-personal-send";
+import {
   CLAUDE_OWNER_DEVICES,
   ClaudeHostControlPreflightError,
   assertClaudeCommandAllowed,
@@ -85,7 +90,7 @@ import {
   readClaudeRemovalRequest,
   assertClaudeScheduleDispatchPermit,
   assertClaudeScheduleInput,
-  claudeWorkerQueueProof,
+  appendClaudeQueuedInput,
   claudeNativeDispatch,
   isClaudeWorkerControl,
 } from "./claude-host-control-input";
@@ -192,6 +197,7 @@ import {
 } from "./claude-handover-model-state";
 import { claudeResumeCommand } from "./claude-resume-command";
 import { canRecoverClaudeFork, verifiedClaudeForkCutoff } from "./claude-steering-receipts";
+import { prepareClaudeLeadFork } from "./claude-lead-fork-evidence";
 import { projectClaudeSteeringRecovery } from "./claude-steering";
 import {
   ClaudeTranscriptProofs,
@@ -305,7 +311,6 @@ import {
   resolveClaudeConfig,
 } from "./claude-config";
 import {
-  appendClaudeHostQueueInput,
   assertClaudeHostRevision,
   ClaudeHostStateStore,
   claudeSessionTitle,
@@ -1163,7 +1168,7 @@ export class ClaudeManagedReadOwner {
       live = await this.#live(id, true);
     }
 
-    const notePersonSent = () => {
+    const notePersonSent = (queued = false) => {
       try {
         this.continuation.userSent?.(id);
       } catch {
@@ -1174,17 +1179,15 @@ export class ClaudeManagedReadOwner {
         this.#continuationNotices.delete(id);
         this.#continuationNoticeIds.delete(id);
       }
-      // The person's message takes over from a continue armed after a usage limit.
-      this.#hostState.personSent(id);
-      const host = this.#hostState.read(id);
-      if (host.goal?.status === "active")
-        this.#hostState.update(id, (state) => {
-          state.goal!.status = "paused";
-          state.goal!.reason = "user-message";
-        });
+      if (!queued) {
+        // The person's direct message takes over from an armed continue after a usage limit.
+        this.#hostState.personSent(id);
+        const host = this.#hostState.read(id);
+        if (host.goal?.status === "active")
+          this.#hostState.update(id, (state) => pauseClaudeGoalForUserMessage(state.goal!));
+      }
       this.invalidateSchedulePermits(id);
     };
-    if (personalSend && !terminalAdoption && !this.#login.blocked(record)) notePersonSent();
     let content: unknown;
     let executable: string | null | undefined;
     let sendProof: ClaudeResumeProof | undefined;
@@ -1207,13 +1210,26 @@ export class ClaudeManagedReadOwner {
       );
       if (content === undefined) throw new Error("missing-input");
       validateClaudeContent(content);
-      if (person && !terminalAdoption && this.#login.blocked(record)) {
-        if (!this.#ownerLocks.has(id)) {
-          const release = this.#tryLock(id);
-          if (!release) throw new Error("session-managed-by-another-runtime");
-          this.#ownerLocks.set(id, release);
+      const loginHeld = personalSend && this.#login.blocked(record);
+      if (person && !terminalAdoption && value.allowQueue === true) {
+        if (this.#scheduleGeneration(undefined, value.deviceId) !== grantAtAdmission)
+          throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.authorizationChanged);
+        const queued = this.#hostState.tryQueuePersonalSend(
+          id,
+          personalSendAdmission(value, receipt.fingerprint, record.workspaceId, {
+            executionMode: "claude-managed",
+          }),
+          () => ({ input: content, requiresAttachments: Array.isArray(value.input) }),
+          loginHeld ? claudeLoginHoldSendQueuePolicy : undefined,
+        );
+        if (queued) {
+          if (queued.appended && !loginHeld) notePersonSent(true);
+          return queued.ack;
         }
-        return this.#login.queueSend(record, value, content);
+      }
+      if (personalSend && !terminalAdoption) {
+        if (loginHeld) throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.accountUnavailable);
+        notePersonSent();
       }
       executable = await this.#installationExecutable();
       if (!scheduled && (quit || isClaudeWorkerControl(value)))
@@ -2440,25 +2456,10 @@ export class ClaudeManagedReadOwner {
               sourceSessionId: fork!.nativeId,
               forkSourceSessionId: record.nativeId,
             };
-          case "queue-add": {
-            const { refusal, workerReview } = claudeWorkerQueueProof(value, host, database, id);
-            if (refusal) return refusal;
-            return appendClaudeHostQueueInput(
-              host,
-              value,
-              () => {
-                const input = this.#resourceInput(
-                  record,
-                  value.input ?? value.text,
-                  value.resourceRefs,
-                );
-                validateClaudeContent(input);
-                assertClaudeCommandAllowed(input, value.deviceId, commands);
-                return input;
-              },
-              workerReview,
+          case "queue-add":
+            return appendClaudeQueuedInput(value, host, database, id, commands, () =>
+              this.#resourceInput(record, value.input ?? value.text, value.resourceRefs),
             );
-          }
           case "queue-update":
           case "queue-delete": {
             const item = host.work.find(
@@ -4866,8 +4867,9 @@ export class ClaudeManagedReadOwner {
     return this.#hostState.addReport(...args);
   }
 
+  readonly leadForkEvidence = (input: Parameters<typeof prepareClaudeLeadFork>[1]) =>
+    prepareClaudeLeadFork(this.dataDir, input, (id) => this.#load(id), this.sessions);
   readonly reportTransferBinding = (id: string) => this.#hostState.reportTransferBinding(id);
-
   /** Reports waiting to start a turn of this session, or starting it now (read only). */
   queuedReports(id: string): number {
     return (

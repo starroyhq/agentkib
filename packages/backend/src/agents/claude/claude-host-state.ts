@@ -30,17 +30,20 @@ import {
   finishControlReceiptInTransaction,
   replayControlReceiptInTransaction,
 } from "../../sessions/control-receipts";
+import {
+  enqueuePersonalSend,
+  firstQueueBeforeAutomaticWork,
+  enqueueLeadReport,
+  type PersonalSendAdmission,
+  type PersonalSendQueuePolicy,
+} from "../../sessions/queue-personal-send";
+import { claudePersonalSendQueuePolicy } from "./claude-personal-send-queue-policy";
 import type {
   ClaudeObservedPermissionMode,
   ClaudeRunnerOptionsSnapshot,
 } from "./claude-managed-runner";
 import { UsageLimitResumeSpacing, type UsageLimit } from "../../usage-limit";
-import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
-import {
-  claudeQueuedReviewAllowed,
-  firstClaudeQueueWork,
-  pausedClaudeWorkerItems,
-} from "./claude-worker-delegation";
+import { claudeQueuedReviewAllowed, pausedClaudeWorkerItems } from "./claude-worker-delegation";
 import type { ClaudeReviewClaim } from "./claude-review-delegation";
 import { traceClaudeAdmissionRefusal } from "./claude-control-trace";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
@@ -243,48 +246,6 @@ export type ClaudeHostState = {
   usageLimit?: UsageLimit | null;
 };
 
-export function appendClaudeHostQueueInput(
-  state: ClaudeHostState,
-  value: Record<string, unknown>,
-  readInput: () => unknown,
-  workerReview?: ClaudeReviewClaim,
-) {
-  if (typeof value.requestId !== "string" || !validClaudeDeviceId(value.deviceId))
-    throw new Error("invalid-managed-control");
-  if (state.work.filter(active).length >= 100) throw new Error("queue-limit");
-  const input = readInput();
-  const item: ClaudeHostWork = {
-    id: randomUUID(),
-    requestId: randomUUID(),
-    originRequestId: value.requestId,
-    ...(workerReview && { workerReview }),
-    deviceId: value.deviceId,
-    originDeviceId: value.deviceId,
-    kind: "queue",
-    status: "pending",
-    input,
-    requiresAttachments: Array.isArray(value.input),
-    createdAt: new Date().toISOString(),
-    report: null,
-    usage: null,
-  };
-  if (
-    Buffer.byteLength(JSON.stringify(state.work)) + Buffer.byteLength(JSON.stringify(item)) >
-    64 * 1024 * 1024
-  )
-    throw new Error("queue-storage-limit");
-  state.work.push(item);
-  return {
-    completed: false,
-    queuedSubmission: {
-      id: item.id,
-      requestId: item.requestId,
-      clientUserMessageId: item.originRequestId,
-      status: item.status,
-    },
-  };
-}
-
 function pendingLoginContinuation(state: ClaudeHostState) {
   return state.work.find(
     (work) =>
@@ -322,67 +283,6 @@ export const scheduleRequiresReconcile = (state: ClaudeHostState) =>
 
 type ScheduleIdentity = { itemId: string; requestId: string; deviceId: string };
 type ScheduleDispatchState = "not-dispatched" | "dispatched" | "unknown";
-function enqueueLeadReport(
-  state: ClaudeHostState,
-  database: DatabaseSync,
-  sessionId: string,
-  deviceId: string,
-  text: string,
-  reportIds: readonly string[],
-  sourceId?: string,
-  independent?: true,
-) {
-  // Appending to an earlier batch would let this report overtake the tail.
-  const waiting = state.work.filter((work) => work.kind === "report" && active(work)).at(-1);
-  if (
-    waiting?.status === "pending" &&
-    !waiting.independentReport &&
-    !independent &&
-    waiting.deviceId === deviceId &&
-    Boolean(waiting.workerReportIds?.length) === Boolean(reportIds.length) &&
-    typeof waiting.input === "string" &&
-    waiting.input.length + 2 + text.length < 32_000
-  ) {
-    const input = `${waiting.input}\n\n${text}`;
-    waiting.input = input;
-    if (waiting.workerReportIds?.length && reportIds.length) {
-      waiting.workerReportIds = [...waiting.workerReportIds, ...reportIds];
-      bindWorkerReportMessageInTransaction(
-        database,
-        sessionId,
-        { type: "native-message", id: waiting.requestId },
-        waiting.workerReportIds,
-        input,
-      );
-    }
-    return true;
-  }
-  const requestId = randomUUID();
-  state.work.push({
-    id: sourceId ?? randomUUID(),
-    requestId,
-    deviceId,
-    originDeviceId: deviceId,
-    kind: "report",
-    status: "pending",
-    input: text,
-    requiresAttachments: false,
-    createdAt: new Date().toISOString(),
-    report: null,
-    usage: null,
-    ...(reportIds.length ? { workerReportIds: [...reportIds] } : {}),
-    ...(independent && { independentReport: independent }),
-  });
-  bindWorkerReportMessageInTransaction(
-    database,
-    sessionId,
-    { type: "native-message", id: requestId },
-    reportIds,
-    text,
-  );
-  return false;
-}
-
 function importTerminalReportBatches(
   state: ClaudeHostState,
   database: DatabaseSync,
@@ -703,6 +603,21 @@ export class ClaudeHostStateStore {
     });
   }
 
+  tryQueuePersonalSend(
+    key: string,
+    admission: PersonalSendAdmission,
+    readInput: () => { input: unknown; requiresAttachments: boolean },
+    policy: PersonalSendQueuePolicy = claudePersonalSendQueuePolicy(
+      this.scheduling.userDelegationPaused,
+    ),
+  ) {
+    return this.#transaction(
+      key,
+      (state, database) => enqueuePersonalSend(database, state, admission, readInput, policy),
+      (result) => result?.appended === true,
+    );
+  }
+
   /** Host-only mutations and their device-bound receipts commit together. */
   command(
     sessionId: string,
@@ -714,15 +629,12 @@ export class ClaudeHostStateStore {
       sessionId: string;
       executionMode: string;
       runtimeBootId?: string;
-      fingerprintInput?: string;
     },
   ): Record<string, unknown> {
     const requestId = value.requestId;
     if (typeof requestId !== "string" || !validClaudeDeviceId(value.deviceId))
       throw new Error("invalid-managed-control");
-    const fingerprint = controlReceiptFingerprint(
-      receipt?.fingerprintInput ?? claudeCommandFingerprintInput(value),
-    );
+    const fingerprint = controlReceiptFingerprint(claudeCommandFingerprintInput(value));
     const receiptSessionId = receipt?.sessionId ?? sessionId;
     const runtimeBootId = receipt?.runtimeBootId ?? this.bootId;
     const apply = (state: ClaudeHostState, database: DatabaseSync) => {
@@ -795,9 +707,8 @@ export class ClaudeHostStateStore {
               (work) =>
                 work.kind === kind && work.status === "pending" && !work.requiresUpgradeResume,
             );
-      // The person's queue takes priority over reports, continues and goal steps.
       const queued = !claudeScheduleBlocksWork(state, "queue", now)
-        ? firstClaudeQueueWork(database, sessionId, state.work)
+        ? this.#firstQueue(database, sessionId, state)
         : undefined;
       if (queued) return structuredClone(queued);
       let item = pending("report") ?? pending("continue");
@@ -1053,6 +964,15 @@ export class ClaudeHostStateStore {
     );
   }
 
+  #firstQueue(database: DatabaseSync, sessionId: string, state: ClaudeHostState) {
+    return firstQueueBeforeAutomaticWork(
+      database,
+      sessionId,
+      state,
+      this.scheduling.userDelegationPaused,
+    );
+  }
+
   claim(sessionId: string, itemId: string, deviceId: string): ClaudeHostWork {
     return this.update(sessionId, (state, database) => {
       if (state.work.some(unsettledWork)) throw new Error("schedule-paused");
@@ -1074,7 +994,7 @@ export class ClaudeHostStateStore {
       if (item.kind === "goal" && state.goal?.tokenBudget !== null && state.goal?.usageIncomplete)
         throw new Error("usage-unavailable");
       const recovery = pendingLoginContinuation(state);
-      const first = recovery ?? firstClaudeQueueWork(database, sessionId, state.work);
+      const first = recovery ?? this.#firstQueue(database, sessionId, state);
       if (
         (recovery && claudeUserScheduleStopped(state)) ||
         (first && first.id !== item.id && (recovery || !claudeScheduleBlocksWork(state, "queue")))

@@ -4,7 +4,10 @@ import {
   type LeadReportBatch,
   type LeadReportTransferState,
 } from "../../orchestration/lead-report-transfer-types";
-import { CLAUDE_BRIDGE_REPORT_FIRST_FRAME_FEATURE } from "@agentkib/runtime-protocol";
+import {
+  CLAUDE_BRIDGE_REPORT_FIRST_FRAME_FEATURE,
+  REMOTE_ERROR_CODES,
+} from "@agentkib/runtime-protocol";
 import type { Connection } from "./claude-bridge-connection";
 import { randomUUID } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
@@ -20,6 +23,11 @@ import {
 import path from "node:path";
 import { z } from "zod";
 import { bindWorkerReportMessage } from "../../worker-report-ledger";
+import { recordLocalRuntimeTrace } from "../../local-runtime-activity";
+import {
+  LOCAL_RUNTIME_TRACE_REPORT_METHOD,
+  type LocalRuntimeTraceStage,
+} from "../../local-runtime-trace";
 import type { ReportDeliveryTiming } from "../../orchestration/lead-report-wait";
 import { LeadReportNotDispatched } from "../../message-lead-reports";
 import {
@@ -315,16 +323,25 @@ export class ClaudeBridgeReportStore {
     restore: (reports: readonly ReturnedTerminalReport[]) => boolean,
     owned: () => ReadonlySet<string>,
   ): void {
+    const started = performance.now();
+    let stage: LocalRuntimeTraceStage = "report-restore-read";
     try {
       const queue = this.queue(bindingId, owned);
-      this.restore(
-        bindingId,
-        queue,
-        queue.filter(({ offered }) => !offered),
-        restore,
-      );
+      const pending = queue.filter(({ offered }) => !offered);
+      if (!pending.length) return;
+      stage = "report-restore-write";
+      if (!restore(pending)) return;
+      stage = "report-restore-cleanup";
+      this.remove(bindingId, queue, pending);
     } catch {
-      // Keep the bridge copy if the receiving transaction failed.
+      recordLocalRuntimeTrace({
+        kind: "request",
+        method: LOCAL_RUNTIME_TRACE_REPORT_METHOD,
+        durationMs: performance.now() - started,
+        stage,
+        outcome: stage === "report-restore-cleanup" ? "partial" : "failed",
+        reason: REMOTE_ERROR_CODES.reportStorageUnavailable,
+      });
     }
   }
 

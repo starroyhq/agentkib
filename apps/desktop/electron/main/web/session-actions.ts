@@ -125,6 +125,9 @@ export async function admitSessionAction(
 ) {
   const actions = generic ? REMOTE_MANAGED_ACTION_OPERATIONS : REMOTE_LEGACY_CODEX.postOperations;
   if (!actions.includes(operation)) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.notFound);
+  // queue-add accepts the declaration at this boundary; its runtime request is projected below.
+  if (body.allowQueue !== undefined && (operation !== "queue-add" || body.allowQueue !== true))
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidInput);
   const opensPicker = operation === "open-model-picker";
   const settingsControl = operation === "settings" || opensPicker;
   if (

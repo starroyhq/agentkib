@@ -4,12 +4,7 @@ import type { Commands } from "../../commands";
 import { userHome } from "../../mcp-config-read";
 import { launchClaudeLoginTerminal } from "../../session-handoff-launch";
 import { isClaudeConfigDirSet } from "./claude-config";
-import {
-  appendClaudeHostQueueInput,
-  type ClaudeHostState,
-  type ClaudeHostStateStore,
-} from "./claude-host-state";
-import { claudeNativeControlFingerprint } from "./claude-send-admission";
+import type { ClaudeHostState, ClaudeHostStateStore } from "./claude-host-state";
 import { claudeLoginContinuationId, isClaudeLoginContinuation } from "./claude-login-work";
 import type { ClaudeTurnAuthFailure } from "./claude-runner-auth-evidence";
 import {
@@ -140,21 +135,6 @@ export class ClaudeLoginGate {
   ) {
     const host = this.host.peek(id);
     return claudeWorkerLiveControls(host && this.view(this.enabled ? load() : null, host), runner);
-  }
-
-  queueSend(target: ClaudeLoginTarget, value: Record<string, unknown>, content: unknown) {
-    return this.host.command(
-      target.id,
-      value,
-      target.workspaceId,
-      (state) => appendClaudeHostQueueInput(state, value, () => content),
-      false,
-      {
-        sessionId: target.id,
-        executionMode: "claude-managed",
-        fingerprintInput: claudeNativeControlFingerprint(value),
-      },
-    );
   }
 
   async launch(home: string, scope: string | undefined, executable: () => Promise<string>) {

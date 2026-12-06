@@ -23,6 +23,7 @@ if (typeof window !== "undefined") {
       events: {
         onQuitRequested: () => unsubscribe,
         onThemeChanged: () => unsubscribe,
+        onPopoverMaterialChanged: () => unsubscribe,
         onRefreshState: () => unsubscribe,
         onQuotaUpdated: () => unsubscribe,
         onLocalCostUpdated: () => unsubscribe,

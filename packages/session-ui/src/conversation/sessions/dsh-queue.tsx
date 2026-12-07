@@ -281,6 +281,7 @@ export function SessionSendQueue({
   const actionEnabled = retryRead ? fresh : enabled(queueAction);
   const showBay = toggleQueue || retryRead;
   return (
+    // Opaque: the conversation scrolls behind the composer area.
     <div
       role="region"
       aria-label={copy.queue}
@@ -294,7 +295,7 @@ export function SessionSendQueue({
               type="button"
               className="flex min-h-10 flex-1 flex-col items-center justify-center gap-0.5 px-1 text-[11px] leading-none font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset @min-[460px]:flex-row @min-[460px]:gap-1.5 @min-[460px]:px-3 @min-[460px]:text-xs"
               aria-label={actionLabel}
-              title={actionLabel}
+              title={actionEnabled ? actionLabel : undefined}
               disabled={!actionEnabled}
               onClick={() => {
                 if (retryRead) setReload((value) => value + 1);

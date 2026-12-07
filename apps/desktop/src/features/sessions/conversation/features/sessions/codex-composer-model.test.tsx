@@ -270,7 +270,7 @@ describe("Codex composer quick model settings", () => {
     };
     render(<SessionComposerControls session={state} {...props} />);
     const trigger = await screen.findByRole("button", { name: /Select reasoning effort: Sol/ });
-    expect(trigger).toHaveTextContent(/^Sol$/);
+    expect(trigger).toHaveTextContent(/^Sol High$/);
     expect(trigger).toBeDisabled();
     fireEvent.click(trigger);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();

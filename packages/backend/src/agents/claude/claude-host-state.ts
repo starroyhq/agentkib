@@ -33,6 +33,7 @@ import {
 import {
   enqueuePersonalSend,
   firstQueueBeforeAutomaticWork,
+  hasPersonalQueuedSend,
   enqueueLeadReport,
   type PersonalSendAdmission,
   type PersonalSendQueuePolicy,
@@ -1274,8 +1275,21 @@ export class ClaudeHostStateStore {
     accountKey?: string | null,
   ): "continued" | "off" | "wait" | "never" {
     if (this.#automaticWorkPaused(sessionId, "continue")) return "wait";
-    return this.#transaction(sessionId, (state) =>
-      continueClaudeAfterLimit(state, this.dataDir, this.#resumeSpacing, text, now, accountKey),
+    return this.#transaction(sessionId, (state, database) =>
+      continueClaudeAfterLimit(
+        state,
+        this.dataDir,
+        this.#resumeSpacing,
+        text,
+        now,
+        accountKey,
+        () =>
+          hasPersonalQueuedSend(
+            database,
+            sessionId,
+            state.work.filter(({ status }) => status === "pending"),
+          ),
+      ),
     );
   }
 

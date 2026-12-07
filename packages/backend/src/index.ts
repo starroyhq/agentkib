@@ -685,16 +685,13 @@ export class TypeScriptBackend {
       }),
     );
   }
-
   runtimeMethodPolicy(method: string): RuntimeMethodTracePolicy | undefined {
     return this.#registeredMethods.get(method);
   }
-
   finalizeScopedSubscription(seed: SessionSubscription) {
     const result = this.#sessionStream!.finalizeScopedSubscription(seed);
     return { result, stamp: this.#scope.stamp() };
   }
-
   #request(method: string, params: Record<string, unknown>, scheduled = false): unknown {
     if (method === RUNTIME_METHODS.handshake)
       return runtimeHandshake(params, this.environment, this.#scope.boot);
@@ -1340,7 +1337,7 @@ export class TypeScriptBackend {
         this.#snapshotHistory = snapshotHistory;
         this.#sessionStream = new SessionStreamHub(
           runtimeBootId,
-          async (sessionId) => {
+          async (sessionId, signal) => {
             if (sessionId === "") {
               const catalog = await this.#requestWebSession({
                 operation: "catalog",
@@ -1357,6 +1354,7 @@ export class TypeScriptBackend {
             const liveValue = await this.#request(RUNTIME_METHODS.sessionRequest, {
               host: { request: { operation: "live", sessionId, experimentalEnabled: true } },
             });
+            signal.throwIfAborted();
             const live =
               liveValue && typeof liveValue === "object" && !Array.isArray(liveValue)
                 ? (liveValue as Record<string, unknown>)
@@ -1366,6 +1364,7 @@ export class TypeScriptBackend {
             const checking = reconcilingSessionSnapshot(live);
             if (checking) return checking;
             const subagents = await this.#readStreamSubagents(sessionId, live);
+            signal.throwIfAborted();
             live.subagents = subagents;
             // Cache the native events. Availability and opaque references are projected on each read.
             const readHistory = async () =>
@@ -1413,6 +1412,7 @@ export class TypeScriptBackend {
                         : JSON.stringify([String(generation), version]);
                     },
                     readHistory,
+                    signal,
                   )
                 : web
                   ? await snapshotHistory.read(
@@ -1424,8 +1424,10 @@ export class TypeScriptBackend {
                         return version;
                       },
                       readHistory,
+                      signal,
                     )
                   : await readHistory();
+            signal.throwIfAborted();
             const follower = this.#webRead?.readFollowerSnapshot(sessionId);
             return {
               live: withSessionActivities(
@@ -1927,7 +1929,6 @@ export class TypeScriptBackend {
         throw new RpcFault(REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode, "Method not found");
     }
   }
-
   async #mcpRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
     const manager = this.#mcp!;
     switch (method) {
@@ -2128,7 +2129,6 @@ export class TypeScriptBackend {
         return undefined;
     }
   }
-
   async #requestHandoff(method: string, params: Record<string, unknown>): Promise<unknown> {
     if (method === RUNTIME_METHODS.prepareSessionHandoff)
       return prepareSessionHandoff(

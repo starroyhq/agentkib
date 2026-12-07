@@ -450,7 +450,7 @@ describe("WebAccessService loopback security boundary", () => {
       expect(after.slice(2)).toEqual(before.slice(2));
       expect(stream.chunks.join("")).toContain("event: unavailable");
       expect(schedule).not.toHaveBeenCalled();
-      expect(wake).toHaveBeenCalledExactlyOnceWith(device);
+      expect(wake).toHaveBeenCalledExactlyOnceWith();
       expect(
         (await http("/api/web/v1/access", { headers: { Cookie: scopedCookie } })).json(),
       ).toMatchObject({
@@ -2405,10 +2405,22 @@ describe("WebAccessService loopback security boundary", () => {
       await secondReachedBackend.promise;
       firstAccepted.resolve({ accepted: true, requestId });
       await vi.advanceTimersByTimeAsync(0);
-      expect((await send(randomUUID())).json()).toMatchObject({
+      const waiting = deferred<void>();
+      const arbiter = control.admissionState.arbiter;
+      const acquire = arbiter.acquireUser.bind(arbiter);
+      const observe = vi.spyOn(arbiter, "acquireUser").mockImplementationOnce((entry) => {
+        const pending = acquire(entry);
+        waiting.resolve();
+        return pending;
+      });
+      const third = send(randomUUID());
+      await waiting.promise;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect((await third).json()).toMatchObject({
         error: "operation_busy",
         controlOutcome: "not-dispatched",
       });
+      observe.mockRestore();
       secondAccepted.resolve({ accepted: true, requestId: nextId });
       expect((await second).status).toBe(200);
       const sent = runtime.mock.calls.map(
@@ -3716,7 +3728,10 @@ describe("WebAccessService loopback security boundary", () => {
           ? { workspaces: workspaceRows(), sessions: [session("task", "allowed", status)] }
           : {},
       );
-      control.admission = true;
+      const release = control.admissionState.arbiter.tryAcquireAutomatic({
+        operation: "send",
+        startedAt: Date.now(),
+      });
       const stream = openStream(cookie, "", undefined, true);
       try {
         await vi.waitFor(() =>
@@ -3741,9 +3756,9 @@ describe("WebAccessService loopback security boundary", () => {
         expect(readFrames(stream)[1].data.taskSummary!.version).not.toBe(first.version);
         expect(readFrames(stream)).toHaveLength(2);
         expect(stream.chunks.join("")).not.toContain("event: unavailable");
-        expect(control.admission).toBe(true);
+        expect(control.admissionState.arbiter.holder?.operation).toBe("send");
       } finally {
-        control.admission = false;
+        release?.();
         stream.close();
       }
     });

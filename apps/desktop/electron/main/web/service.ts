@@ -1,5 +1,5 @@
 import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
-import { webControlLock } from "./web-control-state";
+import { createAdmissionState, webControlLock } from "./web-control-state";
 import { disabledSessionProviderReader } from "./disabled-session-providers";
 import {
   CONVERSATION_PROTOCOL_VERSION,
@@ -29,7 +29,6 @@ import {
   claudeSendAccess,
   requestSessionThroughHost,
   requestSessionWithoutHost,
-  WEB_ADMISSION_RELEASED,
 } from "./claude-dispatch";
 import { ControlReceiptObservation } from "./control-receipt-observation";
 import { ClaudeHostScheduler, type ScheduleInvalidationSource } from "./claude-scheduler";
@@ -253,7 +252,6 @@ export class WebAccessService {
   active = new Map<string, LocalRuntimeTraceLockHolder>();
   // Some controls still reserve the shared worker across preflight and dispatch.
   // Settings use only the session reservation in active.
-  private controlAdmission?: LocalRuntimeTraceLockHolder;
   // Receipt tracking survives backend replacement and listener restarts within this host.
   /** @internal */
   receiptObservation = new ControlReceiptObservation();
@@ -261,6 +259,7 @@ export class WebAccessService {
   requests = new Set<string>();
   /** @internal */
   controlEvents = new EventEmitter().setMaxListeners(64);
+  readonly admissionState: ReturnType<typeof createAdmissionState>;
   /** @internal */
   pushEvents = new EventEmitter();
   /** @internal */
@@ -357,6 +356,8 @@ export class WebAccessService {
     if (options.sessionRequest || options.claudeManagedRequest)
       this.claudeSessionRequest = (params) => this.requestSession(params, "claude-code");
     this.attachmentStore = new AttachmentStore(join(options.dataDir, "attachments"));
+    this.admissionState =
+      options.sharedControl?.admissionState ?? createAdmissionState(this.controlEvents);
     if (options.sharedControl) {
       this.active = options.sharedControl.active;
       this.receiptObservation = options.sharedControl.receiptObservation;
@@ -414,22 +415,14 @@ export class WebAccessService {
   };
   /** @internal */
   get admission() {
-    return this.options.sharedControl?.admission ?? !!this.controlAdmission;
+    return !!this.admissionHolder;
   }
+
   /** @internal */
   get admissionHolder() {
-    return this.options.sharedControl
-      ? this.options.sharedControl.admissionHolder
-      : this.controlAdmission;
+    return this.admissionState.arbiter.holder;
   }
-  /** @internal */
-  setAdmissionHolder(holder?: LocalRuntimeTraceLockHolder) {
-    if (this.options.sharedControl) {
-      this.options.sharedControl.admission = !!holder;
-      this.options.sharedControl.admissionHolder = holder;
-    } else this.controlAdmission = holder;
-    if (!holder) this.controlEvents.emit(WEB_ADMISSION_RELEASED);
-  }
+
   /** @internal */
   get addresses() {
     return (this.options.addresses ?? lanAddresses)();
@@ -440,8 +433,8 @@ export class WebAccessService {
     return setSharedRuntimePrimary(this, primary);
   }
 
-  localClaude(input: unknown): Promise<unknown> {
-    return localClaude(this, input);
+  localClaude(input: unknown, signal?: AbortSignal): Promise<unknown> {
+    return localClaude(this, input, signal);
   }
   /** @internal */
   localArtifactScope(sessionId: string, view?: Parameters<typeof localArtifactScope>[2]) {
@@ -564,19 +557,28 @@ export class WebAccessService {
       this.accountTimer.unref?.();
     }
     if (this.scheduler && !this.unregisterScheduler) {
+      const releases = new Map<string, () => void>();
       this.unregisterScheduler = this.scheduler.register({
         owns: (deviceId, agent) => ownsScheduledDevice(this, deviceId, agent),
         authorize: (session) => authorizeScheduledWork(this, session),
-        reserve: (sessionId) => {
-          if (this.disposed || this.admission || this.active.has(sessionId)) return false;
-          const holder = webControlLock("schedule-dispatch");
-          this.setAdmissionHolder(holder);
+        hasWaitingUsers: () => this.admissionState.arbiter.hasWaitingUsers,
+        reserve: (sessionId, session) => {
+          if (this.disposed || this.active.has(sessionId)) return false;
+          const holder: LocalRuntimeTraceLockHolder = {
+            ...webControlLock("schedule-dispatch", sessionId),
+            agent: session?.agent ?? "claude-code",
+            itemKind: session?.next?.kind,
+          };
+          const release = this.admissionState.arbiter.tryAcquireAutomatic(holder);
+          if (!release) return false;
+          releases.set(sessionId, release);
           this.active.set(sessionId, holder);
           return true;
         },
         release: (sessionId) => {
           this.active.delete(sessionId);
-          this.setAdmissionHolder();
+          releases.get(sessionId)?.();
+          releases.delete(sessionId);
           notifyControlChanged(this, sessionId);
         },
         settled: async (sessionId) => {
@@ -597,8 +599,14 @@ export class WebAccessService {
   }
 
   /** Called only after the Electron sender check; shares all command admission and receipts. */
-  localRequest(path: string, body?: unknown, upload?: Uint8Array, readSignal?: AbortSignal) {
-    return localRequest(this, path, body, upload, readSignal);
+  localRequest(
+    path: string,
+    body?: unknown,
+    upload?: Uint8Array,
+    readSignal?: AbortSignal,
+    senderSignal?: AbortSignal,
+  ) {
+    return localRequest(this, path, body, upload, readSignal, senderSignal);
   }
 
   sendQueueVersion() {
@@ -739,8 +747,8 @@ export class WebAccessService {
     return save(this, config, remotePairingInitialized, credentials, revoking);
   }
   /** @internal */
-  start(connectRelay?: boolean, wakeScheduledDevices?: boolean) {
-    return start(this, connectRelay, wakeScheduledDevices);
+  start(connectRelay?: boolean, wakeSchedules?: boolean) {
+    return start(this, connectRelay, wakeSchedules);
   }
   /** Also called on OS resume and when settings request their current status. */
   checkLanAddress(): Promise<void> {

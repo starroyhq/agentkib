@@ -1,3 +1,4 @@
+import { rendererLifetime } from "./renderer-lifetime";
 import { withoutClaudeUpdateStreamSummary } from "@agentkib/runtime-protocol";
 import { ipcMain, type IpcMainInvokeEvent, type WebContents } from "electron";
 import { randomUUID } from "node:crypto";
@@ -166,7 +167,14 @@ export function registerConversationIpc(options: {
       options.assertTrustedRenderer(event);
       const route = requireString(path, "path");
       if (requestId === undefined) {
-        const dispatch = () => options.service.localRequest(route, body);
+        const dispatch = () =>
+          options.service.localRequest(
+            route,
+            body,
+            undefined,
+            undefined,
+            rendererLifetime(event.sender),
+          );
         return captureReadState?.(event.sender, route, body, dispatch) ?? dispatch();
       }
       const nonce = requestNonce(requestId, "invalid_history_read_request");
@@ -364,3 +372,5 @@ export function registerConversationIpc(options: {
     await options.hub.unsubscribe(subscriptionId);
   });
 }
+
+export { rendererLifetime };

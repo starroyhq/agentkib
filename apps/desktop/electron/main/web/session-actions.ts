@@ -1,3 +1,4 @@
+import { acquireWebUser, withWebUser } from "./user-admission";
 import {
   antigravityPermissionRequiresFullAccess,
   isAntigravityPermissionMode,
@@ -62,7 +63,7 @@ import {
 import type { ManagedActionResult } from "@agentkib/web-client";
 import { snapshotField } from "./catalog-stream";
 import { DEVIN_PERMISSION_MODES } from "./permission-catalog";
-import { rememberRequest, webControlLock } from "./web-control-state";
+import { rememberRequest } from "./web-control-state";
 import type { WebDevice, ActionOutcome, ActionAdmission, ActionDispatch } from "./service-types";
 import {
   queueEntryHasAttachments,
@@ -84,7 +85,7 @@ import {
   trackOutcome,
 } from "./local-desktop";
 import { registeredWorkspaces } from "./server-lifecycle";
-import { projectSettings, resolveContextResources } from "./session-projection";
+import { resolveContextResources } from "./session-projection";
 import type { WebAccessService } from "./service";
 
 /**
@@ -221,8 +222,6 @@ export async function admitSessionAction(
     control.priorUncertain = true;
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
   }
-  if (svc.admission || svc.active.has(sessionId))
-    throw new WebAdmissionBusyError(svc.admissionHolder ?? svc.active.get(sessionId));
   let workspaceId: string;
   if (lanQueueDelete) workspaceId = await queueScope(svc, sessionId, hash);
   else {
@@ -241,8 +240,15 @@ export async function admitSessionAction(
     control.priorUncertain = true;
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
   }
-  if (svc.admission || svc.active.has(sessionId))
-    throw new WebAdmissionBusyError(svc.admissionHolder ?? svc.active.get(sessionId));
+  const stamp = svc.grantStamp(hash);
+  const permit = await acquireWebUser(svc, {
+    operation,
+    sessionId,
+    workspaceId,
+    res,
+    control,
+    identity: { requestId, deviceId: device.id },
+  });
   const admission: ActionAdmission = {
     hash,
     operation,
@@ -258,11 +264,27 @@ export async function admitSessionAction(
     settingsControl,
     ...replay,
   };
-  const holder = webControlLock(operation);
-  if (!settingsControl) svc.setAdmissionHolder(holder);
-  svc.active.set(sessionId, holder);
+  svc.active.set(sessionId, permit.holder);
+  if (settingsControl) permit.release();
   const dispatch: ActionDispatch = { dispatched: false };
   try {
+    if (svc.grant(hash, permission).id !== device.id || stamp !== svc.grantStamp(hash))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+    if (body.bootId !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+    if (!svc.controlsEnabled(sessionId, svc.grant(hash)))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionControlNotAllowed);
+    if (operation.startsWith("goal-")) svc.fullAccess(hash);
+    if (operation === "fork") svc.grant(hash, REMOTE_CAPABILITIES.device.organize);
+    const currentWorkspaceId = lanQueueDelete
+      ? await queueScope(svc, sessionId, hash)
+      : (await sessionScope(svc, sessionId, hash, !generic)).workspace_id;
+    if (currentWorkspaceId !== workspaceId || stamp !== svc.grantStamp(hash))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+    if (svc.requests.has(requestId)) {
+      control.priorUncertain = true;
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
+    }
+    permit.ensureConnected();
     const prepared = await prepareSessionAction(svc, admission, dispatch);
     return await dispatchSessionAction(
       svc,
@@ -271,11 +293,14 @@ export async function admitSessionAction(
       dispatch,
       prepared.params,
       prepared.requiresSend,
+      permit,
     );
   } finally {
+    permit.finish();
     if (!dispatch.dispatched) {
       svc.active.delete(sessionId);
-      if (!settingsControl) svc.setAdmissionHolder();
+      permit.release();
+      svc.admissionState.arbiter.advance();
       if (dispatch.newlyPinnedDevice)
         await svc.attachmentStore.settle(dispatch.newlyPinnedDevice, sessionId, requestId);
     }
@@ -797,6 +822,7 @@ async function dispatchSessionAction(
   dispatch: ActionDispatch,
   params: Record<string, unknown> & { runtimeBootId: string },
   requiresSend: boolean,
+  permit: Awaited<ReturnType<typeof acquireWebUser>>,
 ) {
   const {
     hash,
@@ -843,6 +869,7 @@ async function dispatchSessionAction(
     control.priorUncertain = true;
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
   }
+  permit.ensureConnected();
   svc.rate(`control:${hash}`, 30);
   rememberRequest(svc.requests, requestId);
   trackOutcome(svc, hash, permission, {
@@ -856,7 +883,7 @@ async function dispatchSessionAction(
   control.dispatched = true;
   svc.requestTraces.get(res)?.markDispatched();
   let settingsConfirmed = false;
-  const release = releaseDispatch(svc, sessionId, !settingsControl);
+  const release = releaseDispatch(svc, sessionId, permit.release);
   const invoke = () =>
     svc.requestSession(params, undefined, restrictCodexNativePolicy, undefined, {
       ...(standaloneDelete && { standaloneDelete: true }),
@@ -869,6 +896,12 @@ async function dispatchSessionAction(
         : invoke(),
     )
     .then((result) => {
+      if (
+        (operation === "settings" || operation === "queue-resume") &&
+        snapshotField(result, "accepted") === true &&
+        svc.bootId === body.bootId
+      )
+        svc.scheduler?.sessionWorkChanged(sessionId);
       if (!settingsControl) return result;
       settingsConfirmed =
         correlatedControlOutcome(result, requestId, sessionId, params.runtimeBootId) !== undefined;
@@ -968,13 +1001,14 @@ export async function projectAgent(
       REMOTE_ERROR_CODES.capabilityUnavailable,
     );
   const result = await requestProjectAgent(method, body, {
-    request: (params) => {
-      if (method === "POST" && params.operation !== "lead-status" && svc.admission)
-        throw new WebAdmissionBusyError(svc.admissionHolder);
-      return assignmentControl
-        ? dispatchProjectAgentControl(request, params, assignmentControl)
-        : request(params);
-    },
+    request: (params) =>
+      method !== "POST" || params.operation === "lead-status"
+        ? request(params)
+        : withWebUser(svc, hash, res, params, () =>
+            assignmentControl
+              ? dispatchProjectAgentControl(request, params, assignmentControl)
+              : request(params),
+          ),
     accessIdentity: () =>
       JSON.stringify([
         svc.bootId,
@@ -1020,117 +1054,14 @@ export async function projectAgent(
   );
 }
 
-export async function prepareClaudeSettings(
-  svc: WebAccessService,
-  res: ConversationResponse,
-  hash: string,
-  body: Record<string, unknown>,
-) {
-  if (svc.options.mode === "lan")
-    throw new HttpError(
-      REMOTE_ERROR_CONTRACT.capabilityUnavailable.http.overrides.routeDenied,
-      REMOTE_ERROR_CODES.capabilityUnavailable,
-    );
-  if (Object.keys(body).some((key) => !["sessionId", "bootId", "expectedRevision"].includes(key)))
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidInput);
-  const device = svc.fullAccess(hash, "advancedControl");
-  svc.grant(hash, REMOTE_CAPABILITIES.device.settings);
-  const sessionId = svc.field(body.sessionId);
-  if (body.bootId !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-  if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0)
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidRevision);
-  if (
-    !svc.options.verifiedClaudeManaged ||
-    !svc.claudeSessionRequest ||
-    !svc.controlsEnabled(sessionId, device)
-  )
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionControlNotAllowed);
-  const workspaceId = await codexScope(svc, sessionId, hash, false);
-  if (svc.admission || svc.active.has(sessionId))
-    throw new WebAdmissionBusyError(svc.admissionHolder ?? svc.active.get(sessionId));
-  svc.active.set(sessionId, webControlLock("managedSettingsPrepare"));
-  let started = false;
-  try {
-    const capabilities = (await svc.runtime({
-      operation: "capabilities",
-      sessionId,
-      experimentalEnabled: true,
-    })) as {
-      executionMode?: string;
-      features?: Record<string, { available?: boolean; reason?: string }>;
-    };
-    if (
-      capabilities.executionMode !== "claude-managed" ||
-      capabilities.features?.settings?.available !== true
-    )
-      throw new HttpError(
-        409,
-        continuationPreflightReason(
-          capabilities.features?.settings?.reason,
-          REMOTE_ERROR_CODES.capabilityUnavailable,
-        ),
-      );
-    const live = (await svc.runtime({
-      operation: "live",
-      sessionId,
-      experimentalEnabled: true,
-    })) as {
-      runtimeBootId?: string;
-      revision?: number;
-    };
-    if (!live.runtimeBootId || live.revision !== body.expectedRevision)
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
-    if (svc.fullAccess(hash, "advancedControl").id !== device.id)
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
-    svc.grant(hash, REMOTE_CAPABILITIES.device.settings);
-    if (!(await svc.workspaceAllowed(workspaceId, device)))
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-    if (svc.fullAccess(hash, "advancedControl").id !== device.id)
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
-    svc.grant(hash, REMOTE_CAPABILITIES.device.settings);
-    if (body.bootId !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-    const params = {
-      operation: "settings-prepare",
-      sessionId,
-      deviceId: device.id,
-      runtimeBootId: live.runtimeBootId,
-      expectedRevision: body.expectedRevision,
-      experimentalEnabled: true,
-    };
-    // Initialization has no command receipt. Keep only this session reserved
-    // until the real preparation settles, even if the HTTP request times out.
-    const pending = svc.claudeSessionRequest(params).finally(() => {
-      svc.active.delete(sessionId);
-      notifyControlChanged(svc, sessionId);
-    });
-    started = true;
-    const settings = await svc.runtime(params, pending);
-    if (body.bootId !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-    if (svc.fullAccess(hash, "advancedControl").id !== device.id)
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
-    svc.grant(hash, REMOTE_CAPABILITIES.device.settings);
-    await codexScope(svc, sessionId, hash, false);
-    if (body.bootId !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-    if (svc.fullAccess(hash, "advancedControl").id !== device.id)
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
-    svc.grant(hash, REMOTE_CAPABILITIES.device.settings);
-    return svc.json(res, 200, {
-      sessionId,
-      ...projectSettings(settings, undefined, svc.isFullAccess(svc.grant(hash))),
-    });
-  } finally {
-    if (!started) {
-      svc.active.delete(sessionId);
-    }
-  }
-}
-
 export async function controlReceipt(
   svc: WebAccessService,
   requestId: string,
   deviceId: string,
   control: { priorUncertain: boolean },
 ): Promise<Record<string, unknown> | undefined> {
+  const refused = svc.admissionState.undispatched.get({ requestId, deviceId });
+  if (refused) return refused;
   if (svc.requests.has(requestId)) control.priorUncertain = true;
   if (!svc.options.receiptRequest) return;
   const alreadyUncertain = control.priorUncertain;
@@ -1300,168 +1231,176 @@ export async function manage(
     params.sessionId = svc.field(body.sessionId);
   }
   const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
-  if (svc.admission || (sessionId && svc.active.has(sessionId)))
-    throw new WebAdmissionBusyError(
-      svc.admissionHolder ?? (sessionId ? svc.active.get(sessionId) : undefined),
-    );
   if (agent !== "claude-code" && svc.requests.has(requestId)) {
     control.priorUncertain = true;
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.duplicateRequest);
   }
   const stamp = svc.grantStamp(hash);
-  const session = sessionId ? await svc.catalogSession(sessionId) : undefined;
-  const workspaceId =
-    operation === "create"
-      ? params.workspaceId
-      : session && (!claude || session.agent === agent)
-        ? session.workspace_id
-        : undefined;
-  if (
-    typeof workspaceId !== "string" ||
-    !(await svc.workspaceAllowed(workspaceId, svc.grant(hash)))
-  )
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-  if (body.bootId !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-  if (stamp !== svc.grantStamp(hash))
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
-  if (releasing || ending) {
-    if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0)
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidRevision);
-    const live = await svc.runtime({ operation: "live", sessionId, experimentalEnabled: true });
-    params.expectedRevision = body.expectedRevision;
-    params.runtimeBootId = svc.field(snapshotField(live, "runtimeBootId"));
-    if (ending) params.endOwnedProcess = true;
-  }
-  svc.grant(hash, REMOTE_CAPABILITIES.device.manage);
-  if (creationNeedsFullAccess) svc.fullAccess(hash);
-  if (params.mode === "plan") svc.grant(hash, REMOTE_CAPABILITIES.device.settings);
-  if (body.bootId !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-  if (stamp !== svc.grantStamp(hash))
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
-  if (svc.admission || (sessionId && svc.active.has(sessionId)))
-    throw new WebAdmissionBusyError(
-      svc.admissionHolder ?? (sessionId ? svc.active.get(sessionId) : undefined),
-    );
-  if (agent !== "claude-code" && svc.requests.has(requestId)) {
-    control.priorUncertain = true;
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.duplicateRequest);
-  }
-  svc.rate(`control:${hash}`, 30);
-  svc.setAdmissionHolder(webControlLock(operation));
-  rememberRequest(svc.requests, requestId);
-  control.dispatched = true;
-  svc.requestTraces.get(res)?.markDispatched();
-  const receipt = claude ? svc.options.receiptRequest : undefined;
-  const pending = Promise.resolve()
-    .then(() =>
-      receipt
-        ? dispatchClaude(managedRequest!, receipt, params)
-        : agent === "codex" && operation === "reconcile"
-          ? svc.requestSession(
-              params,
-              "codex",
-              !svc.isFullAccess(svc.grant(hash, REMOTE_CAPABILITIES.device.manage)),
-            )
-          : managedRequest!(params),
-    )
-    .finally(() => {
-      svc.setAdmissionHolder();
-      // A managed request may settle after the HTTP timeout, including create
-      // before a session id is known. Wake receipt reconciliation in either case.
-      notifyControlChanged(svc, sessionId ?? "");
-    });
-  if (releasing && sessionId)
-    void pending.then(
-      (reply) => {
-        if (snapshotField(reply, "accepted") === true) svc.scheduler?.sessionReleased(sessionId);
-      },
-      () => undefined,
-    );
-  if (operation === "reconcile" && sessionId)
-    void pending.then(
-      (reply) => {
-        if (
-          body.bootId === svc.bootId &&
-          snapshotField(reply, "requestId") === requestId &&
-          snapshotField(reply, "sessionId") === sessionId &&
-          snapshotField(reply, "reconciled") === true
-        )
-          svc.receiptObservation.wakeSession(sessionId);
-      },
-      () => undefined,
-    );
-  const result = (await svc.runtime(params, pending)) as ManagedActionResult;
-  svc.grant(hash, REMOTE_CAPABILITIES.device.manage);
-  if (body.bootId !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-  if (verifyPolicyReply && result?.accepted === true && result.policyId !== params.policyId) {
-    // Creation is empty: without permission proof the client must retain the first message.
-    control.dispatched = false;
-    control.priorUncertain = false;
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.createPermissionUnconfirmed);
-  }
-  if (operation !== "reconcile" && result?.accepted !== true) {
+  const permit = await acquireWebUser(svc, {
+    operation,
+    sessionId,
+    res,
+    control,
+    workspaceId: typeof params.workspaceId === "string" ? params.workspaceId : undefined,
+    identity: { requestId, deviceId: String(params.deviceId) },
+  });
+  permit.holder.agent = agent;
+  let dispatched = false;
+  try {
+    const session = sessionId ? await svc.catalogSession(sessionId) : undefined;
+    const workspaceId =
+      operation === "create"
+        ? params.workspaceId
+        : session && (!claude || session.agent === agent)
+          ? session.workspace_id
+          : undefined;
     if (
-      result?.accepted === false &&
-      result.completed === false &&
-      result.requestId === requestId &&
-      result.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched
-    ) {
+      typeof workspaceId !== "string" ||
+      !(await svc.workspaceAllowed(workspaceId, svc.grant(hash)))
+    )
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+    if (body.bootId !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+    if (stamp !== svc.grantStamp(hash))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+    if (releasing || ending) {
+      if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0)
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidRevision);
+      const live = await svc.runtime({ operation: "live", sessionId, experimentalEnabled: true });
+      params.expectedRevision = body.expectedRevision;
+      params.runtimeBootId = svc.field(snapshotField(live, "runtimeBootId"));
+      if (ending) params.endOwnedProcess = true;
+    }
+    svc.grant(hash, REMOTE_CAPABILITIES.device.manage);
+    if (creationNeedsFullAccess) svc.fullAccess(hash);
+    if (params.mode === "plan") svc.grant(hash, REMOTE_CAPABILITIES.device.settings);
+    if (body.bootId !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+    if (stamp !== svc.grantStamp(hash))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+    if (agent !== "claude-code" && svc.requests.has(requestId)) {
+      control.priorUncertain = true;
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.duplicateRequest);
+    }
+    svc.rate(`control:${hash}`, 30);
+    permit.ensureConnected();
+    dispatched = true;
+    rememberRequest(svc.requests, requestId);
+    control.dispatched = true;
+    svc.requestTraces.get(res)?.markDispatched();
+    const receipt = claude ? svc.options.receiptRequest : undefined;
+    const pending = Promise.resolve()
+      .then(() =>
+        receipt
+          ? dispatchClaude(managedRequest!, receipt, params)
+          : agent === "codex" && operation === "reconcile"
+            ? svc.requestSession(
+                params,
+                "codex",
+                !svc.isFullAccess(svc.grant(hash, REMOTE_CAPABILITIES.device.manage)),
+              )
+            : managedRequest!(params),
+      )
+      .finally(() => {
+        permit.release();
+        // A managed request may settle after the HTTP timeout, including create
+        // before a session id is known. Wake receipt reconciliation in either case.
+        notifyControlChanged(svc, sessionId ?? "");
+      });
+    if (releasing && sessionId)
+      void pending.then(
+        (reply) => {
+          if (snapshotField(reply, "accepted") === true) svc.scheduler?.sessionReleased(sessionId);
+        },
+        () => undefined,
+      );
+    if (operation === "reconcile" && sessionId)
+      void pending.then(
+        (reply) => {
+          if (
+            body.bootId === svc.bootId &&
+            snapshotField(reply, "requestId") === requestId &&
+            snapshotField(reply, "sessionId") === sessionId &&
+            snapshotField(reply, "reconciled") === true
+          )
+            svc.receiptObservation.wakeSession(sessionId);
+        },
+        () => undefined,
+      );
+    const result = (await svc.runtime(params, pending)) as ManagedActionResult;
+    svc.grant(hash, REMOTE_CAPABILITIES.device.manage);
+    if (body.bootId !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+    if (verifyPolicyReply && result?.accepted === true && result.policyId !== params.policyId) {
+      // Creation is empty: without permission proof the client must retain the first message.
       control.dispatched = false;
       control.priorUncertain = false;
-      const safeReasons: readonly RemoteErrorCode[] = [
-        REMOTE_ERROR_CODES.webBusy,
-        REMOTE_ERROR_CODES.unverifiedInstallation,
-        REMOTE_ERROR_CODES.claudeSessionFingerprintChanged,
-        REMOTE_ERROR_CODES.sessionBusy,
-        REMOTE_ERROR_CODES.sessionCompacting,
-        REMOTE_ERROR_CODES.sessionReleased,
-        REMOTE_ERROR_CODES.sessionRetiring,
-        REMOTE_ERROR_CODES.staleClaudeRevision,
-        REMOTE_ERROR_CODES.codexOwnerBusy,
-        REMOTE_ERROR_CODES.codexCliVersionTooOld,
-        REMOTE_ERROR_CODES.codexCliUnavailable,
-        REMOTE_ERROR_CODES.codexCliVersionUnavailable,
-        REMOTE_ERROR_CODES.codexOwnerCheckUnavailable,
-        REMOTE_ERROR_CODES.platformUnsupported,
-        REMOTE_ERROR_CODES.unsupportedCodexCliVersion,
-        REMOTE_ERROR_CODES.unsupportedModelDetail,
-        REMOTE_ERROR_CODES.unsupportedEffortDetail,
-        REMOTE_ERROR_CODES.unsupportedServiceTierDetail,
-        REMOTE_ERROR_CODES.claudeStartupModelsUnavailable,
-        REMOTE_ERROR_CODES.sessionManagedByAnotherRuntime,
-        REMOTE_ERROR_CODES.pauseOriginalGoalBeforeHandoff,
-        REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
-        REMOTE_ERROR_CODES.codexPolicyMismatch,
-        REMOTE_ERROR_CODES.codexWorkspaceMismatch,
-        REMOTE_ERROR_CODES.codexSandboxMismatch,
-        REMOTE_ERROR_CODES.codexWritableRootsMismatch,
-        REMOTE_ERROR_CODES.remoteEnvironmentNotSupported,
-        REMOTE_ERROR_CODES.dshRuntimeOffline,
-        REMOTE_ERROR_CODES.dshCreateAmbiguous,
-        REMOTE_ERROR_CODES.dshModelsUnavailable,
-        REMOTE_ERROR_CODES.dshCreateModelSelectionUnsupported,
-        REMOTE_ERROR_CODES.dshCreateModelNotApplied,
-        REMOTE_ERROR_CODES.dshCreatePermissionSelectionUnsupported,
-        REMOTE_ERROR_CODES.dshCreatePermissionNotApplied,
-        REMOTE_ERROR_CODES.invalidPolicy,
-        // Starting DeepSeek Harness in the background, and a session another DSH holds.
-        REMOTE_ERROR_CODES.dshStartFailed,
-        REMOTE_ERROR_CODES.dshVersionUnsupported,
-        REMOTE_ERROR_CODES.dshLauncherUnavailable,
-        REMOTE_ERROR_CODES.dshExited,
-        REMOTE_ERROR_CODES.dshSessionInUse,
-        REMOTE_ERROR_CODES.workspaceUnavailable,
-      ];
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.createPermissionUnconfirmed);
+    }
+    if (operation !== "reconcile" && result?.accepted !== true) {
+      if (
+        result?.accepted === false &&
+        result.completed === false &&
+        result.requestId === requestId &&
+        result.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched
+      ) {
+        control.dispatched = false;
+        control.priorUncertain = false;
+        const safeReasons: readonly RemoteErrorCode[] = [
+          REMOTE_ERROR_CODES.webBusy,
+          REMOTE_ERROR_CODES.unverifiedInstallation,
+          REMOTE_ERROR_CODES.claudeSessionFingerprintChanged,
+          REMOTE_ERROR_CODES.sessionBusy,
+          REMOTE_ERROR_CODES.sessionCompacting,
+          REMOTE_ERROR_CODES.sessionReleased,
+          REMOTE_ERROR_CODES.sessionRetiring,
+          REMOTE_ERROR_CODES.staleClaudeRevision,
+          REMOTE_ERROR_CODES.codexOwnerBusy,
+          REMOTE_ERROR_CODES.codexCliVersionTooOld,
+          REMOTE_ERROR_CODES.codexCliUnavailable,
+          REMOTE_ERROR_CODES.codexCliVersionUnavailable,
+          REMOTE_ERROR_CODES.codexOwnerCheckUnavailable,
+          REMOTE_ERROR_CODES.platformUnsupported,
+          REMOTE_ERROR_CODES.unsupportedCodexCliVersion,
+          REMOTE_ERROR_CODES.unsupportedModelDetail,
+          REMOTE_ERROR_CODES.unsupportedEffortDetail,
+          REMOTE_ERROR_CODES.unsupportedServiceTierDetail,
+          REMOTE_ERROR_CODES.claudeStartupModelsUnavailable,
+          REMOTE_ERROR_CODES.sessionManagedByAnotherRuntime,
+          REMOTE_ERROR_CODES.pauseOriginalGoalBeforeHandoff,
+          REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+          REMOTE_ERROR_CODES.codexPolicyMismatch,
+          REMOTE_ERROR_CODES.codexWorkspaceMismatch,
+          REMOTE_ERROR_CODES.codexSandboxMismatch,
+          REMOTE_ERROR_CODES.codexWritableRootsMismatch,
+          REMOTE_ERROR_CODES.remoteEnvironmentNotSupported,
+          REMOTE_ERROR_CODES.dshRuntimeOffline,
+          REMOTE_ERROR_CODES.dshCreateAmbiguous,
+          REMOTE_ERROR_CODES.dshModelsUnavailable,
+          REMOTE_ERROR_CODES.dshCreateModelSelectionUnsupported,
+          REMOTE_ERROR_CODES.dshCreateModelNotApplied,
+          REMOTE_ERROR_CODES.dshCreatePermissionSelectionUnsupported,
+          REMOTE_ERROR_CODES.dshCreatePermissionNotApplied,
+          REMOTE_ERROR_CODES.invalidPolicy,
+          // Starting DeepSeek Harness in the background, and a session another DSH holds.
+          REMOTE_ERROR_CODES.dshStartFailed,
+          REMOTE_ERROR_CODES.dshVersionUnsupported,
+          REMOTE_ERROR_CODES.dshLauncherUnavailable,
+          REMOTE_ERROR_CODES.dshExited,
+          REMOTE_ERROR_CODES.dshSessionInUse,
+          REMOTE_ERROR_CODES.workspaceUnavailable,
+        ];
+        throw new HttpError(
+          409,
+          safeReasons.find((reason) => reason === result.reason) ??
+            continuationPreflightReason(result.reason),
+        );
+      }
       throw new HttpError(
-        409,
-        safeReasons.find((reason) => reason === result.reason) ??
-          continuationPreflightReason(result.reason),
+        REMOTE_ERROR_CONTRACT.outcomeUnknown.http.overrides.runtimeResponseUnconfirmed,
+        REMOTE_ERROR_CODES.outcomeUnknown,
       );
     }
-    throw new HttpError(
-      REMOTE_ERROR_CONTRACT.outcomeUnknown.http.overrides.runtimeResponseUnconfirmed,
-      REMOTE_ERROR_CODES.outcomeUnknown,
-    );
+    return svc.json(res, 200, result);
+  } finally {
+    permit.finish();
+    if (!dispatched) permit.release();
   }
-  return svc.json(res, 200, result);
 }

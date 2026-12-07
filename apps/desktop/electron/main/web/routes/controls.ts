@@ -1,4 +1,7 @@
+import { prepareClaudeSettings } from "../claude-settings-prepare";
+import { acquireWebUser } from "../user-admission";
 import {
+  isLiveSessionAgent,
   REMOTE_CAPABILITIES,
   REMOTE_CONTROL_OUTCOMES,
   parseRemoteErrorCode,
@@ -43,7 +46,6 @@ import {
   admitSessionAction,
   terminalAttachmentInput,
   projectAgent,
-  prepareClaudeSettings,
   manage,
 } from "../session-actions";
 import { rememberRequest } from "../web-control-state";
@@ -66,6 +68,7 @@ import {
 import { optionalString, resolveContextResources } from "../session-projection";
 import {
   codexScope,
+  sessionScope,
   lanCodexScopeAllowed,
   approvalAuditSource,
   recordExpiredApproval,
@@ -256,7 +259,9 @@ export async function handleControlPost(
   const prior = await svc.controlReceipt(requestId, svc.grant(hash, permission).id, control);
   const sessionId = svc.field(body.sessionId);
   const parallelStop = stopDuringClaudeSend(svc.active, operation, sessionId);
-  if (svc.isFullAccess(svc.grant(hash))) await codexScope(svc, sessionId, hash, false);
+  const scopeBeforeWaiting = svc.isFullAccess(svc.grant(hash))
+    ? await sessionScope(svc, sessionId, hash, false)
+    : undefined;
   if (body.historyReferences !== undefined || prior?.historyInputHash)
     await historyTargetScope(svc, sessionId, hash);
   if (!svc.controlsEnabled(sessionId, svc.grant(hash)))
@@ -322,8 +327,6 @@ export async function handleControlPost(
     control.priorUncertain = true;
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.duplicateRequest);
   }
-  if (svc.active.has(sessionId) && !parallelStop)
-    throw new WebAdmissionBusyError(svc.active.get(sessionId));
   if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidRevision);
   const params: Record<string, unknown> = {
@@ -345,14 +348,47 @@ export async function handleControlPost(
     interactionDecisionId,
   );
   let historyScopeKey: string | undefined;
-  if (svc.admission && !parallelStop) throw new WebAdmissionBusyError(svc.admissionHolder);
   svc.rate(`control:${hash}`, 30);
-  if (!interactionDecisionId) rememberRequest(svc.requests, requestId);
-  const slot = parallelStop ? undefined : reserveTurnAdmission(svc, operation, sessionId);
   const boot = svc.bootId;
+  const accessBeforeWaiting = svc.grantStamp(hash);
+  const permit = parallelStop
+    ? undefined
+    : await acquireWebUser(svc, {
+        operation,
+        sessionId,
+        workspaceId: scopeBeforeWaiting?.workspace_id,
+        res,
+        control,
+        identity: { requestId, deviceId: String(params.deviceId) },
+      });
+  if (permit && isLiveSessionAgent(scopeBeforeWaiting?.agent))
+    permit.holder.agent = scopeBeforeWaiting.agent;
+  const slot = permit && reserveTurnAdmission(svc, operation, sessionId, permit);
   let dispatched = false;
   let newlyPinnedDevice: string | undefined;
   try {
+    const current = svc.grant(hash, permission);
+    if (svc.bootId !== boot || body.bootId !== boot)
+      throw HttpError.fromContract(
+        interactionDecisionId
+          ? REMOTE_ERROR_CONTRACT.interactionExpired
+          : REMOTE_ERROR_CONTRACT.staleBoot,
+      );
+    if (accessBeforeWaiting !== svc.grantStamp(hash) || current.id !== params.deviceId)
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+    if (
+      scopeBeforeWaiting !== undefined &&
+      (await codexScope(svc, sessionId, hash, false)) !== scopeBeforeWaiting.workspace_id
+    )
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+    if (scopeBeforeWaiting !== undefined && accessBeforeWaiting !== svc.grantStamp(hash))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+    if (!claudeReplay && svc.requests.has(requestId)) {
+      control.priorUncertain = true;
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.duplicateRequest);
+    }
+    permit?.ensureConnected();
+    if (!interactionDecisionId) rememberRequest(svc.requests, requestId);
     const snapshot = (await svc.runtime({
       operation: "live",
       sessionId,
@@ -709,6 +745,8 @@ export async function handleControlPost(
     params.runtimeBootId = snapshot.runtimeBootId;
     carryClaudeSendAdmission(params, snapshot);
     const dispatch = async (phase?: Exclude<ClaudeSendPhase, "wait">) => {
+      permit?.ensureConnected();
+      if (boot !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
       rememberRequest(svc.requests, requestId);
       dispatched = control.dispatched = true;
       svc.requestTraces.get(res)?.markDispatched();
@@ -819,6 +857,7 @@ export async function handleControlPost(
     });
     return svc.json(res, 200, result);
   } finally {
+    permit?.finish();
     if (!dispatched && !parallelStop) {
       if (newlyPinnedDevice)
         await svc.attachmentStore.settle(newlyPinnedDevice, sessionId, requestId);

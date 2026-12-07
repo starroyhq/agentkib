@@ -462,12 +462,14 @@ export function matchSessionRead(
       const requestId = svc.field(path.slice(REMOTE_ROUTE_PREFIXES.requests.length), 128);
       if (!/^[a-f0-9-]{36}$/i.test(requestId))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidInput);
-      if (!svc.options.receiptRequest)
+      const refused = svc.admissionState.undispatched.get({ requestId, deviceId: device.id });
+      if (!refused && !svc.options.receiptRequest)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.receiptUnavailable);
-      const result = (await svc.runtime(
-        { operation: "receipt" },
-        svc.options.receiptRequest({ requestId, deviceId: device.id }),
-      )) as {
+      const result = (refused ??
+        (await svc.runtime(
+          { operation: "receipt" },
+          svc.options.receiptRequest!({ requestId, deviceId: device.id }),
+        ))) as {
         found: boolean;
         requestId: string;
         sessionId?: string;

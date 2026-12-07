@@ -9,6 +9,7 @@ import {
   isTraceHostOperation,
   LOCAL_RUNTIME_TRACE_HOST_METHOD,
   localRuntimeTraceReason,
+  type LocalRuntimeAdmissionWait,
   type LocalRuntimeTraceEvent,
   type LocalRuntimeTraceLockHolder,
   type LocalRuntimeTraceResult,
@@ -136,6 +137,7 @@ export class WebRequestTraces extends WeakMap<ConversationResponse, WebRequestTr
       runtimeError || error instanceof RuntimeUnavailableError,
       runtimeError ? fields(error.data)?.detail : undefined,
       error instanceof WebAdmissionBusyError ? error.lockHolder : undefined,
+      error instanceof WebAdmissionBusyError ? error.admissionWait : undefined,
     );
   }
 
@@ -173,6 +175,7 @@ export class WebRequestTrace {
     dispatchFailure = false,
     detail?: unknown,
     lockHolder?: LocalRuntimeTraceLockHolder,
+    admissionWait?: LocalRuntimeAdmissionWait,
   ) {
     if (this.#finished) return;
     if (status === 200) traceHostReceipt(this.record, this.receiptRequestId, data, this.transport);
@@ -182,6 +185,12 @@ export class WebRequestTrace {
       localRuntimeTraceReason(reply?.reason) ??
       localRuntimeTraceReason(detail) ??
       localRuntimeTraceReason(reply?.error);
+    const admission = code === REMOTE_ERROR_CODES.operationBusy && {
+      ...(lockHolder && {
+        lockHolder: { ...lockHolder, heldMs: Math.max(0, Date.now() - lockHolder.startedAt) },
+      }),
+      ...(admissionWait && { admissionWait }),
+    };
     const timeout =
       (status === 408 && code === REMOTE_ERROR_CODES.historyReadTimeout) ||
       (status === 504 &&
@@ -199,7 +208,7 @@ export class WebRequestTrace {
         stage,
         outcome: "unknown",
         reason: code ?? REMOTE_ERROR_CODES.outcomeUnknown,
-        ...(code === REMOTE_ERROR_CODES.operationBusy && lockHolder && { lockHolder }),
+        ...admission,
       });
     } else if (
       !timeout &&
@@ -222,7 +231,7 @@ export class WebRequestTrace {
         stage,
         outcome: refused ? "refused" : "failed",
         reason: code ?? REMOTE_ERROR_CODES.requestFailed,
-        ...(code === REMOTE_ERROR_CODES.operationBusy && lockHolder && { lockHolder }),
+        ...admission,
       });
     } else {
       this.finish({

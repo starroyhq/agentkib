@@ -1,3 +1,4 @@
+import { acquireWebUser } from "../user-admission";
 import { randomInt } from "node:crypto";
 import {
   REMOTE_CAPABILITIES,
@@ -8,7 +9,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import { PUSH_REF, type Credential, type PushSubscription } from "../access-state";
 import { isReadStateUpdateBody } from "../read-state-request";
-import { HttpError, WebAdmissionBusyError } from "../http-error";
+import { HttpError } from "../http-error";
 import { tryPairingCode } from "../pairing-code";
 import * as sessionReads from "../session-read-routes";
 import { confirmedReadResultId, type ConversationResponse } from "../conversation-transport";
@@ -522,7 +523,20 @@ export function matchAttachmentUpload(
       const device = svc.grant(hash, REMOTE_CAPABILITIES.device.attachments);
       const sessionId = svc.field(url.searchParams.get("sessionId"));
       const workspaceId = await codexScope(svc, sessionId, hash, false);
-      if (svc.admission) throw new WebAdmissionBusyError(svc.admissionHolder);
+      const stamp = svc.grantStamp(hash);
+      const permit = await acquireWebUser(svc, { operation: "attachments", sessionId, res });
+      try {
+        svc.grant(hash, REMOTE_CAPABILITIES.device.attachments);
+        if (
+          stamp !== svc.grantStamp(hash) ||
+          (await codexScope(svc, sessionId, hash, false)) !== workspaceId
+        )
+          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+        permit.ensureConnected();
+      } finally {
+        permit.release();
+        permit.finish();
+      }
       const capabilities = (await svc.runtime({
         operation: "capabilities",
         sessionId,

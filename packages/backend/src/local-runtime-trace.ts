@@ -9,6 +9,8 @@ import {
   REMOTE_ROUTE,
   RUNTIME_METHODS,
   SESSION_SCOPE_REFUSAL_REASONS,
+  isLiveSessionAgent,
+  type LiveSessionAgent,
   type RemoteErrorCode,
   type SessionScopeRefusalReason,
 } from "@agentkib/runtime-protocol";
@@ -103,7 +105,13 @@ export type LocalRuntimeTraceStage = (typeof traceStages)[number];
 export interface LocalRuntimeTraceLockHolder {
   operation: string;
   startedAt: number;
+  sessionFingerprint?: string;
+  agent?: LiveSessionAgent;
+  itemKind?: "queue" | "goal" | "report" | "continue";
+  heldMs?: number;
 }
+
+export type LocalRuntimeAdmissionWait = { queued: boolean; waitedMs: number; timedOut: boolean };
 
 export type LocalRuntimeTraceResult = { stage: LocalRuntimeTraceStage } & (
   | { outcome: "completed" | "accepted"; reason?: never }
@@ -111,6 +119,7 @@ export type LocalRuntimeTraceResult = { stage: LocalRuntimeTraceStage } & (
       outcome: "refused" | "failed" | "unknown" | "cancelled" | "partial";
       reason: RemoteErrorCode;
       lockHolder?: LocalRuntimeTraceLockHolder;
+      admissionWait?: LocalRuntimeAdmissionWait;
     }
 );
 
@@ -419,6 +428,7 @@ const traceSessionOperations = new Set<string>([
   "resources",
   "resume-command",
   "schedule-dispatch",
+  "attachments",
   "schedule-list",
   "schedule-prepare",
   "schedule-recover",
@@ -663,15 +673,44 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
       if (result) {
         delete base.session;
         const holder = object(value.lockHolder);
-        const lockHolder =
+        const lockHolder: LocalRuntimeTraceLockHolder | undefined =
           base.method === LOCAL_RUNTIME_TRACE_HOST_METHOD &&
           result.reason === REMOTE_ERROR_CODES.operationBusy &&
           isTraceHostOperation(holder?.operation) &&
           counter(holder?.startedAt) &&
           holder.startedAt <= MAX_TIME_MS
-            ? { operation: holder.operation, startedAt: holder.startedAt }
+            ? {
+                operation: holder.operation,
+                startedAt: holder.startedAt,
+                ...(typeof holder.sessionFingerprint === "string" &&
+                  /^[a-f0-9]{24}$/.test(holder.sessionFingerprint) && {
+                    sessionFingerprint: holder.sessionFingerprint,
+                  }),
+                ...(isLiveSessionAgent(holder.agent) && { agent: holder.agent }),
+                ...((holder.itemKind === "queue" ||
+                  holder.itemKind === "goal" ||
+                  holder.itemKind === "report" ||
+                  holder.itemKind === "continue") && {
+                  itemKind: holder.itemKind,
+                }),
+                ...(duration(holder.heldMs) && { heldMs: holder.heldMs }),
+              }
             : undefined;
-        return { ...base, ...result, ...(lockHolder && { lockHolder }) };
+        const wait = object(value.admissionWait);
+        const admissionWait =
+          base.method === LOCAL_RUNTIME_TRACE_HOST_METHOD &&
+          result.reason === REMOTE_ERROR_CODES.operationBusy &&
+          typeof wait?.queued === "boolean" &&
+          typeof wait.timedOut === "boolean" &&
+          duration(wait.waitedMs)
+            ? { queued: wait.queued, timedOut: wait.timedOut, waitedMs: wait.waitedMs }
+            : undefined;
+        return {
+          ...base,
+          ...result,
+          ...(lockHolder && { lockHolder }),
+          ...(admissionWait && { admissionWait }),
+        };
       }
       if (value.stage !== undefined || value.outcome !== undefined || value.reason !== undefined)
         break;

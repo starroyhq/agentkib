@@ -1,3 +1,4 @@
+import { acquireWebUser } from "./user-admission";
 import { traceHostControlReceived, traceHostReceipt, WebRequestTrace } from "./request-trace";
 import {
   CONVERSATION_PROTOCOL_VERSION,
@@ -70,7 +71,11 @@ export function setSharedRuntimePrimary(svc: WebAccessService, primary: boolean)
   svc.scheduler?.setSharedRuntimePrimary(primary);
 }
 
-export async function localClaude(svc: WebAccessService, input: unknown): Promise<unknown> {
+export async function localClaude(
+  svc: WebAccessService,
+  input: unknown,
+  signal?: AbortSignal,
+): Promise<unknown> {
   if (!svc.claudeSessionRequest || !svc.options.receiptRequest)
     throw new Error("runtime_unavailable");
   if (
@@ -148,33 +153,44 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
     }
   }
   const reserve = mutation && !stopDuringClaudeSend(svc.active, operation, sessionId);
-  if (reserve && (svc.admission || (sessionId && svc.active.has(sessionId)))) {
-    const trace =
-      svc.options.traceRequest && new WebRequestTrace(operation, svc.options.traceRequest);
-    const control = { priorUncertain: true };
-    if (requestId) {
-      control.priorUncertain = svc.requests.has(requestId);
-      try {
-        await svc.controlReceipt(requestId, CLAUDE_LOCAL_OWNER, control);
-      } catch {
-        control.priorUncertain = true;
-      }
-    }
-    const reply = {
-      accepted: false,
-      completed: false,
-      requestId,
-      controlOutcome: control.priorUncertain
-        ? REMOTE_CONTROL_OUTCOMES.unknown
-        : REMOTE_CONTROL_OUTCOMES.notDispatched,
-      error: svc.admission ? REMOTE_ERROR_CODES.operationBusy : REMOTE_ERROR_CODES.outcomeUnknown,
-    };
-    if (reply.error === REMOTE_ERROR_CODES.operationBusy)
-      trace?.respond(409, reply, false, undefined, svc.admissionHolder);
-    return reply;
-  }
-  const slot = reserve ? reserveTurnAdmission(svc, operation, sessionId) : undefined;
   const boot = svc.bootId;
+  const control = { priorUncertain: !!requestId && svc.requests.has(requestId) };
+  let slot: ReturnType<typeof reserveTurnAdmission> | undefined;
+  let permit: Awaited<ReturnType<typeof acquireWebUser>> | undefined;
+  if (reserve) {
+    try {
+      permit = await acquireWebUser(svc, {
+        operation,
+        sessionId,
+        identity: requestId ? { requestId, deviceId: CLAUDE_LOCAL_OWNER } : undefined,
+        signal,
+        control,
+      });
+      permit.holder.agent = "claude-code";
+      slot = reserveTurnAdmission(svc, operation, sessionId, permit);
+    } catch (error) {
+      if (!(error instanceof HttpError)) throw error;
+      const reply = {
+        accepted: false,
+        completed: false,
+        requestId,
+        controlOutcome: control.priorUncertain
+          ? REMOTE_CONTROL_OUTCOMES.unknown
+          : REMOTE_CONTROL_OUTCOMES.notDispatched,
+        error: error.code,
+      };
+      if (error instanceof WebAdmissionBusyError && svc.options.traceRequest)
+        new WebRequestTrace(operation, svc.options.traceRequest).respond(
+          409,
+          reply,
+          false,
+          undefined,
+          error.lockHolder,
+          error.admissionWait,
+        );
+      return reply;
+    }
+  }
   let dispatched = false;
   let released = false;
   let approvalAudit: SessionApprovalAuditContext | undefined =
@@ -190,6 +206,8 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
           ? workspaceResumeConfirmation(body, operation, true)
           : undefined;
       if (dispatching) {
+        permit?.ensureConnected();
+        if (boot !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
         dispatched = true;
         if (requestId) rememberRequest(svc.requests, requestId);
         if (sessionId && requestId && operation !== "reconcile") {
@@ -229,7 +247,10 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
         expiredApproval: (snapshot, params) => {
           if (approvalAudit) void recordExpiredApproval(svc, approvalAudit, snapshot, params);
         },
-        receipt: svc.options.receiptRequest,
+        receipt: (input) =>
+          Promise.resolve(
+            svc.admissionState.undispatched.get(input) ?? svc.options.receiptRequest!(input),
+          ),
         sawDispatch: (id) => svc.requests.has(id),
         attachments: svc.attachmentStore,
         history: async (body) => {
@@ -282,6 +303,7 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
     return result;
   } finally {
     slot?.release();
+    permit?.finish();
     if (mutation) {
       notifyControlChanged(svc, sessionId ?? "");
       if (released && sessionId) svc.scheduler?.sessionReleased(sessionId);
@@ -401,6 +423,7 @@ export async function localRequest(
   body?: unknown,
   upload?: Uint8Array,
   readSignal?: AbortSignal,
+  senderSignal?: AbortSignal,
 ) {
   if (!path.startsWith("/")) path = `/${path}`;
   if (svc.options.mode === "lan" || !isConversationPath(path, body !== undefined || !!upload))
@@ -420,12 +443,15 @@ export async function localRequest(
     if (trace) trace.cancelled = true;
     res.destroy();
   };
+  const disconnect = () => res.destroy();
   try {
     if (readSignal && (upload || !isHistoryReadConversationPath(path)))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.historyReadRouteRequired);
     if (readSignal?.aborted)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.historyRequestCancelled);
     readSignal?.addEventListener("abort", cancelRead, { once: true });
+    if (senderSignal?.aborted) disconnect();
+    senderSignal?.addEventListener("abort", disconnect, { once: true });
     if (
       path.includes(REMOTE_ROUTE_PREFIXES.files) ||
       path.includes(REMOTE_ROUTE.artifacts) ||
@@ -482,6 +508,7 @@ export async function localRequest(
     return response;
   } finally {
     readSignal?.removeEventListener("abort", cancelRead);
+    senderSignal?.removeEventListener("abort", disconnect);
   }
 }
 
@@ -519,23 +546,43 @@ export function settleOutcome(svc: WebAccessService, sessionId: string, requestI
   if (svc.receiptObservation.finish(sessionId, requestId)) notifyControlChanged(svc, sessionId);
 }
 
-export function releaseDispatch(svc: WebAccessService, sessionId: string, shared: boolean) {
+export function releaseDispatch(
+  svc: WebAccessService,
+  sessionId: string,
+  releaseGlobal?: () => void,
+) {
   let ownsReservation = true;
   return () => {
     if (!ownsReservation) return;
     ownsReservation = false;
     svc.active.delete(sessionId);
-    if (shared) svc.setAdmissionHolder();
+    releaseGlobal?.();
+    svc.admissionState.arbiter.advance();
     notifyControlChanged(svc, sessionId);
   };
 }
 
-export function reserveTurnAdmission(svc: WebAccessService, operation: string, sessionId?: string) {
-  return reserveWebTurn(svc.active, sessionId, operation, {
-    held: () => svc.admission,
-    set: (holder) => svc.setAdmissionHolder(holder),
-    events: svc.controlEvents,
+export function reserveTurnAdmission(
+  svc: WebAccessService,
+  operation: string,
+  sessionId: string | undefined,
+  permit: Awaited<ReturnType<typeof acquireWebUser>>,
+) {
+  const arbiter = svc.admissionState.arbiter;
+  const slot = reserveWebTurn(svc.active, sessionId, operation, {
+    releaseInitial: permit.release,
+    signal: permit.signal,
+    acquireUser: (input) =>
+      arbiter.acquireUser({ ...input, holder: { ...permit.holder, startedAt: Date.now() } }),
   });
+  if (sessionId) svc.active.set(sessionId, permit.holder);
+  return {
+    ...slot,
+    release() {
+      slot.release();
+      arbiter.advance();
+    },
+  };
 }
 
 export async function sendThroughAdmission(

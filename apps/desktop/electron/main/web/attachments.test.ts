@@ -90,7 +90,8 @@ describe("private attachment input storage", () => {
       "text/plain",
       () => {},
     );
-    expect(await store.removeSession("task")).toBe(2);
+    const remove = await store.captureSessionRemoval("task");
+    expect(await remove()).toBe(2);
     expect(await store.list("phone", "task")).toEqual([]);
     expect(await store.list("laptop", "task")).toEqual([]);
     expect(await store.pendingRequests("task")).toEqual([]);
@@ -331,7 +332,8 @@ describe("private attachment input storage", () => {
     await expect(
       store.inputForTerminal("phone", "task", [file.id], "", cwd, "staged"),
     ).rejects.toThrow("attachment_workspace_changed");
-    await store.removeSession("task");
+    const remove = await store.captureSessionRemoval("task");
+    await remove();
     expect(await readFile(join(outside, file.id + ".txt"), "utf8")).toBe("hello");
     expect(await readFile(join(outside, ".gitignore"), "utf8")).toBe("*\n");
   });

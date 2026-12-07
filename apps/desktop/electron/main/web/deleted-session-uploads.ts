@@ -1,32 +1,44 @@
 import type { AttachmentStore } from "./attachments";
 import { snapshotField } from "./catalog-stream";
-import type { OutcomeReceipt } from "./control-receipt-observation";
+import type { ObservedControlReceipt, OutcomeReceipt } from "./control-receipt-observation";
 import { correlatedControlOutcome } from "./conversation-transport";
 
-/** Only a completed deletion of the session in this device-bound receipt can remove uploads. */
-export function confirmedDeletedSession(receipt: OutcomeReceipt, requestId: string) {
-  const { ack, sessionId } = receipt;
-  if (
-    receipt.found === true &&
-    receipt.requestId === requestId &&
-    receipt.operation === "delete" &&
-    receipt.status === "accepted" &&
+/** A receipt can complete only the cleanup captured before its original dispatch. */
+export function confirmsSessionDeletion(
+  receipt: OutcomeReceipt,
+  observation: ObservedControlReceipt,
+) {
+  const { ack } = receipt;
+  return (
+    observation.operation === "delete" &&
     receipt.completionObserved === true &&
-    typeof sessionId === "string" &&
-    sessionId.length > 0 &&
     typeof receipt.workspaceId === "string" &&
     receipt.workspaceId.length > 0 &&
+    receipt.workspaceId === observation.workspaceId &&
+    receipt.runtimeBootId === observation.deletedUploads?.runtimeBootId &&
     snapshotField(ack, "completed") === true &&
     snapshotField(ack, "deleted") === true &&
-    correlatedControlOutcome(ack, requestId, sessionId, receipt.runtimeBootId) === "accepted"
-  )
-    return sessionId;
+    correlatedControlOutcome(
+      ack,
+      observation.requestId,
+      observation.sessionId,
+      receipt.runtimeBootId,
+    ) === "accepted"
+  );
 }
 
-export async function forgetDeletedSessionUploads(store: AttachmentStore, sessionId: string) {
+export async function captureDeletedSessionUploads(store: AttachmentStore, sessionId: string) {
   try {
-    await store.removeSession(sessionId);
+    const remove = await store.captureSessionRemoval(sessionId);
+    return async () => {
+      try {
+        await remove();
+      } catch {
+        // Storage failures do not change the confirmed deletion.
+      }
+    };
   } catch {
-    // Storage failures do not change the already confirmed deletion.
+    // Without the original attachment identities, a later receipt cannot clean up safely.
+    return undefined;
   }
 }

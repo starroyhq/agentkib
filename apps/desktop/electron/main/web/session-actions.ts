@@ -43,7 +43,7 @@ import {
 import { requestProjectAgent } from "./project-agent-request";
 import { traceHostControlReceived } from "./request-trace";
 import { HttpError, WebAdmissionBusyError } from "./http-error";
-import { forgetDeletedSessionUploads } from "./deleted-session-uploads";
+import { captureDeletedSessionUploads } from "./deleted-session-uploads";
 import { continuationPreflightReason } from "./continuation-reason";
 import {
   canDeleteOwnerWait,
@@ -819,6 +819,10 @@ async function dispatchSessionAction(
       ? (await queueScope(svc, sessionId, hash)) === workspaceId
       : await svc.workspaceAllowed(workspaceId, current);
   if (!scopeAllowed) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+  const removeDeletedUploads =
+    operation === "delete"
+      ? await captureDeletedSessionUploads(svc.attachmentStore, sessionId)
+      : undefined;
   if (checkDeleteRole && !svc.grant(hash, permission).manage) {
     // Assignments can change during preflight. Do not reuse a catalog read from the menu.
     const catalog = await svc.runtime({ operation: "catalog", assignmentScopeCheck: true });
@@ -852,6 +856,9 @@ async function dispatchSessionAction(
     operation,
     deviceId: current.id,
     workspaceId,
+    ...(removeDeletedUploads && {
+      deletedUploads: { runtimeBootId: params.runtimeBootId, remove: removeDeletedUploads },
+    }),
   });
   dispatch.dispatched = true;
   control.dispatched = true;
@@ -927,7 +934,7 @@ async function dispatchSessionAction(
       REMOTE_ERROR_CODES.outcomeUnknown,
     );
   }
-  if (operation === "delete") await forgetDeletedSessionUploads(svc.attachmentStore, sessionId);
+  if (removeDeletedUploads) await removeDeletedUploads();
   if (opensPicker && !settingsConfirmed)
     throw new HttpError(
       REMOTE_ERROR_CONTRACT.outcomeUnknown.http.overrides.runtimeResponseUnconfirmed,

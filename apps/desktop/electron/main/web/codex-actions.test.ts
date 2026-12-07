@@ -122,6 +122,22 @@ async function http(path: string, data?: unknown, raw = false) {
 async function pair(flags: Partial<Extract<WebAdminRequest, { operation: "approve" }>> = {}) {
   return approveLegacyBrowser(service, cookie, { send: true, ...flags });
 }
+function createService() {
+  return new WebAccessService({
+    dataDir: dir,
+    staticDir: dir,
+    runtimeRequest: runtime,
+    receiptRequest,
+    managedRequest: async () => ({ available: true, models: [{ id: "model", efforts: ["high"] }] }),
+    claudeManagedRequest: runtime,
+    verifiedCodex: true,
+    verifiedClaudeManaged: true,
+    verifiedDevinManaged: true,
+    verifiedAntigravityManaged: true,
+    verifiedExperimental: true,
+    workspaceRequest: async () => [{ id: "workspace", name: "Workspace", path: workspacePath }],
+  });
+}
 beforeEach(async () => {
   runtime.mockClear();
   runtime.mockImplementation(runtimeHandler);
@@ -137,20 +153,7 @@ beforeEach(async () => {
   await new Promise<void>((r) => listener.listen(0, "127.0.0.1", r));
   port = (listener.address() as { port: number }).port;
   await new Promise<void>((r) => listener.close(() => r()));
-  service = new WebAccessService({
-    dataDir: dir,
-    staticDir: dir,
-    runtimeRequest: runtime,
-    receiptRequest,
-    managedRequest: async () => ({ available: true, models: [{ id: "model", efforts: ["high"] }] }),
-    claudeManagedRequest: runtime,
-    verifiedCodex: true,
-    verifiedClaudeManaged: true,
-    verifiedDevinManaged: true,
-    verifiedAntigravityManaged: true,
-    verifiedExperimental: true,
-    workspaceRequest: async () => [{ id: "workspace", name: "Workspace", path: workspacePath }],
-  });
+  service = createService();
   await service.initialize();
   await service.request({
     operation: "configure",
@@ -166,6 +169,7 @@ beforeEach(async () => {
   bootId = access.data.bootId;
 });
 afterEach(async () => {
+  vi.useRealTimers();
   await service.shutdown();
   await rm(dir, { recursive: true, force: true });
 });
@@ -712,6 +716,29 @@ it.each(["receipt request", "background observation"])(
         controlOutcome: "accepted",
       },
     };
+    agent = "devin";
+    executionMode = "devin-print";
+    runtime.mockImplementation(async (input) =>
+      (input as { operation: string }).operation === "delete"
+        ? {
+            ...receipt.ack,
+            accepted: false,
+            completed: false,
+            deleted: false,
+            controlOutcome: "unknown",
+          }
+        : runtimeHandler(input),
+    );
+    if (confirmation === "background observation")
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    expect((await http("/managed/action", request)).data).toMatchObject({
+      controlOutcome: "unknown",
+    });
+    expect(service.receiptObservation.get(requestId)).toBeDefined();
+    // The same native session ID can be restored before the deletion receipt arrives.
+    const newUpload = await upload(deviceId, sessionId);
+    const newRequestId = randomUUID();
+    await store.inputForAgent(deviceId, sessionId, [newUpload.id], "", "codex", newRequestId);
     if (confirmation === "receipt request") {
       const url = `/requests/${requestId}`;
       for (const unconfirmed of [
@@ -722,34 +749,29 @@ it.each(["receipt request", "background observation"])(
         { ...receipt, workspaceId: undefined },
         { ...receipt, ack: { ...receipt.ack, sessionId: "other-session" } },
         { ...receipt, ack: { ...receipt.ack, runtimeBootId: "previous-runtime" } },
+        {
+          ...receipt,
+          runtimeBootId: "previous-runtime",
+          ack: { ...receipt.ack, runtimeBootId: "previous-runtime" },
+        },
         { ...receipt, ack: { ...receipt.ack, deleted: false } },
       ]) {
         receiptRequest.mockResolvedValueOnce(unconfirmed);
         expect((await http(url)).status).toBe(200);
-        expect(await store.list(deviceId, sessionId)).toHaveLength(1);
+        expect(await store.list(deviceId, sessionId)).toMatchObject([
+          { id: same.id },
+          { id: newUpload.id },
+        ]);
       }
       receiptRequest.mockResolvedValueOnce({ ...receipt, workspaceId: "not-authorized" });
       expect((await http(url)).status).toBe(403);
-      expect(await store.list(deviceId, sessionId)).toHaveLength(1);
-      for (let attempt = 0; attempt < 2; attempt++) {
-        receiptRequest.mockResolvedValueOnce(receipt);
-        expect(await http(url)).toMatchObject({ status: 200, data: receipt });
-      }
+      expect(await store.list(deviceId, sessionId)).toMatchObject([
+        { id: same.id },
+        { id: newUpload.id },
+      ]);
+      receiptRequest.mockResolvedValueOnce(receipt);
+      expect(await http(url)).toMatchObject({ status: 200, data: receipt });
     } else {
-      agent = "devin";
-      executionMode = "devin-print";
-      runtime.mockImplementation(async (input) =>
-        (input as { operation: string }).operation === "delete"
-          ? {
-              ...receipt.ack,
-              accepted: false,
-              completed: false,
-              deleted: false,
-              controlOutcome: "unknown",
-            }
-          : runtimeHandler(input),
-      );
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
       let stop = () => {};
       const finished = new Promise<void>((resolve) => {
         stop = service.onControlChanged((id) => {
@@ -757,10 +779,6 @@ it.each(["receipt request", "background observation"])(
         });
       });
       try {
-        expect((await http("/managed/action", request)).data).toMatchObject({
-          controlOutcome: "unknown",
-        });
-        expect(service.receiptObservation.get(requestId)).toBeDefined();
         receiptRequest.mockResolvedValueOnce(receipt);
         await vi.advanceTimersByTimeAsync(5_000);
         await finished;
@@ -768,15 +786,13 @@ it.each(["receipt request", "background observation"])(
         stop();
         vi.useRealTimers();
       }
-      expect(
-        runtime.mock.calls.filter(
-          ([input]) => (input as { operation: string }).operation === "delete",
-        ),
-      ).toHaveLength(1);
     }
-    expect(await store.list(deviceId, sessionId)).toEqual([]);
+    receiptRequest.mockResolvedValueOnce(receipt);
+    expect(await http(`/requests/${requestId}`)).toMatchObject({ status: 200, data: receipt });
+    expect(await store.list(deviceId, sessionId)).toMatchObject([{ id: newUpload.id }]);
     expect(await store.list("other-phone", sessionId)).toEqual([]);
-    expect(await store.pendingRequests(sessionId)).toEqual([]);
+    expect(await store.pendingRequests(sessionId)).toEqual([{ deviceId, requestId: newRequestId }]);
+    await expect(readFile(join(dir, "attachments", newUpload.id), "utf8")).resolves.toBe("test");
     for (const id of [same.id, fromAnotherDevice.id])
       await expect(readFile(join(dir, "attachments", id))).rejects.toMatchObject({
         code: "ENOENT",
@@ -786,6 +802,46 @@ it.each(["receipt request", "background observation"])(
       { deviceId, requestId: otherPinned },
     ]);
     await expect(readFile(join(dir, "attachments", other.id), "utf8")).resolves.toBe("test");
+
+    await service.shutdown();
+    service = createService();
+    await service.initialize();
+    const restoredAccess = (await http("/access")).data;
+    expect(restoredAccess.bootId).not.toBe(bootId);
+    expect(restoredAccess.device.id).toBe(deviceId);
+    const restoredStore = service.attachmentStore;
+    const restored = await restoredStore.upload(
+      bytes(),
+      { deviceId, sessionId },
+      "restored.txt",
+      "text/plain",
+      () => {},
+    );
+    const restoredRequest = randomUUID();
+    await restoredStore.inputForAgent(
+      deviceId,
+      sessionId,
+      [restored.id],
+      "",
+      "codex",
+      restoredRequest,
+    );
+    receiptRequest.mockResolvedValueOnce(receipt);
+    expect(await http(`/requests/${requestId}`)).toMatchObject({ status: 200, data: receipt });
+    expect(await restoredStore.list(deviceId, sessionId)).toMatchObject([
+      { id: newUpload.id },
+      { id: restored.id },
+    ]);
+    expect(await restoredStore.pendingRequests(sessionId)).toEqual([
+      { deviceId, requestId: newRequestId },
+      { deviceId, requestId: restoredRequest },
+    ]);
+    await expect(readFile(join(dir, "attachments", restored.id), "utf8")).resolves.toBe("test");
+    expect(
+      runtime.mock.calls.filter(
+        ([input]) => (input as { operation: string }).operation === "delete",
+      ),
+    ).toHaveLength(1);
   },
 );
 

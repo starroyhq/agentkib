@@ -13,7 +13,6 @@ import {
 } from "@agentkib/runtime-protocol";
 import { projectQueueActionAck } from "../session-control-reasons";
 import { isFinishedReceipt, type OutcomeReceipt } from "../control-receipt-observation";
-import { confirmedDeletedSession, forgetDeletedSessionUploads } from "../deleted-session-uploads";
 import { HttpError } from "../http-error";
 import { beginScopedSessionRead, supportsScopedHttpReads } from "../session-read-exit";
 import * as sessionReads from "../session-read-routes";
@@ -540,9 +539,11 @@ export function matchSessionRead(
         )
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
         const current = svc.grant(hash, permission);
-        const deleted = current.id === device.id && confirmedDeletedSession(result, requestId);
-        if (deleted) {
-          await forgetDeletedSessionUploads(svc.attachmentStore, deleted);
+        const observed = svc.receiptObservation.get(requestId);
+        const finished =
+          current.id === device.id && isFinishedReceipt(result, observed, requestId, current.id);
+        if (finished && result.status === "accepted" && observed.deletedUploads) {
+          await observed.deletedUploads.remove();
           svc.grant(hash, permission);
         }
         if (
@@ -558,12 +559,7 @@ export function matchSessionRead(
             ) !== "accepted")
         )
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.receiptUnavailable);
-        const observed = svc.receiptObservation.get(requestId);
-        if (
-          current.id === device.id &&
-          isFinishedReceipt(result, observed, requestId, current.id) &&
-          !svc.active.has(observed.sessionId)
-        ) {
+        if (finished && !svc.active.has(observed.sessionId)) {
           settleOutcome(svc, observed.sessionId, requestId);
         }
         if (

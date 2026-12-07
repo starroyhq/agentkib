@@ -1,5 +1,16 @@
 import type { DshBridge } from "./dsh-bridge";
+import type { SubagentCatalog } from "@agentkib/runtime-protocol";
 import { nextCatalogActivityVersion } from "../../session-catalog-stream";
+
+/** The older child reader expects the provider label when no native label is available. */
+export function dshSubagentCatalog(catalog: SubagentCatalog): SubagentCatalog {
+  return {
+    ...catalog,
+    agents: catalog.agents.map((child) =>
+      child.name ? child : { ...child, name: "DeepSeek Harness" },
+    ),
+  };
+}
 
 export function projectDshCatalogRow(
   bridge: DshBridge | undefined,

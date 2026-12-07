@@ -27,6 +27,7 @@ import {
   CLAUDE_BRIDGE_PLUGIN_VERSION,
   CLAUDE_BRIDGE_PROTOCOL,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
+  PROJECT_AGENT_MAX_WORKERS,
   PROJECT_AGENT_URGENT_TODO,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
@@ -2935,7 +2936,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             scope,
           })
         ).lead;
-      expect(await update({ maxLanes: 2 })).toMatchObject({ scope: { maxLanes: 10 } });
+      expect(await update({ maxLanes: 2 })).toMatchObject({
+        scope: { maxLanes: PROJECT_AGENT_MAX_WORKERS },
+      });
       expect((await send(sessionId)).status).toBe(200);
       await idle(sessionId);
       expect(launches()).toHaveLength(1);

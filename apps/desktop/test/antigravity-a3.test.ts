@@ -1164,41 +1164,6 @@ it("reports the observed terminal once when history recovery reaches its deadlin
 });
 
 describe("Antigravity A3 over isolated ACP", () => {
-  it("rejects a pre-restart settings revision even with the new boot and scope", async () => {
-    const f = await fixture();
-    const read = (run: ReturnType<typeof f.makeRuntime>) =>
-      run.web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.workerId });
-    const old = f.makeRuntime("settings-previous-runtime");
-    const previous = await read(old);
-    await old.close();
-
-    const next = f.makeRuntime("settings-new-runtime");
-    const current = await read(next);
-    const peer = f.peer("test-worker");
-    expect(current.runtimeBootId).not.toBe(previous.runtimeBootId);
-    expect(current.settingsScope).not.toBe(previous.settingsScope);
-    const writesAfterRead = peer.frames.length;
-    const nativeWrites = () =>
-      peer.frames
-        .slice(writesAfterRead)
-        .filter(({ method }) => method === "session/set_config_option");
-    const submit = (expectedRevision: unknown) =>
-      next.direct(f.workerId, "settings", {
-        expectedRevision,
-        expectedSettingsScope: current.settingsScope,
-        permissionMode: "plan",
-      });
-
-    expect(await submit(previous.revision)).toMatchObject({
-      accepted: false,
-      controlOutcome: "not-dispatched",
-      reason: "stale-or-disabled-control",
-    });
-    expect(nativeWrites()).toEqual([]);
-    expect(await submit(current.revision)).toMatchObject({ accepted: true });
-    expect(nativeWrites()).toHaveLength(1);
-  });
-
   it("rejects an unscoped old revision after an option is removed", async () => {
     const f = await fixture();
     const run = f.makeRuntime("direct-settings-removal");
@@ -1239,6 +1204,41 @@ describe("Antigravity A3 over isolated ACP", () => {
       reason: "stale-or-disabled-control",
     });
     expect(peer.frames.filter(({ method }) => method === "session/set_config_option")).toEqual([]);
+  });
+
+  it("rejects a pre-restart settings revision even with the new boot and scope", async () => {
+    const f = await fixture();
+    const read = (run: ReturnType<typeof f.makeRuntime>) =>
+      run.web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.workerId });
+    const old = f.makeRuntime("settings-previous-runtime");
+    const previous = await read(old);
+    await old.close();
+
+    const next = f.makeRuntime("settings-new-runtime");
+    const current = await read(next);
+    const peer = f.peer("test-worker");
+    expect(current.runtimeBootId).not.toBe(previous.runtimeBootId);
+    expect(current.settingsScope).not.toBe(previous.settingsScope);
+    const writesAfterRead = peer.frames.length;
+    const nativeWrites = () =>
+      peer.frames
+        .slice(writesAfterRead)
+        .filter(({ method }) => method === "session/set_config_option");
+    const submit = (expectedRevision: unknown) =>
+      next.direct(f.workerId, "settings", {
+        expectedRevision,
+        expectedSettingsScope: current.settingsScope,
+        permissionMode: "plan",
+      });
+
+    expect(await submit(previous.revision)).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "stale-or-disabled-control",
+    });
+    expect(nativeWrites()).toEqual([]);
+    expect(await submit(current.revision)).toMatchObject({ accepted: true });
+    expect(nativeWrites()).toHaveLength(1);
   });
 
   it("invalidates the old settings revision when assignment and release happen between reads", async () => {

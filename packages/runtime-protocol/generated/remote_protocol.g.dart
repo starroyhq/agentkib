@@ -95,6 +95,8 @@ abstract final class AgentKibRemoteContract {
       "answerNotesVersion": "answerNotesVersion",
       "push": "push",
       "historySearch": "historySearch",
+      "sessionHistoryOutline": "sessionHistoryOutline",
+      "sessionSummary": "sessionSummary",
       "accountLogin": "accountLogin",
       "disabledSessionProviders": "disabledSessionProviders",
       "directConnection": "directConnection",
@@ -3485,6 +3487,57 @@ abstract final class AgentKibRemoteContract {
     "cacheBytes": 33554432,
   };
 
+  static const remoteSessionHistoryProjectionContract = {
+    "outline": {
+      "path": "/history/outline",
+      "method": "GET",
+      "lan": true,
+      "capability": "sessionHistoryOutline",
+      "feature": "historyOutline",
+      "userPreview": {
+        "lines": 2,
+        "characters": 200,
+      },
+      "assistantPreview": {
+        "lines": 3,
+        "characters": 300,
+      },
+    },
+    "summary": {
+      "path": "/history/summary",
+      "method": "GET",
+      "lan": true,
+      "capability": "sessionSummary",
+      "features": {
+        "changes": "historyChanges",
+        "sources": "historySources",
+      },
+      "sourceKinds": [
+        "image",
+        "link",
+        "search",
+      ],
+      "rootStatuses": [
+        "outside-git",
+        "missing",
+      ],
+    },
+    "pageRows": 200,
+    "cursorBytes": 1024,
+    "jumpCursorPrefix": "ho1-",
+    "unavailableError": "history-projection-unavailable",
+    "staleError": "history-source-stale",
+    "warnings": [
+      "scan-budget-exceeded",
+      "history-partial",
+      "edit-result-unverified",
+      "shell-edits-untracked",
+      "branched-edits-untracked",
+      "subagent-history-partial",
+      "source-records-partial",
+    ],
+  };
+
   static const remoteRouteBase = "/api/web/v1";
 
   static const remoteRoute = {
@@ -4170,6 +4223,7 @@ abstract final class AgentKibRemoteContract {
     "historyReadFailed": "history-read-failed",
     "historyReadMissing": "history-read-missing",
     "historySourceUnavailable": "history-source-unavailable",
+    "historyProjectionUnavailable": "history-projection-unavailable",
     "imageChanged": "image_changed",
     "imageTooLarge": "image_too_large",
     "imageUnavailable": "image_unavailable",
@@ -6984,6 +7038,18 @@ abstract final class AgentKibRemoteContract {
         "kind": "rpc",
         "rpcCode": -32000,
         "detail": "history-source-unavailable",
+      },
+    },
+    "historyProjectionUnavailable": {
+      "code": "history-projection-unavailable",
+      "retry": "after-user-action",
+      "http": {
+        "status": 404,
+      },
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "history-projection-unavailable",
       },
     },
     "imageChanged": {

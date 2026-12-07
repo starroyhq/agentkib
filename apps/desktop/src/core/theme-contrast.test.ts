@@ -157,6 +157,35 @@ function contrast(foreground: Color, background: Color) {
   return (high + 0.05) / (low + 0.05);
 }
 
+describe("inline queue control bay", () => {
+  const css = readFileSync(
+    new URL(
+      "../../../../packages/session-ui/src/conversation/sessions/inline-send-queue.css",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const [regular, enhanced] = css.split("@media (prefers-contrast: more) {");
+  const regularRules = blocks(regular);
+  const enhancedRules = blocks(enhanced);
+
+  it.each([
+    ["light", ".inline-send-queue", "#9ca3af", "#64748b"],
+    ["dark", ':where(.dark, [data-theme="dark"]) .inline-send-queue', "#64748b", "#7c8a9e"],
+  ])("distinguishes disabled controls in enhanced %s contrast", (_, selector, normal, high) => {
+    const normalColors = regularRules.find((entry) => entry.selector === selector)!.values;
+    const highColors = enhancedRules.find((entry) => entry.selector === selector)!.values;
+    expect(normalColors["--queue-disabled"]).toBe(normal);
+    expect(highColors["--queue-disabled"]).toBe(high);
+    expect(rule(regular, ".inline-queue-control > button:disabled").color).toBe(
+      "var(--queue-disabled)",
+    );
+    const disabled = color(highColors["--queue-disabled"], {});
+    const enabled = color(highColors["--queue-action"], {});
+    expect(contrast(disabled, enabled)).toBeGreaterThanOrEqual(3);
+  });
+});
+
 for (const { name, palette } of [...desktopPalettes, ...webPalettes]) {
   describe(name, () => {
     const get = (token: string) => color(palette[token], palette);

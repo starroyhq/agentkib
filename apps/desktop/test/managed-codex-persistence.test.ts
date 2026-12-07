@@ -69,7 +69,7 @@ describe("managed Codex stream checkpoints", () => {
   });
 
   it.each(["completed", "failed", "interrupted"])(
-    "persists %s immediately with preceding stream text",
+    "persists %s immediately without retaining ephemeral stream text",
     async (status) => {
       vi.useFakeTimers();
       const persisted: Record<string, unknown>[] = [];
@@ -83,7 +83,7 @@ describe("managed Codex stream checkpoints", () => {
       f.notify("turn/completed", { turn: { id: "turn", status } });
       await f.bridge.snapshot("boot", true);
       expect(persisted).toHaveLength(2);
-      expect(persisted.at(-1)).toMatchObject({ streamText: "answer" });
+      expect(persisted.at(-1)).toMatchObject({ streamText: "" });
       expect(persisted.at(-1)?.status).not.toBe("running");
       expect(vi.getTimerCount()).toBe(0);
       await f.bridge.close();

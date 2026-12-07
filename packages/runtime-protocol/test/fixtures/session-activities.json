@@ -1,0 +1,213 @@
+{
+  "legacy": {
+    "live": {
+      "sessionId": "legacy-parent",
+      "status": "idle",
+      "revision": 1,
+      "sendEnabled": true,
+      "approvals": [],
+      "subagents": {
+        "version": 1,
+        "sessionId": "legacy-parent",
+        "agents": [
+          {
+            "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "name": "Check release notes",
+            "agent": "claude-code",
+            "status": "completed",
+            "readable": true
+          },
+          {
+            "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "name": "Check logs",
+            "agent": "claude-code",
+            "status": "unknown",
+            "readable": false
+          }
+        ],
+        "truncated": false
+      }
+    }
+  },
+  "clear": {
+    "live": {
+      "sessionId": "claude-parent",
+      "status": "idle",
+      "revision": 3,
+      "sendEnabled": true,
+      "approvals": [],
+      "activities": []
+    }
+  },
+  "claude-code": {
+    "live": {
+      "sessionId": "claude-parent",
+      "status": "running",
+      "revision": 2,
+      "sendEnabled": false,
+      "approvals": [],
+      "activities": [
+        {
+          "id": "74d92f5dc30bc7db52409246d2eb56c2877267e592a1503f4a0792b42a9c90b4",
+          "kind": "background-task",
+          "title": "pnpm test",
+          "status": "running",
+          "startedAt": "2026-01-01T12:01:00Z"
+        },
+        {
+          "id": "b3d353097fae9f04bcb1376709d0fe44f9b104ed2b1ef0b51d05166b3f29a825",
+          "kind": "subagent",
+          "title": "Review test evidence",
+          "status": "running",
+          "startedAt": "2026-01-01T12:00:00Z",
+          "childId": "b3d353097fae9f04bcb1376709d0fe44f9b104ed2b1ef0b51d05166b3f29a825"
+        },
+        {
+          "id": "f0b610d90180430a083caaccfd30a633fdfd645a20d9a01e274569fe3a13b886",
+          "kind": "subagent",
+          "title": "Explore",
+          "status": "failed",
+          "endedAt": "2026-01-01T12:03:00Z",
+          "childId": "f0b610d90180430a083caaccfd30a633fdfd645a20d9a01e274569fe3a13b886"
+        },
+        {
+          "id": "80de5a54197204c204cabfae944a625822739ceac7ab3b970401c7c268f560a5d",
+          "kind": "background-task",
+          "title": "Build index",
+          "status": "completed",
+          "endedAt": "2026-01-01T12:02:30Z"
+        },
+        {
+          "id": "601b7f83202324b61faaecbfd48a5292dcd71eddf5ad8535fc943468bd001b18",
+          "kind": "subagent",
+          "title": "Compare the two plans",
+          "status": "completed",
+          "endedAt": "2026-01-01T12:02:00Z",
+          "childId": "601b7f83202324b61faaecbfd48a5292dcd71eddf5ad8535fc943468bd001b18"
+        },
+        {
+          "id": "e1798d763b6c8ef7f14b1f1b66a62afded900f6dc128b7b9174ec618e30e0105",
+          "kind": "subagent",
+          "title": "",
+          "status": "unknown"
+        }
+      ]
+    },
+    "panelOrder": [
+      "b3d353097fae9f04bcb1376709d0fe44f9b104ed2b1ef0b51d05166b3f29a825",
+      "f0b610d90180430a083caaccfd30a633fdfd645a20d9a01e274569fe3a13b886",
+      "601b7f83202324b61faaecbfd48a5292dcd71eddf5ad8535fc943468bd001b18",
+      "e1798d763b6c8ef7f14b1f1b66a62afded900f6dc128b7b9174ec618e30e0105",
+      "74d92f5dc30bc7db52409246d2eb56c2877267e592a1503f4a0792b42a9c90b4",
+      "80de5a54197204c204cabfae944a625822739ceac7ab3b970401c7c268f560a5d"
+    ]
+  },
+  "codex": {
+    "live": {
+      "sessionId": "codex-parent",
+      "status": "running",
+      "revision": 24,
+      "sendEnabled": false,
+      "approvals": [],
+      "activities": [
+        {
+          "id": "5e11759983c0119f31132cab73ca1a14c4c6423d33fa0a25089f0a1a0aebb691",
+          "kind": "subagent",
+          "title": "Review the patch",
+          "status": "running",
+          "startedAt": "2026-01-01T12:00:00Z",
+          "childId": "5e11759983c0119f31132cab73ca1a14c4c6423d33fa0a25089f0a1a0aebb691"
+        },
+        {
+          "id": "22046bdebb0ad0d66b6dbe6fabfd51edd00a4dab373b6a5c60bf9d95274273b7",
+          "kind": "subagent",
+          "title": "Review the patch",
+          "status": "completed",
+          "endedAt": "2026-01-01T12:03:00Z",
+          "childId": "22046bdebb0ad0d66b6dbe6fabfd51edd00a4dab373b6a5c60bf9d95274273b7"
+        }
+      ]
+    }
+  },
+  "deepseek-harness": {
+    "live": {
+      "sessionId": "dsh-parent",
+      "status": "idle",
+      "revision": 8,
+      "sendEnabled": true,
+      "approvals": [],
+      "activities": [
+        {
+          "id": "74ba6a1c7d319ae722e981b35f7b4f618ce072e8e6c4790e19e65b479c23918a",
+          "kind": "subagent",
+          "title": "Index reference examples",
+          "status": "completed",
+          "startedAt": "2026-01-01T12:01:00Z",
+          "childId": "74ba6a1c7d319ae722e981b35f7b4f618ce072e8e6c4790e19e65b479c23918a"
+        },
+        {
+          "id": "dd120d45e7834b51a3b049c34a83c1c21e07dde13d99730021b40d05b3ae7111",
+          "kind": "subagent",
+          "title": "",
+          "status": "unknown",
+          "startedAt": "2026-01-01T12:00:00Z",
+          "childId": "dd120d45e7834b51a3b049c34a83c1c21e07dde13d99730021b40d05b3ae7111"
+        }
+      ]
+    }
+  },
+  "legacyWithActivities": {
+    "live": {
+      "sessionId": "legacy-parent",
+      "status": "idle",
+      "revision": 1,
+      "sendEnabled": true,
+      "approvals": [],
+      "subagents": {
+        "version": 1,
+        "sessionId": "legacy-parent",
+        "agents": [
+          {
+            "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "name": "Check release notes",
+            "agent": "claude-code",
+            "status": "completed",
+            "readable": true
+          },
+          {
+            "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "name": "Check logs",
+            "agent": "claude-code",
+            "status": "unknown",
+            "readable": false
+          }
+        ],
+        "truncated": false
+      },
+      "activities": [
+        {
+          "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "kind": "subagent",
+          "title": "Read the index",
+          "status": "unknown",
+          "startedAt": null
+        }
+      ]
+    }
+  },
+  "statePatches": [
+    {
+      "type": "state",
+      "payload": {
+        "revision": 3
+      }
+    },
+    {
+      "type": "state",
+      "payload": {
+        "revision": 4,
+        "activities": []
+      }
+    }
+  ]
+}

@@ -78,7 +78,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "en-US" | "ja-JP", UserTodoCopy> = {
     groupTitle: "待辦",
     archive: "已結檔案",
     empty: "暫無待辦",
-    pendingTitle: "等待審批 / 提問",
+    pendingTitle: "等待核准 / 提問",
     workspace: "工作區",
     loadFailed: "讀取失敗",
     retry: "重試",

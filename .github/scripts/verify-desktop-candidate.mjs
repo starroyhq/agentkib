@@ -33,7 +33,7 @@ Nothing is installed, uploaded or published.
   --report <file>      also write the results as JSON
 
 Exit status: 0 every check passed; 1 a check failed; 2 nothing failed, but
-some checks need another host or tool; 130 or 143 interrupted.`;
+some checks need another host, tool or download; 130 or 143 interrupted.`;
 
 const packagePattern =
   /^AgentKib_(?<version>[0-9A-Za-z.+-]+)_(?<platform>macos|windows|linux)-(?<variant>[A-Za-z0-9_-]+)\.(?<kind>dmg|zip|exe|msix|deb|rpm|AppImage)$/;
@@ -202,7 +202,7 @@ export async function checkChecksums(dir, names, { cache = new Map(), signal } =
   }
   for (const name of names.filter((entry) => entry.endsWith(".sha256"))) {
     const target = name.slice(0, -".sha256".length);
-    if (!present.has(target)) results.push(result(target, "sha256", "info", "not downloaded"));
+    if (!present.has(target)) results.push(result(target, "sha256", "skip", "not downloaded"));
   }
   return results;
 }
@@ -234,7 +234,7 @@ export async function checkUpdaterMetadata(dir, name, names, { cache = new Map()
   const results = [];
   for (const file of metadata.files) {
     if (!present.has(file.url)) {
-      results.push(result(file.url, "sha512", "info", `${name}: not downloaded`));
+      results.push(result(file.url, "sha512", "skip", `${name}: not downloaded`));
       continue;
     }
     const actual = await digests(path.join(dir, file.url), cache, signal);

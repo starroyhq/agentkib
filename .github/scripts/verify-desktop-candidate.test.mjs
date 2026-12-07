@@ -211,7 +211,7 @@ test("checks each package against its SHA-256 file", async (t) => {
   assert.deepEqual(status(results, "AgentKib_1.0.0_linux-x86_64.rpm", "sha256"), ["fail"]);
   assert.deepEqual(status(results, "AgentKib_1.0.0_linux-arm64.deb", "sha256"), ["fail"]);
   assert.deepEqual(status(results, "AgentKib_1.0.0_macos-x64.zip", "sha256"), ["fail"]);
-  assert.deepEqual(status(results, "AgentKib_1.0.0_windows-x64.exe", "sha256"), ["info"]);
+  assert.deepEqual(status(results, "AgentKib_1.0.0_windows-x64.exe", "sha256"), ["skip"]);
 });
 
 test("checks updater metadata sizes and SHA-512 values", async (t) => {
@@ -248,7 +248,7 @@ releaseDate: '2026-12-04T00:00:00.000Z'
     bad.results.map((entry) => [entry.asset, entry.status]),
     [
       ["AgentKib_1.0.0_windows-x64.exe", "fail"],
-      ["AgentKib_1.0.0_windows-arm64.exe", "info"],
+      ["AgentKib_1.0.0_windows-arm64.exe", "skip"],
     ],
   );
   write(path.join(dir, "x64.yml"), metadata(exe.length).replace(/^path: .*$/m, "path: other.exe"));
@@ -323,12 +323,22 @@ test("parses the signing identity from codesign output", () => {
 
 function macCandidate(
   t,
-  { assessment = "source=Notarized Developer ID", display = codesignDisplay } = {},
+  {
+    assessment = "source=Notarized Developer ID",
+    display = codesignDisplay,
+    verify = 0,
+    staple = 0,
+    gatekeeper = 0,
+    image = "code object is not signed at all",
+    apps = ["AgentKib.app"],
+    names = ["AgentKib_1.0.0_macos-arm64.dmg"],
+  } = {},
 ) {
   const dir = scratch(t);
   const temp = scratch(t);
-  withChecksum(dir, "AgentKib_1.0.0_macos-arm64.dmg", "disk image");
+  for (const name of names) withChecksum(dir, name, name);
   const calls = [];
+  let displays = 0;
   const run = async (command, args) => {
     calls.push([command, args[0]]);
     const reply = (status, stdout = "", stderr = "") => ({
@@ -339,18 +349,27 @@ function macCandidate(
     });
     if (command === "hdiutil" && args[0] === "attach") {
       const mount = args[args.indexOf("-mountpoint") + 1];
-      write(path.join(mount, "AgentKib.app", "Contents", "MacOS", "AgentKib"), machO(arm64));
-      write(
-        path.join(mount, "AgentKib.app", "Contents", "Frameworks", "Helper"),
-        fatMachO([x86_64, arm64]),
-      );
+      for (const app of apps) {
+        write(path.join(mount, app, "Contents", "MacOS", "AgentKib"), machO(arm64));
+        write(path.join(mount, app, "Contents", "Frameworks", "Helper"), fatMachO([x86_64, arm64]));
+      }
       return reply(0);
     }
-    if (command === "codesign" && args.includes("--display")) return reply(0, "", display);
-    if (command === "codesign" && args.at(-1).endsWith(".dmg")) {
-      return reply(1, "", `${args.at(-1)}: code object is not signed at all`);
+    if (command === "codesign" && args.includes("--display")) {
+      displays += 1;
+      return reply(0, "", typeof display === "function" ? display(displays) : display);
     }
-    if (command === "spctl") return reply(0, "", `${args.at(-1)}: accepted\n${assessment}\n`);
+    if (command === "codesign" && args.at(-1).endsWith(".dmg")) {
+      return reply(1, "", `${args.at(-1)}: ${image}`);
+    }
+    if (command === "codesign")
+      return reply(verify, "", verify ? "a sealed resource is missing or invalid" : "");
+    if (command === "xcrun")
+      return reply(staple, "", staple ? "The validate action failed! Error 65." : "");
+    if (command === "spctl") {
+      const verdict = gatekeeper ? "rejected" : "accepted";
+      return reply(gatekeeper, "", `${args.at(-1)}: ${verdict}\n${assessment}\n`);
+    }
     return reply(0);
   };
   return { dir, temp, run, calls };
@@ -442,4 +461,174 @@ test("fails names and versions that do not belong to one candidate", async (t) =
   assert.match(results.find((entry) => entry.check === "version").detail, /AgentKib_1\.0\.1/);
   assert.deepEqual(status(results, "AgentKib_1.0.0_linux-x86_64.rpm", "arch"), ["skip"]);
   assert.equal(exitStatus(results), 1);
+});
+
+test("fails each part of a macOS signature, notarization and image layout", async (t) => {
+  const name = "AgentKib_1.0.0_macos-arm64.dmg";
+  const cases = {
+    "not Developer ID": [
+      name,
+      "signature",
+      { display: codesignDisplay.replace("Developer ID Application:", "Apple Development:") },
+    ],
+    "no Apple root": [
+      name,
+      "signature",
+      { display: codesignDisplay.replace("Authority=Apple Root CA\n", "") },
+    ],
+    "no hardened runtime": [
+      name,
+      "signature",
+      { display: codesignDisplay.replace("(runtime)", "(none)") },
+    ],
+    "no timestamp": [
+      name,
+      "signature",
+      { display: codesignDisplay.replace(/^Timestamp=.*\n/m, "") },
+    ],
+    "other identifier": [
+      name,
+      "signature",
+      { display: codesignDisplay.replace("Identifier=ai.agentkib", "Identifier=com.example") },
+    ],
+    "no team": [
+      name,
+      "signature",
+      { display: codesignDisplay.replace("TeamIdentifier=TEAM123456", "TeamIdentifier=not set") },
+    ],
+    "codesign --verify fails": [name, "signature", { verify: 1 }],
+    "stapler fails": [name, "notarization", { staple: 1 }],
+    "ticket not stapled": [
+      name,
+      "notarization",
+      { display: codesignDisplay.replace("Notarization Ticket=stapled\n", "") },
+    ],
+    "Gatekeeper rejects": [name, "notarization", { gatekeeper: 3 }],
+    "broken image signature": [
+      `${name} (disk image)`,
+      "signature",
+      { image: "invalid signature (code or signature have been modified)" },
+    ],
+    "two apps": [name, "arch", { apps: ["AgentKib.app", "Other.app"] }],
+    "teams differ": [
+      "(candidate)",
+      "signature",
+      {
+        names: [name, "AgentKib_1.0.0_macos-x64.dmg"],
+        display: (call) =>
+          call === 1 ? codesignDisplay : codesignDisplay.replaceAll("TEAM123456", "OTHERTEAM1"),
+      },
+    ],
+  };
+  for (const [label, [asset, check, options]] of Object.entries(cases)) {
+    const candidate = macCandidate(t, options);
+    const context = createContext({
+      ...candidate,
+      host: "darwin",
+      appId: "ai.agentkib",
+      retryDelayMs: 0,
+    });
+    const results = await verifyCandidate(context);
+    await releaseContext(context);
+    assert.ok(status(results, asset, check).includes("fail"), label);
+    assert.equal(exitStatus(results), 1, label);
+  }
+});
+
+test("allows the x86 elevate.exe only at its NSIS path", (t) => {
+  const dir = scratch(t);
+  const allowed = { [path.join("resources", "elevate.exe")]: "x86" };
+  write(path.join(dir, "AgentKib.exe"), pe(0xaa64));
+  write(path.join(dir, "resources", "elevate.exe"), pe(0x8664));
+  write(path.join(dir, "elevate.exe"), pe(0x14c, { wide: false }));
+  const tree = checkTree(dir, "pe", "arm64", allowed);
+  assert.deepEqual(tree.exceptions, []);
+  assert.deepEqual(tree.offenders.sort(), [
+    "elevate.exe: x86",
+    `${path.join("resources", "elevate.exe")}: x64`,
+  ]);
+});
+
+function archiveTools(contents) {
+  return async (command, args) => {
+    const reply = (status, stdout = "") => ({ status, stdout, stderr: "", missing: false });
+    if (args[0] === "--version") return command === "bsdtar" ? reply(0, "bsdtar 3.7.4") : reply(1);
+    if (args[0] === "-xf") {
+      for (const [file, content] of Object.entries(contents(path.basename(args[1])) ?? {})) {
+        write(path.join(args[3], file), content);
+      }
+      return reply(0);
+    }
+    return { status: null, stdout: "", stderr: "not found", missing: true };
+  };
+}
+
+async function verifyWith(t, files, contents, options = {}) {
+  const dir = scratch(t);
+  const temp = scratch(t);
+  for (const [name, content] of Object.entries(files)) withChecksum(dir, name, content);
+  const context = createContext({
+    dir,
+    temp,
+    run: archiveTools(contents),
+    host: "linux",
+    ...options,
+  });
+  const results = await verifyCandidate(context);
+  await releaseContext(context);
+  return results;
+}
+
+test("fails packages whose declared or embedded architecture is wrong", async (t) => {
+  const elevate = { [path.join("resources", "elevate.exe")]: pe(0x14c, { wide: false }) };
+  const msix = "AgentKib_1.0.0_windows-store-x64.msix";
+  const manifest = (arch) =>
+    `<Package><Identity Name="AgentKib" ProcessorArchitecture="${arch}" /></Package>`;
+  const declaredArm = await verifyWith(t, { [msix]: "msix" }, () => ({
+    "AppxManifest.xml": manifest("arm64"),
+    "AgentKib.exe": pe(0x8664),
+  }));
+  assert.deepEqual(status(declaredArm, msix, "arch"), ["fail"], "MSIX manifest");
+  const msixHelper = await verifyWith(t, { [msix]: "msix" }, () => ({
+    "AppxManifest.xml": manifest("x64"),
+    "AgentKib.exe": pe(0x8664),
+    ...elevate,
+  }));
+  assert.deepEqual(status(msixHelper, msix, "arch"), ["fail"], "helper allowed only in NSIS");
+
+  const exe = "AgentKib_1.0.0_windows-x64.exe";
+  const installer = Buffer.concat([pe(0x14c, { wide: false }), sevenZipStart(0, 0)]);
+  const noApp = await verifyWith(t, { [exe]: installer }, () => ({ "helper.dll": pe(0x8664) }));
+  assert.deepEqual(status(noApp, exe, "arch"), ["fail"], "NSIS without AgentKib.exe");
+
+  const rpmName = "AgentKib_1.0.0_linux-x86_64.rpm";
+  const rpmResults = await verifyWith(t, { [rpmName]: rpm("aarch64") }, () => ({
+    "usr/lib/agentkib/agentkib": elf(62),
+  }));
+  assert.deepEqual(status(rpmResults, rpmName, "arch"), ["fail"], "RPM header");
+
+  const appImage = "AgentKib_1.0.0_linux-x86_64.AppImage";
+  const runtime = Buffer.concat([elf(183, { sectionTable: 64, entries: 0 }), Buffer.from("hsqs")]);
+  const appImageResults = await verifyWith(t, { [appImage]: runtime }, () => ({}));
+  assert.deepEqual(status(appImageResults, appImage, "arch"), ["fail"], "AppImage runtime");
+
+  const deb = "AgentKib_1.0.0_linux-amd64.deb";
+  const debContents = (arch, binaries) => (archive) =>
+    archive === deb
+      ? { "debian-binary": "2.0\n", "control.tar.gz": "control", "data.tar.xz": "data" }
+      : archive === "control.tar.gz"
+        ? { control: `Package: agentkib\nArchitecture: ${arch}\n` }
+        : binaries;
+  const wrongControl = await verifyWith(
+    t,
+    { [deb]: "deb" },
+    debContents("arm64", { "opt/AgentKib/agentkib": elf(62) }),
+  );
+  assert.deepEqual(status(wrongControl, deb, "arch"), ["fail"], "Deb control");
+  const empty = await verifyWith(
+    t,
+    { [deb]: "deb" },
+    debContents("amd64", { "opt/AgentKib/readme": "text" }),
+  );
+  assert.deepEqual(status(empty, deb, "arch"), ["fail"], "no ELF binaries");
 });

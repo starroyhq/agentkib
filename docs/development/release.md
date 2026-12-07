@@ -254,7 +254,7 @@ which macOS ships as `tar`; on Linux, install `libarchive-tools`. A signed
 Windows installer is verified on Windows with `Get-AuthenticodeSignature`.
 
 Exit status 0 means every check passed, 1 means a check failed, and 2 means
-nothing failed but some checks need another host or tool. `--report <file>`
+nothing failed but some checks need another host, tool or download. `--report <file>`
 also writes the results as JSON for the acceptance record.
 
 ## Microsoft Store (Windows x64)

@@ -28,6 +28,7 @@ export * from "./conversation-block-identity";
 export * from "./conversation-blocks";
 export * from "./subagents";
 export * from "./history-search";
+export * from "./history-projection";
 export * from "./session-history-reasons";
 export * from "./read-state";
 export * from "./mcp-management";

@@ -16,6 +16,8 @@ node packages/runtime-protocol/scripts/generate-remote-contract.mjs --dart-outpu
 
 路由声明中的 `lan` 表示该方法允许通过局域网跨源预检，实际请求仍受鉴权、授权及传输限制。`control` 表示使用控制协议及回执。IPC 和 WebSocket 各自有更窄的放行规则。
 
+D16 二期全会话提纲和 D17 摘要共用一份历史投影。宿主仅在实现接通后通过各自的 `/access` 能力开放。 [会话提纲与摘要契约](history-projection.md)
+
 ## 错误与回执
 
 HTTP 失败携带固定错误码。控制请求可附带 `controlOutcome`，以区分明确未派发和结果未知。IPC 可能通过 JSON-RPC 错误、结果中的拒绝字段或传输错误传递。客户端按固定码处理，本地化提示独立于错误码。

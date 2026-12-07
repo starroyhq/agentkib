@@ -524,14 +524,16 @@ export class ClaudeHostStateStore {
     } finally {
       database.close();
     }
-    if (scheduleChanged) {
-      try {
-        this.scheduling.scheduleChanged!(sessionId);
-      } catch {
-        // The commit has succeeded. The scheduler also scans without notifications.
-      }
-    }
+    if (scheduleChanged) this.publishQueueChange(sessionId);
     return result;
+  }
+
+  publishQueueChange(sessionId: string): void {
+    try {
+      this.scheduling.scheduleChanged?.(sessionId);
+    } catch {
+      // A notification cannot change committed work. The scheduler also scans without it.
+    }
   }
 
   read(sessionId: string, observeOnly = false): ClaudeHostState {

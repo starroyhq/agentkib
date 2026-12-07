@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
 
 import {
@@ -219,21 +221,25 @@ test("checks updater metadata sizes and SHA-512 values", async (t) => {
   const exe = Buffer.from("installer");
   const sha512 = createHash("sha512").update(exe).digest("base64");
   write(path.join(dir, "AgentKib_1.0.0_windows-x64.exe"), exe);
-  const metadata = (size, extra = "") => `version: 1.0.0
+  const metadata = (primary, size, secondary = "") => `version: 1.0.0
 files:
-  - url: AgentKib_1.0.0_windows-x64.exe
+  - url: ${primary}
     sha512: ${sha512}
-    size: ${size}${extra}
-path: AgentKib_1.0.0_windows-x64.exe
+    size: ${size}${secondary}
+path: ${primary}
 sha512: ${sha512}
 releaseDate: '2026-12-04T00:00:00.000Z'
 `;
-  write(path.join(dir, "x64.yml"), metadata(exe.length));
+  const windows = "AgentKib_1.0.0_windows-x64.exe";
+  const zip = "AgentKib_1.0.0_macos-arm64.zip";
+  write(path.join(dir, zip), exe);
+  write(path.join(dir, "x64.yml"), metadata(windows, exe.length));
   write(
-    path.join(dir, "arm64.yml"),
+    path.join(dir, "arm64-mac.yml"),
     metadata(
+      zip,
       exe.length + 1,
-      "\n  - url: AgentKib_1.0.0_windows-arm64.exe\n    sha512: x\n    size: 1",
+      "\n  - url: AgentKib_1.0.0_macos-arm64.dmg\n    sha512: x\n    size: 1",
     ),
   );
   const names = readdirSync(dir);
@@ -243,15 +249,18 @@ releaseDate: '2026-12-04T00:00:00.000Z'
     good.results.map((entry) => entry.status),
     ["pass"],
   );
-  const bad = await checkUpdaterMetadata(dir, "arm64.yml", names);
+  const bad = await checkUpdaterMetadata(dir, "arm64-mac.yml", names);
   assert.deepEqual(
     bad.results.map((entry) => [entry.asset, entry.status]),
     [
-      ["AgentKib_1.0.0_windows-x64.exe", "fail"],
-      ["AgentKib_1.0.0_windows-arm64.exe", "skip"],
+      [zip, "fail"],
+      ["AgentKib_1.0.0_macos-arm64.dmg", "skip"],
     ],
   );
-  write(path.join(dir, "x64.yml"), metadata(exe.length).replace(/^path: .*$/m, "path: other.exe"));
+  write(
+    path.join(dir, "x64.yml"),
+    metadata(windows, exe.length).replace(/^path: .*$/m, "path: other.exe"),
+  );
   const stray = await checkUpdaterMetadata(dir, "x64.yml", names);
   assert.deepEqual(stray.results.at(-1), {
     asset: "x64.yml",
@@ -259,6 +268,65 @@ releaseDate: '2026-12-04T00:00:00.000Z'
     status: "fail",
     detail: "path other.exe does not match a listed file",
   });
+});
+
+test("refuses to replace an existing candidate checksum when writing a report", (t) => {
+  const dir = scratch(t);
+  const name = "AgentKib_1.0.0_windows-x64.exe";
+  withChecksum(dir, name, pe(0x14c, { wide: false }));
+  const checksum = path.join(dir, `${name}.sha256`);
+  const before = readFileSync(checksum);
+  const script = fileURLToPath(new URL("./verify-desktop-candidate.mjs", import.meta.url));
+  const run = (report) =>
+    spawnSync(process.execPath, [script, dir, "--report", report], { encoding: "utf8" });
+
+  const report = path.join(dir, "candidate.json");
+  const fresh = run(report);
+  assert.match(fresh.stdout, /PASS\s+sha256/);
+  assert.ok(JSON.parse(readFileSync(report, "utf8")).results.length);
+
+  const existing = run(checksum);
+  assert.match(existing.stdout, /PASS\s+sha256/);
+  assert.deepEqual(readFileSync(checksum), before);
+  assert.equal(existing.status, 1);
+  assert.match(existing.stderr, /EEXIST/);
+});
+
+test("rejects valid digests when an updater channel points at another platform, architecture or primary kind", async (t) => {
+  for (const [name, primary, secondary] of [
+    ["x64.yml", "AgentKib_1.0.0_windows-arm64.exe"],
+    ["arm64.yml", "AgentKib_1.0.0_macos-arm64.zip"],
+    ["x64-mac.yml", "AgentKib_1.0.0_macos-x64.dmg"],
+    ["latest-linux.yml", "AgentKib_1.0.0_linux-amd64.deb"],
+    [
+      "latest-linux-arm64.yml",
+      "AgentKib_1.0.0_linux-arm64.AppImage",
+      "AgentKib_1.0.0_linux-amd64.deb",
+    ],
+  ]) {
+    await t.test(`${name}: ${secondary ?? primary}`, async (t) => {
+      const dir = scratch(t);
+      const contents = Buffer.from("candidate asset");
+      const sha512 = createHash("sha512").update(contents).digest("base64");
+      const names = [primary, ...(secondary ? [secondary] : [])];
+      for (const asset of names) write(path.join(dir, asset), contents);
+      const entries = names.map(
+        (asset) => `  - url: ${asset}\n    sha512: ${sha512}\n    size: ${contents.length}`,
+      );
+      write(
+        path.join(dir, name),
+        `version: 1.0.0\nfiles:\n${entries.join("\n")}\npath: ${primary}\nsha512: ${sha512}\n`,
+      );
+      const metadata = await checkUpdaterMetadata(dir, name, readdirSync(dir));
+      assert.equal(exitStatus(metadata.results), 1, name);
+      assert.ok(
+        metadata.results.some(
+          (entry) => entry.check === "updater-channel" && entry.status === "fail",
+        ),
+        name,
+      );
+    });
+  }
 });
 
 test("finds the embedded 7-Zip archive by its checked start header", (t) => {
@@ -398,6 +466,24 @@ test("verifies a signed, notarized macOS disk image", async (t) => {
     ],
   );
   assert.deepEqual(readdirSync(temp), []);
+});
+
+test("fails the candidate when an x64 macOS channel references the arm64 disk image", async (t) => {
+  const candidate = macCandidate(t);
+  const asset = "AgentKib_1.0.0_macos-arm64.dmg";
+  const sha512 = createHash("sha512").update(asset).digest("base64");
+  const metadata = "x64-mac.yml";
+  write(
+    path.join(candidate.dir, metadata),
+    `version: 1.0.0\nfiles:\n  - url: ${asset}\n    sha512: ${sha512}\n    size: ${Buffer.byteLength(asset)}\npath: ${asset}\nsha512: ${sha512}\n`,
+  );
+  const context = createContext({ ...candidate, host: "darwin", appId: "ai.agentkib" });
+  const results = await verifyCandidate(context);
+  await releaseContext(context);
+  assert.deepEqual(status(results, asset, "sha256"), ["pass"]);
+  assert.deepEqual(status(results, asset, "arch"), ["pass"]);
+  assert.deepEqual(status(results, metadata, "updater-channel"), ["fail"]);
+  assert.equal(exitStatus(results), 1);
 });
 
 test("rejects a macOS app without notarization or with another team", async (t) => {

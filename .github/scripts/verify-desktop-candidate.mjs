@@ -30,7 +30,7 @@ Nothing is installed, uploaded or published.
 
   --version <version>  require this version in every name and metadata file
   --team-id <id>       require this Apple team on macOS packages
-  --report <file>      also write the results as JSON
+  --report <file>      write JSON to a new file
 
 Exit status: 0 every check passed; 1 a check failed; 2 nothing failed, but
 some checks need another host, tool or download; 130 or 143 interrupted.`;
@@ -38,7 +38,21 @@ some checks need another host, tool or download; 130 or 143 interrupted.`;
 const packagePattern =
   /^AgentKib_(?<version>[0-9A-Za-z.+-]+)_(?<platform>macos|windows|linux)-(?<variant>[A-Za-z0-9_-]+)\.(?<kind>dmg|zip|exe|msix|deb|rpm|AppImage)$/;
 const checksummed = /\.(?:dmg|zip|exe|msix|deb|rpm|AppImage|blockmap)$/;
-const updaterMetadata = /^(?:latest(?:-linux(?:-arm64)?)?|(?:arm64|x64)(?:-mac)?)\.yml$/;
+// Match the channels written by release-desktop.yml, plus unstaged Windows metadata.
+const updaterChannels = {
+  "x64.yml": { platform: "windows", arch: "x64" },
+  "arm64.yml": { platform: "windows", arch: "arm64" },
+  "x64-mac.yml": { platform: "macos", arch: "x64" },
+  "arm64-mac.yml": { platform: "macos", arch: "arm64" },
+  "latest-linux.yml": { platform: "linux", arch: "x64" },
+  "latest-linux-arm64.yml": { platform: "linux", arch: "arm64" },
+  "latest.yml": { platform: "windows" },
+};
+const updaterKinds = {
+  windows: { primary: "exe", files: ["exe"] },
+  macos: { primary: "zip", files: ["zip", "dmg"] },
+  linux: { primary: "AppImage", files: ["AppImage", "deb"] },
+};
 const archAliases = { x64: "x64", x86_64: "x64", amd64: "x64", arm64: "arm64", aarch64: "arm64" };
 const machOCpu = { 0x01000007: "x64", 0x0100000c: "arm64" };
 const elfMachine = { 62: "x64", 183: "arm64" };
@@ -230,9 +244,27 @@ export async function checkUpdaterMetadata(dir, name, names, { cache = new Map()
   if (!metadata.version || !metadata.files.length) {
     return { results: [result(name, "sha512", "fail", "malformed metadata")] };
   }
-  const present = new Set(names);
+  const channel = updaterChannels[name];
   const results = [];
+  const present = new Set(names);
+  const primaryAsset = describeAsset(metadata.path ?? "");
+  const expectedArch = channel.arch ?? primaryAsset?.arch;
+  const kinds = updaterKinds[channel.platform];
+  const matchesChannel = (asset) =>
+    asset?.platform === channel.platform &&
+    asset.arch === expectedArch &&
+    !asset.variant.startsWith("store-");
+  if (!matchesChannel(primaryAsset) || primaryAsset.kind !== kinds.primary) {
+    const detail = `path ${metadata.path}: expected ${channel.platform} ${expectedArch ?? ""} ${kinds.primary}`;
+    results.push(result(name, "updater-channel", "fail", detail));
+  }
   for (const file of metadata.files) {
+    const asset = describeAsset(file.url);
+    if (!matchesChannel(asset) || !kinds.files.includes(asset.kind)) {
+      const detail = `${name}: expected ${channel.platform} ${expectedArch ?? ""} ${kinds.files.join(" or ")}`;
+      results.push(result(file.url, "updater-channel", "fail", detail));
+      continue;
+    }
     if (!present.has(file.url)) {
       results.push(result(file.url, "sha512", "skip", `${name}: not downloaded`));
       continue;
@@ -753,7 +785,7 @@ export async function verifyCandidate(context) {
   const hashing = { cache: new Map(), signal: context.controller.signal };
   results.push(...(await checkChecksums(context.dir, names, hashing)));
   const versions = new Map(assets.map((asset) => [asset.name, asset.version]));
-  for (const name of names.filter((entry) => updaterMetadata.test(entry))) {
+  for (const name of names.filter((entry) => Object.hasOwn(updaterChannels, entry))) {
     const metadata = await checkUpdaterMetadata(context.dir, name, names, hashing);
     if (metadata.version) versions.set(name, metadata.version);
     results.push(...metadata.results);
@@ -832,7 +864,7 @@ async function main() {
       results,
     };
     mkdirSync(path.dirname(path.resolve(values.report)), { recursive: true });
-    writeFileSync(values.report, `${JSON.stringify(report, null, 2)}\n`);
+    writeFileSync(values.report, `${JSON.stringify(report, null, 2)}\n`, { flag: "wx" });
   }
   process.exitCode = exitStatus(results);
 }

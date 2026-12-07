@@ -10,7 +10,13 @@ import {
   reserveWebTurn,
   WEB_ADMISSION_RELEASED,
 } from "./claude-dispatch";
-import { deferred } from "../../../src/test/deferred";
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 it("keeps the live read working when a same-version runtime rejects the display field", async () => {
   const input = { host: { request: { operation: "live", sessionId: "session" } } };

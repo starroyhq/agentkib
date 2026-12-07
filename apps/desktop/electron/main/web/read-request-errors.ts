@@ -102,8 +102,12 @@ export function runtimeReadDetail(error: unknown) {
 }
 
 // Call only after verifying that the caller can still read the target session.
-export function sessionEventsFailure(error: unknown, hasCursor: boolean) {
+export function sessionEventsFailure(error: unknown, hasCursor: boolean, projectedJump = false) {
   const detail = runtimeReadDetail(error);
+  if (projectedJump && detail === REMOTE_ERROR_CODES.transcriptCursorInvalid) {
+    const { code, http } = REMOTE_ERROR_CONTRACT.invalidCursor;
+    return { status: http.status, code };
+  }
   if (
     hasCursor &&
     (detail === REMOTE_ERROR_CODES.historySourceStale ||

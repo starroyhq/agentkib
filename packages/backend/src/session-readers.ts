@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { HistoryProjectionFeatures } from "@agentkib/runtime-protocol";
 import {
   historyProjectionFeatures,
@@ -158,6 +159,7 @@ export class SessionReaders {
   #cursorIde: CursorIdeSessions;
   #devin: DevinSessions;
   #paging = new SessionPaging();
+  readonly #historyProjectionSecret = randomBytes(32).toString("base64url");
   #subagents: SessionSubagents;
   #subagentCandidates = new Map<string, { at: number; candidates: CodexSubagentSource[] }>();
   #history = new Map<string, SessionHistoryProvider>();
@@ -943,7 +945,7 @@ export class SessionReaders {
       subagentId,
       cursor,
       limit ?? 50,
-      { secret: this.store.identitySalt(), workspaceId: summary.workspace_id },
+      { secret: this.#historyProjectionSecret, workspaceId: summary.workspace_id },
     ]);
   }
 
@@ -957,7 +959,7 @@ export class SessionReaders {
       source.native.native_ref,
       source.workspace,
       request,
-      this.store.identitySalt(),
+      this.#historyProjectionSecret,
       source.summary.workspace_id,
       this.providerPolicy?.dataDir,
     ]);
@@ -1030,7 +1032,7 @@ export class SessionReaders {
         cursor,
         limit ?? 50,
         undefined,
-        { sessionId, secret: this.store.identitySalt(), workspaceId: summary.workspace_id },
+        { sessionId, secret: this.#historyProjectionSecret, workspaceId: summary.workspace_id },
       ]);
     }
     const { native, workspace, transcript } = await this.resolve(sessionId);

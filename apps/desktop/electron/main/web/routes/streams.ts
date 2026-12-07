@@ -702,7 +702,7 @@ export async function handleStreams(
   if (historyFailure) {
     const { error } = historyFailure;
     if (error instanceof HttpError) throw error;
-    const failure = readRequestErrors.sessionEventsFailure(error, !!params.cursor);
+    const failure = readRequestErrors.sessionEventsFailure(error, !!params.cursor, projectedJump);
     throw new HttpError(failure.status, failure.code, undefined, failure.reason);
   }
   try {

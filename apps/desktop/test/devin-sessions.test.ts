@@ -1201,7 +1201,7 @@ describe("Devin session history projection", () => {
       prompt(13, 12, "m8", "Keep going");
       head.run(13, id);
 
-      // Restarting the reader discards both the projection and its cache of native history.
+      // Recreating this worker discards its caches but retains the current host signing key.
       const reopened = new DevinSessions({ HOME: home });
       const next = reopened.historyProjection(
         id,
@@ -1230,6 +1230,60 @@ describe("Devin session history projection", () => {
       );
     } finally {
       db.close();
+    }
+  });
+
+  it("retires jump cursors when the host restarts with the same native store", async () => {
+    const { project, home, id } = fixture();
+    const environment = { HOME: home };
+    const store = new BackendStore(path.join(home, "projection-backend.db"));
+    const commands = new Commands();
+    const work = new NativeHistoryWork(path.resolve("dist-electron/backend-handoff-read.cjs"));
+    const open = () =>
+      new SessionReaders(
+        store.sessions,
+        commands,
+        environment,
+        { profiles: () => [] },
+        undefined,
+        work,
+      );
+    const before = open();
+    const after = open();
+    try {
+      store.sql.run(
+        "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+        workspaceId,
+        project,
+        "Fixture",
+        "healthy",
+        "2026-11-12T00:00:00Z",
+      );
+      store.sessions.sync(
+        workspaceId,
+        "devin",
+        new DevinSessions(environment).list(project).sessions,
+      );
+      const sessionId = store.sessions.id("devin", id);
+      const request = { operation: "history-outline", sessionId };
+      const first = (await before.historyProjection(request)) as HistoryOutlinePage;
+      const anchor = first.items[0]!;
+      const target = { sessionId, cursor: anchor.pageCursor, limit: 1 };
+      expect((await before.events(target)).events[0]?.id).toBe(anchor.eventId);
+      await expect(after.events(target)).rejects.toThrow("history-source-stale");
+      const invalid = `ho1-${Buffer.from("not JSON").toString("base64url")}.${"a".repeat(43)}`;
+      await expect(after.events({ ...target, cursor: invalid })).rejects.toThrow(
+        "TRANSCRIPT_CURSOR_INVALID",
+      );
+      const refreshed = (await after.historyProjection(request)) as HistoryOutlinePage;
+      const page = await after.events({ ...target, cursor: refreshed.items[0]!.pageCursor });
+      expect(page.events[0]?.id).toBe(anchor.eventId);
+    } finally {
+      before.close();
+      after.close();
+      await work.close();
+      await commands.close();
+      store.close();
     }
   });
 

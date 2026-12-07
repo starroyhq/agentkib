@@ -106,11 +106,31 @@ export class HistoryProjectionCursors {
     const match = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{43})$/.exec(cursor.slice(prefix.length));
     if (!cursor.startsWith(prefix) || Buffer.byteLength(cursor) > cursorLimit || !match)
       throw new Error(errors.transcriptCursorInvalid);
-    if (!timingSafeEqual(this.#tag(prefix, match[1]!), Buffer.from(match[2]!, "base64url")))
-      throw new Error(errors.historySourceStale);
-    const result: unknown = JSON.parse(Buffer.from(match[1]!, "base64url").toString());
+    let result: unknown;
+    try {
+      result = JSON.parse(Buffer.from(match[1]!, "base64url").toString());
+    } catch {
+      throw new Error(errors.transcriptCursorInvalid);
+    }
     if (!Array.isArray(result) || result.length !== 3)
       throw new Error(errors.transcriptCursorInvalid);
+    const [position, second, third] = result;
+    const fingerprint = /^[A-Za-z0-9_-]{43}$/u;
+    const coordinates =
+      prefix === jumpPrefix
+        ? Number.isSafeInteger(second) && second >= position && fingerprint.test(third)
+        : typeof second === "string" &&
+          fingerprint.test(second) &&
+          (third === "outline" || third === "changes" || third === "sources");
+    if (
+      !Number.isSafeInteger(position) ||
+      position < (prefix === jumpPrefix ? 1 : 0) ||
+      typeof third !== "string" ||
+      !coordinates
+    )
+      throw new Error(errors.transcriptCursorInvalid);
+    if (!timingSafeEqual(this.#tag(prefix, match[1]!), Buffer.from(match[2]!, "base64url")))
+      throw new Error(errors.historySourceStale);
     return result;
   }
 

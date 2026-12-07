@@ -163,6 +163,9 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
             scopeReadUnavailable: true,
           }),
       });
+    if (input.cursor === "ho1-before-host-restart")
+      throw scopeFault(REMOTE_ERROR_CONTRACT.historySourceStale.ipc);
+    if (input.cursor === "ho1-broken") throw scopeFault(REMOTE_ERROR_CONTRACT.invalidCursor.ipc);
     const page = { events: [], next_cursor: "older", warnings: [] };
     const projection = { complete: true, historyVersion: "fixture-history", warnings: [] };
     const results: Record<string, unknown> = {
@@ -908,3 +911,24 @@ it("publishes per-session projection features only for a verified adapter", asyn
     historySources: { available: true },
   });
 });
+
+it.each(["/events?sessionId=s", `/subagent/events?sessionId=s&subagentId=${"a".repeat(64)}`])(
+  "distinguishes an expired host jump from a malformed cursor on %s",
+  async (route) => {
+    const host = await fixture("restricted");
+    host.state.historyProjection = true;
+    expect(await host.http(route + "&cursor=ho1-before-host-restart")).toMatchObject({
+      status: 409,
+      body: '{"error":"history-source-stale"}',
+    });
+    expect(await host.http(route + "&cursor=ho1-broken")).toMatchObject({
+      status: 400,
+      body: '{"error":"invalid_cursor"}',
+    });
+    expect(
+      host.calls.mock.calls
+        .filter(([{ host }]) => host.request.cursor)
+        .every(([{ host }]) => !!host.scope),
+    ).toBe(true);
+  },
+);

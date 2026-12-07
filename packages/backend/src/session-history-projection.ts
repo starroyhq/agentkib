@@ -10,6 +10,7 @@ import {
   type HistorySummaryFile,
   type HistorySummaryPage,
   type HistorySummarySource,
+  type WorkerReportPart,
 } from "@agentkib/runtime-protocol";
 import type { ConversationEvent } from "./session-events";
 import { redactToolText } from "./conversation-tools";
@@ -199,7 +200,29 @@ export type ProjectionEvent = {
   subagentId?: string;
 };
 
-type Location = { root: string; branch: string | null; path: string };
+type Location = Pick<HistorySummaryChangeGroup, "root" | "branch" | "rootStatus"> & {
+  path: string;
+};
+
+type OutlineReportGroup = {
+  row: Extract<HistoryOutlineItem, { kind: "report" }>;
+  parts: WorkerReportPart[];
+};
+
+function outlineReport(parts: readonly WorkerReportPart[]): OutlineReportGroup["row"]["report"] {
+  const first = [...parts].sort(
+    (a, b) =>
+      Number(b.requiresUser) - Number(a.requiresUser) ||
+      Date.parse(a.occurredAt) - Date.parse(b.occurredAt),
+  )[0]!;
+  return {
+    workerName: preview(first.workerName, contract.outline.userPreview),
+    kind: first.kind,
+    requiresUser: first.requiresUser,
+    count: parts.length,
+    ...(first.outcome && { outcome: first.outcome }),
+  };
+}
 
 export function buildHistoryProjection(options: {
   sessionId: string;
@@ -219,6 +242,11 @@ export function buildHistoryProjection(options: {
     { group: HistorySummaryChangeGroup; files: Map<string, HistorySummaryFile> }
   >();
   const seen = new Set<string>();
+  let reportGroup: OutlineReportGroup | undefined;
+  const closeReport = () => {
+    if (reportGroup) reportGroup.row.report = outlineReport(reportGroup.parts);
+    reportGroup = undefined;
+  };
   let bytes = 0,
     index = 0;
   for (; index < Math.min(count, itemLimit); index++) {
@@ -231,6 +259,9 @@ export function buildHistoryProjection(options: {
     if (seen.has(key)) continue;
     seen.add(key);
     const anchor = { sessionId, eventId: event.id, pageCursor, ...(subagentId && { subagentId }) };
+    const parts =
+      event.kind === "user-message" && !subagentId ? (event.worker_reports?.parts ?? []) : [];
+    if (!parts.length) closeReport();
     if (event.kind === "user-message" && !subagentId) {
       const fields = {
         eventId: event.id,
@@ -238,28 +269,24 @@ export function buildHistoryProjection(options: {
         timestamp: event.timestamp ?? null,
         pageCursor,
       };
-      const parts = event.worker_reports?.parts ?? [];
-      const first = [...parts].sort(
-        (a, b) =>
-          Number(b.requiresUser) - Number(a.requiresUser) ||
-          Date.parse(a.occurredAt) - Date.parse(b.occurredAt),
-      )[0];
-      const userText =
-        event.content?.trim() || event.attachments?.[0]?.name || event.images?.[0]?.name || "";
-      const row: HistoryOutlineItem = first
-        ? {
-            ...fields,
-            kind: "report",
-            report: {
-              workerName: preview(first.workerName, contract.outline.userPreview),
-              kind: first.kind,
-              requiresUser: first.requiresUser,
-              count: parts.length,
-              ...(first.outcome && { outcome: first.outcome }),
-            },
-          }
-        : { ...fields, kind: "user", userPreview: preview(userText, contract.outline.userPreview) };
-      items.push(row);
+      let row: HistoryOutlineItem;
+      if (reportGroup) {
+        reportGroup.parts.push(...parts);
+        row = reportGroup.row;
+      } else if (parts.length) {
+        row = { ...fields, kind: "report", report: outlineReport(parts) };
+        reportGroup = { row, parts: [...parts] };
+        items.push(row);
+      } else {
+        const userText =
+          event.content?.trim() || event.attachments?.[0]?.name || event.images?.[0]?.name || "";
+        row = {
+          ...fields,
+          kind: "user",
+          userPreview: preview(userText, contract.outline.userPreview),
+        };
+        items.push(row);
+      }
       if (event.turn_id) turns.set(event.turn_id, row);
     }
     if (
@@ -321,12 +348,21 @@ ${event.content}`
         warnings.add("history-partial");
         continue;
       }
-      const { root, branch, path } = location;
-      const id = projectionFingerprint([[root, branch]]);
+      const { root, branch, path, rootStatus } = location;
+      const id = projectionFingerprint([[root, branch, rootStatus]]);
       let stored = groups.get(id);
       if (!stored) {
         stored = {
-          group: { id, root, branch, files: 0, added: 0, removed: 0, fileRows: [] },
+          group: {
+            id,
+            root,
+            branch,
+            ...(rootStatus && { rootStatus }),
+            files: 0,
+            added: 0,
+            removed: 0,
+            fileRows: [],
+          },
           files: new Map(),
         };
         groups.set(id, stored);
@@ -354,6 +390,8 @@ ${event.content}`
         );
       }
       file.path = path;
+      if (diff.change === "delete") file.deleted = true;
+      else delete file.deleted;
       if (!file.sessions.some((owner) => owner.subagentId === subagentId))
         file.sessions.push({ sessionId, ...(subagentId && { subagentId }) });
       file.added += diff.added;
@@ -363,6 +401,7 @@ ${event.content}`
       files.set(path, file);
     }
   }
+  closeReport();
   if (index < count) warnings.add("scan-budget-exceeded");
   if (options.partial) warnings.add("history-partial");
   const changes = [...groups.values()].map(({ group, files }) => ({

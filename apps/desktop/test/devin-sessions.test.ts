@@ -24,6 +24,7 @@ import {
   type HistoryOutlinePage,
   type HistorySummaryPage,
   type SessionSubscription,
+  type WorkerReportPart,
 } from "@agentkib/runtime-protocol";
 import {
   DevinSessions,
@@ -36,6 +37,8 @@ import { discoverConfiguredWorkspaces } from "../../../packages/backend/src/nati
 import { NativeHistoryWork } from "../../../packages/backend/src/native-history-work";
 import { conversationReadKey } from "../../../packages/backend/src/read-state-ledger";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import { buildHistoryProjection } from "../../../packages/backend/src/session-history-projection";
+import type { ConversationEvent } from "../../../packages/backend/src/session-events";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { AUTO_CONTINUE_TEXT } from "../../../packages/backend/src/usage-limit";
 import {
@@ -1151,6 +1154,62 @@ describe("Devin session history projection", () => {
   const sessionId = "fixture-session";
   const jump = { workspaceId, secret, sessionId };
 
+  it("groups adjacent report deliveries under the first anchor and ranks all their parts", () => {
+    const part = (
+      workerName: string,
+      requiresUser: boolean,
+      occurredAt: string,
+    ): WorkerReportPart => ({
+      workerName,
+      kind: "waiting-approval",
+      workerSessionId: workerName,
+      agent: "fixture",
+      requiresUser,
+      occurredAt,
+    });
+    const rows: ConversationEvent[] = [
+      [
+        part("Automatic", false, "2026-12-07T12:00:00Z"),
+        part("Later action", true, "2026-12-07T12:05:00Z"),
+      ],
+      [
+        part("First action", true, "2026-12-07T12:02:00Z"),
+        part("Tied action", true, "2026-12-07T12:02:00Z"),
+      ],
+      [],
+      [part("Separate report", true, "2026-12-07T12:06:00Z")],
+    ].map((parts, index) => ({
+      id: `event-${index}`,
+      kind: "user-message",
+      timestamp: null,
+      content: "Fixture",
+      tool_name: null,
+      tool_status: null,
+      duration_ms: null,
+      attachment_count: 0,
+      truncated: false,
+      ...(parts.length && { worker_reports: { reportId: `report-${index}`, parts } }),
+    }));
+    const snapshot = buildHistoryProjection({
+      sessionId,
+      version: "fixture-version",
+      count: rows.length,
+      partial: false,
+      read: (index) => ({ event: rows[index]!, pageCursor: `fixture-cursor-${index}` }),
+      locate: () => undefined,
+    });
+    expect(snapshot.items).toMatchObject([
+      {
+        kind: "report",
+        eventId: "event-0",
+        pageCursor: "fixture-cursor-0",
+        report: { workerName: "First action", count: 4 },
+      },
+      { kind: "user", eventId: "event-2" },
+      { kind: "report", eventId: "event-3", report: { workerName: "Separate report", count: 1 } },
+    ]);
+  });
+
   it("opens the canonical history page after append and rejects a different active branch", () => {
     const { project, home, file, readers, id } = fixture();
     const request = { operation: "history-outline", sessionId } as const;
@@ -1365,7 +1424,17 @@ describe("Devin session history projection", () => {
           JSON.stringify({ status }),
         );
       }
-      db.prepare("UPDATE sessions SET main_chain_id=17 WHERE id=?").run(id);
+      message(18, "assistant", { tool_calls: [{ id: "delete", name: "delete" }] });
+      db.prepare("INSERT INTO tool_call_state VALUES (?,?,?,?,NULL)").run(
+        id,
+        "delete",
+        JSON.stringify({
+          kind: "delete",
+          locations: [{ path: path.join(project, "src/deleted.ts") }],
+        }),
+        JSON.stringify({ status: "completed" }),
+      );
+      db.prepare("UPDATE sessions SET main_chain_id=18 WHERE id=?").run(id);
     } finally {
       db.close();
     }
@@ -1382,14 +1451,18 @@ describe("Devin session history projection", () => {
     expect(summary.warnings).toContain("edit-result-unverified");
     expect(summary.warnings).toContain("shell-edits-untracked");
     expect(summary.changes).toMatchObject({
-      total: 1,
+      total: 2,
       rows: [
         {
-          files: 1,
+          root: "",
+          rootStatus: "outside-git",
+          branch: null,
+          files: 2,
           added: 1,
           removed: 1,
           fileRows: [
             { path: path.join("src", "a.ts"), added: 1, removed: 1, sessions: [{ sessionId }] },
+            { path: path.join("src", "deleted.ts"), added: 0, removed: 0, deleted: true },
           ],
         },
       ],

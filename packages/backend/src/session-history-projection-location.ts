@@ -1,10 +1,18 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
+import type { HistorySummaryChangeGroup } from "@agentkib/runtime-protocol";
 import { within } from "./files";
 
 export function historyProjectionLocation(workspace: string) {
-  const repos = new Map<string, { root: string; branch: string | null }>();
+  const repos = new Map<
+    string,
+    {
+      root: string;
+      branch: string | null;
+      rootStatus?: HistorySummaryChangeGroup["rootStatus"];
+    }
+  >();
   return (displayPath: string) => {
     if (
       !displayPath ||
@@ -35,7 +43,13 @@ export function historyProjectionLocation(workspace: string) {
         const [root, name] = execFileSync(
           "git",
           ["-C", nearest, "rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"],
-          { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 150, maxBuffer: 4096 },
+          {
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+            timeout: 150,
+            maxBuffer: 4096,
+            env: { ...process.env, LC_ALL: "C" },
+          },
         )
           .trim()
           .split("\n");
@@ -43,14 +57,22 @@ export function historyProjectionLocation(workspace: string) {
           root && within(root, workspace)
             ? { root, branch: name && name !== "HEAD" && name.length <= 256 ? name : null }
             : { root: workspace, branch: null };
-      } catch {
-        repo = { root: nearest, branch: null };
+      } catch (error) {
+        const stderr = error && typeof error === "object" && "stderr" in error ? error.stderr : "";
+        repo =
+          typeof stderr === "string" && stderr.includes("not a git repository")
+            ? { root: workspace, branch: null, rootStatus: "outside-git" }
+            : { root: nearest, branch: null };
       }
       repos.set(nearest, repo);
     }
     if (!within(file, repo.root)) return;
     return {
-      root: path.relative(workspace, repo.root) || path.basename(workspace),
+      root:
+        repo.rootStatus === "outside-git"
+          ? ""
+          : path.relative(workspace, repo.root) || path.basename(workspace),
+      ...(repo.rootStatus && { rootStatus: repo.rootStatus }),
       branch: repo.branch,
       path: path.relative(repo.root, file),
     };

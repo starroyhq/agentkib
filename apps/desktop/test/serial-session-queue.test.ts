@@ -20,6 +20,14 @@ import {
 } from "../../../packages/backend/src/managed-ledger";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
+  defaultLeadScope,
+  LeadRegistry,
+} from "../../../packages/backend/src/orchestration-registry";
+import {
+  bindWorkerReportMessage,
+  rememberWorkerReport,
+} from "../../../packages/backend/src/worker-report-ledger";
+import {
   SerialSessionQueue,
   type SerialQueueTarget,
 } from "../../../packages/backend/src/sessions/serial-session-queue";
@@ -66,17 +74,21 @@ async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
   const queue = open("boot");
   const control =
     (owner = queue) =>
-    (operation: string, fields = {}) =>
-      owner.control({
-        operation,
-        sessionId,
-        requestId: randomUUID(),
-        deviceId: "device-a",
-        expectedRevision: state.revision,
-        runtimeBootId: owner.bootId,
-        experimentalEnabled: true,
-        ...fields,
-      });
+    (operation: string, fields = {}, report?: { beforeDispatch(): void }) =>
+      owner.control(
+        {
+          operation,
+          sessionId,
+          requestId: randomUUID(),
+          deviceId: "device-a",
+          expectedRevision: state.revision,
+          runtimeBootId: owner.bootId,
+          experimentalEnabled: true,
+          ...fields,
+        },
+        false,
+        report,
+      );
   const prepare = async (owner = queue) => {
     const [session] = await owner.scheduleList();
     const next = session!.next!;
@@ -110,7 +122,125 @@ async function fixture(agent: SerialQueueTarget["agent"] = "devin") {
   };
 }
 
+function registerLead(f: Awaited<ReturnType<typeof fixture>>) {
+  const registry = new LeadRegistry(f.directory, f.queue.bootId);
+  const lead = registry.create({
+    sessionId: f.sessionId,
+    deviceId: "device-a",
+    createdAt: "2026-12-07T00:00:00.000Z",
+    paused: false,
+    reason: null,
+    scope: defaultLeadScope(["workspace"]),
+  });
+  return { registry, lead };
+}
+
 describe("host-scheduled inputs for providers with a serial queue", () => {
+  it.each([
+    ["devin", "pause"],
+    ["antigravity", "release"],
+    ["devin", "replace"],
+    ["antigravity", "owner"],
+    ["devin", "authorization"],
+  ] as const)("discards only a %s report after a late %s", async (agent, change) => {
+    const f = await fixture(agent);
+    const { registry, lead } = registerLead(f);
+    const control = f.control();
+    await expect(
+      control("queue-add", { text: "Worker report" }, { beforeDispatch() {} }),
+    ).resolves.toMatchObject({ accepted: true });
+    await control("queue-add", { text: "Personal message" });
+    const prepared = await f.prepare();
+
+    f.send.mockImplementationOnce(async (request, beforeNativeDispatch) => {
+      if (change === "release" || change === "replace") {
+        registry.remove(f.sessionId);
+        if (change === "replace")
+          registry.create({ ...lead, createdAt: "2026-12-07T00:01:00.000Z" });
+      } else {
+        registry.update(f.sessionId, (current) => {
+          if (change === "pause") current.paused = true;
+          if (change === "owner") current.deviceId = "device-b";
+          if (change === "authorization") current.reason = "authorization-changed";
+        });
+      }
+      beforeNativeDispatch();
+      f.requests.push(request);
+      return { accepted: true };
+    });
+
+    expect(await f.queue.schedule(prepared)).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: REMOTE_ERROR_CODES.accessChanged,
+    });
+    expect(f.requests).toEqual([]);
+    expect(f.queue.list(f.sessionId)).toMatchObject({
+      paused: false,
+      data: [{ text: "Personal message", status: "pending" }],
+    });
+    await expect(f.queue.schedule(await f.prepare())).resolves.toMatchObject({ accepted: true });
+    expect(f.requests.map(({ text }) => text)).toEqual(["Personal message"]);
+  });
+
+  it.each(["verified", "changed", "older receipt"] as const)(
+    "keeps an edited queued report tied to its %s generation after restart",
+    async (scenario) => {
+      const f = await fixture("antigravity");
+      const { registry, lead } = registerLead(f);
+      const control = f.control();
+      const requestId = randomUUID();
+      const text = "Report";
+      await expect(
+        control(
+          "queue-add",
+          { requestId, text },
+          scenario === "older receipt" ? undefined : { beforeDispatch() {} },
+        ),
+      ).resolves.toMatchObject({ accepted: true });
+      const [item] = f.queue.list(f.sessionId).data;
+      await expect(
+        control("queue-update", {
+          queuedSubmissionId: item!.id,
+          text: "Edited",
+          deviceId: "editor",
+        }),
+      ).resolves.toMatchObject({ accepted: true });
+      if (scenario === "older receipt") {
+        rememberWorkerReport(f.directory, f.sessionId, { reportId: requestId, text });
+        expect(
+          bindWorkerReportMessage(
+            f.directory,
+            f.sessionId,
+            { type: "request", id: requestId },
+            [requestId],
+            text,
+          ),
+        ).toBe(true);
+      }
+      if (scenario === "changed") {
+        registry.remove(f.sessionId);
+        registry.create({ ...lead, createdAt: "2026-12-07T00:01:00.000Z" });
+      }
+
+      const reopened = f.open("next-boot");
+      reopened.list(f.sessionId);
+      await f.control(reopened)("queue-resume");
+      const result = await reopened.schedule(await f.prepare(reopened));
+      expect(result).toMatchObject(
+        scenario === "verified"
+          ? { accepted: true }
+          : {
+              accepted: false,
+              controlOutcome: "not-dispatched",
+              reason: REMOTE_ERROR_CODES.accessChanged,
+            },
+      );
+      expect(f.requests.map(({ text }) => text)).toEqual(scenario === "verified" ? ["Edited"] : []);
+      expect(reopened.list(f.sessionId).data).toEqual([]);
+    },
+  );
+
   it.each([
     null,
     "scheduled-dispatch-refused",

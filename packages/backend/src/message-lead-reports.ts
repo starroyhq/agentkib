@@ -386,6 +386,11 @@ export class MessageLeadReports {
           this.#waiting.set(sessionId, { requestId: waiting.requestId, text: joined });
           return true;
         }
+        if (
+          updated?.controlOutcome === "not-dispatched" &&
+          updated.reason === REMOTE_ERROR_CODES.queueItemUnavailableDetail
+        )
+          this.#waiting.delete(sessionId);
         if (updated?.accepted !== false || updated.controlOutcome === "unknown")
           throw new Error(String(updated?.reason ?? updated?.error ?? "report-undelivered"));
         if (delivery) {

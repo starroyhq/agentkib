@@ -47,6 +47,10 @@ import {
   LeadReportNotDispatched,
   MessageLeadReports,
 } from "../../../packages/backend/src/message-lead-reports";
+import {
+  defaultLeadScope,
+  LeadRegistry,
+} from "../../../packages/backend/src/orchestration-registry";
 import { reportFailure } from "../../../packages/backend/src/report-delivery";
 import { pendingWorkerRestartLeases } from "../../../packages/backend/src/orchestration-worker-restart-recovery";
 import {
@@ -549,6 +553,78 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
         });
       } finally {
         await releaseWriter?.();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "checks the Lead again at the Devin prompt boundary after queue acceptance (released: %s)",
+    async (released) => {
+      const f = fixture();
+      const registry = new LeadRegistry(f.root, "boot");
+      const deviceId = "lead-device";
+      registry.create({
+        sessionId: f.id,
+        deviceId,
+        createdAt: "2026-12-07T00:00:00.000Z",
+        paused: false,
+        reason: null,
+        scope: defaultLeadScope(["workspace"]),
+      });
+      const ended = Promise.withResolvers<void>();
+      f.web.observeLanes({ waiting: () => {}, turnEnded: () => ended.resolve() });
+      f.turn({ hold: true });
+      await expect(f.send("Already running")).resolves.toMatchObject({ accepted: true });
+      const reports = new MessageLeadReports({
+        dataDir: () => f.root,
+        live: f.live,
+        queue: async () => null,
+        receipt: leadReportReceiptReader(() => f.root),
+        control: (value, report) =>
+          f.web.managedControl(value, false, { report }) as Promise<Record<string, unknown>>,
+      });
+      const reportId = randomUUID();
+      await expect(
+        reports.send(f.id, deviceId, "Queued report", () => true, reportId),
+      ).resolves.toBe(false);
+      expect(readControlReceipt(f.root, { requestId: reportId, deviceId })).toMatchObject({
+        status: "accepted",
+        operation: "queue-add",
+      });
+      f.turn();
+      await ended.promise;
+      const [session] = await f.web.serialScheduleList();
+      const next = session!.next!;
+      const attempt = {
+        sessionId: f.id,
+        runtimeBootId: session!.runtimeBootId,
+        expectedRevision: session!.revision,
+        itemId: next.itemId,
+        requestId: next.requestId,
+        deviceId,
+      };
+      const prepared = await f.web.serialSchedule({ operation: "schedule-prepare", ...attempt });
+      if (released) registry.remove(f.id);
+      const result = await f.web.serialSchedule({
+        ...attempt,
+        operation: "schedule-dispatch",
+        permitId: prepared.permitId,
+      });
+      if (released) {
+        expect(result).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "access_changed",
+        });
+        expect(f.log("prompts.log")).toBe("Already running\n");
+        expect(readControlReceipt(f.root, { requestId: next.requestId, deviceId })).toMatchObject({
+          status: "not-dispatched",
+        });
+      } else {
+        expect(result).toMatchObject({ accepted: true });
+        await vi.waitFor(() =>
+          expect(f.log("prompts.log")).toBe("Already running\nQueued report\n"),
+        );
       }
     },
   );

@@ -821,7 +821,13 @@ export class WebReadRequests {
           "queue-resume",
         ].includes(String(value.operation))
       )
-        return this.#serialQueue.control(value, delegated);
+        return this.#serialQueue.control(
+          value,
+          delegated,
+          value.operation === "queue-add" || value.operation === "queue-update"
+            ? report
+            : undefined,
+        );
       if (provider === this.#antigravity) {
         const control = (check?: () => void) =>
           this.#antigravity.control(value, check, restrictNativePolicy);

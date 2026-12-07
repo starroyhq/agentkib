@@ -503,7 +503,11 @@ export class ClaudeHostScheduler {
             outcome?.accepted === false &&
             outcome.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched
           ) {
-            if (outcome.reason === REMOTE_ERROR_CODES.workerRemoved) continue;
+            if (
+              outcome.reason === REMOTE_ERROR_CODES.workerRemoved ||
+              (outcome.reason === REMOTE_ERROR_CODES.accessChanged && outcome.completed === true)
+            )
+              continue;
             if (outcome.reason === REMOTE_ERROR_CODES.workerBusy) {
               this.deferRetry(session);
               continue;

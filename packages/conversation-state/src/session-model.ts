@@ -294,6 +294,11 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
     : merged;
 }
 
+function isTurnOpening(item: ConversationEvent) {
+  // A live user echo can open the next turn before it has a turn ID.
+  return item.kind === "user-message" && !item.ephemeral;
+}
+
 /** A late upsert outside native history can update a displayed tool after the stream window moves. */
 function keepLateStreamToolsInPlace(
   visible: ConversationEvent[],
@@ -304,15 +309,15 @@ function keepLateStreamToolsInPlace(
   let openingInPage = -1;
   let positions: Map<string, number> | undefined;
   const persisted = pagination?.rawHistoryIds ?? pagination?.persisted;
+  if (!persisted) return { visible, native };
   const turnStarts = new Map<string, number>();
   const updates = new Map<string, ConversationEvent>();
   for (const [index, item] of native.entries()) {
-    if (item.turn_id && !item.ephemeral) {
-      if (!turnStarts.has(item.turn_id)) turnStarts.set(item.turn_id, index);
-      if (item.kind === "user-message") {
-        opening = item;
-        openingInPage = index;
-      }
+    if (item.turn_id && !item.ephemeral && !turnStarts.has(item.turn_id))
+      turnStarts.set(item.turn_id, index);
+    if (isTurnOpening(item)) {
+      opening = item;
+      openingInPage = index;
     }
     if (
       !opening ||
@@ -320,7 +325,7 @@ function keepLateStreamToolsInPlace(
       item.ephemeral ||
       !item.turn_id ||
       item.turn_id === opening.turn_id ||
-      persisted?.has(item.id)
+      persisted.has(item.id)
     )
       continue;
     positions ??= new Map(visible.map(({ id }, index) => [id, index]));
@@ -536,8 +541,7 @@ export function mergeOrderedPersistedHistory(
     for (const [index, item] of page.entries()) {
       if (item.ephemeral) continue;
       if (item.turn_id) turnEnds.set(item.turn_id, index);
-      // A live user echo can open the next turn before it has a turn ID.
-      if (item.turn_id || item.kind === "user-message") latestTurnBoundary = index;
+      if (item.turn_id || isTurnOpening(item)) latestTurnBoundary = index;
     }
     trailing = suffix.filter((item) => {
       const end = !item.ephemeral && item.turn_id ? turnEnds.get(item.turn_id) : undefined;

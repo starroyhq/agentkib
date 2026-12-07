@@ -187,9 +187,14 @@ describe("ordered persisted history", () => {
     ]);
   });
 
-  it.each([true, false])(
-    "updates an older stream-only tool in place (new turn already visible: %s)",
-    (openingVisible) => {
+  it.each([
+    { openingVisible: true, turnId: "C" },
+    { openingVisible: false, turnId: "C" },
+    { openingVisible: true, turnId: undefined },
+    { openingVisible: false, turnId: undefined },
+  ])(
+    "updates an older stream-only tool in place (opening visible: $openingVisible, turn ID: $turnId)",
+    ({ openingVisible, turnId }) => {
       const reply = { ...row("b-reply"), turn_id: "B" };
       const tool = {
         ...row("b-tool"),
@@ -197,7 +202,7 @@ describe("ordered persisted history", () => {
         turn_id: "B",
         tool_status: "running",
       };
-      const input = { ...row("c-input"), kind: "user-message" as const, turn_id: "C" };
+      const input = { ...row("c-input"), kind: "user-message" as const, turn_id: turnId };
       const later = { ...tool, tool_status: "completed" };
       const previous = openingVisible ? [reply, tool, input] : [reply, tool];
       const coverage = {
@@ -206,9 +211,15 @@ describe("ordered persisted history", () => {
         removedTurnIds: [],
         preserveItemsOutsideCoverage: true,
       };
-      expect(mergeNativeCoverage(previous, coverage)).toEqual([reply, later, input]);
-
       const historyPagination = createHistoryPagination();
+      recordLatestHistoryPage(historyPagination, { events: [reply, input], warnings: [] });
+      expect(mergeNativeCoverage(previous, { ...coverage, historyPagination })).toEqual([
+        reply,
+        later,
+        input,
+      ]);
+
+      expect(mergeNativeCoverage(previous, coverage)).toEqual(coverage.items);
       recordLatestHistoryPage(historyPagination, { events: coverage.items, warnings: [] });
       expect(mergeNativeCoverage(previous, { ...coverage, historyPagination })).toEqual(
         coverage.items,

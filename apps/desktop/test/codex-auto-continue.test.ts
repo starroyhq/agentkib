@@ -7761,6 +7761,49 @@ describe("Codex Desktop follow", () => {
     expect(f.start).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["a failed CLI preflight", "codex-cli-version-unavailable"],
+    ["an unconfirmed command", "control-outcome-unconfirmed"],
+    ["an archived thread", "session-archived"],
+  ] as const)("projects rename and fork as unavailable with %s", async (condition, reason) => {
+    const { f } = followerFixture({ revision: 5 });
+    expect(await f.live()).toMatchObject({ executionMode: "codex-follower" });
+
+    if (condition === "a failed CLI preflight") {
+      // The owner stays visible when the version check for the capability projection fails.
+      f.version
+        .mockResolvedValueOnce({ executable: path.join(f.bin, "codex"), reason: null })
+        .mockResolvedValue({ reason: "codex-cli-version-unavailable" });
+    } else if (condition === "an unconfirmed command") {
+      const requestId = randomUUID();
+      claimManagedCommand(f.root, requestId, f.summary.id, "unconfirmed-settings", "fixture", {
+        operation: "settings",
+        executionMode: "codex-follower",
+      });
+      dispatchManagedCommand(f.root, requestId);
+      expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+        status: "unknown",
+      });
+    } else {
+      f.summary.archived = true;
+    }
+
+    const unavailable = { available: false, reason };
+    expect(
+      await f.web.managedQuery({
+        operation: "capabilities",
+        sessionId: f.summary.id,
+        experimentalEnabled: true,
+      }),
+    ).toMatchObject({
+      ...(condition === "an archived thread"
+        ? { status: "archived" }
+        : { executionMode: "codex-follower" }),
+      features: { rename: unavailable, fork: unavailable },
+    });
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
   it("keeps a follower rename uncertain if the native readback shows a competing name", async () => {
     const { f } = followerFixture({ revision: 5 });
     const state = await f.live();

@@ -274,6 +274,63 @@ describe.each([...desktopPalettes, ...webPalettes])("$name", ({ name, palette })
   });
 });
 
+describe("circular disabled icon buttons", () => {
+  const [regularCss, enhancedCss = ""] = disabledActionCss.split(
+    "@media (prefers-contrast: more) {",
+  );
+  const darkSelector = ".dark [data-session-disabled-icon]";
+
+  it("uses a solid muted fill and faded icon without opacity or dashed marks", () => {
+    const light = rule(regularCss, "[data-session-disabled-icon]");
+    const dark = rule(regularCss, darkSelector);
+    const enhancedLight = rule(enhancedCss, "[data-session-disabled-icon]");
+    const enhancedDark = rule(enhancedCss, darkSelector);
+
+    expect(light["background-color"]).toBe("var(--muted)");
+    expect(light.opacity).toBe("1");
+    expect(light.color).toBe("#9ca3af");
+    expect(dark.color).toBe("#64748b");
+    expect(enhancedLight.color).toBe("#64748b");
+    expect(enhancedDark.color).toBe("#7c8a9e");
+    expect(enhancedLight.outline).toMatch(/^1px solid /);
+    expect(disabledActionCss).not.toMatch(/\[data-session-disabled-icon\][^{]*::before/);
+    for (const values of [light, dark, enhancedLight, enhancedDark]) {
+      expect(Object.values(values).join(" ")).not.toContain("dashed");
+    }
+  });
+
+  it.each(webPalettes)(
+    "$name stays within the disabled icon contrast bands",
+    ({ name, palette }) => {
+      const isDark = name.endsWith("/dark");
+      const fill = color(
+        rule(regularCss, "[data-session-disabled-icon]")["background-color"],
+        palette,
+      );
+      const normalIcon = color(
+        rule(regularCss, isDark ? darkSelector : "[data-session-disabled-icon]").color,
+        palette,
+      );
+      const highContrastIcon = color(
+        rule(enhancedCss, isDark ? darkSelector : "[data-session-disabled-icon]").color,
+        palette,
+      );
+
+      expect(fill[3]).toBe(1);
+      expect(normalIcon[3]).toBe(1);
+      expect(highContrastIcon[3]).toBe(1);
+
+      const normalRatio = contrast(normalIcon, fill);
+      expect(normalRatio).toBeGreaterThanOrEqual(2.2);
+      expect(normalRatio).toBeLessThanOrEqual(3.5);
+
+      const highContrastRatio = contrast(highContrastIcon, fill);
+      expect(highContrastRatio).toBeGreaterThanOrEqual(4.2);
+      expect(highContrastRatio).toBeLessThanOrEqual(4.8);
+    },
+  );
+});
+
 describe.each(desktopPalettes)("$name achievement cards", ({ palette }) => {
   const get = (token: string) => color(palette[token], palette);
   // The wall uses bg-muted/20 over its card; unlocked cards replace bg-card

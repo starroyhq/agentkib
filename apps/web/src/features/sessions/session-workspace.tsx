@@ -392,7 +392,7 @@ function WorkspaceShell() {
                 className="ml-auto size-11 rounded-full p-0"
                 aria-label={newLabel}
                 disabled={newEntryDisabled}
-                data-session-disabled-action={newEntryDisabled || undefined}
+                data-session-disabled-icon={newEntryDisabled || undefined}
                 onClick={goNew}
               >
                 <Plus className="size-5" />

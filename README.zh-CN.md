@@ -30,16 +30,14 @@ AgentKib 把 Codex、Claude Code 等工具的会话放进同一个桌面应用�
 
 Windows 发布流程支持构建供 Microsoft Store 提交的 x64 MSIX 包，商店上架待定。
 
-## 0.37.3 更新
+## 0.37.10 更新
 
-- Claude Code Worker 先退出终端、再重启 AgentKib 后，可以继续接收任务。退出时，长会话也能更可靠地核对是否可以续跑。
-- 会话在运行时继续显示运行状态。停止、加入本轮和发送的确认更准确，减少误报「结果未确认」。
-- 中断后待发的 Worker 汇报能在主控可以发送时继续。终端和 AgentKib 交接时保留待发汇报。
-- 额度状态移到会话标题旁。已安排的任务可以在额度重置后继续，电脑睡眠后唤醒也会检查。
-- 从未设置过电脑通知时，AgentKib 在首次符合条件的启动中请求系统授权。手机重新订阅后会重试实时活动。
-- 降低大量会话的后台读取开销。技能和 MCP 页在个别条目读不到时保留可读条目，无法读取的设置文件会受到保护，避免被覆盖。
+- macOS 上可以新建或打开归属已核实的 Antigravity CLI 会话，并指派为 Worker。App／IDE 会话和同时存在于两类存储中的会话仅供浏览。
+- 桌面和配对 Web 可从首页、会话顶栏和项目 Agent 面板打开待办。
+- 由 AgentKib 托管的 Codex 项目 Agent 在空闲回收后台进程后，仍可继续接收 Worker 汇报并自动续接原会话。
+- Claude Code 和 Codex 的额度改由官方 CLI 读取。桌面菜单栏弹窗改为紧凑布局。
 
-从 0.37.2 更新前，请等所有正在运行的 Claude Code 会话结束，全部空闲后再退出。详见[升级指南](docs/UPGRADING.md#更新至-0373)和[更新记录](CHANGELOG.md)。
+详见[更新记录](CHANGELOG.md)和[升级指南](docs/UPGRADING.md#更新至-03710)。
 
 ## 第一次使用
 
@@ -55,7 +53,7 @@ _界面示例使用演示数据。_
 
 ## 能做什么
 
-- **退出后接着做。** 退出 AgentKib 时，可选择下次打开后继续符合条件的 Codex、Claude Code 和 DeepSeek Harness 任务，也可在首页手动继续因退出而中断的任务。退出后被打断的 Worker 状态会直接告诉项目 Agent，委派暂停时也照常送达。[会话使用指南](docs/sessions/conversations.md#退出后继续任务)
+- **退出后接着做。** 退出 AgentKib 时，可选择下次打开后继续符合条件的 Codex、Claude Code 和 DeepSeek Harness 任务，也可在首页手动继续因退出而中断的任务。退出或更新打断 Worker 时，项目 Agent 会收到汇报。用户暂停委派期间，AgentKib 保留汇报，恢复后再送达。[会话使用指南](docs/sessions/conversations.md#退出后继续任务)
 - **粘贴或拖放附件。** 在支持附件的桌面和 Web 会话中，可以粘贴截图或复制的文件，把文件拖进输入框，或用「+」选择文件。[会话使用指南](docs/sessions/conversations.md)
 - **在同一个队列里安排后续消息。** 桌面和 Web 使用相同的待发队列控件。根据 Agent 提供的能力，可以编辑、删除、调序、暂停、恢复，或把待发消息加入本轮。Claude Code 历史按发送顺序显示插队消息。[会话使用指南](docs/sessions/conversations.md)
 - **发送消息前选权限。** 新建会话时可选择 Agent 支持的权限，所选权限从首条消息开始生效。托管 Claude Code 时沿用它自己的 `allow` 和 `deny` 规则，启动时读取它报告的权限模式，包括 `auto`。若无法确认已有 Codex 会话的权限，可在继续前选择执行策略。[会话使用指南](docs/sessions/conversations.md)

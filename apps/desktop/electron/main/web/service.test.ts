@@ -9,6 +9,7 @@ import { createServer, request, ServerResponse } from "node:http";
 import { WebAccessService, createWebControlState } from "./service";
 import { ConversationHub, InvalidSessionSubscriptionError } from "../conversation-hub";
 import { CatalogChanges } from "./catalog-stream";
+import { projectTaskSummary } from "./task-summary";
 import { RuntimeRequestError, RuntimeUnavailableError } from "../runtime-host";
 import { RUNTIME_METHODS, type SessionStreamEvent } from "../../generated/runtime-protocol";
 import {
@@ -24,7 +25,7 @@ import {
 import { approveLegacyBrowser, readGrantEpochs, seedLegacyPending } from "./legacy-pairing-fixture";
 import { ClaudeHostScheduler, type ScheduleInvalidationSource } from "./claude-scheduler";
 import { RelayManager } from "./relay/manager";
-import { SseParser } from "@agentkib/web-client";
+import { SseParser, type ConversationTaskSummary } from "@agentkib/web-client";
 
 function deferred<Value>() {
   let resolve!: (value: Value) => void;
@@ -173,6 +174,7 @@ describe("WebAccessService loopback security boundary", () => {
     afterCursor?: string,
     taskSummary = false,
     catalogPatch: boolean | 2 = false,
+    claudeUpdates = false,
   ) {
     const chunks: string[] = [];
     const events = new EventEmitter();
@@ -183,6 +185,7 @@ describe("WebAccessService loopback security boundary", () => {
     if (sessionId) query.set("sessionId", sessionId);
     if (afterCursor) query.set("afterCursor", afterCursor);
     if (taskSummary) query.set("taskSummary", "1");
+    if (claudeUpdates) query.set("claudeUpdates", "1");
     if (catalogPatch) query.set("catalogPatch", catalogPatch === 2 ? "2" : "1");
     const req = request(
       {
@@ -1592,6 +1595,7 @@ describe("WebAccessService loopback security boundary", () => {
     const workspaces = ["allowed", "private"].map((id) => ({ id, name: id, path: join(dir, id) }));
     const allowed = { workspaceId: "allowed", agent: "devin" };
     const hidden = { workspaceId: "private", agent: "antigravity" };
+    const progress = { workspaceId: "allowed", agent: "codex", progressOnly: true };
     const rawIssue = {
       ...allowed,
       reasons: [REMOTE_ERROR_CODES.devinSourceBusy, "refreshing", "/native/private-diagnostic"],
@@ -1602,7 +1606,7 @@ describe("WebAccessService loopback security boundary", () => {
       complete: false,
       workspaces,
       sessions: [],
-      incompleteSources: [allowed, hidden],
+      incompleteSources: [allowed, progress, { ...hidden, progressOnly: true }],
       sourceIssues: [rawIssue, hiddenIssue],
       taskSummarySourceCoverage: { sources: [rawIssue, hiddenIssue] },
     };
@@ -1611,7 +1615,7 @@ describe("WebAccessService loopback security boundary", () => {
     expect(visible.status).toBe(200);
     expect(visible.json()).toMatchObject({
       complete: false,
-      incompleteSources: [allowed],
+      incompleteSources: [allowed, progress],
       sourceIssues: [{ ...allowed, reasons: [REMOTE_ERROR_CODES.devinSourceBusy] }],
     });
     expect(visible.json()).not.toHaveProperty("taskSummarySourceCoverage");
@@ -2135,23 +2139,7 @@ describe("WebAccessService loopback security boundary", () => {
         decision: "accept",
       };
       const control = http(`/api/web/v1/${operation}`, { method: "POST", body });
-      await vi.waitFor(() => expect(finishPreflight).toBeTypeOf("function"));
-      for (const path of ["catalog", "events?sessionId=s"]) {
-        expect((await http(`/api/web/v1/${path}`)).status).toBe(409);
-      }
-      const live = await http("/api/web/v1/live?sessionId=s");
-      expect(live.status).toBe(200);
-      expect(live.json()).toMatchObject({ revision: 4 });
-      expect(
-        (
-          await http(`/api/web/v1/${operation}`, {
-            method: "POST",
-            body: { ...body, sessionId: "other", requestId: "other" },
-          })
-        ).status,
-      ).toBe(409);
-      expect(runtime).toHaveBeenCalledTimes(2);
-      finishPreflight({
+      const preflight = {
         runtimeBootId: "r",
         revision: 4,
         sendEnabled: true,
@@ -2163,20 +2151,54 @@ describe("WebAccessService loopback security boundary", () => {
             availableDecisions: ["accept"],
           },
         ],
-      });
-      await vi.waitFor(() => expect(finishControl).toBeTypeOf("function"));
-      expect((await http("/api/web/v1/catalog")).status).toBe(409);
-      expect(runtime.mock.calls.map(([p]) => (p as { operation: string }).operation)).toEqual([
-        "live",
-        "live",
-        operation,
-      ]);
-      finishControl({ accepted: true });
+      };
+      const operations = () =>
+        runtime.mock.calls.map(([p]) => (p as { operation: string }).operation);
+      try {
+        await vi.waitFor(() => expect(finishPreflight).toBeTypeOf("function"));
+        for (const path of ["catalog", "events?sessionId=s"]) {
+          expect((await http(`/api/web/v1/${path}`)).status).toBe(200);
+        }
+        const live = await http("/api/web/v1/live?sessionId=s");
+        expect(live.status).toBe(200);
+        expect(live.json()).toMatchObject({ revision: 4 });
+        expect(
+          (
+            await http(`/api/web/v1/${operation}`, {
+              method: "POST",
+              body: { ...body, sessionId: "other", requestId: "other" },
+            })
+          ).status,
+        ).toBe(409);
+        expect(operations()).toEqual(["live", "catalog", "catalog", "events", "live"]);
+        finishPreflight(preflight);
+        await vi.waitFor(() => expect(finishControl).toBeTypeOf("function"));
+        expect((await http("/api/web/v1/catalog")).status).toBe(200);
+        expect(operations()).toEqual([
+          "live",
+          "catalog",
+          "catalog",
+          "events",
+          "live",
+          operation,
+          "catalog",
+          "catalog",
+        ]);
+      } finally {
+        finishPreflight?.(preflight);
+        await Promise.race([
+          control,
+          vi
+            .waitFor(() => expect(finishControl).toBeTypeOf("function"))
+            .then(() => finishControl({ accepted: true })),
+        ]);
+        await control;
+      }
       expect((await control).status).toBe(200);
       expect((await http("/api/web/v1/catalog")).status).toBe(200);
     },
   );
-  it("lets existing reads drain before the reserved preflight dispatches control", async () => {
+  it("admits new reads while the reserved preflight waits on a read in the runtime", async () => {
     await bootstrap();
     await pair(true);
     let finishRead!: () => void;
@@ -2196,6 +2218,7 @@ describe("WebAccessService loopback security boundary", () => {
         await readFinished;
         return { runtimeBootId: "r", revision: 4, sendEnabled: true };
       }
+      if (op === "events") return { events: [] };
       if (reading) throw new Error("web-busy");
       return { accepted: true };
     });
@@ -2205,16 +2228,21 @@ describe("WebAccessService loopback security boundary", () => {
       method: "POST",
       body: { sessionId: "s", text: "x", requestId: "r", bootId, expectedRevision: 4 },
     });
-    await vi.waitFor(() => expect(runtime).toHaveBeenCalledTimes(2));
-    expect((await http("/api/web/v1/events?sessionId=s")).status).toBe(409);
-    finishRead();
+    try {
+      await vi.waitFor(() => expect(runtime).toHaveBeenCalledTimes(2));
+      expect((await http("/api/web/v1/events?sessionId=s")).status).toBe(200);
+      expect(reading).toBe(true);
+    } finally {
+      finishRead();
+      await Promise.all([catalog, control]);
+    }
     expect((await catalog).status).toBe(200);
     expect((await control).status).toBe(200);
     const operations = runtime.mock.calls.map(([p]) => (p as { operation: string }).operation);
-    expect(operations.slice(0, 2)).toEqual(["catalog", "live"]);
-    expect(operations.slice(2).sort()).toEqual(["catalog", "send"]);
+    expect(operations.slice(0, 3)).toEqual(["catalog", "live", "events"]);
+    expect(operations.slice(3).sort()).toEqual(["catalog", "send"]);
   });
-  it("releases read admission after preflight rejection without fencing the session", async () => {
+  it("releases write admission after preflight rejection without fencing the session", async () => {
     await bootstrap();
     await pair(true);
     runtime.mockRejectedValueOnce(new Error("preflight unavailable"));
@@ -3192,6 +3220,35 @@ describe("WebAccessService loopback security boundary", () => {
     }
   });
 
+  it("lets a read-only pairing read its todo archive and keeps its writes out of the runtime", async () => {
+    await bootstrap();
+    await pair();
+    const todoCalls: Record<string, unknown>[] = [];
+    runtime.mockImplementation(async (value) => {
+      const input = value as Record<string, unknown>;
+      if (input.operation === "catalog")
+        return { workspaces: [{ id: "workspace", name: "Workspace", path: dir }], sessions: [] };
+      if (input.operation === "user-todo") {
+        todoCalls.push(input);
+        return { entries: [] };
+      }
+      return {};
+    });
+    expect((await http("/api/web/v1/user-todo?workspaceId=workspace")).status).toBe(200);
+    expect((await http("/api/web/v1/user-todo?workspaceId=other")).status).toBe(403);
+    expect(
+      (
+        await http("/api/web/v1/user-todo", {
+          method: "POST",
+          body: { action: "close", id: randomUUID(), revision: 1, requestId: randomUUID() },
+        })
+      ).status,
+    ).toBe(403);
+    expect(todoCalls).toEqual([
+      expect.objectContaining({ todoAction: "history", workspaces: ["workspace"] }),
+    ]);
+  });
+
   it("wakes global receipt reconciliation without disclosing the changed session", async () => {
     await bootstrap();
     await pair();
@@ -3458,10 +3515,11 @@ describe("WebAccessService loopback security boundary", () => {
             },
           ];
         });
-    const taskSource = () =>
-      service as unknown as {
-        taskSummary(hash: string): Promise<{ version: string; [key: string]: unknown } | undefined>;
-      };
+    const taskSnapshot = (value: { version: string; [key: string]: unknown }) => ({
+      ...projectTaskSummary({ sessions: [] }, [], false, "")!,
+      ...value,
+    });
+    const taskProjection = (value: ConversationTaskSummary) => () => value;
     let deviceId: string;
 
     beforeEach(async () => {
@@ -3558,10 +3616,12 @@ describe("WebAccessService loopback security boundary", () => {
     });
 
     it("sends the ready snapshot before changes queued while it is being read or drained", async () => {
-      let finish: ((value: { version: string }) => void) | undefined;
-      vi.spyOn(taskSource(), "taskSummary")
+      const before = taskSnapshot({ version: "before" });
+      const after = taskSnapshot({ version: "after" });
+      let finish: ((value: ReturnType<typeof taskProjection>) => void) | undefined;
+      vi.spyOn(service, "taskSummary")
         .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
-        .mockResolvedValue({ version: "after" });
+        .mockResolvedValue(taskProjection(after));
       let response: ServerResponse | undefined;
       const original = ServerResponse.prototype.write;
       vi.spyOn(ServerResponse.prototype, "write").mockImplementation(function (
@@ -3579,7 +3639,7 @@ describe("WebAccessService loopback security boundary", () => {
       try {
         await vi.waitFor(() => expect(finish).toBeDefined());
         pushEvent("invalidate", { domains: ["catalog"] }, 1);
-        finish!({ version: "before" });
+        finish!(taskProjection(before));
         await vi.waitFor(() => expect(response?.listenerCount("drain")).toBe(1));
         pushEvent("invalidate", { domains: ["catalog"] }, 2);
         pushEvent("invalidate", { domains: ["catalog"] }, 3);
@@ -3588,24 +3648,25 @@ describe("WebAccessService loopback security boundary", () => {
           expect(readFrames(stream)).toEqual([
             {
               event: "event: session-ready",
-              data: { cursor: "epoch-one:0", taskSummary: { version: "before" } },
+              data: { cursor: "epoch-one:0", taskSummary: before },
             },
             {
               event: "event: catalog-invalidated",
-              data: { taskSummary: { version: "after" } },
+              data: { taskSummary: after },
             },
           ]),
         );
       } finally {
-        finish?.({ version: "before" });
+        finish?.(taskProjection(before));
         stream.close();
       }
     });
 
     it.each(["revoke", "change owner"])("discards a snapshot in flight on %s", async (change) => {
       owner = "owner-first";
-      let finish: ((value: { version: string }) => void) | undefined;
-      vi.spyOn(taskSource(), "taskSummary").mockImplementationOnce(
+      const snapshot = taskSnapshot({ version: "first-owner-only" });
+      let finish: ((value: ReturnType<typeof taskProjection>) => void) | undefined;
+      vi.spyOn(service, "taskSummary").mockImplementationOnce(
         () => new Promise((resolve) => (finish = resolve)),
       );
       const stream = openStream(cookie, "", undefined, true);
@@ -3613,7 +3674,7 @@ describe("WebAccessService loopback security boundary", () => {
         await vi.waitFor(() => expect(finish).toBeDefined());
         if (change === "revoke") await service.request({ operation: "revoke", id: deviceId });
         else owner = "owner-second";
-        finish!({ version: "first-owner-only" });
+        finish!(taskProjection(snapshot));
         await vi.waitFor(() =>
           expect(stream.chunks.join("")).toContain(
             change === "revoke" ? "event: access-ended" : "event: unavailable",
@@ -3622,14 +3683,14 @@ describe("WebAccessService loopback security boundary", () => {
         expect(readFrames(stream)).toHaveLength(0);
         expect(stream.chunks.join("")).not.toContain("first-owner-only");
       } finally {
-        finish?.({ version: "first-owner-only" });
+        finish?.(taskProjection(snapshot));
         stream.close();
       }
     });
 
     it("keeps oversize snapshots within the SSE limit and provides the catalog version", async () => {
-      const taskSummary = { version: "oversize", summary: "中".repeat(1_400_000) };
-      vi.spyOn(taskSource(), "taskSummary").mockResolvedValue(taskSummary);
+      const taskSummary = taskSnapshot({ version: "oversize", summary: "中".repeat(1_400_000) });
+      vi.spyOn(service, "taskSummary").mockResolvedValue(taskProjection(taskSummary));
       const stream = openStream(cookie, "", undefined, true);
       try {
         await vi.waitFor(() =>
@@ -3648,34 +3709,26 @@ describe("WebAccessService loopback security boundary", () => {
       }
     });
 
-    it("keeps its subscription and coalesces catalog invalidations while write admission is busy", async () => {
+    it("publishes fresh task summaries without waiting for write admission", async () => {
       let status = "running";
       runtime.mockImplementation(async (input) =>
         (input as { operation: string }).operation === "catalog"
           ? { workspaces: workspaceRows(), sessions: [session("task", "allowed", status)] }
           : {},
       );
-      const read = vi.spyOn(taskSource(), "taskSummary");
+      control.admission = true;
       const stream = openStream(cookie, "", undefined, true);
       try {
-        await vi.waitFor(() => expect(readFrames(stream)[0]?.data.taskSummary).toBeDefined());
-        const first = readFrames(stream)[0].data.taskSummary!;
-        control.admission = true;
-        status = "awaiting-approval";
-        pushEvent("invalidate", { domains: ["catalog"] }, 1);
-        await vi.waitFor(() => expect(read.mock.calls.length).toBeGreaterThanOrEqual(2));
-        await expect(read.mock.results[1].value).rejects.toThrow("operation_busy");
+        await vi.waitFor(() =>
+          expect(readFrames(stream)[0]?.data.taskSummary).toMatchObject({
+            groups: { running: { count: 1 } },
+          }),
+        );
+        const first = readFrames(stream)[0]!.data.taskSummary!;
         status = "waiting-input";
-        pushEvent("invalidate", { domains: ["catalog"] }, 2);
-        pushEvent("invalidate", { domains: ["catalog"] }, 3);
+        pushEvent("invalidate", { domains: ["catalog"] }, 1);
         control.events.emit("changed", "task");
         await vi.waitFor(() => expect(stream.chunks.join("")).toContain("event: control-changed"));
-        // Waiting for an actual retry keeps write admission held through one
-        // backoff and confirms that receipt wakeups do not trigger extra reads.
-        await vi.waitFor(() => expect(read.mock.calls.length).toBeGreaterThanOrEqual(3));
-        await expect(read.mock.results[2].value).rejects.toThrow("operation_busy");
-        expect(readFrames(stream)).toHaveLength(1);
-        control.admission = false;
         await vi.waitFor(() =>
           expect(readFrames(stream)[1]?.data.taskSummary).toMatchObject({
             groups: {
@@ -3688,6 +3741,7 @@ describe("WebAccessService loopback security boundary", () => {
         expect(readFrames(stream)[1].data.taskSummary!.version).not.toBe(first.version);
         expect(readFrames(stream)).toHaveLength(2);
         expect(stream.chunks.join("")).not.toContain("event: unavailable");
+        expect(control.admission).toBe(true);
       } finally {
         control.admission = false;
         stream.close();
@@ -3695,11 +3749,11 @@ describe("WebAccessService loopback security boundary", () => {
     });
 
     it("closes on a failed projection so reconnect can install the missing snapshot", async () => {
-      const read = vi.spyOn(taskSource(), "taskSummary");
+      const read = vi.spyOn(service, "taskSummary");
       read
-        .mockResolvedValueOnce({ version: "first" })
+        .mockResolvedValueOnce(taskProjection(taskSnapshot({ version: "first" })))
         .mockRejectedValueOnce(new Error("catalog-stale"))
-        .mockResolvedValue({ version: "current" });
+        .mockResolvedValue(taskProjection(taskSnapshot({ version: "current" })));
       const stream = openStream(cookie, "", undefined, true);
       let reconnect: ReturnType<typeof openStream> | undefined;
       try {
@@ -3969,6 +4023,67 @@ describe("WebAccessService loopback security boundary", () => {
     });
     expect(runtime).not.toHaveBeenCalled();
     expect((await http("/api/web/v1/events?sessionId=s")).status).toBe(200);
+  });
+
+  it("sends Claude updates only to clients that opt in to history and stream summaries", async () => {
+    await bootstrap();
+    await pair(true, true);
+    const summary = {
+      id: "visible-summary",
+      kind: "agent-message",
+      message_phase: "commentary",
+      claude_update_summary: true,
+      content: "A visible update",
+    };
+    const reply = { id: "reply", kind: "agent-message", content: "A reply" };
+    const page = { events: [summary, reply], next_cursor: "older", warnings: [] };
+    runtime.mockImplementation(async (params) => {
+      if ((params as { operation: string }).operation === "events") return page;
+      return { runtimeBootId: "runtime-one", revision: 4, sendEnabled: true };
+    });
+    const historyUrl = "/api/web/v1/events?sessionId=s";
+    const plainPage = await http(historyUrl);
+    const modernPage = await http(historyUrl + "&claudeUpdates=1");
+    expect(plainPage.status).toBe(200);
+    expect(modernPage.status).toBe(200);
+    expect(plainPage.json()).toEqual({ ...page, events: [reply] });
+    expect(modernPage.json()).toEqual(page);
+    const withoutCapability = openStream();
+    const modern = openStream(cookie, "s", undefined, false, false, true);
+    try {
+      await Promise.all([
+        withoutCapability.nextFrame("session-ready"),
+        modern.nextFrame("session-ready"),
+      ]);
+      const snapshots = [
+        withoutCapability.nextFrame("session-event"),
+        modern.nextFrame("session-event"),
+      ];
+      pushEvent("snapshot", { live: {}, items: page.events }, 1);
+      const [oldSnapshot, newSnapshot] = await Promise.all(snapshots);
+      expect(oldSnapshot).toMatchObject({ type: "snapshot", payload: { items: [reply] } });
+      expect(newSnapshot).toMatchObject({ type: "snapshot", payload: { items: page.events } });
+      const deltas = [
+        withoutCapability.nextFrame("session-event"),
+        modern.nextFrame("session-event"),
+      ];
+      pushEvent("item-upsert", summary, 2);
+      const [oldDelta, newDelta] = await Promise.all(deltas);
+      expect(oldDelta).toMatchObject({
+        cursor: "epoch-one:2",
+        seq: 2,
+        type: "invalidate",
+        payload: { domains: [] },
+      });
+      expect(newDelta).toMatchObject({
+        cursor: "epoch-one:2",
+        type: "item-upsert",
+        payload: summary,
+      });
+    } finally {
+      withoutCapability.close();
+      modern.close();
+    }
   });
 
   it("shares desktop commands and native state with Remote without refreshing history", async () => {
@@ -5646,7 +5761,7 @@ describe("WebAccessService loopback security boundary", () => {
     const privateSession = await abandon({ ...body, sessionId: "private-session" });
     expect(privateSession.status).toBe(403);
     expect(privateSession.json()).toMatchObject({ error: "workspace_not_authorized" });
-    control.active.add("s");
+    control.active.set("s", { operation: "send", startedAt: Date.now() });
     try {
       const busy = await abandon();
       expect(busy.status).toBe(409);

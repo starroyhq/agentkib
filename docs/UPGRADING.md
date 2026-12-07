@@ -41,11 +41,96 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-03710"></a>
+
+### Updating to 0.37.10
+
+- **Antigravity Workers on macOS.** Install and sign in to the official CLI. Quit Antigravity App, its IDE and external `agy` processes. In AgentKib, create an Antigravity session or open a verified CLI-only session, then assign it from the Project Agent panel. App/IDE and dual-store sessions remain read-only, and Antigravity cannot be a Project Agent. [Antigravity guide](agents/antigravity.md)
+- **Existing Antigravity work.** Review the outgoing queue and choose **Resume** for the work you want to send. The update pauses pending work that predates activation and makes existing quota continuations manual. Reports held for an existing Project Agent require **Resume delegation** in its panel. Already accepted or unconfirmed inputs are never replayed by the update.
+- **Going back to 0.37.9.** Finish active turns, quit AgentKib, and back up its data before reinstalling. The older host has no Antigravity write or assignment entry point. When you return to 0.37.10, review pending work before resuming.
+
+#### Known limitations
+
+- **Existing Codex Project Agents.** If a Project Agent stopped receiving reports in v0.36.3–v0.37.9, send one message in that conversation after updating. Delivery resumes and any waiting reports are delivered once.
+- **Handing back an idle Codex Project Agent.** A handback request is explicitly rejected after AgentKib has retired the idle process. This will be fixed in 0.38.0. To stop receiving reports, pause or cancel the Project Agent.
+
+<a id="updating-to-0379"></a>
+
+### Updating to 0.37.9
+
+Use the normal update path from 0.37.8. Before reinstalling 0.37.8, finish active turns, let any pending Worker reports settle, quit AgentKib, and back up its application-data directory.
+
+#### Going back to 0.37.8
+
+- **Project Agent to-dos.** 0.37.8 leaves the local to-do records and their newer fields on disk. The tools, to-do fields in responses, and reconciliation of pending responses are unavailable. After reinstalling 0.37.9, the to-do service can read the records again and check responses against their original receipts.
+- **Worker reports.** 0.37.8 reads the existing local report archive. Any bodies it adds are subject to the older retention behavior. When 0.37.9 adds to the archive, it keeps at most the latest 32 complete bodies within 512,000 UTF-8 bytes. Bodies already removed stay gone. 0.37.8 can send an already queued batch with its original ID before the newer batching window would have closed.
+- **Sending diagnostics.** 0.37.8 skips the new sending-diagnostic records when reading and exporting a trace. Older diagnostic categories still work. An export from 0.37.8 omits short request fingerprints and direct or relay labels. Export from 0.37.9 before rolling back if you need those details.
+
+#### Known limits
+
+Account relay was untested end to end because a test account was unavailable. In 0.37.9, only the explicit queue action appends a user message to the queue. Ordinary Send keeps its existing behavior.
+
+<a id="updating-to-0378"></a>
+
+### Updating to 0.37.8
+
+After updating from 0.37.7, a Project Agent using the default limit of 25 consecutive automatic turns gets a reminder at that limit and continues delegating. An old pause caused solely by that default limit clears on upgrade. A custom limit still pauses delegation when reached. Set the limit back to 25 to use the reminder policy. Manual pauses and the safeguard that pauses after 30 automatic turns in 10 minutes still apply.
+
+For a managed Claude Code conversation stuck on **Write locked** on macOS, launch AgentKib 0.37.8 on the Mac that ran the conversation. Once AgentKib has started, restart the same Mac and launch AgentKib again. It checks ownership and any unsettled writes in the background before clearing the lock. The conversation can stay closed throughout. Keep the AgentKib data directory and `~/.claude` local to that Mac.
+
+<a id="updating-to-0377"></a>
+
+### Updating to 0.37.7
+
+If a managed Claude Code conversation on macOS is stuck on **Write locked**:
+
+1. Update to 0.37.7 and open the affected conversation once in AgentKib on that Mac.
+2. Restart the same Mac, then reopen the conversation. This lets AgentKib verify that the previous writer exited. Pending writes still have to settle before the lock can clear.
+
+Use the AgentKib data directory and `~/.claude` on a single Mac. Keep them local to that Mac for this procedure and avoid sharing either directory between Macs. Sleep, logging out, and restarting AgentKib do not count as a Mac restart.
+
+<a id="updating-to-0376"></a>
+
+### Updating to 0.37.6
+
+Use the normal update path from 0.37.5. If you need to go back to 0.37.5, let active turns and pending Worker reports settle, quit AgentKib, and back up its application data before installing the verified older package. The previous version can put a terminal Claude Code reply after a newer reply when loaded history overlaps live updates.
+
+<a id="updating-to-0375"></a>
+
+### Updating to 0.37.5
+
+- **Managed Claude Code sends.** The host can wait for an eligible turn from this device to finish before sending. When the host confirms an addition missed the end of a turn, **Retry** can send the preserved draft as a new message. If a request’s outcome is unknown, wait for AgentKib to check its original receipt before trying again.
+- **Codex default Auto conversations.** From the desktop, AgentKib may ask for confirmation before sending, setting a Project Agent, or assigning a Worker. Confirm only if the original workspace is the one you intend to use. Writes to external temporary directories remain restricted.
+- **Agent switches.** Antigravity and Devin can be enabled or disabled from desktop settings. After you re-enable an agent, review its paused queue and resume the work you want to run. The Codex, Claude Code, and DeepSeek Harness switches are disabled in 0.37.5.
+- **Devin reports.** An interrupted turn reported later from history may be missing text Devin wrote before the interruption. Live reporting can include text it observed before the interruption.
+
+#### Downgrading to 0.37.4
+
+1. Finish or cancel active Worker reviews in 0.37.5. Let pending Worker reports and queued inputs settle, and save any notice text you still need. The older app has no review or notice controls.
+2. Check for pending work from an agent you disabled. Leave it paused or remove it before downgrading. 0.37.4 does not apply the new Agent switches or resume work parked by the newer provider policy. Review that work after returning to 0.37.5 before resuming.
+3. Quit completely and back up the application-data directory before reinstalling the verified 0.37.4 package. An entry removed from the Claude Code directory because the native history is missing can appear again in the older list. Reinstalling does not restore the native history. A trimmed receipt can still retain its outcome while older views lack some of the original details.
+
+<a id="updating-to-0374"></a>
+
 ### Updating to 0.37.4
 
-**Empty the Codex queue before switching Codex accounts.** After a switch, the native queue can take and fail each pending item. Each failure produces its own report for a Project Agent, and AgentKib does not replay those items. Check that a new message succeeds on the new account before queueing more work.
+- **One automatic retry for a confirmed unsent message.** In managed Claude Code conversations on desktop and paired Web, if the host explicitly reports that a send was not dispatched because its state revision was stale, AgentKib rechecks access, the idle conversation, and its settings. If they still match the original send, it tries once more. You can send as soon as you return to the conversation. The checks before a retry have a four-second deadline. If they time out, the original draft stays available and choosing **Retry** checks the current state before sending. An unknown outcome is checked against the original receipt.
+- **Empty the Codex queue before switching Codex accounts.** Let pending items finish or remove them first. Codex owns the native queue. On an account switch, it can take and fail pending items one at a time. If the session is a Worker, each failure can generate a separate report. AgentKib leaves those items to Codex and never replays them. When AgentKib can verify an account change or knows quota is exhausted, it refuses new additions to that native queue. After switching, send one message and confirm it succeeds before queueing more work.
+- **Stopping a Project Agent pauses delegation.** Running Worker turns can finish. Tasks already queued in a Worker stay queued and can still run, including after that Worker’s quota resets. To keep one from starting, open that Worker and remove the task or pause its queue. AgentKib keeps reports it has yet to deliver, including quit and update reports. Use **Resume** or send a new message to the Project Agent to clear a pause caused by stopping. A manual pause from the Project Agent panel still needs to be resumed there. A report already in the agent’s native queue can still arrive.
+- **Assigning an idle Claude Code session.** When AgentKib verifies that the terminal has exited and it can send to the original session, you can assign it as a Worker. Assignment records the relationship and the first task can take over. For a session without a terminal bridge binding, the first delegated send uses the stricter of the last verified terminal permission mode and any mode saved in AgentKib. When AgentKib can verify that the transcript has no supported terminal permission mode, it compares against the normal approval mode. If the handover cannot be verified, it declines the task. Any model and reasoning effort already selected in AgentKib are preserved.
+- After you remove the last item from a paused Claude Code queue, the Project Agent can queue new tasks again if nothing else is held. If a quota continuation is still waiting, the pause keeps it from starting until you choose **Resume**.
 
-Restored Codex quota holds are cleared if the session was archived, deleted, or had a new turn that ended after the hold was saved. A Claude quota hold saved before account binding keeps the earlier version’s manual recovery behavior across an app restart.
+When upgrading from 0.37.3, AgentKib clears the previous stop marker on a Claude Code Worker if its outgoing message queue is empty. The Project Agent can assign another task directly.
+
+Eligible managed Claude Code and Codex sessions retain their scheduled quota continuation after restart. Codex checks the current account before it continues. Restored holds are cleared if the Codex session was archived, deleted, or had a new turn that ended after the hold was saved. A Claude Code quota hold saved before account binding keeps the earlier version’s manual recovery behavior across a restart.
+
+**Known issue.** If the assignment dialog is open when the terminal exits, the conversation may still appear busy. Close and reopen the dialog to select the conversation if it is eligible.
+
+#### Downgrading to 0.37.3
+
+- **Delegation paused by Stop.** The Project Agent stays paused. To resume delegation, select **Resume** in the Project Agent panel. Sending it a new message leaves the pause in place. Worker reports, continuations, and goal steps already in the host queue remain eligible for dispatch to that Project Agent while delegation is paused.
+- **Usage-limit continuations.** After restarting in 0.37.3, scheduled Claude Code continuations all require manual resumption. 0.37.3 ignores saved Codex continuation schedules.
+- **Pending Worker reports.** When 0.37.3 saves the delegation record, it trims any report backlog beyond 32 batches. Before downgrading to 0.37.2 or 0.37.3, resume delegation and wait for all pending reports to be delivered.
 
 ### macOS signing and historical packages
 
@@ -109,11 +194,96 @@ AgentKib v0.3.1 是首个包含应用内更新器的版本。从 v0.3.0 或更�
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
 
+<a id="更新至-03710"></a>
+
+### 更新至 0.37.10
+
+- **macOS 上的 Antigravity Worker。** 安装并登录官方 CLI，退出 Antigravity App、IDE 和外部 `agy`。在 AgentKib 新建 Antigravity 会话，或打开归属已核实的 CLI 独有会话，再从项目 Agent 面板指派。App／IDE 会话和同时存在于两类存储中的会话仅供浏览。Antigravity 暂不可担任项目 Agent。[Antigravity 指南](agents/antigravity.md)
+- **遗留的 Antigravity 工作。** 请核对遗留队列，在会话内点「恢复」继续需要发送的项。升级会暂停激活前的待发项，把已有额度续跑转为手动。已停放的汇报需要在项目 Agent 面板恢复委派。已接受或结果未确认的旧项不会由升级重发。
+- **退回 0.37.9。** 等当前轮次完成，退出 AgentKib 并备份数据，再安装旧包。旧宿主没有 Antigravity 写入与指派入口。升回 0.37.10 后，请先检查遗留工作再恢复。
+
+#### 已知限制
+
+- **存量 Codex 项目 Agent。** 如果某个会话在 v0.36.3–v0.37.9 期间已停收汇报，升级后向该会话发送一条消息即可恢复接收。此前待投的汇报会随后补送一次。
+- **闲置回收后交还 Codex 项目 Agent。** 闲置回收后台进程后，显式交还会被明确拒绝，0.38.0 修复。要停收汇报，请使用「暂停」或「取消项目 Agent」。
+
+<a id="更新至-0379"></a>
+
+### 更新至 0.37.9
+
+从 0.37.8 按常规方式更新。需要退回 0.37.8 时，先等正在运行的轮次和待投 Worker 汇报结清，再退出 AgentKib 并备份应用数据目录。
+
+#### 退回 0.37.8 后
+
+- **项目 Agent 待办。** 0.37.8 会把本机待办记录和新增字段留在盘上。待办工具、回包里的待办字段和未结答复的核对功能均不可用。重新升级到 0.37.9 后，待办服务可重新读取记录，按原回执核对答复。
+- **Worker 汇报。** 0.37.8 可读取现有本机留档，追加正文时沿用旧规则。0.37.9 在追加时保留最新的完整正文，最多 32 篇、合计最多 512,000 个 UTF-8 字节。已经淘汰的正文无法恢复。旧版仍可用原报告号投递已排好的批次，可能早于新版合批窗口结束。
+- **发送诊断。** 0.37.8 会跳过新格式的发送诊断记录，原有诊断类别仍可使用。旧版导出不含短请求指纹及直连、中继标记。需要这些读数时，请在回退前用 0.37.9 导出。
+
+#### 已知限制
+
+账号中继端到端未验，原因是缺测试账号。0.37.9 仍由显式排队操作把用户消息排到队尾，普通「发送」沿用原有行为。
+
+<a id="更新至-0378"></a>
+
+### 更新至 0.37.8
+
+从 0.37.7 升级后，项目 Agent 的连续自动轮次上限采用默认值 25 时，到上限只提醒，委派继续。旧版仅因达到默认上限而暂停时，升级后会解除这次暂停。自设上限到达时仍会暂停委派，调回 25 即可恢复只提醒。手动暂停和 10 分钟内达到 30 个自动轮次时的保护仍然有效。
+
+macOS 上托管 Claude Code 会话卡在「写入锁定」时，在原来运行会话的 Mac 上启动 AgentKib 0.37.8。等 AgentKib 启动完成，重启同一台 Mac，再启动 AgentKib。它会在后台核对归属和未结写入，再解除写入锁。整个过程可以关着原会话。AgentKib 数据目录和 `~/.claude` 请保留在该 Mac 本机。
+
+<a id="更新至-0377"></a>
+
+### 更新至 0.37.7
+
+如果 macOS 上的托管 Claude Code 会话卡在「写入锁定」：
+
+1. 升至 0.37.7，在这台 Mac 的 AgentKib 里先打开一次原会话。
+2. 重启同一台 Mac，再打开原会话。AgentKib 会核对旧写入进程是否已经退出。尚未结清的写入仍须结清后才能解锁。
+
+前提是 AgentKib 数据目录和 `~/.claude` 都只在一台 Mac 上使用。请将这两个目录保留在本机，避免在多台 Mac 之间共享。睡眠、注销和重启 AgentKib 都不能代替重启 Mac。
+
+<a id="更新至-0376"></a>
+
+### 更新至 0.37.6
+
+从 0.37.5 按常规方式更新。如需回退到 0.37.5，请先等当前轮次和待发的 Worker 汇报结清，退出 AgentKib，备份应用数据后再安装已核验的旧版。旧版在已加载历史与实时更新重叠时，可能把较早的 Claude Code 终端回复显示在较新的回复之后。
+
+<a id="更新至-0375"></a>
+
+### 更新至 0.37.5
+
+- **托管 Claude Code 发送。** 宿主可以等本设备符合条件的轮次结束，再派发新消息。插话因轮次结束被明确拒绝时，可以点击「重试」，把保留的原稿作为新消息发出。请求结果未知时，请先等 AgentKib 核对原回执。
+- **Codex 默认 Auto 会话。** 桌面在发送、设置项目 Agent 或指派 Worker 前，可能要求确认留在原工作区续接。请核对要使用的工作区，工作区外的临时目录仍受写入限制。
+- **Agent 开关。** 桌面设置可启停 Antigravity 和 Devin。重新启用后请检查暂停的队列，按需恢复。本版 Codex、Claude Code 和 DeepSeek Harness 的开关置灰。
+- **Devin 汇报。** 中断轮次如果从历史补报，汇报中可能缺少 Devin 在中断前写下的文字。实时汇报可以带上当时已观察到的内容。
+
+#### 降级至 0.37.4
+
+1. 在 0.37.5 等进行中的 Worker 审查完成，或主动取消。等候待发汇报和排队输入结清，并保存仍需要的公告。旧版没有审查和公告入口。
+2. 检查已经停用的 Agent 名下是否有待办。降级前让这些任务保持暂停，或从队列移除。0.37.4 不读取新的 Agent 开关，也不会恢复新版停放的任务。升回 0.37.5 后，请核对待办再恢复。
+3. 完全退出并备份 AgentKib 应用数据目录，再安装已验证的 0.37.4 安装包。因原生历史缺失而从 Claude Code 目录移除的条目，可能在旧版重新出现，原生历史仍需从原来源恢复。精简后的控制回执仍可保留原结论，旧版界面可能缺少部分原详情。
+
+<a id="更新至-0374"></a>
+
 ### 更新至 0.37.4
 
-**切换 Codex 账号前，队列里不要留待发。** 换号后，Codex 原生队列可能逐条取出待发项并失败。项目 Agent 会收到逐条失败汇报，AgentKib 不会重派这些条目。换号后先发一条消息确认可用，再排后续任务。
+- **明确未派发的发送可自动重试一次。** 在桌面和配对网页的托管 Claude Code 会话里，宿主明确因状态版本过期而未派发时，AgentKib 会重新核对访问权限、会话是否仍空闲及设置是否一致，符合条件才自动重试一次。切回会话后可立即发送。重试前的核对最多等待 4 秒，超时会保留原稿，点击「重试」会先重新核对再发送。结果未知时只核对原回执。
+- **切换 Codex 账号前，队列里不要留待发。** 先等原来的任务发完，或从队列移除。待发项仍由 Codex 的原生队列管理。换号后，这个队列可能逐条取出待发项并失败。会话是 Worker 时，项目 Agent 可能收到逐条失败汇报。AgentKib 不重派这些条目。能核实账号已更换或确认额度用完时，AgentKib 会拒绝往这个原生队列添加新待发。换号后先发一条消息确认可用，再排后续任务。
+- **停止项目 Agent 会暂停委派。** Worker 已经开始的轮次可以继续。已经排进 Worker 队列的任务仍可能启动，包括 Worker 的额度重置后。要阻止任务启动，请打开对应的 Worker，删除该任务或暂停它的队列。AgentKib 保留尚未送出的汇报，包括退出和更新汇报。因停止而暂停时，点击「恢复」或继续给项目 Agent 发消息即可恢复委派。在项目 Agent 面板主动暂停的，仍需从面板恢复。已进入 Agent 原生队列的汇报仍可能送达。
+- **直接指派空闲的 Claude Code 会话。** AgentKib 核实终端已退出且原会话可发送后，可以直接指派。指派只登记关系，第一次派工时可接管。没有终端桥接绑定时，首次派工采用转录里最后核实的权限和 AgentKib 已保存权限中较严格的一档。能确认没有受支持的终端模式时，以默认审批模式比较。接管证据无法核实时会拒绝派工。AgentKib 保留已经选好的模型和推理强度。
+- 删除 Claude Code 暂停队列中的最后一项后，如果没有其他待办，项目 Agent 可以继续排任务。若仍有额度续跑在等，暂停会继续生效，直到你点击「恢复」。
 
-Codex 会话已归档、删除，或额度保持落盘后已有新轮次结束时，升级后会清除旧的保持。旧版留下且没有账号绑定的 Claude 额度保持，重启后仍按旧版规则手动恢复。
+从 0.37.3 升级时，如果一条 Claude Code Worker 会话此前被停止，而且它的待发消息队列为空，AgentKib 会清除旧的停止标记。项目 Agent 可以直接派下一项任务。
+
+符合条件的托管 Claude Code 和 Codex 会话重启后保留额度续跑排期。Codex 续跑前会核对当前账号。Codex 会话已归档、删除，或额度保持落盘后已有新轮次结束时，旧保持会清除。旧版留下且没有账号绑定的 Claude Code 额度保持，重启后仍按旧版规则手动恢复。
+
+**已知问题。** 终端退出时，如果指派弹窗已经打开，候选会话有时仍显示「使用中」。关闭并重新打开指派弹窗即可选择符合条件的会话。
+
+#### 降级至 0.37.3
+
+- **因「停止」而暂停的委派。** 项目 Agent 仍处于暂停状态。要恢复委派，请在项目 Agent 面板点击「恢复」。给主控发新消息仍会保留暂停。宿主队列里已有的 Worker 汇报、续跑和目标步骤，在委派暂停期间仍按原规则派发给主控。
+- **额度续跑。** 在 0.37.3 重启后，Claude Code 已排期的额度续跑全部改为手动恢复。0.37.3 会忽略 Codex 已保存的续跑排期。
+- **待发的 Worker 汇报。** 0.37.3 保存委派记录时会截掉超过 32 批的积压汇报。回退到 0.37.2 或 0.37.3 前，请先恢复委派并等所有待发汇报送完。
 
 ### macOS 签名与历史包
 

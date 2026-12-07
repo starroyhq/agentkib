@@ -1,4 +1,3 @@
-import type { CodexCatalogObservationResult } from "./agents/codex/catalog-observation";
 import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
 import {
@@ -11,7 +10,11 @@ import { withinIdentity, withinLexical } from "./files";
 import { pathIdentity } from "./paths";
 import type { SessionAgent } from "./session-readers";
 import type { NativeSession, SessionStore } from "./session-store";
-import type { NativeCatalogListing, NativeListing } from "./sessions/history-provider";
+import type {
+  CatalogObservationResult,
+  NativeCatalogListing,
+  NativeListing,
+} from "./sessions/history-provider";
 import { canRetrySessionSource } from "./session-source-reasons";
 import { timestamp } from "./timestamps";
 
@@ -46,7 +49,7 @@ export function applyNativeCatalogListing(
   agent: SessionAgent,
   listing: NativeCatalogListing,
   normalize: (sessions: NativeListing["sessions"]) => NativeListing["sessions"],
-  placement?: CodexCatalogObservationResult["placement"],
+  placement?: CatalogObservationResult["placement"],
 ): { changed: boolean; rowsChanged: boolean } {
   const observationRoots = placement?.roots;
   if (observationRoots && listing.nativeRefs?.length === 0)

@@ -12,6 +12,7 @@ import {
   type Live,
   type UploadedAttachment,
 } from "@agentkib/web-client";
+import { REMOTE_CONVERSATION_CLAUDE_UPDATES } from "@agentkib/runtime-protocol";
 
 export interface DesktopConversationResponse {
   status: number;
@@ -32,6 +33,7 @@ export interface DesktopConversationBridge {
     sessionId: string,
     afterCursor?: string,
     requestId?: string,
+    claudeUpdates?: boolean,
   ): Promise<ConversationSubscription<Live>>;
   cancelSubscribe?(requestId: string): Promise<void>;
   acknowledge(subscriptionId: string, cursor: string): Promise<void>;
@@ -100,6 +102,7 @@ export async function desktopConversationRequest<Result>(
 
 export function createDesktopConversationAdapter(
   getBridge: () => DesktopConversationBridge = requireBridge,
+  claudeUpdates = false,
 ): ConversationClientBridge {
   return {
     async request<Result>(path: string, body?: unknown, signal?: AbortSignal) {
@@ -108,9 +111,10 @@ export function createDesktopConversationAdapter(
     stream(sessionId, handlers) {
       const bridge = getBridge();
       const browserDocument = globalThis.document;
+      const desktopEvents = globalThis.window?.agentkibDesktop?.events;
       let closed = false;
-      let windowActive = true;
-      let observing = browserDocument?.visibilityState !== "hidden";
+      let observing =
+        !!desktopEvents?.onWindowActivity || browserDocument?.visibilityState !== "hidden";
       let pendingSubscribe: string | undefined;
       let subscriptionId: string | undefined;
       let cursor: string | undefined;
@@ -228,9 +232,16 @@ export function createDesktopConversationAdapter(
         const requestId = bridge.cancelSubscribe ? crypto.randomUUID() : undefined;
         pendingSubscribe = requestId;
         try {
-          const result = requestId
-            ? await bridge.subscribe(sessionId, cursor, requestId)
-            : await bridge.subscribe(sessionId, cursor);
+          const result = claudeUpdates
+            ? await bridge.subscribe(
+                sessionId,
+                cursor,
+                requestId,
+                REMOTE_CONVERSATION_CLAUDE_UPDATES.desktopSubscriptionArgument,
+              )
+            : requestId
+              ? await bridge.subscribe(sessionId, cursor, requestId)
+              : await bridge.subscribe(sessionId, cursor);
           if (closed || generation !== attempt) {
             void bridge.unsubscribe(result.subscriptionId).catch(() => {});
             return;
@@ -278,11 +289,12 @@ export function createDesktopConversationAdapter(
         }
         deliver(event);
       });
-      const syncActivity = () => {
-        const active = windowActive && browserDocument?.visibilityState !== "hidden";
+      // A native resume is not a transport failure. Back off only if the attempt fails.
+      const resumeObservation = desktopEvents?.onWindowActivity ? connect : scheduleReconnect;
+      const syncActivity = (active: boolean) => {
         if (closed || observing === active) return;
         observing = active;
-        if (active) scheduleReconnect();
+        if (active) void resumeObservation();
         else {
           clearTimeout(reconnect);
           reconnect = undefined;
@@ -292,14 +304,13 @@ export function createDesktopConversationAdapter(
           handlers.event("unavailable", "{}");
         }
       };
-      browserDocument?.addEventListener("visibilitychange", syncActivity);
-      const removeActivity = globalThis.window?.agentkibDesktop?.events.onWindowActivity?.(
-        (active) => {
-          windowActive = active;
-          syncActivity();
-        },
-      );
-      const removeStatus = globalThis.window?.agentkibDesktop?.events.onRuntimeStatus((status) => {
+      // macOS can report a covered, active window as hidden. The main process
+      // reports intentional pauses such as minimizing, hiding, and locking.
+      const syncVisibility = () => syncActivity(browserDocument?.visibilityState !== "hidden");
+      if (!desktopEvents?.onWindowActivity)
+        browserDocument?.addEventListener("visibilitychange", syncVisibility);
+      const removeActivity = desktopEvents?.onWindowActivity?.(syncActivity);
+      const removeStatus = desktopEvents?.onRuntimeStatus((status) => {
         const ready = status.state === "ready";
         if (closed || runtimeReady === ready) return;
         runtimeReady = ready;
@@ -324,7 +335,7 @@ export function createDesktopConversationAdapter(
       return () => {
         closed = true;
         clearTimeout(reconnect);
-        browserDocument?.removeEventListener("visibilitychange", syncActivity);
+        browserDocument?.removeEventListener("visibilitychange", syncVisibility);
         removeActivity?.();
         removeEvents();
         removeStatus?.();
@@ -367,5 +378,10 @@ export function createDesktopConversationAdapter(
 }
 
 export function createDesktopConversationClient(): WebClient {
-  return new WebClient(undefined, { type: "same-origin" }, createDesktopConversationAdapter());
+  return new WebClient(
+    undefined,
+    { type: "same-origin" },
+    createDesktopConversationAdapter(requireBridge, true),
+    { claudeUpdates: true },
+  );
 }

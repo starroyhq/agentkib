@@ -12,6 +12,7 @@ import { quitWorkBlocked, type NoteQuitWorkReason } from "../../sessions/quit-wo
 import { withProviderCapabilities } from "../../sessions/providers";
 import { isSessionOperation, sessionQuerySchema } from "../../sessions/routing";
 import { validateDeepSeekHarnessControl } from "../../sessions/validate/deepseek-harness";
+import { isDshHostQueueOperation } from "./dsh-host-queue";
 import type { DshBridge } from "./dsh-bridge";
 
 type NativeRequest = (value: Record<string, unknown>) => Promise<unknown>;
@@ -33,12 +34,16 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
   }
 
   constructor(
-    private readonly bridge?: DshBridge,
+    readonly bridge?: DshBridge,
     private readonly notePersonControl?: (
       sessionId: string,
       operation: string,
       nativeDispatched?: boolean,
     ) => void,
+    private readonly hostQueue?: (
+      value: Record<string, unknown> & { sessionId: string },
+      delegated?: boolean,
+    ) => Promise<unknown>,
   ) {
     for (const [operation, native] of bridge?.sessionOperations ?? []) {
       // The old web channel leaves resources to the shared reader.
@@ -54,6 +59,12 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
           : run;
       this.#register(operation, run, legacy);
     }
+    if (bridge && hostQueue)
+      for (const operation of ["queue-reorder", "queue-pause", "queue-resume"]) {
+        const run: NativeRequest = (value) =>
+          this.#run(operation, value, (input) => bridge.request(input));
+        this.#register(operation, run, run);
+      }
     const create: NativeRequest = (value) => this.create(value);
     this.#register("dsh-create", create, create);
     this.#register("create", (value) => {
@@ -92,12 +103,34 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
     const { sessionId } = value;
     if (typeof sessionId !== "string" || !this.bridge?.handles(sessionId))
       throw new Error("session-unavailable");
+    if (operation === "send" && value.allowQueue === true) {
+      const { allowQueue: _allowQueue, ...direct } = value;
+      const result = await (this.#requestHostQueue({ ...value, sessionId }) ?? native(direct));
+      if (result && typeof result === "object" && "accepted" in result && result.accepted === true)
+        this.notePersonControl?.(sessionId, operation);
+      return result;
+    }
     this.notePersonControl?.(sessionId, operation);
     return withPersonStop(
       value,
-      () => native(value),
+      () => this.#requestHostQueue({ ...value, sessionId }) ?? native(value),
       (id) => this.notePersonControl?.(id, "stop", true),
     );
+  }
+
+  #requestHostQueue(value: Record<string, unknown> & { sessionId: string }, delegated = false) {
+    const operation = String(value.operation);
+    if (
+      isDshHostQueueOperation(operation) ||
+      operation === "capabilities" ||
+      (operation === "send" && value.allowQueue === true)
+    )
+      return this.hostQueue?.(value, delegated);
+  }
+
+  orchestrationRequest(value: Record<string, unknown> & { sessionId: string }, delegated = false) {
+    if (!this.bridge) throw new Error("dsh-bridge-unavailable");
+    return this.#requestHostQueue(value, delegated) ?? this.bridge.request(value);
   }
 
   legacy(operation: string, value: Record<string, unknown>): Promise<unknown> | undefined {

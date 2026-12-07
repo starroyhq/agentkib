@@ -178,6 +178,16 @@ function HomeRoute() {
           prepareSessionNavigation(session);
           void navigate({ to: "/sessions", search: { sessionId: session.id } });
         },
+        onOpenTodoSource: (sessionId) => {
+          dismissActiveOnboarding(setRuntime);
+          const session = catalog.sessions.find(({ id, remote }) => id === sessionId && !remote);
+          if (session) prepareSessionNavigation(session);
+          else {
+            useSessionViewStore.getState().setCreatingConversation(false);
+            void settle();
+          }
+          void navigate({ to: "/sessions", search: { sessionId } });
+        },
         onShowAll: () => void navigate({ to: "/sessions" }),
         onEnableIndex: async () => {
           // A newly enabled index is empty; read each workspace's sessions once, as the sessions
@@ -215,7 +225,6 @@ function HomeRoute() {
         // A session opens on the sessions page, which needs the session index.
         indexEnabled && hasDesktopConversation() ? (
           <NewSessionComposer
-            placement="home"
             workspaces={workspaces}
             notInstalled={notInstalled}
             onCreated={openWhenListed}

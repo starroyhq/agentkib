@@ -8,7 +8,7 @@ import type { ClaudeManagedReadOwner } from "./claude-managed-read";
 import type { ClaudeRecord } from "./claude-managed-record";
 
 export type ClaudeCatalogSelection = {
-  workspaces: ReadonlySet<string>;
+  workspaces?: ReadonlySet<string>;
   hiddenAliases: Set<string>;
 };
 
@@ -19,7 +19,7 @@ export function claudeCatalogIdentity(
   selection?: ClaudeCatalogSelection,
 ) {
   if (sessionId && record.id !== sessionId && indexedSessionId !== sessionId) return;
-  if (selection && !selection.workspaces.has(record.workspaceId)) {
+  if (selection?.workspaces && !selection.workspaces.has(record.workspaceId)) {
     // An out-of-scope managed record can suppress its native alias without reading its workspace.
     if (!record.released || !record.adopted) selection.hiddenAliases.add(indexedSessionId);
     return;
@@ -71,7 +71,7 @@ export function readClaudeCatalog(
     undefined,
     true,
     { owners, commands: unknown ?? new Map() },
-    selection && { workspaces: selection.workspaces, hiddenAliases: aliases },
+    { workspaces: selection?.workspaces, hiddenAliases: aliases },
   );
   for (const { indexedSessionId } of records)
     if (typeof indexedSessionId === "string") aliases.add(indexedSessionId);

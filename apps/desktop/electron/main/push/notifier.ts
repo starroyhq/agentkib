@@ -29,6 +29,7 @@ import {
   activityV2,
   fitActivityV2,
 } from "./activity-envelope";
+import { LEAD_REPORT_TIMEOUT_MS, leadReportCopy, leadReportWait } from "./lead-report-wait";
 import { notificationTitle } from "./notification-title";
 import {
   leadNotificationBusy,
@@ -55,7 +56,7 @@ export interface PushTarget {
 }
 
 /** Why an alert is sent: the session waits for the person, or its turn ended. */
-export type PushAlertKind = HomeNeed | "completed" | "failed";
+export type PushAlertKind = HomeNeed | "completed" | "failed" | "lead-unreachable" | "todo";
 
 export interface PushAlertContext {
   summary?: string;
@@ -140,6 +141,7 @@ export interface PushNotifierOptions {
   computerName?(): Promise<string | undefined>;
   /** Whether someone uses this computer now. Alerts wait until they leave. */
   present?(): boolean;
+  isViewing?(sessionId: string): boolean;
   now?(): number;
   /** Work must last this long before a Live Activity starts, so short turns never start one. */
   activityDelayMs?: number;
@@ -192,7 +194,7 @@ function isResult(kind: PushAlertKind): kind is "completed" | "failed" {
 
 interface PendingAlert {
   kind: PushAlertKind;
-  state: NotificationState | "supervision";
+  state: NotificationState | "supervision" | "lead-unreachable";
   session: HomeSession;
   at: number;
   /** A Project Agent's result held while its work went on (`#leadBusy`). */
@@ -202,6 +204,9 @@ interface PendingAlert {
   processed?: Set<string>;
   relayHold?: ReadonlyMap<string, PushTarget>;
 }
+const alertKey = (alert: PendingAlert): string =>
+  alert.kind === "lead-unreachable" ? `lead-unreachable:${alert.session.id}` : alert.session.id;
+
 function terminalWaitKind(
   alert: Pick<PendingAlert, "kind" | "session">,
 ): "approval" | "question" | undefined {
@@ -325,6 +330,7 @@ export class PushNotifier {
   readonly #tickMs: number;
   #states = new Map<string, NotificationState>();
   #supervision = new Set<string>();
+  #leadFaults = new Set<string>();
   /** The last catalog snapshot, for what a Project Agent's alert waits on. */
   #sessions: readonly HomeSession[] = [];
   #known = false;
@@ -362,6 +368,8 @@ export class PushNotifier {
     this.#catalogVersion++;
     this.#sessions = sessions;
     this.#sessionsById = new Map(sessions.map((session) => [session.id, session]));
+    for (const id of this.#leadFaults)
+      if (!leadReportWait(this.#sessionsById.get(id))) this.#leadFaults.delete(id);
     const groups = homeSessionGroups(sessions, { recent: 0 });
     const activityGroups = notificationActivityGroups(groups, sessions);
     this.#activityWork.observe(sessions, activityGroups, now);
@@ -490,10 +498,30 @@ export class PushNotifier {
         });
       }
     }
+    let waitingForReportTimeout = false;
+    if (Number.isFinite(this.#snapshotAt)) {
+      for (const session of this.#sessions) {
+        const wait = leadReportWait(session);
+        if (!wait || this.#leadFaults.has(session.id)) continue;
+        if (now < wait.since + LEAD_REPORT_TIMEOUT_MS) {
+          waitingForReportTimeout = true;
+          continue;
+        }
+        this.#leadFaults.add(session.id);
+        const alert: PendingAlert = {
+          kind: "lead-unreachable",
+          state: "lead-unreachable",
+          session,
+          at: now,
+        };
+        this.#pending.set(alertKey(alert), alert);
+      }
+    }
     this.#flushAlerts(now, targets, recoveringBySession);
     this.#updateActivities(now, targets);
     const busy =
       !!this.#episode ||
+      waitingForReportTimeout ||
       this.#pending.size > 0 ||
       [...this.#targets.values()].some((state) => state.activity || state.pendingEnd || state.busy);
     if (busy && !this.#timer) {
@@ -577,14 +605,16 @@ export class PushNotifier {
     const id = alert.session.id;
     const session = this.#sessionsById.get(id);
     return (
-      this.#pending.get(id) === alert &&
+      this.#pending.get(alertKey(alert)) === alert &&
       session?.workspace_id === alert.session.workspace_id &&
       (!isResult(alert.kind) ||
         this.#options.workerResults?.() === true ||
         session?.orchestration?.role !== "worker") &&
-      (alert.state === "supervision"
-        ? this.#supervision.has(id)
-        : this.#states.get(id) === alert.state)
+      (alert.state === "lead-unreachable"
+        ? !!leadReportWait(session) && Number.isFinite(this.#snapshotAt)
+        : alert.state === "supervision"
+          ? this.#supervision.has(id)
+          : this.#states.get(id) === alert.state)
     );
   }
 
@@ -602,6 +632,7 @@ export class PushNotifier {
     recovering: ReadonlyMap<string, PushTarget>,
   ): void {
     for (const [id, alert] of this.#pending) {
+      if (alert.kind === "lead-unreachable" && !Number.isFinite(this.#snapshotAt)) continue;
       const result = isResult(alert.kind);
       const current = this.#currentAlert(alert);
       const delivery = this.#delivery(alert.kind, now);
@@ -617,7 +648,7 @@ export class PushNotifier {
       // A Project Agent's turn ended while its work goes on: one alert once all of it stops,
       // counted from when that is seen.
       if (result) {
-        if (this.#leadBusy(id)) {
+        if (this.#leadBusy(alert.session.id)) {
           alert.held = true;
           continue;
         }
@@ -639,6 +670,8 @@ export class PushNotifier {
             )
           : recovering;
       } else if (delivery === "send" && !alert.sending) {
+        if (alert.kind === "lead-unreachable" && this.#options.isViewing?.(alert.session.id))
+          continue;
         if (
           (this.#options.alertContext || this.#options.terminalSummary) &&
           terminalWaitKind(alert) === "approval" &&
@@ -657,7 +690,7 @@ export class PushNotifier {
   #sendAlert(alert: PendingAlert, now: number, targets: Map<string, PushTarget>): void {
     const deviceId = this.#options.deviceId();
     if (!deviceId || this.#blockedUntil > now) {
-      if (!deviceId || !alert.relayHold) this.#pending.delete(alert.session.id);
+      if (!deviceId || !alert.relayHold) this.#pending.delete(alertKey(alert));
       return;
     }
     const relayHold = alert.relayHold;
@@ -676,7 +709,7 @@ export class PushNotifier {
       return state.alertTimes.length < ALERTS_PER_HOUR;
     });
     if (!recipients.length) {
-      this.#pending.delete(alert.session.id);
+      this.#pending.delete(alertKey(alert));
       return;
     }
     const terminalKind = terminalWaitKind(alert);
@@ -776,7 +809,11 @@ export class PushNotifier {
                 return;
               }
             }
-            if (delivery === "hold" || (result && this.#leadBusy(alert.session.id))) {
+            if (
+              delivery === "hold" ||
+              (result && this.#leadBusy(alert.session.id)) ||
+              (alert.kind === "lead-unreachable" && this.#options.isViewing?.(alert.session.id))
+            ) {
               held = true;
               return;
             }
@@ -790,7 +827,14 @@ export class PushNotifier {
               this.#blockedUntil > time
             )
               return;
-            const summary = clip(context.summary || terminalPreview, 256);
+            const wait =
+              alert.kind === "lead-unreachable"
+                ? leadReportWait(this.#sessionsById.get(alert.session.id))
+                : undefined;
+            const summary = clip(
+              context.summary || (wait && leadReportCopy["en-US"](wait.count)) || terminalPreview,
+              256,
+            );
             const interaction = target.approvalActions === 1 ? context.interaction : undefined;
             const action =
               interaction && context.action && context.action.expiresAt > time
@@ -819,7 +863,7 @@ export class PushNotifier {
                 session: target.session,
                 kind: "alert",
                 envelope,
-                collapseId: collapseId(alert.session.id),
+                collapseId: collapseId(alertKey(alert)),
               },
               (result) =>
                 this.#currentTarget(target)
@@ -831,8 +875,8 @@ export class PushNotifier {
         );
       } finally {
         alert.sending = false;
-        if (!held && alert.relayHold === relayHold && this.#pending.get(alert.session.id) === alert)
-          this.#pending.delete(alert.session.id);
+        if (!held && alert.relayHold === relayHold && this.#pending.get(alertKey(alert)) === alert)
+          this.#pending.delete(alertKey(alert));
       }
     });
   }

@@ -28,6 +28,8 @@ export type SessionPermissionDescriptor = {
     defaultId?: string;
     fullAccessOnly?: boolean;
     useNativeCatalog?: boolean;
+    useNativeDefault?: boolean;
+    permissionRequiresFullAccess?(id: string): boolean;
     verifyPolicyId?: boolean;
     copy(locale: InteractionLocale): PermissionWords;
     fallbackTitle?: boolean;
@@ -36,6 +38,7 @@ export type SessionPermissionDescriptor = {
     label(id: string, locale: InteractionLocale): PermissionLabel | undefined;
     risky(id: string): boolean;
     modeIds?: readonly (ClaudePermissionMode | DevinPermissionMode)[];
+    useNativeCatalog?: boolean;
   };
 };
 

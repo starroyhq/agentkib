@@ -99,7 +99,7 @@ const fs = require('node:fs');
 const readline = require('node:readline');
 const log = (value) => fs.appendFileSync(process.env.PARITY_LOG, JSON.stringify(value) + '\n');
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\n');
-log({args: process.argv.slice(2)});
+log({args: process.argv.slice(2), managedBridge: process.env.AGENTKIB_CLAUDE_MANAGED});
 const mode = process.env.PARITY_MODE;
 const closeForegroundStream = code => {
   process.stdout.write('', () => {
@@ -333,6 +333,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       PATH: root,
       XDG_DATA_HOME: path.join(home, "data"),
       CLAUDE_CONFIG_DIR: config,
+      AGENTKIB_CLAUDE_MANAGED: "0",
       PARITY_LOG: log,
       PARITY_MODE: mode,
       PARITY_REPLY_IDS: JSON.stringify(nativeReplyIds),
@@ -429,6 +430,7 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
     it("prepares and discovers options without sending a model turn; settings require native acknowledgements", async () => {
       const f = fixture();
       const discovered = await f.runner.prepare(f.executable);
+      expect(f.frames()[0]).toMatchObject({ managedBridge: "1" });
       expect(discovered).toMatchObject({
         models: [{ value: "fixture-model" }],
         commands: [{ name: "fixture:check" }],
@@ -905,7 +907,7 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
     );
 
     it.skipIf(process.platform !== "darwin")(
-      "does not publish a recovery proof when the owned process tree cannot be confirmed gone",
+      "publishes steering cleanup proof only after a successful end-process retry",
       async () => {
         const f = fixture("steer-rollover-missing-start-stream");
         const opener = randomUUID();
@@ -937,13 +939,32 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
             pendingSteeringIds: [steer],
           });
           expect(f.runner.hasWorker).toBe(true);
+          expect(f.runner.canEndOwnedProcess).toBe(true);
+          expect(f.runner.cleanupError).toBe(
+            "Claude process cleanup unconfirmed: fixture owned process tree could not be verified",
+          );
           expect(f.runner.snapshot().steeringRecovery).toBeUndefined();
         } finally {
           firstCleanup.resolve();
           cleanup.mockRestore();
         }
+        const beforeRetry = f.runner.snapshot();
+        const frames = f.frames();
+        const results = [...f.results];
+        // The end-process control calls shutdown on the same owned runner.
         await f.runner.shutdown();
-        expect(f.runner.snapshot().steeringRecovery).toBeUndefined();
+        expect(f.runner.hasWorker).toBe(false);
+        expect(f.runner.cleanupError).toBeNull();
+        expect(f.runner.canEndOwnedProcess).toBe(false);
+        expect(f.runner.snapshot()).toMatchObject({
+          status: "outcome-unknown",
+          sendEnabled: false,
+          revision: beforeRetry.revision + 1,
+          pendingSteeringIds: [steer],
+          steeringRecovery: { version: 1, inputIds: [steer] },
+        });
+        expect(f.results).toEqual(results);
+        expect(f.frames()).toEqual(frames);
       },
     );
 

@@ -8,7 +8,6 @@ import { initializeI18n, tr } from "@/core/i18n";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import { remoteRecordId } from "@/features/remote/remote-catalog-store";
 import { readStateCopy, requestReadReview, sessionContinuationCopy } from "@agentkib/session-ui";
-import { SessionOverview } from "./SessionOverview";
 import { SessionDirectory } from "./SessionDirectory";
 import { SessionDirectoryAgentFilter } from "./SessionDirectoryAgentFilter";
 import { useSessionHub } from "./SessionHubContext";
@@ -210,6 +209,27 @@ describe("SessionDirectory", () => {
       panel: "terminal",
     });
   });
+
+  it.each([false, true])(
+    "leaves the removed reader only if it is still selected (%s)",
+    (switched) => {
+      hub.sessions = [first, second];
+      hub.selected = second;
+      const view = render(<SessionDirectory />);
+      const remove = vi
+        .mocked(SessionRowMenu)
+        .mock.calls.find(([props]) => props.session === second)?.[0].onRemovedFromList;
+      expect(remove).toBeDefined();
+      if (switched) {
+        hub.selected = first;
+        view.rerender(<SessionDirectory />);
+      }
+      act(() => remove?.());
+      expect(hub.refresh).toHaveBeenCalledOnce();
+      if (switched) expect(hub.select).not.toHaveBeenCalled();
+      else expect(hub.select).toHaveBeenCalledExactlyOnceWith(undefined, true);
+    },
+  );
 
   it("opens the target Project Agent lead's actions panel rather than the caller's own session", () => {
     const caller = { ...first, agent: "claude-code" as const, id: "second-lead" };
@@ -593,20 +613,28 @@ describe("SessionDirectory", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it.each([
-    ["zh-CN", "有历史内容", "无历史内容"],
-    ["zh-Hant", "有歷史內容", "無歷史內容"],
-    ["en-US", "History available", "No history content"],
-    ["ja-JP", "履歴あり", "履歴なし"],
-  ] as const)(
-    "describes history availability without changing record counts in %s",
-    async (locale, available, unavailable) => {
+  it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
+    "shows listing counts in the filter menu in %s, independent of record and unread filters",
+    async (locale) => {
       await initializeI18n(locale);
-      useSessionViewStore.setState({ filter: "all" });
+      useSessionViewStore.setState({ filter: "metadata", unreadOnly: true });
       try {
-        render(<SessionOverview />);
-        expect(within(screen.getByText(available).parentElement!).getByText("3")).toBeVisible();
-        expect(within(screen.getByText(unavailable).parentElement!).getByText("1")).toBeVisible();
+        render(<SessionDirectory />);
+        await userEvent
+          .setup()
+          .click(screen.getByRole("button", { name: tr("sessions.directoryOptions") }));
+        const menu = await screen.findByRole("menu");
+        for (const [kind, count] of [
+          ["current", "2"],
+          ["archived", "1"],
+          ["metadata", "1"],
+          ["all", "4"],
+        ]) {
+          const label = tr(`conversations.filter.${kind}`);
+          expect(
+            within(menu).getByRole("menuitemradio", { name: `${label} ${count}` }),
+          ).toBeVisible();
+        }
         expect(hub.select).not.toHaveBeenCalled();
       } finally {
         await initializeI18n("en-US");
@@ -614,40 +642,23 @@ describe("SessionDirectory", () => {
     },
   );
 
-  it("shows one empty state instead of four zero counts when there are no sessions", () => {
-    hub.sessions = [];
-    render(<SessionOverview />);
-    expect(screen.getByText(tr("sessions.noSessions"))).toBeVisible();
-    expect(screen.queryByText(tr("sessions.stat.all"))).toBeNull();
-    expect(screen.queryByText(tr("sessions.stat.metadata"))).toBeNull();
-    expect(screen.queryByRole("heading", { name: tr("sessions.recent") })).toBeNull();
+  it("keeps unknown listing counts as placeholders until a catalog is available", async () => {
+    hub.ready = false;
+    hub.usable = false;
+    render(<SessionDirectory />);
+    await userEvent
+      .setup()
+      .click(screen.getByRole("button", { name: tr("sessions.directoryOptions") }));
+    const menu = await screen.findByRole("menu");
+    expect(within(menu).getAllByText("—")).toHaveLength(4);
+    expect(within(menu).queryByText("0")).toBeNull();
   });
 
-  it("keeps index diagnostics out of the recent conversation overview", () => {
-    hub.statuses = [
-      {
-        workspace_id: workspaces[0].id,
-        agent: "codex",
-        freshness: "stale",
-        session_count: 1,
-        last_success_at: "2026-10-23T00:00:00Z",
-      },
-      {
-        workspace_id: workspaces[1].id,
-        agent: "claude-code",
-        freshness: "unavailable",
-        session_count: 1,
-        error_key: "errors.conversations.sourceUnavailable",
-      },
-    ];
-
-    render(<SessionOverview />);
-
-    expect(screen.getByRole("heading", { name: tr("sessions.recent") })).toBeVisible();
-    expect(screen.getByRole("button", { name: /Check sidebar selection/ })).toBeVisible();
-    expect(screen.getAllByRole("heading")).toHaveLength(1);
-    expect(screen.queryByText("Needs refresh")).toBeNull();
-    expect(screen.queryByText(tr("errors.conversations.sourceUnavailable"))).toBeNull();
+  it("shows a single directory empty state before opening the filter menu", () => {
+    hub.sessions = [];
+    render(<SessionDirectory />);
+    expect(screen.getByText(tr("sessions.noSessions"))).toBeVisible();
+    expect(screen.queryByText("Recently updated")).toBeNull();
   });
 
   it("keeps same-named workspace groups separate and exposes paths and the current session", () => {
@@ -941,7 +952,12 @@ describe("SessionDirectory", () => {
     const codex = agents.getByRole("button", { name: "Codex" });
     const claude = agents.getByRole("button", { name: "Claude Code" });
     const toolbar = container.querySelector("[data-session-directory-toolbar]")!;
-    expect(all.compareDocumentPosition(toolbar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const newSession = screen.getByRole("button", { name: tr("sessions.newConversation") });
+    expect(all.compareDocumentPosition(newSession) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(
+      newSession.compareDocumentPosition(toolbar) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(newSession).toHaveAttribute("aria-keyshortcuts", "Control+N");
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(screen.queryByRole("combobox")).toBeNull();
     expect(screen.queryByText("Local history")).toBeNull();
@@ -962,12 +978,7 @@ describe("SessionDirectory", () => {
     expect(
       screen.queryByRole("menuitem", { name: tr("conversations.agentFilter") }),
     ).not.toBeInTheDocument();
-    (await screen.findByRole("menuitem", { name: "Session history" })).focus();
-    await user.keyboard("{ArrowRight}");
-    expect(
-      screen.getAllByRole("menu").every((menu) => menu.parentElement?.classList.contains("z-80")),
-    ).toBe(true);
-    (await screen.findByRole("menuitemradio", { name: "No history content" })).focus();
+    (await screen.findByRole("menuitemradio", { name: "No history content 1" })).focus();
     await user.keyboard("{Enter}");
     expect(screen.queryByRole("button", { name: /Inspect token layout/ })).toBeNull();
     expect(screen.getByRole("button", { name: /Missing transcript/ })).toBeTruthy();
@@ -1677,14 +1688,16 @@ describe("SessionDirectory", () => {
   });
 
   it("keeps newly discovered sessions ahead of manually ordered sessions", () => {
-    const recent = { ...first, id: "recent", title: "New session" };
+    const recent = { ...first, id: "recent", title: "Newly discovered transcript" };
     hub = { ...hub, sessions: [recent, first, second, archived, metadata] };
     useSessionViewStore.setState({ sessionOrder: { "workspace-a": [first.id] } });
     render(<SessionDirectory />);
 
-    const entries = screen.getAllByRole("button", { name: /New session|Check sidebar selection/ });
+    const entries = screen.getAllByRole("button", {
+      name: /Newly discovered transcript|Check sidebar selection/,
+    });
     expect(entries.map((entry) => entry.textContent?.trim())).toEqual([
-      expect.stringContaining("New session"),
+      expect.stringContaining("Newly discovered transcript"),
       expect.stringContaining("Check sidebar selection"),
     ]);
   });
@@ -1783,14 +1796,6 @@ describe("SessionDirectory", () => {
           continuation: { status: "unsupported", reason: "platform-unsupported" },
         },
       ];
-      const overview = render(<SessionOverview />);
-      expect(screen.getByText(copy.running)).toBeVisible();
-      expect(screen.getByText(copy.terminalBadge)).toBeVisible();
-      // Use elsewhere is confirmed after opening a session, never guessed in the list.
-      expect(screen.queryByText(copy.busy("Claude Code"))).toBeNull();
-      expect(screen.getByText(copy.viewOnly)).toBeVisible();
-      expect(overview.container.querySelectorAll('[role="status"]')).toHaveLength(3);
-      overview.unmount();
       render(<SessionDirectory />);
       const runningSession = screen.getByRole("button", { name: /^Running/ });
       // A running turn turns, as on the phone.

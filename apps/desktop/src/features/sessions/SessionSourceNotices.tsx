@@ -319,7 +319,11 @@ export function SessionDirectoryNotices() {
     statuses.length > 0 || !!workspaceError || scanErrors.length > 0 || remoteNotices.length > 0;
   const hasOtherErrors = hasRetryableOtherErrors || !!catalogFailure;
   const incompleteWithoutDetails =
-    showLocal && hub.catalogComplete === false && !hasOtherErrors && groupedIssues.size === 0;
+    showLocal &&
+    hub.catalogComplete === false &&
+    !(hub.usable && hub.catalogProgressOnly) &&
+    !hasOtherErrors &&
+    groupedIssues.size === 0;
   const issueActions: ReasonCodeActionKind[] = [
     ...[...groupedIssues.values()].map((item) => item.action),
     ...(catalogFailure ? [catalogFailure.action] : []),

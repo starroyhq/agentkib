@@ -18,9 +18,11 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
+import type { ConfirmWorkspaceResume } from "./agents/codex/workspace-resume";
 import type { ArtifactBrowser } from "./artifact-browser";
 import type { ArtifactPanelsUI } from "./artifact-panel";
 import type { InteractionLocale } from "./interaction-model";
+import type { createComposerAttachmentDrafts } from "./use-composer-attachments";
 import type { WarmSessionStreamPool } from "./warm-session-stream";
 
 type ButtonStyle = {
@@ -95,6 +97,7 @@ type SessionPlatformComponents = Omit<ArtifactComponents, "ArtifactPanel" | "But
 
 type RetainedSessionWindow = {
   pageCache: ReturnType<typeof createTranscriptPageCache<ConversationEventPage>>;
+  attachmentDrafts?: ReturnType<typeof createComposerAttachmentDrafts>;
   streamEpoch: number;
   readonly revision: number;
   getDraft(sessionId: string): string;
@@ -116,6 +119,7 @@ type LocalBridgeRequest =
 type DesktopSessionOperations = {
   isMacOS: boolean;
   requestBridge(request: LocalBridgeRequest): Promise<unknown>;
+  confirmWorkspaceResume?: ConfirmWorkspaceResume;
   readClipboardFiles?(): Promise<File[] | undefined>;
   openExternal(url: string): Promise<void>;
   components: {

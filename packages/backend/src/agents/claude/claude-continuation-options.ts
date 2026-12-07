@@ -25,6 +25,7 @@ export type ClaudeContinuationOptions = {
   selfTurn?: (sessionId: string) => boolean;
   isSessionObserved?: (sessionId: string) => boolean;
   isSessionBridged?: (sessionId: string, ignoreManagedReceipts?: boolean) => boolean;
+  reconcileTerminalReports?: ClaudeBridge["reconcileManagedReports"];
   terminalHandover?: ClaudeTerminalHandoverCallbacks;
   retainedTerminalUsage?: (
     sessionId: string,
@@ -33,7 +34,28 @@ export type ClaudeContinuationOptions = {
     readEarlier?: () => ClaudeTranscriptObservation,
   ) => ClaudeTranscriptObservation["usage"] | undefined;
   isCatalogObserved?: () => boolean;
+  isProjectAgentMember?: (sessionId: string) => boolean;
 };
+
+export function claudeContinuationTiming(
+  continuation: ClaudeContinuationOptions,
+  environment: NodeJS.ProcessEnv,
+) {
+  const idleTimeoutMs =
+    continuation.idleTimeoutMs ??
+    (environment.AGENTKIB_CLAUDE_IDLE_TIMEOUT_MS === undefined
+      ? 600_000
+      : Number(environment.AGENTKIB_CLAUDE_IDLE_TIMEOUT_MS));
+  const interval = continuation.maintenanceIntervalMs ?? 3000;
+  if (
+    !Number.isSafeInteger(idleTimeoutMs) ||
+    idleTimeoutMs < 1 ||
+    !Number.isSafeInteger(interval) ||
+    interval < 1
+  )
+    throw new Error("invalid-Claude-continuation-timeout");
+  return { idleTimeoutMs, interval };
+}
 
 export type TerminalHandoverBridge = Pick<
   ClaudeBridge,
@@ -42,7 +64,8 @@ export type TerminalHandoverBridge = Pick<
   | "requestTerminalExit"
   | "confirmRemoteTerminalExit"
   | "finishTerminalHandover"
->;
+> &
+  Partial<Pick<ClaudeBridge, "reconcileManagedReports">>;
 export type StagedTerminalAdoption =
   | { bridge: NonNullable<ClaudeContinuationOptions["terminalHandover"]>; bindingId: string }
   | { version: string; permissionMode: ClaudePermissionMode };

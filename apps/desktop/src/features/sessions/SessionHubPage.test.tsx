@@ -5,6 +5,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
+import { NEW_SESSION_AGENTS } from "@agentkib/session-ui";
+import { useHomeInstallations } from "@/features/home/home-query";
 import { api } from "@/core/api";
 import { initializeI18n, tr } from "@/core/i18n";
 import type {
@@ -18,6 +20,7 @@ import { useSessionHub } from "./SessionHubContext";
 import { SessionHubPage as SessionPage } from "./SessionHubPage";
 import { SessionWindowToolbar } from "./SessionWindowToolbar";
 import { useSessionViewStore } from "./session-view-store";
+import { initialDesktopNewSessionTarget } from "./new-session/desktop-new-session-entry";
 import { readRemoteHistory } from "@/features/remote/remote-catalog-store";
 
 const { navigate } = vi.hoisted(() => ({ navigate: vi.fn() }));
@@ -37,6 +40,10 @@ vi.mock("./SessionHistoryContinuationDialog", () => ({
   }) => (
     <div role="dialog" data-testid="history-continuation" data-session-id={request.session.id} />
   ),
+}));
+vi.mock("@/features/home/home-query", async (original) => ({
+  ...(await original<typeof import("@/features/home/home-query")>()),
+  useHomeInstallations: vi.fn(),
 }));
 vi.mock("./SessionHubContext", () => ({ useSessionHub: vi.fn() }));
 vi.mock("./new-session/NewSessionPane", () => ({
@@ -138,6 +145,10 @@ describe("SessionHubPage", () => {
     useSessionViewStore.getState().resetFilters();
     useSessionViewStore.getState().setCreatingConversation(false);
     hub = defaultHub();
+    vi.mocked(useHomeInstallations).mockReturnValue({
+      data: [],
+      isLoading: false,
+    } as unknown as ReturnType<typeof useHomeInstallations>);
     vi.mocked(useSessionHub).mockImplementation(() => hub);
     vi.mocked(api.sessionEvents)
       .mockReset()
@@ -192,13 +203,119 @@ describe("SessionHubPage", () => {
     });
   });
 
-  it("opens the new-session composer from the existing desktop toolbar", () => {
+  it("opens directly to the composer and keeps the overview out of a cold visit", () => {
     Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
     render(sessionSurface());
-    fireEvent.click(screen.getByRole("button", { name: "New session" }));
     expect(screen.getByTestId("new-session")).toBeVisible();
-    expect(screen.queryByTestId("desktop-conversation")).not.toBeInTheDocument();
-    expect(hub.select).toHaveBeenCalledWith();
+    expect(screen.getByLabelText(tr("common.breadcrumb"))).toHaveTextContent("New session");
+    expect(screen.queryByText("Recently updated")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "New session" })).not.toBeInTheDocument();
+    expect(hub.select).not.toHaveBeenCalled();
+    expect(api.sessionEvents).not.toHaveBeenCalled();
+  });
+
+  it("keeps new-session available when only the catalog read failed", () => {
+    Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
+    hub = { ...hub, ready: false, usable: false, catalogError: "Raw catalog failure" };
+    render(sessionSurface());
+    expect(screen.getByTestId("new-session")).toBeVisible();
+    expect(screen.queryByText("Raw catalog failure")).not.toBeInTheDocument();
+  });
+
+  it("keeps the remote-only directory and offers to enable the local index", () => {
+    Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
+    hub.localEnabled = false;
+    render(sessionSurface());
+    expect(screen.getByRole("heading", { name: "Remote sessions are view only" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Enable local indexing" })).toBeEnabled();
+    expect(screen.queryByTestId("new-session")).not.toBeInTheDocument();
+  });
+
+  it("opens settings when installations confirm that no Agent can create a session", () => {
+    Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
+    vi.mocked(useHomeInstallations).mockReturnValue({
+      data: NEW_SESSION_AGENTS.map((agent) => ({ agent, installed: false })),
+      isLoading: false,
+    } as unknown as ReturnType<typeof useHomeInstallations>);
+    render(sessionSurface());
+    expect(screen.getByRole("heading", { name: "No Agent available" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    expect(navigate).toHaveBeenCalledExactlyOnceWith({
+      to: "/settings",
+      search: { settingsSection: "tools" },
+    });
+  });
+
+  it("opens a new session with Ctrl+N while viewing an existing session", () => {
+    Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
+    hub = { ...hub, selected: readable, selectedWorkspace: workspace };
+    render(sessionSurface());
+    fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+    expect(screen.getByTestId("new-session")).toBeVisible();
+    expect(useSessionViewStore.getState().creatingFrom).toEqual({
+      workspaceId: workspace.id,
+      agent: "codex",
+    });
+    expect(hub.select).toHaveBeenCalledExactlyOnceWith();
+  });
+
+  it("uses the explicit Agent filter while keeping the local reader workspace", () => {
+    const from = { workspaceId: workspace.id, agent: "claude-code" };
+    const filter = { host: "all", agent: "codex" } as const;
+    const workspaces = [workspace];
+    expect(
+      initialDesktopNewSessionTarget({ from, filter, workspaces, notInstalled: new Set() }),
+    ).toEqual({ workspaceId: workspace.id, agent: "codex" });
+    expect(
+      initialDesktopNewSessionTarget({
+        from,
+        filter: { ...filter, agent: "all" },
+        workspaces,
+        notInstalled: new Set(),
+      }),
+    ).toEqual({ workspaceId: workspace.id, agent: "claude-code" });
+    expect(
+      initialDesktopNewSessionTarget({
+        from,
+        filter: { ...filter, host: "other-computer" },
+        workspaces,
+        notInstalled: new Set(),
+      }),
+    ).toEqual({ workspaceId: workspace.id });
+    expect(
+      initialDesktopNewSessionTarget({
+        from: { ...from, remote: true },
+        filter,
+        workspaces,
+        notInstalled: new Set(),
+      }),
+    ).toEqual({});
+    expect(
+      initialDesktopNewSessionTarget({
+        from: { ...from, workspaceId: "removed" },
+        filter,
+        workspaces,
+        notInstalled: new Set(["claude-code"]),
+      }),
+    ).toEqual({ agent: "codex" });
+    expect(
+      initialDesktopNewSessionTarget({
+        from: undefined,
+        filter: { ...filter, host: "peer" },
+        workspaces,
+        notInstalled: new Set(),
+      }),
+    ).toEqual({});
+  });
+
+  it("retries a failed workspace read without exposing the underlying error", () => {
+    Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
+    hub = { ...hub, workspaces: [], workspacesError: "Raw workspace failure" };
+    render(sessionSurface());
+    expect(screen.queryByTestId("new-session")).not.toBeInTheDocument();
+    expect(screen.queryByText("Raw workspace failure")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(hub.retryWorkspaces).toHaveBeenCalledOnce();
   });
 
   it("continues a managed session through its verified history identity", async () => {
@@ -227,8 +344,7 @@ describe("SessionHubPage", () => {
       selectedWorkspace: workspace,
     };
     render(<SessionWindowToolbar />);
-    const menu = await openActionsMenu();
-    expect(within(menu).queryByRole("menuitem", { name: tr("handoff.create") })).toBeNull();
+    expect(screen.getByRole("button", { name: tr("common.moreActions") })).toBeDisabled();
     expect(api.sessionSourceCapability).not.toHaveBeenCalled();
   });
 
@@ -247,59 +363,11 @@ describe("SessionHubPage", () => {
     render(sessionSurface());
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByText(/RuntimeRequestError|REMOTE_OFFLINE/)).toBeNull();
-    expect(screen.getByRole("button", { name: /Review theme switching/ })).toBeVisible();
   });
 
-  it("shows unknown statistics as placeholders until the first trustworthy directory arrives", () => {
-    hub = { ...hub, sessions: [], filtered: [], ready: false, usable: false, loading: true };
-    render(sessionSurface());
-    for (const label of ["All sessions", "History available", "Archived", "No history content"]) {
-      const metric = screen.getByText(label).parentElement!;
-      expect(within(metric).getByText("—")).toBeInTheDocument();
-      expect(within(metric).queryByText("0")).toBeNull();
-    }
-  });
-
-  it("keeps the cached statistics and recent rows while background refresh is pending", () => {
-    hub = { ...hub, ready: false, usable: true, refreshing: true, loading: false };
-    const { container } = render(sessionSurface());
-    expect(container.querySelector(".session-stats")).toHaveAttribute("aria-busy", "false");
-    expect(
-      within(screen.getByText("All sessions").parentElement!).getByText("3"),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Review theme switching/ })).toBeInTheDocument();
-    expect(screen.queryByText(tr("conversations.scanning"))).toBeNull();
-  });
-
-  it("shows the four filtered-history metrics and no live-control affordances", () => {
-    render(sessionSurface());
-    // The shared window toolbar already identifies this page. Do not add a
-    // second overview heading or a duplicate of the directory refresh action.
-    expect(screen.queryByRole("heading", { name: "Local session overview" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Refresh history" })).toBeNull();
-    for (const [label, count] of [
-      ["All sessions", "3"],
-      ["History available", "2"],
-      ["Archived", "1"],
-      ["No history content", "1"],
-    ]) {
-      const metric = screen.getByText(label).parentElement;
-      expect(metric).not.toBeNull();
-      expect(within(metric!).getByText(count)).toBeTruthy();
-    }
-    expect(screen.getByRole("heading", { name: "Recently updated" })).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: "Index status" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("textbox")).toBeNull();
-    expect(screen.queryByRole("button", { name: /^(send|approve|stop|pair|connect)/i })).toBeNull();
-    expect(api.sessionEvents).not.toHaveBeenCalled();
-  });
-
-  it("selects a recent record, displays history in place, and opens continuation without navigating away", async () => {
-    const { rerender } = render(sessionSurface());
-    fireEvent.click(screen.getByRole("button", { name: /Review theme switching/ }));
-    expect(hub.select).toHaveBeenCalledWith(readable.id);
+  it("displays selected history and opens continuation without navigating away", async () => {
     hub = { ...hub, selected: readable, selectedWorkspace: workspace };
-    rerender(sessionSurface());
+    render(sessionSurface());
 
     expect(await screen.findByText("Saved theme review")).toBeTruthy();
     expect(screen.getByRole("heading", { name: readable.title })).toBeTruthy();
@@ -316,11 +384,6 @@ describe("SessionHubPage", () => {
       workspace,
       session: { id: readable.id },
     });
-    await userEvent.setup().click(screen.getByRole("button", { name: tr("common.moreActions") }));
-    await userEvent
-      .setup()
-      .click(await screen.findByRole("menuitem", { name: "Back to overview" }));
-    expect(hub.select).toHaveBeenLastCalledWith();
   });
 
   it.each(["open-claw", "hermes", "grok-build"] as const)(
@@ -356,8 +419,7 @@ describe("SessionHubPage", () => {
     render(<SessionWindowToolbar />);
     await act(async () => {});
     expect(api.sessionSourceCapability).toHaveBeenCalledWith(readable.id);
-    const menu = await openActionsMenu();
-    expect(within(menu).queryByRole("menuitem", { name: tr("handoff.create") })).toBeNull();
+    expect(screen.getByRole("button", { name: tr("common.moreActions") })).toBeDisabled();
   });
 
   it("keeps a text continuation action in the visible read-only notice", async () => {
@@ -391,8 +453,7 @@ describe("SessionHubPage", () => {
       render(sessionSurface());
       expect(await screen.findByText(tr(key))).toBeVisible();
       expect(screen.queryByRole("button", { name: tr("handoff.create") })).toBeNull();
-      const menu = await openActionsMenu();
-      expect(within(menu).queryByRole("menuitem", { name: tr("handoff.create") })).toBeNull();
+      expect(screen.getByRole("button", { name: tr("common.moreActions") })).toBeDisabled();
     },
   );
 
@@ -424,8 +485,7 @@ describe("SessionHubPage", () => {
       render(sessionSurface());
       expect(screen.getByText(tr(`sessions.continuation.${reason}`))).toBeVisible();
       expect(screen.queryByRole("button", { name: tr("handoff.create") })).toBeNull();
-      const menu = await openActionsMenu();
-      expect(within(menu).queryByRole("menuitem", { name: tr("handoff.create") })).toBeNull();
+      expect(screen.getByRole("button", { name: tr("common.moreActions") })).toBeDisabled();
       expect(api.sessionSourceCapability).not.toHaveBeenCalled();
     },
   );
@@ -440,8 +500,7 @@ describe("SessionHubPage", () => {
     ).toBeTruthy();
     expect(api.sessionEvents).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: tr("handoff.create") })).toBeNull();
-    const menu = await openActionsMenu();
-    expect(within(menu).queryByRole("menuitem", { name: tr("handoff.create") })).toBeNull();
+    expect(screen.getByRole("button", { name: tr("common.moreActions") })).toBeDisabled();
     expect(screen.getByText(tr("sessions.continuation.metadata"))).toBeVisible();
     expect(api.sessionSourceCapability).not.toHaveBeenCalled();
     expect(screen.queryByRole("textbox")).toBeNull();
@@ -474,8 +533,7 @@ describe("SessionHubPage", () => {
     expect(readRemoteHistory).toHaveBeenCalledWith(selected);
     expect(api.sessionEvents).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: tr("handoff.create") })).toBeNull();
-    const menu = await openActionsMenu();
-    expect(within(menu).queryByRole("menuitem", { name: tr("handoff.create") })).toBeNull();
+    expect(screen.getByRole("button", { name: tr("common.moreActions") })).toBeDisabled();
     expect(screen.getByText(tr("sessions.continuation.remote"))).toBeVisible();
     expect(api.sessionSourceCapability).not.toHaveBeenCalled();
     expect(screen.queryByRole("textbox")).toBeNull();
@@ -525,13 +583,16 @@ describe("SessionHubPage", () => {
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   });
 
-  it("keeps cached records usable during a workspace scan failure", () => {
-    hub = { ...hub, errors: { [workspace.id]: "Index source unavailable" } };
+  it("keeps a selected cached record usable during a workspace scan failure", async () => {
+    hub = {
+      ...hub,
+      selected: readable,
+      selectedWorkspace: workspace,
+      errors: { [workspace.id]: "Index source unavailable" },
+    };
     render(sessionSurface());
-    expect(screen.queryByRole("alert")).toBeNull();
+    expect(await screen.findByText("Saved theme review")).toBeVisible();
     expect(screen.queryByText("Index source unavailable")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /Review theme switching/ }));
-    expect(hub.select).toHaveBeenCalledWith(readable.id);
   });
 
   it("keeps workspace discovery errors in the sidebar even without cached workspaces", () => {
@@ -581,7 +642,7 @@ describe("SessionHubPage", () => {
     expect(
       within(menu).queryByRole("menuitem", { name: "Refresh history" }),
     ).not.toBeInTheDocument();
-    expect(within(menu).getByRole("menuitem", { name: tr("sessions.backOverview") })).toBeVisible();
+    expect(within(menu).queryByRole("menuitem", { name: "Back to overview" })).toBeNull();
   });
 
   it("rereads the selected native history once when the desktop window returns to the foreground", async () => {
@@ -634,44 +695,6 @@ describe("SessionHubPage", () => {
     expect(screen.getByText("qa/reader")).toBeVisible();
     fireEvent.click(screen.getByText("Session details"));
     expect(screen.getByText(workspace.path)).not.toBeVisible();
-  });
-
-  it("names a worktree session after its repository in the overview", () => {
-    const repository = {
-      ...workspace,
-      id: "atlas",
-      name: "atlas",
-      path: "/projects/atlas",
-      checkout: {
-        repository_group_id: "repo",
-        kind: "primary" as const,
-        primary_path: "/projects/atlas",
-        name: null,
-        branch: "main",
-        status: "present" as const,
-      },
-    };
-    const home = { ...workspace, id: "home", name: "home", path: "/Users/qa" };
-    const worktree = {
-      repository_group_id: "repo",
-      name: "h1a",
-      path: "/Users/qa/.codex/worktrees/h1a/atlas",
-      branch: "codex/h1a",
-      status: "present" as const,
-    };
-    const inWorktree = { ...readable, workspace_id: "home", worktree };
-    const atHome = { ...readable, id: "home-session", title: "Tidy notes", workspace_id: "home" };
-    hub = {
-      ...hub,
-      workspaces: [repository, home],
-      sessions: [inWorktree, atHome],
-      filtered: [inWorktree, atHome],
-    };
-    render(sessionSurface());
-    expect(screen.getByRole("button", { name: /Review theme switching/ })).toHaveTextContent(
-      "atlas · Codex",
-    );
-    expect(screen.getByRole("button", { name: /Tidy notes/ })).toHaveTextContent("home · Codex");
   });
 
   it("shows a deleted worktree's status in the session details without a second notice", async () => {

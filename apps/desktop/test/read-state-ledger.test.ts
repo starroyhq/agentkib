@@ -75,7 +75,7 @@ describe("durable AgentKib read states", () => {
     ledger.record(conversationReadKey("devin", root, "other"), result("other"));
     const exec = vi.spyOn(DatabaseSync.prototype, "exec");
     expect(ledger.recentTerminalResults(key)).toEqual(
-      live.slice(3).map(({ result }) => ({ result, startedAt })),
+      live.slice(1).map(({ result }) => ({ result, startedAt })),
     );
     expect(exec.mock.calls.some(([sql]) => /BEGIN IMMEDIATE|CREATE TABLE/.test(sql))).toBe(false);
   });

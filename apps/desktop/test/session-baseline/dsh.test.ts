@@ -24,6 +24,7 @@ import {
   finishManagedCommand,
 } from "../../../../packages/backend/src/managed-ledger";
 import { BackendStore } from "../../../../packages/backend/src/store";
+import { WebReadRequests } from "../../../../packages/backend/src/web-read";
 import { discover, post } from "../../../../packages/dsh-bridge-plugin/client.js";
 import { startBackend, startHost, type Rpc } from "./harness";
 
@@ -52,12 +53,13 @@ async function startFakePlugin(agentkibHome: string, workspace: string, pid = pr
     commands: true,
     permissions: true,
   };
+  const runtimeId = randomUUID();
   const { token } = (await post(discovery.socketPath, DSH_BRIDGE_PATHS.register, {
     key: discovery.key,
     protocol: DSH_BRIDGE_PROTOCOL,
     pluginVersion: DSH_BRIDGE_PLUGIN_VERSION,
     dshVersion: "0.2.1-rc.5",
-    runtimeId: randomUUID(),
+    runtimeId,
     pid,
     services,
   })) as { token: string };
@@ -227,6 +229,17 @@ async function startFakePlugin(agentkibHome: string, workspace: string, pid = pr
     if (!abort.signal.aborted) pollError = error;
   });
   return {
+    runtimeId,
+    enableLeadTools: () => report({ services: { ...services, leadTools: true } }),
+    async sendWorkerTask(worker: string, text: string) {
+      const reply = (await post(discovery.socketPath, DSH_BRIDGE_PATHS.leadCall, {
+        token,
+        sessionId: nativeId,
+        name: "worker_send",
+        input: { worker, text },
+      })) as { text: string };
+      return JSON.parse(reply.text);
+    },
     commandCount: () => commands.length,
     drainCommands: () => commands.splice(0).map(({ commandId: _commandId, ...command }) => command),
     holdNextPrompt() {
@@ -579,6 +592,62 @@ describe.skipIf(process.platform !== "darwin")("DeepSeek Harness HTTP behavior b
     { title: "with a prompt that the Host discards", prompt: "Initial browser message" },
   ])("creates a blank DSH session $title", async ({ prompt }) => {
     await createBlankSession(prompt);
+  });
+
+  it("uses the DSH connection generation when dispatching a task with Worker responsibilities", async () => {
+    const worker = await createBlankSession();
+    await plugin.enableLeadTools();
+    const path = "/managed/project-agent";
+    const assigned = await host.http(path, {
+      sessionId,
+      operation: "lead-assign-workers",
+      workers: [worker.id],
+    });
+    expect(assigned).toMatchObject({
+      status: 200,
+      body: { lead: { workers: [{ sessionId: worker.id, name: "worker-1" }] } },
+    });
+    const role = { label: "Validation", description: "Check the fixture output." };
+    expect(
+      await host.http(path, { sessionId, operation: "worker-role", worker: worker.id, role }),
+    ).toMatchObject({ status: 200 });
+
+    const laneRead = vi.spyOn(WebReadRequests.prototype, "dshQueueLive");
+    try {
+      const sent = await plugin.sendWorkerTask("worker-1", "Run the checks.");
+      expect(sent).toMatchObject({
+        accepted: true,
+        controlOutcome: "accepted",
+        requestId: expect.any(String),
+      });
+      const read = laneRead.mock.calls.findIndex(([id]) => id === worker.id);
+      expect(read).toBeGreaterThanOrEqual(0);
+      const live = await laneRead.mock.results[read]!.value;
+      expect(live).toMatchObject({
+        workerRoleContextGeneration: plugin.runtimeId,
+        connectionGeneration: plugin.runtimeId,
+      });
+      expect(live.runtimeBootId).not.toBe(plugin.runtimeId);
+      expect(plugin.drainCommands().filter(({ type }) => type === "prompt")).toMatchObject([
+        {
+          type: "prompt",
+          sessionId: worker.nativeId,
+          requestId: sent.requestId,
+          content: [
+            {
+              type: "text",
+              text: `Worker role: "${role.label}"
+${role.description}
+
+Task from your Project Agent:
+Run the checks.`,
+            },
+          ],
+        },
+      ]);
+    } finally {
+      laneRead.mockRestore();
+    }
   });
 
   it("sends the composer’s first message to the session created by the preceding request", async () => {

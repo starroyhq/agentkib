@@ -19,13 +19,16 @@ export function LoadingSkeleton({
   layout = "list",
   rows = layout === "conversation" ? 4 : 3,
   className = "",
+  immediate = false,
 }: {
   label: string;
   layout?: "list" | "conversation" | "code";
   rows?: number;
   className?: string;
+  immediate?: boolean;
 }) {
-  if (!useDelayedBusy(true)) return null;
+  const delayedVisible = useDelayedBusy(!immediate);
+  if (!immediate && !delayedVisible) return null;
 
   return (
     <div

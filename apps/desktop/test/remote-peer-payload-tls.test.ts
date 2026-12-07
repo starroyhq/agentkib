@@ -1,8 +1,12 @@
 // @vitest-environment node
 
 import { appendFileSync } from "node:fs";
-import { PEER_RESPONSE_CAPABILITIES, REMOTE_CONVERSATION_EVENTS } from "@agentkib/runtime-protocol";
-import { expect, it } from "vitest";
+import {
+  PEER_RESPONSE_CAPABILITIES,
+  REMOTE_CONVERSATION_CLAUDE_UPDATES,
+  REMOTE_CONVERSATION_EVENTS,
+} from "@agentkib/runtime-protocol";
+import { expect, it, vi } from "vitest";
 import { SESSION_AGENTS } from "../../../packages/backend/src/session-readers";
 import type { ConversationEventPage } from "../../../packages/backend/src/session-events";
 import { parseRemoteCatalog, parseRemoteEvents } from "../src/features/remote/remote-payload";
@@ -94,4 +98,43 @@ it("carries all conversation event kinds from native history through TLS to the 
       compaction_trigger: "unknown",
     }),
   );
+});
+
+it("carries a Claude summary through TLS only for a controller declaring support", async () => {
+  const f = await peerFixture();
+  const { events } = await f.readers.events({ sessionId: f.sessionId, limit: 50 });
+  const summary = {
+    ...events[0]!,
+    kind: "agent-message",
+    id: "fixture-summary",
+    message_phase: "commentary",
+    claude_update_summary: true,
+    content: "Visible Claude update",
+  } as const;
+  vi.spyOn(f.readers, "events").mockResolvedValue({
+    events: [summary, ...events],
+    next_cursor: "older",
+    warnings: [],
+  });
+  const request = { op: "events", session_id: f.sessionId, cursor: null, limit: 50 };
+  expect(await f.exchange({ ...request, accepts: PEER_RESPONSE_CAPABILITIES })).toEqual({
+    events,
+    next_cursor: "older",
+    warnings: [],
+  });
+  const capable = await f.exchange({
+    ...request,
+    accepts: {
+      ...PEER_RESPONSE_CAPABILITIES,
+      eventKinds: [
+        ...PEER_RESPONSE_CAPABILITIES.eventKinds,
+        REMOTE_CONVERSATION_CLAUDE_UPDATES.peerEventCapability,
+      ],
+    },
+  });
+  expect(parseRemoteEvents(capable).events[0]).toMatchObject({
+    id: summary.id,
+    claude_update_summary: true,
+    content: summary.content,
+  });
 });

@@ -97,50 +97,64 @@ test(
   () => {
     const source = `
 $ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-
-public static class HeadlessPowerShellStartup {
-  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-  public struct Info {
-    public uint cb;
-    public IntPtr lpReserved;
-    public IntPtr lpDesktop;
-    public IntPtr lpTitle;
-    public uint dwX;
-    public uint dwY;
-    public uint dwXSize;
-    public uint dwYSize;
-    public uint dwXCountChars;
-    public uint dwYCountChars;
-    public uint dwFillAttribute;
-    public uint dwFlags;
-    public ushort wShowWindow;
-    public ushort cbReserved2;
-    public IntPtr lpReserved2;
-    public IntPtr hStdInput;
-    public IntPtr hStdOutput;
-    public IntPtr hStdError;
-  }
-
-  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-  public static extern void GetStartupInfoW(out Info info);
+[Console]::Out.WriteLine('pwsh-started')
+# Define only the Win32 entry point in memory. Add-Type would cold-start Roslyn
+# inside the process whose startup flags this probe is measuring.
+$assembly = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly(
+  [Reflection.AssemblyName]::new('HeadlessPowerShellStartup'),
+  [Reflection.Emit.AssemblyBuilderAccess]::Run
+)
+$type = $assembly.DefineDynamicModule('Native').DefineType(
+  'StartupInfo', [Reflection.TypeAttributes]'Public, Abstract, Sealed'
+)
+$method = $type.DefinePInvokeMethod(
+  'GetStartupInfoW', 'kernel32.dll',
+  [Reflection.MethodAttributes]'Public, Static, PinvokeImpl',
+  [Reflection.CallingConventions]::Standard, [void], [type[]]@([IntPtr]),
+  [Runtime.InteropServices.CallingConvention]::Winapi,
+  [Runtime.InteropServices.CharSet]::None
+)
+$method.SetImplementationFlags(
+  $method.GetMethodImplementationFlags() -bor [Reflection.MethodImplAttributes]::PreserveSig
+)
+$native = $type.CreateType()
+$marshal = [Runtime.InteropServices.Marshal]
+# STARTUPINFOW has a DWORD, three aligned pointers, then seven DWORDs
+# before dwFlags. wShowWindow follows dwFlags as a WORD.
+$size = if ([IntPtr]::Size -eq 8) { 104 } else { 68 }
+$flagsOffset = 4 * [IntPtr]::Size + 7 * 4
+$info = $marshal::AllocHGlobal($size)
+try {
+  $native::GetStartupInfoW($info)
+  $flags = $marshal::ReadInt32($info, $flagsOffset)
+  $showWindow = $marshal::ReadInt16($info, $flagsOffset + 4)
+  [Console]::Out.WriteLine("$flags $showWindow")
+} finally {
+  $marshal::FreeHGlobal($info)
 }
-'@ -ErrorAction Stop | Out-Null
-$info = New-Object HeadlessPowerShellStartup+Info
-[HeadlessPowerShellStartup]::GetStartupInfoW([ref] $info)
-[Console]::Out.WriteLine("$($info.dwFlags) $($info.wShowWindow)")
 `;
     const result = spawnPowerShellSync(
       ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", source],
       { encoding: "utf8", timeout: 30_000 },
     );
+    const output = result.stdout?.trim().split(/\r?\n/) ?? [];
+    const [ready, startupInfo] = output;
+    if (result.error?.code === "ETIMEDOUT") {
+      const phase =
+        ready !== "pwsh-started"
+          ? "before PowerShell started"
+          : startupInfo === undefined
+            ? "before GetStartupInfoW returned"
+            : "during PowerShell exit";
+      assert.fail(`PowerShell startup probe timed out ${phase}`);
+    }
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stderr, "");
-    assert.match(result.stdout.trim(), /^\d+ \d+$/);
-    const [flags, showWindow] = result.stdout.trim().split(" ").map(Number);
+    assert.equal(output.length, 2);
+    assert.equal(ready, "pwsh-started");
+    assert.match(startupInfo, /^\d+ \d+$/);
+    const [flags, showWindow] = startupInfo.split(" ").map(Number);
     assert.equal(flags & 1, 1, "STARTF_USESHOWWINDOW must reach the PowerShell process");
     assert.equal(showWindow, 0, "SW_HIDE must bypass PowerShell's taskbar JumpList COM path");
   },

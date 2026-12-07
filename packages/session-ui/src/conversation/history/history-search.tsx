@@ -20,6 +20,7 @@ import {
   type ReasonCodePresentation,
 } from "../../reason-code-presentation";
 import { useSessionPlatform } from "../../session-platform";
+import { sessionProviderPolicyDisabled } from "../../session-provider";
 import { historyCopy, historySearchCopy } from "./history-copy";
 import { HistorySearchFilters } from "./history-search-filters";
 import {
@@ -196,7 +197,13 @@ export function HistorySearchPanel({
   const [query, setQuery] = useState(initialQuery);
   const queryValid = Array.from(query).length <= 256;
   const [workspace, setWorkspace] = useState("");
-  const [agent, setAgent] = useState("");
+  const [agentChoice, setAgent] = useState("");
+  const [disabledSessionProviders, setDisabledSessionProviders] =
+    useState<Access["disabledSessionProviders"]>();
+  const providerVisible = ({ agent }: { agent: string }) =>
+    !sessionProviderPolicyDisabled({ disabledSessionProviders }, agent);
+  const agent = providerVisible({ agent: agentChoice }) ? agentChoice : "";
+  if (agentChoice !== agent) setAgent(agent);
   const [kind, setKind] = useState("");
   const [archived, setArchived] = useState(false);
   const [catalog, setCatalog] = useState<Awaited<ReturnType<WebClient["catalog"]>>>();
@@ -204,7 +211,9 @@ export function HistorySearchPanel({
     catalog?.workspaces?.find((item) => item.id === id)?.name.trim() || id;
   const [status, setStatus] = useState<HistorySearchStatus>();
   const [result, setResult] = useState<HistorySearchResult>();
-  const [located, setLocated] = useState<HistoryLocatedRecord>();
+  const [locatedRecord, setLocated] = useState<HistoryLocatedRecord>();
+  const located = locatedRecord && providerVisible(locatedRecord) ? locatedRecord : undefined;
+  const hits = result?.hits.filter(providerVisible);
   const [selection, setSelection] = useState<[number, number]>([0, 0]);
   const [busy, setBusy] = useState(false);
   const quoteDisabledReason =
@@ -269,6 +278,7 @@ export function HistorySearchPanel({
           ended.current?.();
           return;
         }
+        setDisabledSessionProviders(access.disabledSessionProviders);
         const next = await client.historyStatus(abort.signal);
         if (abort.signal.aborted) return;
         setStatus(next);
@@ -338,6 +348,7 @@ export function HistorySearchPanel({
         ended.current?.();
         return;
       }
+      setDisabledSessionProviders(access.disabledSessionProviders);
       return access;
     },
     [client, scope, clearPrivate],
@@ -473,7 +484,8 @@ export function HistorySearchPanel({
         client.catalog(abort.signal),
         client.historyStatus(abort.signal),
       ]);
-      if (!(await current(generation, abort.signal))) return;
+      const access = await current(generation, abort.signal);
+      if (!access || sessionProviderPolicyDisabled(access, fresh.agent)) return;
       if (
         historyLocationKey(fresh.location) !== source ||
         fresh.contentHash !== located.contentHash ||
@@ -530,6 +542,7 @@ export function HistorySearchPanel({
       const reference = referenceControl.current;
       if (
         !access?.device?.send ||
+        sessionProviderPolicyDisabled(access, located.agent) ||
         !reference.onReference ||
         reference.referenceDisabledReason ||
         navigation.current.currentSessionId !== currentSessionId
@@ -614,9 +627,11 @@ export function HistorySearchPanel({
             value: agent,
             selectedLabel: agent ? agentName(agent) : c.allAgents,
             onChange: setAgent,
-            options: [...new Set(catalog?.sessions.map((session) => session.agent) ?? [])].map(
-              (value) => ({ value, label: agentName(value) }),
-            ),
+            options: [
+              ...new Set(
+                catalog?.sessions.filter(providerVisible).map((session) => session.agent) ?? [],
+              ),
+            ].map((value) => ({ value, label: agentName(value) })),
           },
           {
             id: "kinds",
@@ -634,7 +649,12 @@ export function HistorySearchPanel({
         ]}
       />
       {status && (
-        <HistoryCoverageStatus status={status} locale={locale} agentName={agentName} compact />
+        <HistoryCoverageStatus
+          status={{ ...status, sources: status.sources?.filter(providerVisible) }}
+          locale={locale}
+          agentName={agentName}
+          compact
+        />
       )}
       {status?.enabled === false && (
         <div className="space-y-2">
@@ -840,7 +860,7 @@ export function HistorySearchPanel({
         </section>
       ) : (
         <div className="max-h-[45dvh] space-y-2 overflow-auto">
-          {result?.hits.map((hit: HistorySearchHit, index) => (
+          {hits?.map((hit: HistorySearchHit, index) => (
             <HitButton
               {...(!workspaceEntry && { variant: "bare", size: "content" })}
               type="button"
@@ -868,7 +888,7 @@ export function HistorySearchPanel({
               {hit.stale && <small>{c.stale}</small>}
             </HitButton>
           ))}
-          {result && !result.hits.length && <p role="status">{c.empty}</p>}
+          {hits && !hits.length && <p role="status">{c.empty}</p>}
           {result?.limited && <p className="text-xs">{c.limited}</p>}
           {result?.nextCursor && (
             <Button

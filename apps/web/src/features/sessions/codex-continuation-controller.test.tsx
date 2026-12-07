@@ -1,4 +1,12 @@
-import { act, cleanup, renderHook } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -10,13 +18,18 @@ import {
   type ResolvedHistoryReference,
 } from "@agentkib/web-client";
 import { useSessionController } from "@/features/conversation/web-session-controller";
-import { publishSessionInvalidation } from "@agentkib/conversation-state";
+import { EmbeddedConversation } from "@/features/conversation/web-embedded-conversation";
+import {
+  publishSessionInvalidation,
+  subscribeSessionInvalidation,
+} from "@agentkib/conversation-state";
 import { sessionDisplayState } from "@/features/conversation/web-session-display";
 import { pendingScope, readPending, rememberPending } from "@agentkib/session-ui";
 
 vi.mock("../../../../../packages/session-ui/src/conversation/preferences/use-appearance", () => ({
   useAppearance: () => {},
 }));
+const streamFixture = vi.hoisted(() => ({ ready: true }));
 vi.mock("../../../../../packages/session-ui/src/conversation/sessions/use-session-live", () => ({
   useSessionLive: ({
     selected,
@@ -30,8 +43,8 @@ vi.mock("../../../../../packages/session-ui/src/conversation/sessions/use-sessio
     setControlReady: (ready: boolean) => void;
   }) => {
     useEffect(() => {
-      streamReady.current = !!selected;
-      setControlReady(!!selected && !refreshRequired.current);
+      streamReady.current = !!selected && streamFixture.ready;
+      setControlReady(streamReady.current && !refreshRequired.current);
     }, [selected, streamReady, refreshRequired, setControlReady]);
   },
 }));
@@ -127,6 +140,294 @@ async function open(host: ReturnType<typeof baseFixture>) {
   expect(view.result.current.capabilities?.features.fork?.available).toBe(true);
   return view;
 }
+
+it("refreshes the queue and clears the send preview as soon as the host queues the input", async () => {
+  const host = baseFixture(baseIdle("original", "claude-code"), "claude-code");
+  vi.mocked(host.client.access).mockResolvedValue({
+    ...(await host.client.access()),
+    sendQueueVersion: 1,
+  });
+  const { result } = await open(host);
+  const invalidated = vi.fn();
+  const stop = subscribeSessionInvalidation(host.client, invalidated);
+  try {
+    await act(async () => result.current.setMessage("Behind the waiting messages"));
+    host.request.mockImplementationOnce(async (_path, input) => ({
+      accepted: true,
+      completed: false,
+      status: "queued",
+      queuedSubmission: {
+        id: "queue-entry",
+        status: "pending",
+        clientUserMessageId: (input as { requestId: string }).requestId,
+      },
+    }));
+    await act(async () => result.current.control("send"));
+    expect(result.current.message).toBe("");
+    expect(result.current.pendingSend).toBeUndefined();
+    expect(result.current.notice).toBe("accepted");
+    expect(readPending(host.scope)).toEqual([]);
+    expect(invalidated).toHaveBeenCalledWith("original", ["queue"]);
+    expect(host.request).toHaveBeenCalledExactlyOnceWith(
+      "send",
+      expect.objectContaining({ allowQueue: true }),
+    );
+  } finally {
+    stop();
+  }
+});
+
+it.each([undefined, 1] as const)(
+  "handles the ordinary send acknowledgement with or without queue version %s",
+  async (sendQueueVersion) => {
+    const host = baseFixture(baseIdle("original"), "codex");
+    vi.mocked(host.client.access).mockResolvedValue({
+      ...(await host.client.access()),
+      sendQueueVersion,
+    });
+    const { result } = await open(host);
+    const invalidated = vi.fn();
+    const stop = subscribeSessionInvalidation(host.client, invalidated);
+    try {
+      await act(async () => result.current.setMessage("Send normally"));
+      host.request.mockResolvedValueOnce({ accepted: true });
+      await act(async () => result.current.control("send"));
+      expect(result.current.message).toBe("");
+      expect(result.current.pendingSend).toBeUndefined();
+      expect(result.current.notice).toBe("accepted");
+      expect(readPending(host.scope)).toEqual([]);
+      expect(invalidated).not.toHaveBeenCalledWith("original", ["queue"]);
+      expect(host.request).toHaveBeenCalledTimes(1);
+      const [path, body] = host.request.mock.calls[0]!;
+      expect(path).toBe("send");
+      if (sendQueueVersion) expect(body).toHaveProperty("allowQueue", true);
+      else expect(body).not.toHaveProperty("allowQueue");
+    } finally {
+      stop();
+    }
+  },
+);
+
+it("dispatches locked queue deletion while an earlier write is still being reconciled", async () => {
+  streamFixture.ready = false;
+  const live: Live = {
+    ...baseIdle("original", "claude-code"),
+    status: "outcome-unknown",
+    sendEnabled: false,
+  };
+  const host = baseFixture(live, "claude-code");
+  const access = await host.client.access();
+  vi.mocked(host.client.access).mockResolvedValue({
+    ...access,
+    device: { ...access.device!, advancedControl: true },
+  });
+  const requestId = crypto.randomUUID();
+  rememberPending(host.scope, { requestId, sessionId: "original", kind: "release" });
+  vi.mocked(host.client.sessionCapabilities).mockResolvedValue({
+    sessionId: "original",
+    executionMode: "claude-managed",
+    status: "outcome-unknown",
+    features: { fork: { available: true }, "queue-delete": { available: true } },
+  });
+  const { result } = await open(host);
+  expect(result.current.controlReady).toBe(false);
+
+  await act(async () =>
+    result.current.runSessionAction("queue-delete", { queuedSubmissionId: "pending-item" }),
+  );
+  expect(host.request).toHaveBeenCalledExactlyOnceWith(
+    "managed/action",
+    expect.objectContaining({
+      agent: "claude-code",
+      operation: "queue-delete",
+      sessionId: "original",
+      queuedSubmissionId: "pending-item",
+      expectedRevision: live.revision,
+    }),
+  );
+  expect(readPending(host.scope)).toEqual([expect.objectContaining({ requestId })]);
+});
+
+it.each(["accepted", "refused", "interrupted-upload", "attachment-grant-revoked"] as const)(
+  "moves a locked draft only after a confirmed fork (%s)",
+  async (outcome) => {
+    const host = baseFixture(baseIdle("original", "claude-code"), "claude-code");
+    const access = await host.client.access();
+    vi.mocked(host.client.access).mockResolvedValue({
+      ...access,
+      device: { ...access.device!, attachments: true },
+    });
+    let interrupted: AbortSignal | undefined;
+    const upload = vi
+      .spyOn(host.client, "uploadAttachment")
+      .mockImplementation(async (id, file, _progress, signal) => {
+        if (outcome === "interrupted-upload" && id === "forked" && signal && !interrupted) {
+          interrupted = signal;
+          await new Promise<void>((_, reject) =>
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+          );
+        }
+        return {
+          id: `${id}-${file.name}`,
+          name: file.name,
+          mime: file.type,
+          size: file.size,
+          version: "1",
+        };
+      });
+    const capabilities = vi.mocked(host.client.sessionCapabilities);
+    const readCapabilities = capabilities.getMockImplementation()!;
+    capabilities.mockImplementation(async (id, agent, signal) => {
+      const caps = await readCapabilities(id, agent, signal);
+      const locked = host.liveById.get(id)?.status === "outcome-unknown";
+      return {
+        ...caps,
+        features: {
+          ...caps.features,
+          attachments: { available: true },
+          "writer-cleanup-restart": { available: locked },
+          "recovery-fork": { available: locked },
+        },
+      };
+    });
+    if (outcome === "refused")
+      host.request.mockRejectedValueOnce(new ApiError(403, "permission_denied", "not-dispatched"));
+    if (outcome === "accepted") {
+      const request = host.request.getMockImplementation()!;
+      host.request.mockImplementation(async (path, body) => {
+        if (path === "attachments/delete") throw new ApiError(409, "attachment_in_use");
+        return request(path, body);
+      });
+    }
+    const onSessionChange = vi.fn();
+    const conversation = (sessionId: string, refreshRevision = 0) => (
+      <EmbeddedConversation
+        client={host.client}
+        locale="en-US"
+        sessionId={sessionId}
+        refreshRevision={refreshRevision}
+        onSessionChange={onSessionChange}
+      />
+    );
+    const view = render(conversation("original"));
+    const editor = await screen.findByPlaceholderText("Continue this session…");
+    await waitFor(() => expect(screen.getByLabelText("Add attachments")).toBeEnabled());
+    fireEvent.change(editor, { target: { value: "  Unsent text  " } });
+    const file = new File(["draft contents"], "draft.txt", { type: "text/plain" });
+    fireEvent.paste(editor, { clipboardData: { files: [file] } });
+    await waitFor(() =>
+      expect(upload).toHaveBeenCalledWith(
+        "original",
+        file,
+        expect.any(Function),
+        expect.any(AbortSignal),
+      ),
+    );
+    if (outcome === "attachment-grant-revoked") {
+      vi.mocked(host.client.access).mockResolvedValue({
+        ...access,
+        device: { ...access.device!, attachments: false },
+      });
+      view.rerender(conversation("original", 1));
+      await waitFor(() => expect(screen.getByLabelText("Add attachments")).toBeDisabled());
+    }
+    host.liveById.set("original", {
+      ...baseIdle("original", "claude-code"),
+      status: "outcome-unknown",
+      sendEnabled: false,
+    });
+    view.rerender(conversation("original", 2));
+    fireEvent.click(await screen.findByRole("button", { name: "Fork session" }));
+    await waitFor(() =>
+      expect(host.request).toHaveBeenCalledWith(
+        "managed/action",
+        expect.objectContaining({ operation: "fork" }),
+      ),
+    );
+    if (outcome === "refused") {
+      fireEvent.click(await screen.findByRole("button", { name: "Draft saved" }));
+      const draft = screen.getByRole("dialog", { name: "Draft saved" });
+      expect(draft).toHaveTextContent("Unsent text");
+      expect(draft).toHaveTextContent("draft.txt");
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(host.request.mock.calls.map(([path]) => path)).toEqual(["managed/action"]);
+      return;
+    }
+    await waitFor(() => expect(onSessionChange).toHaveBeenCalledWith("forked"));
+    expect(await screen.findByPlaceholderText("Continue this session…")).toHaveValue(
+      "  Unsent text  ",
+    );
+    if (outcome === "attachment-grant-revoked") {
+      expect(screen.queryByRole("button", { name: "Remove attachment: draft.txt" })).toBeNull();
+      view.rerender(conversation("forked", 2));
+      host.liveById.set("original", baseIdle("original", "claude-code"));
+      view.rerender(conversation("original", 3));
+      await waitFor(() => {
+        expect(screen.getByPlaceholderText("Continue this session…")).toHaveValue("");
+        expect(screen.getByRole("button", { name: "Remove attachment: draft.txt" })).toBeVisible();
+      });
+      fireEvent.change(screen.getByPlaceholderText("Continue this session…"), {
+        target: { value: "Another draft" },
+      });
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(host.request.mock.calls.map(([path]) => path)).toEqual(["managed/action"]);
+      return;
+    }
+    await waitFor(() =>
+      expect(upload).toHaveBeenCalledWith(
+        "forked",
+        file,
+        expect.any(Function),
+        expect.any(AbortSignal),
+      ),
+    );
+    expect(await screen.findByPlaceholderText("Continue this session…")).toHaveValue(
+      "  Unsent text  ",
+    );
+    view.rerender(conversation("forked", 1));
+    if (outcome === "accepted") {
+      const branchEditor = await screen.findByPlaceholderText("Continue this session…");
+      await waitFor(() => expect(screen.getByLabelText("Add attachments")).toBeEnabled());
+      const ordinary = new File(["new contents"], "added-in-fork.txt", { type: "text/plain" });
+      fireEvent.paste(branchEditor, { clipboardData: { files: [ordinary] } });
+      expect(
+        await screen.findByRole("button", { name: "Remove attachment: added-in-fork.txt" }),
+      ).toBeVisible();
+    }
+    view.rerender(conversation("original", 1));
+    await screen.findByText("Writes locked · Restart computer");
+    view.rerender(conversation("forked", 1));
+    await waitFor(() => {
+      const branchEditor = screen.getByPlaceholderText("Continue this session…");
+      expect(branchEditor).toBeVisible();
+      expect(branchEditor).toHaveValue("  Unsent text  ");
+    });
+    expect(
+      await screen.findByRole("button", { name: "Remove attachment: draft.txt" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Remove attachment: added-in-fork.txt" }),
+    ).not.toBeInTheDocument();
+    if (outcome === "interrupted-upload") expect(interrupted?.aborted).toBe(true);
+    await waitFor(() =>
+      expect(upload.mock.calls.map(([id, file]) => [id, file.name])).toEqual([
+        ["original", "draft.txt"],
+        ["forked", "draft.txt"],
+        ["forked", outcome === "accepted" ? "added-in-fork.txt" : "draft.txt"],
+      ]),
+    );
+    expect(host.request.mock.calls.map(([path]) => path)).toEqual([
+      "managed/action",
+      "attachments/delete",
+    ]);
+    expect(host.request).toHaveBeenCalledWith("attachments/delete", {
+      sessionId: "original",
+      attachmentId: "original-draft.txt",
+      version: "1",
+    });
+  },
+);
 
 describe("stable capability observation", () => {
   it.each(["fork", "settings", "rename"] as const)(
@@ -479,7 +780,10 @@ describe("stable capability observation", () => {
   });
 });
 
-beforeEach(() => sessionStorage.clear());
+beforeEach(() => {
+  streamFixture.ready = true;
+  sessionStorage.clear();
+});
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
@@ -894,6 +1198,65 @@ describe("Codex queued send receipts", () => {
     sendEnabled: false,
   });
 
+  it("allows the queue reader to reload as soon as the host accepts an append", async () => {
+    const host = baseFixture(ownerTurn("original"), "codex");
+    const access = await host.client.access();
+    vi.mocked(host.client.access).mockResolvedValue({
+      ...access,
+      device: { ...access.device!, advancedControl: true },
+    });
+    vi.mocked(host.client.sessionCapabilities).mockResolvedValue({
+      sessionId: "original",
+      status: "running",
+      executionMode: "codex-managed",
+      features: {
+        fork: { available: true },
+        "queue-list": { available: true },
+        "queue-add": { available: true },
+      },
+    });
+    const { result } = await open(host);
+    const readQueue = vi.spyOn(host.client, "sessionQueue").mockResolvedValue({
+      sessionId: "original",
+      data: [{ id: "queued", text: "Next task" }],
+    });
+    const stop = subscribeSessionInvalidation(host.client, (id, domains) => {
+      if (id === "original" && domains.includes("queue"))
+        void host.client.sessionQueue(id, "codex");
+    });
+    try {
+      let accept!: (result: { accepted: true }) => void;
+      host.request.mockImplementationOnce(() => new Promise((resolve) => (accept = resolve)));
+      let append!: Promise<unknown>;
+      await act(async () => {
+        append = result.current.runSessionAction("queue-add", { text: "Next task" });
+      });
+      expect(host.request).toHaveBeenCalledExactlyOnceWith(
+        "managed/action",
+        expect.objectContaining({
+          operation: "queue-add",
+          sessionId: "original",
+          text: "Next task",
+        }),
+      );
+      expect(readQueue).not.toHaveBeenCalled();
+
+      let finishRefresh!: (result: typeof access) => void;
+      vi.mocked(host.client.access).mockImplementationOnce(
+        () => new Promise((resolve) => (finishRefresh = resolve)),
+      );
+      await act(async () => accept({ accepted: true }));
+      expect(result.current.busy).toBe(true);
+      expect(readQueue).toHaveBeenCalledExactlyOnceWith("original", "codex");
+      await act(async () => {
+        finishRefresh(access);
+        await append;
+      });
+    } finally {
+      stop();
+    }
+  });
+
   it.each([{ status: "waiting-for-owner" }, { reason: "codex-waiting-for-owner" }])(
     "accepts a waiting message without following the owner's turn (%j)",
     async (ack) => {
@@ -997,7 +1360,7 @@ describe.each(["codex", "claude-code"] as const)(
     const occupied = (id: string) => baseOccupied(id, agent);
     const fixture = (initial = idle("original")) => baseFixture(initial, agent);
     const ownerReason = agent === "codex" ? "codex-owner-busy" : "claude-owner-busy";
-    it("shows the pending first message while the host starts and clears it only after acceptance", async () => {
+    it("shows the first message while the host starts and detaches the managed Claude draft", async () => {
       const host = fixture();
       const { result } = await open(host);
       await act(async () => result.current.setMessage("First continued message"));
@@ -1016,7 +1379,8 @@ describe.each(["codex", "claude-code"] as const)(
         sessionId: "original",
         text: "First continued message",
       });
-      expect(result.current.message).toBe("First continued message");
+      const detaches = host.liveById.get("original")?.executionMode === "claude-managed";
+      expect(result.current.message).toBe(detaches ? "" : "First continued message");
       expect(result.current.canSend).toBe(false);
       expect(readPending(host.scope)).toEqual([
         expect.objectContaining({ sessionId: "original", kind: "send" }),

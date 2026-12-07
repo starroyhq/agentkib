@@ -4,9 +4,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { windowsProcessTree } from "../../native-process";
 
-export type ClaudeProcessExitProof = { terminate(): Promise<void> };
+export type ClaudeProcessTree = {
+  terminate(child: ChildProcess): Promise<void>;
+  exitObservation?(): "pending" | "exited" | null;
+};
 export type SupervisedClaudeChild = ChildProcess & {
-  ownedProcessTree?: ClaudeProcessExitProof;
+  ownedProcessTree?: ClaudeProcessTree & { terminate(): Promise<void> };
   ready?: Promise<void>;
   nativePid?: number;
 };
@@ -89,6 +92,7 @@ export function spawnClaudeSupervisor(
   return Object.assign(child, {
     ready,
     ownedProcessTree: {
+      exitObservation: () => (closed ? (proven ? "exited" : null) : "pending"),
       async terminate() {
         if (job && !proven) {
           await job.terminateAndConfirm();

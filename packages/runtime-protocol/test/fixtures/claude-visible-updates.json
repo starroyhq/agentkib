@@ -1,0 +1,274 @@
+{
+  "provenance": "Synthetic payloads preserving shapes observed in sandboxed Claude Code. Signatures are synthetic envelopes, not production data.",
+  "terminalJsonl": [
+    {
+      "type": "user",
+      "entrypoint": "cli",
+      "uuid": "10000000-0000-4000-8000-000000000001",
+      "timestamp": "2026-12-02T09:30:01Z",
+      "message": {
+        "id": "msg_fixture_1",
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Read the fixture."
+          }
+        ]
+      }
+    },
+    {
+      "type": "assistant",
+      "entrypoint": "cli",
+      "uuid": "10000000-0000-4000-8000-000000000002",
+      "timestamp": "2026-12-02T09:30:02Z",
+      "message": {
+        "id": "msg_fixture_2",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_first",
+            "name": "Read",
+            "input": {
+              "file_path": "sample.txt"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "user",
+      "entrypoint": "cli",
+      "uuid": "10000000-0000-4000-8000-000000000003",
+      "timestamp": "2026-12-02T09:30:03Z",
+      "message": {
+        "id": "msg_fixture_3",
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_first",
+            "content": "synthetic fixture"
+          }
+        ]
+      }
+    },
+    {
+      "type": "assistant",
+      "entrypoint": "cli",
+      "uuid": "10000000-0000-4000-8000-000000000004",
+      "timestamp": "2026-12-02T09:30:04Z",
+      "message": {
+        "id": "msg_fixture_mid_turn",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "thinking",
+            "thinking": "Private probe text",
+            "signature": "EgwKCkIIdGhpbmtpbmc="
+          }
+        ]
+      },
+      "thinkingDisplay": "updates",
+      "thinkingDurationMs": 1
+    },
+    {
+      "type": "assistant",
+      "entrypoint": "cli",
+      "uuid": "10000000-0000-4000-8000-000000000005",
+      "timestamp": "2026-12-02T09:30:05Z",
+      "message": {
+        "id": "msg_fixture_mid_turn",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "thinking",
+            "thinking": "I found the fixture and will open it.",
+            "signature": "Eg0KC0IJbmFycmF0aW9u"
+          }
+        ]
+      },
+      "thinkingDisplay": "updates",
+      "thinkingDurationMs": 1
+    },
+    {
+      "type": "assistant",
+      "entrypoint": "cli",
+      "uuid": "10000000-0000-4000-8000-000000000006",
+      "timestamp": "2026-12-02T09:30:06Z",
+      "message": {
+        "id": "msg_fixture_mid_turn",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_second",
+            "name": "Read",
+            "input": {
+              "file_path": "sample.txt"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "user",
+      "entrypoint": "cli",
+      "uuid": "10000000-0000-4000-8000-000000000007",
+      "timestamp": "2026-12-02T09:30:07Z",
+      "message": {
+        "id": "msg_fixture_7",
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_second",
+            "content": "synthetic fixture"
+          }
+        ]
+      }
+    },
+    {
+      "type": "assistant",
+      "entrypoint": "cli",
+      "uuid": "10000000-0000-4000-8000-000000000008",
+      "timestamp": "2026-12-02T09:30:08Z",
+      "message": {
+        "id": "msg_fixture_8",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "The fixture is readable."
+          }
+        ]
+      }
+    }
+  ],
+  "managedStreamJson": [
+    {
+      "type": "stream_event",
+      "event": {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {
+          "type": "thinking",
+          "thinking": "",
+          "signature": ""
+        }
+      },
+      "thinking_display": "updates"
+    },
+    {
+      "type": "stream_event",
+      "event": {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {
+          "type": "thinking_delta",
+          "thinking": "Private probe text"
+        }
+      },
+      "thinking_display": "updates"
+    },
+    {
+      "type": "stream_event",
+      "event": {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {
+          "type": "signature_delta",
+          "signature": "EgwKCkIIdGhpbmtpbmc="
+        }
+      }
+    },
+    {
+      "type": "assistant",
+      "message": {
+        "id": "msg_fixture_sdk",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "thinking",
+            "thinking": "Private probe text",
+            "signature": "EgwKCkIIdGhpbmtpbmc="
+          }
+        ]
+      },
+      "thinking_display": "updates"
+    },
+    {
+      "type": "stream_event",
+      "event": {
+        "type": "content_block_stop",
+        "index": 0
+      }
+    },
+    {
+      "type": "stream_event",
+      "event": {
+        "type": "content_block_start",
+        "index": 1,
+        "content_block": {
+          "type": "thinking",
+          "thinking": "",
+          "signature": ""
+        }
+      },
+      "thinking_display": "updates"
+    },
+    {
+      "type": "stream_event",
+      "event": {
+        "type": "content_block_delta",
+        "index": 1,
+        "delta": {
+          "type": "thinking_delta",
+          "thinking": "I found the fixture and will open it."
+        }
+      },
+      "thinking_display": "updates"
+    },
+    {
+      "type": "stream_event",
+      "event": {
+        "type": "content_block_delta",
+        "index": 1,
+        "delta": {
+          "type": "signature_delta",
+          "signature": "Eg0KC0IJbmFycmF0aW9u"
+        }
+      }
+    },
+    {
+      "type": "assistant",
+      "message": {
+        "id": "msg_fixture_sdk",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "thinking",
+            "thinking": "I found the fixture and will open it.",
+            "signature": "Eg0KC0IJbmFycmF0aW9u"
+          }
+        ]
+      },
+      "thinking_display": "updates",
+      "narration_block_indexes": [0]
+    },
+    {
+      "type": "stream_event",
+      "event": {
+        "type": "content_block_stop",
+        "index": 1
+      }
+    }
+  ],
+  "expectedSummary": {
+    "kind": "agent-message",
+    "content": "I found the fixture and will open it.",
+    "message_phase": "commentary",
+    "claude_update_summary": true
+  }
+}

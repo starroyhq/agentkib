@@ -105,6 +105,7 @@ async function connectedBridgeFixture(
   const polls: Value[] = [];
   const results: Value[] = [];
   const lostLeadCalls: Value[] = [];
+  const reportMessages: Value[] = [];
   let failPoll = false;
   let reconnects = 0;
   let reports: Array<{ id: string; text: string }> = [];
@@ -185,6 +186,11 @@ async function connectedBridgeFixture(
             }),
           };
         }
+        if (url.endsWith("/report-message")) {
+          reportMessages.push({ reportId: body.reportId, messageId: body.messageId });
+          // A presentation timeout must not prevent the native append.
+          return new Promise<never>(() => {});
+        }
         if (url.endsWith("/results")) results.push(body);
         if (url.endsWith("/events"))
           snapshots.push(
@@ -236,6 +242,7 @@ async function connectedBridgeFixture(
     polls,
     results,
     lostLeadCalls,
+    reportMessages,
     receipts,
     messages,
     disconnectNextPoll() {
@@ -564,6 +571,39 @@ test("acknowledges only the engine-stamped report message and retains its UUID o
   await reloaded.poll();
   await reloaded.poll();
   expect(reloaded.polls.at(-1)?.reportAckMessages).toEqual([{ reportId: report.id, messageId }]);
+});
+
+test("presents only an engine-stamped report on supported hosts and still appends if the host stalls", async () => {
+  for (const early of [false, true]) {
+    const fixture = await connectedBridgeFixture([
+      ...RECEIPT_FEATURES,
+      ...(early ? ["lead-report-first-frame"] : []),
+    ]);
+    const report = {
+      id: crypto.randomUUID(),
+      text: "Synthetic report with a matching hand-typed copy",
+    };
+    const messageId = crypto.randomUUID();
+    const turnId = crypto.randomUUID();
+    fixture.offer([report]);
+    fixture.submit(async (text) => {
+      await nativeReportAppended(fixture, text, messageId);
+      expect(fixture.reportMessages).toEqual(early ? [{ reportId: report.id, messageId }] : []);
+      await fixture.run("session.append", {
+        door: "prompt",
+        origin: { kind: "human" },
+        uuid: crypto.randomUUID(),
+        message: { type: "user", content: [{ type: "text", text }] },
+      });
+      expect(fixture.reportMessages).toHaveLength(early ? 1 : 0);
+      await fixture.run("turn.start", { turnId, text });
+      return { text };
+    });
+    await fixture.poll();
+    await fixture.dispatch();
+    await fixture.poll();
+    expect(fixture.polls.at(-1)?.reportAckIds).toEqual([report.id]);
+  }
 });
 
 test("reloading the terminal plugin reconciles a claimed report without submitting it twice", async () => {

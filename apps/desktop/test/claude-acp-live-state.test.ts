@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ClaudeRunnerState } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import {
+  ClaudeManagedRunnerProcess,
+  ClaudeRunnerState,
+} from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import {
   ClaudeManagedReadOwner,
   supportsClaudeVersion,
@@ -14,6 +17,8 @@ import {
   dispatchManagedCommand,
   readPendingManagedCommands,
 } from "../../../packages/backend/src/managed-ledger";
+import { claudeNativeControlFingerprint } from "../../../packages/backend/src/agents/claude/claude-send-admission";
+import { controlReceiptFingerprint } from "../../../packages/backend/src/sessions/control-receipts";
 import type { Commands } from "../../../packages/backend/src/commands";
 import type { SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { BackendStore } from "../../../packages/backend/src/store";
@@ -623,7 +628,43 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     );
     it("still validates the revision for a fresh request after an unknown result", async () => {
       const f = claudeOwnerFixture("outcome-unknown");
-      await expect(f.owner.request(f.request("send"))).rejects.toThrow("stale-Claude-revision");
+      const prior = f.request("send");
+      const evidence = {
+        operation: "send",
+        executionMode: "claude-managed",
+        runtimeBootId: randomUUID(),
+      };
+      claimManagedCommand(
+        f.directory,
+        prior.requestId,
+        f.id,
+        controlReceiptFingerprint(claudeNativeControlFingerprint(prior)),
+        prior.deviceId,
+        evidence,
+      );
+      dispatchManagedCommand(f.directory, prior.requestId);
+      const send = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send");
+      const request = f.request("send");
+      await expect(f.owner.request(request)).resolves.toEqual({
+        accepted: false,
+        completed: false,
+        controlOutcome: "not-dispatched",
+        error: "send-admission-revision-unavailable",
+        requestId: request.requestId,
+        sessionId: f.id,
+        runtimeBootId: f.boot,
+      });
+      await expect(f.owner.request(prior)).resolves.toMatchObject({
+        accepted: false,
+        completed: false,
+        controlOutcome: "unknown",
+        reason: "control-outcome-unconfirmed",
+        requestId: prior.requestId,
+      });
+      expect(readPendingManagedCommands(f.directory, f.id)).toEqual([
+        { requestId: prior.requestId, phase: "dispatched", evidence },
+      ]);
+      expect(send).not.toHaveBeenCalled();
     });
     it("keeps usage independent of control grants and marks a disconnected saved report stale", async () => {
       const f = claudeOwnerFixture();
@@ -646,28 +687,27 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 );
 
 describe("ACP native compatibility and compaction", () => {
-  it.each(["agy_acp_server_1.1.1", "agy_acp_server_1.1.10", "agy_acp_server_2.0.0"])(
-    "accepts compatible server %s",
+  it.each(["1.5.14", "1.5.21", "2.0.0"])("accepts the verified CLI identity at %s", (version) =>
+    expect(() =>
+      verifyAcpControlIdentity({ agentInfo: { name: "Antigravity ACP Server", version } }),
+    ).not.toThrow(),
+  );
+  it.each(["1.5.13", "1.5.14-beta", "x1.5.14", "1.5", "9007199254740992.0.0"])(
+    "rejects unverified CLI version %s",
     (version) =>
       expect(() =>
-        verifyAcpControlIdentity({ agentInfo: { name: "antigravity-acp", version } }),
-      ).not.toThrow(),
-  );
-  it.each([
-    "agy_acp_server_1.1.0",
-    "agy_acp_server_1.1.1-beta",
-    "xagy_acp_server_1.1.1",
-    "agy_acp_server_1.1",
-    "agy_acp_server_9007199254740992.0.0",
-  ])("rejects unverified version %s", (version) =>
-    expect(() =>
-      verifyAcpControlIdentity({ agentInfo: { name: "antigravity-acp", version } }),
-    ).toThrow(),
+        verifyAcpControlIdentity({ agentInfo: { name: "Antigravity ACP Server", version } }),
+      ).toThrow(),
   );
   it("preserves protocol and identity gates independently of app version", () => {
     expect(() =>
-      verifyAcpControlIdentity({ agentInfo: { name: "other", version: "agy_acp_server_2.0.0" } }),
+      verifyAcpControlIdentity({ agentInfo: { name: "other", version: "1.5.14" } }),
     ).toThrow();
+    expect(() =>
+      verifyAcpControlIdentity({
+        agentInfo: { name: "antigravity-acp", version: "agy_acp_server_2.0.0" },
+      }),
+    ).toThrow("Unverified");
     expect(() => acpCompatibility({ protocolVersion: 2n, agentCapabilities: {} })).toThrow(
       "requires ACP v1",
     );
@@ -764,7 +804,7 @@ async function acpFixture(replayUpdates: Record<string, unknown>[] = []) {
         id: request.id,
         result: {
           protocolVersion: 1n,
-          agentInfo: { name: "antigravity-acp", version: "agy_acp_server_1.2.0" },
+          agentInfo: { name: "Antigravity ACP Server", version: "1.5.14" },
           agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } },
         },
       });
@@ -1153,3 +1193,13 @@ describe("ACP offline managed stream", () => {
     expect((f.runner.snapshot().usage as Record<string, unknown>).percent).toBeUndefined();
   });
 });
+
+// The fixture replaces startup with its in-process ACP peer.
+vi.mock(
+  import("../../../packages/backend/src/agents/acp/native-launch"),
+  async (importOriginal) => ({
+    ...(await importOriginal()),
+    prepareAntigravityControlLaunch: vi.fn(async () => ({})),
+    prepareAntigravityLaunch: vi.fn(async () => ({})),
+  }),
+);

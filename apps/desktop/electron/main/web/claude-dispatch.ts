@@ -1,6 +1,232 @@
-import { REMOTE_ERROR_CODES, REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
+import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
+import { webControlLock } from "./web-control-state";
+import {
+  REMOTE_ERROR_CODES,
+  REMOTE_ERROR_CONTRACT,
+  REMOTE_FEATURE_VERSIONS,
+  type ClaudeSendPhase,
+} from "@agentkib/runtime-protocol";
 import { RuntimeRequestError } from "../runtime-host";
+import { canSendWithWorkspaceResume } from "./codex-workspace-resume";
+import { sendAdmissionRefusal } from "./continuation-reason";
+import { HttpError } from "./http-error";
 import type { HostSessionRequest } from "./service";
+import { once, type EventEmitter } from "node:events";
+
+export const CLAUDE_SEND_ADMISSION_PHASES = "claude-send-admission-phases";
+export const WEB_ADMISSION_RELEASED = "admission-released";
+const ADMISSION_REENTRY_MS = 750;
+
+export async function waitForWebAdmission(take: () => boolean, events: EventEmitter) {
+  const deadline = AbortSignal.timeout(ADMISSION_REENTRY_MS);
+  while (!deadline.aborted) {
+    if (take()) return true;
+    try {
+      await once(events, WEB_ADMISSION_RELEASED, { signal: deadline });
+    } catch (error) {
+      if (deadline.aborted) return false;
+      throw error;
+    }
+  }
+  return false;
+}
+
+export function reserveWebTurn(
+  active: Map<string, LocalRuntimeTraceLockHolder>,
+  sessionId: string | undefined,
+  operation: string,
+  gate: { held(): boolean; set(holder?: LocalRuntimeTraceLockHolder): void; events: EventEmitter },
+) {
+  const holder = webControlLock(operation);
+  gate.set(holder);
+  if (sessionId) active.set(sessionId, holder);
+  let globalHeld = true;
+  let released = false;
+  const yieldGlobal = () => {
+    if (!globalHeld) return;
+    globalHeld = false;
+    gate.set();
+  };
+  return {
+    yieldGlobal,
+    isOpen: () => !released,
+    resumeGlobal: () =>
+      waitForWebAdmission(() => {
+        if (released || gate.held()) return false;
+        globalHeld = true;
+        gate.set(webControlLock(operation));
+        return true;
+      }, gate.events),
+    release: () => {
+      if (released) return;
+      released = true;
+      if (sessionId) active.delete(sessionId);
+      yieldGlobal();
+    },
+  };
+}
+
+export function unsettledClaudeSend(
+  params: Record<string, unknown>,
+  reason: string = REMOTE_ERROR_CODES.sendAdmissionUnsettled,
+) {
+  return {
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+    requestId: params.requestId,
+    sessionId: params.sessionId,
+    runtimeBootId: params.runtimeBootId,
+    reason,
+    error: reason,
+  };
+}
+
+export function claudeSendAccess(scopeRuntime?: () => { capabilities: string[] } | undefined) {
+  return !scopeRuntime || scopeRuntime()?.capabilities.includes("claude-send-admission-v1")
+    ? { sendAdmissionVersion: REMOTE_FEATURE_VERSIONS.sendAdmissionVersion }
+    : {};
+}
+
+export function assertLegacySendPreflight(
+  snapshot: Parameters<typeof canSendWithWorkspaceResume>[0],
+  semantic: boolean,
+  workspaceResume?: HostSessionRequest["host"]["workspaceResume"],
+) {
+  if (semantic && !workspaceResume) return;
+  if ((snapshot as { activity?: unknown }).activity === "compacting")
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionCompacting);
+  if (!canSendWithWorkspaceResume(snapshot, workspaceResume))
+    throw new HttpError(409, ...sendAdmissionRefusal(snapshot));
+}
+
+export function usesClaudeSendAdmission(
+  operation: unknown,
+  snapshot: {
+    executionMode?: unknown;
+    sendAdmissionVersion?: unknown;
+  },
+): boolean {
+  return (
+    operation === "send" &&
+    snapshot.executionMode === "claude-managed" &&
+    typeof snapshot.sendAdmissionVersion === "number" &&
+    snapshot.sendAdmissionVersion >= 1
+  );
+}
+
+export function carryClaudeSendAdmission(
+  params: Record<string, unknown>,
+  snapshot: {
+    executionMode?: unknown;
+    sendAdmission?: unknown;
+    sendAdmissionVersion?: unknown;
+    sendClaimSequence?: unknown;
+  },
+) {
+  if (usesClaudeSendAdmission(params.operation, snapshot)) {
+    if (typeof snapshot.sendClaimSequence === "number")
+      params.sendClaimSequence = snapshot.sendClaimSequence;
+    return;
+  }
+  // Legacy runtime snapshots omit sendAdmission and keep exact revision checks.
+  if (
+    params.operation === "send" &&
+    snapshot.executionMode === "claude-managed" &&
+    typeof snapshot.sendAdmission === "string" &&
+    /^[a-f0-9]{64}$/.test(snapshot.sendAdmission)
+  )
+    params.sendAdmission = snapshot.sendAdmission;
+}
+
+// The same reservation set is shared by local and remote routes. Only a stop
+// for this session may bypass an admitted semantic send's host reservation.
+const waitingClaudeSends = new WeakMap<
+  Map<string, LocalRuntimeTraceLockHolder>,
+  Map<string, symbol>
+>();
+
+export function stopDuringClaudeSend(
+  active: Map<string, LocalRuntimeTraceLockHolder>,
+  operation: string,
+  sessionId?: string,
+) {
+  return (
+    operation === "stop" && !!sessionId && waitingClaudeSends.get(active)?.has(sessionId) === true
+  );
+}
+
+export function trackWaitingClaudeSend(
+  active: Map<string, LocalRuntimeTraceLockHolder>,
+  sessionId?: string,
+): () => void {
+  if (!sessionId) return () => undefined;
+  const waiting = waitingClaudeSends.get(active) ?? new Map<string, symbol>();
+  const marker = Symbol();
+  waiting.set(sessionId, marker);
+  waitingClaudeSends.set(active, waiting);
+  return () => {
+    if (waiting.get(sessionId) === marker) waiting.delete(sessionId);
+  };
+}
+
+export function requestSessionThroughHost(
+  invoke: (params: HostSessionRequest) => Promise<unknown>,
+  params: unknown,
+  {
+    target,
+    restrictCodexNativePolicy,
+    approvalAudit,
+    workspaceResume,
+    claudeSendPhase,
+    standaloneDelete,
+  }: Omit<HostSessionRequest["host"], "request" | "restrictCodexNativePolicy"> & {
+    restrictCodexNativePolicy: boolean;
+  },
+) {
+  const { terminalDisplay, catalogDisplay, catalogProof, ...request } = params as Record<
+    string,
+    unknown
+  >;
+  return requestSessionWithTerminalDisplay(invoke, terminalDisplay, {
+    host: {
+      request,
+      ...(catalogDisplay === true && { catalogDisplay: true }),
+      ...(catalogProof === true && { catalogProof: true }),
+      ...(target ? { target } : {}),
+      ...(restrictCodexNativePolicy ? { restrictCodexNativePolicy: true } : {}),
+      ...(approvalAudit ? { approvalAudit } : {}),
+      ...(workspaceResume ? { workspaceResume } : {}),
+      ...(claudeSendPhase ? { claudeSendPhase } : {}),
+      ...(standaloneDelete ? { standaloneDelete } : {}),
+    },
+  });
+}
+
+export function requestSessionWithoutHost(
+  options: {
+    managedRequest?: (params: unknown) => Promise<unknown>;
+    claudeManagedRequest?: (params: unknown) => Promise<unknown>;
+    sessionProviderRequest?: (params: unknown) => Promise<unknown>;
+    runtimeRequest?: (params: unknown) => Promise<unknown>;
+  },
+  params: unknown,
+  target: HostSessionRequest["host"]["target"],
+): Promise<unknown> {
+  const {
+    terminalDisplay: _display,
+    catalogDisplay: _catalogDisplay,
+    catalogProof: _catalogProof,
+    ...request
+  } = params as Record<string, unknown>;
+  const native = { codex: options.managedRequest, "claude-code": options.claudeManagedRequest };
+  const dispatch = target
+    ? native[target]
+    : request.operation === "provider-options" || request.operation === "provider-create"
+      ? (options.sessionProviderRequest ?? options.runtimeRequest)
+      : options.runtimeRequest;
+  return dispatch?.(request) ?? Promise.reject(new Error(REMOTE_ERROR_CODES.runtimeUnavailable));
+}
 
 export function requestSessionWithTerminalDisplay(
   invoke: (params: HostSessionRequest) => Promise<unknown>,
@@ -71,6 +297,33 @@ function preDispatchReason(error: unknown, operation: unknown): string | undefin
       (operation === "release" && error.message === REMOTE_ERROR_CODES.controlOutcomeUnconfirmed))
   )
     return error.message;
+}
+
+export async function dispatchSemanticClaudeSend(
+  params: Record<string, unknown>,
+  slot: ReturnType<typeof reserveWebTurn>,
+  options: {
+    wait?: () => Promise<unknown>;
+    dispatch(phase?: Exclude<ClaudeSendPhase, "wait">): Promise<unknown>;
+    validate(): string | void | Promise<string | void>;
+  },
+) {
+  if (!options.wait) return options.dispatch();
+  slot.yieldGlobal();
+  const prepared = await options.wait();
+  if (
+    typeof prepared !== "object" ||
+    !prepared ||
+    !("ready" in prepared) ||
+    prepared.ready !== true
+  )
+    return prepared;
+  if (!("grant" in prepared) || typeof prepared.grant !== "string")
+    return unsettledClaudeSend(params);
+  if (!(await slot.resumeGlobal())) return unsettledClaudeSend(params);
+  const refusal = await options.validate();
+  if (refusal || !slot.isOpen()) return unsettledClaudeSend(params, refusal || undefined);
+  return options.dispatch({ grant: prepared.grant });
 }
 
 /** A preflight rejection describes this attempt, not necessarily the original request. */

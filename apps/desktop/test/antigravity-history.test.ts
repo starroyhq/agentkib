@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { AntigravityWriter } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AntigravityLocalRecord } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import type { ConversationEventPage } from "../../../packages/backend/src/session-events";
@@ -17,7 +18,7 @@ const sources = vi.hoisted(() => ({
     readEvents: vi.fn(),
   },
   local: { list: vi.fn(), events: vi.fn() },
-  runtime: { list: vi.fn(), available: vi.fn(), events: vi.fn() },
+  runtime: { list: vi.fn(), available: vi.fn(), events: vi.fn(), construct: vi.fn() },
 }));
 vi.mock("../../../packages/backend/src/agents/antigravity/antigravity-sessions", () => ({
   AntigravitySessions: class {
@@ -37,6 +38,9 @@ vi.mock("../../../packages/backend/src/agents/antigravity/antigravity-local-stor
 }));
 vi.mock("../../../packages/backend/src/agents/antigravity/antigravity-local-runtime", () => ({
   AntigravityLocalRuntime: class {
+    constructor() {
+      sources.runtime.construct();
+    }
     list = sources.runtime.list;
     available = sources.runtime.available;
     events = sources.runtime.events;
@@ -47,6 +51,8 @@ const OTHER_ID = "12345678-1234-1234-1234-123456789abd";
 const workspace = "/synthetic/antigravity/workspace";
 const otherWorkspace = "/synthetic/antigravity/other-workspace";
 const acpOptIn = { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" };
+const acpOff = { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "0" };
+const enabledPolicy = { providerPolicy: { launchRevision: () => 0 } };
 const record = (
   surface: "app" | "ide",
   id = ID,
@@ -85,6 +91,7 @@ function localRecords(records: AntigravityLocalRecord[]) {
   }));
 }
 beforeEach(() => {
+  vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
   for (const group of Object.values(sources))
     for (const mock of Object.values(group)) mock.mockReset();
   sources.acp.list.mockResolvedValue({ sessions: [], incomplete: false });
@@ -145,7 +152,10 @@ describe("Antigravity read-only history aggregation", () => {
     expect(first.sessions[0]?.cwd).not.toBe(second.sessions[0]?.cwd);
   });
   it("reads local history without consulting ACP even if an executable is configured", async () => {
-    const history = new AntigravityHistory({ AGENTKIB_ANTIGRAVITY_ACP_BIN: "/synthetic/bin/agy" });
+    const history = new AntigravityHistory({
+      ...acpOff,
+      AGENTKIB_ANTIGRAVITY_ACP_BIN: "/synthetic/bin/agy",
+    });
     localRecords([record("app")]);
     expect(await history.list(workspace)).toMatchObject({
       incomplete: false,
@@ -155,21 +165,65 @@ describe("Antigravity read-only history aggregation", () => {
     expect(await history.list(workspace)).toEqual({
       incomplete: false,
       sessions: [],
+      retainUnlisted: true,
     });
     expect(sources.acp.list).not.toHaveBeenCalled();
   });
+  it("uses only local history when ACP has no launch policy", async () => {
+    localRecords([record("app")]);
+    const history = new AntigravityHistory(acpOptIn);
+    expect(await history.list(workspace)).toMatchObject({
+      retainUnlisted: true,
+      sessions: [{ native_ref: antigravityLocalRef("app", ID) }],
+    });
+    expect(sources.acp.list).not.toHaveBeenCalled();
+  });
+  it("keeps each indexed App/IDE alias when its ACP ID is also listed", async () => {
+    localRecords([record("app"), record("ide", OTHER_ID)]);
+    sources.acp.list.mockResolvedValue({
+      sessions: [{ native_ref: ID }, { native_ref: OTHER_ID }],
+      incomplete: false,
+    });
+    const appAlias = antigravityLocalRef("app", ID);
+    const indexed = new Set([appAlias, OTHER_ID]);
+    const listing = await new AntigravityHistory(acpOptIn, enabledPolicy).list(workspace, (id) =>
+      indexed.has(id),
+    );
+    expect(listing.sessions.map(({ native_ref }) => native_ref)).toEqual([appAlias, OTHER_ID]);
+  });
+
   it("preserves local sessions and records incompleteness when configured ACP fails", async () => {
     localRecords([record("app")]);
     sources.acp.list.mockRejectedValue(new Error("configured server failed"));
-    expect(await new AntigravityHistory(acpOptIn).list(workspace)).toMatchObject({
+    expect(await new AntigravityHistory(acpOptIn, enabledPolicy).list(workspace)).toMatchObject({
       incomplete: true,
       sessions: [{ native_ref: antigravityLocalRef("app", ID) }],
       issues: [{ code: "antigravity-acp-list", scope: "source" }],
     });
   });
+  it("retains the local catalog when the host switch turns off during a failed ACP list", async () => {
+    localRecords([record("app")]);
+    let enabled = true;
+    sources.acp.list.mockImplementationOnce(async () => {
+      enabled = false;
+      throw new Error("list interrupted");
+    });
+    const history = new AntigravityHistory(acpOptIn, {
+      providerPolicy: { launchRevision: () => (enabled ? 0 : undefined) },
+    });
+
+    const listing = await history.list(workspace);
+    expect(sources.acp.list).toHaveBeenCalledExactlyOnceWith(workspace);
+    expect(listing).toMatchObject({
+      incomplete: false,
+      retainUnlisted: true,
+      sessions: [{ native_ref: antigravityLocalRef("app", ID) }],
+    });
+    expect(listing.issues).toBeUndefined();
+  });
   it("keeps source failure visible if no local history can be retained", async () => {
     sources.acp.list.mockRejectedValue(new Error("configured server failed"));
-    expect(await new AntigravityHistory(acpOptIn).list(workspace)).toEqual({
+    expect(await new AntigravityHistory(acpOptIn, enabledPolicy).list(workspace)).toEqual({
       incomplete: true,
       sessions: [],
       issues: [{ code: "antigravity-acp-list", scope: "source" }],
@@ -186,7 +240,7 @@ describe("Antigravity read-only history aggregation", () => {
       incomplete: false,
       issues: [{ code: "antigravity-acp-record", scope: "unattributed", id: "no-workspace" }],
     });
-    expect(await new AntigravityHistory(acpOptIn).list(workspace)).toMatchObject({
+    expect(await new AntigravityHistory(acpOptIn, enabledPolicy).list(workspace)).toMatchObject({
       incomplete: true,
       sessions: [{ native_ref: antigravityLocalRef("app", ID) }],
       issues: [
@@ -200,7 +254,7 @@ describe("Antigravity read-only history aggregation", () => {
     expect((await new AntigravityHistory({}).list(workspace)).incomplete).toBe(true);
   });
   it("never sends local history to writable ACP document or handoff paths", async () => {
-    const history = new AntigravityHistory(acpOptIn);
+    const history = new AntigravityHistory(acpOptIn, enabledPolicy);
     for (const surface of ["app", "ide"] as const) {
       const ref = antigravityLocalRef(surface, ID);
       expect(() => history.readHandoff(ref)).toThrow("read-only");
@@ -220,7 +274,7 @@ describe("Antigravity read-only history aggregation", () => {
   });
   it("rejects malformed or foreign-workspace references before reading either source", async () => {
     localRecords([record("app")]);
-    const history = new AntigravityHistory({});
+    const history = new AntigravityHistory(acpOff);
     await expect(
       history.readEvents(antigravityLocalRef("app", ID), null, 20, otherWorkspace),
     ).rejects.toThrow("workspace");
@@ -307,163 +361,43 @@ describe("Antigravity read-only history aggregation", () => {
     },
   );
 
-  it("prefers verified native body over offline search text", async () => {
-    const source = record("app");
-    localRecords([source]);
-    sources.runtime.events.mockResolvedValue(page("native body"));
-    expect(
-      await new AntigravityHistory(acpOptIn).readEvents(
-        antigravityLocalRef("app", ID),
-        null,
-        20,
-        workspace,
-      ),
-    ).toEqual(page("native body"));
-    expect(sources.runtime.events).toHaveBeenCalledWith(source, null, 20);
-    expect(sources.local.events).not.toHaveBeenCalled();
-  });
-  it("uses offline FTS when no native daemon is running", async () => {
-    localRecords([record("app")]);
-    expect(
-      await new AntigravityHistory(acpOptIn).readEvents(
-        antigravityLocalRef("app", ID),
-        null,
-        20,
-        workspace,
-      ),
-    ).toEqual(page("offline preview"));
-    expect(sources.local.events).toHaveBeenCalledWith("app", ID, workspace, null, 20);
-  });
-  it("falls back only on an initial native read failure and explicitly readable offline history", async () => {
-    localRecords([record("app")]);
-    sources.runtime.events.mockRejectedValue(new Error("daemon disappeared"));
-    expect(
-      await new AntigravityHistory(acpOptIn).readEvents(
-        antigravityLocalRef("app", ID),
-        null,
-        20,
-        workspace,
-      ),
-    ).toEqual(page("offline preview"));
-    localRecords([{ ...record("app"), availability: "metadata-only" }]);
-    sources.local.events.mockClear();
-    await expect(
-      new AntigravityHistory(acpOptIn).readEvents(
-        antigravityLocalRef("app", ID),
-        null,
-        20,
-        workspace,
-      ),
-    ).rejects.toThrow();
-    expect(sources.local.events).not.toHaveBeenCalled();
-  });
-  it("never retries a failed native cursor against offline FTS", async () => {
-    localRecords([record("app")]);
-    sources.runtime.events.mockRejectedValue(new Error("native cursor changed"));
-    await expect(
-      new AntigravityHistory(acpOptIn).readEvents(
-        antigravityLocalRef("app", ID),
-        "native-cursor",
-        20,
-        workspace,
-      ),
-    ).rejects.toThrow();
-    expect(sources.local.events).not.toHaveBeenCalled();
-  });
-  it("never changes pagination source when the native daemon disappears", async () => {
-    localRecords([record("app")]);
-    sources.runtime.events.mockResolvedValue(null);
-    await expect(
-      new AntigravityHistory(acpOptIn).readEvents(
-        antigravityLocalRef("app", ID),
-        `antigravity-local-native-v1-${"a".repeat(24)}-10`,
-        20,
-        workspace,
-      ),
-    ).rejects.toThrow();
-    expect(sources.local.events).not.toHaveBeenCalled();
-  });
-  it("keeps offline pagination on the search projection after the native daemon becomes available", async () => {
-    localRecords([record("app")]);
-    sources.runtime.available.mockReturnValue(true);
-    sources.runtime.events.mockResolvedValue(page("new live native body"));
-    const cursor = `antigravity-local-v1-${"b".repeat(64)}-10`;
-    expect(
-      await new AntigravityHistory(acpOptIn).readEvents(
-        antigravityLocalRef("app", ID),
-        cursor,
-        20,
-        workspace,
-      ),
-    ).toEqual(page("offline preview"));
-    expect(sources.runtime.events).not.toHaveBeenCalled();
-    expect(sources.local.events).toHaveBeenCalledWith("app", ID, workspace, cursor, 20);
-  });
-  it("shows native IDE-only history that has no offline summary", async () => {
-    sources.runtime.available.mockImplementation((surface) => surface === "ide");
-    const source = record("ide");
-    sources.runtime.list.mockImplementation(async (surface) => (surface === "ide" ? [source] : []));
-    sources.runtime.events.mockResolvedValue(page("IDE native body"));
-    const history = new AntigravityHistory(acpOptIn);
-    expect(await history.list(workspace)).toMatchObject({
-      incomplete: false,
-      sessions: [{ native_ref: antigravityLocalRef("ide", ID), availability: "readable" }],
-    });
-    expect(await history.readEvents(antigravityLocalRef("ide", ID), null, 20, workspace)).toEqual(
-      page("IDE native body"),
-    );
-    expect(sources.local.events).not.toHaveBeenCalled();
-  });
-  it("does not leak native runtime records belonging to a different workspace", async () => {
-    sources.runtime.available.mockReturnValue(true);
-    sources.runtime.list.mockResolvedValue([record("ide", ID, otherWorkspace)]);
-    expect((await new AntigravityHistory(acpOptIn).list(workspace)).sessions).toEqual([]);
-    await expect(
-      new AntigravityHistory(acpOptIn).readEvents(
-        antigravityLocalRef("ide", ID),
-        null,
-        20,
-        workspace,
-      ),
-    ).rejects.toThrow("workspace");
-    expect(sources.runtime.events).not.toHaveBeenCalled();
-  });
-  it("rejects stale local workspace ownership when the live record has moved elsewhere", async () => {
-    localRecords([record("app")]);
-    sources.runtime.available.mockImplementation((surface) => surface === "app");
-    sources.runtime.list.mockImplementation(async (surface) =>
-      surface === "app" ? [record("app", ID, otherWorkspace)] : [],
-    );
-    sources.runtime.events.mockResolvedValue(page("moved private history"));
-    const history = new AntigravityHistory(acpOptIn);
-    expect((await history.list(workspace)).sessions).toEqual([]);
-    await expect(
-      history.readEvents(antigravityLocalRef("app", ID), null, 20, workspace),
-    ).rejects.toThrow("workspace");
-    expect(sources.runtime.events).not.toHaveBeenCalled();
-    expect(sources.local.events).not.toHaveBeenCalled();
-    expect((await history.list(otherWorkspace)).sessions[0]?.cwd).toBe(otherWorkspace);
-  });
-  it("retains local history when live directory discovery fails", async () => {
-    localRecords([record("app")]);
-    sources.runtime.available.mockReturnValue(true);
-    sources.runtime.list.mockRejectedValue(new Error("runtime unavailable"));
-    expect(await new AntigravityHistory(acpOptIn).list(workspace)).toMatchObject({
-      incomplete: true,
-      sessions: [{ native_ref: antigravityLocalRef("app", ID) }],
-      issues: [
-        { code: "antigravity-native-list", scope: "source", surface: "app" },
-        { code: "antigravity-native-list", scope: "source", surface: "ide" },
-      ],
-    });
-  });
+  it.each(["0", "1"])(
+    "keeps local pages isolated from the App daemon with ACP=%s",
+    async (value) => {
+      const source = record("app");
+      localRecords([source]);
+      sources.runtime.available.mockReturnValue(true);
+      sources.runtime.list.mockResolvedValue([record("ide", OTHER_ID)]);
+      sources.runtime.events.mockResolvedValue(page("live daemon body"));
+      const history = new AntigravityHistory(
+        { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: value },
+        enabledPolicy,
+      );
+      expect(await history.list(workspace)).toMatchObject({
+        incomplete: false,
+        sessions: [{ native_ref: antigravityLocalRef("app", ID) }],
+      });
+      const cursor = `antigravity-local-v1-${"b".repeat(64)}-10`;
+      for (const offset of [null, cursor]) {
+        await expect(
+          history.readEvents(antigravityLocalRef("app", ID), offset, 20, workspace),
+        ).resolves.toEqual(page("offline preview"));
+        expect(sources.local.events).toHaveBeenLastCalledWith("app", ID, workspace, offset, 20);
+      }
+      expect(sources.runtime.construct).not.toHaveBeenCalled();
+      expect(sources.runtime.available).not.toHaveBeenCalled();
+      expect(sources.runtime.list).not.toHaveBeenCalled();
+      expect(sources.runtime.events).not.toHaveBeenCalled();
+      expect(sources.acp.list).toHaveBeenCalledTimes(value === "1" ? 1 : 0);
+    },
+  );
   it("leaves ACP identity routing intact and closes its subprocess provider", async () => {
     sources.acp.readEvents.mockResolvedValue(page("ACP body"));
-    const history = new AntigravityHistory(acpOptIn);
+    const history = new AntigravityHistory(acpOptIn, enabledPolicy);
     expect(await history.readEvents("opaque-acp-session", null, 20, workspace)).toEqual(
       page("ACP body"),
     );
-    expect(sources.acp.readEvents).toHaveBeenCalledWith("opaque-acp-session", null, 20);
+    expect(sources.acp.readEvents).toHaveBeenCalledWith("opaque-acp-session", null, 20, workspace);
     expect(sources.runtime.events).not.toHaveBeenCalled();
     history.close();
     expect(sources.acp.close).toHaveBeenCalledOnce();

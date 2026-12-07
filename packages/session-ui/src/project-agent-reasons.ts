@@ -77,7 +77,7 @@ const plannedRetryOverrides: Record<string, ProjectAgentRetryPolicy> = {
 const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
   "zh-CN": {
     unknown: "操作未完成",
-    "antigravity-acp-disabled": "已停用",
+    "antigravity-acp-disabled": "仅可查看",
     "lead-not-controllable": "不可控制",
     "worker-not-controllable": "不可控制",
     "lead-requires-managed-claude": "不可控制",
@@ -112,6 +112,7 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
     "worker-unavailable": "指派已变化",
     "lead-unavailable": "指派已变化",
     "worker-probe-failed": "状态未读到",
+    "worker-state-unavailable": "状态无法读取",
     "worker-agent-unsupported": "角色不可用",
     "worker-requires-codex-or-dsh-session": "角色不可用",
     "worker-limit-reached": "名额已满",
@@ -165,7 +166,7 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
   },
   "zh-Hant": {
     unknown: "操作未完成",
-    "antigravity-acp-disabled": "已停用",
+    "antigravity-acp-disabled": "僅可查看",
     "lead-not-controllable": "不可控制",
     "worker-not-controllable": "不可控制",
     "lead-requires-managed-claude": "不可控制",
@@ -200,6 +201,7 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
     "worker-unavailable": "指派已變更",
     "lead-unavailable": "指派已變更",
     "worker-probe-failed": "狀態未讀到",
+    "worker-state-unavailable": "無法讀取狀態",
     "worker-agent-unsupported": "角色不可用",
     "worker-requires-codex-or-dsh-session": "角色不可用",
     "worker-limit-reached": "名額已滿",
@@ -253,7 +255,7 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
   },
   "en-US": {
     unknown: "Action did not complete",
-    "antigravity-acp-disabled": "Disabled",
+    "antigravity-acp-disabled": "View only",
     "lead-not-controllable": "Not controllable",
     "worker-not-controllable": "Not controllable",
     "lead-requires-managed-claude": "Not controllable",
@@ -288,6 +290,7 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
     "worker-unavailable": "Assignment changed",
     "lead-unavailable": "Assignment changed",
     "worker-probe-failed": "Status unavailable",
+    "worker-state-unavailable": "Unable to read state",
     "worker-agent-unsupported": "Role unavailable",
     "worker-requires-codex-or-dsh-session": "Role unavailable",
     "worker-limit-reached": "Limit reached",
@@ -341,7 +344,7 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
   },
   "ja-JP": {
     unknown: "操作を完了できませんでした",
-    "antigravity-acp-disabled": "無効",
+    "antigravity-acp-disabled": "閲覧のみ",
     "lead-not-controllable": "制御不可",
     "worker-not-controllable": "制御不可",
     "lead-requires-managed-claude": "制御不可",
@@ -376,6 +379,7 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
     "worker-unavailable": "割り当て変更済み",
     "lead-unavailable": "割り当て変更済み",
     "worker-probe-failed": "状態取得不可",
+    "worker-state-unavailable": "状態を読み取れません",
     "worker-agent-unsupported": "役割利用不可",
     "worker-requires-codex-or-dsh-session": "役割利用不可",
     "worker-limit-reached": "上限に到達",
@@ -436,6 +440,11 @@ const knownReasonTokens = [...new Set([...contractRetry.keys(), ...Object.keys(p
 function normalizeReasonKey(code: string | undefined): string | undefined {
   if (!code) return undefined;
   if (code.startsWith("native-policy-")) return "native-policy-mismatch";
+  if (
+    code === "claude-handover-initialize-unconfirmed" ||
+    code === "claude-handover-settings-unconfirmed"
+  )
+    return "claude-terminal-handover-permission-unconfirmed";
   return code;
 }
 

@@ -26,6 +26,7 @@ export function SessionOperations({
   onOpenChange,
   session,
   projectAgentClient,
+  onOpenProjectAgentSession,
   ExecutionControls,
   onOpenIntegrations,
   onOpenWorkspaces,
@@ -40,6 +41,7 @@ export function SessionOperations({
       setModal: ComponentProps<typeof SessionDetailOperations>["onShowModal"];
     };
   projectAgentClient: ProjectAgentPanelClient;
+  onOpenProjectAgentSession?: (sessionId: string) => Promise<void> | void;
   ExecutionControls: ComponentType<{
     open: boolean;
     onOpenChange: (open: boolean) => void;
@@ -99,11 +101,20 @@ export function SessionOperations({
                 key={selected}
                 locale={locale}
                 selected={selected}
-                choose={session.choose}
+                choose={(sessionId) => {
+                  onOpenChange(false);
+                  return (onOpenProjectAgentSession ?? session.choose)(sessionId);
+                }}
                 formatCatalogTime={session.formatCatalogTime}
                 client={projectAgentClient}
                 device={access?.device}
                 providerDisabled={providerDisabled}
+                todoSource={
+                  current?.id === selected &&
+                  !(kind === "desktop" && "remote" in current && current.remote)
+                    ? current
+                    : undefined
+                }
                 onConnectTerminal={canOpenTerminal ? () => setTerminalOpen(true) : undefined}
                 onOpenIntegrations={onOpenIntegrations}
                 onOpenWorkspaces={onOpenWorkspaces}

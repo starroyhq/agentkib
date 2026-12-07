@@ -14,9 +14,12 @@ export function useComposerSettingsReadback(
   const observed = useRef(observation);
   observed.current = observation;
   const [failure, setFailure] = useState<FailedRead>();
+  const [pending, setPending] = useState<FailedRead>();
+  const [settledGeneration, setSettledGeneration] = useState<number>();
   const read = useCallback(
     async (load: () => Promise<SessionSettings>, current: () => boolean) => {
       const start = { generation: generation.current, observation: observed.current };
+      setPending(start);
       try {
         const value = await load();
         if (current()) setFailure(undefined);
@@ -24,12 +27,16 @@ export function useComposerSettingsReadback(
       } catch (error) {
         if (current()) setFailure(modelReadDenied(error) ? undefined : start);
         throw error;
+      } finally {
+        if (generation.current === start.generation) setSettledGeneration(start.generation);
+        setPending((active) => (active === start ? undefined : active));
       }
     },
     [generation],
   );
   return {
     read,
+    reading: pending?.generation === generation.current && settledGeneration !== generation.current,
     retry:
       observation !== undefined &&
       failure?.generation === generation.current &&
@@ -50,6 +57,8 @@ export function useComposerRevisionReads({
   desktopGoalDialog,
   desktopApplyingStartupGoal,
   changingSettings,
+  acknowledgedRevision,
+  modelWriteInFlight,
 }: {
   ready: boolean;
   live?: Live;
@@ -61,13 +70,22 @@ export function useComposerRevisionReads({
   desktopGoalDialog?: string;
   desktopApplyingStartupGoal: boolean;
   changingSettings: RefObject<boolean>;
+  acknowledgedRevision?: RefObject<number | undefined>;
+  modelWriteInFlight?: RefObject<boolean>;
 }) {
   const revision = live?.sessionId === selected ? live.revision : undefined;
   const idle = live?.status === "idle";
   useEffect(() => {
     // Idle revisions calibrate the CAS for settings and goals. Live updates
     // during a turn matter only when the host offers a writable preset.
-    if (!ready || revision == null || (!idle && !runningPolicy)) return;
+    if (
+      !ready ||
+      revision == null ||
+      (!idle && !runningPolicy) ||
+      revision === acknowledgedRevision?.current ||
+      modelWriteInFlight?.current
+    )
+      return;
     const readGoal =
       idle &&
       (desktop
@@ -84,6 +102,8 @@ export function useComposerRevisionReads({
     desktopGoalDialog,
     desktopApplyingStartupGoal,
     changingSettings,
+    acknowledgedRevision,
+    modelWriteInFlight,
   ]);
 
   useEffect(() => {

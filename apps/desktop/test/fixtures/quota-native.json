@@ -1,0 +1,25 @@
+{
+  "claudeReady": {
+    "id": "claude",
+    "source": "native",
+    "native_state": "ready",
+    "identity": { "account_email": "tester@example.invalid", "plan": "max" },
+    "windows": [
+      {
+        "kind": "session",
+        "label": "Session",
+        "used_percent": 112,
+        "remaining_percent": 0,
+        "usage_known": true
+      }
+    ],
+    "extra_usage": { "spent": 500, "limit": null, "currency": "USD" }
+  },
+  "unavailable": {
+    "id": "claude",
+    "source": "native",
+    "native_state": "not-signed-in",
+    "windows": [],
+    "accounts": []
+  }
+}

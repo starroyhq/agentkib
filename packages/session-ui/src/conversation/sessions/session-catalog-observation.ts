@@ -1,3 +1,4 @@
+import { publishUserTodoUpdate } from "../../user-todo/user-todo-observation";
 import { createConversationStore, type SessionStreamEvent } from "@agentkib/conversation-state";
 import {
   applyConversationCatalogPatch,
@@ -17,6 +18,7 @@ type CatalogReader = {
 };
 type Observation = {
   client: WebClient;
+  taskSummary?: boolean;
   current(): boolean;
   createReader(active: () => boolean): CatalogReader;
   bindRefresh(read?: () => void): void;
@@ -65,6 +67,44 @@ export function applyCatalogReadState(
   if (recordsRef.current) recordsRef.current = replace(recordsRef.current);
   sessionsRef.current = replace(sessionsRef.current);
   setSessions(sessionsRef.current);
+}
+
+export function catalogVisibility(
+  records: ConversationSessionSummary[],
+  isSessionListed: (
+    record: ConversationSessionSummary,
+    visibility: { execution: boolean },
+  ) => boolean,
+  {
+    execution,
+    selectedId,
+    previous,
+  }: {
+    execution: boolean;
+    selectedId: string;
+    previous: readonly ConversationSessionSummary[] | undefined;
+  },
+) {
+  // Turning off the list filter keeps a known execution open. An authoritative
+  // change of origin is a different event and can exclude the record.
+  const keepSelected = previous?.some(
+    (record) => record.id === selectedId && record.origin === "execution",
+  );
+  const listed = (record: ConversationSessionSummary) =>
+    isSessionListed(record, { execution }) ||
+    (keepSelected && record.origin === "execution" && record.id === selectedId);
+  return {
+    excluded: new Set(records.filter((record) => !listed(record)).map(({ id }) => id)),
+    visible: records.filter(listed),
+  };
+}
+
+export function isHiddenSelection(
+  record: ConversationSessionSummary | undefined,
+  showExecution: boolean,
+  excluded: boolean,
+) {
+  return excluded || (record?.origin === "execution" && !showExecution);
 }
 
 export function changesCatalogMembership(patch: ConversationCatalogPatch) {
@@ -179,11 +219,13 @@ export function observeSessionCatalog(options: Observation) {
         event: (type, data) => {
           if (!active()) return false;
           if (type === "access-ended") {
+            if (options.taskSummary) publishUserTodoUpdate(options.client, "reset");
             options.onAccessEnded();
             return false;
           }
           if (type === "access-changed") {
             ready = false;
+            if (options.taskSummary) publishUserTodoUpdate(options.client, "reset");
             options.onAccessChanged();
             reloadNow();
             return false;
@@ -204,7 +246,11 @@ export function observeSessionCatalog(options: Observation) {
           }
           if (type === "session-ready") {
             try {
-              const marker = JSON.parse(data) as { cursor?: string };
+              const marker = JSON.parse(
+                data,
+              ) as import("@agentkib/web-client").ConversationTaskStreamFields & {
+                cursor?: string;
+              };
               const state = store.getSnapshot();
               if (
                 typeof marker?.cursor === "string" &&
@@ -215,6 +261,7 @@ export function observeSessionCatalog(options: Observation) {
                 // Web directory streams have a ready marker but no session-event baseline.
                 resets = 0;
                 ready = true;
+                if (options.taskSummary) publishUserTodoUpdate(options.client, marker);
                 options.setFailed(false);
               }
             } catch {
@@ -225,7 +272,9 @@ export function observeSessionCatalog(options: Observation) {
           if (type === "catalog-invalidated") {
             options.onOpen();
             try {
-              invalidate(JSON.parse(data));
+              const payload = JSON.parse(data);
+              if (options.taskSummary) publishUserTodoUpdate(options.client, payload);
+              invalidate(payload);
             } catch {
               scheduleReload();
             }
@@ -261,7 +310,7 @@ export function observeSessionCatalog(options: Observation) {
           }
         },
       },
-      { catalogPatch: 2 },
+      { catalogPatch: 2, taskSummary: options.taskSummary },
     );
     close = () => {
       clearTimeout(timer);

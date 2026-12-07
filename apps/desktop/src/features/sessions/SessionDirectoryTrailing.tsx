@@ -19,6 +19,7 @@ export function SessionDirectoryTrailing({
   remoteReadStateMarkSupported,
   onChanged,
   onDeleted,
+  onRemovedFromList,
   onConnectTerminal,
   onOpenIntegrations,
   onOpenWorkspaces,
@@ -33,6 +34,7 @@ export function SessionDirectoryTrailing({
   remoteReadStateMarkSupported?: boolean;
   onChanged: () => void;
   onDeleted: () => void;
+  onRemovedFromList: () => void;
   onConnectTerminal: () => void;
   onOpenIntegrations?: () => void;
   onOpenWorkspaces?: () => void;
@@ -85,7 +87,7 @@ export function SessionDirectoryTrailing({
     );
   } else if (session.origin === "execution") {
     indicator = <Bot size={12} aria-label={tr("sessions.executionSession")} />;
-  } else if (status && session.continuation?.reason === "codex-cli-version-too-old") {
+  } else if (status?.requiresRuntimeUpdate) {
     indicator = (
       <span title={status.label}>
         <CircleAlert size={12} aria-hidden="true" />
@@ -119,6 +121,7 @@ export function SessionDirectoryTrailing({
         }}
         onChanged={onChanged}
         onDeleted={onDeleted}
+        onRemovedFromList={onRemovedFromList}
         onConnectTerminal={onConnectTerminal}
         onOpenIntegrations={onOpenIntegrations}
         onOpenWorkspaces={onOpenWorkspaces}

@@ -9,34 +9,42 @@ import {
   type ClaudeBridgeIdentity,
 } from "@agentkib/runtime-protocol";
 import type { ClaudeBridgeTarget } from "./claude-bridge";
+import type { VerifyClaudeTerminalLead } from "./claude-terminal-lead";
+
+export function compatibilityStatus(cliVersion?: string) {
+  if (cliVersion === undefined) return;
+  const status = claudeBridgeCompatibility(cliVersion);
+  return status === "verified" || status === "unverified" ? { cliVersion, status } : undefined;
+}
 
 export type ClaudeTerminalResumeClaim = {
   source: "pair" | "auto-pair" | "reconnect";
   instanceId: string;
   bindingId?: string;
   assertAuthorized(): void;
+  allowLeadOnly?(): boolean;
 };
 
 export type AcquireClaudeTerminal = (
   target: ClaudeBridgeTarget,
   claimant: ClaudeTerminalResumeClaim,
-  accept: (returned?: boolean) => void,
+  accept: (returned?: boolean, leadOnly?: VerifyClaudeTerminalLead) => void,
 ) => Promise<void>;
 
 export async function acceptClaudeTerminal<T>(
   acquire: AcquireClaudeTerminal | undefined,
   target: ClaudeBridgeTarget,
   claimant: ClaudeTerminalResumeClaim,
-  install: (returned?: boolean) => T,
+  install: (returned?: boolean, leadOnly?: VerifyClaudeTerminalLead) => T,
   disconnected: () => boolean,
 ): Promise<T> {
   let accepted: { value: T } | undefined;
-  const accept = (returned?: boolean) => {
+  const accept = (returned?: boolean, leadOnly?: VerifyClaudeTerminalLead) => {
     claimant.assertAuthorized();
     if (accepted) throw new Error("stale-bridge-lease");
     // The native foreground may already own the session even if this request cannot take a lease.
     if (disconnected()) throw new Error("bridge-claim-disconnected");
-    accepted = { value: install(returned) };
+    accepted = { value: install(returned, leadOnly) };
   };
   if (acquire) await acquire(target, claimant, accept);
   else accept();
@@ -78,7 +86,12 @@ export function claudeBridgeManagedRefusal(error: unknown, detail = false) {
   if (!(error instanceof Error)) return;
   const reason = error.message;
   if (reason === "bridge-claim-disconnected") return reason;
-  if (!detailedLeaseRefusals.has(reason) && reason !== "session-already-managed") return;
+  if (
+    !detailedLeaseRefusals.has(reason) &&
+    reason !== "session-already-managed" &&
+    reason !== "claude-owner-busy"
+  )
+    return;
   // Legacy managed refusal keeps the optional reason understood by 0.5.16.
   return detail ? reason : "session-already-managed";
 }

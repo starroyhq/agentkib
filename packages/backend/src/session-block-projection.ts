@@ -1,5 +1,6 @@
 import {
   CLAUDE_FOLLOWER_TOOL_PREFIX,
+  conversationBlockIdentity,
   conversationBlockKey,
   duplicateConversationBlocks,
   mergeConversationBlocks,
@@ -18,6 +19,72 @@ export function bindNativeBlockRemovals(
       source.removedItemIds.delete(id);
   source.removedTurnIds.clear();
   source.nativeRemovalScope = scope;
+}
+
+export function retainSnapshotBlockSource(
+  scope: string | undefined,
+  incoming: readonly Item[],
+): string | undefined {
+  if (
+    scope &&
+    incoming.every((item) => {
+      const proven = conversationBlockIdentity(item.block_identity)?.scope;
+      return proven === undefined || proven === scope;
+    })
+  )
+    return scope;
+}
+
+export function mergePublishedSnapshotItems(
+  source: {
+    snapshot: { items: Item[]; blockSourceScope?: string };
+    removedItemIds: Set<string>;
+    removedTurnIds: Set<string>;
+  },
+  incoming: readonly Item[],
+  replaceIds: ReadonlySet<string>,
+  complete: boolean,
+): { items: Item[]; blockSourceScope?: string } {
+  const { snapshot, removedItemIds, removedTurnIds } = source;
+  const blockSourceScope = retainSnapshotBlockSource(
+    complete ? undefined : snapshot.blockSourceScope,
+    incoming,
+  );
+  const incomingById = new Map(incoming.map((item) => [item.id, item]));
+  const items = complete
+    ? []
+    : snapshot.items.filter((item) => {
+        if (!replaceIds.has(String(item.id))) return true;
+        // Finalization can name an already persisted ID alongside its preview.
+        // Keep native rows in order so they remain usable as history anchors.
+        const replacement = incomingById.get(item.id);
+        return !!(
+          blockSourceScope &&
+          replacement &&
+          replacement.kind === item.kind &&
+          item.ephemeral !== true &&
+          replacement.ephemeral !== true
+        );
+      });
+  for (const item of incoming) {
+    const index = items.findIndex((candidate) => candidate.id === item.id);
+    if (index >= 0) items[index] = item;
+    else items.push(item);
+    if (typeof item.id === "string") removedItemIds.delete(item.id);
+    if (typeof item.turn_id === "string") removedTurnIds.delete(item.turn_id);
+  }
+  return { items, blockSourceScope };
+}
+
+export function retainedCoverage(
+  turns: string[] | undefined,
+  before: Record<string, unknown>[],
+  after: Record<string, unknown>[],
+): string[] {
+  const retained = new Set(after.map((item) => item.id));
+  return (turns ?? []).filter((turn) =>
+    before.every((item) => item.turn_id !== turn || retained.has(item.id)),
+  );
 }
 
 export class SessionBlockProjection {

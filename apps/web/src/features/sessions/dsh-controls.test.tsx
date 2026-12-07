@@ -152,7 +152,7 @@ describe("DeepSeek Harness controls", () => {
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     // DSH has no collaboration mode or service tier to offer.
     expect(screen.queryByLabelText(copy.mode)).not.toBeInTheDocument();
-    expect(screen.queryByLabelText(copy.serviceTier)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Fast mode" })).not.toBeInTheDocument();
     expect(screen.getByRole("img", { name: copy.contextUsage })).toHaveAccessibleDescription(
       expect.stringContaining("70%"),
     );

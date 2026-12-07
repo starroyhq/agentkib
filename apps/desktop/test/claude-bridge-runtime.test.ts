@@ -121,6 +121,7 @@ it("waits for an already opened Claude Worker before checking where to send", as
     () => undefined,
   );
   const live = { status: "running", executionMode: "claude-managed" };
+  const workerLive = { ...live, workerContinuationSupported: true };
   vi.spyOn(provider, "executionSource").mockReturnValue(null);
   const native = vi.spyOn(provider, "native").mockResolvedValue(live);
   const first = provider.adoptOpenedWorker("fixture-worker", "workspace", () => true);
@@ -130,12 +131,76 @@ it("waits for an already opened Claude Worker before checking where to send", as
   expect(native).not.toHaveBeenCalled();
   expect(adopt).toHaveBeenCalledOnce();
   // Supervision still samples immediately and cannot create a handover.
-  expect(await provider.workerLive("fixture-worker")).toEqual(live);
+  expect(await provider.workerLive("fixture-worker")).toEqual(workerLive);
   expect(native).toHaveBeenCalledOnce();
   opening.resolve(true);
 
-  expect(await Promise.all([first, duplicate, send])).toEqual([true, true, live]);
+  expect(await Promise.all([first, duplicate, send])).toEqual([true, true, workerLive]);
   expect(native).toHaveBeenCalledTimes(2);
+});
+
+it("keeps a Web terminal queue deletion on the approved route when the writer changes", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "ak-claude-delete-route-"));
+  onTestFinished(() => rmSync(dataDir, { recursive: true, force: true }));
+  const bootId = "queue-route-fixture";
+  const managed = vi.fn().mockResolvedValue({ accepted: true });
+  const terminal = vi.fn().mockResolvedValue({ accepted: true });
+  const provider = new ClaudeSessionProvider(
+    {
+      dataDir,
+      bootId,
+      sessionOperations: new Map([["queue-delete", managed]]),
+    } as unknown as ClaudeManagedReadOwner,
+    {
+      sessionOperations: new Map([["queue-delete", terminal]]),
+    } as unknown as ClaudeBridge,
+    (_value, result) => result,
+    () => undefined,
+  );
+  const executionSource = vi.spyOn(provider, "executionSource").mockReturnValue("agentkib");
+  const request = {
+    operation: "queue-delete",
+    sessionId: randomUUID(),
+    requestId: randomUUID(),
+    deviceId: "browser-device-a",
+    runtimeBootId: bootId,
+    expectedRevision: 4,
+    experimentalEnabled: true,
+    queuedSubmissionId: randomUUID(),
+  };
+  const expectedClaudeQueueMode = "claude-follower";
+  await expect(provider.native({ ...request, expectedClaudeQueueMode })).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    error: REMOTE_ERROR_CODES.staleClaudeRevision,
+  });
+  expect(managed).not.toHaveBeenCalled();
+  expect(terminal).not.toHaveBeenCalled();
+
+  executionSource.mockReturnValue("terminal");
+  const sameRoute = { ...request, requestId: randomUUID() };
+  await expect(provider.native({ ...sameRoute, expectedClaudeQueueMode })).resolves.toEqual({
+    accepted: true,
+  });
+  expect(terminal).toHaveBeenCalledExactlyOnceWith(sameRoute);
+});
+
+it("advertises direct-send-only review delivery for a terminal Worker", async () => {
+  const provider = new ClaudeSessionProvider(
+    { sessionOperations: new Map() } as unknown as ClaudeManagedReadOwner,
+    {
+      sessionOperations: new Map(),
+      live: () => ({ status: "running", queueEnabled: true }),
+    } as unknown as ClaudeBridge,
+    (_value, result) => result,
+    () => undefined,
+  );
+  vi.spyOn(provider, "executionSource").mockReturnValue("terminal");
+  expect(await provider.workerLive("worker", "send")).toMatchObject({
+    status: "running",
+    queueEnabled: true,
+    workerReviewSendOnly: true,
+  });
 });
 
 it("keeps an eligible Worker dispatchable while the composer shows automatic adoption", async () => {
@@ -161,6 +226,7 @@ it("keeps an eligible Worker dispatchable while the composer shows automatic ado
       ...starting,
       status: "idle",
       sendEnabled: true,
+      workerContinuationSupported: true,
     });
     idleSendRefusal.mockResolvedValueOnce(REMOTE_ERROR_CODES.claudeOwnerBusy);
     expect(await provider.workerLive("worker")).toMatchObject({
@@ -240,6 +306,7 @@ describe.skipIf(process.platform !== "darwin")(
     let snapshot: ClaudeBridgeSnapshot;
     let received: ClaudeBridgeCommand[];
     let beforeExplicitHandover: (() => void) | undefined;
+    let beforeSettingsDispatch: ((requestId: unknown) => Promise<void>) | undefined;
     let onSessionEvent: ((event: SessionStreamEvent) => void) | undefined;
     let interactionNotices: SessionNotificationInteractions[];
     const processScans: Array<Parameters<Commands["run"]>[2]> = [];
@@ -443,12 +510,23 @@ describe.skipIf(process.platform !== "darwin")(
     }
     beforeEach(async () => {
       beforeExplicitHandover = undefined;
+      beforeSettingsDispatch = undefined;
       onSessionEvent = undefined;
       interactionNotices = [];
       processScans.length = 0;
+      directory = realpathSync(mkdtempSync(join(tmpdir(), "ak-claude-bridge-runtime-")));
+      const fixtureCli = join(directory, "bin", "claude");
       const run = Commands.prototype.run;
       vi.spyOn(Commands.prototype, "run").mockImplementation(
         function (this: Commands, program, args, options) {
+          if (program === fixtureCli && args.join(" ") === "auth status --json")
+            return Promise.resolve({
+              success: true,
+              bytes: Buffer.from('{"loggedIn":true}'),
+              error: "",
+              truncated: false,
+              exitCode: 0,
+            });
           if (
             program === "/bin/ps" &&
             args.length === 2 &&
@@ -469,7 +547,6 @@ describe.skipIf(process.platform !== "darwin")(
           return run.call(this, program, args, options);
         },
       );
-      directory = realpathSync(mkdtempSync(join(tmpdir(), "ak-claude-bridge-runtime-")));
       const data = join(directory, "data");
       workspace = join(directory, "workspace");
       const home = join(directory, "home");
@@ -552,7 +629,12 @@ describe.skipIf(process.platform !== "darwin")(
         desktopOrigin: "app://bundle",
         conversationHub: hub,
         sessionRequest: (params) => {
-          if (params.host.request.operation === "handover-terminal") beforeExplicitHandover?.();
+          const { operation, requestId } = params.host.request;
+          if (operation === "handover-terminal") beforeExplicitHandover?.();
+          if (operation === "settings" && beforeSettingsDispatch)
+            return beforeSettingsDispatch(requestId).then(() =>
+              rpc(RUNTIME_METHODS.sessionRequest, params),
+            );
           return rpc(RUNTIME_METHODS.sessionRequest, params);
         },
         receiptRequest: (params) => rpc("control.receipt", params),
@@ -2858,6 +2940,17 @@ describe.skipIf(process.platform !== "darwin")(
               parentUuid = replyId;
             };
             const readSettings = () => http(`/managed/settings?sessionId=${sessionId}`);
+            const publicRequest = (path: string, body?: Record<string, unknown>) =>
+              nativeWakePending ? service.localRequest(path, body) : http(path, body);
+            const settingsBody = (revision: number, fields: Record<string, unknown>) => ({
+              agent: "claude-code",
+              operation: "settings",
+              sessionId,
+              bootId,
+              requestId: randomUUID(),
+              expectedRevision: revision,
+              ...fields,
+            });
             const changeSettings = async (fields: Record<string, unknown>) => {
               const current = await live();
               return claude<Record<string, unknown>>("settings", {
@@ -2962,12 +3055,91 @@ describe.skipIf(process.platform !== "darwin")(
               ).toBe(64 * 1024);
               // The first settings read returns before background evidence is ready.
               expect(await reading).toMatchObject({ current: { model: null } });
+              expect(
+                await publicRequest(
+                  "/managed/action",
+                  settingsBody((await live()).revision, { effort: "max" }),
+                ),
+              ).toMatchObject({
+                status: 409,
+                body: {
+                  error: REMOTE_ERROR_CODES.nativeModelUnconfirmed,
+                  controlOutcome: "not-dispatched",
+                },
+              });
             } finally {
               releaseHeader.resolve();
               held.mockRestore();
             }
 
-            const settings = await displayAfterProof(input, resumedModel);
+            const current = await live();
+            const edit = settingsBody(current.revision, { model: selectedModel, effort: "max" });
+            const admitted = Promise.withResolvers<void>();
+            const releaseDispatch = Promise.withResolvers<void>();
+            let dispatches = 0;
+            beforeSettingsDispatch = async (requestId) => {
+              if (requestId !== edit.requestId) return;
+              dispatches++;
+              admitted.resolve();
+              await releaseDispatch.promise;
+            };
+            let settings: Awaited<ReturnType<typeof readSettings>>;
+            try {
+              // The public preflight admits the explicit model before the proof changes the revision.
+              const editing = publicRequest("/managed/action", edit);
+              try {
+                await awaitBridgeEvent(
+                  Promise.race([
+                    admitted.promise,
+                    editing.then(({ body }) => {
+                      throw new Error(`Settings refused before dispatch: ${JSON.stringify(body)}`);
+                    }),
+                  ]),
+                  "the admitted settings request reaching the host boundary",
+                );
+                settings = await displayAfterProof(input, resumedModel);
+                expect((await live()).revision).toBeGreaterThan(current.revision);
+              } finally {
+                releaseDispatch.resolve();
+                await editing;
+              }
+              const refused = await editing;
+              expect(refused).toMatchObject({
+                status: 409,
+                body: {
+                  error: REMOTE_ERROR_CODES.staleState,
+                  reason: REMOTE_ERROR_CODES.staleClaudeRevision,
+                  controlOutcome: "not-dispatched",
+                },
+              });
+              const receiptPath = `/requests/${edit.requestId}`;
+              const receipt = await publicRequest(receiptPath);
+              expect(receipt).toMatchObject({
+                status: 200,
+                body: {
+                  found: true,
+                  operation: "settings",
+                  status: "not-dispatched",
+                  ack: {
+                    requestId: edit.requestId,
+                    sessionId,
+                    runtimeBootId: current.runtimeBootId,
+                    accepted: false,
+                    completed: false,
+                    controlOutcome: "not-dispatched",
+                    reason: REMOTE_ERROR_CODES.staleClaudeRevision,
+                  },
+                },
+              });
+              expect(await publicRequest("/managed/action", edit)).toMatchObject({
+                status: refused.status,
+                body: refused.body,
+              });
+              expect((await publicRequest(receiptPath)).body).toEqual(receipt.body);
+              expect(dispatches).toBe(1);
+            } finally {
+              beforeSettingsDispatch = undefined;
+            }
             expect(settings).toMatchObject({
               status: 200,
               body: {
@@ -2995,13 +3167,12 @@ describe.skipIf(process.platform !== "darwin")(
               accepted: false,
               reason: REMOTE_ERROR_CODES.nativeModelUnconfirmed,
             });
-            expect(await changeSettings({ effort: "max" })).toMatchObject({
-              accepted: false,
-              controlOutcome: "not-dispatched",
-              error: REMOTE_ERROR_CODES.nativeModelUnconfirmed,
-            });
             expect(
-              cli.frames().some(({ request }) => request?.subtype === "apply_flag_settings"),
+              cli
+                .frames()
+                .some(({ request }) =>
+                  ["set_model", "apply_flag_settings"].includes(request?.subtype),
+                ),
             ).toBe(false);
 
             const beforeExplicitSelection = cli.frames().length;

@@ -24,4 +24,7 @@ export const desktopProjectAgentClient: ProjectAgentPanelClient = {
   manageProjectAgent({ operation, ...params }) {
     return request({ ...params, operation: operations[operation] });
   },
+  designateWithWorkspaceResume({ sessionId, scope }, workspaceResumeTickets) {
+    return request({ operation: "lead-designate", sessionId, scope, workspaceResumeTickets });
+  },
 };

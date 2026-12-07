@@ -1,11 +1,13 @@
 import { desktopReadScope, subscribeDesktopReadScope } from "./read-state-scope";
 import { isBusyRead, retryBusyRead } from "@agentkib/session-ui";
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
+import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provider-policy";
 import { create } from "zustand";
 import {
   ApiError,
   applyConversationCatalogPatch,
   conversationCatalogPatch,
+  hasOnlyCatalogScanProgress,
   rememberConversationCatalogPatch,
   type ConversationCatalog,
   type ConversationCatalogPatch,
@@ -26,6 +28,7 @@ import {
   mergeCatalogSessions,
   retryStaleCatalogRead,
   SESSION_CATALOG_RUNTIME_CHANGED,
+  SESSION_CATALOG_TODOS_CHANGED,
   type IncompleteSessionSource,
 } from "./session-query";
 
@@ -492,6 +495,17 @@ function releaseCatalogObserver() {
 /** Includes managed tasks before they have appeared in the native history index. */
 export function useConversationCatalog(enabled: boolean, indexEnabled = enabled) {
   const state = useConversationCatalogStore();
+  const disabled = useDisabledLocalSessionProviders(enabled && indexEnabled);
+  const visible = useMemo(
+    () => ({
+      sessions: disabled.size
+        ? state.sessions.filter(({ agent }) => !disabled.has(agent))
+        : state.sessions,
+      issues: state.sourceIssues?.filter(({ agent }) => !disabled.has(agent)),
+      incomplete: state.incompleteSources?.filter(({ agent }) => !disabled.has(agent)),
+    }),
+    [disabled, state.sessions, state.sourceIssues, state.incompleteSources],
+  );
   const bridge = globalThis.window?.desktopConversation;
   useEffect(() => {
     if (bridge !== cacheBridge) {
@@ -603,6 +617,7 @@ export function useConversationCatalog(enabled: boolean, indexEnabled = enabled)
               (event.type === "invalidate" && event.payload.domains.includes("catalog")))
           ) {
             const patch = event.type === "invalidate" && conversationCatalogPatch(event.payload);
+            if (!patch) window.dispatchEvent(new Event(SESSION_CATALOG_TODOS_CHANGED));
             if (patch) applyCatalogPatch(patch);
             else if (event.type !== "snapshot" || !pending) scheduleCatalogRefresh();
           }
@@ -643,7 +658,8 @@ export function useConversationCatalog(enabled: boolean, indexEnabled = enabled)
   const { failure, ...catalogState } = state;
   return {
     ...catalogState,
-    sessions: enabled && indexEnabled && currentHost ? state.sessions : emptySessions,
+    sessions: enabled && indexEnabled && currentHost ? visible.sessions : emptySessions,
+    incompleteSources: enabled && indexEnabled && currentHost ? visible.incomplete : undefined,
     error: enabled && indexEnabled && currentHost ? failure?.error : undefined,
     staleRefresh: enabled && indexEnabled && currentHost && failure?.staleRefresh === true,
     codexRuntimeReason:
@@ -654,6 +670,7 @@ export function useConversationCatalog(enabled: boolean, indexEnabled = enabled)
     ready:
       !enabled || !indexEnabled || !bridge || (currentHost && catalogObservers > 0 && state.ready),
     complete: !enabled || !indexEnabled || !bridge || (currentHost && state.complete),
-    sourceIssues: enabled && indexEnabled && currentHost ? state.sourceIssues : undefined,
+    progressOnly: currentHost && hasOnlyCatalogScanProgress(state.incompleteSources),
+    sourceIssues: enabled && indexEnabled && currentHost ? visible.issues : undefined,
   };
 }

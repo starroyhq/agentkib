@@ -60,6 +60,7 @@ export type ClaudeTranscriptMark = {
 export function captureClaudeTranscriptMark(
   transcript: string | undefined,
   nativeId: string,
+  matches?: (file: BigIntStats) => boolean,
 ): ClaudeTranscriptMark | undefined {
   if (transcript === undefined) return { nativeId, size: 0 };
   try {
@@ -67,7 +68,8 @@ export function captureClaudeTranscriptMark(
     if (
       !file.isFile() ||
       isReparseOrSymlink(transcript, file) ||
-      file.size > BigInt(Number.MAX_SAFE_INTEGER)
+      file.size > BigInt(Number.MAX_SAFE_INTEGER) ||
+      (matches && !matches(file))
     )
       return undefined;
     return { nativeId, size: Number(file.size), ...identity(file) };

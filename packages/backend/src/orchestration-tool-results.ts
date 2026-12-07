@@ -181,6 +181,25 @@ export function workerCallRefusal(error: unknown): EndpointResult {
     : workerRefusal(error);
 }
 
+export async function workerDecisionResult(
+  registry: LeadRegistry,
+  leadId: string,
+  laneId: string,
+  request: ControlRequest & { operation: "approve" | "answer"; decision?: unknown },
+  dispatch: () => Promise<unknown>,
+): Promise<EndpointResult> {
+  const { result } = await workerControl(registry.dataDir, request, dispatch);
+  recordWorkerControl(
+    registry,
+    leadId,
+    laneId,
+    request.operation,
+    request.requestId,
+    result.accepted ? String(request.decision ?? "answered") : result.controlOutcome,
+  );
+  return workerControlText(result);
+}
+
 export function workerControlUnavailable(reasonDetail?: RemoteErrorCode): EndpointResult {
   return workerRefusal(codes.workerNotControllable, { reasonDetail });
 }

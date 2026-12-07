@@ -1,3 +1,4 @@
+import type { ProviderRolePurpose } from "../project-agent-role-adapters";
 import { withPersonStop } from "../../sessions/person-stop";
 import { REMOTE_ERROR_CODES, type ConversationReadResult } from "@agentkib/runtime-protocol";
 import { createHash, randomUUID } from "node:crypto";
@@ -16,7 +17,7 @@ import {
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import type { WorkerRestartRequest, WorkerRestartResult } from "../../orchestration-service";
 import type { WorkerRestartLease } from "../../orchestration-worker-restart-recovery";
-import { canonicalize, lexicalPathIdentity, pathIdentity } from "../../paths";
+import { canonicalize, lexicalPathIdentity } from "../../paths";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import type { SerialQueueTarget } from "../../sessions/serial-session-queue";
 import {
@@ -48,7 +49,8 @@ import {
   type UsageLimit,
   type UsageLimitHit,
 } from "../../usage-limit";
-import { DevinRoleLogin } from "./devin-role-login";
+import { DevinRoleReadiness } from "./devin-role-readiness";
+import { devinWorkspaceResources } from "./devin-workspace-resources";
 import { devinExecutable } from "./devin-executable";
 import { devinCreateSchema } from "./devin-session-create";
 import { devinSessionHome } from "./devin-sessions";
@@ -294,9 +296,10 @@ type DevinSessionHost = {
     historyTurnId: string | undefined,
     replyText: string | null,
   ): void;
-  taskStarted?(sessionId: string, requestId: string, turnId?: string): void;
+  taskStarted?(sessionId: string, requestId: string, turnId?: string, continuation?: boolean): void;
   laneWaiting?(sessionId: string, turnId: string): void;
   isShuttingDown(): boolean;
+  launchRevision?(): number | undefined;
   userDelegationPaused?(sessionId: string): boolean;
   serialQueueTarget(sessionId: string): SerialQueueTarget | undefined;
   admitControl(value: Record<string, unknown>, execute: ApplyManagedControl): Promise<unknown>;
@@ -348,13 +351,14 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       lexicalPathIdentity(workspace) === lexicalPathIdentity(record.runner.workspace);
     return { agent: this.agent, workspace_id: sameRoot ? record.workspaceId : null };
   }
-  #roleLogin = new DevinRoleLogin();
+  #roleReadiness = new DevinRoleReadiness();
 
-  projectAgentRefusal(sessionId: string) {
-    const row = this.host.store.sessions.get(sessionId);
-    return row?.agent === this.agent && !row.archived && row.availability === "readable"
-      ? this.#roleLogin.refusal(this.host.environment)
-      : REMOTE_ERROR_CODES.workerNotControllable;
+  #providerClosed = () => !!this.host.launchRevision && this.host.launchRevision() === undefined;
+  projectAgentRefusal(sessionId: string, purpose: ProviderRolePurpose = "assign") {
+    const runner = this.#runners.get(sessionId)?.runner;
+    return this.#providerClosed()
+      ? REMOTE_ERROR_CODES.sessionUnavailable
+      : this.#roleReadiness.refusal(this.host, sessionId, purpose, runner);
   }
   #savedSettings: DevinSessionSettings | undefined;
   /**
@@ -367,7 +371,6 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     string,
     { limit: UsageLimit; timer?: ReturnType<typeof setTimeout>; continuing?: string }
   >();
-  /** The device whose message each Devin session last took. */
   #senders = new Map<string, string>();
   /** The last read of Devin's `/usage`, shared by sessions that meet a limit together. */
   #usageRead?: DevinUsageRead;
@@ -387,13 +390,19 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     this.#runners.clear();
   }
 
-  *runningSessionIds(): Iterable<string> {
-    for (const [id, { runner }] of this.#runners) if (runner.running) yield id;
+  *runningSessionIds(inspect?: (id: string, turnId: string) => void): Iterable<string> {
+    for (const [id, { runner }] of this.#runners) {
+      if (inspect && runner.policyActiveTurn) inspect(id, runner.policyActiveTurn);
+      if (runner.running) yield id;
+    }
   }
 
-  invalidateUsageLimitDevice(deviceId: string): void {
+  parkUsageLimits(deviceId?: string): void {
     for (const [sessionId, held] of this.#limits)
-      if (held.limit.deviceId === deviceId && (held.limit.continueAt !== null || held.continuing))
+      if (
+        (!deviceId || held.limit.deviceId === deviceId) &&
+        (held.limit.continueAt !== null || held.continuing)
+      )
         this.#armUsageLimit(sessionId, { ...held.limit, continueAt: null, manual: "cancelled" });
   }
 
@@ -554,6 +563,9 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     const page = (nativeId: string, limit: number) =>
       this.host.sessions.eventsForNative("devin", nativeId, workspace, null, limit);
     return {
+      launchRevision: this.host.launchRevision,
+      readiness: this.#roleReadiness.login,
+      trust: this.#roleReadiness.trust,
       executable: () => devinExecutable(environment),
       modelCatalog: () => this.#readCatalog(),
       environment,
@@ -700,11 +712,14 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       bootId: this.host.runtimeBootId,
       // Only a turn AgentKib's continue started counts toward the three in a row.
       previous: held?.continuing ? held.limit : null,
-      autoContinue: usageLimitAutoContinue(this.host.dataDir),
+      autoContinue: !this.#providerClosed() && usageLimitAutoContinue(this.host.dataDir),
     };
     const first = holdUsageLimit("devin", hit, context);
     this.#armUsageLimit(sessionId, first);
+    if (this.#providerClosed()) return;
+    const revision = this.host.launchRevision?.();
     const windows = await this.#usageWindows(workspace);
+    if (this.host.launchRevision?.() !== revision) return;
     const reset = windows ? devinLimitReset(windows, hit) : null;
     // A turn that started meanwhile decides instead.
     if (!reset || this.host.isShuttingDown() || this.#limits.get(sessionId)?.limit !== first)
@@ -724,6 +739,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     const read = executable
       ? readDevinUsage(executable, workspace, environment, {
           signal: this.#usageAbort.signal,
+          cliVersion: this.#roleReadiness.login.observedCliVersion(executable),
         }).catch(() => null)
       : Promise.resolve(null);
     const entry: DevinUsageRead = { at: Date.now(), read };
@@ -1099,12 +1115,11 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     if (claimed) return claimed;
     let dispatched = false;
     const beforeDispatch = () => {
+      if (this.#providerClosed()) throw new Error("session-unavailable");
       beforeNativeDispatch?.();
       dispatchManagedCommand(this.host.dataDir, request.requestId);
       dispatched = true;
       if (request.operation !== "send") return;
-      // The person's message takes over from a continue armed after a usage limit; the turn it
-      // starts clears what the live state shows.
       const held = this.#limits.get(request.sessionId);
       if (held && held.continuing !== request.requestId)
         this.#armUsageLimit(request.sessionId, null, undefined, false);
@@ -1113,6 +1128,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     try {
       if (request.operation === "send") {
         const withAttachments = !!request.input?.length;
+        const continuing = this.#limits.get(request.sessionId)?.continuing;
         if (!withAttachments && typeof request.text !== "string") throw new Error("missing-text");
         await record.runner.send(
           request.text ?? "",
@@ -1129,7 +1145,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
                   this.host.environment,
                 )
             : undefined,
-          devinWorkerPromptObserver(this.host, request),
+          devinWorkerPromptObserver(this.host, request, continuing === request.requestId),
         );
       } else if (request.operation === "settings") {
         const { runner } = record;
@@ -1478,28 +1494,12 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     return this.#models.catalog;
   }
 
-  async resources(sessionId: string, workspaceId: string) {
-    const source = await this.host.sessions.resolve(sessionId);
-    const workspace = canonicalize(this.host.store.workspacePath(workspaceId));
-    const latest = this.host.store.sessions.get(sessionId);
-    if (
-      source.native.agent !== "devin" ||
-      source.native.sidechain ||
-      !latest ||
-      latest.agent !== "devin" ||
-      latest.workspace_id !== workspaceId ||
-      source.summary.workspace_id !== workspaceId ||
-      pathIdentity(canonicalize(source.workspace)) !== pathIdentity(workspace)
-    )
-      throw new Error("session-workspace-mismatch");
-    return {
-      available: true,
-      executionMode: DEVIN_EXECUTION_MODE,
-      revision: this.#runners.get(sessionId)?.runner.snapshot().revision ?? 0,
-      skills: [],
-      plugins: [],
-      apps: [],
-      contextReferences: { supportedTypes: [] },
-    };
+  resources(sessionId: string, workspaceId: string) {
+    return devinWorkspaceResources(
+      this.host,
+      sessionId,
+      workspaceId,
+      () => this.#runners.get(sessionId)?.runner.snapshot().revision ?? 0,
+    );
   }
 }

@@ -1,13 +1,16 @@
+import { pendingScope } from "./pending-controls";
 import {
   sessionMessageLimit,
   sessionProviderDeclaration,
   type Live,
+  type ConversationEventPage,
   type ResolvedHistoryReference,
 } from "@agentkib/web-client";
 import { AlertTriangle } from "lucide-react";
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -15,6 +18,7 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
+import type { WriterLockDraft } from "../../agents/claude-code/writer-lock-draft";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
 import {
   composerPanelShortcut,
@@ -29,8 +33,16 @@ import {
   registeredRunningSteer,
   registeredSessionQueue,
 } from "../../agents/session-queue";
-import { sessionStopCapabilityAllows } from "../../agents/session-turn-controls";
+import {
+  hostAdmitsManagedSend,
+  sessionControlAvailability,
+  sessionStopCapabilityAllows,
+} from "../../agents/session-turn-controls";
 import { sessionTurnNotice } from "../../agents/session-turn-notice";
+import {
+  isWorkspaceResumeSend,
+  type WorkspaceResumeIntent,
+} from "../../agents/codex/workspace-resume";
 import { commandPrompt } from "../../command-prompts";
 import {
   ComposerAttachmentStrip,
@@ -52,7 +64,12 @@ import {
 import { SessionComposerToolbar } from "../../session-composer-toolbar";
 import { SessionContextUsageGauge } from "../../session-context-usage-gauge";
 import { sessionContinuationCopy } from "../../session-continuation";
-import type { createSessionControl, OutcomeDraftItems } from "../../session-control";
+import type {
+  createSessionControl,
+  OutcomeDraftItems,
+  useSendDraftRegistration,
+  useRefusedSends,
+} from "../../session-control";
 import { resolveSessionProvider, sessionProviderControlsDisabled } from "../../session-provider";
 import { useSessionPlatform } from "../../session-platform";
 import { slashPlanQuery, stripSlashPlan, useSlashCommandMenu } from "../../slash-commands";
@@ -78,7 +95,11 @@ import type {
 } from "./session-composer-controls";
 import { sessionCopyForSurface, sessionReason } from "./session-copy";
 import { composerLayoutCopy, composerSettingsStatus } from "./composer-layout-copy";
-import { continuationResources, type ContinuationComposerDraft } from "./continuation-draft";
+import {
+  continuationResources,
+  type ContinuationComposerDraft,
+  type MoveForkAttachments,
+} from "./continuation-draft";
 import { SessionSendQueue } from "./dsh-queue";
 import { takeNewSessionDraft } from "./new-session-draft";
 import { SessionReadOnly } from "./session-read-only";
@@ -87,6 +108,7 @@ import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-out
 
 type ComposerSession = SessionComposerControlsProps["session"] &
   SessionOutcomeControls & {
+    page?: ConversationEventPage;
     historyReferences?: ResolvedHistoryReference[];
     setHistoryReferences?: (references: ResolvedHistoryReference[]) => void;
     t: Readonly<Record<string, string>>;
@@ -96,8 +118,16 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     canSend: boolean;
     canStop: boolean;
     detachedOutcomeDraft?: DetachedOutcomeDraft;
+    consumeDetachedOutcomeDraft?: (draft: DetachedOutcomeDraft) => void;
     resourceDraft?: ReturnType<typeof useSessionResourceDraft>;
+    attachmentDrafts?: Parameters<typeof useComposerAttachments>[0]["retainedDrafts"];
+    registerSendDraft?: ReturnType<typeof useSendDraftRegistration>["registerSendDraft"];
+    keepRefusedSend?: ReturnType<typeof useRefusedSends>["keep"];
     checkContinuation?: () => unknown;
+    forkContinuation?: (
+      draft?: ContinuationComposerDraft,
+      moveAttachments?: MoveForkAttachments,
+    ) => Promise<string | undefined>;
     takeContinuationDraft?: (id: string) => ContinuationComposerDraft | undefined;
   };
 
@@ -133,6 +163,10 @@ export type SessionComposerProps = {
   connectionStatusInBanner?: boolean;
   connectionNoticeInToolbar?: boolean;
   writeLockLabel?: string;
+  renderWriteLock?: (
+    draft?: WriterLockDraft,
+    fork?: () => Promise<string | undefined>,
+  ) => ReactNode;
   retryRef?: { current: (() => Promise<unknown> | void) | null };
   Controls: ComponentType<SessionComposerControlsProps>;
   TurnNotice: ComponentType<{
@@ -154,6 +188,7 @@ export function SessionComposer({
   connectionStatusInBanner = false,
   connectionNoticeInToolbar = false,
   writeLockLabel,
+  renderWriteLock,
   retryRef,
   Controls,
   TurnNotice,
@@ -202,8 +237,24 @@ export function SessionComposer({
         ? capabilities.reason
         : undefined,
   );
-  const canSend = sessionCanSend && !providerDisabled;
+  const confirmWorkspaceResume = desktop?.confirmWorkspaceResume;
+  const workspaceResume =
+    !sessionCanSend &&
+    !!confirmWorkspaceResume &&
+    isWorkspaceResumeSend(live) &&
+    sessionControlAvailability({
+      ready: online && controlReady && !busy,
+      access,
+      live: { ...live, sendEnabled: true },
+      capabilities,
+      selected,
+      provider: sessionProviderDeclaration(current?.id === selected ? current.agent : undefined),
+      canWriteSend: !settingsOnlyBlocked && !session.blocksOutcome?.("send"),
+      canWriteStop: false,
+    }).canSend;
+  const canSend = (sessionCanSend || workspaceResume) && !providerDisabled;
   const canStop = sessionCanStop && !providerDisabled;
+  const directSendReady = controlReady || hostAdmitsManagedSend(access, live);
   // U118: Unknown outcomes never lock the composer input, send button, or attachments.
   const sendOutcomePending = false;
   const reason = (code?: string | null) =>
@@ -236,6 +287,8 @@ export function SessionComposer({
   const setComposerText = setMessage;
   const [submitted, setSubmitted] = useState(false);
   const submitPending = useRef(false);
+  const [waitingForSettings, setWaitingForSettings] = useState(false);
+  const draftEdits = useRef(0);
   const pendingAcceptedCleanup = useRef(false);
   const lastSendAction = useRef<"send" | "steer" | "queue-add">("send");
   const followUpPreference = useSendWhileRunning();
@@ -255,6 +308,7 @@ export function SessionComposer({
     discard: discardStartupGoal,
   } = useNewSessionGoalDraft(selected, draftAuthority);
   const fileInput = useRef<HTMLInputElement>(null);
+  const composerRoot = useRef<HTMLDivElement>(null);
   const [addMenuScope, setAddMenuScope] = useState<string>();
   const firstMessage = useRef<{ sessionId: string; text: string; shown?: boolean }>(undefined);
   const generation = useRef(0);
@@ -334,6 +388,13 @@ export function SessionComposer({
     sessionId: selected,
     legacyReads: isCodex && typeof client.sessionCapabilities !== "function",
   });
+  const canUploadDraft = uploadPermission && !busy && !submitted && !sendOutcomePending;
+  const draftKey = (id: string, workspace: string | undefined) =>
+    JSON.stringify([id, workspace, access?.bootId, access?.device?.id]);
+  const attachmentDraftKey =
+    session.attachmentDrafts && current?.id === selected
+      ? draftKey(selected, workspaceId)
+      : undefined;
   const {
     uploads,
     add,
@@ -342,6 +403,8 @@ export function SessionComposer({
     retry: retryAttachment,
     keepUnavailable,
     clear: clearUploads,
+    moveToFork,
+    restoreSubmitted,
     preview,
     setPreviewKey,
     unavailablePreview,
@@ -350,9 +413,11 @@ export function SessionComposer({
     sessionId: selected,
     authority: draftAuthority,
     granted: access?.device?.attachments === true,
-    canUpload: uploadPermission && !busy && !submitted && !sendOutcomePending,
+    canUpload: canUploadDraft,
     copy,
     onError: setError,
+    retainedDrafts: session.attachmentDrafts,
+    retainedKey: attachmentDraftKey,
   });
   const draftUnknown = false;
   const draftReady =
@@ -370,7 +435,7 @@ export function SessionComposer({
     provider: commandProvider,
     selected,
     capabilities,
-    canSend: canSend && controlReady && !settingsOnlyBlocked,
+    canSend: canSend && directSendReady && !settingsOnlyBlocked,
     canReadNativeCommands:
       canSend || (access?.status === "approved" && access.device?.send === true),
     localOwner: commandOwner,
@@ -386,7 +451,8 @@ export function SessionComposer({
       !settingsOnlyBlocked &&
       !session.blocksOutcome?.(action) &&
       ((action === "goal-set" && localGoal && composerCapabilities.goalDraftOffered) ||
-        (controlReady && (action !== "send" || canSend) && feature(action)?.available === true)),
+        ((action === "send" ? directSendReady && canSend : controlReady) &&
+          feature(action)?.available === true)),
     actionDisabledReason: (action) => reason(feature(action)?.reason),
   });
   // A refused command keeps its draft; the explanation goes once the draft changes.
@@ -445,6 +511,7 @@ export function SessionComposer({
   useEffect(() => {
     if (!restrictedPlan) setAddMenuScope(undefined);
     setSubmitted(false);
+    setWaitingForSettings(false);
     firstMessage.current = undefined;
     submitPending.current = false;
     pendingAcceptedCleanup.current = false;
@@ -478,15 +545,20 @@ export function SessionComposer({
   }, [notice, submitted, setMessage, setHistoryReferences, clearUploads, session.blocksOutcome]);
   const detachedDraft =
     session.detachedOutcomeDraft?.sessionId === selected ? session.detachedOutcomeDraft : undefined;
-  const detachedDraftId = detachedDraft?.requestId;
-  const cleanedDraft = useRef<string | undefined>(undefined);
-  useEffect(() => {
-    if (!detachedDraft || !detachedDraftId || cleanedDraft.current === detachedDraftId) return;
-    cleanedDraft.current = detachedDraftId;
-    if (detachedDraft.attachmentIds.length) {
-      removeUploadsByIds(detachedDraft.attachmentIds);
-    }
-  }, [detachedDraft, detachedDraftId, removeUploadsByIds]);
+  const { consumeDetachedOutcomeDraft } = session;
+  useLayoutEffect(() => {
+    if (!detachedDraft) return;
+    if (session.attachmentDrafts && (!attachmentDraftKey || !access?.device?.attachments)) return;
+    removeUploadsByIds(detachedDraft.attachmentIds);
+    consumeDetachedOutcomeDraft?.(detachedDraft);
+  }, [
+    access?.device?.attachments,
+    attachmentDraftKey,
+    consumeDetachedOutcomeDraft,
+    detachedDraft,
+    removeUploadsByIds,
+    session.attachmentDrafts,
+  ]);
   useEffect(() => {
     if (!online || !controlReady || busy || submitted || capabilities?.sessionId !== selected)
       return;
@@ -516,7 +588,10 @@ export function SessionComposer({
   useEffect(() => {
     if (!online || !controlReady || busy || submitted || capabilities?.sessionId !== selected)
       return;
-    const draft = takeNewSessionDraft(selected);
+    const manualScope = access?.device?.id
+      ? pendingScope(client?.origin ?? "", access.device.id)
+      : undefined;
+    const draft = takeNewSessionDraft(selected, Date.now(), manualScope);
     if (!draft) return;
     setMessage(draft.text);
     setResources(draft.resources ?? []);
@@ -540,6 +615,8 @@ export function SessionComposer({
     }
   }, [
     loadStartupGoal,
+    access?.device?.id,
+    client,
     selected,
     online,
     controlReady,
@@ -566,12 +643,67 @@ export function SessionComposer({
   const readyResources = resources.filter((item) => item.available);
   const resourceIds = readyResources.map((item) => item.id);
   const resourceSelections = readyResources.map((item) => item[resourceSelection]);
+  const resumeDraftKey = workspaceResume
+    ? JSON.stringify([
+        message,
+        attachmentIds,
+        resourceIds,
+        historyReferences.map(({ reference }) => reference),
+      ])
+    : undefined;
+  const currentResumeDraft = useRef(resumeDraftKey);
+  currentResumeDraft.current = resumeDraftKey;
+  const { registerSendDraft } = session;
+  const detachDirect = !!registerSendDraft && live?.executionMode === "claude-managed";
+  const snapshotSendDraft = () => {
+    const visit = generation.current;
+    return {
+      attachmentNames: uploads.map(({ name }) => name),
+      attachmentFiles: uploads.flatMap(({ file }) => (file ? [file] : [])),
+      resources,
+      restore: () => {
+        if (visit !== generation.current) return false;
+        restoreSubmitted();
+        return true;
+      },
+    };
+  };
+  const takeSendDraft = () => {
+    const context = snapshotSendDraft();
+    removeUploadsByIds(attachmentIds);
+    session.resourceDraft?.settleResources(resourceSelections);
+    return context;
+  };
+  useLayoutEffect(
+    () =>
+      registerSendDraft?.({
+        hasContext: !!(uploads.length || resources.length || startupGoal),
+        take: takeSendDraft,
+        restore: (context) => {
+          if (!context.restore() && context.attachmentFiles.length) {
+            if (canUploadDraft) add(context.attachmentFiles);
+            else keepUnavailable(context.attachmentFiles);
+          }
+          setResources(context.resources);
+        },
+        focus: () => composerRoot.current?.querySelector("textarea")?.focus(),
+      }),
+    [registerSendDraft, selected, draftAuthority, uploads, resources, startupGoal, canUploadDraft],
+  );
+  const latestMessage = useRef(message);
+  latestMessage.current = message;
   const draft = composerValue;
   const limit = sessionMessageLimit(access?.messageTextLimitBytes, live?.messageTextLimitBytes);
   const valid =
     ready && validHistoryMessage(draft, historyReferences, attachmentIds.length > 0, limit);
   const queuePanel =
-    current?.id === selected ? registeredSessionQueue(current.agent, provider) : undefined;
+    current?.id === selected
+      ? registeredSessionQueue(
+          current.agent,
+          provider,
+          live?.sessionId === selected ? live.executionMode : undefined,
+        )
+      : undefined;
   const turnNotice = sessionTurnNotice({
     current,
     selected,
@@ -675,8 +807,8 @@ export function SessionComposer({
       setMessage("");
       return;
     }
-    if (!controlReady || (action === "send" && (!mapped || mapped.action === "send") && !canSend))
-      return;
+    const direct = action === "send" && (!mapped || mapped.action === "send");
+    if (direct ? !directSendReady || !canSend : !controlReady) return;
     const refusal = decision?.refusal;
     if (refusal && !(mapped && feature(mapped.action)?.available)) {
       setCommandNotice({
@@ -694,20 +826,79 @@ export function SessionComposer({
       resourceIds.length || historyReferences.length
         ? [{ resourceSelections, historyReferences }]
         : [];
+    const detached = detachDirect && action === "send" && (!mapped || mapped.action === "send");
     submitPending.current = true;
-    setSubmitted(true);
+    const editAtClick = draftEdits.current;
+    const resumeConsent =
+      workspaceResume && confirmWorkspaceResume
+        ? {
+            confirmWorkspaceResume: (intent: WorkspaceResumeIntent, stillCurrent: () => boolean) =>
+              confirmWorkspaceResume(
+                intent,
+                [{ id: selected }],
+                locale,
+                () =>
+                  stillCurrent() &&
+                  generation.current === requestGeneration &&
+                  draftEdits.current === editAtClick &&
+                  currentResumeDraft.current === resumeDraftKey,
+              ),
+          }
+        : undefined;
     try {
+      const settings =
+        action === "send" && (!mapped || mapped.action === "send")
+          ? controls.current?.flushModelDraft?.()
+          : undefined;
+      let settingsRefused = false;
+      if (settings) {
+        setWaitingForSettings(true);
+        const context = snapshotSendDraft();
+        settingsRefused = !(await settings);
+        if (requestGeneration !== generation.current) {
+          session.keepRefusedSend?.(
+            selected,
+            {
+              requestId: crypto.randomUUID(),
+              text: message,
+              afterEventId: session.page?.events.at(-1)?.id,
+            },
+            historyReferences,
+            context,
+          );
+          return;
+        }
+        setWaitingForSettings(false);
+      }
+      const preserveText = draftEdits.current !== editAtClick || latestMessage.current !== message;
+      if (settingsRefused && !preserveText) return;
+      const sendDraft = settings
+        ? {
+            draft: {
+              message,
+              references: historyReferences,
+              take: takeSendDraft,
+              preserveText,
+              ...(settingsRefused && { settingsRefused: true }),
+            },
+          }
+        : undefined;
+      setSubmitted(!settingsRefused && !detached);
       // `/review` and `/init` go out as a message AgentKib writes, in the reader's language.
       const result =
         mapped?.action === "send"
           ? await control("send", undefined, undefined, undefined, undefined, {
               prompt: commandPrompt(locale, mapped.prompt),
+              ...resumeConsent,
+              ...sendDraft,
             })
           : mapped
             ? await runSessionAction(mapped.action, "fields" in mapped ? mapped.fields : undefined)
             : action === "send"
               ? await control("send", undefined, undefined, undefined, undefined, {
                   attachmentIds,
+                  ...resumeConsent,
+                  ...sendDraft,
                   ...(startupGoal ? { requiresGoal: true } : {}),
                   ...(resourceIds.length ? { resourceIds, resourceSelections } : {}),
                 })
@@ -727,17 +918,29 @@ export function SessionComposer({
       if (result && requestGeneration === generation.current) {
         pendingAcceptedCleanup.current = false;
         if (action === "send" && !mapped) confirmFirstMessage(live?.revision);
-        clearUploads();
-        setHistoryReferences?.([]);
-        setComposerText("");
-        setMessage(keptDraft ?? "");
+        if (!detached && !(typeof result === "object" && "sentAfterSteer" in result)) {
+          if (settings) removeUploadsByIds(attachmentIds);
+          else {
+            clearUploads();
+            setHistoryReferences?.([]);
+            setComposerText("");
+            setMessage(keptDraft ?? "");
+          }
+        }
         setSubmitted(false);
-      } else if (!result && requestGeneration === generation.current) {
+      } else if (
+        !result &&
+        !settings &&
+        !detached &&
+        !resumeConsent &&
+        requestGeneration === generation.current
+      ) {
         pendingAcceptedCleanup.current = true;
       }
     } finally {
       if (requestGeneration === generation.current) {
         submitPending.current = false;
+        setWaitingForSettings(false);
         setSubmitted(false);
       }
     }
@@ -754,7 +957,7 @@ export function SessionComposer({
     };
   }, [connectionFailure, connectionToastId, display.reason, notifications, selected]);
   const canSubmit =
-    online && controlReady && canSend && !settingsOnlyBlocked && !readOnlyTerminalWait;
+    online && directSendReady && canSend && !settingsOnlyBlocked && !readOnlyTerminalWait;
   useEffect(() => {
     const first = firstMessage.current;
     if (!first) return;
@@ -778,7 +981,8 @@ export function SessionComposer({
     !settingsOnlyBlocked
   );
   // A provider without steering has just one follow-up action. A temporarily
-  // unavailable action keeps its meaning rather than silently sending another way.
+  // unavailable action keeps its meaning. A steer can hand off to send if its turn ends
+  // during preflight and the host supports semantic send admission.
   const followUp = running || compacting;
   const runningAction = runningSendAction(steerOffered ? followUpPreference : "queue");
   // The shortcut also replaces the old menu for explicitly adding to an idle serial queue.
@@ -839,8 +1043,10 @@ export function SessionComposer({
     <ComposerPrimaryAction
       label={runningReady ? runningLabel : t.send}
       title={runningReady ? runningTitle : undefined}
-      loading={showSending}
-      disabled={(!directReady && !runningReady) || !valid || submitted || sendOutcomePending}
+      loading={waitingForSettings || showSending}
+      disabled={
+        (!directReady && !runningReady) || !valid || busy || submitted || sendOutcomePending
+      }
     />
   );
   const primaryAction = (
@@ -852,8 +1058,10 @@ export function SessionComposer({
     </>
   );
   if (
+    !renderWriteLock &&
     resume?.loadResumeCommand &&
     display.continuation === "view-only" &&
+    !workspaceResume &&
     !composerCapabilities.settingsReadable &&
     !composerCapabilities.resourcesReadable &&
     !localGoal &&
@@ -869,29 +1077,12 @@ export function SessionComposer({
       />
     );
   }
-  return (
-    <div className="relative w-full max-w-3xl shrink-0 self-center space-y-2">
-      {provider && !("controls" in provider) && (
-        <TurnNotice live={live} locale={locale} surface={surface} />
-      )}
-      {turnNotice && RegisteredTurnNotice && (
-        <RegisteredTurnNotice
-          key={selected}
-          reason={turnNotice.reason}
-          reasonCopy={(locale, code, surface) =>
-            sessionReason(locale, code, surface, platformCopy.unavailableReason)
-          }
-          locale={locale}
-          sessionId={surface === "desktop" ? selected : undefined}
-        />
-      )}
-      {queuePanel?.surface === "managed" && (
-        <SessionSendQueue
-          session={session}
-          key={JSON.stringify([selected, access?.bootId, access?.device?.id])}
-          agent={queuePanel.agent}
-        />
-      )}
+  const composer = (
+    <div
+      ref={composerRoot}
+      hidden={!!renderWriteLock}
+      className={renderWriteLock ? "hidden" : "space-y-2"}
+    >
       <SessionComposerInput
         editorContextKey={selected}
         onSubmit={() => {
@@ -903,7 +1094,10 @@ export function SessionComposer({
           id: "message",
           "aria-label": t.message,
           value: composerValue,
-          onChange: (event) => setMessage(event.currentTarget.value),
+          onChange: (event) => {
+            draftEdits.current++;
+            setMessage(event.currentTarget.value);
+          },
           placeholder: planState.on
             ? copy.planPlaceholder
             : resume
@@ -913,7 +1107,8 @@ export function SessionComposer({
             if (resume?.refreshOccupancy) void session.checkContinuation?.();
           },
           readOnly: sendOutcomePending,
-          disabled: providerDisabled || (busy && !settingsOnlyBlocked) || submitted,
+          disabled:
+            providerDisabled || (!detachDirect && busy && !settingsOnlyBlocked) || submitted,
           ...slash.inputProps,
         }}
         onEditorKeyDown={(event, composing) => {
@@ -1116,6 +1311,49 @@ export function SessionComposer({
         )}
         {/* A reason with nothing to do is not shown: the disabled controls say enough (U16). */}
       </div>
+    </div>
+  );
+  // Hide the same mounted editor so attachments and the caret survive the write lock.
+  return (
+    <div className="relative w-full max-w-3xl shrink-0 self-center space-y-2">
+      {!renderWriteLock && provider && !("controls" in provider) && (
+        <TurnNotice live={live} locale={locale} surface={surface} />
+      )}
+      {!renderWriteLock && turnNotice && RegisteredTurnNotice && (
+        <RegisteredTurnNotice
+          key={selected}
+          reason={turnNotice.reason}
+          reasonCopy={(locale, code, surface) =>
+            sessionReason(locale, code, surface, platformCopy.unavailableReason)
+          }
+          locale={locale}
+          sessionId={surface === "desktop" ? selected : undefined}
+        />
+      )}
+      {queuePanel?.surface === "managed" && (
+        <SessionSendQueue
+          session={session}
+          key={JSON.stringify([selected, access?.bootId, access?.device?.id])}
+          agent={queuePanel.agent}
+          composerLocked={!!renderWriteLock}
+        />
+      )}
+      {renderWriteLock?.(
+        {
+          text: composerValue,
+          items: [
+            ...uploads.map(({ name }) => name),
+            ...resources.map(({ name }) => name),
+            ...historyReferences.map(({ content }) => content),
+          ],
+        },
+        session.forkContinuation &&
+          (() =>
+            session.forkContinuation!(undefined, (id, workspace) =>
+              moveToFork(draftKey(id, workspace)),
+            )),
+      )}
+      {composer}
     </div>
   );
 }

@@ -1,5 +1,6 @@
 import { ArrowDown, LoaderCircle } from "lucide-react";
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -14,6 +15,7 @@ import { LoadingSkeleton } from "./loading-feedback";
 import { contextUsageCopyForSurface } from "./context-usage-copy";
 import type { ComposerModelLocale } from "./composer-model-copy";
 import { presentHistoryPageWarnings } from "./reason-code-presentation";
+import { CLAUDE_MISSING_HISTORY_WARNING } from "@agentkib/conversation-state";
 import { dshNativeStatusDisplay, sessionContinuationCopy } from "./session-continuation";
 import {
   runningTurnLabel,
@@ -23,6 +25,9 @@ import {
 } from "./session-turn-status";
 import { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
 import { useTranscriptFollow } from "./use-transcript-follow";
+import { SessionIndexRail } from "./session-index-rail";
+import type { SessionIndexEntry } from "./session-index-source";
+import { useUserTodoSourceJump } from "./user-todo/use-user-todo-source-jump";
 
 type SessionDetailLabels = SessionTranscriptProps["labels"] & {
   loading: string;
@@ -36,6 +41,7 @@ export interface SessionDetailProps {
   locale: ComposerModelLocale;
   labels: SessionDetailLabels;
   jumpLabel: string;
+  sourceJumpEnabled?: boolean;
   viewportRef: RefObject<HTMLElement | null>;
   history: {
     page?: ConversationEventPage | null;
@@ -57,9 +63,11 @@ export interface SessionDetailProps {
     liveContentVersion?: number;
     pending?: SessionTranscriptProps["pendingMessage"];
     pendingMessagePreviews?: SessionTranscriptProps["pendingMessagePreviews"];
+    sendPreviewCorrelation?: SessionTranscriptProps["sendPreviewCorrelation"];
     messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
     detailTurnId?: string;
     loadingEarlier?: boolean;
+    paginationReady?: boolean;
     loadEarlier?: SessionTranscriptProps["onLoadEarlier"];
     onRetryHistory?: () => void;
     imageLoader?: SessionTranscriptProps["imageLoader"];
@@ -109,6 +117,7 @@ export function SessionDetail({
   locale,
   labels,
   jumpLabel,
+  sourceJumpEnabled,
   viewportRef,
   history,
   operations,
@@ -142,10 +151,19 @@ export function SessionDetail({
           : undefined;
   const composerRef = useRef<HTMLDivElement>(null);
   const [composerHeight, setComposerHeight] = useState(0);
+  const [index, setIndex] = useState<{
+    sessionId: string;
+    entries: readonly SessionIndexEntry[];
+  }>();
+  const onIndexEntries = useCallback(
+    (entries: readonly SessionIndexEntry[]) => setIndex({ sessionId, entries }),
+    [sessionId],
+  );
+  const indexJump = useRef<{ sessionId: string; until: number } | undefined>(undefined);
   useLayoutEffect(() => {
     const composer = composerRef.current;
     if (!composer) return;
-    // Reserve the sticky composer's visible height and keep the backing below its card.
+    // Keep the activity panel above the composer and align the backing with the card.
     function measure() {
       if (!composer) return;
       const bounds = composer.getBoundingClientRect();
@@ -189,6 +207,28 @@ export function SessionDetail({
     ],
   });
 
+  const readEarlier =
+    loadEarlier &&
+    (async (turnId?: string) => {
+      pause();
+      await loadEarlier(turnId);
+    });
+  const jumpFromIndex = useCallback(() => {
+    // Index selection targets an already loaded turn; it must not prefetch.
+    indexJump.current = { sessionId, until: performance.now() + 1200 };
+    pause();
+  }, [pause, sessionId]);
+  useUserTodoSourceJump({
+    sessionId,
+    viewportRef,
+    ready: !!(sourceJumpEnabled && page),
+    paginationReady: history.paginationReady,
+    cursor: page?.next_cursor,
+    loadingEarlier: history.loadingEarlier,
+    loadEarlier: readEarlier,
+    pauseFollow: jumpFromIndex,
+  });
+
   // Auto-load one earlier history batch when the reader scrolls near the top (<= 160px).
   const autoLoadedCursor = useRef<string | undefined>(undefined);
   const autoLoadState = useRef({
@@ -219,7 +259,15 @@ export function SessionDetail({
         loadEarlier: load,
         sessionId: currentSessionId,
       } = autoLoadState.current;
-      if (!cursor || loading || !load || !movedUp) return;
+      const jump = indexJump.current;
+      if (
+        !cursor ||
+        loading ||
+        !load ||
+        !movedUp ||
+        (jump?.sessionId === currentSessionId && performance.now() < jump.until)
+      )
+        return;
       if (viewport.scrollHeight <= viewport.clientHeight) return;
       if (top > 160) return;
       const key = `${currentSessionId}:${cursor}`;
@@ -228,14 +276,21 @@ export function SessionDetail({
       pause();
       void load();
     };
+    const finishJump = () => {
+      indexJump.current = undefined;
+    };
     viewport.addEventListener("scroll", onScroll, { passive: true });
-    return () => viewport.removeEventListener("scroll", onScroll);
+    viewport.addEventListener("scrollend", finishJump);
+    return () => {
+      viewport.removeEventListener("scroll", onScroll);
+      viewport.removeEventListener("scrollend", finishJump);
+    };
   }, [pause, sessionId, viewportRef]);
 
   const composerArea = (
     <div
       ref={composerRef}
-      className="reader-composer sticky bottom-0 z-10 mt-auto shrink-0 px-3 pb-3 pt-2 md:px-6"
+      className="reader-composer relative z-10 shrink-0 px-3 pb-3 pt-2 md:px-6"
     >
       {awayFromBottom && (
         <div
@@ -274,6 +329,9 @@ export function SessionDetail({
   const warningAction = pageWarnings?.items.find(
     (item) => (item.action === "retry" || item.action === "refresh") && item.actionLabel,
   );
+  const onlyMissingHistory =
+    pageWarnings?.items.length === 1 &&
+    pageWarnings.items[0].code === CLAUDE_MISSING_HISTORY_WARNING;
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       {operations}
@@ -288,10 +346,22 @@ export function SessionDetail({
       )}
       <section
         className="reader-scroll relative min-h-0 flex flex-1 flex-col overflow-y-auto overscroll-contain pt-4 [scrollbar-gutter:stable]"
-        style={{ scrollPaddingBottom: composerHeight }}
         tabIndex={0}
         ref={viewportRef}
       >
+        {page && index?.sessionId === sessionId && index.entries.length >= 3 && (
+          <div className="pointer-events-none sticky top-0 z-15 h-0 shrink-0">
+            <SessionIndexRail
+              key={sessionId}
+              entries={index.entries}
+              host={{ reader: viewportRef, layout, onNavigate: jumpFromIndex }}
+              locale={locale}
+              earlierLabel={labels.earlier}
+              loadingEarlier={!!history.loadingEarlier}
+              onLoadEarlier={page.next_cursor ? readEarlier : undefined}
+            />
+          </div>
+        )}
         {!page ? (
           <LoadingSkeleton
             key={sessionId}
@@ -302,7 +372,11 @@ export function SessionDetail({
         ) : (
           <div ref={contentRef} className="reader-content min-w-0 shrink-0 px-4 pb-2 md:px-8">
             {beforeTranscript}
-            {pageWarnings && pageWarnings.items.length > 0 && (
+            {onlyMissingHistory ? (
+              <p role="status" className="mx-auto max-w-3xl py-2 text-xs text-muted-foreground">
+                {pageWarnings.items[0].phrase}
+              </p>
+            ) : pageWarnings && pageWarnings.items.length > 0 ? (
               <aside
                 role={pageWarnings.suppressEmptyState ? "alert" : "status"}
                 data-history-warnings="true"
@@ -321,12 +395,13 @@ export function SessionDetail({
                   </button>
                 )}
               </aside>
-            )}
+            ) : null}
             <Transcript
               key={sessionId}
               events={page.events}
               pendingMessage={pending}
               pendingMessagePreviews={history.pendingMessagePreviews}
+              sendPreviewCorrelation={history.sendPreviewCorrelation}
               messageReceiptPhases={history.messageReceiptPhases}
               streamText={liveStreamText}
               streamTextTruncated={live?.streamTextTruncated}
@@ -351,16 +426,11 @@ export function SessionDetail({
               hasEarlier={!!page.next_cursor && !!loadEarlier}
               loadingEarlier={history.loadingEarlier}
               historyDetailTurnId={history.detailTurnId}
+              onIndexEntries={onIndexEntries}
               earlierLabel={labels.earlier}
               agentMark={agentMark}
               onOpenSession={onOpenSession}
-              onLoadEarlier={
-                loadEarlier &&
-                (async (turnId) => {
-                  pause();
-                  await loadEarlier(turnId);
-                })
-              }
+              onLoadEarlier={readEarlier}
             />
             {currentReadState &&
               !result &&
@@ -388,8 +458,9 @@ export function SessionDetail({
             )}
           </div>
         )}
-        {composerArea}
       </section>
+      {/* A focused composer must not scroll the transcript when Chromium reveals its caret. */}
+      {composerArea}
     </div>
   );
 }

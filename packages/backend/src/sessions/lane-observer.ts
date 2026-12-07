@@ -1,6 +1,12 @@
 /** Notifications from session execution to Project Agent orchestration. */
 export type LaneObserver = {
-  taskStarted?(sessionId: string, requestId: string, turnId?: string): void;
+  taskStarted?(
+    sessionId: string,
+    requestId: string,
+    turnId?: string,
+    updateTitle?: boolean,
+    continuation?: boolean,
+  ): void;
   turnEnded(
     sessionId: string,
     turnId: string,
@@ -8,6 +14,8 @@ export type LaneObserver = {
     durationMs: number | null,
     historyTurnId?: string,
     replyText?: string | null,
+    occurredAt?: number,
+    residentTerminal?: true,
   ): void;
   waiting(sessionId: string, turnId: string | null, status: string): void;
   /**

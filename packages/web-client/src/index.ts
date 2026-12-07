@@ -1,3 +1,4 @@
+import type { SessionPermissionOption } from "./session-permission-option";
 import type { SessionCapabilities } from "./session-capabilities";
 import type { SessionQueue, SessionQueueItem } from "./session-queue";
 export type { CodexQueue, CodexQueueItem, SessionQueue, SessionQueueItem } from "./session-queue";
@@ -48,10 +49,14 @@ export {
 } from "./session-stream";
 import { accessRequestPath, readAccessWithStartupRetry, type AccessOptions } from "./access";
 export type { AccessOptions } from "./access";
-export { SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
+export {
+  antigravityPermissionRequiresFullAccess,
+  requestClaudeUpdateSummaries,
+  SESSION_MESSAGE_LIMITS,
+} from "@agentkib/runtime-protocol";
 export { sessionMessageFits, sessionMessageLimit };
 export { mergeCatalogSessions, isStaleCatalogRead, retryStaleCatalogRead } from "./catalog";
-export type { IncompleteSessionSource } from "./catalog";
+export { hasOnlyCatalogScanProgress, type IncompleteSessionSource } from "./catalog";
 export * from "./catalog-patch";
 export {
   claudeModelDisplayName,
@@ -62,6 +67,7 @@ export {
   SESSION_RESOURCE_LIMIT,
 } from "@agentkib/runtime-protocol";
 import type { ConversationTaskSummary } from "./task-summary";
+export * from "./user-todo";
 import { sessionMessageRequestText } from "./message-text";
 import {
   projectAgentAssignmentPath,
@@ -81,11 +87,11 @@ export type {
   ConversationTaskStreamFields,
   ConversationTaskSummary,
 } from "./task-summary";
-
 import {
   managedAgentOf,
   parseRemoteErrorCode,
   CONVERSATION_PROTOCOL_VERSION,
+  requestClaudeUpdateSummaries,
   REMOTE_CAPABILITIES,
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
@@ -327,7 +333,7 @@ export interface ConversationCatalog {
   /** False while one or more source scopes still need verification. Absent on older hosts. */
   complete?: boolean;
   /** Retain cached rows only for these scopes during partial/background refreshes. */
-  incompleteSources?: Array<{ workspaceId: string; agent: string }>;
+  incompleteSources?: import("./catalog").IncompleteSessionSource[];
   /** Registered failures for workspace sources visible to this device. */
   sourceIssues?: ConversationCatalogSourceIssue[];
   sessions: ConversationSessionSummary[];
@@ -386,6 +392,9 @@ export interface Access extends SessionStateAccessFields {
   readStateVersion?: typeof REMOTE_FEATURE_VERSIONS.readStateVersion;
   readStateMarkVersion?: typeof REMOTE_FEATURE_VERSIONS.readStateMarkVersion;
   projectAgentAssignmentVersion?: typeof REMOTE_FEATURE_VERSIONS.projectAgentAssignmentVersion;
+  projectAgentTeamTemplateVersion?: typeof REMOTE_FEATURE_VERSIONS.projectAgentTeamTemplateVersion;
+  sendAdmissionVersion?: number;
+  sendQueueVersion?: typeof REMOTE_FEATURE_VERSIONS.sendQueueVersion;
   taskSummaryVersion?: typeof REMOTE_FEATURE_VERSIONS.taskSummaryVersion;
   /** Host-wide write restrictions. Session reads and provider declarations remain available. */
   disabledSessionProviders?: Partial<Record<ManagedAgent, string>>;
@@ -397,15 +406,10 @@ export interface Access extends SessionStateAccessFields {
     bound: boolean;
     accountId?: string;
   };
-  /** Additive capability; absent on older hosts. */
   historySearch?: true;
-  /** Additive descriptions and bound decisions for paired clients. */
   pendingInteractions?: { version: typeof REMOTE_FEATURE_VERSIONS.pendingInteractions };
   historySearchScope?: string;
-  /**
-   * Notifications from this computer (`/push/subscribe`): present when this pairing can get
-   * them, which needs an account-bound phone on the relay. Additive; absent on older hosts.
-   */
+  /** Additive `/push/subscribe` capability for an account-bound phone on the relay. */
   push?: {
     version: typeof REMOTE_FEATURE_VERSIONS.push;
     subscribed: boolean;
@@ -503,6 +507,12 @@ export interface UsageLimitNotice {
   autoContinues: number;
 }
 export interface Live extends SessionStateLiveFields {
+  /** Managed runtime support for semantic send admission. */
+  sendAdmissionVersion?: number;
+  /** A native command could not write to a temporary directory outside the confirmed workspace. */
+  workspaceResumeRestriction?: "temporary-directory";
+  /** Why an otherwise idle session cannot accept a send. */
+  sendDisabledReason?: string;
   /** A narrower transport ceiling for this session. */
   messageTextLimitBytes?: number;
   sessionId: string;
@@ -669,6 +679,7 @@ export type ControlReceipt =
         recovery?: "orphaned-claude-command";
         /** Verified replacement row, or null when the preview must stop waiting for one. */
         nativeMessageId?: string | null;
+        queuedSubmission?: import("@agentkib/runtime-protocol").QueuedSendAck["queuedSubmission"];
         status?: string;
         reason?: string;
         error?: string;
@@ -725,11 +736,6 @@ export type SessionAction =
   | "open-model-picker";
 /** @deprecated Use SessionAction for managed session operations. */
 export type CodexAction = LegacyCodexAction;
-
-/** Settings-related receipts refresh the composer without reloading the transcript. */
-export function isSessionSettingsAction(kind: string): kind is "settings" | "open-model-picker" {
-  return kind === "settings" || kind === "open-model-picker";
-}
 export type { ClaudePermissionMode };
 export type DevinPermissionMode = "auto" | "accept-edits" | "smart" | "dangerous";
 /**
@@ -774,15 +780,16 @@ export interface ManagedOptions {
     variants?: DevinModelVariantOption[];
   }[];
   /** The model and effort the Agent reports for a new session. */
-  defaults?: { model?: string | null; effort?: string | null; serviceTierId?: string | null };
+  defaults?: {
+    model?: string | null;
+    effort?: string | null;
+    serviceTierId?: string | null;
+    permissionMode?: string | null;
+  };
   serviceTiers?: { id: string; name: string; description?: string }[];
   /** Codex: the execution policies a session can start with. */
   policies?: { id: string; name: string; description?: string }[];
-  permissionModes?: {
-    id: ClaudePermissionMode | DevinPermissionMode;
-    name: string;
-    description?: string;
-  }[];
+  permissionModes?: SessionPermissionOption[];
   /**
    * DeepSeek Harness's Agent presets, chosen only when a session starts. A preset DSH ships has
    * a null `name`; `dshAgentPresetText` in `@agentkib/session-ui` names it.
@@ -859,8 +866,8 @@ export interface ManagedActionBody {
   serviceTierId?: string;
   /** Claude Code: confirm this startup choice against the native catalog for the workspace. */
   verifyStartupModel?: true;
-  /** Claude Code's permission mode, or Devin's, which applies to each whole turn. */
-  permissionMode?: ClaudePermissionMode | DevinPermissionMode;
+  /** The provider's advertised permission mode. */
+  permissionMode?: string;
   /** Codex: the execution policy a new session starts with. */
   policyId?: string;
   /** Codex: run the first turn using the native Plan preset. */
@@ -931,7 +938,7 @@ export interface CodexSettingValues {
   serviceTierId?: string;
   /** Model window limit, independent of this conversation's token consumption. */
   maxContextTokens?: number;
-  permissionMode?: ClaudeObservedPermissionMode | DevinPermissionMode;
+  permissionMode?: string;
 }
 export type SessionSettingValues = CodexSettingValues;
 /** @deprecated Use SessionSettings. */
@@ -954,7 +961,7 @@ export interface CodexSessionSettings {
     modelId?: string;
     effort?: string;
     serviceTierId?: string;
-    permissionMode?: ClaudePermissionMode | DevinPermissionMode;
+    permissionMode?: string;
   };
   writable: {
     model: SessionFeatureAvailability;
@@ -981,13 +988,7 @@ export interface CodexSessionSettings {
     }[];
     policies: { id: string; name: string; description?: string }[];
     serviceTiers: { id: string; name: string; description?: string }[];
-    permissionModes?: {
-      id: ClaudePermissionMode | DevinPermissionMode;
-      name: string;
-      description?: string;
-      /** The host can disable a mode for this model or policy. */
-      available?: boolean;
-    }[];
+    permissionModes?: SessionPermissionOption[];
   };
   usage?: ContextUsage;
 }
@@ -1074,7 +1075,7 @@ export interface CodexActionBody {
 export interface SessionActionBody extends Omit<CodexActionBody, "effort"> {
   effort?: string | null;
   expectedSettingsScope?: string;
-  permissionMode?: ClaudePermissionMode | DevinPermissionMode;
+  permissionMode?: string;
   handoffConfirmed?: true;
   expectedQueueAppendScope?: string;
 }
@@ -1099,19 +1100,7 @@ export interface SessionActionResult {
   context?: unknown;
 }
 
-export function matchesSettingsAck(
-  result: SessionActionResult | null | undefined,
-  requestId: string,
-  sessionId: string,
-  runtimeBootId?: string,
-): result is SessionActionResult & { accepted: true; requestId: string; sessionId: string } {
-  return (
-    result?.accepted === true &&
-    result.requestId === requestId &&
-    result.sessionId === sessionId &&
-    (!runtimeBootId || result.runtimeBootId === runtimeBootId)
-  );
-}
+export { isSessionSettingsAction, matchesSettingsAck } from "./settings-receipt";
 
 /** Trusted desktop transport. It implements the same public request projections. */
 export interface ConversationClientBridge {
@@ -1138,6 +1127,7 @@ export class WebClient {
     private readonly transport?: typeof fetch,
     connection: WebConnection | string = { type: "same-origin" },
     private readonly bridge?: ConversationClientBridge,
+    private readonly options: { claudeUpdates?: boolean } = {},
   ) {
     this.connection = resolveWebConnection(connection);
     this.origin = this.connection.type === "lan-http" ? this.connection.origin : "";
@@ -1215,6 +1205,11 @@ export class WebClient {
       credentials: this.connection.type === "lan-http" ? "omit" : "same-origin",
       redirect: "error",
       cache: "no-store",
+      ...(operation === REMOTE_REQUEST_PATH.managedAction &&
+        typeof body === "object" &&
+        body !== null &&
+        "operation" in body &&
+        body.operation === "settings" && { keepalive: true }),
       signal: signal ?? AbortSignal.timeout(this.connection.type === "lan-http" ? 15000 : 25000),
       headers: this.headers(body),
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -1297,8 +1292,10 @@ export class WebClient {
     }
     if (this.bridge) return this.bridge.stream(sessionId, handlers);
     const query = new URLSearchParams({ protocolVersion: String(CONVERSATION_PROTOCOL_VERSION) });
-    if (sessionId) query.set("sessionId", sessionId);
-    else {
+    if (sessionId) {
+      query.set("sessionId", sessionId);
+      if (this.options.claudeUpdates) requestClaudeUpdateSummaries(query);
+    } else {
       if (catalogPatch) query.set("catalogPatch", catalogPatch === 2 ? "2" : "1");
       if (taskSummary) query.set("taskSummary", "1");
     }
@@ -1752,6 +1749,7 @@ export class WebClient {
   events(sessionId: string, cursor?: string, signal?: AbortSignal) {
     const q = new URLSearchParams({ sessionId, limit: "50" });
     if (cursor) q.set("cursor", cursor);
+    if (this.options.claudeUpdates) requestClaudeUpdateSummaries(q);
     return this.request<ConversationEventPage>(
       `${REMOTE_REQUEST_PATH.events}?${q}`,
       undefined,
@@ -1795,7 +1793,7 @@ export async function sessionManagementFeatures(
   const features: SessionManagementFeatures = capabilities.reason
     ? { sessionReason: capabilities.reason }
     : {};
-  for (const action of sessionManagementCapabilities(agent)) {
+  for (const action of sessionManagementCapabilities(agent, capabilities)) {
     const feature = capabilities.features[action];
     if (feature) features[action] = feature;
   }

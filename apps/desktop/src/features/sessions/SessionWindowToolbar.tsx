@@ -4,7 +4,6 @@ import { isLiveSessionAgent } from "@agentkib/web-client";
 import { navigationStyles } from "@/components/navigationStyles";
 import {
   ArrowUpRight,
-  LayoutDashboard,
   LoaderCircle,
   MoreHorizontal,
   Plus,
@@ -27,8 +26,13 @@ import { useHistoryContinuation } from "./useHistoryContinuation";
 import { useSessionHub } from "./SessionHubContext";
 import { hasDesktopConversation } from "@/core/conversation-bridge";
 import { useSessionViewStore } from "./session-view-store";
+import { getShortcutDefinition, ariaShortcut } from "@/core/keyboard-shortcuts";
+import {
+  startDesktopNewSession,
+  useDesktopNewSessionEntry,
+} from "./new-session/desktop-new-session-entry";
 
-export function SessionWindowToolbar() {
+export function SessionWindowToolbar({ sidebarVisible = true }: { sidebarVisible?: boolean } = {}) {
   const { locale, tr } = useI18n();
   const hub = useSessionHub();
   const selected = hub.selected;
@@ -36,43 +40,22 @@ export function SessionWindowToolbar() {
   const creating = useSessionViewStore((state) => state.creatingConversation);
   const terminalEntry = useSessionViewStore((state) => state.terminalEntry);
   const desktopConversation = hasDesktopConversation();
-  const canCreate = desktopConversation && hub.localEnabled;
-  const createConversation = () => {
-    // Started from a session, the new one defaults to that session's workspace and Agent.
-    useSessionViewStore
-      .getState()
-      .setCreatingConversation(
-        true,
-        selected && !selected.remote
-          ? { workspaceId: selected.workspace_id, agent: selected.agent }
-          : undefined,
-      );
-    hub.select();
-  };
+  const entry = useDesktopNewSessionEntry(hub);
+  const canCreate = entry.state === "ready";
+  const showNewSession = canCreate && (!selected || creating);
   const { canContinue, continueSession, checking } = useHistoryContinuation(
     selected,
     workspace,
     hub.historyRevision,
   );
   const showContinuationSpinner = useDelayedBusy(checking);
-  if (!selected)
+  if (!selected || showNewSession)
     return (
       <div className={navigationStyles.appToolbarContent}>
         <div className={navigationStyles.appToolbarBreadcrumb} aria-label={tr("common.breadcrumb")}>
-          {tr(creating ? "sessions.newConversation" : "sessions.nav")}
+          {tr(showNewSession ? "sessions.newConversation" : "sessions.nav")}
         </div>
         <div data-session-window-pending-slot className="flex shrink-0 items-center empty:hidden" />
-        {canCreate && !creating && (
-          <Button
-            variant="outline"
-            size="icon"
-            aria-label={tr("sessions.newConversation")}
-            title={tr("sessions.newConversation")}
-            onClick={createConversation}
-          >
-            <Plus size={17} />
-          </Button>
-        )}
       </div>
     );
   const interactive =
@@ -82,7 +65,7 @@ export function SessionWindowToolbar() {
     isLiveSessionAgent(selected.agent);
   const terminal =
     interactive && terminalEntry?.sessionId === selected.id ? terminalEntry : undefined;
-  const primaryActions = canCreate || canContinue || checking;
+  const primaryActions = canContinue || checking;
   return (
     <div
       data-session-window-session={interactive ? selected.id : undefined}
@@ -107,13 +90,15 @@ export function SessionWindowToolbar() {
         )}
       </div>
       <div className="session-window-actions flex shrink-0 items-center gap-2 empty:hidden">
-        {canCreate && (
+        {!sidebarVisible && (
           <Button
             variant="outline"
             size="icon"
             aria-label={tr("sessions.newConversation")}
             title={tr("sessions.newConversation")}
-            onClick={createConversation}
+            aria-keyshortcuts={ariaShortcut(getShortcutDefinition("new-session"))}
+            disabled={!canCreate}
+            onClick={() => startDesktopNewSession(hub)}
           >
             <Plus size={17} />
           </Button>
@@ -131,18 +116,13 @@ export function SessionWindowToolbar() {
             className={navigationStyles.appToolbarMore}
             aria-label={tr("common.moreActions")}
             data-dialog-return-focus="true"
+            disabled={!primaryActions && !interactive}
           >
             <MoreHorizontal size={18} />
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="min-w-56">
             {primaryActions && (
               <DropdownMenuGroup>
-                {canCreate && (
-                  <DropdownMenuItem onClick={createConversation}>
-                    <Plus size={15} />
-                    {tr("sessions.newConversation")}
-                  </DropdownMenuItem>
-                )}
                 {(canContinue || checking) && (
                   <DropdownMenuItem disabled={checking} onClick={continueSession}>
                     {showContinuationSpinner ? (
@@ -190,18 +170,6 @@ export function SessionWindowToolbar() {
                 </DropdownMenuGroup>
               </>
             )}
-            {(primaryActions || interactive) && <DropdownMenuSeparator />}
-            <DropdownMenuGroup>
-              <DropdownMenuItem
-                onClick={() => {
-                  useSessionViewStore.getState().setCreatingConversation(false);
-                  hub.select();
-                }}
-              >
-                <LayoutDashboard size={15} />
-                {tr("sessions.backOverview")}
-              </DropdownMenuItem>
-            </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
       </div>

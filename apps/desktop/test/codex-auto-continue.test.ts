@@ -54,6 +54,9 @@ import {
   saveManagedRecord,
 } from "../../../packages/backend/src/managed-ledger";
 import { ManagedCodexState } from "../../../packages/backend/src/agents/codex/managed-codex-state";
+import { ManagedCodexEventBridge } from "../../../packages/backend/src/agents/codex/managed-codex-event-bridge";
+import * as runtimeActivity from "../../../packages/backend/src/local-runtime-activity";
+import { parseLocalRuntimeTraceRow } from "../../../packages/backend/src/local-runtime-trace";
 import {
   acquireManagedSessionLease,
   acquirePortableFileLease,
@@ -69,6 +72,7 @@ import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
+import * as reportDelivery from "../../../packages/backend/src/report-delivery";
 import { projectAgentFixture } from "./fixtures/project-agent";
 import { reserveColdWorkerRestart } from "./fixtures/worker-restart-lease";
 
@@ -291,6 +295,7 @@ function fixture(
         return collaborationModes;
       }
       if (method === "thread/goal/get") return { goal: null };
+      if (method === "account/read") return { account: { type: "chatgpt" } };
       if (method === "account/rateLimits/read") {
         if (rateLimits instanceof Error) throw rateLimits;
         return rateLimits;
@@ -800,7 +805,10 @@ describe("restarting an AgentKib Codex worker", () => {
 });
 
 describe("a Codex Project Agent's thread", () => {
-  async function queuedWorker(change: (server: EventEmitter, turnId: string) => void) {
+  async function queuedWorker(
+    change: (server: EventEmitter, turnId: string) => void,
+    observedBootId?: string,
+  ) {
     const f = fixture();
     expect(await f.send()).toMatchObject({ accepted: true });
     expect(await f.sendWithState(await f.live(), { operation: "queue-add" })).toMatchObject({
@@ -826,11 +834,15 @@ describe("a Codex Project Agent's thread", () => {
           expect(intent).toBe("codex-worker-turn");
           expect(request.expectedRevision).toBe(before.revision);
           expect(request.turnId).toBe(turnId);
+          expect(request.runtimeBootId).toBe(observedBootId ?? before.runtimeBootId);
           change(server, turnId);
           await f.live();
           return provider.workerTurnSend(request);
         },
-        live: f.live,
+        workerReceipt: (receipt, deviceId) => provider.receipt(receipt, deviceId),
+        live: observedBootId
+          ? async () => ({ ...(await f.live()), runtimeBootId: observedBootId })
+          : f.live,
         events: async () => [],
         session: (sessionId) =>
           sessionId === worker ? { agent: "codex", workspaceId: "workspace", title: null } : null,
@@ -861,6 +873,42 @@ describe("a Codex Project Agent's thread", () => {
     ["steer", "steer", "turn/steer"],
     ["queue", "queue-add", "thread/queue/add"],
   ] as const)("Project Agent %s of a native queued turn", (mode, operation, nativeMethod) => {
+    it("refuses a logged-out follow-up before writing and rechecks on a new attempt", async () => {
+      const { f, lead } = await queuedWorker(workerUsage);
+      let verified = false;
+      f.intercept((method, params) => {
+        if (method === "account/read") return { account: verified ? { type: "apiKey" } : null };
+        if (method === "turn/steer") return { turnId: params.expectedTurnId };
+      });
+      const request = { worker: "worker-1", mode, text: "New instruction" };
+      const sent = () => f.methods.filter((method) => method === nativeMethod).length;
+      const before = sent();
+      const refused = await lead.call("project-agent", "worker_send", request);
+      expect(JSON.parse(refused.text)).toMatchObject({
+        accepted: false,
+        reason: "account_unavailable",
+        operation,
+      });
+      expect(sent()).toBe(before);
+      verified = true;
+      const live = await f.live();
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      const accepted = await provider.workerTurnSend({
+        operation,
+        sessionId: f.summary.id,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        turnId: live.turnId,
+        experimentalEnabled: true,
+        text: request.text,
+      });
+      expect(accepted).toMatchObject({ accepted: true });
+      expect(f.methods.filter((method) => method === "account/read")).toHaveLength(2);
+      expect(sent()).toBe(before + 1);
+    });
+
     it("accepts same-turn usage and streamed output updates across admission and dispatch", async () => {
       const { f, lead, server, turnId, before } = await queuedWorker(workerUsage);
       server.emit("notification", {
@@ -952,6 +1000,59 @@ describe("a Codex Project Agent's thread", () => {
       },
     );
 
+    it("records an undispatched receipt when the turn changes before the command is claimed", async () => {
+      const { f, lead } = await queuedWorker((server, turnId) => {
+        server.emit("notification", {
+          method: "turn/started",
+          params: { threadId: nativeId, turn: { id: "replacement-turn", status: "inProgress" } },
+        });
+        server.complete({ id: turnId });
+      });
+      const priorCalls = f.methods.filter((method) => method === nativeMethod).length;
+      const result = JSON.parse(
+        (
+          await lead.call("project-agent", "worker_send", {
+            worker: "worker-1",
+            mode,
+            text: "This instruction was admitted against the previous turn.",
+          })
+        ).text,
+      );
+      expect(result).toMatchObject({
+        accepted: false,
+        operation,
+        controlOutcome: "not-dispatched",
+        reason: "stale-or-disabled-control",
+      });
+      expect(
+        readControlReceipt(f.root, { requestId: result.requestId, deviceId: "fixture" }),
+      ).toMatchObject({ status: "not-dispatched", operation });
+      expect(f.methods.filter((method) => method === nativeMethod)).toHaveLength(priorCalls);
+    });
+
+    it("records an undispatched receipt when the worker's observed boot has expired", async () => {
+      const previousBoot = "previous-boot";
+      const { f, lead, before } = await queuedWorker(() => {}, previousBoot);
+      expect(before.runtimeBootId).not.toBe(previousBoot);
+      const priorCalls = [...f.methods];
+      const reply = await lead.call("project-agent", "worker_send", {
+        worker: "worker-1",
+        mode,
+        text: "This instruction was based on the previous runtime boot.",
+      });
+      const result = JSON.parse(reply.text);
+      expect(result, reply.text).toMatchObject({
+        accepted: false,
+        operation,
+        controlOutcome: "not-dispatched",
+        reason: "stale-or-disabled-control",
+      });
+      expect(
+        readControlReceipt(f.root, { requestId: result.requestId, deviceId: "fixture" }),
+      ).toMatchObject({ status: "not-dispatched", operation });
+      expect(f.methods).toEqual(priorCalls);
+    });
+
     it("keeps strict public revision checks for a direct control", async () => {
       const { f, server, turnId, before } = await queuedWorker(() => {});
       workerUsage(server, turnId);
@@ -963,6 +1064,91 @@ describe("a Codex Project Agent's thread", () => {
       expect(f.methods.filter((method) => method === nativeMethod)).toHaveLength(priorCalls);
     });
   });
+
+  it.each(["queued", "already started", "assignment removed"] as const)(
+    "checks a lost Worker queue acknowledgement when %s",
+    async (evidence) => {
+      const { f, lead } = await queuedWorker(() => {});
+      let submitted: unknown;
+      const transcript = path.join(f.root, "queue-proof.jsonl");
+      f.readers.verifiedCodexReadTranscript = () =>
+        evidence === "already started" ? transcript : null;
+      writeFileSync(transcript, f.history);
+
+      let visible = false;
+      const unrelated = randomUUID();
+      f.intercept((method, params) => {
+        if (method === "thread/queue/add") {
+          submitted = params.clientUserMessageId;
+          return new Error("queue response lost");
+        }
+        if (method === "thread/queue/list") {
+          if (visible && evidence === "assignment removed")
+            lead.removeWorker("project-agent", f.summary.id);
+          return {
+            data: [{ id: "native-queued", clientUserMessageId: visible ? submitted : unrelated }],
+            nextCursor: null,
+          };
+        }
+      });
+      const result = JSON.parse(
+        (
+          await lead.call("project-agent", "worker_send", {
+            worker: "worker-1",
+            text: "Queued Worker follow-up",
+          })
+        ).text,
+      );
+      expect(result).toMatchObject({
+        accepted: false,
+        controlOutcome: "unknown",
+        operation: "queue-add",
+      });
+      expect(submitted).toBe(result.requestId);
+      const before = f.methods.filter((method) => method === "thread/queue/add").length;
+      const inspect = (requestId: string) =>
+        lead.call("project-agent", "worker_read", {
+          worker: "worker-1",
+          requestId,
+        });
+      expect(await inspect(unrelated)).toMatchObject({ isError: true });
+      expect(JSON.parse((await inspect(result.requestId)).text)).toEqual({
+        worker: "worker-1",
+        receipt: { requestId: result.requestId, controlOutcome: "unknown" },
+      });
+
+      if (evidence !== "already started") visible = true;
+      else
+        writeFileSync(
+          transcript,
+          f.history +
+            JSON.stringify({
+              type: "event_msg",
+              payload: {
+                type: "item_completed",
+                thread_id: nativeId,
+                turn_id: "later-turn",
+                item: { type: "UserMessage", client_id: result.requestId },
+              },
+            }) +
+            "\n",
+        );
+      const checked = await inspect(result.requestId);
+      if (evidence === "assignment removed") {
+        expect(checked).toMatchObject({ isError: true });
+        expect(JSON.parse(checked.text)).not.toHaveProperty("receipt");
+      } else {
+        expect(JSON.parse(checked.text)).toEqual({
+          worker: "worker-1",
+          receipt: { requestId: result.requestId, controlOutcome: "accepted" },
+        });
+        expect(
+          readControlReceipt(f.root, { requestId: result.requestId, deviceId: "fixture" }),
+        ).toMatchObject({ status: "accepted", operation: "queue-add", ack: { reconciled: true } });
+      }
+      expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(before);
+    },
+  );
 
   it.each(["idle retirement", "backend shutdown"] as const)(
     "starts the first assigned Worker task after %s closes its unwritten native thread",
@@ -1187,6 +1373,381 @@ describe("a Codex Project Agent's thread", () => {
     await vi.waitFor(async () =>
       expect(await lead("lead-status")).toMatchObject({ lead: { paused: false, autoTurns: 1 } }),
     );
+  });
+
+  it.each([
+    "idle retirement",
+    "explicit release",
+    "cold release refused",
+    "release racing idle retirement",
+    "external writer without follower",
+    "connected external writer",
+    "external writer during resume",
+    "failed lead lookup",
+  ] as const)("routes a Worker completion to the Codex Lead after %s", async (scenario) => {
+    vi.useFakeTimers();
+    const f = fixture(true);
+    const sessionId = f.summary.id;
+    expect(await f.send()).toMatchObject({ accepted: true });
+    f.servers.at(-1)!.complete();
+    expect(await f.live()).toMatchObject({ status: "idle" });
+    await f.web.closeAsync();
+
+    const workerId = "offline-worker";
+    saveManagedRecord(f.root, {
+      ...readManagedRecord(f.root, sessionId)!,
+      id: workerId,
+      native_id: null,
+      adopted: false,
+    });
+    writeFileSync(
+      path.join(f.root, "preferences.json"),
+      JSON.stringify({ session_index_enabled: false, session_content_search_enabled: false }),
+    );
+    vi.spyOn(McpHub.prototype, "start").mockResolvedValue();
+    vi.spyOn(RemoteAgent.prototype, "start").mockResolvedValue();
+    const observe = vi.spyOn(WebReadRequests.prototype, "observeLanes");
+    const ended = vi.spyOn(OrchestrationService.prototype, "laneTurnEnded");
+    const backend = new TypeScriptBackend({ HOME: f.home, CODEX_HOME: f.home, PATH: f.bin });
+    cleanups.push(() => backend.closeAsync());
+
+    const rpc = async (method: string, params: unknown) => {
+      const response = await backend.handleAsync({
+        jsonrpc: "2.0",
+        id: randomUUID(),
+        method,
+        params,
+      });
+      expect(response.error).toBeUndefined();
+      return response.result;
+    };
+    const deviceId = "agentkib-local-owner";
+    const lead = (operation: string, fields: Record<string, unknown> = {}) =>
+      rpc("session.request", {
+        host: { target: "claude-code", request: { operation, sessionId, deviceId, ...fields } },
+      });
+    const codex = (request: Record<string, unknown>) =>
+      rpc("session.request", {
+        host: { request: { sessionId, experimentalEnabled: true, ...request } },
+      });
+    await rpc("backend.initialize", { dataDir: f.root });
+    expect(await lead("lead-assign-workers", { workers: [workerId] })).toMatchObject({
+      capable: true,
+      lead: { workers: [{ sessionId: workerId }] },
+    });
+    const state = (await codex({ operation: "live" })) as Record<string, unknown>;
+    expect(
+      await codex({
+        operation: "send",
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId: state.runtimeBootId,
+        expectedRevision: state.revision,
+        text: "Start the unattended Lead",
+      }),
+    ).toMatchObject({ accepted: true });
+    const oldRunner = f.servers.at(-1)!;
+    oldRunner.complete();
+    expect(await codex({ operation: "live" })).toMatchObject({ status: "idle" });
+    const releaseRequestId = randomUUID();
+    const release = () =>
+      rpc("session.request", {
+        host: {
+          target: "codex",
+          request: { operation: "release", sessionId, requestId: releaseRequestId, deviceId },
+        },
+      });
+    let racingRelease: Promise<unknown> | undefined;
+    const releaseSnapshot = Promise.withResolvers<void>();
+    if (scenario === "release racing idle retirement") {
+      cleanups.push(releaseSnapshot.resolve);
+      const snapshot = ManagedCodexEventBridge.prototype.snapshot;
+      const ready = Promise.withResolvers<void>();
+      let reads = 0;
+      vi.spyOn(ManagedCodexEventBridge.prototype, "snapshot").mockImplementation(async function (
+        this: ManagedCodexEventBridge,
+        ...args
+      ) {
+        const live = await snapshot.apply(this, args);
+        if (this.session === oldRunner && ++reads === 2) {
+          ready.resolve();
+          await releaseSnapshot.promise;
+        }
+        return live;
+      });
+      racingRelease = release();
+      await ready.promise;
+    }
+    const originalLeadLookup = OrchestrationService.prototype.leadPauseReason;
+    const leadLookup = vi.spyOn(OrchestrationService.prototype, "leadPauseReason");
+    const recordTrace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+    if (scenario === "failed lead lookup")
+      leadLookup.mockImplementation(function (this: OrchestrationService, id) {
+        if (id === sessionId && oldRunner.closed) throw new Error("fixture registry read failed");
+        return originalLeadLookup.call(this, id);
+      });
+    const closed = Promise.withResolvers<void>();
+    oldRunner.once("close", closed.resolve);
+    if (scenario === "explicit release")
+      expect(await release()).toMatchObject({ accepted: true, released: true });
+    else await vi.advanceTimersByTimeAsync(61_000);
+    await closed.promise;
+    expect(oldRunner.closed).toBe(true);
+    acquireManagedSessionLease(f.root, sessionId)();
+    if (racingRelease) {
+      releaseSnapshot.resolve();
+      const first = await racingRelease;
+      const receipt = await rpc("control.receipt", { requestId: releaseRequestId, deviceId });
+      const replay = await release();
+      const refusal = {
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "session-retiring",
+        requestId: releaseRequestId,
+      };
+      expect({ first, receipt, replay }).toMatchObject({
+        first: refusal,
+        receipt: {
+          found: true,
+          requestId: releaseRequestId,
+          operation: "release",
+          sessionId,
+          status: "not-dispatched",
+          ack: refusal,
+        },
+        replay: refusal,
+      });
+      expect(replay).toEqual(first);
+      expect(readManagedRecord(f.root, sessionId)?.released).toBe(false);
+      return;
+    }
+    if (scenario === "failed lead lookup") {
+      expect(leadLookup).toHaveBeenCalledWith(sessionId);
+      expect(readManagedRecord(f.root, sessionId)).toMatchObject({
+        released: false,
+        snapshot: { status: "idle" },
+      });
+      const traces = recordTrace.mock.calls
+        .map(([event]) => parseLocalRuntimeTraceRow({ v: 1, at: 0, ...event }))
+        .filter((row) => row?.kind === "request" && row.method === "codex.idle-retirement");
+      expect(traces).toEqual([
+        {
+          v: 1,
+          at: 0,
+          kind: "request",
+          method: "codex.idle-retirement",
+          durationMs: expect.any(Number),
+          stage: "lead-registration-read",
+          outcome: "failed",
+          reason: "request_failed",
+        },
+      ]);
+      return;
+    }
+    const coldResumeCount = () => f.methods.filter((method) => method === "thread/resume").length;
+    const previousResumes = coldResumeCount();
+    expect(await lead("lead-status")).toMatchObject({
+      lead: { workers: [{ sessionId: workerId }] },
+    });
+    if (scenario === "idle retirement")
+      expect(await codex({ operation: "live" })).toMatchObject({
+        status: "idle",
+        sendEnabled: true,
+      });
+    if (scenario === "cold release refused") {
+      const result = await release();
+      expect(result).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "recovery-required",
+      });
+      expect(coldResumeCount()).toBe(previousResumes);
+      expect(readManagedRecord(f.root, sessionId)?.released).toBe(false);
+      return;
+    }
+
+    const followerWrite = vi.fn(
+      async (_method: string, _params: unknown, _revision: number, onDispatch: () => void) => {
+        onDispatch();
+        return {};
+      },
+    );
+    let dropLock: (() => void) | undefined;
+    const holdLock = () => {
+      const dir = path.join(f.home, "thread-writer-locks");
+      mkdirSync(dir, { recursive: true });
+      dropLock = acquirePortableFileLease(path.join(dir, nativeId + ".lock"));
+      cleanups.push(dropLock);
+    };
+    if (scenario === "external writer without follower") holdLock();
+    const external =
+      scenario === "connected external writer" || scenario === "external writer during resume";
+    if (external) {
+      vi.spyOn(CodexFollowerConnection, "supported").mockReturnValue(true);
+      vi.spyOn(codexFollowerLocks, "acquireCodexFollowerOperationLock").mockReturnValue(() => {});
+      const state = new CodexFollowerState(nativeId, "fixture-owner");
+      state.notification({
+        type: "broadcast",
+        sourceClientId: "fixture-owner",
+        method: "thread-stream-state-changed",
+        version: 11,
+        params: {
+          conversationId: nativeId,
+          hostId: "local",
+          change: {
+            type: "snapshot",
+            revision: 4,
+            conversationState: {
+              id: nativeId,
+              hostId: "local",
+              requests: [],
+              threadRuntimeStatus: { type: "idle" },
+              turns: [],
+            },
+          },
+        },
+      });
+      const bridge = {
+        connected: true,
+        selectedState: state,
+        connection: { clientId: "fixture-follower", desktopVersion: "26.1121.1" },
+        observeLive: async () => state,
+        refresh: async () => state,
+        mutate: followerWrite,
+        close() {
+          this.connected = false;
+        },
+      };
+      f.follower.mockResolvedValue(bridge as unknown as CodexFollowerBridge);
+      if (scenario === "connected external writer") {
+        holdLock();
+        expect(await codex({ operation: "live" })).toMatchObject({
+          executionMode: "codex-follower",
+          sendEnabled: true,
+        });
+      } else {
+        f.intercept((method) => {
+          if (method !== "thread/resume" || dropLock) return;
+          holdLock();
+          return new CodexAppServerError({
+            code: -32600,
+            message: "fixture thread already has an active writer",
+          });
+        });
+      }
+    }
+
+    const terminalReport = () =>
+      f.requests.filter(
+        ({ method, params }) =>
+          method === "turn/start" && JSON.stringify(params).includes("Synthetic terminal reply"),
+      );
+    const observer = observe.mock.lastCall![0]!;
+    const completeWorker = () => {
+      observer.turnEnded(
+        workerId,
+        "worker-terminal",
+        "completed",
+        null,
+        undefined,
+        "Synthetic terminal reply",
+      );
+      return ended.mock.results.at(-1)!.value;
+    };
+    let settled = Promise.withResolvers<reportDelivery.ReportFailure | undefined>();
+    const trace = reportDelivery.traceReportDelivery;
+    vi.spyOn(reportDelivery, "traceReportDelivery").mockImplementation((start, failure) => {
+      trace(start, failure);
+      settled.resolve(failure);
+    });
+    const reportState = async () => {
+      const { lead: overview } = (await lead("lead-status")) as {
+        lead: { autoTurns: number; pendingReports: number };
+      };
+      return {
+        autoTurns: overview.autoTurns,
+        pendingReports: overview.pendingReports,
+        leadReleased: readManagedRecord(f.root, sessionId)?.released,
+        nativeReports: terminalReport().length,
+      };
+    };
+    await completeWorker();
+    const firstFailure = await settled.promise;
+    if (scenario === "connected external writer" || scenario === "external writer during resume") {
+      expect(firstFailure).toBeUndefined();
+      expect(followerWrite).toHaveBeenCalledOnce();
+      expect(followerWrite).toHaveBeenCalledWith(
+        "thread-follower-start-turn",
+        expect.objectContaining({
+          conversationId: nativeId,
+          turnStart: {
+            request: expect.objectContaining({
+              input: [
+                expect.objectContaining({
+                  text: expect.stringContaining("Synthetic terminal reply"),
+                }),
+              ],
+            }),
+          },
+        }),
+        4,
+        expect.any(Function),
+      );
+      expect(await reportState()).toEqual({
+        autoTurns: 1,
+        pendingReports: 0,
+        leadReleased: false,
+        nativeReports: 0,
+      });
+      expect(coldResumeCount()).toBe(
+        previousResumes + (scenario === "external writer during resume" ? 1 : 0),
+      );
+      await completeWorker();
+      expect(followerWrite).toHaveBeenCalledOnce();
+      return;
+    }
+    if (scenario !== "idle retirement") {
+      expect(firstFailure).toBeDefined();
+      expect(await reportState()).toEqual({
+        autoTurns: 0,
+        pendingReports: 1,
+        leadReleased: scenario === "explicit release",
+        nativeReports: 0,
+      });
+      expect(followerWrite).not.toHaveBeenCalled();
+      expect(coldResumeCount()).toBe(previousResumes);
+      if (scenario === "explicit release") {
+        settled = Promise.withResolvers();
+        await vi.advanceTimersByTimeAsync(45_000);
+        expect(await settled.promise).toMatchObject({
+          phase: "route",
+          code: "session-unavailable",
+        });
+        expect(await reportState()).toMatchObject({ pendingReports: 1, nativeReports: 0 });
+        expect(coldResumeCount()).toBe(previousResumes);
+        return;
+      }
+      expect(dropLock).toBeDefined();
+      dropLock!();
+      settled = Promise.withResolvers();
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(await settled.promise).toBeUndefined();
+    } else {
+      expect(firstFailure).toBeUndefined();
+    }
+    expect(await reportState()).toEqual({
+      autoTurns: 1,
+      pendingReports: 0,
+      leadReleased: false,
+      nativeReports: 1,
+    });
+    expect(coldResumeCount()).toBe(previousResumes + 1);
+    expect(
+      f.requests.filter(({ method }) => method === "thread/resume").at(-1)?.params,
+    ).toMatchObject({ threadId: nativeId });
+    await completeWorker();
+    expect(followerWrite).not.toHaveBeenCalled();
+    expect(terminalReport()).toHaveLength(1);
   });
 
   it("coalesces cold reads for the same catalog and waits for a reader across directories", async () => {
@@ -1493,12 +2054,15 @@ describe("a Codex Project Agent's thread", () => {
     const listed = await request({ id: 2, method: "tools/list" });
     const { result } = await listed.json();
     expect(result.tools.map(({ name }: { name: string }) => name)).toEqual([
+      "worker_review",
       "worker_list",
       "worker_send",
       "worker_read",
       "worker_settings",
       "worker_stop",
       "worker_restart",
+      "worker_notice",
+      "worker_usertodo",
     ]);
     // Released while its turn runs: the thread starts again once the turn ends.
     enabled = false;
@@ -6906,7 +7470,9 @@ describe("Codex Desktop follow", () => {
       4,
       expect.any(Function),
     );
-    expect(f.start).not.toHaveBeenCalled();
+    expect(f.methods).toContain("account/read");
+    expect(f.methods).not.toContain("thread/resume");
+    expect(f.methods).not.toContain("thread/start");
   });
 
   it("queues without dispatching when the Codex app does not take the thread", async () => {
@@ -7538,6 +8104,36 @@ describe("a managed Codex turn that meets the usage limit", () => {
       })) as { features: Record<string, { available: boolean; reason?: string }> }
     ).features;
 
+  it("keeps the Worker on quota hold while the native account limit is being read", async () => {
+    const f = fixture();
+    const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+    const reading = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<ReturnType<typeof windows>>();
+    f.intercept((method) => {
+      if (method !== "account/rateLimits/read") return;
+      reading.resolve();
+      return reply.promise;
+    });
+    expect(await f.send()).toMatchObject({ accepted: true });
+    meetLimit(f);
+    try {
+      await reading.promise;
+      expect(await provider.workerLive(f.summary.id, false)).toMatchObject({
+        usageLimit: null,
+        usageLimitPending: true,
+      });
+    } finally {
+      reply.resolve(windows(Math.floor(Date.now() / 1000) + 86_400));
+    }
+    await vi.waitFor(async () =>
+      expect(await provider.workerLive(f.summary.id, false)).toMatchObject({
+        usageLimit: { kind: "five-hour" },
+      }),
+    );
+    expect(await provider.workerLive(f.summary.id, false)).not.toHaveProperty("usageLimitPending");
+    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+  });
+
   it("reports a weekly limit once after retiring and reading a Worker and denying delegated sends", async () => {
     vi.useFakeTimers();
     vi.spyOn(Math, "random").mockReturnValue(0);
@@ -7723,9 +8319,29 @@ describe("a managed Codex turn that meets the usage limit", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldAdvanceTime: true });
     vi.spyOn(Math, "random").mockReturnValue(0);
     const f = fixture();
+    const taskStarted = vi.fn();
+    f.web.observeLanes({ taskStarted, turnEnded: vi.fn(), waiting: vi.fn() });
+    const starts = () => f.requests.filter(({ method }) => method === "turn/start");
+    const echoStart = (turnId: string) => {
+      const { clientUserMessageId } = starts().at(-1)!.params as { clientUserMessageId: string };
+      expect(clientUserMessageId).toEqual(expect.any(String));
+      f.servers.at(-1)!.emit("notification", {
+        method: "item/started",
+        params: {
+          threadId: nativeId,
+          turnId,
+          item: { id: clientUserMessageId, type: "userMessage", clientId: clientUserMessageId },
+        },
+      });
+      return clientUserMessageId;
+    };
     const resetsAt = Math.floor(Date.now() / 1000) + 3600;
     f.setRateLimits(windows(resetsAt));
     expect(await f.send()).toMatchObject({ accepted: true });
+    const original = echoStart("new-turn");
+    await vi.waitFor(() =>
+      expect(taskStarted.mock.calls).toEqual([[f.summary.id, original, "new-turn"]]),
+    );
     meetLimit(f);
     await vi.waitFor(async () =>
       expect(await f.live()).toMatchObject({
@@ -7742,7 +8358,9 @@ describe("a managed Codex turn that meets the usage limit", () => {
       }),
     );
     expect((await features(f))["usage-limit-cancel"]).toEqual({ available: true });
-    const starts = () => f.requests.filter(({ method }) => method === "turn/start");
+    f.intercept((method) => {
+      if (method === "turn/start") return { turn: { id: "continued-turn", status: "inProgress" } };
+    });
     expect(starts()).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(3600_000 + 30_000);
     await vi.waitFor(() => expect(starts()).toHaveLength(2));
@@ -7750,8 +8368,16 @@ describe("a managed Codex turn that meets the usage limit", () => {
     await vi.waitFor(async () =>
       expect((await f.live()).usageLimit).toMatchObject({ continueAt: null, autoContinues: 1 }),
     );
+    const resumed = echoStart("continued-turn");
+    expect(resumed).not.toBe(original);
+    await vi.waitFor(() =>
+      expect(taskStarted.mock.calls).toEqual([
+        [f.summary.id, original, "new-turn"],
+        [f.summary.id, resumed, "continued-turn", undefined, true],
+      ]),
+    );
     // The continue went through: the limit is over.
-    f.servers.at(-1)!.complete();
+    f.servers.at(-1)!.complete({ id: "continued-turn" });
     await vi.waitFor(async () => expect((await f.live()).usageLimit ?? null).toBeNull());
   });
 

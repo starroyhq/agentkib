@@ -3,7 +3,8 @@ import { createServer, Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { schedulesMayBeReady } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CONTRACT, schedulesMayBeReady } from "@agentkib/runtime-protocol";
+import { RuntimeRequestError } from "../runtime-host";
 import {
   ClaudeHostScheduler,
   type ClaudeScheduledSession,
@@ -1051,6 +1052,84 @@ describe("shared Claude host scheduler", () => {
     await tick;
   });
 
+  it.each(["prepare", "dispatch"] as const)(
+    "sends the person's next serial item after Worker removal during %s",
+    async (stage) => {
+      useScheduleClock();
+      const f = fixture("devin");
+      const invoke = f.invoke.getMockImplementation()!;
+      const personal = { ...f.session.next!, itemId: "personal", requestId: "personal-request" };
+      f.invoke.mockImplementation(async (input) => {
+        const { operation, itemId } = input as { operation: string; itemId?: string };
+        if (operation !== `schedule-${stage}` || itemId !== "work") return invoke(input);
+        f.session.next = personal;
+        if (stage === "prepare")
+          throw new RuntimeRequestError({
+            code: REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
+            message: "AgentKib command failed",
+            data: { detail: "stale-schedule-item" },
+          });
+        return { accepted: false, controlOutcome: "not-dispatched", reason: "worker-removed" };
+      });
+
+      await f.scheduler.tick();
+      await f.scheduler.tick();
+
+      expect(f.operations()).toEqual([
+        "schedule-list",
+        "schedule-prepare",
+        ...(stage === "dispatch" ? ["schedule-dispatch"] : []),
+        "schedule-list",
+        "schedule-prepare",
+        "schedule-dispatch",
+      ]);
+      const sent = f.invoke.mock.calls
+        .map(([input]) => input as { operation: string; requestId?: string; deviceId?: string })
+        .filter(({ operation }) => operation === "schedule-dispatch")
+        .map(({ requestId, deviceId }) => ({ requestId, deviceId }));
+      expect(sent).toEqual([
+        ...(stage === "dispatch" ? [{ requestId: "request", deviceId: "phone" }] : []),
+        { requestId: "personal-request", deviceId: "phone" },
+      ]);
+    },
+  );
+
+  it("backs off a definitely unsent serial queue item while retaining the same head", async () => {
+    useScheduleClock();
+    const f = fixture("deepseek-harness");
+    const invoke = f.invoke.getMockImplementation()!;
+    let refusals = 0;
+    f.invoke.mockImplementation(async (input) => {
+      if ((input as { operation: string }).operation === "schedule-dispatch" && refusals < 2) {
+        f.session.next!.requestId = `attempt-${++refusals}`;
+        return {
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "worker-busy",
+        };
+      }
+      return invoke(input);
+    });
+    const sends = () =>
+      f.invoke.mock.calls
+        .map(([input]) => input as Record<string, unknown>)
+        .filter(({ operation }) => operation === "schedule-dispatch");
+    await f.scheduler.tick();
+    for (const [index, delay] of [5_000, 10_000].entries()) {
+      vi.setSystemTime(Date.now() + delay - 1);
+      await f.scheduler.tick();
+      expect(sends()).toHaveLength(index + 1);
+      vi.setSystemTime(Date.now() + 1);
+      await f.scheduler.tick();
+      expect(sends()).toHaveLength(index + 2);
+    }
+    expect(sends()).toMatchObject([
+      { itemId: "work", requestId: "request" },
+      { itemId: "work", requestId: "attempt-1" },
+      { itemId: "work", requestId: "attempt-2" },
+    ]);
+  });
+
   it("retains the existing unknown dispatch pause for the other schedulers", async () => {
     const f = fixture("codex");
     const invoke = f.invoke.getMockImplementation()!;
@@ -1222,6 +1301,7 @@ describe("shared Claude host scheduler", () => {
     f.unregister();
     f.session.next!.deviceId = "agentkib-local-owner";
     f.session.next!.requiresAttachments = false;
+    const traceRequest = vi.fn();
     const make = (profile: string, primary: boolean) => {
       const control = createWebControlState();
       const service = new WebAccessService({
@@ -1230,6 +1310,8 @@ describe("shared Claude host scheduler", () => {
         runtimeRequest: async () => ({}),
         workspaceRequest: async () => [{ id: "workspace", name: "Workspace", path: root }],
         claudeManagedRequest: f.invoke,
+        receiptRequest: async ({ requestId }) => ({ found: false, requestId }),
+        traceRequest,
         enableClaudeScheduler: true,
         verifiedClaudeManaged: true,
         sharedControl: control,
@@ -1244,7 +1326,41 @@ describe("shared Claude host scheduler", () => {
       await second.service.initialize();
       await second.scheduler.tick();
       expect(f.operations()).toEqual(["schedule-list"]);
-      await first.scheduler.tick();
+      const invoke = f.invoke.getMockImplementation()!;
+      let releasePrepare!: () => void;
+      const paused = new Promise<void>((resolve) => {
+        releasePrepare = resolve;
+      });
+      f.invoke.mockImplementation(async (input) => {
+        if ((input as { operation: string }).operation === "schedule-prepare") await paused;
+        return invoke(input);
+      });
+      const tick = first.scheduler.tick();
+      try {
+        await expect.poll(() => f.operations().at(-1)).toBe("schedule-prepare");
+        const refused = await first.service.localClaude({
+          operation: "send",
+          sessionId: "another-session",
+          requestId: "blocked-send",
+          text: "private-prompt",
+        });
+        expect(refused).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          error: "operation_busy",
+        });
+        expect(refused).not.toHaveProperty("lockHolder");
+        expect(traceRequest).toHaveBeenCalledWith(
+          expect.objectContaining({
+            operation: "send",
+            reason: "operation_busy",
+            lockHolder: { operation: "schedule-dispatch", startedAt: expect.any(Number) },
+          }),
+        );
+      } finally {
+        releasePrepare();
+        await tick;
+      }
       expect(f.operations().slice(1)).toEqual([
         "schedule-list",
         "schedule-prepare",

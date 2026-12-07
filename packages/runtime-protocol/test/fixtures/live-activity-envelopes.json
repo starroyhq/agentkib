@@ -37,7 +37,12 @@
     }
   },
   "ended": {
-    "clearContentState": { "waiting": 0, "running": 0, "startedAt": 1796116800, "endedAt": 1796117020 },
+    "clearContentState": {
+      "waiting": 0,
+      "running": 0,
+      "startedAt": 1796116800,
+      "endedAt": 1796117020
+    },
     "decryptedEnvelope": { "v": 2, "c": "desk-studio" }
   },
   "countsOnly": {

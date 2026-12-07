@@ -217,7 +217,7 @@ export function projectWorkerSettings(
   };
 }
 
-export function workerSettingsRunning(live: RecordValue | null, status: string): boolean {
+function workerSettingsRunning(live: RecordValue | null, status: string): boolean {
   // An idle snapshot can retain the previous turn ID for receipt reconciliation.
   return (
     (status !== "idle" && typeof live?.turnId === "string") ||
@@ -225,6 +225,11 @@ export function workerSettingsRunning(live: RecordValue | null, status: string):
       status,
     )
   );
+}
+
+export function assertWorkerSettingsMutation(live: RecordValue, status: string): void {
+  if (live.reason === REMOTE_ERROR_CODES.claudeTranscriptMissing) throw new Error(live.reason);
+  if (workerSettingsRunning(live, status)) throw new Error(REMOTE_ERROR_CODES.workerRunning);
 }
 
 export function delegatedWorkerSettings(

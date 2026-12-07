@@ -1,3 +1,4 @@
+import { withoutClaudeUpdateStreamSummary } from "@agentkib/runtime-protocol";
 import { ipcMain, type IpcMainInvokeEvent, type WebContents } from "electron";
 import { randomUUID } from "node:crypto";
 import type { WebAccessService } from "../web/service";
@@ -211,7 +212,13 @@ export function registerConversationIpc(options: {
   });
   ipcMain.handle(
     "agentkib:conversation:subscribe",
-    async (event, sessionId: unknown, cursor: unknown, requestId: unknown) => {
+    async (
+      event,
+      sessionId: unknown,
+      cursor: unknown,
+      requestId: unknown,
+      claudeUpdates: unknown,
+    ) => {
       options.assertTrustedRenderer(event);
       const sender = event.sender;
       if (sender.isDestroyed()) throw new Error("renderer_closed");
@@ -268,7 +275,8 @@ export function registerConversationIpc(options: {
             });
       const connect = async () => {
         try {
-          const result = await options.service.localSubscribe(sessionId, afterCursor, (value) => {
+          const result = await options.service.localSubscribe(sessionId, afterCursor, (frame) => {
+            const value = claudeUpdates === true ? frame : withoutClaudeUpdateStreamSummary(frame);
             if (
               cancelled ||
               sender.isDestroyed() ||
@@ -306,7 +314,9 @@ export function registerConversationIpc(options: {
           owners.set(result.subscriptionId, subscription);
           const last = result.events.at(-1);
           const events = [
-            ...result.events,
+            ...(claudeUpdates === true
+              ? result.events
+              : result.events.map(withoutClaudeUpdateStreamSummary)),
             ...early.filter((value) => !last || value.epoch !== last.epoch || value.seq > last.seq),
           ];
           early = [];

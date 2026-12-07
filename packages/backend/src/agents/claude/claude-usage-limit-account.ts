@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { userHome } from "../../mcp-config-read";
-import { usageLimitAccountKey } from "../../usage-limit-account";
+import { usageLimitAccountKey } from "../../sessions/usage-limit-account";
 import { claudeGlobalConfigFile, resolveClaudeConfig } from "./claude-config";
 
 const MAX_ACCOUNT_CONFIG_BYTES = 16 * 1024 * 1024;

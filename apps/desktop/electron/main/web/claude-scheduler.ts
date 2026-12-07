@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_CONTROL_OUTCOMES,
+  REMOTE_ERROR_CODES,
+  REMOTE_ERROR_CONTRACT,
+} from "@agentkib/runtime-protocol";
 import type { DelegationAuthorizationSource } from "@agentkib/backend/local-runtime-trace";
+import { RuntimeRequestError } from "../runtime-host";
+import { snapshotField } from "./catalog-stream";
 import { CLAUDE_LOCAL_OWNER } from "./local-claude";
 
 export type ScheduleInvalidationSource =
@@ -13,6 +19,13 @@ function scheduleInvalidationRequest(deviceId: string, source: ScheduleInvalidat
     deviceId,
     ...(source === "application-quit" ? { quitting: true } : { authorizationSource: source }),
   };
+}
+
+function isStalePrepare(error: unknown): boolean {
+  return error instanceof RuntimeRequestError
+    ? error.code === REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode &&
+        snapshotField(error.data, "detail") === "stale-schedule-item"
+    : error instanceof Error && error.message === "stale-schedule-item";
 }
 
 const localScheduleDevice = (deviceId: string) =>
@@ -32,7 +45,7 @@ export async function invalidateHostSchedule(
 export interface ClaudeScheduledSession {
   sessionId: string;
   /** Absent on the existing Claude host path. */
-  agent?: "devin" | "antigravity" | "codex";
+  agent?: "devin" | "antigravity" | "codex" | "deepseek-harness";
   workspaceId: string;
   runtimeBootId: string;
   revision: number;
@@ -50,6 +63,7 @@ export interface ClaudeScheduledSession {
     requestId: string;
     deviceId: string;
     originDeviceId?: string;
+    editedByDeviceId?: string;
     kind: "queue" | "goal" | "report" | "continue";
     requiresAttachments?: boolean;
   };
@@ -397,10 +411,12 @@ export class ClaudeHostScheduler {
       }
       const work = session.next;
       const claude = session.agent === undefined;
+      const codex = session.agent === "codex";
+      const serial = !claude && !codex;
       const invalidation = this.invalidations.get(work.deviceId);
       // While the pairing-end RPC is outstanding, skip that device and service other queues.
       if (this.pendingPairingEnds.has(work.deviceId)) continue;
-      if (session.agent === "codex" && invalidation?.source === "application-quit") continue;
+      if (codex && invalidation?.source === "application-quit") continue;
       const authority = [...this.authorities].find((entry) =>
         entry.owns(work.deviceId, session.agent),
       );
@@ -415,7 +431,7 @@ export class ClaudeHostScheduler {
           await this.pause(session, "authorization-revoked");
         continue;
       }
-      const retry = claude ? this.retries.get(session.sessionId) : undefined;
+      const retry = this.retries.get(session.sessionId);
       if (retry && retry.key === scheduleRetryKey(session) && Date.now() < retry.retryAt) continue;
       const authorityIsCurrent = () =>
         this.authorities.has(authority) &&
@@ -440,9 +456,14 @@ export class ClaudeHostScheduler {
           requestId: work.requestId,
           expectedRevision: session.revision,
           runtimeBootId: session.runtimeBootId,
-        })) as Record<string, unknown>;
+        }).catch((error: unknown) => {
+          // The next scan can pick the new head when an item disappeared before claim.
+          if (serial && isStalePrepare(error)) return;
+          throw error;
+        })) as Record<string, unknown> | undefined;
         if (prepared?.accepted !== true || typeof prepared.permitId !== "string") {
-          if (claude) this.deferRetry(session);
+          if (claude || (serial && prepared?.reason === REMOTE_ERROR_CODES.workerBusy))
+            this.deferRetry(session);
           continue;
         }
         if (claude)
@@ -469,7 +490,7 @@ export class ClaudeHostScheduler {
           expectedRevision: prepared.expectedRevision,
           runtimeBootId: prepared.runtimeBootId,
           permitId: prepared.permitId,
-          ...(session.agent === "codex" && {
+          ...((session.agent === "codex" || verified) && {
             restrictNativePolicy: verified?.restrictNativePolicy !== false,
           }),
         });
@@ -477,10 +498,21 @@ export class ClaudeHostScheduler {
           | Record<string, unknown>
           | undefined;
         if (outcome?.accepted !== true) {
+          if (
+            serial &&
+            outcome?.accepted === false &&
+            outcome.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched
+          ) {
+            if (outcome.reason === REMOTE_ERROR_CODES.workerRemoved) continue;
+            if (outcome.reason === REMOTE_ERROR_CODES.workerBusy) {
+              this.deferRetry(session);
+              continue;
+            }
+          }
           if (recovery) recoverDispatch(recovery);
           else if (authorityIsCurrent())
             await this.pause(session, "scheduled-dispatch-unconfirmed");
-        } else if (claude) this.retries.delete(session.sessionId);
+        } else this.retries.delete(session.sessionId);
       } catch {
         // A replacement desktop owns an unsent permit's expiry. Once dispatch was attempted,
         // the original request still needs a receipt lookup.

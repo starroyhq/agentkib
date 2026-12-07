@@ -1,6 +1,6 @@
 import type { ProjectAgentState } from "@agentkib/web-client";
 import { Menu } from "@base-ui/react/menu";
-import { Popover } from "@base-ui/react/popover";
+import { Tooltip } from "@base-ui/react/tooltip";
 import { Bot, ExternalLink, Info, MoreHorizontal, Trash2, UserCog } from "lucide-react";
 import {
   useEffect,
@@ -106,6 +106,7 @@ export function SolidActionMenu({
               <DropdownMenuItem
                 variant={item.variant ?? "default"}
                 disabled={item.disabled}
+                className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
                 onClick={(event) => {
                   event.stopPropagation();
                   if (!item.disabled) item.onSelect();
@@ -156,8 +157,8 @@ export function SolidActionMenu({
                   data-variant={item.variant ?? "default"}
                   className={
                     item.variant === "destructive"
-                      ? "flex cursor-default items-center gap-1.5 rounded-md px-2 py-1.5 text-sm text-destructive-text outline-none select-none focus:bg-destructive/10 data-disabled:pointer-events-none data-disabled:opacity-50"
-                      : "flex cursor-default items-center gap-1.5 rounded-md px-2 py-1.5 text-sm outline-none select-none focus:bg-accent focus:text-accent-foreground data-disabled:pointer-events-none data-disabled:opacity-50"
+                      ? "flex cursor-default items-center gap-1.5 rounded-md px-2 py-1.5 text-sm text-destructive-text outline-none select-none focus:bg-destructive/10 data-disabled:pointer-events-none data-disabled:opacity-100 data-disabled:text-muted-foreground"
+                      : "flex cursor-default items-center gap-1.5 rounded-md px-2 py-1.5 text-sm outline-none select-none focus:bg-accent focus:text-accent-foreground data-disabled:pointer-events-none data-disabled:opacity-100 data-disabled:text-muted-foreground"
                   }
                   onClick={(event) => {
                     event.stopPropagation();
@@ -459,8 +460,11 @@ export function ProjectAgentWorkerRow({
   };
 
   const isRunning = worker.status === "running" || worker.status === "starting";
-  const isWaiting = worker.status === "awaiting-approval" || worker.status === "waiting-input";
-  const isUnavailable = Boolean(workerUnavailable) || worker.status === "unavailable";
+  const isWaitingApproval =
+    worker.status === "awaiting-approval" || worker.status === "waiting-approval";
+  const isWaiting = isWaitingApproval || worker.status === "waiting-input";
+  const isIdle = worker.status === "idle";
+  const isUnavailable = Boolean(workerUnavailable) || (!isRunning && !isWaiting && !isIdle);
 
   const renderStatus = () => {
     if (isUnavailable) {
@@ -502,7 +506,9 @@ export function ProjectAgentWorkerRow({
       );
     }
     if (isWaiting) {
-      const label = copy.status[worker.status];
+      const label = isWaitingApproval
+        ? copy.status["awaiting-approval"]
+        : copy.status["waiting-input"];
       return (
         <span
           data-worker-status-slot=""
@@ -647,9 +653,9 @@ export function ProjectAgentWorkerRow({
       )}
 
       {showHoverCard && (
-        <Popover.Root open modal={false}>
-          <Popover.Portal>
-            <Popover.Positioner
+        <Tooltip.Root open disableHoverablePopup>
+          <Tooltip.Portal>
+            <Tooltip.Positioner
               anchor={rowRef}
               side="top"
               align="start"
@@ -657,7 +663,7 @@ export function ProjectAgentWorkerRow({
               collisionPadding={10}
               className="pointer-events-none z-[90]"
             >
-              <Popover.Popup
+              <Tooltip.Popup
                 data-worker-hover-card=""
                 role="tooltip"
                 className="w-72 max-w-[calc(100vw-24px)] rounded-xl border border-border bg-popover p-3 text-xs text-popover-foreground shadow-lg outline-none"
@@ -670,10 +676,10 @@ export function ProjectAgentWorkerRow({
                   taskTitle={taskTitle || undefined}
                   roleDescription={roleDescription || undefined}
                 />
-              </Popover.Popup>
-            </Popover.Positioner>
-          </Popover.Portal>
-        </Popover.Root>
+              </Tooltip.Popup>
+            </Tooltip.Positioner>
+          </Tooltip.Portal>
+        </Tooltip.Root>
       )}
     </div>
   );

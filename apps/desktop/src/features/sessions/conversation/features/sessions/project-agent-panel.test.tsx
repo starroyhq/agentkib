@@ -73,13 +73,23 @@ function openLeadMenu() {
 function DesktopPanel({
   locale = "en-US",
   sessions,
+  providerDisabled,
+  platformComponents,
 }: {
   locale?: string;
   sessions?: { id: string; agent: string }[];
+  providerDisabled?: boolean;
+  platformComponents?: Partial<typeof components>;
 }) {
   return (
     <SessionPlatformProvider
-      platform={{ kind: "desktop", components, historySearch } as unknown as SessionPlatform}
+      platform={
+        {
+          kind: "desktop",
+          components: platformComponents ? { ...components, ...platformComponents } : components,
+          historySearch,
+        } as unknown as SessionPlatform
+      }
     >
       <ProjectAgentPanel
         locale={locale}
@@ -87,6 +97,7 @@ function DesktopPanel({
         choose={choose}
         formatCatalogTime={() => "2026/12/07 13:51:04"}
         client={desktopProjectAgentClient}
+        providerDisabled={providerDisabled}
         sessions={sessions}
       />
     </SessionPlatformProvider>
@@ -1461,4 +1472,146 @@ describe("Project Agent panel on Web", () => {
     expect(screen.queryByRole("menuitem", { name: "Details" })).toBeNull();
     expect(screen.queryByText(/No additional details|暂无补充详情/)).not.toBeInTheDocument();
   });
+
+  it("renders waiting-approval as awaiting approval and unknown Worker statuses as status unknown instead of idle", async () => {
+    request.mockResolvedValueOnce(
+      agent({
+        workers: [
+          {
+            name: "ag-worker",
+            sessionId: "ag-1",
+            status: "waiting-approval",
+            title: "Approve file patch",
+            lastReportAt: null,
+          },
+          {
+            name: "mystery-worker",
+            sessionId: "m-1",
+            status: "unexpected-host-state",
+            title: null,
+            lastReportAt: null,
+          },
+          {
+            name: "idle-worker",
+            sessionId: "i-1",
+            status: "idle",
+            title: null,
+            lastReportAt: null,
+          },
+        ],
+      }),
+    );
+    render(<DesktopPanel />);
+    await act(async () => undefined);
+
+    const agSlot = document.querySelector<HTMLElement>(
+      '[data-worker-row="ag-1"] [data-worker-status-slot]',
+    )!;
+    expect(agSlot).toHaveTextContent("Waiting for your approval");
+    expect(agSlot.querySelector('[data-worker-status-tone="waiting"]')).not.toBeNull();
+
+    const mysterySlot = document.querySelector<HTMLElement>(
+      '[data-worker-row="m-1"] [data-worker-status-slot]',
+    )!;
+    expect(mysterySlot).toHaveTextContent("Status unknown");
+    expect(mysterySlot.querySelector('[data-worker-status-tone="unavailable"]')).not.toBeNull();
+
+    const idleSlot = document.querySelector<HTMLElement>(
+      '[data-worker-row="i-1"] [data-worker-status-slot]',
+    )!;
+    expect(idleSlot).toHaveTextContent("Idle");
+  });
+
+  it("keeps keyboard focus on the original control when the 350ms Worker hover card opens and closes", async () => {
+    vi.useFakeTimers();
+    try {
+      request.mockResolvedValueOnce(
+        agent({
+          workers: [
+            {
+              name: "worker-1",
+              sessionId: "w-1",
+              status: "running",
+              stopEnabled: true,
+              title: "Verify hover focus preservation",
+              lastReportAt: "2026-12-07T13:55:00Z",
+              role: { label: "Frontend", description: "Owns UI polish" },
+            },
+          ],
+        }),
+      );
+      render(<DesktopPanel sessions={[{ id: "w-1", agent: "codex" }]} />);
+      await act(async () => undefined);
+
+      const pauseButton = screen.getByRole("button", { name: "Pause delegation" });
+      pauseButton.focus();
+      expect(pauseButton).toHaveFocus();
+
+      const row1 = document.querySelector<HTMLElement>('[data-worker-row="w-1"]')!;
+      fireEvent.mouseEnter(row1);
+      await act(async () => {
+        vi.advanceTimersByTime(360);
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(50);
+      });
+      const hoverCard = document.querySelector("[data-worker-hover-card]");
+      expect(hoverCard).not.toBeNull();
+      expect(pauseButton).toHaveFocus();
+      expect(hoverCard?.contains(document.activeElement)).toBe(false);
+
+      fireEvent.mouseLeave(row1);
+      await act(async () => {
+        vi.advanceTimersByTime(50);
+      });
+      expect(document.querySelector("[data-worker-hover-card]")).toBeNull();
+      expect(pauseButton).toHaveFocus();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["platform-dropdown", "shared-menu"] as const)(
+    "styles disabled Set role… menu items with solid disabled foreground instead of opacity-50 (%s)",
+    async (menuKind) => {
+      request.mockResolvedValueOnce(
+        agent({
+          roleChanges: [],
+          workers: [
+            {
+              name: "worker-1",
+              sessionId: "w-1",
+              status: "idle",
+              title: "Task",
+              lastReportAt: null,
+            },
+          ],
+        }),
+      );
+      render(
+        <DesktopPanel
+          providerDisabled
+          platformComponents={
+            menuKind === "shared-menu"
+              ? {
+                  DropdownMenu: undefined,
+                  DropdownMenuTrigger: undefined,
+                  DropdownMenuContent: undefined,
+                  DropdownMenuItem: undefined,
+                  DropdownMenuSeparator: undefined,
+                }
+              : undefined
+          }
+        />,
+      );
+      await act(async () => undefined);
+
+      openWorkerMenu("worker-1");
+      const setRoleItem = await screen.findByRole("menuitem", { name: "Set role…" });
+      expect(setRoleItem).toHaveAttribute("aria-disabled", "true");
+      expect(setRoleItem.className).not.toContain("data-disabled:opacity-50");
+      expect(setRoleItem.className).toContain("data-disabled:opacity-100");
+      expect(setRoleItem.className).toContain("data-disabled:text-muted-foreground");
+    },
+  );
 });

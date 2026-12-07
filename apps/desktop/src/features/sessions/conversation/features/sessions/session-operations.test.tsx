@@ -463,4 +463,57 @@ describe("registered host settings", () => {
       expect(clientRequest).toHaveBeenCalledTimes(1);
     },
   );
+
+  it("disables workspace and session ID copy buttons without throwing when Clipboard API is unavailable, and ignores write rejections", async () => {
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const restoreClipboard = () => {
+      if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    };
+    session.locale = "en-US";
+    session.t = conversationWords("en-US");
+    session.selected = "sess_copy_01";
+    session.current = {
+      id: "sess_copy_01",
+      agent: "claude-code",
+      workspace_id: "ws-1",
+    } as SessionController["current"];
+    session.currentWorkspace = {
+      id: "ws-1",
+      name: "agentkib",
+      path: "/workspace/agentkib",
+    } as SessionController["currentWorkspace"];
+
+    try {
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+      const unavailableView = render(<View />);
+      expect(screen.getByText("/workspace/agentkib")).toBeVisible();
+      expect(screen.getByText("sess_copy_01")).toBeVisible();
+
+      const copyWorkspace = screen.getByRole("button", { name: "Copy Workspace" });
+      const copySessionId = screen.getByRole("button", { name: "Copy Session ID" });
+      expect(copyWorkspace).toBeDisabled();
+      expect(copySessionId).toBeDisabled();
+      expect(copyWorkspace).not.toHaveAttribute("title");
+      expect(copySessionId).not.toHaveAttribute("title");
+      expect(() => fireEvent.click(copyWorkspace)).not.toThrow();
+      expect(() => fireEvent.click(copySessionId)).not.toThrow();
+      expect(screen.queryByRole("button", { name: "Copied" })).not.toBeInTheDocument();
+      unavailableView.unmount();
+
+      const writeText = vi.fn().mockRejectedValueOnce(new Error("Clipboard permission denied"));
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText },
+      });
+      render(<View />);
+      const activeCopySessionId = screen.getByRole("button", { name: "Copy Session ID" });
+      expect(activeCopySessionId).toBeEnabled();
+      fireEvent.click(activeCopySessionId);
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith("sess_copy_01"));
+      expect(screen.queryByRole("button", { name: "Copied" })).not.toBeInTheDocument();
+    } finally {
+      restoreClipboard();
+    }
+  });
 });

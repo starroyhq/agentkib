@@ -160,6 +160,8 @@ export function CopyField({
 }) {
   const { Button } = useSessionPlatform().components;
   const [copied, setCopied] = useState(false);
+  const canCopy =
+    typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function";
   useEffect(() => {
     if (!copied) return;
     const timer = setTimeout(() => setCopied(false), 1500);
@@ -167,20 +169,25 @@ export function CopyField({
   }, [copied]);
   return (
     <div className="flex min-w-0 items-center gap-1 rounded-lg border border-border/70 bg-muted/40 py-1 pr-1 pl-3">
-      <code className="min-w-0 flex-1 truncate font-mono text-xs" title={value}>
+      <code className="min-w-0 flex-1 select-text truncate font-mono text-xs" title={value}>
         {value}
       </code>
       <Button
+        type="button"
         variant="ghost"
         size="icon-sm"
+        disabled={!canCopy}
         aria-label={copied ? copiedLabel : label}
-        title={copied ? copiedLabel : label}
-        onClick={() =>
-          void navigator.clipboard.writeText(value).then(
-            () => setCopied(true),
-            () => undefined,
-          )
-        }
+        title={canCopy ? (copied ? copiedLabel : label) : undefined}
+        onClick={() => {
+          if (!canCopy) return;
+          void Promise.resolve()
+            .then(() => navigator.clipboard.writeText(value))
+            .then(
+              () => setCopied(true),
+              () => undefined,
+            );
+        }}
       >
         {copied ? <Check className="text-emerald-600" /> : <Copy />}
       </Button>

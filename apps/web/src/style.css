@@ -303,6 +303,12 @@
   }
 }
 
+[data-solid-action-menu] [role="menuitem"][aria-disabled="true"],
+[data-solid-action-menu] [role="menuitem"][data-disabled] {
+  opacity: 1;
+  color: var(--muted-foreground);
+}
+
 @media (prefers-reduced-transparency: reduce) {
   [data-operation-card],
   [data-worker-hover-card],
@@ -343,6 +349,23 @@
   [data-project-agent-panel] .text-muted-foreground,
   [data-worker-hover-card] .text-muted-foreground {
     color: var(--foreground);
+  }
+  [data-solid-action-menu] [role="menuitem"][aria-disabled="true"],
+  [data-solid-action-menu] [role="menuitem"][data-disabled] {
+    opacity: 1;
+    color: #475569;
+  }
+  .dark [data-solid-action-menu] [role="menuitem"][aria-disabled="true"],
+  .dark [data-solid-action-menu] [role="menuitem"][data-disabled] {
+    color: #b8c0cc;
+  }
+}
+
+@media (forced-colors: active) {
+  [data-solid-action-menu] [role="menuitem"][aria-disabled="true"],
+  [data-solid-action-menu] [role="menuitem"][data-disabled] {
+    opacity: 1;
+    color: GrayText;
   }
 }
 

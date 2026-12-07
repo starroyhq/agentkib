@@ -304,8 +304,9 @@ export class AttachmentStore {
    * Capture this deletion's uploads and request records before dispatch. A restored
    * conversation can reuse the session ID and take new uploads before confirmation.
    */
-  captureSessionRemoval(sessionId: string) {
+  captureSessionRemoval(sessionId: string, signal?: AbortSignal) {
     return this.serialize(async () => {
+      signal?.throwIfAborted();
       const ids = new Set(
         (await this.load()).filter((item) => item.sessionId === sessionId).map((item) => item.id),
       );

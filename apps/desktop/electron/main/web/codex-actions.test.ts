@@ -676,6 +676,85 @@ it("deletes with organize permission and takes the conversation's uploads with i
   expect((await http("/attachments?sessionId=session")).data.attachments).toEqual([]);
 });
 
+it.each(["rename", "timeout", "revoke"])("prepares delete outside admission: %s", async (event) => {
+  await pair({ organize: true, attachments: true });
+  status = "idle";
+  const otherSession = "other-session";
+  runtime.mockImplementation(async (input) => {
+    const result = await runtimeHandler(input);
+    if ((input as { operation: string }).operation !== "catalog") return result;
+    const catalog = result as { sessions: Array<{ id: string }> };
+    return { sessions: [...catalog.sessions, { ...catalog.sessions[0], id: otherSession }] };
+  });
+
+  function deferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+  const streaming = deferred();
+  const finishUpload = deferred();
+  async function* bytes() {
+    streaming.resolve();
+    await finishUpload.promise;
+    yield Buffer.from("test");
+  }
+  const store = service.attachmentStore;
+  const deviceId = (await http("/access")).data.device.id as string;
+  const upload = store.upload(
+    bytes(),
+    { deviceId, sessionId: otherSession },
+    "fixture.txt",
+    "text/plain",
+    () => {},
+  );
+  const capture = store.captureSessionRemoval.bind(store);
+  const capturing = deferred();
+  const captureSpy = vi
+    .spyOn(store, "captureSessionRemoval")
+    .mockImplementation((sessionId, signal) => {
+      capturing.resolve();
+      return capture(sessionId, signal);
+    });
+  await streaming.promise;
+  const removing = http("/managed/action", deletion());
+  try {
+    await Promise.race([capturing.promise, removing]);
+    expect(captureSpy.mock.calls[0]?.[0]).toBe("session");
+    if (event === "rename") {
+      const renamed = await http("/managed/action", {
+        ...action(),
+        operation: "rename",
+        sessionId: otherSession,
+        name: "Renamed",
+      });
+      expect(renamed).toMatchObject({ status: 200, data: { accepted: true } });
+      expect(runtime).toHaveBeenCalledWith(
+        expect.objectContaining({ operation: "rename", sessionId: otherSession }),
+      );
+    } else if (event === "timeout") {
+      expect(await removing).toMatchObject({
+        status: 409,
+        data: { error: REMOTE_ERROR_CODES.operationBusy, controlOutcome: "not-dispatched" },
+      });
+    } else {
+      await service.request({ operation: "revoke", id: deviceId });
+    }
+    expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "delete" }));
+  } finally {
+    finishUpload.resolve();
+    await Promise.all([upload, removing]);
+    captureSpy.mockRestore();
+  }
+  expect((await removing).status).toBe(event === "rename" ? 200 : event === "timeout" ? 409 : 401);
+  expect(
+    runtime.mock.calls.filter(([input]) => (input as { operation: string }).operation === "delete"),
+  ).toHaveLength(event === "rename" ? 1 : 0);
+  expect(await store.list(deviceId, otherSession)).toMatchObject([{ id: (await upload).id }]);
+});
+
 it.each(["receipt request", "background observation"])(
   "clears uploads on a delayed deletion confirmed through a %s",
   async (confirmation) => {

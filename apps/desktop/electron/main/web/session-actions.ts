@@ -238,6 +238,21 @@ export async function admitSessionAction(
       else svc.grant(hash, permission);
     }
   }
+  let removeDeletedUploads: ActionAdmission["removeDeletedUploads"];
+  if (operation === "delete") {
+    // The upload store can wait on a streaming upload. Reserve Web admission only afterwards.
+    const grantStamp = svc.grantStamp(hash);
+    removeDeletedUploads = await captureDeletedSessionUploads(svc.attachmentStore, sessionId);
+    if ((await codexScope(svc, sessionId, hash, !generic)) !== workspaceId)
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+    const current = svc.grant(hash, permission);
+    if (current.id !== device.id) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+    if (body.bootId !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+    if (grantStamp !== svc.grantStamp(hash))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+    if (!svc.controlsEnabled(sessionId, current))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionControlNotAllowed);
+  }
   if (svc.requests.has(requestId)) {
     control.priorUncertain = true;
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
@@ -254,6 +269,7 @@ export async function admitSessionAction(
     sessionId,
     requestId,
     workspaceId,
+    removeDeletedUploads,
     legacyCodex: !generic,
     opensPicker,
     settingsControl,
@@ -808,6 +824,7 @@ async function dispatchSessionAction(
     sessionId,
     requestId,
     workspaceId,
+    removeDeletedUploads,
     opensPicker,
     settingsControl,
   } = admission;
@@ -819,10 +836,6 @@ async function dispatchSessionAction(
       ? (await queueScope(svc, sessionId, hash)) === workspaceId
       : await svc.workspaceAllowed(workspaceId, current);
   if (!scopeAllowed) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-  const removeDeletedUploads =
-    operation === "delete"
-      ? await captureDeletedSessionUploads(svc.attachmentStore, sessionId)
-      : undefined;
   if (checkDeleteRole && !svc.grant(hash, permission).manage) {
     // Assignments can change during preflight. Do not reuse a catalog read from the menu.
     const catalog = await svc.runtime({ operation: "catalog", assignmentScopeCheck: true });

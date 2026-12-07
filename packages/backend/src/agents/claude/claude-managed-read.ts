@@ -816,6 +816,7 @@ export class ClaudeManagedReadOwner {
     ["schedule-dispatch", this.#scheduleOperation],
     ["schedule-recover", this.#scheduleOperation],
     ["schedule-pause", this.#scheduleOperation],
+    ["schedule-pause-refusal", this.#scheduleOperation],
     ["schedule-resume", this.#scheduleOperation],
     ["schedule-continue", this.#sessionOperation(({ id }) => this.#continueAfterLimit(id))],
     ["settings", this.#hostOperation],
@@ -2717,13 +2718,12 @@ export class ClaudeManagedReadOwner {
       // This operation shares the dispatch's per-session lane. A host deadline did not cancel it.
       if (!fenceClaudeSchedulePermit(this.#permits, id, this.bootId, value))
         return { status: "unavailable" };
-      const status = this.#hostState.recoverScheduleDispatch(id, {
-        itemId: value.itemId,
-        requestId: value.requestId,
-        deviceId: value.deviceId,
-      });
+      const { itemId, requestId, deviceId } = value;
+      const status = this.#hostState.recoverScheduleDispatch(id, { itemId, requestId, deviceId });
       return { status };
     }
+    if (value.operation === "schedule-pause-refusal")
+      return { accepted: this.#hostState.pauseScheduleForWorkspaceRefusal(id, value) };
     if (value.operation === "schedule-pause") {
       this.invalidateSchedulePermits(id);
       const current = this.#hostState

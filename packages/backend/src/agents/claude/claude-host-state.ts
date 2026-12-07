@@ -1071,8 +1071,23 @@ export class ClaudeHostStateStore {
     });
   }
 
-  pauseAfterScheduleRefusal(sessionId: string, identity: ScheduleIdentity, reason: string): void {
-    this.#transaction(
+  pauseScheduleForWorkspaceRefusal(sessionId: string, value: Record<string, unknown>): boolean {
+    const { itemId, requestId, deviceId, reason } = value;
+    return (
+      reason === REMOTE_ERROR_CODES.workspaceNotAuthorized &&
+      typeof itemId === "string" &&
+      typeof requestId === "string" &&
+      typeof deviceId === "string" &&
+      this.pauseAfterScheduleRefusal(sessionId, { itemId, requestId, deviceId }, reason)
+    );
+  }
+
+  pauseAfterScheduleRefusal(
+    sessionId: string,
+    identity: ScheduleIdentity,
+    reason: string,
+  ): boolean {
+    return this.#transaction(
       sessionId,
       (state) => {
         // An earlier hold (authentication, quota, a receipt or the user's pause) wins.

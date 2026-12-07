@@ -5191,6 +5191,92 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it.each(["pending", "prepared"] as const)(
+      "persists a desktop workspace refusal only for the current pending attempt (%s)",
+      async (phase) => {
+        const completed = deferred<void>();
+        const f = fixture("2.1.286", 0, "turn-control-gate", (live) => {
+          if (live.lastOutcome === "succeeded") completed.resolve();
+        });
+        const { sessionId } = await create(f.owner);
+        const queued = await control(f.owner, sessionId, "queue-add", { text: "Scheduled input" });
+        const { itemId, requestId, deviceId } = (await next(f.owner, sessionId)).next;
+        expect(itemId).toBe(queued.queuedSubmission.id);
+        const refusal = {
+          operation: "schedule-pause-refusal",
+          sessionId,
+          runtimeBootId: f.owner.bootId,
+          itemId,
+          requestId,
+          deviceId,
+          reason: "workspace_not_authorized",
+        };
+        const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+        const unchanged = host.peek(sessionId);
+        await expect(f.owner.request({ ...refusal, runtimeBootId: randomUUID() })).rejects.toThrow(
+          "invalid-schedule-request",
+        );
+        for (const mismatch of [
+          { itemId: randomUUID() },
+          { requestId: randomUUID() },
+          { deviceId: "browser-device-b" },
+          { reason: "session-busy" },
+        ]) {
+          await expect(f.owner.request({ ...refusal, ...mismatch })).resolves.toEqual({
+            accepted: false,
+          });
+        }
+        expect(host.peek(sessionId)).toEqual(unchanged);
+
+        if (phase === "prepared") {
+          const permit = await prepare(f.owner, sessionId);
+          await expect(f.owner.request(refusal)).resolves.toEqual({ accepted: false });
+          expect(host.peek(sessionId)).toMatchObject({
+            paused: false,
+            work: [{ id: itemId, requestId, status: "claimed" }],
+          });
+          const { permitId } = permit;
+          await expect(
+            f.owner.request({ ...refusal, operation: "schedule-recover", permitId }),
+          ).resolves.toEqual({ status: "not-dispatched" });
+          await expect(f.owner.request(refusal)).resolves.toEqual({ accepted: true });
+          await expect(dispatch(f.owner, permit)).rejects.toThrow("schedule-permit-unavailable");
+        } else {
+          await expect(f.owner.request(refusal)).resolves.toEqual({ accepted: true });
+        }
+
+        expect(host.peek(sessionId)).toMatchObject({
+          paused: true,
+          reason: refusal.reason,
+          work: [{ id: itemId, requestId, deviceId, status: "pending" }],
+        });
+        expect(f.frames().filter(({ type }) => type === "user")).toEqual([]);
+        await f.owner.shutdown();
+        const reopened = f.makeOwner();
+        expect(await next(reopened, sessionId)).toMatchObject({
+          paused: true,
+          reason: refusal.reason,
+          next: null,
+        });
+        await control(reopened, sessionId, "queue-resume");
+        expect(await next(reopened, sessionId)).toMatchObject({ next: { itemId } });
+        const resumed = await prepare(reopened, sessionId);
+        expect(await dispatch(reopened, resumed)).toMatchObject({ accepted: true });
+        await f.waitForResultGate(resumed.requestId);
+        await expect(
+          reopened.request({
+            ...refusal,
+            runtimeBootId: reopened.bootId,
+            requestId: resumed.requestId,
+          }),
+        ).resolves.toEqual({ accepted: false });
+        expect(await reopened.live(sessionId, true)).toMatchObject({ status: "running" });
+        f.releaseResult(resumed.requestId);
+        await completed.promise;
+        expect(f.frames().filter(({ type }) => type === "user")).toHaveLength(1);
+      },
+    );
+
     it("keeps a temporary schedule refusal pending without a persistent pause", async () => {
       const f = fixture();
       const { sessionId } = await create(f.owner);

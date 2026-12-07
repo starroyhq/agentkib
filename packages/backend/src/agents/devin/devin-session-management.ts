@@ -1,5 +1,9 @@
 import { AntigravityAcp, initializeAcpProbe } from "../antigravity/antigravity-acp";
-import { registerDevinAcpProcess, shutdownDevinAcp } from "./devin-acp-processes";
+import {
+  registerDevinAcpProcess,
+  shutdownDevinAcp,
+  type DevinProcess,
+} from "./devin-acp-processes";
 import { devinExecutable } from "./devin-executable";
 import { devinChildEnvironment, DevinRoleLogin } from "./devin-role-login";
 import { devinSessionLock } from "./devin-session-lock";
@@ -73,23 +77,25 @@ export class DevinSessionManagement {
     operation: DevinManagementOperation,
     title: string | undefined,
     verifySource: () => Promise<void>,
-    beforeDispatch: () => void,
+    beforeDispatch: (writer: DevinProcess) => void,
   ) {
     const { launch, canRename, environment, binding } = await this.#ready(target, true);
     if (binding.unsupported.has(operation) || (operation === "rename" && !canRename))
       throw new DevinManagementRefusal("unsupported-operation");
-    await this.#withClient(launch, target.workspace, environment, async (client) => {
+    await this.#withClient(launch, target.workspace, environment, async (client, writer) => {
       await this.#checkLock(target, environment);
       if (operation === "delete" && !client.compatibility?.deleteSession)
         throw new DevinManagementRefusal("unsupported-operation");
       await verifySource();
       await this.#assertSqliteStore(environment);
+      if (!writer) throw new DevinManagementRefusal("session-unavailable");
+      const dispatch = () => beforeDispatch(writer);
       const request = await (operation === "delete"
-        ? client.deleteSession(target.nativeId, beforeDispatch)
+        ? client.deleteSession(target.nativeId, dispatch)
         : client.extRequest(
             "_cognition.ai/session/rename",
             { sessionId: target.nativeId, title },
-            beforeDispatch,
+            dispatch,
           ));
       const deadline = performance.now() + operationMs;
       while (performance.now() < deadline) {
@@ -148,8 +154,9 @@ export class DevinSessionManagement {
     launch: Launch,
     workspace: string,
     environment: NodeJS.ProcessEnv,
-    run: (client: AntigravityAcp) => Promise<T>,
+    run: (client: AntigravityAcp, writer: DevinProcess | undefined) => Promise<T>,
   ): Promise<T> {
+    let writer: DevinProcess | undefined;
     const client = AntigravityAcp.spawn(
       launch.binding.ticket(),
       launch.args,
@@ -158,12 +165,14 @@ export class DevinSessionManagement {
       { ...environment, DEVIN_SESSION_STORE: "sqlite" },
       {
         timeout: operationMs,
-        onSpawn: registerDevinAcpProcess,
+        onSpawn: (acp, child) => {
+          writer = registerDevinAcpProcess(acp, child);
+        },
       },
     );
     try {
       await initializeAcpProbe(client, operationMs);
-      return await run(client);
+      return await run(client, writer);
     } finally {
       await shutdownDevinAcp(client);
     }

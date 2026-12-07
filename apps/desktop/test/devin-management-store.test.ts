@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -40,20 +41,28 @@ function fixture(override?: string) {
   vi.spyOn(DevinRoleLogin.prototype, "observedCliVersion").mockReturnValue("3000.16.11");
 
   const calls: string[] = [];
-  const spawn = vi.spyOn(AntigravityAcp, "spawn").mockImplementation(() => {
-    const output = new PassThrough();
-    const input = new PassThrough();
-    input.on("data", (chunk: Buffer) => {
-      const request = JSON.parse(chunk.toString("utf8")) as { id: unknown; method: string };
-      calls.push(request.method);
-      const result =
-        request.method === "initialize"
-          ? { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { delete: {} } } }
-          : {};
-      output.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\n");
+  let nextFakePid = 2_147_483_647;
+  const spawn = vi
+    .spyOn(AntigravityAcp, "spawn")
+    .mockImplementation((_ticket, _args, _cwd, _env, options) => {
+      const output = new PassThrough();
+      const input = new PassThrough();
+      input.on("data", (chunk: Buffer) => {
+        const request = JSON.parse(chunk.toString("utf8")) as { id: unknown; method: string };
+        calls.push(request.method);
+        const result =
+          request.method === "initialize"
+            ? { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { delete: {} } } }
+            : {};
+        output.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\n");
+      });
+      const client = new AntigravityAcp(output, input);
+      const writer = new ChildProcess();
+      writer.pid = nextFakePid--;
+      output.once("close", () => writer.emit("exit", 0, null));
+      options?.onSpawn?.(client, writer);
+      return client;
     });
-    return new AntigravityAcp(output, input);
-  });
   return {
     management: new DevinSessionManagement(environment),
     target: { workspace: root, nativeId: "test-session" },

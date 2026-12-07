@@ -225,6 +225,7 @@ type DevinSessionHost = {
   taskStarted?(sessionId: string, requestId: string, turnId?: string, continuation?: boolean): void;
   laneWaiting?(sessionId: string, turnId: string): void;
   isShuttingDown(): boolean;
+  runOperation<T>(run: () => Promise<T>): Promise<T>;
   launchRevision?(): number | undefined;
   userDelegationPaused?(sessionId: string): boolean;
   serialQueueTarget(sessionId: string): SerialQueueTarget | undefined;
@@ -281,7 +282,8 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   #roleReadiness = new DevinRoleReadiness();
 
   #providerClosed = () => !!this.host.launchRevision && this.host.launchRevision() === undefined;
-  projectAgentRefusal(sessionId: string, purpose: ProviderRolePurpose = "assign") {
+  async projectAgentRefusal(sessionId: string, purpose: ProviderRolePurpose = "assign") {
+    await this.management.reconcile(sessionId);
     const runner = this.#runners.get(sessionId)?.runner;
     return this.#providerClosed()
       ? REMOTE_ERROR_CODES.sessionUnavailable
@@ -950,6 +952,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   }
 
   async query(request: SessionQuery) {
+    if (request.operation === "capabilities") await this.management.reconcile(request.sessionId);
     const live = await this.live(request.sessionId);
     const experimental = request.experimentalEnabled === true;
     const canStageSettings = this.#runners.get(request.sessionId)?.runner.canStageSettings;
@@ -1065,6 +1068,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       (request.operation !== "send" && request.input?.length)
     )
       throw new Error("attachments-unsupported");
+    await this.management.reconcile(request.sessionId);
     if (managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId))
       throw new Error("control-outcome-unconfirmed");
     const record = await this.#runner(request.sessionId);

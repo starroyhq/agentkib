@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { completeNativeDeleteReceipt, isPendingNativeReceipt } from "../../control-receipt";
+import { isPendingNativeReceipt, readControlReceipt } from "../../control-receipt";
 import {
   claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
   managedSessionHasUnknownCommands,
+  notifyManagedCommandResolution,
   replayManagedCommand,
 } from "../../managed-ledger";
 import { canonicalize, lexicalPathIdentity } from "../../paths";
@@ -13,7 +14,10 @@ import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import type { SessionReaders } from "../../session-readers";
 import { stableJson } from "../../sessions/control-admission";
 import type { BackendStore } from "../../store";
+import { runOutsideTask } from "../../task-executor";
 import { DEVIN_EXECUTION_MODE } from "./devin-managed-runner";
+import type { DevinProcess } from "./devin-acp-processes";
+import { retirePreviousDevinCommands, settleDevinManagement } from "./devin-management-receipts";
 import { devinResumeCommand } from "./devin-resume-command";
 import {
   DevinManagementRefusal,
@@ -22,6 +26,7 @@ import {
   type DevinManagementOperation,
 } from "./devin-session-management";
 import { devinSessionHome } from "./devin-sessions";
+import type { NativeSession } from "../../session-store";
 
 const deleteSchema = z
   .object({
@@ -52,19 +57,25 @@ type Host = {
   sessions: SessionReaders;
   launchRevision?(): number | undefined;
   isShuttingDown(): boolean;
+  runOperation<T>(run: () => Promise<T>): Promise<T>;
   queueHasWork(sessionId: string): boolean;
   forgetSession(sessionId: string): void;
   sessionGone?(sessionId: string): Promise<void>;
   catalogChanged?(): void;
 };
 type RunnerState = { busy: boolean; revision: unknown };
-type DeleteProof = {
+type ManagementProof = {
+  requestId: string;
   sessionId: string;
-  deviceId: string;
+  deviceId: string | undefined;
+  operation: DevinManagementOperation;
+  title: string | undefined;
   workspaceId: string;
   workspace: string;
   nativeId: string;
+  native: NativeSession;
   source: string;
+  writer: DevinProcess;
 };
 const unavailable = (reason: string) => ({ available: false, reason });
 const available = (supported: boolean) =>
@@ -75,7 +86,7 @@ export class DevinManagementControls {
   #managing = new Set<string>();
   #sending = new Map<string, number>();
   // The ledger binds the request; this boot alone observed its store before dispatch.
-  #deleteProofs = new Map<string, DeleteProof>();
+  #proofs = new Map<string, ManagementProof>();
   #client: DevinSessionManagement;
 
   constructor(
@@ -85,6 +96,7 @@ export class DevinManagementControls {
     private readonly renamed: (id: string) => void,
   ) {
     this.#client = new DevinSessionManagement(host.environment, host.launchRevision);
+    retirePreviousDevinCommands(host.dataDir, host.runtimeBootId);
   }
 
   isManaging(id: string) {
@@ -146,47 +158,86 @@ export class DevinManagementControls {
   }
 
   async receipt(value: unknown, deviceId: string): Promise<unknown> {
-    const { dataDir, runtimeBootId, sessions, store } = this.host;
+    const { dataDir, runtimeBootId } = this.host;
     if (
       !isPendingNativeReceipt(value) ||
-      value.operation !== "delete" ||
       value.executionMode !== DEVIN_EXECUTION_MODE ||
       value.runtimeBootId !== runtimeBootId
     )
       return value;
     const { requestId, sessionId, workspaceId } = value;
-    const proof = this.#deleteProofs.get(requestId);
+    const proof = this.#proofs.get(sessionId);
     if (
       proof?.deviceId !== deviceId ||
-      proof.sessionId !== sessionId ||
+      proof.requestId !== requestId ||
       proof.workspaceId !== workspaceId ||
-      this.isManaging(sessionId)
+      proof.operation !== value.operation
     )
       return value;
+    await this.reconcile(sessionId);
+    return readControlReceipt(dataDir, { requestId, deviceId });
+  }
+
+  async reconcile(sessionId: string) {
+    const proof = this.#proofs.get(sessionId);
+    if (!proof || proof.writer.isAlive() || this.isManaging(sessionId)) return;
     this.#managing.add(sessionId);
+    let resolved = false;
+    try {
+      if (await proof.writer.waitForExit(0)) resolved = !!(await this.#observe(proof, true));
+    } finally {
+      this.#managing.delete(sessionId);
+      if (resolved) notifyManagedCommandResolution(this.host.dataDir, proof.requestId);
+    }
+  }
+
+  async #observe(proof: ManagementProof, late: boolean) {
+    const { dataDir, runtimeBootId, sessions, store } = this.host;
+    const { sessionId, workspaceId, operation } = proof;
     try {
       const snapshot = await sessions.devinManagementSnapshot(proof.nativeId, proof.workspace);
-      if (snapshot?.state !== "absent" || snapshot.source !== proof.source) return value;
+      if (!snapshot || snapshot.source !== proof.source) return;
       const current = store.sessions.get(sessionId);
       if (
         (current && (current.agent !== "devin" || current.workspace_id !== workspaceId)) ||
         lexicalPathIdentity(canonicalize(store.workspacePath(workspaceId))) !==
           lexicalPathIdentity(proof.workspace)
       )
-        return value;
-      this.#cleanDeletedSession(sessionId, proof.nativeId);
-      await this.host.sessionGone?.(sessionId);
-      const settled = completeNativeDeleteReceipt(dataDir, deviceId, value);
-      if (!isPendingNativeReceipt(settled)) {
-        this.#deleteProofs.delete(requestId);
-        this.host.catalogChanged?.();
+        return;
+      let accepted: boolean;
+      if (operation === "delete") {
+        accepted = snapshot.state === "absent";
+        if (accepted) {
+          this.#cleanDeletedSession(sessionId, proof.nativeId);
+          // The synchronous RPC already hands successful deletions to orchestration.
+          if (late) await this.host.sessionGone?.(sessionId);
+        }
+      } else {
+        if (snapshot.state !== "readable") return;
+        accepted = snapshot.title === proof.title;
+        if (
+          current &&
+          !current.archived &&
+          snapshot.title !== null &&
+          snapshot.title !== current.title
+        ) {
+          store.sessions.sync(
+            workspaceId,
+            "devin",
+            [{ ...proof.native, title: snapshot.title }],
+            false,
+          );
+        }
+        if (accepted) this.renamed(sessionId);
       }
+      const settled = settleDevinManagement(dataDir, runtimeBootId, proof, accepted);
+      if (!settled) return;
+      this.#proofs.delete(sessionId);
+      if (operation === "rename" || accepted) this.host.catalogChanged?.();
       return settled;
     } catch {
-      // Keep the original proof for the next receipt check if reads or cleanup fail.
-      return value;
-    } finally {
-      this.#managing.delete(sessionId);
+      // Keep the original evidence so a later control or receipt read can try again.
+      return;
     }
   }
 
@@ -258,6 +309,7 @@ export class DevinManagementControls {
   async execute(request: Request, fingerprint: string, beforeNativeDispatch?: () => void) {
     const { sessionId, requestId, operation } = request;
     const { runtimeBootId, dataDir } = this.host;
+    await this.reconcile(sessionId);
     const workspaceAtClaim = this.host.store.sessions.get(sessionId)?.workspace_id ?? null;
     const prior = claimManagedCommand(
       dataDir,
@@ -274,22 +326,17 @@ export class DevinManagementControls {
       },
     );
     if (prior) return prior;
-    const finish = (outcome: "accepted" | "not-dispatched" | "unknown", reason?: string) => {
-      const accepted = outcome === "accepted";
+    const finish = (outcome: "not-dispatched" | "unknown", reason: string) => {
       const result = {
         sessionId,
         requestId,
         runtimeBootId,
-        accepted,
-        completed: accepted,
+        accepted: false,
+        completed: false,
         controlOutcome: outcome,
-        ...(reason && { reason }),
-        ...(accepted && operation === "delete" && { deleted: true }),
+        reason,
       };
-      if (outcome !== "unknown") {
-        finishManagedCommand(dataDir, requestId, result);
-        this.#deleteProofs.delete(requestId);
-      }
+      if (outcome !== "unknown") finishManagedCommand(dataDir, requestId, result);
       return result;
     };
     const assertCurrent = () => {
@@ -305,6 +352,8 @@ export class DevinManagementControls {
     if (this.isManaging(sessionId)) return finish("not-dispatched", "session-busy");
     this.#managing.add(sessionId);
     let dispatched = false;
+    let resolved = false;
+    let waitingFor: DevinProcess | undefined;
     try {
       assertCurrent();
       const title = request.name?.trim();
@@ -326,7 +375,7 @@ export class DevinManagementControls {
             if (current?.state !== "readable" || current.source !== before.source)
               throw refusal("session-unavailable");
           },
-          () => {
+          (writer) => {
             assertCurrent();
             const current = this.host.store.sessions.get(sessionId);
             if (
@@ -341,49 +390,44 @@ export class DevinManagementControls {
             beforeNativeDispatch?.();
             dispatchManagedCommand(dataDir, requestId);
             dispatched = true;
-            if (operation === "delete" && request.deviceId) {
-              this.#deleteProofs.set(requestId, {
-                sessionId,
-                deviceId: request.deviceId,
-                workspaceId: target.workspaceId,
-                workspace: target.workspace,
-                nativeId: target.nativeId,
-                source: before.source,
-              });
-            }
+            this.#proofs.set(sessionId, {
+              ...target,
+              requestId,
+              sessionId,
+              deviceId: request.deviceId,
+              operation,
+              title,
+              source: before.source,
+              writer,
+            });
           },
         );
       } catch (error) {
         if (!dispatched || error instanceof DevinManagementRefusal) throw error;
         if (error instanceof DevinManagementUncertain) uncertainReason = error.message;
       }
-      const after = await read();
-      const confirmed =
-        after?.source === before.source &&
-        (operation === "delete"
-          ? after.state === "absent"
-          : after.state === "readable" && after.title === title);
-      if (!confirmed) return finish("unknown", uncertainReason);
-      if (operation === "delete") {
-        this.#cleanDeletedSession(sessionId, target.nativeId);
-      } else {
-        this.host.store.sessions.sync(
-          target.workspaceId,
-          "devin",
-          [{ ...target.native, title: title! }],
-          false,
-        );
-        this.renamed(sessionId);
-      }
-      this.host.catalogChanged?.();
-      return finish("accepted");
+      const proof = this.#proofs.get(sessionId);
+      if (!dispatched || !proof) return finish("not-dispatched", "session-unavailable");
+      if (!(await proof.writer.waitForExit(0))) waitingFor = proof.writer;
+      const observed = waitingFor ? undefined : await this.#observe(proof, false);
+      resolved = !!observed;
+      return observed ?? finish("unknown", uncertainReason);
     } catch (error) {
-      if (error instanceof DevinManagementRefusal) return finish("not-dispatched", error.message);
+      if (error instanceof DevinManagementRefusal) {
+        if (dispatched) this.#proofs.delete(sessionId);
+        return finish("not-dispatched", error.message);
+      }
       return dispatched
         ? finish("unknown", "control-outcome-unconfirmed")
         : finish("not-dispatched", "session-unavailable");
     } finally {
       this.#managing.delete(sessionId);
+      if (resolved) notifyManagedCommandResolution(dataDir, requestId);
+      waitingFor?.onExit(() => {
+        void runOutsideTask(() => this.host.runOperation(() => this.reconcile(sessionId))).catch(
+          () => undefined,
+        );
+      });
     }
   }
 }

@@ -327,6 +327,7 @@ export class WebReadRequests {
       laneWaiting: (sessionId, turnId) =>
         this.#observeLane((observer) => observer.waiting(sessionId, turnId, "waiting-approval")),
       isShuttingDown: () => this.#shuttingDown || !providerPolicy.isEnabled("devin"),
+      runOperation: (run) => this.#runOperation(run),
       launchRevision: () => providerPolicy.launchRevision("devin"),
       serialQueueTarget: (sessionId) => this.#serialQueueTarget(sessionId),
       queueHasWork: (sessionId) => this.#serialQueue.hasWork(sessionId),

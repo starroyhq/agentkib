@@ -25,12 +25,17 @@ import { sessionReason } from "@/features/sessions/conversation/session-copy";
 type Session = ConversationSessionSummary;
 type Tone = "waiting" | "running" | "success" | "failed" | "neutral";
 
+/** Hard cap for unread results rendered in the popover (no long scroll list). */
+export const MAX_POPOVER_REVIEW_ITEMS = 3;
+/** Max running rows shown when the user expands the 1-line in-progress summary. */
+export const MAX_POPOVER_RUNNING_PREVIEW = 3;
+
 const TONES: Record<Tone, string> = {
-  waiting: "text-amber-700 dark:text-amber-300",
-  running: "text-primary-text",
-  success: "text-emerald-700 dark:text-emerald-300",
-  failed: "text-destructive-text",
-  neutral: "text-muted-foreground",
+  waiting: "text-[var(--mb-waiting)]",
+  running: "text-[var(--mb-running)]",
+  success: "text-[var(--mb-success)]",
+  failed: "text-[var(--mb-danger)]",
+  neutral: "text-[var(--mb-ink-muted)]",
 };
 const RESULT_TONES: Record<HomeListResult, Tone> = {
   completed: "success",
@@ -39,7 +44,7 @@ const RESULT_TONES: Record<HomeListResult, Tone> = {
   ended: "neutral",
   unread: "running",
 };
-const focusRing = "outline-none focus-visible:ring-2 focus-visible:ring-ring/50";
+const focusRing = "outline-none focus-visible:ring-2 focus-visible:ring-ring/60";
 
 export interface MenuBarRowText {
   title: string;
@@ -48,27 +53,48 @@ export interface MenuBarRowText {
   time?: string;
 }
 
-/** How long a turn has run, to the second: "4 min 12 s". */
-export function formatElapsed(milliseconds: number, tr: ReturnType<typeof useI18n>["tr"]): string {
-  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
-  if (seconds < 60) return tr("menubar.durationSeconds", { seconds });
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return tr("menubar.durationMinutes", { minutes, seconds: seconds % 60 });
-  return tr("menubar.durationHours", { hours: Math.floor(minutes / 60), minutes: minutes % 60 });
+/**
+ * Keeps lead sessions, standalone regular sessions, and failed sessions' unread results;
+ * drops ordinary completed/non-failed Worker sessions managed under a lead (P24 #5 / D26 §1).
+ */
+export function filterMenuBarReview<S extends Session>(
+  review: readonly { session: S; result: HomeListResult }[],
+): { session: S; result: HomeListResult }[] {
+  return review.filter(
+    ({ session, result }) => session.orchestration?.role !== "worker" || result === "failed",
+  );
+}
+
+/** Counts running sessions and lead/worker breakdown for the collapsed 1-line summary. */
+export function summarizeMenuBarRunning<S extends Session>(running: readonly { session: S }[]) {
+  let leads = 0;
+  let workers = 0;
+  for (const { session } of running) {
+    if (session.orchestration?.role === "lead") leads += 1;
+    else if (session.orchestration?.role === "worker") workers += 1;
+  }
+  return {
+    total: running.length,
+    leads,
+    workers,
+    hasBreakdown: leads > 0 && workers > 0,
+  };
 }
 
 /**
- * The popover's sessions: what waits for the person, running turns, then unread results. The
- * first approval opens as the compact card and is answered in one click; a question or any other
- * option opens the session in the main window. A running turn can be stopped from its row.
+ * The slimmed popover session list (P24 Option 1 + D26):
+ * 1) Needs you (first approval card expandable in place; ready for P13 todos once #840 lands)
+ * 2) In progress (collapsed to 1 compact summary row; click expands up to 3 rows; 0px when idle)
+ * 3) Review (filtered to exclude ordinary completed Workers, capped at 3 rows; 0px when empty)
  */
 export function MenuBarSessions({
   groups,
   describe,
   replies,
   workspacePath,
-  now,
   expanded,
+  runningExpanded: controlledRunningExpanded,
+  onToggleRunning,
   onExpand,
   onOpen,
 }: {
@@ -77,13 +103,20 @@ export function MenuBarSessions({
   /** Answers and stops from the popover; without it every row opens its session. */
   replies?: HomeReplies;
   workspacePath: (session: Session) => string | undefined;
-  now: number;
   /** The approval row open as a card. */
   expanded?: string;
+  /** Whether the 1-line in-progress summary is expanded inline (up to 3 rows). */
+  runningExpanded?: boolean;
+  onToggleRunning?: () => void;
   onExpand: (sessionId: string | undefined) => void;
   onOpen: (session: Session) => void;
 }) {
   const { locale, tr, formatRelativeTime } = useI18n();
+  const [uncontrolledRunningExpanded, setUncontrolledRunningExpanded] = useState(false);
+  const runningExpanded = controlledRunningExpanded ?? uncontrolledRunningExpanded;
+  const toggleRunning =
+    onToggleRunning ?? (() => setUncontrolledRunningExpanded((current) => !current));
+
   const t = homeSessionCopy(locale);
   const read = readStateCopy(locale);
   const card = interactionCardCopy(locale);
@@ -100,105 +133,176 @@ export function MenuBarSessions({
     ended: read.ended,
     unread: read.manualUnread,
   };
-  const placeLabel = (place: HomeListPlace, session: Session) =>
+  const placeLabel = (place: HomeListPlace, session: Session): string | undefined =>
     place === "terminal"
       ? tr("menubar.placeTerminal")
       : place === "external"
         ? agentName(session.agent)
-        : "AgentKib";
+        : undefined;
+
+  const runningSummary = summarizeMenuBarRunning(groups.running);
+  const visibleRunning = groups.running.slice(0, MAX_POPOVER_RUNNING_PREVIEW);
+  const filteredReview = filterMenuBarReview(groups.review);
+  const visibleReview = filteredReview.slice(0, MAX_POPOVER_REVIEW_ITEMS);
+
   return (
-    <div className="grid grid-cols-[minmax(0,1fr)] gap-1 pb-2">
-      <Group title={t.needsYou} count={groups.needsYou.length}>
-        {groups.needsYou.map(({ session, need }) => {
-          const text = describe(session);
-          const open = need === "approval" && !!replies && expanded === session.id;
-          const row = (
-            <Row
-              session={session}
-              title={text.title}
-              meta={text.workspace}
-              status={needLabels[need]}
-              tone="waiting"
-              trailing={<Chevron open={open} />}
-              expanded={need === "approval" && replies ? open : undefined}
-              onClick={() =>
-                need === "approval" && replies
-                  ? onExpand(open ? undefined : session.id)
-                  : onOpen(session)
-              }
-            />
-          );
-          if (!open || !replies) return <li key={session.id}>{row}</li>;
-          return (
-            <li key={session.id}>
-              <div className="rounded-xl border border-border bg-card shadow-xs">
-                {row}
-                <div className="px-3 pb-3">
-                  <MenuBarApproval
+    <div className="grid grid-cols-[minmax(0,1fr)] gap-2 px-3 pb-2 pt-0.5">
+      {/* Priority slot: approvals/questions today; P13 user todos connect here once #840 lands. */}
+      {groups.needsYou.length > 0 && (
+        <Group title={t.needsYou} count={groups.needsYou.length} badgeTone="waiting">
+          <ul className="grid gap-1.5">
+            {groups.needsYou.map(({ session, need }) => {
+              const text = describe(session);
+              const open = need === "approval" && !!replies && expanded === session.id;
+              const row = (
+                <Row
+                  session={session}
+                  title={text.title}
+                  meta={text.workspace}
+                  status={needLabels[need]}
+                  tone="waiting"
+                  trailing={<Chevron open={open} />}
+                  expanded={need === "approval" && replies ? open : undefined}
+                  onClick={() =>
+                    need === "approval" && replies
+                      ? onExpand(open ? undefined : session.id)
+                      : onOpen(session)
+                  }
+                />
+              );
+              return (
+                <li key={session.id}>
+                  <div className="menubar-tile overflow-hidden">
+                    {row}
+                    {open && replies && (
+                      <div className="border-t border-[var(--mb-divider)] px-2.5 pb-2 pt-1.5">
+                        <MenuBarApproval
+                          session={session}
+                          workspacePath={workspacePath(session)}
+                          replies={replies}
+                          onMore={() => onOpen(session)}
+                          onClose={() => onExpand(undefined)}
+                        />
+                      </div>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </Group>
+      )}
+
+      {runningSummary.total > 0 && (
+        <section aria-label={t.inProgress} className="grid">
+          <div className="menubar-tile overflow-hidden">
+            <Button
+              variant="bare"
+              size="content"
+              aria-expanded={runningExpanded}
+              className={cn(
+                "menubar-row-button flex w-full items-center gap-2.5 px-3 py-2 text-left",
+                focusRing,
+              )}
+              onClick={toggleRunning}
+            >
+              <Loader2
+                aria-hidden="true"
+                className="size-4 shrink-0 animate-spin text-[var(--mb-running)] motion-reduce:animate-none"
+              />
+              <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
+                <span>{tr("menubar.runningSummary", { count: runningSummary.total })}</span>
+                {runningSummary.hasBreakdown && (
+                  <span className="ml-1.5 text-xs font-normal text-[var(--mb-ink-muted)]">
+                    ·{" "}
+                    {tr("menubar.runningBreakdown", {
+                      leads: runningSummary.leads,
+                      workers: runningSummary.workers,
+                    })}
+                  </span>
+                )}
+              </span>
+              <Chevron open={runningExpanded} />
+            </Button>
+            {runningExpanded && (
+              <ul className="divide-y divide-[var(--mb-divider)] border-t border-[var(--mb-divider)]">
+                {visibleRunning.map(({ session, place, startedAt }) => {
+                  const text = describe(session);
+                  const timestamp = startedAt ?? session.updated_at;
+                  const time = timestamp ? formatRelativeTime(timestamp) : text.time;
+                  return (
+                    <li key={session.id}>
+                      <RunningRow
+                        session={session}
+                        text={text}
+                        status={placeLabel(place, session)}
+                        time={time}
+                        stoppable={!!replies && place !== "external"}
+                        replies={replies}
+                        onOpen={onOpen}
+                      />
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </section>
+      )}
+
+      {filteredReview.length > 0 && (
+        <Group title={read.pending} count={filteredReview.length} badgeTone="success">
+          <ul className="menubar-tile divide-y divide-[var(--mb-divider)] overflow-hidden">
+            {visibleReview.map(({ session, result }) => {
+              const text = describe(session);
+              return (
+                <li key={session.id}>
+                  <Row
                     session={session}
-                    workspacePath={workspacePath(session)}
-                    replies={replies}
-                    onMore={() => onOpen(session)}
-                    onClose={() => onExpand(undefined)}
+                    title={text.title}
+                    meta={text.workspace}
+                    status={resultLabels[result]}
+                    tone={RESULT_TONES[result]}
+                    after={session.updated_at ? formatRelativeTime(session.updated_at) : undefined}
+                    trailing={<Chevron />}
+                    onClick={() => onOpen(session)}
                   />
-                </div>
-              </div>
-            </li>
-          );
-        })}
-      </Group>
-      <Group title={t.inProgress} count={groups.running.length}>
-        {groups.running.map(({ session, place, startedAt }) => {
-          const text = describe(session);
-          const started = startedAt ? Date.parse(startedAt) : NaN;
-          const time = Number.isFinite(started) ? formatElapsed(now - started, tr) : text.time;
-          return (
-            <li key={session.id}>
-              <RunningRow
-                session={session}
-                text={text}
-                status={placeLabel(place, session)}
-                time={time}
-                stoppable={!!replies && place !== "external"}
-                replies={replies}
-                onOpen={onOpen}
-              />
-            </li>
-          );
-        })}
-      </Group>
-      <Group title={read.pending} count={groups.review.length}>
-        {groups.review.map(({ session, result }) => {
-          const text = describe(session);
-          return (
-            <li key={session.id}>
-              <Row
-                session={session}
-                title={text.title}
-                meta={text.workspace}
-                status={resultLabels[result]}
-                tone={RESULT_TONES[result]}
-                after={session.updated_at ? formatRelativeTime(session.updated_at) : undefined}
-                trailing={<Chevron />}
-                onClick={() => onOpen(session)}
-              />
-            </li>
-          );
-        })}
-      </Group>
+                </li>
+              );
+            })}
+          </ul>
+        </Group>
+      )}
     </div>
   );
 }
 
-function Group({ title, count, children }: { title: string; count: number; children: ReactNode }) {
+function Group({
+  title,
+  count,
+  badgeTone,
+  children,
+}: {
+  title: string;
+  count: number;
+  badgeTone: "waiting" | "success";
+  children: ReactNode;
+}) {
   if (!count) return null;
   return (
-    <section aria-label={title} className="px-2">
-      <h2 className="px-2 pb-1 pt-2.5 text-xs font-medium text-muted-foreground">
-        {title}
-        <span className="ml-1.5 tabular-nums">{count}</span>
+    <section aria-label={title} className="grid gap-1.5">
+      <h2 className="flex items-center justify-between gap-2 px-0.5 text-xs font-semibold text-[var(--mb-ink)]">
+        <span>{title}</span>
+        <span
+          className={cn(
+            "inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 text-[11px] font-semibold tabular-nums leading-none",
+            badgeTone === "waiting" ? "menubar-badge-waiting" : "menubar-badge-success",
+          )}
+        >
+          {count}
+        </span>
       </h2>
-      <ul className="grid gap-0.5">{children}</ul>
+      {children}
     </section>
   );
 }
@@ -207,7 +311,10 @@ function Chevron({ open = false }: { open?: boolean }) {
   return (
     <ChevronRight
       aria-hidden="true"
-      className={cn("size-4 shrink-0 text-muted-foreground", open && "-rotate-90")}
+      className={cn(
+        "size-4 shrink-0 text-[var(--mb-ink-muted)] transition-transform",
+        open && "rotate-90",
+      )}
     />
   );
 }
@@ -226,7 +333,7 @@ function Row({
   session: Session;
   title: string;
   meta?: string;
-  status: string;
+  status?: string;
   tone: Tone;
   /** Said after the status, such as the time. */
   after?: string;
@@ -240,20 +347,26 @@ function Row({
       size="content"
       aria-expanded={expanded}
       className={cn(
-        "grid w-full grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 rounded-xl px-2 py-2 text-left hover:bg-muted/60",
+        "menubar-row-button grid w-full grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2.5 px-2.5 py-1.5 text-left",
         focusRing,
       )}
       onClick={onClick}
     >
       <AgentTile agent={session.agent} />
       <span className="grid min-w-0 gap-0.5">
-        <strong className="truncate text-sm font-medium">{title}</strong>
-        <span className="truncate text-xs text-muted-foreground">
-          {meta && `${meta} · `}
-          <span className={TONES[tone]}>
-            {status}
-            {after && ` · ${after}`}
-          </span>
+        <strong className="truncate text-[13px] font-medium leading-4.5">{title}</strong>
+        <span className="truncate text-xs leading-4 text-[var(--mb-ink-muted)]">
+          {status ? (
+            <>
+              {meta && `${meta} · `}
+              <span className={TONES[tone]}>
+                {status}
+                {after && ` · ${after}`}
+              </span>
+            </>
+          ) : (
+            [meta, after].filter(Boolean).join(" · ")
+          )}
         </span>
       </span>
       {trailing}
@@ -265,14 +378,14 @@ function AgentTile({ agent }: { agent: Session["agent"] }) {
   return (
     <span
       aria-hidden="true"
-      className="grid size-9 place-items-center rounded-[10px] border border-border/70 bg-card"
+      className="grid size-8 place-items-center rounded-[9px] border border-[var(--mb-tile-border)] bg-[var(--mb-pill-bg)]"
     >
-      <AgentMark agent={agent} size={20} />
+      <AgentMark agent={agent} size={18} />
     </span>
   );
 }
 
-/** A running turn; "Stop" shows when the row is hovered or focused. */
+/** A running turn inside the expanded summary; "Stop" shows when the row is hovered or focused. */
 function RunningRow({
   session,
   text,
@@ -284,7 +397,7 @@ function RunningRow({
 }: {
   session: Session;
   text: MenuBarRowText;
-  status: string;
+  status?: string;
   time?: string;
   stoppable: boolean;
   replies?: HomeReplies;
@@ -338,7 +451,7 @@ function RunningRow({
           size="content"
           disabled={stopping}
           className={cn(
-            "absolute right-2 top-1/2 inline-flex h-7 -translate-y-1/2 items-center gap-1.5 rounded-full border border-border bg-background px-2.5 font-medium opacity-0 transition-opacity hover:bg-muted focus-visible:opacity-100 group-hover:opacity-100 disabled:opacity-100",
+            "menubar-pill absolute right-2 top-1/2 inline-flex h-7 -translate-y-1/2 items-center gap-1.5 rounded-full px-2.5 font-medium opacity-0 transition-opacity focus-visible:opacity-100 group-hover:opacity-100 disabled:opacity-100",
             focusRing,
           )}
           onClick={() => void stop()}
@@ -352,7 +465,7 @@ function RunningRow({
         </Button>
       )}
       {failure && (
-        <p role="alert" className="px-2 pb-1 pl-14 text-xs text-destructive-text">
+        <p role="alert" className="px-2.5 pb-1.5 pl-[52px] text-xs text-[var(--mb-danger-fg)]">
           {failure}
         </p>
       )}
@@ -417,7 +530,7 @@ function MenuBarApproval({
     return <LoadingSkeleton label={copy.loadingRequest} />;
   if (state !== "ready" || !live || !access)
     return (
-      <p role="status" className="text-xs text-muted-foreground">
+      <p role="status" className="text-xs text-[var(--mb-ink-muted)]">
         {state === "failed" ? copy.readFailed : copy.requestGone}
       </p>
     );

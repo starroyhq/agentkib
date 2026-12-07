@@ -83,6 +83,13 @@ type NotificationSource = {
   closed(): boolean;
 };
 
+export function leadHasOccupiedReports(lead: Lead): boolean {
+  return (
+    lead.reportDeliveries?.some(({ failure }) => failure?.code === "session-open-elsewhere") ===
+    true
+  );
+}
+
 /** Stable assignments and the transient work that determines whether to notify. */
 export class OrchestrationNotifications {
   #preparing = new Map<string, Map<string, number>>();
@@ -323,6 +330,7 @@ export class OrchestrationNotifications {
         !lead.paused &&
         this.source.leadEnabled(lead.sessionId) &&
         this.source.leadReachable(lead.sessionId) &&
+        !leadHasOccupiedReports(lead) &&
         this.source.inAssignedWorkspace(lane, live)
       );
     } catch {

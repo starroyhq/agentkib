@@ -705,6 +705,35 @@ describe("managed Codex failed turns", () => {
     ).toMatchObject({ id: "m", turn_meta: { outcome: "completed", duration_ms: 5 } });
   });
 
+  it("clears the ephemeral stream from the snapshot after a turn completes", () => {
+    const state = managed();
+    start(state);
+    notify(state, "item/agentMessage/delta", { turnId: "turn-a", delta: "Answer" });
+    expect(state.snapshot("boot", true)).toMatchObject({
+      status: "running",
+      turnId: "turn-a",
+      streamText: "Answer",
+    });
+
+    notify(state, "item/completed", {
+      turnId: "turn-a",
+      item: { type: "agentMessage", id: "reply", text: "Answer" },
+    });
+    const completion = notify(state, "turn/completed", {
+      turn: { id: "turn-a", status: "completed" },
+    });
+
+    expect(completion).toMatchObject({
+      turnReply: "Answer",
+      event: { id: "reply", content: "Answer" },
+    });
+    expect(state.snapshot("boot", true)).toMatchObject({
+      status: "idle",
+      turnId: null,
+      streamText: "",
+    });
+  });
+
   it("restores the error row of a failed turn from the native thread", () => {
     const state = managed();
     const { events } = state.hydrate({

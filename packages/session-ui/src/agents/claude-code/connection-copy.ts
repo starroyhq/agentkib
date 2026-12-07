@@ -187,7 +187,7 @@ export const claudeConnectionCopy: Record<Locale, Copy> = {
     question: "終端等待回答",
     gap: "事件同步出現缺口，正在重新讀取快照與原生歷史；恢復前暫停控制。",
     turnUnconfirmed: "終端正在執行，目前輪次身分尚未核實；暫時無法取消，請在終端處理。",
-    permissionUnconfirmed: "終端曾要求工具審批，目前授權或執行狀態尚未核實，請查看終端。",
+    permissionUnconfirmed: "終端曾要求工具核准，目前授權或執行狀態尚未核實，請查看終端。",
     attachments: "終端連線尚未驗證附件輸入，請在終端新增附件。",
     sendUnverified: "訊息傳送和停止請在終端處理，AgentKib 會同步顯示。",
     generate: "產生連線碼",

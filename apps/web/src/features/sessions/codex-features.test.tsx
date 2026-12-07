@@ -785,7 +785,7 @@ it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
     expect(screen.queryByRole("button", { name: obsoleteResume })).not.toBeInTheDocument();
     expect(
       screen.queryByText(
-        /我已处理待审批事项|我已處理待審批事項|I have handled pending|保留中のリクエストとバックグラウンド/,
+        /我已处理待审批事项|我已處理待審批事項|我已處理待核准事項|I have handled pending|保留中のリクエストとバックグラウンド/,
       ),
     ).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();

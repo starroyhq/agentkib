@@ -85,6 +85,28 @@ function rows(contents: string) {
     .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)));
 }
 
+it("retains only a fixed Devin usage failure stage and a numeric CLI version", () => {
+  const row = {
+    v: 1,
+    at: 1,
+    kind: "devin-usage-probe",
+    stage: "quota-fetch-timeout",
+    cliVersion: "3000.16.11",
+  };
+  expect(
+    parseLocalRuntimeTraceRow({
+      ...row,
+      panel: "private terminal output",
+      account: "private account",
+      path: "private path",
+    }),
+  ).toEqual(row);
+  expect(parseLocalRuntimeTraceRow({ ...row, stage: "private terminal error" })).toBeUndefined();
+  expect(
+    parseLocalRuntimeTraceRow({ ...row, cliVersion: "3000.16.11 private build output" }),
+  ).not.toHaveProperty("cliVersion");
+});
+
 it("correlates a runtime refusal with its precise Claude admission check", async () => {
   const { root, files } = await fixture();
   const diagnostics = startLocalRuntimeDiagnostics(root);

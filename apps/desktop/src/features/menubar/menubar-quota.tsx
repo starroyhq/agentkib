@@ -15,11 +15,12 @@ import {
   lowestRemaining,
   quotaSeverity,
   visibleQuotaWindows,
+  type QuotaDisplayWindow,
+  type QuotaSeverity,
 } from "@/features/quota/quota";
 import { relativeReset, useQuotaClock } from "@/features/quota/QuotaDisplay";
-import type { QuotaDisplayWindow } from "@/features/quota/quota";
 
-/** The header has room for this many rings next to the title and the settings button. */
+/** The header has room for up to 3 enabled Agent quota pills next to remote status and the menu. */
 const MAX_RINGS = 3;
 
 /** Providers with a window the person shows, the one closest to its limit first. */
@@ -42,13 +43,22 @@ function providerAgent(provider: QuotaProvider): AgentKind | undefined {
   return undefined;
 }
 
-const ringTone = {
+const ringTone: Record<QuotaSeverity, string> = {
   healthy: "text-primary",
-  warning: "text-[var(--amber)]",
-  danger: "text-[var(--red)]",
+  warning: "text-[var(--mb-waiting)]",
+  danger: "text-[var(--mb-danger)]",
 };
 
-/** One Agent's quota as a small ring: what is left of its tightest window, amber when low. */
+const barTone: Record<QuotaSeverity, string> = {
+  healthy: "bg-primary",
+  warning: "bg-[var(--mb-waiting)]",
+  danger: "bg-[var(--mb-danger)]",
+};
+
+/**
+ * One Agent's quota as a compact header pill: micro-ring with Agent mark plus the tightest
+ * window's remaining percentage right beside it.
+ */
 export function QuotaRing({
   provider,
   selected,
@@ -62,8 +72,11 @@ export function QuotaRing({
   const remaining = lowestRemaining(provider);
   const known = remaining !== undefined;
   const value = known ? Math.min(100, Math.max(0, remaining)) : 0;
+  const rounded = Math.round(value);
+  const severity = known ? quotaSeverity(value) : undefined;
+  const exhausted = known && rounded <= 0;
   const agent = providerAgent(provider);
-  const radius = 12;
+  const radius = 8.25;
   const length = 2 * Math.PI * radius;
   return (
     <Button
@@ -72,50 +85,55 @@ export function QuotaRing({
       aria-pressed={selected}
       aria-label={
         known
-          ? tr("menubar.quotaRing", { name: provider.name, value: Math.round(value) })
+          ? tr("menubar.quotaRing", { name: provider.name, value: rounded })
           : tr("menubar.quotaRingUnknown", { name: provider.name })
       }
       className={cn(
-        "relative grid size-9 place-items-center rounded-full outline-none transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/50",
-        selected && "bg-muted",
+        "menubar-pill inline-flex h-7 shrink-0 items-center gap-1 rounded-full pl-1 pr-2 text-xs font-semibold tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
+        exhausted && "menubar-pill-danger",
+        selected && "border-[var(--mb-ink)]/40 bg-[var(--mb-pill-hover)]",
       )}
       onClick={onClick}
     >
-      <svg aria-hidden="true" viewBox="0 0 30 30" className="absolute size-[30px] -rotate-90">
-        <circle
-          cx="15"
-          cy="15"
-          r={radius}
-          fill="none"
-          strokeWidth="2.5"
-          className="stroke-border"
-        />
-        {known && (
-          <circle
-            cx="15"
-            cy="15"
-            r={radius}
-            fill="none"
-            strokeWidth="2.5"
-            strokeLinecap="round"
-            stroke="currentColor"
-            strokeDasharray={`${(value / 100) * length} ${length}`}
-            className={ringTone[quotaSeverity(value)]}
-          />
+      <span className="relative grid size-5 shrink-0 place-items-center">
+        <svg aria-hidden="true" viewBox="0 0 20 20" className="absolute size-5 -rotate-90">
+          <circle cx="10" cy="10" r={radius} fill="none" strokeWidth="2" stroke="var(--mb-track)" />
+          {known && severity && (
+            <circle
+              cx="10"
+              cy="10"
+              r={radius}
+              fill="none"
+              strokeWidth="2"
+              strokeLinecap="round"
+              stroke="currentColor"
+              strokeDasharray={`${(value / 100) * length} ${length}`}
+              className={ringTone[severity]}
+            />
+          )}
+        </svg>
+        {agent ? (
+          <AgentMark agent={agent} size={11} />
+        ) : (
+          <span className="text-[9px] font-semibold uppercase text-[var(--mb-ink-muted)]">
+            {provider.name.slice(0, 1)}
+          </span>
         )}
-      </svg>
-      {agent ? (
-        <AgentMark agent={agent} size={14} />
-      ) : (
-        <span className="text-[10px] font-semibold uppercase text-muted-foreground">
-          {provider.name.slice(0, 1)}
-        </span>
-      )}
+      </span>
+      <span
+        className={cn(
+          "leading-none",
+          !exhausted && severity === "danger" && "text-[var(--mb-danger)]",
+          severity === "warning" && "text-[var(--mb-waiting)]",
+        )}
+      >
+        {known ? `${rounded}%` : "—"}
+      </span>
     </Button>
   );
 }
 
-/** The chosen Agent's windows, opened in place under the header. */
+/** The chosen Agent's windows, opened in place under the header as a floating sub-tile. */
 export function QuotaPanel({
   provider,
   snapshot,
@@ -139,15 +157,15 @@ export function QuotaPanel({
   return (
     <section
       aria-label={provider.name}
-      className="mx-3 grid grid-cols-[minmax(0,1fr)] gap-3 rounded-xl border border-border bg-card px-3.5 py-3"
+      className="menubar-tile mx-3 grid grid-cols-[minmax(0,1fr)] gap-2.5 px-3 py-2.5"
     >
       <div className="flex items-center gap-2">
-        {agent && <AgentMark agent={agent} size={16} />}
-        <h2 className="min-w-0 flex-1 truncate text-sm font-semibold">{provider.name}</h2>
+        {agent && <AgentMark agent={agent} size={15} />}
+        <h2 className="min-w-0 flex-1 truncate text-[13px] font-semibold">{provider.name}</h2>
         <span
           className={cn(
-            "text-xs text-muted-foreground",
-            snapshot.freshness === "stale" && "text-[var(--amber)]",
+            "text-[11px] text-[var(--mb-ink-muted)]",
+            snapshot.freshness === "stale" && "text-[var(--mb-waiting)]",
           )}
         >
           {snapshot.freshness === "stale"
@@ -159,7 +177,7 @@ export function QuotaPanel({
           size="content"
           aria-label={tr("quota.refresh")}
           disabled={refreshing}
-          className="grid size-6 place-items-center rounded-md text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
+          className="menubar-row-button grid size-6 place-items-center rounded-md text-[var(--mb-ink-muted)] outline-none hover:text-[var(--mb-ink)] focus-visible:ring-2 focus-visible:ring-ring/60 disabled:opacity-50"
           onClick={onRefresh}
         >
           <RefreshCw className={cn("size-3.5", refreshing && "animate-spin")} />
@@ -168,11 +186,11 @@ export function QuotaPanel({
       {windows.map((item) => (
         <QuotaBar key={item.key} item={item} snapshot={snapshot} />
       ))}
-      {error && <p className="text-xs text-[var(--amber)]">{error}</p>}
+      {error && <p className="text-xs text-[var(--mb-waiting)]">{error}</p>}
       <Button
         variant="bare"
         size="content"
-        className="justify-self-start rounded-md font-medium text-primary-text underline-offset-4 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring/50"
+        className="justify-self-start rounded-md font-medium text-primary-text underline-offset-4 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring/60"
         onClick={onOpen}
       >
         <span className="text-xs">{tr("menubar.openQuota")}</span>
@@ -189,6 +207,7 @@ function QuotaBar({ item, snapshot }: { item: QuotaDisplayWindow; snapshot: Quot
   const known =
     item.window.usage_known !== false && typeof item.window.remaining_percent === "number";
   const remaining = known ? Math.min(100, Math.max(0, item.window.remaining_percent!)) : 0;
+  const severity = known ? quotaSeverity(remaining) : undefined;
   const reset =
     !Number.isFinite(resetAt) || resetAt <= now
       ? undefined
@@ -197,16 +216,27 @@ function QuotaBar({ item, snapshot }: { item: QuotaDisplayWindow; snapshot: Quot
     ? [tr("quota.remaining", { value: Math.round(remaining) }), reset].filter(Boolean).join(" · ")
     : tr("quota.unavailable");
   return (
-    <div className="grid gap-1.5">
-      <div className="flex items-baseline justify-between gap-3 text-sm">
-        <span className="truncate">
+    <div className="grid gap-1">
+      <div className="flex items-baseline justify-between gap-2 text-xs">
+        <span className="truncate font-medium">
           {item.accountLabel ? `${item.accountLabel} · ` : ""}
           {item.window.label || tr(`quota.window.${item.window.kind}`)}
         </span>
-        <span className="shrink-0 text-xs text-muted-foreground">{detail}</span>
+        <span
+          className={cn(
+            "shrink-0 tabular-nums text-[11px]",
+            severity === "danger"
+              ? "font-medium text-[var(--mb-danger-fg)]"
+              : severity === "warning"
+                ? "font-medium text-[var(--mb-waiting)]"
+                : "text-[var(--mb-ink-muted)]",
+          )}
+        >
+          {detail}
+        </span>
       </div>
       <div
-        className="h-1.5 overflow-hidden rounded-full bg-muted"
+        className="h-1.5 overflow-hidden rounded-full bg-[var(--mb-track)]"
         role={known ? "progressbar" : undefined}
         aria-valuemin={known ? 0 : undefined}
         aria-valuemax={known ? 100 : undefined}
@@ -214,12 +244,7 @@ function QuotaBar({ item, snapshot }: { item: QuotaDisplayWindow; snapshot: Quot
         aria-valuetext={known ? detail : undefined}
       >
         <i
-          className={cn(
-            "block h-full rounded-[inherit]",
-            known && quotaSeverity(remaining) === "healthy" && "bg-primary",
-            known && quotaSeverity(remaining) === "warning" && "bg-[var(--amber)]",
-            known && quotaSeverity(remaining) === "danger" && "bg-[var(--red)]",
-          )}
+          className={cn("block h-full rounded-[inherit]", severity && barTone[severity])}
           style={{ width: `${remaining}%` }}
         />
       </div>

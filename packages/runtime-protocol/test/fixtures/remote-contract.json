@@ -404,6 +404,7 @@
     "claudeOwnerBusy": "after-user-action",
     "codexOwnerBusy": "after-user-action",
     "sessionCompacting": "after-backoff",
+    "sessionRetiring": "after-refresh",
     "catalogReadTimeout": "after-backoff",
     "historyReadTimeout": "after-backoff",
     "historyRequestCancelled": "never",
@@ -3094,6 +3095,25 @@
         }
       }
     },
+    "historyProjectionUnavailable": {
+      "http": {
+        "status": 404,
+        "body": {
+          "error": "history-projection-unavailable"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "error": {
+          "code": -32000,
+          "message": "AgentKib command failed",
+          "data": {
+            "detail": "history-projection-unavailable"
+          }
+        }
+      }
+    },
     "imageChanged": {
       "http": {
         "status": 409,
@@ -5237,6 +5257,21 @@
         "id": "example",
         "result": {
           "reason": "session-released"
+        }
+      }
+    },
+    "sessionRetiring": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "session-retiring"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "reason": "session-retiring"
         }
       }
     },

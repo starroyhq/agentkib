@@ -30,14 +30,14 @@ After an update, AgentKib switches to the new version when you reopen it. When u
 
 The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
 
-## What’s new in 0.37.9
+## What’s new in 0.37.10
 
-- Desktop and paired Web put queue pause and resume beside the first queued message and show **Retry** when the queue is temporarily unreadable. The conversation index jumps between loaded turns.
-- Project Agents group routine Worker reports and can notify you if reports are stuck. Removing a Worker withdraws its undispatched tasks, and completed reviews can still report their results.
-- Project Agent tools can create user to-dos. Supported clients can read them within authorized workspaces and open their sources when permitted.
-- Branching from a write-locked Claude Code conversation can carry your draft and attachments into the new branch. DeepSeek Harness runs its native queue before the AgentKib queue.
+- On macOS, you can create or open verified Antigravity CLI sessions and assign them as Workers. App/IDE and dual-store sessions remain read-only.
+- Desktop and paired Web show Project Agent to-dos from Home, the conversation header and the Project Agent panel.
+- A Codex Project Agent managed by AgentKib continues to receive Worker reports after its idle background process retires, resuming the conversation when a report arrives.
+- Claude Code and Codex quotas are read from their official CLIs. The desktop menu bar popover is more compact.
 
-See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0379).
+See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-03710).
 
 ## Get started
 

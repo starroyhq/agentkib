@@ -83,6 +83,150 @@ describe("ordered persisted history", () => {
     ]);
   });
 
+  it("keeps a stream-only tool before the next prompt as its live echo gains a turn id", () => {
+    const cover = (items: ConversationEvent[]) => ({
+      items,
+      authoritativeTurnIds: [],
+      removedTurnIds: [],
+      preserveItemsOutsideCoverage: true,
+    });
+    const previous = [
+      { ...row("B"), kind: "user-message" as const, turn_id: "B" },
+      { ...row("a-B"), turn_id: "B" },
+    ];
+    const background = { ...row("s1"), kind: "tool-summary" as const, turn_id: "B" };
+    const echo = { ...row("C"), kind: "user-message" as const };
+    const native = { ...echo, turn_id: "C" };
+    const tool = { ...row("m-C"), kind: "tool-summary" as const, turn_id: "C" };
+
+    let visible = mergeNativeCoverage([...previous, background], cover([...previous, echo]));
+    visible = mergeNativeCoverage(visible, cover([...previous, native]));
+    visible = mergeNativeCoverage(visible, cover([...previous, native, tool]));
+
+    expect(ids(visible)).toEqual(["B", "a-B", "s1", "C", "m-C"]);
+  });
+
+  it.each(["native opener", "live echo"] as const)(
+    "keeps a stream-only tool behind its completed turn across three new turns (%s)",
+    (opener) => {
+      const input = (turn_id: string): ConversationEvent => ({
+        ...row(turn_id),
+        kind: "user-message",
+        turn_id,
+      });
+      const reply = (turn_id: string): ConversationEvent => ({
+        ...row(`reply-${turn_id}`),
+        turn_id,
+        message_phase: "final_answer",
+      });
+      const native = [input("B"), reply("B")];
+      let visible = [...native];
+      for (const [previous, next] of [
+        ["B", "C"],
+        ["C", "D"],
+        ["D", "E"],
+      ] as const) {
+        const tool: ConversationEvent = {
+          ...row(`background-${previous}`),
+          kind: "tool-summary",
+          turn_id: previous,
+        };
+        const preview = { ...row(`preview-${next}`), turn_id: next, ephemeral: true };
+        visible.push(tool, preview);
+        const nextInput = input(next);
+        const liveInput =
+          opener === "live echo" ? { ...row(next), kind: "user-message" as const } : nextInput;
+        visible = mergeNativeCoverage(visible, {
+          items: [...native, liveInput],
+          authoritativeTurnIds: [],
+          removedTurnIds: [],
+          preserveItemsOutsideCoverage: true,
+        });
+        const opening = visible.findIndex(({ id }) => id === next);
+        expect(ids(visible.slice(opening - 2, opening + 2))).toEqual([
+          `reply-${previous}`,
+          tool.id,
+          next,
+          preview.id,
+        ]);
+        visible = visible.filter(({ id }) => id !== preview.id);
+        native.push(nextInput, reply(next));
+        if (opener === "live echo") {
+          visible = mergeNativeCoverage(visible, {
+            items: native,
+            authoritativeTurnIds: [],
+            removedTurnIds: [],
+            preserveItemsOutsideCoverage: true,
+          });
+        } else {
+          visible.push(reply(next));
+        }
+      }
+    },
+  );
+
+  it("keeps each uncovered tool in its turn when the native page adds two turns", () => {
+    const previous = [
+      { ...row("b-reply"), turn_id: "B" },
+      { ...row("b-tool"), kind: "tool-summary" as const, turn_id: "B" },
+      { ...row("c-tool"), kind: "tool-summary" as const, turn_id: "C" },
+    ];
+    const page = [
+      previous[0],
+      { ...row("c-input"), kind: "user-message" as const, turn_id: "C" },
+      { ...row("c-reply"), turn_id: "C" },
+      { ...row("d-input"), kind: "user-message" as const, turn_id: "D" },
+    ];
+    expect(ids(mergeOrderedPersistedHistory(previous, page, "latest", true))).toEqual([
+      "b-reply",
+      "b-tool",
+      "c-input",
+      "c-reply",
+      "c-tool",
+      "d-input",
+    ]);
+  });
+
+  it.each([
+    { openingVisible: true, turnId: "C" },
+    { openingVisible: false, turnId: "C" },
+    { openingVisible: true, turnId: undefined },
+    { openingVisible: false, turnId: undefined },
+  ])(
+    "updates an older stream-only tool in place (opening visible: $openingVisible, turn ID: $turnId)",
+    ({ openingVisible, turnId }) => {
+      const reply = { ...row("b-reply"), turn_id: "B" };
+      const tool = {
+        ...row("b-tool"),
+        kind: "tool-summary" as const,
+        turn_id: "B",
+        tool_status: "running",
+      };
+      const input = { ...row("c-input"), kind: "user-message" as const, turn_id: turnId };
+      const later = { ...tool, tool_status: "completed" };
+      const previous = openingVisible ? [reply, tool, input] : [reply, tool];
+      const coverage = {
+        items: [reply, input, later],
+        authoritativeTurnIds: [],
+        removedTurnIds: [],
+        preserveItemsOutsideCoverage: true,
+      };
+      const historyPagination = createHistoryPagination();
+      recordLatestHistoryPage(historyPagination, { events: [reply, input], warnings: [] });
+      expect(mergeNativeCoverage(previous, { ...coverage, historyPagination })).toEqual([
+        reply,
+        later,
+        input,
+      ]);
+
+      expect(mergeNativeCoverage(previous, coverage)).toEqual(coverage.items);
+      recordLatestHistoryPage(historyPagination, { events: coverage.items, warnings: [] });
+      expect(mergeNativeCoverage(previous, { ...coverage, historyPagination })).toEqual(
+        coverage.items,
+      );
+    },
+  );
+
   it.each(["latest", "older"] as const)(
     "uses the explicit %s direction when there are no shared identities",
     (direction) => {

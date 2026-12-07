@@ -136,6 +136,7 @@ describe("local Antigravity sessions remain browse-only", () => {
     vi.spyOn(f.writer, "refusal").mockResolvedValue(null);
     vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue({
       cli: "synthetic",
+      cliDatabaseIdentity: "fixture-cli-db",
       appIde: null,
     });
     expect(
@@ -164,6 +165,7 @@ describe("local Antigravity sessions remain browse-only", () => {
     vi.spyOn(f.writer, "refusal").mockResolvedValue(null);
     vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue({
       cli: "synthetic",
+      cliDatabaseIdentity: "fixture-cli-db",
       appIde: null,
     });
     const capabilities = (await f.web.managedQuery({

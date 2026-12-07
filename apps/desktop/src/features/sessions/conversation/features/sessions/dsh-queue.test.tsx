@@ -263,11 +263,55 @@ it("offers retry beside the short error when the first queue read fails", async 
   render(<SessionSendQueue session={state} agent="devin" />);
   const retry = await screen.findByRole("button", { name: "Retry" });
   expect(retry).toBeEnabled();
+  expect(within(retry).getAllByText("Retry", { exact: true })).toHaveLength(2);
   expect(screen.getByRole("status")).toBeVisible();
   expect(screen.queryByRole("listitem")).not.toBeInTheDocument();
   await userEvent.click(retry);
   expect(await screen.findByRole("listitem")).toHaveTextContent("run the tests next");
 });
+
+it("paints the paused tone when a paused host schedule offers resume", async () => {
+  state = session({
+    ...state.capabilities!.features,
+    "queue-pause": available,
+    "queue-resume": available,
+  });
+  state.live = {
+    ...state.live!,
+    schedule: { paused: true, reason: "user", revision: 3 },
+  } as NonNullable<Session["live"]>;
+  const { rerender } = render(<SessionSendQueue session={state} agent="devin" />);
+  expect(await screen.findByRole("button", { name: "Resume queue" })).toBeEnabled();
+  const region = screen.getByRole("region", { name: "Queued messages" });
+  expect(region).toHaveAttribute("data-tone", "paused");
+
+  rerender(<SessionSendQueue session={state} agent="devin" composerLocked />);
+  expect(within(region).queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+  expect(region).toHaveAttribute("data-tone", "running");
+});
+
+it.each([
+  ["resume unavailable", { available: false }, "pending"],
+  ["only dispatched items remain", available, "dispatched"],
+] as const)(
+  "keeps the neutral tone when a paused host schedule offers pause (%s)",
+  async (_case, resume, status) => {
+    state = session(
+      { ...state.capabilities!.features, "queue-pause": available, "queue-resume": resume },
+      [{ id: "item", text: "run the tests next", status }],
+    );
+    state.live = {
+      ...state.live!,
+      schedule: { paused: true, reason: "user", revision: 3 },
+    } as NonNullable<Session["live"]>;
+    render(<SessionSendQueue session={state} agent="devin" />);
+    expect(await screen.findByRole("button", { name: "Pause queue" })).toBeEnabled();
+    expect(screen.getByRole("region", { name: "Queued messages" })).toHaveAttribute(
+      "data-tone",
+      "running",
+    );
+  },
+);
 
 it("keeps queue pause available when a scheduled quota recovery has no resume action", async () => {
   state = session({ ...state.capabilities!.features, "queue-pause": available });
@@ -438,6 +482,7 @@ it.each([
   render(<SessionSendQueue session={state} agent="codex" />);
   const list = await screen.findByRole("list", { name: label });
   expect(within(list).getByRole("listitem")).toHaveTextContent("run the tests next");
+  expect(within(list).queryByText("1", { exact: true })).not.toBeInTheDocument();
   expect(screen.queryByText(label)).not.toBeInTheDocument();
   expect(
     screen.queryByRole("button", { name: /Pause queue|Resume queue/ }),

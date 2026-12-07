@@ -53,7 +53,7 @@ import { sessionCopy, sessionCopyForSurface } from "./session-copy";
 import { sessionAgentCopy } from "./session-agent-copy";
 import { composerLayoutCopy } from "./composer-layout-copy";
 import { latestSessionSchedule, showsPausedSessionQueue } from "./session-unavailable-slot";
-import "./dsh-queue.css";
+import "./inline-send-queue.css";
 
 export const InlineQueueRecoveryContext = createContext<
   ((sessionId: string | undefined) => void) | undefined
@@ -270,22 +270,21 @@ export function SessionSendQueue({
     );
   }
   if (!hasRows && !retryRead) return null;
-  const ActionIcon = retryRead ? RotateCw : resumeQueue ? Play : Pause;
+  const showResume = toggleQueue && resumeQueue;
+  const ActionIcon = retryRead ? RotateCw : showResume ? Play : Pause;
   const actionLabel = retryRead
     ? composerLayoutCopy[locale].retry
-    : resumeQueue
+    : showResume
       ? agentCopy.resumeQueueAction
       : agentCopy.pauseQueue;
   const compactLabel = retryRead ? actionLabel : agentCopy.queueShort;
   const actionEnabled = retryRead ? fresh : enabled(queueAction);
   const showBay = toggleQueue || retryRead;
-  const pausedVisual =
-    !retryRead && hasRows && (queuePaused || showsPausedSessionQueue(schedule, live));
   return (
     <div
       role="region"
       aria-label={copy.queue}
-      data-tone={retryRead ? "retry" : pausedVisual ? "paused" : "running"}
+      data-tone={retryRead ? "retry" : showResume ? "paused" : "running"}
       className={`inline-send-queue @container overflow-hidden border bg-card text-sm ${composerLocked ? "rounded-2xl" : "mx-4 -mb-6 rounded-t-2xl border-b-0"}`}
     >
       <div className={`grid ${showBay ? "grid-cols-[auto_minmax(0,1fr)]" : "grid-cols-1"}`}>
@@ -305,7 +304,7 @@ export function SessionSendQueue({
               <ActionIcon
                 size={14}
                 aria-hidden="true"
-                className={resumeQueue && !retryRead ? "shrink-0 fill-current" : "shrink-0"}
+                className={showResume ? "shrink-0 fill-current" : "shrink-0"}
               />
               <span aria-hidden="true" className="@min-[460px]:hidden">
                 {compactLabel}

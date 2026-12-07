@@ -244,12 +244,9 @@ function VisibleIndex({
   }
   function close(delay: number) {
     clearTimeout(timer.current);
-    const clear = () => {
-      setPreviewId(undefined);
-      setHovered(undefined);
-    };
-    if (delay) timer.current = setTimeout(clear, delay);
-    else clear();
+    setHovered(undefined);
+    if (delay) timer.current = setTimeout(() => setPreviewId(undefined), delay);
+    else setPreviewId(undefined);
   }
   function focus(index: number) {
     const el = list.current;
@@ -266,7 +263,7 @@ function VisibleIndex({
   }
 
   function onKey(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key === "Escape" && hovered) {
+    if (event.key === "Escape" && (hovered || previewId)) {
       event.stopPropagation();
       close(0);
       return;

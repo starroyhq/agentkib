@@ -218,10 +218,12 @@ export function assertClaudeScheduleDispatchPermit(
   permit: ClaudeSchedulePermit | undefined,
   id: string,
   value: Record<string, unknown>,
+  generation: string,
 ): asserts permit is ClaudeSchedulePermit {
   if (
     !permit ||
     permit.sessionId !== id ||
+    permit.generation !== generation ||
     permit.item.id !== value.itemId ||
     permit.item.requestId !== value.requestId ||
     permit.item.deviceId !== value.deviceId ||

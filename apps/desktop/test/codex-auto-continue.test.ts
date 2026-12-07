@@ -316,6 +316,7 @@ function fixture(
         return collaborationModes;
       }
       if (method === "thread/goal/get") return { goal: null };
+      if (method === "account/read") return { account: { type: "chatgpt" } };
       if (method === "account/rateLimits/read") {
         if (rateLimits instanceof Error) throw rateLimits;
         return rateLimits;
@@ -893,6 +894,42 @@ describe("a Codex Project Agent's thread", () => {
     ["steer", "steer", "turn/steer"],
     ["queue", "queue-add", "thread/queue/add"],
   ] as const)("Project Agent %s of a native queued turn", (mode, operation, nativeMethod) => {
+    it("refuses a logged-out follow-up before writing and rechecks on a new attempt", async () => {
+      const { f, lead } = await queuedWorker(workerUsage);
+      let verified = false;
+      f.intercept((method, params) => {
+        if (method === "account/read") return { account: verified ? { type: "apiKey" } : null };
+        if (method === "turn/steer") return { turnId: params.expectedTurnId };
+      });
+      const request = { worker: "worker-1", mode, text: "New instruction" };
+      const sent = () => f.methods.filter((method) => method === nativeMethod).length;
+      const before = sent();
+      const refused = await lead.call("project-agent", "worker_send", request);
+      expect(JSON.parse(refused.text)).toMatchObject({
+        accepted: false,
+        reason: "account_unavailable",
+        operation,
+      });
+      expect(sent()).toBe(before);
+      verified = true;
+      const live = await f.live();
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      const accepted = await provider.workerTurnSend({
+        operation,
+        sessionId: f.summary.id,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        turnId: live.turnId,
+        experimentalEnabled: true,
+        text: request.text,
+      });
+      expect(accepted).toMatchObject({ accepted: true });
+      expect(f.methods.filter((method) => method === "account/read")).toHaveLength(2);
+      expect(sent()).toBe(before + 1);
+    });
+
     it("accepts same-turn usage and streamed output updates across admission and dispatch", async () => {
       const { f, lead, server, turnId, before } = await queuedWorker(workerUsage);
       server.emit("notification", {
@@ -7779,7 +7816,9 @@ describe("Codex Desktop follow", () => {
       4,
       expect.any(Function),
     );
-    expect(f.start).not.toHaveBeenCalled();
+    expect(f.methods).toContain("account/read");
+    expect(f.methods).not.toContain("thread/resume");
+    expect(f.methods).not.toContain("thread/start");
   });
 
   it("queues without dispatching when the Codex app does not take the thread", async () => {

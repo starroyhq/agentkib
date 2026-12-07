@@ -1,9 +1,5 @@
 import { z } from "zod";
 
-/** DSH's refusals that clients explain in their own words. */
-export const dshRefusal = (error: string | undefined) =>
-  error === "session/writer-held" ? "dsh-session-in-use" : error;
-
 /** DSH rejects changes if the goal has changed in another client. */
 export const goalRefusal = (error: string | undefined) =>
   error === "GOAL_STALE_REVISION" || error === "GOAL_NOT_FOUND" || error === "GOAL_ALREADY_EXISTS"

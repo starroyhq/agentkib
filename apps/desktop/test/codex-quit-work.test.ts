@@ -53,11 +53,13 @@ async function fixture({
   incompleteQueue = false,
   lostContinuationAdd = false,
   finishContinuationImmediately = false,
+  signOutOnReorder = false,
 }: {
   cannotReorder?: boolean;
   incompleteQueue?: boolean;
   lostContinuationAdd?: boolean;
   finishContinuationImmediately?: boolean;
+  signOutOnReorder?: boolean;
 } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "ak-codex-quit-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -122,6 +124,7 @@ async function fixture({
   const requests: { method: string; params: Body }[] = [];
   const nativeRuns: string[] = [];
   const runSettings: Body[] = [];
+  let signedIn = true;
   let owner: OfflineServer | undefined;
   const sandbox = {
     type: "workspaceWrite",
@@ -277,6 +280,8 @@ async function fixture({
           return { goal: null };
         case "account/rateLimits/read":
           throw new Error("offline rate limits");
+        case "account/read":
+          return { account: signedIn ? { type: "chatgpt" } : null };
         case "thread/start":
         case "thread/resume": {
           this.release = acquirePortableFileLease(lock);
@@ -332,6 +337,10 @@ async function fixture({
             throw new CodexAppServerError({ code: -32601, message: "No queue reorder method" });
           const items = ids.map((id) => queued.find((item) => item.id === id)!);
           queued.splice(0, queued.length, ...items);
+          if (signOutOnReorder) {
+            signedIn = false;
+            writeFileSync(join(codexHome, "auth.json"), "synthetic metadata change");
+          }
           return {};
         }
         case "thread/queue/start": {
@@ -485,6 +494,9 @@ async function fixture({
 
   return {
     boot,
+    signOut: () => {
+      signedIn = false;
+    },
     before,
     data,
     sessionId,
@@ -959,6 +971,44 @@ describe("Codex quit continuation through the backend runtime", () => {
     expect(f.starts[1]).toMatchObject({ threadId, clientUserMessageId: id });
     expect(f.requests.filter(({ method }) => method === "thread/queue/start")).toEqual([]);
   });
+
+  it.each(["before enqueue", "after reorder"])(
+    "holds a logged-out upgrade continuation %s",
+    async (when) => {
+      const f = await fixture({ signOutOnReorder: when === "after reorder" });
+      expect(
+        await f.before.control(f.sessionId, "queue-add", { text: "First queued" }),
+      ).toMatchObject({ accepted: true });
+      const originalQueue = f.queued.slice();
+      await f.before.update();
+      if (when === "before enqueue") f.signOut();
+      const before = f.requests.length;
+      const after = await f.boot();
+      after.backend.activateQuitWork();
+      await vi.waitFor(async () =>
+        expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual([
+          expect.objectContaining({
+            sessionId: f.sessionId,
+            status: "interrupted",
+            openSession: true,
+            reason: "account_unavailable",
+          }),
+        ]),
+      );
+      expect(f.queued).toEqual(originalQueue);
+      expect(f.nativeRuns).toEqual(["Original task"]);
+      const methods = f.requests.slice(before).map(({ method }) => method);
+      expect(methods).toContain("account/read");
+      expect(methods).not.toContain("turn/start");
+      expect(methods.filter((method) => method === "thread/queue/add")).toHaveLength(
+        when === "after reorder" ? 1 : 0,
+      );
+      expect(methods.filter((method) => method === "thread/queue/delete")).toHaveLength(
+        when === "after reorder" ? 1 : 0,
+      );
+      expect(methods).not.toContain("thread/queue/start");
+    },
+  );
 
   it.each(["unsafe queue at quit", "unsupported reorder at restart"] as const)(
     "leaves a manual session link after %s without changing the user's pending messages",

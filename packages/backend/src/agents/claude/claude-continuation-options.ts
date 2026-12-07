@@ -37,6 +37,26 @@ export type ClaudeContinuationOptions = {
   isProjectAgentMember?: (sessionId: string) => boolean;
 };
 
+export function claudeContinuationTiming(
+  continuation: ClaudeContinuationOptions,
+  environment: NodeJS.ProcessEnv,
+) {
+  const idleTimeoutMs =
+    continuation.idleTimeoutMs ??
+    (environment.AGENTKIB_CLAUDE_IDLE_TIMEOUT_MS === undefined
+      ? 600_000
+      : Number(environment.AGENTKIB_CLAUDE_IDLE_TIMEOUT_MS));
+  const interval = continuation.maintenanceIntervalMs ?? 3000;
+  if (
+    !Number.isSafeInteger(idleTimeoutMs) ||
+    idleTimeoutMs < 1 ||
+    !Number.isSafeInteger(interval) ||
+    interval < 1
+  )
+    throw new Error("invalid-Claude-continuation-timeout");
+  return { idleTimeoutMs, interval };
+}
+
 export type TerminalHandoverBridge = Pick<
   ClaudeBridge,
   | "terminalHandoverSource"

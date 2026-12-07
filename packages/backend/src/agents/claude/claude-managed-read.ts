@@ -25,10 +25,11 @@ import {
 import path from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
-import type {
-  ClaudeContinuationOptions,
-  StagedTerminalAdoption,
-  TerminalHandoverBridge,
+import {
+  claudeContinuationTiming,
+  type ClaudeContinuationOptions,
+  type StagedTerminalAdoption,
+  type TerminalHandoverBridge,
 } from "./claude-continuation-options";
 import {
   CLAUDE_HISTORY_MISSING,
@@ -36,6 +37,7 @@ import {
   hasClaudeMissingHistoryWork,
 } from "./claude-missing-history";
 import { ClaudeStartupDiscovery } from "./claude-startup-discovery";
+import { requireClaudeDispatchAuth } from "./claude-dispatch-auth";
 import {
   claudeStartupWriterUnconfirmed,
   recordClaudeStartupCleanup,
@@ -71,6 +73,8 @@ import {
   verifyClaudeCatalogSelection,
 } from "./claude-host-state-projection";
 import { claudeProjectSkills, claudeResourceInput } from "./claude-resource-input";
+import * as claudePersonalQueue from "./claude-personal-send-queue-policy";
+import { appendSessionQueueInput, personalSendAdmission } from "../../sessions/queue-personal-send";
 import {
   CLAUDE_OWNER_DEVICES,
   ClaudeHostControlPreflightError,
@@ -401,6 +405,7 @@ export type { ClaudeContinuationOptions } from "./claude-continuation-options";
 
 export type ClaudeManagedSessionOperation = (value: Record<string, unknown>) => Promise<unknown>;
 type ClaudeManagedOperation = (value: Record<string, unknown>, sessionId?: string) => unknown;
+type ClaudeControlContext = { quit?: QuitEvidence; scheduled?: ClaudeSchedulePermit };
 type ClaudeManagedOperationScope = {
   value: Record<string, unknown>;
   id: string;
@@ -515,20 +520,8 @@ export class ClaudeManagedReadOwner {
     this.#attributionChanged = publishers?.attributionChanged;
     this.#forgetIndexed = publishers?.forgetIndexed;
     this.#ownership = new ClaudeSessionOwnerProbe(commands, environment);
-    const configuredIdle =
-      continuation.idleTimeoutMs ??
-      (environment.AGENTKIB_CLAUDE_IDLE_TIMEOUT_MS === undefined
-        ? 600_000
-        : Number(environment.AGENTKIB_CLAUDE_IDLE_TIMEOUT_MS));
-    const interval = continuation.maintenanceIntervalMs ?? 3000;
-    if (
-      !Number.isSafeInteger(configuredIdle) ||
-      configuredIdle < 1 ||
-      !Number.isSafeInteger(interval) ||
-      interval < 1
-    )
-      throw new Error("invalid-Claude-continuation-timeout");
-    this.#idleTimeoutMs = configuredIdle;
+    const { idleTimeoutMs, interval } = claudeContinuationTiming(continuation, environment);
+    this.#idleTimeoutMs = idleTimeoutMs;
     this.#automaticReconciliation.start(
       async (id, finalize) => {
         if (this.#sessionQueues.has(id)) return false;
@@ -997,12 +990,12 @@ export class ClaudeManagedReadOwner {
   async #control(
     value: Record<string, any>,
     id: string,
-    quit?: QuitEvidence,
+    context?: ClaudeControlContext,
   ): Promise<Record<string, unknown>> {
     return traceClaudeSend(value.operation, async () => {
       const owned = this.#ownerLocks.has(id);
       try {
-        return await this.#controlImpl(value, id, quit);
+        return await this.#controlImpl(value, id, context);
       } catch (error) {
         const reason = error instanceof Error ? error.message : "";
         const refusal = measureClaudeSendStage("receiptMs", () =>
@@ -1022,10 +1015,9 @@ export class ClaudeManagedReadOwner {
   async #controlImpl(
     value: Record<string, any>,
     id: string,
-    quit?: QuitEvidence,
+    { quit, scheduled }: ClaudeControlContext = {},
   ): Promise<Record<string, unknown>> {
     const operation = value.operation as string;
-    const scheduled = this.#permits.get(value.schedulePermitId);
     const requestId = value.requestId;
     if (!supportsClaudeManagedRunner()) throw new Error("platform-unsupported");
     if (
@@ -1151,7 +1143,7 @@ export class ClaudeManagedReadOwner {
       live = await this.#live(id, true);
     }
 
-    const notePersonSent = () => {
+    const notePersonSent = (queued = false) => {
       try {
         this.continuation.userSent?.(id);
       } catch {
@@ -1162,17 +1154,16 @@ export class ClaudeManagedReadOwner {
         this.#continuationNotices.delete(id);
         this.#continuationNoticeIds.delete(id);
       }
-      // The person's message takes over from a continue armed after a usage limit.
-      this.#hostState.personSent(id);
-      const host = this.#hostState.read(id);
-      if (host.goal?.status === "active")
-        this.#hostState.update(id, (state) => {
-          state.goal!.status = "paused";
-          state.goal!.reason = "user-message";
-        });
+      if (!queued) {
+        // The person's direct message takes over from an armed continue after a usage limit.
+        this.#hostState.personSent(id);
+        if (this.#hostState.read(id).goal?.status === "active")
+          this.#hostState.update(id, (state) =>
+            claudePersonalQueue.pauseClaudeGoalForUserMessage(state.goal!),
+          );
+      }
       this.invalidateSchedulePermits(id);
     };
-    if (personalSend && !terminalAdoption) notePersonSent();
     let content: unknown;
     let executable: string | null | undefined;
     let sendProof: ClaudeResumeProof | undefined;
@@ -1195,7 +1186,24 @@ export class ClaudeManagedReadOwner {
       );
       if (content === undefined) throw new Error("missing-input");
       validateClaudeContent(content);
+      if (person && !terminalAdoption && value.allowQueue === true) {
+        if (this.#scheduleGeneration(undefined, value.deviceId) !== grantAtAdmission)
+          throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.authorizationChanged);
+        const queued = this.#hostState.tryQueuePersonalSend(
+          id,
+          personalSendAdmission(value, receipt.fingerprint, record.workspaceId, "claude-managed"),
+          () => ({ input: content, requiresAttachments: Array.isArray(value.input) }),
+          claudePersonalQueue.claudePersonalSendQueuePolicy(this.continuation.userDelegationPaused),
+        );
+        if (queued) {
+          if (queued.appended) notePersonSent(true);
+          return queued.ack;
+        }
+      }
+      if (personalSend && !terminalAdoption) notePersonSent();
       executable = await this.#installationExecutable();
+      if (!scheduled && (quit || isClaudeWorkerControl(value)))
+        await requireClaudeDispatchAuth(this, executable, record, this.#hostState);
       if (operation === "send" && (await this.#retireForSelectedSettings(id))) {
         existingRunner = undefined;
         record.snapshot = this.#load(id)!.snapshot;
@@ -1307,9 +1315,8 @@ export class ClaudeManagedReadOwner {
                 const permit = this.#permits.get(value.schedulePermitId);
                 if (
                   !permit ||
-                  permit.sessionId !== id ||
-                  permit.item.requestId !== requestId ||
-                  permit.item.deviceId !== value.deviceId ||
+                  permit !== scheduled ||
+                  permit.generation !== this.#scheduleGeneration(id, value.deviceId) ||
                   permit.expiresAt < Date.now()
                 )
                   throw new ClaudeUndispatchedError();
@@ -2443,36 +2450,20 @@ export class ClaudeManagedReadOwner {
             );
             validateClaudeContent(input);
             assertClaudeCommandAllowed(input, value.deviceId, commands);
-            const item: ClaudeHostWork = {
-              id: randomUUID(),
-              requestId: randomUUID(),
-              originRequestId: value.requestId,
-              ...(workerReview && { workerReview }),
-              deviceId: value.deviceId,
-              originDeviceId: value.deviceId,
-              kind: "queue",
-              status: "pending",
-              input,
-              requiresAttachments: Array.isArray(value.input),
-              createdAt: new Date().toISOString(),
-              report: null,
-              usage: null,
-            };
-            if (
-              Buffer.byteLength(JSON.stringify(host.work)) +
-                Buffer.byteLength(JSON.stringify(item)) >
-              64 * 1024 * 1024
-            )
-              throw new Error("queue-storage-limit");
-            host.work.push(item);
             return {
               completed: false,
-              queuedSubmission: {
-                id: item.id,
-                requestId: item.requestId,
-                clientUserMessageId: item.originRequestId,
-                status: item.status,
-              },
+              queuedSubmission: appendSessionQueueInput(
+                host,
+                {
+                  id: randomUUID(),
+                  originRequestId: value.requestId,
+                  ...(workerReview && { workerReview }),
+                  deviceId: value.deviceId,
+                  input,
+                  requiresAttachments: Array.isArray(value.input),
+                },
+                "queue-storage-limit",
+              ),
             };
           }
           case "queue-update":
@@ -2792,8 +2783,9 @@ export class ClaudeManagedReadOwner {
       (!dispatch && value.expectedRevision !== live.revision)
     )
       throw new Error("stale-Claude-revision");
+    const generation = this.#scheduleGeneration(id, value.deviceId);
     if (dispatch) {
-      assertClaudeScheduleDispatchPermit(permit, id, value);
+      assertClaudeScheduleDispatchPermit(permit, id, value, generation);
       try {
         return await this.#control(
           {
@@ -2808,6 +2800,7 @@ export class ClaudeManagedReadOwner {
             schedulePermitId: value.permitId,
           },
           id,
+          { scheduled: permit },
         );
       } finally {
         this.#permits.delete(value.permitId);
@@ -2816,7 +2809,10 @@ export class ClaudeManagedReadOwner {
     }
     if (live.status !== "idle" || live.activity === "compacting") throw new Error("session-busy");
     if (live.ownershipReason) throw new Error(String(live.ownershipReason));
-    const prepareEpoch = this.#scheduleGeneration(id, value.deviceId);
+    const executable = await this.#installationExecutable();
+    await requireClaudeDispatchAuth(this, executable, record, this.#hostState);
+    if (generation !== this.#scheduleGeneration(id, value.deviceId))
+      throw new Error("schedule-paused");
     const item = this.#hostState.claim(id, value.itemId, value.deviceId);
     if (item.requestId !== value.requestId) {
       this.#hostState.releaseClaim(id, item.id);
@@ -2850,7 +2846,7 @@ export class ClaudeManagedReadOwner {
       await this.#prepareRunner(this.#load(id)!, options);
       const latest = await this.#live(id, true);
       if (
-        prepareEpoch !== this.#scheduleGeneration(id, value.deviceId) ||
+        generation !== this.#scheduleGeneration(id, value.deviceId) ||
         claudeScheduleBlocksWork(this.#hostState.read(id), item.kind)
       )
         throw new Error("schedule-paused");
@@ -2858,6 +2854,7 @@ export class ClaudeManagedReadOwner {
       const expiresAt = Date.now() + 15_000;
       this.#permits.set(permitId, {
         sessionId: id,
+        generation,
         item,
         expiresAt,
         revision: Number(latest.revision),
@@ -5589,7 +5586,7 @@ export class ClaudeManagedReadOwner {
     requestId: string,
     text: string,
     note?: NoteQuitWorkReason,
-  ): Promise<"continued" | "skipped" | "unknown"> {
+  ): Promise<"continued" | "skipped" | "unknown" | "manual-required"> {
     return this.#serializeSession(sessionId, async () => {
       const evidence = quitEvidence(value);
       if (!evidence)
@@ -5610,7 +5607,7 @@ export class ClaudeManagedReadOwner {
             text,
           },
           sessionId,
-          evidence,
+          { quit: evidence },
         );
         if (result.accepted === true) {
           // Regular scheduler sends still require idle; pending messages stay behind this turn.
@@ -5618,6 +5615,9 @@ export class ClaudeManagedReadOwner {
           return "continued";
         }
         if (result.controlOutcome === "unknown") return "unknown";
+        const accountUnavailable = REMOTE_ERROR_CODES.accountUnavailable;
+        if (result.reason === accountUnavailable || result.error === accountUnavailable)
+          return quitWorkBlocked("manual-required", note, accountUnavailable);
         return quitWorkBlocked(
           "skipped",
           note,

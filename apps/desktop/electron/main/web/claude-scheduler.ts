@@ -1,9 +1,6 @@
 import { randomUUID } from "node:crypto";
-import {
-  REMOTE_CONTROL_OUTCOMES,
-  REMOTE_ERROR_CODES,
-  REMOTE_ERROR_CONTRACT,
-} from "@agentkib/runtime-protocol";
+import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { scheduleRejection } from "@agentkib/backend/schedule-rejection";
 import type { DelegationAuthorizationSource } from "@agentkib/backend/local-runtime-trace";
 import { RuntimeRequestError } from "../runtime-host";
 import { snapshotField } from "./catalog-stream";
@@ -21,11 +18,9 @@ function scheduleInvalidationRequest(deviceId: string, source: ScheduleInvalidat
   };
 }
 
-function isStalePrepare(error: unknown): boolean {
-  return error instanceof RuntimeRequestError
-    ? error.code === REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode &&
-        snapshotField(error.data, "detail") === "stale-schedule-item"
-    : error instanceof Error && error.message === "stale-schedule-item";
+function rejectionReason(error: unknown): unknown {
+  if (error instanceof RuntimeRequestError) return snapshotField(error.data, "detail");
+  return error instanceof Error ? error.message : undefined;
 }
 
 const localScheduleDevice = (deviceId: string) =>
@@ -63,6 +58,8 @@ export interface ClaudeScheduledSession {
     requestId: string;
     deviceId: string;
     originDeviceId?: string;
+    originRequestId?: string;
+    retryVersion?: string;
     editedByDeviceId?: string;
     kind: "queue" | "goal" | "report" | "continue";
     requiresAttachments?: boolean;
@@ -94,12 +91,15 @@ function scheduleRetryKey(session: ClaudeScheduledSession): string {
     session.workspaceId,
     session.next?.itemId,
     session.next?.deviceId,
+    session.next?.originRequestId,
+    session.next?.retryVersion,
   ]);
 }
 
 export interface ClaudeScheduleAuthority {
   owns(deviceId: string, agent?: ClaudeScheduledSession["agent"]): boolean;
   authorize(session: ClaudeScheduledSession): Promise<void | { restrictNativePolicy: boolean }>;
+  hasWaitingUsers?(): boolean;
   reserve(sessionId: string): boolean;
   release(sessionId: string): void;
   /** True once no attachment receipts still need verification. */
@@ -116,8 +116,8 @@ export class ClaudeHostScheduler {
   private pendingRecoveries = new Map<string, ScheduleRecovery>();
   private recoveryChecks = new Set<string>();
   private retries = new Map<string, ScheduleRetry>();
-  private changedDevices = new Set<string | undefined>();
-  private releasedSessions = new Set<string>();
+  private changedDevices = new Set<string>();
+  private changedSessions = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
   private flight?: Promise<void>;
   private sharedRuntimePrimary?: boolean;
@@ -152,13 +152,17 @@ export class ClaudeHostScheduler {
 
   authorizationChanged(deviceId?: string): void {
     if (!this.authorities.size) return;
-    this.changedDevices.add(deviceId);
+    if (deviceId !== undefined) this.changedDevices.add(deviceId);
     this.wake();
   }
 
   sessionReleased(sessionId: string): void {
+    this.sessionWorkChanged(sessionId);
+  }
+
+  sessionWorkChanged(sessionId: string): void {
     if (!this.authorities.size) return;
-    this.releasedSessions.add(sessionId);
+    this.changedSessions.add(sessionId);
     this.wake();
   }
 
@@ -187,11 +191,10 @@ export class ClaudeHostScheduler {
   }
 
   private applyRetryChanges(): void {
-    for (const id of this.releasedSessions) this.retries.delete(id);
+    for (const id of this.changedSessions) this.retries.delete(id);
     for (const [id, retry] of this.retries)
-      if (this.changedDevices.has(undefined) || this.changedDevices.has(retry.deviceId))
-        this.retries.delete(id);
-    this.releasedSessions.clear();
+      if (this.changedDevices.has(retry.deviceId)) this.retries.delete(id);
+    this.changedSessions.clear();
     this.changedDevices.clear();
   }
 
@@ -284,11 +287,15 @@ export class ClaudeHostScheduler {
     return this.flight;
   }
 
-  private async pause(session: ClaudeScheduledSession, reason: string) {
+  private async pause(session: ClaudeScheduledSession, reason: string, onlyCurrentItem = false) {
     if (!session.next) return;
     await this.invoke({
       operation: "schedule-pause",
       ...(session.agent === "codex" ? { agent: "codex", itemId: session.next.itemId } : {}),
+      ...(onlyCurrentItem && {
+        itemId: session.next.itemId,
+        scheduledRequestId: session.next.requestId,
+      }),
       sessionId: session.sessionId,
       deviceId: session.next.deviceId,
       requestId: randomUUID(),
@@ -370,7 +377,6 @@ export class ClaudeHostScheduler {
     this.hasPendingWork = result.skipped === true || result.serialQueueUnavailable === true;
     this.nextQuotaAt = Infinity;
     const reported = new Set(result.sessions.map(({ sessionId }) => sessionId));
-    for (const id of this.retries.keys()) if (!reported.has(id)) this.retries.delete(id);
     for (const [id, session] of this.sessions)
       if (session.agent === "codex" && !reported.has(id)) this.sessions.delete(id);
     for (const session of result.sessions) {
@@ -383,11 +389,6 @@ export class ClaudeHostScheduler {
       )
         this.nextQuotaAt = Math.min(this.nextQuotaAt, session.continueAt);
       const previous = this.sessions.get(session.sessionId);
-      if (
-        previous?.ownershipBlocked !== session.ownershipBlocked ||
-        (previous?.paused && !session.paused)
-      )
-        this.retries.delete(session.sessionId);
       this.sessions.set(
         session.sessionId,
         session.next ? session : previous ? { ...session, next: previous.next } : session,
@@ -437,9 +438,21 @@ export class ClaudeHostScheduler {
         this.authorities.has(authority) &&
         authority.owns(work.deviceId, session.agent) &&
         invalidation === this.invalidations.get(work.deviceId);
-      if (!authority.reserve(session.sessionId)) continue;
+      if (authority.hasWaitingUsers?.() || !authority.reserve(session.sessionId)) continue;
       let dispatched = false;
+      let preparedCodex = false;
       let recovery: ScheduleRecovery | undefined;
+      const deferPreparation = async (reason: unknown) => {
+        if (!authorityIsCurrent()) return;
+        if (preparedCodex)
+          await this.pause(session, "authorization-or-prepare-failed").catch(() => undefined);
+        else if (
+          serial &&
+          scheduleRejection(reason, REMOTE_CONTROL_OUTCOMES.notDispatched) === "user-action"
+        )
+          await this.pause(session, String(reason), true).catch(() => undefined);
+        this.deferRetry(session);
+      };
       const recoverDispatch = (request: ScheduleRecovery) => {
         this.pendingRecoveries.set(request.sessionId, request);
         recoveries.push(this.recover(request));
@@ -456,16 +469,12 @@ export class ClaudeHostScheduler {
           requestId: work.requestId,
           expectedRevision: session.revision,
           runtimeBootId: session.runtimeBootId,
-        }).catch((error: unknown) => {
-          // The next scan can pick the new head when an item disappeared before claim.
-          if (serial && isStalePrepare(error)) return;
-          throw error;
         })) as Record<string, unknown> | undefined;
         if (prepared?.accepted !== true || typeof prepared.permitId !== "string") {
-          if (claude || (serial && prepared?.reason === REMOTE_ERROR_CODES.workerBusy))
-            this.deferRetry(session);
+          await deferPreparation(prepared?.reason ?? prepared?.error);
           continue;
         }
+        preparedCodex = codex;
         if (claude)
           recovery = {
             operation: "schedule-recover",
@@ -497,23 +506,18 @@ export class ClaudeHostScheduler {
         const outcome = (await (recovery ? this.waitForClaudeSchedule(dispatch) : dispatch)) as
           | Record<string, unknown>
           | undefined;
-        if (outcome?.accepted !== true) {
-          if (
-            serial &&
-            outcome?.accepted === false &&
-            outcome.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched
-          ) {
-            if (outcome.reason === REMOTE_ERROR_CODES.workerRemoved) continue;
-            if (outcome.reason === REMOTE_ERROR_CODES.workerBusy) {
-              this.deferRetry(session);
-              continue;
-            }
-          }
+        if (outcome?.accepted !== true || outcome.controlOutcome === "unknown") {
+          const reason = outcome?.reason ?? outcome?.error;
+          const rejection = scheduleRejection(reason, outcome?.controlOutcome);
+          if (rejection !== "unknown" && reason === REMOTE_ERROR_CODES.workerRemoved) continue;
           if (recovery) recoverDispatch(recovery);
-          else if (authorityIsCurrent())
+          else if (rejection !== "unknown") {
+            if (serial) await deferPreparation(reason);
+            else this.deferRetry(session);
+          } else if (authorityIsCurrent())
             await this.pause(session, "scheduled-dispatch-unconfirmed");
         } else this.retries.delete(session.sessionId);
-      } catch {
+      } catch (error) {
         // A replacement desktop owns an unsent permit's expiry. Once dispatch was attempted,
         // the original request still needs a receipt lookup.
         if (recovery && (dispatched || authorityIsCurrent())) {
@@ -521,15 +525,12 @@ export class ClaudeHostScheduler {
           continue;
         }
         if (!authorityIsCurrent()) continue;
-        if (claude) {
-          this.deferRetry(session);
+        if (!dispatched) {
+          await deferPreparation(rejectionReason(error));
           continue;
         }
         // Fence this session's permit without revoking the device.
-        await this.pause(
-          session,
-          dispatched ? "scheduled-outcome-unknown" : "authorization-or-prepare-failed",
-        ).catch(() => undefined);
+        await this.pause(session, "scheduled-outcome-unknown").catch(() => undefined);
       } finally {
         authority.release(session.sessionId);
         await authority.settled(session.sessionId);

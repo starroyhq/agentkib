@@ -567,6 +567,7 @@ export class WebAccessService {
       this.unregisterScheduler = this.scheduler.register({
         owns: (deviceId, agent) => ownsScheduledDevice(this, deviceId, agent),
         authorize: (session) => authorizeScheduledWork(this, session),
+        hasWaitingUsers: () => (this.options.sharedControl?.waitingUserAdmissions ?? 0) > 0,
         reserve: (sessionId) => {
           if (this.disposed || this.admission || this.active.has(sessionId)) return false;
           const holder = webControlLock("schedule-dispatch");

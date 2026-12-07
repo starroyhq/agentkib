@@ -10,6 +10,7 @@ import {
   type SessionProviderCapabilities,
 } from "@agentkib/web-client";
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -195,6 +196,38 @@ export function SessionReader({
     liveContentVersion,
     client,
   } = session;
+  const [fileReference, setFileReference] = useState<{
+    scope: string;
+    path: string;
+    serial: number;
+  }>();
+  const filesOpen = panels?.filesOpen ?? false;
+  const setFilesOpen = panels?.setFilesOpen;
+  const fileScope = JSON.stringify([
+    session.origin,
+    access?.bootId,
+    access?.device?.id,
+    access?.historySearchScope,
+    current?.workspace_id,
+    selected,
+  ]);
+  const canOpenFile =
+    !!setFilesOpen &&
+    !!access?.device?.files &&
+    online &&
+    current?.id === selected &&
+    !!current.workspace_id;
+  const openFile = useCallback(
+    (path: string) => {
+      setFileReference((entry) => ({ scope: fileScope, path, serial: (entry?.serial ?? 0) + 1 }));
+      setFilesOpen?.(true);
+    },
+    [fileScope, setFilesOpen],
+  );
+  useEffect(() => {
+    if (!canOpenFile || !filesOpen || fileReference?.scope !== fileScope)
+      setFileReference(undefined);
+  }, [canOpenFile, filesOpen, fileScope, fileReference?.scope]);
   const selectedLive = live?.sessionId === selected ? live : undefined;
   const selectedSettings =
     selectedLive?.settings?.sessionId === selected ? selectedLive.settings : undefined;
@@ -418,12 +451,14 @@ export function SessionReader({
   );
   return (
     <ArtifactWorkspace
+      onOpenFile={canOpenFile ? openFile : undefined}
       browser={
         <SessionArtifactBrowser
           session={session}
           key={selected}
-          open={panels?.filesOpen ?? false}
-          onOpenChange={(open) => panels?.setFilesOpen(open)}
+          open={filesOpen}
+          onOpenChange={setFilesOpen}
+          reference={filesOpen && fileReference?.scope === fileScope ? fileReference : undefined}
           showTrigger={false}
         />
       }

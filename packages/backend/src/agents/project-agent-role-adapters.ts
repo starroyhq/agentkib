@@ -204,7 +204,10 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
               executionSide: "agentkib",
               reason: owner.antigravityLeadCapable(id) ? undefined : codes.leadNotControllable,
             };
-          const reason = await owner.antigravityWorkerRefusal(id);
+          const reason = await owner.antigravityWorkerRefusal(
+            id,
+            purpose === "dispatch" ? live : undefined,
+          );
           return {
             executionSide: reason === codes.sessionOpenElsewhere ? "external" : "agentkib",
             reason: reason

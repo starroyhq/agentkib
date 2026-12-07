@@ -4,7 +4,10 @@ import {
   REMOTE_ERROR_CODES,
 } from "@agentkib/runtime-protocol";
 import { antigravityChoices, antigravityOptionChoices } from "./antigravity-config-options";
-import { AntigravityLocalStore } from "./antigravity-local-store";
+import {
+  AntigravityLocalStore,
+  type AntigravityTrajectoryVersion,
+} from "./antigravity-local-store";
 import { prepareAntigravityLaunch } from "../acp/native-launch";
 import { withPersonStop } from "../../sessions/person-stop";
 import { createHash, randomUUID } from "node:crypto";
@@ -13,11 +16,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import {
-  acpAttachmentFeature,
-  acpPromptInput,
-  type AcpPromptAttachmentSupport,
-} from "../../acp-prompt-attachments";
+import { acpPromptInput, type AcpPromptAttachmentSupport } from "../../acp-prompt-attachments";
 import type { ContextUsage } from "../../context-usage";
 import { within } from "../../files";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
@@ -63,6 +62,8 @@ import {
 } from "./antigravity-acp";
 import { AntigravityManagedRunner } from "./antigravity-managed-runner";
 import { antigravityAcpArgs } from "./antigravity-sessions";
+import { projectAntigravityQuery } from "./control-capabilities";
+import { AntigravityListRecovery } from "./list-recovery";
 
 type AntigravityExecutor = SessionProviders["antigravity"];
 
@@ -74,9 +75,9 @@ type AntigravitySessionHost = {
   runtimeBootId: string;
   publishConversationEvent?: (
     sessionId: string,
-    type: "snapshot" | "state" | "text-delta" | "item-upsert",
+    type: "snapshot" | "state" | "text-delta" | "item-upsert" | "invalidate",
     payload: Record<string, unknown>,
-    live: Record<string, unknown>,
+    live?: Record<string, unknown>,
   ) => void;
   launchRevision?(): number | undefined;
   observeTurn(
@@ -151,10 +152,16 @@ type AntigravityRunnerRecord = AntigravityTarget & {
   runner: AntigravityManagedRunner;
   /** The Project Agent worker tools this connection offered, if any. */
   leadUrl: string | null;
-  idleCliVersion: string | null;
+  idleCliVersion: AntigravityTrajectoryVersion;
   settingsScope: string;
+  launchRevision?: number;
   reloadBeforeNextTurn?: boolean;
   controlStarted?: boolean;
+};
+
+type LookupTarget = AntigravityTarget & {
+  residentRead?: AntigravityRunnerRecord;
+  activeRead?: true;
 };
 
 type ControlAttachment = {
@@ -172,6 +179,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   readonly typed = this;
   readonly #acpEnabled: boolean;
   readonly #store: AntigravityLocalStore;
+  readonly #listRecovery: AntigravityListRecovery;
   get acpEnabled(): boolean {
     return (
       this.#acpEnabled && (!this.host.launchRevision || this.host.launchRevision() !== undefined)
@@ -260,12 +268,22 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   constructor(private readonly host: AntigravitySessionHost) {
     this.#acpEnabled = antigravityAcpEnabled(host.environment);
     this.#store = new AntigravityLocalStore(host.environment);
+    this.#listRecovery = new AntigravityListRecovery(
+      host.store,
+      host.sessions,
+      () => (this.acpEnabled ? (host.launchRevision ? host.launchRevision() : 0) : undefined),
+      (id) =>
+        host.publishConversationEvent?.(id, "invalidate", {
+          domains: ["capabilities", "settings"],
+        }),
+    );
     this.#unobserveRoles = observeRoleChanges(host.dataDir, (id) =>
       this.#runners.get(id)?.runner.invalidateSettingsScope(),
     );
   }
 
   close(): void {
+    this.#listRecovery.close();
     this.#unobserveRoles();
     this.#attachmentProbe?.client?.shutdown();
     this.#attachmentProbe = undefined;
@@ -330,13 +348,28 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const sessionId = typeof value.sessionId === "string" ? value.sessionId : "";
     let record: AntigravityRunnerRecord;
     try {
-      record = await this.#runner(sessionId);
+      record = await this.#withReadTarget(sessionId, false, (target) => {
+        const resident = target.residentRead;
+        if (resident) {
+          if (
+            !resident.runner.snapshot().sendEnabled ||
+            this.#trajectoryVersion(target.nativeId).cliDatabaseIdentity ===
+              resident.idleCliVersion.cliDatabaseIdentity
+          )
+            return resident;
+          // A new database needs a fresh native lookup before attaching another runner.
+          return this.#runner(sessionId, "settings");
+        }
+        return this.#runner(sessionId, "settings", undefined, target);
+      });
     } catch (error) {
+      const reason = error instanceof Error ? error.message : "session-unavailable";
+      this.#listRecovery.observe(sessionId, reason);
       return {
         available: false,
         executionMode: "acp-managed",
         revision: 0,
-        reason: error instanceof Error ? error.message : "session-unavailable",
+        reason,
       };
     }
     return {
@@ -350,19 +383,16 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   }
 
   /** Project Agent summaries may observe a connection, but should never open one. */
-  async workerSettingsObservation(sessionId: string): Promise<Record<string, unknown>> {
-    const { nativeId, workspaceId, workspace } = await this.#target(sessionId);
-    const record = this.#runners.get(sessionId);
-    if (
-      record?.runner.connected &&
-      record.nativeId === nativeId &&
-      record.workspaceId === workspaceId &&
-      pathIdentity(record.workspace) === pathIdentity(workspace) &&
-      record.runner.snapshot().status !== "failed"
-    )
-      return this.#projectSettings(record.runner);
-    const saved = this.#savedSettings(nativeId);
-    return { available: false, selected: { model: saved.model, effort: saved.thought_level } };
+  workerSettingsObservation(sessionId: string): Promise<Record<string, unknown>> {
+    return this.#withReadTarget(sessionId, false, (target) => {
+      const runner = this.#readableRunner(
+        target.residentRead ?? this.#runners.get(sessionId),
+        target,
+      );
+      if (runner) return this.#projectSettings(runner);
+      const saved = this.#savedSettings(target.nativeId);
+      return { available: false, selected: { model: saved.model, effort: saved.thought_level } };
+    });
   }
 
   #projectSettings(runner: AntigravityManagedRunner): Record<string, unknown> {
@@ -520,6 +550,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     let runner: AntigravityManagedRunner | undefined;
     let record: AntigravityRunnerRecord | undefined;
     let dispatched = false;
+    const launchRevision = this.host.launchRevision?.();
     const config = {
       ...(request.model ? { model: request.model } : {}),
       ...(request.effort ? { thought_level: request.effort } : {}),
@@ -571,8 +602,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         workspaceId: request.workspaceId,
         workspace,
         leadUrl: null,
-        idleCliVersion: version.cli,
+        idleCliVersion: version,
         settingsScope: randomUUID(),
+        launchRevision,
       };
       this.#saveSettings(nativeId, runner.confirmedSettings);
       await runner.send(request.prompt, Number(runner.snapshot().revision), () => {
@@ -659,99 +691,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       false,
       request.operation === "capabilities" && experimental,
     );
-    if (live.status === "unsupported") {
-      if (request.operation !== "capabilities") return live;
-      const operations = [
-        "send",
-        "stop",
-        "approve",
-        "answer",
-        "inspect",
-        "resume",
-        "usage",
-        "attachments",
-      ];
-      if (!this.acpEnabled)
-        operations.push(
-          "settings-state",
-          "settings",
-          "fork",
-          "queue",
-          "queue-list",
-          "queue-add",
-          "queue-update",
-          "queue-delete",
-          "queue-reorder",
-          "queue-pause",
-          "queue-resume",
-          "queue-steer",
-        );
-      return {
-        ...live,
-        features: {
-          ...Object.fromEntries(
-            operations.map((operation) => [operation, { available: false, reason: live.reason }]),
-          ),
-          ...(!this.acpEnabled && typeof live.workspaceId === "string"
-            ? { inspect: { available: true }, "queue-list": { available: true } }
-            : {}),
-        },
-      };
-    }
-    const approvals = Array.isArray(live.approvals) ? live.approvals : [];
-    const reason = experimental ? live.reason : "control-disabled";
-    const canSend = experimental && live.status === "idle" && live.sendEnabled === true;
-    const features = {
-      send: canSend
-        ? { available: true }
-        : {
-            available: false,
-            reason:
-              live.activity === "compacting" ? "session-compacting" : (reason ?? "session-busy"),
-          },
-      stop:
-        experimental && live.stopEnabled === true
-          ? { available: true }
-          : { available: false, reason: reason ?? "session-not-running" },
-      approve:
-        experimental && approvals.some((item) => isObject(item) && item.supported === true)
-          ? { available: true }
-          : { available: false, reason: reason ?? "no-supported-approval" },
-      answer: { available: false, reason: "unsupported-operation" },
-      attachments: canSend
-        ? acpAttachmentFeature(live.promptAttachments)
-        : { available: false, reason: reason ?? "session-busy" },
-      "settings-state": { available: true },
-      settings:
-        experimental && live.status === "idle" && live.turnId === null
-          ? { available: true }
-          : { available: false, reason: reason ?? "session-busy" },
-      inspect: { available: true },
-      resume: { available: false, reason: "unsupported-operation" },
-      usage:
-        isObject(live.usage) && live.usage.available === true
-          ? { available: true }
-          : { available: false, reason: "usage-not-reported" },
-    };
-    if (request.operation === "capabilities")
-      return {
-        sessionId: request.sessionId,
-        executionMode: "acp-managed",
-        runtimeBootId: this.host.runtimeBootId,
-        status: live.status,
-        reason: live.reason,
-        features,
-      };
-    return {
-      sessionId: request.sessionId,
-      executionMode: "acp-managed",
-      runtimeBootId: this.host.runtimeBootId,
-      status: live.status,
-      revision: live.revision,
-      turnId: live.turnId,
-      approvals,
-      reason: live.reason,
-    };
+    return projectAntigravityQuery(request, live, this.acpEnabled, this.host.runtimeBootId);
   }
 
   live(sessionId: string): Promise<Record<string, unknown>> {
@@ -768,47 +708,50 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     attachments = false,
   ): Promise<Record<string, unknown> & { promptAttachments?: AcpPromptAttachmentSupport }> {
     try {
-      const target = await this.#target(sessionId, true);
-      const executable = this.host.sessions.antigravityControlExecutable();
-      const cached = this.#runners.get(sessionId);
-      const unknown =
-        cached?.runner.snapshot().status === "outcome-unknown" ||
-        managedSessionHasUnknownCommands(this.host.dataDir, sessionId);
-      const current = this.#currentRunner(cached, target);
-      const snapshot = current?.snapshot() ?? {
-        executionMode: "acp-managed",
-        status: "idle",
-        revision: this.#inactiveRevision(sessionId, cached),
-        turnId: null,
-        sendEnabled: true,
-        stopEnabled: false,
-        approvals: [],
-        reason: null,
-      };
-      const promptAttachments =
-        attachments && !unknown && snapshot.status === "idle" && snapshot.sendEnabled === true
-          ? current
-            ? current.client.compatibility?.promptAttachments
-            : await this.#probeAttachments(executable)
-          : undefined;
-      return {
-        ...snapshot,
-        ...(promptAttachments && { promptAttachments }),
-        ...(supervision && !unknown ? current?.workerObservation() : undefined),
-        ...(unknown
-          ? {
-              status: "outcome-unknown",
-              sendEnabled: false,
-              stopEnabled: false,
-              reason: "control-outcome-unconfirmed",
-            }
-          : {}),
-        sessionId,
-        runtimeBootId: this.host.runtimeBootId,
-        // Restricted devices may control sessions in their workspaces only.
-        workspaceId: target.workspaceId,
-      };
+      return await this.#withReadTarget(sessionId, true, async (target) => {
+        const executable = this.host.sessions.antigravityControlExecutable();
+        const cached = target.residentRead ?? this.#runners.get(sessionId);
+        const unknown =
+          cached?.runner.snapshot().status === "outcome-unknown" ||
+          managedSessionHasUnknownCommands(this.host.dataDir, sessionId);
+        const current = this.#readableRunner(cached, target);
+        const snapshot = current?.snapshot() ?? {
+          executionMode: "acp-managed",
+          status: "idle",
+          revision: this.#inactiveRevision(sessionId, cached),
+          turnId: null,
+          sendEnabled: true,
+          stopEnabled: false,
+          approvals: [],
+          reason: null,
+        };
+        const promptAttachments =
+          attachments && !unknown && snapshot.status === "idle" && snapshot.sendEnabled === true
+            ? current
+              ? current.client.compatibility?.promptAttachments
+              : await this.#probeAttachments(executable)
+            : undefined;
+        return {
+          ...snapshot,
+          ...(promptAttachments && { promptAttachments }),
+          ...(supervision && !unknown ? current?.workerObservation() : undefined),
+          ...(unknown
+            ? {
+                status: "outcome-unknown",
+                sendEnabled: false,
+                stopEnabled: false,
+                reason: "control-outcome-unconfirmed",
+              }
+            : {}),
+          sessionId,
+          runtimeBootId: this.host.runtimeBootId,
+          // Restricted devices may control sessions in their workspaces only.
+          workspaceId: target.workspaceId,
+        };
+      });
     } catch (error) {
+      const reason = error instanceof Error ? error.message : "open-in-original-client";
+      this.#listRecovery.observe(sessionId, reason);
       return {
         sessionId,
         executionMode: "acp-managed",
@@ -820,7 +763,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         sendEnabled: false,
         stopEnabled: false,
         approvals: [],
-        reason: error instanceof Error ? error.message : "open-in-original-client",
+        reason,
       };
     }
   }
@@ -889,7 +832,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
 
   #rememberIdleVersion(record: AntigravityRunnerRecord) {
     try {
-      record.idleCliVersion = this.#trajectoryVersion(record.nativeId).cli;
+      const version = this.#trajectoryVersion(record.nativeId);
+      const attachedDatabase = record.idleCliVersion.cliDatabaseIdentity;
+      if (attachedDatabase !== null && attachedDatabase !== version.cliDatabaseIdentity)
+        record.reloadBeforeNextTurn = true;
+      else record.idleCliVersion = version;
     } catch {
       record.reloadBeforeNextTurn = true;
     }
@@ -906,7 +853,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     }
   }
 
-  async #target(sessionId: string, allowActiveRunner = false) {
+  async #target(sessionId: string, allowActiveRunner = false, read = false): Promise<LookupTarget> {
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (
       process.platform !== "darwin" &&
@@ -931,9 +878,25 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       (!hint || hint === resident.nativeId) &&
       within(resident.workspace, registeredWorkspace)
     )
-      return resident;
+      return read ? { ...resident, residentRead: resident, activeRead: true } : resident;
     await this.#checkWritable(false);
     if (hint) this.#trajectoryVersion(hint);
+    if (
+      read &&
+      resident?.runner.connected &&
+      resident.runner.client.transportOpen &&
+      resident.runner.snapshot().status !== "failed" &&
+      hint === resident.nativeId &&
+      resident.workspaceId === summary.workspace_id &&
+      within(resident.workspace, registeredWorkspace) &&
+      resident.launchRevision === this.host.launchRevision?.()
+    )
+      return {
+        nativeId: resident.nativeId,
+        workspaceId: resident.workspaceId,
+        workspace: resident.workspace,
+        residentRead: resident,
+      };
     const resolved = await this.host.sessions.resolve(sessionId);
     if (resolved.native.agent !== "antigravity") throw new Error("session-not-antigravity");
     if (resolved.native.native_ref.startsWith("antigravity-local-v1-"))
@@ -947,11 +910,37 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     return { nativeId, workspaceId, workspace };
   }
 
-  async workerRefusal(sessionId: string): Promise<string | null> {
+  async #withReadTarget<T>(
+    sessionId: string,
+    allowActiveRunner: boolean,
+    use: (target: LookupTarget) => T | Promise<T>,
+  ): Promise<T> {
+    let target = await this.#target(sessionId, allowActiveRunner, true);
+    const resident = target.residentRead;
+    if (resident) {
+      const current = this.host.store.sessions.get(sessionId);
+      if (
+        this.#runners.get(sessionId) !== resident ||
+        !this.#readableRunner(resident, target) ||
+        !this.acpEnabled ||
+        current?.workspace_id !== target.workspaceId ||
+        current.availability !== "readable" ||
+        (target.activeRead
+          ? !resident.runner.running
+          : resident.launchRevision !== this.host.launchRevision?.() ||
+            this.host.store.sessions.nativeRefHint(sessionId) !== target.nativeId) ||
+        !within(target.workspace, canonicalize(this.host.store.workspacePath(target.workspaceId)))
+      )
+        target = await this.#target(sessionId);
+    }
+    return use(target);
+  }
+
+  async workerRefusal(sessionId: string, snapshot?: Record<string, unknown>) {
     if (!this.acpEnabled) return ANTIGRAVITY_ACP_DISABLED;
     const refusal = await this.host.sessions.antigravityWriter.refusal();
-    if (refusal) return refusal;
-    const live = await this.live(sessionId);
+    if (refusal || !this.acpEnabled) return refusal ?? ANTIGRAVITY_ACP_DISABLED;
+    const live = snapshot ?? (await this.live(sessionId));
     if (["idle", "running", "waiting-approval"].includes(String(live.status))) return null;
     return typeof live.reason === "string" ? live.reason : "worker-not-controllable";
   }
@@ -959,17 +948,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   /** Read visible replies not yet persisted by ACP without starting a second transport. */
   async workerEvents(sessionId: string, limit: number): Promise<Record<string, unknown>[] | null> {
     try {
-      const target = await this.#target(sessionId, true);
-      const cached = this.#runners.get(sessionId);
-      if (
-        !cached?.runner.connected ||
-        cached.nativeId !== target.nativeId ||
-        cached.workspaceId !== target.workspaceId ||
-        pathIdentity(cached.workspace) !== pathIdentity(target.workspace)
-      )
-        return null;
-      const replies = cached.runner.recentWorkerReplies(limit);
-      return replies.length ? replies : null;
+      return await this.#withReadTarget(sessionId, true, (target) => {
+        const runner = this.#readableRunner(
+          target.residentRead ?? this.#runners.get(sessionId),
+          target,
+        );
+        const replies = runner?.recentWorkerReplies(limit);
+        return replies?.length ? replies : null;
+      });
     } catch {
       // An unavailable native projection can still have readable history.
       return null;
@@ -984,12 +970,19 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       : undefined;
   }
 
+  #readableRunner(cached: AntigravityRunnerRecord | undefined, target: AntigravityTarget) {
+    return cached?.runner.client.transportOpen ? this.#currentRunner(cached, target) : undefined;
+  }
+
   async #runner(
     sessionId: string,
-    allowActiveRunner = false,
+    operation: AntigravityControl["operation"],
     attachment?: ControlAttachment,
+    settingsReadTarget?: AntigravityTarget,
   ): Promise<AntigravityRunnerRecord> {
-    const target = await this.#target(sessionId, allowActiveRunner);
+    const target =
+      settingsReadTarget ??
+      (await this.#target(sessionId, operation === "stop" || operation === "approve"));
     const { nativeId, workspaceId, workspace } = target;
     // A change of Project Agent tools takes effect by reconnecting between turns.
     const leadTools = this.leadCapable(sessionId)
@@ -997,7 +990,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       : null;
     const leadUrl = leadTools?.url ?? null;
     const cached = this.#runners.get(sessionId);
-    const runner = this.#currentRunner(cached, target);
+    const runner = settingsReadTarget
+      ? this.#readableRunner(cached, target)
+      : this.#currentRunner(cached, target);
     const current = runner?.snapshot();
     if (
       attachment &&
@@ -1009,10 +1004,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     )
       throw new Error("stale-or-disabled-control");
     if (cached && current) {
-      if (current.sendEnabled && cached.idleCliVersion !== this.#trajectoryVersion(nativeId).cli)
-        cached.reloadBeforeNextTurn = true;
-      if ((cached.leadUrl === leadUrl && !cached.reloadBeforeNextTurn) || current.status !== "idle")
-        return cached;
+      const latest = current.sendEnabled
+        ? this.#trajectoryVersion(nativeId)
+        : cached.idleCliVersion;
+      const sameDatabase = latest.cliDatabaseIdentity === cached.idleCliVersion.cliDatabaseIdentity;
+      if (cached.idleCliVersion.cli !== latest.cli) cached.reloadBeforeNextTurn = true;
+      // Ordinary WAL/DB updates need a history reload before a turn, not before settings.
+      const reloadForTurn =
+        operation !== "settings" && (cached.leadUrl !== leadUrl || cached.reloadBeforeNextTurn);
+      if (current.status !== "idle" || (sameDatabase && !reloadForTurn)) return cached;
     }
     const pending = this.#runnerFlights.get(sessionId);
     if (pending) return pending;
@@ -1054,6 +1054,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     leadTools: LeadToolRegistration | null,
   ): Promise<AntigravityRunnerRecord> {
     const { verify } = await this.#promptAdmission(nativeId);
+    const launchRevision = this.host.launchRevision?.();
     let record: AntigravityRunnerRecord | undefined;
     const runner = await AntigravityManagedRunner.connect(
       this.host.sessions.antigravityControlExecutable(),
@@ -1128,8 +1129,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         workspaceId,
         workspace,
         leadUrl: leadTools?.url ?? null,
-        idleCliVersion: this.#trajectoryVersion(nativeId).cli,
+        idleCliVersion: this.#trajectoryVersion(nativeId),
         settingsScope: randomUUID(),
+        launchRevision,
       };
       this.#saveSettings(nativeId, runner.confirmedSettings);
       this.#runners.set(sessionId, record);
@@ -1179,11 +1181,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       expectedRevision: request.expectedRevision,
       scopedSettings,
     };
-    const record = await this.#runner(
-      request.sessionId,
-      request.operation === "stop" || request.operation === "approve",
-      attachment,
-    );
+    const record = await this.#runner(request.sessionId, request.operation, attachment);
     const live = record.runner.snapshot();
     // Only the caller that opened this idle transport can adopt its startup revisions.
     const opened =
@@ -1308,7 +1306,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           : request.text;
         if (prompt === undefined) throw new Error("missing-text");
         const { version, verify } = await this.#promptAdmission(record.nativeId);
-        if (record.idleCliVersion !== version.cli)
+        if (record.idleCliVersion.cli !== version.cli)
           throw new AcpUndispatchedError("session-open-elsewhere");
         await record.runner.send(
           prompt,
@@ -1349,8 +1347,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         );
       } else if (request.operation === "settings") {
         const { version, verify } = await this.#promptAdmission(record.nativeId);
-        if (record.idleCliVersion !== version.cli)
+        if (record.idleCliVersion.cliDatabaseIdentity !== version.cliDatabaseIdentity)
           throw new AcpUndispatchedError("session-open-elsewhere");
+        if (record.idleCliVersion.cli !== version.cli) record.reloadBeforeNextTurn = true;
         const revision = writeRevision();
         if (request.expectedSettingsScope !== undefined) {
           if (!this.acpEnabled) throw new AcpUndispatchedError(ANTIGRAVITY_ACP_DISABLED);

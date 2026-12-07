@@ -124,6 +124,24 @@ it("projects only approved fields and Boolean facts from a schedule or worker de
   expect(parseLocalRuntimeTraceRow({ ...schedule, stage: "/private/path" })).toBeUndefined();
 });
 
+it("keeps only registered Provider Agents in a schedule decision", () => {
+  const row = {
+    v: 1,
+    at: 10,
+    kind: "schedule-result",
+    agent: "claude-code",
+    itemKind: "queue",
+    itemFingerprint: "ab".repeat(8),
+    attempt: 1,
+    stage: "eligibility",
+    result: "accepted",
+    durationMs: 20,
+  };
+  expect(parseLocalRuntimeTraceRow(row)).toEqual(row);
+  for (const agent of ["claude", "x", "__proto__"])
+    expect(parseLocalRuntimeTraceRow({ ...row, agent })).toBeUndefined();
+});
+
 it("retains only a fixed Devin usage failure stage and a numeric CLI version", () => {
   const row = {
     v: 1,

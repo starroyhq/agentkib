@@ -723,6 +723,7 @@ describe("shared Claude host scheduler", () => {
       expect(trace).toHaveBeenCalledWith(
         expect.objectContaining({
           kind: "schedule-result",
+          agent: "claude-code",
           stage: check === 1 ? "eligibility" : "pre-send",
           result: "user-action",
           reason,

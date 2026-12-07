@@ -78,7 +78,7 @@
 | 表                                                                                     | 主要读写模块                                                   | 旧版处理未知值和失败范围                                                             |
 | -------------------------------------------------------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | `managed_commands` | `managed-ledger.ts`、`sessions/managed-receipt-retention.ts` | 新增可空列 `prune_after` 及两个触发器，为结清回执登记期限，旧版写入同样生效。结清 7 天后裁剪大载荷，旧版仍可读取墓碑中的原请求号和结论。未知阶段可能让旧版持续认为回执未结清。 |
-| `claude_host_states` | `claude-host-state.ts` | 行版本、队列结构和修订号有约束。v1 队列项的可选 `editedByDeviceId` 记录最后编辑者，`deviceId` 与 `originDeviceId` 保留原归属。旧版照常读写 v1 并忽略多出的字段，也会保留系统暂停。未知队列种类或阶段可能永远不派发。登录暂停沿用 `paused` 和 `reason: "claude-auth-failed"`，不识别该原因的旧版按用户暂停处理，需要手动恢复。开轮未执行的项保留原队列 ID 和独立旧回执，转用新派发号。部分执行的续跑沿用 `kind: "continue"`，`id` 使用 `claude-login-continue:` 加原轮次号去重。旧版能读到续跑项，但按旧优先级取队列。Claude 队列不存全局保持、账号或配置路径。串行队列把明确未派发、需用户处理的拒因写入原有的 `paused` 和字符串 `reason`。旧版按暂停读取，可手动恢复。 |
+| `claude_host_states` | `claude-host-state.ts` | 行版本、队列结构和修订号有约束。v1 队列项的可选 `editedByDeviceId` 记录最后编辑者，`deviceId` 与 `originDeviceId` 保留原归属。旧版照常读写 v1 并忽略多出的字段，也会保留系统暂停。未知队列种类或阶段可能永远不派发。登录暂停沿用 `paused` 和 `reason: "claude-auth-failed"`，不识别该原因的旧版按用户暂停处理，需要手动恢复。开轮未执行的项保留原队列 ID 和独立旧回执，转用新派发号。部分执行的续跑沿用 `kind: "continue"`，`id` 使用 `claude-login-continue:` 加原轮次号去重。旧版能读到续跑项，但按旧优先级取队列。Claude 队列不存全局保持、账号或配置路径。 |
 | `dsh_queue_migrations` | `agents/dsh/dsh-queue-migration.ts` | 每个串行队列作用域和原请求一行。保存剪除的意图、暂存正文和原生附件证据。剪除核实后和队列生效在同一事务提交，退役后保留原请求号。可选的 `unknownSince` 记首次无法核实剪除的时间，重启后继续计时；旧记录从首次无法核实计起。旧宿主忽略该表，DSH 的宿主待发在再次升级时暂停等恢复。 |
 | `orchestration_leads`                                                                  | `orchestration-registry.ts`                                    | 行版本严格，一个坏版本可能影响全部委派。未知 Agent 条目可保留。合批封口后可选的 `batchDeadline` 只记录原窗口截止时间，供汇报超时提醒计时，旧版忽略。原有 `legacyUnconfirmedReports` 仍是正文数组，追加时保留最近 32 篇且正文合计最多 512,000 UTF-8 字节，从最旧整篇淘汰。结清记录区分路由扣留与未确认送达，不从数组位置推断。 扣留的旧汇报记为 `retained`，表示宿主扣下未投。正文受留档上限约束，单篇超过 512,000 字节时不留正文。以后放宽任何来源的单篇上限，同一 PR 中复核此规则。移交写入可选的 `previousLeadSessionId` 和 `transferredAt`，旧版照常读写并保留。 |
 | `user_todos` | `orchestration/user-todo-store.ts`、`orchestration/lead-transfer.ts` | 待办回复在原 JSON 的可选 `reply.targetSessionId` 绑定实际目标。移交为已认领的早期待办补齐该键，尚未认领的恢复为待选。旧版忽略目标键，无法核对已移交条目的旧目标回执，升级后继续核对。 |
@@ -93,6 +93,8 @@
 | `managed_sessions`                                                                     | `agents/codex/managed-records.ts`                              | 未知键按现有 schema 丢弃，未知枚举可能仅该会话不可用。                               |
 | `managed_usage_limits`                                                                 | `managed-ledger.ts`                                            | 保存额度保持，字段校验不符时旧版可能读取为无保持。                                   |
 | `provider_activation_work` | `provider-policy-work.ts`、`provider-activation-work.ts` | Provider 激活隔离的旁表。0.37.4 忽略该表，仍能读镜像的队列暂停和额度保持；停放的汇报留在该版不消费的字段里。再次启用时按新出现的条目重做隔离。 |
+
+`claude_host_states` 中的串行队列把明确未派发、需用户处理的拒因写入原有的 `paused` 和字符串 `reason`。旧版按暂停读取，可手动恢复。
 
 ## 复跑
 

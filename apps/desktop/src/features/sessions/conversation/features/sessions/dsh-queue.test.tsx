@@ -199,6 +199,31 @@ it.each(["devin", "antigravity"] as const)(
   },
 );
 
+it("removes a dispatched Claude attachment from the inline queue during its turn", async () => {
+  const item = {
+    id: "attached",
+    status: "pending",
+    text: "With two images",
+    hasAttachments: true,
+  } as const;
+  state = session({ "queue-list": available, "queue-pause": available }, [item]);
+  state.live = { ...state.live!, executionMode: "claude-managed", status: "running" };
+  const read = vi.mocked(state.client.sessionQueue);
+  render(<SessionSendQueue session={state} agent="claude-code" />);
+  expect(await screen.findByText(item.text)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Pause queue" })).toBeEnabled();
+
+  read.mockResolvedValue({ sessionId: "session", data: [{ ...item, status: "dispatched" }] });
+  act(() => publishSessionInvalidation(state.client, "session", ["queue"]));
+  await waitFor(() => expect(screen.queryByRole("list")).not.toBeInTheDocument());
+  expect(screen.queryByRole("button", { name: "Pause queue" })).not.toBeInTheDocument();
+
+  read.mockResolvedValue({ sessionId: "session", data: [{ ...item, status: "unknown" }] });
+  act(() => publishSessionInvalidation(state.client, "session", ["queue"]));
+  expect(await screen.findByText(item.text)).toBeVisible();
+  expect(screen.getByText("Outcome unconfirmed")).toBeVisible();
+});
+
 it("keeps a single item visible through an automatic reread and retries a failed read from the whole queue control", async () => {
   state = session({ ...state.capabilities!.features, "queue-pause": available });
   const read = vi.mocked(state.client.sessionQueue);

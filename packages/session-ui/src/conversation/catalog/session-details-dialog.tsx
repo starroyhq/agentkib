@@ -6,6 +6,7 @@ import type {
   WebClient,
 } from "@agentkib/web-client";
 import { useEffect, useState, type ReactNode } from "react";
+import { sessionNativeContext } from "../../agents/session-native-context";
 import { catalogCopyForSurface, type catalogCopy } from "../../catalog-copy";
 import { useDelayedBusy } from "../../delayed-busy";
 import type { InteractionLocale } from "../../interaction-model";
@@ -75,8 +76,9 @@ function useSessionNativeContext({
   summaryOnly?: boolean;
 }) {
   const [context, setContext] = useState<{ key: string; value?: NativeContext }>();
-  const hasCreationBranchContext = current?.agent === "codex";
-  const hasNativeContext = hasCreationBranchContext || current?.agent === "claude-code";
+  const nativeContextEntry = sessionNativeContext(current?.agent);
+  const hasCreationBranchContext = nativeContextEntry?.creationBranch === true;
+  const hasNativeContext = nativeContextEntry !== undefined;
   const shouldFetch = active && (hasCreationBranchContext || !summaryOnly);
   const contextKey = `${access?.device?.id ?? ""}:${current?.id ?? ""}`;
   const hasRequest = typeof client?.request === "function";
@@ -165,16 +167,6 @@ function NativeCreationContextFields({
       )}
     </>
   );
-}
-
-function NativeCreationContextNote({
-  c,
-  className,
-}: {
-  c: (typeof catalogCopy)[keyof typeof catalogCopy];
-  className?: string;
-}) {
-  return <p className={className}>{c.codexContextNote}</p>;
 }
 
 function renderNativeValue(
@@ -354,12 +346,7 @@ export function SessionInfoGroup({
             </>
           )}
           {native.hasCreationBranchContext && (
-            <NativeCreationContextFields
-              c={c}
-              native={native}
-              showBranch={!showBranchRow}
-              compact
-            />
+            <NativeCreationContextFields c={c} native={native} showBranch={false} compact />
           )}
           {current.workspace_id && (
             <>
@@ -404,10 +391,6 @@ export function SessionInfoGroup({
             </>
           )}
         </dl>
-        {native.hasCreationBranchContext && (
-          <NativeCreationContextNote c={c} className="text-xs leading-5 text-muted-foreground" />
-        )}
-        {t?.scope && <p className="text-xs leading-5 text-muted-foreground">{t.scope}</p>}
       </OperationDisclosure>
     </OperationGroup>
   );
@@ -506,7 +489,7 @@ export function SessionDetailsDialog({
         <dt>{t.status}</dt>
         <dd>{online ? liveText : t.unknown}</dd>
       </dl>
-      {native.hasCreationBranchContext && <NativeCreationContextNote c={c} />}
+      {native.hasCreationBranchContext && <p>{c.codexContextNote}</p>}
       <p>{t.scope}</p>
     </SessionDialog>
   );

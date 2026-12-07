@@ -23,28 +23,23 @@ const copy: Record<
   {
     toggle: string;
     appliesNextStart: string;
-    minVersionTitle: (version: string) => string;
   }
 > = {
   "zh-CN": {
     toggle: "允许 Claude Code 在后台运行任务",
     appliesNextStart: "下次启动生效",
-    minVersionTitle: (version) => `需要 Claude Code ${version} 或更高版本`,
   },
   "zh-Hant": {
     toggle: "允許 Claude Code 在背景執行工作",
     appliesNextStart: "下次啟動生效",
-    minVersionTitle: (version) => `需要 Claude Code ${version} 或更高版本`,
   },
   "ja-JP": {
     toggle: "Claude Code にバックグラウンドでの実行を許可",
     appliesNextStart: "次回起動時に反映",
-    minVersionTitle: (version) => `Claude Code ${version} 以上が必要です`,
   },
   "en-US": {
     toggle: "Let Claude Code run tasks in the background",
     appliesNextStart: "Applies on next start",
-    minVersionTitle: (version) => `Requires Claude Code ${version} or later`,
   },
 };
 
@@ -77,15 +72,13 @@ export function ClaudeBackgroundSetting({
   locale,
   unavailableReason,
   live,
-  residentManagedProcess,
 }: {
   locale: Locale;
   unavailableReason?: string;
   live?: Pick<Live, "executionMode"> | null;
-  residentManagedProcess?: boolean;
 }) {
   const { desktop } = useSessionPlatform();
-  const isResident = residentManagedProcess ?? live?.executionMode === "claude-managed";
+  const isResident = live?.executionMode === "claude-managed";
   return desktop ? (
     <ClaudeBackgroundTasks
       locale={locale}
@@ -121,7 +114,7 @@ function ClaudeBackgroundTasks({
   useEffect(() => {
     if (unavailableReason) return;
     let current = true;
-    // Older runtimes can omit this optional host setting or fail synchronously.
+    // Legacy runtimes can omit this optional host setting or fail synchronously.
     void Promise.resolve()
       .then(() => requestBridge({ operation: "background-tasks" }))
       .then(
@@ -137,7 +130,7 @@ function ClaudeBackgroundTasks({
   );
   const cliTooOldTitle =
     !unavailableReason && status?.reason === "claude-cli-too-old" && status.minimumVersion
-      ? text.minVersionTitle(status.minimumVersion)
+      ? `≥ ${status.minimumVersion}`
       : undefined;
   const toggle = (enabled: boolean) => {
     if (blocked) return;

@@ -53,6 +53,7 @@ function View({ revision = 0 }: { revision?: number }) {
       }}
     >
       <button onClick={() => setTerminalOpen(true)}>Open terminal directly</button>
+      <button onClick={() => setOpen((value) => !value)}>Toggle actions panel</button>
       <DesktopSessionOperations
         open={open}
         onOpenChange={(value) => {
@@ -319,5 +320,147 @@ describe("registered host settings", () => {
     fireEvent.click(more);
     expect(more).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("ws-1")).toBeVisible();
+    expect(screen.queryByText(session.t.scope)).not.toBeInTheDocument();
   });
+
+  it("derives resident Claude managed status from live through SessionOperations when toggling background tasks", async () => {
+    session.locale = "en-US";
+    session.t = conversationWords("en-US");
+    session.live = {
+      sessionId: session.selected,
+      executionMode: "claude-managed",
+    } as SessionController["live"];
+    requestBridge.mockImplementation(
+      async ({ operation, enabled }: { operation: string; enabled?: boolean }) => {
+        if (operation === "background-tasks") {
+          return {
+            backgroundTasks: {
+              available: true,
+              enabled: enabled ?? true,
+              minimumVersion: "2.1.299",
+            },
+          };
+        }
+        return {};
+      },
+    );
+
+    const managedView = render(<View />);
+    const toggle = screen.getByRole("switch", { name: backgroundLabel });
+    await waitFor(() => expect(toggle).not.toHaveAttribute("aria-disabled", "true"));
+    expect(screen.queryByText("Applies on next start")).not.toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(await screen.findByText("Applies on next start")).toBeVisible();
+    managedView.unmount();
+
+    session.live = {
+      sessionId: session.selected,
+      executionMode: "claude-follower",
+    } as SessionController["live"];
+    render(<View />);
+    const followerToggle = screen.getByRole("switch", { name: backgroundLabel });
+    await waitFor(() => expect(followerToggle).not.toHaveAttribute("aria-disabled", "true"));
+    fireEvent.click(followerToggle);
+    await waitFor(() =>
+      expect(requestBridge).toHaveBeenCalledWith({
+        operation: "background-tasks",
+        enabled: false,
+      }),
+    );
+    expect(screen.queryByText("Applies on next start")).not.toBeInTheDocument();
+  });
+
+  it("requests managed/context for Claude only when More details is expanded", async () => {
+    const clientRequest = vi.fn(async () => ({
+      available: true,
+      sourceFile: "/home/user/.claude/projects/demo/session.jsonl",
+    }));
+    session.locale = "en-US";
+    session.t = conversationWords("en-US");
+    session.current = {
+      id: "session",
+      agent: "claude-code",
+      git_branch: "main",
+    } as SessionController["current"];
+    session.client = { request: clientRequest } as unknown as SessionController["client"];
+
+    render(<View />);
+    expect(screen.getByRole("heading", { name: "Session info" })).toBeVisible();
+    expect(clientRequest).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "More details" }));
+    await waitFor(() =>
+      expect(clientRequest).toHaveBeenCalledWith(
+        "managed/context?sessionId=session",
+        undefined,
+        expect.any(AbortSignal),
+      ),
+    );
+    expect(clientRequest).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("/home/user/.claude/projects/demo/session.jsonl")).toBeVisible();
+    expect(screen.queryByText(session.t.scope)).not.toBeInTheDocument();
+  });
+
+  it("requests managed/context once for Codex on open, keeps it at one across More details toggles, and stops after closing", async () => {
+    const clientRequest = vi.fn(async () => ({
+      available: true,
+      branchAtCreation: "feat/codex-branch",
+      cwd: "/repo/worktree",
+      projectId: "proj-codex-1",
+      sourceFile: "/home/user/.codex/session.jsonl",
+    }));
+    session.locale = "en-US";
+    session.t = conversationWords("en-US");
+    session.current = { id: "session", agent: "codex" } as SessionController["current"];
+    session.client = { request: clientRequest } as unknown as SessionController["client"];
+
+    render(<View />);
+    await waitFor(() => expect(clientRequest).toHaveBeenCalledTimes(1));
+    expect(clientRequest).toHaveBeenCalledWith(
+      "managed/context?sessionId=session",
+      undefined,
+      expect.any(AbortSignal),
+    );
+    expect(await screen.findByText("Branch at creation")).toBeVisible();
+    expect(screen.getByText("feat/codex-branch")).toBeVisible();
+
+    const more = screen.getByRole("button", { name: "More details" });
+    fireEvent.click(more);
+    expect(await screen.findByText("/repo/worktree")).toBeVisible();
+    expect(screen.getByText("proj-codex-1")).toBeVisible();
+    expect(screen.queryByText(/native Codex thread metadata/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(session.t.scope)).not.toBeInTheDocument();
+    expect(clientRequest).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(more);
+    fireEvent.click(more);
+    expect(clientRequest).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Toggle actions panel" }));
+    expect(screen.queryByRole("heading", { name: "Session info" })).not.toBeInTheDocument();
+    expect(clientRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["unavailable", "rejected"] as const)(
+    "omits the Codex creation-branch row without error copy or retry when managed/context is %s",
+    async (failureKind) => {
+      const clientRequest = vi.fn(async () => {
+        if (failureKind === "rejected") throw new Error("busy");
+        return { available: false };
+      });
+      session.locale = "en-US";
+      session.t = conversationWords("en-US");
+      session.current = { id: "session", agent: "codex" } as SessionController["current"];
+      session.client = { request: clientRequest } as unknown as SessionController["client"];
+
+      render(<View />);
+      await waitFor(() => expect(clientRequest).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(screen.queryByText("Branch at creation")).not.toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole("button", { name: "More details" }));
+      expect(screen.queryByText("Branch at creation")).not.toBeInTheDocument();
+      expect(screen.queryByText(/native Codex thread metadata/i)).not.toBeInTheDocument();
+      expect(clientRequest).toHaveBeenCalledTimes(1);
+    },
+  );
 });

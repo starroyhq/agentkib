@@ -1438,4 +1438,27 @@ describe("Project Agent panel on Web", () => {
       vi.useRealTimers();
     }
   });
+
+  it("omits the Details menu item when a Worker has no supplementary details", async () => {
+    request.mockResolvedValueOnce(
+      agent({
+        workers: [
+          {
+            name: "worker-empty",
+            sessionId: "w-empty",
+            status: "idle",
+            title: null,
+            lastReportAt: null,
+          },
+        ],
+      }),
+    );
+    render(<DesktopPanel />);
+    await act(async () => undefined);
+
+    openWorkerMenu("worker-empty");
+    expect(await screen.findByRole("menuitem", { name: "Open session" })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: "Details" })).toBeNull();
+    expect(screen.queryByText(/No additional details|暂无补充详情/)).not.toBeInTheDocument();
+  });
 });

@@ -37,7 +37,6 @@ export type ProjectAgentCopy = {
   detailLastReport: string;
   detailTask: string;
   detailRole: string;
-  detailEmpty: string;
   pause: string;
   resume: string;
   pausedBadge: string;
@@ -124,7 +123,6 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     detailLastReport: "最近汇报",
     detailTask: "当前任务",
     detailRole: "职责说明",
-    detailEmpty: "暂无补充详情",
     pause: "暂停委派",
     resume: "恢复委派",
     pausedBadge: "已暂停",
@@ -232,7 +230,6 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     detailLastReport: "最近回報",
     detailTask: "目前工作",
     detailRole: "職責說明",
-    detailEmpty: "尚無補充詳情",
     pause: "暫停委派",
     resume: "恢復委派",
     pausedBadge: "已暫停",
@@ -342,7 +339,6 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     detailLastReport: "最終報告",
     detailTask: "現在のタスク",
     detailRole: "役割の説明",
-    detailEmpty: "追加の詳細はありません",
     pause: "委任を一時停止",
     resume: "委任を再開",
     pausedBadge: "一時停止中",
@@ -452,7 +448,6 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     detailLastReport: "Last report",
     detailTask: "Task",
     detailRole: "Role",
-    detailEmpty: "No additional details",
     pause: "Pause delegation",
     resume: "Resume delegation",
     pausedBadge: "Paused",

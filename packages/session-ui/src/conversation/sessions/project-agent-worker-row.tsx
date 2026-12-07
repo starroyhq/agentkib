@@ -196,9 +196,7 @@ function WorkerDetailFields({
   const hasAny = Boolean(
     modelSummary || locationText || fullReportTime || taskTitle || roleDescription,
   );
-  if (!hasAny) {
-    return <p className="text-xs text-muted-foreground">{copy.detailEmpty}</p>;
-  }
+  if (!hasAny) return null;
   return (
     <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-xs leading-4">
       {modelSummary && (
@@ -347,10 +345,10 @@ export function ProjectAgentWorkerRow({
   const taskTitle = worker.title?.trim() ?? "";
   const showSubtitle = Boolean(taskTitle) && taskTitle !== worker.name.trim();
   const roleDescription = worker.role?.description?.trim() ?? "";
-  const hasHoverDetails = Boolean(
+  const hasExtraDetails = Boolean(
     modelSummary || locationText || fullReportTime || taskTitle || roleDescription,
   );
-  const showHoverCard = hoverOpen && hasHoverDetails && !expanded && !menuOpen && !removing;
+  const showHoverCard = hoverOpen && hasExtraDetails && !expanded && !menuOpen && !removing;
 
   if (removing) {
     return (
@@ -387,15 +385,19 @@ export function ProjectAgentWorkerRow({
   }
 
   const menuItems: SolidActionMenuItem[] = [
-    {
-      id: "details",
-      label: copy.workerDetails,
-      icon: <Info aria-hidden="true" className="size-3.5" />,
-      onSelect: () => {
-        cancelHover();
-        onToggleDetails();
-      },
-    },
+    ...(hasExtraDetails
+      ? [
+          {
+            id: "details",
+            label: copy.workerDetails,
+            icon: <Info aria-hidden="true" className="size-3.5" />,
+            onSelect: () => {
+              cancelHover();
+              onToggleDetails();
+            },
+          },
+        ]
+      : []),
     {
       id: "open",
       label: copy.openSession,
@@ -445,7 +447,7 @@ export function ProjectAgentWorkerRow({
       lastPointerTypeRef.current === "touch" ||
       expanded ||
       menuOpen ||
-      !hasHoverDetails ||
+      !hasExtraDetails ||
       hoverTimerRef.current !== null
     ) {
       return;
@@ -626,7 +628,7 @@ export function ProjectAgentWorkerRow({
         </div>
       )}
 
-      {expanded && (
+      {expanded && hasExtraDetails && (
         <div
           data-worker-detail-panel={worker.sessionId}
           className="mt-2 ml-[25px] cursor-default rounded-lg border border-border/75 bg-muted px-3 py-2"

@@ -773,6 +773,34 @@ describe("shared Claude host scheduler", () => {
     );
   });
 
+  it("checks fresh authorization after recovering an unavailable workspace refusal", async () => {
+    useScheduleClock();
+    const f = fixture();
+    const authorize = vi.mocked(f.authority.authorize);
+    authorize.mockResolvedValueOnce(undefined);
+    authorize.mockRejectedValueOnce(new Error(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.code));
+    const invoke = f.invoke.getMockImplementation()!;
+    const recover = vi
+      .fn()
+      .mockResolvedValueOnce({ status: "unavailable" })
+      .mockResolvedValueOnce({ status: "not-dispatched" });
+    f.invoke.mockImplementation(async (input) =>
+      (input as { operation: string }).operation === "schedule-recover"
+        ? recover(input)
+        : invoke(input),
+    );
+
+    await f.scheduler.tick();
+    await f.scheduler.tick();
+    expect(recover).toHaveBeenCalledTimes(2);
+    expect(f.operations()).not.toContain("schedule-pause-refusal");
+
+    vi.setSystemTime(Date.now() + 5_000);
+    await f.scheduler.tick();
+    expect(authorize).toHaveBeenCalledTimes(4);
+    expect(f.operations().filter((operation) => operation === "schedule-dispatch")).toHaveLength(1);
+  });
+
   it("backs off authorization failures and wakes only for a relevant grant change", async () => {
     useScheduleClock();
     const f = fixture();

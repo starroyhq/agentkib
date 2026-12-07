@@ -84,7 +84,7 @@ type ScheduleRecovery = {
   requestId: string;
   runtimeBootId: string;
   permitId: string;
-  workspaceRefusal?: { isCurrent(): boolean; settled(paused: boolean): void };
+  workspaceRefusal?: { isCurrent?(): boolean; settled(paused: boolean): void };
 };
 
 type ScheduleRetry = {
@@ -375,6 +375,8 @@ export class ClaudeHostScheduler {
     const lookup = (async () => {
       const { workspaceRefusal, ...lookupRequest } = request;
       const reply = (await this.invoke(lookupRequest)) as { status?: unknown } | undefined;
+      // A later lookup can prove non-dispatch, but cannot renew this round's authorization check.
+      if (reply?.status === "unavailable" && workspaceRefusal) delete workspaceRefusal.isCurrent;
       if (
         this.pendingRecoveries.get(id) === request &&
         (reply?.status === "not-dispatched" ||
@@ -390,7 +392,7 @@ export class ClaudeHostScheduler {
           session.next.deviceId === request.deviceId
         ) {
           // Recovery has fenced this permit before the host rechecks the original item's identity.
-          if (workspaceRefusal?.isCurrent()) paused = await this.pauseWorkspaceRefusal(request);
+          if (workspaceRefusal?.isCurrent?.()) paused = await this.pauseWorkspaceRefusal(request);
           if (paused) this.retries.delete(id);
           else this.deferRetry(session);
         } else this.retries.delete(id);

@@ -532,18 +532,18 @@ export function mergeOrderedPersistedHistory(
   if (suffix.length && anchor !== eventKey(page[page.length - 1]!)) {
     const anchorIndex = page.findIndex((item) => eventKey(item) === anchor);
     const turnEnds = new Map<string, number>();
-    let latestTurnEnd = -1;
+    let latestTurnBoundary = -1;
     for (const [index, item] of page.entries()) {
-      if (!item.ephemeral && item.turn_id) {
-        turnEnds.set(item.turn_id, index);
-        latestTurnEnd = index;
-      }
+      if (item.ephemeral) continue;
+      if (item.turn_id) turnEnds.set(item.turn_id, index);
+      // A live user echo can open the next turn before it has a turn ID.
+      if (item.turn_id || item.kind === "user-message") latestTurnBoundary = index;
     }
     trailing = suffix.filter((item) => {
       const end = !item.ephemeral && item.turn_id ? turnEnds.get(item.turn_id) : undefined;
       if (end === undefined) return true;
       const boundary = Math.max(anchorIndex, end);
-      if (boundary >= latestTurnEnd) return true;
+      if (boundary >= latestTurnBoundary) return true;
       const key = eventKey(page[boundary]!);
       const rows = gaps.get(key);
       if (rows) rows.push(item);

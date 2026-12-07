@@ -83,50 +83,87 @@ describe("ordered persisted history", () => {
     ]);
   });
 
-  it("keeps a stream-only tool behind its completed turn across three new turns", () => {
-    const input = (turn_id: string): ConversationEvent => ({
-      ...row(turn_id),
-      kind: "user-message",
-      turn_id,
+  it("keeps a stream-only tool before the next prompt as its live echo gains a turn id", () => {
+    const cover = (items: ConversationEvent[]) => ({
+      items,
+      authoritativeTurnIds: [],
+      removedTurnIds: [],
+      preserveItemsOutsideCoverage: true,
     });
-    const reply = (turn_id: string): ConversationEvent => ({
-      ...row(`reply-${turn_id}`),
-      turn_id,
-      message_phase: "final_answer",
-    });
-    const native = [input("B"), reply("B")];
-    let visible = [...native];
-    for (const [previous, next] of [
-      ["B", "C"],
-      ["C", "D"],
-      ["D", "E"],
-    ] as const) {
-      const tool: ConversationEvent = {
-        ...row(`background-${previous}`),
-        kind: "tool-summary",
-        turn_id: previous,
-      };
-      const preview = { ...row(`preview-${next}`), turn_id: next, ephemeral: true };
-      visible.push(tool, preview);
-      native.push(input(next));
-      visible = mergeNativeCoverage(visible, {
-        items: native,
-        authoritativeTurnIds: [],
-        removedTurnIds: [],
-        preserveItemsOutsideCoverage: true,
-      });
-      const opening = visible.findIndex(({ id }) => id === next);
-      expect(ids(visible.slice(opening - 2, opening + 2))).toEqual([
-        `reply-${previous}`,
-        tool.id,
-        next,
-        preview.id,
-      ]);
-      visible = visible.filter(({ id }) => id !== preview.id);
-      native.push(reply(next));
-      visible.push(reply(next));
-    }
+    const previous = [
+      { ...row("B"), kind: "user-message" as const, turn_id: "B" },
+      { ...row("a-B"), turn_id: "B" },
+    ];
+    const background = { ...row("s1"), kind: "tool-summary" as const, turn_id: "B" };
+    const echo = { ...row("C"), kind: "user-message" as const };
+    const native = { ...echo, turn_id: "C" };
+    const tool = { ...row("m-C"), kind: "tool-summary" as const, turn_id: "C" };
+
+    let visible = mergeNativeCoverage([...previous, background], cover([...previous, echo]));
+    visible = mergeNativeCoverage(visible, cover([...previous, native]));
+    visible = mergeNativeCoverage(visible, cover([...previous, native, tool]));
+
+    expect(ids(visible)).toEqual(["B", "a-B", "s1", "C", "m-C"]);
   });
+
+  it.each(["native opener", "live echo"] as const)(
+    "keeps a stream-only tool behind its completed turn across three new turns (%s)",
+    (opener) => {
+      const input = (turn_id: string): ConversationEvent => ({
+        ...row(turn_id),
+        kind: "user-message",
+        turn_id,
+      });
+      const reply = (turn_id: string): ConversationEvent => ({
+        ...row(`reply-${turn_id}`),
+        turn_id,
+        message_phase: "final_answer",
+      });
+      const native = [input("B"), reply("B")];
+      let visible = [...native];
+      for (const [previous, next] of [
+        ["B", "C"],
+        ["C", "D"],
+        ["D", "E"],
+      ] as const) {
+        const tool: ConversationEvent = {
+          ...row(`background-${previous}`),
+          kind: "tool-summary",
+          turn_id: previous,
+        };
+        const preview = { ...row(`preview-${next}`), turn_id: next, ephemeral: true };
+        visible.push(tool, preview);
+        const nextInput = input(next);
+        const liveInput =
+          opener === "live echo" ? { ...row(next), kind: "user-message" as const } : nextInput;
+        visible = mergeNativeCoverage(visible, {
+          items: [...native, liveInput],
+          authoritativeTurnIds: [],
+          removedTurnIds: [],
+          preserveItemsOutsideCoverage: true,
+        });
+        const opening = visible.findIndex(({ id }) => id === next);
+        expect(ids(visible.slice(opening - 2, opening + 2))).toEqual([
+          `reply-${previous}`,
+          tool.id,
+          next,
+          preview.id,
+        ]);
+        visible = visible.filter(({ id }) => id !== preview.id);
+        native.push(nextInput, reply(next));
+        if (opener === "live echo") {
+          visible = mergeNativeCoverage(visible, {
+            items: native,
+            authoritativeTurnIds: [],
+            removedTurnIds: [],
+            preserveItemsOutsideCoverage: true,
+          });
+        } else {
+          visible.push(reply(next));
+        }
+      }
+    },
+  );
 
   it("keeps each uncovered tool in its turn when the native page adds two turns", () => {
     const previous = [

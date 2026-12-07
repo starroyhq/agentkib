@@ -1,4 +1,5 @@
 import {
+  appendFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -13,10 +14,12 @@ import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { HistoryOutlinePage } from "@agentkib/runtime-protocol";
 import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
 import { codexRollouts } from "../../../packages/backend/src/agents/codex/codex-rollout-files";
 import { Commands } from "../../../packages/backend/src/commands";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
+import { NativeHistoryWork } from "../../../packages/backend/src/native-history-work";
 import * as documents from "../../../packages/backend/src/session-document-providers";
 import { SessionPaging } from "../../../packages/backend/src/session-paging";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
@@ -114,6 +117,59 @@ function trackThreadRows() {
 }
 
 describe("Codex single-thread resolution", () => {
+  it("resolves an indexed projection through the bundled worker and jumps to the normal event", async () => {
+    const f = fixture();
+    const sessionId = f.store.sessions.id("codex", "thread-0");
+    const transcript = path.join(f.home, "thread-0.jsonl");
+    const append = (message: string) =>
+      appendFileSync(
+        transcript,
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "user_message", message },
+        }) + "\n",
+      );
+    append("Find the integration point");
+    const commands = new Commands();
+    const work = new NativeHistoryWork(path.resolve("dist-electron/backend-handoff-read.cjs"));
+    const reader = new SessionReaders(
+      f.store.sessions,
+      commands,
+      f.environment,
+      { profiles: () => [] },
+      undefined,
+      work,
+    );
+    try {
+      expect(reader.projectionFeatures(sessionId)).toMatchObject({
+        historyOutline: { available: true },
+        historyChanges: { available: true },
+        historySources: { available: true },
+      });
+      const ordinary = await reader.events({ sessionId });
+      const page = (await reader.historyProjection({
+        operation: "history-outline",
+        sessionId,
+      })) as HistoryOutlinePage;
+      const [item] = page.items;
+      expect(item).toMatchObject({
+        eventId: ordinary.events.find(({ kind }) => kind === "user-message")?.id,
+        kind: "user",
+        userPreview: "Find the integration point",
+      });
+      append("Continue from this point");
+      const jump = await reader.events({ sessionId, cursor: item!.pageCursor });
+      expect(jump.events.find(({ id }) => id === item!.eventId)).toMatchObject({
+        kind: "user-message",
+        content: "Find the integration point",
+      });
+    } finally {
+      reader.close();
+      await work.close();
+      await commands.close();
+    }
+  });
+
   it("uses a bound native ID from the first lookup without changing directory lists", async () => {
     const f = fixture(40);
     const id = f.store.sessions.id("codex", "thread-17");

@@ -1,16 +1,51 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { handoffActive, handoffCheckpoint } from "../../handoff-work";
 import type {
+  HistoryProjectionSource,
   SessionHistoryContext,
   SessionHistoryProvider,
 } from "../../sessions/history-provider";
+import { dshHome } from "./dsh-managed-runtime";
 
 export function createDshHistoryReader({
   dsh,
+  environment,
+  nativeHistory,
   resolveSession,
   store,
 }: SessionHistoryContext): SessionHistoryProvider {
+  const home = dshHome({ ...process.env, ...environment });
+  const localProjection = process.platform === "darwin" || process.platform === "linux";
+  const projectionInput = (source: HistoryProjectionSource, unavailable: string) => {
+    if (!source.native.cwd) throw new Error(unavailable);
+    return {
+      home,
+      nativeId: source.native.native_ref,
+      cwd: source.native.cwd,
+      workspace: source.workspace,
+      workspaceId: source.workspaceId,
+      secret: source.secret,
+      dataDir: source.dataDir,
+    };
+  };
   return {
+    projection:
+      dsh && nativeHistory && localProjection
+        ? {
+            page: (source, request) =>
+              nativeHistory.projectHistory("dsh-historyProjection", {
+                ...projectionInput(source, REMOTE_ERROR_CODES.historyProjectionUnavailable),
+                request,
+              }),
+            jump: (source) =>
+              nativeHistory.read("dsh-historyJump", {
+                ...projectionInput(source, REMOTE_ERROR_CODES.historySourceStale),
+                sessionId: source.sessionId,
+                cursor: source.cursor,
+                limit: source.limit,
+              }),
+          }
+        : undefined,
     // Workers without a bridge list nothing rather than a stale or partial set.
     list: (workspace) => (dsh ? dsh.list(workspace) : { sessions: [], incomplete: false }),
     events: ({ native, offset, count }) => {

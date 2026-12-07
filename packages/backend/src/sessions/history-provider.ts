@@ -1,4 +1,9 @@
-import type { SessionCollection, SubagentCatalog } from "@agentkib/runtime-protocol";
+import type {
+  HistoryOutlinePage,
+  HistorySummaryPage,
+  SessionCollection,
+  SubagentCatalog,
+} from "@agentkib/runtime-protocol";
 import type { AntigravityHistory } from "../agents/antigravity/antigravity-history";
 import type { ClaudeSessions } from "../agents/claude/claude-sessions";
 import type { CodexSessions } from "../agents/codex/codex-sessions";
@@ -6,6 +11,7 @@ import type { DevinSessions } from "../agents/devin/devin-sessions";
 import type { DshBridge } from "../agents/dsh/dsh-bridge";
 import type { NativeHistoryWork } from "../native-history-work";
 import type { ConversationEventPage } from "../session-events";
+import type { ProjectionRequest } from "../session-history-projection";
 import type { DocumentOptions, SessionDocument } from "../session-model";
 import type { SessionPaging } from "../session-paging";
 import type { NativeSession, SessionStore } from "../session-store";
@@ -101,6 +107,25 @@ type NativeSubagentRead = HistorySource & {
   limit: number;
 };
 
+export type HistoryProjectionSource = HistorySource & {
+  sessionId: string;
+  workspaceId: string;
+  secret: string;
+  dataDir?: string;
+};
+type HistoryProjectionJump = HistoryProjectionSource & { cursor: string; limit: number };
+
+export type SessionHistoryProjection = {
+  page(
+    source: HistoryProjectionSource,
+    request: ProjectionRequest,
+  ): Awaitable<HistoryOutlinePage | HistorySummaryPage>;
+  jump(input: HistoryProjectionJump): Awaitable<ConversationEventPage>;
+  childJump?(
+    input: HistoryProjectionJump & { subagentId: string },
+  ): Awaitable<ConversationEventPage>;
+};
+
 export type SessionHistoryProvider = {
   list(workspace: string, matches?: (nativeRef: string) => boolean): Awaitable<NativeListing>;
   catalogListing?(paths?: readonly string[]): Awaitable<NativeCatalogListing>;
@@ -119,6 +144,7 @@ export type SessionHistoryProvider = {
     collection: SessionCollection,
   ): Awaitable<HistorySource | undefined>;
   events(input: HistoryEventRead): Awaitable<ConversationEventPage>;
+  projection?: SessionHistoryProjection;
   image?(input: HistoryImageRead): Awaitable<{ mimeType: string; base64: string }>;
   document?(input: HistoryDocumentRead): Awaitable<SessionDocument>;
   hostDocument?(
@@ -146,6 +172,7 @@ export type SessionHistoryProvider = {
 
 export type SessionHistoryContext = {
   store: SessionIdentity;
+  environment?: NodeJS.ProcessEnv;
   codex: CodexSessions;
   claude: ClaudeSessions;
   antigravity: AntigravityHistory;

@@ -9,10 +9,14 @@ type NativeRead = Extract<
   HandoffReadKind,
   | `devin-${string}`
   | "dsh-history"
+  | "dsh-historyJump"
   | "claude-catalog-transcripts"
   | "codex-indexed-ref-hints"
+  | "codex-historyJump"
   | "read-state-transcript"
 >;
+
+type ProjectionRead = Extract<HandoffReadKind, `${string}-historyProjection`>;
 
 /** Native reads share one bounded lane, separate from handoffs and search. */
 export class NativeHistoryWork {
@@ -54,11 +58,14 @@ export class NativeHistoryWork {
     });
   }
 
-  projectHistory(input: HandoffReadInput<"devin-historyProjection">) {
+  projectHistory<K extends ProjectionRead>(
+    kind: K,
+    input: HandoffReadInput<K>,
+  ): Promise<HandoffReadOutput<K>> {
     return this.#projectionQueue.run((task) => {
       if (!this.#projectionWorker || this.#projectionWorker.closed)
         this.#projectionWorker = new HandoffWork({ filename: this.filename });
-      return this.#projectionWorker.read("devin-historyProjection", input, task);
+      return this.#projectionWorker.read(kind, input, task);
     });
   }
 

@@ -1,4 +1,5 @@
 import type { DshBridgeHistoryPage, DshBridgeHistoryRecord } from "@agentkib/runtime-protocol";
+import { createHash } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
 import path from "node:path";
@@ -180,7 +181,17 @@ function isDshLogHeader(event: Record<string, unknown>, nativeId: string): boole
   return event.type === "session" && event.version === 4 && event.id === nativeId;
 }
 
-function createHistoryProjection(nativeId: string, before: number | undefined, pageSize: number) {
+type HistoryScan = {
+  observe(event: Record<string, unknown>, line: string, seq: number): void;
+  retain(record: DshBridgeHistoryRecord): void;
+};
+
+function createHistoryProjection(
+  nativeId: string,
+  before: number | undefined,
+  pageSize: number,
+  scan?: HistoryScan,
+) {
   const records: { record: DshBridgeHistoryRecord; chars: number }[] = [];
   const pending = new Map<string, DshBridgeHistoryRecord>();
   const projectQuestions = createQuestionHistoryProjector();
@@ -190,6 +201,7 @@ function createHistoryProjection(nativeId: string, before: number | undefined, p
   let hasOlder = false;
 
   function retain(record: DshBridgeHistoryRecord) {
+    if (scan) return scan.retain(record);
     const chars = JSON.stringify(record).length;
     records.push({ record, chars });
     retainedChars += chars;
@@ -214,12 +226,14 @@ function createHistoryProjection(nativeId: string, before: number | undefined, p
           cwd: typeof event.cwd === "string" ? event.cwd : null,
           createdAt: typeof event.createdAt === "number" ? event.createdAt : null,
         };
+        scan?.observe(event, line, -1);
         return;
       }
       const seq = event.seq;
       if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq <= cursor)
         throw new Error("dsh-history-sequence-invalid");
       cursor = seq;
+      scan?.observe(event, line, seq);
 
       const inPage = before === undefined || seq < before;
       const projected = inPage || event.type === "command/done" ? historyRecord(event) : null;
@@ -251,13 +265,7 @@ function createHistoryProjection(nativeId: string, before: number | undefined, p
       for (const record of pending.values())
         if (!hasOlder || record.seq > candidates[0]!.seq) candidates.push(record);
       if (pending.size) candidates.sort((a, b) => a.seq - b.seq);
-      let pageChars = 0;
-      let first = candidates.length;
-      while (first > 0 && candidates.length - first < limit) {
-        pageChars += JSON.stringify(candidates[first - 1]).length;
-        if (first < candidates.length && pageChars > MAX_HISTORY_PAGE_CHARS) break;
-        first -= 1;
-      }
+      const first = historyPageStart(candidates, limit);
       return {
         sessionId: nativeId,
         ...header,
@@ -266,7 +274,79 @@ function createHistoryProjection(nativeId: string, before: number | undefined, p
         nextBefore: first > 0 || hasOlder ? (candidates[first]?.seq ?? null) : null,
       };
     },
+    pending: () => pending.values(),
   };
+}
+
+function historyPageStart(records: readonly DshBridgeHistoryRecord[], limit: number) {
+  let chars = 0;
+  let first = records.length;
+  while (first > 0 && records.length - first < limit) {
+    chars += JSON.stringify(records[first - 1]).length;
+    if (first < records.length && chars > MAX_HISTORY_PAGE_CHARS) break;
+    first -= 1;
+  }
+  return first;
+}
+
+export function localDshHistoryWindow(
+  records: readonly DshBridgeHistoryRecord[],
+  through: number,
+  limit: number,
+) {
+  const visible = records.filter(({ seq }) => seq <= through);
+  const first = historyPageStart(visible, Math.min(Math.max(limit, 1), 100));
+  return { records: visible.slice(first), nextBefore: first > 0 ? visible[first]!.seq : null };
+}
+
+const maxProjectionBytes = 16 * 1024 * 1024;
+const maxProjectionLines = 20_000;
+const projectionBudget = new Error("dsh-history-projection-budget");
+
+/** A bounded prefix before the recent-page clip, retaining only verified rows. */
+export async function scanLocalDshHistory(
+  directory: string,
+  nativeId: string,
+  cwd: string,
+  observe?: (event: Record<string, unknown>, seq: number) => void,
+) {
+  return readLocalDshLog(directory, async (handle, stat, file) => {
+    const records: DshBridgeHistoryRecord[] = [];
+    const evidence: [number, string][] = [];
+    let retainedBytes = 0;
+    let offset = 0;
+    const scan = createHistoryProjection(nativeId, undefined, 0, {
+      observe(event, line, seq) {
+        if (seq === -1 && event.cwd !== cwd) throw new Error("dsh-history-workspace-mismatch");
+        if (evidence.length >= maxProjectionLines) throw projectionBudget;
+        evidence.push([seq, createHash("sha256").update(line).digest("base64url")]);
+        observe?.(event, seq);
+      },
+      retain(record) {
+        retainedBytes += Buffer.byteLength(JSON.stringify(record));
+        if (retainedBytes > maxProjectionBytes) throw projectionBudget;
+        records.push(record);
+      },
+    });
+    let budgetHit = false;
+    try {
+      offset = await decodeDshLog(handle, 0, stat.size, scan.readLine, false);
+    } catch (error) {
+      if (error !== projectionBudget) throw error;
+      budgetHit = true;
+    }
+    if (evidence.length === 0 || !(await sameSnapshot(file, stat))) return null;
+    if (!budgetHit) {
+      for (const record of scan.pending()) records.push(record);
+    }
+    records.sort((a, b) => a.seq - b.seq);
+    return {
+      records,
+      evidence,
+      fileIdentity: [stat.dev, stat.ino, stat.uid, stat.birthtimeMs],
+      partial: budgetHit || offset !== stat.size,
+    };
+  });
 }
 
 async function samples(handle: FileHandle, end: number): Promise<Buffer | null> {

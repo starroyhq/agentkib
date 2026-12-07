@@ -1,6 +1,7 @@
 import type {
   REMOTE_SESSION_HISTORY_PROJECTION_CONTRACT,
   RemoteErrorCode,
+  WorkerReportPart,
 } from "./generated/remote-contract";
 
 type Contract = typeof REMOTE_SESSION_HISTORY_PROJECTION_CONTRACT;
@@ -34,15 +35,20 @@ type HistoryProjectionSnapshot = {
   warnings: Array<Contract["warnings"][number]>;
 };
 
-export interface HistoryOutlineItem {
+type HistoryOutlineAnchor = {
   eventId: string;
   turnId: string | null;
   timestamp: string | null;
-  userPreview: string;
   assistantPreview?: string;
   /** Use as the existing cursor parameter of /events. */
   pageCursor: string;
-}
+};
+
+export type HistoryOutlineItem = HistoryOutlineAnchor &
+  (
+    | { kind: "user"; userPreview: string }
+    | { kind: "report"; report: Pick<WorkerReportPart, "workerName" | "kind"> & { count: number } }
+  );
 
 export type HistoryOutlinePage = HistoryProjectionSnapshot & {
   items: HistoryOutlineItem[];
@@ -82,7 +88,11 @@ export interface HistorySummaryChangeGroup {
 export type HistorySummarySource = {
   title: string;
   anchor?: HistorySummaryAnchor;
-} & ({ kind: "image"; imageId?: string } | { kind: "link"; url: string } | { kind: "search" });
+} & (
+  | { kind: "image"; anchor: HistorySummaryAnchor; imageIndex: number }
+  | { kind: "link"; url: string }
+  | { kind: "search" }
+);
 
 type HistorySummarySectionPage<Row> =
   | { available: true; total: number; rows: Row[]; nextCursor: string | null }

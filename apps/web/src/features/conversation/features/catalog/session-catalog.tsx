@@ -3,12 +3,14 @@ import {
   IconAction,
   LoadingSkeleton,
   PendingReviewLane,
+  ProjectSessionOverflow,
   presentCatalogSourceReason,
   reasonCodeActionLabel,
   observeWindowedSessionRows,
   restoreSessionScrollAnchor,
   sessionScrollPosition,
   WindowedSessionRows,
+  useDirectoryFocusedSession,
   sessionContinuationListState,
   SessionContinuationDot,
   SessionPinnedMark,
@@ -43,6 +45,7 @@ import {
   groupSessions,
   groupWorkersUnderLeads,
   isSessionListed,
+  partitionProjectSessions,
 } from "@agentkib/session-catalog";
 import {
   hasOnlyCatalogScanProgress,
@@ -54,6 +57,10 @@ import {
 import { dictionaries, type Locale } from "../../i18n";
 
 export type CatalogStatus = "loading" | "ready" | "error";
+
+const expandedByCatalog = new WeakMap<object, ReadonlySet<string>>();
+const localCatalog = {};
+const noExpandedProjects: ReadonlySet<string> = new Set();
 
 const WEB_COLLAPSED_LEADS_STORAGE_KEY = "agentkib.web.collapsed-leads";
 
@@ -134,6 +141,23 @@ export function SessionCatalog({
   const [optionsOpen, setOptionsOpen] = useState(false);
   const optionsId = useId();
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const catalog = readContext ?? localCatalog;
+  const [expansion, setExpansion] = useState(() => ({
+    catalog,
+    ids: expandedByCatalog.get(catalog) ?? noExpandedProjects,
+  }));
+  const expandedProjects =
+    expansion.catalog === catalog
+      ? expansion.ids
+      : (expandedByCatalog.get(catalog) ?? noExpandedProjects);
+  const toggleProjectSessions = (id: string) => {
+    const next = new Set(expandedByCatalog.get(catalog));
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    expandedByCatalog.set(catalog, next);
+    setExpansion({ catalog, ids: next });
+  };
+  const { focused, ...focusEvents } = useDirectoryFocusedSession();
   const [collapsedLeads, setCollapsedLeads] = useState<Record<string, boolean>>(() =>
     readCollapsedLeads(),
   );
@@ -155,7 +179,25 @@ export function SessionCatalog({
     { query, agent, filter, execution },
     t.untitled,
   );
-  const groups = groupSessions(filtered, workspaces ?? [], { execution });
+  const searching = !!query.trim();
+  const groups = groupSessions(filtered, workspaces ?? [], { execution }).map((group) => {
+    const entries = groupWorkersUnderLeads(group.sessions);
+    const { visible, hidden, hasOverflow } = partitionProjectSessions(entries, [selected], focused);
+    const showAll = expandedProjects.has(group.id);
+    return {
+      group,
+      visible: searching || showAll ? entries : visible,
+      hidden,
+      hasOverflow,
+      showAll,
+      open: searching || !collapsed[group.id],
+    };
+  });
+  const windowed =
+    groups.reduce((length, { visible, open }) => {
+      if (!open) return length;
+      return length + visible.reduce((count, { workers }) => count + 1 + workers.length, 0);
+    }, 0) > 96;
   const position = useRef<ReturnType<typeof sessionScrollPosition> | undefined>(undefined);
   const positionScope = JSON.stringify([agent, filter, query, execution]);
   useLayoutEffect(() => {
@@ -291,6 +333,7 @@ export function SessionCatalog({
         data-windowed-session-viewport
         className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 pb-4"
         style={{ overflowAnchor: "none" }}
+        {...focusEvents}
         onScroll={(event) => {
           if (event.target === event.currentTarget)
             position.current = sessionScrollPosition(event.currentTarget, positionScope);
@@ -337,10 +380,20 @@ export function SessionCatalog({
                 )}
               </div>
             )}
-            {groups.map((group) => {
+            {groups.map(({ group, visible, hidden, hasOverflow, showAll, open }) => {
               const { sessions: rows, label } = group;
-              const open = !!query.trim() || !collapsed[group.id];
-              const workerGroups = groupWorkersUnderLeads(rows);
+              const activeTopLevel = visible.find(
+                ({ session, workers }) =>
+                  session.id === selected || workers.some(({ id }) => id === selected),
+              )?.session.id;
+              const overflowActivity =
+                hidden.length && !searching && !showAll
+                  ? sessionGroupActivity(
+                      hidden.flatMap(({ session, workers }) => [session, ...workers]),
+                      locale,
+                      (session) => pendingSessions[session.id],
+                    )
+                  : undefined;
               const worktrees = group.worktrees.length
                 ? `${w.count(group.worktrees.length)}: ${group.worktrees.join(", ")}`
                 : "";
@@ -398,18 +451,19 @@ export function SessionCatalog({
                   </div>
                   {open && (
                     <WindowedSessionRows
-                      items={workerGroups}
+                      items={visible}
                       rowKey={({ session }) => session.id}
                       estimate={({ session, workers }) =>
                         44 +
-                        (query.trim() ||
-                        workers.some((worker) => worker.id === selected) ||
+                        (searching ||
+                        workers.some((worker) => worker.id === selected || worker.id === focused) ||
                         !collapsedLeads[session.id]
                           ? workers.length * 48
                           : 0)
                       }
                       viewport={viewport}
-                      enabled={filtered.length > 96}
+                      enabled={windowed}
+                      revealKey={activeTopLevel}
                       listLabel={label}
                       render={({ session: topSession, workers }) => {
                         const renderCatalogRow = (
@@ -546,9 +600,11 @@ export function SessionCatalog({
                           );
                         };
 
-                        const workerSelected = workers.some((worker) => worker.id === selected);
+                        const keepWorker = workers.some(
+                          (worker) => worker.id === selected || worker.id === focused,
+                        );
                         const workersOpen =
-                          !!query.trim() || workerSelected || !collapsedLeads[topSession.id];
+                          searching || keepWorker || !collapsedLeads[topSession.id];
                         const workerActivity = workers.length
                           ? sessionGroupActivity(workers, locale)
                           : undefined;
@@ -571,7 +627,8 @@ export function SessionCatalog({
                                   rowKey={(worker) => worker.id}
                                   estimate={48}
                                   viewport={viewport}
-                                  enabled={filtered.length > 96 && workers.length > 24}
+                                  enabled={windowed && workers.length > 24}
+                                  revealKey={keepWorker ? selected : undefined}
                                   listLabel={toggleLeadWorkersLabel(workers.length, true, locale)}
                                   render={(worker) => renderCatalogRow(worker, true)}
                                 />
@@ -580,6 +637,15 @@ export function SessionCatalog({
                           </Fragment>
                         );
                       }}
+                    />
+                  )}
+                  {open && !searching && hasOverflow && (
+                    <ProjectSessionOverflow
+                      expanded={showAll}
+                      onToggle={() => toggleProjectSessions(group.id)}
+                      locale={locale}
+                      activity={overflowActivity}
+                      className="min-h-11 pl-3"
                     />
                   )}
                 </section>

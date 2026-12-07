@@ -1,10 +1,6 @@
 import { useRef, useState, type DragEvent, type KeyboardEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
-import {
-  groupWorkersUnderLeads,
-  pinnedSessionsFirst,
-  type SessionVisibility,
-} from "@agentkib/session-catalog";
+import { pinnedSessionsFirst, type SessionVisibility } from "@agentkib/session-catalog";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import { groupSessions, sortSessions } from "./session-catalog";
 import {
@@ -107,13 +103,14 @@ export function useSessionDirectoryOrder(hub: {
     setDropTargetId(undefined);
     setDropAfter(false);
   };
-  const allowDrop = (event: DragEvent, target: DirectoryDragEntry) => {
+  const allowDrop = (event: DragEvent, target: DirectoryDragEntry, visibleIds?: string[]) => {
     const source = draggedEntry.current;
     if (!source || source.kind !== target.kind) return;
     if (
       target.kind === "session" &&
       source.kind === "session" &&
       (source.workspaceId !== target.workspaceId ||
+        !visibleIds?.includes(source.sessionId) ||
         !samePinStatus(source.sessionId, target.sessionId))
     )
       return;
@@ -134,7 +131,7 @@ export function useSessionDirectoryOrder(hub: {
           event.currentTarget.getBoundingClientRect().height / 2,
     );
   };
-  const dropBefore = (event: DragEvent, target: DirectoryDragEntry) => {
+  const dropBefore = (event: DragEvent, target: DirectoryDragEntry, visibleIds?: string[]) => {
     event.preventDefault();
     event.stopPropagation();
     const source = draggedEntry.current;
@@ -157,6 +154,7 @@ export function useSessionDirectoryOrder(hub: {
       source.kind === "session" &&
       target.kind === "session" &&
       source.workspaceId === target.workspaceId &&
+      visibleIds?.includes(source.sessionId) &&
       samePinStatus(source.sessionId, target.sessionId)
     ) {
       const group = allGroups.find((item) => item.id === source.workspaceId);
@@ -173,7 +171,11 @@ export function useSessionDirectoryOrder(hub: {
     }
     finishDrag();
   };
-  const moveByKeyboard = (event: KeyboardEvent<HTMLButtonElement>, target: DirectoryDragEntry) => {
+  const moveByKeyboard = (
+    event: KeyboardEvent<HTMLButtonElement>,
+    target: DirectoryDragEntry,
+    visibleIds?: string[],
+  ) => {
     if (!event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
     event.preventDefault();
     const after = event.key === "ArrowDown";
@@ -192,14 +194,10 @@ export function useSessionDirectoryOrder(hub: {
       return;
     }
 
-    const visibleGroup = groups.find((group) => group.id === target.workspaceId);
     const allGroup = allGroups.find((group) => group.id === target.workspaceId);
-    if (!visibleGroup || !allGroup) return;
-    const visibleIds = groupWorkersUnderLeads(
-      sessionOrder(visibleGroup.sessions, view.sessionOrder[target.workspaceId] ?? []),
-    ).map((entry) => entry.session.id);
+    if (!visibleIds || !allGroup) return;
     const index = visibleIds.indexOf(target.sessionId);
-    const neighbor = visibleIds[index + (after ? 1 : -1)];
+    const neighbor = index >= 0 ? visibleIds[index + (after ? 1 : -1)] : undefined;
     if (!neighbor || !samePinStatus(target.sessionId, neighbor)) return;
     const completeOrder = normalizeSessionDirectoryOrder(
       view.sessionOrder[target.workspaceId] ?? [],

@@ -8094,6 +8094,18 @@
         "reason": "session-released"
       }
     },
+    "sessionRetiring": {
+      "code": "session-retiring",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "session-retiring"
+      }
+    },
     "sessionUnknown": {
       "code": "session_unknown",
       "retry": "unclassified",

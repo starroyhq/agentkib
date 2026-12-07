@@ -1921,7 +1921,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         if (current.reason || current.status !== "idle" || current.revision !== live.revision)
           throw new Error("session-busy");
         if (runner.retiring || this.#managedRunners.get(request.sessionId) !== runner)
-          throw new Error("session-retiring");
+          throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
         dispatchManagedCommand(this.host.dataDir, request.requestId);
         await this.#closeManagedRunner(request.sessionId, runner, () => {
           const latest = readManagedRecords(this.host.dataDir, this.host.store).find(

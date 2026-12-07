@@ -1412,11 +1412,12 @@ describe("a Codex Project Agent's thread", () => {
     const oldRunner = f.servers.at(-1)!;
     oldRunner.complete();
     expect(await codex({ operation: "live" })).toMatchObject({ status: "idle" });
+    const releaseRequestId = randomUUID();
     const release = () =>
       rpc("session.request", {
         host: {
           target: "codex",
-          request: { operation: "release", sessionId, requestId: randomUUID(), deviceId },
+          request: { operation: "release", sessionId, requestId: releaseRequestId, deviceId },
         },
       });
     let racingRelease: Promise<unknown> | undefined;
@@ -1458,11 +1459,28 @@ describe("a Codex Project Agent's thread", () => {
     acquireManagedSessionLease(f.root, sessionId)();
     if (racingRelease) {
       releaseSnapshot.resolve();
-      expect(await racingRelease).toMatchObject({
+      const first = await racingRelease;
+      const receipt = await rpc("control.receipt", { requestId: releaseRequestId, deviceId });
+      const replay = await release();
+      const refusal = {
         accepted: false,
         controlOutcome: "not-dispatched",
         reason: "session-retiring",
+        requestId: releaseRequestId,
+      };
+      expect({ first, receipt, replay }).toMatchObject({
+        first: refusal,
+        receipt: {
+          found: true,
+          requestId: releaseRequestId,
+          operation: "release",
+          sessionId,
+          status: "not-dispatched",
+          ack: refusal,
+        },
+        replay: refusal,
       });
+      expect(replay).toEqual(first);
       expect(readManagedRecord(f.root, sessionId)?.released).toBe(false);
       return;
     }

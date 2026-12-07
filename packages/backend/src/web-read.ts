@@ -805,7 +805,12 @@ export class WebReadRequests {
       if (!provider) throw new Error("unsupported-session-provider");
       if (provider === this.#antigravity && !this.#antigravity.acpEnabled)
         throw new Error(ANTIGRAVITY_ACP_DISABLED);
-      if (provider === this.dshProvider) return this.dshProvider.control(value);
+      const sessionId = value.sessionId;
+      const observeSettings = (reply: Promise<unknown>) =>
+        value.operation === "settings"
+          ? this.#serialQueue.observeSettings(sessionId, reply)
+          : reply;
+      if (provider === this.dshProvider) return observeSettings(this.dshProvider.control(value));
       if (
         this.#serialQueueTarget(value.sessionId) &&
         [
@@ -823,10 +828,10 @@ export class WebReadRequests {
           this.#antigravity.control(value, check, restrictNativePolicy);
         return delegated && value.operation === "send" && beforeAcpDispatch
           ? antigravityWorkerDispatch(control, beforeAcpDispatch)
-          : control(beforeAcpDispatch);
+          : observeSettings(control(beforeAcpDispatch));
       }
       if (value.operation === "settings" && "updateSettings" in provider)
-        return provider.updateSettings(value);
+        return observeSettings(provider.updateSettings(value));
       return provider === this.#codex
         ? this.#codex.control(value, restrictNativePolicy)
         : provider.control(value);

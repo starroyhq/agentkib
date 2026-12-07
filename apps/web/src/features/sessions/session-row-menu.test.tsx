@@ -1,5 +1,10 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  createSessionMenuCapabilitiesCache,
+  SessionMenuCapabilitiesCacheProvider,
+} from "@agentkib/session-ui";
 import { ApiError, type ConversationSessionSummary } from "@agentkib/web-client";
 import { SessionRowMenu } from "@/features/conversation/features/catalog/session-row-menu";
 import { SessionCatalog } from "@/features/conversation/features/catalog/session-catalog";
@@ -462,8 +467,9 @@ describe("a session row's menu in the browser", () => {
     ["en-US", "Failed to load", "Retry"],
     ["ja-JP", "読み込み失敗", "再試行"],
   ] as const)(
-    "shows a localized failure row with Retry in %s and recovers on retry",
+    "shows a localized failure row with keyboard-reachable Retry in %s and recovers on Enter",
     async (locale, failedText, retryText) => {
+      const user = userEvent.setup();
       const localCopy = sessionCopyForSurface(locale, "web");
       vi.mocked(useSession).mockReturnValue({ ...context, locale } as unknown as ReturnType<
         typeof useSession
@@ -473,21 +479,82 @@ describe("a session row's menu in the browser", () => {
       await act(async () => {
         fireEvent.click(screen.getByRole("button", { name: localCopy.rowMenu }));
       });
-      const errorRow = screen.getByRole("alert");
-      expect(errorRow).toHaveTextContent(failedText);
-      const rename = screen.getByRole("menuitem", { name: localCopy.rename });
+      const menu = screen.getByRole("menu");
+      expect(within(menu).getByRole("alert")).toHaveTextContent(failedText);
+      const retryItem = within(menu).getByRole("menuitem", { name: new RegExp(retryText) });
+      const rename = within(menu).getByRole("menuitem", { name: localCopy.rename });
       expect(rename).not.toHaveAttribute("aria-disabled", "true");
+
+      act(() => menu.focus());
+      await user.keyboard("{ArrowDown}");
+      expect(retryItem).toHaveFocus();
+
       client.sessionCapabilities.mockResolvedValueOnce({
         sessionId: "session",
         features: { rename: { available: true } },
       });
-      await act(async () => {
-        fireEvent.click(within(errorRow).getByRole("button", { name: retryText }));
-      });
-      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      await user.keyboard("{Enter}");
+      await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+      const openMenu = screen.getByRole("menu");
+      expect(openMenu).toBeInTheDocument();
+      expect(openMenu.contains(document.activeElement)).toBe(true);
       expect(rename).not.toHaveAttribute("aria-disabled");
     },
   );
+
+  it("does not reuse cached capabilities when Web access bootId changes", async () => {
+    const cache = createSessionMenuCapabilitiesCache();
+    vi.mocked(useSession).mockReturnValue({
+      ...context,
+      access: {
+        status: "approved",
+        bootId: "boot-1",
+        device: { id: "dev-1", organize: true },
+      },
+    } as unknown as ReturnType<typeof useSession>);
+    client.sessionCapabilities.mockResolvedValueOnce({
+      sessionId: "session",
+      features: { rename: { available: true }, delete: { available: false } },
+    });
+    const view = render(
+      <SessionMenuCapabilitiesCacheProvider value={cache}>
+        <SessionRowMenu session={summary("codex")} />
+      </SessionMenuCapabilitiesCacheProvider>,
+    );
+    openMenu();
+    await act(async () => {
+      await client.sessionCapabilities.mock.results.at(-1)?.value;
+    });
+    expect(screen.getByRole("menuitem", { name: copy.delete })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    vi.mocked(useSession).mockReturnValue({
+      ...context,
+      access: {
+        status: "approved",
+        bootId: "boot-2",
+        device: { id: "dev-1", organize: true },
+      },
+    } as unknown as ReturnType<typeof useSession>);
+    client.sessionCapabilities.mockReturnValueOnce(new Promise(() => {}));
+    view.rerender(
+      <SessionMenuCapabilitiesCacheProvider value={cache}>
+        <SessionRowMenu session={summary("codex")} />
+      </SessionMenuCapabilitiesCacheProvider>,
+    );
+    openMenu();
+    expect(screen.getByRole("menuitem", { name: copy.rename })).toHaveAttribute(
+      "aria-busy",
+      "true",
+    );
+    expect(screen.getByRole("menuitem", { name: copy.delete })).not.toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
 
   it("shows pin disabled when pinningAvailable is false and hides it when pinningAvailable is omitted", () => {
     const first = render(

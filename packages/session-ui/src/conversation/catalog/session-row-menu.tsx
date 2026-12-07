@@ -3,7 +3,15 @@ import {
   SessionDeleteImpact,
 } from "../sessions/session-delete-impact";
 import { useKeepWindowedSessionRow } from "../../windowed-session-rows";
-import { useEffect, useId, useRef, useState, type ComponentType, type ReactNode } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentType,
+  type ReactNode,
+} from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -333,6 +341,7 @@ export function SessionManagementRowMenu({
   // When opening the confirmation, the menu must hand focus to Cancel.
   const deleteCancel = useRef<HTMLButtonElement>(null);
   const openingDelete = useRef(false);
+  const retryFocusMenu = useRef<HTMLElement | null>(null);
   const [open, setOpen] = useState(false);
   const [pointerAnchor, setPointerAnchor] = useState<{ x: number; y: number }>();
   const cacheHost = readStateMark?.cacheHost ?? client;
@@ -702,11 +711,11 @@ export function SessionManagementRowMenu({
     failed: capFailed,
   };
   const retryCapabilities = (event?: { currentTarget?: HTMLElement | null }) => {
-    const menu = event?.currentTarget?.closest<HTMLElement>('[role="menu"]');
-    const nextFocus =
-      menu?.querySelector<HTMLElement>('[role="menuitem"]:not([data-menu-capability-retry])') ??
-      menu;
-    nextFocus?.focus({ preventScroll: true });
+    const target = event?.currentTarget;
+    retryFocusMenu.current =
+      target && document.activeElement && target.contains(document.activeElement)
+        ? target.closest<HTMLElement>('[role="menu"]')
+        : null;
     if (capFailed) {
       setCapState({ key: capKey, status: "loading" });
       setCapRetry((count) => count + 1);
@@ -716,6 +725,17 @@ export function SessionManagementRowMenu({
       setResumeRetry((count) => count + 1);
     }
   };
+  useLayoutEffect(() => {
+    if (!open || capFailed || resumeFailed) return;
+    const menu = retryFocusMenu.current;
+    if (!menu) return;
+    retryFocusMenu.current = null;
+    if (!menu.isConnected) return;
+    const nextFocus =
+      menu.querySelector<HTMLElement>('[role="menuitem"]:not([data-menu-capability-retry])') ??
+      menu;
+    nextFocus.focus({ preventScroll: true });
+  }, [open, capFailed, resumeFailed]);
   const resumeDeferred = !!loadResume && hasClipboard && resumeCommand === undefined;
   const resumeConfirmedUnavailable = busy || !hasClipboard || resumeCommand === null;
   const shortcut = (key: string) => (
@@ -766,12 +786,25 @@ export function SessionManagementRowMenu({
       <DropdownMenu
         open={open}
         triggerId={triggerId}
-        onOpenChange={(value) => {
+        onOpenChange={(value, details) => {
+          const related = (details.event as { relatedTarget?: unknown } | undefined)?.relatedTarget;
+          if (
+            !value &&
+            details.reason === "focus-out" &&
+            related instanceof Element &&
+            related.hasAttribute("data-menu-capability-retry") &&
+            !related.isConnected
+          ) {
+            details.cancel();
+            return;
+          }
           if (value) {
             setPointerAnchor(undefined);
             returnFocus.current = null;
             openingDelete.current = false;
+            retryFocusMenu.current = null;
           } else {
+            retryFocusMenu.current = null;
             setCapState({ key: capKey, status: "idle" });
             setResumeState({ key: capKey, status: "idle" });
           }
@@ -825,21 +858,20 @@ export function SessionManagementRowMenu({
         >
           {(capFailed || resumeFailed) && (
             <>
-              <div
-                role="alert"
+              <DropdownMenuItem
+                closeOnClick={false}
                 data-menu-capability-error="true"
-                className="flex items-center justify-between gap-2 px-1.5 py-1 text-xs text-destructive-text"
+                data-menu-capability-retry="true"
+                className="justify-between gap-2 py-1 text-xs"
+                onClick={(event) => retryCapabilities(event)}
               >
-                <span className="truncate">{capCopy.failed}</span>
-                <button
-                  type="button"
-                  data-menu-capability-retry="true"
-                  className="shrink-0 rounded px-1.5 py-0.5 text-xs font-medium text-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-ring"
-                  onClick={(event) => retryCapabilities(event)}
-                >
+                <span role="alert" className="truncate text-destructive-text">
+                  {capCopy.failed}
+                </span>
+                <span className="ms-auto shrink-0 font-medium text-foreground">
                   {capCopy.retry}
-                </button>
-              </div>
+                </span>
+              </DropdownMenuItem>
               <DropdownMenuSeparator />
             </>
           )}

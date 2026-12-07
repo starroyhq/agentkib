@@ -41,7 +41,11 @@ import { createDesktopConversationClient } from "@/core/conversation-bridge";
 import type { ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { displaySessionTitle } from "@/features/workspace/session-title";
-import { applyRemoteReadState, refreshRemoteCatalog } from "@/features/remote/remote-catalog-store";
+import {
+  applyRemoteReadState,
+  refreshRemoteCatalog,
+  useRemoteCatalogStore,
+} from "@/features/remote/remote-catalog-store";
 import { remoteReadStateClient } from "@/features/remote/remote-read-state";
 import { applyDesktopReadState } from "./conversation-catalog";
 import {
@@ -148,6 +152,11 @@ export function SessionRowMenu({
     session.archived ||
     session.sidechain;
   const currentScope = useDesktopReadScope();
+  const remoteScopeToken = useRemoteCatalogStore((state) =>
+    session.remote
+      ? `${state.catalogs[session.remote.host_id]?.catalogVersion ?? ""}:${state.revision}`
+      : "",
+  );
   const readStateMark: SessionManagementRowMenuProps["readStateMark"] = session.remote
     ? {
         supported: remoteReadStateMarkSupported === true,
@@ -215,7 +224,7 @@ export function SessionRowMenu({
         capabilitiesCache={windowConversation?.menuCapabilitiesCache}
         capabilitiesCacheScope={
           session.remote
-            ? `remote:${session.remote.host_id}`
+            ? `remote:${session.remote.host_id}:${remoteScopeToken}`
             : currentScope.ready
               ? currentScope.key
               : ""

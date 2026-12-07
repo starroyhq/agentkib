@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import {
   accessSync,
-  appendFileSync,
+  closeSync,
   constants,
   existsSync,
+  lstatSync,
+  openSync,
   readFileSync,
   realpathSync,
-  writeFileSync,
+  writeSync,
 } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -31,6 +33,38 @@ const ruleId = /^[A-Za-z0-9._-]{1,64}$/;
 const fileName = /^(?!\.+$)[A-Za-z0-9._-]{1,128}$/;
 
 const within = (base, entry) => entry.startsWith(base + path.sep);
+
+/** A loopback file sits in a canonical folder of the sandbox, so no link leads it outside. */
+function sandboxFile(sandbox, file) {
+  const resolved = path.resolve(file);
+  const folder = realpathSync(path.dirname(resolved));
+  if (folder !== sandbox && !within(sandbox, folder))
+    throw new Error("Loopback files must stay in the sandbox");
+  const own = path.join(folder, path.basename(resolved));
+  if (lstatSync(own, { throwIfNoEntry: false })?.isSymbolicLink())
+    throw new Error("Loopback files must not be links");
+  return own;
+}
+
+// Windows has no O_NOFOLLOW; the link check before opening still applies there.
+const noFollow = constants.O_NOFOLLOW ?? 0;
+
+function openOwnFile(file, flags, mode) {
+  if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink())
+    throw new Error("Loopback files must not be links");
+  return openSync(file, flags | noFollow, mode);
+}
+
+function writeOwnFile(file, text, { append = false, mode = 0o600 } = {}) {
+  const flags =
+    constants.O_WRONLY | constants.O_CREAT | (append ? constants.O_APPEND : constants.O_TRUNC);
+  const fd = openOwnFile(file, flags, mode);
+  try {
+    writeSync(fd, text);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 /** Only canonical paths under the temporary directory can hold a loopback sandbox. */
 export function assertSandboxRoot(root) {
@@ -96,8 +130,15 @@ function parseRule(rule, ids) {
 
 /** Rules are read again for every request, so a harness can change them between steps. */
 export function readControl(file) {
-  if (!existsSync(file)) return { reply: neutralReply, rules: [] };
-  const control = JSON.parse(readFileSync(file, "utf8"));
+  if (!lstatSync(file, { throwIfNoEntry: false })) return { reply: neutralReply, rules: [] };
+  const fd = openOwnFile(file, constants.O_RDONLY);
+  let text;
+  try {
+    text = readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+  const control = JSON.parse(text);
   if (control.reply !== undefined && typeof control.reply !== "string") {
     throw new Error("reply must be text");
   }
@@ -267,7 +308,7 @@ async function handle(context, req, res, signal) {
     if (!res.headersSent) sendError(res, 500, `Loopback fixture error: ${entry.error}`);
   } finally {
     context.requests.push(entry);
-    appendFileSync(context.log, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+    writeOwnFile(context.log, `${JSON.stringify(entry)}\n`, { append: true });
   }
 }
 
@@ -282,11 +323,13 @@ export async function startClaudeLoopback({
   log = path.join(root, "loopback-requests.jsonl"),
 }) {
   const sandbox = assertSandboxRoot(root);
-  for (const file of [control, log]) {
-    if (!within(sandbox, path.resolve(file)))
-      throw new Error("Loopback files must stay in the sandbox");
-  }
-  const context = { root: sandbox, control, log, attempts: new Map(), requests: [] };
+  const context = {
+    root: sandbox,
+    control: sandboxFile(sandbox, control),
+    log: sandboxFile(sandbox, log),
+    attempts: new Map(),
+    requests: [],
+  };
   const pending = new Set();
   const server = createServer((req, res) => {
     const controller = new AbortController();
@@ -302,7 +345,12 @@ export async function startClaudeLoopback({
     server.listen(0, host, resolve);
   });
   const { address, port } = server.address();
-  writeFileSync(path.join(sandbox, "model-port"), String(port), { mode: 0o600 });
+  try {
+    writeOwnFile(path.join(sandbox, "model-port"), String(port));
+  } catch (error) {
+    server.close();
+    throw error;
+  }
   return {
     address,
     port,
@@ -337,7 +385,7 @@ export function writeLoopbackClaude({ root, bin, claude, home = path.join(root, 
   accessSync(claude, constants.X_OK);
   const config = path.join(home, ".claude");
   const wrapper = path.join(bin, "claude");
-  writeFileSync(
+  writeOwnFile(
     wrapper,
     `#!/bin/sh
 set -eu

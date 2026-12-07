@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -321,7 +322,45 @@ test("only runs inside a canonical temporary sandbox", async (t) => {
     startClaudeLoopback({ root, control: path.join(tmpdir(), "elsewhere.json") }),
     /stay in the sandbox/,
   );
+  await assert.rejects(
+    startClaudeLoopback({ root, log: path.join(tmpdir(), "elsewhere.jsonl") }),
+    /stay in the sandbox/,
+  );
+  // A folder link inside the sandbox must not lead the control file or the log outside.
+  const outside = sandbox(t);
+  writeFileSync(path.join(outside, "rules.json"), JSON.stringify({ reply: "FROM-OUTSIDE" }));
+  symlinkSync(outside, path.join(root, "outside"), "junction");
+  for (const files of [
+    { control: path.join(root, "outside", "rules.json") },
+    { log: path.join(root, "outside", "log.jsonl") },
+  ]) {
+    await assert.rejects(startClaudeLoopback({ root, ...files }), /stay in the sandbox/);
+  }
+  assert.deepEqual(readdirSync(outside), ["rules.json"]);
 });
+
+test(
+  "never writes or reads through a file link in the sandbox",
+  { skip: process.platform === "win32" && "File links need extra rights on Windows" },
+  async (t) => {
+    const outside = sandbox(t);
+    const target = path.join(outside, "target");
+    writeFileSync(target, JSON.stringify({ reply: "FROM-OUTSIDE" }));
+    for (const name of ["loopback.json", "loopback-requests.jsonl", "model-port"]) {
+      const root = sandbox(t);
+      symlinkSync(target, path.join(root, name));
+      await assert.rejects(startClaudeLoopback({ root }), /must not be links/, name);
+    }
+    // A link made after start is still refused, by the read and by the log append.
+    const { root, server } = await loopback(t);
+    symlinkSync(target, path.join(root, "loopback.json"));
+    const response = await request(server, "hello", { stream: false });
+    assert.equal(response.status, 500);
+    assert.doesNotMatch(await response.text(), /FROM-OUTSIDE/);
+    assert.equal(readFileSync(target, "utf8"), JSON.stringify({ reply: "FROM-OUTSIDE" }));
+    assert.deepEqual(readdirSync(outside), ["target"]);
+  },
+);
 
 test(
   "the wrapper points the CLI at the loopback and refuses other homes",
@@ -349,6 +388,26 @@ test(
       () => writeLoopbackClaude({ root, bin, claude: cli, home: otherHome }),
       /bin and home must be canonical folders in the sandbox/,
     );
+    // A wrapper folder outside the sandbox could be on the real PATH, next to the real CLI.
+    const otherBin = path.join(sandbox(t), "bin");
+    mkdirSync(otherBin);
+    assert.throws(
+      () => writeLoopbackClaude({ root, bin: otherBin, claude: cli }),
+      /bin and home must be canonical folders in the sandbox/,
+    );
+    const linkedHome = path.join(root, "linked-home");
+    symlinkSync(otherHome, linkedHome);
+    assert.throws(
+      () => writeLoopbackClaude({ root, bin, claude: cli, home: linkedHome }),
+      /bin and home must be canonical folders in the sandbox/,
+    );
+    // An existing link in place of the wrapper could point at the real CLI.
+    const realCli = path.join(otherHome, "claude");
+    writeFileSync(realCli, "real", { mode: 0o700 });
+    symlinkSync(realCli, path.join(bin, "claude"));
+    assert.throws(() => writeLoopbackClaude({ root, bin, claude: cli }), /must not be links/);
+    assert.equal(readFileSync(realCli, "utf8"), "real");
+    rmSync(path.join(bin, "claude"));
     const wrapper = writeLoopbackClaude({ root, bin, claude: cli });
     assert.equal(wrapper, path.join(bin, "claude"));
     const environment = {

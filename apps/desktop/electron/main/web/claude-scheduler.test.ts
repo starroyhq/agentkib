@@ -1200,6 +1200,76 @@ describe("shared Claude host scheduler", () => {
     ]);
   });
 
+  it("records the phase and evidence of each attempt without copying queue identities", async () => {
+    useScheduleClock();
+    const f = fixture("devin");
+    const trace = vi.fn();
+    Object.assign(f.authority, { trace });
+    const lock = {
+      stage: "pre-send",
+      facts: {
+        currentWriter: false,
+        localExiting: true,
+        processAlive: true,
+        devinProcess: true,
+        processStartedBeforeLock: true,
+      },
+    };
+    const invoke = f.invoke.getMockImplementation()!;
+    let prepareFailed = false;
+    f.invoke.mockImplementation(async (input) => {
+      const { operation } = input as Record<string, unknown>;
+      if (operation === "schedule-prepare" && !prepareFailed) {
+        prepareFailed = true;
+        return { accepted: false, reason: "session-busy" };
+      }
+      if (operation === "schedule-dispatch")
+        return {
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "session-unavailable",
+          scheduleLock: lock,
+        };
+      return invoke(input);
+    });
+
+    await f.scheduler.tick();
+    vi.setSystemTime(Date.now() + 5_000);
+    await f.scheduler.tick();
+
+    expect(trace.mock.calls).toEqual([
+      [
+        {
+          kind: "schedule-result",
+          agent: "devin",
+          itemKind: "queue",
+          itemFingerprint: expect.stringMatching(/^[0-9a-f]{16}$/),
+          attempt: 1,
+          stage: "eligibility",
+          result: "transient",
+          reason: "session-busy",
+          paused: false,
+          durationMs: expect.any(Number),
+        },
+      ],
+      [
+        {
+          kind: "schedule-result",
+          agent: "devin",
+          itemKind: "queue",
+          itemFingerprint: trace.mock.calls[0]?.[0].itemFingerprint,
+          attempt: 2,
+          stage: "pre-send",
+          result: "transient",
+          reason: "session-unavailable",
+          paused: false,
+          lock: lock.facts,
+          durationMs: expect.any(Number),
+        },
+      ],
+    ]);
+  });
+
   it("retains the existing unknown dispatch pause for the other schedulers", async () => {
     const f = fixture("codex");
     const invoke = f.invoke.getMockImplementation()!;

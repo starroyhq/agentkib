@@ -1,3 +1,5 @@
+import { controlRequestFingerprint } from "../../../packages/backend/src/control-delivery-trace";
+import * as runtimeActivity from "../../../packages/backend/src/local-runtime-activity";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -162,6 +164,40 @@ describe("a Codex Project Agent's reports", () => {
     });
     await expect(reports.send("lead", "phone", "report")).rejects.toThrow("codex-owner-busy");
   });
+
+  it.each(["codex-owner-busy", "codex-waiting-for-owner"])(
+    "records the provider's original %s refusal before report settlement",
+    async (reason) => {
+      const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+      const control = vi.fn(async (_value: Record<string, unknown>) => ({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason,
+      }));
+      const reports = new MessageLeadReports({
+        live: async () => ({ status: "idle", runtimeBootId: "boot", revision: 1 }),
+        control,
+        queue: async () => null,
+      });
+      try {
+        await expect(reports.send("lead", "phone", "private report")).rejects.toBeInstanceOf(
+          LeadReportNotDispatched,
+        );
+        expect(trace).toHaveBeenCalledWith({
+          kind: "request",
+          method: "orchestration.report",
+          operation: "send",
+          stage: "report-delivery",
+          durationMs: expect.any(Number),
+          outcome: "refused",
+          reason,
+          requestFingerprint: controlRequestFingerprint(control.mock.calls[0]?.[0].requestId),
+        });
+      } finally {
+        trace.mockRestore();
+      }
+    },
+  );
 
   it("reads a fresh control revision for concurrent reports to the same lead", async () => {
     let revision = 1;

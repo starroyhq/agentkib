@@ -68,6 +68,62 @@ function rows(contents: string) {
     .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)));
 }
 
+it("projects only approved fields and Boolean facts from a schedule or worker decision", () => {
+  const lock = {
+    currentWriter: false,
+    localExiting: true,
+    processAlive: true,
+    devinProcess: true,
+    processStartedBeforeLock: true,
+  };
+  const common = { v: 1, at: 10, reason: "session-unavailable", durationMs: 20 };
+  const schedule = {
+    ...common,
+    kind: "schedule-result",
+    agent: "devin",
+    itemKind: "queue",
+    itemFingerprint: "ab".repeat(8),
+    requestFingerprint: "cd".repeat(8),
+    attempt: 2,
+    stage: "pre-send",
+    result: "transient",
+    paused: false,
+    lock,
+  };
+  const worker = {
+    ...common,
+    kind: "request",
+    method: LOCAL_RUNTIME_TRACE_WORKER_METHOD,
+    operation: "worker_send",
+    stage: "worker-control",
+    decisionStage: "eligibility",
+    outcome: "refused",
+    requestFingerprint: "cd".repeat(8),
+    lock,
+  };
+  for (const row of [schedule, worker]) {
+    expect(
+      parseLocalRuntimeTraceRow({
+        ...row,
+        session: "deadbeef".repeat(2),
+        path: "/private/path",
+        text: "private prompt",
+        lock: { ...lock, pid: 123, nativeId: "private-id" },
+      }),
+    ).toEqual(row);
+    expect(
+      parseLocalRuntimeTraceRow({
+        ...row,
+        lock: { ...lock, processAlive: 123 },
+        requestFingerprint: randomUUID(),
+      }),
+    ).not.toHaveProperty("lock");
+  }
+  expect(parseLocalRuntimeTraceRow({ ...schedule, stage: "native" })).not.toHaveProperty("lock");
+  expect(parseLocalRuntimeTraceRow({ ...schedule, itemFingerprint: randomUUID() })).toBeUndefined();
+  expect(parseLocalRuntimeTraceRow({ ...schedule, stage: "/private/path" })).toBeUndefined();
+});
+
 it("retains only a fixed Devin usage failure stage and a numeric CLI version", () => {
   const row = {
     v: 1,

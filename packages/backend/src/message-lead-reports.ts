@@ -1,3 +1,7 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { controlRequestFingerprint } from "./control-delivery-trace";
+import { recordLocalRuntimeTrace } from "./local-runtime-activity";
+import { LOCAL_RUNTIME_TRACE_REPORT_METHOD } from "./local-runtime-trace";
 import {
   leadReportBatchMatches,
   type LeadReportBatch,
@@ -333,9 +337,25 @@ export class MessageLeadReports {
         options?.reportIds ?? [reportId],
         text,
       );
+    const started = performance.now();
     const result = await control({ operation: running ? "queue-add" : "send", requestId, text });
     if (result?.accepted !== true) {
       const reason = String(result?.reason ?? result?.error ?? "report-undelivered");
+      if (
+        result?.controlOutcome === "not-dispatched" &&
+        (reason === REMOTE_ERROR_CODES.codexOwnerBusy ||
+          reason === REMOTE_ERROR_CODES.codexWaitingForOwner)
+      )
+        recordLocalRuntimeTrace({
+          kind: "request",
+          method: LOCAL_RUNTIME_TRACE_REPORT_METHOD,
+          operation: running ? "queue-add" : "send",
+          stage: "report-delivery",
+          durationMs: performance.now() - started,
+          outcome: "refused",
+          reason,
+          requestFingerprint: controlRequestFingerprint(requestId),
+        });
       if (result?.controlOutcome === "not-dispatched") throw new LeadReportNotDispatched(reason);
       throw new Error(reason);
     }

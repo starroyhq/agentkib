@@ -594,9 +594,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     value: Record<string, unknown>,
     restrictNativePolicy = false,
     report?: { beforeDispatch(): void },
+    beforeDecisionDispatch?: () => void,
   ) {
     return this.host.admitControl(value, (request, fingerprint) =>
-      this.#codexControl(request, fingerprint, { restrictNativePolicy, report }),
+      this.#codexControl(request, fingerprint, {
+        restrictNativePolicy,
+        report,
+        beforeDecisionDispatch,
+      }),
     );
   }
   deferCodexSend(
@@ -3962,6 +3967,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       ownerWaitDispatch,
       quitResume,
       report,
+      beforeDecisionDispatch,
     }: {
       restrictNativePolicy?: boolean;
       desktopOwnerHandoff?: boolean;
@@ -3971,6 +3977,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       ownerWaitDispatch?: () => void;
       quitResume?: { runner: ManagedRunner; evidence: CodexQuitEvidence };
       report?: { beforeDispatch(): void };
+      beforeDecisionDispatch?: () => void;
     } = {},
   ) {
     if (report && desktopOwnerHandoff) throw new Error("incompatible-report-control-options");
@@ -4211,6 +4218,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           inactive.workspace_id,
           false,
           waitAfterFollower,
+          beforeDecisionDispatch,
         );
       }
       if (request.expectedSettingsScope !== undefined)
@@ -4749,6 +4757,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       let response: unknown;
       const turnsBefore = runner.state.turnsStarted;
       if (responseId !== undefined) {
+        beforeDecisionDispatch?.();
         beforeDispatch();
         runner.session.respond(responseId, params);
         const until = Date.now() + 12_000;
@@ -5298,6 +5307,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     workspaceId: string,
     prepared = false,
     onUnavailable?: () => false | Record<string, unknown> | undefined,
+    beforeDecisionDispatch?: () => void,
   ): Promise<Record<string, unknown>> {
     let dispatched = false;
     let claimedHere = false;
@@ -5413,6 +5423,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           request.expectedRevision,
           () => {
             this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
+            beforeDecisionDispatch?.();
             dispatchManagedCommand(this.host.dataDir, request.requestId);
             dispatched = true;
           },

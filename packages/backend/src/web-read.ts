@@ -797,12 +797,12 @@ export class WebReadRequests {
     restrictNativePolicy = false,
     {
       delegated = false,
-      beforeAcpDispatch,
+      beforeWorkerDispatch,
       report,
-    }: { delegated?: boolean; beforeAcpDispatch?: () => void; report?: LeadReportDispatch } = {},
+    }: { delegated?: boolean; beforeWorkerDispatch?: () => void; report?: LeadReportDispatch } = {},
   ) {
     return this.#runOperation(() => {
-      if (report && (delegated || beforeAcpDispatch))
+      if (report && (delegated || beforeWorkerDispatch))
         throw new Error("conflicting-report-control-options");
       if (!isObject(value) || typeof value.sessionId !== "string")
         throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
@@ -826,17 +826,19 @@ export class WebReadRequests {
       if (provider === this.#antigravity) {
         const control = (check?: () => void) =>
           this.#antigravity.control(value, check, restrictNativePolicy);
-        return delegated && value.operation === "send" && beforeAcpDispatch
-          ? antigravityWorkerDispatch(control, beforeAcpDispatch)
-          : control(report?.beforeDispatch ?? beforeAcpDispatch);
+        return delegated && value.operation === "send" && beforeWorkerDispatch
+          ? antigravityWorkerDispatch(control, beforeWorkerDispatch)
+          : control(report?.beforeDispatch ?? beforeWorkerDispatch);
       }
       if (value.operation === "settings" && "updateSettings" in provider)
         return provider.updateSettings(value);
-      if (provider === this.#codex) return this.#codex.control(value, restrictNativePolicy, report);
-      if (provider === this.#devin && report)
+      if (provider === this.#codex)
+        return this.#codex.control(value, restrictNativePolicy, report, beforeWorkerDispatch);
+      const beforeNativeDispatch = report?.beforeDispatch ?? beforeWorkerDispatch;
+      if (provider === this.#devin && beforeNativeDispatch)
         return this.#devin.control(value, () => {
           try {
-            report.beforeDispatch();
+            beforeNativeDispatch();
           } catch (error) {
             // Devin otherwise translates a local refusal into an ACP execution failure.
             throw new AcpUndispatchedError(

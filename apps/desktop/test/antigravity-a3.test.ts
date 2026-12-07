@@ -328,7 +328,10 @@ async function fixture(leadFixture: boolean | { offlineLead: true } = false, loa
         live: (id, intent) => (intent === "send" ? web.projectAgentWorkerSendLive(id) : live(id)),
         control: async (request, _intent, _interaction, check) => {
           if (beforeWorkerControl) await beforeWorkerControl(request);
-          return web.managedControl(request, false, { delegated: true, beforeAcpDispatch: check });
+          return web.managedControl(request, false, {
+            delegated: true,
+            beforeWorkerDispatch: check,
+          });
         },
         projectAgentRole: roles,
         workspaces: () => [{ id: workspaceId, name: "Fixture" }],
@@ -1406,7 +1409,7 @@ describe("Antigravity A3 over isolated ACP", () => {
         expectedSettingsScope: settings.settingsScope,
       },
       true,
-      { beforeAcpDispatch: checkGrant },
+      { beforeWorkerDispatch: checkGrant },
     );
     const writes = peer.frames
       .filter(({ method }) => method === "session/set_config_option")

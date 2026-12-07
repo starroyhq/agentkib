@@ -387,6 +387,32 @@ it("counts occupied Lead reports from their eligibility and keeps the marker out
   expect(Object.keys(reportWait as object).sort()).toEqual([...contract.required].sort());
 });
 
+it("uses the occupied reports' eligibility for a reachable Lead's occupation notice", async () => {
+  const { lanes } = host();
+  const subject = service(lanes);
+  await assignWorker(subject);
+  const lane = subject.registry.get(LEAD)!.lanes[0]!;
+  const ready = Date.now();
+  subject.registry.update(LEAD, (lead) => {
+    lead.reportDeliveries = [
+      {
+        ...occupiedReport(lane.id, ready - 660_000),
+        reportId: "old-unavailable",
+        failure: { phase: "route", code: "session-unavailable" },
+      },
+      { ...occupiedReport(lane.id, ready + 1000), reportId: "later-occupied" },
+      occupiedReport(lane.id, ready),
+    ];
+  });
+
+  expect(subject.notificationReportWait(LEAD)).toEqual({
+    count: 2,
+    since: ready,
+    openElsewhere: true,
+  });
+  expect((await subject.overview(LEAD))?.reportWait).toEqual({ count: 2, since: ready });
+});
+
 it.each(["unreachable", "manual quota"] as const)(
   "gives an occupied Lead's %s notice priority over the open-elsewhere copy",
   async (reason) => {
@@ -9778,7 +9804,7 @@ describe("orchestration service", () => {
         let now = Date.now();
         const time = vi.spyOn(Date, "now").mockImplementation(() => now);
         cleanups.push(() => time.mockRestore());
-        const { lanes, lives } = host();
+        const { lanes, lives, calls } = host();
         const first = Promise.withResolvers<boolean>();
         const delivered: string[] = [];
         const send = vi
@@ -9829,6 +9855,14 @@ describe("orchestration service", () => {
           turnId: "t5",
         });
         const status = () => subject.workerNotificationStatus([id], kind);
+        const decide = () =>
+          subject.call(
+            LEAD,
+            kind === "approval" ? "worker_approve" : "worker_answer",
+            kind === "approval"
+              ? { worker: "worker-1", approval: "7", decision: "accept" }
+              : { worker: "worker-1", question: "q1", answers: { target: "web" } },
+          );
         await desktop.update([
           {
             id,
@@ -9862,6 +9896,12 @@ describe("orchestration service", () => {
           }),
           expect.any(Function),
         );
+        expect(parse(await decide())).toMatchObject({
+          accepted: false,
+          reason: "delegation-paused",
+          controlOutcome: "not-dispatched",
+        });
+        expect(calls.filter(({ kind }) => kind === "control")).toEqual([]);
         await subject.catchUp();
         expect(send).toHaveBeenCalledOnce();
 
@@ -9875,11 +9915,68 @@ describe("orchestration service", () => {
         expect(changed).toHaveBeenCalledOnce();
         await changed.mock.results[0]?.value;
         expect(await status()).toEqual({ worker: true, delegated: true });
+        expect(parse(await decide())).toMatchObject({ accepted: true });
+        expect(calls.filter(({ kind }) => kind === "control")).toMatchObject([
+          { sessionId: id, operation: kind === "approval" ? "approve" : "answer" },
+        ]);
         await desktop.observeInteractions(id, { [kind]: [] });
         await desktop.observeInteractions(id, { [kind]: ["next"] });
         expect(show).toHaveBeenCalledOnce();
       },
     );
+
+    it.each([
+      ["approval", "approve"],
+      ["question", "answer"],
+    ] as const)("rechecks the Lead's occupancy at the native %s write", async (kind, operation) => {
+      const { orchestration, session, waiting } = await deciding({
+        approvals: ["command"],
+        answers: true,
+      });
+      if (kind === "approval") waiting([approval(7)]);
+      else waiting([], [question]);
+      const write = vi.fn();
+      const control = vi
+        .spyOn(orchestration.lanes, "control")
+        .mockImplementation(async (request, _intent, _interaction, beforeDispatch) => {
+          expect(request.operation).toBe(operation);
+          const lane = orchestration.registry.get(LEAD)!.lanes[0]!;
+          orchestration.registry.update(LEAD, (lead) => {
+            lead.reportDeliveries = [occupiedReport(lane.id, Date.now())];
+          });
+          try {
+            beforeDispatch?.();
+          } catch (error) {
+            return {
+              accepted: false,
+              controlOutcome: "not-dispatched",
+              reason: (error as Error).message,
+            };
+          }
+          write();
+          return { accepted: true, controlOutcome: "accepted" };
+        });
+      const decide = () =>
+        orchestration.call(
+          LEAD,
+          kind === "approval" ? "worker_approve" : "worker_answer",
+          kind === "approval"
+            ? { worker: "worker-1", approval: "7", decision: "accept" }
+            : { worker: "worker-1", question: "q1", answers: { target: "web" } },
+        );
+
+      expect(await orchestration.workerNotificationStatus([session], kind)).toEqual({
+        worker: true,
+        delegated: true,
+      });
+      expect(parse(await decide())).toMatchObject({
+        accepted: false,
+        reason: "delegation-paused",
+        controlOutcome: "not-dispatched",
+      });
+      expect(control).toHaveBeenCalledOnce();
+      expect(write).not.toHaveBeenCalled();
+    });
 
     it("lets a lead decide only the plain approvals and the answers the user allowed", async () => {
       const { orchestration, delivered, calls, session, waiting } = await deciding({

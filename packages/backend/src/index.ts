@@ -2708,7 +2708,7 @@ export class TypeScriptBackend {
           (state !== null && claudeScheduleNeedsUser(state))
         );
       },
-      control: (value, intent, interaction, beforeAcpDispatch) => {
+      control: (value, intent, interaction, beforeWorkerDispatch) => {
         if (typeof value.sessionId !== "string") throw new Error("session-unavailable");
         if (intent === "desktop-owner-handoff") {
           if (value.operation !== "send" || session(value.sessionId)?.agent !== "codex")
@@ -2730,11 +2730,18 @@ export class TypeScriptBackend {
           () => {
             const bridge = dsh(sessionId);
             if (bridge)
-              return this.#dshSessionProvider.orchestrationRequest({ ...value, sessionId }, true);
+              return this.#dshSessionProvider.orchestrationRequest(
+                { ...value, sessionId },
+                true,
+                beforeWorkerDispatch,
+              );
             if (session(sessionId)?.agent === "claude-code")
-              return this.#claudeSessionProvider!.native(claudeWorkerControlInput(value));
+              return this.#claudeSessionProvider!.native(
+                claudeWorkerControlInput(value),
+                beforeWorkerDispatch,
+              );
             return this.#withWebRead((owner) =>
-              owner.managedControl(value, false, { delegated: true, beforeAcpDispatch }),
+              owner.managedControl(value, false, { delegated: true, beforeWorkerDispatch }),
             );
           },
           interaction,

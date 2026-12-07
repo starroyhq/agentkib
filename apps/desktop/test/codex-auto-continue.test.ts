@@ -2835,20 +2835,28 @@ describe("Codex MCP requests", () => {
     await vi.waitFor(async () => expect((await f.live()).approvals).toHaveLength(1));
     return { f, replies };
   }
-  async function approve(f: ReturnType<typeof fixture>, fields: Record<string, unknown>) {
+  async function approve(
+    f: ReturnType<typeof fixture>,
+    fields: Record<string, unknown>,
+    beforeWorkerDispatch?: () => void,
+  ) {
     const state = await f.live();
-    return f.web.managedControl({
-      operation: "approve",
-      sessionId: f.summary.id,
-      requestId: randomUUID(),
-      deviceId: "fixture",
-      runtimeBootId: state.runtimeBootId,
-      expectedRevision: state.revision,
-      experimentalEnabled: true,
-      turnId: "new-turn",
-      approvalId: 41,
-      ...fields,
-    });
+    return f.web.managedControl(
+      {
+        operation: "approve",
+        sessionId: f.summary.id,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+        runtimeBootId: state.runtimeBootId,
+        expectedRevision: state.revision,
+        experimentalEnabled: true,
+        turnId: "new-turn",
+        approvalId: 41,
+        ...fields,
+      },
+      false,
+      beforeWorkerDispatch ? { delegated: true, beforeWorkerDispatch } : undefined,
+    );
   }
 
   it.each([
@@ -2865,6 +2873,24 @@ describe("Codex MCP requests", () => {
     expect(await approve(f, fields)).toMatchObject({ accepted: true });
     expect(replies).toEqual([[41, reply]]);
     expect(await f.live()).toMatchObject({ status: "running", approvals: [] });
+  });
+
+  it("does not respond to Codex when the final delegation check refuses the decision", async () => {
+    const { f, replies } = await running();
+    const guard = vi.fn(() => {
+      throw new Error("delegation-paused");
+    });
+    expect(await approve(f, { decision: "accept" }, guard)).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      error: "delegation-paused",
+    });
+    expect(guard).toHaveBeenCalledOnce();
+    expect(replies).toEqual([]);
+    const state = await f.live();
+    expect(state.approvals).toHaveLength(1);
+    expect(await approve(f, { decision: "accept" })).toMatchObject({ accepted: true });
+    expect(replies).toHaveLength(1);
   });
 
   it("does not accept a form it cannot fill in, or always-allow", async () => {

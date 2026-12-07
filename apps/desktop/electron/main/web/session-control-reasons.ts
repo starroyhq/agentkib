@@ -9,6 +9,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import {
   isSerialQueueMode,
+  settingsRevisionMatches,
   type ProviderValidation,
 } from "@agentkib/backend/session-control-validation";
 import { correlatedControlOutcome } from "./conversation-transport";
@@ -17,6 +18,9 @@ import { HttpError } from "./http-error";
 
 export interface SessionActionSnapshot {
   revision: number;
+  settingsRevisionFloor?: number;
+  settingsScope?: string;
+  sessionId?: string;
   runtimeBootId: string;
   workspaceId?: string;
   status?: string;
@@ -137,12 +141,13 @@ export function validateSessionActionSnapshot(
     operation: string;
     body: Record<string, unknown>;
     workspaceId: string;
+    sessionId?: string;
   },
   snapshot: SessionActionSnapshot,
   policy: ProviderValidation,
   executionMode?: string,
 ): string | undefined {
-  const { operation, body, workspaceId } = action;
+  const { operation, body, workspaceId, sessionId } = action;
   const append = policy.appendToCurrentQueue === true;
   if (append && snapshot.workspaceId && snapshot.workspaceId !== workspaceId)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
@@ -172,13 +177,30 @@ export function validateSessionActionSnapshot(
     typeof body.turnId === "string" &&
     !!body.turnId &&
     body.turnId === snapshot.turnId;
+  const settingsRevision =
+    operation === "settings" &&
+    executionMode === "acp-managed" &&
+    snapshot.executionMode === executionMode &&
+    typeof snapshot.settingsScope === "string" &&
+    !!snapshot.settingsScope &&
+    snapshot.sessionId === sessionId &&
+    snapshot.workspaceId === workspaceId &&
+    settingsRevisionMatches(
+      body.expectedRevision,
+      snapshot.revision,
+      snapshot.settingsRevisionFloor,
+    );
   if (
     !snapshot.runtimeBootId ||
+    (operation === "settings" &&
+      snapshot.settingsRevisionFloor !== undefined &&
+      !settingsRevision) ||
     (suppliedScope !== undefined && !queueAppendScope) ||
     (managedClaudeSteer && !sameTurn) ||
     (operation !== "resume" &&
       snapshot.revision !== body.expectedRevision &&
       !earlierQueueRevision &&
+      !settingsRevision &&
       !(sameTurn && Number(body.expectedRevision) < snapshot.revision)) ||
     (append && snapshot.executionMode && snapshot.executionMode !== executionMode) ||
     (policy.idleExecutionMode &&

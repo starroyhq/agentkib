@@ -96,6 +96,34 @@ describe("local runtime diagnostics report", () => {
     expect(result.trace.ignoredLines).toBe(1);
   });
 
+  it("exports the latest Devin usage failures with only fixed stages and verified versions", async () => {
+    const [current] = localRuntimeTracePaths(directory);
+    await mkdir(path.dirname(current!), { recursive: true });
+    const probe = row("devin-usage-probe", {
+      stage: "no-quota-data",
+      cliVersion: "3000.16.11",
+    });
+    const rows = Array.from({ length: 51 }, (_, index) => ({ ...probe, at: AT + index }));
+    await writeFile(
+      current!,
+      ndjson(
+        ...rows,
+        { ...probe, at: AT + 51, account: "private-account", panel: "private-panel" },
+        { ...probe, at: AT + 52, cliVersion: "private-account" },
+        { ...probe, at: AT + 53, stage: "private-panel" },
+      ),
+    );
+    const result = await readRuntimeDiagnostics(directory);
+    expect(result.trace.counts["devin-usage-probe"]).toBe(53);
+    expect(result.recentDevinUsageProbes).toHaveLength(50);
+    expect(result.recentDevinUsageProbes.slice(0, 2)).toEqual([
+      row("devin-usage-probe", { at: AT + 52, stage: "no-quota-data" }),
+      { ...probe, at: AT + 51 },
+    ]);
+    expect(result.recentDevinUsageProbes.at(-1)?.at).toBe(AT + 3);
+    expect(JSON.stringify(result)).not.toContain("private");
+  });
+
   it("counts push outcomes without passing through relay error text", async () => {
     const [current, previous] = localRuntimeTracePaths(directory);
     await mkdir(path.dirname(current!), { recursive: true });

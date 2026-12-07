@@ -531,17 +531,20 @@ function AttachmentUploadOverlay({ label, percent }: { label: string; percent: n
   );
 }
 
-export function AttachmentFilename({ name }: { name: string }) {
+export function AttachmentFilename({ name, muted = false }: { name: string; muted?: boolean }) {
   const { stem, ext } = splitAttachmentFilename(name);
+  const textColor = muted ? "text-muted-foreground" : "text-foreground/90";
   if (!ext) {
     return (
-      <span className="min-w-0 flex-1 truncate text-[10px] font-medium leading-none text-foreground/90">
+      <span className={`min-w-0 flex-1 truncate text-[10px] font-medium leading-none ${textColor}`}>
         {name}
       </span>
     );
   }
   return (
-    <span className="flex min-w-0 flex-1 items-baseline text-[10px] font-medium leading-none text-foreground/90">
+    <span
+      className={`flex min-w-0 flex-1 items-baseline text-[10px] font-medium leading-none ${textColor}`}
+    >
       <span className="sr-only">{name}</span>
       <span aria-hidden="true" className="min-w-0 truncate">
         {stem}

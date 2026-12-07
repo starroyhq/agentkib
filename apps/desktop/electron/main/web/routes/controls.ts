@@ -209,6 +209,8 @@ export async function handleControlPost(
   )
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.notFound);
   const operation = path.slice(1);
+  if (body.allowQueue !== undefined && (operation !== "send" || body.allowQueue !== true))
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidInput);
   const permission = operation === "approve" ? "approve" : "send";
   svc.grant(hash, permission);
   const interactionDecisionId =
@@ -549,6 +551,12 @@ export async function handleControlPost(
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidText);
     if (operation === "send" && snapshotField(snapshot, "executionMode") === "dsh-follower")
       params.commandAccess = svc.dshCommandAccess(svc.grant(hash, permission));
+    if (
+      body.allowQueue === true &&
+      svc.sendQueueVersion() === 1 &&
+      (snapshot.executionMode === "claude-managed" || snapshot.executionMode === "dsh-follower")
+    )
+      params.allowQueue = true;
     if (operation === "send" && body.attachmentIds !== undefined) {
       const device = svc.grant(hash, REMOTE_CAPABILITIES.device.attachments);
       const workspaceId = await codexScope(svc, sessionId, hash, false);

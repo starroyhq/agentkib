@@ -271,6 +271,15 @@ export class AntigravityAcp {
   get compatibility(): AcpCompatibility | null {
     return this.#compatibility;
   }
+  get transportOpen(): boolean {
+    return (
+      !this.#closed &&
+      !this.reader.destroyed &&
+      !this.reader.readableEnded &&
+      !this.writer.destroyed &&
+      !this.writer.writableEnded
+    );
+  }
   get childPid(): number | undefined {
     return this.#child?.pid;
   }
@@ -306,8 +315,13 @@ export class AntigravityAcp {
       return this.#request("session/new", { cwd: absolute(cwd), mcpServers }, null);
     });
   }
-  loadSession(value: string, cwd: string, mcpServers: AcpMcpServer[] = []): Promise<AcpId> {
-    return this.#attach("session/load", value, cwd, mcpServers);
+  loadSession(
+    value: string,
+    cwd: string,
+    mcpServers: AcpMcpServer[] = [],
+    beforeDispatch?: () => void,
+  ): Promise<AcpId> {
+    return this.#attach("session/load", value, cwd, mcpServers, beforeDispatch);
   }
   resumeSession(value: string, cwd: string, mcpServers: AcpMcpServer[] = []): Promise<AcpId> {
     return this.#attach("session/resume", value, cwd, mcpServers);
@@ -317,6 +331,7 @@ export class AntigravityAcp {
     value: string,
     cwd: string,
     mcpServers: AcpMcpServer[] = [],
+    beforeDispatch?: () => void,
   ): Promise<AcpId> {
     return this.#serialize(() => {
       const compatibility = this.#ready();
@@ -324,7 +339,12 @@ export class AntigravityAcp {
         throw new Error(`ACP capability is not supported: ${method}`);
       sessionId(value);
       if (this.#active.has(value)) throw new Error("ACP session has an active turn");
-      return this.#request(method, { sessionId: value, cwd: absolute(cwd), mcpServers }, value);
+      return this.#request(
+        method,
+        { sessionId: value, cwd: absolute(cwd), mcpServers },
+        value,
+        beforeDispatch,
+      );
     });
   }
   /** Sets one of the session's own options (`configOptions`), such as its mode or model. */

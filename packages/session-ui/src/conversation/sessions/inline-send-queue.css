@@ -99,7 +99,7 @@
   .inline-send-queue {
     --queue-edge: #475569;
     --queue-action: #1e293b;
-    --queue-disabled: #334155;
+    --queue-disabled: #64748b;
     --queue-number-text: var(--queue-action);
     outline: 1.5px solid var(--queue-edge);
     outline-offset: -1.5px;
@@ -108,7 +108,7 @@
   :where(.dark, [data-theme="dark"]) .inline-send-queue {
     --queue-edge: #94a3b8;
     --queue-action: #f1f5f9;
-    --queue-disabled: #cbd5e1;
+    --queue-disabled: #7c8a9e;
   }
 
   .inline-send-queue[data-tone="paused"] {

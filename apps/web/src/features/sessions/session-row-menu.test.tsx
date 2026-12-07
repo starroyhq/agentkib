@@ -263,7 +263,7 @@ describe("a session row's menu in the browser", () => {
         delete: { available: false, reason: deleteReason },
       });
       render(<SessionRowMenu session={summary(agent)} />);
-      openMenu();
+      await act(async () => openMenu());
       await screen.findByRole("menuitem", { name: copy.delete });
       for (const name of [copy.rename, ...(supportsArchive ? [copy.archive] : []), copy.delete]) {
         const item = screen.getByRole("menuitem", { name });
@@ -346,4 +346,146 @@ describe("a session row's menu in the browser", () => {
     expect(onSelect).not.toHaveBeenCalled();
     expect(client.sessionCapabilities).not.toHaveBeenCalled();
   });
+
+  it("reuses the currently open session's capabilities immediately without an extra request", () => {
+    vi.mocked(useSession).mockReturnValue({
+      ...context,
+      selected: "session",
+      capabilities: {
+        sessionId: "session",
+        executionMode: "codex-managed",
+        status: "idle",
+        features: {
+          rename: { available: true },
+          archive: { available: false, reason: "session-busy" },
+          delete: { available: true },
+        },
+      },
+    } as unknown as ReturnType<typeof useSession>);
+    render(<SessionRowMenu session={summary("codex")} />);
+    openMenu();
+    expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute(
+      "aria-disabled",
+    );
+    expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute("aria-busy");
+    expect(screen.getByRole("menuitem", { name: copy.archive })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(screen.getByRole("menuitem", { name: copy.delete })).not.toHaveAttribute(
+      "aria-disabled",
+    );
+    expect(client.sessionCapabilities).not.toHaveBeenCalled();
+  });
+
+  it("keeps cached capabilities on reopen and refreshes silently in the background", async () => {
+    client.sessionCapabilities.mockResolvedValueOnce({
+      sessionId: "session",
+      features: { rename: { available: true }, delete: { available: false } },
+    });
+    render(<SessionRowMenu session={summary("codex")} />);
+    await act(async () => openMenu());
+    expect(screen.getByRole("menuitem", { name: copy.rename })).not.toHaveAttribute(
+      "aria-disabled",
+    );
+    expect(screen.getByRole("menuitem", { name: copy.delete })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    let settle!: (value: {
+      sessionId: string;
+      features: Record<string, { available: boolean }>;
+    }) => void;
+    client.sessionCapabilities.mockReturnValueOnce(
+      new Promise((resolve) => {
+        settle = resolve;
+      }),
+    );
+    openMenu();
+    const rename = screen.getByRole("menuitem", { name: copy.rename });
+    expect(rename).not.toHaveAttribute("aria-disabled");
+    expect(rename).not.toHaveAttribute("aria-busy");
+    expect(screen.getByRole("menuitem", { name: copy.delete })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    await act(async () =>
+      settle({
+        sessionId: "session",
+        features: { rename: { available: false }, delete: { available: true } },
+      }),
+    );
+    expect(rename).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("menuitem", { name: copy.delete })).not.toHaveAttribute(
+      "aria-disabled",
+    );
+  });
+
+  it("shows a trailing skeleton after 300ms on first capability load without graying out", async () => {
+    vi.useFakeTimers();
+    try {
+      let settle!: (value: {
+        sessionId: string;
+        features: Record<string, { available: boolean }>;
+      }) => void;
+      client.sessionCapabilities.mockReturnValueOnce(
+        new Promise((resolve) => {
+          settle = resolve;
+        }),
+      );
+      render(<SessionRowMenu session={summary("codex")} />);
+      openMenu();
+      const rename = screen.getByRole("menuitem", { name: copy.rename });
+      expect(rename).not.toHaveAttribute("aria-disabled", "true");
+      expect(rename).toHaveAttribute("aria-busy", "true");
+      expect(rename.querySelector("[data-menu-capability-skeleton]")).toBeNull();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(rename.querySelector('[data-menu-capability-skeleton="true"]')).toBeInTheDocument();
+      expect(rename).not.toHaveAttribute("aria-disabled", "true");
+      await act(async () =>
+        settle({ sessionId: "session", features: { rename: { available: true } } }),
+      );
+      expect(rename.querySelector("[data-menu-capability-skeleton]")).toBeNull();
+      expect(rename).not.toHaveAttribute("aria-busy");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["zh-CN", "读取失败", "重试"],
+    ["zh-Hant", "讀取失敗", "重試"],
+    ["en-US", "Failed to load", "Retry"],
+    ["ja-JP", "読み込み失敗", "再試行"],
+  ] as const)(
+    "shows a localized failure row with Retry in %s and recovers on retry",
+    async (locale, failedText, retryText) => {
+      const localCopy = sessionCopyForSurface(locale, "web");
+      vi.mocked(useSession).mockReturnValue({ ...context, locale } as unknown as ReturnType<
+        typeof useSession
+      >);
+      client.sessionCapabilities.mockRejectedValueOnce(new Error("network down"));
+      render(<SessionRowMenu session={summary("codex")} />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: localCopy.rowMenu }));
+      });
+      const errorRow = screen.getByRole("alert");
+      expect(errorRow).toHaveTextContent(failedText);
+      const rename = screen.getByRole("menuitem", { name: localCopy.rename });
+      expect(rename).not.toHaveAttribute("aria-disabled", "true");
+      client.sessionCapabilities.mockResolvedValueOnce({
+        sessionId: "session",
+        features: { rename: { available: true } },
+      });
+      await act(async () => {
+        fireEvent.click(within(errorRow).getByRole("button", { name: retryText }));
+      });
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(rename).not.toHaveAttribute("aria-disabled");
+    },
+  );
 });

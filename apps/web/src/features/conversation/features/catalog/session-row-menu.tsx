@@ -1,6 +1,6 @@
 import type { ComponentProps } from "react";
 import { displaySessionTitle } from "@agentkib/session-catalog";
-import { SessionManagementRowMenu } from "@agentkib/session-ui";
+import { sessionDeleteDetail, SessionManagementRowMenu } from "@agentkib/session-ui";
 import type { ConversationSessionSummary, SessionManagementAction } from "@agentkib/web-client";
 import { Dialog } from "../../components/dialog";
 import { dictionaries } from "../../i18n";
@@ -34,8 +34,17 @@ export function SessionRowMenu({
   onOpenFork?: () => void;
   onRemovedFromList?: (sessionId: string) => void;
 }) {
-  const { client, locale, refresh, dropDeletedSession, applySessionReadState, access, error } =
-    useSession();
+  const {
+    client,
+    locale,
+    selected,
+    capabilities,
+    refresh,
+    dropDeletedSession,
+    applySessionReadState,
+    access,
+    error,
+  } = useSession();
   const copy = sessionCopyForSurface(locale, "web");
   const reason = (action: SessionManagementAction, code: string) => {
     if (sidebar && code === "follower-operation-unverified")
@@ -66,9 +75,11 @@ export function SessionRowMenu({
       copy={copy}
       components={webSessionPlatform.components}
       sessionTitle={displaySessionTitle(session.title, dictionaries[locale].untitled)}
-      deleteDescription={
-        session.agent === "claude-code" ? copy.deleteClaudeDetail : copy.deleteCodexDetail
+      deleteDescription={sessionDeleteDetail(session.agent, locale)}
+      currentCapabilities={
+        selected === session.id && capabilities?.sessionId === session.id ? capabilities : undefined
       }
+      capabilitiesCacheScope={access ? `${access.bootId}:${access.device?.id ?? ""}` : ""}
       triggerClassName="session-row-menu size-11 shrink-0 p-0 text-muted-foreground opacity-0 transition-opacity group-hover/session:opacity-100 group-has-[:focus-visible]/session:opacity-100 data-[popup-open]:opacity-100 [@media(hover:none)]:opacity-100"
       iconSize={16}
       DeleteDialog={DeleteDialog}

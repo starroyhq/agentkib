@@ -39,6 +39,7 @@ import { OperationDisclosure, OperationGroup, OperationRow } from "./operation-l
 import { blockedWhileCompacting } from "./session-activity";
 import { sessionAgentCopy } from "./session-agent-copy";
 import { CLAUDE_MISSING_HISTORY_REASON } from "../../reason-code-presentation";
+import { sessionDeleteDetail } from "../../agents/session-delete-copy";
 import { sessionCopyForSurface, sessionReason } from "./session-copy";
 import { webLayoutCopy } from "./web-layout-copy";
 
@@ -496,7 +497,7 @@ export function SessionTools({
                     {copy.deleteTitle}
                   </p>
                   <p id="session-delete-detail" className="text-xs leading-5 text-muted-foreground">
-                    {isClaude ? copy.deleteClaudeDetail : copy.deleteCodexDetail}
+                    {sessionDeleteDetail(current?.agent, locale)}
                   </p>
                   <SessionDeleteImpact
                     id="session-delete-impact"

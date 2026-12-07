@@ -1,10 +1,17 @@
 import { createTranscriptPageCache } from "@agentkib/conversation-state";
 import {
   createComposerAttachmentDrafts,
+  createSessionMenuCapabilitiesCache,
   createWarmSessionStreamPool,
   warmSessionAuthority,
 } from "@agentkib/session-ui";
-import type { Access, ConversationEventPage, Live, WebClient } from "@agentkib/web-client";
+import type {
+  Access,
+  ConversationEventPage,
+  Live,
+  SessionCapabilities,
+  WebClient,
+} from "@agentkib/web-client";
 import {
   createContext,
   useContext,
@@ -29,6 +36,7 @@ function createWindowConversation() {
   const warmStreams = createDesktopWarmSessionStreamPool(client);
   const pageCache = createTranscriptPageCache<ConversationEventPage>();
   const attachmentDrafts = createComposerAttachmentDrafts();
+  const menuCapabilitiesCache = createSessionMenuCapabilitiesCache();
   // Keep unsent text until the user clears it or the window's scope changes.
   const drafts = new Map<string, string>();
   const listeners = new Set<() => void>();
@@ -37,11 +45,13 @@ function createWindowConversation() {
   };
   let authority: string | undefined;
   let activeLive: Live | undefined;
+  let activeCapabilities: SessionCapabilities | undefined;
   return {
     client,
     warmStreams,
     pageCache,
     attachmentDrafts,
+    menuCapabilitiesCache,
     streamEpoch: 0,
     revision: 0,
     getDraft(id: string) {
@@ -56,7 +66,9 @@ function createWindowConversation() {
     clearPresentation() {
       drafts.clear();
       attachmentDrafts.clear();
+      menuCapabilitiesCache.clear();
       activeLive = undefined;
+      activeCapabilities = undefined;
       notify();
     },
     publishLive(live: Live | undefined) {
@@ -64,10 +76,18 @@ function createWindowConversation() {
       activeLive = live;
       notify();
     },
+    publishCapabilities(capabilities: SessionCapabilities | undefined) {
+      if (activeCapabilities === capabilities) return;
+      activeCapabilities = capabilities;
+      notify();
+    },
     getDisplayLive(id: string) {
       return (
         warmStreams.peekParkedLive(id) ?? (activeLive?.sessionId === id ? activeLive : undefined)
       );
+    },
+    getActiveCapabilities(id: string) {
+      return activeCapabilities?.sessionId === id ? activeCapabilities : undefined;
     },
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -153,6 +173,13 @@ export function useConversationDisplayLive(id: string | undefined) {
       return displayed.current;
     return (displayed.current = next);
   });
+}
+
+export function useConversationActiveCapabilities(id: string | undefined) {
+  const windowConversation = useDesktopConversationWindow();
+  return useSyncExternalStore(windowConversation?.subscribe ?? noSubscription, () =>
+    id ? windowConversation?.getActiveCapabilities(id) : undefined,
+  );
 }
 
 export function useConversationDraft(id: string | undefined) {

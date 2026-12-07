@@ -1,6 +1,8 @@
 import { useState, type ComponentProps } from "react";
 import { Users } from "lucide-react";
 import {
+  MenuCapabilitySkeleton,
+  sessionDeleteDetail,
   SessionManagementRowMenu,
   useKeepWindowedSessionRow,
   type SessionManagementRowMenuProps,
@@ -42,6 +44,10 @@ import { displaySessionTitle } from "@/features/workspace/session-title";
 import { applyRemoteReadState, refreshRemoteCatalog } from "@/features/remote/remote-catalog-store";
 import { remoteReadStateClient } from "@/features/remote/remote-read-state";
 import { applyDesktopReadState } from "./conversation-catalog";
+import {
+  useConversationActiveCapabilities,
+  useDesktopConversationWindow,
+} from "./DesktopConversationWindow";
 import { desktopReadScope, useDesktopReadScope } from "./read-state-scope";
 import { Dialog as SessionDialog } from "./conversation/components/dialog";
 import { sessionCopy, sessionReason } from "./conversation/session-copy";
@@ -127,6 +133,10 @@ export function SessionRowMenu({
   const { locale, tr } = useI18n();
   const copy = sessionCopy[locale];
   const dialogs = useAppDialogs();
+  const windowConversation = useDesktopConversationWindow();
+  const activeCapabilities = useConversationActiveCapabilities(
+    session.remote ? undefined : session.id,
+  );
   const [client] = useState(createDesktopConversationClient);
   const [assigningWorkers, setAssigningWorkers] = useState(false);
   useKeepWindowedSessionRow(assigningWorkers);
@@ -200,26 +210,44 @@ export function SessionRowMenu({
         copy={copy}
         components={components}
         sessionTitle={displaySessionTitle(session.title ?? undefined, tr)}
-        deleteDescription={
-          session.agent === "claude-code" ? copy.deleteClaudeDetail : copy.deleteCodexDetail
+        deleteDescription={sessionDeleteDetail(session.agent, locale)}
+        currentCapabilities={!session.remote ? activeCapabilities : undefined}
+        capabilitiesCache={windowConversation?.menuCapabilitiesCache}
+        capabilitiesCacheScope={
+          session.remote
+            ? `remote:${session.remote.host_id}`
+            : currentScope.ready
+              ? currentScope.key
+              : ""
         }
         triggerClassName="session-row-menu size-8 shrink-0 rounded-lg p-0 text-muted-foreground opacity-0 transition-opacity group-hover/session:opacity-100 group-has-[:focus-visible]/session:opacity-100 hover:text-foreground data-[popup-open]:opacity-100 [@media(hover:none)]:opacity-100"
         triggerSize="sm"
         iconSize={15}
         extraMenuItems={
           offersAssignment
-            ? (features) => {
+            ? (features, capabilityState) => {
+                const needsCapabilities = session.agent === "antigravity" && !assignmentUnavailable;
+                const deferred = needsCapabilities && !features;
                 const providerDisabled =
-                  session.agent === "antigravity" &&
-                  (!features || features.sessionReason === "antigravity-acp-disabled");
+                  needsCapabilities &&
+                  features !== undefined &&
+                  features.sessionReason === "antigravity-acp-disabled";
                 const disabled = assignmentUnavailable || providerDisabled;
                 return (
                   <DropdownMenuItem
                     disabled={disabled}
-                    onClick={() => !disabled && setAssigningWorkers(true)}
+                    aria-busy={(needsCapabilities && capabilityState.loading) || undefined}
+                    data-capability-error={
+                      (needsCapabilities && capabilityState.failed) || undefined
+                    }
+                    closeOnClick={deferred ? false : undefined}
+                    onClick={() => !disabled && !deferred && setAssigningWorkers(true)}
                   >
                     <Users aria-hidden="true" />
                     {assignment.menu}
+                    {needsCapabilities && capabilityState.showSkeleton && (
+                      <MenuCapabilitySkeleton />
+                    )}
                   </DropdownMenuItem>
                 );
               }

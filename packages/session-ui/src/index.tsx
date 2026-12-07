@@ -142,6 +142,16 @@ export {
   type SessionManagementRowMenuProps,
 } from "./conversation/catalog/session-row-menu";
 export {
+  CAPABILITY_READ_TIMEOUT_MS,
+  MenuCapabilitySkeleton,
+  SessionMenuCapabilitiesCacheProvider,
+  createSessionMenuCapabilitiesCache,
+  useSessionMenuCapabilitiesCache,
+  type SessionMenuCapabilitiesCache,
+  type SessionMenuCapabilityView,
+} from "./conversation/catalog/session-menu-capabilities";
+export { sessionDeleteDetail } from "./agents/session-delete-copy";
+export {
   SessionReader,
   type ReaderContextUsageProps,
 } from "./conversation/sessions/session-reader";

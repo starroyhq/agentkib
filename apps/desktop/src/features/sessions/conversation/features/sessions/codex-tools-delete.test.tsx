@@ -6,7 +6,7 @@ import { render } from "@/features/sessions/conversation/desktop-reader-test-uti
 import { SessionTools } from "./desktop-session-operations";
 import { sessionCopy, sessionReason } from "../../session-copy";
 import { useSession } from "../../desktop-session-context";
-import { webLayoutCopy } from "@agentkib/session-ui";
+import { sessionDeleteDetail, webLayoutCopy } from "@agentkib/session-ui";
 
 const { navigate } = vi.hoisted(() => ({ navigate: vi.fn() }));
 vi.mock("../../desktop-session-context", () => ({ useSession: vi.fn() }));
@@ -15,7 +15,7 @@ const copy = sessionCopy["en-US"];
 let state: ReturnType<typeof useSession>;
 function prepare(
   features: Record<string, { available: boolean; reason?: string }>,
-  agent: "codex" | "claude-code" = "codex",
+  agent: "codex" | "claude-code" | "devin" | "deepseek-harness" = "codex",
   full = true,
 ) {
   state = {
@@ -98,6 +98,35 @@ describe("deleting a session from its actions on the desktop", () => {
       copy.deleteClaudeDetail,
     );
   });
+
+  it("names DeepSeek Harness instead of Codex in the delete confirmation", () => {
+    prepare({ delete: { available: true } }, "deepseek-harness");
+    render(<SessionTools open />);
+    fireEvent.click(screen.getByRole("button", { name: copy.delete }));
+    const group = screen.getByRole("group", { name: copy.deleteTitle });
+    expect(group).toHaveAccessibleDescription(expect.stringContaining("DeepSeek Harness"));
+    expect(group).not.toHaveAccessibleDescription(expect.stringMatching(/Codex/i));
+  });
+
+  it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
+    "distinguishes delete confirmation copy by agent in %s without falling back to Codex",
+    (locale) => {
+      expect(sessionDeleteDetail("codex", locale)).toBe(sessionCopy[locale].deleteCodexDetail);
+      expect(sessionDeleteDetail("claude-code", locale)).toBe(
+        sessionCopy[locale].deleteClaudeDetail,
+      );
+      for (const [agent, label] of [
+        ["devin", "Devin"],
+        ["deepseek-harness", "DeepSeek Harness"],
+        ["antigravity", "Antigravity"],
+      ] as const) {
+        const text = sessionDeleteDetail(agent, locale);
+        expect(text).toContain(label);
+        expect(text).not.toMatch(/Codex/i);
+      }
+      expect(sessionDeleteDetail("custom-agent", locale)).not.toMatch(/Codex/i);
+    },
+  );
 
   it("includes the Project Agent consequences in the inline confirmation description", () => {
     prepare({ delete: { available: true } });

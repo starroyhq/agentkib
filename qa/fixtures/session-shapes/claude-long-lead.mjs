@@ -11,15 +11,15 @@
 // (under 2 MiB) and `sprint-evidence/`. Writes the shape to
 // `sprint-evidence/shape.json`. Defaults to 1 GiB.
 import { randomUUID } from "node:crypto";
-import { closeSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, lstatSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 const args = process.argv.slice(2);
 const flag = args.indexOf("--bytes");
 const target = flag === -1 ? 1024 ** 3 : Number(args.splice(flag, 2)[1]);
-if (args.length !== 1 || !Number.isSafeInteger(target) || target < 1024 ** 2)
-  throw new Error("Usage: claude-long-lead.mjs <sandbox> [--bytes N ≥ 1 MiB]");
+if (args.length !== 1 || !Number.isSafeInteger(target) || target < 2 * 1024 ** 2)
+  throw new Error("Usage: claude-long-lead.mjs <sandbox> [--bytes N ≥ 2 MiB]");
 
 const root = realpathSync(args[0]);
 const inside = (base, file) => {
@@ -32,6 +32,11 @@ if (!bases.some((base) => inside(base, root))) throw new Error("The sandbox must
 const seed = JSON.parse(readFileSync(path.join(root, "sprint-fixture.json"), "utf8"));
 if (!seed.realTerminalReady || !seed.terminatedAt) throw new Error("Stop the terminal first");
 if (!inside(root, realpathSync(seed.dataDir))) throw new Error("dataDir is outside the sandbox");
+const evidence = realpathSync(path.join(root, "sprint-evidence"));
+if (!inside(root, evidence)) throw new Error("sprint-evidence is outside the sandbox");
+const evidenceFile = path.join(evidence, "shape.json");
+if (lstatSync(evidenceFile, { throwIfNoEntry: false })?.isSymbolicLink())
+  throw new Error("shape.json must not be a symbolic link");
 if (!/^[a-f0-9-]{36}$/.test(seed.leadNativeId)) throw new Error("Invalid leadNativeId");
 const nativeId = seed.leadNativeId;
 const workspace = path.join(root, "workspace");
@@ -142,7 +147,8 @@ try {
 }
 renameSync(temporary, filename);
 writeFileSync(
-  path.join(root, "sprint-evidence/shape.json"),
+  evidenceFile,
   `${JSON.stringify({ ...shape, beforeBytes: Number(seed.initialBytes), afterBytes: statSync(filename).size, bootstrapRows: bootstrap.length }, null, 2)}\n`,
+  { flag: constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW },
 );
 console.log(`${filename}: ${statSync(filename).size} bytes, ${shape.compactions} compactions, ${shape.toolResults} tool results`);

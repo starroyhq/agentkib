@@ -10,4 +10,4 @@
 
 传入 `queue: "u118"` 会把宿主队列写成 U118 自动退役前的样子：A 由旧后台派发（有一条 `dispatched` 发送回执、没有原生记录），B 仍待发，队列以 `scheduled-outcome-unknown` 暂停。返回值的 `queue` 带两项工作和两条请求的合成 ID。
 
-`claude-long-lead.mjs` 把一次性沙盒里的项目 Agent 转录扩成大而有效的 JSONL（默认 1 GiB，可用 `--bytes` 调小）：压缩、工具结果、`api-request-blob`、Worker 汇报和交替的 CLI／SDK 所有权分段，全部是合成内容，最后接上沙盒里真实的起始一轮。沙盒必须在临时目录下，带 `sprint-fixture.json`；起始转录超过 2 MiB 就拒绝，防止重复扩写。
+`claude-long-lead.mjs` 把一次性沙盒里的项目 Agent 转录扩成大而有效的 JSONL（默认 1 GiB，可用 `--bytes` 调小，最小 2 MiB）：压缩、工具结果、`api-request-blob`、Worker 汇报和交替的 CLI／SDK 所有权分段，全部是合成内容，最后接上沙盒里真实的起始一轮。沙盒必须在临时目录下，带 `sprint-fixture.json`；起始转录达到 2 MiB 就拒绝，防止重复扩写。

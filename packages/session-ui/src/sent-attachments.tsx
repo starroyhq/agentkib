@@ -1,4 +1,8 @@
-import type { ConversationSentAttachment } from "@agentkib/web-client";
+import {
+  ApiError,
+  REMOTE_ERROR_CONTRACT,
+  type ConversationSentAttachment,
+} from "@agentkib/web-client";
 import { RotateCw } from "lucide-react";
 import {
   useCallback,
@@ -82,12 +86,12 @@ function SentFileCardBody({
     <div className="flex size-full flex-col overflow-hidden rounded-[11px] bg-background">
       <div
         aria-hidden={retryLabel ? undefined : "true"}
-        className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 bg-muted/35 px-2"
+        className={`flex min-h-0 flex-1 flex-col items-center justify-center gap-1 px-2 ${muted ? "bg-muted" : "bg-muted/35"}`}
       >
         <AttachmentTypeIcon
           kind={classification.icon}
           className={`size-6 @max-[28rem]:size-5 ${
-            muted ? "text-muted-foreground opacity-60" : classification.accentClass
+            muted ? "text-muted-foreground" : classification.accentClass
           }`}
         />
         {retryLabel ? (
@@ -97,18 +101,14 @@ function SentFileCardBody({
           </span>
         ) : (
           (classification.badge || sizeLabel) && (
-            <div
-              className={`flex max-w-full flex-col items-center gap-0.5 ${
-                muted ? "opacity-60" : ""
-              }`}
-            >
+            <div className="flex max-w-full flex-col items-center gap-0.5">
               {classification.badge && (
-                <span className="rounded bg-foreground/[0.07] px-1.5 py-0.5 text-[9px] font-semibold leading-none tracking-wide text-muted-foreground">
+                <span className="text-[9px] font-semibold leading-none tracking-wide text-muted-foreground">
                   {classification.badge}
                 </span>
               )}
               {sizeLabel && (
-                <span className="max-w-full truncate text-[9px] leading-none tabular-nums text-muted-foreground/85">
+                <span className="max-w-full truncate text-[9px] leading-none tabular-nums text-muted-foreground">
                   {sizeLabel}
                 </span>
               )}
@@ -116,18 +116,14 @@ function SentFileCardBody({
           )
         )}
       </div>
-      <div
-        className={`flex h-6 shrink-0 items-center gap-1 border-t border-border/60 bg-background/95 px-1.5 ${
-          muted ? "opacity-80" : ""
-        }`}
-      >
+      <div className="flex h-6 shrink-0 items-center gap-1 border-t border-border/60 bg-background px-1.5">
         <AttachmentTypeIcon
           kind={classification.icon}
           className={`size-3 shrink-0 ${
             muted ? "text-muted-foreground" : classification.accentClass
           }`}
         />
-        <AttachmentFilename name={attachment.name} />
+        <AttachmentFilename name={attachment.name} muted={muted} />
       </div>
     </div>
   );
@@ -154,7 +150,7 @@ function SentFileAttachmentCard({
       <div
         className={`relative size-full overflow-hidden rounded-xl border shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition-colors ${
           unavailable
-            ? "border-dashed border-border/75 bg-background/80"
+            ? "border-dashed border-border bg-background"
             : "border-border/80 bg-background"
         }`}
       >
@@ -162,6 +158,24 @@ function SentFileAttachmentCard({
       </div>
     </li>
   );
+}
+
+async function loadSentImage(load: MessageImageLoader, id: string, signal: AbortSignal) {
+  try {
+    return await load(id, signal);
+  } catch (error) {
+    const unavailable = REMOTE_ERROR_CONTRACT.imageUnavailable;
+    if (
+      !(error instanceof ApiError) ||
+      error.status !== unavailable.http.status ||
+      error.code !== unavailable.code
+    )
+      throw error;
+    // The native row can reach the reader before bytes for its new reference are readable.
+    await new Promise<void>((resolve) => setTimeout(resolve, 500));
+    signal.throwIfAborted();
+    return load(id, signal);
+  }
 }
 
 function SentImageAttachmentCard({
@@ -178,6 +192,10 @@ function SentImageAttachmentCard({
   renderPreview: (preview: MessageImagePreview) => ReactNode;
 }) {
   const container = useRef<HTMLLIElement>(null);
+  const readImage = useCallback<MessageImageLoader>(
+    (id, signal) => loadSentImage(load, id, signal),
+    [load],
+  );
   const cacheScope = messageImageScope(load);
   const scope = useMemo(() => ({ id: imageId, cacheScope }), [imageId, cacheScope]);
   const [visible, setVisible] = useState(
@@ -213,8 +231,10 @@ function SentImageAttachmentCard({
   if (current.phase === "error" && failed !== scope) setFailed(scope);
   if (current.phase === "ready" && failed === scope) setFailed(undefined);
   const error =
-    current.phase === "error" ||
-    (current.phase === "idle" && (failed === scope || attempted === scope));
+    !!load.retryAccess ||
+    (!load.awaitingAccess &&
+      (current.phase === "error" ||
+        (current.phase === "idle" && (failed === scope || attempted === scope))));
   const imageDecoded = current.phase === "ready" && decoded === current;
   const loading = active && !error && !imageDecoded;
   const showSkeleton = useDelayedBusy(loading);
@@ -234,9 +254,9 @@ function SentImageAttachmentCard({
   }, []);
 
   useEffect(() => {
-    if (!active || failed === scope) return;
-    return messageImageCache.acquire(scope.cacheScope, scope.id, load);
-  }, [active, failed, scope, load, retry]);
+    if (!active || load.awaitingAccess || failed === scope) return;
+    return messageImageCache.acquire(scope.cacheScope, scope.id, readImage);
+  }, [active, failed, scope, load.awaitingAccess, readImage, retry]);
 
   const cardState = error ? "retry" : imageDecoded ? "image" : "loading";
 
@@ -250,6 +270,7 @@ function SentImageAttachmentCard({
     >
       <button
         type="button"
+        disabled={load.awaitingAccess && !load.retryAccess}
         title={name}
         aria-label={`${error ? imageCopy.retry : imageCopy.preview}: ${name}`}
         aria-busy={loading || undefined}
@@ -260,12 +281,14 @@ function SentImageAttachmentCard({
             : "border-border/80 bg-muted/20 hover:border-foreground/30"
         }`}
         onClick={() => {
-          if (current.phase === "ready" && imageDecoded) {
+          if (load.retryAccess) {
+            load.retryAccess();
+          } else if (current.phase === "ready" && imageDecoded) {
             setPreviewScope({ scope, resource: current });
           } else if (error || current.phase === "idle") {
             setFailed(undefined);
             setRetry((value) => value + 1);
-            messageImageCache.retry(scope.cacheScope, scope.id, load);
+            messageImageCache.retry(scope.cacheScope, scope.id, readImage);
             setVisible(true);
           } else {
             setVisible(true);

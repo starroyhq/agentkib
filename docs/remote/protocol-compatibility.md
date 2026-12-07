@@ -75,6 +75,12 @@ Claude 的原生用户行可带 `clientUserMessageId`（原请求 UUID），历�
 
 出自已核验历史页的流快照在 `snapshot.payload.blockSourceScope` 携带相同代别名，包括没有事件的快照。原生行和轮次的删除标记只对同代历史生效。终端工具和实时预览保留原有删除标记，旧版客户端仍可按原有协议处理。
 
+## Claude Code 中途摘要
+
+支持渲染 Claude Code「summary」的客户端在会话历史 `/events`、子会话历史 `/subagent/events` 和详情 `/stream` 上声明 `claudeUpdates=1`。桌面 IPC 订阅使用第四个参数 `true`，历史使用同一查询参数。对端 TLS 历史在既有 `accepts.eventKinds` 中追加 `claude-update-summary`，并保留 `agent-message`。切换能力时重新读取历史、建立新订阅。
+
+已落盘的可见摘要是 `kind: "agent-message"`、`message_phase: "commentary"`、`claude_update_summary: true` 的独立行。旧客户端未声明能力时省略这些行，沿用原游标。若某条摘要独立作为流事件发出，旧客户端收到同序号的空失效帧。新客户端接旧宿主时，字段可缺席。摘要使用已完成的原生记录，终端流与托管流上的思考增量不提供正文。 [共享样例](../../packages/runtime-protocol/test/fixtures/claude-visible-updates.json)
+
 ## 配对设备指派 Worker
 
 通过 `GET /api/web/v1/access` 的可选字段 `projectAgentAssignmentVersion: 1` 启用指派入口。配对设备按现有目录授权读取工作区。指派需要完整访问以及 `device.send`、`device.manage`、`device.advancedControl` 和 `device.settings`。项目 Agent 已委派审批时还需要 `device.approve`。
@@ -86,9 +92,34 @@ Claude 的原生用户行可带 `clientUserMessageId`（原请求 UUID），历�
 
 主机从获准读取的同项目会话中提取候选。每条候选有 `sessionId` 和 `reason`（可选时为 `null`），已指派给当前项目 Agent 时带 `assigned: true`，有 Provider 判断时带 `eligibility`。`eligibility` 里的 `availability` 包含 `available` 和不可用时的原因，`executionSide` 描述执行端。Worker 的 `actions` 给出各动作当前是否可用或尚无执行证据，项目 Agent 的 `toolsReady` 表示当前运行器的工具登记状态。提交时使用候选中的会话 ID，最多提交 10 个且不重复。`remaining` 为 0 或没有写权限时不能提交。
 
+远端候选可带宿主目录中的 `agent`。主机按 `/access` 的 `disabledSessionProviders` 过滤值为 `session-unavailable` 的 Agent。旧宿主可以省略 `agent`，旧客户端可以忽略这个字段，无需协商新版本。
+
+### 主控移交
+
+宿主准备好移交时，可在项目 Agent 能力中声明 `lead-transfer`，并为当前主控投影可选的 `transferRevision`。请求在 `POST /api/web/v1/managed/project-agent` 使用 `operation: "lead-transfer"`，携带源会话、目标会话、请求号和用户确认时的主控代次。换键与成功回执在同一账本事务内写入。断线后先查同号回执。旧宿主省略能力和修订字段，协议版本沿用原值。
+
 失败响应的 `error` 和可选 `reason` 均使用已登记的代码。新指派 POST 按现有控制请求发送 `X-AgentKib-Protocol`，并可加 `?operation=lead-assign-workers` 以便早期拒绝也返回结果阶段。`controlOutcome: "not-dispatched"` 表示确认未登记。若是 `"unknown"` 或没有收到可信回执，只重新读项目 Agent 状态核对这批 Worker 的归属，勿自动重发。原来的 `GET /api/web/v1/managed/project-agent?sessionId=…` 继续返回项目 Agent 状态。 [共享样例](../../packages/runtime-protocol/test/fixtures/remote-contract.json)
 
+## 继续 Worker 的上一件任务
+
+项目 Agent 概览里的 `lead.workers[].continuation` 是可选能力。字段缺失时隐藏入口，`null` 时置灰。有值时把 `turnId`、`runtimeBootId`、Worker 会话 ID 和新的 UUID 一起提交给既有的 `POST /api/web/v1/managed/project-agent`，操作名为 `continue-worker`。可选 `locale` 决定这条「继续」的语言。桌面使用对应的 `lead-worker-continue` 主机操作。
+
+回包带同一个 `requestId` 和 `controlOutcome`。结果未知时，通过 Worker 会话的发送回执核对这个请求号。宿主会复核用户权限、指派、运行代及上一轮，并在正常发送路径派发。旧宿主的概览不带该能力，旧客户端可忽略它。
+
+`lead.autoTurnWarning` 可选，包含 `reason: "auto-turn-milestone"`、`turns` 和提醒 `id`。客户端按 `id` 去重。默认里程碑不进入暂停状态。实际自动轮次过快时使用暂停原因 `auto-turn-runaway`。旧客户端仍可按现有的 `paused` 渲染暂停。
+
+
 Claude 托管 Worker 的实时 `schedule.workerQueueRequiresResume` 说明宿主是否需要用户处理才能接收新的排队派工。字段缺失时客户端沿用旧宿主的暂停显示。可自动恢复的暂停仍可接收派工，等待原有调度条件成立后发送。需要用户处理时，宿主在入队事务里返回 `controlOutcome: "not-dispatched"` 与 `reason: "worker-queue-paused"`。人可以保留和编辑自己的排队内容。原生已收到或仍在核对的请求沿用原回执。
+
+## 给用户的待办
+
+支持待办的宿主在任务汇总的 `taskSummary` 下附带 `userTodos`。缺字段时隐藏入口，空列表表示功能可用。现有六个 `groups` 原样解析。待办列表含 `open` 和 `chosen`，`count` 只包括未暂缓的 `open` 条目。来源导航 ID 仅在设备有对应读取权限时提供。
+
+配对 Web 用 `POST /api/web/v1/user-todo` 提交 `choose / close / reopen / defer`，每次带条目 `id`、`revision` 和新的 UUID `requestId`。选择提交 `optionId` 或自定义 `text`，暂不决定用 `defer` 的 `on`。返回当前条目时，以 `delivery.state` 分辨持久受理、明确未派发和结果未知。版本过期回 `todo-changed`，另一设备已选回 `todo-already-resolved`。结果未知时用原请求号核对。
+
+`todo-changed` 和 `todo-already-resolved` 在 HTTP 上返回 409，响应为 `{ accepted: false, error, reason, todo? }`。`error` 和 `reason` 同值。有权读取当前条目时可用 `todo` 刷新内容，再由用户确认。IPC 结果用 `reason`，成功结果只使用 `accepted` 和可选的 `todo`。
+
+已结档案用 `GET /api/web/v1/user-todo`，带 `workspaceId`，可传 `kind`、`number`、`limit` 和上一页的 `nextCursor`（请求参数 `cursor`）。设备仅能读取已获授权的条目。[共享样例](../../packages/runtime-protocol/test/fixtures/user-todos.json)
 
 ## 会话活动
 

@@ -1,8 +1,10 @@
+import { permanentDeleteButtonClassName, SessionDeleteImpact } from "./session-delete-impact";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import {
   ApiError,
   sessionMessageFits,
   sessionMessageLimit,
+  sessionManagementCapabilities,
   type Access,
   type ConversationSessionSummary,
   type Live,
@@ -22,6 +24,7 @@ import {
   moveQueuedItemUp,
   queueActionGranted,
   queueItemPending,
+  queueItemPreview,
   registeredSessionQueue,
   reorderableQueueItems,
 } from "../../agents/session-queue";
@@ -35,6 +38,7 @@ import { composerSettingsStatus } from "./composer-layout-copy";
 import { OperationDisclosure, OperationGroup, OperationRow } from "./operation-layout";
 import { blockedWhileCompacting } from "./session-activity";
 import { sessionAgentCopy } from "./session-agent-copy";
+import { CLAUDE_MISSING_HISTORY_REASON } from "../../reason-code-presentation";
 import { sessionCopyForSurface, sessionReason } from "./session-copy";
 import { webLayoutCopy } from "./web-layout-copy";
 
@@ -90,6 +94,7 @@ export function SessionTools({
     components: {
       Button,
       Input,
+      Textarea,
       SessionDialog,
       Disclosure,
       DisclosureSummary,
@@ -277,6 +282,9 @@ export function SessionTools({
       capabilities.features[action]?.available
     );
   }
+  const removesMissingHistory =
+    capabilities?.sessionId === selected && capabilities.reason === CLAUDE_MISSING_HISTORY_REASON;
+  const archiveLabel = removesMissingHistory ? copy.removeFromList : copy.archive;
   const actionLabels: Record<string, string> = {
     inspect: copy.inspect,
     steer: copy.steer,
@@ -289,7 +297,7 @@ export function SessionTools({
     "queue-pause": agentCopy.pauseQueue,
     "queue-resume": agentCopy.resumeQueue,
     rename: copy.rename,
-    archive: copy.archive,
+    archive: archiveLabel,
     unarchive: copy.unarchive,
     delete: copy.delete,
     fork: copy.fork,
@@ -302,6 +310,7 @@ export function SessionTools({
     try {
       const result = await runSessionAction(action, fields);
       if (result) {
+        if (action === "archive" && removesMissingHistory && result.accepted !== true) return false;
         if (action === "inspect") setContext(result.context);
         if (action === "fork" && result.sessionId && result.sessionId !== selected) {
           setOpen(false);
@@ -343,12 +352,15 @@ export function SessionTools({
       </div>
     );
   };
-  const archiveAction: SessionAction | null =
-    capabilities?.features.archive || capabilities?.features.unarchive
-      ? current.archived
-        ? "unarchive"
-        : "archive"
-      : null;
+  const archiveAction = current.archived ? "unarchive" : "archive";
+  const showArchive =
+    sessionManagementCapabilities(
+      current.agent,
+      capabilities?.sessionId === selected ? capabilities : undefined,
+    ).includes(archiveAction) &&
+    (removesMissingHistory
+      ? enabled(archiveAction)
+      : !!(capabilities?.features.archive || capabilities?.features.unarchive));
   const reorderable = operationsQueue ? reorderableQueueItems(queue?.data, operationsQueue) : [];
   const offeredQueueAction = (action: SessionQueueAction) =>
     operationsQueue?.actions.includes(action) === true;
@@ -444,11 +456,10 @@ export function SessionTools({
             </OperationRow>
             <OperationRow className="block space-y-2">
               <div className="flex flex-wrap items-start gap-2">
-                {/* Archiving is the agent's own (Codex); AgentKib keeps no archive of its own. */}
-                {archiveAction &&
+                {showArchive &&
                   actionButton(
                     archiveAction,
-                    archiveAction === "unarchive" ? copy.unarchive : copy.archive,
+                    archiveAction === "unarchive" ? copy.unarchive : archiveLabel,
                     {},
                     true,
                     "default",
@@ -474,7 +485,11 @@ export function SessionTools({
                 <div
                   role="group"
                   aria-labelledby="session-delete-title"
-                  aria-describedby="session-delete-detail"
+                  aria-describedby={
+                    current?.orchestration
+                      ? "session-delete-detail session-delete-impact"
+                      : "session-delete-detail"
+                  }
                   className="grid gap-2"
                 >
                   <p id="session-delete-title" className="font-medium">
@@ -483,11 +498,17 @@ export function SessionTools({
                   <p id="session-delete-detail" className="text-xs leading-5 text-muted-foreground">
                     {isClaude ? copy.deleteClaudeDetail : copy.deleteCodexDetail}
                   </p>
+                  <SessionDeleteImpact
+                    id="session-delete-impact"
+                    orchestration={current?.orchestration}
+                    locale={locale}
+                    inline
+                  />
                   <div className="flex flex-wrap gap-2">
                     <Button
                       type="button"
                       variant="destructive"
-                      className={touchTargetClassName}
+                      className={`${touchTargetClassName ?? ""} ${permanentDeleteButtonClassName}`}
                       disabled={!enabled("delete")}
                       onClick={() => void run("delete")}
                     >
@@ -599,7 +620,9 @@ export function SessionTools({
                   (editing !== item.id || (!!text.trim() && sessionMessageFits(text, limit)));
                 return (
                   <OperationRow key={item.id} className="block space-y-2">
-                    <p className="whitespace-pre-wrap break-words">{item.text || item.id}</p>
+                    <p className="whitespace-pre-wrap break-words">
+                      {queueItemPreview(item.text) || item.id}
+                    </p>
                     {item.reason ? (
                       <span role="status" className="text-xs text-muted-foreground">
                         {explainReason(item.reason).text}
@@ -615,8 +638,9 @@ export function SessionTools({
                       <p className="text-xs text-muted-foreground">{copy.queueAttachments}</p>
                     )}
                     {editing === item.id && editable && (
-                      <Input
+                      <Textarea
                         aria-label={copy.text}
+                        className="max-h-40 resize-y overflow-y-auto"
                         value={text}
                         onChange={(e) =>
                           setQueueEdit({

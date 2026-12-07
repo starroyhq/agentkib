@@ -1,15 +1,31 @@
 import {
+  committedSettingsReceipt,
+  rememberModelSettingsRead,
+  settingsRevisionForSend,
+  type CommittedSettings,
+  settleModelDraftReceipt,
+  trackModelDraftReceipt,
+  verifySettingsReadback,
+  writeDetachedModelDraft,
+  type DraftWrite,
+} from "../../composer-model-draft";
+import {
   clearNoticeOnHealthyRefresh,
   createSessionControl,
+  useSendDraftRegistration,
+  useSendPreviews,
+  useRefusedSends,
   type OutcomeDraftItems,
-  type PendingSend,
   isWaitingForOwnerAcknowledgement,
   sessionControlRefusalReason,
+  sendAfterSteerTurn,
   type ControlKind,
   type ControlNotice,
+  type SessionMutation,
   type NotDispatchedReason,
 } from "../../session-control";
 import { warmSessionAuthority } from "../../warm-session-stream";
+import { keepVisibleHistoryEvent } from "../../history-scroll-anchor";
 import {
   createEarlierSessionHistory,
   recordRefreshedHistory,
@@ -20,8 +36,12 @@ import {
 } from "../../session-controller-history";
 import {
   completedForkReceipt,
-  canRecoverByFork as canFork,
+  canActDuringRecovery,
+  sessionActionConnectionReady,
   dispatchSessionAction,
+  describeSettingsWrite,
+  closeSettingsWriteFeedback,
+  settleSettingsWriteAfterLeaving,
   isDismissibleOwnerWait,
   matchesPendingSettingsReceipt,
   matchesQueueAppendState,
@@ -33,21 +53,22 @@ import {
   sameQueueAppendSession,
   settleWebSettingsFeedback,
   verifySettingsWrite,
-  settingsNoticeGroup,
   type SettingsFeedback,
 } from "../../session-control-receipts";
 import { dshNativeStatusDisplay } from "../../session-continuation";
-import { type ContinuationComposerDraft, type ContinuationDraft } from "./continuation-draft";
-import { isDraftBoundControl, useRetryableSessionAction } from "./use-retryable-session-action";
-import { claudeConnectionReason } from "../../agents/claude-code/connection-copy";
 import {
-  historyMessageText,
-  historyReferenceKey,
-  referencesWithinBudget,
-} from "../history/history-reference-model";
+  useContinuationDraft,
+  useForkNavigation,
+  type ContinuationComposerDraft,
+  type MoveForkAttachments,
+} from "./continuation-draft";
+import { createComposerAttachmentDrafts } from "../../use-composer-attachments";
+import { isDraftBoundControl, useRetryableSessionAction } from "./use-retryable-session-action";
+import { historyMessageText, historyReferenceDraft } from "../history/history-reference-model";
 import {
   abandonPending,
   forgetPending,
+  hasUnconfirmedSettings,
   isSessionInputControl,
   newestPendingInputIds,
   pendingScope,
@@ -59,13 +80,16 @@ import { usePendingSessionOutcomes } from "./use-pending-session-outcomes";
 import { SESSION_OUTCOME_GRACE_MS, useSessionOutcomeRetry } from "./use-session-outcome-retry";
 import { useSessionForegroundRefresh } from "./use-session-foreground-refresh";
 import { blockedWhileCompacting } from "./session-activity";
-import { contextUsageCopyForSurface } from "../../context-usage-copy";
 import { settingsTurnLocked } from "../../session-settings-access";
-import { checkLiveSession, readHistoryAndLive, retryBusyRead } from "../../session-read-retry";
+import {
+  checkLiveSession,
+  readHistoryAndLive,
+  retryBusyRead,
+  waitForSessionRead,
+} from "../../session-read-retry";
 import { capabilityAccessBinding, useSessionCapabilities } from "../../use-session-capabilities";
-import { interactionCopy } from "../interactions/interaction-copy";
 import { catalogCopy } from "../../catalog-copy";
-import { unavailableReasonText } from "../live-status";
+import { sessionLiveText } from "../live-status";
 import { useAppearance } from "../preferences/use-appearance";
 import { useOutcomeDrafts } from "./outcome-drafts";
 import { useSessionResourceDraft } from "./session-resource-draft";
@@ -85,7 +109,6 @@ import {
   hasAppliedNewerHistory,
   type NativeCoverage,
   createHistoryPagination,
-  historyPaginationCursor,
   recordLatestHistoryPage,
   publishSessionInvalidation,
   subscribeSessionInvalidation,
@@ -94,7 +117,9 @@ import { useSessionLive, type WarmSessionNavigation } from "./use-session-live";
 import {
   applyCatalogReadState,
   applyScopedCatalogPatch,
+  catalogVisibility,
   changesCatalogMembership,
+  isHiddenSelection,
   observeSessionCatalog,
   readableCatalogEvidence,
   type ForkNavigation,
@@ -120,10 +145,10 @@ import {
   isStaleCatalogRead,
   retryStaleCatalogRead,
   sessionProviderDeclaration,
+  managedAgentOf,
   type ConversationCatalog,
   type ConversationCatalogPatch,
   type Access,
-  type WebConnection,
   type SessionAction,
   type SessionActionBody,
   type Approval,
@@ -134,10 +159,7 @@ import {
   type UserQuestionRequest,
 } from "@agentkib/web-client";
 import { sessionContinuationRegistration } from "../../agents/session-continuation";
-import {
-  sessionSendStatusAllows,
-  sessionStopCapabilityAllows,
-} from "../../agents/session-turn-controls";
+import * as turnControls from "../../agents/session-turn-controls";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 import {
   useInteractionOutcomes,
@@ -145,45 +167,13 @@ import {
   type InteractionOperation,
 } from "../../interaction-outcomes";
 import type { SessionPlatform } from "../../session-platform";
-import type { createSessionImageScope } from "./session-image-scope";
-
-type SettingsTarget = ReturnType<typeof settingsNoticeGroup>;
-export type SettingsNotice = {
-  group?: SettingsTarget;
-  target?: SettingsTarget;
-  sessionId?: string;
-  scope?: string;
-  status: SettingsFeedback["status"];
-  reason?: string;
-};
-
-type CatalogStatus = "loading" | "ready" | "error";
-type ControllerWords = Readonly<Record<string, string>> &
-  Parameters<typeof unavailableReasonText>[1];
-
-type ControllerBindings<Words extends ControllerWords> = {
-  usePlatform(client: WebClient): SessionPlatform;
-  words(locale: Locale): Words;
-  sessionImages: ReturnType<typeof createSessionImageScope>;
-  displaySessionTitle(title: string | null | undefined, untitled: string): string;
-  isSessionListed(session: ConversationSessionSummary, visibility: { execution: boolean }): boolean;
-};
-
-export type SessionOptions = {
-  origin?: string;
-  connection?: WebConnection;
-  disconnect?: () => void;
-  initialLocale?: Locale;
-  initialTheme?: string;
-  initialSessionId?: string;
-  readInitialCatalog?: (sessionId: string) => ConversationCatalog | undefined;
-  /** The containing desktop window already observes and scopes its directory. */
-  observeCatalog?: (receive: (catalog: ConversationCatalog) => void) => () => void;
-  client?: WebClient;
-  embedded?: boolean;
-  /** Also list and open program-started sessions (the directory option). */
-  showExecution?: boolean;
-};
+import type {
+  ControllerBindings,
+  ControllerWords,
+  SessionOptions,
+  SettingsNotice,
+} from "./session-controller-types";
+export type { SessionOptions, SettingsNotice } from "./session-controller-types";
 
 export function useSessionController<Words extends ControllerWords>(
   {
@@ -221,6 +211,10 @@ export function useSessionController<Words extends ControllerWords>(
   const { kind: surface, retention: platformRetention } = usePlatform(client);
   const desktop = surface === "desktop";
   const { warmStreams, window: retention } = platformRetention.useSessionRetention(client);
+  const [localAttachmentDrafts] = useState(() =>
+    createComposerAttachmentDrafts({ forkOnly: true }),
+  );
+  const movedText = useRef(new Map<string, string>());
   const verifiedWindowRevision = useRef<number | undefined>(undefined);
   const selectedWindowRevision = useRef<number | undefined>(undefined);
   const canRetainPage = useCallback(
@@ -264,7 +258,7 @@ export function useSessionController<Words extends ControllerWords>(
   const readSettingsControls = useRef<
     ((sessionId: string, accept?: (live: Live) => boolean) => Promise<void>) | undefined
   >(undefined);
-  const controlReconciliationPending = useRef(false);
+  const controlReconciliationPending = useRef<AbortController>(undefined);
   const nativeCoverage = useRef<NativeCoverage>({
     items: [],
     authoritativeTurnIds: [],
@@ -279,19 +273,20 @@ export function useSessionController<Words extends ControllerWords>(
     [sessions, setSessions] = useState<ConversationSessionSummary[]>([]),
     [excludedSessionIds, setExcludedSessionIds] = useState<ReadonlySet<string>>(new Set()),
     [catalogNotice, setCatalogNotice] = useState(false),
-    [catalogStatus, setCatalogStatus] = useState<CatalogStatus>("loading"),
+    [catalogStatus, setCatalogStatus] = useState<"loading" | "ready" | "error">("loading"),
     [catalogMeta, setCatalogMeta] = useState<Partial<ConversationCatalog>>({}),
     [workspaces, setWorkspaces] = useState<ConversationWorkspaceSummary[]>(),
     [selected, setSelected] = useState(""),
-    [{ page, historyDetailTurnId }, publishPage] = useState<{
+    [{ page, historyDetailTurnId, historyPaginationReady }, publishPage] = useState<{
       page?: ConversationEventPage;
       historyDetailTurnId?: string;
-    }>({}),
+      historyPaginationReady: boolean;
+    }>({ historyPaginationReady: false }),
     [loadingEarlier, setLoadingEarlier] = useState(false),
     [live, publishLive] = useState<Live>(),
     [controlReady, publishControlReady] = useState(false),
     [indexEnabled, setIndexEnabled] = useState(true),
-    [busy, setBusy] = useState(false),
+    [busyMutation, setBusy] = useState<SessionMutation>(false),
     [savingSettingsFor, setSavingSettingsFor] = useState<string>(),
     [error, setError] = useState(false),
     [pairingError, setPairingError] = useState<string>(),
@@ -314,6 +309,7 @@ export function useSessionController<Words extends ControllerWords>(
     (text: string) => {
       const id = selection.current;
       if (id && canRetainPage()) retention?.setDraft(id, text);
+      if (movedText.current.has(id)) movedText.current.set(id, text);
       publishMessage(text);
       setConnectionNotice((prev) => {
         if (prev.notice !== "notDispatched" || !isDraftBoundControl(prev.source)) return prev;
@@ -333,7 +329,7 @@ export function useSessionController<Words extends ControllerWords>(
     [retention, warmStreams, warmScope],
   );
   const selectedAgent = sessions.find((item) => item.id === selected)?.agent;
-  const { capabilities, capabilityScope, verifyCapabilities, clearCapabilities } =
+  const { capabilityView, capabilityScope, verifyCapabilities, clearCapabilities } =
     useSessionCapabilities({
       client,
       selected,
@@ -342,20 +338,21 @@ export function useSessionController<Words extends ControllerWords>(
       live,
       epoch: capabilitiesEpoch,
     });
+  const { capabilities } = capabilityView;
   const [settingsIntentBinding, setSettingsIntentBinding] = useState("");
-  const settingsBinding = capabilityScope;
-  const settingsChangedHere = !!settingsBinding && settingsIntentBinding === settingsBinding;
+  const settingsChangedHere = !!capabilityScope && settingsIntentBinding === capabilityScope;
   const [settingsFeedback, setSettingsFeedback] = useState<SettingsFeedback>();
   const [actionUnavailable, setActionUnavailable] = useState<{ binding: string; reason: string }>();
   const actionUnavailableReason =
-    actionUnavailable?.binding === settingsBinding ? actionUnavailable.reason : undefined;
+    actionUnavailable?.binding === capabilityScope ? actionUnavailable.reason : undefined;
   const entryNotice = useRef<{ sessionId: string; ignoredId?: string } | undefined>(undefined);
   const liveValue = useRef<Live | undefined>(undefined);
   const controlProjection = useRef<Live | undefined>(undefined);
+  const committedModel = useRef<CommittedSettings>(undefined);
   const setLive = useCallback(
     (value: SetStateAction<Live | undefined>, display?: Live, observationOnly = false) => {
       let next = typeof value === "function" ? value(liveValue.current) : value;
-      sessionImages.noteSessionImageBoot(client, next?.runtimeBootId);
+      sessionImages.noteSessionImageBoot(client, next?.runtimeBootId, "session");
       if (!next) entryNotice.current = undefined;
       else {
         if (entryNotice.current?.sessionId !== next.sessionId)
@@ -407,9 +404,7 @@ export function useSessionController<Words extends ControllerWords>(
   const earlierFlight = useRef<EarlierHistoryFlight>(undefined);
   const pageValue = useRef<ConversationEventPage | undefined>(undefined);
   const setPage = useCallback((update: SetStateAction<ConversationEventPage | undefined>) => {
-    // History and pagination are one accepted projection. Resolve updates once
-    // against the latest page, before publishing React state; React may replay
-    // state updaters, which must not consume pagination tickets or reset coverage.
+    // Resolve history and pagination before publishing so React cannot replay their updates.
     const next = typeof update === "function" ? update(pageValue.current) : update;
     pageValue.current = next;
     const coverage = nativeCoverage.current;
@@ -424,16 +419,17 @@ export function useSessionController<Words extends ControllerWords>(
       earlierFlight.current = undefined;
       setLoadingEarlier(false);
     }
-
     const detailTurnId = pagination && oldestIncompleteHistoryTurn(next, pagination);
+    const historyPaginationReady = pagination?.initialized === true;
     publishPage((state) =>
-      state.page === next && state.historyDetailTurnId === detailTurnId
+      state.page === next &&
+      state.historyDetailTurnId === detailTurnId &&
+      state.historyPaginationReady === historyPaginationReady
         ? state
-        : { page: next, historyDetailTurnId: detailTurnId },
+        : { page: next, historyDetailTurnId: detailTurnId, historyPaginationReady },
     );
   }, []);
-  // Reopening a recent session shows cached history while its fresh read runs. Retention is
-  // bounded by bytes as well as count; the current reader still owns its complete history.
+  // The byte- and count-bounded cache fills the reader while its fresh history loads.
   const [pageCache] = useState(
     () => retention?.pageCache ?? createTranscriptPageCache<ConversationEventPage>(),
   );
@@ -499,27 +495,6 @@ export function useSessionController<Words extends ControllerWords>(
     { sessionId: string; requestId: string; turnId?: string; observedActive: boolean } | undefined
   >(undefined);
   const [pendingSessions, setPendingSessions] = useState<Record<string, boolean>>({});
-  const [pendingSend, setPendingSend] = useState<PendingSend & { sessionId: string }>();
-  const continuationDraft = useRef<
-    | {
-        sessionId: string;
-        generation: number;
-        draft: ContinuationDraft;
-      }
-    | undefined
-  >(undefined);
-  const takeContinuationDraft = useCallback((sessionId: string) => {
-    const pending = continuationDraft.current;
-    if (
-      !pending ||
-      pending.sessionId !== sessionId ||
-      selection.current !== sessionId ||
-      pending.generation !== generation.current
-    )
-      return;
-    continuationDraft.current = undefined;
-    return pending.draft;
-  }, []);
   const continuationCheck = useRef({
     sessionId: "",
     generation: -1,
@@ -530,7 +505,8 @@ export function useSessionController<Words extends ControllerWords>(
   const selection = useRef(""),
     accessRef = useRef<Access | undefined>(undefined),
     scroll = useRef<HTMLElement>(null),
-    mutating = useRef(false);
+    mutating = useRef<SessionMutation>(false);
+  const { continuationDraft, takeContinuationDraft } = useContinuationDraft(selection, generation);
   const earlierAnchor = useRef<{ scope: EarlierHistoryFlight; restore: () => void }>(undefined);
   useLayoutEffect(() => {
     const anchor = earlierAnchor.current;
@@ -538,35 +514,15 @@ export function useSessionController<Words extends ControllerWords>(
     anchor?.restore();
   }, [page, selected]);
   const imageRequestVersion = useCallback(() => generation.current, []);
-  const forkNavigation = useRef<ForkNavigation | undefined>(undefined);
-  const cancelForkNavigation = useCallback(() => {
-    forkNavigation.current?.resolve(undefined);
-    forkNavigation.current = undefined;
-  }, []);
-  const observeForkNavigation = useCallback(() => {
-    const intent = forkNavigation.current;
-    if (!intent) return;
-    if (
-      intent.sourceId !== selection.current ||
-      intent.generation !== generation.current ||
-      intent.accessBinding !== capabilityAccessBinding(accessRef.current) ||
-      (intent.runtimeBootId !== undefined &&
-        intent.runtimeBootId !== liveValue.current?.runtimeBootId)
-    ) {
-      cancelForkNavigation();
-      return;
-    }
-    if (intent.childId && excludedIds.current.has(intent.childId)) intent.resolve(undefined);
-    else if (
-      intent.childId &&
-      catalogSessions.current.some(
-        (session) => session.id === intent.childId && session.availability === "readable",
-      )
-    )
-      intent.resolve(intent.childId);
-  }, [cancelForkNavigation]);
-  useEffect(observeForkNavigation, [live?.runtimeBootId, observeForkNavigation]);
-  useEffect(() => cancelForkNavigation, [cancelForkNavigation]);
+  const { forkNavigation, cancelForkNavigation, observeForkNavigation } = useForkNavigation({
+    selection,
+    generation,
+    accessRef,
+    liveValue,
+    runtimeBootId: live?.runtimeBootId,
+    catalogSessions,
+    excludedIds,
+  });
   const {
     read: readInteractionOutcome,
     record: recordInteractionOutcome,
@@ -578,23 +534,24 @@ export function useSessionController<Words extends ControllerWords>(
     access?.status === "approved" && access.device?.id
       ? pendingScope(origin, access.device.id)
       : undefined;
+  const sendPreviews = useSendPreviews(selected, pendingScopeKey, page?.events);
+  const { pendingSend, setPendingSend } = sendPreviews;
   const messageValue = useRef(message);
   messageValue.current = message;
   const current = sessions.find((s) => s.id === selected);
   const resourceDraft = useSessionResourceDraft(client, access, selected, current?.workspace_id);
   const { settleResources } = resourceDraft;
   const {
-    detachedOutcomeDraft,
+    projection: detachedOutcomeProjection,
     drafts: outcomeDrafts,
     latestInput,
-    previews: inputPreviews,
     detach: detachOutcomeDraft,
     keep: keepOutcomeDraft,
     keepAction: keepActionOutcomeDraft,
     prune: pruneOutcomeDrafts,
     reset: resetOutcomeDrafts,
   } = useOutcomeDrafts(
-    messageValue,
+    { selected, messageValue },
     historyReferencesValue,
     setMessage,
     setHistoryReferences,
@@ -602,14 +559,22 @@ export function useSessionController<Words extends ControllerWords>(
   );
   const { durableScope, durablePending, outcomeReads, pendingOutcomes, setPendingOutcomes } =
     usePendingSessionOutcomes(pendingScopeKey, pruneOutcomeDrafts, recordInteractionOutcome);
+  const { sendDraftVersion, registerSendDraft } = useSendDraftRegistration();
+  const sendDraftContext = {
+    selection,
+    excludedIds,
+    durableScope,
+    messageValue,
+    historyReferencesValue,
+    sendDraftVersion,
+    setMessage,
+    setHistoryReferences,
+    setNotice,
+  };
+  const refusedSends = useRefusedSends(client, selected, pendingScopeKey, sendDraftContext);
+  const resetRefusedSends = refusedSends.reset;
   const interactionOutcome = (kind: InteractionOperation, item: InteractionIdentity) =>
     readInteractionOutcome(durablePending.current, selected, kind, item);
-  // U118: Unknown outcomes never lock inputs or controls; pending receipts stay tracked
-  // for automatic host reconciliation and never auto-replay.
-  const blocksOutcome = useCallback(
-    (_id: string, _action: PendingControl["kind"]): boolean => false,
-    [],
-  );
   const selectedSettingsFeedback =
     settingsFeedback?.scope === durableScope.current &&
     settingsFeedback?.sessionId === selected &&
@@ -632,6 +597,10 @@ export function useSessionController<Words extends ControllerWords>(
       active.bootId === accessRef.current?.bootId
     );
   }, []);
+  const blocksOutcome = (id: string, action: PendingControl["kind"]) =>
+    action === "send" &&
+    turnControls.hostAdmitsManagedSend(accessRef.current, liveValue.current) &&
+    hasUnconfirmedSettings(durablePending.current, id, awaitsReceiptResponse);
   const isSettingsWriteActive = useCallback(
     (id: string) => {
       const active = settingsInFlight.current;
@@ -692,6 +661,8 @@ export function useSessionController<Words extends ControllerWords>(
   const clear = useCallback(() => {
     warmStreams.clear();
     retention?.clearPresentation();
+    localAttachmentDrafts.clear();
+    movedText.current.clear();
     warmNavigation.current.resume = undefined;
     cancelForkNavigation();
     generation.current++;
@@ -737,6 +708,7 @@ export function useSessionController<Words extends ControllerWords>(
     restoredDrafts.current.clear();
     setPendingOutcomes([]);
     resetOutcomeDrafts();
+    resetRefusedSends();
     resetInteractionOutcomes();
   }, [
     setLive,
@@ -747,12 +719,15 @@ export function useSessionController<Words extends ControllerWords>(
     setOnline,
     clearCapabilities,
     cancelForkNavigation,
+    continuationDraft,
     warmStreams,
     pageCache,
     retention,
+    localAttachmentDrafts,
     desktop,
     setControlReady,
     resetOutcomeDrafts,
+    resetRefusedSends,
     resetInteractionOutcomes,
   ]);
   const clearEndedImageAccess = useCallback(() => {
@@ -795,6 +770,7 @@ export function useSessionController<Words extends ControllerWords>(
     setOnline,
     clearCapabilities,
     cancelForkNavigation,
+    continuationDraft,
     parkSelectedSession,
     desktop,
     setControlReady,
@@ -831,10 +807,9 @@ export function useSessionController<Words extends ControllerWords>(
         }
       for (const record of readableEvidence) sessionImages.restoreSessionImages(client, record.id);
       catalogRecords.current = usable ? records : undefined;
-      const listed = (record: ConversationSessionSummary) =>
-        isSessionListed(record, { execution: showExecutionValue.current });
-      const excluded = new Set(records.filter((record) => !listed(record)).map((s) => s.id));
-      const visible = records.filter(listed);
+      const selectedId = selection.current;
+      const visibility = { execution: showExecutionValue.current, selectedId, previous };
+      const { excluded, visible } = catalogVisibility(records, isSessionListed, visibility);
       // Update the dispatch guard before publishing React state. A callback from
       // the previous render must not reopen a record the new catalog excludes.
       excludedIds.current = excluded;
@@ -872,7 +847,8 @@ export function useSessionController<Words extends ControllerWords>(
       setIndexEnabled(true);
       catalogWorkspaceIds.current = new Set(catalog.workspaces?.map((workspace) => workspace.id));
       acceptCatalog(catalog.sessions, catalog, { updates });
-      setCatalogMeta({ complete: catalog.complete, sourceIssues: catalog.sourceIssues });
+      const { complete, incompleteSources, sourceIssues } = catalog;
+      setCatalogMeta({ complete, incompleteSources, sourceIssues });
       setWorkspaces(catalog.workspaces);
     },
     [client, clear, acceptCatalog, sessionImages],
@@ -1065,6 +1041,7 @@ export function useSessionController<Words extends ControllerWords>(
             const orphaned = result.status === "unknown";
             const settings = isSessionSettingsAction(entry.kind);
             if (settings && !matchesPendingSettingsReceipt(result, entry)) return;
+            if (settings) settleModelDraftReceipt(client, entry.requestId, result);
             const intent = forkNavigation.current;
             if (entry.kind === "fork" && result.status === "accepted") {
               const childId = completedForkReceipt(
@@ -1084,7 +1061,9 @@ export function useSessionController<Words extends ControllerWords>(
               ? (latestInput.current.get(entry.sessionId) ?? newestInputs.get(entry.sessionId))
               : undefined;
             outcomeDrafts.current.delete(entry.requestId);
+            sendPreviews.settleReceipt(scope, entry, result);
             if (result.status === "accepted") settleResources(draft?.resourceSelections);
+            if (result.status === REMOTE_CONTROL_OUTCOMES.notDispatched) draft?.onRefused?.();
             if (!entry.interaction) forgetPending(scope, entry.requestId);
             durablePending.current = readPending(scope);
             if (entry.sessionId === selection.current) {
@@ -1120,6 +1099,7 @@ export function useSessionController<Words extends ControllerWords>(
               if (
                 result.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
                 draft &&
+                !draft.onRefused &&
                 draft.text &&
                 !messageValue.current
               )
@@ -1207,6 +1187,7 @@ export function useSessionController<Words extends ControllerWords>(
       setNotice,
       setMessage,
       observeForkNavigation,
+      forkNavigation,
       awaitsReceiptResponse,
       setControlReady,
       recordInteractionOutcome,
@@ -1218,7 +1199,11 @@ export function useSessionController<Words extends ControllerWords>(
       manual = false,
       preserveHistory = false,
       initial = false,
+      signal?: AbortSignal,
     ): Promise<void> {
+      if (signal?.aborted) return;
+      const wait = <T>(read: Promise<T>) => waitForSessionRead(read, signal);
+      const restart = (keepHistory: boolean) => refreshCurrent(manual, keepHistory, false, signal);
       if (!desktop) setCatalogStatus((previous) => (previous === "ready" ? previous : "loading"));
       if (manual) {
         setPairingError(undefined);
@@ -1232,24 +1217,22 @@ export function useSessionController<Words extends ControllerWords>(
       const flight = { generation: g, readiness: epoch };
       refreshFlight.current = flight;
       deferredRefresh.current = undefined;
-      // Concurrent access notifications share their latest accepted read with
-      // this refresh; the full refresh still owns clearing this control fence.
+      // The full refresh owns the fence even when an access notification supersedes its read.
       refreshRequired.current = true;
       setError(!!nativeCoverage.current.historyRecoveryFailed);
       setControlReady(false);
       let historyScope: { epoch?: string } | undefined;
       let catalogOrder: number | undefined;
       try {
-        const next = await syncAccess();
+        const next = await wait(syncAccess());
         if (
           !next &&
           g === generation.current &&
           epoch === readinessEpoch.current &&
           accessRef.current?.status === "approved"
         ) {
-          // A newer catalog access read may have been discarded with its stream.
-          // This refresh still owns its fence: complete it with a fresh read.
-          await refreshCurrent(manual, preserveHistory);
+          // The newer catalog access read may have been discarded with its stream.
+          await restart(preserveHistory);
           return;
         }
         if (next?.status !== "approved") return;
@@ -1265,8 +1248,9 @@ export function useSessionController<Words extends ControllerWords>(
         }
         if (g !== generation.current) return;
         catalogOrder = beginCatalogRead();
+        const readCatalog = () => (signal ? client.catalog(signal) : client.catalog());
         const catalog =
-          cached ?? (await retryStaleCatalogRead(() => retryBusyRead(() => client.catalog())));
+          cached ?? (await wait(retryStaleCatalogRead(() => retryBusyRead(readCatalog, signal))));
         if (g !== generation.current) return;
         if (contention !== readContention.current.version)
           throw new ApiError(409, "operation_busy");
@@ -1274,24 +1258,23 @@ export function useSessionController<Words extends ControllerWords>(
           applyCatalogRead(catalog);
           if (!catalog.indexEnabled) return;
         }
-        // The full refresh still owns calibrating selected history and control
-        // readiness when a notification superseded only its catalog response.
+        // A newer catalog response does not satisfy the pending detail refresh.
         const id = selection.current;
         if (id) {
-          const viewport = scroll.current;
-          const anchor =
-            viewport &&
-            Array.from(viewport.querySelectorAll<HTMLElement>("[data-event-id]")).find(
-              (node) => node.getBoundingClientRect().bottom >= viewport.getBoundingClientRect().top,
+          const restoreAnchor =
+            isLan &&
+            keepVisibleHistoryEvent(
+              scroll.current,
+              () => generation.current === g && selection.current === id,
             );
-          const anchorId = anchor?.dataset.eventId;
-          const anchorTop = anchor?.getBoundingClientRect().top;
           const delivered = liveDelivery.current;
           const liveAtRead = controlProjection.current;
           const historyCacheEpoch = nativeCoverage.current.historyCacheEpoch;
           historyScope = { epoch: historyCacheEpoch };
-          const historyPromise = readHistory(id, g, historyCacheEpoch).then((historyRead) => {
+          const reading = readHistory(id, g, historyCacheEpoch, undefined, signal);
+          const historyPromise = reading.then((historyRead) => {
             if (
+              signal?.aborted ||
               g !== generation.current ||
               selection.current !== id ||
               historyCacheEpoch !== nativeCoverage.current.historyCacheEpoch ||
@@ -1358,27 +1341,16 @@ export function useSessionController<Words extends ControllerWords>(
                 events: mergeNativeCoverage(result.events, nativeCoverage.current),
               };
             });
-            if (isLan && viewport && anchorId && anchorTop !== undefined)
-              requestAnimationFrame(() => {
-                if (g !== generation.current || selection.current !== id) return;
-                const node = Array.from(
-                  viewport.querySelectorAll<HTMLElement>("[data-event-id]"),
-                ).find((node) => node.dataset.eventId === anchorId);
-                if (node) viewport.scrollTop += node.getBoundingClientRect().top - anchorTop;
-              });
+            if (restoreAnchor) restoreAnchor();
             return historyRead;
           });
-          const [historyRead, state] = await readHistoryAndLive(historyPromise, client.live(id));
+          const readingLive = signal ? client.live(id, signal) : client.live(id);
+          const [historyRead, state] = await wait(readHistoryAndLive(historyPromise, readingLive));
           if (g !== generation.current || selection.current !== id) return;
           if (historyCacheEpoch !== nativeCoverage.current.historyCacheEpoch) {
-            // A replaced cache requires a new calibration, never completion
-            // using the old scope's live response or history. Only the refresh
-            // still owning this fence may restart; newer controls remain fenced.
+            // A replaced cache needs a fresh read by the current fence owner.
             if (epoch === readinessEpoch.current)
-              await refreshCurrent(
-                manual,
-                preserveHistory || contention !== readContention.current.version,
-              );
+              await restart(preserveHistory || contention !== readContention.current.version);
             return;
           }
           // A sibling read saw newer admission contention. Its busy response
@@ -1415,6 +1387,7 @@ export function useSessionController<Words extends ControllerWords>(
             );
         }
       } catch (e) {
+        if (signal?.aborted) return;
         if (!historyScope || historyScope.epoch === nativeCoverage.current.historyCacheEpoch) {
           if ((e instanceof ApiError && e.code === "operation_busy") || isStaleCatalogRead(e)) {
             if (g !== generation.current || epoch !== readinessEpoch.current) return;
@@ -1424,7 +1397,7 @@ export function useSessionController<Words extends ControllerWords>(
               generation: g,
               readiness: epoch,
               sessionId: selection.current,
-              resume: () => void refreshCurrent(manual, true),
+              resume: () => void restart(true),
             };
             // Settlement may already have arrived while the busy response was
             // in transit. Consume that wakeup once; a repeated busy waits again.
@@ -1446,8 +1419,7 @@ export function useSessionController<Words extends ControllerWords>(
             fail(e, g);
           }
         } else if (g === generation.current && epoch === readinessEpoch.current)
-          await refreshCurrent(
-            manual,
+          await restart(
             preserveHistory ||
               contention !== readContention.current.version ||
               (e instanceof ApiError && e.code === "operation_busy"),
@@ -1530,6 +1502,7 @@ export function useSessionController<Words extends ControllerWords>(
     if (access?.status !== "approved" || access.protocolVersion !== 2) return;
     const observation = observeSessionCatalog({
       client,
+      taskSummary: !desktop && access?.taskSummaryVersion === 1,
       current: () =>
         accessRef.current?.status === "approved" &&
         accessRef.current.protocolVersion === 2 &&
@@ -1712,7 +1685,7 @@ export function useSessionController<Words extends ControllerWords>(
           publishSessionInvalidation(client, "", ["receipts"]);
       },
       onAdvanced: (bootId) => {
-        sessionImages.noteSessionImageBoot(client, bootId);
+        sessionImages.noteSessionImageBoot(client, bootId, "catalog");
         wakeDeferredRefresh();
       },
       onInvalidated: (domains) => publishSessionInvalidation(client, "", domains),
@@ -1732,6 +1705,7 @@ export function useSessionController<Words extends ControllerWords>(
     access?.protocolVersion,
     access?.bootId,
     access?.device?.id,
+    access?.taskSummaryVersion,
     observeCatalog,
     client,
     syncAccess,
@@ -1890,15 +1864,17 @@ export function useSessionController<Words extends ControllerWords>(
     readSettingsControls,
   });
   const choose = useCallback(
-    async (id: string, initialDraft?: string) => {
-      if (excludedIds.current.has(id)) {
+    async (id: string, initialDraft?: string | ((workspaceId: string) => string | undefined)) => {
+      if (selection.current === id) return;
+      const record = catalogSessions.current.find((session) => session.id === id);
+      if (isHiddenSelection(record, showExecutionValue.current, excludedIds.current.has(id))) {
         if (selection.current) leaveSession();
         setCatalogNotice(true);
         return;
       }
-      if (selection.current === id) return;
-      if (catalogSessions.current.find((session) => session.id === id)?.availability !== "readable")
-        return;
+      if (record?.availability !== "readable") return;
+      const draft =
+        typeof initialDraft === "function" ? initialDraft(record.workspace_id) : initialDraft;
       parkSelectedSession(id);
       warmNavigation.current.resume = undefined;
       cancelForkNavigation();
@@ -1929,7 +1905,11 @@ export function useSessionController<Words extends ControllerWords>(
       const restored = restoredDrafts.current.get(id);
       restoredDrafts.current.delete(id);
       setMessage(
-        initialDraft ?? restored ?? (canRetainPage() ? retention?.getDraft(id) : undefined) ?? "",
+        draft ??
+          restored ??
+          (canRetainPage() ? retention?.getDraft(id) : undefined) ??
+          movedText.current.get(id) ??
+          "",
       );
       setPendingSend(undefined);
       setHistoryReferences([]);
@@ -2054,6 +2034,7 @@ export function useSessionController<Words extends ControllerWords>(
       setOnline,
       leaveSession,
       cancelForkNavigation,
+      continuationDraft,
       parkSelectedSession,
       pageCache,
       canRetainPage,
@@ -2112,7 +2093,7 @@ export function useSessionController<Words extends ControllerWords>(
   }
   const earlier = createEarlierSessionHistory({
     selected,
-    busy,
+    busy: !!busyMutation,
     generation,
     selection,
     nativeCoverage,
@@ -2132,8 +2113,7 @@ export function useSessionController<Words extends ControllerWords>(
   });
   useEffect(() => {
     if (!live || live.sessionId !== selected) return;
-    // A retained stream may still deliver after its catalog entry disappears.
-    // It cannot recreate a badge outside the current readable directory.
+    // Late events from retained streams must not restore badges for unreadable sessions.
     if (readableSessionIds.current.has(selected))
       setPendingSessions((previous) => ({
         ...previous,
@@ -2251,7 +2231,10 @@ export function useSessionController<Words extends ControllerWords>(
       "requestId" | "bootId" | "sessionId" | "expectedRevision"
     > = {},
     draftItems?: OutcomeDraftItems,
+    modelDraftMode?: DraftWrite,
   ) {
+    const draftAtClick = sendDraftVersion.current?.draft;
+    const modelDraftWrite = !!modelDraftMode;
     const settingsAction = isSessionSettingsAction(action);
     const settingsLocked = (state: Live | undefined, grants = capabilities) =>
       settingsAction && settingsTurnLocked(action, fields, state, grants, selectedAgent);
@@ -2261,33 +2244,33 @@ export function useSessionController<Words extends ControllerWords>(
       accessRef.current?.device?.advancedControl === true &&
       isDismissibleOwnerWait(state, selected, fields.queuedSubmissionId);
     const dismissingOwnerWait = canDismissOwnerWait(live);
+    const scope = durableScope.current;
     if (
+      !scope ||
       mutating.current ||
       excludedIds.current.has(selected) ||
       selection.current !== selected ||
       !access ||
       !live ||
       settingsLocked(live) ||
-      (action !== "inspect" &&
-        action !== "resume" &&
-        (!online || (!controlReady && action !== "fork"))) ||
+      !sessionActionConnectionReady(action, { online, controlReady, capabilities, live, access }) ||
       capabilities?.sessionId !== selected ||
       !capabilities?.features[action]?.available ||
       (live.activity === "compacting" && blockedWhileCompacting(action)) ||
       blocksOutcome(selected, action)
-    )
+    ) {
+      if (modelDraftWrite) throw new ApiError(409, "session-state-unavailable", "not-dispatched");
       return;
-    const scope = durableScope.current;
-    if (!scope) return;
+    }
     mutating.current = true;
     let requestId = crypto.randomUUID();
     const id = selected;
     const g = generation.current;
     const accessBinding = capabilityAccessBinding(access);
     const runtimeBootId = live.runtimeBootId;
+    const sameVisit = () => generation.current === g && selection.current === id;
     const stillCurrent = () =>
-      generation.current === g &&
-      selection.current === id &&
+      sameVisit() &&
       durableScope.current === scope &&
       (desktop || !excludedIds.current.has(id)) &&
       capabilityAccessBinding(accessRef.current) === accessBinding &&
@@ -2302,30 +2285,24 @@ export function useSessionController<Words extends ControllerWords>(
       matchesQueueAppendState(live, liveValue.current) &&
       sameQueueAppendSession(session, catalogSessions.current);
     const finishPending = () => {
+      settleModelDraftReceipt(client, requestId);
       forgetPending(scope, requestId);
       if (durableScope.current === scope) durablePending.current = readPending(scope);
     };
     const settingsContext = settingsAction
-      ? {
-          sessionId: id,
-          scope,
-          requestId,
-          target: action === "open-model-picker" ? ("model" as const) : settingsNoticeGroup(fields),
-        }
+      ? describeSettingsWrite(action, fields, scope, id, requestId, modelDraftWrite)
       : undefined;
     const reportSettings = (status: SettingsNotice["status"], reason?: string) => {
       if (settingsContext) setSettingsFeedback({ ...settingsContext, status, reason });
     };
     const closeSettingsWrite = () => {
       if (desktop) setSavingSettingsFor(undefined);
-      setSettingsFeedback((previous) =>
-        previous?.scope === scope &&
-        previous.sessionId === id &&
-        previous.requestId === requestId &&
-        previous.status === "writing"
-          ? undefined
-          : previous,
-      );
+      setSettingsFeedback((previous) => closeSettingsWriteFeedback(previous, scope, id, requestId));
+    };
+    const releaseAction = () => {
+      mutating.current = false;
+      if (settingsContext) closeSettingsWrite();
+      else setBusy(false);
     };
     if (settingsContext) {
       // A desktop window can revisit this session before its settings readback settles.
@@ -2347,38 +2324,59 @@ export function useSessionController<Words extends ControllerWords>(
         ? occupancyRead.promise
         : refresh(false, true));
     }
-    // The host rechecks append capability against the current turn.
     const checked = queueAppend ? capabilities : await verifyCapabilities();
+    const next = liveValue.current;
+    const ended = action === "steer" && turnControls.steerTurnEnded(live, next, fields.turnId);
     if (
-      g !== generation.current ||
-      selection.current !== id ||
+      ended &&
+      stillCurrent() &&
+      turnControls.hostAdmitsManagedSend(access, live) &&
+      turnControls.hostAdmitsManagedSend(accessRef.current, next) &&
+      !blocksOutcome(id, "send") &&
+      typeof fields.text === "string" &&
+      (!fields.historyReferences?.length || draftItems?.historyReferences.length)
+    ) {
+      mutating.current = false;
+      try {
+        return await sendAfterSteerTurn(control, fields, draftItems, message, {
+          take: draftAtClick?.take,
+          afterEventId: pageValue.current?.events.at(-1)?.id,
+        });
+      } finally {
+        if (!mutating.current) setBusy(false);
+      }
+    }
+    if (
+      !sameVisit() ||
       capabilityAccessBinding(accessRef.current) !== accessBinding ||
-      liveValue.current?.sessionId !== id ||
-      (queueAppend ? !currentQueueScope() : liveValue.current?.status !== live.status) ||
-      settingsLocked(liveValue.current, checked) ||
-      (dismissingOwnerWait && !canDismissOwnerWait(liveValue.current)) ||
-      (liveValue.current?.activity === "compacting" && blockedWhileCompacting(action)) ||
+      next?.sessionId !== id ||
+      (queueAppend ? !currentQueueScope() : next.status !== live.status) ||
+      settingsLocked(next, checked) ||
+      (dismissingOwnerWait && !canDismissOwnerWait(next)) ||
+      (next.activity === "compacting" && blockedWhileCompacting(action)) ||
       !checked?.features[action]?.available ||
       (action === "fork" && !accessRef.current?.device?.manage) ||
       (action !== "inspect" &&
-        ((!canFork(action, checked) && (refreshRequired.current || !streamReady.current)) ||
+        ((!canActDuringRecovery(action, checked, next, accessRef.current) &&
+          (refreshRequired.current || !streamReady.current)) ||
           blocksOutcome(id, action)))
     ) {
-      if (g === generation.current && selection.current === id) {
+      if (sameVisit()) {
         const outcomeUnknown =
           blocksOutcome(id, action) ||
           checked?.features[action]?.reason === "control-outcome-unconfirmed" ||
           checked?.reason === "control-outcome-unconfirmed";
         // This fork never dispatched, but a concurrent receipt can still fence
         // the conversation. Do not replace that outcome with this local refusal.
-        const reason =
-          checked?.features[action]?.reason ?? checked?.reason ?? "session-state-unavailable";
+        const reason = ended
+          ? "steer-turn-ended"
+          : (checked?.features[action]?.reason ?? checked?.reason ?? "session-state-unavailable");
         if (settingsContext && (!desktop || !outcomeUnknown))
           reportSettings("notDispatched", reason);
         else if (!settingsContext)
-          setActionUnavailable(outcomeUnknown ? undefined : { binding: settingsBinding, reason });
+          setActionUnavailable(outcomeUnknown ? undefined : { binding: capabilityScope, reason });
         if (!settingsContext || outcomeUnknown) {
-          retryAction.sync(!outcomeUnknown && !settingsContext, {
+          retryAction.sync(!ended && !outcomeUnknown && !settingsContext, {
             sessionId: id,
             generation: g,
             action,
@@ -2388,32 +2386,22 @@ export function useSessionController<Words extends ControllerWords>(
           setNotice(outcomeUnknown ? "uncertain" : "notDispatched", undefined, action);
         }
       }
-      mutating.current = false;
-      if (settingsContext) closeSettingsWrite();
-      else setBusy(false);
+      releaseAction();
+      if (modelDraftWrite) throw new ApiError(409, "session-state-unavailable", "not-dispatched");
       return;
     }
     if (action === "settings" && Object.keys(fields).length)
-      setSettingsIntentBinding(settingsBinding);
+      setSettingsIntentBinding(capabilityScope);
     const sessionAgent = sessions.find((session) => session.id === id)?.agent;
     const perform = (body: SessionActionBody) =>
       dispatchSessionAction(client, sessionAgent, action, body);
     if (settingsContext) {
-      const expectedRevision = live.revision ?? 0;
+      const expectedRevision =
+        (modelDraftWrite ? modelRevision() : undefined) ?? live.revision ?? 0;
       const entry = { requestId, sessionId: id, kind: action, expectedRevision, runtimeBootId };
+      const matches = verifySettingsReadback(desktop, runtimeBootId, expectedRevision, liveValue);
       const readBack = () =>
-        readSettingsControls.current?.(
-          id,
-          (state) =>
-            stillCurrent() &&
-            (runtimeBootId === undefined || state.runtimeBootId === runtimeBootId) &&
-            (state.status === "outcome-unknown" ||
-              (typeof state.revision === "number" &&
-                state.revision >=
-                  (desktop
-                    ? (liveValue.current?.revision ?? 0)
-                    : Math.max(expectedRevision, liveValue.current?.revision ?? 0)))),
-        );
+        readSettingsControls.current?.(id, (state) => stillCurrent() && matches(state));
       const reconcileAfterEarlyChange = async () => {
         if (!settingsInFlight.current?.controlChanged || !stillCurrent()) return;
         activeReceipts.current.delete(requestId);
@@ -2424,9 +2412,11 @@ export function useSessionController<Words extends ControllerWords>(
       try {
         try {
           rememberPending(scope, entry);
+          trackModelDraftReceipt(client, requestId, modelDraftMode);
           durablePending.current = readPending(scope);
         } catch {
-          if (desktop) throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
+          if (desktop || modelDraftWrite)
+            throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
           if (stillCurrent()) reportSettings("notDispatched");
           return;
         }
@@ -2448,14 +2438,26 @@ export function useSessionController<Words extends ControllerWords>(
           return;
         }
         finishPending();
-        if (!stillCurrent()) return;
+        if (!stillCurrent()) return settleSettingsWriteAfterLeaving(outcome, modelDraftWrite);
         if (outcome.status === "not-dispatched")
           reportSettings(
             "notDispatched",
             sessionControlRefusalReason(sessionAgent, ...outcome.reasons),
           );
+        if (modelDraftWrite && outcome.status === "not-dispatched") throw outcome.error;
+        const written =
+          modelDraftWrite && outcome.status === "accepted"
+            ? { live, revision: expectedRevision, generation: g, fields }
+            : undefined;
+        if (
+          written &&
+          outcome.status === "accepted" &&
+          committedSettingsReceipt(committedModel, outcome.result, written)
+        )
+          return outcome.result;
         await readBack();
         if (!stillCurrent()) return;
+        rememberModelSettingsRead(committedModel, written, liveValue.current);
         if (!desktop) setCapabilitiesEpoch((value) => value + 1);
         return outcome.status === "accepted" ? outcome.result : undefined;
       } catch (error) {
@@ -2468,7 +2470,10 @@ export function useSessionController<Words extends ControllerWords>(
             ? error
             : undefined;
         if (refusal) finishPending();
-        if (!stillCurrent()) return;
+        if (!stillCurrent()) {
+          if (modelDraftWrite && refusal) throw refusal;
+          return;
+        }
         const reason =
           refusal &&
           sessionControlRefusalReason(
@@ -2476,14 +2481,14 @@ export function useSessionController<Words extends ControllerWords>(
             refusal.code,
           );
         reportSettings(refusal ? "notDispatched" : "uncertain", reason ?? refusal?.code);
+        if (modelDraftWrite && refusal) throw refusal;
         await readBack();
         if (!refusal) await reconcileAfterEarlyChange();
         return;
       } finally {
         activeReceipts.current.delete(requestId);
         settingsInFlight.current = undefined;
-        closeSettingsWrite();
-        mutating.current = false;
+        releaseAction();
       }
     }
     if (action === "inspect") {
@@ -2501,8 +2506,7 @@ export function useSessionController<Words extends ControllerWords>(
         if (generation.current === g) setError(true);
         return;
       } finally {
-        mutating.current = false;
-        setBusy(false);
+        releaseAction();
       }
     }
     const attempt = async (refreshedRevision?: number) => {
@@ -2545,6 +2549,7 @@ export function useSessionController<Words extends ControllerWords>(
       );
       finishPending();
       if (queueAppend ? !stillCurrent() : generation.current !== g) return;
+      if (action.startsWith("queue-")) publishSessionInvalidation(client, id, ["queue"]);
       retryAction.clear();
       setNotice("accepted", undefined, action);
       if (["steer", "queue-add"].includes(action)) {
@@ -2576,15 +2581,29 @@ export function useSessionController<Words extends ControllerWords>(
           detachOutcomeDraft(id, requestId);
         if (action === "fork") void refresh(false, true);
         else await refresh(false, true);
+        const ended = turnControls.steerRefusalEndsTurn(
+          action,
+          refusal,
+          live,
+          liveValue.current,
+          fields.turnId,
+        );
+        if (ended && stillCurrent()) {
+          retryAction.clear();
+          setActionUnavailable({ binding: capabilityScope, reason: "steer-turn-ended" });
+        }
       }
       return undefined;
     } finally {
       activeReceipts.current.delete(requestId);
-      mutating.current = false;
-      setBusy(false);
+      releaseAction();
     }
   }
+  const modelRevision = () =>
+    settingsRevisionForSend(committedModel.current, liveValue.current, generation.current);
   const control = createSessionControl({
+    ...sendDraftContext,
+    committedModel,
     client,
     access,
     live,
@@ -2593,37 +2612,33 @@ export function useSessionController<Words extends ControllerWords>(
     selected,
     capabilities,
     message,
+    sendPreviews,
+    keepRefusedSend: refusedSends.keep,
     sessions,
     page,
     accessRef,
     liveValue,
-    historyReferencesValue,
+    controlReadyRef,
+    controlReconciliationPending,
     generation,
-    selection,
     readinessEpoch,
     refreshRequired,
     streamReady,
     catalogSessions,
-    excludedIds,
     mutating,
     activeReceipts,
-    durableScope,
     durablePending,
     receipt,
     verifyCapabilities,
     blocksOutcome,
     interactionOutcome,
     recordInteractionOutcome,
-    inputPreviews,
     keepOutcomeDraft,
     detachOutcomeDraft,
     settleResources,
     setBusy,
-    setNotice,
     setControlReady,
     setPendingSend,
-    setMessage,
-    setHistoryReferences,
     setModal,
     refresh,
     fail,
@@ -2680,7 +2695,10 @@ export function useSessionController<Words extends ControllerWords>(
     const timer = setInterval(() => void checkContinuation(), 4000);
     return () => clearInterval(timer);
   }, [online, selected, live?.sessionId, live?.ownershipReason, live?.reason, checkContinuation]);
-  async function forkContinuation(composerDraft?: ContinuationComposerDraft) {
+  async function forkContinuation(
+    composerDraft?: ContinuationComposerDraft,
+    moveAttachments?: MoveForkAttachments,
+  ) {
     const id = selected,
       g = generation.current,
       draft = message;
@@ -2734,7 +2752,18 @@ export function useSessionController<Words extends ControllerWords>(
         return;
       // Selection starts bounded reads; navigation need not wait for them. Their
       // selected generation still protects eventual history/live completion.
-      void choose(childId, draft);
+      void choose(
+        childId,
+        moveAttachments
+          ? (workspaceId) => {
+              moveAttachments(childId, workspaceId);
+              const text = messageValue.current;
+              setMessage("");
+              if (!retention) movedText.current.set(childId, text);
+              return text;
+            }
+          : draft,
+      );
       const targetGeneration = generation.current;
       if (selection.current !== childId || targetGeneration === g) return;
       continuationDraft.current = {
@@ -2769,86 +2798,40 @@ export function useSessionController<Words extends ControllerWords>(
   const settingsWriteActive = desktop
     ? savingSettingsFor === selected
     : selectedSettingsNotice?.status === "writing";
-  const canSend =
-    controlReady &&
-    !blocksOutcome(selected, "send") &&
-    online &&
-    !busy &&
-    !settingsWriteActive &&
-    access?.protocolVersion === 2 &&
-    !!access?.experimentalEnabled &&
-    !!access.device?.send &&
-    !!live?.sendEnabled &&
-    live.sessionId === selected &&
-    sessionSendStatusAllows(turnProvider, live, capabilities, selected) &&
-    live.activity !== "compacting";
-  const canStop =
-    controlReady &&
-    !blocksOutcome(selected, "stop") &&
-    online &&
-    !busy &&
-    !settingsWriteActive &&
-    access?.protocolVersion === 2 &&
-    !!access?.experimentalEnabled &&
-    !!access.device?.send &&
-    live?.stopEnabled === true &&
-    sessionStopCapabilityAllows(live, capabilities, selected, turnProvider) &&
-    !!live.turnId;
-  const terminalReasonText =
-    live?.executionMode === "claude-follower"
-      ? claudeConnectionReason(locale, live.reason, surface)
-      : undefined;
-  const liveText = dshStatus
-    ? dshStatus.label
-    : live?.reason === "control-outcome-unconfirmed"
-      ? t.controlUnconfirmed
-      : (terminalReasonText ??
-        (live?.activity === "compacting"
-          ? contextUsageCopyForSurface(locale, surface).compacting
-          : live?.status === "idle" && (desktop || live.reason !== "handoff-required")
-            ? t.idle
-            : live?.questions?.length
-              ? interactionCopy[locale].title
-              : live?.status === "running"
-                ? t.running
-                : live?.status === "awaiting-approval" || live?.status === "waiting-approval"
-                  ? t.approval
-                  : live?.reason
-                    ? unavailableReasonText(live.reason, t)
-                    : t.unknown));
-  function addHistoryReference(reference: ResolvedHistoryReference, targetId: string) {
-    if (
-      mutating.current ||
-      targetId !== selection.current ||
-      !targetId ||
-      !accessRef.current?.device?.send ||
-      !accessRef.current?.historySearch
-    )
-      throw new Error("history_reference_unavailable");
-    const prior = historyReferencesValue.current;
-    if (
-      prior.some(
-        (item) => historyReferenceKey(item.reference) === historyReferenceKey(reference.reference),
-      )
-    )
-      return;
-    const next = [...prior, { ...reference }];
-    if (!referencesWithinBudget(next)) throw new Error("history_reference_limit");
-    setHistoryReferences(next);
-  }
+  const modelWriting = selectedSettingsFeedback?.modelDraftWrite === true;
+  const { canSend, canStop } = turnControls.sessionControlAvailability({
+    ...turnControls.sessionTurnReadiness(access, live, controlReady, online, busyMutation),
+    access,
+    live,
+    capabilities,
+    selected,
+    provider: turnProvider,
+    canWriteSend: (!settingsWriteActive || modelWriting) && !blocksOutcome(selected, "send"),
+    canWriteStop: !settingsWriteActive && !blocksOutcome(selected, "stop"),
+  });
+  const liveText = sessionLiveText(live, dshStatus?.label, t, locale, surface);
+  const addHistoryReference = historyReferenceDraft({
+    mutating,
+    selection,
+    accessRef,
+    historyReferencesValue,
+    setHistoryReferences,
+  });
+  const refusedSend = refusedSends.previews.at(0);
   return {
     historySearchOpen,
     setHistorySearchOpen,
     historyReferences,
     setHistoryReferences,
     resourceDraft,
+    attachmentDrafts: retention?.attachmentDrafts ?? localAttachmentDrafts,
     addHistoryReference,
     usageEpoch,
     settingsObservation,
     liveContentVersion,
     client,
     embedded,
-    capabilities,
+    ...capabilityView,
     forkCheckAvailable: !!(
       online &&
       access?.status === "approved" &&
@@ -2864,18 +2847,35 @@ export function useSessionController<Words extends ControllerWords>(
     settingsNotice: selectedSettingsNotice,
     settingsOnlyBlocked: !!(
       settingsWriteActive &&
+      !modelWriting &&
       online &&
       streamReady.current &&
       !refreshRequired.current
     ),
     selectedOutcomes,
     interactionOutcome,
-    detachedOutcomeDraft,
+    ...detachedOutcomeProjection,
     canContinueOutcome,
     continueOutcome,
     blocksOutcome: (action: PendingControl["kind"]) => blocksOutcome(selected, action),
     actionUnavailableReason,
     runSessionAction,
+    writeModelSettings: (fields: Partial<SessionActionBody>, mode?: DraftWrite) =>
+      !mode?.detached
+        ? runSessionAction("settings", fields, undefined, mode)
+        : writeDetachedModelDraft({
+            client,
+            scope: pendingScopeKey,
+            access,
+            live,
+            agent: managedAgentOf(selectedAgent),
+            fields,
+            ...mode,
+            desktop,
+            stillAuthorized: () =>
+              pendingScopeKey === durableScope.current &&
+              capabilityAccessBinding(access) === capabilityAccessBinding(accessRef.current),
+          }),
     canRetryNotDispatchedAction,
     retryNotDispatchedAction: () =>
       retryAction.runCurrent(selection.current, generation.current, runSessionAction),
@@ -2885,8 +2885,11 @@ export function useSessionController<Words extends ControllerWords>(
     checkContinuation,
     forkContinuation,
     takeContinuationDraft,
-    pendingSend,
-    pendingMessagePreviews: inputPreviews(selectedOutcomes, pendingScopeKey),
+    pendingSend: pendingSend ?? (refusedSend && { ...refusedSend, sessionId: selected }),
+    ...sendPreviews.projection,
+    pendingMessagePreviews: refusedSends.previews.length
+      ? [...(sendPreviews.projection.pendingMessagePreviews ?? []), ...refusedSends.previews]
+      : sendPreviews.projection.pendingMessagePreviews,
     origin,
     connection: client.connection,
     disconnect: disconnect ? disconnectImages : undefined,
@@ -2916,7 +2919,7 @@ export function useSessionController<Words extends ControllerWords>(
     streamReconnecting,
     controlReady,
     indexEnabled,
-    busy,
+    busy: !!busyMutation,
     pairingError,
     error: error || catalogObservationFailed,
     incompatible,
@@ -2939,9 +2942,12 @@ export function useSessionController<Words extends ControllerWords>(
     post,
     pair,
     earlier,
+    historyPaginationReady,
     historyDetailTurnId,
     loadingEarlier,
     control,
+    registerSendDraft,
+    keepRefusedSend: refusedSends.keep,
     current,
     currentWorkspace,
     currentTitle,

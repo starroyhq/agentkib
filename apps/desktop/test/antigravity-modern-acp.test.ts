@@ -14,12 +14,14 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ANTIGRAVITY_ACP_DISABLED } from "../../../packages/backend/src/agents/antigravity/acp-enabled";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import {
   AntigravityAcp,
   verifyAcpControlIdentity,
 } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
+import * as nativeLaunch from "../../../packages/backend/src/agents/acp/native-launch";
 import * as commands from "../../../packages/backend/src/command-resolution";
 
 const cleanups: (() => void)[] = [];
@@ -164,7 +166,7 @@ readline.createInterface({input:process.stdin}).on('line', (line) => {
       });
       return client;
     });
-  const sessions = new AntigravitySessions(environment);
+  const sessions = new AntigravitySessions(environment, () => 0);
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   cleanups.push(() => sessions.close());
   return {
@@ -185,6 +187,40 @@ readline.createInterface({input:process.stdin}).on('line', (line) => {
 }
 
 describe("Antigravity optional ACP history", () => {
+  it("invalidates a read ticket when policy changes during launch verification", async () => {
+    const cwd = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-acp-read-permit-")));
+    cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+    let revision = 1;
+    const sessions = new AntigravitySessions({}, () => revision, undefined, process.execPath);
+    cleanups.push(() => sessions.close());
+    const prepare = vi
+      .spyOn(nativeLaunch, "prepareAntigravityLaunch")
+      .mockImplementation(async (executable, permit) => {
+        const ticket = nativeLaunch.prepareDevinLaunch(executable, permit);
+        revision = 3;
+        return ticket;
+      });
+    await expect(sessions.list(cwd)).rejects.toThrow("session-unavailable");
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(process.execPath, expect.any(Function), true);
+  });
+
+  it("refuses to load history when the host switch turns off during the writer check", async () => {
+    const f = fixture();
+    let revision: number | undefined = 1;
+    const beforeReplay = vi.fn(async () => {
+      revision = undefined;
+    });
+    const sessions = new AntigravitySessions(f.environment, () => revision, beforeReplay);
+    cleanups.push(() => sessions.close());
+
+    await expect(sessions.readReplay("synthetic-session", undefined, f.workspace)).rejects.toThrow(
+      ANTIGRAVITY_ACP_DISABLED,
+    );
+    expect(beforeReplay).toHaveBeenCalledOnce();
+    expect(f.requests()).toContainEqual({ method: "session/list" });
+    expect(f.requests()).not.toContainEqual({ method: "session/load" });
+  });
+
   it("treats a missing optional server as an empty complete source without spawning a process", async () => {
     const f = fixture();
     f.executableByName.clear();
@@ -192,6 +228,7 @@ describe("Antigravity optional ACP history", () => {
     await expect(f.sessions.list(f.workspace)).resolves.toEqual({
       sessions: [],
       incomplete: false,
+      noExecutable: true,
     });
     expect(() => f.sessions.controlExecutable()).toThrow("unavailable");
   });
@@ -238,14 +275,26 @@ describe("Antigravity optional ACP history", () => {
     ).toThrow("Unverified");
   });
 
-  it("keeps standalone legacy startup and control resolution unchanged", async () => {
+  it("keeps the standalone server available for read-only history", async () => {
     const f = fixture("agy_acp_server.par");
-    expect(f.sessions.controlExecutable()).toBe(f.executable);
+    const spawn = vi.spyOn(AntigravityAcp, "spawn");
+    expect(() => f.sessions.controlExecutable()).toThrow("antigravity-cli-unavailable");
+    expect(spawn).not.toHaveBeenCalled();
     await expect(f.sessions.list(f.workspace)).resolves.toMatchObject({
       incomplete: false,
       sessions: [{ availability: "readable" }],
     });
     expect(f.requests()[0].args).toEqual([]);
+  });
+
+  it("uses the CLI when both executable types are discovered", async () => {
+    const f = fixture();
+    f.executableByName.set(
+      "agy_acp_server.par",
+      path.join(path.dirname(f.executable), "standalone"),
+    );
+    expect(f.sessions.controlExecutable()).toBe(f.executable);
+    expect(f.sessions.optionalReadCommand()).toEqual({ executable: f.executable, args: ["acp"] });
   });
 
   it("supports an explicit absolute CLI path with acp arguments", async () => {
@@ -259,6 +308,7 @@ describe("Antigravity optional ACP history", () => {
     const f = fixture("agy_acp_server.par");
     f.environment.AGENTKIB_ANTIGRAVITY_ACP_BIN = f.executable;
     f.executableByName.set("agy", f.executable);
+    expect(() => f.sessions.controlExecutable()).toThrow("antigravity-cli-unavailable");
     expect(f.sessions.optionalReadCommand()).toEqual({ executable: f.executable, args: [] });
     await f.sessions.list(f.workspace);
     expect(f.requests()[0].args).toEqual([]);
@@ -333,4 +383,11 @@ describe("Antigravity optional ACP history", () => {
       /timed out/,
     );
   });
+});
+
+// Synthetic executables exercise the transport, not the platform signature verifier.
+vi.mock("../../../packages/backend/src/agents/acp/native-launch", async (importOriginal) => {
+  const launch =
+    await importOriginal<typeof import("../../../packages/backend/src/agents/acp/native-launch")>();
+  return { ...launch, prepareAntigravityLaunch: launch.prepareDevinLaunch };
 });

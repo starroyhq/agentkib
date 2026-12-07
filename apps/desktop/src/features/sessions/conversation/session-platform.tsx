@@ -44,6 +44,8 @@ import { Sheet, SheetClose, SheetContent, SheetTitle } from "@agentkib/ui/sheet"
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@agentkib/ui/tabs";
 import { Textarea } from "@agentkib/ui/textarea";
+import { useOptionalAppDialogs } from "@/components/AppDialogProvider";
+import { createWorkspaceResumeConfirmation } from "../confirm-workspace-resume";
 import { api } from "@/core/api";
 import { conversationWords, formatDateTime } from "@/core/i18n";
 import { useOptionalAppNavigationContext } from "@/features/app/AppNavigationContext";
@@ -204,6 +206,7 @@ function PendingCenterTriggerSlot({ children }: { children: (inWindow: boolean) 
 }
 
 export function useDesktopSessionPlatform(client: WebClient): SessionPlatform {
+  const dialogs = useOptionalAppDialogs();
   const openSettings = useOptionalAppNavigationContext()?.app.openSettings;
   const hasDesktopBridge = !!globalThis.window?.agentkibDesktop;
   const isMacOS = globalThis.document?.documentElement.dataset.platform === "macos";
@@ -255,12 +258,15 @@ export function useDesktopSessionPlatform(client: WebClient): SessionPlatform {
         ? {
             isMacOS,
             requestBridge: api.claudeRequest,
+            confirmWorkspaceResume: dialogs
+              ? createWorkspaceResumeConfirmation(dialogs.confirm)
+              : undefined,
             readClipboardFiles: isMacOS ? readDesktopClipboardFiles : undefined,
             openExternal: api.openExternal,
             components: desktopComponents,
           }
         : undefined,
     }),
-    [client, hasDesktopBridge, isMacOS, openSettings],
+    [client, dialogs, hasDesktopBridge, isMacOS, openSettings],
   );
 }

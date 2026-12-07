@@ -1,7 +1,3 @@
-import type {
-  CatalogWorkspace,
-  CodexCatalogObservationResult,
-} from "../agents/codex/catalog-observation";
 import type { SessionCollection, SubagentCatalog } from "@agentkib/runtime-protocol";
 import type { AntigravityHistory } from "../agents/antigravity/antigravity-history";
 import type { ClaudeSessions } from "../agents/claude/claude-sessions";
@@ -34,6 +30,21 @@ export interface NativeCatalogListing extends NativeListing {
   /** Missing titles in bounded metadata reads do not replace previously indexed titles. */
   retainUnobservedTitles?: true;
 }
+
+export type CatalogWorkspace = { id: string; root: string };
+export type CatalogObservationInput = {
+  generation: string;
+  environment: NodeJS.ProcessEnv;
+  workspaces: CatalogWorkspace[];
+  sweep: boolean;
+};
+export type CatalogObservationResult = NativeCatalogListing & {
+  /** Only delta listings include already resolved workspace roots. */
+  placement?: {
+    roots: CatalogWorkspace[];
+    directories: Map<string, string>;
+  };
+};
 
 export interface SessionListingIssue {
   code: string;
@@ -97,7 +108,7 @@ export type SessionHistoryProvider = {
     generation: string,
     workspaces: CatalogWorkspace[],
     sweep: boolean,
-  ): Promise<CodexCatalogObservationResult>;
+  ): Promise<CatalogObservationResult>;
   listCollection?(
     collection: SessionCollection,
     matches?: (nativeRef: string) => boolean,

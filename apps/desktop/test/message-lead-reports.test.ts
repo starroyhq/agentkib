@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { rememberWorkerReport } from "../../../packages/backend/src/worker-report-ledger";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -43,6 +47,111 @@ describe("a Codex Project Agent's reports", () => {
     queue.length = 0;
     expect(await reports.send("lead", "phone", "four")).toBe(false);
     expect(calls.at(-1)).toMatchObject({ operation: "queue-add", text: "four" });
+  });
+
+  it("queues a briefing independently of the waiting and later report batches", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const queue: Record<string, unknown>[] = [];
+    const reports = new MessageLeadReports({
+      live: async () => ({ status: "running" }),
+      control: async (value) => {
+        calls.push(value);
+        if (value.operation === "queue-add")
+          queue.push({ id: String(queue.length), clientUserMessageId: value.requestId });
+        return { accepted: true };
+      },
+      queue: async () => ({ data: queue }),
+    });
+    await reports.send("lead", "phone", "waiting");
+    await reports.send("lead", "phone", "briefing", undefined, undefined, { independent: true });
+    await reports.send("lead", "phone", "one");
+    await reports.send("lead", "phone", "two");
+    expect(calls).toMatchObject([
+      { operation: "queue-add", text: "waiting" },
+      { operation: "queue-add", text: "briefing" },
+      { operation: "queue-add", text: "one" },
+      { operation: "queue-update", queuedSubmissionId: "2", text: "one\n\ntwo" },
+    ]);
+  });
+
+  it("withdraws an original merged batch by native request and replays the deletion receipt", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "agentkib-message-lead-transfer-"));
+    try {
+      const sessionId = "lead";
+      const deviceId = "device";
+      const queue: Record<string, unknown>[] = [];
+      const receipts = new Map<
+        string,
+        { found: true; status: string; sessionId: string; operation: unknown }
+      >();
+      const controls = {
+        dataDir: () => dataDir,
+        receipt: (id: string) => receipts.get(id) ?? { found: false },
+        live: async () => ({ status: "running", revision: 4, runtimeBootId: "boot" }),
+        queue: async () => ({ data: queue }),
+        control: vi.fn(async (command: Record<string, unknown>) => {
+          const { operation, requestId, text } = command;
+          if (operation === "queue-add") {
+            queue.push({
+              id: "queued",
+              status: "pending",
+              clientUserMessageId: requestId,
+              input: text,
+            });
+          } else if (operation === "queue-update") {
+            queue[0]!.input = text;
+          } else {
+            expect(command).toMatchObject({
+              operation: "queue-delete",
+              sessionId,
+              deviceId,
+              queuedSubmissionId: "queued",
+              expectedRevision: 4,
+              runtimeBootId: "boot",
+            });
+            queue.splice(0);
+          }
+          receipts.set(String(requestId), {
+            found: true,
+            status: "accepted",
+            sessionId,
+            operation,
+          });
+          return { accepted: true };
+        }),
+      };
+      const reports = new MessageLeadReports(controls);
+      const first = randomUUID();
+      const second = randomUUID();
+      const derived = randomUUID();
+      for (const [reportId, text] of [
+        [first, "First"],
+        [second, "Second"],
+      ] as const)
+        rememberWorkerReport(dataDir, sessionId, { reportId, text, kind: "lead-briefing" });
+      await reports.send(sessionId, deviceId, "First", undefined, first, { requestId: derived });
+      await reports.send(sessionId, deviceId, "Second", undefined, second);
+      const [batch] = await reports.transferQueued(sessionId);
+      expect(batch).toMatchObject({ id: first, mergedIds: [second], text: "First\n\nSecond" });
+      const target = { sessionId, requestId: derived };
+      expect(
+        await reports.checkTransferredReport(target, first, deviceId, true, {
+          ...batch!,
+          text: "Stale",
+        }),
+      ).toBe("unknown");
+      expect(controls.control).toHaveBeenCalledTimes(2);
+      expect(await reports.checkTransferredReport(target, first, deviceId, true, batch!)).toBe(
+        "clear",
+      );
+      const reopened = new MessageLeadReports(controls);
+      expect(await reopened.checkTransferredReport(target, first, deviceId, true, batch!)).toBe(
+        "clear",
+      );
+      expect(controls.control).toHaveBeenCalledTimes(3);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it("throw what refused them, so delegation pauses with the report held", async () => {

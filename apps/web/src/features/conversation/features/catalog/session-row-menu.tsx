@@ -10,9 +10,13 @@ import { sessionCopyForSurface, sessionReason } from "../../session-copy";
 
 function DeleteDialog({ children, footer, ...props }: ComponentProps<typeof Dialog>) {
   return (
-    <Dialog {...props}>
+    <Dialog
+      {...props}
+      showCloseButton={false}
+      className="sm:max-w-lg [&>p]:-mt-2 [&>p]:p-0 [&>p]:text-sm"
+    >
       {children}
-      <div className="flex justify-end gap-2">{footer}</div>
+      <div className="flex flex-wrap justify-end gap-2 [&>button]:h-11">{footer}</div>
     </Dialog>
   );
 }
@@ -22,11 +26,13 @@ export function SessionRowMenu({
   pinOnly = false,
   sidebar = false,
   onOpenFork,
+  onRemovedFromList,
 }: {
   session: ConversationSessionSummary;
   pinOnly?: boolean;
   sidebar?: boolean;
   onOpenFork?: () => void;
+  onRemovedFromList?: (sessionId: string) => void;
 }) {
   const { client, locale, refresh, dropDeletedSession, applySessionReadState, access, error } =
     useSession();
@@ -68,6 +74,10 @@ export function SessionRowMenu({
       DeleteDialog={DeleteDialog}
       errorMessage={reason}
       onChanged={() => void refresh(true)}
+      onRemovedFromList={() => {
+        onRemovedFromList?.(session.id);
+        void refresh(true);
+      }}
       onDeleted={() => {
         dropDeletedSession(session.id);
         void refresh(true);

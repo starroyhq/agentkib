@@ -151,12 +151,15 @@ it.skipIf(!["darwin", "linux"].includes(process.platform))(
       await client.connect(new StreamableHTTPClientTransport(url));
       const { tools } = await client.listTools();
       expect(tools.map(({ name }: { name: string }) => name)).toEqual([
+        "worker_review",
         "worker_list",
         "worker_send",
         "worker_read",
         "worker_settings",
         "worker_stop",
         "worker_restart",
+        "worker_notice",
+        "worker_usertodo",
       ]);
       const call = async (name: string, input: Record<string, unknown> = {}) =>
         JSON.parse((await client.callTool({ name, arguments: input })).content[0].text);

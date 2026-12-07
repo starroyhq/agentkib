@@ -32,6 +32,7 @@ import { readControlReceipt } from "../../../packages/backend/src/control-receip
 import {
   claimManagedCommand,
   dispatchManagedCommand,
+  withManagedLedgerReader,
 } from "../../../packages/backend/src/managed-ledger";
 import {
   OrchestrationService,
@@ -469,6 +470,23 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       host.update(first, (state) => {
         state.paused = true;
         state.reason = "user-paused";
+        state.usageLimit = {
+          agent: "claude-code",
+          resetsAt: Date.now() + 60_000,
+          continueAt: null,
+          kind: "five-hour",
+          scope: null,
+          message: "Synthetic quota hold",
+          manual: "off",
+          autoContinues: 0,
+          deviceId: "agentkib-local-owner",
+          bootId: f.owner.bootId,
+        };
+      });
+      const stale = sessions[2]!.id;
+      host.update(stale, (state) => {
+        state.paused = true;
+        state.reason = "user-paused";
       });
       const probe = vi.spyOn(ClaudeSessionOwnerProbe.prototype, "check");
       const readHostState = vi.spyOn(ClaudeHostStateStore.prototype, "read");
@@ -478,12 +496,24 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(readHostState).not.toHaveBeenCalled();
       for (const { id } of sessions)
         expect(existsSync(path.join(f.root, "claude-managed", `${id}.lock`))).toBe(false);
+      const stored = withManagedLedgerReader(f.root, (database) =>
+        database.prepare("SELECT record FROM claude_host_states WHERE session_id=?").get(stale),
+      );
+      expect(JSON.parse(String(stored?.record))).toMatchObject({
+        paused: true,
+        reason: "user-paused",
+        work: [],
+      });
 
-      // Targeted list requests still return the session's full schedule even when it's empty.
+      // Targeted calls return full state. A quota hold keeps the explicit pause, while a
+      // stale pause on another empty session must not add it to the global candidate list.
       expect(await f.owner.request({ operation: "schedule-list", sessionId: first })).toMatchObject(
         {
           sessions: [{ sessionId: first, paused: true, next: null }],
         },
+      );
+      expect(await f.owner.request({ operation: "schedule-list", sessionId: stale })).toMatchObject(
+        { sessions: [{ sessionId: stale, paused: false, next: null }] },
       );
       const queued = sessions[1]!.id;
       await expect(f.control(queued, "queue-add", { text: "Next task" })).resolves.toMatchObject({

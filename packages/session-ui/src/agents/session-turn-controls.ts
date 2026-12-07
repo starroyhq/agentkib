@@ -1,6 +1,10 @@
+import type { SessionMutation } from "../session-control";
 import {
   REMOTE_ERROR_CODES,
+  type Access,
+  type ApiError,
   type Live,
+  type SessionAction,
   type SessionCapabilities,
   type SessionProviderDeclaration,
 } from "@agentkib/web-client";
@@ -75,5 +79,118 @@ export function sessionStopCapabilityAllows(
     (live.sessionId === selected &&
       capabilities?.sessionId === selected &&
       capabilities.features.stop?.available === true)
+  );
+}
+
+export function sessionControlAvailability({
+  ready,
+  sendReady = ready,
+  access,
+  live,
+  capabilities,
+  selected,
+  provider,
+  canWriteSend,
+  canWriteStop,
+}: {
+  ready: boolean;
+  sendReady?: boolean;
+  access?: Access;
+  live?: Live;
+  capabilities?: SessionCapabilities;
+  selected: string;
+  provider?: SessionProviderDeclaration;
+  canWriteSend: boolean;
+  canWriteStop: boolean;
+}) {
+  const permitted =
+    access?.protocolVersion === 2 && access.experimentalEnabled && access.device?.send;
+  return {
+    canSend: !!(
+      permitted &&
+      sendReady &&
+      canWriteSend &&
+      live?.sendEnabled &&
+      live.sessionId === selected &&
+      sessionSendStatusAllows(provider, live, capabilities, selected) &&
+      live.activity !== "compacting"
+    ),
+    canStop: !!(
+      permitted &&
+      ready &&
+      canWriteStop &&
+      live?.stopEnabled === true &&
+      sessionStopCapabilityAllows(live, capabilities, selected, provider) &&
+      live.turnId
+    ),
+  };
+}
+
+export function sessionTurnReadiness(
+  access: Access | undefined,
+  live: Live | undefined,
+  controlReady: boolean,
+  online: boolean,
+  mutation: SessionMutation,
+) {
+  return {
+    ready: controlReady && online && (!mutation || mutation === "send"),
+    sendReady: (controlReady || hostAdmitsManagedSend(access, live)) && online && !mutation,
+  };
+}
+
+export function hostAdmitsManagedSend(access: Access | undefined, live: Live | undefined) {
+  return (
+    (access?.sendAdmissionVersion ?? 0) >= 1 &&
+    live?.executionMode === "claude-managed" &&
+    (live.sendAdmissionVersion ?? 0) >= 1
+  );
+}
+
+export function steerTurnEnded(previous: Live, next: Live | undefined, turnId?: string) {
+  return (
+    !!turnId &&
+    previous.turnId === turnId &&
+    previous.status === "running" &&
+    next?.status === "idle" &&
+    next.sessionId === previous.sessionId &&
+    next.executionMode === previous.executionMode &&
+    next.runtimeBootId === previous.runtimeBootId &&
+    next.revision >= previous.revision
+  );
+}
+
+/** Older hosts reject stale steer requests without the specific end-of-turn reason. */
+export function steerRefusalEndsTurn(
+  action: SessionAction,
+  error: Pick<ApiError, "code" | "reason"> | undefined,
+  previous: Live,
+  next: Live | undefined,
+  turnId?: string,
+) {
+  if (action !== "steer" || !error) return false;
+  if (error.code === REMOTE_ERROR_CODES.turnEnded || error.reason === REMOTE_ERROR_CODES.turnEnded)
+    return true;
+  return (
+    !error.reason &&
+    (error.code === REMOTE_ERROR_CODES.staleState ||
+      error.code === REMOTE_ERROR_CODES.turnUnavailable ||
+      error.code === REMOTE_ERROR_CODES.controlPreflightRejected ||
+      error.code === REMOTE_ERROR_CODES.capabilityUnavailable) &&
+    steerTurnEnded(previous, next, turnId)
+  );
+}
+
+export function sameModelSendState(previous: Live, current: Live) {
+  return (
+    previous.sessionId === current.sessionId &&
+    previous.runtimeBootId === current.runtimeBootId &&
+    previous.executionMode === current.executionMode &&
+    previous.execution?.owner === current.execution?.owner &&
+    previous.connectionGeneration === current.connectionGeneration &&
+    previous.executionLocation === current.executionLocation &&
+    previous.ownershipReason === current.ownershipReason &&
+    previous.status === current.status &&
+    previous.turnId === current.turnId
   );
 }

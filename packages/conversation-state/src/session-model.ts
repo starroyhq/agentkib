@@ -203,6 +203,7 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
   const scope = pagination?.nativeBlockScopes;
   const source = pagination?.blockSourceScope;
   const snapshotSource = conversationBlockSourceScope(coverage.snapshotBlockSourceScope);
+  const sameNativeSnapshot = source !== undefined && snapshotSource === source;
   history = retainHistoryForSource(history, pagination);
   // A later item upsert cannot add proof to an earlier complete-turn assertion.
   const authoritative = coverage.authoritativeTurnIds.filter((turn) => {
@@ -230,7 +231,16 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
     const atWireId = source || scope?.size ? loaded.byId.get(item.id) : undefined;
     if (atWireId && verifiedHistoryPrecedesOverlay(atWireId, item, pagination)) {
       visibleIds ??= new Set(visible.map(({ id }) => id));
-      if (visibleIds.has(item.id)) return [];
+      if (visibleIds.has(item.id)) {
+        // Keep verified overlaps in snapshot order without using their payload.
+        // Dropping them would append the snapshot's older rows at the tail.
+        return sameNativeSnapshot &&
+          !item.ephemeral &&
+          item.kind === atWireId.kind &&
+          pagination?.rawHistoryIds?.has(item.id)
+          ? [atWireId]
+          : [];
+      }
     }
     const existing = loaded.match(item);
     const block = conversationBlockKey(item);
@@ -269,12 +279,56 @@ export function mergeNativeCoverage(history: ConversationEvent[], coverage: Nati
   // The native projection is ordered even when its bounded window does not
   // cover an entire turn. Identity-only appends would move older recovered
   // rows behind the tail and move new live rows ahead of covered history.
-  return mergeOrderedPersistedHistory(
+  const merged = mergeOrderedPersistedHistory(
     visible,
     native,
     "latest",
     coverage.preserveItemsOutsideCoverage,
   );
+  const nativeIds = pagination?.rawHistoryIds;
+  return source && nativeIds && (snapshotSource === undefined || sameNativeSnapshot)
+    ? orderTurnOpeners(merged, nativeIds, source, sameNativeSnapshot)
+    : merged;
+}
+
+function orderTurnOpeners(
+  items: ConversationEvent[],
+  nativeIds: ReadonlySet<string>,
+  source: string,
+  sameNativeSnapshot: boolean,
+): ConversationEvent[] {
+  const firstResponseItem = new Map<string, number>();
+  const openers = new Map<number, ConversationEvent>();
+  const moved = new Set<number>();
+  for (const [index, item] of items.entries()) {
+    const turn = item.turn_id;
+    if (!turn) continue;
+    if (
+      (item.kind === "agent-message" || item.kind === "tool-summary") &&
+      (sameNativeSnapshot || conversationBlockIdentity(item.block_identity)?.scope === source) &&
+      !firstResponseItem.has(turn)
+    ) {
+      firstResponseItem.set(turn, index);
+    } else if (
+      item.kind === "user-message" &&
+      !item.ephemeral &&
+      item.id === turn &&
+      nativeIds.has(item.id)
+    ) {
+      const first = firstResponseItem.get(turn);
+      if (first === undefined) continue;
+      // The raw turn starts here. The stream can see output before its
+      // bounded native snapshot has caught up to the input.
+      openers.set(first, item);
+      moved.add(index);
+    }
+  }
+  if (!moved.size) return items;
+  return items.flatMap((item, index) => {
+    if (moved.has(index)) return [];
+    const opener = openers.get(index);
+    return opener ? [opener, item] : [item];
+  });
 }
 
 /** A final answer alone does not prove that a bounded history page covers its whole turn. */
@@ -428,13 +482,16 @@ export function mergeOrderedPersistedHistory(
 export function isValidMessage(message: string, hasAttachments = false, limitBytes?: number) {
   return (!!message.trim() || hasAttachments) && sessionMessageFits(message, limitBytes);
 }
-/** A fresh latest page replaces transient availability warnings, but not diagnostics for retained rows. */
+export const CLAUDE_MISSING_HISTORY_WARNING = "CLAUDE_TRANSCRIPT_MISSING";
+
+/** A fresh latest page replaces source availability warnings, but not diagnostics for retained rows. */
 export function mergeLatestHistoryWarnings(
   previous: readonly string[] | undefined,
   latest: readonly string[],
 ): string[] {
   const retained = previous?.filter(
     (warning) =>
+      warning !== CLAUDE_MISSING_HISTORY_WARNING &&
       warning !== REMOTE_ERROR_CODES.dshHistoryTimeout &&
       warning !== REMOTE_ERROR_CODES.dshHistoryUnavailable,
   );

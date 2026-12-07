@@ -4,12 +4,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,11 +26,16 @@ import {
   type HomeSession,
 } from "@agentkib/session-catalog";
 import { DevinManagedRunner } from "../../../packages/backend/src/agents/devin/devin-managed-runner";
+import { DevinRoleLogin } from "../../../packages/backend/src/agents/devin/devin-role-login";
+import { DevinWorkspaceTrust } from "../../../packages/backend/src/agents/devin/devin-workspace-trust";
 import type { DevinSessionProvider } from "../../../packages/backend/src/agents/devin/session-provider";
+import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { ACP_INLINE_ATTACHMENT_LIMIT } from "../../../packages/backend/src/acp-prompt-attachments";
 import { Commands } from "../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { ConversationReadStates } from "../../../packages/backend/src/conversation-read-state";
+import * as runtimeDiagnostics from "../../../packages/backend/src/local-runtime-activity";
+import type { LocalRuntimeTraceEvent } from "../../../packages/backend/src/local-runtime-trace";
 import {
   acknowledgeDispatchedManagedCommand,
   readManagedUsageLimit,
@@ -91,13 +99,23 @@ function fixture(userDelegationPaused?: (sessionId: string) => boolean) {
     executable,
     `#!/bin/sh
 dir="\${0%/*}"
+if [ "$1" = "--version" ]; then
+  echo probe >> "$dir/version.log"
+  if [ -f "$dir/version" ]; then cat "$dir/version"; else echo "devin 3000.14.30833 (a165b2eb0a68)"; fi
+  if [ -f "$dir/version-warning" ]; then cat "$dir/version-warning" >&2; fi
+  exit 0
+fi
 if [ "$1" = "auth" ]; then
   echo probe >> "$dir/auth.log"
   if [ -f "$dir/logged-out" ]; then echo "Not logged in."; exit 1; fi
   echo "Logged in as tester"; exit 0
 fi
 if [ "$1" = "models" ]; then cat "$dir/models.json"; exit; fi
-if [ "$1" = "acp" ]; then exec "${process.execPath}" "$dir/acp.cjs"; fi
+if [ "$1" = "acp" ]; then
+  if [ "$2" = "--help" ]; then echo "--process-model in-process"; exit 0; fi
+  echo "$*" >> "$dir/acp-argv.log"
+  exec "${process.execPath}" "$dir/acp.cjs"
+fi
 if [ $# -eq 0 ]; then echo start >> "$dir/usage.log"; exec "${process.execPath}" "$dir/repl.mjs"; fi
 while [ $# -gt 0 ]; do
   if [ "$1" = "--prompt-file" ]; then cat "$2" >> "$dir/prompts.log"; echo >> "$dir/prompts.log"; shift; fi
@@ -163,6 +181,9 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
       protocolVersion: 1,
       agentCapabilities: { loadSession: true, ...(promptCapabilities && { promptCapabilities }) },
     } });
+  }
+  if ((method === "session/new" || method === "session/load") && read("refuse-attach")) {
+    return send({ jsonrpc: "2.0", id, error: { code: -32603, message: read("refuse-attach") } });
   }
   if (method === "session/new") return send({ jsonrpc: "2.0", id, result: { sessionId: read("new-session-id") ?? "new-otter", configOptions: options("") } });
   if (method === "session/load") { append("resume.log", params.sessionId); return send({ jsonrpc: "2.0", id, result: { configOptions: options(params.sessionId) } }); }
@@ -265,6 +286,8 @@ process.on("SIGHUP", () => process.exit(0));
     USERPROFILE: root,
     CODEX_HOME: path.join(root, "codex"),
     DEVIN_SESSIONS_DIR: path.join(root, "devin"),
+    XDG_DATA_HOME: path.join(root, "xdg-data"),
+    XDG_CONFIG_HOME: path.join(root, "xdg-config"),
     PATH: `${bin}:/usr/bin:/bin`,
   };
   const commands = new Commands();
@@ -335,6 +358,12 @@ process.on("SIGHUP", () => process.exit(0));
     history,
     events,
     turn,
+    trustMarker: path.join(environment.XDG_DATA_HOME, "devin", "cli", "trusted_workspaces.json"),
+    version: (value: string) => {
+      writeFileSync(path.join(bin, "version"), value);
+      // A changed installed build invalidates the version proof.
+      chmodSync(executable, 0o711);
+    },
     requireApproval: () => writeFileSync(path.join(bin, "turn-approval"), "1"),
     usage,
     models,
@@ -407,6 +436,23 @@ process.on("SIGHUP", () => process.exit(0));
   return f;
 }
 
+it("blocks disabled Devin at registered runtime and scheduler entry points", async () => {
+  const f = fixture();
+  f.environment.AGENTKIB_DISABLED_SESSION_PROVIDERS = "devin";
+  await f.restart();
+  await expect(f.live()).rejects.toThrow("unsupported-session-provider");
+  await expect(f.web.managedControl({ operation: "send", sessionId: f.id })).rejects.toThrow(
+    "unsupported-session-provider",
+  );
+  await expect(f.web.serialScheduleList()).resolves.toEqual([]);
+  await expect(
+    Promise.resolve(f.web.devinSessionProvider().projectAgentRefusal(f.id)),
+  ).resolves.toBe("session-unavailable");
+  expect(f.log("auth.log")).toBe("");
+  expect(f.log("initialize.log")).toBe("");
+  expect(f.log("prompts.log")).toBe("");
+});
+
 it.runIf(process.platform !== "win32")(
   "reports an indexed but logged-out Devin session without spawning ACP",
   async () => {
@@ -422,6 +468,126 @@ it.runIf(process.platform !== "win32")(
 );
 
 describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", () => {
+  it("does not launch or dispatch a Devin build that is too old for ACP login", async () => {
+    const f = fixture();
+    f.version("devin 3000.12.59 (aabbcc)");
+    const refusal = () => f.web.devinSessionProvider().projectAgentRefusal(f.id);
+    await expect(refusal()).resolves.toBe("devin-cli-update-required");
+    expect(await f.send("Do not send")).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "devin-cli-update-required",
+    });
+    expect(f.log("version.log")).toBe("probe\n");
+    expect(f.log("auth.log")).toBe("");
+    expect(f.log("acp-argv.log")).toBe("");
+    expect(f.log("prompts.log")).toBe("");
+  });
+
+  it("reports an unrecognized CLI version before attempting login", async () => {
+    const f = fixture();
+    f.version("unexpected build identifier\ndevin 3001.0.11");
+    await expect(f.web.devinSessionProvider().projectAgentRefusal(f.id)).resolves.toBe(
+      "devin-cli-unavailable",
+    );
+    expect(f.log("auth.log")).toBe("");
+  });
+
+  it("uses an owned in-process ACP and scopes trust evidence to an unchanged native store", async () => {
+    const f = fixture();
+    f.version("devin v3001.0.11 (75828d707425)\nBuild notes");
+    writeFileSync(path.join(f.root, "bin", "version-warning"), "Update warning\n");
+    mkdirSync(path.dirname(f.trustMarker), { recursive: true });
+    writeFileSync(f.trustMarker, "opaque synthetic vendor state");
+    const refusal = () => f.web.devinSessionProvider().projectAgentRefusal(f.id);
+    await expect(refusal()).resolves.toBe("devin-workspace-trust-unverified");
+    expect(f.log("acp-argv.log")).toBe("");
+    const ended = Promise.withResolvers<void>();
+    f.web.observeLanes({ waiting: () => {}, turnEnded: () => ended.resolve() });
+    expect(await f.send("Explicit send")).toMatchObject({ accepted: true });
+    await ended.promise;
+    await expect(refusal()).resolves.toBeUndefined();
+    expect(f.log("acp-argv.log")).toBe("acp --process-model in-process\n");
+    expect(readFileSync(f.trustMarker, "utf8")).toBe("opaque synthetic vendor state");
+    writeFileSync(f.trustMarker, "changed opaque state");
+    await expect(refusal()).resolves.toBe("devin-workspace-trust-unverified");
+
+    writeFileSync(path.join(f.root, "bin", "logged-out"), "");
+    expect(await f.send("Fresh account check")).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "devin-login-required",
+    });
+    expect(f.log("prompts.log")).toBe("Explicit send\n");
+    expect(f.log("acp-argv.log")).toBe("acp --process-model in-process\n");
+  });
+
+  it("lets native workspace trust or a lock acquired at load refuse before dispatch", async () => {
+    const f = fixture();
+    for (const [text, reason] of [
+      ["Error: this workspace is untrusted", "devin-workspace-untrusted"],
+      ["Error: session is locked", "session-open-elsewhere"],
+    ]) {
+      writeFileSync(path.join(f.root, "bin", "refuse-attach"), text!);
+      expect(await f.send("Do not send")).toMatchObject({
+        accepted: false,
+        reason,
+        controlOutcome: "not-dispatched",
+      });
+    }
+    expect(f.log("prompts.log")).toBe("");
+  });
+
+  it("finishes the resident Devin turn after disabling and holds the queue after reopening", async () => {
+    const f = fixture();
+    const policy = f.web.providerSettings;
+    const ended = Promise.withResolvers<unknown[]>();
+    f.web.observeLanes({ waiting: () => {}, turnEnded: (...args) => ended.resolve(args) });
+    expect(policy.request({ action: "disable-impact", agent: "devin" })).toMatchObject({
+      status: "ok",
+      impact: { total: 0 },
+    });
+    expect(f.log("initialize.log")).toBe("");
+    f.turn({ hold: true });
+    expect(await f.send("Already running")).toMatchObject({ accepted: true });
+    expect(await f.control("queue-add", { text: "Keep pending" })).toMatchObject({
+      accepted: true,
+    });
+    const disable = {
+      action: "change",
+      agent: "devin",
+      enabled: false,
+      expectedRevision: 0,
+    } as const;
+    const blocked = policy.request(disable);
+    expect(blocked).toMatchObject({
+      status: "confirmation-required",
+      impact: { total: 1, objects: [{ id: f.id, kind: "running" }] },
+    });
+    if (blocked.status !== "confirmation-required") throw new Error("missing confirmation");
+    expect(
+      policy.request({ ...disable, confirmationToken: blocked.impact.confirmationToken }).status,
+    ).toBe("ok");
+    await expect(f.live()).rejects.toThrow("unsupported-session-provider");
+    await expect(f.web.serialScheduleList()).resolves.toEqual([]);
+    f.turn();
+    const [id, , outcome, , , , , resident] = await ended.promise;
+    expect([id, outcome, resident]).toEqual([f.id, "completed", true]);
+    await f.restart();
+    await expect(f.live()).rejects.toThrow("unsupported-session-provider");
+    expect(
+      f.web.providerSettings.request({ ...disable, enabled: true, expectedRevision: 1 }).status,
+    ).toBe("ok");
+    expect(
+      await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+    ).toMatchObject({
+      paused: true,
+      data: [{ status: "pending", text: "Keep pending" }],
+    });
+    expect(f.log("prompts.log").trim().split("\n")).toEqual(["Already running"]);
+    expect(await f.control("queue-resume")).toMatchObject({ accepted: true });
+  }, 15_000);
+
   it("exposes the host's reorder operation while native queue steer remains unavailable", async () => {
     const f = fixture();
     const features = await f.features();
@@ -1000,6 +1166,10 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
 
   it("explains a usage limit whose reset Devin's /usage does not tell, with no continue", async () => {
     const f = fixture();
+    const failure = Promise.withResolvers<LocalRuntimeTraceEvent>();
+    vi.spyOn(runtimeDiagnostics, "recordLocalRuntimeTrace").mockImplementation((event) => {
+      if (event.kind === "devin-usage-probe") failure.resolve(event);
+    });
     f.turn({ stderr: `Error: ${WEEKLY_QUOTA}\n`, code: 1 });
     await f.send("Hello");
     expect(await f.ended()).toMatchObject({
@@ -1014,7 +1184,13 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
       },
     });
     // `/usage` was asked once, in a terminal of its own, and said it has no data.
-    await vi.waitFor(() => expect(f.log("usage.log")).toBe("start\n"));
+    expect(await failure.promise).toEqual({
+      kind: "devin-usage-probe",
+      stage: "no-quota-data",
+      cliVersion: "3000.14.30833",
+    });
+    expect(f.log("usage.log")).toBe("start\n");
+    expect(f.log("version.log")).toBe("probe\n");
     const features = await f.features();
     expect(features["usage-limit-continue"]?.available).toBe(false);
     expect(features["usage-limit-cancel"]?.available).toBe(false);
@@ -1035,6 +1211,8 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         vi.spyOn(Math, "random").mockReturnValue(0);
         let paused = pauseDelegation;
         const f = fixture(() => paused);
+        const taskStarted = vi.fn();
+        f.web.observeLanes({ taskStarted, turnEnded: vi.fn(), waiting: vi.fn() });
         const resetsAt = minuteAfter(60 * 60_000);
         f.usage(usageLine("Daily", 100, resetsAt), usageLine("Weekly", 64, resetsAt + 86_400_000));
         f.turn({ stderr: `Error: ${DAILY_QUOTA}\n`, code: 1 });
@@ -1079,7 +1257,12 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         await vi.waitFor(async () => expect((await f.live()).usageLimit ?? null).toBeNull(), {
           timeout: 10_000,
         });
-        expect((await f.ended()).usageLimit ?? null).toBeNull();
+        const continuation = await f.ended();
+        expect(continuation.usageLimit ?? null).toBeNull();
+        expect(continuation.completedTurnId).not.toBe(completedTurnId);
+        expect(taskStarted.mock.calls).toEqual([
+          [f.id, expect.any(String), continuation.completedTurnId, undefined, true],
+        ]);
         expect(readManagedUsageLimit(f.root, f.id)).toBeNull();
       },
     );
@@ -1493,9 +1676,16 @@ describe.runIf(process.platform !== "win32")("restart of a managed Devin Worker"
 });
 
 describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
-  function project(f: ReturnType<typeof fixture>) {
+  function project(f: ReturnType<typeof fixture>, providerEligibility = false) {
     const lead = "fixture-lead";
     const reports: string[] = [];
+    const session = (id: string) =>
+      id === f.id ? { agent: "devin" as const, workspaceId: "workspace", title: null } : null;
+    const roles = projectAgentRoleAdapters({
+      session,
+      web: async (read) => await read(f.web),
+      antigravityEnabled: false,
+    });
     const orchestration = new OrchestrationService(
       f.root,
       "fixture-boot",
@@ -1504,8 +1694,13 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
         live: () => f.live(),
         events: async (_sessionId, limit) => f.history.slice(-limit),
         endedTurns: (id) => f.web.devinEndedTurns(id),
-        session: (id) =>
-          id === f.id ? { agent: "devin", workspaceId: "workspace", title: null } : null,
+        session,
+        ...(providerEligibility && {
+          projectAgentRole: (id, role, live, purpose) =>
+            id === lead
+              ? Promise.resolve({ executionSide: "agentkib" })
+              : roles(id, role, live, purpose),
+        }),
         managed: async () => true,
         workspaces: () => [{ id: "workspace", name: "Fixture" }],
       },
@@ -1519,6 +1714,7 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
     return {
       orchestration,
       reports,
+      options: () => orchestration.assignmentOptions(lead, "workspace", [f.id]),
       assign: () =>
         orchestration.assignWorkers({
           sessionId: lead,
@@ -1530,6 +1726,202 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
         JSON.parse((await orchestration.call(lead, name, input)).text),
     };
   }
+
+  it.each(["indexed hint", "cold index"])(
+    "disables assignment until an external Devin writer exits (%s)",
+    async (source) => {
+      const f = fixture();
+      const { options, assign } = project(f, true);
+      const login = vi.spyOn(DevinRoleLogin.prototype, "readiness");
+      const trust = vi.spyOn(DevinWorkspaceTrust.prototype, "read").mockResolvedValue("trusted");
+      const resolve = vi.mocked(f.readers.resolve);
+      resolve.mockRejectedValue(new Error("assignment must not open Devin history"));
+      if (source === "cold index")
+        vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(undefined);
+      const fake = path.join(f.root, "desktop", "Devin");
+      mkdirSync(path.dirname(fake));
+      copyFileSync("/bin/sleep", fake);
+      chmodSync(fake, 0o755);
+      const writer = spawn(fake, ["30"], { stdio: "ignore" });
+      const exited = once(writer, "exit");
+      try {
+        await once(writer, "spawn");
+        const locks = path.join(f.environment.DEVIN_SESSIONS_DIR, "cli", "session_locks");
+        mkdirSync(locks, { recursive: true });
+        const marker = path.join(locks, "brisk-otter.lock");
+        writeFileSync(marker, String(writer.pid));
+        await expect(options()).resolves.toMatchObject({
+          candidates: [
+            {
+              sessionId: f.id,
+              reason: "session-open-elsewhere",
+              eligibility: {
+                executionSide: "external",
+                availability: { available: false, reason: "session-open-elsewhere" },
+                actions: { send: false },
+              },
+            },
+          ],
+        });
+        await expect(assign()).rejects.toThrow("session-open-elsewhere");
+        expect(login).not.toHaveBeenCalled();
+        expect(trust).not.toHaveBeenCalled();
+        writer.kill();
+        await exited;
+        expect(existsSync(marker)).toBe(true);
+        await expect(options()).resolves.toMatchObject({
+          candidates: [{ sessionId: f.id, reason: null }],
+        });
+        await expect(assign()).resolves.toMatchObject({ designated: true });
+        expect(login).toHaveBeenCalledTimes(2);
+        expect(resolve).not.toHaveBeenCalled();
+        expect(f.log("initialize.log")).toBe("");
+        expect(f.log("prompts.log")).toBe("");
+      } finally {
+        if (writer.exitCode === null && writer.signalCode === null) writer.kill("SIGKILL");
+        await exited;
+      }
+    },
+  );
+
+  async function establishAssignment(f: ReturnType<typeof fixture>) {
+    mkdirSync(path.dirname(f.trustMarker), { recursive: true });
+    writeFileSync(f.trustMarker, "synthetic workspace trust");
+    expect(await f.send("Establish workspace proof")).toMatchObject({ accepted: true });
+    await f.ended();
+    const lead = project(f, true);
+    await expect(lead.assign()).resolves.toMatchObject({ designated: true });
+    return lead;
+  }
+
+  it("assigns a trusted native workspace across a cold host restart without opening a session", async () => {
+    const f = fixture();
+    mkdirSync(path.dirname(f.trustMarker), { recursive: true });
+    const nativeTrust = JSON.stringify({ trusted_paths: [f.workspace] });
+    writeFileSync(f.trustMarker, nativeTrust);
+    await f.restart();
+
+    const lead = project(f, true);
+    await expect(lead.options()).resolves.toMatchObject({
+      candidates: [{ sessionId: f.id, reason: null }],
+    });
+    await expect(lead.assign()).resolves.toMatchObject({ designated: true });
+    expect(readFileSync(f.trustMarker, "utf8")).toBe(nativeTrust);
+    expect(f.log("initialize.log")).toBe("");
+    expect(f.log("resume.log")).toBe("");
+    expect(f.log("prompts.log")).toBe("");
+  });
+
+  it("rechecks a replaced trust file at assignment and distinguishes unreadable evidence", async () => {
+    const f = fixture();
+    const lead = project(f, true);
+    const replaceTrust = (value: unknown) => {
+      mkdirSync(path.dirname(f.trustMarker), { recursive: true });
+      const next = f.trustMarker + ".next";
+      writeFileSync(next, JSON.stringify(value));
+      renameSync(next, f.trustMarker);
+    };
+    replaceTrust({ trusted_paths: [f.workspace] });
+    await expect(lead.options()).resolves.toMatchObject({
+      candidates: [{ sessionId: f.id, reason: null }],
+    });
+    replaceTrust({ trusted_paths: [f.workspace + "-different"] });
+    await expect(lead.assign()).rejects.toThrow("devin-workspace-untrusted");
+    await expect(lead.options()).resolves.toMatchObject({
+      candidates: [{ sessionId: f.id, reason: "devin-workspace-untrusted" }],
+    });
+
+    replaceTrust({ paths: [f.workspace] });
+    await expect(lead.assign()).rejects.toThrow("devin-workspace-trust-unverified");
+    writeFileSync(
+      f.trustMarker,
+      `{"trusted_paths":[],"trusted_paths":${JSON.stringify([f.workspace])}}`,
+    );
+    await expect(lead.assign()).rejects.toThrow("devin-workspace-trust-unverified");
+    rmSync(f.trustMarker);
+    const fixtureTarget = path.join(f.root, "other-trust.json");
+    writeFileSync(fixtureTarget, JSON.stringify({ trusted_paths: [f.workspace] }));
+    symlinkSync(fixtureTarget, f.trustMarker);
+    await expect(lead.options()).resolves.toMatchObject({
+      candidates: [{ sessionId: f.id, reason: "devin-workspace-trust-unverified" }],
+    });
+    await expect(lead.assign()).rejects.toThrow("devin-workspace-trust-unverified");
+    expect(f.log("initialize.log")).toBe("");
+    expect(f.log("prompts.log")).toBe("");
+  });
+
+  it("still requires workspace evidence on both candidate read and assignment", async () => {
+    const f = fixture();
+    const lead = project(f, true);
+    await expect(lead.options()).resolves.toMatchObject({
+      candidates: [{ sessionId: f.id, reason: "devin-workspace-untrusted" }],
+    });
+    await expect(lead.assign()).rejects.toThrow("devin-workspace-untrusted");
+    expect(f.log("initialize.log")).toBe("");
+  });
+
+  it("dispatches an assigned Worker across a cold host restart", async () => {
+    const f = fixture();
+    const previous = await establishAssignment(f);
+    await previous.orchestration.close();
+    await f.restart();
+    const lead = project(f, true);
+    await expect(f.web.devinSessionProvider().projectAgentRefusal(f.id)).resolves.toBe(
+      "devin-workspace-trust-unverified",
+    );
+    await expect(
+      lead.call("worker_send", { worker: "worker-1", text: "After restart" }),
+    ).resolves.toMatchObject({ accepted: true, controlOutcome: "accepted" });
+    await f.ended();
+    expect(f.log("prompts.log")).toBe("Establish workspace proof\nAfter restart\n");
+  });
+
+  it("honors native workspace refusal even when the trust file still lists the workspace", async () => {
+    const f = fixture();
+    mkdirSync(path.dirname(f.trustMarker), { recursive: true });
+    writeFileSync(f.trustMarker, JSON.stringify({ trusted_paths: [f.workspace] }));
+    const lead = project(f, true);
+    await expect(lead.assign()).resolves.toMatchObject({ designated: true });
+    expect(f.log("initialize.log")).toBe("");
+    writeFileSync(path.join(f.root, "bin", "refuse-attach"), "Error: this workspace is untrusted");
+    await expect(
+      lead.call("worker_send", { worker: "worker-1", text: "Do not send" }),
+    ).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "devin-workspace-untrusted",
+    });
+    await expect(lead.orchestration.catchUp()).resolves.toBeUndefined();
+    expect(f.log("initialize.log")).toBe("initialize\n");
+    expect(f.log("prompts.log")).toBe("");
+    await expect(f.web.devinSessionProvider().projectAgentRefusal(f.id)).resolves.toBe(
+      "devin-workspace-untrusted",
+    );
+  });
+
+  it("preserves workspace evidence and assigned dispatch after cycling the Provider switch", async () => {
+    const f = fixture();
+    const lead = await establishAssignment(f);
+    const policy = f.web.providerSettings;
+    const disable = {
+      action: "change",
+      agent: "devin",
+      enabled: false,
+      expectedRevision: 0,
+    } as const;
+    const reply = policy.request(disable);
+    if (reply.status !== "confirmation-required") throw new Error("expected disable confirmation");
+    expect(
+      policy.request({ ...disable, confirmationToken: reply.impact.confirmationToken }).status,
+    ).toBe("ok");
+    expect(policy.request({ ...disable, enabled: true, expectedRevision: 1 }).status).toBe("ok");
+    await expect(f.web.devinSessionProvider().projectAgentRefusal(f.id)).resolves.toBeUndefined();
+    await expect(
+      lead.call("worker_send", { worker: "worker-1", text: "After reopening" }),
+    ).resolves.toMatchObject({ accepted: true, controlOutcome: "accepted" });
+    await f.ended();
+    expect(f.log("prompts.log")).toBe("Establish workspace proof\nAfter reopening\n");
+  });
 
   function recordAnswer(f: ReturnType<typeof fixture>, prompt: string, reply: string) {
     const turnId = `worker-${f.history.length}`;
@@ -1605,6 +1997,37 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
       answer: { available: false, reason: "unsupported-operation" },
     });
     expect(waiting).not.toHaveBeenCalled();
+  }, 15_000);
+
+  it("reports the current Devin commentary as unfinished work after a stop", async () => {
+    const f = fixture();
+    const { orchestration, reports, assign, call } = project(f);
+    const reported = Promise.withResolvers<void>();
+    f.web.observeLanes({
+      turnEnded: (id, turnId, outcome, durationMs, historyTurnId, replyText) => {
+        void orchestration
+          .laneTurnEnded(id, turnId, outcome, durationMs, historyTurnId, replyText)
+          .then(reported.resolve, reported.reject);
+      },
+    });
+    await assign();
+    f.turn({ hold: true });
+    expect(
+      await call("worker_send", { worker: "worker-1", text: "Run the fixture" }),
+    ).toMatchObject({
+      accepted: true,
+    });
+    recordAnswer(f, "Run the fixture", "I started the checks.");
+    f.history.at(-1)!.message_phase = "commentary";
+    expect(await call("worker_stop", { worker: "worker-1" })).toMatchObject({ accepted: true });
+
+    await reported.promise;
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toContain("(Devin) · turn ended: cancelled");
+    expect(reports[0]).toContain("This turn did not complete.");
+    expect(reports[0]).toContain("unfinished work");
+    expect(reports[0]).toContain("I started the checks.");
+    expect(reports[0]).not.toContain("(no reply was recorded)");
   }, 15_000);
 
   it("recovers only stored post-assignment terminal results, once after restart", async () => {

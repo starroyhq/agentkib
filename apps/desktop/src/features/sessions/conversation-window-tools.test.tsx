@@ -87,6 +87,44 @@ describe("ConversationWindowTools connection status indicator", () => {
     expect(host.querySelector("[data-connection-tone]")).toBeNull();
   });
 
+  it("shows the restart badge for the selected session's lock and clears it for another session", () => {
+    doubles.session.access = {
+      status: "approved",
+      bootId: "boot",
+      csrfToken: "csrf",
+      protocolVersion: 2,
+      experimentalEnabled: true,
+    };
+    doubles.session.live = {
+      ...doubles.session.live!,
+      executionMode: "claude-managed",
+      status: "outcome-unknown",
+      sendEnabled: false,
+    };
+    doubles.session.capabilities = {
+      sessionId: "session",
+      executionMode: "claude-managed",
+      status: "outcome-unknown",
+      features: { "writer-cleanup-restart": { available: true } },
+    };
+    const tools = () => (
+      <ConversationWindowTools
+        filesOpen={false}
+        onFilesOpenChange={vi.fn()}
+        onStatusInToolbarChange={vi.fn()}
+      />
+    );
+    const view = render(tools());
+    expect(screen.getByText("需重启 Mac")).toBeVisible();
+    expect(screen.getByRole("status").closest("[data-session-window-status-slot]")).not.toBeNull();
+    doubles.session = {
+      ...doubles.session,
+      capabilities: { ...doubles.session.capabilities, sessionId: "previous" },
+    };
+    view.rerender(tools());
+    expect(screen.queryByText("需重启 Mac")).not.toBeInTheDocument();
+  });
+
   it("renders a red error dot when the session connection is offline", () => {
     doubles.session.online = false;
     doubles.session.error = true;

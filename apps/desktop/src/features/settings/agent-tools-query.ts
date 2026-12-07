@@ -66,9 +66,10 @@ export async function acquireAgentToolsExecution(): Promise<(() => void) | undef
   return gate.release;
 }
 
-export function useAgentTools() {
+export function useAgentTools({ enabled = true } = {}) {
   return useQuery({
     queryKey: agentToolsKey,
+    enabled,
     queryFn: () => requestAgentTools(false),
     staleTime: 30_000,
     retry: false,

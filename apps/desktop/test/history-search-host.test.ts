@@ -7,8 +7,10 @@ import { createServer, request } from "node:http";
 import { randomUUID, createHash } from "node:crypto";
 import {
   HISTORY_SEARCH_METHODS,
+  RUNTIME_METHODS,
   SESSION_MESSAGE_LIMITS,
   type HistoryReference,
+  type ProviderPolicyReply,
 } from "@agentkib/runtime-protocol";
 import {
   claimManagedCommand,
@@ -17,6 +19,7 @@ import {
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import { WebAccessService, createWebControlState } from "../electron/main/web/service";
 import { approveLegacyBrowser } from "../electron/main/web/legacy-pairing-fixture";
 import { historyInputHash } from "../electron/main/web/history-references";
@@ -233,13 +236,16 @@ describe("history search host authorization and frozen input", () => {
     port = (listener.address() as { port: number }).port;
     await new Promise<void>((resolve) => listener.close(() => resolve()));
     control = createWebControlState();
+    const policy = new ProviderPolicy(dir, { AGENTKIB_DISABLED_SESSION_PROVIDERS: "devin" });
+    const policyStatus: ProviderPolicyReply = { status: "ok", providers: policy.rows() };
     service = new WebAccessService({
       dataDir: dir,
       staticDir: dir,
       runtimeRequest: runtime,
       managedRequest: runtime,
       claudeManagedRequest: runtime,
-      historyRequest: history,
+      historyRequest: async (method, params) =>
+        method === RUNTIME_METHODS.agentProviderPolicy ? policyStatus : history(method, params),
       traceRequest,
       receiptRequest: async (params) => readControlReceipt(dir, params),
       verifiedCodex: true,
@@ -275,6 +281,7 @@ describe("history search host authorization and frozen input", () => {
     expect(access.body).toMatchObject({
       historySearch: true,
       historySearchScope: expect.any(String),
+      disabledSessionProviders: { devin: "session-unavailable" },
     });
     expect(await http("/history/status")).toMatchObject({ status: 200, body: { enabled: false } });
     expect(await http("/history/search", { query: "needle", workspaceIds: ["w"] })).toMatchObject({

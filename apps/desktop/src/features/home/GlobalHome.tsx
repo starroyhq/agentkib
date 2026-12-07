@@ -11,7 +11,7 @@ import type {
 } from "@/core/types";
 import { cn } from "cn";
 import { GettingStartedCard } from "./GettingStartedCard";
-import { HomeSessions } from "./HomeSessions";
+import { DesktopHomeTodos, HomeSessions } from "./HomeSessions";
 import { HomeSide, hasHomeSide, type HomeSideProps } from "./HomeSide";
 import { useOnboardingPending } from "./onboarding-preference";
 import { WorkspaceAddActions } from "./WorkspaceAddActions";
@@ -87,6 +87,8 @@ export function GlobalHome({
           memories={memories}
           installations={installations}
           installationsPending={installationsPending}
+          access={sessions.replies?.access}
+          answered={sessions.replies?.answered}
           remoteConnected={Boolean(side?.remote && side.remote.devices > 0)}
           onRuntimeChanged={onRuntimeChanged}
           additionsBusy={adding}
@@ -107,6 +109,15 @@ export function GlobalHome({
       )}
 
       {interruptedWork}
+
+      {(showOnboarding || !workspaces.length) && (
+        <DesktopHomeTodos
+          sessions={sessions.sessions}
+          workspaces={workspaces}
+          onOpen={sessions.onOpen}
+          onOpenTodoSource={sessions.onOpenTodoSource}
+        />
+      )}
 
       {!workspaces.length && !showOnboarding && (
         <Card className="grid min-h-[260px] place-content-center justify-items-center gap-3 rounded-xl border-dashed border-border/80 bg-card p-8 text-center shadow-none">

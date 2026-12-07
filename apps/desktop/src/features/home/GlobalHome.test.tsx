@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
+import { UserTodoProvider } from "@agentkib/session-ui";
+import { WebClient, type Access, type ConversationTaskSummary } from "@agentkib/web-client";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,6 +14,7 @@ import type {
   WorkspaceSummary,
 } from "@/core/types";
 import { GlobalHome } from "./GlobalHome";
+import type { HomeReplies } from "./home-replies";
 import { resetOnboardingPreferenceForTest } from "./onboarding-preference";
 
 const workspace = {
@@ -52,6 +55,7 @@ function homeProps() {
     sessions: {
       state: "ready" as const,
       sessions: [] as ConversationSessionSummary[],
+      replies: undefined as HomeReplies | undefined,
       onOpen: vi.fn(),
       onShowAll: vi.fn(),
       onEnableIndex: vi.fn().mockResolvedValue(undefined),
@@ -90,6 +94,58 @@ describe("GlobalHome", () => {
     expect(screen.getByRole("button", { name: tr("onboarding.addWorkspace") })).toBeVisible();
   });
 
+  it("keeps authorized to-dos visible alongside first-use recommendations", async () => {
+    const client = new WebClient();
+    const empty = { count: 0, entries: [] };
+    const snapshot: ConversationTaskSummary = {
+      version: "setup",
+      groups: {
+        pendingApproval: empty,
+        pendingAnswer: empty,
+        running: empty,
+        needsReview: empty,
+        failed: empty,
+        completed: empty,
+      },
+      coverage: { complete: true, sources: [] },
+      userTodos: {
+        count: 1,
+        entries: [
+          {
+            id: "setup-todo",
+            workspaceId: workspace.id,
+            number: 1,
+            revision: 1,
+            title: "Set up the sandbox",
+            body: "Choose a setup.",
+            kind: "action",
+            urgency: "blocking",
+            source: { state: "active" },
+            deferred: false,
+            state: "open",
+            createdAt: "2026-12-05T00:00:00Z",
+            updatedAt: "2026-12-05T00:00:00Z",
+          },
+        ],
+      },
+    };
+    vi.spyOn(client, "taskSummary").mockResolvedValue(snapshot);
+    render(
+      <UserTodoProvider
+        client={client}
+        access={{ status: "approved", taskSummaryVersion: 1 } as Access}
+      >
+        <GlobalHome
+          {...homeProps()}
+          workspaces={[workspace]}
+          runtime={{ onboarding } as RuntimeInfo}
+        />
+      </UserTodoProvider>,
+    );
+    expect(await screen.findByRole("article", { name: "Set up the sandbox" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: tr("onboarding.title") })).toBeVisible();
+  });
+
   it("shows the session groups once a workspace exists and onboarding is acknowledged", () => {
     render(<GlobalHome {...homeProps()} workspaces={[workspace]} />);
     expect(screen.queryByRole("heading", { name: tr("home.emptyTitle") })).toBeNull();
@@ -101,6 +157,22 @@ describe("GlobalHome", () => {
   it("shows First-Minute Resume view when onboarding is active with discovered sessions and exits to daily home on resume", () => {
     const props = homeProps();
     props.sessions.sessions = [sampleSession];
+    props.sessions.replies = {
+      client: new WebClient(undefined, { type: "same-origin" }),
+      access: {
+        status: "approved",
+        protocolVersion: 2,
+        experimentalEnabled: true,
+        bootId: "boot",
+        csrfToken: "",
+        device: { id: "local", name: "Desktop", send: true, approve: true },
+      },
+      unconfirmed: new Set<string>(),
+      answered: new Set<string>(),
+      reply: vi.fn(),
+      stop: vi.fn(),
+      markAnswered: vi.fn(),
+    };
     const runtime = { onboarding } as RuntimeInfo;
     const view = render(
       <GlobalHome

@@ -89,6 +89,7 @@ function Row({
           local={local}
           onChanged={changed}
           onDeleted={deleted}
+          onRemovedFromList={changed}
           onConnectTerminal={() => {}}
         />
       </div>

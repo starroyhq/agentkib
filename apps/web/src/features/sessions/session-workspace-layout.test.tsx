@@ -21,6 +21,7 @@ const fixture = vi.hoisted(() => ({
 vi.mock("@tanstack/react-router", () => ({
   useLocation: ({ select }: { select: (v: { pathname: string }) => unknown }) =>
     select({ pathname: fixture.pathname }),
+  useRouter: () => ({ state: { location: { pathname: fixture.pathname } } }),
   useNavigate: () => vi.fn(),
   Outlet: () => {
     const panels = useSessionPanels();

@@ -6,12 +6,15 @@
 
 - `execution` 描述写入归属及证据。断开的桥接、保留的绑定和未知的原生进程各有不同含义。确认没有写入者才用 `none`。校验失败用 `unknown`。托管 runner 回收后，已核验的托管归属仍可为 `agentkib`。旧归属中的 `native-app` 在 v1 归为 `external`。
 - `lease` 单独记录写入权为 `none`、`held`、`returned` 或 `pending`。在途的接管或交还命令与 `takeover-unconfirmed` 或 `handback-unconfirmed` 一一对应。清理未确认与写入争用也可以使租约进入待核对。优先显示租约命令，其次显示清理未确认，再显示争用。
+- 当宿主核实同一台 Mac 重启后能自动解除写入围栏时，`writer-unconfirmed` 带 `automatic("host-restart")`。本设备可分叉时，先列 `action("fork")`，再列重启信号。接线时沿用旧能力 `writer-cleanup-restart` 的宿主证据判断。
 - `turn` 描述原生轮次，`cause` 记录结果未确认的依据。等待审批和提问分别使用 `awaiting-approval` 和 `awaiting-answer`。原生完成后可为 `idle`，旧插件补发结束事件前，普通发送仍可因 `awaiting-send-ack` 暂停。发送和停止分别等自己的写入路径就绪，只有确定更新会送达时才声明 `control-readiness` 自动恢复。
 - `queue` 独立记录队列的运行、暂停和原因。手动暂停可显式恢复。系统暂停随事由的观察结果更新，已核实事由消失后恢复运行。
 - `controls` 分别给出普通发送、插话、排队、停止、设置、指派、接管、交还、恢复队列、送达汇报、审批和作答。Provider 未声明的操作使用 `hidden`，远端的交还操作也隐藏。已声明但当前权限不足的操作使用 `disabled`。接管可用须由原生准入核实，包括写入租约、在途输入、已投递的汇报及原生控件占用。设备权限和工作区范围仍在入口重新核验。结果未知不改变控件的可用性。
 - `controls.assign` 是候选会话自身的准入结论。角色未知时暂停指派，已是项目 Agent、已是 Worker 或 Provider 拒绝时保留原有 `detail` 原因。执行指派时仍须核验负责人、候选会话及工作区组合。`projectAgentToolsReady` 单独描述主控工具是否就绪。
 - `modelEntry` 决定模型入口。`agentkib` 使用应用内设置，`terminal` 要求本机终端仍连接且原生菜单可用，`display-only` 只展示当前值。操作的具体可用性仍使用 `controls`。
-- 被禁用的操作带有固定原因及有序的 `recoveries`。可执行的解决操作和自动更新使用各自的字段。终态使用封闭的原因集合，恢复事件缺失会产生诊断。`state-unknown` 通过 `state-probe` 重新探测。回执结清使用 `receipt-reconciled`，租约变化使用 `lease-change`。恢复项不包含手动核对或重试。
+- 被禁用的操作带有固定原因及有序的 `recoveries`。可执行的解决操作和自动更新使用各自的字段。终态使用封闭的原因集合，恢复事件缺失会产生诊断。客户端跳过不认识的恢复项，已知项保留原顺序。全部跳过时仍保留禁用状态和原因。`state-unknown` 通过 `state-probe` 重新探测。回执结清使用 `receipt-reconciled`，租约变化使用 `lease-change`。恢复项不包含手动核对或重试。
+
+宿主分批裁剪结清超过 7 天的控制回执中的大载荷和实时快照。请求号、指纹、设备及会话绑定、结论和核验所需的字段继续保留，迟到重放仍返回原结论。缺少结清时间的存量行从升级后清理器首次检查该行起保留 7 天，未结清或结果未知的载荷继续保留。客户端需要当前实时状态时重新读取会话。
 - 编排登记或已读读取失败时分别使用 `role.kind: "unknown"`、`read.status: "unknown"`。状态无需携带命令 ID、原生路径、原始回执或设备授权材料。
 
 ## 未确认回执（U118）
@@ -46,6 +49,10 @@ AgentKib 正在运行一轮时，按同一轮次标识记为已取消，确认�
 
 ## 版本协商
 
+项目 Agent 的概览可包含 `lead.notice`，字段为 `text` 和 Unix 纪元毫秒 `expiresAt`。
+旧宿主、公告已清除或已到期时省略该字段，面板不占位。概览只有读取入口，现有项目
+Agent 面板的会话及工作区授权同样适用。
+
 主机通过 `/access` 一起声明 `sessionStateVersion: 1` 和 `sessionStateProviders`。列表使用 Provider 的协议标识，只列出本设备、授权范围内确实为每条可读会话提供完整 v1 的 Provider。例如只接线 Claude 时，列表为 `["claude-code"]`，同一主机的 Codex 会话仍走已有字段。主机开始发送符合契约的状态后才公告。首批契约仅定义这两个可选字段，协议主版本沿用现值。
 
 客户端在快照和整个 `live.state` 替换到达时，用当前 `/access` 和所选会话自己的 Provider 调用 `negotiateSessionState`。TypeScript 和生成的 Dart 提供同样的三种结论。
@@ -65,3 +72,53 @@ AgentKib 正在运行一轮时，按同一轮次标识记为已取消，确认�
 3. 桌面与 Web 从共享 `session-ui` 迁移 `session-display-state.ts`、`use-session-controller.ts`、`session-composer.tsx`。优先收拢 Claude 的模型与权限选择、审批和交接面板、目录行和托盘的归属判断。模型入口遵循 `modelEntry`。独立的 `SessionWorkerAssignmentDialog.tsx` 使用宿主返回的候选结论。
 4. 手机把协商字段接入 `packages/agentkib_client/lib/src/models.dart` 的 `Access`，用生成的 `negotiateSessionState` 读取快照和增量。迁移 `LiveState.isTerminalClaude`、`ConversationController.canSend/canStop`、`conversation_controls.dart` 和 `conversation_status.dart`，同步核对设置、提问卡和接管入口。远端只展示授权投影给出的实际操作。
 5. 用同一个案例核对宿主准入、目录、详情、发消息及指派，包含设置孤儿回执、重启和旧插件结束事件迟到。协商夹具覆盖同一主机的已覆盖和未覆盖 Provider，以及覆盖内状态丢失或无效。界面接收自动核对的结论和失效通知。
+
+## 项目 Agent 概览时间
+
+已授权的 `GET /managed/project-agent?sessionId=…` 概览可附 `hostNow`，单位为 Unix 毫秒，与 `lead.notice.expiresAt` 使用同一宿主时钟。Web 接收后使用单调时钟计算经过时间。旧宿主缺少 `hostNow` 时，Web 显示公告正文，省略倒计时。
+
+## 托管 Claude 发送准入 v1
+
+`GET /access` 对已授权设备公告可选的数字字段 `sendAdmissionVersion: 1`。客户端用
+`>= 1` 判断。它只覆盖 AgentKib 托管态的 Claude `send`，并沿用当前请求格式。发送时传
+用户所见的 `expectedRevision`，各端照常校验草稿、附件和授权。能力缺失时保留旧端的发前检查。
+新宿主同样接受旧客户端发出的请求。
+
+宿主在串行派发点按执行绑定、设置、轮次身份和发起设备判断。显示变化和本设备的已知操作可
+跨修订通过。历史窗口保留最近 64 次语义变化，同一语义下的显示更新只延长修订区间。
+窗口外要求修订号精确匹配。只有宿主见证的人工操作按认证设备记来源。项目 Agent、日程、
+宿主自动操作和终端均按其他来源处理。同设备轮次仍在运行或收尾、或当前正在核对时，宿主
+在会话控制队列外至多等四秒。进队后直接重判，写入前同步复核语义、所有权和授权。
+
+运行时声明 `claude-send-admission-phases` 时，Web 宿主将等待和派发分成两次内部调用。
+两者之间保留会话预留，放开本机与远程共用的控制名额。等待结束后最多排队 750 毫秒取回名额，
+取回后重验授权再进入会话串行派发，运行时继续使用开始等待时的授权纪元。
+取不到名额则返回明确未派发的 `send-admission-unsettled`。
+运行时未声明分段能力时沿用单次调用。浏览器和手机的请求格式保持一致。
+
+宿主也核对预检后出现的发送认领。同设备（含另一窗口）上一条已核实未派发时可以放行，
+已接受且仍在运行时按本设备的轮次等待，与其他等待共用四秒期限。上一条结果未知时，
+客户端只查原回执，独立消息按当前实时状态判定。其他设备或项目 Agent 插入操作算冲突。
+认领位置只在宿主和运行时之间传递，旧路径仍使用严格的认领证明。
+
+| 已明确未派发的语义原因                                                                                                | `retry`         |
+| --------------------------------------------------------------------------------------------------------------------- | --------------- |
+| `send-admission-unsettled`                                                                                            | `after-refresh` |
+| `turn-interleaved`、`settings-changed`、`binding-changed`、`runtime-restarted`、`send-admission-revision-unavailable` | `never`         |
+
+语义拒绝的 HTTP 主码是 `409 stale_state`，细项在 `reason`，结果为 `not-dispatched`。
+原信封启动号过期仍沿用 `stale_boot`。只有明确未派发且原因登记为 `after-refresh` 时，
+客户端才刷新。若刷新后仍在运行，走显式队列或保留原稿。其余状态中只有 idle 或正在
+自动核对时，可用新请求号自动重试一次。自动重试保留原来显示的修订号，由宿主再检查期间
+有没有别人插入操作。结果未知按原请求号只读回执，原稿保留。宿主为启动号过期而拒绝的
+发送保留原请求号及明确未派发的回执。
+
+场景源是 `packages/runtime-protocol/test/fixtures/send-admission-scenarios.json`。帧的
+`atMs` 以用户点击为零点，省略的语义事实沿用上一帧，发起设备字段只属于当前帧。
+如有 `expected.firstAttempt`，首个请求按该结果回放；`refreshAtMs` 是刷新读取的时刻。
+`expected` 的其余结果按完整操作断言，包括原生输入总数。重试使用不同的请求号和
+`shown.revision`。
+宿主跑法在 `apps/desktop/test/claude-send-admission.test.ts`。桌面与 Web 客户端使用相同
+时间线回放，Dart 镜像按现有共享夹具的 `sourceBlob` 方式同步。
+标有 `clientBuild: "11-12"` 的行保留已发布手机客户端的本地预检，宿主断言只覆盖请求
+已到宿主之后的结果，旧端的本地阻断由手机侧回放。

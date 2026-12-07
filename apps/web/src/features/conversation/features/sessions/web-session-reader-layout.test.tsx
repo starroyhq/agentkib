@@ -11,6 +11,7 @@ import { webLayoutCopy } from "@agentkib/session-ui";
 import { contextUsageCopyForSurface } from "@agentkib/session-ui";
 
 vi.mock("../../web-session-context", () => ({ useSession: vi.fn() }));
+vi.mock("../../web-session-navigation", () => ({ useSessionNavigate: () => vi.fn() }));
 vi.mock("./web-session-operations", () => ({ WebSessionOperations: () => null }));
 
 type Session = ReturnType<typeof useSession>;
@@ -228,5 +229,7 @@ it("prevents the resizable conversation wrapper from adding a second vertical sc
   const view = reader();
   const panel = view.container.querySelector<HTMLElement>('[id="conversation"]');
   expect(panel?.firstElementChild).toHaveClass("overflow-hidden!");
-  expect(view.viewport.querySelector(".reader-composer")).toBeInTheDocument();
+  const composer = view.container.querySelector<HTMLElement>(".reader-composer");
+  expect(composer).toBeInTheDocument();
+  expect(view.viewport).not.toContainElement(composer);
 });

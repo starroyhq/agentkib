@@ -2,7 +2,6 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { isMainThread, Worker } from "node:worker_threads";
 import { BoundedTaskQueue, currentTask } from "../../task-executor";
-import { antigravityAcpEnabled } from "./acp-enabled";
 import { AntigravityLocalHistory } from "./antigravity-local-history";
 
 type Method = "records" | "readEvents" | "readDocument";
@@ -14,7 +13,7 @@ export type AntigravityHistoryReply = { value: unknown } | { error: string };
 
 const IDLE_MS = 30_000;
 
-/** Keep synchronous native SQLite and whole daemon snapshot parsing off the runtime loop. */
+/** Keep synchronous local SQLite and protobuf work off the runtime loop. */
 export class AntigravityHistoryWorker {
   readonly #queue = new BoundedTaskQueue({
     name: "Antigravity history",
@@ -23,8 +22,6 @@ export class AntigravityHistoryWorker {
   });
   readonly #filename: string | undefined;
   readonly #home: string;
-  /** The internal ACP switch; off, browsing reads local files only (U150). */
-  readonly #native: boolean;
   #direct?: AntigravityLocalHistory;
   #worker?: Worker;
   #terminating?: Promise<number | undefined>;
@@ -32,7 +29,6 @@ export class AntigravityHistoryWorker {
 
   constructor(env: NodeJS.ProcessEnv, filename?: string) {
     this.#home = env.HOME ?? env.USERPROFILE ?? homedir();
-    this.#native = antigravityAcpEnabled(env);
     this.#filename =
       filename ??
       (isMainThread &&
@@ -41,14 +37,7 @@ export class AntigravityHistoryWorker {
         ? path.join(__dirname, "backend-antigravity-history.cjs")
         : undefined);
     // Unbundled tests and code already executing in a read worker need no nested worker.
-    if (!this.#filename) this.#direct = new AntigravityLocalHistory(this.#historyEnvironment());
-  }
-
-  #historyEnvironment(): NodeJS.ProcessEnv {
-    return {
-      HOME: this.#home,
-      ...(this.#native && { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" }),
-    };
+    if (!this.#filename) this.#direct = new AntigravityLocalHistory({ HOME: this.#home });
   }
 
   async read<K extends Method>(
@@ -69,7 +58,7 @@ export class AntigravityHistoryWorker {
       task.checkpoint();
       const worker =
         this.#worker ??
-        (this.#worker = new Worker(this.#filename!, { workerData: this.#historyEnvironment() }));
+        (this.#worker = new Worker(this.#filename!, { workerData: { HOME: this.#home } }));
       worker.ref();
       try {
         return await new Promise<HistoryResult<K>>((resolve, reject) => {

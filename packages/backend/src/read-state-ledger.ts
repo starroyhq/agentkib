@@ -373,8 +373,9 @@ export class ReadStateLedger {
         .prepare(
           `SELECT result,turn_started_at FROM (
             SELECT result,turn_started_at,baseline,position,sequence FROM conversation_read_results
-            WHERE key=? ORDER BY sequence DESC LIMIT 50
-          ) WHERE baseline=0 AND position IS NULL ORDER BY sequence DESC`,
+            WHERE key=? ORDER BY sequence DESC LIMIT 100
+          ) WHERE baseline=0 AND (position IS NULL OR turn_started_at IS NOT NULL)
+          ORDER BY sequence DESC LIMIT 50`,
         )
         .all(key) as Array<Pick<ReadResultRecord, "result" | "turn_started_at">>;
       return rows.reverse().map((row) => ({

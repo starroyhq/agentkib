@@ -18,10 +18,21 @@ let csrf = "";
 let bootId = "";
 let executionMode = "codex-managed";
 let status = "running";
+let agent = "codex";
+let role: "lead" | "worker" | undefined;
 const runtimeHandler = async (input: unknown): Promise<unknown> => {
   const p = input as { operation: string; requestId?: string };
   if (p.operation === "catalog")
-    return { sessions: [{ id: "session", agent: "codex", workspace_id: "workspace" }] };
+    return {
+      sessions: [
+        {
+          id: "session",
+          agent,
+          workspace_id: "workspace",
+          ...(role && { orchestration: { role } }),
+        },
+      ],
+    };
   if (p.operation === "capabilities")
     return {
       sessionId: "session",
@@ -117,6 +128,8 @@ beforeEach(async () => {
   receiptRequest.mockClear();
   executionMode = "codex-managed";
   status = "running";
+  agent = "codex";
+  role = undefined;
   cookie = "";
   dir = await mkdtemp(join(tmpdir(), "ak-actions-"));
   workspacePath = dir;
@@ -654,6 +667,28 @@ it("keeps uploads when the backend did not delete", async () => {
   });
   expect((await http("/attachments?sessionId=session")).data.attachments).toHaveLength(1);
 });
+it("preserves the Codex release refusal when idle retirement wins", async () => {
+  await pair({ manage: true });
+  vi.spyOn(service.options, "managedRequest").mockImplementation(async (input) => {
+    expect(input).toMatchObject({ operation: "release", sessionId: "session" });
+    return {
+      accepted: false,
+      completed: false,
+      controlOutcome: "not-dispatched",
+      reason: "session-retiring",
+      requestId: (input as { requestId: string }).requestId,
+    };
+  });
+  const result = await http("/managed/release", {
+    sessionId: "session",
+    bootId,
+    requestId: randomUUID(),
+  });
+  expect(result).toMatchObject({
+    status: 409,
+    data: { error: "session-retiring", controlOutcome: "not-dispatched" },
+  });
+});
 it("deletes a Claude session through the generic action with its public input hash", async () => {
   await pair({ organize: true });
   executionMode = "claude-managed";
@@ -677,11 +712,107 @@ it("deletes a Claude session through the generic action with its public input ha
   expect(dispatched.publicInputHash).toMatch(/^[a-f0-9]{64}$/);
 });
 it("keeps delete behind organize permission", async () => {
-  await pair({ attachments: true });
+  await pair({ manage: true });
   expect((await http("/managed/action", deletion())).status).toBe(403);
   expect(
     runtime.mock.calls.some(([p]) => (p as { operation: string }).operation === "delete"),
   ).toBe(false);
+});
+it.each([
+  { agent: "codex", mode: "codex-managed", role: "lead", manage: false },
+  { agent: "claude-code", mode: "claude-managed", role: "worker", manage: false },
+  { agent: "codex", mode: "codex-managed", role: "worker", manage: true },
+  { agent: "claude-code", mode: "claude-managed", role: "lead", manage: true },
+] as const)("requires manage=$manage to delete a $agent $role with organize", async (testCase) => {
+  agent = testCase.agent;
+  executionMode = testCase.mode;
+  role = testCase.role;
+  status = "idle";
+  await pair({ organize: true, manage: testCase.manage });
+
+  const capabilities = await http("/managed/capabilities?sessionId=session");
+  expect(capabilities.status).toBe(200);
+  expect(capabilities.data.features.delete).toEqual(
+    testCase.manage ? { available: true } : { available: false, reason: "permission_denied" },
+  );
+  const result = await http("/managed/action", deletion(agent));
+  expect(result.status).toBe(testCase.manage ? 200 : 403);
+  expect(result.data).toMatchObject(
+    testCase.manage
+      ? { accepted: true }
+      : { error: "permission_denied", controlOutcome: "not-dispatched" },
+  );
+  expect(
+    runtime.mock.calls.filter(([p]) => (p as { operation: string }).operation === "delete"),
+  ).toHaveLength(testCase.manage ? 1 : 0);
+});
+
+it("rechecks a session assigned after the delete capability was read", async () => {
+  await pair({ organize: true });
+  status = "idle";
+  const capabilities = await http("/codex/capabilities?sessionId=session");
+  expect(capabilities.data.features.delete).toEqual({ available: true });
+
+  runtime.mockImplementation(async (input) => {
+    if ((input as { operation: string }).operation === "live") role = "worker";
+    return runtimeHandler(input);
+  });
+  const result = await http("/managed/action", deletion());
+  expect(result.status).toBe(403);
+  expect(result.data).toMatchObject({
+    error: "permission_denied",
+    controlOutcome: "not-dispatched",
+  });
+  expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "delete" }));
+});
+
+it("rechecks the device grant after reading the delete target's role", async () => {
+  const device = await pair({ organize: true });
+  status = "idle";
+  runtime.mockImplementation(async (input) => {
+    if ((input as { assignmentScopeCheck?: boolean }).assignmentScopeCheck)
+      await service.request({ operation: "revoke", id: device });
+    return runtimeHandler(input);
+  });
+  expect((await http("/managed/action", deletion())).status).toBe(401);
+  expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "delete" }));
+});
+
+it("requires manage when the host could not confirm a session's role", async () => {
+  await pair({ organize: true });
+  status = "idle";
+  runtime.mockImplementation(async (input) => {
+    const result = await runtimeHandler(input);
+    return (input as { operation: string }).operation === "catalog"
+      ? { ...(result as object), orchestrationUnavailable: true }
+      : result;
+  });
+  const capabilities = await http("/managed/capabilities?sessionId=session");
+  expect(capabilities.data.features.delete).toEqual({
+    available: false,
+    reason: "permission_denied",
+  });
+  const result = await http("/managed/action", deletion());
+  expect(result.status).toBe(403);
+  expect(result.data).toMatchObject({
+    error: "permission_denied",
+    controlOutcome: "not-dispatched",
+  });
+  expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "delete" }));
+});
+
+it("keeps local desktop deletion of a Project Agent session available", async () => {
+  role = "lead";
+  status = "idle";
+  const capabilities = await service.localRequest("/managed/capabilities?sessionId=session");
+  expect(capabilities).toMatchObject({
+    status: 200,
+    body: { features: { delete: { available: true } } },
+  });
+  const result = await service.localRequest("/managed/action", deletion());
+  expect(result.status).toBe(200);
+  expect(runtime).toHaveBeenCalledWith(expect.objectContaining({ operation: "delete" }));
+  expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ assignmentScopeCheck: true }));
 });
 it("allows a scoped managed resume without a handoff confirmation", async () => {
   await pair({ manage: true });

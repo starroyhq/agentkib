@@ -25,7 +25,7 @@ import {
   type UsageLimit,
   type UsageLimitView,
 } from "../../usage-limit";
-import { usageLimitAccountChanged, usageLimitAccountKey } from "../../usage-limit-account";
+import { usageLimitAccountChanged, usageLimitAccountKey } from "../../sessions/usage-limit-account";
 import type { CodexAppServerSession } from "./codex-app-server";
 import type { EndedTurn } from "./codex-external-turns";
 import type { ManagedCodexState } from "./managed-codex-state";
@@ -233,10 +233,13 @@ export class CodexUsageLimits {
     });
   }
 
-  projectLive(sessionId: string, live: Record<string, unknown>) {
-    return live.executionMode === "codex-managed"
-      ? { ...live, usageLimit: this.view(sessionId) }
-      : live;
+  projectLive(sessionId: string, live: Record<string, unknown>, worker = false) {
+    if (live.executionMode !== "codex-managed") return live;
+    return {
+      ...live,
+      usageLimit: this.view(sessionId),
+      ...(worker && this.#limits.get(sessionId)?.pendingRead && { usageLimitPending: true }),
+    };
   }
 
   /**

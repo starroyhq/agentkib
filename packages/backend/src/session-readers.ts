@@ -1,4 +1,3 @@
-import type { CatalogWorkspace } from "./agents/codex/catalog-observation";
 import type { ConversationReadResult } from "@agentkib/runtime-protocol";
 import {
   closeSync,
@@ -24,7 +23,8 @@ import { OpenClawSessions } from "./openclaw-sessions";
 import { HermesSessions } from "./hermes-sessions";
 import { OpenCodeSessions } from "./opencode-sessions";
 import { AntigravityHistory } from "./agents/antigravity/antigravity-history";
-import { ANTIGRAVITY_ACP_DISABLED, antigravityAcpEnabled } from "./agents/antigravity/acp-enabled";
+import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
+import { ProviderPolicy, type SwitchableProvider } from "./sessions/provider-policy";
 import { CursorSessions } from "./cursor-sessions";
 import { CursorIdeSessions } from "./cursor-ide-sessions";
 import { DevinSessions } from "./agents/devin/devin-sessions";
@@ -54,6 +54,7 @@ import { readCheckout } from "./git-checkouts";
 import { isReparseOrSymlink } from "./native-files";
 import {
   withSessionDirectory,
+  type CatalogWorkspace,
   type DshSessionSource,
   type NativeListing,
   type SessionHistoryContext,
@@ -161,6 +162,7 @@ export class SessionReaders {
     readonly cursorBridge: Pick<CursorBridge, "profiles">,
     readonly dsh?: DshSessionSource,
     readonly nativeHistory?: NativeHistoryWork,
+    private readonly providerPolicy?: Pick<ProviderPolicy, "dataDir" | "launchRevision">,
   ) {
     this.#subagents = new SessionSubagents(store.identitySalt());
     this.#codex = new CodexSessions(env, { retainDatabase: true });
@@ -169,7 +171,7 @@ export class SessionReaders {
     this.#openclaw = new OpenClawSessions(env);
     this.#hermes = new HermesSessions(env);
     this.#opencode = new OpenCodeSessions(commands, env);
-    this.#antigravity = new AntigravityHistory(env);
+    this.#antigravity = new AntigravityHistory(env, { providerPolicy });
     this.#cursor = new CursorSessions(env);
     this.#cursorIde = new CursorIdeSessions(cursorBridge);
     this.#devin = new DevinSessions(env);
@@ -198,6 +200,33 @@ export class SessionReaders {
       const reader = getSessionProviderReader(agent);
       if (reader) this.#history.set(agent, reader.history(context));
     }
+  }
+  static forReadWorker(
+    store: SessionReaders["store"],
+    commands: Commands,
+    environment: NodeJS.ProcessEnv,
+    cursorBridge: SessionReaders["cursorBridge"],
+    dataDir?: string,
+  ) {
+    // Workers must see policy changes even while launch verification is in flight.
+    const providerPolicy =
+      dataDir === undefined
+        ? undefined
+        : {
+            dataDir,
+            launchRevision: (agent: SwitchableProvider) =>
+              new ProviderPolicy(dataDir, environment).launchRevision(agent),
+          };
+    const readers = new SessionReaders(
+      store,
+      commands,
+      environment,
+      cursorBridge,
+      undefined,
+      undefined,
+      providerPolicy,
+    );
+    return { readers, providerPolicy };
   }
   #codexRefLoad?: { home: string; pending: Promise<Map<string, string> | undefined> };
 
@@ -360,6 +389,10 @@ export class SessionReaders {
   codexThreadWritten(nativeRef: string): boolean {
     return this.#codex.writtenThreadIds([nativeRef]).has(nativeRef.toLowerCase());
   }
+  get antigravityWriter() {
+    return this.#antigravity.writer;
+  }
+
   antigravityControlExecutable(): string {
     return this.#antigravity.controlExecutable();
   }
@@ -749,19 +782,19 @@ export class SessionReaders {
         }
       );
     if (reader) {
-      if (
-        agent !== "antigravity" ||
-        !selection.indexedSessionIds?.length ||
-        antigravityAcpEnabled(this.env)
-      )
+      if (agent !== "antigravity" || !selection.indexedSessionIds?.length)
         return reader.list(workspace, selection.matches);
       const previous = new Set(selection.indexedSessionIds);
       const salt = this.store.identitySalt();
       const idOf = (nativeRef: string) => sessionIdentity(salt, agent, nativeRef);
-      const listing = await reader.list(workspace, (nativeRef) => previous.has(idOf(nativeRef)));
+      // Compatibility: keep the indexed App/IDE alias when bringing ACP back online.
+      const { retainUnlisted, ...listing } = await this.#antigravity.list(
+        workspace,
+        selection.matches ?? ((nativeRef) => previous.has(idOf(nativeRef))),
+      );
       for (const { native_ref } of listing.sessions) previous.delete(idOf(native_ref));
-      if (!previous.size) return listing;
-      // Keep summaries that are still known only through the now-disabled ACP source.
+      if (!previous.size || !retainUnlisted) return listing;
+      // Keep summaries that are still known only through an unavailable ACP source.
       return {
         ...listing,
         retainedMetadataIds: [...previous],
@@ -830,22 +863,66 @@ export class SessionReaders {
       if (!source) throw new Error("Conversation transcript is no longer available");
       return { summary, ...source };
     }
+    const antigravity = agent === "antigravity";
     const matches = (nativeRef: string) => this.store.id(agent, nativeRef) === id;
-    const listing = await this.list(
-      agent as SessionAgent,
-      workspace,
-      agent === "antigravity" ? { matches } : undefined,
-    );
+    let listing;
+    try {
+      listing = await this.list(
+        agent as SessionAgent,
+        workspace,
+        antigravity ? { matches } : undefined,
+      );
+    } catch (error) {
+      if (!antigravity) throw error;
+      throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
+    }
     verifyIndexedBinding(workspace);
     const native = listing.sessions.find((candidate) => matches(candidate.native_ref));
-    if (!native)
-      throw new Error(
-        agent === "antigravity" && !antigravityAcpEnabled(this.env)
-          ? ANTIGRAVITY_ACP_DISABLED
-          : "Conversation transcript is no longer available",
-      );
+    if (!native) {
+      if (!antigravity) throw new Error("Conversation transcript is no longer available");
+      if (!this.#antigravity.canReadAcp) throw new Error(ANTIGRAVITY_ACP_DISABLED);
+      if (listing.incomplete || ("noExecutable" in listing && listing.noExecutable === true))
+        throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
+      throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
+    }
     return { summary, native, workspace };
   }
+  /** Read a verified local transcript without retaining a client history cursor. */
+  async workerEvidenceEvents(
+    target: {
+      provider: SessionAgent;
+      nativeId: string;
+      workspace: string;
+      transcript: string | null;
+    },
+    limit: number,
+  ) {
+    if (!target.transcript || !this.#history.has(target.provider)) return [];
+    const native: NativeSession = {
+      native_ref: target.nativeId,
+      agent: target.provider,
+      title: null,
+      created_at: null,
+      updated_at: null,
+      message_count: null,
+      git_branch: null,
+      archived: false,
+      sidechain: false,
+      availability: "readable",
+      origin: "interactive",
+      cwd: target.workspace,
+    };
+    const page = await this.#readEvents(
+      native,
+      target.workspace,
+      null,
+      limit,
+      target.transcript,
+      false,
+    );
+    return page.events;
+  }
+
   /** `retainCursor` false keeps no cursor; see [SessionPaging.read]. */
   async events(value: unknown): Promise<ConversationEventPage> {
     const { sessionId, cursor, limit, retainCursor } = parameters(
@@ -1090,6 +1167,7 @@ export class SessionReaders {
           profiles,
           environment: this.env,
           identitySalt: this.store.identitySalt(),
+          providerPolicyDataDir: this.providerPolicy?.dataDir,
           ...(options ? { options } : {}),
         },
         () => {

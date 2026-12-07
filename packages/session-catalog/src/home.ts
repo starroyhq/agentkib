@@ -34,6 +34,8 @@ export interface HomeSession extends CatalogSession {
     reason?: string | null;
     reports?: number;
     reportsUnavailable?: true;
+    reportWait?: { count: number; since: number };
+    autoTurnWarning?: { reason: "auto-turn-milestone"; turns: number; id: string };
     leadId?: string;
   };
   readState?: {
@@ -121,6 +123,31 @@ function homeActivity(
     return { need: "delegation" };
 }
 
+/** The first-run card has one list, so active work and resumable sessions share the same limit. */
+export function recommendHomeSessions<S extends HomeSession>(
+  sessions: readonly S[],
+  canContinue: (session: S) => boolean,
+  answered?: ReadonlySet<string>,
+) {
+  const waiting: S[] = [];
+  const running: S[] = [];
+  const continuable: S[] = [];
+  const other: S[] = [];
+  for (const session of visibleHomeSessions(sessions)) {
+    const activity = homeActivity(session);
+    if (activity && "place" in activity) running.push(session);
+    else if (activity && activity.need !== "verify" && !answered?.has(session.id))
+      waiting.push(session);
+    else if (canContinue(session)) continuable.push(session);
+    else other.push(session);
+  }
+  return {
+    waiting,
+    running,
+    recommended: [...waiting, ...running, ...continuable, ...other].slice(0, 3),
+  };
+}
+
 /**
  * Sorts this computer's sessions into the home's groups, pinned first then newest first, as the phone's first tab
  * does: what waits for the person, then unread results, then running turns. Each session appears
@@ -136,9 +163,16 @@ export function homeSessionGroups<S extends HomeSession>(
     recent = 8,
     unconfirmed,
     pinnedFirst = true,
-  }: { recent?: number; unconfirmed?: ReadonlySet<string>; pinnedFirst?: boolean } = {},
+    canContinue,
+  }: {
+    recent?: number;
+    unconfirmed?: ReadonlySet<string>;
+    pinnedFirst?: boolean;
+    canContinue?: (session: S) => boolean;
+  } = {},
 ): HomeSessionGroups<S> {
   const groups: HomeSessionGroups<S> = { needsYou: [], review: [], running: [], recent: [] };
+  const browse: S[] = [];
   const sorted = visibleHomeSessions(sessions);
   for (const session of pinnedFirst ? pinnedSessionsFirst(sorted) : sorted) {
     const activity = homeActivity(session, unconfirmed?.has(session.id));
@@ -153,8 +187,11 @@ export function homeSessionGroups<S extends HomeSession>(
             ? (outcome as HomeResult)
             : "unread",
       });
+    } else if (canContinue && !canContinue(session)) {
+      if (browse.length < recent) browse.push(session);
     } else if (groups.recent.length < recent) groups.recent.push(session);
   }
+  groups.recent.push(...browse.slice(0, recent - groups.recent.length));
   return groups;
 }
 

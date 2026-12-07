@@ -29,7 +29,7 @@
 
 ### 公共准入、回执和串行队列
 
-- [桌面主机的 `service.ts`](../../apps/desktop/electron/main/web/service.ts) 使用 `admitSessionAction()` 检查设备、工作区范围、会话和操作授权。后端的 [`control-admission.ts`](../../packages/backend/src/sessions/control-admission.ts) 复用控制请求格式和回执准入，Provider 校验当前执行器能接受的参数。实时或只读结果只表示当前证据，实际写入仍需核对会话、运行时实例和修订号。
+- [桌面主机的 `session-actions.ts`](../../apps/desktop/electron/main/web/session-actions.ts) 使用 `admitSessionAction()` 检查设备、工作区范围、会话和操作授权。后端的 [`control-admission.ts`](../../packages/backend/src/sessions/control-admission.ts) 复用控制请求格式和回执准入，Provider 校验当前执行器能接受的参数。实时或只读结果只表示当前证据，实际写入仍需核对会话、运行时实例和修订号。
 - [`control-receipts.ts`](../../packages/backend/src/sessions/control-receipts.ts) 把控制请求 ID 和请求内容绑定，供重复请求和结果核对复用。原生派发前后要沿用已有的回执处理。结果待核对时查询原回执，避免再次派发。
 - Devin 和 Antigravity 的宿主待发队列使用 [`serial-session-queue.ts`](../../packages/backend/src/sessions/serial-session-queue.ts) 的 `SerialSessionQueue`。消息按会话存储，当原生执行器可以接收下一轮时再派发。其他 Provider 有原生队列时，按各家已有的队列行为接入。
 

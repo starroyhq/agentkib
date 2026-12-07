@@ -321,13 +321,7 @@ describe("desktop window conversation tools", () => {
         within(menu)
           .getAllByRole("menuitem")
           .map((item) => item.textContent),
-      ).toEqual([
-        tr("sessions.newConversation"),
-        tr("handoff.create"),
-        terminalName,
-        `${tr("sessions.conversationActions")}…`,
-        tr("sessions.backOverview"),
-      ]);
+      ).toEqual([tr("handoff.create"), terminalName, `${tr("sessions.conversationActions")}…`]);
       const terminal = within(menu).getByRole("menuitem", { name: terminalName });
       terminal.focus();
       await user.keyboard("{Enter}");
@@ -602,14 +596,8 @@ describe("desktop window conversation tools", () => {
       expect(screen.queryByRole("button", { name: "Session actions" })).toBeNull();
       expect(document.querySelector("[data-conversation-toolbar]")).toBeNull();
       expect(f.request).not.toHaveBeenCalled();
-      if (selected) {
-        await userEvent
-          .setup()
-          .click(screen.getByRole("button", { name: tr("common.moreActions") }));
-        const menu = await screen.findByRole("menu");
-        expect(within(menu).queryByRole("menuitem", { name: "Session actions…" })).toBeNull();
-        expect(within(menu).queryByRole("menuitem", { name: "Connect terminal…" })).toBeNull();
-      }
+      if (selected)
+        expect(screen.getByRole("button", { name: tr("common.moreActions") })).toBeDisabled();
     },
   );
 });

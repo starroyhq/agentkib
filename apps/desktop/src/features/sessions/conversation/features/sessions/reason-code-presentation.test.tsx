@@ -2,6 +2,7 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
 import { createRef } from "react";
+import { mergeLatestHistoryWarnings } from "@agentkib/conversation-state";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   HistorySearchPanel,
@@ -64,6 +65,8 @@ const REGISTERED_CODES: Array<
   // never & coverage
   ["TRANSCRIPT_CURSOR_INVALID", "none"],
   ["TRANSCRIPT_SCAN_STATE_LIMIT", "none"],
+  ["claude-transcript-missing", "none"],
+  ["CLAUDE_TRANSCRIPT_MISSING", "none"],
   ["devin-source-limit", "none"],
   ["antigravity-acp-disabled", "none"],
   // search & reference
@@ -378,6 +381,36 @@ describe("SessionDetail page warnings", () => {
     );
     expect(screen.getByText("操作未完成")).toBeVisible();
     expect(screen.queryByText(/SECRET_RAW_WARNING_CODE/)).toBeNull();
+  });
+
+  it.each(["desktop", "web"] as const)(
+    "shows removed Claude history as a status without retry in %s",
+    (layout) => {
+      rtlRender(
+        <SessionDetail
+          layout={layout}
+          sessionId="s1"
+          locale="zh-CN"
+          labels={labels}
+          jumpLabel="回到底部"
+          viewportRef={createRef<HTMLElement>()}
+          history={{
+            page: { events: [], warnings: ["CLAUDE_TRANSCRIPT_MISSING"] },
+            onRetryHistory: vi.fn(),
+          }}
+          composer={<div />}
+        />,
+      );
+      expect(screen.getByRole("status")).toHaveTextContent("原生历史已移除");
+      expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+      expect(screen.queryByText(labels.empty)).not.toBeInTheDocument();
+    },
+  );
+
+  it("clears the missing-history status when a fresh page sees the restored transcript", () => {
+    expect(
+      mergeLatestHistoryWarnings(["CLAUDE_TRANSCRIPT_MISSING", "TRANSCRIPT_DAMAGED_LINES"], []),
+    ).toEqual(["TRANSCRIPT_DAMAGED_LINES"]);
   });
 });
 

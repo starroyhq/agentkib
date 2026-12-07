@@ -53,3 +53,29 @@ export async function retryBusyRead<T>(read: () => Promise<T>, signal?: AbortSig
     }
   }
 }
+
+export type SessionRefresh = (
+  manual?: boolean,
+  preserveHistory?: boolean,
+  initial?: boolean,
+  signal?: AbortSignal,
+) => Promise<void>;
+
+export function refreshRefusedSend(refresh: SessionRefresh) {
+  return refresh(false, false, false, AbortSignal.timeout(4000));
+}
+
+export async function waitForSessionRead<T>(read: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return read;
+  let cancel = () => {};
+  const deadline = new Promise<never>((_, reject) => {
+    cancel = () => reject(signal.reason);
+    if (signal.aborted) cancel();
+    else signal.addEventListener("abort", cancel, { once: true });
+  });
+  try {
+    return await Promise.race([deadline, read]);
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
+}

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConversationSessionSummary } from "@agentkib/web-client";
 import {
@@ -24,6 +24,7 @@ const fixture = vi.hoisted(() => ({
 vi.mock("@tanstack/react-router", () => ({
   useLocation: ({ select }: { select: (value: { pathname: string }) => unknown }) =>
     select({ pathname: fixture.pathname }),
+  useRouter: () => ({ state: { location: { pathname: fixture.pathname } } }),
   useNavigate: () => fixture.navigate,
   Outlet: () => <div data-testid="outlet" />,
 }));
@@ -113,7 +114,7 @@ describe("Web home in the workspace", () => {
   });
   afterEach(cleanup);
 
-  it("counts what needs the person beside Home and on the bell", () => {
+  it("counts what needs the person beside Home and on the bell", async () => {
     setup();
     const entry = screen.getByRole("button", { name: `${home.home} · ${home.needsYou} 2` });
     expect(entry).toHaveAttribute("aria-current", "page");
@@ -123,7 +124,7 @@ describe("Web home in the workspace", () => {
     fireEvent.click(trigger);
     const dialog = within(screen.getByRole("dialog", { name: copy.pending }));
     const card = interactionCardCopy("en-US");
-    expect(dialog.getByText(card.waitingApproval)).toBeVisible();
+    await waitFor(() => expect(dialog.getByText(card.waitingApproval)).toBeVisible());
     expect(dialog.getByText(card.waitingAnswer)).toBeVisible();
     expect(dialog.queryByRole("button", { name: "running" })).not.toBeInTheDocument();
     expect(dialog.queryByRole("button", { name: "idle" })).not.toBeInTheDocument();
@@ -149,7 +150,7 @@ describe("Web home in the workspace", () => {
     expect(screen.getByRole("button", { name: home.home, pressed: true })).toBeInTheDocument();
   });
 
-  it("only lists approvals and questions on the bell when the home has other needs", () => {
+  it("only lists approvals and questions on the bell when the home has other needs", async () => {
     setup(undefined, {
       sessions: [
         session("approval", { status: "awaiting-approval" }),
@@ -163,7 +164,7 @@ describe("Web home in the workspace", () => {
     const copy = sessionCopyForSurface("en-US", "web");
     fireEvent.click(screen.getByRole("button", { name: `${copy.pending} (1)` }));
     const dialog = within(screen.getByRole("dialog", { name: copy.pending }));
-    expect(dialog.getByRole("button", { name: "approval" })).toBeVisible();
+    await waitFor(() => expect(dialog.getByRole("button", { name: "approval" })).toBeVisible());
     expect(dialog.queryByRole("button", { name: "uncertain" })).not.toBeInTheDocument();
     expect(dialog.queryByRole("button", { name: "paused delegation" })).not.toBeInTheDocument();
     expect(dialog.queryByRole("button", { name: copy.refresh })).not.toBeInTheDocument();
@@ -206,16 +207,37 @@ describe("Web home in the workspace", () => {
     expect(fixture.catalog?.reviewLane).toBe(true);
   });
 
-  it("opens the new-session composer from + only for a visit that can send", () => {
-    setup();
+  it("opens a full new-session page from the phone-width +", () => {
+    const { leaveSession } = setup();
     fireEvent.click(screen.getByRole("button", { name: newSessionCopy("en-US").newSession }));
-    expect(screen.getByRole("dialog")).toContainElement(
-      screen.getByRole("region", { name: "composer" }),
-    );
+    expect(leaveSession).toHaveBeenCalledOnce();
+    expect(fixture.navigate).toHaveBeenCalledExactlyOnceWith({ to: "/sessions/new" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     cleanup();
     setup({ send: false, manage: true });
     expect(
       screen.queryByRole("button", { name: newSessionCopy("en-US").newSession }),
     ).not.toBeInTheDocument();
+  });
+
+  it("uses one wide sidebar entry with no browser shortcut, and highlights it on the new page", () => {
+    fixture.wide = true;
+    setup();
+    const name = newSessionCopy("en-US").newSession;
+    const entry = screen.getByRole("button", { name });
+    expect(within(screen.getByRole("complementary")).getByRole("button", { name })).toBe(entry);
+    expect(entry).not.toHaveAttribute("aria-keyshortcuts");
+    fireEvent.keyDown(window, { key: "n", metaKey: true });
+    expect(fixture.navigate).not.toHaveBeenCalled();
+    fireEvent.click(entry);
+    expect(fixture.navigate).toHaveBeenCalledExactlyOnceWith({ to: "/sessions/new" });
+    cleanup();
+    fixture.pathname = "/sessions/new";
+    setup();
+    expect(screen.getByRole("button", { name })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("heading", { name })).toBeInTheDocument();
+    cleanup();
+    setup({ send: false, manage: true });
+    expect(screen.getByRole("button", { name })).toBeDisabled();
   });
 });

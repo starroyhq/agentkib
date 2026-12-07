@@ -1,0 +1,70 @@
+{
+  "mixed": {
+    "send": {
+      "state": "disabled",
+      "reason": "state-unknown",
+      "recoveries": [
+        {
+          "kind": "automatic",
+          "signal": "future-signal"
+        },
+        {
+          "kind": "action",
+          "action": "reconcile"
+        },
+        {
+          "kind": "automatic",
+          "signal": "state-probe"
+        },
+        {
+          "kind": "future-recovery",
+          "details": {
+            "nested": true
+          }
+        },
+        {
+          "kind": "action",
+          "action": "retry"
+        }
+      ]
+    },
+    "expected": [
+      {
+        "kind": "automatic",
+        "signal": "state-probe"
+      }
+    ]
+  },
+  "only unknown": {
+    "send": {
+      "state": "disabled",
+      "reason": "state-unknown",
+      "recoveries": [
+        {
+          "kind": "automatic",
+          "signal": "future-signal"
+        }
+      ]
+    },
+    "expected": []
+  },
+  "terminal with future recovery": {
+    "send": {
+      "state": "disabled",
+      "reason": "not-applicable",
+      "recoveries": [
+        {
+          "kind": "future-recovery"
+        },
+        {
+          "kind": "terminal"
+        }
+      ]
+    },
+    "expected": [
+      {
+        "kind": "terminal"
+      }
+    ]
+  }
+}

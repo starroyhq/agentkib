@@ -24,20 +24,7 @@ try {
   ])
     await mkdir(folder, { recursive: true });
   const configuration = path.join(directory, "config.json");
-  await writeFile(
-    configuration,
-    JSON.stringify(
-      process.platform === "win32"
-        ? { enabled_providers: ["codex", "claude"], open_codex_usage_logs_enabled: true }
-        : {
-            version: 1,
-            providers: [
-              { id: "codex", enabled: true },
-              { id: "claude", enabled: true },
-            ],
-          },
-    ),
-  );
+  await writeFile(configuration, "This external configuration must never be loaded.\n");
   const env = {
     PATH: process.env.PATH,
     SystemRoot: process.env.SystemRoot,
@@ -142,17 +129,45 @@ try {
     `${JSON.stringify({ ...claudeEvent, uuid: "ignored", requestId: "ignored", message: { ...claudeEvent.message, id: "ignored", usage: { input_tokens: 999999, output_tokens: 999999 } } })}\n`,
   );
 
+  for (const args of [
+    [],
+    ["dashboard"],
+    ["usage", "--provider", "claude"],
+    ["cookie", "refresh"],
+    [
+      "cost",
+      "--provider",
+      "cursor",
+      "--days",
+      "30",
+      "--provider-native-only",
+      "--agentkib-native-only",
+      "--format",
+      "json",
+    ],
+  ]) {
+    const result = spawnSync(executable, args, {
+      cwd: directory,
+      env,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    assert.equal(result.error, undefined, result.error?.message);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Only native Codex and Claude cost collection/);
+  }
+
   for (const provider of ["codex", "claude"]) {
     const args = [
       "cost",
       "--provider",
       provider,
-      "--format",
-      "json",
       "--days",
       "30",
       "--provider-native-only",
       "--agentkib-native-only",
+      "--format",
+      "json",
     ];
     if (process.platform !== "win32") args.push("--json-only");
     const output = spawnSync(executable, args, {

@@ -7,9 +7,12 @@ import { DatabaseSync } from "node:sqlite";
 import {
   claimManagedCommand,
   createManagedSnapshotWriter,
+  dispatchManagedCommand,
+  finishManagedCommand,
   listManagedRecords,
   managedSessionHasUnknownCommands,
   openManagedLedger,
+  pruneManagedCommandReceipts,
   readManagedCatalogSnapshot,
   readManagedEvents,
   readManagedRecord,
@@ -19,6 +22,7 @@ import {
   saveManagedRecord,
   withManagedLedgerReader,
 } from "../../../packages/backend/src/managed-ledger";
+import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 
 const cleanups: Array<() => void> = [];
 function fixture() {
@@ -33,6 +37,130 @@ function retain(dir: string) {
 }
 afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+});
+
+describe("managed command receipt retention", () => {
+  const week = 7 * 24 * 60 * 60 * 1_000;
+  const large = "x".repeat(8_192);
+  const ids = Array.from({ length: 7 }, (_, i) => `00000000-0000-4000-8000-00000000000${i}`);
+  const evidence = {
+    operation: "send",
+    executionMode: "claude-managed",
+    workspaceId: "workspace-a",
+    nativeMessageId: ids[0],
+    input: large,
+  };
+  const accepted = { accepted: true, completed: false, live: { streamText: large } };
+  const refused = {
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+    reason: "stale_state",
+    live: { streamText: large },
+  };
+
+  it("compacts only old settled receipts and permanently replays their original verdict", () => {
+    const { dir, file } = fixture();
+    const [send, rejected, fresh, prepared, dispatched, unknown, recent] = ids;
+    for (const id of ids) claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", evidence);
+    finishManagedCommand(dir, send, { ...accepted, requestId: send });
+    finishManagedCommand(dir, rejected, { ...refused, requestId: rejected });
+    finishManagedCommand(dir, fresh, { ...accepted, requestId: fresh });
+    finishManagedCommand(dir, recent, { ...accepted, requestId: recent });
+    dispatchManagedCommand(dir, dispatched);
+    finishManagedCommand(dir, unknown, { ...refused, controlOutcome: "unknown" });
+    const db = new DatabaseSync(file);
+    const read = (id: string) =>
+      db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(id);
+    try {
+      const settled = read(send)!.prune_after as number;
+      db.prepare("UPDATE managed_commands SET prune_after=? WHERE request_id=?").run(
+        settled + 1,
+        fresh,
+      );
+      db.prepare("UPDATE managed_commands SET prune_after=? WHERE request_id=?").run(
+        settled + 2,
+        recent,
+      );
+      db.prepare("UPDATE managed_commands SET prune_after=? WHERE request_id=?").run(
+        settled,
+        rejected,
+      );
+      const untouched = [fresh, prepared, dispatched, unknown, recent].map(read);
+      expect(pruneManagedCommandReceipts(dir, settled)).toBe(0);
+      const later = settled + 1;
+      db.exec("BEGIN IMMEDIATE");
+      expect(() => pruneManagedCommandReceipts(dir, later)).toThrow("database is locked");
+      db.exec("ROLLBACK");
+      expect(pruneManagedCommandReceipts(dir, later)).toBe(2);
+      expect([fresh, prepared, dispatched, unknown, recent].map(read)).toEqual(untouched);
+      expect(read(send)).toMatchObject({
+        device_id: "dev-a",
+        fingerprint: "fingerprint",
+        phase: "resolved",
+      });
+      expect(JSON.parse(read(send)!.evidence as string)).toEqual({
+        operation: "send",
+        executionMode: "claude-managed",
+        workspaceId: "workspace-a",
+        nativeMessageId: send,
+      });
+      let nativeWrites = 0;
+      const repeat = (id: string) => {
+        const prior = claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", evidence);
+        if (prior === null) nativeWrites++;
+        return prior;
+      };
+      expect(repeat(send)).toEqual({ accepted: true, completed: false, requestId: send });
+      expect(repeat(rejected)).toEqual({
+        accepted: false,
+        completed: false,
+        requestId: rejected,
+        controlOutcome: "not-dispatched",
+        reason: "stale_state",
+      });
+      expect(replayManagedCommand(dir, send, "fingerprint")).toEqual(repeat(send));
+      expect(nativeWrites).toBe(0);
+      expect(() => replayManagedCommand(dir, send, "different")).toThrow(
+        "request-id-reused-with-different-input",
+      );
+      expect(readControlReceipt(dir, { requestId: send, deviceId: "dev-a" })).toMatchObject({
+        found: true,
+        status: "accepted",
+        sessionId: "session",
+        workspaceId: "workspace-a",
+        operation: "send",
+      });
+      expect(readControlReceipt(dir, { requestId: send, deviceId: "dev-b" })).toEqual({
+        found: false,
+        requestId: send,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("starts a full retention period when an existing receipt has no recorded age", () => {
+    const { dir, file } = fixture();
+    const id = ids[0];
+    claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", evidence);
+    finishManagedCommand(dir, id, accepted);
+    const db = new DatabaseSync(file);
+    try {
+      db.prepare("UPDATE managed_commands SET prune_after=NULL WHERE request_id=?").run(id);
+    } finally {
+      db.close();
+    }
+    const firstSeen = 1_000;
+    expect(pruneManagedCommandReceipts(dir, firstSeen)).toBe(0);
+    expect(pruneManagedCommandReceipts(dir, firstSeen + week)).toBe(0);
+    expect(replayManagedCommand(dir, id, "fingerprint")).toEqual(accepted);
+    expect(pruneManagedCommandReceipts(dir, firstSeen + week + 1)).toBe(1);
+    expect(replayManagedCommand(dir, id, "fingerprint")).toEqual({
+      accepted: true,
+      completed: false,
+    });
+  });
 });
 
 describe("managed ledger reader lifetime", () => {

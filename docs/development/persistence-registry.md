@@ -6,7 +6,7 @@
 
 新增或改变落盘位置时，同一个 PR 更新表、配置的触发路径及对应回归。含不识别字段的记录应按该类数据的兼容规则处理。修改已有严格格式或枚举前，先证明上一稳定版仍能打开，或通过独立文件或新表承载新增内容。标为「可重建」的缓存失败时应重建。
 
-`runtime` 相对运行时数据目录，`profile` 相对 Electron `userData`。登记表的前两列由验收脚本读取。`{uuid}`、`{session-id}`、`{attachment-id}`、`{relay-key}` 和轮转、SQLite 附属文件都是有界路径模式。`/**` 只用于缓存或内部文件名由原生存储管理的目录。验收扫描目录项和文件类型，不读内容或跟随符号链接。Chromium 自带缓存及瞬时进程文件按验收脚本中的固定列表排除，`Local Storage` 等浏览器持久化目录单列。未登记的文件使门禁失败。
+`runtime` 相对运行时数据目录，`profile` 相对 Electron `userData`。登记表的前两列由验收脚本读取。`{uuid}`、`{session-id}`、`{attachment-id}`、`{relay-key}` 和轮转、SQLite 附属文件都是有界路径模式。`/**` 只用于缓存或内部文件名由原生存储管理的目录。验收扫描目录项和文件类型，不读内容或跟随符号链接。Chromium 自带缓存及瞬时进程文件按验收脚本中的固定规则排除，包含 macOS 在 profile 根目录原子写入网络状态时使用的临时文件，`Local Storage` 等浏览器持久化目录单列。未登记的文件使门禁失败。
 
 <!-- persistence-registry:begin -->
 
@@ -23,7 +23,7 @@
 | `runtime` | `claude-bridge/broker.lock`                       | `claude-bridge.ts`                                         | 进程互斥租约，按实际 PID 与锁回收协议处理。                                                    |
 | `runtime` | `claude-bridge/terminal-exit-models-v1.json`      | `claude-bridge.ts`                                         | 旧版忽略附加观察字段。失败仅影响显示。                                                         |
 | `runtime` | `claude-bridge/context-usage-v1.json`             | `claude-bridge.ts`                                         | 旧版忽略附加观察字段。失败只影响上下文用量提示。                                               |
-| `runtime` | `claude-bridge/lead-reports/{uuid}.json`          | `claude-bridge-reports.ts`                                 | 按绑定的待发汇报，限制数组与字段大小，失败影响该账号绑定。迁移须通过旧版写回再导入。           |
+| `runtime` | `claude-bridge/lead-reports/{uuid}.json`          | `claude-bridge-reports.ts`                                 | 按绑定的待发汇报，限制数组与字段大小，失败影响该账号绑定。迁移须通过旧版写回再导入。可选的 `timing` 记汇报数、起算时间和来源范围。旧版照常投递，重写时可能丢失提醒计时。 |
 | `runtime` | `claude-bridge/lead-report-receipts/{uuid}.json`  | `claude-bridge-reports.ts`                                 | 终端收据按绑定保存。字段兼容失败影响同绑定汇报去重。                                           |
 | `runtime` | `claude-bridge/plugin-updates/**`                 | `claude-bridge-plugin-update.ts`                           | 下载和安装的版本化临时工作目录，可重建。                                                       |
 | `runtime` | `claude-managed/{session-id}.json`                | `claude-managed-record.ts`、`claude-managed-read.ts`       | 旧读取保留未知键，已知类型和部分枚举严格。坏记录可能影响托管列表。旧接管重建会移除部分新字段。 |
@@ -76,15 +76,22 @@
 
 | 表                                                                                     | 主要读写模块                                                   | 旧版处理未知值和失败范围                                                             |
 | -------------------------------------------------------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `managed_commands`                                                                     | `managed-ledger.ts`                                            | 可补列。未知阶段可能让旧版持续认为回执未结清。                                       |
-| `claude_host_states`                                                                   | `claude-host-state.ts`                                         | 行版本、队列基本结构和版本号有约束，新增字段保留。未知队列种类或阶段可能永远不派发。 |
-| `orchestration_leads`                                                                  | `orchestration-registry.ts`                                    | 行版本严格，一个坏版本可能影响全部委派。未知 Agent 条目可保留。                      |
+| `managed_commands` | `managed-ledger.ts`、`sessions/managed-receipt-retention.ts` | 新增可空列 `prune_after` 及两个触发器，为结清回执登记期限，旧版写入同样生效。结清 7 天后裁剪大载荷，旧版仍可读取墓碑中的原请求号和结论。未知阶段可能让旧版持续认为回执未结清。 |
+| `claude_host_states` | `claude-host-state.ts` | 行版本、队列结构和修订号有约束。v1 队列项的可选 `editedByDeviceId` 记录最后编辑者，`deviceId` 与 `originDeviceId` 保留原归属。旧版照常读写 v1，忽略多出的字段。未知队列种类或阶段可能永远不派发。 |
+| `dsh_queue_migrations` | `agents/dsh/dsh-queue-migration.ts` | 每个串行队列作用域和原请求一行。保存剪除的意图、暂存正文和原生附件证据。剪除核实后和队列生效在同一事务提交，退役后保留原请求号。可选的 `unknownSince` 记首次无法核实剪除的时间，重启后继续计时；旧记录从首次无法核实计起。旧宿主忽略该表，DSH 的宿主待发在再次升级时暂停等恢复。 |
+| `orchestration_leads`                                                                  | `orchestration-registry.ts`                                    | 行版本严格，一个坏版本可能影响全部委派。未知 Agent 条目可保留。合批封口后可选的 `batchDeadline` 只记录原窗口截止时间，供汇报超时提醒计时，旧版忽略。原有 `legacyUnconfirmedReports` 仍是正文数组，追加时保留最近 32 篇且正文合计最多 512,000 UTF-8 字节，从最旧整篇淘汰。结清记录区分路由扣留与未确认送达，不从数组位置推断。 扣留的旧汇报记为 `retained`，表示宿主扣下未投。正文受留档上限约束，单篇超过 512,000 字节时不留正文。以后放宽任何来源的单篇上限，同一 PR 中复核此规则。移交写入可选的 `previousLeadSessionId` 和 `transferredAt`，旧版照常读写并保留。 |
+| `user_todos` | `orchestration/user-todo-store.ts`、`orchestration/lead-transfer.ts` | 待办回复在原 JSON 的可选 `reply.targetSessionId` 绑定实际目标。移交为已认领的早期待办补齐该键，尚未认领的恢复为待选。旧版忽略目标键，无法核对已移交条目的旧目标回执，升级后继续核对。 |
+| `orchestration_released_worker_tasks` | `orchestration/released-worker-tasks.ts` | 取消主控或移出 Worker 时，同一事务保留仍可能迟到的任务身份与释放时间：没有开始且未证实未派发，或已开始且没有终报去重键。删除会话时清该会话的行，未开始的请求结清为未派发时由触发器清行。每会话最多 200 行，超出时删最早的行并记诊断。旧版照常读取委派与回执，回执触发器同样可清行。新版重启后继续过滤已留档的原轮次。 |
 | `orchestration_report_keys`                                                            | `orchestration-report-keys.ts`                                 | 以原报告与轮次标识做去重。改变键格式会令旧版找不到早期记录。                         |
-| `claude_terminal_report_queues`、`claude_report_admissions`、`claude_report_handbacks` | `claude-report-delivery-ledger.ts`、`claude-bridge-reports.ts` | 新增表。0.37.2 只读每绑定的旧 JSON；再次升级要接收旧版写下的报表并按标识去重。       |
+| `user_todos` | `orchestration/user-todo-store.ts` | JSON 行的可选 `blockingNoticeIssued` 记录已发起阻塞提醒。旧宿主照常读写条目。新版编辑旧的阻塞条目时按已提醒处理。该字段只影响提醒去重。 |
+| `quota_snapshot`、`quota_provider_status` | `quota.ts`、`store.ts` | 原生采样复用现有存储。快照逐来源整份替换，失败退避记在状态行。组织 ID 和账号键留在读取进程，旧采集缓存不进入原生额度回包。 |
+| `quota_selector_migration` | `quota-projection.ts` | 按需创建内部表，不升共享 `schema_version`。每来源一行，按旧偏好选择的摘要分开记录，证据值仅含旧账号 ID 和邮箱，或「窗口不分账号」标记。随样本替换在同一事务写入，选择匹配后逐项清除，整行迁完就删。旧宿主及状态、快照和诊断回包不读取此表。受支持的升级起点已无旧选择后，按 U45 删除，至少保留到 0.38.0（含）。 |
+| `claude_terminal_report_queues`、`claude_report_admissions`、`claude_report_handbacks` | `claude-report-delivery-ledger.ts`、`claude-bridge-reports.ts` | 新增表。0.37.2 只读每绑定的旧 JSON；再次升级要接收旧版写下的报表并按标识去重。可选的 `timing` 记汇报数、起算时间和来源范围。旧版照常投递，重写时可能丢失提醒计时。 |
 | `conversation_read_*`、`claude_turn_meta`                                              | `read-state-ledger.ts`、`managed-ledger.ts`                    | 可补表和列，主要影响已读、终态和用时统计。                                           |
 | `worker_report_*`                                                                      | `managed-ledger.ts`、`orchestration-service.ts`                | 可补表和列，主要影响报告卡和回放。                                                   |
 | `managed_sessions`                                                                     | `agents/codex/managed-records.ts`                              | 未知键按现有 schema 丢弃，未知枚举可能仅该会话不可用。                               |
 | `managed_usage_limits`                                                                 | `managed-ledger.ts`                                            | 保存额度保持，字段校验不符时旧版可能读取为无保持。                                   |
+| `provider_activation_work` | `provider-policy-work.ts`、`provider-activation-work.ts` | Provider 激活隔离的旁表。0.37.4 忽略该表，仍能读镜像的队列暂停和额度保持；停放的汇报留在该版不消费的字段里。再次启用时按新出现的条目重做隔离。 |
 
 ## 复跑
 

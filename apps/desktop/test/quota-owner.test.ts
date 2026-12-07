@@ -1,809 +1,634 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { Commands } from "../../../packages/backend/src/commands";
 import { QuotaOwner } from "../../../packages/backend/src/quota";
+import { readCodexQuota } from "../../../packages/backend/src/agents/codex/codex-quota-reader";
+import { CodexAppServerError } from "../../../packages/backend/src/agents/codex/codex-app-server";
+import type {
+  NativeQuotaReadResult,
+  NativeQuotaWindow,
+} from "../../../packages/backend/src/native-quota";
+import { readPreferences, writePreference } from "../../../packages/backend/src/preferences";
 import { sanitizeHandoffExport } from "../../../packages/backend/src/session-handoff";
+import quotaNative from "./fixtures/quota-native.json";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
-  for (const cleanup of cleanups.splice(0).reverse()) cleanup();
   vi.restoreAllMocks();
+  for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
 
-const previousTime = "2026-09-09T14:15:32.000Z";
+const sampledAt = Date.parse("2026-12-05T00:00:00Z");
+const email = "tester@example.invalid";
+const privateKey = "SYNTHETIC-ACCOUNT-KEY";
+const privateOrg = "SYNTHETIC-ORGANIZATION";
+
+it.each([false, true])(
+  "reads Codex by the official account RPCs and checks the workspace again (%s)",
+  async (switched) => {
+    let accountReads = 0;
+    const request = vi.fn(async (method: string) => {
+      if (method === "account/read")
+        return { account: { type: "chatgpt", email, planType: "pro" } };
+      if (method === "accountSession/list")
+        return {
+          activeSessionId: "active",
+          sessions: [
+            {
+              sessionId: "active",
+              selectedWorkspaceAccountId: switched && ++accountReads > 1 ? "other" : "workspace",
+            },
+          ],
+        };
+      if (method === "account/rateLimits/read")
+        return {
+          accountId: "workspace",
+          rateLimits: {
+            primary: { usedPercent: 0, resetsAt: 1_800_000_000, windowDurationMins: 300 },
+            secondary: { usedPercent: 45, windowDurationMins: 10080 },
+            credits: { balance: "12.50", unlimited: false },
+          },
+        };
+      throw new Error(method);
+    });
+    const result = await readCodexQuota({ request }, new AbortController().signal);
+    if (switched) expect(result).toEqual({ state: "unavailable", reason: "read-failed" });
+    else
+      expect(result).toMatchObject({
+        state: "ready",
+        sample: {
+          identity: { accountEmail: email, plan: "pro" },
+          windows: [
+            { kind: "session", usedPercent: 0, resetAtMs: 1_800_000_000_000 },
+            { kind: "weekly", usedPercent: 45, resetAtMs: null },
+          ],
+          credits: { remaining: 12.5, unlimited: false },
+        },
+      });
+    expect(request.mock.calls.flat()).toEqual([
+      "account/read",
+      { refreshToken: false },
+      "accountSession/list",
+      {},
+      "account/rateLimits/read",
+      { excludeResetCreditDetails: true },
+      "account/read",
+      { refreshToken: false },
+      "accountSession/list",
+      {},
+    ]);
+  },
+);
+
+it("keeps older Codex app-servers usable and does not read limits for an API-key account", async () => {
+  const request = vi.fn(async (method: string) => {
+    if (method === "account/read") return { account: { type: "chatgpt", email } };
+    if (method === "accountSession/list") throw new CodexAppServerError({ code: -32601 });
+    return { rateLimits: { primary: null, secondary: null } };
+  });
+  expect(await readCodexQuota({ request }, new AbortController().signal)).toMatchObject({
+    state: "ready",
+    sample: { windows: [] },
+  });
+  request.mockClear().mockResolvedValueOnce({ account: { type: "apiKey" } });
+  expect(await readCodexQuota({ request }, new AbortController().signal)).toEqual({
+    state: "unavailable",
+    reason: "unsupported",
+  });
+  expect(request).toHaveBeenCalledExactlyOnceWith("account/read", { refreshToken: false });
+});
+
+const sessionWindow: NativeQuotaWindow = { kind: "session", usedPercent: 112, resetAtMs: null };
+const weeklyWindow: NativeQuotaWindow = { kind: "weekly", usedPercent: 50, resetAtMs: null };
+const ready = (accountEmail = email, windows = [sessionWindow]): NativeQuotaReadResult => ({
+  state: "ready",
+  sample: {
+    sampledAtMs: sampledAt,
+    identity: { accountEmail, plan: "max", ...{ organizationId: privateOrg } },
+    accountKey: privateKey,
+    windows,
+    extraUsage: { spent: 500, limit: null, currency: "USD" },
+  },
+});
+
 function fixture() {
-  const root = mkdtempSync(path.join(os.tmpdir(), "agentkib-quota-"));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const root = mkdtempSync(path.join(tmpdir(), "agentkib-quota-"));
   const store = new BackendStore(path.join(root, "agentkib.db"));
-  cleanups.push(() => store.close());
   const commands = new Commands();
   const run = vi.spyOn(commands, "run");
-  const sidecar = path.join(root, "collector");
-  const config = path.join(root, "config.json");
-  writeFileSync(sidecar, "synthetic executable, intercepted at process boundary");
-  writeFileSync(config, '{"version":1,"providers":[{"id":"codex","enabled":true}]}');
-  const owner = new QuotaOwner(store, commands, root, {
-    AGENTKIB_QUOTA_SIDECAR: sidecar,
-    CODEXBAR_CONFIG: config,
-    // Keep Windows proxy discovery from invoking a separate command.
-    HTTPS_PROXY: "http://127.0.0.1:1",
+  const codex = vi.fn(async (): Promise<NativeQuotaReadResult> => ({
+    state: "unavailable",
+    reason: "unsupported",
+  }));
+  const claude = vi.fn(async (_signal: AbortSignal) => ready());
+  const notify = vi.fn();
+  const owner = new QuotaOwner(
+    store,
+    commands,
+    root,
+    { CODEXBAR_CONFIG: path.join(root, "external.json") },
+    notify,
+    { codex, claude },
+  );
+  cleanups.push(() => {
+    owner.stop();
+    store.close();
+    rmSync(root, { recursive: true, force: true });
   });
-  cleanups.push(() => owner.stop());
-  store.saveQuotaSnapshot({
-    backend: "codex-bar-cli",
-    generated_at: previousTime,
-    fetched_at: previousTime,
-    stale_after_seconds: 180,
-    providers: [{ id: "codex", windows: [{ remaining_percent: 13 }] }],
-  });
-  const before = store.quotaCollectorStatus({
-    backend: "codex-bar-cli",
-    platform_supported: true,
-    sidecar_available: true,
-    config_source: "environment",
-    running: false,
-  });
-  let expectedCalls = 1;
-  function respond(providers: unknown[]) {
-    const enabled = (providers as Array<{ id: string; enabled: boolean }>).filter(
-      (entry) => entry.enabled,
-    );
-    expectedCalls = enabled.length;
-    writeFileSync(
-      config,
-      JSON.stringify({
-        version: 1,
-        providers: enabled.map((entry) => ({ id: entry.id, enabled: true })),
-      }),
-    );
-    const snapshot = {
-      schemaVersion: 1,
-      generatedAt: new Date().toISOString(),
-      staleAfterSeconds: 180,
-      host: { codexBarVersion: "fixture" },
-      providers,
-    };
-    run.mockResolvedValue({
-      bytes: Buffer.from(JSON.stringify(snapshot)),
-      error: "",
-      success: true,
-      truncated: false,
-      exitCode: 0,
-    });
-  }
-  return { store, owner, run, before, respond, expectedCalls: () => expectedCalls };
+  return { root, owner, store, run, codex, claude, notify };
 }
 
-function window(remaining = 57) {
-  return {
-    kind: "weekly",
-    label: "Weekly",
-    usedPercent: 100 - remaining,
-    remainingPercent: remaining,
-  };
-}
-function provider(id: string, extra: Record<string, unknown> = {}) {
-  return {
-    id,
-    name: id,
-    enabled: true,
-    windows: [],
-    updatedAt: new Date().toISOString(),
-    ...extra,
-  };
-}
-
-describe("quota collection diagnostics and partial results", () => {
-  it("saves current Codex and Claude quota when only their separate cost scans timed out", async () => {
-    const f = fixture();
-    f.respond([
-      provider("codex", {
-        windows: [window()],
-        error: { code: 1, message: "codex cost refresh timed out" },
-      }),
-      provider("claude", {
-        windows: [window(61)],
-        error: { code: 1, message: "claude cost refresh timed out" },
-      }),
-      provider("gemini", { error: "Not logged in" }),
-    ]);
-    await expect(f.owner.refresh()).resolves.toMatchObject({ status: { state: "succeeded" } });
-    expect(f.owner.snapshot()).toMatchObject({
-      freshness: "fresh",
-      providers: [
-        {
-          id: "codex",
-          windows: [{ remaining_percent: 57 }],
-          error: "codex cost refresh timed out",
-        },
-        {
-          id: "claude",
-          windows: [{ remaining_percent: 61 }],
-          error: "claude cost refresh timed out",
-        },
-        { id: "gemini", error: "Not logged in" },
-      ],
-    });
-    expect(await f.owner.status()).not.toHaveProperty("error_key");
-    expect(f.run).toHaveBeenCalledTimes(f.expectedCalls());
+it("keeps a failed sample byte-for-byte until expiry and logs only a backoff status", async () => {
+  const f = fixture();
+  let now = sampledAt;
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  await f.owner.refresh("claude");
+  const row = () =>
+    f.store.sql.one("SELECT snapshot_json FROM quota_snapshot WHERE id=1")?.snapshot_json;
+  const before = row();
+  const snapshot = f.owner.snapshot();
+  const known = f.store.quotaProviderStatus("claude");
+  f.claude.mockRejectedValueOnce(new Error([email, privateOrg, privateKey].join(" ")));
+  now += 60_000;
+  await expect(f.owner.refresh("claude")).rejects.toThrow("Native quota read failed");
+  expect(row()).toBe(before);
+  expect(f.owner.snapshot()).toEqual(snapshot);
+  expect(f.store.quotaProviderStatus("claude")).toMatchObject({
+    last_success_at: known.last_success_at,
+    state: "failed",
+    failures: 1,
   });
+  expect(await f.owner.refresh("claude")).toMatchObject({ disposition: "backoff" });
+  expect(f.claude).toHaveBeenCalledTimes(2);
+  expect(JSON.stringify(await f.owner.status())).not.toContain(email);
+  now += 16 * 60_000;
+  expect(f.owner.snapshot()).toMatchObject({ freshness: "stale" });
+  await f.owner.refresh("claude");
+  expect(f.claude).toHaveBeenCalledTimes(3);
+});
 
-  it.each(["Authentication failed (401)", "codex usage timed out", "unknown provider failure"])(
-    "keeps the old cache and reports the actual failure for %s, even with returned windows",
-    async (error) => {
-      const f = fixture();
-      f.respond([provider("codex", { windows: [window()], error })]);
-      await expect(f.owner.refresh()).rejects.toThrow(`codex: ${error}`);
-      expect(f.owner.snapshot()).toMatchObject({ fetched_at: previousTime, freshness: "stale" });
-      expect(await f.owner.status()).toMatchObject({
-        last_success_at: (f.before as { last_success_at: string }).last_success_at,
-        error_key: "errors.quotaUnavailable",
-        error_detail: expect.stringContaining(`codex: ${error}`),
-      });
-      expect(f.run).toHaveBeenCalledTimes(f.expectedCalls());
+it("distinguishes a failed aggregate refresh, full backoff and partial completion", async () => {
+  const f = fixture();
+  let now = sampledAt;
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const fail = { state: "unavailable", reason: "read-failed" } as const;
+  f.codex.mockResolvedValueOnce(fail);
+  await expect(f.owner.refresh("codex")).rejects.toThrow("Native quota read failed");
+  const next = new Date(sampledAt + 30_000).toISOString();
+
+  now += 5_000;
+  f.claude.mockResolvedValueOnce(fail);
+  await expect(f.owner.refresh()).resolves.toMatchObject({
+    disposition: "queued",
+    status: {
+      state: "failed",
+      progress_current: 0,
+      progress_total: 2,
+      error: "Native quota read failed",
+      next_allowed_at: next,
     },
-  );
-
-  it.each([previousTime, undefined, "2099-01-01T00:00:00Z"])(
-    "rejects cost-only results with stale or missing update time (%s)",
-    async (updatedAt) => {
-      const f = fixture();
-      f.respond([
-        provider("codex", {
-          updatedAt,
-          windows: [window()],
-          error: "codex cost refresh timed out",
-        }),
-      ]);
-      await expect(f.owner.refresh()).rejects.toThrow("no usable quota");
-      expect(f.owner.snapshot()).toMatchObject({ fetched_at: previousTime, freshness: "stale" });
+  });
+  await expect(f.owner.refresh()).resolves.toMatchObject({
+    disposition: "backoff",
+    status: {
+      state: "backoff",
+      progress_current: 0,
+      progress_total: 2,
+      error: null,
+      next_allowed_at: next,
     },
-  );
+  });
+  expect(f.codex).toHaveBeenCalledTimes(1);
+  expect(f.claude).toHaveBeenCalledTimes(1);
 
-  it.each(["codex", "claude"])(
-    "classifies complete raw %s errors before diagnostic truncation",
-    async (id) => {
-      const f = fixture();
-      f.respond([
-        provider(id, {
-          windows: [window()],
-          error: `${id} cost refresh timed out${"\n".repeat(12)}Authentication failed (401)`,
-        }),
-      ]);
-      await expect(f.owner.refresh()).rejects.toThrow("no usable quota");
-      expect(f.owner.snapshot()).toMatchObject({
-        fetched_at: previousTime,
-        freshness: "stale",
-        providers: expect.arrayContaining([
-          expect.objectContaining({
-            id: "codex",
-            windows: expect.arrayContaining([expect.objectContaining({ remaining_percent: 13 })]),
-          }),
-        ]),
-      });
-      expect(await f.owner.status()).toMatchObject({
-        last_success_at: (f.before as { last_success_at: string }).last_success_at,
-        error_key: "errors.quotaUnavailable",
-      });
-      expect(f.run).toHaveBeenCalledTimes(f.expectedCalls());
+  now = sampledAt + 30_001;
+  await expect(f.owner.refresh()).resolves.toMatchObject({
+    disposition: "queued",
+    status: { state: "succeeded", progress_current: 1, progress_total: 2 },
+  });
+  expect(f.codex).toHaveBeenCalledTimes(2);
+  expect(f.claude).toHaveBeenCalledTimes(1);
+  expect(f.store.quotaProviderStatus("claude")).toMatchObject({ state: "failed" });
+});
+
+it("returns the first retry deadline when every provider read fails", async () => {
+  const f = fixture();
+  vi.spyOn(Date, "now").mockReturnValue(sampledAt);
+  f.claude.mockRejectedValueOnce(new Error("Claude reader failed"));
+  f.codex.mockRejectedValueOnce(new Error("Codex reader failed"));
+  await expect(f.owner.refresh()).resolves.toMatchObject({
+    status: {
+      state: "failed",
+      progress_current: 0,
+      progress_total: 2,
+      error: "Native quota read failed",
+      next_allowed_at: new Date(sampledAt + 30_000).toISOString(),
     },
-  );
-
-  it.each([
-    {
-      error: {
-        message: `codex cost refresh timed out${"\n".repeat(12)}Usage failed`,
-      },
-    },
-    { error: `${"\n".repeat(12)}Authentication failed (401)` },
-    { accountsError: `${"\n".repeat(12)}Account lookup failed` },
-    { accountsError: `codex cost refresh timed out${"\n".repeat(12)}Account lookup failed` },
-    { error: "codex cost refresh timed out ", accountsError: "" },
-    {
-      windows: [],
-      accounts: [
-        {
-          id: "a",
-          label: "Fixture",
-          active: true,
-          windows: [window()],
-          error: `${"\n".repeat(12)}Authentication failed (401)`,
-        },
-      ],
-    },
-  ])("does not let diagnostic formatting hide raw errors (%j)", async (errors) => {
-    const f = fixture();
-    f.respond([provider("codex", { windows: [window()], ...errors })]);
-    await expect(f.owner.refresh()).rejects.toThrow("no usable quota");
-    expect(f.owner.snapshot()).toMatchObject({ fetched_at: previousTime, freshness: "stale" });
-    expect(f.run).toHaveBeenCalledTimes(f.expectedCalls());
-  });
-
-  it("does not treat a discarded null credit balance as usable quota", async () => {
-    const f = fixture();
-    f.respond([provider("codex", { credits: null })]);
-    await expect(f.owner.refresh()).rejects.toThrow("no usable quota");
-    expect(f.owner.snapshot()).toMatchObject({ fetched_at: previousTime });
-  });
-
-  it("does not turn a cost-only error with no quota into a success", async () => {
-    const f = fixture();
-    f.respond([provider("codex", { error: "codex cost refresh timed out" })]);
-    await expect(f.owner.refresh()).rejects.toThrow("codex: codex cost refresh timed out");
-    expect(f.owner.snapshot()).toMatchObject({ fetched_at: previousTime });
-  });
-
-  it.each([
-    ["codex", "codex cost refresh timed out; usage failed"],
-    ["other", "other cost refresh timed out"],
-  ])("rejects unverified cost errors for %s", async (id, error) => {
-    const f = fixture();
-    f.respond([provider(id, { windows: [window()], error })]);
-    await expect(f.owner.refresh()).rejects.toThrow("no usable quota");
-    expect(f.owner.snapshot()).toMatchObject({ fetched_at: previousTime });
-  });
-
-  it("reports each enabled provider and account failure without overwriting last-good data", async () => {
-    const f = fixture();
-    f.respond([
-      provider("codex", {
-        error: { message: "Usage request failed (403)" },
-        accountsError: "Account enumeration failed",
-      }),
-      provider("claude", {
-        accounts: [
-          {
-            id: "private-id",
-            label: "private-account",
-            active: true,
-            windows: [],
-            error: "Usage timed out",
-          },
-        ],
-      }),
-      provider("gemini"),
-      provider("disabled", {
-        enabled: false,
-        windows: [window()],
-        error: "Do not include disabled diagnostics",
-      }),
-    ]);
-    await expect(f.owner.refresh()).rejects.toThrow("no usable quota");
-    const status = (await f.owner.status()) as { error_detail: string };
-    expect(status.error_detail).toContain(
-      "codex: Usage request failed (403); Account enumeration failed".replace("; ", " "),
-    );
-    expect(status.error_detail).toContain("claude: Usage timed out");
-    expect(status.error_detail).toContain("gemini: No usable quota");
-    expect(status.error_detail).not.toMatch(/private-id|private-account|disabled/);
-    expect(f.owner.snapshot()).toMatchObject({ fetched_at: previousTime });
-  });
-
-  it("redacts credentials, URL parameters and private keys before returning or persisting diagnostics", async () => {
-    const f = fixture();
-    f.respond([
-      provider("codex", {
-        error: [
-          "Request failed (403)",
-          "Authorization: Bearer private-credential",
-          "password = private-password",
-          'Upstream response: {"password":"private-json-password"}',
-          "https://user:private-password@example.test/usage?session=private-session",
-          "upstream sk-abcdef1234567890abcdef",
-          "upstream eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzZWNyZXQifQ.syntheticSignature",
-          "account private-account@example.test",
-          "-----BEGIN RSA PRIVATE KEY-----",
-          "private-key-body",
-          "-----END RSA PRIVATE KEY-----",
-          "-----BEGIN PRIVATE KEY-----",
-          "private-key-pkcs8-body",
-          "-----END PRIVATE KEY-----",
-        ].join("\n"),
-      }),
-    ]);
-    await expect(f.owner.refresh()).rejects.toThrow("Request failed (403)");
-    const status = (await f.owner.status()) as { error_detail: string };
-    expect(status.error_detail).not.toMatch(
-      /private-credential|private-password|private-json-password|private-session|private-key-body|private-key-pkcs8-body|abcdef1234567890abcdef|eyJhbGci|private-account/,
-    );
-    expect(status.error_detail.length).toBeLessThanOrEqual(1000);
-  });
-
-  it("bounds large diagnostics while keeping a reason for every displayed provider", async () => {
-    const f = fixture();
-    f.respond(
-      Array.from({ length: 10 }, (_, i) =>
-        provider(`provider-${i}`, { error: "Unavailable ".repeat(500) }),
-      ),
-    );
-    await expect(f.owner.refresh()).rejects.toThrow("no usable quota");
-    const status = (await f.owner.status()) as { error_detail: string };
-    for (let i = 0; i < 8; i++) expect(status.error_detail).toContain(`provider-${i}:`);
-    expect(status.error_detail).toContain("2 more providers omitted");
-    expect(status.error_detail.length).toBeLessThanOrEqual(1000);
-  });
-
-  it.each([
-    '{"accessToken":"SYNTHETIC-ACCESS","refreshToken":"SYNTHETIC-REFRESH"}',
-    '{"Id_Token":\n  "SYNTHETIC-ID"\n}',
-    '{"refresh-token":\n  {"value":"SYNTHETIC-NESTED"}\n}',
-    '{"credentials":[{"value":"SYNTHETIC-ARRAY"}]}',
-    String.raw`{"\u0061ccessToken":"SYNTHETIC-ESCAPED-KEY"}`,
-    String.raw`{\"accessToken\":\"SYNTHETIC-ENCODED-JSON\"}`,
-    JSON.stringify({ message: 'Upstream: {"accessToken":"SYNTHETIC-EMBEDDED-JSON"}' }),
-    JSON.stringify({ message: String.raw`Upstream: {"\u0061ccessToken":"SYNTHETIC-NESTED-KEY"}` }),
-    "{'credential': 'SYNTHETIC-SINGLE-QUOTE'}",
-    '{"refreshToken": "SYNTHETIC-INCOMPLETE',
-    'Upstream: { accessToken: "SYNTHETIC-BARE" }',
-    'Upstream: refreshToken: "SYNTHETIC-PREFIX"',
-    'Upstream:{error:{idToken:"SYNTHETIC-NESTED-BARE"}}',
-    '{code:403, message:"Unavailable", credentials:\n {value:"SYNTHETIC-BARE-OBJECT"}}',
-    'Upstream: { access_token:\r\n "SYNTHETIC-SNAKE" }',
-    'Upstream: { refresh-token: "SYNTHETIC-KEBAB" }',
-    'Upstream: access token: "SYNTHETIC-SPACED"',
-    'Upstream: access key id: "SYNTHETIC-SPACED-KEY"',
-    'Collector --access-token="SYNTHETIC-FLAG"',
-    "Collector rejected --refresh-token SYNTHETIC-REFRESH-VALUE",
-    "Collector rejected --id-token SYNTHETIC-ID-VALUE",
-    "Collector --id-token SYNTHETIC-COLON: opaque",
-    'Collector --REFRESH_TOKEN\t"SYNTHETIC-TAB"',
-    "Collector --idToken\n'SYNTHETIC-LINE'",
-    'Collector --auth-token "SYNTHETIC-AUTH"',
-    "Collector --session-token 'SYNTHETIC-SESSION'",
-    "Collector --access-key-id SYNTHETIC-ACCESS",
-    "Collector --private-key SYNTHETIC-PRIVATE",
-    "Collector --dsn SYNTHETIC-DSN",
-    '["collector","--refresh-token","SYNTHETIC-ARGV"]',
-    '{_refreshToken: "SYNTHETIC-PRIVATE-FIELD"}',
-    '{"passphrase":\n"SYNTHETIC-VALUE-A"}',
-    '{"passphrase": {"value":"SYNTHETIC-VALUE-B"}}',
-    "Upstream: passphrase:\nSYNTHETIC-VALUE-C",
-    JSON.stringify({ message: 'Upstream: {accessToken:"SYNTHETIC-EMBEDDED-BARE"}' }),
-    '{"access\'Token":"SYNTHETIC-PUNCTUATED-KEY"}',
-  ])(
-    "redacts structured credential payloads before returning and persisting failures (%s)",
-    async (payload) => {
-      const f = fixture();
-      f.respond([provider("codex", { error: `Request failed (403)\n${payload}` })]);
-      const refresh = f.owner.refresh();
-      await expect(refresh).rejects.toThrow("Request failed (403)");
-      await expect(refresh).rejects.not.toThrow("SYNTHETIC-");
-      expect(await f.owner.status()).toMatchObject({
-        last_success_at: (f.before as { last_success_at: string }).last_success_at,
-        error_detail: expect.stringContaining("Request failed (403)"),
-      });
-      expect(JSON.stringify(await f.owner.status())).not.toContain("SYNTHETIC-");
-      expect(f.owner.snapshot()).toMatchObject({ fetched_at: previousTime, freshness: "stale" });
-      expect(f.run).toHaveBeenCalledTimes(f.expectedCalls());
-    },
-  );
-
-  it.each([false, true])(
-    "redacts every account/provider error when collection succeeds=%s",
-    async (succeeds) => {
-      const f = fixture();
-      f.respond([
-        ...(succeeds ? [provider("codex", { windows: [window()] })] : []),
-        provider("claude", {
-          error: '{"accessToken":"SYNTHETIC-PROVIDER"}',
-          accountsError: '{"refreshToken":"SYNTHETIC-ACCOUNTS"}',
-          accounts: [
-            {
-              id: "a",
-              label: "Fixture",
-              active: true,
-              windows: [],
-              error: '{"idToken":"SYNTHETIC-ACCOUNT"}',
-            },
-          ],
-        }),
-      ]);
-      const refresh = f.owner.refresh();
-      if (succeeds) {
-        await expect(refresh).resolves.toMatchObject({ status: { state: "succeeded" } });
-        expect(f.owner.snapshot()).toMatchObject({
-          providers: [
-            { windows: [{ remaining_percent: 57 }] },
-            {
-              error: expect.stringContaining("redacted"),
-              accounts: [{ error: expect.stringContaining("redacted") }],
-            },
-          ],
-        });
-      } else {
-        await expect(refresh).rejects.toThrow("no usable quota");
-        await expect(refresh).rejects.not.toThrow("SYNTHETIC-");
-      }
-      expect(JSON.stringify(await f.owner.status())).not.toContain("SYNTHETIC-");
-      expect(JSON.stringify(f.owner.snapshot())).not.toContain("SYNTHETIC-");
-      expect(f.run).toHaveBeenCalledTimes(f.expectedCalls());
-    },
-  );
-
-  it("redacts structured credentials from a failed collector process", async () => {
-    const f = fixture();
-    f.run.mockResolvedValue({
-      bytes: Buffer.alloc(0),
-      error: 'Request failed (403)\n{"accessToken":"SYNTHETIC-STDERR"}',
-      success: false,
-      truncated: false,
-      exitCode: 1,
-    });
-    const refresh = f.owner.refresh();
-    await expect(refresh).rejects.toThrow("Request failed (403)");
-    await expect(refresh).rejects.not.toThrow("SYNTHETIC-");
-    expect(JSON.stringify(await f.owner.status())).not.toContain("SYNTHETIC-");
-    expect(f.run).toHaveBeenCalledTimes(f.expectedCalls());
-  });
-
-  it("retains ordinary structured errors for diagnosis", async () => {
-    const f = fixture();
-    f.respond([provider("codex", { error: '{"code":403,"message":"Usage unavailable"}' })]);
-    await expect(f.owner.refresh()).rejects.toThrow('"message":"Usage unavailable"');
-    expect(await f.owner.status()).toMatchObject({
-      error_detail: expect.stringContaining('"message":"Usage unavailable"'),
-    });
-  });
-
-  it.each([
-    JSON.stringify({ message: 'Upstream: {"accessToken"\n : "SYNTHETIC-VALUE"}' }),
-    JSON.stringify({ message: 'Upstream: {"refreshToken"\t: "SYNTHETIC-VALUE"}' }),
-    JSON.stringify({ message: 'Upstream: {"idToken"\r\n: "SYNTHETIC-VALUE"}' }),
-    JSON.stringify(JSON.stringify({ message: 'Upstream: {"accessToken"\n : "SYNTHETIC-VALUE"}' })),
-    String.raw`{"message":"Upstream: {\"refreshToken\"\u0020: \"SYNTHETIC-VALUE\"}"}`,
-  ])("redacts nested credential fields followed by encoded whitespace (%s)", async (error) => {
-    for (const mode of ["failure", "partial", "stderr"] as const) {
-      const f = fixture();
-      if (mode === "stderr") {
-        f.run.mockResolvedValue({
-          bytes: Buffer.alloc(0),
-          error,
-          success: false,
-          truncated: false,
-          exitCode: 1,
-        });
-      } else {
-        f.respond([
-          ...(mode === "partial" ? [provider("codex", { windows: [window()] })] : []),
-          provider("claude", {
-            error,
-            accountsError: error,
-            accounts: [{ id: "a", label: "Fixture", active: true, windows: [], error }],
-          }),
-        ]);
-      }
-      const refresh = f.owner.refresh();
-      if (mode === "partial") {
-        await expect(refresh).resolves.toMatchObject({ status: { state: "succeeded" } });
-        expect(JSON.stringify(f.owner.snapshot())).toContain("Upstream:");
-      } else {
-        await expect(refresh).rejects.toThrow("Upstream:");
-        await expect(refresh).rejects.not.toThrow("SYNTHETIC-VALUE");
-        expect(f.owner.snapshot()).toMatchObject({ fetched_at: previousTime, freshness: "stale" });
-      }
-      for (const stored of [f.owner.snapshot(), await f.owner.status()]) {
-        expect(JSON.stringify(stored)).not.toContain("SYNTHETIC-VALUE");
-      }
-      expect(f.run).toHaveBeenCalledTimes(f.expectedCalls());
-    }
-  });
-
-  it("retains ordinary nested fields with encoded whitespace", async () => {
-    const f = fixture();
-    const error = JSON.stringify({ message: 'Upstream: {"message"\n: "Usage unavailable"}' });
-    f.respond([provider("codex", { error })]);
-    await expect(f.owner.refresh()).rejects.toThrow(error);
-    expect(await f.owner.status()).toMatchObject({ error_detail: expect.stringContaining(error) });
-  });
-
-  it("bounds long encoded whitespace after a credential field", async () => {
-    const f = fixture();
-    const error = String.raw`Upstream: {\"accessToken\"${String.raw`\n`.repeat(100_000)}: \"SYNTHETIC-VALUE\"}`;
-    f.respond([provider("codex", { error })]);
-    const refresh = f.owner.refresh();
-    await expect(refresh).rejects.toThrow("Upstream:");
-    await expect(refresh).rejects.not.toThrow("SYNTHETIC-VALUE");
-    const status = (await f.owner.status()) as { error_detail: string };
-    expect(status.error_detail).not.toContain("SYNTHETIC-VALUE");
-    expect(status.error_detail.length).toBeLessThanOrEqual(1000);
-  });
-
-  it.each(["refresh-token", "id-token"])(
-    "redacts --%s values in every error field of partial-success snapshots",
-    async (option) => {
-      const f = fixture();
-      f.respond([
-        provider("codex", { windows: [window()] }),
-        provider("claude", {
-          error: `Collector rejected --${option} SYNTHETIC-PROVIDER`,
-          accountsError: `Collector rejected --${option} "SYNTHETIC-ACCOUNTS"`,
-          accounts: [
-            {
-              id: "a",
-              label: "Fixture",
-              active: true,
-              windows: [],
-              error: `Collector rejected --${option}\n'SYNTHETIC-ACCOUNT'`,
-            },
-          ],
-        }),
-      ]);
-      await expect(f.owner.refresh()).resolves.toMatchObject({ status: { state: "succeeded" } });
-      expect(f.owner.snapshot()).toMatchObject({
-        freshness: "fresh",
-        providers: [
-          { windows: [{ remaining_percent: 57 }] },
-          {
-            error: expect.stringContaining("Collector rejected"),
-            accounts: [{ error: expect.stringContaining("Collector rejected") }],
-          },
-        ],
-      });
-      expect(JSON.stringify(f.owner.snapshot())).not.toContain("SYNTHETIC-");
-      expect(JSON.stringify(await f.owner.status())).not.toContain("SYNTHETIC-");
-      expect(f.run).toHaveBeenCalledTimes(f.expectedCalls());
-    },
-  );
-
-  it.each(["refresh-token", "id-token"])(
-    "redacts --%s values from failed collector stderr",
-    async (option) => {
-      const f = fixture();
-      f.run.mockResolvedValue({
-        bytes: Buffer.alloc(0),
-        error: `Request failed (403): collector --${option} SYNTHETIC-STDERR`,
-        success: false,
-        truncated: false,
-        exitCode: 1,
-      });
-      const refresh = f.owner.refresh();
-      await expect(refresh).rejects.toThrow("Request failed (403)");
-      await expect(refresh).rejects.not.toThrow("SYNTHETIC-");
-      expect(JSON.stringify(await f.owner.status())).not.toContain("SYNTHETIC-");
-      expect(f.owner.snapshot()).toMatchObject({ fetched_at: previousTime, freshness: "stale" });
-      expect(f.run).toHaveBeenCalledTimes(f.expectedCalls());
-    },
-  );
-
-  it("retains ordinary CLI options and their values", async () => {
-    const f = fixture();
-    const error = "Collector failed (403): --timeout 25 --retry-policy never --format json";
-    f.respond([provider("codex", { error })]);
-    await expect(f.owner.refresh()).rejects.toThrow(error);
-    expect(await f.owner.status()).toMatchObject({ error_detail: expect.stringContaining(error) });
-  });
-
-  it.each([false, true])(
-    "redacts bare keys and multiline passphrases when succeeds=%s",
-    async (succeeds) => {
-      const f = fixture();
-      f.respond([
-        ...(succeeds ? [provider("codex", { windows: [window()] })] : []),
-        provider("claude", {
-          error: 'Upstream: {accessToken:"SYNTHETIC-PROVIDER"}',
-          accountsError: '{"passphrase":\n{"value":"SYNTHETIC-ACCOUNTS"}}',
-          accounts: [
-            {
-              id: "a",
-              label: "Fixture",
-              active: true,
-              windows: [],
-              error: 'Upstream: refreshToken:\n"SYNTHETIC-ACCOUNT"',
-            },
-          ],
-        }),
-      ]);
-      const refresh = f.owner.refresh();
-      if (succeeds) {
-        await expect(refresh).resolves.toMatchObject({ status: { state: "succeeded" } });
-        expect(f.owner.snapshot()).toMatchObject({
-          providers: [
-            { windows: [{ remaining_percent: 57 }] },
-            {
-              error: expect.stringContaining("redacted"),
-              accounts: [{ error: expect.stringContaining("redacted") }],
-            },
-          ],
-        });
-      } else {
-        await expect(refresh).rejects.toThrow("no usable quota");
-        await expect(refresh).rejects.not.toThrow("SYNTHETIC-");
-      }
-      expect(JSON.stringify(await f.owner.status())).not.toContain("SYNTHETIC-");
-      expect(JSON.stringify(f.owner.snapshot())).not.toContain("SYNTHETIC-");
-      expect(f.run).toHaveBeenCalledTimes(f.expectedCalls());
-    },
-  );
-
-  it.each(['Upstream: {accessToken:"SYNTHETIC-STDERR"}', '{"passphrase":\n"SYNTHETIC-STDERR"}'])(
-    "redacts credential fields in failed collector stderr (%s)",
-    async (payload) => {
-      const f = fixture();
-      f.run.mockResolvedValue({
-        bytes: Buffer.alloc(0),
-        error: `Request failed (403)\n${payload}`,
-        success: false,
-        truncated: false,
-        exitCode: 1,
-      });
-      const refresh = f.owner.refresh();
-      await expect(refresh).rejects.toThrow("Request failed (403)");
-      await expect(refresh).rejects.not.toThrow("SYNTHETIC-");
-      expect(JSON.stringify(await f.owner.status())).not.toContain("SYNTHETIC-");
-    },
-  );
-
-  it("safely bounds deeply encoded diagnostic keys", async () => {
-    const f = fixture();
-    const key = String.raw`\u005c` + "u005c".repeat(20_000) + "u0061ccessToken";
-    f.respond([provider("codex", { error: `Request failed (403)\n{"${key}":"SYNTHETIC-DEEP"}` })]);
-    const refresh = f.owner.refresh();
-    await expect(refresh).rejects.toThrow("Request failed (403)");
-    await expect(refresh).rejects.not.toThrow("SYNTHETIC-");
-    expect(JSON.stringify(await f.owner.status())).not.toContain("SYNTHETIC-");
-  });
-
-  it("keeps ordinary long hyphenated diagnostic text bounded", async () => {
-    const f = fixture();
-    f.respond([
-      provider("codex", { error: `Request failed (403)\n${"retry-rejected-".repeat(15_000)}` }),
-    ]);
-    await expect(f.owner.refresh()).rejects.toThrow("Request failed (403)");
-    expect(
-      ((await f.owner.status()) as { error_detail: string }).error_detail.length,
-    ).toBeLessThanOrEqual(1000);
-  });
-
-  it("redacts email accounts without hiding the surrounding failure", async () => {
-    const f = fixture();
-    f.respond([
-      provider("codex", {
-        error: "Request failed (403) for user.name+quota-test@example.test; Usage unavailable",
-      }),
-    ]);
-    const refresh = f.owner.refresh();
-    await expect(refresh).rejects.toThrow(
-      "Request failed (403) for [account redacted]; Usage unavailable",
-    );
-    expect(JSON.stringify(await f.owner.status())).not.toContain("example.test");
-  });
-
-  it.each([
-    "https://example.test/usage?session=SYNTHETIC-VALUE",
-    String.raw`https:\/\/example.test\/usage?session=SYNTHETIC-VALUE`,
-    String.raw`HTTP:\/\/example.test\/usage?session=SYNTHETIC-VALUE`,
-    String.raw`https:/\/example.test/usage?session=SYNTHETIC-VALUE`,
-    JSON.stringify({ url: String.raw`https:\/\/example.test\/usage?session=SYNTHETIC-VALUE` }),
-    JSON.stringify(
-      JSON.stringify({ url: String.raw`https:\/\/example.test\/usage?session=SYNTHETIC-VALUE` }),
-    ),
-  ])("redacts plain and JSON-escaped URLs across diagnostic paths (%s)", async (url) => {
-    for (const mode of ["failure", "partial", "stderr"] as const) {
-      const f = fixture();
-      const error = `Request failed (403): ${url}`;
-      if (mode === "stderr") {
-        f.run.mockResolvedValue({
-          bytes: Buffer.alloc(0),
-          error,
-          success: false,
-          truncated: false,
-          exitCode: 1,
-        });
-      } else {
-        f.respond([
-          ...(mode === "partial" ? [provider("codex", { windows: [window()] })] : []),
-          provider("claude", {
-            error,
-            accountsError: error,
-            accounts: [{ id: "a", label: "Fixture", active: true, windows: [], error }],
-          }),
-        ]);
-      }
-      const refresh = f.owner.refresh();
-      if (mode === "partial") {
-        await expect(refresh).resolves.toMatchObject({ status: { state: "succeeded" } });
-        expect(JSON.stringify(f.owner.snapshot())).toContain("[URL redacted]");
-      } else {
-        await expect(refresh).rejects.toThrow("Request failed (403)");
-        await expect(refresh).rejects.toThrow("[URL redacted]");
-        await expect(refresh).rejects.not.toThrow("SYNTHETIC-");
-        expect(f.owner.snapshot()).toMatchObject({ fetched_at: previousTime, freshness: "stale" });
-      }
-      for (const stored of [f.owner.snapshot(), await f.owner.status()]) {
-        expect(JSON.stringify(stored)).not.toContain("SYNTHETIC-");
-        expect(JSON.stringify(stored)).not.toContain("example.test");
-      }
-      expect(f.run).toHaveBeenCalledTimes(f.expectedCalls());
-    }
-  });
-
-  it.each(["json", "markdown"] as const)(
-    "shares passphrase protection with %s handoff exports",
-    (format) => {
-      const input =
-        format === "json"
-          ? JSON.stringify({ status: "unavailable", auth: { passphrase: "SYNTHETIC-VALUE" } })
-          : "status: unavailable\npassphrase: SYNTHETIC-VALUE\n";
-      const output = sanitizeHandoffExport(input, format);
-      expect(output).not.toContain("SYNTHETIC-VALUE");
-      expect(output).toContain("unavailable");
-    },
-  );
-
-  it("bounds diagnostics containing large runs of escaped quotes", async () => {
-    const f = fixture();
-    f.respond([
-      provider("codex", { error: `Request failed (403)\n${String.raw`\"`.repeat(100_000)}` }),
-    ]);
-    await expect(f.owner.refresh()).rejects.toThrow("Request failed (403)");
-    const status = (await f.owner.status()) as { error_detail: string };
-    expect(status.error_detail.length).toBeLessThanOrEqual(1000);
-    expect(f.run).toHaveBeenCalledTimes(f.expectedCalls());
-  });
-
-  it.each([
-    'Upstream response: {"password":"SYNTHETIC-SECRET"}',
-    "-----BEGIN PRIVATE KEY-----\nSYNTHETIC-SECRET\n-----END PRIVATE KEY-----",
-    "-----BEGIN PRIVATE KEY-----\nSYNTHETIC-SECRET",
-  ])(
-    "redacts quoted passwords and standard or incomplete private-key blocks (%s)",
-    async (error) => {
-      const f = fixture();
-      f.respond([provider("codex", { error })]);
-      await expect(f.owner.refresh()).rejects.not.toThrow("SYNTHETIC-SECRET");
-      expect(JSON.stringify(await f.owner.status())).not.toContain("SYNTHETIC-SECRET");
-    },
-  );
-
-  it("preserves successful account quota and the parent warning", async () => {
-    const f = fixture();
-    f.respond([
-      provider("codex", {
-        error: "One account failed",
-        accounts: [{ id: "a", label: "Fixture", active: true, windows: [window()] }],
-      }),
-    ]);
-    await f.owner.refresh();
-    expect(f.owner.snapshot()).toMatchObject({
-      providers: [
-        { error: "One account failed", accounts: [{ windows: [{ remaining_percent: 57 }] }] },
-      ],
-    });
-  });
-
-  it("preserves a healthy provider when another provider fails", async () => {
-    const f = fixture();
-    f.respond([
-      provider("codex", { windows: [window()] }),
-      provider("claude", { error: "claude usage timed out" }),
-    ]);
-    await f.owner.refresh();
-    expect(f.owner.snapshot()).toMatchObject({
-      providers: [
-        { windows: [{ remaining_percent: 57 }] },
-        { windows: [], error: "claude usage timed out" },
-      ],
-    });
-  });
-
-  it("does not conflate separate account failures with a verified cost timeout", async () => {
-    const f = fixture();
-    f.respond([
-      provider("codex", {
-        windows: [window()],
-        error: "codex cost refresh timed out",
-        accountsError: "Account lookup failed",
-      }),
-    ]);
-    await expect(f.owner.refresh()).rejects.toThrow("Account lookup failed");
-  });
-
-  it("reports an empty enabled-provider configuration explicitly", async () => {
-    const f = fixture();
-    f.respond([]);
-    await expect(f.owner.refresh()).rejects.toThrow("No providers are enabled");
   });
 });
+
+it.each(["not-signed-in", "unsupported", "not-installed"] as const)(
+  "replaces an old account with an empty %s status",
+  async (reason) => {
+    const f = fixture();
+    await f.owner.refresh("claude");
+    expect(f.owner.snapshot()).toMatchObject({
+      providers: [quotaNative.claudeReady],
+    });
+    expect(JSON.stringify(f.notify.mock.calls)).not.toContain(privateKey);
+    expect(JSON.stringify(f.notify.mock.calls)).not.toContain(privateOrg);
+    expect(JSON.stringify(f.store.quotaSnapshot())).not.toContain(privateKey);
+    expect(JSON.stringify(f.store.quotaSnapshot())).not.toContain(privateOrg);
+    f.claude.mockResolvedValueOnce({ state: "unavailable", reason });
+    await f.owner.refresh("claude");
+    expect(f.owner.snapshot()).toMatchObject({
+      providers: [{ ...quotaNative.unavailable, native_state: reason }],
+    });
+    expect(JSON.stringify(f.owner.snapshot())).not.toContain(email);
+    expect(JSON.stringify(f.store.quotaSnapshot())).not.toContain(email);
+  },
+);
+
+it("replaces a successful provider in full and shares one read among concurrent refreshes", async () => {
+  const f = fixture();
+  await f.owner.refresh("claude");
+  const pending = Promise.withResolvers<NativeQuotaReadResult>();
+  f.claude.mockReturnValueOnce(pending.promise);
+  const first = f.owner.refresh("claude");
+  const second = f.owner.refresh("claude");
+  const replacement = ready("new@example.invalid");
+  if (replacement.state !== "ready") throw new Error("fixture sample");
+  replacement.sample.windows = [{ kind: "weekly", usedPercent: 20, resetAtMs: sampledAt + 60_000 }];
+  delete replacement.sample.extraUsage;
+  pending.resolve(replacement);
+  await Promise.all([first, second]);
+  expect(f.claude).toHaveBeenCalledTimes(2);
+  expect(f.owner.snapshot()).toMatchObject({
+    providers: [
+      {
+        identity: { account_email: "new@example.invalid" },
+        windows: [{ kind: "weekly", used_percent: 20 }],
+      },
+    ],
+  });
+  expect(JSON.stringify(f.owner.snapshot())).not.toMatch(/extra_usage|tester@/);
+});
+
+it("keeps old selector keys and copies only selectors with a matching source", async () => {
+  const f = fixture();
+  const active = {
+    provider_id: "claude",
+    account_id: "old-account",
+    kind: "session",
+    label: "5 hours",
+  };
+  const other = { provider_id: "claude", account_id: "foreign", kind: "session", label: "Session" };
+  const cursor = { provider_id: "cursor", kind: "session", label: "Session" };
+  writePreference(f.root, "quota_popover", {
+    hidden_providers: [],
+    hidden_windows: [active, other, cursor],
+  });
+  f.store.saveQuotaSnapshot({
+    backend: "codex-bar-cli",
+    generated_at: new Date(sampledAt).toISOString(),
+    fetched_at: new Date(sampledAt).toISOString(),
+    stale_after_seconds: 180,
+    providers: [
+      {
+        id: "claude",
+        accounts: [
+          { id: active.account_id, identity: { account_email: email.toUpperCase() } },
+          { id: other.account_id, identity: { account_email: "other@example.invalid" } },
+        ],
+      },
+      { id: "cursor", windows: [{ kind: "session" }] },
+    ],
+  });
+  expect(f.owner.snapshot()).toBeUndefined();
+  await f.owner.refresh();
+  expect(f.owner.snapshot()).toMatchObject({
+    providers: [
+      { id: "codex", native_state: "unsupported" },
+      { id: "claude", native_state: "ready" },
+    ],
+  });
+  const alias = { provider_id: "claude", kind: "session", label: "Session" };
+  const prefs = readPreferences(f.root).quota_popover;
+  expect(prefs).toMatchObject({
+    hidden_windows: expect.arrayContaining([active, other, cursor, alias]),
+  });
+  // If the user shows the new window again, a later refresh must not restore the migrated hiding.
+  writePreference(f.root, "quota_popover", {
+    hidden_providers: [],
+    hidden_windows: [active, other, cursor],
+  });
+  await f.owner.refresh("claude");
+  expect(readPreferences(f.root).quota_popover).toMatchObject({
+    hidden_windows: [active, other, cursor],
+  });
+  await expect(f.owner.refresh("cursor")).rejects.toThrow("invalid quota provider");
+  expect(f.run).not.toHaveBeenCalled();
+});
+
+it.each(["not-signed-in", "other-account"] as const)(
+  "resumes legacy selector migration after %s and a restart",
+  async (initial) => {
+    const f = fixture();
+    const legacy = {
+      provider_id: "claude",
+      account_id: "matching",
+      kind: "session",
+      label: "5 hours",
+    };
+    const foreign = {
+      provider_id: "claude",
+      account_id: "different",
+      kind: "weekly",
+      label: "Weekly",
+    };
+    writePreference(f.root, "quota_popover", {
+      hidden_providers: [],
+      hidden_windows: [legacy, foreign],
+    });
+    f.store.saveQuotaSnapshot({
+      backend: "codex-bar-cli",
+      generated_at: new Date(sampledAt).toISOString(),
+      fetched_at: new Date(sampledAt).toISOString(),
+      stale_after_seconds: 180,
+      providers: [
+        {
+          id: "claude",
+          accounts: [
+            { id: legacy.account_id, identity: { account_email: email.toUpperCase() } },
+            { id: foreign.account_id, identity: { account_email: "different@example.invalid" } },
+            { id: "unselected", identity: { account_email: "unselected@example.invalid" } },
+          ],
+        },
+      ],
+    });
+    const unrelated = ready("different@example.invalid");
+    f.claude.mockResolvedValueOnce(
+      initial === "not-signed-in" ? { state: "unavailable", reason: initial } : unrelated,
+    );
+    await f.owner.refresh("claude");
+    expect(readPreferences(f.root).quota_popover).toMatchObject({
+      hidden_windows: [legacy, foreign],
+    });
+    expect(JSON.stringify(f.owner.snapshot())).not.toContain(email);
+    expect(JSON.stringify(await f.owner.status())).not.toMatch(/tester@|unselected@|matching/);
+    expect(Object.values(pendingSelectors(f.store)!)).toEqual([
+      { id: legacy.account_id, email },
+      { id: foreign.account_id, email: "different@example.invalid" },
+    ]);
+    f.owner.stop();
+    const reopened = new BackendStore(path.join(f.root, "agentkib.db"));
+    const owner = new QuotaOwner(reopened, new Commands(), f.root, {}, f.notify, {
+      claude: f.claude,
+      codex: f.codex,
+    });
+    cleanups.push(() => {
+      owner.stop();
+      reopened.close();
+    });
+
+    const alias = { provider_id: "claude", kind: "session", label: "Session" };
+    f.claude.mockResolvedValueOnce(ready(email, []));
+    await owner.refresh("claude");
+    expect(owner.snapshot()).toMatchObject({
+      providers: [{ native_state: "ready", identity: { account_email: email }, windows: [] }],
+    });
+    expect(readPreferences(f.root).quota_popover).toMatchObject({
+      hidden_windows: [legacy, foreign],
+    });
+    await owner.refresh("claude");
+    expect(readPreferences(f.root).quota_popover).toMatchObject({
+      hidden_windows: expect.arrayContaining([legacy, foreign, alias]),
+    });
+    writePreference(f.root, "quota_popover", {
+      hidden_providers: [],
+      hidden_windows: [legacy, foreign],
+    });
+    await owner.refresh("claude");
+    expect(readPreferences(f.root).quota_popover).toMatchObject({
+      hidden_windows: [legacy, foreign],
+    });
+  },
+);
+
+it.each([undefined, "previous-account"])(
+  "completes each legacy window only once as the sample fills in (%s)",
+  async (accountId) => {
+    const f = fixture();
+    const selection = {
+      provider_id: "claude",
+      ...(accountId && { account_id: accountId }),
+    };
+    const session = { ...selection, kind: "session", label: "5 hours" };
+    const weekly = { ...selection, kind: "weekly", label: "7 days" };
+    const sessionAlias = { provider_id: "claude", kind: "session", label: "Session" };
+    const weeklyAlias = { provider_id: "claude", kind: "weekly", label: "Weekly" };
+    const replaceSelections = () =>
+      writePreference(f.root, "quota_popover", {
+        hidden_providers: [],
+        hidden_windows: [session, weekly],
+      });
+
+    replaceSelections();
+    f.store.saveQuotaSnapshot({
+      backend: "codex-bar-cli",
+      generated_at: new Date(sampledAt).toISOString(),
+      stale_after_seconds: 180,
+      providers: [
+        {
+          id: "claude",
+          accounts: accountId ? [{ id: accountId, identity: { account_email: email } }] : [],
+        },
+      ],
+    });
+
+    f.claude.mockResolvedValueOnce(ready(email, []));
+    await f.owner.refresh("claude");
+    expect(readPreferences(f.root).quota_popover).toMatchObject({
+      hidden_windows: [session, weekly],
+    });
+
+    await f.owner.refresh("claude");
+    expect(readPreferences(f.root).quota_popover).toMatchObject({
+      hidden_windows: expect.arrayContaining([session, weekly, sessionAlias]),
+    });
+    replaceSelections();
+
+    f.claude.mockResolvedValueOnce(ready(email, [sessionWindow, weeklyWindow]));
+    await f.owner.refresh("claude");
+    const prefs = readPreferences(f.root).quota_popover;
+    expect(prefs).toMatchObject({
+      hidden_windows: expect.arrayContaining([session, weekly, weeklyAlias]),
+    });
+    expect(prefs).not.toMatchObject({ hidden_windows: expect.arrayContaining([sessionAlias]) });
+  },
+);
+
+const migratedSession = { provider_id: "claude", kind: "session", label: "Session" };
+const oldSession = { ...migratedSession, account_id: "collector-account", label: "5 hours" };
+
+function seedCollectorSnapshot(store: BackendStore, accountEmail: string) {
+  store.saveQuotaSnapshot({
+    backend: "codex-bar-cli",
+    generated_at: new Date(sampledAt).toISOString(),
+    fetched_at: new Date(sampledAt).toISOString(),
+    stale_after_seconds: 180,
+    providers: [
+      {
+        id: "claude",
+        accounts: [
+          {
+            id: oldSession.account_id,
+            account_key: privateKey,
+            identity: { account_email: accountEmail, organization_id: privateOrg },
+          },
+        ],
+      },
+    ],
+  });
+}
+
+function pendingSelectors(store: BackendStore): Record<string, unknown> | undefined {
+  const row = store.sql.one(
+    "SELECT evidence_json FROM quota_selector_migration WHERE provider='claude'",
+  );
+  return row ? JSON.parse(String(row.evidence_json)) : undefined;
+}
+
+it("keeps private selector evidence out of the v0.37.8 status and replaces it after downgrade", async () => {
+  const f = fixture();
+  const allModels = { provider_id: "claude", kind: "weekly", label: "7 days" };
+  const version = () => f.store.sql.one("SELECT value FROM schema_meta WHERE key='schema_version'");
+  const initialVersion = version();
+  const table = () =>
+    f.store.sql.one(
+      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='quota_selector_migration'",
+    );
+  await f.owner.refresh("claude");
+  expect(table()).toBeUndefined();
+  writePreference(f.root, "quota_popover", {
+    hidden_providers: [],
+    hidden_windows: [oldSession, allModels],
+  });
+  seedCollectorSnapshot(f.store, email);
+  f.claude.mockResolvedValueOnce({ state: "unavailable", reason: "not-signed-in" });
+  await f.owner.refresh("claude");
+  expect(version()).toEqual(initialVersion);
+  const evidence = pendingSelectors(f.store);
+  expect(Object.values(evidence!)).toStrictEqual([
+    { id: oldSession.account_id, email },
+    { providerWindows: true },
+  ]);
+  expect(Object.keys(evidence!)).toHaveLength(2);
+  expect(Object.keys(evidence!).every((key) => /^[a-f0-9]{64}$/.test(key))).toBe(true);
+  expect(JSON.stringify(evidence)).not.toMatch(new RegExp(privateOrg + "|" + privateKey));
+  const nextStatus = await f.owner.status();
+  expect(nextStatus).toMatchObject({ providers: { claude: { state: "succeeded" } } });
+
+  // v0.37.8 read the shared provider status verbatim for configured providers.
+  const priorReader = new BackendStore(path.join(f.root, "agentkib.db"), { readOnly: true });
+  try {
+    const oldClaudeStatus = priorReader.quotaProviderStatus("claude");
+    expect(Object.keys(oldClaudeStatus).sort()).toEqual([
+      "data_version",
+      "last_attempt_at",
+      "last_success_at",
+      "source",
+      "state",
+    ]);
+    const oldStatus = priorReader.quotaCollectorStatus({
+      backend: "codex-bar-cli",
+      platform_supported: true,
+      sidecar_available: true,
+      config_source: "environment",
+      running: false,
+    });
+    expect(oldStatus).toMatchObject({ providers: { claude: oldClaudeStatus } });
+    for (const projected of [oldStatus, nextStatus, f.owner.snapshot(), f.notify.mock.calls.at(-1)])
+      expect(JSON.stringify(projected)).not.toMatch(
+        /selector_migration|providerWindows|collector-account|tester@/,
+      );
+  } finally {
+    priorReader.close();
+  }
+  expect(pendingSelectors(f.store)).toEqual(evidence);
+
+  const updatedEmail = "selected-after-downgrade@example.invalid";
+  seedCollectorSnapshot(f.store, updatedEmail);
+  f.claude.mockResolvedValueOnce(ready(updatedEmail, [sessionWindow, weeklyWindow]));
+  await f.owner.refresh("claude");
+  expect(readPreferences(f.root).quota_popover).toMatchObject({
+    hidden_windows: expect.arrayContaining([
+      oldSession,
+      allModels,
+      migratedSession,
+      { ...allModels, label: "Weekly" },
+    ]),
+  });
+  expect(pendingSelectors(f.store)).toBeUndefined();
+});
+
+it("commits selector evidence with the quota snapshot and retries the preference write idempotently", async () => {
+  const f = fixture();
+  seedCollectorSnapshot(f.store, email);
+  writePreference(f.root, "quota_popover", { hidden_providers: [], hidden_windows: [oldSession] });
+  f.claude.mockResolvedValueOnce({ state: "unavailable", reason: "not-signed-in" });
+  await f.owner.refresh("claude");
+  const evidence = pendingSelectors(f.store);
+  const snapshot = f.store.quotaSnapshot();
+  expect(evidence).toBeDefined();
+
+  const save = f.store.saveQuotaProviderStatus.bind(f.store);
+  const failCommit = vi
+    .spyOn(f.store, "saveQuotaProviderStatus")
+    .mockImplementation((id, status) => {
+      if (status.state === "succeeded") throw new Error("fixture interrupted SQL transaction");
+      save(id, status);
+    });
+  await expect(f.owner.refresh("claude")).rejects.toThrow("Native quota read failed");
+  expect(f.store.quotaSnapshot()).toEqual(snapshot);
+  expect(pendingSelectors(f.store)).toStrictEqual(evidence);
+  const written = readPreferences(f.root).quota_popover;
+  expect(written).toMatchObject({ hidden_windows: [migratedSession, oldSession] });
+
+  failCommit.mockRestore();
+  await f.owner.refresh("claude");
+  expect(readPreferences(f.root).quota_popover).toStrictEqual(written);
+  expect(pendingSelectors(f.store)).toBeUndefined();
+});
+
+it("drops pending evidence once the user removes the last old selector", async () => {
+  const f = fixture();
+  seedCollectorSnapshot(f.store, email);
+  writePreference(f.root, "quota_popover", { hidden_providers: [], hidden_windows: [oldSession] });
+  f.claude.mockResolvedValueOnce(ready(email, []));
+  await f.owner.refresh("claude");
+  expect(pendingSelectors(f.store)).toBeDefined();
+
+  writePreference(f.root, "quota_popover", { hidden_providers: [], hidden_windows: [] });
+  f.claude.mockResolvedValueOnce(ready(email, []));
+  await f.owner.refresh("claude");
+  expect(pendingSelectors(f.store)).toBeUndefined();
+  await f.owner.refresh("claude");
+  expect(readPreferences(f.root).quota_popover).toMatchObject({ hidden_windows: [] });
+});
+
+it.each(["json", "markdown"] as const)(
+  "shares passphrase protection with %s handoff exports",
+  (format) => {
+    const input =
+      format === "json"
+        ? JSON.stringify({ status: "unavailable", auth: { passphrase: "SYNTHETIC-VALUE" } })
+        : "status: unavailable\npassphrase: SYNTHETIC-VALUE\n";
+    const output = sanitizeHandoffExport(input, format);
+    expect(output).not.toContain("SYNTHETIC-VALUE");
+    expect(output).toContain("unavailable");
+  },
+);

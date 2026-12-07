@@ -38,8 +38,10 @@ it.skipIf(process.platform !== "linux")(
       const pid = Number(line);
       expect(pid).toBeGreaterThan(1);
       expect(existsSync(`/proc/${pid}`)).toBe(true);
+      expect(child.ownedProcessTree!.exitObservation?.()).toBe("pending");
       await child.ownedProcessTree!.terminate();
       expect(existsSync(`/proc/${pid}`)).toBe(false);
+      expect(child.ownedProcessTree!.exitObservation?.()).toBe("exited");
     } finally {
       output.close();
       await child.ownedProcessTree?.terminate();
@@ -61,6 +63,7 @@ it.skipIf(process.platform !== "linux")(
     child.stdin!.on("error", () => undefined);
     try {
       expect((await once(output, "line"))[0]).toBe("ready");
+      expect(child.ownedProcessTree!.exitObservation?.()).toBe("pending");
       const send = vi.spyOn(child, "send").mockImplementation((message, ...args) => {
         expect(message).toBe("terminate");
         const callback = args.at(-1);
@@ -73,6 +76,7 @@ it.skipIf(process.platform !== "linux")(
       child.stdin!.end("exit\n");
       await cleanup;
       expect(send).toHaveBeenCalledTimes(1);
+      expect(child.ownedProcessTree!.exitObservation?.()).toBe("exited");
     } finally {
       output.close();
       child.stdin!.end();

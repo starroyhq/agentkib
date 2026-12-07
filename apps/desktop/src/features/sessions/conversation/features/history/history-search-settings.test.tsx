@@ -45,9 +45,13 @@ vi.mock("@/core/conversation-bridge", () => ({
 vi.mock("@/features/sessions/SessionHubContext", () => ({
   useSessionHub: () => ({ selected: undefined, select: vi.fn() }),
 }));
-vi.mock("@/components/AppDialogProvider", () => ({
-  useAppDialogs: () => ({ notify: doubles.notify, confirm: vi.fn().mockResolvedValue(false) }),
-}));
+vi.mock("@/components/AppDialogProvider", () => {
+  const useAppDialogs = () => ({
+    notify: doubles.notify,
+    confirm: vi.fn().mockResolvedValue(false),
+  });
+  return { useAppDialogs, useOptionalAppDialogs: useAppDialogs };
+});
 vi.mock("@/features/home/home-query", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/home/home-query")>()),
   useHomeWorkspaces: () => ({ data: [], isPending: false }),

@@ -2,7 +2,9 @@ export type ComposerModelLocale = "zh-CN" | "zh-Hant" | "en-US" | "ja-JP";
 
 export const composerModelCopy = {
   "zh-CN": {
-    serviceTier: "服务档位",
+    writeRefused: { model: "模型不可用", effort: "强度不可用", settings: "设置未保存" },
+    retryWrite: "重试",
+    speed: "速度",
     efforts: {
       none: "无",
       off: "关闭",
@@ -10,7 +12,7 @@ export const composerModelCopy = {
       low: "低",
       medium: "中",
       high: "高",
-      xhigh: "更高",
+      xhigh: "极高",
       max: "最高",
       ultra: "Ultra",
     },
@@ -30,7 +32,9 @@ export const composerModelCopy = {
     effortLabel: "推理强度",
   },
   "zh-Hant": {
-    serviceTier: "服務等級",
+    writeRefused: { model: "模型無法使用", effort: "強度無法使用", settings: "設定未儲存" },
+    retryWrite: "重試",
+    speed: "速度",
     efforts: {
       none: "無",
       off: "關閉",
@@ -38,7 +42,7 @@ export const composerModelCopy = {
       low: "低",
       medium: "中",
       high: "高",
-      xhigh: "更高",
+      xhigh: "極高",
       max: "最高",
       ultra: "Ultra",
     },
@@ -58,7 +62,13 @@ export const composerModelCopy = {
     effortLabel: "推理強度",
   },
   "en-US": {
-    serviceTier: "Service tier",
+    writeRefused: {
+      model: "Model unavailable",
+      effort: "Effort unavailable",
+      settings: "Settings not saved",
+    },
+    retryWrite: "Retry",
+    speed: "Speed",
     efforts: {
       none: "None",
       off: "Off",
@@ -67,7 +77,7 @@ export const composerModelCopy = {
       medium: "Medium",
       high: "High",
       xhigh: "Extra high",
-      max: "Maximum",
+      max: "Max",
       ultra: "Ultra",
     },
     chooseEffort: "Select reasoning effort",
@@ -86,7 +96,13 @@ export const composerModelCopy = {
     effortLabel: "Reasoning effort",
   },
   "ja-JP": {
-    serviceTier: "サービス階層",
+    writeRefused: {
+      model: "モデルを使用できません",
+      effort: "強度を使用できません",
+      settings: "設定未保存",
+    },
+    retryWrite: "再試行",
+    speed: "速度",
     efforts: {
       none: "なし",
       off: "オフ",
@@ -94,7 +110,7 @@ export const composerModelCopy = {
       low: "低",
       medium: "中",
       high: "高",
-      xhigh: "より高い",
+      xhigh: "超高",
       max: "最大",
       ultra: "Ultra",
     },

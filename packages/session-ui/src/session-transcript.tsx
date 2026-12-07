@@ -1,11 +1,24 @@
-import type { ConversationEvent, UserQuestionRequest } from "@agentkib/web-client";
+import type {
+  ConversationEvent,
+  ConversationSentAttachment,
+  UserQuestionRequest,
+} from "@agentkib/web-client";
 import { groupConversationEvents, turnFileActivity } from "@agentkib/conversation-state";
 import { ChevronRight, CircleAlert } from "lucide-react";
-import { Fragment, useId, useMemo, useState, type ComponentProps, type ReactNode } from "react";
+import {
+  Fragment,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { Button } from "@base-ui/react/button";
 import { SafeMarkdown } from "./safe-markdown";
 import { MessageActions, messageActionGroups, type MessageReceiptPhase } from "./message-actions";
 import type { PendingSend, PendingSendPreview } from "./session-control";
+import { correlateSendPreviews, type SendPreviewCorrelation } from "./send-preview-correlation";
 import {
   ConversationImages,
   conversationImageCopy,
@@ -31,6 +44,11 @@ import { HistoryQuestionCard } from "./interaction-card";
 import { observedQuestionRequest } from "./interaction-model";
 import { WorkerReportGroup, workerReportEntriesOf } from "./worker-report-card";
 import { isKnownWorkerReportKind } from "./worker-report-copy";
+import {
+  projectSessionIndex,
+  sessionIndexAnchor,
+  type SessionIndexEntry,
+} from "./session-index-source";
 
 interface ReaderLabels {
   process: string;
@@ -68,6 +86,14 @@ function isWorkerReportEvent(event: ConversationEvent): boolean {
   );
 }
 
+function isClaudeUpdateSummary(event: ConversationEvent | undefined): boolean {
+  return (
+    event?.kind === "agent-message" &&
+    event.message_phase === "commentary" &&
+    event.claude_update_summary === true
+  );
+}
+
 function messageRoleOf(event: ConversationEvent): TranscriptMessage["role"] {
   if (event.kind === "compaction-boundary") return "boundary";
   if (isWorkerReportEvent(event)) return "report";
@@ -87,7 +113,10 @@ function projectMessages(events: ConversationEvent[], incomplete: boolean): Tran
   const groups = groupConversationEvents(events, {
     incomplete,
     isStandalone: (event) =>
-      !!event.questionnaire || event.kind === "compaction-boundary" || isWorkerReportEvent(event),
+      !!event.questionnaire ||
+      event.kind === "compaction-boundary" ||
+      isWorkerReportEvent(event) ||
+      isClaudeUpdateSummary(event),
     isHidden: (event) =>
       isHiddenWrapperTool(event) ||
       (event.kind === "user-message" &&
@@ -172,6 +201,7 @@ function projectTranscript(
   incomplete: boolean,
   previous?: TranscriptProjection,
   openProcesses: Readonly<Record<string, boolean>> = {},
+  requestIds?: ReadonlyMap<string, string>,
 ): TranscriptProjection {
   const messages = projectMessages(events, incomplete);
   const previousByItem = new Map<string, TranscriptMessage>();
@@ -192,13 +222,21 @@ function projectTranscript(
       : undefined;
     const prior =
       message.events
-        .map((event) => previousByItem.get(event.id))
+        .map(({ id }) => previousByItem.get(id) ?? previousByItem.get(requestIds?.get(id) ?? ""))
         .find(
           (candidate) =>
             candidate &&
             !usedMessages.has(candidate.id) &&
             candidate.role === message.role &&
-            candidate.turnId === message.turnId,
+            (candidate.turnId === message.turnId ||
+              (candidate.role === "user" &&
+                candidate.events.some(
+                  (event) =>
+                    event.ephemeral &&
+                    message.events.some(
+                      (next) => next.id === event.id || requestIds?.get(next.id) === event.id,
+                    ),
+                ))),
         ) ?? (status && !usedMessages.has(status.id) ? status : undefined);
     if (prior) usedMessages.add(prior.id);
     message.id = prior?.id ?? `message:${nextKey++}`;
@@ -384,15 +422,56 @@ function EventRow({
   );
 }
 
+const optimisticRasterTypes = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+function pendingFileMetadata(preview: PendingSend): ConversationSentAttachment[] | undefined {
+  return preview.attachmentFiles?.map((file, index) => {
+    const raster = optimisticRasterTypes.has(file.type) && file.size <= 8 * 1024 * 1024;
+    return {
+      name: file.name,
+      size: file.size,
+      mimeType: file.type,
+      kind: raster ? "image" : "file",
+      available: true,
+      ...(raster && { imageId: String(index) }),
+    };
+  });
+}
+
+function pendingImageLoader(preview: PendingSend): MessageImageLoader | undefined {
+  if (!preview.attachmentFiles?.length) return;
+  return Object.assign(
+    (id: string, signal: AbortSignal) => {
+      const file = preview.attachmentFiles?.[Number(id)];
+      if (!file || signal.aborted) return Promise.reject(new Error("pending image unavailable"));
+      return new Promise<{ mimeType: string; base64: string }>((resolve, reject) => {
+        const reader = new FileReader();
+        const abort = () => reader.abort();
+        reader.addEventListener("loadend", () => signal.removeEventListener("abort", abort), {
+          once: true,
+        });
+        reader.onerror = reader.onabort = () => reject(new Error("pending image unavailable"));
+        reader.onload = () =>
+          resolve({ mimeType: file.type, base64: String(reader.result).split(",")[1] });
+        signal.addEventListener("abort", abort, { once: true });
+        reader.readAsDataURL(file);
+      });
+    },
+    { cacheScope: `outgoing:${preview.presentationId ?? preview.requestId}` },
+  );
+}
+
 function MessageRows({
   events,
   beforeActions,
   receiptPhase,
+  pending,
   ...rowProps
 }: Omit<ComponentProps<typeof EventRow>, "event"> & {
   events: ConversationEvent[];
   beforeActions?: ReactNode;
   receiptPhase?: MessageReceiptPhase;
+  pending?: PendingSend;
 }) {
   const isUser = events[0]?.kind === "user-message";
   const timestamp = [...events].reverse().find((event) => event.timestamp)?.timestamp;
@@ -400,12 +479,20 @@ function MessageRows({
     .map(messageBody)
     .filter((body) => body.trim())
     .join("\n\n");
+  const localImages = useMemo(() => pending && pendingImageLoader(pending), [pending]);
   return (
     <div
       className={`group/message relative flex min-w-0 max-w-full flex-col ${isUser ? "items-end" : "gap-1"}`}
     >
       {events.map((event) => (
-        <EventRow event={event} {...rowProps} key={event.id} />
+        <EventRow
+          event={event}
+          {...rowProps}
+          imageLoader={
+            event.ephemeral ? (localImages ?? rowProps.imageLoader) : rowProps.imageLoader
+          }
+          key={event.id}
+        />
       ))}
       {beforeActions}
       <MessageActions
@@ -416,6 +503,7 @@ function MessageRows({
         role={isUser ? "user" : "assistant"}
         align={isUser ? "end" : "start"}
         receiptPhase={isUser ? receiptPhase : undefined}
+        recover={isUser ? pending?.recover : undefined}
       />
     </div>
   );
@@ -424,6 +512,7 @@ function MessageRows({
 function MessageBlock({
   message,
   messageReceiptPhases,
+  recoverPending,
   labels,
   locale,
   imageLoader,
@@ -437,6 +526,7 @@ function MessageBlock({
 }: {
   message: TranscriptMessage;
   messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
+  recoverPending?: readonly PendingSend[];
   labels: ReaderLabels;
   locale: string;
   imageLoader?: MessageImageLoader;
@@ -462,7 +552,12 @@ function MessageBlock({
     const { entries, omittedDetails } = workerReportEntriesOf(message.events);
     if (entries.length > 0) {
       return (
-        <article data-message-role="report" className="flex w-full justify-start">
+        <article
+          data-message-role="report"
+          data-turn-anchor={sessionIndexAnchor(message)}
+          data-transcript-turn-id={message.turnId}
+          className="flex w-full justify-start"
+        >
           <div className="flex min-w-0 w-full max-w-3xl flex-col">
             <WorkerReportGroup
               entries={entries}
@@ -481,7 +576,9 @@ function MessageBlock({
   const firstProcess = message.segments.find((segment) => segment.kind === "process")?.key;
   const copy = transcriptProcessCopy(locale);
   const hasVisibleReply = message.segments.some(
-    (segment) => segment.kind === "event" && segment.events.some((event) => !event.questionnaire),
+    (segment) =>
+      segment.kind === "event" &&
+      segment.events.some((event) => !event.questionnaire && !isClaudeUpdateSummary(event)),
   );
   const blocks = messageActionGroups(message.segments);
   const fileActivity = message.fileActivity && (
@@ -492,12 +589,17 @@ function MessageBlock({
     />
   );
   const fileActivityReply =
-    fileActivity && [...blocks].reverse().find((block) => block.kind === "message");
+    fileActivity &&
+    [...blocks]
+      .reverse()
+      .find((block) => block.kind === "message" && !isClaudeUpdateSummary(block.events[0]));
   const showFailure =
     message.outcome === "failed" &&
     !message.segments.some((segment) => segment.kind === "process" && segment.outcome === "failed");
   return (
     <article
+      data-turn-anchor={sessionIndexAnchor(message)}
+      data-transcript-turn-id={message.turnId}
       data-message-role={message.role}
       className={`flex w-full ${isUser ? "justify-end" : "justify-start"}`}
     >
@@ -530,12 +632,32 @@ function MessageBlock({
             )}
             {blocks.map((group) => {
               if (group.kind === "message") {
+                const event = group.events[0];
+                const eventId = event.id;
+                if (isClaudeUpdateSummary(event))
+                  return (
+                    <div
+                      key={eventId}
+                      data-event-id={eventId}
+                      data-claude-update-summary=""
+                      className="flex min-w-0 flex-col gap-0.5 text-sm leading-6 text-muted-foreground"
+                    >
+                      <div data-message-body className="min-w-0 select-text">
+                        <SafeMarkdown text={event.content ?? ""} literal locale={locale} />
+                      </div>
+                      <span className="text-xs">· {copy.claudeUpdateSummary}</span>
+                    </div>
+                  );
+                const pending = recoverPending?.find(
+                  (preview) => (preview.presentationId ?? preview.requestId) === eventId,
+                );
                 return (
                   <MessageRows
                     events={group.events}
                     key={group.events[0].id}
                     beforeActions={group === fileActivityReply ? fileActivity : undefined}
-                    receiptPhase={messageReceiptPhases?.get(group.events[0].id)}
+                    receiptPhase={messageReceiptPhases?.get(pending?.requestId ?? eventId)}
+                    pending={pending}
                     labels={labels}
                     locale={locale}
                     imageLoader={imageLoader}
@@ -663,6 +785,7 @@ export interface SessionTranscriptProps {
   events: ConversationEvent[];
   pendingMessage?: PendingSend;
   pendingMessagePreviews?: readonly PendingSendPreview[];
+  sendPreviewCorrelation?: SendPreviewCorrelation;
   messageReceiptPhases?: ReadonlyMap<string, MessageReceiptPhase>;
   streamText?: string;
   streamTextTruncated?: boolean;
@@ -682,12 +805,14 @@ export interface SessionTranscriptProps {
   agentMark?: (agent: string) => ReactNode;
   onOpenSession?: (sessionId: string) => void | Promise<void>;
   historyDetailTurnId?: string;
+  onIndexEntries?: (entries: readonly SessionIndexEntry[]) => void;
 }
 
 export function SessionTranscript({
   events,
   pendingMessage,
   pendingMessagePreviews,
+  sendPreviewCorrelation,
   messageReceiptPhases,
   streamText,
   streamTextTruncated = false,
@@ -707,7 +832,22 @@ export function SessionTranscript({
   agentMark,
   onOpenSession,
   historyDetailTurnId,
+  onIndexEntries,
 }: SessionTranscriptProps) {
+  const correlation = useMemo(
+    () =>
+      sendPreviewCorrelation ??
+      correlateSendPreviews(
+        [
+          ...(pendingMessagePreviews ?? []),
+          ...(pendingMessage?.requestId
+            ? [{ ...pendingMessage, requestId: pendingMessage.requestId }]
+            : []),
+        ],
+        events,
+      ),
+    [events, pendingMessage, pendingMessagePreviews, sendPreviewCorrelation],
+  );
   const projectedEvents = useMemo(() => {
     // The live dock owns pending prompts. Terminal observations include the exact native tool
     // ID. Managed requests may use a different identity, so match only their latest prompt.
@@ -747,7 +887,11 @@ export function SessionTranscript({
     }
     const projected: ConversationEvent[] = [];
     for (const event of events) {
-      if (docked.has(event.id)) continue;
+      if (
+        docked.has(event.id) ||
+        (event.ephemeral && correlation.supersededTransientIds.has(event.id))
+      )
+        continue;
       if (
         !activeTurnId ||
         event.turn_id !== activeTurnId ||
@@ -775,9 +919,6 @@ export function SessionTranscript({
     )
       previews.push(pendingMessage);
     const anchors = new Set(projected.map((event) => event.id));
-    const nativeUserIds = new Set(
-      projected.filter((event) => event.kind === "user-message").map((event) => event.id),
-    );
     const insertedAfter = new Map<string | undefined, string>();
     for (const preview of previews) {
       const boundary =
@@ -786,14 +927,17 @@ export function SessionTranscript({
           : undefined;
       const previous = insertedAfter.get(boundary) ?? boundary;
       // A settled preview exits the pending list, but its exact native row remains an anchor.
-      const verified = preview.precedingRequestIds?.find((id) => nativeUserIds.has(id));
+      const verified = preview.precedingRequestIds
+        ?.map((id) => correlation.nativeIds.get(id))
+        .find((id) => id !== undefined);
       const index =
         Math.max(
           previous ? projected.findIndex((item) => item.id === previous) : -1,
           verified ? projected.findIndex((item) => item.id === verified) : -1,
         ) + 1;
-      if (preview.requestId && nativeUserIds.has(preview.requestId)) {
-        insertedAfter.set(boundary, preview.requestId);
+      const nativeId = preview.requestId && correlation.nativeIds.get(preview.requestId);
+      if (nativeId) {
+        insertedAfter.set(boundary, nativeId);
         continue;
       }
       // Only the old, single transient preview uses this visual deduplication.
@@ -810,12 +954,16 @@ export function SessionTranscript({
           )
       )
         continue;
-      const id = preview.requestId ?? "session-pending:user";
+      const id = preview.presentationId ?? preview.requestId ?? "session-pending:user";
+      const attachments = pendingFileMetadata(preview);
       projected.splice(index, 0, {
         id,
         kind: "user-message",
-        content: preview.text,
-        attachment_count: 0,
+        content: [preview.text, ...(!attachments?.length ? (preview.attachmentNames ?? []) : [])]
+          .filter(Boolean)
+          .join("\n"),
+        attachment_count: attachments?.length ?? 0,
+        attachments,
         truncated: false,
         ephemeral: true,
       });
@@ -842,6 +990,7 @@ export function SessionTranscript({
     observesTerminalQuestions,
     pendingMessage,
     pendingMessagePreviews,
+    correlation,
     streamText,
     streamTextTruncated,
   ]);
@@ -852,10 +1001,24 @@ export function SessionTranscript({
   const current =
     projection.events === projectedEvents && projection.incomplete === incomplete
       ? projection
-      : projectTranscript(projectedEvents, incomplete, projection, openProcesses);
+      : projectTranscript(
+          projectedEvents,
+          incomplete,
+          projection,
+          openProcesses,
+          correlation.requestIds,
+        );
   // Reconcile before committing children; an effect would already have replaced
   // their DOM nodes and discarded keyboard focus and process expansion.
   if (current !== projection) setProjection(current);
+  const showIndex = !!onIndexEntries;
+  const indexEntries = useMemo(
+    () => (showIndex ? projectSessionIndex(current.messages, locale) : []),
+    [current.messages, locale, showIndex],
+  );
+  useLayoutEffect(() => {
+    onIndexEntries?.(indexEntries);
+  }, [onIndexEntries, indexEntries]);
   const firstMessage = current.messages[0];
   const lastMessages = resultMarker ? [...current.messages].reverse() : [];
   const resultMessage = resultMarker
@@ -894,6 +1057,10 @@ export function SessionTranscript({
           <MessageBlock
             message={message}
             messageReceiptPhases={messageReceiptPhases}
+            recoverPending={[
+              ...(pendingMessagePreviews ?? []),
+              ...(pendingMessage ? [pendingMessage] : []),
+            ]}
             labels={labels}
             locale={locale}
             imageLoader={imageLoader}

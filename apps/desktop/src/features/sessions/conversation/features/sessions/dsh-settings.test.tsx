@@ -44,6 +44,7 @@ beforeEach(() => {
     current: { id: "session", agent: "deepseek-harness" },
     locale: "en-US",
     online: true,
+    controlReady: true,
     busy: false,
     usageEpoch: "observation-a",
     access: { bootId: "boot", device: { id: "device", accessMode: "full" } },

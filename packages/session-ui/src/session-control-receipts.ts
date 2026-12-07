@@ -7,6 +7,7 @@ import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   settledReceipt,
+  type Access,
   type ControlReceipt,
   type ConversationSessionSummary,
   type Live,
@@ -17,7 +18,7 @@ import {
   type WebClient,
 } from "@agentkib/web-client";
 import { sessionControlRefusalReason, type SessionControlPending } from "./session-control";
-import { sessionQueuePanel } from "./agents/session-queue";
+import { canDeleteLockedQueue, sessionQueuePanel } from "./agents/session-queue";
 import {
   forgetPending,
   readPending,
@@ -143,8 +144,35 @@ export function matchesPendingSettingsReceipt(
   );
 }
 
-export function canRecoverByFork(action: SessionAction, state: SessionCapabilities | undefined) {
-  return action === "fork" && state?.features["recovery-fork"]?.available === true;
+export function canActDuringRecovery(
+  action: SessionAction,
+  state: SessionCapabilities | undefined,
+  live: Live | undefined,
+  access?: Access | null,
+) {
+  return action === "fork"
+    ? state?.features["recovery-fork"]?.available === true
+    : action === "queue-delete" && canDeleteLockedQueue(live, state, access);
+}
+
+export function sessionActionConnectionReady(
+  action: SessionAction,
+  state: {
+    online: boolean;
+    controlReady: boolean;
+    capabilities?: SessionCapabilities;
+    live?: Live;
+    access?: Access | null;
+  },
+) {
+  return (
+    action === "inspect" ||
+    action === "resume" ||
+    (state.online &&
+      (state.controlReady ||
+        action === "fork" ||
+        canActDuringRecovery(action, state.capabilities, state.live, state.access)))
+  );
 }
 
 export function settingsNoticeGroup(
@@ -164,9 +192,50 @@ export type SettingsFeedback = {
   sessionId: string;
   requestId?: string;
   target: ReturnType<typeof settingsNoticeGroup>;
+  modelDraftWrite?: boolean;
   status: "writing" | "uncertain" | "notDispatched";
   reason?: string;
 };
+
+export function settleSettingsWriteAfterLeaving(
+  proof: SettingsWriteProof,
+  modelDraftWrite: boolean,
+) {
+  if (!modelDraftWrite || proof.status === "unknown") return;
+  if (proof.status === "not-dispatched") throw proof.error;
+  return proof.result;
+}
+
+export function describeSettingsWrite(
+  action: SessionAction,
+  fields: Partial<SessionActionBody>,
+  scope: string,
+  sessionId: string,
+  requestId: string,
+  modelDraftWrite: boolean,
+) {
+  return {
+    scope,
+    sessionId,
+    requestId,
+    modelDraftWrite,
+    target: action === "open-model-picker" ? ("model" as const) : settingsNoticeGroup(fields),
+  };
+}
+
+export function closeSettingsWriteFeedback(
+  previous: SettingsFeedback | undefined,
+  scope: string,
+  sessionId: string,
+  requestId: string,
+) {
+  return previous?.scope === scope &&
+    previous.sessionId === sessionId &&
+    previous.requestId === requestId &&
+    previous.status === "writing"
+    ? undefined
+    : previous;
+}
 
 export function receiptRefusalReason(
   result: Extract<ControlReceipt, { found: true }>,

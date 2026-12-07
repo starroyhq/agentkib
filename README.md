@@ -30,16 +30,14 @@ After an update, AgentKib switches to the new version when you reopen it. When u
 
 The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
 
-## What’s new in 0.37.3
+## What’s new in 0.37.10
 
-- Claude Code Workers can receive tasks after their terminal closes and AgentKib restarts. Long Claude Code turns have better recovery when you quit.
-- The conversation keeps showing when a turn is running, and confirmations for stopping, adding a message to the current turn, and sending better reflect what happened.
-- Worker reports waiting after an interruption can continue when the host is ready. Moving between the terminal and AgentKib preserves pending reports.
-- Usage limits appear beside the session title. Scheduled work can continue after the reset, including after waking the computer.
-- AgentKib requests system notification permission on the first eligible launch if you have never set desktop notifications. Phones retry Live Activities after re-registering.
-- Background conversation reads use less CPU under load. Skills and MCP keep readable entries visible when individual entries fail, and AgentKib protects unreadable settings from being overwritten.
+- On macOS, you can create or open verified Antigravity CLI sessions and assign them as Workers. App/IDE and dual-store sessions remain read-only.
+- Desktop and paired Web show Project Agent to-dos from Home, the conversation header and the Project Agent panel.
+- A Codex Project Agent managed by AgentKib continues to receive Worker reports after its idle background process retires, resuming the conversation when a report arrives.
+- Claude Code and Codex quotas are read from their official CLIs. The desktop menu bar popover is more compact.
 
-Before updating from 0.37.2, wait for active Claude Code conversations to finish, then quit when they are all idle. See the [upgrade guide](docs/UPGRADING.md#updating-to-0373) and [changelog](CHANGELOG.md).
+See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-03710).
 
 ## Get started
 
@@ -55,7 +53,7 @@ _Example screen with demo data._
 
 ## What you can do
 
-- **Resume work after quitting.** When you quit AgentKib, you can choose to resume eligible Codex, Claude Code, and DeepSeek Harness tasks the next time you open it. You can also pick up interrupted tasks yourself from Home. Status updates for Workers interrupted when you quit go directly to the Project Agent, even while delegation is paused. [Working with conversations](docs/sessions/conversations.md#退出后继续任务)
+- **Resume work after quitting.** When you quit AgentKib, you can choose to resume eligible Codex, Claude Code, and DeepSeek Harness tasks the next time you open it. You can also pick up interrupted tasks yourself from Home. The Project Agent receives reports for Workers interrupted by quit or update. If you paused delegation, AgentKib holds those reports until you resume. [Working with conversations](docs/sessions/conversations.md#退出后继续任务)
 - **Paste or drop attachments.** Paste a screenshot or a copied file, drag files into the message box, or choose them with **+** in supported desktop and Web sessions. [Working with conversations](docs/sessions/conversations.md)
 - **Manage follow-ups in one queue.** On desktop and Web, use the same controls to edit, remove, reorder, pause, resume, or send a queued message into the current turn where the agent supports it. Claude Code history shows messages added mid-turn in the order they were sent. [Working with conversations](docs/sessions/conversations.md)
 - **Choose permissions before sending.** When you start a session, choose from the permissions the agent supports. Your choice applies to the first message. Managed Claude Code sessions use Claude Code’s own `allow` and `deny` rules. AgentKib reads the permission mode Claude Code reports at startup, including `auto`. If AgentKib can’t verify an existing Codex session’s permissions, you can choose an execution policy before continuing. [Working with conversations](docs/sessions/conversations.md)

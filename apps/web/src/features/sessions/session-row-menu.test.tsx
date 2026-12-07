@@ -27,6 +27,14 @@ const summary = (agent: string, archived = false) =>
     sidechain: false,
     availability: "readable",
   }) as ConversationSessionSummary;
+const missingHistory = {
+  ...summary("claude-code"),
+  continuation: {
+    status: "outcome-unknown",
+    executionLocation: null,
+    reason: "claude-transcript-missing",
+  },
+} satisfies ConversationSessionSummary;
 const features = (value: Record<string, { available: boolean; reason?: string }>) =>
   client.sessionCapabilities.mockResolvedValue({ sessionId: "session", features: value });
 beforeEach(() => {
@@ -67,6 +75,78 @@ describe("a session row's menu in the browser", () => {
       "codex",
     );
   });
+
+  it.each([
+    [
+      "en-US",
+      { role: "lead", workers: 2, reports: 1, paused: false },
+      "This also stops it from being a Project Agent. 2 workers return to ordinary sessions (unstarted tasks are withdrawn), and 1 pending report is discarded.",
+    ],
+    [
+      "en-US",
+      { role: "lead", workers: 0, reports: 2, paused: false },
+      "This also stops it from being a Project Agent, and 2 pending reports are discarded.",
+    ],
+    [
+      "ja-JP",
+      { role: "lead", workers: 1, reports: 2, paused: false },
+      "プロジェクト Agent も解除され、ワーカー 1 件は通常の会話に戻ります（未実行のタスクは取り消されます）。未配信の報告 2 件は破棄されます。",
+    ],
+    [
+      "ja-JP",
+      { role: "lead", workers: 0, reports: 1, paused: false },
+      "プロジェクト Agent も解除され、未配信の報告 1 件は破棄されます。",
+    ],
+    [
+      "zh-CN",
+      { role: "lead", workers: 3, reports: 2, paused: false },
+      "同时取消项目 Agent，3 个 Worker 变回普通会话（未开跑的派活撤回），2 条待投汇报会丢弃。",
+    ],
+    [
+      "zh-Hant",
+      { role: "lead", workers: 1, reports: 0, paused: false },
+      "同時取消專案 Agent，1 個 Worker 變回一般對話（尚未執行的派工會撤回）。",
+    ],
+    [
+      "en-US",
+      { role: "lead", workers: 2, reportsUnavailable: true, paused: false },
+      "This also stops it from being a Project Agent.",
+    ],
+    ["zh-CN", { role: "lead", workers: 0, reports: 0, paused: false }, "同时取消项目 Agent。"],
+    ["zh-Hant", { role: "lead", workers: 5, paused: false }, "同時取消專案 Agent。"],
+    [
+      "en-US",
+      { role: "worker", leadId: "lead", name: "worker" },
+      "It is also removed from its Project Agent.",
+    ],
+  ] as const)(
+    "shows the %s deletion consequences for %j before submitting",
+    async (locale, orchestration, consequence) => {
+      const copy = sessionCopyForSurface(locale, "web");
+      vi.mocked(useSession).mockReturnValue({ ...context, locale } as unknown as ReturnType<
+        typeof useSession
+      >);
+      features({ delete: { available: true } });
+      render(<SessionRowMenu session={{ ...summary("codex"), orchestration }} />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: copy.rowMenu }));
+      });
+      fireEvent.click(await screen.findByRole("menuitem", { name: copy.delete }));
+      const dialog = await screen.findByRole("dialog", { name: copy.deleteTitle });
+      expect(dialog).toHaveTextContent(copy.deleteCodexDetail);
+      expect(within(dialog).getByText(consequence)).toBeVisible();
+      expect(dialog).toHaveAccessibleDescription(`${copy.deleteCodexDetail} ${consequence}`);
+      await waitFor(() =>
+        expect(within(dialog).getByRole("button", { name: copy.cancel })).toHaveFocus(),
+      );
+      expect(
+        within(dialog)
+          .getAllByRole("button")
+          .map((button) => button.textContent),
+      ).toEqual([copy.cancel, copy.deleteConfirm]);
+      expect(client.sessionAction).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     {
@@ -117,6 +197,48 @@ describe("a session row's menu in the browser", () => {
     expect(screen.queryByRole("menuitem", { name: copy.archive })).not.toBeInTheDocument();
   });
 
+  it("hides missing history from the catalog without deleting the session", async () => {
+    const onRemovedFromList = vi.fn();
+    client.sessionCapabilities.mockResolvedValue({
+      sessionId: "session",
+      reason: "claude-transcript-missing",
+      features: { archive: { available: true }, delete: { available: false } },
+    });
+    client.sessionAction.mockResolvedValue({ accepted: true, completed: true, archived: true });
+    render(<SessionRowMenu session={missingHistory} onRemovedFromList={onRemovedFromList} />);
+    openMenu();
+    const remove = await screen.findByRole("menuitem", { name: "Remove from list" });
+    expect(screen.queryByRole("menuitem", { name: copy.archive })).not.toBeInTheDocument();
+    fireEvent.click(remove);
+    await waitFor(() => expect(onRemovedFromList).toHaveBeenCalledExactlyOnceWith("session"));
+    expect(context.refresh).toHaveBeenCalledExactlyOnceWith(true);
+    expect(context.dropDeletedSession).not.toHaveBeenCalled();
+    expect(client.sessionAction).toHaveBeenCalledExactlyOnceWith(
+      "archive",
+      expect.objectContaining({ sessionId: "session", bootId: "boot", expectedRevision: 3 }),
+      "claude-code",
+    );
+  });
+
+  it("keeps the session selected if the host refuses to hide it", async () => {
+    const onRemovedFromList = vi.fn();
+    client.sessionCapabilities.mockResolvedValue({
+      sessionId: "session",
+      reason: "claude-transcript-missing",
+      features: { archive: { available: true } },
+    });
+    client.sessionAction.mockRejectedValue(
+      new ApiError(409, "operation-unavailable", "not-dispatched"),
+    );
+    render(<SessionRowMenu session={missingHistory} onRemovedFromList={onRemovedFromList} />);
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Remove from list" }));
+    expect(await screen.findByRole("alert")).toBeVisible();
+    expect(client.sessionAction).toHaveBeenCalledTimes(1);
+    expect(onRemovedFromList).not.toHaveBeenCalled();
+    expect(context.dropDeletedSession).not.toHaveBeenCalled();
+  });
+
   it.each([
     {
       agent: "codex",
@@ -154,6 +276,27 @@ describe("a session row's menu in the browser", () => {
       expect(screen.queryByText(deleteCopy)).not.toBeInTheDocument();
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
       expect(client.sessionAction).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["claude-transcript-missing", true, true],
+    ["claude-transcript-missing", false, false],
+    [undefined, true, false],
+  ])(
+    "only offers Claude archive for missing history with permission (%s, %s)",
+    async (reason, available, offered) => {
+      client.sessionCapabilities.mockResolvedValue({
+        sessionId: "session",
+        reason,
+        features: { archive: { available } },
+      });
+      render(<SessionRowMenu session={offered ? summary("claude-code") : missingHistory} />);
+      await act(async () => openMenu());
+      const name = /^(Archive|Remove from list)$/;
+      if (offered)
+        expect(await screen.findByRole("menuitem", { name })).not.toHaveAttribute("aria-disabled");
+      else expect(screen.queryByRole("menuitem", { name })).not.toBeInTheDocument();
     },
   );
 

@@ -472,6 +472,29 @@ describe("a session row's menu on the desktop", () => {
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
   });
 
+  it("shows pending Project Agent reports in the sidebar delete confirmation", async () => {
+    features({ delete: { available: true } });
+    open({
+      ...summary("claude-code"),
+      orchestration: { role: "lead", workers: 0, reports: 2, paused: false },
+    });
+    await act(async () => {
+      await client.sessionCapabilities.mock.results.at(-1)?.value;
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: copy.delete }));
+    const dialog = await screen.findByRole("alertdialog");
+    const consequence =
+      "This also stops it from being a Project Agent, and 2 pending reports are discarded.";
+    expect(within(dialog).getByText(consequence)).toBeVisible();
+    expect(dialog).toHaveAccessibleDescription(`${copy.deleteClaudeDetail} ${consequence}`);
+    expect(
+      within(dialog)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual([copy.cancel, copy.deleteConfirm]);
+    expect(client.sessionAction).not.toHaveBeenCalled();
+  });
+
   it("is not offered for agents AgentKib does not manage", () => {
     render(
       <AppDialogProvider>
@@ -479,6 +502,69 @@ describe("a session row's menu on the desktop", () => {
       </AppDialogProvider>,
     );
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("confirms only the Worker that needs workspace resume before assigning the entire selection", async () => {
+    const user = userEvent.setup();
+    const session = { ...summary("claude-code"), id: "lead" };
+    const sessions = [
+      session,
+      { ...summary("codex"), id: "resume", title: "Resume Worker" },
+      { ...summary("codex"), id: "ordinary", title: "Ordinary Worker" },
+    ];
+    const intent = {
+      operation: "lead-assign-workers",
+      sessionId: "lead",
+      workers: ["resume", "ordinary"],
+    };
+    claudeRequest.mockImplementation(async ({ operation, sessionId }) => {
+      if (operation === "lead-assignment-options")
+        return {
+          capable: true,
+          remaining: 2,
+          candidates: [
+            { sessionId: "resume", reason: "native-policy-sandbox-slash-tmp-mismatch" },
+            { sessionId: "ordinary", reason: null },
+          ],
+        };
+      if (operation === "codex-workspace-resume-preview")
+        return {
+          sessionId,
+          ticket: "synthetic-ticket",
+          expiresAt: Date.now() + 120_000,
+          restriction: "workspace-only",
+        };
+      return { capable: true };
+    });
+    const onClose = vi.fn();
+    render(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog session={session} sessions={sessions} onClose={onClose} />
+      </AppDialogProvider>,
+    );
+    await user.click(await screen.findByRole("button", { name: "Resume Worker" }));
+    await user.click(screen.getByRole("button", { name: "Ordinary Worker" }));
+    const assign = screen.getByRole("button", { name: "Assign" });
+    await user.click(assign);
+    let dialog = await screen.findByRole("alertdialog", { name: "Resume in workspace" });
+    expect(dialog).toHaveTextContent("Resume Worker");
+    expect(dialog).not.toHaveTextContent("Ordinary Worker");
+    expect(claudeRequest).toHaveBeenCalledWith({
+      operation: "codex-workspace-resume-preview",
+      sessionId: "resume",
+      intent,
+    });
+    expect(claudeRequest).not.toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "lead-assign-workers" }),
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await user.click(assign);
+    dialog = await screen.findByRole("alertdialog", { name: "Resume in workspace" });
+    await user.click(within(dialog).getByRole("button", { name: "Resume in workspace" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(
+      claudeRequest.mock.calls.filter(([call]) => call.operation === "lead-assign-workers"),
+    ).toEqual([[{ ...intent, workspaceResumeTickets: { resume: "synthetic-ticket" } }]]);
   });
 
   it("assigns existing Workers from the row and shows only a short inline status word for unavailable candidates", async () => {
@@ -570,6 +656,36 @@ describe("a session row's menu on the desktop", () => {
     ]);
     await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
   });
+
+  it.each(["devin-workspace-untrusted", "devin-workspace-trust-unverified"] as const)(
+    "shows a blocked Devin Worker as not controllable for %s",
+    async (reason) => {
+      const user = userEvent.setup();
+      const lead = { ...summary("claude-code"), id: "lead" };
+      const worker = { ...summary("devin"), id: "worker", title: "Devin Worker" };
+      claudeRequest.mockResolvedValueOnce({
+        capable: true,
+        remaining: 1,
+        candidates: [
+          {
+            sessionId: worker.id,
+            reason,
+            eligibility: {
+              executionSide: "agentkib",
+              actions: { send: false },
+              availability: { available: false, reason },
+            },
+          },
+        ],
+      });
+      features({});
+      open(lead, { sessions: [lead, worker] });
+      await user.click(await screen.findByRole("menuitem", { name: "Assign Workers" }));
+      const candidate = await screen.findByRole("button", { name: worker.title });
+      expect(candidate).toBeDisabled();
+      expect(within(candidate).getByText("Not controllable")).toBeVisible();
+    },
+  );
 
   it.each([
     ["lead-claude-terminal-disconnected", "Disconnected"],
@@ -746,7 +862,7 @@ describe("a session row's menu on the desktop", () => {
       within(within(dialog).getByRole("button", { name: "Busy Codex" })).getByText("In use"),
     ).toBeVisible();
     expect(
-      within(within(dialog).getByRole("button", { name: "Disabled AG" })).getByText("Disabled"),
+      within(within(dialog).getByRole("button", { name: "Disabled AG" })).getByText("View only"),
     ).toBeVisible();
 
     await user.click(within(dialog).getByRole("button", { name: "Ready Codex" }));
@@ -1176,6 +1292,149 @@ describe("a session row's menu on the desktop", () => {
       await within(leadConflictAlert).findByRole("button", { name: "Project Agent panel" }),
     );
     expect(onOpenLeadPanel).toHaveBeenCalledExactlyOnceWith("cand-1");
+  });
+
+  it("updates a candidate's row while the dialog stays open, without clearing other choices", async () => {
+    const lead = { ...summary("claude-code"), id: "lead", title: "Lead Session" };
+    const worker = { ...summary("codex"), id: "w-1", title: "Busy Worker" };
+    const other = { ...summary("codex"), id: "w-2", title: "Free Worker" };
+    const reply = (reason: string | null) => ({
+      capable: true,
+      remaining: 4,
+      eligibility: {
+        executionSide: "agentkib",
+        availability: { available: true },
+        toolsReady: null,
+      },
+      candidates: [
+        { sessionId: "w-1", reason },
+        { sessionId: "w-2", reason: null },
+      ],
+    });
+    claudeRequest.mockResolvedValue(reply("session-in-use"));
+    const view = render(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={lead}
+          sessions={[lead, worker, other]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+    const dialog = await screen.findByRole("dialog");
+    const busy = await within(dialog).findByRole("button", { name: /Busy Worker/ });
+    await waitFor(() => expect(busy).toBeDisabled());
+    fireEvent.click(within(dialog).getByRole("button", { name: /Free Worker/ }));
+    // The terminal exits: the catalog reports the session idle and the read says it can be chosen.
+    claudeRequest.mockResolvedValue(reply(null));
+    const exited = { ...worker, continuation: { status: "idle" as const } };
+    view.rerender(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={lead}
+          sessions={[lead, exited, other]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+    await waitFor(() =>
+      expect(within(dialog).getByRole("button", { name: /Busy Worker/ })).toBeEnabled(),
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: /Busy Worker/ }));
+    expect(within(dialog).getByRole("button", { name: /Free Worker/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    // Taken again: its row goes back to disabled and is unchosen; the other choice stays.
+    claudeRequest.mockResolvedValue(reply("session-in-use"));
+    const taken = { ...worker, continuation: { status: "running" as const } };
+    view.rerender(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={lead}
+          sessions={[lead, taken, other]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+    await waitFor(() =>
+      expect(within(dialog).getByRole("button", { name: /Busy Worker/ })).toBeDisabled(),
+    );
+    expect(within(dialog).getByRole("button", { name: /Busy Worker/ })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(within(dialog).getByRole("button", { name: /Free Worker/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+  });
+
+  it("re-reads candidates only when their state changes, and drops a session deleted while open", async () => {
+    const lead = { ...summary("claude-code"), id: "lead", title: "Lead Session" };
+    const first = { ...summary("codex"), id: "w-1", title: "First Worker" };
+    const second = { ...summary("codex"), id: "w-2", title: "Second Worker" };
+    const third = { ...summary("codex"), id: "w-3", title: "Third Worker" };
+    claudeRequest.mockImplementation(async (params: { candidateIds?: string[] }) => ({
+      capable: true,
+      remaining: 4,
+      eligibility: {
+        executionSide: "agentkib",
+        availability: { available: true },
+        toolsReady: null,
+      },
+      candidates: (params.candidateIds ?? []).map((sessionId) => ({ sessionId, reason: null })),
+    }));
+    const reads = () =>
+      claudeRequest.mock.calls.filter(
+        ([params]) => (params as { operation?: string }).operation === "lead-assignment-options",
+      ).length;
+    const dialogWith = (sessions: ConversationSessionSummary[]) => (
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog session={lead} sessions={sessions} onClose={() => {}} />
+      </AppDialogProvider>
+    );
+    const view = render(dialogWith([lead, first, second, third]));
+    const dialog = await screen.findByRole("dialog");
+    const row = (name: RegExp) => within(dialog).getByRole("button", { name });
+    await waitFor(() => expect(row(/Third Worker/)).toBeEnabled());
+    expect(reads()).toBe(1);
+    fireEvent.click(row(/Second Worker/));
+    fireEvent.click(row(/Third Worker/));
+    const list = row(/First Worker/).closest<HTMLElement>(".overflow-y-auto")!;
+    list.scrollTop = 48;
+
+    // A title change does not affect eligibility: no new read.
+    view.rerender(dialogWith([lead, { ...first, title: "First Worker renamed" }, second, third]));
+    await act(async () => {});
+    expect(reads()).toBe(1);
+
+    // A candidate's live state changes: exactly one new read.
+    const running = {
+      ...first,
+      title: "First Worker renamed",
+      continuation: { status: "running" as const },
+    };
+    view.rerender(dialogWith([lead, running, second, third]));
+    await waitFor(() => expect(reads()).toBe(2));
+    await act(async () => {});
+    expect(reads()).toBe(2);
+
+    // The third session is deleted while the dialog is open.
+    view.rerender(dialogWith([lead, running, second]));
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("button", { name: /Third Worker/ })).toBeNull(),
+    );
+    await act(async () => {});
+    expect(reads()).toBe(3);
+    expect(claudeRequest).toHaveBeenLastCalledWith(
+      expect.objectContaining({ candidateIds: ["w-1", "w-2"] }),
+    );
+    expect(row(/Second Worker/)).toHaveAttribute("aria-pressed", "true");
+    expect(row(/First Worker renamed/)).toHaveAttribute("aria-pressed", "false");
+    expect(row(/First Worker renamed/).closest(".overflow-y-auto")).toBe(list);
+    expect(list.scrollTop).toBe(48);
+    expect(within(dialog).queryByRole("alert")).toBeNull();
   });
 
   it.each([null, false, true] as const)(

@@ -16,6 +16,7 @@ export function DesktopSessionOperations({
   onOpenChange: (value: boolean) => void;
 }) {
   const session = useSession();
+  const navigate = useSessionNavigate();
   const appNav = useOptionalAppNavigationContext();
   return (
     <SessionOperations
@@ -23,6 +24,9 @@ export function DesktopSessionOperations({
       onOpenChange={onOpenChange}
       session={session}
       projectAgentClient={desktopProjectAgentClient}
+      onOpenProjectAgentSession={(sessionId) =>
+        navigate({ to: "/sessions/$sessionId", params: { sessionId } })
+      }
       ExecutionControls={SessionTools}
       onOpenIntegrations={
         appNav

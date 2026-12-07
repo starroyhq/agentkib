@@ -159,6 +159,7 @@ export function runtimeHandshake(
   params: Record<string, unknown>,
   environment: NodeJS.ProcessEnv,
   boot: string,
+  historyProjection = false,
 ): RuntimeHandshakeResult {
   const client = objectParams(params.client);
   if (
@@ -180,7 +181,16 @@ export function runtimeHandshake(
     protocolVersion: PROTOCOL_VERSION,
     runtime: { name: "agentkib-typescript", version: environment.AGENTKIB_APP_VERSION ?? "0.13.0" },
     pid: process.pid,
-    capabilities: [...REMOTE_CAPABILITIES.runtime, REMOTE_CAPABILITIES.access.sendQueueVersion],
+    capabilities: [
+      ...REMOTE_CAPABILITIES.runtime,
+      REMOTE_CAPABILITIES.access.sendQueueVersion,
+      ...(historyProjection
+        ? [
+            REMOTE_CAPABILITIES.access.sessionHistoryOutline,
+            REMOTE_CAPABILITIES.access.sessionSummary,
+          ]
+        : []),
+    ],
     boot,
   };
 }

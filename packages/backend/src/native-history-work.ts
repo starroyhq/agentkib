@@ -18,6 +18,11 @@ type NativeRead = Extract<
 export class NativeHistoryWork {
   readonly #queue = new BoundedTaskQueue({ name: "Native history", timeoutMs: 15_000 });
   #worker: HandoffWork;
+  #projectionWorker?: HandoffWork;
+  readonly #projectionQueue = new BoundedTaskQueue({
+    name: "History projection",
+    timeoutMs: 15_000,
+  });
   #catalogWorker?: HandoffWork;
   readonly #catalogQueue = new BoundedTaskQueue({
     name: "Codex catalog observation",
@@ -49,6 +54,14 @@ export class NativeHistoryWork {
     });
   }
 
+  projectHistory(input: HandoffReadInput<"devin-historyProjection">) {
+    return this.#projectionQueue.run((task) => {
+      if (!this.#projectionWorker || this.#projectionWorker.closed)
+        this.#projectionWorker = new HandoffWork({ filename: this.filename });
+      return this.#projectionWorker.read("devin-historyProjection", input, task);
+    });
+  }
+
   observeCodexCatalog(input: CatalogObservationInput) {
     return this.#catalogQueue.run((task) => {
       if (!this.#catalogWorker || this.#catalogWorker.closed)
@@ -60,9 +73,11 @@ export class NativeHistoryWork {
   async close() {
     this.#queue.stop();
     this.#catalogQueue.stop();
+    this.#projectionQueue.stop();
     await Promise.all([
       this.#queue.drain().then(() => this.#worker.close()),
       this.#catalogQueue.drain().then(() => this.#catalogWorker?.close()),
+      this.#projectionQueue.drain().then(() => this.#projectionWorker?.close()),
       this.mcpReads.close(),
       this.sessionTransferReads.close(),
     ]);

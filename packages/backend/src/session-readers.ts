@@ -1,3 +1,10 @@
+import type { HistoryProjectionFeatures } from "@agentkib/runtime-protocol";
+import {
+  historyProjectionFeatures,
+  unavailableHistoryProjectionFeatures,
+  isHistoryJump,
+  parseProjectionRequest,
+} from "./session-history-projection";
 import type { ConversationReadResult } from "@agentkib/runtime-protocol";
 import {
   closeSync,
@@ -887,6 +894,65 @@ export class SessionReaders {
     }
     return { summary, native, workspace };
   }
+  projectionFeatures(sessionId: string): HistoryProjectionFeatures {
+    const row = this.store.get(sessionId);
+    if (!row || !this.nativeHistory || row.agent !== "devin" || sessionCollection(row.workspace_id))
+      return {};
+    return row.availability === "readable"
+      ? historyProjectionFeatures
+      : unavailableHistoryProjectionFeatures;
+  }
+
+  async historyProjectionChildJump(request: Record<string, unknown>) {
+    const { sessionId, subagentId, cursor, limit } = parameters(
+      z.object({
+        sessionId: z.string().min(1).max(256),
+        subagentId: z.string().regex(/^[a-f0-9]{64}$/),
+        cursor: z.string().max(1024),
+        limit: unsigned.optional(),
+      }),
+      request,
+    );
+    if (!this.projectionFeatures(sessionId).historyOutline?.available)
+      throw new Error(REMOTE_ERROR_CODES.historySourceStale);
+    const { native, workspace, summary } = await this.resolve(sessionId);
+    return this.nativeHistory!.read("devin-subagentEvents", [
+      this.#devin.database(),
+      native.native_ref,
+      workspace,
+      sessionId,
+      subagentId,
+      cursor,
+      limit ?? 50,
+      { secret: this.store.identitySalt(), workspaceId: summary.workspace_id },
+    ]);
+  }
+
+  async historyProjection(value: Record<string, unknown>) {
+    const request = parseProjectionRequest(value);
+    if (!this.projectionFeatures(request.sessionId).historyOutline?.available)
+      throw new Error(REMOTE_ERROR_CODES.historyProjectionUnavailable);
+    const source = await this.resolve(request.sessionId);
+    const result = await this.nativeHistory!.projectHistory([
+      this.#devin.database(),
+      source.native.native_ref,
+      source.workspace,
+      request,
+      this.store.identitySalt(),
+      source.summary.workspace_id,
+      this.providerPolicy?.dataDir,
+    ]);
+    const current = this.store.get(request.sessionId);
+    if (
+      !current ||
+      current.agent !== source.summary.agent ||
+      current.workspace_id !== source.summary.workspace_id ||
+      this.store.workspacePath(current.workspace_id) !== source.workspace
+    )
+      throw new Error(REMOTE_ERROR_CODES.historySourceStale);
+    return result;
+  }
+
   /** Read a verified local transcript without retaining a client history cursor. */
   async workerEvidenceEvents(
     target: {
@@ -934,6 +1000,20 @@ export class SessionReaders {
       }),
       value,
     );
+    if (isHistoryJump(cursor)) {
+      if (!this.projectionFeatures(sessionId).historyOutline?.available)
+        throw new Error(REMOTE_ERROR_CODES.historySourceStale);
+      const { native, workspace, summary } = await this.resolve(sessionId);
+      return this.nativeHistory!.read("devin-events", [
+        this.#devin.database(),
+        native.native_ref,
+        workspace,
+        cursor,
+        limit ?? 50,
+        undefined,
+        { sessionId, secret: this.store.identitySalt(), workspaceId: summary.workspace_id },
+      ]);
+    }
     const { native, workspace, transcript } = await this.resolve(sessionId);
     return this.#readEvents(
       native,

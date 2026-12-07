@@ -25,7 +25,10 @@ export function sessionHistoryError(error: unknown): Error {
   const message = error instanceof Error ? error.message : undefined;
   if (
     error instanceof Error &&
-    (sessionHistoryReadReason(message) || message === REMOTE_ERROR_CODES.dshRuntimeOffline)
+    (sessionHistoryReadReason(message) ||
+      message === REMOTE_ERROR_CODES.dshRuntimeOffline ||
+      message === REMOTE_ERROR_CODES.historySourceStale ||
+      message === REMOTE_ERROR_CODES.transcriptCursorInvalid)
   )
     return error;
   if (message === "TRANSCRIPT_UNREADABLE: decompressed rollout exceeds the cache limit")

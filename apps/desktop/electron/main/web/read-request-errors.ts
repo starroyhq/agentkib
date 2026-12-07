@@ -19,6 +19,9 @@ const runtimeReads = new Set([
   "diff",
   "dsh-options",
   "events",
+  "history-outline",
+  "history-summary",
+  "history-projection-features",
   "goal",
   "live",
   "provider-options",
@@ -102,6 +105,17 @@ export function runtimeReadDetail(error: unknown) {
 // Call only after verifying that the caller can still read the target session.
 export function sessionEventsFailure(error: unknown, hasCursor: boolean) {
   const detail = runtimeReadDetail(error);
+  if (
+    hasCursor &&
+    (detail === REMOTE_ERROR_CODES.historySourceStale ||
+      detail === REMOTE_ERROR_CODES.invalidCursor)
+  ) {
+    const { code, http } =
+      detail === REMOTE_ERROR_CODES.historySourceStale
+        ? REMOTE_ERROR_CONTRACT.historySourceStale
+        : REMOTE_ERROR_CONTRACT.invalidCursor;
+    return { status: http.status, code };
+  }
   if (hasCursor && detail === REMOTE_ERROR_CODES.transcriptCursorStale) {
     const { code, http } = REMOTE_ERROR_CONTRACT.staleCursor;
     return { status: http.status, code };

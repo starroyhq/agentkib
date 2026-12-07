@@ -34,6 +34,7 @@ import {
 import { ControlReceiptObservation } from "./control-receipt-observation";
 import { ClaudeHostScheduler, type ScheduleInvalidationSource } from "./claude-scheduler";
 import { RemoteRateDiagnostics, remoteRateCategory } from "./rate-diagnostics";
+import { historyProjectionAccess, matchHistoryProjection } from "./routes/history-projection";
 import { HttpError, rejectAccessRead } from "./http-error";
 import {
   type PairedRateClass,
@@ -1239,6 +1240,7 @@ export class WebAccessService {
           !browser.ended && {
             [REMOTE_CAPABILITIES.access.sendQueueVersion]: this.sendQueueVersion(),
           }),
+        ...(device && !browser.ended && historyProjectionAccess(this)),
         [REMOTE_CAPABILITIES.access.readStateVersion]: REMOTE_FEATURE_VERSIONS.readStateVersion,
         ...(device && !browser.ended && !this.options.acceptanceSessionId
           ? {
@@ -1402,6 +1404,7 @@ export class WebAccessService {
       matchReadState(this, route) ??
       matchSessionImage(this, route) ??
       matchHistoryStatus(this, route) ??
+      matchHistoryProjection(this, route) ??
       matchAttachmentList(this, route) ??
       matchSessionRead(this, route);
     if (match) return match();

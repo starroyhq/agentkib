@@ -4,6 +4,7 @@ import { codexWorkspaceResume, withCodexWorkspaceResume } from "./agents/codex/w
 import { withPersonStop } from "./sessions/person-stop";
 import { Context } from "./context";
 import { SessionReaders } from "./session-readers";
+import { requestHistoryProjection } from "./session-history-projection-routing";
 import type { NativeHistoryWork } from "./native-history-work";
 import { SessionSubagentSnapshots } from "./session-subagent-snapshots";
 import { withSessionActivities } from "./session-activities";
@@ -686,7 +687,12 @@ export class TypeScriptBackend {
 
   #request(method: string, params: Record<string, unknown>, scheduled = false): unknown {
     if (method === RUNTIME_METHODS.handshake)
-      return runtimeHandshake(params, this.environment, this.#scope.boot);
+      return runtimeHandshake(
+        params,
+        this.environment,
+        this.#scope.boot,
+        !!this.createNativeHistory,
+      );
     if (method === RUNTIME_METHODS.shutdown) {
       const decision = quitWorkDecisionSchema.safeParse(params.quitWork).data;
       if (params.reason === "application-update")
@@ -2918,6 +2924,8 @@ export class TypeScriptBackend {
   }
   #requestHostSession({ target, request, ...options }: HostSessionRequest) {
     const { restrictCodexNativePolicy, approvalAudit, terminalDisplay } = options;
+    const history = requestHistoryProjection(this.#sessions!, request);
+    if (history !== undefined) return history;
     if (target === "claude-code" && options.claudeSendPhase && request.operation === "send")
       return this.#claudeSessionProvider!.hostSend(request, options.claudeSendPhase);
     if (isDesktopWorkspaceResumePreview({ target, request, ...options }))

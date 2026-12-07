@@ -1,22 +1,18 @@
 import { createHash } from "node:crypto";
-import { accessSync, constants, lstatSync, type BigIntStats } from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { pathToFileURL } from "node:url";
 import {
   REMOTE_ERROR_CODES,
   type ConversationReadResult,
   type SubagentCatalog,
 } from "@agentkib/runtime-protocol";
 import { sessionTitle } from "../codex/codex-sessions";
-import { acpToolCall, toolEventBytes, type ToolContext } from "../../conversation-tools";
+import { acpToolCall, type ToolContext } from "../../conversation-tools";
 import { within } from "../../files";
 import { userHome } from "../../mcp-config-read";
 import { isProbeWorkspace } from "../../paths";
 import { finishDocument, type DocumentSource } from "../../session-document-providers";
 import {
   MAX_MESSAGE_BYTES,
-  MAX_PAGE_BYTES,
   truncateUtf8,
   type ConversationEvent,
   type ConversationEventPage,
@@ -28,6 +24,27 @@ import type { DocumentOptions, SessionDocument } from "../../session-model";
 import type { NativeSession } from "../../session-store";
 import type { NativeListing } from "../../sessions/history-provider";
 import { AUTO_CONTINUE_TEXT } from "../../usage-limit";
+import {
+  HistoryProjectionCache,
+  isHistoryJump,
+  type ProjectionRequest,
+} from "../../session-history-projection";
+import {
+  projectDevinHistory,
+  projectDevinSubagentCatalog,
+  devinHistoryEventPage,
+  subagentHeads,
+  type ProjectionJump,
+} from "./devin-history-projection";
+
+import {
+  openSource,
+  readSource,
+  sourceIssue,
+  sourceRevision,
+  type Source,
+  type SourceIssue,
+} from "./devin-history-source";
 
 type Row = Record<string, unknown>;
 type Turn = SessionDocument["turns"][number];
@@ -51,12 +68,8 @@ const MAX_SEARCH_CHARS = 64 * 1024;
 const MAX_CONTEXT_REPORT_NODES = 64;
 const MAX_CONTEXT_REPORT_NODE_BYTES = 256 * 1024;
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/;
-/** `app_state.schema_compat_version` values whose message format this reader was verified with. */
-const COMPATIBLE_SCHEMAS = new Set(["0"]);
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
-const CURSOR = "devin-v1:";
 const IMAGE_ID = /^devin-image-(\d{1,15})-(\d{1,4})$/;
-const PARTIAL_HISTORY = "DEVIN_HISTORY_PARTIAL";
 // Fixed English annotations, as for Claude Code and DSH: targets only have user and assistant
 // roles, so the text itself must say the user did not write it.
 const SUMMARY_NOTICE =
@@ -96,176 +109,7 @@ export function devinSessionHome(environment: NodeJS.ProcessEnv): string {
   return path.dirname(devinSessionDatabase(environment));
 }
 
-interface Source {
-  db: DatabaseSync;
-  identity: string;
-  fileIdentity: string;
-  /** Messages are readable: the columns exist and Devin's compatibility marker is a known one. */
-  history: boolean;
-  tools: boolean;
-  verify(): void;
-}
-type SourceIssue = Extract<
-  (typeof REMOTE_ERROR_CODES)[keyof typeof REMOTE_ERROR_CODES],
-  `devin-source-${string}`
->;
-class SourceError extends Error {
-  constructor(
-    readonly issue: SourceIssue,
-    message: string,
-  ) {
-    super(message);
-  }
-}
-type SourceFailure = NodeJS.ErrnoException & { errcode?: number };
-function sourceIssue(file: string, error: unknown): SourceIssue {
-  if (error instanceof SourceError) return error.issue;
-  let failure = error as SourceFailure | null;
-  if (((failure?.errcode ?? 0) & 0xff) === 14) {
-    // SQLITE_CANTOPEN includes OS permission errors and a database that disappeared.
-    try {
-      accessSync(file, constants.R_OK);
-    } catch (error) {
-      failure = error as NodeJS.ErrnoException;
-    }
-  }
-  if (absent(failure)) return REMOTE_ERROR_CODES.devinSourceChanged;
-  if (failure?.code === "EACCES" || failure?.code === "EPERM")
-    return REMOTE_ERROR_CODES.devinSourceDenied;
-  if (failure?.code === "EBUSY" || failure?.code === "EAGAIN")
-    return REMOTE_ERROR_CODES.devinSourceBusy;
-  // SQLite extended result codes keep the primary result in the low byte.
-  switch ((failure?.errcode ?? 0) & 0xff) {
-    case 5: // SQLITE_BUSY
-    case 6: // SQLITE_LOCKED
-      return REMOTE_ERROR_CODES.devinSourceBusy;
-    case 3: // SQLITE_PERM
-    case 8: // SQLITE_READONLY (for example, recovery needs write access to the WAL)
-    case 23: // SQLITE_AUTH
-      return REMOTE_ERROR_CODES.devinSourceDenied;
-    case 11: // SQLITE_CORRUPT
-    case 26: // SQLITE_NOTADB
-      return REMOTE_ERROR_CODES.devinSourceCorrupt;
-    case 17: // SQLITE_SCHEMA
-      return REMOTE_ERROR_CODES.devinSourceChanged;
-    default:
-      return REMOTE_ERROR_CODES.devinSourceUnavailable;
-  }
-}
-function absent(error: unknown): boolean {
-  return ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException | null)?.code ?? "");
-}
-/** Metadata of an existing regular file. Links and other kinds of entries are refused. */
-function regular(file: string): BigIntStats | null {
-  try {
-    const info = lstatSync(file, { bigint: true });
-    if (!info.isFile())
-      throw new SourceError(REMOTE_ERROR_CODES.devinSourceUnsafe, "Unsafe Devin session database");
-    return info;
-  } catch (error) {
-    if (absent(error)) return null;
-    throw error;
-  }
-}
-const SIDECARS = ["-wal", "-shm", "-journal"] as const;
-const stamp = ({ dev, ino, size, mtimeNs, ctimeNs }: BigIntStats) =>
-  [dev, ino, size, mtimeNs, ctimeNs].join(":");
-interface SourceRevision {
-  main: BigIntStats;
-  identity: string;
-  closed: boolean;
-}
-function sourceRevision(file: string): SourceRevision | null {
-  const main = regular(file);
-  if (!main) return null;
-  const revision = [stamp(main)];
-  let closed = true;
-  for (const suffix of SIDECARS) {
-    const info = regular(file + suffix);
-    if (!info) continue;
-    closed = false;
-    // The shared-memory file contains locking data, not a committed database revision.
-    if (suffix !== "-shm") revision.push(`${suffix}:${stamp(info)}`);
-  }
-  return { main, identity: revision.join("/"), closed };
-}
-function columns(db: DatabaseSync, table: string): Set<string> {
-  return new Set(
-    db
-      .prepare("SELECT name FROM pragma_table_info(?)")
-      .all(table)
-      .map((row) => String(row.name)),
-  );
-}
-function openSource(file: string, revision: SourceRevision): Source {
-  const { main, identity, closed } = revision;
-  // A database no process has open is opened immutable, so reading it creates no sidecars. A live
-  // one keeps normal locking: one read transaction sees one committed snapshot of Devin's writes.
-  const db = new DatabaseSync(closed ? `${pathToFileURL(file).href}?immutable=1` : file, {
-    readOnly: true,
-    timeout: 1000,
-  });
-  try {
-    db.exec("PRAGMA query_only=ON; BEGIN DEFERRED");
-    const sessions = columns(db, "sessions");
-    if (
-      !["id", "working_directory", "title", "created_at", "last_activity_at", "hidden"].every(
-        (name) => sessions.has(name),
-      )
-    )
-      throw new SourceError(
-        REMOTE_ERROR_CODES.devinSourceUnsupported,
-        "Unsupported Devin session database",
-      );
-    const nodes = columns(db, "message_nodes");
-    const tools = columns(db, "tool_call_state");
-    const compat = columns(db, "app_state").has("value")
-      ? db.prepare("SELECT value FROM app_state WHERE key='schema_compat_version'").get()?.value
-      : undefined;
-    return {
-      db,
-      identity,
-      fileIdentity: `${main.dev}:${main.ino}:${main.birthtimeNs}`,
-      history:
-        sessions.has("main_chain_id") &&
-        ["session_id", "node_id", "parent_node_id", "chat_message", "metadata"].every((name) =>
-          nodes.has(name),
-        ) &&
-        (compat === undefined || compat === null || COMPATIBLE_SCHEMAS.has(String(compat))),
-      tools: ["session_id", "tool_call_id", "tool_call_json", "tool_call_update_json"].every(
-        (name) => tools.has(name),
-      ),
-      verify() {
-        const current = lstatSync(file, { bigint: true });
-        if (
-          current.dev !== main.dev ||
-          current.ino !== main.ino ||
-          (closed &&
-            (stamp(current) !== stamp(main) || SIDECARS.some((suffix) => regular(file + suffix))))
-        )
-          throw new SourceError(
-            REMOTE_ERROR_CODES.devinSourceChanged,
-            "Devin session database changed during read",
-          );
-      },
-    };
-  } catch (error) {
-    db.close();
-    throw error;
-  }
-}
-function readSource<T>(file: string, revision: SourceRevision, read: (source: Source) => T): T {
-  const source = openSource(file, revision);
-  try {
-    const value = read(source);
-    source.verify();
-    return value;
-  } finally {
-    source.db.close();
-  }
-}
-
-interface Session {
+export interface Session {
   id: string;
   cwd: string;
   title: string | null;
@@ -478,7 +322,7 @@ interface Segment {
   /** The compaction summary this segment starts from; the first segment has none. */
   summary: Node | null;
 }
-interface History {
+export interface History {
   segments: Segment[];
   partial: boolean;
 }
@@ -523,7 +367,7 @@ function readHistory(source: Source, session: Session): History {
   return { segments, partial };
 }
 
-type Item =
+export type Item =
   | { type: "user"; id: string; turn: string; node: Node }
   | {
       type: "reply";
@@ -829,8 +673,52 @@ function messageEvent(
   if (item.type === "reply" && item.phase) event.message_phase = item.phase;
   return event;
 }
-function eventBytes(event: ConversationEvent): number {
-  return Buffer.byteLength(event.content ?? "") + toolEventBytes(event) + 256;
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function itemEvent(
+  source: Source,
+  session: Session,
+  workspace: string,
+  item: Item,
+  preview = false,
+) {
+  const bodies = readBodies(
+    source,
+    session.id,
+    [item.node.node, ...(item.type === "tool" && item.result ? [item.result.node] : [])],
+    preview && item.type === "reply"
+      ? 8192
+      : item.type === "tool"
+        ? MAX_TEXT_CHARS
+        : MAX_MESSAGE_BYTES + 1,
+  );
+  const first = bodies.get(item.node.node);
+  if (item.type !== "tool")
+    return { event: messageEvent(item, first), coverageReduced: first?.truncated };
+  const state = readToolStates(source, session.id, [item.call.id]).get(item.call.id);
+  const args = first?.arguments.get(item.call.id);
+  const input = record(record(state?.call)?.rawInput) ?? record(parsed(args));
+  const event = toolEvent(
+    item,
+    state,
+    args,
+    item.result ? (bodies.get(item.result.node)?.content ?? null) : null,
+    { workspace, cwd: session.cwd },
+  );
+  return {
+    event,
+    editConfirmed: (record(state?.update)?.status ?? record(state?.call)?.status) === "completed",
+    query:
+      typeof input?.query === "string" && ["fetch", "search"].includes(event.tool?.kind ?? "")
+        ? input.query
+        : undefined,
+    url: typeof input?.url === "string" && event.tool?.kind === "fetch" ? input.url : undefined,
+    coverageReduced: first?.truncated || state?.reduced,
+  };
 }
 
 /** A record for content search; the common sink sanitizes it before it is stored. */
@@ -855,6 +743,7 @@ export class DevinSessions {
    * is kept briefly for an unchanged head; any new message or compaction moves the head.
    */
   #histories = new Map<string, { at: number; history: History; bytes: number }>();
+  #projectionCache = new HistoryProjectionCache();
   constructor(
     readonly environment: NodeJS.ProcessEnv,
     readonly filename = devinSessionDatabase(environment),
@@ -871,10 +760,15 @@ export class DevinSessions {
     ref: string,
     workspace: string,
     read: (source: Source, session: Session, history: History) => T,
-    head?: number,
+    head?: number | ((source: Source) => number),
   ): T {
     const value = this.#read((source) => {
-      const session = this.#ownedHistory(source, ref, workspace, head);
+      const session = this.#ownedHistory(
+        source,
+        ref,
+        workspace,
+        typeof head === "function" ? head(source) : head,
+      );
       const history = this.#cachedHistory(source, session);
       return read(source, session, history);
     });
@@ -1015,58 +909,75 @@ export class DevinSessions {
     cursor: string | null,
     limit: number,
     head?: number,
+    jump?: ProjectionJump,
   ): ConversationEventPage {
     return this.#history(
       ref,
       workspace,
       (source, session, history) => {
-        const items = project(
-          history.segments.flatMap((segment) => segment.nodes),
-          new Set(),
-        );
-        phases(items);
-        let end = items.length;
-        if (cursor !== null) {
-          if (!cursor.startsWith(CURSOR)) throw new Error("Invalid Devin history cursor");
-          end = items.findIndex((item) => item.id === cursor.slice(CURSOR.length));
-          if (end < 0) throw new Error("Devin history changed while it was being read");
-        }
-        const slice = items.slice(Math.max(0, end - Math.min(100, Math.max(1, limit))), end);
-        const context: ToolContext = { workspace, cwd: session.cwd };
-        const events: ConversationEvent[] = [];
-        let bytes = 0;
-        let start = end;
-        // Fill from the newest item back, within the page budget; a page keeps at least one item.
-        for (let index = slice.length - 1; index >= 0; index--) {
-          const item = slice[index]!;
-          const bodies = readBodies(
-            source,
-            session.id,
-            [item.node.node, ...(item.type === "tool" && item.result ? [item.result.node] : [])],
-            item.type === "tool" ? MAX_TEXT_CHARS : MAX_MESSAGE_BYTES + 1,
-          );
-          const event =
-            item.type === "tool"
-              ? toolEvent(
-                  item,
-                  readToolStates(source, session.id, [item.call.id]).get(item.call.id),
-                  bodies.get(item.node.node)?.arguments.get(item.call.id),
-                  item.result ? (bodies.get(item.result.node)?.content ?? null) : null,
-                  context,
-                )
-              : messageEvent(item, bodies.get(item.node.node));
-          bytes += eventBytes(event);
-          if (events.length && bytes > MAX_PAGE_BYTES) break;
-          events.unshift(event);
-          start = end - events.length;
-        }
-        return {
-          events,
-          next_cursor: start > 0 ? `${CURSOR}${items[start]!.id}` : null,
-          warnings: history.partial ? [PARTIAL_HISTORY] : [],
-        };
+        return this.#eventPage(source, session, workspace, history, cursor, limit, jump);
       },
       head,
+    );
+  }
+
+  #eventPage(
+    source: Source,
+    session: Session,
+    workspace: string,
+    history: History,
+    cursor: string | null,
+    limit: number,
+    jump?: ProjectionJump,
+  ) {
+    const items = project(
+      history.segments.flatMap((segment) => segment.nodes),
+      new Set(),
+    );
+    phases(items);
+    return devinHistoryEventPage(
+      source,
+      session,
+      workspace,
+      items,
+      history.partial,
+      cursor,
+      limit,
+      jump,
+      (item) => itemEvent(source, session, workspace, item).event,
+    );
+  }
+
+  historyProjection(
+    ref: string,
+    workspace: string,
+    request: ProjectionRequest,
+    secret: string,
+    workspaceId: string,
+    dataDir?: string,
+  ) {
+    return this.#history(ref, workspace, (source, session, history) =>
+      projectDevinHistory({
+        source,
+        session,
+        workspace,
+        request,
+        secret,
+        workspaceId,
+        dataDir,
+        cache: this.#projectionCache,
+        history,
+        readHistory: (branch) => this.#cachedHistory(source, branch),
+        items: (entry) => {
+          const items = project(
+            entry.segments.flatMap((segment) => segment.nodes),
+            new Set(),
+          );
+          phases(items);
+          return items;
+        },
+        event: (item) => itemEvent(source, session, workspace, item, true),
+      }),
     );
   }
 
@@ -1106,31 +1017,7 @@ export class DevinSessions {
     return (
       this.#read((source) => {
         ownedSession(source, ref, workspace);
-        if (!columns(source.db, "subagent_heads").has("chain_node_id")) return [];
-        const chainHead =
-          verifyReadable && source.history
-            ? source.db.prepare("SELECT 1 FROM message_nodes WHERE session_id=? AND node_id=?")
-            : undefined;
-        return (
-          source.db
-            .prepare(
-              "SELECT agent_id, chain_node_id, updated_at FROM subagent_heads WHERE session_id=? ORDER BY updated_at DESC LIMIT 65",
-            )
-            .all(ref) as Array<{ agent_id: unknown; chain_node_id: unknown; updated_at: unknown }>
-        ).flatMap((row) =>
-          typeof row.agent_id === "string" &&
-          /^[A-Za-z0-9_-]{1,128}$/.test(row.agent_id) &&
-          Number.isSafeInteger(row.chain_node_id)
-            ? [
-                {
-                  agent: row.agent_id,
-                  head: row.chain_node_id as number,
-                  updated: typeof row.updated_at === "number" ? row.updated_at : null,
-                  readable: !verifyReadable || !!chainHead?.get(ref, row.chain_node_id as number),
-                },
-              ]
-            : [],
-        );
+        return subagentHeads(source, ref, verifyReadable);
       }) ?? []
     );
   }
@@ -1153,37 +1040,12 @@ export class DevinSessions {
     sessionId: string,
     verifyReadable: boolean,
   ): SubagentCatalog {
-    const heads = this.#subagentHeads(ref, workspace, verifyReadable);
-    const agents: SubagentCatalog["agents"] = heads.slice(0, 64).map((head) => {
-      let name = "Devin";
-      let readable = head.readable;
-      if (readable) {
-        try {
-          const page = this.events(ref, workspace, null, 100, head.head);
-          const task = page.events.find((event) => event.kind === "user-message")?.content;
-          const line = task
-            ?.split("\n")
-            .find((value) => value.trim())
-            ?.trim();
-          if (line) name = line.length > 80 ? `${line.slice(0, 79)}…` : line;
-        } catch {
-          // Legacy discovery still lists the child, so opening it can explain the failure.
-          readable = !verifyReadable;
-        }
-      }
-      return {
-        id: DevinSessions.subagentId(sessionId, head.agent),
-        name,
-        agent: "devin",
-        // Devin does not record whether a subagent is still running.
-        status: "unknown",
-        ...(head.updated !== null
-          ? { updatedAt: new Date(head.updated * 1000).toISOString() }
-          : {}),
-        readable,
-      };
-    });
-    return { version: 1, sessionId, agents, truncated: heads.length > 64 };
+    return projectDevinSubagentCatalog(
+      sessionId,
+      this.#subagentHeads(ref, workspace, verifyReadable),
+      (head) => this.events(ref, workspace, null, 100, head),
+      verifyReadable,
+    );
   }
   /** One page of a subagent's own chain, newest first. */
   subagentEvents(
@@ -1193,21 +1055,41 @@ export class DevinSessions {
     subagentId: string,
     cursor: string | null,
     limit: number,
+    jump?: Pick<ProjectionJump, "secret" | "workspaceId">,
   ) {
     if (!/^[a-f0-9]{64}$/.test(subagentId))
       throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
-    const head = this.#subagentHeads(ref, workspace).find(
-      (value) => DevinSessions.subagentId(sessionId, value.agent) === subagentId,
+    return this.#history(
+      ref,
+      workspace,
+      (source, session, history) => ({
+        ...this.#eventPage(
+          source,
+          session,
+          workspace,
+          history,
+          cursor,
+          limit,
+          jump && { ...jump, sessionId, subagentId },
+        ),
+        version: 1 as const,
+        sessionId,
+        subagentId,
+        epoch: createHash("sha256").update(`${subagentId}:${session.head}`).digest("hex"),
+      }),
+      (source) => {
+        const head = subagentHeads(source, ref, false).find(
+          (candidate) => DevinSessions.subagentId(sessionId, candidate.agent) === subagentId,
+        );
+        if (!head)
+          throw new Error(
+            isHistoryJump(cursor)
+              ? REMOTE_ERROR_CODES.historySourceStale
+              : REMOTE_ERROR_CODES.subagentUnavailableDetail,
+          );
+        return head.head;
+      },
     );
-    if (!head) throw new Error(REMOTE_ERROR_CODES.subagentUnavailableDetail);
-    const page = this.events(ref, workspace, cursor, limit, head.head);
-    return {
-      ...page,
-      version: 1 as const,
-      sessionId,
-      subagentId,
-      epoch: createHash("sha256").update(`${subagentId}:${head.head}`).digest("hex"),
-    };
   }
   /**
    * The session as a handoff document. By default it holds what Devin's model sees now: the

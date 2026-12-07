@@ -59,6 +59,7 @@ type CursorRead = {
 type DevinRead =
   | "list"
   | "events"
+  | "historyProjection"
   | "image"
   | "document"
   | "subagents"
@@ -246,6 +247,11 @@ export async function executeHandoffRead<K extends HandoffReadKind>(
     case "devin-events": {
       const [filename, ...args] = input as Tasks["devin-events"][0];
       value = devinReader(filename).events(...args);
+      break;
+    }
+    case "devin-historyProjection": {
+      const [filename, ...args] = input as Tasks["devin-historyProjection"][0];
+      value = devinReader(filename).historyProjection(...args);
       break;
     }
     case "devin-image": {

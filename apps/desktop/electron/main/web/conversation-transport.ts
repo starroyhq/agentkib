@@ -463,6 +463,8 @@ export function isConversationPath(path: string, post: boolean) {
         REMOTE_ROUTE.approvalRules,
         REMOTE_ROUTE.readState,
         REMOTE_ROUTE.historyStatus,
+        REMOTE_ROUTE.historyOutline,
+        REMOTE_ROUTE.historySummary,
         REMOTE_ROUTE.access,
         REMOTE_ROUTE.info,
         REMOTE_ROUTE.catalog,

@@ -17,6 +17,7 @@ import { hasPendingRows } from "./session-control-reasons";
 import { HttpError } from "./http-error";
 import { settleClaudeAttachments } from "./claude-attachment-receipts";
 import { ScopedSessionReadError, type ScopedSessionRead } from "./session-read-exit";
+import { readHistoryProjectionFeatures } from "./routes/history-projection";
 import * as sessionReads from "./session-read-routes";
 import {
   isCodexMode,
@@ -1045,8 +1046,14 @@ async function respondSessionCapabilities(
   const planProgress = stillAllowed && typeof mode === "string" && planModes?.includes(mode);
   const live =
     session.agent !== "antigravity" || !svc.options.disabledSessionProviders?.antigravity;
+  const historyFeatures = stillAllowed
+    ? await readHistoryProjectionFeatures(svc, res, hash, sessionId, session.workspace_id, scoped)
+    : {};
   const response = {
     ...projected,
+    ...(Object.keys(historyFeatures).length && {
+      features: { ...projected.features, ...historyFeatures },
+    }),
     ...(planProgress && { planProgress: { live } }),
   };
   assertCurrent?.();

@@ -30,14 +30,14 @@ After an update, AgentKib switches to the new version when you reopen it. When u
 
 The Windows release workflow can build an x64 MSIX for Microsoft Store submission. Store availability is pending.
 
-## What’s new in 0.37.7
+## What’s new in 0.37.10
 
-- Managed Claude Code keeps each input, tool call, and reply in order. When the same approval is still pending, desktop and paired Web can retry an approval once after confirming it was never sent due to stale state.
-- Pasted attachments and long drafts stay with their desktop conversation. Sent images stay stable during live updates, and long approval previews scroll within the card.
-- The managed Codex outgoing queue is visible above the composer on desktop and paired Web.
-- Claude Code review tasks wait for busy terminal Workers. If a managed Claude Code conversation is stuck on **Write locked** on macOS, open it after updating, then restart the same Mac.
+- On macOS, you can create or open verified Antigravity CLI sessions and assign them as Workers. App/IDE and dual-store sessions remain read-only.
+- Desktop and paired Web show Project Agent to-dos from Home, the conversation header and the Project Agent panel.
+- A Codex Project Agent managed by AgentKib continues to receive Worker reports after its idle background process retires, resuming the conversation when a report arrives.
+- Claude Code and Codex quotas are read from their official CLIs. The desktop menu bar popover is more compact.
 
-See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-0377).
+See the [changelog](CHANGELOG.md) and [upgrade guide](docs/UPGRADING.md#updating-to-03710).
 
 ## Get started
 

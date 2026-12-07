@@ -56,7 +56,7 @@ export {
 } from "@agentkib/runtime-protocol";
 export { sessionMessageFits, sessionMessageLimit };
 export { mergeCatalogSessions, isStaleCatalogRead, retryStaleCatalogRead } from "./catalog";
-export type { IncompleteSessionSource } from "./catalog";
+export { hasOnlyCatalogScanProgress, type IncompleteSessionSource } from "./catalog";
 export * from "./catalog-patch";
 export {
   claudeModelDisplayName,
@@ -67,6 +67,7 @@ export {
   SESSION_RESOURCE_LIMIT,
 } from "@agentkib/runtime-protocol";
 import type { ConversationTaskSummary } from "./task-summary";
+export * from "./user-todo";
 import { sessionMessageRequestText } from "./message-text";
 import {
   projectAgentAssignmentPath,
@@ -86,7 +87,6 @@ export type {
   ConversationTaskStreamFields,
   ConversationTaskSummary,
 } from "./task-summary";
-
 import {
   managedAgentOf,
   parseRemoteErrorCode,
@@ -333,7 +333,7 @@ export interface ConversationCatalog {
   /** False while one or more source scopes still need verification. Absent on older hosts. */
   complete?: boolean;
   /** Retain cached rows only for these scopes during partial/background refreshes. */
-  incompleteSources?: Array<{ workspaceId: string; agent: string }>;
+  incompleteSources?: import("./catalog").IncompleteSessionSource[];
   /** Registered failures for workspace sources visible to this device. */
   sourceIssues?: ConversationCatalogSourceIssue[];
   sessions: ConversationSessionSummary[];
@@ -392,7 +392,9 @@ export interface Access extends SessionStateAccessFields {
   readStateVersion?: typeof REMOTE_FEATURE_VERSIONS.readStateVersion;
   readStateMarkVersion?: typeof REMOTE_FEATURE_VERSIONS.readStateMarkVersion;
   projectAgentAssignmentVersion?: typeof REMOTE_FEATURE_VERSIONS.projectAgentAssignmentVersion;
+  projectAgentTeamTemplateVersion?: typeof REMOTE_FEATURE_VERSIONS.projectAgentTeamTemplateVersion;
   sendAdmissionVersion?: number;
+  sendQueueVersion?: typeof REMOTE_FEATURE_VERSIONS.sendQueueVersion;
   taskSummaryVersion?: typeof REMOTE_FEATURE_VERSIONS.taskSummaryVersion;
   /** Host-wide write restrictions. Session reads and provider declarations remain available. */
   disabledSessionProviders?: Partial<Record<ManagedAgent, string>>;
@@ -404,9 +406,7 @@ export interface Access extends SessionStateAccessFields {
     bound: boolean;
     accountId?: string;
   };
-  /** Additive capability; absent on older hosts. */
   historySearch?: true;
-  /** Additive descriptions and bound decisions for paired clients. */
   pendingInteractions?: { version: typeof REMOTE_FEATURE_VERSIONS.pendingInteractions };
   historySearchScope?: string;
   /**
@@ -681,6 +681,7 @@ export type ControlReceipt =
         recovery?: "orphaned-claude-command";
         /** Verified replacement row, or null when the preview must stop waiting for one. */
         nativeMessageId?: string | null;
+        queuedSubmission?: import("@agentkib/runtime-protocol").QueuedSendAck["queuedSubmission"];
         status?: string;
         reason?: string;
         error?: string;

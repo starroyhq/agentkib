@@ -8,7 +8,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import { PUSH_REF, type Credential, type PushSubscription } from "../access-state";
 import { isReadStateUpdateBody } from "../read-state-request";
-import { HttpError } from "../http-error";
+import { HttpError, WebAdmissionBusyError } from "../http-error";
 import { tryPairingCode } from "../pairing-code";
 import * as sessionReads from "../session-read-routes";
 import { confirmedReadResultId, type ConversationResponse } from "../conversation-transport";
@@ -16,6 +16,11 @@ import { RuntimeRequestError } from "../../runtime-host";
 import { catalogReadRequest, snapshotField } from "../catalog-stream";
 import type { PushSendInput, PushSendResult } from "../relay/manager";
 import { pushPublicKey } from "../../push/envelope";
+import {
+  LEAD_REPORT_TIMEOUT_MS,
+  leadReportSummary,
+  type LeadReportNoticeWait,
+} from "../../push/lead-report-wait";
 import type { PushAlertContext, PushAlertKind, PushTarget } from "../../push/notifier";
 import { projectNotificationActivity, type NotificationActivitySession } from "../../push/activity";
 import {
@@ -150,6 +155,17 @@ export async function notificationAlertContext(
     (svc.isFullAccess(device) || svc.config.allowedWorkspaceIds?.includes(workspaceId) === true);
   if (!isCurrent()) return;
   const context = { isCurrent };
+  if (kind === "lead-unreachable") {
+    const wait = (await svc
+      .runtime({
+        operation: "notification-lead-report-wait",
+        sessionId: session.indexedSessionId ?? session.id,
+        ...(svc.isFullAccess(device) ? {} : { workspaceIds: svc.config.allowedWorkspaceIds ?? [] }),
+      })
+      .catch(() => undefined)) as LeadReportNoticeWait | undefined;
+    if (!isCurrent() || !wait?.count || Date.now() < wait.since + LEAD_REPORT_TIMEOUT_MS) return;
+    return { ...context, summary: leadReportSummary(wait) };
+  }
   if (
     credential.push.approvalActions !== 1 ||
     (kind !== "approval" && kind !== "question") ||
@@ -510,7 +526,7 @@ export function matchAttachmentUpload(
       const device = svc.grant(hash, REMOTE_CAPABILITIES.device.attachments);
       const sessionId = svc.field(url.searchParams.get("sessionId"));
       const workspaceId = await codexScope(svc, sessionId, hash, false);
-      if (svc.admission) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+      if (svc.admission) throw new WebAdmissionBusyError(svc.admissionHolder);
       const capabilities = (await svc.runtime({
         operation: "capabilities",
         sessionId,

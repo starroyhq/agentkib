@@ -1,3 +1,4 @@
+import type { LeadReportTarget } from "./orchestration/lead-report-transfer-types";
 import { randomUUID } from "node:crypto";
 import {
   REMOTE_ERROR_CODES,
@@ -10,10 +11,12 @@ import {
   type LocalRuntimeTraceStage,
 } from "./local-runtime-trace";
 import type { Lead } from "./orchestration-registry";
+import { workerTurnCompleted } from "./worker-turn-reply";
 import { LeadReportNotDispatched, LeadReportUsageLimit } from "./message-lead-reports";
 
 const failureCodes = [
   "session-unavailable",
+  "session-open-elsewhere",
   "report-queue-full",
   "report-too-long",
   "report-storage-unavailable",
@@ -45,6 +48,7 @@ const traceStages = {
 } satisfies Record<ReportFailurePhase, LocalRuntimeTraceStage>;
 const traceReasons = {
   "session-unavailable": REMOTE_ERROR_CODES.reportTargetUnavailable,
+  "session-open-elsewhere": REMOTE_ERROR_CODES.sessionOpenElsewhere,
   "report-queue-full": REMOTE_ERROR_CODES.reportQueueFull,
   "report-too-long": REMOTE_ERROR_CODES.reportTooLong,
   "report-storage-unavailable": REMOTE_ERROR_CODES.reportStorageUnavailable,
@@ -91,42 +95,202 @@ export type ReportPart = {
   meta?: WorkerReportPart;
 };
 
+export type LeadReportOptions = {
+  independent?: true;
+  requestId?: string;
+  reportIds?: readonly string[];
+};
+
 export type ReportDelivery = {
   reportId: string;
   text: string;
+  /** Compatibility: Older hosts ignore the briefing marker and send it in queue order. */
+  kind?: "lead-briefing";
   occurredAt?: number;
   /** Unattempted parts can be interleaved with native completions discovered during a hold. */
   parts?: ReportPart[];
   quitLaneId?: string;
   sourceLaneIds?: string[];
+  /** Compatibility: Older hosts ignore the optional delivery deadline and send the batch immediately. */
+  notBefore?: number;
+  /** Original batching deadline, retained after sealing for overdue report notifications. */
+  batchDeadline?: number;
   attempted?: true;
+  // Compatibility: Older hosts cannot check a transferred report against its original target.
+  verifyTarget?: LeadReportTarget & { reportIds?: readonly string[] };
   attempts?: number;
   retryAt?: number;
   failure?: ReportFailure;
 };
 
-export function recordReports(lead: Lead, reportId: string, parts: ReportPart[], held: boolean) {
-  if (!parts.length) return;
-  if (lead.reason === "usage-limit") {
-    const deliveries = (lead.reportDeliveries ??= []);
-    for (const part of parts) deliveries.push(deliveryOf(part));
-    return;
+const REPORT_WINDOW_MS = 60_000;
+type SealReport = (report: ReportDelivery) => void;
+
+export class ReportWakeTimers {
+  #timers = new Map<string, { at: number; timer: ReturnType<typeof setTimeout> }>();
+
+  constructor(private readonly wake: (leadId: string) => void) {}
+
+  schedule(leadId: string, at?: number): void {
+    const previous = this.#timers.get(leadId);
+    if (previous?.at === at) return;
+    clearTimeout(previous?.timer);
+    this.#timers.delete(leadId);
+    if (at === undefined) return;
+    const timer = setTimeout(
+      () => {
+        this.#timers.delete(leadId);
+        this.wake(leadId);
+      },
+      Math.min(2_147_483_647, Math.max(0, at - Date.now())),
+    );
+    timer.unref();
+    this.#timers.set(leadId, { at, timer });
   }
-  const text = joinReports(
-    parts.map((part) => part.text),
-    (index) => !!parts[index]?.urgent,
+
+  clear(): void {
+    for (const { timer } of this.#timers.values()) clearTimeout(timer);
+    this.#timers.clear();
+  }
+}
+
+function reportIsUrgent(part: ReportPart): boolean {
+  return (
+    part.urgent ??
+    !(part.meta?.kind === "turn-ended" && workerTurnCompleted(part.meta.outcome ?? ""))
   );
-  if (held) {
+}
+
+export function openReportBatch(lead: Lead): ReportDelivery | undefined {
+  return lead.reportDeliveries?.find(
+    ({ notBefore, attempted }) => Number.isFinite(notBefore) && !attempted,
+  );
+}
+
+export function sealReportBatch(report: ReportDelivery, seal?: SealReport): void {
+  if (report.notBefore !== undefined) report.batchDeadline = report.notBefore;
+  delete report.notBefore;
+  seal?.(report);
+}
+
+export function recordReports(
+  lead: Lead,
+  reportId: string,
+  parts: ReportPart[],
+  held: boolean,
+  now = Date.now(),
+  seal?: SealReport,
+): (string | null)[] {
+  if (!parts.length) return [];
+  if (held || lead.reason === "usage-limit") {
     (lead.pendingReportParts ??= lead.pendingReports.map(() => null)).push(parts);
-    lead.pendingReports.push(text);
-  } else
-    (lead.reportDeliveries ??= []).push({
-      reportId,
-      text,
-      occurredAt: parts[0]?.occurredAt,
-      parts,
-      sourceLaneIds: [...new Set(parts.flatMap(({ sourceLaneIds }) => sourceLaneIds ?? []))],
+    lead.pendingReports.push(
+      joinReports(
+        parts.map(({ text }) => text),
+        (index) => reportIsUrgent(parts[index]!),
+      ),
+    );
+    return parts.map(() => null);
+  }
+
+  const deliveries = (lead.reportDeliveries ??= []);
+  const singleWorker = lead.lanes.length <= 1;
+  const delay = !singleWorker && !parts.some(reportIsUrgent);
+  let batch = openReportBatch(lead);
+  if (batch?.notBefore !== undefined && (batch !== deliveries.at(-1) || batch.notBefore <= now)) {
+    sealReportBatch(batch, seal);
+    batch = undefined;
+  }
+  let nextId = reportId;
+  const ids = parts.map((part) => {
+    if (batch && !canAppendReportPart(batch, part.text)) {
+      sealReportBatch(batch, seal);
+      batch = undefined;
+    }
+    if (batch) {
+      appendReportPart(batch, part);
+    } else {
+      // These reports are already due for a single Worker. Record that choice
+      // so a later assignment change cannot reopen a batch from a timing window.
+      batch = deliveryOf(singleWorker ? { ...part, urgent: true } : part, nextId);
+      nextId = randomUUID();
+      if (delay) batch.notBefore = now + REPORT_WINDOW_MS;
+      deliveries.push(batch);
+    }
+    return batch.reportId;
+  });
+  if (!delay && batch) sealReportBatch(batch, seal);
+  return ids;
+}
+
+export function canAppendReportPart(report: ReportDelivery, text: string): boolean {
+  const current = report.parts?.map((part) => part.text).join("\n\n") ?? report.text;
+  return fitsReportBatch(current, text);
+}
+
+export function appendReportPart(report: ReportDelivery, part: ReportPart) {
+  const parts = [...(report.parts ?? [reportPart(report)]), part];
+  parts.sort((left, right) => (left.occurredAt ?? 0) - (right.occurredAt ?? 0));
+  setReportParts(report, parts, parts.map(({ text }) => text).join("\n\n"));
+}
+
+function setReportParts(report: ReportDelivery, parts: ReportPart[], text: string): void {
+  report.parts = parts;
+  report.text = text;
+  report.occurredAt = parts[0]?.occurredAt;
+  report.sourceLaneIds = [...new Set(parts.flatMap(({ sourceLaneIds }) => sourceLaneIds ?? []))];
+}
+
+export function removeUnattemptedReportParts(
+  lead: Lead,
+  removedLaneIds: ReadonlySet<string>,
+  settle: (report: ReportDelivery) => ReportDelivery[],
+): void {
+  if (!lead.reportDeliveries?.length) return;
+  lead.reportDeliveries = lead.reportDeliveries.flatMap((report) => {
+    // Attempts keep their original receipt payload.
+    if (report.attempted || report.quitLaneId) return [report];
+    const removedSource = report.sourceLaneIds?.some((id) => removedLaneIds.has(id));
+    // Without separate parts, the body cannot be split by source.
+    if (!report.parts?.length) return removedSource ? settle(report) : [report];
+    const originalParts = report.parts;
+    const parts = originalParts.flatMap((part) => {
+      const remainingLanes = part.sourceLaneIds?.filter((id) => !removedLaneIds.has(id));
+      if (remainingLanes?.length === part.sourceLaneIds?.length) return [part];
+      // A completed exchange is the Lead's result, even after its participants leave.
+      return part.meta?.meta?.reviewExchange ? [{ ...part, sourceLaneIds: remainingLanes }] : [];
     });
+    if (
+      !removedSource &&
+      parts.length === originalParts.length &&
+      parts.every((part, i) => part === originalParts[i])
+    )
+      return [report];
+    if (!parts.length) return settle(report);
+    setReportParts(
+      report,
+      parts,
+      joinReports(
+        parts.map(({ text }) => text),
+        (index) => reportIsUrgent(parts[index]!),
+      ),
+    );
+    return [report];
+  });
+}
+
+export function withheldReportNotice(lead: Lead, report: ReportDelivery): ReportDelivery {
+  const reminders = lead.lanes
+    .filter((lane) => report.sourceLaneIds?.includes(lane.id))
+    .map((lane) => `Ask ${lane.name} to report again if needed.`);
+  return deliveryOf({
+    text: [
+      "[AgentKib report] 1 legacy report was withheld because it included content from a removed Worker.",
+      ...reminders,
+    ].join("\n\n"),
+    occurredAt: report.occurredAt,
+    urgent: true,
+  });
 }
 
 /** Never include an exception's text in the orchestration journal. */
@@ -148,7 +312,8 @@ export function reportFailure(error: unknown, phase?: ReportFailurePhase): Repor
     };
   return {
     phase: phase ?? "confirmation",
-    code: fixed ?? "outcome-unknown",
+    // Occupancy only follows a refusal that is known to have made no native write.
+    code: fixed && fixed !== "session-open-elsewhere" ? fixed : "outcome-unknown",
   };
 }
 
@@ -259,6 +424,8 @@ export function queueHeldReports(lead: Lead, enabled: (delivery: ReportPart) => 
     !waiting ||
     waiting.quitLaneId ||
     waiting.attempted ||
+    waiting.verifyTarget ||
+    waiting.kind === "lead-briefing" ||
     waiting.failure?.code !== "usage-limit" ||
     !enabled(waiting)
   )
@@ -300,43 +467,98 @@ export function takeHeldReports(lead: Lead): ReportDelivery[] {
 }
 
 export function orderUsageBacklog(lead: Lead, canMerge: (entry: ReportDelivery) => boolean): void {
-  const deliveries = lead.reportDeliveries;
-  if (!deliveries?.length) return;
-  const unpacked = deliveries.flatMap((delivery): ReportDelivery[] => {
-    if (delivery.quitLaneId || delivery.attempted || (delivery.parts?.length ?? 0) < 2)
-      return [delivery];
-    return delivery.parts!.map((part, index) =>
-      deliveryOf(part, index === 0 ? delivery.reportId : undefined),
-    );
-  });
-  // Older records lack timestamps. Keep their existing order and any potentially
-  // submitted payload ahead of work which is known to have never been dispatched.
+  if (!lead.pendingReports.length) return;
+  const deliveries = lead.reportDeliveries ?? [];
+  const settled = new Set(deliveries.filter((report) => !mergeableQuotaRefusal(report)));
+  const held = takeHeldReports(lead).flatMap((delivery) =>
+    delivery.parts?.length ? delivery.parts.map((part) => deliveryOf(part)) : [delivery],
+  );
+  // Previously sealed batches keep their identity, including batches already offered to a bridge.
+  // Sort newly released parts around those batches without reopening any existing payload.
   const time = (report: ReportDelivery) =>
     report.attempted ? Number.MIN_SAFE_INTEGER : (report.occurredAt ?? Number.MIN_SAFE_INTEGER);
-  unpacked.sort((a, b) => time(a) - time(b));
+  const standalone = ({ kind, verifyTarget }: ReportDelivery) =>
+    kind === "lead-briefing" || verifyTarget !== undefined;
+  const ordered = [...deliveries.filter((entry) => !standalone(entry)), ...held].sort(
+    (a, b) => time(a) - time(b),
+  );
   const batches: ReportDelivery[] = [];
-  for (const entry of unpacked) {
+  for (const entry of ordered) {
     const last = batches.at(-1);
     if (
       last &&
-      !last.attempted &&
-      !entry.attempted &&
-      !last.quitLaneId &&
-      !entry.quitLaneId &&
+      !settled.has(last) &&
+      !settled.has(entry) &&
       canMerge(last) &&
       canMerge(entry) &&
-      fitsReportBatch(last.text, entry.text)
+      canAppendReportPart(last, entry.text)
     ) {
-      last.parts = [...(last.parts ?? [reportPart(last)]), ...(entry.parts ?? [reportPart(entry)])];
-      last.text += `\n\n${entry.text}`;
-      last.sourceLaneIds = [
-        ...new Set([...(last.sourceLaneIds ?? []), ...(entry.sourceLaneIds ?? [])]),
-      ];
+      appendReportPart(last, entry.parts?.[0] ?? reportPart(entry));
+      for (const record of lead.records) {
+        if (record.kind === "report" && record.requestId === entry.reportId)
+          record.requestId = last.reportId;
+      }
     } else {
       batches.push(entry);
     }
   }
-  lead.reportDeliveries = batches;
+  lead.reportDeliveries = [...deliveries.filter(standalone), ...batches];
+}
+
+export function nextLeadReport(
+  deliveries: readonly ReportDelivery[] | undefined,
+  due: (report: ReportDelivery) => boolean,
+  allowRegular: boolean,
+): ReportDelivery | undefined {
+  const briefing = deliveries?.find(
+    ({ kind, verifyTarget }) => kind === "lead-briefing" && !verifyTarget,
+  );
+  if (briefing) return due(briefing) ? briefing : undefined;
+  const ready = (report: ReportDelivery) => !report.verifyTarget && due(report);
+  return (
+    deliveries?.find((report) => report.quitLaneId && ready(report)) ??
+    (allowRegular ? deliveries?.find(ready) : undefined)
+  );
+}
+
+export function selectLeadReportForDispatch(
+  lead: Lead,
+  options: {
+    now: number;
+    usageReady: boolean;
+    regular: boolean;
+    enabled: (report: ReportDelivery) => boolean;
+    upgrading: (lane: Lead["lanes"][number]) => boolean;
+  },
+) {
+  const due = (entry: ReportDelivery) =>
+    (lead.reason !== "user-paused" || entry.kind === "lead-briefing") &&
+    options.enabled(entry) &&
+    // Let a Worker report its upgrade exit before any later ordinary completion.
+    (entry.quitLaneId ||
+      !lead.lanes.some(
+        (lane) => entry.sourceLaneIds?.includes(lane.id) && options.upgrading(lane),
+      )) &&
+    ((entry.retryAt ?? 0) <= options.now ||
+      (options.usageReady && entry.failure?.code === "usage-limit"));
+  const deliveries = lead.reportDeliveries;
+  const open = openReportBatch(lead);
+  const ready = open ? deliveries?.slice(0, deliveries.indexOf(open)) : deliveries;
+  return nextLeadReport(ready, (entry) => !!due(entry), options.regular);
+}
+
+// Immediate Worker reports can rejoin the unsent quota backlog. Keep source-less
+// Lead notices separate so that Worker routing and provider checks cannot block them.
+function mergeableQuotaRefusal(report: ReportDelivery): boolean {
+  const parts = report.parts;
+  return (
+    !report.attempted &&
+    !report.quitLaneId &&
+    Boolean(report.sourceLaneIds?.length) &&
+    report.failure?.code === "usage-limit" &&
+    parts?.length === 1 &&
+    reportIsUrgent(parts[0]!)
+  );
 }
 
 function reportPart({ text, occurredAt, sourceLaneIds }: ReportDelivery): ReportPart {

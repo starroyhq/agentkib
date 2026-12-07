@@ -20,6 +20,10 @@ import {
   type CatalogReadTraceEvent,
 } from "./catalog-read-trace";
 import {
+  projectControlDeliveryTrace,
+  type LocalControlDeliveryTrace,
+} from "./control-delivery-trace";
+import {
   LOCAL_RUNTIME_IDENTITY,
   LOCAL_RUNTIME_PRESENCE,
   LOCAL_RUNTIME_SCOPE_SHADOW,
@@ -47,6 +51,7 @@ export const LOCAL_RUNTIME_TRACE_MAX_ACTIVE = 8;
 export const LOCAL_RUNTIME_TRACE_HOST_METHOD = "host.request";
 export const LOCAL_RUNTIME_TRACE_REPORT_METHOD = "orchestration.report";
 export const LOCAL_RUNTIME_TRACE_WORKER_METHOD = "orchestration.worker";
+export const LOCAL_RUNTIME_TRACE_CODEX_RETIRE_METHOD = "codex.idle-retirement";
 const FILE_COUNT = 4;
 const QUEUE_LIMIT = 256;
 const BATCH_LIMIT = 64;
@@ -75,6 +80,9 @@ const traceStages = [
   "report-route",
   "report-enqueue",
   "report-confirmation",
+  "report-restore-read",
+  "report-restore-write",
+  "report-restore-cleanup",
   "quit-work-prepare",
   "quit-work-candidate",
   "quit-work-check",
@@ -88,14 +96,21 @@ const traceStages = [
   "worker-control",
   "worker-transport",
   "worker-bookkeeping",
+  "lead-registration-read",
 ] as const;
 
 export type LocalRuntimeTraceStage = (typeof traceStages)[number];
+export interface LocalRuntimeTraceLockHolder {
+  operation: string;
+  startedAt: number;
+}
+
 export type LocalRuntimeTraceResult = { stage: LocalRuntimeTraceStage } & (
   | { outcome: "completed" | "accepted"; reason?: never }
   | {
       outcome: "refused" | "failed" | "unknown" | "cancelled" | "partial";
       reason: RemoteErrorCode;
+      lockHolder?: LocalRuntimeTraceLockHolder;
     }
 );
 
@@ -254,7 +269,60 @@ const claudeOwnerProbeFailures = [
 ] as const;
 export type ClaudeOwnerProbeFailure = (typeof claudeOwnerProbeFailures)[number];
 
+const devinUsageProbeFailures = [
+  "platform-unsupported",
+  "pty-unavailable",
+  "spawn-failed",
+  "workspace-trust-required",
+  "terminal-not-ready",
+  "terminal-exited",
+  "not-logged-in",
+  "no-quota-data",
+  "quota-fetch-timeout",
+  "response-timeout",
+  "panel-unrecognized",
+  "output-limit",
+  "cancelled",
+] as const;
+export type DevinUsageProbeFailure = (typeof devinUsageProbeFailures)[number];
+
 const reviewObservations = ["advanced", "finished", "no-verdict", "duplicate", "late"] as const;
+
+const antigravityAdmissionResults = {
+  "initial-live": ["read", "refused"],
+  eligibility: ["ready", "refused"],
+  "dispatch-check": ["ready", "refused", "skipped"],
+  "native-list": [
+    "matched",
+    "not-matched",
+    "incomplete",
+    "unavailable",
+    "disabled",
+    "writer-refused",
+  ],
+  "list-command": ["ready", "unavailable", "failed"],
+  "list-permit": ["ready", "failed"],
+  "list-ticket-permit": ["ready", "failed"],
+  "list-ticket-identity": ["ready", "failed"],
+  "list-spawn-permit": ["ready", "failed"],
+  "list-spawn-identity": ["ready", "failed"],
+  codesign: ["ready", "failed", "timeout"],
+  "list-spawn": ["ready", "failed"],
+  "list-initialize": ["ready", "failed"],
+  "list-rpc": ["ready", "incomplete", "failed"],
+} as const;
+
+export type AntigravityAdmissionResult = {
+  [Stage in keyof typeof antigravityAdmissionResults]: {
+    stage: Stage;
+    result: (typeof antigravityAdmissionResults)[Stage][number];
+  };
+}[keyof typeof antigravityAdmissionResults];
+
+export type AntigravityAdmissionTrace = AntigravityAdmissionResult & {
+  kind: "antigravity-worker-admission";
+  durationMs: number;
+};
 
 export type LocalRuntimeTraceEvent =
   | ({ kind: "request"; durationMs: number; budgetExceeded?: true } & LocalRuntimeTraceContext &
@@ -278,13 +346,16 @@ export type LocalRuntimeTraceEvent =
       source: DelegationAuthorizationSource;
       device: string;
     }
+  | AntigravityAdmissionTrace
   | { kind: "worker-review"; observation: (typeof reviewObservations)[number]; count: number }
   | { kind: "runtime"; state: "started" }
   | { kind: "runtime-shell-environment"; reason: RuntimeShellEnvironmentFailure }
   | { kind: "event-loop-delay"; samples: number; p50Ms: number; p99Ms: number }
   | CatalogReadTraceEvent
   | RuntimeReadDeadlineTrace
+  | LocalControlDeliveryTrace
   | ClaudeSendTimingTrace
+  | { kind: "devin-usage-probe"; stage: DevinUsageProbeFailure; cliVersion?: string }
   | {
       kind: "claude-owner-probe";
       reason: ClaudeOwnerProbeFailure;
@@ -309,6 +380,7 @@ const traceMethods = new Set<string>([
   LOCAL_RUNTIME_TRACE_HOST_METHOD,
   LOCAL_RUNTIME_TRACE_REPORT_METHOD,
   LOCAL_RUNTIME_TRACE_WORKER_METHOD,
+  LOCAL_RUNTIME_TRACE_CODEX_RETIRE_METHOD,
   BACKEND_DEFAULT_MANIFEST,
   BACKEND_INITIALIZE,
   BACKEND_INSPECT,
@@ -360,6 +432,7 @@ const traceSessionOperations = new Set<string>([
 const traceWorkerWrites = new Set([
   "worker_send",
   "worker_notice",
+  "worker_usertodo",
   "worker_stop",
   "worker_restart",
   "worker_settings",
@@ -457,6 +530,39 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
   const value = object(input);
   if (!value) return;
   switch (value.kind) {
+    case "control-delivery":
+      return projectControlDeliveryTrace(value);
+    case "devin-usage-probe": {
+      const stage = devinUsageProbeFailures.find((entry) => entry === value.stage);
+      if (!stage) break;
+      const { cliVersion } = value;
+      return {
+        kind: "devin-usage-probe",
+        stage,
+        ...(typeof cliVersion === "string" && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(cliVersion)
+          ? { cliVersion }
+          : {}),
+      };
+    }
+    case "antigravity-worker-admission": {
+      const { stage, result, durationMs } = value;
+      const stages = Object.keys(
+        antigravityAdmissionResults,
+      ) as AntigravityAdmissionTrace["stage"][];
+      const knownStage = stages.find((candidate) => candidate === stage);
+      if (
+        knownStage &&
+        antigravityAdmissionResults[knownStage].some((candidate) => candidate === result) &&
+        duration(durationMs)
+      )
+        return {
+          kind: "antigravity-worker-admission",
+          stage,
+          result,
+          durationMs,
+        } as AntigravityAdmissionTrace;
+      break;
+    }
     case "catalog-read-stage": {
       const stage = catalogReadStages.find((entry) => entry === value.stage);
       if (stage && duration(value.durationMs))
@@ -556,7 +662,16 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
       const result = projectResult(value);
       if (result) {
         delete base.session;
-        return { ...base, ...result };
+        const holder = object(value.lockHolder);
+        const lockHolder =
+          base.method === LOCAL_RUNTIME_TRACE_HOST_METHOD &&
+          result.reason === REMOTE_ERROR_CODES.operationBusy &&
+          isTraceHostOperation(holder?.operation) &&
+          counter(holder?.startedAt) &&
+          holder.startedAt <= MAX_TIME_MS
+            ? { operation: holder.operation, startedAt: holder.startedAt }
+            : undefined;
+        return { ...base, ...result, ...(lockHolder && { lockHolder }) };
       }
       if (value.stage !== undefined || value.outcome !== undefined || value.reason !== undefined)
         break;

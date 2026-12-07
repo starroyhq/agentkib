@@ -70,7 +70,7 @@ function fakeAcp(nativeMode = "default") {
             id: frame.id,
             result: {
               protocolVersion: 1,
-              agentInfo: { name: "antigravity-acp", version: "agy_acp_server_1.2.0" },
+              agentInfo: { name: "Antigravity ACP Server", version: "1.5.14" },
               agentCapabilities: {
                 loadSession: true,
                 ...(promptCapabilities && { promptCapabilities }),
@@ -123,7 +123,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         USERPROFILE: home,
         CODEX_HOME: join(home, ".codex"),
         PATH: root,
-        ...(enableAcp ? { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" } : {}),
+        AGENTKIB_ENABLE_ANTIGRAVITY_ACP: enableAcp ? "1" : "0",
         AGENTKIB_HOST_ATTACHMENTS_DIRS: JSON.stringify([join(root, "host", "attachments")]),
       },
       indexSessions: true,
@@ -133,8 +133,11 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
 
   beforeEach(async () => {
     vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
-    vi.spyOn(AntigravityWriter.prototype, "lastClear", "get").mockReturnValue(true);
-    vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue("fixture");
+    vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue({
+      cli: "fixture",
+      cliDatabaseIdentity: "fixture-cli-db",
+      appIde: null,
+    });
     root = await realpath(await mkdtemp(join(tmpdir(), "ak-baseline-acp-")));
     workspace = join(root, "workspace");
     const data = join(root, "backend");
@@ -417,21 +420,26 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         expect(settings).toMatchObject({
           status: 200,
           body: {
-            current: { permissionMode: "auto" },
-            selected: { permissionMode: "auto" },
+            current: { permissionMode: "plan" },
+            selected: { permissionMode: "plan" },
             writable: { permissionMode: allowed },
           },
         });
         expect(await host.desktop(settingsPath)).toMatchObject({
           status: 200,
           body: {
-            current: { permissionMode: "auto" },
+            current: { permissionMode: "plan" },
             writable: { permissionMode: allowed },
           },
         });
-        expect(acp.frames.some((frame) => frame.method === "session/set_config_option")).toBe(
-          false,
-        );
+        expect(
+          acp.frames
+            .filter((frame) => frame.method === "session/set_config_option")
+            .map(({ params }) => [params?.configId, params?.value]),
+        ).toEqual([
+          ["model", "flash"],
+          ["mode", "plan"],
+        ]);
       }
     }
   });

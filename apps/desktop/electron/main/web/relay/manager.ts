@@ -16,12 +16,13 @@ import {
 } from "node:crypto";
 import { chmod, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
-import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage } from "node:http";
+import { request as httpRequest, type IncomingMessage } from "node:http";
 import { createServer, request as httpsRequest, type Server } from "node:https";
 import { Transform, type Duplex } from "node:stream";
 import { join, resolve } from "node:path";
 import { rootCertificates, type TLSSocket } from "node:tls";
 import { promisify } from "node:util";
+import { forwardedHeaders, trackPairedControlTransport } from "./forwarding";
 
 export const DEFAULT_RELAY_BROKER = "https://api.agentkib.com";
 type Channel = "control" | "preview";
@@ -194,14 +195,6 @@ const RENEW_BEFORE = 21 * 86_400_000;
 const CSR_TIMEOUT_MS = 30_000;
 const CHANNELS: Channel[] = ["control", "preview"];
 const SOCKET_HANDSHAKE_TIMEOUT_MS = 10_000;
-
-function forwardedHeaders(headers: IncomingHttpHeaders): IncomingHttpHeaders {
-  const result: IncomingHttpHeaders = { ...headers, "x-forwarded-proto": "https" };
-  delete result.forwarded;
-  delete result["x-forwarded-host"];
-  delete result["x-forwarded-for"];
-  return result;
-}
 
 function upgradeResponseHead(response: IncomingMessage, close = false): string {
   let result = `HTTP/${response.httpVersion} ${response.statusCode} ${response.statusMessage}\r\n`;
@@ -1210,6 +1203,7 @@ export class RelayManager {
       agent: false,
       signal: this.abort!.signal,
     });
+    trackPairedControlTransport(upstream, direct ? "direct" : "relay");
     const close = () => {
       clearTimeout(deadline);
       upstream.destroy();
@@ -1336,6 +1330,8 @@ export class RelayManager {
             incoming.on("error", () => response.destroy());
           },
         );
+        if (channel === "control")
+          trackPairedControlTransport(upstream, direct ? "direct" : "relay");
         upstream.on("socket", (socket) => this.track(socket, direct));
         upstream.on("error", () => {
           if (!response.headersSent) response.writeHead(502);

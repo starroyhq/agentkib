@@ -18,6 +18,7 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
+import type { WriterLockDraft } from "../../agents/claude-code/writer-lock-draft";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
 import {
   composerPanelShortcut,
@@ -94,7 +95,11 @@ import type {
 } from "./session-composer-controls";
 import { sessionCopyForSurface, sessionReason } from "./session-copy";
 import { composerLayoutCopy, composerSettingsStatus } from "./composer-layout-copy";
-import { continuationResources, type ContinuationComposerDraft } from "./continuation-draft";
+import {
+  continuationResources,
+  type ContinuationComposerDraft,
+  type MoveForkAttachments,
+} from "./continuation-draft";
 import { SessionSendQueue } from "./dsh-queue";
 import { takeNewSessionDraft } from "./new-session-draft";
 import { SessionReadOnly } from "./session-read-only";
@@ -119,6 +124,10 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     registerSendDraft?: ReturnType<typeof useSendDraftRegistration>["registerSendDraft"];
     keepRefusedSend?: ReturnType<typeof useRefusedSends>["keep"];
     checkContinuation?: () => unknown;
+    forkContinuation?: (
+      draft?: ContinuationComposerDraft,
+      moveAttachments?: MoveForkAttachments,
+    ) => Promise<string | undefined>;
     takeContinuationDraft?: (id: string) => ContinuationComposerDraft | undefined;
   };
 
@@ -154,6 +163,10 @@ export type SessionComposerProps = {
   connectionStatusInBanner?: boolean;
   connectionNoticeInToolbar?: boolean;
   writeLockLabel?: string;
+  renderWriteLock?: (
+    draft?: WriterLockDraft,
+    fork?: () => Promise<string | undefined>,
+  ) => ReactNode;
   retryRef?: { current: (() => Promise<unknown> | void) | null };
   Controls: ComponentType<SessionComposerControlsProps>;
   TurnNotice: ComponentType<{
@@ -175,6 +188,7 @@ export function SessionComposer({
   connectionStatusInBanner = false,
   connectionNoticeInToolbar = false,
   writeLockLabel,
+  renderWriteLock,
   retryRef,
   Controls,
   TurnNotice,
@@ -375,9 +389,11 @@ export function SessionComposer({
     legacyReads: isCodex && typeof client.sessionCapabilities !== "function",
   });
   const canUploadDraft = uploadPermission && !busy && !submitted && !sendOutcomePending;
+  const draftKey = (id: string, workspace: string | undefined) =>
+    JSON.stringify([id, workspace, access?.bootId, access?.device?.id]);
   const attachmentDraftKey =
     session.attachmentDrafts && current?.id === selected
-      ? JSON.stringify([selected, workspaceId, access?.bootId, access?.device?.id])
+      ? draftKey(selected, workspaceId)
       : undefined;
   const {
     uploads,
@@ -387,6 +403,7 @@ export function SessionComposer({
     retry: retryAttachment,
     keepUnavailable,
     clear: clearUploads,
+    moveToFork,
     restoreSubmitted,
     preview,
     setPreviewKey,
@@ -1041,6 +1058,7 @@ export function SessionComposer({
     </>
   );
   if (
+    !renderWriteLock &&
     resume?.loadResumeCommand &&
     display.continuation === "view-only" &&
     !workspaceResume &&
@@ -1059,29 +1077,12 @@ export function SessionComposer({
       />
     );
   }
-  return (
-    <div ref={composerRoot} className="relative w-full max-w-3xl shrink-0 self-center space-y-2">
-      {provider && !("controls" in provider) && (
-        <TurnNotice live={live} locale={locale} surface={surface} />
-      )}
-      {turnNotice && RegisteredTurnNotice && (
-        <RegisteredTurnNotice
-          key={selected}
-          reason={turnNotice.reason}
-          reasonCopy={(locale, code, surface) =>
-            sessionReason(locale, code, surface, platformCopy.unavailableReason)
-          }
-          locale={locale}
-          sessionId={surface === "desktop" ? selected : undefined}
-        />
-      )}
-      {queuePanel?.surface === "managed" && (
-        <SessionSendQueue
-          session={session}
-          key={JSON.stringify([selected, access?.bootId, access?.device?.id])}
-          agent={queuePanel.agent}
-        />
-      )}
+  const composer = (
+    <div
+      ref={composerRoot}
+      hidden={!!renderWriteLock}
+      className={renderWriteLock ? "hidden" : "space-y-2"}
+    >
       <SessionComposerInput
         editorContextKey={selected}
         onSubmit={() => {
@@ -1310,6 +1311,49 @@ export function SessionComposer({
         )}
         {/* A reason with nothing to do is not shown: the disabled controls say enough (U16). */}
       </div>
+    </div>
+  );
+  // Hide the same mounted editor so attachments and the caret survive the write lock.
+  return (
+    <div className="relative w-full max-w-3xl shrink-0 self-center space-y-2">
+      {!renderWriteLock && provider && !("controls" in provider) && (
+        <TurnNotice live={live} locale={locale} surface={surface} />
+      )}
+      {!renderWriteLock && turnNotice && RegisteredTurnNotice && (
+        <RegisteredTurnNotice
+          key={selected}
+          reason={turnNotice.reason}
+          reasonCopy={(locale, code, surface) =>
+            sessionReason(locale, code, surface, platformCopy.unavailableReason)
+          }
+          locale={locale}
+          sessionId={surface === "desktop" ? selected : undefined}
+        />
+      )}
+      {queuePanel?.surface === "managed" && (
+        <SessionSendQueue
+          session={session}
+          key={JSON.stringify([selected, access?.bootId, access?.device?.id])}
+          agent={queuePanel.agent}
+          composerLocked={!!renderWriteLock}
+        />
+      )}
+      {renderWriteLock?.(
+        {
+          text: composerValue,
+          items: [
+            ...uploads.map(({ name }) => name),
+            ...resources.map(({ name }) => name),
+            ...historyReferences.map(({ content }) => content),
+          ],
+        },
+        session.forkContinuation &&
+          (() =>
+            session.forkContinuation!(undefined, (id, workspace) =>
+              moveToFork(draftKey(id, workspace)),
+            )),
+      )}
+      {composer}
     </div>
   );
 }

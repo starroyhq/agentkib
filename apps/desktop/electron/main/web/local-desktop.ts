@@ -1,3 +1,4 @@
+import { traceHostControlReceived, traceHostReceipt, WebRequestTrace } from "./request-trace";
 import {
   CONVERSATION_PROTOCOL_VERSION,
   SESSION_OUTCOME_GRACE_MS,
@@ -35,7 +36,7 @@ import {
 } from "./claude-scheduler";
 import { CLAUDE_LOCAL_OWNER, isLocalClaudeRead, localClaudeRequest } from "./local-claude";
 import { workspaceResumeConfirmation } from "./codex-workspace-resume";
-import { HttpError } from "./http-error";
+import { HttpError, WebAdmissionBusyError } from "./http-error";
 import type { WorkspaceFileLease } from "./workspace-file-scope";
 import { codexPermission, isCodexMode } from "./session-capability-projection";
 import {
@@ -121,6 +122,7 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
   );
   const sessionId = typeof body.sessionId === "string" ? body.sessionId : undefined;
   const requestId = typeof body.requestId === "string" ? body.requestId : undefined;
+  if (mutation) traceHostControlReceived(svc, "desktop-local", operation, requestId);
   if (operation === "send" && requestId) {
     const control = { priorUncertain: false };
     try {
@@ -147,6 +149,8 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
   }
   const reserve = mutation && !stopDuringClaudeSend(svc.active, operation, sessionId);
   if (reserve && (svc.admission || (sessionId && svc.active.has(sessionId)))) {
+    const trace =
+      svc.options.traceRequest && new WebRequestTrace(operation, svc.options.traceRequest);
     const control = { priorUncertain: true };
     if (requestId) {
       control.priorUncertain = svc.requests.has(requestId);
@@ -156,7 +160,7 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
         control.priorUncertain = true;
       }
     }
-    return {
+    const reply = {
       accepted: false,
       completed: false,
       requestId,
@@ -165,8 +169,11 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
         : REMOTE_CONTROL_OUTCOMES.notDispatched,
       error: svc.admission ? REMOTE_ERROR_CODES.operationBusy : REMOTE_ERROR_CODES.outcomeUnknown,
     };
+    if (reply.error === REMOTE_ERROR_CODES.operationBusy)
+      trace?.respond(409, reply, false, undefined, svc.admissionHolder);
+    return reply;
   }
-  const slot = reserve ? reserveTurnAdmission(svc, sessionId) : undefined;
+  const slot = reserve ? reserveTurnAdmission(svc, operation, sessionId) : undefined;
   const boot = svc.bootId;
   let dispatched = false;
   let released = false;
@@ -194,7 +201,7 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
           });
         }
       } else if (!mutation && svc.admission && !isLocalClaudeRead(body))
-        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+        throw new WebAdmissionBusyError(svc.admissionHolder);
       return svc.requestSession(params, target, false, dispatching ? approvalAudit : undefined, {
         claudeSendPhase: phase,
         workspaceResume,
@@ -235,6 +242,7 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
       },
       input,
     );
+    if (operation === "receipt") traceHostReceipt(svc.options.traceRequest, requestId, result);
     if (result && typeof result === "object") {
       const value = result as Record<string, unknown>;
       if (
@@ -340,13 +348,13 @@ export async function authorizeScheduledWork(
     return { restrictNativePolicy: !svc.isFullAccess(current) };
   }
   const antigravity = session.agent === "antigravity";
-  const verified =
-    session.agent === "devin"
-      ? svc.options.verifiedDevinManaged
-      : antigravity
-        ? svc.options.verifiedAntigravityManaged &&
-          !svc.options.disabledSessionProviders?.antigravity
-        : svc.options.verifiedClaudeManaged;
+  const verified = {
+    devin: svc.options.verifiedDevinManaged,
+    antigravity:
+      svc.options.verifiedAntigravityManaged && !svc.options.disabledSessionProviders?.antigravity,
+    "deepseek-harness": svc.options.verifiedDshFollower,
+    claude: svc.options.verifiedClaudeManaged,
+  }[session.agent ?? "claude"];
   if (!work || !verified || !ownsScheduledDevice(svc, work.deviceId))
     throw new Error("scheduled-control-unavailable");
   const local = [svc.localDevice.id, CLAUDE_LOCAL_OWNER].includes(work.deviceId);
@@ -517,17 +525,15 @@ export function releaseDispatch(svc: WebAccessService, sessionId: string, shared
     if (!ownsReservation) return;
     ownsReservation = false;
     svc.active.delete(sessionId);
-    if (shared) svc.admission = false;
+    if (shared) svc.setAdmissionHolder();
     notifyControlChanged(svc, sessionId);
   };
 }
 
-export function reserveTurnAdmission(svc: WebAccessService, sessionId?: string) {
-  return reserveWebTurn(svc.active, sessionId, {
+export function reserveTurnAdmission(svc: WebAccessService, operation: string, sessionId?: string) {
+  return reserveWebTurn(svc.active, sessionId, operation, {
     held: () => svc.admission,
-    set: (held) => {
-      svc.admission = held;
-    },
+    set: (holder) => svc.setAdmissionHolder(holder),
     events: svc.controlEvents,
   });
 }
@@ -645,7 +651,7 @@ export async function abandonOutcome(
         !(device.id === svc.localDevice.id && observed.deviceId === CLAUDE_LOCAL_OWNER)))
   )
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.requestNotAuthorized);
-  if (svc.active.has(sessionId)) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+  if (svc.active.has(sessionId)) throw new WebAdmissionBusyError(svc.active.get(sessionId));
   if (observed && Date.now() - observed.createdAt < SESSION_OUTCOME_GRACE_MS)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeGracePeriod);
   if (svc.options.receiptRequest) {
@@ -663,8 +669,7 @@ export async function abandonOutcome(
         REMOTE_ERROR_CONTRACT.accessChanged.http.overrides.accessRevokedDuringRequest,
         REMOTE_ERROR_CODES.accessChanged,
       );
-    if (svc.active.has(sessionId))
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+    if (svc.active.has(sessionId)) throw new WebAdmissionBusyError(svc.active.get(sessionId));
     if (
       snapshotField(proof, "found") === true &&
       snapshotField(proof, "requestId") === requestId &&

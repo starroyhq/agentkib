@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES as codes, type UserTodoEntry } from "@agentkib/runtime-protocol";
 import {
   ProjectAgentPanel,
   SessionPlatformProvider,
+  UserTodoProvider,
   validateWorkerRoleDraft,
   workerRolePresets,
   type ProjectAgentPanelClient,
@@ -50,9 +51,11 @@ function DesktopPanel({ locale = "en-US" }: { locale?: string }) {
 function WebPanel({
   device,
   panelClient = client,
+  todoSource,
 }: {
   device: DeviceGrants;
   panelClient?: ProjectAgentPanelClient;
+  todoSource?: { id: string; title?: string };
 }) {
   return (
     <SessionPlatformProvider platform={{ kind: "web", components } as SessionPlatform}>
@@ -63,6 +66,7 @@ function WebPanel({
         formatCatalogTime={() => "3 min ago"}
         client={panelClient}
         device={{ id: "test", name: "Test", send: false, approve: false, ...device }}
+        todoSource={todoSource}
       />
     </SessionPlatformProvider>
   );
@@ -121,6 +125,83 @@ const review = (overrides: Partial<ProjectAgentReviewSummary> = {}): ProjectAgen
   status: "fixing",
   createdAt: "2026-12-02T08:00:00Z",
   ...overrides,
+});
+
+it("lists only the current active Lead's to-dos for a read-only pairing", async () => {
+  projectAgent.mockResolvedValue(agent());
+  const source = { id: "lead-1", title: "Current Lead" };
+  const approved: Access = {
+    status: "approved",
+    experimentalEnabled: true,
+    csrfToken: "csrf",
+    bootId: "boot",
+    taskSummaryVersion: 1,
+    device: { id: "test", name: "Test", send: false, approve: false },
+  };
+  const todo: UserTodoEntry = {
+    id: "active",
+    workspaceId: "w1",
+    number: 1,
+    revision: 1,
+    kind: "action",
+    title: "Current Lead action",
+    body: "Copy this test text",
+    urgency: "blocking",
+    source: { state: "active", sessionId: source.id },
+    state: "open",
+    deferred: false,
+    createdAt: "2026-12-05T12:00:00Z",
+    updatedAt: "2026-12-05T12:01:00Z",
+  };
+  const todoClient = new WebClient(undefined, { type: "same-origin" });
+  const empty = { count: 0, entries: [] };
+  vi.spyOn(todoClient, "taskSummary").mockResolvedValue({
+    version: "1",
+    groups: {
+      pendingApproval: empty,
+      pendingAnswer: empty,
+      running: empty,
+      needsReview: empty,
+      failed: empty,
+      completed: empty,
+    },
+    coverage: { complete: true, sources: [] },
+    userTodos: {
+      count: 3,
+      entries: [
+        todo,
+        {
+          ...todo,
+          id: "released",
+          number: 2,
+          title: "Previous Lead action",
+          source: { state: "released", sessionId: source.id },
+        },
+        {
+          ...todo,
+          id: "other",
+          number: 3,
+          title: "Another Lead action",
+          source: { state: "active", sessionId: "other-lead" },
+        },
+      ],
+    },
+  });
+  render(
+    <UserTodoProvider client={todoClient} access={approved}>
+      <WebPanel device={approved.device ?? {}} todoSource={source} />
+    </UserTodoProvider>,
+  );
+  const section = await screen.findByRole("region", { name: "To-dos" });
+  expect(within(section).getByRole("article", { name: todo.title })).toBeInTheDocument();
+  expect(
+    within(section).queryByRole("article", { name: "Previous Lead action" }),
+  ).not.toBeInTheDocument();
+  expect(
+    within(section).queryByRole("article", { name: "Another Lead action" }),
+  ).not.toBeInTheDocument();
+  expect(within(section).getByRole("button", { name: "Done" })).toBeDisabled();
+  expect(within(section).getByRole("button", { name: "Copy" })).toBeEnabled();
 });
 
 it.each([
@@ -399,6 +480,8 @@ const claudeWorkerRefusals = [
       codes.workerTerminalDisconnected,
       codes.claudeTerminalHandoverUnavailable,
       codes.claudeTerminalHandoverPermissionUnconfirmed,
+      codes.claudeHandoverInitializeUnconfirmed,
+      codes.claudeHandoverSettingsUnconfirmed,
       codes.claudeTerminalHandoverModelUnconfirmed,
       codes.claudeTerminalHandoverWorkspaceUnavailable,
       codes.claudeTerminalReportOwnerUnavailable,

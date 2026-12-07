@@ -31,9 +31,15 @@ export { devinChildEnvironment } from "./devin-role-login";
 export function devinWorkerPromptObserver(
   host: {
     dataDir: string;
-    taskStarted?(sessionId: string, requestId: string, turnId?: string): void;
+    taskStarted?(
+      sessionId: string,
+      requestId: string,
+      turnId?: string,
+      continuation?: boolean,
+    ): void;
   },
   { sessionId, requestId }: { sessionId: string; requestId: string },
+  continuation?: boolean,
 ) {
   return {
     onNativeUserMessage: (messageId: string) =>
@@ -42,7 +48,8 @@ export function devinWorkerPromptObserver(
         // Same identity as the native history projection of chat_message.message_id.
         id: `devin-${messageId}`,
       }),
-    onTaskStarted: (turnId: string) => host.taskStarted?.(sessionId, requestId, turnId),
+    onTaskStarted: (turnId: string) =>
+      host.taskStarted?.(sessionId, requestId, turnId, ...(continuation ? [true] : [])),
   };
 }
 
@@ -796,7 +803,14 @@ export class DevinManagedRunner {
         throw new Error("stale-or-disabled-control");
       promptId = await acp.prompt(session, prompt, () => {
         binding.assertCurrent();
-        beforeDispatch();
+        try {
+          beforeDispatch();
+        } catch (error) {
+          // Preserve the host's refusal before ACP writes the prompt.
+          throw new AcpUndispatchedError(
+            error instanceof Error ? error.message : "control-preflight-rejected",
+          );
+        }
         startedAt = Date.now();
       });
     } catch (error) {
@@ -878,8 +892,7 @@ export class DevinManagedRunner {
       throw new Error("approval-unavailable");
     if (!approval.availableDecisions.includes(optionId))
       throw new Error("approval-option-unavailable");
-    beforeDispatch?.();
-    await acp.respondPermission(approval.id, optionId);
+    await acp.respondPermission(approval.id, optionId, beforeDispatch);
     this.#approvals.delete(requestId);
     this.#revision++;
     this.#publishState();

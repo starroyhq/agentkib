@@ -1,5 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import path from "node:path";
+import type { Readable, Writable } from "node:stream";
 import spawn from "cross-spawn";
 import { windowsProcessTree, type NativeProcessTree } from "./native-process";
 import { resolveCommand } from "./command-resolution";
@@ -30,7 +31,8 @@ export class Commands {
       limit?: number;
       timeout?: number;
       allowFailure?: boolean;
-      input?: Buffer;
+      /** An exchange owns stdin and ends it after the final input frame. Output is still bounded. */
+      input?: Buffer | ((stdin: Writable, stdout: Readable) => void);
       strictOutput?: boolean;
       terminateDescendantsOnExit?: boolean;
       signal?: AbortSignal;
@@ -66,10 +68,6 @@ export class Commands {
           supervisionError = error;
           child.kill("SIGKILL");
         }
-      }
-      if (options.input) {
-        child.stdin!.on("error", () => {});
-        child.stdin!.end(options.input);
       }
       const output: Buffer[] = [],
         errors: Buffer[] = [];
@@ -149,6 +147,16 @@ export class Commands {
           reject(new Error(`${program} command failed: ${error}`));
         else resolve(result);
       });
+      if (options.input) {
+        child.stdin!.on("error", () => {});
+        try {
+          if (typeof options.input === "function") options.input(child.stdin!, child.stdout!);
+          else child.stdin!.end(options.input);
+        } catch (error) {
+          supervisionError = error;
+          this.#kill(child);
+        }
+      }
     });
   }
   #kill(child: ChildProcess): void {

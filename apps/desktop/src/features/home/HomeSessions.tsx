@@ -1,6 +1,12 @@
 import { useMemo, useState, type ComponentType, type ReactNode } from "react";
 import { Database } from "lucide-react";
-import { hasSessionPinning, HomeSessionList, useDelayedBusy } from "@agentkib/session-ui";
+import {
+  hasSessionPinning,
+  HomeSessionList,
+  useDelayedBusy,
+  UserTodoHome,
+  useUserTodos,
+} from "@agentkib/session-ui";
 import { SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
 import { Button } from "@agentkib/ui/button";
 import { Card } from "@/components/ui/card";
@@ -33,6 +39,7 @@ export function HomeSessions({
   unavailableAgents = [],
   replies,
   onOpen,
+  onOpenTodoSource,
   onShowAll,
   onEnableIndex,
   onRetry,
@@ -47,6 +54,7 @@ export function HomeSessions({
   /** Answers approvals and questions in their rows; without it every row opens its session. */
   replies?: HomeReplies;
   onOpen: (session: ConversationSessionSummary) => void;
+  onOpenTodoSource?: (sessionId: string) => void;
   onShowAll: () => void;
   onEnableIndex: () => Promise<void>;
   onRetry: () => Promise<void>;
@@ -54,6 +62,15 @@ export function HomeSessions({
 }) {
   const { locale, tr, formatRelativeTime } = useI18n();
   const [expanded, setExpanded] = useState<string>();
+  const todoSummary = useUserTodos()?.summary;
+  const todoGroup = todoSummary ? (
+    <DesktopHomeTodos
+      sessions={sessions}
+      workspaces={workspaces}
+      onOpen={onOpen}
+      onOpenTodoSource={onOpenTodoSource}
+    />
+  ) : null;
   const unconfirmed = replies?.unconfirmed;
   const answered = replies?.answered;
   const groups = useMemo(() => {
@@ -83,17 +100,29 @@ export function HomeSessions({
   );
   if (state === "disabled")
     return (
-      <Notice icon={Database} text={tr("conversations.indexDisabled")}>
-        <BusyButton label={tr("home.enableIndex")} onClick={onEnableIndex} />
-      </Notice>
+      <>
+        <Notice icon={Database} text={tr("conversations.indexDisabled")}>
+          <BusyButton label={tr("home.enableIndex")} onClick={onEnableIndex} />
+        </Notice>
+        {todoGroup}
+      </>
     );
   if (state === "error")
     return (
-      <Notice text={error || tr("home.continuationsError")}>
-        <BusyButton label={tr("sessions.retry")} onClick={onRetry} />
-      </Notice>
+      <>
+        <Notice text={error || tr("home.continuationsError")}>
+          <BusyButton label={tr("sessions.retry")} onClick={onRetry} />
+        </Notice>
+        {todoGroup}
+      </>
     );
-  if (state === "loading") return <Placeholder label={tr("home.continuationsScanning")} />;
+  if (state === "loading")
+    return (
+      <>
+        <Placeholder label={tr("home.continuationsScanning")} />
+        {todoGroup}
+      </>
+    );
 
   const describe = (session: ConversationSessionSummary) => ({
     title: displaySessionTitle(session.title, tr),
@@ -117,7 +146,7 @@ export function HomeSessions({
   ) : null;
 
   const attention = groups.needsYou.length + groups.review.length + groups.running.length;
-  if (!attention && !groups.recent.length) return sources;
+  if (!attention && !groups.recent.length && !todoGroup) return sources;
   return (
     <div className="grid gap-5">
       {sources}
@@ -125,6 +154,7 @@ export function HomeSessions({
         locale={locale}
         layout="wide"
         groups={groups}
+        afterNeedsYou={todoGroup}
         describe={describe}
         agentMark={(session) => <AgentIcon agent={session.agent} compact />}
         rowMenu={(session) =>
@@ -155,6 +185,39 @@ export function HomeSessions({
         onOpen={onOpen}
       />
     </div>
+  );
+}
+
+export function DesktopHomeTodos({
+  sessions,
+  workspaces,
+  onOpen,
+  onOpenTodoSource,
+}: {
+  sessions: ConversationSessionSummary[];
+  workspaces: WorkspaceSummary[];
+  onOpen: (session: ConversationSessionSummary) => void;
+  onOpenTodoSource?: (sessionId: string) => void;
+}) {
+  const { locale } = useI18n();
+  const localWorkspaces = useMemo(() => workspaces.filter(({ remote }) => !remote), [workspaces]);
+  const readable = useMemo(
+    () => sessions.filter(({ remote, availability }) => !remote && availability === "readable"),
+    [sessions],
+  );
+  return (
+    <UserTodoHome
+      locale={locale}
+      workspaces={localWorkspaces}
+      sessions={readable}
+      onNavigate={
+        onOpenTodoSource ??
+        ((id) => {
+          const source = readable.find((session) => session.id === id);
+          if (source) onOpen(source);
+        })
+      }
+    />
   );
 }
 

@@ -260,15 +260,18 @@ describe("Codex composer", () => {
       expect(within(queue).queryByRole("button", { name: copy.queueSteerItem })).toBeNull();
 
       fireEvent.click(within(queue).getByRole("button", { name: copy.queueEditItem }));
+      const revised = "revised\nsecond line";
       fireEvent.change(within(queue).getByRole("textbox", { name: copy.text }), {
-        target: { value: "revised" },
+        target: { value: revised },
       });
       fireEvent.click(within(queue).getByRole("button", { name: copy.queueSave }));
       expect(state.runSessionAction).toHaveBeenCalledWith("queue-update", {
         queuedSubmissionId: "queued",
-        text: "revised",
+        text: revised,
       });
-      expect(await within(queue).findByText("revised")).toBeVisible();
+      expect(
+        await within(queue).findByTitle(revised, { normalizer: (title) => title }),
+      ).toBeVisible();
       fireEvent.click(within(queue).getByRole("button", { name: copy.queueDelete }));
       expect(state.runSessionAction).toHaveBeenCalledWith("queue-delete", {
         queuedSubmissionId: "queued",
@@ -782,7 +785,7 @@ it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
     expect(screen.queryByRole("button", { name: obsoleteResume })).not.toBeInTheDocument();
     expect(
       screen.queryByText(
-        /我已处理待审批事项|我已處理待審批事項|I have handled pending|保留中のリクエストとバックグラウンド/,
+        /我已处理待审批事项|我已處理待審批事項|我已處理待核准事項|I have handled pending|保留中のリクエストとバックグラウンド/,
       ),
     ).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();

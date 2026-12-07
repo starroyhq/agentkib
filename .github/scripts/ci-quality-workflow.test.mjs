@@ -165,19 +165,10 @@ test("shared setup preserves native prerequisites and the pinned dependency inst
   assert.equal(action.runs.using, "composite");
   assert.equal(action.inputs.native.default, "false");
   const steps = action.runs.steps;
-  const nativeInstall = steps.find((step) => /apt-get.*install/.test(step.run ?? ""));
+  const nativeInstall = steps.find((step) => /apt-get/.test(step.run ?? ""));
   assert.ok(nativeInstall);
   assert.equal(expression(nativeInstall.if), "inputs.native == 'true'");
   assert.equal(nativeInstall["timeout-minutes"], undefined);
-  assert.match(nativeInstall.run, /timeout --kill-after=10s 120s apt-get .* update/);
-  assert.match(nativeInstall.run, /timeout --kill-after=10s 180s apt-get .* install/);
-  assert.match(nativeInstall.run, /Acquire::Retries=2/);
-  assert.match(nativeInstall.run, /Acquire::http::Timeout=20/);
-  assert.match(nativeInstall.run, /Acquire::https::Timeout=20/);
-  assert.match(nativeInstall.run, /APT::Update::Error-Mode=any update/);
-  for (const dependency of ["build-essential", "pkg-config", "libssl-dev", "libgtk-3-dev"]) {
-    assert.ok(nativeInstall.run.includes(dependency), `Missing native dependency: ${dependency}`);
-  }
   const diagnose = steps.find(
     (step) => step.run?.trim() === "apps/desktop/scripts/diagnose-linux.sh --strict",
   );
@@ -220,74 +211,109 @@ test("architecture checks run with the lint job and use the event's base commit"
 });
 
 test(
-  "native setup bounds both apt requests and never installs after an index failure",
+  "native setup retries acquisition timeouts once and installs only after acquisition succeeds",
   {
     skip: process.platform === "win32" ? "The Linux apt setup requires /bin/bash" : false,
   },
   async () => {
     const action = await readYaml("../actions/setup-quality/action.yml");
-    const command = action.runs.steps.find((step) => /apt-get.*install/.test(step.run ?? "")).run;
+    const command = action.runs.steps.find((step) => /apt-get/.test(step.run ?? "")).run;
     const directory = await mkdtemp(path.join(tmpdir(), "agentkib-quality-apt-"));
     try {
       await writeFile(path.join(directory, "sudo"), '#!/bin/bash\nexec "$@"\n', { mode: 0o755 });
       await writeFile(
         path.join(directory, "timeout"),
-        `#!/bin/bash
-printf '%s\\n' "$1 $2" >> "$TIMEOUT_CALLS"
-shift 2
-exec "$@"
-`,
+        '#!/bin/bash\nexport APT_DEADLINE="$1 $2"\nshift 2\nexec "$@"\n',
         { mode: 0o755 },
       );
       await writeFile(
         path.join(directory, "apt-get"),
         `#!/bin/bash
-printf '%s\\n' "$*" >> "$APT_CALLS"
-if [[ "$*" == *" update" ]]; then exit "$APT_EXIT"; fi
+case " $* " in
+  *" update ") phase=update ;;
+  *" --download-only "*) phase=download ;;
+  *" --no-download "*) phase=install ;;
+  *) exit 85 ;;
+esac
+printf '%s\\t%s\\t%s\\n' "$phase" "$APT_DEADLINE" "$*" >> "$APT_CALLS"
+if [[ "$phase" == "$APT_FAIL_PHASE" ]]; then
+  count=$(grep -c "^$phase" "$APT_CALLS")
+  if (( count <= APT_FAILURES )); then exit "$APT_EXIT"; fi
+fi
 `,
         { mode: 0o755 },
       );
-      for (const updateExit of [0, 100, 124]) {
-        const failUpdate = updateExit !== 0;
-        const callsFile = path.join(directory, `apt-calls-${updateExit}`);
-        const timeoutsFile = path.join(directory, `timeout-calls-${updateExit}`);
+      const networkOptions =
+        "-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20";
+      const packages = "build-essential pkg-config libssl-dev libgtk-3-dev";
+      const operations = {
+        update: [
+          "--kill-after=10s 120s",
+          networkOptions + " -o APT::Update::Error-Mode=any update",
+        ],
+        download: [
+          "--kill-after=10s 180s",
+          networkOptions + " install -y --no-install-recommends --download-only " + packages,
+        ],
+        install: [
+          "--kill-after=10s 180s",
+          "install -y --no-install-recommends --no-download " + packages,
+        ],
+      };
+      const cases = [
+        ["no failure", "", 0, 0, 0, ["update", "download", "install"]],
+        ["index times out", "update", 1, 124, 0, ["update", "update", "download", "install"]],
+        ["index keeps timing out", "update", 2, 124, 124, ["update", "update"]],
+        ["index fails", "update", 1, 100, 100, ["update"]],
+        [
+          "download times out",
+          "download",
+          1,
+          124,
+          0,
+          ["update", "download", "download", "install"],
+        ],
+        [
+          "download hits kill deadline",
+          "download",
+          1,
+          137,
+          0,
+          ["update", "download", "download", "install"],
+        ],
+        ["download keeps timing out", "download", 2, 124, 124, ["update", "download", "download"]],
+        ["download fails", "download", 1, 100, 100, ["update", "download"]],
+        ["install times out", "install", 1, 124, 124, ["update", "download", "install"]],
+      ];
+      for (const [name, phase, failures, aptExit, exitCode, expected] of cases) {
+        const callsFile = path.join(directory, name);
         const result = spawnSync("/bin/bash", ["-e", "-o", "pipefail", "-c", command], {
           env: {
             ...process.env,
             PATH: `${directory}${path.delimiter}${process.env.PATH}`,
             APT_CALLS: callsFile,
-            APT_EXIT: String(updateExit),
-            TIMEOUT_CALLS: timeoutsFile,
+            APT_FAIL_PHASE: phase,
+            APT_FAILURES: String(failures),
+            APT_EXIT: String(aptExit),
           },
           encoding: "utf8",
           timeout: 5_000,
         });
         assert.ifError(result.error);
-        assert.equal(result.status, updateExit, result.stderr);
-        const calls = (await readFile(callsFile, "utf8")).trim().split("\n");
-        assert.equal(calls.length, failUpdate ? 1 : 2);
-        const deadlines = (await readFile(timeoutsFile, "utf8")).trim().split("\n");
+        assert.equal(result.status, exitCode, `${name}\n${result.stderr}`);
         assert.deepEqual(
-          deadlines,
-          failUpdate
-            ? ["--kill-after=10s 120s"]
-            : ["--kill-after=10s 120s", "--kill-after=10s 180s"],
+          (await readFile(callsFile, "utf8"))
+            .trimEnd()
+            .split("\n")
+            .map((line) => line.split("\t")),
+          expected.map((operation) => [operation, ...operations[operation]]),
+          name,
         );
-        for (const call of calls) {
-          for (const option of [
-            "Acquire::Retries=2",
-            "Acquire::http::Timeout=20",
-            "Acquire::https::Timeout=20",
-          ]) {
-            assert.ok(call.includes(option), `Missing network bound: ${option}`);
-          }
+        if (expected.filter((operation) => operation === phase).length === 2) {
+          assert.equal(result.stderr.trim(), `APT ${phase} hit exit ${aptExit}; retrying once.`);
+        } else {
+          assert.equal(result.stderr, "", name);
         }
-        assert.match(calls[0], /APT::Update::Error-Mode=any update$/);
-        if (!failUpdate)
-          assert.match(
-            calls[1],
-            /install -y --no-install-recommends build-essential pkg-config libssl-dev libgtk-3-dev$/,
-          );
       }
     } finally {
       await rm(directory, { recursive: true, force: true });

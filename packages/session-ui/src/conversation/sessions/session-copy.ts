@@ -4,7 +4,7 @@ import { claudeConnectionReason } from "../../agents/claude-code/connection-copy
 import { lookupRegisteredReasonPhrase } from "../../reason-code-presentation";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 const zh = {
-  queueTooLarge: "待发队列超过 100 条，此处暂不允许编辑或排序。",
+  queueTooLarge: "队列过大",
   queueAttachments: "含附件的待发消息暂不支持编辑正文，可删除后重新添加。",
   keep: "保持当前设置",
   title: "Codex 控制",
@@ -104,7 +104,7 @@ export const sessionCopy: Record<Locale, Copy> = {
   "zh-CN": zh,
   "zh-Hant": {
     previewAttachment: "預覽附件",
-    queueTooLarge: "待發佇列超過 100 條，此處暫不允許編輯或排序。",
+    queueTooLarge: "佇列過大",
     queueAttachments: "含附件的待傳送訊息暫不支援編輯內文，可刪除後重新新增。",
     keep: "保持目前設定",
     title: "Codex 控制",
@@ -159,7 +159,7 @@ export const sessionCopy: Record<Locale, Copy> = {
     pendingEmpty: "沒有待處理事項",
     refresh: "重新整理",
     advanced: "更多操作",
-    native: "原客戶端審批選項",
+    native: "原客戶端核准選項",
     mcpDeclineOnly:
       "這個 MCP 請求需要填寫內容或開啟連結，AgentKib 尚不支援，只能拒絕。拒絕後 Codex 會繼續這一輪。",
     once: "僅本次",
@@ -200,7 +200,7 @@ export const sessionCopy: Record<Locale, Copy> = {
   },
   "en-US": {
     previewAttachment: "Preview attachment",
-    queueTooLarge: "The queue exceeds 100 items. Editing and reordering are disabled here.",
+    queueTooLarge: "Queue too large",
     queueAttachments:
       "Queued messages with attachments cannot be edited yet. Remove and add them again instead.",
     keep: "Keep current settings",
@@ -298,7 +298,7 @@ export const sessionCopy: Record<Locale, Copy> = {
   },
   "ja-JP": {
     previewAttachment: "添付ファイルをプレビュー",
-    queueTooLarge: "送信待ちキューが 100 件を超えています。ここでの編集と並べ替えは無効です。",
+    queueTooLarge: "キュー上限超過",
     queueAttachments:
       "添付付きの送信待ちメッセージは編集できません。削除して追加し直してください。",
     keep: "現在の設定を保持",
@@ -315,7 +315,7 @@ export const sessionCopy: Record<Locale, Copy> = {
     queueUp: "上へ移動",
     queueStart: "キューを開始",
     queueEmpty: "キューは空です",
-    queueSteerItem: "現在のターンへ",
+    queueSteerItem: "今すぐ反映",
     queueEditItem: "メッセージを編集",
     queueSave: "保存",
     rename: "名前を変更",
@@ -1081,11 +1081,11 @@ const webReasonOverrides: Record<Locale, Partial<Record<string, string>>> = {
   "zh-Hant": {
     "claude-follower-settings-unavailable": "終端連線期間無法修改設定。",
     "claude-background-task":
-      "Claude 啟動了背景任務。AgentKib 無法監管背景任務，已停止該會話以避免程序無人看管。先前的會話記錄已儲存（最後幾條訊息可能遺漏），目前保持唯讀。",
+      "Claude 啟動了背景任務。AgentKib 無法監管背景任務，已停止該對話以避免程序無人看管。先前的對話記錄已儲存（最後幾條訊息可能遺漏），目前保持唯讀。",
     "claude-unrequested-turn":
-      "本輪結束後 Claude 仍在繼續工作（例如背景子代理完成）。AgentKib 只追蹤自己發起的輪次，已停止會話以保持記錄一致，目前保持唯讀。",
+      "本輪結束後 Claude 仍在繼續工作（例如背景子代理完成）。AgentKib 只追蹤自己發起的輪次，已停止對話以保持記錄一致，目前保持唯讀。",
     "claude-protocol-violation":
-      "AgentKib 無法解析 Claude Code 的輸出，為安全起見已停止會話。先前的會話記錄已儲存（最後幾條訊息可能遺漏），目前保持唯讀。",
+      "AgentKib 無法解析 Claude Code 的輸出，為安全起見已停止對話。先前的對話記錄已儲存（最後幾條訊息可能遺漏），目前保持唯讀。",
     "claude-command-owner-only":
       "這條命令會變更電腦上的 Claude Code 設定或檔案，遠端存取無法使用。",
     "codex-command-agentkib": "AgentKib 用自己的操作代替這條 Codex 命令，但目前無法使用。",

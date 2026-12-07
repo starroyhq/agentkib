@@ -1031,8 +1031,11 @@ jobs:
   mirror-release:
     name: Mirror stable installers to COS
     needs: [preflight, publish-release]
+    # A warm release can skip the upstream collector job. Gate on the direct
+    # results instead of the implicit success() check across the dependency chain.
     if: >-
-      ${{ github.repository == 'starroyhq/agentkib' &&
+      ${{ !cancelled() && github.repository == 'starroyhq/agentkib' &&
+        needs.preflight.result == 'success' &&
         needs.publish-release.result == 'success' &&
         !contains(needs.preflight.outputs.app_version, '-') &&
         !contains(needs.preflight.outputs.app_version, '+') }}

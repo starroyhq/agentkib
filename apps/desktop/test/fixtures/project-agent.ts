@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { OrchestrationService } from "../../../../packages/backend/src/orchestration-service";
 
 /** A real tool registry with no Workers or native execution, for testing the transport. */
-export function projectAgentFixture(sessionId: string, workspaceId: string) {
+export function projectAgentFixture(sessionId: string, workspaceId: string, agent?: string) {
   const root = mkdtempSync(join(tmpdir(), "ak-project-agent-tools-"));
   const service = new OrchestrationService(
     root,
@@ -15,7 +15,7 @@ export function projectAgentFixture(sessionId: string, workspaceId: string) {
       },
       live: async () => ({}),
       events: async () => [],
-      session: () => null,
+      session: (id) => (agent && id === sessionId ? { agent, workspaceId, title: null } : null),
       managed: async () => false,
       workspaces: () => [{ id: workspaceId, name: "Fixture" }],
     },

@@ -104,6 +104,10 @@
     }
   },
   "projectAgentOverview": {
+    "withReportWait": {
+      "lead": { "sessionId": "example-lead", "reportWait": { "count": 2, "since": 1796370000000 } }
+    },
+    "beforeReportWait": { "lead": { "sessionId": "example-lead" } },
     "withContinuation": {
       "request": {
         "operation": "continue-worker",
@@ -166,6 +170,75 @@
         "workers": [],
         "roleChanges": []
       }
+    }
+  },
+  "sendQueue": {
+    "oldHostAccess": {
+      "status": "approved"
+    },
+    "newHostAccess": {
+      "status": "approved",
+      "sendQueueVersion": 1
+    },
+    "oldClientSend": {
+      "bootId": "host-boot",
+      "requestId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+      "sessionId": "example-session",
+      "expectedRevision": 18,
+      "text": "Finish the remaining checks."
+    },
+    "optedInSend": {
+      "bootId": "host-boot",
+      "requestId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+      "sessionId": "example-session",
+      "expectedRevision": 18,
+      "text": "Finish the remaining checks.",
+      "allowQueue": true
+    },
+    "oldClientAck": {
+      "accepted": true,
+      "requestId": "c854b1ae-4072-4a4b-9dc8-809c25276558"
+    },
+    "queuedAck": {
+      "accepted": true,
+      "completed": false,
+      "status": "queued",
+      "requestId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+      "queuedSubmission": {
+        "id": "host-queue-item",
+        "clientUserMessageId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+        "status": "pending"
+      }
+    },
+    "replayedAck": {
+      "accepted": true,
+      "completed": false,
+      "status": "queued",
+      "requestId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+      "queuedSubmission": {
+        "id": "host-queue-item",
+        "clientUserMessageId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+        "status": "pending"
+      }
+    },
+    "receipt": {
+      "found": true,
+      "requestId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+      "sessionId": "example-session",
+      "operation": "send",
+      "status": "accepted",
+      "ack": {
+        "accepted": true,
+        "completed": false,
+        "status": "queued",
+        "requestId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+        "queuedSubmission": {
+          "id": "host-queue-item",
+          "clientUserMessageId": "c854b1ae-4072-4a4b-9dc8-809c25276558",
+          "status": "pending"
+        }
+      },
+      "completionObserved": false
     }
   },
   "projectAgentAssignment": {
@@ -324,11 +397,14 @@
     "platformUnsupported": "never",
     "claudeTerminalExitRefused": "after-refresh",
     "claudeTerminalForegroundUnconfirmed": "after-refresh",
+    "claudeHandoverInitializeUnconfirmed": "after-refresh",
+    "claudeHandoverSettingsUnconfirmed": "after-refresh",
     "claudeTerminalHandoverModelUnconfirmed": "after-refresh",
     "claudeTerminalHandoverPermissionUnconfirmed": "after-user-action",
     "claudeOwnerBusy": "after-user-action",
     "codexOwnerBusy": "after-user-action",
     "sessionCompacting": "after-backoff",
+    "sessionRetiring": "after-refresh",
     "catalogReadTimeout": "after-backoff",
     "historyReadTimeout": "after-backoff",
     "historyRequestCancelled": "never",
@@ -1568,6 +1644,36 @@
           "data": {
             "detail": "claude-terminal-foreground-unconfirmed"
           }
+        }
+      }
+    },
+    "claudeHandoverInitializeUnconfirmed": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "claude-handover-initialize-unconfirmed"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "claude-handover-initialize-unconfirmed"
+        }
+      }
+    },
+    "claudeHandoverSettingsUnconfirmed": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "claude-handover-settings-unconfirmed"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "error": "claude-handover-settings-unconfirmed"
         }
       }
     },
@@ -2989,6 +3095,25 @@
         }
       }
     },
+    "historyProjectionUnavailable": {
+      "http": {
+        "status": 404,
+        "body": {
+          "error": "history-projection-unavailable"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "error": {
+          "code": -32000,
+          "message": "AgentKib command failed",
+          "data": {
+            "detail": "history-projection-unavailable"
+          }
+        }
+      }
+    },
     "imageChanged": {
       "http": {
         "status": 409,
@@ -3860,6 +3985,25 @@
           "message": "AgentKib command failed",
           "data": {
             "detail": "lead-tools-unavailable"
+          }
+        }
+      }
+    },
+    "leadTransferred": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "lead-transferred"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "error": {
+          "code": -32000,
+          "message": "AgentKib command failed",
+          "data": {
+            "detail": "lead-transferred"
           }
         }
       }
@@ -5116,6 +5260,21 @@
         }
       }
     },
+    "sessionRetiring": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "session-retiring"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "reason": "session-retiring"
+        }
+      }
+    },
     "sessionUnknown": {
       "ipc": {
         "error": "session_unknown"
@@ -5507,6 +5666,49 @@
         "body": {
           "error": "turn_unavailable",
           "reason": "turn-ended"
+        }
+      }
+    },
+    "userTodoChanged": {
+      "http": {
+        "status": 409,
+        "body": {
+          "accepted": false,
+          "error": "todo-changed",
+          "reason": "todo-changed"
+        }
+      },
+      "ipc": {
+        "result": {
+          "reason": "todo-changed"
+        }
+      }
+    },
+    "userTodoAlreadyResolved": {
+      "http": {
+        "status": 409,
+        "body": {
+          "accepted": false,
+          "error": "todo-already-resolved",
+          "reason": "todo-already-resolved"
+        }
+      },
+      "ipc": {
+        "result": {
+          "reason": "todo-already-resolved"
+        }
+      }
+    },
+    "userTodoLimitReached": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "todo-limit-reached"
+        }
+      },
+      "ipc": {
+        "result": {
+          "reason": "todo-limit-reached"
         }
       }
     },

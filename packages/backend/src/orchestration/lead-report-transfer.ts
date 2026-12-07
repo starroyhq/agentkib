@@ -1,0 +1,295 @@
+import { REMOTE_ERROR_CODES, type ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
+import { readLeadTransferReplay, type LeadTransferContext } from "./lead-transfer";
+import { prepareLeadTransferHandoff, type LeadTransferHandoff } from "./lead-transfer-handoff";
+import type { LeadReportPumps } from "./lead-report-pumps";
+import { prependLeadTransferBriefing, type BriefingEvidence } from "./lead-transfer-briefing";
+import { queueHeldReports } from "../report-delivery";
+import type { DatabaseSync } from "node:sqlite";
+import type { Lead, LeadRegistry } from "../orchestration-registry";
+import type { ReportDelivery } from "../report-delivery";
+import { transferWorkerReportViews } from "../worker-report-ledger";
+import { leadReportRequestId } from "./lead-report-identities";
+import {
+  leadReportBatchMatches,
+  type LeadReportBatch,
+  type LeadReportTarget,
+  type LeadReportTransferAdapter,
+  type LeadReportTransferState,
+} from "./lead-report-transfer-types";
+
+function members(batch: LeadReportBatch): string[] {
+  return [batch.id, ...(batch.mergedIds ?? [])];
+}
+
+function reportBatch(report: ReportDelivery): LeadReportBatch {
+  return {
+    id: report.reportId,
+    text: report.text,
+    mergedIds: report.verifyTarget?.reportIds?.slice(1),
+    ...(report.kind === "lead-briefing" && { independent: true }),
+  };
+}
+
+type PlannedBatch = {
+  batch: LeadReportBatch;
+  target: LeadReportTarget;
+  state: LeadReportTransferState;
+};
+
+type Plan = {
+  batches: PlannedBatch[];
+  attempted: Map<string, PlannedBatch["state"]>;
+};
+
+const unconfirmed = { phase: "confirmation", code: "control-outcome-unconfirmed" } as const;
+
+export class LeadReportTransfers {
+  #rechecking = new Set<string>();
+
+  constructor(
+    private readonly registry: LeadRegistry,
+    private readonly adapter: LeadReportTransferAdapter,
+    private readonly ready: (leadId: string) => void,
+  ) {}
+
+  async handoff(
+    pumps: LeadReportPumps,
+    request: ProjectAgentLeadTransferInput,
+    options: LeadTransferHandoff,
+    evidence: BriefingEvidence,
+    enabled: (
+      lead: Readonly<Lead>,
+      entry: Parameters<Parameters<typeof queueHeldReports>[1]>[0],
+    ) => boolean,
+  ) {
+    const prepared = await prepareLeadTransferHandoff(request, {
+      ...options,
+      currentLead: () => this.registry.get(request.sessionId),
+      transferredReceipt: () =>
+        readLeadTransferReplay(this.registry.dataDir, request, options.authority.deviceId),
+    });
+    if ("replay" in prepared) return { result: prepared.replay, replayed: true };
+    const result = await this.transfer(
+      pumps,
+      request,
+      prepared.context,
+      { ...evidence, cutoffAt: prepared.cutoffAt },
+      enabled,
+    );
+    return { result, replayed: false };
+  }
+
+  async transfer(
+    pumps: LeadReportPumps,
+    request: ProjectAgentLeadTransferInput,
+    context: LeadTransferContext,
+    evidence: BriefingEvidence,
+    enabled: (
+      lead: Readonly<Lead>,
+      entry: Parameters<Parameters<typeof queueHeldReports>[1]>[0],
+    ) => boolean,
+  ) {
+    const { sessionId, targetSessionId, requestId } = request;
+    return pumps.quiesce(sessionId, targetSessionId, async (assertWithinDeadline) => {
+      const assertCurrent = () => {
+        assertWithinDeadline();
+        context.assertCurrent();
+        assertWithinDeadline();
+      };
+      const guarded = { ...context, assertCurrent };
+      assertCurrent();
+      const source = this.registry.get(sessionId);
+      if (source?.createdAt !== request.expectedLeadCreatedAt)
+        return this.registry.transfer(request, guarded);
+      if (source.revision !== request.expectedRevision)
+        throw new Error(REMOTE_ERROR_CODES.staleState);
+      const plan = await this.plan(source, assertWithinDeadline);
+      assertCurrent();
+      const afterProbe = this.registry.get(sessionId);
+      if (afterProbe?.createdAt !== source.createdAt || afterProbe.revision !== source.revision)
+        throw new Error(REMOTE_ERROR_CODES.staleState);
+      return this.registry.transfer(request, guarded, (previous, next, database, todos) => {
+        this.prepare(plan, previous, next, database);
+        if (!next.paused) queueHeldReports(next, (entry) => enabled(next, entry));
+        prependLeadTransferBriefing(
+          next,
+          requestId,
+          previous,
+          evidence,
+          database,
+          todos,
+          context.authorizedWorkspaceIds,
+        );
+      });
+    });
+  }
+
+  async plan(source: Lead, assertWithinDeadline: () => void): Promise<Plan> {
+    const queued = await this.adapter.queued(source.sessionId);
+    assertWithinDeadline();
+    const batches: PlannedBatch[] = [];
+    const attempted = new Map<string, PlannedBatch["state"]>();
+    for (const batch of queued) {
+      const target = {
+        sessionId: source.sessionId,
+        requestId: leadReportRequestId(batch.id, source),
+      };
+      const state = await this.adapter.check(target, batch.id, source.deviceId, false, batch);
+      assertWithinDeadline();
+      batches.push({ batch, target, state });
+    }
+    for (const report of source.reportDeliveries ?? []) {
+      if (!report.attempted || report.verifyTarget) continue;
+      const target = {
+        sessionId: source.sessionId,
+        requestId: leadReportRequestId(report.reportId, source),
+      };
+      attempted.set(
+        report.reportId,
+        await this.adapter.check(
+          target,
+          report.reportId,
+          source.deviceId,
+          false,
+          reportBatch(report),
+        ),
+      );
+      assertWithinDeadline();
+    }
+    return { batches, attempted };
+  }
+
+  prepare(plan: Plan, source: Readonly<Lead>, next: Lead, database: DatabaseSync): void {
+    const original = next.reportDeliveries ?? [];
+    const idsInBatch = new Set(plan.batches.flatMap(({ batch }) => members(batch)));
+    if (original.some((report) => report.verifyTarget && idsInBatch.has(report.reportId)))
+      throw new Error("control-outcome-unconfirmed");
+    const preserve = (report: ReportDelivery, ids: readonly string[]) => {
+      transferWorkerReportViews(
+        database,
+        source.sessionId,
+        next.sessionId,
+        report,
+        ids,
+        leadReportRequestId(report.reportId, next),
+      );
+      return report;
+    };
+    next.reportDeliveries = [
+      ...original.flatMap((report) => {
+        if (report.verifyTarget)
+          return preserve(report, report.verifyTarget.reportIds ?? [report.reportId]);
+        if (idsInBatch.has(report.reportId)) return [];
+        if (!report.attempted) return preserve(report, [report.reportId]);
+        const state = plan.attempted.get(report.reportId);
+        if (state === "delivered") return [];
+        if (state === "clear") {
+          delete report.attempted;
+          return preserve(report, [report.reportId]);
+        }
+        return preserve(
+          {
+            ...report,
+            verifyTarget: {
+              sessionId: source.sessionId,
+              requestId: leadReportRequestId(report.reportId, source),
+            },
+            failure: unconfirmed,
+          },
+          [report.reportId],
+        );
+      }),
+      ...plan.batches.flatMap(({ batch, target, state }) => {
+        if (state === "delivered") return [];
+        const ids = members(batch);
+        const previous = original.filter((report) => ids.includes(report.reportId));
+        const sourceLaneIds = [
+          ...new Set(previous.flatMap((report) => report.sourceLaneIds ?? [])),
+        ];
+        const report: ReportDelivery = {
+          reportId: batch.id,
+          ...(sourceLaneIds.length && { sourceLaneIds }),
+          text: batch.text,
+          ...(ids.length > 1 && { attempted: true as const }),
+          ...(batch.independent && { kind: "lead-briefing" as const }),
+          ...(state !== "clear" && {
+            verifyTarget: { ...target, ...(ids.length > 1 && { reportIds: ids }) },
+            failure: unconfirmed,
+          }),
+        };
+        return preserve(report, ids);
+      }),
+    ];
+  }
+
+  /** The bridge removes its old copy after this returns. Keep the new copy fenced until then. */
+  acceptsReturned(oldSessionId: string, reports: readonly LeadReportBatch[]): boolean {
+    if (!reports.length) return false;
+    const entries = this.registry.list().flatMap(({ reportDeliveries }) => reportDeliveries ?? []);
+    return reports.every((batch) =>
+      entries.some(
+        (report) =>
+          report.verifyTarget?.sessionId === oldSessionId &&
+          leadReportBatchMatches(reportBatch(report), batch),
+      ),
+    );
+  }
+
+  async recheck(lead: Readonly<Lead> | null): Promise<void> {
+    if (!lead) return;
+    const { sessionId, createdAt } = lead;
+    if (
+      this.#rechecking.has(sessionId) ||
+      !lead.reportDeliveries?.some(({ verifyTarget }) => verifyTarget)
+    )
+      return;
+    this.#rechecking.add(sessionId);
+    try {
+      for (const report of lead.reportDeliveries) {
+        const { reportId, verifyTarget: target } = report;
+        if (!target) continue;
+        const expected = reportBatch(report);
+        let state = await this.adapter.check(target, reportId, lead.deviceId, false, expected);
+        if (state === "withdrawable") {
+          const current = this.registry.get(sessionId);
+          if (
+            current?.createdAt !== createdAt ||
+            !current.reportDeliveries?.some(
+              (entry) =>
+                entry.reportId === reportId &&
+                entry.verifyTarget?.requestId === target.requestId &&
+                entry.verifyTarget.sessionId === target.sessionId &&
+                leadReportBatchMatches(expected, reportBatch(entry)),
+            )
+          )
+            continue;
+          state = await this.adapter.check(target, reportId, lead.deviceId, true, expected);
+        }
+        if (state !== "clear" && state !== "delivered") continue;
+        const changed = this.registry.update(sessionId, (current) => {
+          if (current.createdAt !== createdAt) return false;
+          const reports = current.reportDeliveries ?? [];
+          const index = reports.findIndex(
+            (report) =>
+              report.reportId === reportId &&
+              report.verifyTarget?.sessionId === target.sessionId &&
+              report.verifyTarget.requestId === target.requestId,
+          );
+          if (index < 0) return false;
+          if (state === "delivered") reports.splice(index, 1);
+          else {
+            const report = reports[index]!;
+            delete report.verifyTarget;
+            if (!expected.mergedIds?.length) delete report.attempted;
+            delete report.retryAt;
+            delete report.failure;
+          }
+          return true;
+        });
+        if (changed) this.ready(sessionId);
+      }
+    } finally {
+      this.#rechecking.delete(sessionId);
+    }
+  }
+}

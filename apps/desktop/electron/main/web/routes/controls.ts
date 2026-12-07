@@ -28,7 +28,7 @@ import {
   type SessionTurnSnapshot,
 } from "../session-control-reasons";
 import { workspaceResumeConfirmation } from "../codex-workspace-resume";
-import { HttpError } from "../http-error";
+import { HttpError, WebAdmissionBusyError } from "../http-error";
 import { continuationRuntimeRefusal } from "../continuation-reason";
 import { replayClaudeAttachments } from "../claude-attachment-receipts";
 import { workspaceFileScope } from "../workspace-file-scope";
@@ -47,6 +47,7 @@ import {
   manage,
 } from "../session-actions";
 import { rememberRequest } from "../web-control-state";
+import { traceHostControlReceived } from "../request-trace";
 import {
   requireConversationProtocol,
   type PostRouteContext,
@@ -208,6 +209,8 @@ export async function handleControlPost(
   )
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.notFound);
   const operation = path.slice(1);
+  if (body.allowQueue !== undefined && (operation !== "send" || body.allowQueue !== true))
+    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidInput);
   const permission = operation === "approve" ? "approve" : "send";
   svc.grant(hash, permission);
   const interactionDecisionId =
@@ -230,6 +233,7 @@ export async function handleControlPost(
     !/^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i.test(requestId)
   )
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidInput);
+  traceHostControlReceived(svc, hash, operation, requestId, res);
   const pushSubscription =
     body.pushActionToken === undefined ? undefined : pushActionSubscription(svc, hash);
   const pushAction =
@@ -319,7 +323,7 @@ export async function handleControlPost(
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.duplicateRequest);
   }
   if (svc.active.has(sessionId) && !parallelStop)
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+    throw new WebAdmissionBusyError(svc.active.get(sessionId));
   if (!Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidRevision);
   const params: Record<string, unknown> = {
@@ -341,11 +345,10 @@ export async function handleControlPost(
     interactionDecisionId,
   );
   let historyScopeKey: string | undefined;
-  if (svc.admission && !parallelStop)
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+  if (svc.admission && !parallelStop) throw new WebAdmissionBusyError(svc.admissionHolder);
   svc.rate(`control:${hash}`, 30);
   if (!interactionDecisionId) rememberRequest(svc.requests, requestId);
-  const slot = parallelStop ? undefined : reserveTurnAdmission(svc, sessionId);
+  const slot = parallelStop ? undefined : reserveTurnAdmission(svc, operation, sessionId);
   const boot = svc.bootId;
   let dispatched = false;
   let newlyPinnedDevice: string | undefined;
@@ -378,7 +381,7 @@ export async function handleControlPost(
         : undefined;
     const managedStop = operation === "stop" && snapshot?.executionMode === "claude-managed";
     if (parallelStop && !managedStop)
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.operationBusy);
+      throw new WebAdmissionBusyError(svc.active.get(sessionId) ?? svc.admissionHolder);
     const semanticSend = usesClaudeSendAdmission(operation, snapshot);
     if (
       !snapshot?.runtimeBootId ||
@@ -548,6 +551,12 @@ export async function handleControlPost(
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidText);
     if (operation === "send" && snapshotField(snapshot, "executionMode") === "dsh-follower")
       params.commandAccess = svc.dshCommandAccess(svc.grant(hash, permission));
+    if (
+      body.allowQueue === true &&
+      svc.sendQueueVersion() === 1 &&
+      (snapshot.executionMode === "claude-managed" || snapshot.executionMode === "dsh-follower")
+    )
+      params.allowQueue = true;
     if (operation === "send" && body.attachmentIds !== undefined) {
       const device = svc.grant(hash, REMOTE_CAPABILITIES.device.attachments);
       const workspaceId = await codexScope(svc, sessionId, hash, false);

@@ -3,6 +3,7 @@ import { REMOTE_CONTROL_OUTCOMES, type SessionSchedule } from "@agentkib/runtime
 import type { DatabaseSync } from "node:sqlite";
 import { bindWorkerReportMessageInTransaction } from "../../worker-report-ledger";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
+import type { WorkerObserver } from "../../orchestration-service";
 import {
   AUTO_CONTINUE_TEXT,
   armUsageLimit,
@@ -12,8 +13,26 @@ import {
 } from "../../usage-limit";
 import { usageLimitAccountChanged } from "../../sessions/usage-limit-account";
 import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
+import { claudeAuthPause } from "./claude-dispatch-auth";
 
-export type TaskStartObserver = (sessionId: string, requestId: string) => void;
+export type TaskStartObserver = (
+  sessionId: string,
+  requestId: string,
+  continuation?: boolean,
+) => void;
+
+export function scheduledWorkerStart(
+  store: Pick<ClaudeHostStateStore, "peek">,
+  sessionId: string,
+  getObserver: () => WorkerObserver | undefined,
+) {
+  return (requestId: string, turnId?: string) =>
+    observeScheduledStart(store, sessionId, requestId, (id, origin, continuation) => {
+      const observer = getObserver();
+      if (continuation) observer?.taskStarted?.(id, origin, turnId, undefined, true);
+      else observer?.taskStarted?.(id, origin, turnId);
+    });
+}
 
 export function observeScheduledStart(
   store: Pick<ClaudeHostStateStore, "peek">,
@@ -28,12 +47,15 @@ export function observeScheduledStart(
     notify(
       sessionId,
       scheduled?.workerReview?.requestId ?? scheduled?.originRequestId ?? requestId,
+      ...(scheduled?.kind === "continue" ? [true] : []),
     );
   });
 }
 
 export type ClaudeSchedulePermit = {
+  loginGeneration?: string | null;
   sessionId: string;
+  generation: string;
   item: ClaudeHostWork;
   expiresAt: number;
   revision: number;
@@ -376,6 +398,7 @@ export function resumeClaudeScheduleControl(
 
 /** System observations leave an explicit pause in place. */
 export function setClaudeSchedulePause(state: ClaudeHostState, reason: string): boolean {
+  if (reason === claudeAuthPause && globallyPaused(state)) return false;
   const isSystem = (value: string | null) =>
     value !== null &&
     (value === "usage-limit" ||

@@ -15,6 +15,7 @@ import type {
   ReviewParticipant,
   ReviewRequest,
   ReviewRole,
+  ReviewStopReason,
   WorkerReview,
 } from "./model";
 
@@ -140,6 +141,31 @@ type FinishOptions = {
   ordinaryReport?: true;
 };
 
+export function quotaHoldStartedAt(review: WorkerReview): number | undefined {
+  // Compatibility: A quota hold can predate its persisted start time.
+  return (
+    review.quotaHeldAt ?? (review.hold === "participant-usage-limit" ? review.updatedAt : undefined)
+  );
+}
+
+export function holdForParticipantQuota(
+  review: WorkerReview,
+  now: number,
+  delivery = review.delivery,
+  pause?: ReviewStopReason,
+): WorkerReview {
+  const hold = pause ?? "participant-usage-limit";
+  if (review.hold === hold && review.quotaHeldAt !== undefined && delivery === review.delivery)
+    return review;
+  return {
+    ...review,
+    hold,
+    quotaHeldAt: quotaHoldStartedAt(review) ?? now,
+    delivery,
+    revision: review.revision + 1,
+  };
+}
+
 export function finishWorkerReview(
   review: WorkerReview,
   outcome: ReviewFinish,
@@ -176,6 +202,7 @@ export function finishWorkerReview(
     delivery: { ...review.delivery, text: "" },
     reviewText: undefined,
     hold: undefined,
+    quotaHeldAt: undefined,
     revision: review.revision + 1,
     updatedAt: now,
     finishedAt: now,
@@ -189,19 +216,24 @@ export function observeWorkerReviewStart(
   laneId: string,
   requestId: string,
   now: number,
+  continuation = false,
 ): WorkerReview {
   if (
     review.finishedAt !== undefined ||
     review.participants[review.waitingFor].laneId !== laneId ||
-    review.delivery.requestId !== requestId ||
-    review.delivery.status === "pending" ||
-    review.delivery.status === "running"
+    (continuation
+      ? review.delivery.status !== "running" || quotaHoldStartedAt(review) === undefined
+      : review.delivery.requestId !== requestId ||
+        review.delivery.status === "pending" ||
+        review.delivery.status === "running")
   )
     return review;
   return {
     ...review,
     revision: review.revision + 1,
     updatedAt: now,
+    hold: review.hold === "participant-usage-limit" ? undefined : review.hold,
+    quotaHeldAt: undefined,
     delivery: { ...review.delivery, status: "running", runningAt: now, text: "" },
   };
 }
@@ -221,6 +253,14 @@ export type ReviewTurnTransition = {
   report: "ordinary" | "suppress" | "annotate";
   observation: "advanced" | "finished" | "unrelated" | "duplicate" | "late";
 };
+
+function matchesReviewHead(expected: string, received: string | undefined): boolean {
+  if (expected === received) return true;
+  if (!received || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(received)) return false;
+  const pin = expected.toLowerCase();
+  const hash = received.toLowerCase();
+  return /^[0-9a-f]{7,39}$/.test(pin) ? hash.startsWith(pin) : hash === pin;
+}
 
 /** The adapter writes the conclusion and the next message together, before dispatching it. */
 export function observeWorkerReviewEnd(
@@ -294,7 +334,7 @@ export function observeWorkerReviewEnd(
   if (result === "escalate") return finished(next, "escalated", { reply, reason });
   if (
     result === "head-changed" ||
-    (role === "reviewer" && review.head !== undefined && head !== review.head)
+    (role === "reviewer" && review.head !== undefined && !matchesReviewHead(review.head, head))
   )
     return finished(next, "head-changed", { reply, receivedHead: head });
   if (result === "approve")
@@ -313,6 +353,8 @@ export function observeWorkerReviewEnd(
       waitingFor,
       round: nextRound,
       reviewText: undefined,
+      hold: review.hold === "participant-usage-limit" ? undefined : review.hold,
+      quotaHeldAt: undefined,
       ...messageFor(
         withHead,
         waitingFor,

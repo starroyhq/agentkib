@@ -1,11 +1,17 @@
 // @vitest-environment node
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { homeSessionGroups, workStoppedByQuit, type HomeSession } from "@agentkib/session-catalog";
-import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { Commands } from "../../../packages/backend/src/commands";
 import {
@@ -40,7 +46,7 @@ function fixture() {
     "2026-11-16T00:00:00Z",
   );
   const native: NativeSession = {
-    native_ref: "synthetic-acp-session",
+    native_ref: randomUUID(),
     agent: "antigravity",
     title: "Synthetic ACP session",
     origin: "interactive",
@@ -65,7 +71,10 @@ function fixture() {
   const readers = new SessionReaders(store.sessions, commands, environment, { profiles: () => [] });
   cleanups.push(() => readers.close());
   vi.spyOn(readers.antigravityWriter, "refusal").mockResolvedValue(null);
-  vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue("fixture");
+  const directory = path.join(root, ".gemini", "antigravity-cli", "conversations");
+  const database = path.join(directory, `${native.native_ref}.db`);
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(database, "Before the first prompt");
   vi.spyOn(readers, "resolve").mockResolvedValue({
     summary: store.sessions.get(id)!,
     native,
@@ -73,7 +82,13 @@ function fixture() {
   });
   vi.spyOn(readers, "antigravityControlExecutable").mockReturnValue("/synthetic/acp");
   const state = { status: "idle", reason: null as string | null, revision: 0, connected: false };
+  let onIdle: (() => void) | undefined;
   const runner = {
+    client: {
+      get transportOpen() {
+        return state.connected;
+      },
+    },
     get connected() {
       return state.connected;
     },
@@ -87,10 +102,13 @@ function fixture() {
       approvals: [],
       reason: state.reason,
     }),
+    confirmedSettings: {},
     send: vi.fn(async (_text: string, revision: number, beforeDispatch?: () => void) => {
       if (revision !== state.revision) throw new Error("stale Antigravity revision");
       beforeDispatch?.();
+      appendFileSync(database, "Native prompt");
       state.revision++;
+      onIdle?.();
     }),
     close: () => {
       state.connected = false;
@@ -99,7 +117,18 @@ function fixture() {
   const connect = vi
     .spyOn(AntigravityManagedRunner, "connect")
     .mockImplementation(
-      async (_executable, _workspace, _nativeId, _env, _publish, _recover, initialRevision = 0) => {
+      async (
+        _executable,
+        _workspace,
+        _nativeId,
+        _env,
+        _publish,
+        _recover,
+        initialRevision = 0,
+        _observe,
+        options,
+      ) => {
+        onIdle = options?.onIdle;
         Object.assign(state, {
           connected: true,
           status: "idle",
@@ -123,7 +152,7 @@ function fixture() {
       sessionId: id,
       experimentalEnabled: true,
     })) as { runtimeBootId: string; revision: number };
-  return { web, id, state, row, connect, live, root };
+  return { web, id, state, row, connect, live, root, database, sendNative: runner.send };
 }
 
 describe("Antigravity sessions run by AgentKib", () => {
@@ -155,18 +184,19 @@ describe("Antigravity sessions run by AgentKib", () => {
         text: "A subsequent message",
       });
     expect(f.connect).toHaveBeenCalledOnce();
-    await expect(send(previous.revision)).rejects.toThrow("stale-or-disabled-control");
+    await expect(send(previous.revision)).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "stale-or-disabled-control",
+    });
     expect(f.connect).toHaveBeenCalledOnce();
     await expect(send(inactive.revision)).resolves.toMatchObject({ accepted: true });
     expect(f.connect).toHaveBeenCalledTimes(2);
     expect((await f.live()).revision).toBeGreaterThan(inactive.revision);
   });
 
-  it("keeps an accepted receipt and reloads the session when evidence changes after dispatch", async () => {
+  it("reuses the CLI after its own writes and reloads before sending on a changed idle baseline", async () => {
     const f = fixture();
-    vi.mocked(AntigravityLocalStore.prototype.trajectoryVersion).mockImplementation(() =>
-      f.state.revision === 0 ? "before" : "after",
-    );
     const send = (runtimeBootId: string, revision: number, requestId: string) =>
       f.web.managedControl({
         operation: "send",
@@ -184,11 +214,21 @@ describe("Antigravity sessions run by AgentKib", () => {
     await expect(send(first.runtimeBootId, first.revision, requestId)).resolves.toEqual(response);
     expect(f.connect).toHaveBeenCalledOnce();
     const next = await f.live();
-    expect(next.revision).toBe(2);
+    expect(next.revision).toBe(1);
     await expect(send(next.runtimeBootId, next.revision, randomUUID())).resolves.toMatchObject({
       accepted: true,
     });
+    expect(f.connect).toHaveBeenCalledOnce();
+    expect(f.sendNative).toHaveBeenCalledTimes(2);
+
+    appendFileSync(`${f.database}-wal`, "An idle native WAL write");
+    const afterWrite = await f.live();
+    await expect(
+      send(afterWrite.runtimeBootId, afterWrite.revision, randomUUID()),
+    ).resolves.toMatchObject({ accepted: true });
     expect(f.connect).toHaveBeenCalledTimes(2);
+    expect(f.sendNative).toHaveBeenCalledTimes(3);
+    expect((await f.live()).revision).toBeGreaterThan(afterWrite.revision);
   });
 
   it("blocks controls on cached and disconnected transports while an original receipt is unknown", async () => {
@@ -227,9 +267,14 @@ describe("Antigravity sessions run by AgentKib", () => {
           experimentalEnabled: true,
           text: "Must not dispatch",
         }),
-      ).rejects.toThrow("control-outcome-unconfirmed");
+      ).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "control-outcome-unconfirmed",
+      });
     }
     expect(f.connect).toHaveBeenCalledOnce();
+    expect(f.sendNative).toHaveBeenCalledOnce();
   });
 
   it("show a running turn and a permission it waits for in the catalog, as Devin's do", async () => {

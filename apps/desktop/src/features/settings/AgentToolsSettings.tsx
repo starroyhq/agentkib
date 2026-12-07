@@ -2,7 +2,7 @@ import { toast } from "sonner";
 import { useDelayedBusy } from "@agentkib/session-ui";
 import { useTranslation } from "react-i18next";
 import { useI18n } from "@/core/useI18n";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Check,
@@ -733,6 +733,7 @@ function AppUpdateSetting({
 }) {
   const { t: tr } = useTranslation();
   const dialogs = useAppDialogs();
+  const updateNotesHeading = useId();
   const [status, setStatus] = useState<
     "idle" | "checking" | "up-to-date" | "available" | "downloading" | "installing" | "failed"
   >("idle");
@@ -923,8 +924,17 @@ function AppUpdateSetting({
         )}
         {update?.notes && status !== "failed" && (
           <div className="mt-3 rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
-            <strong className="mb-1 block text-foreground">{tr("settings.updateNotes")}</strong>
-            <span className="whitespace-pre-wrap break-words">{update.notes}</span>
+            <strong id={updateNotesHeading} className="mb-1 block text-foreground">
+              {tr("settings.updateNotes")}
+            </strong>
+            <div
+              role="region"
+              aria-labelledby={updateNotesHeading}
+              tabIndex={0}
+              className="max-h-[10lh] overflow-y-auto rounded-sm whitespace-pre-wrap break-words focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            >
+              {update.notes}
+            </div>
           </div>
         )}
       </div>

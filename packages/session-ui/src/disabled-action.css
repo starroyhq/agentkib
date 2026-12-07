@@ -1,0 +1,19 @@
+[data-session-disabled-action] {
+  position: relative;
+  color: var(--muted-foreground);
+  opacity: 1;
+}
+
+[data-session-disabled-action]:not([aria-checked="true"]):not([aria-pressed="true"]) {
+  background-color: var(--muted);
+}
+
+/* The leading mark stays visible in forced colors and leaves the selected fill intact. */
+[data-session-disabled-action]::before {
+  position: absolute;
+  inset-block: 25%;
+  inset-inline-start: 3px;
+  border-inline-start: 2px dashed var(--muted-foreground);
+  content: "";
+  pointer-events: none;
+}

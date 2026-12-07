@@ -1,5 +1,7 @@
 import { expect, it, vi } from "vitest";
 import type { HomeSession } from "@agentkib/session-catalog";
+import { DesktopProjectAgentNotices } from "./desktop-project-agent-notices";
+import { LEAD_REPORT_TIMEOUT_MS } from "./lead-report-wait";
 import { DesktopSessionNotifier } from "./desktop-session-notifier";
 
 const session = (status: string, extra: Partial<HomeSession> = {}): HomeSession => ({
@@ -28,7 +30,7 @@ function fixture() {
     show: vi.fn(
       async (
         _notice: { title: string; body: string; sessionId: string; silent: boolean },
-        valid?: () => boolean,
+        valid?: () => boolean | Promise<boolean>,
       ) => valid?.() ?? true,
     ),
     dismiss: vi.fn(async (_id: string) => {}),
@@ -369,4 +371,186 @@ it("uses the Agent and workspace for a title derived from the first message", as
     title: "Claude Code · Test Workspace",
     body: "等待审批",
   });
+});
+
+it("keeps Lead fault and urgent todo notices independent and dismisses a recovered Lead", async () => {
+  const f = fixture();
+  const dueFrom = 100_000;
+  let now = dueFrom + LEAD_REPORT_TIMEOUT_MS - 1;
+  const notices = new DesktopProjectAgentNotices({
+    platform: f.platform,
+    canDeliver: () => f.state.deliver,
+    openBlockingTodos: async (_lead, _workspace, ids) => new Set(ids),
+    isViewing: (id) => id === f.state.watching,
+    silent: () => false,
+    locale: () => "zh-CN",
+    now: () => now,
+  });
+  const lead = (count: number) =>
+    session("idle", {
+      orchestration: { role: "lead", ...(count && { reportWait: { since: dueFrom, count } }) },
+    });
+  try {
+    notices.update([lead(2)]);
+    expect(f.platform.show).not.toHaveBeenCalled();
+    now++;
+    f.state.watching = "session";
+    notices.refresh();
+    expect(f.platform.show).not.toHaveBeenCalled();
+    f.state.watching = undefined;
+    notices.refresh();
+    const todo = { sessionId: "session", todoId: "urgent-1" };
+    notices.urgentTodo(todo);
+    notices.urgentTodo(todo);
+    notices.urgentTodo({ ...todo, todoId: "urgent-2" });
+    await new Promise((resolve) => setImmediate(resolve));
+    notices.update([lead(3)]);
+    expect(f.platform.show.mock.calls.map(([notice]) => notice)).toEqual([
+      expect.objectContaining({
+        notificationKey: "lead-unreachable:session",
+        body: "主控不可达 · 2 条汇报待投",
+      }),
+      expect.objectContaining({ notificationKey: "todo:session", body: "待办 · 2 条正挡着活" }),
+    ]);
+    notices.update([lead(0)]);
+    expect(f.platform.dismiss.mock.calls).toEqual([["lead-unreachable:session"]]);
+  } finally {
+    notices.stop();
+  }
+});
+
+it.each([
+  ["zh-CN", 2, "主控在别处打开 · 2 条汇报待投"],
+  ["zh-Hant", 2, "主控已在別處開啟 · 2 條回報待投"],
+  ["en-US", 1, "Lead open elsewhere · 1 report pending"],
+  ["en-US", 2, "Lead open elsewhere · 2 reports pending"],
+  ["ja-JP", 2, "主担当が別で開かれています · 未送信の報告 2 件"],
+] as const)(
+  "alerts for occupied Lead reports in %s after the full wait",
+  async (locale, count, body) => {
+    vi.useFakeTimers();
+    const { platform } = fixture();
+    const since = Date.now();
+    const reportWait = { since, count, openElsewhere: true as const };
+    const notices = new DesktopProjectAgentNotices({
+      platform,
+      canDeliver: () => true,
+      openBlockingTodos: async () => new Set(),
+      isViewing: () => false,
+      silent: () => false,
+      locale: () => locale,
+    });
+    try {
+      notices.update([session("idle", { orchestration: { role: "lead", reportWait } })]);
+      await vi.advanceTimersByTimeAsync(LEAD_REPORT_TIMEOUT_MS - 1);
+      expect(platform.show).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(platform.show.mock.calls.map(([notice]) => notice.body)).toEqual([body]);
+    } finally {
+      notices.stop();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each(["viewing", "quiet"] as const)(
+  "verifies delayed blocking todos before delivery and dismisses them on resolution (%s)",
+  async (hold) => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const open = new Set(["resolved-during-hold", "still-blocking"]);
+    const notices = new DesktopProjectAgentNotices({
+      platform: f.platform,
+      canDeliver: () => f.state.deliver,
+      isViewing: (id) => id === f.state.watching,
+      openBlockingTodos: async (_lead, _workspace, ids) =>
+        new Set(ids.filter((id) => open.has(id))),
+      silent: () => false,
+      locale: () => "en-US",
+    });
+    const row = session("idle", { indexedSessionId: "canonical" });
+    try {
+      f.state.watching = hold === "viewing" ? "canonical" : undefined;
+      f.state.deliver = hold !== "quiet";
+      notices.update([row]);
+      notices.urgentTodo({ sessionId: "canonical", todoId: "resolved-during-hold" });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(f.platform.show).not.toHaveBeenCalled();
+      open.delete("resolved-during-hold");
+      f.state.watching = undefined;
+      f.state.deliver = true;
+      notices.update([row]);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(f.platform.show).not.toHaveBeenCalled();
+
+      notices.urgentTodo({ sessionId: "canonical", todoId: "still-blocking" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.platform.show).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ sessionId: "session", notificationKey: "todo:canonical" }),
+        expect.any(Function),
+      );
+      f.platform.dismiss.mockClear();
+      open.clear();
+      notices.update([row]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.platform.dismiss).toHaveBeenCalledExactlyOnceWith("todo:canonical");
+    } finally {
+      notices.stop();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each(["remote", "archived"] as const)("holds urgent todos on %s catalog rows", async (flag) => {
+  vi.useFakeTimers();
+  const f = fixture();
+  const notices = new DesktopProjectAgentNotices({
+    platform: f.platform,
+    canDeliver: () => true,
+    isViewing: () => false,
+    openBlockingTodos: async () => new Set(["blocking"]),
+    silent: () => false,
+    locale: () => "en-US",
+  });
+  try {
+    const row = session("idle");
+    notices.update([{ ...row, [flag]: true }]);
+    notices.urgentTodo({ sessionId: "session", todoId: "blocking" });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(f.platform.show).not.toHaveBeenCalled();
+    notices.update([row]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.platform.show).toHaveBeenCalledOnce();
+  } finally {
+    notices.stop();
+    vi.useRealTimers();
+  }
+});
+
+it("rechecks todo validity after the native notification presenter waits", async () => {
+  const f = fixture();
+  const open = new Set(["blocking"]);
+  let nativeShown = false;
+  f.platform.show.mockImplementationOnce(async (_notice, valid) => {
+    open.clear();
+    nativeShown = (await valid?.()) ?? true;
+    return nativeShown;
+  });
+  const notices = new DesktopProjectAgentNotices({
+    platform: f.platform,
+    canDeliver: () => true,
+    isViewing: () => false,
+    openBlockingTodos: async () => open,
+    silent: () => false,
+    locale: () => "en-US",
+  });
+  try {
+    notices.update([session("idle")]);
+    notices.urgentTodo({ sessionId: "session", todoId: "blocking" });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(f.platform.show).toHaveBeenCalledOnce();
+    expect(nativeShown).toBe(false);
+  } finally {
+    notices.stop();
+  }
 });

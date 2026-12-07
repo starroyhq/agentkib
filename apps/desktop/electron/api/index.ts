@@ -194,6 +194,7 @@ export interface ClaudeBridgeStatus {
   reason?: string;
   pluginDirectory: string;
   installInstructions: string;
+  pluginReload?: import("@agentkib/runtime-protocol").ClaudeBridgePluginReloadStatus;
   /** Automatic pairing for new sessions in this session's workspace; on by default. */
   autoConnect?: { available: boolean; enabled: boolean; declined?: boolean };
 }
@@ -213,6 +214,11 @@ export interface QuitRequest {
   ticket?: string;
   resumeByDefault?: boolean;
 }
+
+export type PopoverMaterial = "glass" | "vibrancy" | "acrylic" | "solid";
+
+/** Continuous corner radius shared by macOS 26 NSGlassEffectView and Tier 1 popover CSS. */
+export const POPOVER_GLASS_CORNER_RADIUS = 24;
 
 export interface DesktopApi {
   paths: { displayContext(): Promise<{ homeDirectory: string }> };
@@ -238,6 +244,9 @@ export interface DesktopApi {
     onQuitRequested(listener: (request: QuitRequest) => void): DesktopEventUnsubscribe;
     onQuitWorkResultsChanged(listener: () => void): DesktopEventUnsubscribe;
     onThemeChanged(listener: (theme: EffectiveTheme) => void): DesktopEventUnsubscribe;
+    onPopoverMaterialChanged?(
+      listener: (material: PopoverMaterial) => void,
+    ): DesktopEventUnsubscribe;
     onRefreshState(listener: (status: RefreshJobStatus) => void): DesktopEventUnsubscribe;
     onSkillSyncState(
       listener: (status: SkillSyncCoordinatorState) => void,
@@ -471,6 +480,8 @@ export interface DesktopApi {
     openMain(request?: AppNavigationRequest): Promise<void>;
     /** The menu bar popover's content height; its window follows within the screen. */
     setPopoverHeight(height: number): Promise<void>;
+    /** Current native material mode applied to the menu bar popover window. */
+    popoverMaterial?(): Promise<PopoverMaterial>;
     hideWindow(): Promise<void>;
     quit(decision?: QuitWorkDecision): Promise<void>;
     cancelQuit(ticket: string): Promise<void>;

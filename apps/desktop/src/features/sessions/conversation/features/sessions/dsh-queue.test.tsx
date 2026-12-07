@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -56,6 +56,35 @@ beforeEach(() => {
   });
 });
 afterEach(cleanup);
+
+it("previews a queued Worker task without the project notice and saves its edited multiline message", async () => {
+  const user = userEvent.setup();
+  const text =
+    'Project Agent notice:\nRelease notice\n\nA second paragraph.\n\nWorker role: "Reviewer"\nReview changes.\n\nTask from your Project Agent:\nRun the queue tests.';
+  state = session(state.capabilities!.features, [
+    { id: "assigned", status: "pending", text },
+    { id: "manual", status: "pending", text: "Project Agent notice:\nAn ordinary draft." },
+  ]);
+  render(<SessionSendQueue session={state} agent="deepseek-harness" />);
+  const [assigned, manual] = await screen.findAllByRole("listitem");
+  expect(within(assigned!).getByText("Run the queue tests.")).toHaveAttribute(
+    "title",
+    "Run the queue tests.",
+  );
+  expect(assigned).not.toHaveTextContent("Release notice");
+  expect(manual).toHaveTextContent("An ordinary draft.");
+  await user.click(within(assigned!).getByRole("button", { name: "Edit message" }));
+  const editor = within(assigned!).getByRole("textbox", { name: "Message text" });
+  await user.type(editor, "!", {
+    initialSelectionStart: text.length,
+    initialSelectionEnd: text.length,
+  });
+  await user.click(within(assigned!).getByRole("button", { name: "Save" }));
+  expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-update", {
+    queuedSubmissionId: "assigned",
+    text: text + "!",
+  });
+});
 
 it("loads and edits the Antigravity queue through the managed session routes only", async () => {
   const client = new WebClient();
@@ -122,12 +151,26 @@ it.each(["devin", "antigravity"] as const)(
     const list = await screen.findByRole("list", { name: "Queued messages" });
     expect(list).toHaveTextContent("run the tests next");
     expect(screen.queryByText("Queued messages")).not.toBeInTheDocument();
-    expect(within(list).getByRole("button", { name: "Pause queue" })).toBeEnabled();
+    const pause = screen.getByRole("button", { name: "Pause queue" });
+    expect(pause).toBeEnabled();
+    expect(pause).toHaveTextContent("Pause queue");
+    expect(pause).toHaveAttribute("title", "Pause queue");
+    expect(list).not.toContainElement(pause);
+    const region = screen.getByRole("region", { name: "Queued messages" });
+    expect(region).toContainElement(list);
+    expect(pause.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(
+      within(list)
+        .getAllByRole("listitem")
+        .map((row) => row.firstElementChild?.textContent),
+    ).toEqual(["1", "2"]);
     expect(read).toHaveBeenCalledWith("session", agent, expect.any(AbortSignal));
     expect(screen.getAllByRole("button", { name: /Steer/ })[0]).toBeDisabled();
     expect(screen.getAllByRole("button", { name: "Remove" })[1]).toBeDisabled();
     await user.click(screen.getAllByRole("button", { name: "Edit message" })[0]!);
     const input = screen.getByRole("textbox", { name: "Message text" });
+    expect(pause).toBeVisible();
+    expect(list).not.toContainElement(pause);
     await user.clear(input);
     await user.type(input, "run tests first");
     await user.click(screen.getByRole("button", { name: "Save" }));
@@ -143,13 +186,144 @@ it.each(["devin", "antigravity"] as const)(
     });
     await user.click(screen.getByRole("button", { name: "Pause queue" }));
     expect(state.runSessionAction).toHaveBeenLastCalledWith("queue-pause", undefined);
-    expect(await screen.findByText("Queue paused")).toBeVisible();
+    const resume = await screen.findByRole("button", { name: "Resume queue" });
+    expect(resume).toHaveTextContent("Resume queue");
+    expect(region).toHaveAttribute("data-tone", "paused");
+    expect(resume).toHaveAttribute("title", "Resume queue");
+    expect(list).not.toContainElement(resume);
+    expect(screen.queryByText("Queue paused")).not.toBeInTheDocument();
     expect(screen.getByText("Outcome unconfirmed")).toBeVisible();
     expect(screen.queryByText(/Check the previous outcome/i)).not.toBeInTheDocument();
-    await user.click(await screen.findByRole("button", { name: "Resume" }));
+    await user.click(resume);
     expect(state.runSessionAction).toHaveBeenLastCalledWith("queue-resume", undefined);
   },
 );
+
+it("keeps a single item visible through an automatic reread and retries a failed read from the whole queue control", async () => {
+  state = session({ ...state.capabilities!.features, "queue-pause": available });
+  const read = vi.mocked(state.client.sessionQueue);
+  render(<SessionSendQueue session={state} agent="devin" />);
+  const list = await screen.findByRole("list", { name: "Queued messages" });
+  expect(within(list).getAllByRole("listitem")).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "Pause queue" })).toBeEnabled();
+
+  let rejectRead!: (reason: Error) => void;
+  const pending = new Promise<SessionQueue>((_resolve, reject) => (rejectRead = reject));
+  read.mockReturnValueOnce(pending);
+  act(() => publishSessionInvalidation(state.client, state.selected, ["queue"]));
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  expect(list).toHaveTextContent("run the tests next");
+  expect(screen.getByRole("button", { name: "Pause queue" })).toBeDisabled();
+  expect(screen.queryByRole("button", { name: /refresh|retry/i })).not.toBeInTheDocument();
+
+  await act(async () => rejectRead(new Error("queue read failed")));
+  const retry = await screen.findByRole("button", { name: "Retry" });
+  expect(retry).toBeEnabled();
+  expect(retry).toHaveAttribute("title", "Retry");
+  expect(screen.getByRole("region", { name: "Queued messages" })).toHaveAttribute(
+    "data-tone",
+    "retry",
+  );
+  expect(list).not.toContainElement(retry);
+  expect(
+    within(list)
+      .getAllByRole("button")
+      .every((button) => button.hasAttribute("disabled")),
+  ).toBe(true);
+  read.mockResolvedValueOnce({
+    data: [{ id: "item-2", status: "pending", text: "updated queue" }],
+  });
+  await userEvent.click(retry);
+  expect(await within(list).findByText("updated queue")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Pause queue" })).toBeEnabled();
+  expect(state.runSessionAction).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["zh-CN", "暂停队列", "队列"],
+  ["zh-Hant", "暫停佇列", "佇列"],
+  ["en-US", "Pause queue", "Queue"],
+  ["ja-JP", "キューを一時停止", "キュー"],
+] as const)(
+  "keeps the full queue action name with the compact label in %s",
+  async (locale, label, short) => {
+    state = session({ ...state.capabilities!.features, "queue-pause": available });
+    state.locale = locale;
+    render(<SessionSendQueue session={state} agent="devin" />);
+    const pause = await screen.findByRole("button", { name: label });
+    expect(pause).toHaveAttribute("title", label);
+    expect(within(pause).getByText(short, { exact: true })).toHaveAttribute("aria-hidden", "true");
+    expect(within(pause).getByText(label, { exact: true })).toHaveAttribute("aria-hidden", "true");
+  },
+);
+
+it("offers retry beside the short error when the first queue read fails", async () => {
+  vi.mocked(state.client.sessionQueue).mockRejectedValueOnce(new Error("queue read failed"));
+  render(<SessionSendQueue session={state} agent="devin" />);
+  const retry = await screen.findByRole("button", { name: "Retry" });
+  expect(retry).toBeEnabled();
+  expect(within(retry).getAllByText("Retry", { exact: true })).toHaveLength(2);
+  expect(screen.getByRole("status")).toBeVisible();
+  expect(screen.queryByRole("listitem")).not.toBeInTheDocument();
+  await userEvent.click(retry);
+  expect(await screen.findByRole("listitem")).toHaveTextContent("run the tests next");
+});
+
+it("paints the paused tone when a paused host schedule offers resume", async () => {
+  state = session({
+    ...state.capabilities!.features,
+    "queue-pause": available,
+    "queue-resume": available,
+  });
+  state.live = {
+    ...state.live!,
+    schedule: { paused: true, reason: "user", revision: 3 },
+  } as NonNullable<Session["live"]>;
+  const { rerender } = render(<SessionSendQueue session={state} agent="devin" />);
+  expect(await screen.findByRole("button", { name: "Resume queue" })).toBeEnabled();
+  const region = screen.getByRole("region", { name: "Queued messages" });
+  expect(region).toHaveAttribute("data-tone", "paused");
+
+  rerender(<SessionSendQueue session={state} agent="devin" composerLocked />);
+  expect(within(region).queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+  expect(region).toHaveAttribute("data-tone", "running");
+});
+
+it.each([
+  ["resume unavailable", { available: false }, "pending"],
+  ["only dispatched items remain", available, "dispatched"],
+] as const)(
+  "keeps the neutral tone when a paused host schedule offers pause (%s)",
+  async (_case, resume, status) => {
+    state = session(
+      { ...state.capabilities!.features, "queue-pause": available, "queue-resume": resume },
+      [{ id: "item", text: "run the tests next", status }],
+    );
+    state.live = {
+      ...state.live!,
+      schedule: { paused: true, reason: "user", revision: 3 },
+    } as NonNullable<Session["live"]>;
+    render(<SessionSendQueue session={state} agent="devin" />);
+    expect(await screen.findByRole("button", { name: "Pause queue" })).toBeEnabled();
+    expect(screen.getByRole("region", { name: "Queued messages" })).toHaveAttribute(
+      "data-tone",
+      "running",
+    );
+  },
+);
+
+it("keeps queue pause available when a scheduled quota recovery has no resume action", async () => {
+  state = session({ ...state.capabilities!.features, "queue-pause": available });
+  state.live = {
+    ...state.live!,
+    schedule: { paused: true, reason: "usage-limit", revision: 3 },
+    usageLimit: { continueAt: Date.now() + 60_000 },
+  } as NonNullable<Session["live"]>;
+  render(<SessionSendQueue session={state} agent="devin" />);
+  expect(await screen.findByRole("button", { name: "Pause queue" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+});
 
 it.each(["devin", "antigravity"] as const)(
   "hides the empty unpaused queue bar for %s",
@@ -308,7 +482,11 @@ it.each([
   render(<SessionSendQueue session={state} agent="codex" />);
   const list = await screen.findByRole("list", { name: label });
   expect(within(list).getByRole("listitem")).toHaveTextContent("run the tests next");
+  expect(within(list).queryByText("1", { exact: true })).not.toBeInTheDocument();
   expect(screen.queryByText(label)).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: /Pause queue|Resume queue/ }),
+  ).not.toBeInTheDocument();
 });
 
 describe("DSH queued messages above the composer", () => {
@@ -324,7 +502,9 @@ describe("DSH queued messages above the composer", () => {
       "deepseek-harness",
       expect.any(AbortSignal),
     );
-    await user.click(screen.getByRole("button", { name: /Steer/ }));
+    const steer = screen.getByRole("button", { name: "Steer" });
+    expect(steer).toHaveAttribute("title", "Steer");
+    await user.click(steer);
     expect(state.runSessionAction).toHaveBeenLastCalledWith("queue-steer", {
       queuedSubmissionId: "item-1",
     });
@@ -332,6 +512,26 @@ describe("DSH queued messages above the composer", () => {
     expect(state.runSessionAction).toHaveBeenLastCalledWith("queue-delete", {
       queuedSubmissionId: "item-1",
     });
+  });
+
+  it("uses the same Japanese name for the steer button and its tooltip", async () => {
+    state.locale = "ja-JP";
+    render(<SessionSendQueue session={state} agent="deepseek-harness" />);
+    const steer = await screen.findByRole("button", { name: "今すぐ反映" });
+    expect(steer).toBeEnabled();
+    expect(steer).toHaveAttribute("title", "今すぐ反映");
+  });
+
+  it("announces an oversized queue as a short status without offering retry", async () => {
+    render(<SessionSendQueue session={state} agent="deepseek-harness" />);
+    await screen.findByText("run the tests next");
+    vi.mocked(state.client.sessionQueue).mockRejectedValueOnce(
+      new ApiError(409, "queue_too_large"),
+    );
+    act(() => publishSessionInvalidation(state.client, state.selected, ["queue"]));
+    expect(await screen.findByRole("status")).toHaveTextContent(/^Queue too large$/);
+    expect(screen.getByText("run the tests next")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
   });
 
   it("keeps declared item actions visible when the host fences them", async () => {
@@ -377,18 +577,58 @@ describe("DSH queued messages above the composer", () => {
     expect(sessionQueuePanel("claude-code")).toBeUndefined();
   });
 
-  it("edits a queued message from its row", async () => {
+  it("saves the queued edit on Enter and keeps Shift+Enter newlines", async () => {
     const user = userEvent.setup();
     render(<SessionSendQueue session={state} agent="deepseek-harness" />);
     await user.click(await screen.findByRole("button", { name: "Edit message" }));
     const input = screen.getByRole("textbox", { name: "Message text" });
     await user.clear(input);
-    await user.type(input, "run the tests first");
-    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.keyboard("run the tests{Shift>}{Enter}{/Shift}then send the report");
+    const text = "run the tests\nthen send the report";
+    expect(input).toHaveValue(text);
+    expect(state.runSessionAction).not.toHaveBeenCalled();
+
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.compositionEnd(input);
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    fireEvent.keyDown(input, { key: "Enter", repeat: true });
+    expect(state.runSessionAction).not.toHaveBeenCalled();
+
+    await user.keyboard("{Enter}");
     expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-update", {
       queuedSubmissionId: "item-1",
-      text: "run the tests first",
+      text,
     });
+  });
+
+  it.each([
+    ["mouse and keyboard", false, "run the tests next", 1],
+    ["touch", true, "run the tests next\n", 0],
+  ] as const)("handles Enter in the queued editor on %s", async (_surface, coarse, text, calls) => {
+    const pointer = new EventTarget() as MediaQueryList;
+    Object.defineProperty(pointer, "matches", { value: coarse });
+    const nativeMatchMedia = window.matchMedia.bind(window);
+    const matchMedia = vi
+      .spyOn(window, "matchMedia")
+      .mockImplementation((query) =>
+        query === "(pointer: coarse)" ? pointer : nativeMatchMedia(query),
+      );
+    // Keep the editor open so the Enter key's default behavior is observable.
+    vi.mocked(state.runSessionAction).mockResolvedValue(undefined);
+    try {
+      const user = userEvent.setup();
+      render(<SessionSendQueue session={state} agent="deepseek-harness" />);
+      await user.click(await screen.findByRole("button", { name: "Edit message" }));
+      const input = screen.getByRole("textbox", { name: "Message text" });
+
+      await user.keyboard("{End}{Enter}");
+
+      expect(input).toHaveValue(text);
+      expect(state.runSessionAction).toHaveBeenCalledTimes(calls);
+    } finally {
+      matchMedia.mockRestore();
+    }
   });
 
   it("marks a message with images and keeps it out of editing", async () => {

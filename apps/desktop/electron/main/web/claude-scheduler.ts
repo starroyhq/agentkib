@@ -84,7 +84,7 @@ type ScheduleRecovery = {
   requestId: string;
   runtimeBootId: string;
   permitId: string;
-  workspaceRefusalCurrent?: () => boolean;
+  workspaceRefusal?: { isCurrent(): boolean; settled(paused: boolean): void };
 };
 
 type ScheduleRetry = {
@@ -347,10 +347,7 @@ export class ClaudeHostScheduler {
     requestId,
     deviceId,
     runtimeBootId,
-  }: Omit<
-    ScheduleRecovery,
-    "operation" | "permitId" | "workspaceRefusalCurrent"
-  >): Promise<boolean> {
+  }: Omit<ScheduleRecovery, "operation" | "permitId" | "workspaceRefusal">): Promise<boolean> {
     try {
       const reply = await this.waitForClaudeSchedule(
         this.invoke({
@@ -376,7 +373,7 @@ export class ClaudeHostScheduler {
     if (this.recoveryChecks.has(id)) return;
     this.recoveryChecks.add(id);
     const lookup = (async () => {
-      const { workspaceRefusalCurrent, ...lookupRequest } = request;
+      const { workspaceRefusal, ...lookupRequest } = request;
       const reply = (await this.invoke(lookupRequest)) as { status?: unknown } | undefined;
       if (
         this.pendingRecoveries.get(id) === request &&
@@ -385,6 +382,7 @@ export class ClaudeHostScheduler {
           reply?.status === "unknown")
       ) {
         const session = this.sessions.get(id);
+        let paused = false;
         if (
           reply.status === "not-dispatched" &&
           session?.runtimeBootId === request.runtimeBootId &&
@@ -392,11 +390,12 @@ export class ClaudeHostScheduler {
           session.next.deviceId === request.deviceId
         ) {
           // Recovery has fenced this permit before the host rechecks the original item's identity.
-          if (workspaceRefusalCurrent?.() && (await this.pauseWorkspaceRefusal(request)))
-            this.retries.delete(id);
+          if (workspaceRefusal?.isCurrent()) paused = await this.pauseWorkspaceRefusal(request);
+          if (paused) this.retries.delete(id);
           else this.deferRetry(session);
         } else this.retries.delete(id);
         this.pendingRecoveries.delete(id);
+        workspaceRefusal?.settled(paused);
       }
     })().finally(() => this.recoveryChecks.delete(id));
     await this.waitForClaudeSchedule(lookup).catch(() => undefined);
@@ -637,14 +636,27 @@ export class ClaudeHostScheduler {
         // A replacement desktop owns an unsent permit's expiry. Once dispatch was attempted,
         // the original request still needs a receipt lookup.
         if (recovery && (dispatched || authorityIsCurrent())) {
-          if (workspaceRefusal) recovery.workspaceRefusalCurrent = authorityIsCurrent;
+          if (workspaceRefusal) {
+            // This attempt's trace belongs to recovery, including a late reply.
+            traced = true;
+            recovery.workspaceRefusal = {
+              isCurrent: authorityIsCurrent,
+              settled: (paused) =>
+                trace(
+                  scheduleRejection(reason, REMOTE_CONTROL_OUTCOMES.notDispatched),
+                  reason,
+                  paused,
+                ),
+            };
+          } else {
+            trace(
+              dispatched
+                ? "unknown"
+                : scheduleRejection(reason, REMOTE_CONTROL_OUTCOMES.notDispatched),
+              reason,
+            );
+          }
           recoverDispatch(recovery);
-          trace(
-            dispatched
-              ? "unknown"
-              : scheduleRejection(reason, REMOTE_CONTROL_OUTCOMES.notDispatched),
-            reason,
-          );
           continue;
         }
         if (!authorityIsCurrent()) continue;

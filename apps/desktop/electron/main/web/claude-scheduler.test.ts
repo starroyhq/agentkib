@@ -678,6 +678,8 @@ describe("shared Claude host scheduler", () => {
       useScheduleClock();
       const f = fixture();
       const reason = REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.code;
+      const trace = vi.fn();
+      f.authority.trace = trace;
       const authorize = vi.mocked(f.authority.authorize);
       if (check === 2) authorize.mockResolvedValueOnce(undefined);
       authorize.mockRejectedValue(new Error(reason));
@@ -686,6 +688,7 @@ describe("shared Claude host scheduler", () => {
         const { operation } = input as { operation: string };
         if (operation === "schedule-recover") return { status: "not-dispatched" };
         if (operation === "schedule-pause-refusal") {
+          expect(trace).not.toHaveBeenCalled();
           f.session.paused = true;
           return { accepted: true };
         }
@@ -716,6 +719,16 @@ describe("shared Claude host scheduler", () => {
         deviceId: "phone",
         reason,
       });
+      expect(trace).toHaveBeenCalledTimes(1);
+      expect(trace).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: "schedule-result",
+          stage: check === 1 ? "eligibility" : "pre-send",
+          result: "user-action",
+          reason,
+          paused: true,
+        }),
+      );
       f.scheduler.authorizationChanged();
       vi.setSystemTime(Date.now() + 600_000);
       await f.scheduler.tick();
@@ -725,6 +738,8 @@ describe("shared Claude host scheduler", () => {
 
   it("keeps recovering the exact Claude permit after a workspace refusal and an unavailable lookup", async () => {
     const f = fixture();
+    const trace = vi.fn();
+    f.authority.trace = trace;
     const authorize = vi.mocked(f.authority.authorize);
     authorize.mockResolvedValueOnce(undefined);
     authorize.mockRejectedValue(new Error(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.code));
@@ -741,12 +756,21 @@ describe("shared Claude host scheduler", () => {
 
     await f.scheduler.tick();
     expect(f.operations()).toEqual(["schedule-list", "schedule-prepare", "schedule-recover"]);
+    expect(trace).not.toHaveBeenCalled();
     await f.scheduler.tick();
     expect(recover).toHaveBeenCalledTimes(2);
     expect(recover.mock.calls[1]).toEqual(recover.mock.calls[0]);
     expect(authorize).toHaveBeenCalledTimes(2);
     expect(f.operations()).not.toContain("schedule-dispatch");
     expect(f.operations()).not.toContain("schedule-pause-refusal");
+    expect(trace).toHaveBeenCalledTimes(1);
+    expect(trace).toHaveBeenCalledWith(
+      expect.objectContaining({
+        stage: "pre-send",
+        reason: REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.code,
+        paused: false,
+      }),
+    );
   });
 
   it("backs off authorization failures and wakes only for a relevant grant change", async () => {

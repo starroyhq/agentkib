@@ -3873,6 +3873,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       const record = await this.#inactiveCodexControlRecord(source, request.expectedRevision);
       const cwd = this.#managedCwd(record);
       const home = this.#assertManagedHome(record);
+      const credentials = new CodexRunnerCredentials(home);
       const policyOnly = codexPolicyOnly(request);
       let reselectPolicy = false;
       if (request.policyId !== undefined) {
@@ -3951,6 +3952,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         requestId: request.requestId,
         runtimeBootId: this.host.runtimeBootId,
       };
+      credentials.assertCurrent();
       saveManagedSettingsReceipt(this.host.dataDir, staged, request.requestId, result);
       this.host.publishConversationEvent?.(source.id, "invalidate", {
         domains: ["settings", "ownership", "receipts"],

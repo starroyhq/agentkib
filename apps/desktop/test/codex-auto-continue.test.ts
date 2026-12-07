@@ -46,6 +46,7 @@ import { readControlReceipt } from "../../../packages/backend/src/control-receip
 import {
   claimManagedCommand,
   dispatchManagedCommand,
+  managedSessionHasUnknownCommands,
   openManagedLedger,
   readManagedEvents,
   readManagedRecord,
@@ -8273,26 +8274,178 @@ describe("Codex Desktop follow", () => {
     expect(f.start).not.toHaveBeenCalled();
   });
 
-  it("keeps a follower rename uncertain if the native readback shows a competing name", async () => {
-    const { f } = followerFixture({ revision: 5 });
+  it("settles a follower rename acknowledged by Codex even if the name was overwritten", async () => {
+    const { f } = followerFixture({ revision: 5, approval: true });
     const state = await f.live();
     const requestId = randomUUID();
+    f.catalogChanged.mockClear();
     f.setServerUserAgent("agentkib/0.147.0");
     f.intercept((method) => {
       if (method === "thread/name/set") return {};
       if (method === "thread/read")
         return { thread: { id: nativeId, cwd: f.workspace, name: "Title from Codex" } };
     });
+
     const result = await renameWhileFollowing(f, state, { requestId });
-    expect(result).toMatchObject({
-      controlOutcome: "unknown",
-      reason: "control-outcome-unconfirmed",
+    expect(result).toMatchObject({ accepted: true, completed: true, requestId });
+    expect(await renameWhileFollowing(f, state, { requestId })).toEqual(result);
+    expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+      status: "accepted",
+      operation: "rename",
     });
-    expect(await renameWhileFollowing(f, state, { requestId })).toMatchObject({
-      controlOutcome: "unknown",
+    expect(managedSessionHasUnknownCommands(f.root, f.summary.id)).toBe(false);
+    expect(f.catalogChanged).toHaveBeenCalled();
+    expect(
+      await f.web.managedQuery({
+        operation: "capabilities",
+        sessionId: f.summary.id,
+        experimentalEnabled: true,
+      }),
+    ).toMatchObject({
+      executionMode: "codex-follower",
+      features: {
+        fork: { available: true },
+        rename: { available: true },
+        approve: { available: true },
+      },
     });
     expect(f.methods.filter((method) => method === "thread/name/set")).toHaveLength(1);
     expect(f.methods).not.toContain("thread/resume");
+  });
+
+  it.each(["lost response", "failed readback", "unconfirmed shutdown"] as const)(
+    "uses shutdown evidence to settle a follower rename with %s",
+    async (failure) => {
+      const { f } = followerFixture({ revision: 5, approval: true });
+      const state = await f.live();
+      const requestId = randomUUID();
+      const closed = failure !== "unconfirmed shutdown";
+      f.catalogChanged.mockClear();
+      f.setServerUserAgent("agentkib/0.147.0");
+      if (failure === "lost response") f.exitOn("thread/name/set");
+      f.intercept((method, _params, server) => {
+        if (method === "thread/name/set" && !closed) {
+          server.closeFailure = new Error(
+            "Codex app-server process did not close after termination",
+          );
+          return new Error("app-server response lost");
+        }
+        if (method === "thread/read" && failure === "failed readback" && f.methods.length === 3)
+          return new Error("app-server readback failed");
+        if (method === "thread/read")
+          return { thread: { id: nativeId, cwd: f.workspace, name: "Original" } };
+        if (method === "thread/name/set" && failure === "failed readback") return {};
+      });
+      try {
+        const result = await renameWhileFollowing(f, state, { requestId });
+        expect(result).toMatchObject({
+          accepted: false,
+          completed: false,
+          controlOutcome: "unknown",
+          reason: "control-outcome-unconfirmed",
+        });
+        expect(f.servers[0]?.closed).toBe(closed);
+        const receipt = readControlReceipt(f.root, { requestId, deviceId: "fixture" });
+        expect(receipt).toMatchObject({ status: "unknown", operation: "rename" });
+        if (closed) {
+          expect(receipt).toMatchObject({ ack: result });
+          expect(await renameWhileFollowing(f, state, { requestId })).toEqual(result);
+          expect(f.catalogChanged).toHaveBeenCalled();
+        }
+        expect(managedSessionHasUnknownCommands(f.root, f.summary.id)).toBe(!closed);
+        expect(
+          await f.web.managedQuery({
+            operation: "capabilities",
+            sessionId: f.summary.id,
+            experimentalEnabled: true,
+          }),
+        ).toMatchObject({
+          features: {
+            fork: { available: closed },
+            rename: { available: closed },
+            approve: { available: closed },
+          },
+        });
+        expect(f.methods.filter((method) => method === "thread/name/set")).toHaveLength(1);
+        expect(f.methods).not.toContain("thread/resume");
+      } finally {
+        const server = f.servers[0];
+        if (server) server.closeFailure = undefined;
+      }
+    },
+  );
+
+  it("settles previous-runtime follower rename receipts at startup", async () => {
+    const f = fixture();
+    await f.web.closeAsync();
+    const { id: sessionId } = f.summary;
+    const cases = [
+      { operation: "rename", executionMode: "codex-follower", resolve: true },
+      { operation: "rename", executionMode: "codex-managed" },
+      { operation: "send", executionMode: "codex-managed" },
+      { operation: "steer", executionMode: "codex-managed" },
+      { operation: "stop", executionMode: "codex-managed" },
+      { operation: "rename", executionMode: "codex-follower", boot: "" },
+      { operation: "rename", executionMode: "codex-follower", prepared: true },
+    ];
+    const receipts = cases.map(({ operation, executionMode, boot, prepared, resolve }) => {
+      const requestId = randomUUID();
+      const runtimeBootId = boot ?? "previous-boot";
+      claimManagedCommand(f.root, requestId, sessionId, requestId, "fixture", {
+        operation,
+        executionMode,
+        runtimeBootId,
+        workspaceId: f.summary.workspace_id,
+      });
+      if (!prepared) dispatchManagedCommand(f.root, requestId);
+      return { requestId, runtimeBootId, resolve, prepared };
+    });
+    writeFileSync(
+      path.join(f.root, "preferences.json"),
+      JSON.stringify({ session_index_enabled: false, session_content_search_enabled: false }),
+    );
+    vi.spyOn(McpHub.prototype, "start").mockResolvedValue();
+    vi.spyOn(RemoteAgent.prototype, "start").mockResolvedValue();
+    const backend = new TypeScriptBackend({
+      HOME: f.root,
+      CODEX_HOME: f.home,
+      PATH: f.bin,
+    });
+    cleanups.push(() => backend.closeAsync());
+    const initialized = await backend.handleAsync({
+      jsonrpc: "2.0",
+      id: "initialize",
+      method: "backend.initialize",
+      params: { dataDir: f.root },
+    });
+    expect(initialized.error).toBeUndefined();
+    const retired = receipts.find(({ resolve }) => resolve)!;
+    expect(
+      readControlReceipt(f.root, { requestId: retired.requestId, deviceId: "fixture" }),
+    ).toMatchObject({
+      status: "unknown",
+      operation: "rename",
+      ack: {
+        sessionId,
+        requestId: retired.requestId,
+        runtimeBootId: retired.runtimeBootId,
+        accepted: false,
+        completed: false,
+        controlOutcome: "unknown",
+        reason: "control-outcome-unconfirmed",
+      },
+    });
+    expect(
+      readUnknownManagedCommands(f.root, sessionId)
+        .map(({ requestId }) => requestId)
+        .sort(),
+    ).toEqual(
+      receipts
+        .filter(({ resolve, prepared }) => !resolve && !prepared)
+        .map(({ requestId }) => requestId)
+        .sort(),
+    );
+    expect(f.start).not.toHaveBeenCalled();
   });
 
   it("rejects a stale expected revision while following", async () => {

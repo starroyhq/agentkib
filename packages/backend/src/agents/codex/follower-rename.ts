@@ -20,6 +20,7 @@ import {
 } from "./codex-runtime-preflight";
 import type { CodexFollowerRecord } from "./desktop-follower";
 import type { ManagedRecord } from "./managed-records";
+import { unconfirmedCodexFollowerRename } from "./managed-receipt-recovery";
 import { managedRecordSchema } from "./managed-session-catalog";
 import { assertCodexSessionName, codexCommandEvidence } from "./native-control-input";
 
@@ -73,6 +74,7 @@ export class CodexFollowerRename {
     if (previous) return previous;
 
     let dispatched = false;
+    let writerClosed = false;
     let release: (() => void) | undefined;
     try {
       assertCodexSessionName(name);
@@ -154,7 +156,13 @@ export class CodexFollowerRename {
             pathIdentity(canonicalize(thread.cwd)) !== pathIdentity(cwd)
           )
             throw new Error("session-workspace-mismatch");
-          if (index === 2 && thread.name !== name) throw new Error("native-name-unconfirmed");
+          // A successful name/set followed by a different observed name means it was
+          // overwritten. Missing readback is still an unknown outcome.
+          if (index === 2 && typeof thread.name !== "string" && thread.name !== null)
+            throw new Error("native-name-unconfirmed");
+        },
+        () => {
+          writerClosed = true;
         },
       );
       const result = { ...receipt, accepted: true, completed: true };
@@ -162,19 +170,23 @@ export class CodexFollowerRename {
       this.host.catalogChanged?.();
       return result;
     } catch (error) {
+      if (dispatched) {
+        const result = unconfirmedCodexFollowerRename(receipt);
+        if (writerClosed) {
+          finishManagedCommand(dataDir, requestId, result);
+          this.host.catalogChanged?.();
+        }
+        this.host.publishConversationEvent?.(id, "invalidate", { domains: ["receipts"] });
+        return result;
+      }
       const result = {
         ...receipt,
         accepted: false,
         completed: false,
-        controlOutcome: dispatched ? "unknown" : "not-dispatched",
-        reason: dispatched
-          ? "control-outcome-unconfirmed"
-          : error instanceof Error
-            ? error.message
-            : "control-preflight-rejected",
+        controlOutcome: "not-dispatched",
+        reason: error instanceof Error ? error.message : "control-preflight-rejected",
       };
-      if (!dispatched) finishManagedCommand(dataDir, requestId, result);
-      else this.host.publishConversationEvent?.(id, "invalidate", { domains: ["receipts"] });
+      finishManagedCommand(dataDir, requestId, result);
       return result;
     } finally {
       release?.();

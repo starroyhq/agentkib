@@ -6,6 +6,7 @@ import {
   openManagedLedger,
   readManagedRecord,
   readUnknownManagedCommands,
+  readUnknownManagedCommandsBySession,
 } from "../../managed-ledger";
 import { codexPromptRecorded, codexStopRecorded } from "../../native-control-evidence";
 import { canonicalize, pathIdentity } from "../../paths";
@@ -42,6 +43,71 @@ export function verifiedCodexRecoveryTranscript(
     return;
   const file = sessions.verifiedCodexReadTranscript(nativeId, record.workspace);
   if (file && !existingFileLeaseBusy(codexWriterLockPath(home(), nativeId, file))) return file;
+}
+
+export function unconfirmedCodexFollowerRename(receipt: {
+  sessionId: string;
+  requestId: string;
+  runtimeBootId: string;
+}) {
+  return {
+    ...receipt,
+    accepted: false,
+    completed: false,
+    controlOutcome: REMOTE_CONTROL_OUTCOMES.unknown,
+    reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+  };
+}
+
+function settleDispatchedCodexReceipts(
+  dataDir: string,
+  outcomes: readonly (Record<string, unknown> & { sessionId: string; requestId: string })[],
+): boolean {
+  const database = openManagedLedger(dataDir);
+  if (!database) return false;
+  const resolved: string[] = [];
+  try {
+    beginManagedLedgerWrite(database);
+    const update = database.prepare(
+      "UPDATE managed_commands SET phase='resolved',result=? WHERE session_id=? AND request_id=? AND phase='dispatched' AND result IS NULL",
+    );
+    for (const outcome of outcomes)
+      if (update.run(JSON.stringify(outcome), outcome.sessionId, outcome.requestId).changes > 0)
+        resolved.push(outcome.requestId);
+    database.exec("COMMIT");
+  } finally {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    database.close();
+  }
+  for (const requestId of resolved) notifyManagedCommandResolution(dataDir, requestId);
+  return resolved.length > 0;
+}
+
+/** The previous runtime's metadata app-server loses stdin. Its rename is never replayed. */
+export function retirePreviousCodexFollowerRenames(dataDir: string, runtimeBootId: string): void {
+  try {
+    const commandsBySession = readUnknownManagedCommandsBySession(dataDir);
+    if (!commandsBySession) throw new Error("control-ledger-unavailable");
+    const outcomes = [];
+    for (const [sessionId, commands] of commandsBySession) {
+      for (const { requestId, evidence } of commands) {
+        const previousBoot = evidence?.runtimeBootId;
+        if (
+          evidence?.operation === "rename" &&
+          evidence.executionMode === "codex-follower" &&
+          typeof previousBoot === "string" &&
+          previousBoot.length > 0 &&
+          previousBoot !== runtimeBootId
+        )
+          outcomes.push(
+            unconfirmedCodexFollowerRename({ sessionId, requestId, runtimeBootId: previousBoot }),
+          );
+      }
+    }
+    if (outcomes.length) settleDispatchedCodexReceipts(dataDir, outcomes);
+  } catch {
+    console.warn("AgentKib could not settle previous follower rename receipts");
+  }
 }
 
 /** Retire previous-runtime execution fences only after verifying the native writer has gone. */
@@ -114,24 +180,7 @@ export function retireClosedCodexReceipts(record: ManagedRecord, context: Contex
     });
     if (outcomes.length === 0 || transcript(latest) !== file) return false;
 
-    const database = openManagedLedger(dataDir);
-    if (!database) return false;
-    const resolved: string[] = [];
-    try {
-      beginManagedLedgerWrite(database);
-      const update = database.prepare(
-        "UPDATE managed_commands SET phase='resolved',result=? WHERE session_id=? AND request_id=? AND phase='dispatched' AND result IS NULL",
-      );
-      for (const outcome of outcomes)
-        if (update.run(JSON.stringify(outcome), record.id, outcome.requestId).changes > 0)
-          resolved.push(outcome.requestId);
-      database.exec("COMMIT");
-    } finally {
-      if (database.isTransaction) database.exec("ROLLBACK");
-      database.close();
-    }
-    for (const id of resolved) notifyManagedCommandResolution(dataDir, id);
-    return resolved.length > 0;
+    return settleDispatchedCodexReceipts(dataDir, outcomes);
   } catch {
     // Missing or changing evidence leaves the dispatch fence intact.
     return false;

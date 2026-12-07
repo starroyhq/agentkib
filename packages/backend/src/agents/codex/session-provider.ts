@@ -3066,6 +3066,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             !unknown &&
             !!source.native_id &&
             !this.#managedRunners.get(source.id)?.retiring;
+          const forkOrRenameReason =
+            checked.reason ?? (typeof f.reason === "string" ? f.reason : "codex-owner-busy");
+          const forkOrRename = forkable
+            ? { available: true }
+            : { available: false, reason: forkOrRenameReason };
           const followerUnavailable = (operation: string) => [
             operation,
             { available: false, reason: "follower-operation-unverified" },
@@ -3140,17 +3145,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                     reason: unknown ? "control-outcome-unconfirmed" : "no-supported-approval",
                   },
             ],
-            ...["fork", "rename"].map((operation) => [
-              operation,
-              forkable
-                ? { available: true }
-                : {
-                    available: false,
-                    reason:
-                      checked.reason ??
-                      (typeof f.reason === "string" ? f.reason : "codex-owner-busy"),
-                  },
-            ]),
+            ["fork", forkOrRename],
+            ["rename", forkOrRename],
             ["inspect", { available: !!checked.executable, reason: checked.reason ?? undefined }],
             ...["settings-state", "goal", "resources"].map((operation) => [
               operation,

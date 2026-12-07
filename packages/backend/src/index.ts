@@ -155,6 +155,7 @@ import { devinExecutable } from "./agents/devin/devin-executable";
 import { ProviderPolicy } from "./sessions/provider-policy";
 import { providerPolicyRequest } from "./sessions/provider-policy-control";
 import { initializeProviderWork, parkProviderWork } from "./sessions/provider-policy-work";
+import { retirePreviousCodexFollowerRenames } from "./agents/codex/managed-receipt-recovery";
 import { antigravityAcpEnabled } from "./agents/antigravity/acp-enabled";
 import type { AntigravitySessionProvider } from "./agents/antigravity/session-provider";
 import { DEVIN_EXECUTION_MODE, devinChildEnvironment } from "./agents/devin/devin-managed-runner";
@@ -305,6 +306,7 @@ export class TypeScriptBackend {
   #nativeMemory?: NativeMemoryOwner;
   #quitWork?: QuitWork;
   #dataDir?: string;
+  #webReadBootId?: string;
   #approvalAudit?: SessionApprovalAuditStore;
   #releaseManagedLedgerReaders?: () => void;
   #stopManagedCommandRetention?: () => void;
@@ -732,6 +734,8 @@ export class TypeScriptBackend {
           this.#catalogCheckoutWork = new CatalogCheckoutWork(this.catalogCheckoutWorkerFilename);
         this.#store = store;
         this.#dataDir = dataDir;
+        this.#webReadBootId = randomUUID();
+        retirePreviousCodexFollowerRenames(dataDir, this.#webReadBootId);
         this.#providerPolicy = new ProviderPolicy(dataDir, { ...process.env, ...this.environment });
         this.#providerPolicy.parkForced((database, agent) =>
           parkProviderWork(database, agent, (id) => store.sessions.get(id)),
@@ -782,16 +786,9 @@ export class TypeScriptBackend {
           store.listWorkspaces(),
         );
         this.#agentTools = new AgentTools(dataDir);
-        this.#mcp = new McpManager(
-          store.sql,
-          { ...process.env, ...this.environment },
-          dataDir,
-          this.#commands,
-        );
-        this.#context = new Context(store.catalog, this.#commands, {
-          ...process.env,
-          ...this.environment,
-        });
+        const runtimeEnvironment = { ...process.env, ...this.environment };
+        this.#mcp = new McpManager(store.sql, runtimeEnvironment, dataDir, this.#commands);
+        this.#context = new Context(store.catalog, this.#commands, runtimeEnvironment);
         const storedNetwork = readPreferences(dataDir).mcp_network;
         const validNetwork = z
           .object({
@@ -3477,6 +3474,7 @@ export class TypeScriptBackend {
           },
           checkoutWork && ((input, deadlineAt) => checkoutWork.read(input, deadlineAt)),
           this.#providerPolicy,
+          this.#webReadBootId,
         ],
         {
           lanes: {

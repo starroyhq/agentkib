@@ -387,6 +387,7 @@ export class CodexAppServerReader {
       [method: string, params: unknown, onDispatch?: (session: CodexAppServerSession) => void]
     >,
     validateResult?: (index: number, result: unknown) => void,
+    onCloseConfirmed?: () => void,
   ): Promise<unknown[]> {
     if (this.#closed) throw new Error("Codex app-server reader is closed");
     if (calls.length === 0 || calls.length > 16) throw new Error("invalid-app-server-call-count");
@@ -432,6 +433,7 @@ export class CodexAppServerReader {
       // A timed-out termination still occupies a slot until the child and its stdio close.
       await session?.close();
       release();
+      if (session) onCloseConfirmed?.();
     }
   }
 }

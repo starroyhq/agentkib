@@ -199,7 +199,7 @@ export class WebReadRequests {
   #closing?: Promise<void>;
   #shuttingDown = false;
   #operations = new Set<Promise<unknown>>();
-  #bootId = randomUUID();
+  readonly #bootId: string;
   readonly #antigravity: AntigravitySessionProvider;
   // Only the live read for this dispatch may be consumed by its eligibility check.
   readonly #antigravitySendSnapshots = new WeakSet<Record<string, unknown>>();
@@ -238,7 +238,9 @@ export class WebReadRequests {
       Partial<Pick<OrchestrationService, "userDelegationPaused" | "leadPauseReason">>,
     private readonly readCatalogCheckouts: CatalogCheckoutRead = readCatalogCheckoutFacts,
     private readonly providerPolicy = new ProviderPolicy(dataDir, environment),
+    runtimeBootId: string = randomUUID(),
   ) {
+    this.#bootId = runtimeBootId;
     this.#codex = new CodexSessionProvider({
       store,
       sessions,

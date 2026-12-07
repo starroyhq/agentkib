@@ -759,6 +759,14 @@ describe("restarting an AgentKib Codex worker", () => {
     });
     const { lease, registry } = reserveColdWorkerRestart(f.root, sessionId, "codex");
     const provider = f.web.codexSessionProvider();
+    // Seed after Provider construction to exercise only the Worker recovery path.
+    const rename = randomUUID();
+    claimManagedCommand(f.root, rename, sessionId, rename, "fixture", {
+      operation: "rename",
+      executionMode: "codex-follower",
+      runtimeBootId: "previous-boot",
+    });
+    dispatchManagedCommand(f.root, rename);
     const locks = path.join(f.home, "thread-writer-locks");
     mkdirSync(locks, { recursive: true });
     const release = acquirePortableFileLease(path.join(locks, `${nativeId}.lock`));
@@ -773,7 +781,9 @@ describe("restarting an AgentKib Codex worker", () => {
     );
     expect(await provider.reconcileWorkerRestart(lease)).toBe(true);
     expect(registry.workerRestartWindow(sessionId).pending).toBeNull();
-    expect(readUnknownManagedCommands(f.root, sessionId)).toEqual([]);
+    expect(readUnknownManagedCommands(f.root, sessionId).map(({ requestId }) => requestId)).toEqual(
+      [rename],
+    );
     expect(
       readControlReceipt(f.root, { requestId: lease.requestId, deviceId: lease.deviceId }),
     ).toMatchObject({
@@ -8375,7 +8385,7 @@ describe("Codex Desktop follow", () => {
     },
   );
 
-  it("settles previous-runtime follower rename receipts on the first control-capable read", async () => {
+  it("settles previous-runtime follower rename receipts when the Provider starts", async () => {
     const f = fixture(true);
     await f.web.closeAsync();
     const { id: sessionId } = f.summary;
@@ -8407,38 +8417,19 @@ describe("Codex Desktop follow", () => {
       runtimeBootId: "previous-boot",
     });
     dispatchManagedCommand(f.root, unrelated);
-    writeFileSync(
-      path.join(f.root, "preferences.json"),
-      JSON.stringify({ session_index_enabled: false, session_content_search_enabled: false }),
-    );
-    vi.spyOn(McpHub.prototype, "start").mockResolvedValue();
-    vi.spyOn(RemoteAgent.prototype, "start").mockResolvedValue();
-    const backend = new TypeScriptBackend({
-      HOME: f.root,
+    const restarted = new WebReadRequests(f.store, f.readers, f.root, () => 0n, {
       CODEX_HOME: f.home,
+      HOME: f.root,
       PATH: f.bin,
     });
-    cleanups.push(() => backend.closeAsync());
-    const initialized = await backend.handleAsync({
-      jsonrpc: "2.0",
-      id: "initialize",
-      method: "backend.initialize",
-      params: { dataDir: f.root },
-    });
-    expect(initialized.error).toBeUndefined();
+    cleanups.push(() => restarted.closeAsync());
+    restarted.codexSessionProvider();
     const retired = receipts.find(({ resolve }) => resolve)!;
-    expect(
-      readControlReceipt(f.root, { requestId: retired.requestId, deviceId: "fixture" }),
-    ).toMatchObject({ status: "unknown", ack: null });
-    const live = await backend.handleAsync({
-      jsonrpc: "2.0",
-      id: "live",
-      method: "session.request",
-      params: { host: { request: { operation: "live", sessionId, experimentalEnabled: true } } },
-    });
-    expect(live.error).toBeUndefined();
     expect(readControlReceipt(f.root, { requestId: unrelated, deviceId: "fixture" })).toMatchObject(
-      { status: "unknown", ack: null },
+      {
+        status: "unknown",
+        ack: { controlOutcome: "unknown" },
+      },
     );
     expect(
       readControlReceipt(f.root, { requestId: retired.requestId, deviceId: "fixture" }),
@@ -8467,6 +8458,46 @@ describe("Codex Desktop follow", () => {
     );
     expect(f.start).not.toHaveBeenCalled();
   });
+
+  it.each(["startup", "cold-read fallback"] as const)(
+    "clears the follower rename fence before the first relevant result (%s)",
+    async (path) => {
+      const f = fixture(true);
+      const sessionId = f.summary.id;
+      await f.web.closeAsync();
+      const reopen = () => {
+        const web = new WebReadRequests(f.store, f.readers, f.root, () => 0n, {
+          CODEX_HOME: f.home,
+          HOME: f.root,
+          PATH: f.bin,
+        });
+        cleanups.push(() => web.closeAsync());
+        return web;
+      };
+      const beforeSeed = path === "cold-read fallback" ? reopen() : undefined;
+      const requestId = randomUUID();
+      claimManagedCommand(f.root, requestId, sessionId, requestId, "fixture", {
+        operation: "rename",
+        executionMode: "codex-follower",
+        runtimeBootId: "previous-boot",
+      });
+      dispatchManagedCommand(f.root, requestId);
+      const web = beforeSeed ?? reopen();
+      if (path === "startup") {
+        expect(await web.codexLeadReadiness(sessionId)).not.toMatchObject({
+          reason: "control-outcome-unconfirmed",
+        });
+      }
+      expect(
+        await web.request({ operation: "live", sessionId, experimentalEnabled: true }),
+      ).not.toMatchObject({ reason: "control-outcome-unconfirmed" });
+      expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+        status: "unknown",
+        ack: { reason: "control-outcome-unconfirmed" },
+      });
+      expect(f.start).not.toHaveBeenCalled();
+    },
+  );
 
   it("rejects a stale expected revision while following", async () => {
     const { f, bridge } = followerFixture({ revision: 2 });

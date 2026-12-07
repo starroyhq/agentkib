@@ -45,6 +45,7 @@ import {
   managedCommandReconciles,
   managedSettingsEvidenceMatches,
   retireClosedCodexReceipts,
+  retirePreviousCodexFollowerRenames,
   verifiedCodexRecoveryTranscript,
 } from "./managed-receipt-recovery";
 import type { WorkerRestartLease } from "../../orchestration-worker-restart-recovery";
@@ -520,6 +521,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
 
   constructor(private readonly host: CodexSessionHost) {
     const { environment } = host;
+    retirePreviousCodexFollowerRenames(host.dataDir, host.runtimeBootId);
     this.#codex = new CodexAppServerReader(environment);
     this.#preflight = new CodexRuntimePreflight(environment);
     this.#desktopFollower = new CodexDesktopFollower({

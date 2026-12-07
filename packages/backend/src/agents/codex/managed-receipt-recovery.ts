@@ -6,6 +6,7 @@ import {
   openManagedLedger,
   readManagedRecord,
   readUnknownManagedCommands,
+  readUnknownManagedCommandsBySession,
 } from "../../managed-ledger";
 import { codexPromptRecorded, codexStopRecorded } from "../../native-control-evidence";
 import { canonicalize, pathIdentity } from "../../paths";
@@ -83,25 +84,36 @@ function settleDispatchedCodexReceipts(
 }
 
 /** The previous runtime's metadata app-server loses stdin. Its rename is never replayed. */
-function retirePreviousCodexFollowerRenames(
+export function retirePreviousCodexFollowerRenames(
   dataDir: string,
-  sessionId: string,
   runtimeBootId: string,
+  sessionId?: string,
 ): boolean {
   try {
+    const bySession =
+      sessionId === undefined
+        ? readUnknownManagedCommandsBySession(dataDir)
+        : new Map([[sessionId, readUnknownManagedCommands(dataDir, sessionId)]]);
+    if (!bySession) throw new Error("managed receipt ledger unavailable");
     const outcomes = [];
-    for (const { requestId, evidence } of readUnknownManagedCommands(dataDir, sessionId)) {
-      const previousBoot = evidence?.runtimeBootId;
-      if (
-        evidence?.operation === "rename" &&
-        evidence.executionMode === "codex-follower" &&
-        typeof previousBoot === "string" &&
-        previousBoot.length > 0 &&
-        previousBoot !== runtimeBootId
-      )
-        outcomes.push(
-          unconfirmedCodexFollowerRename({ sessionId, requestId, runtimeBootId: previousBoot }),
-        );
+    for (const [id, commands] of bySession) {
+      for (const { requestId, evidence } of commands) {
+        const previousBoot = evidence?.runtimeBootId;
+        if (
+          evidence?.operation === "rename" &&
+          evidence.executionMode === "codex-follower" &&
+          typeof previousBoot === "string" &&
+          previousBoot.length > 0 &&
+          previousBoot !== runtimeBootId
+        )
+          outcomes.push(
+            unconfirmedCodexFollowerRename({
+              sessionId: id,
+              requestId,
+              runtimeBootId: previousBoot,
+            }),
+          );
+      }
     }
     return outcomes.length > 0 && settleDispatchedCodexReceipts(dataDir, outcomes);
   } catch {
@@ -112,8 +124,10 @@ function retirePreviousCodexFollowerRenames(
 
 export function retireClosedCodexReceipts(record: ManagedRecord, context: Context): boolean {
   const { dataDir, runtimeBootId, restart } = context;
+  // Worker restart recovery only settles its own lease on the native execution writer.
+  // Follower renames use a separate metadata process and are settled at Provider startup or read.
   const retiredRename =
-    !restart && retirePreviousCodexFollowerRenames(dataDir, record.id, runtimeBootId);
+    !restart && retirePreviousCodexFollowerRenames(dataDir, runtimeBootId, record.id);
   return retireClosedCodexExecutionReceipts(record, context) || retiredRename;
 }
 

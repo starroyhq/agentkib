@@ -42,21 +42,17 @@ it("carries each indexed Agent through TLS to the catalog parser", async () => {
   }
 
   const catalog = await f.exchange({ op: "catalog", accepts: PEER_RESPONSE_CAPABILITIES });
+  const rows = (catalog as { sessions: unknown[] }).sessions;
+  for (const row of rows) {
+    expect(row).not.toHaveProperty("pinned");
+    expect(row).not.toHaveProperty("pinningAvailable");
+  }
   const parsed = parseRemoteCatalog(catalog);
   expect(
     parsed.sessions
-      .map(({ id, agent, workspace_id, pinningAvailable }) => ({
-        id,
-        agent,
-        workspace_id,
-        pinningAvailable,
-      }))
+      .map(({ id, agent, workspace_id }) => ({ id, agent, workspace_id }))
       .sort((a, b) => a.id.localeCompare(b.id)),
-  ).toEqual(
-    expected
-      .map((row) => ({ ...row, pinningAvailable: false }))
-      .sort((a, b) => a.id.localeCompare(b.id)),
-  );
+  ).toEqual(expected.sort((a, b) => a.id.localeCompare(b.id)));
 });
 
 it("carries all conversation event kinds from native history through TLS to the history parser", async () => {

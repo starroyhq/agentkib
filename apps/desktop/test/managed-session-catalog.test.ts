@@ -2018,9 +2018,7 @@ describe("paired optional ownership failures", () => {
     ).rejects.toThrow();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const serve = await f.startRemote();
-    expect((await serve()).sessions).toEqual(
-      indexed.map((row) => ({ ...row, pinningAvailable: false })),
-    );
+    expect((await serve()).sessions).toEqual(indexed);
     expect(warn).toHaveBeenCalledExactlyOnceWith("Managed session catalog projection unavailable");
     expect(f.store.sessions.list("workspace")).toEqual(indexed);
   });

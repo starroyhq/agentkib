@@ -182,7 +182,6 @@ const sessionRow = z.object({
   spawned_by_session_id: relationshipId,
   forked_from_session_id: relationshipId,
   availability: z.enum(["readable", "metadata-only"]),
-  pinningAvailable: z.literal(false).optional().catch(undefined),
   readState: readState.optional(),
   worktree,
   orchestration,

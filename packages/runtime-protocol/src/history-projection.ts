@@ -47,7 +47,12 @@ type HistoryOutlineAnchor = {
 export type HistoryOutlineItem = HistoryOutlineAnchor &
   (
     | { kind: "user"; userPreview: string }
-    | { kind: "report"; report: Pick<WorkerReportPart, "workerName" | "kind"> & { count: number } }
+    | {
+        kind: "report";
+        report: Pick<WorkerReportPart, "workerName" | "kind" | "requiresUser" | "outcome"> & {
+          count: number;
+        };
+      }
   );
 
 export type HistoryOutlinePage = HistoryProjectionSnapshot & {

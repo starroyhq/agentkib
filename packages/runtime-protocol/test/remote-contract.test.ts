@@ -178,7 +178,13 @@ test("history outline keeps an issued jump cursor valid across append and uses t
 test("history projection keeps report labels and resolves images through their event page", () => {
   const { outlineAfterAppend, summary, imageJump } = historyProjection;
   const report = outlineAfterAppend.items.find(({ kind }) => kind === "report");
-  assert.deepEqual(report?.report, { workerName: "Worker A", kind: "turn-ended", count: 1 });
+  assert.deepEqual(report?.report, {
+    workerName: "Worker A",
+    kind: "turn-ended",
+    requiresUser: false,
+    outcome: "completed",
+    count: 1,
+  });
   assert.equal(report.userPreview, undefined);
   const image = summary.response.sources.rows.find(({ kind }) => kind === "image");
   const row = outlineAfterAppend.items.find(({ eventId }) => eventId === image.anchor.eventId);

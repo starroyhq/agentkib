@@ -3087,6 +3087,7 @@ export const REMOTE_SESSION_HISTORY_PROJECTION_CONTRACT = {
       sources: "historySources",
     },
     sourceKinds: ["image", "link", "search"],
+    rootStatuses: ["outside-git", "missing"],
   },
   pageRows: 200,
   cursorBytes: 1024,

@@ -175,17 +175,27 @@ test("history outline keeps an issued jump cursor valid across append and uses t
   assert.ok(childJump.response.events.some(({ id }) => id === anchor.eventId));
 });
 
-test("history projection keeps report labels and resolves images through their event page", () => {
-  const { outlineAfterAppend, summary, imageJump } = historyProjection;
+test("history outline represents the same group of reports as its event page", () => {
+  const { outlineAfterAppend, reportJump } = historyProjection;
   const report = outlineAfterAppend.items.find(({ kind }) => kind === "report");
-  assert.deepEqual(report?.report, {
-    workerName: "Worker A",
-    kind: "turn-ended",
-    requiresUser: false,
-    outcome: "completed",
-    count: 1,
+  assert.equal(reportJump.path, REMOTE_ROUTE.events);
+  assert.equal(reportJump.query.cursor, report.pageCursor);
+  const event = reportJump.response.events.find(({ id }) => id === report.eventId);
+  const parts = event.worker_reports.parts;
+  const { workerName, kind, requiresUser, outcome } = parts[2];
+  assert.equal(workerName, "Worker C");
+  assert.deepEqual(report.report, {
+    workerName,
+    kind,
+    requiresUser,
+    ...(outcome && { outcome }),
+    count: parts.length,
   });
   assert.equal(report.userPreview, undefined);
+});
+
+test("history sources resolve only the indexed image through their event page", () => {
+  const { outlineAfterAppend, summary, imageJump, unavailableImageReferences } = historyProjection;
   const image = summary.response.sources.rows.find(({ kind }) => kind === "image");
   const row = outlineAfterAppend.items.find(({ eventId }) => eventId === image.anchor.eventId);
   assert.equal(row.userPreview, "screenshot.png");
@@ -193,7 +203,43 @@ test("history projection keeps report labels and resolves images through their e
   assert.equal(image.imageId, undefined);
   assert.deepEqual(imageJump.query, { sessionId: image.anchor.sessionId, cursor: row.pageCursor });
   const event = imageJump.response.events.find(({ id }) => id === image.anchor.eventId);
-  assert.match(event.images[image.imageIndex].id, /^session-image-v1-[a-f0-9-]{36}$/u);
+  assert.equal(image.imageIndex, 1);
+  assert.equal(
+    event.images[image.imageIndex].id,
+    "session-image-v1-18c19ecb-0833-46d1-a97f-cbb29f9a1322",
+  );
+  for (const { imageIndex, images } of unavailableImageReferences) {
+    assert.ok(images[0].id);
+    assert.equal(images[imageIndex]?.id, undefined);
+  }
+});
+
+test("history summary distinguishes groups outside Git and missing worktrees with deletion counts", () => {
+  const { summary, changesWithDeletedFiles } = historyProjection;
+  const { changes } = changesWithDeletedFiles;
+  const [outside, missing] = changes.rows;
+  assert.deepEqual(
+    changes.rows.map(({ rootStatus }) => rootStatus),
+    historyProjectionContract.summary.rootStatuses,
+  );
+  assert.equal(outside.root, "");
+  assert.equal(outside.branch, null);
+  assert.deepEqual([outside.files, outside.added, outside.removed], [1, 0, 0]);
+  assert.ok(missing.root && missing.branch);
+  assert.deepEqual([missing.files, missing.added, missing.removed], [1, 0, 12]);
+  assert.ok(
+    missing.fileRows[0].anchor.pageCursor.startsWith(historyProjectionContract.jumpCursorPrefix),
+  );
+  for (const group of changes.rows) {
+    assert.equal(group.files, group.fileRows.length);
+    assert.deepEqual(
+      group.fileRows.map(({ deleted, added, removed }) => [deleted, added, removed]),
+      [[true, group.added, group.removed]],
+    );
+  }
+  assert.equal(changes.total, 2);
+  assert.equal(summary.response.changes.rows[0].rootStatus, undefined);
+  assert.equal(summary.response.changes.rows[0].fileRows[0].deleted, undefined);
 });
 
 test("history summary pages keep group totals and distinguish coverage warnings from route errors", () => {
@@ -251,10 +297,19 @@ test("history summary pages keep group totals and distinguish coverage warnings 
   for (const result of [
     historyProjection.stalePage,
     historyProjection.staleJumpAfterBranchSwitch,
+    historyProjection.staleJumpAfterRestart,
   ]) {
     assert.equal(result.status, REMOTE_ERROR_CONTRACT.historySourceStale.http.status);
     assert.equal(result.body.error, historyProjectionContract.staleError);
   }
+});
+
+test("history jump examples distinguish a stale signed cursor from malformed input", () => {
+  const { parentJump, staleJumpAfterRestart, invalidJumpFormat } = historyProjection;
+  assert.deepEqual(staleJumpAfterRestart.query, parentJump.query);
+  assert.ok(invalidJumpFormat.query.cursor.startsWith(historyProjectionContract.jumpCursorPrefix));
+  assert.equal(invalidJumpFormat.status, REMOTE_ERROR_CONTRACT.invalidCursor.http.status);
+  assert.equal(invalidJumpFormat.body.error, REMOTE_ERROR_CODES.invalidCursor);
 });
 
 type SessionStateSample = {

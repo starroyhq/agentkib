@@ -153,10 +153,17 @@ it.each(["devin", "antigravity"] as const)(
     expect(screen.queryByText("Queued messages")).not.toBeInTheDocument();
     const pause = screen.getByRole("button", { name: "Pause queue" });
     expect(pause).toBeEnabled();
-    expect(pause).toHaveTextContent(/^$/);
+    expect(pause).toHaveTextContent("Pause queue");
     expect(pause).toHaveAttribute("title", "Pause queue");
     expect(list).not.toContainElement(pause);
-    expect(list.parentElement?.firstElementChild).toBe(list);
+    const region = screen.getByRole("region", { name: "Queued messages" });
+    expect(region).toContainElement(list);
+    expect(pause.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(
+      within(list)
+        .getAllByRole("listitem")
+        .map((row) => row.firstElementChild?.textContent),
+    ).toEqual(["1", "2"]);
     expect(read).toHaveBeenCalledWith("session", agent, expect.any(AbortSignal));
     expect(screen.getAllByRole("button", { name: /Steer/ })[0]).toBeDisabled();
     expect(screen.getAllByRole("button", { name: "Remove" })[1]).toBeDisabled();
@@ -180,7 +187,8 @@ it.each(["devin", "antigravity"] as const)(
     await user.click(screen.getByRole("button", { name: "Pause queue" }));
     expect(state.runSessionAction).toHaveBeenLastCalledWith("queue-pause", undefined);
     const resume = await screen.findByRole("button", { name: "Resume queue" });
-    expect(resume).toHaveTextContent(/^$/);
+    expect(resume).toHaveTextContent("Resume queue");
+    expect(region).toHaveAttribute("data-tone", "paused");
     expect(resume).toHaveAttribute("title", "Resume queue");
     expect(list).not.toContainElement(resume);
     expect(screen.queryByText("Queue paused")).not.toBeInTheDocument();
@@ -191,7 +199,7 @@ it.each(["devin", "antigravity"] as const)(
   },
 );
 
-it("keeps a single item visible through an automatic reread and retries a failed read from its row", async () => {
+it("keeps a single item visible through an automatic reread and retries a failed read from the whole queue control", async () => {
   state = session({ ...state.capabilities!.features, "queue-pause": available });
   const read = vi.mocked(state.client.sessionQueue);
   render(<SessionSendQueue session={state} agent="devin" />);
@@ -211,7 +219,17 @@ it("keeps a single item visible through an automatic reread and retries a failed
   await act(async () => rejectRead(new Error("queue read failed")));
   const retry = await screen.findByRole("button", { name: "Retry" });
   expect(retry).toBeEnabled();
+  expect(retry).toHaveAttribute("title", "Retry");
+  expect(screen.getByRole("region", { name: "Queued messages" })).toHaveAttribute(
+    "data-tone",
+    "retry",
+  );
   expect(list).not.toContainElement(retry);
+  expect(
+    within(list)
+      .getAllByRole("button")
+      .every((button) => button.hasAttribute("disabled")),
+  ).toBe(true);
   read.mockResolvedValueOnce({
     data: [{ id: "item-2", status: "pending", text: "updated queue" }],
   });
@@ -220,6 +238,35 @@ it("keeps a single item visible through an automatic reread and retries a failed
   expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Pause queue" })).toBeEnabled();
   expect(state.runSessionAction).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["zh-CN", "暂停队列", "队列"],
+  ["zh-Hant", "暫停佇列", "佇列"],
+  ["en-US", "Pause queue", "Queue"],
+  ["ja-JP", "キューを一時停止", "キュー"],
+] as const)(
+  "keeps the full queue action name with the compact label in %s",
+  async (locale, label, short) => {
+    state = session({ ...state.capabilities!.features, "queue-pause": available });
+    state.locale = locale;
+    render(<SessionSendQueue session={state} agent="devin" />);
+    const pause = await screen.findByRole("button", { name: label });
+    expect(pause).toHaveAttribute("title", label);
+    expect(within(pause).getByText(short, { exact: true })).toHaveAttribute("aria-hidden", "true");
+    expect(within(pause).getByText(label, { exact: true })).toHaveAttribute("aria-hidden", "true");
+  },
+);
+
+it("offers retry beside the short error when the first queue read fails", async () => {
+  vi.mocked(state.client.sessionQueue).mockRejectedValueOnce(new Error("queue read failed"));
+  render(<SessionSendQueue session={state} agent="devin" />);
+  const retry = await screen.findByRole("button", { name: "Retry" });
+  expect(retry).toBeEnabled();
+  expect(screen.getByRole("status")).toBeVisible();
+  expect(screen.queryByRole("listitem")).not.toBeInTheDocument();
+  await userEvent.click(retry);
+  expect(await screen.findByRole("listitem")).toHaveTextContent("run the tests next");
 });
 
 it("keeps queue pause available when a scheduled quota recovery has no resume action", async () => {
@@ -392,6 +439,9 @@ it.each([
   const list = await screen.findByRole("list", { name: label });
   expect(within(list).getByRole("listitem")).toHaveTextContent("run the tests next");
   expect(screen.queryByText(label)).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: /Pause queue|Resume queue/ }),
+  ).not.toBeInTheDocument();
 });
 
 describe("DSH queued messages above the composer", () => {

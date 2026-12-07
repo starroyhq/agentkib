@@ -89,8 +89,7 @@ export function SessionOperations({
   const Settings = connection?.Settings;
   const Terminal = connection?.terminal?.Panel;
   const managementUnavailable = connectionManagementUnavailableReason(access, locale);
-  const residentManagedProcess =
-    live?.sessionId === selected && live.executionMode === "claude-managed";
+  const currentLive = live?.sessionId === selected ? live : undefined;
   const panels = useSessionPanels();
   const [localTerminalOpen, setLocalTerminalOpen] = useState(false);
   const terminalOpen = panels?.terminalOpen ?? localTerminalOpen;
@@ -137,7 +136,7 @@ export function SessionOperations({
                 key={`${managementUnavailable ? "read-only" : "owner"}:${open ? "open" : "closed"}`}
                 locale={locale}
                 unavailableReason={managementUnavailable}
-                residentManagedProcess={residentManagedProcess}
+                live={currentLive}
               />
             )}
             {provider?.projectAgent?.lead && (kind === "web" || access?.device?.manage) && (

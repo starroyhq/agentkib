@@ -20,7 +20,7 @@ type ConnectionPlatform = Pick<SessionPlatform, "desktop" | "components">;
 type ConnectionSettingsProps = {
   locale: InteractionLocale;
   unavailableReason?: string;
-  residentManagedProcess?: boolean;
+  live?: Pick<Live, "executionMode"> | null;
 };
 
 export type SessionTerminalPanelProps = {

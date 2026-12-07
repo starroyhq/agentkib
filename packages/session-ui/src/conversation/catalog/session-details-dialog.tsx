@@ -75,9 +75,9 @@ function useSessionNativeContext({
   summaryOnly?: boolean;
 }) {
   const [context, setContext] = useState<{ key: string; value?: NativeContext }>();
-  const isCodex = current?.agent === "codex";
-  const hasNativeContext = isCodex || current?.agent === "claude-code";
-  const shouldFetch = active && (isCodex || !summaryOnly);
+  const hasCreationBranchContext = current?.agent === "codex";
+  const hasNativeContext = hasCreationBranchContext || current?.agent === "claude-code";
+  const shouldFetch = active && (hasCreationBranchContext || !summaryOnly);
   const contextKey = `${access?.device?.id ?? ""}:${current?.id ?? ""}`;
   const hasRequest = typeof client?.request === "function";
   useEffect(() => {
@@ -124,7 +124,57 @@ function useSessionNativeContext({
     access?.status === "approved" &&
     !nativeContext;
   const showContextSkeleton = useDelayedBusy(loadingContext);
-  return { isCodex, hasNativeContext, nativeContext, loadingContext, showContextSkeleton };
+  return {
+    hasCreationBranchContext,
+    hasNativeContext,
+    nativeContext,
+    loadingContext,
+    showContextSkeleton,
+  };
+}
+
+function NativeCreationContextFields({
+  c,
+  native,
+  showBranch,
+  compact = false,
+}: {
+  c: (typeof catalogCopy)[keyof typeof catalogCopy];
+  native: ReturnType<typeof useSessionNativeContext>;
+  showBranch: boolean;
+  compact?: boolean;
+}) {
+  const dtClass = compact ? "text-muted-foreground" : undefined;
+  const ddMonoClass = compact ? "mb-0 min-w-0 break-all font-mono text-foreground" : "break-all";
+  const ddClass = compact ? "mb-0 min-w-0 break-all text-foreground" : "break-all";
+  return (
+    <>
+      <dt className={dtClass}>{c.executionDirectory}</dt>
+      <dd className={ddMonoClass}>{renderNativeValue(c, native, native.nativeContext?.cwd)}</dd>
+      <dt className={dtClass}>{c.codexProjectId}</dt>
+      <dd className={ddMonoClass}>
+        {renderNativeValue(c, native, native.nativeContext?.projectId)}
+      </dd>
+      {showBranch && (
+        <>
+          <dt className={dtClass}>{c.branchAtCreation}</dt>
+          <dd className={ddClass}>
+            {renderNativeValue(c, native, native.nativeContext?.branchAtCreation)}
+          </dd>
+        </>
+      )}
+    </>
+  );
+}
+
+function NativeCreationContextNote({
+  c,
+  className,
+}: {
+  c: (typeof catalogCopy)[keyof typeof catalogCopy];
+  className?: string;
+}) {
+  return <p className={className}>{c.codexContextNote}</p>;
 }
 
 function renderNativeValue(
@@ -202,12 +252,13 @@ export function SessionInfoGroup({
   const model = currentLive?.model?.trim();
   const workspacePath = currentWorkspace?.path?.trim();
   const workspaceName = currentWorkspace?.name?.trim();
-  const branchValue = native.isCodex
+  const branchValue = native.hasCreationBranchContext
     ? native.nativeContext?.available
       ? native.nativeContext.branchAtCreation?.trim()
       : undefined
     : current.git_branch?.trim();
-  const showBranchRow = Boolean(branchValue) || (native.isCodex && native.loadingContext);
+  const showBranchRow =
+    Boolean(branchValue) || (native.hasCreationBranchContext && native.loadingContext);
   const originText =
     current.origin === "auxiliary"
       ? c.auxiliarySource
@@ -261,10 +312,10 @@ export function SessionInfoGroup({
       {showBranchRow && (
         <OperationRow className="min-h-11 justify-between gap-3 py-2.5">
           <span className="shrink-0 text-sm text-muted-foreground">
-            {native.isCodex ? c.branchAtCreation : c.branch}
+            {native.hasCreationBranchContext ? c.branchAtCreation : c.branch}
           </span>
           <span className="min-w-0 truncate text-right font-mono text-xs text-foreground">
-            {native.isCodex
+            {native.hasCreationBranchContext
               ? renderNativeValue(c, native, native.nativeContext?.branchAtCreation)
               : branchValue}
           </span>
@@ -302,25 +353,13 @@ export function SessionInfoGroup({
               </dd>
             </>
           )}
-          {native.isCodex && (
-            <>
-              <dt className="text-muted-foreground">{c.executionDirectory}</dt>
-              <dd className="mb-0 min-w-0 break-all font-mono text-foreground">
-                {renderNativeValue(c, native, native.nativeContext?.cwd)}
-              </dd>
-              <dt className="text-muted-foreground">{c.codexProjectId}</dt>
-              <dd className="mb-0 min-w-0 break-all font-mono text-foreground">
-                {renderNativeValue(c, native, native.nativeContext?.projectId)}
-              </dd>
-              {!showBranchRow && (
-                <>
-                  <dt className="text-muted-foreground">{c.branchAtCreation}</dt>
-                  <dd className="mb-0 min-w-0 break-all text-foreground">
-                    {renderNativeValue(c, native, native.nativeContext?.branchAtCreation)}
-                  </dd>
-                </>
-              )}
-            </>
+          {native.hasCreationBranchContext && (
+            <NativeCreationContextFields
+              c={c}
+              native={native}
+              showBranch={!showBranchRow}
+              compact
+            />
           )}
           {current.workspace_id && (
             <>
@@ -365,8 +404,8 @@ export function SessionInfoGroup({
             </>
           )}
         </dl>
-        {native.isCodex && (
-          <p className="text-xs leading-5 text-muted-foreground">{c.codexContextNote}</p>
+        {native.hasCreationBranchContext && (
+          <NativeCreationContextNote c={c} className="text-xs leading-5 text-muted-foreground" />
         )}
         {t?.scope && <p className="text-xs leading-5 text-muted-foreground">{t.scope}</p>}
       </OperationDisclosure>
@@ -432,15 +471,8 @@ export function SessionDetailsDialog({
         <dd>{formatCatalogTime(current?.updated_at)}</dd>
         <dt>{c.created}</dt>
         <dd>{formatCatalogTime(current?.created_at)}</dd>
-        {native.isCodex ? (
-          <>
-            <dt>{c.executionDirectory}</dt>
-            <dd className="break-all">{nativeValue(native.nativeContext?.cwd)}</dd>
-            <dt>{c.codexProjectId}</dt>
-            <dd className="break-all">{nativeValue(native.nativeContext?.projectId)}</dd>
-            <dt>{c.branchAtCreation}</dt>
-            <dd className="break-all">{nativeValue(native.nativeContext?.branchAtCreation)}</dd>
-          </>
+        {native.hasCreationBranchContext ? (
+          <NativeCreationContextFields c={c} native={native} showBranch />
         ) : (
           <>
             <dt>{c.branch}</dt>
@@ -474,7 +506,7 @@ export function SessionDetailsDialog({
         <dt>{t.status}</dt>
         <dd>{online ? liveText : t.unknown}</dd>
       </dl>
-      {native.isCodex && <p>{c.codexContextNote}</p>}
+      {native.hasCreationBranchContext && <NativeCreationContextNote c={c} />}
       <p>{t.scope}</p>
     </SessionDialog>
   );

@@ -1,3 +1,4 @@
+import type { Live } from "@agentkib/web-client";
 import { useEffect, useState } from "react";
 import { useDelayedBusy } from "../../delayed-busy";
 import type { InteractionLocale as Locale } from "../../interaction-model";
@@ -75,19 +76,22 @@ function statusOf(value: unknown): BackgroundTasksStatus | undefined {
 export function ClaudeBackgroundSetting({
   locale,
   unavailableReason,
-  residentManagedProcess = false,
+  live,
+  residentManagedProcess,
 }: {
   locale: Locale;
   unavailableReason?: string;
+  live?: Pick<Live, "executionMode"> | null;
   residentManagedProcess?: boolean;
 }) {
   const { desktop } = useSessionPlatform();
+  const isResident = residentManagedProcess ?? live?.executionMode === "claude-managed";
   return desktop ? (
     <ClaudeBackgroundTasks
       locale={locale}
       desktop={desktop}
       unavailableReason={unavailableReason}
-      residentManagedProcess={residentManagedProcess}
+      residentManagedProcess={isResident}
     />
   ) : null;
 }

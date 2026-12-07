@@ -52,7 +52,7 @@ Devin sends its usage-limit continuation directly. A scheduled continuation can 
 #### Known limitations
 
 - **Existing Codex Project Agents.** If a Project Agent stopped receiving reports in v0.36.3–v0.37.9, send one message in that conversation after updating. Delivery resumes and any waiting reports are delivered once.
-- **Handing back an idle Codex Project Agent.** A handback request is explicitly rejected after AgentKib has retired the idle process. This will be fixed in 0.37.11. To stop receiving reports, pause or cancel the Project Agent.
+- **Handing back an idle Codex Project Agent.** A handback request is explicitly rejected after AgentKib has retired the idle process. This will be fixed in 0.38.0. To stop receiving reports, pause or cancel the Project Agent.
 
 <a id="updating-to-0379"></a>
 
@@ -205,7 +205,7 @@ Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍�
 #### 已知限制
 
 - **存量 Codex 项目 Agent。** 如果某个会话在 v0.36.3–v0.37.9 期间已停收汇报，升级后向该会话发送一条消息即可恢复接收。此前待投的汇报会随后补送一次。
-- **闲置回收后交还 Codex 项目 Agent。** 闲置回收后台进程后，显式交还会被明确拒绝，0.37.11 修复。要停收汇报，请使用「暂停」或「取消项目 Agent」。
+- **闲置回收后交还 Codex 项目 Agent。** 闲置回收后台进程后，显式交还会被明确拒绝，0.38.0 修复。要停收汇报，请使用「暂停」或「取消项目 Agent」。
 
 <a id="更新至-0379"></a>
 

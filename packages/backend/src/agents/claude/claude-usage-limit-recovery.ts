@@ -19,6 +19,7 @@ export function continueClaudeAfterLimit(
   text: string,
   now: number,
   accountKey: string | null | undefined,
+  hasPendingPersonalSend: () => boolean,
 ): "continued" | "off" | "wait" | "never" {
   const limit = state.usageLimit;
   if (!limit || !state.paused || state.reason !== "usage-limit") return "never";
@@ -70,7 +71,8 @@ export function continueClaudeAfterLimit(
   }
   // A replacement account releases queued work without injecting a synthetic continue.
   const continues = !state.queueResumeRequired;
-  if (!changed && continues && !waiting && !goalResumes)
+  // A direct send accepted during login hold can still be waiting behind a user stop.
+  if (!changed && continues && !waiting && !goalResumes && !hasPendingPersonalSend())
     state.work.push({
       id: randomUUID(),
       requestId: randomUUID(),

@@ -14,6 +14,8 @@ node packages/runtime-protocol/scripts/generate-remote-contract.mjs --dart-outpu
 - **最低版本**记录各协议仍支持的下界。当前本机运行时握手和会话控制都要求双方的版本一致。主机探测分开处理，旧托管 Web 可以从 `GET /info` 读到 `protocolVersion: 1`，会话协商读取 `conversationProtocolVersion`。
 - **能力标志**用来启用单项功能。客户端应先确认主版本，再读取 `/access` 的能力及版本，例如 `readStateVersion`、`pendingInteractions.version` 和 `taskSummaryVersion`。字段缺失时按该能力不可用处理。设备权限仍由主机检查。
 
+会话目录行的 `projectAgent` 和会话详情的 `capabilities.provider.projectAgent` 都是宿主按自身平台生效后的值，客户端直接使用宿主返回的能力。
+
 路由声明中的 `lan` 表示该方法允许通过局域网跨源预检，实际请求仍受鉴权、授权及传输限制。`control` 表示使用控制协议及回执。IPC 和 WebSocket 各自有更窄的放行规则。
 
 D16 二期全会话提纲和 D17 摘要共用一份历史投影。宿主仅在实现接通后通过各自的 `/access` 能力开放。 [会话提纲与摘要契约](history-projection.md)

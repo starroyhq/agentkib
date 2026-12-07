@@ -1,3 +1,4 @@
+import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
 import type { LaneHost } from "./orchestration/lane-host";
@@ -35,6 +36,7 @@ import {
   PROJECT_AGENT_ASSIGN_BATCH_MAX,
   PROJECT_AGENT_MAX_WORKERS,
   parseClaudeSlashCommand,
+  sessionProjectAgentPlatformSupported,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
   type RemoteErrorCode,
@@ -435,6 +437,13 @@ export class OrchestrationService {
   }
 
   #providerBlock(agent: string | undefined) {
+    if (
+      !sessionProjectAgentPlatformSupported(
+        agent,
+        this.lanes.projectAgentPlatform ?? PROJECT_AGENT_HOST_PLATFORM,
+      )
+    )
+      return REMOTE_ERROR_CODES.platformUnsupported;
     if (this.lanes.providerEnabled?.(agent) === false) return REMOTE_ERROR_CODES.sessionUnavailable;
     if (agent === "antigravity" && this.lanes.antigravityAcpEnabled !== true)
       return REMOTE_ERROR_CODES.antigravityAcpDisabled;

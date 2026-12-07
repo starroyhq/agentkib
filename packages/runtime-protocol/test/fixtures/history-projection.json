@@ -1,0 +1,217 @@
+{
+  "legacyAccess": { "status": "approved" },
+  "capableAccess": {
+    "status": "approved",
+    "sessionHistoryOutline": true,
+    "sessionSummary": true
+  },
+  "features": {
+    "historyOutline": { "available": true },
+    "historyChanges": { "available": true },
+    "historySources": { "available": true }
+  },
+  "outline": {
+    "request": { "sessionId": "parent-session" },
+    "response": {
+      "historyVersion": "snapshot-0",
+      "complete": false,
+      "warnings": [],
+      "items": [
+        {
+          "eventId": "event-29728",
+          "turnId": "turn-17",
+          "timestamp": "2026-12-03T05:00:00Z",
+          "userPreview": "补回归测试",
+          "assistantPreview": "已加回归",
+          "pageCursor": "ho1-parent-page-evidence"
+        }
+      ],
+      "nextCursor": "projection-outline-page-2"
+    }
+  },
+  "outlineAfterAppend": {
+    "historyVersion": "snapshot-2",
+    "complete": true,
+    "warnings": [],
+    "items": [
+      {
+        "eventId": "event-29728",
+        "turnId": "turn-17",
+        "timestamp": "2026-12-03T05:00:00Z",
+        "userPreview": "补回归测试",
+        "assistantPreview": "已加回归",
+        "pageCursor": "ho1-parent-page-evidence"
+      },
+      {
+        "eventId": "event-32220",
+        "turnId": null,
+        "timestamp": null,
+        "userPreview": "记录验收结果",
+        "pageCursor": "ho1-parent-later-evidence"
+      }
+    ],
+    "nextCursor": null
+  },
+  "summary": {
+    "request": { "sessionId": "parent-session" },
+    "response": {
+      "historyVersion": "snapshot-1",
+      "complete": true,
+      "warnings": ["edit-result-unverified", "shell-edits-untracked"],
+      "changes": {
+        "available": true,
+        "total": 2,
+        "rows": [
+          {
+            "id": "repo-group-1",
+            "root": "example-worktree",
+            "branch": "main",
+            "files": 2,
+            "added": 7,
+            "removed": 2,
+            "fileRows": [
+              {
+                "path": "lib/example.dart",
+                "added": 5,
+                "removed": 2,
+                "sessions": [
+                  { "sessionId": "parent-session" },
+                  {
+                    "sessionId": "parent-session",
+                    "subagentId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                  }
+                ],
+                "anchor": {
+                  "sessionId": "parent-session",
+                  "subagentId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "eventId": "event-child-1",
+                  "pageCursor": "ho1-child-page-evidence"
+                }
+              }
+            ]
+          }
+        ],
+        "nextCursor": "projection-changes-page-2"
+      },
+      "sources": {
+        "available": true,
+        "total": 3,
+        "rows": [
+          { "kind": "image", "title": "图片 1", "imageId": "history-image-1" },
+          {
+            "kind": "link",
+            "title": "验收",
+            "url": "https://example.test/check",
+            "anchor": {
+              "sessionId": "parent-session",
+              "eventId": "event-29728",
+              "pageCursor": "ho1-parent-page-evidence"
+            }
+          },
+          { "kind": "search", "title": "历史页回放" }
+        ],
+        "nextCursor": null
+      }
+    }
+  },
+  "changesNextPage": {
+    "request": {
+      "sessionId": "parent-session",
+      "section": "changes",
+      "cursor": "projection-changes-page-2"
+    },
+    "response": {
+      "historyVersion": "snapshot-1",
+      "complete": true,
+      "warnings": ["edit-result-unverified", "shell-edits-untracked"],
+      "changes": {
+        "available": true,
+        "total": 2,
+        "rows": [
+          {
+            "id": "repo-group-1",
+            "root": "example-worktree",
+            "branch": "main",
+            "files": 2,
+            "added": 7,
+            "removed": 2,
+            "fileRows": [
+              {
+                "path": "test/example_test.dart",
+                "added": 2,
+                "removed": 0,
+                "sessions": [{ "sessionId": "parent-session" }]
+              }
+            ]
+          }
+        ],
+        "nextCursor": null
+      }
+    }
+  },
+  "parentJump": {
+    "path": "/events",
+    "query": { "sessionId": "parent-session", "cursor": "ho1-parent-page-evidence" },
+    "response": {
+      "events": [
+        {
+          "id": "event-29728",
+          "kind": "user-message",
+          "turn_id": "turn-17",
+          "content": "补回归测试",
+          "attachment_count": 0,
+          "truncated": false
+        }
+      ],
+      "warnings": []
+    }
+  },
+  "childJump": {
+    "path": "/subagent/events",
+    "query": {
+      "sessionId": "parent-session",
+      "subagentId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "cursor": "ho1-child-page-evidence"
+    },
+    "response": {
+      "version": 1,
+      "sessionId": "parent-session",
+      "subagentId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "epoch": "child-history-epoch",
+      "events": [
+        {
+          "id": "event-child-1",
+          "kind": "tool-summary",
+          "tool_name": "Edit",
+          "attachment_count": 0,
+          "truncated": false
+        }
+      ],
+      "warnings": []
+    }
+  },
+  "partiallyAvailable": {
+    "historyVersion": "snapshot-3",
+    "complete": true,
+    "warnings": ["source-records-partial"],
+    "changes": { "available": true, "total": 0, "rows": [], "nextCursor": null },
+    "sources": {
+      "available": false,
+      "reason": "history-projection-unavailable",
+      "total": 0,
+      "rows": [],
+      "nextCursor": null
+    }
+  },
+  "antigravityWithoutAcp": {
+    "features": {
+      "historyOutline": { "available": false, "reason": "antigravity-acp-disabled" },
+      "historyChanges": { "available": false, "reason": "antigravity-acp-disabled" },
+      "historySources": { "available": false, "reason": "antigravity-acp-disabled" }
+    },
+    "status": 404,
+    "body": { "error": "history-projection-unavailable" }
+  },
+  "stalePage": { "status": 409, "body": { "error": "history-source-stale" } },
+  "staleJumpAfterBranchSwitch": { "status": 409, "body": { "error": "history-source-stale" } }
+}

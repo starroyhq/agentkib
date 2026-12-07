@@ -397,6 +397,7 @@ type CodexSessionHost = {
     textItem?: Record<string, unknown>,
   ) => void;
   isSessionObserved?(sessionId: string): boolean | undefined;
+  hasRegisteredLead?(sessionId: string): boolean;
   catalogChanged?(): void;
   hasLaneObserver(): boolean;
   observeLane(notify: (observer: LaneObserver) => void): void;
@@ -7101,7 +7102,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         const left = runner.observed && !observed;
         runner.observed ||= observed;
         const live = runner.state.snapshot(this.host.runtimeBootId, false);
-        // Leaving releases ownership after this turn, even if its longer-lived goal remains active.
+        // Leaving retires the runner after this turn, even if its longer-lived goal remains active.
         if (
           live.status !== "idle" ||
           live.activity ||
@@ -7111,8 +7112,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           continue;
         }
         runner.idleSince ??= Date.now();
-        if (!left && (runner.idleSince === null || Date.now() - runner.idleSince < 60_000))
-          continue;
+        if (!left && Date.now() - runner.idleSince < 60_000) continue;
         runner.retiring = true;
         try {
           await this.#closeManagedRunner(id, runner, () => {
@@ -7121,7 +7121,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
               (record) => record.id === id,
             );
             if (latest) {
-              latest.released = true;
+              latest.released ||= !this.host.hasRegisteredLead?.(id);
               latest.snapshot = {
                 ...latest.snapshot,
                 status: "idle",

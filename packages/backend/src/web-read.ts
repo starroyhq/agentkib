@@ -234,7 +234,7 @@ export class WebReadRequests {
       OrchestrationService,
       "checkDeferredCodexSend" | "deferredCodexSendResult"
     > &
-      Partial<Pick<OrchestrationService, "userDelegationPaused">>,
+      Partial<Pick<OrchestrationService, "userDelegationPaused" | "leadPauseReason">>,
     private readonly readCatalogCheckouts: CatalogCheckoutRead = readCatalogCheckoutFacts,
     private readonly providerPolicy = new ProviderPolicy(dataDir, environment),
   ) {
@@ -250,6 +250,7 @@ export class WebReadRequests {
       runtimeBootId: this.#bootId,
       publishConversationEvent,
       isSessionObserved,
+      hasRegisteredLead: (id) => deferredCodex?.leadPauseReason?.(id) !== undefined,
       catalogChanged,
       hasLaneObserver: () => this.#laneObserver !== undefined,
       observeLane: (notify) => this.#observeLane(notify),

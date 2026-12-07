@@ -1334,6 +1334,170 @@ describe("a Codex Project Agent's thread", () => {
     );
   });
 
+  it.each(["idle retirement", "explicit release", "external writer"] as const)(
+    "routes a Worker completion to the Codex Lead after %s",
+    async (scenario) => {
+      vi.useFakeTimers();
+      const f = fixture(true);
+      const sessionId = f.summary.id;
+      expect(await f.send()).toMatchObject({ accepted: true });
+      f.servers.at(-1)!.complete();
+      await vi.waitFor(async () => expect(await f.live()).toMatchObject({ status: "idle" }));
+      await f.web.closeAsync();
+
+      const workerId = "offline-worker";
+      saveManagedRecord(f.root, {
+        ...readManagedRecord(f.root, sessionId)!,
+        id: workerId,
+        native_id: null,
+        adopted: false,
+      });
+      writeFileSync(
+        path.join(f.root, "preferences.json"),
+        JSON.stringify({ session_index_enabled: false, session_content_search_enabled: false }),
+      );
+      vi.spyOn(McpHub.prototype, "start").mockResolvedValue();
+      vi.spyOn(RemoteAgent.prototype, "start").mockResolvedValue();
+      const observe = vi.spyOn(WebReadRequests.prototype, "observeLanes");
+      const backend = new TypeScriptBackend({ HOME: f.home, CODEX_HOME: f.home, PATH: f.bin });
+      cleanups.push(() => backend.closeAsync());
+
+      const rpc = async (method: string, params: unknown) => {
+        const response = await backend.handleAsync({
+          jsonrpc: "2.0",
+          id: randomUUID(),
+          method,
+          params,
+        });
+        expect(response.error).toBeUndefined();
+        return response.result;
+      };
+      const deviceId = "agentkib-local-owner";
+      const lead = (operation: string, fields: Record<string, unknown> = {}) =>
+        rpc("session.request", {
+          host: { target: "claude-code", request: { operation, sessionId, deviceId, ...fields } },
+        });
+      const codex = (request: Record<string, unknown>) =>
+        rpc("session.request", {
+          host: { request: { sessionId, experimentalEnabled: true, ...request } },
+        });
+      await rpc("backend.initialize", { dataDir: f.root });
+      expect(await lead("lead-assign-workers", { workers: [workerId] })).toMatchObject({
+        capable: true,
+        lead: { workers: [{ sessionId: workerId }] },
+      });
+      const state = (await codex({ operation: "live" })) as Record<string, unknown>;
+      expect(
+        await codex({
+          operation: "send",
+          requestId: randomUUID(),
+          deviceId,
+          runtimeBootId: state.runtimeBootId,
+          expectedRevision: state.revision,
+          text: "Start the unattended Lead",
+        }),
+      ).toMatchObject({ accepted: true });
+      const oldRunner = f.servers.at(-1)!;
+      oldRunner.complete();
+      await vi.waitFor(async () =>
+        expect(await codex({ operation: "live" })).toMatchObject({ status: "idle" }),
+      );
+      if (scenario === "explicit release") {
+        expect(
+          await rpc("session.request", {
+            host: {
+              target: "codex",
+              request: { operation: "release", sessionId, requestId: randomUUID(), deviceId },
+            },
+          }),
+        ).toMatchObject({ accepted: true, released: true });
+      } else {
+        await vi.advanceTimersByTimeAsync(61_000);
+      }
+      expect(oldRunner.closed).toBe(true);
+      acquireManagedSessionLease(f.root, sessionId)();
+      const coldResumeCount = () => f.methods.filter((method) => method === "thread/resume").length;
+      const previousResumes = coldResumeCount();
+      expect(await lead("lead-status")).toMatchObject({
+        lead: { workers: [{ sessionId: workerId }] },
+      });
+      if (scenario === "idle retirement")
+        expect(await codex({ operation: "live" })).toMatchObject({
+          status: "idle",
+          sendEnabled: true,
+        });
+      const outsideWriter = (() => {
+        if (scenario !== "external writer") return;
+        const dir = path.join(f.home, "thread-writer-locks");
+        mkdirSync(dir, { recursive: true });
+        return acquirePortableFileLease(path.join(dir, nativeId + ".lock"));
+      })();
+      if (outsideWriter) cleanups.push(outsideWriter);
+
+      const terminalReport = () =>
+        f.requests.filter(
+          ({ method, params }) =>
+            method === "turn/start" && JSON.stringify(params).includes("Synthetic terminal reply"),
+        );
+      const observer = observe.mock.lastCall![0]!;
+      const completeWorker = () =>
+        observer.turnEnded(
+          workerId,
+          "worker-terminal",
+          "completed",
+          null,
+          undefined,
+          "Synthetic terminal reply",
+        );
+      const reportState = async () => {
+        const { lead: overview } = (await lead("lead-status")) as {
+          lead: { autoTurns: number; pendingReports: number };
+        };
+        return {
+          autoTurns: overview.autoTurns,
+          pendingReports: overview.pendingReports,
+          leadReleased: readManagedRecord(f.root, sessionId)?.released,
+          nativeReports: terminalReport().length,
+        };
+      };
+      completeWorker();
+      if (scenario !== "idle retirement") {
+        await vi.waitFor(async () =>
+          expect(await reportState()).toEqual({
+            autoTurns: 0,
+            pendingReports: 1,
+            leadReleased: scenario === "explicit release",
+            nativeReports: 0,
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(45_000);
+        expect(coldResumeCount()).toBe(previousResumes);
+        expect(terminalReport()).toHaveLength(0);
+        expect(await reportState()).toMatchObject({ pendingReports: 1 });
+        if (!outsideWriter) return;
+        outsideWriter();
+        await vi.advanceTimersByTimeAsync(45_000);
+      }
+      await vi.waitFor(
+        async () =>
+          expect(await reportState()).toEqual({
+            autoTurns: 1,
+            pendingReports: 0,
+            leadReleased: false,
+            nativeReports: 1,
+          }),
+        { timeout: 1_000 },
+      );
+      expect(coldResumeCount()).toBe(previousResumes + 1);
+      expect(
+        f.requests.filter(({ method }) => method === "thread/resume").at(-1)?.params,
+      ).toMatchObject({ threadId: nativeId });
+      completeWorker();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(terminalReport()).toHaveLength(1);
+    },
+  );
+
   it("coalesces cold reads for the same catalog and waits for a reader across directories", async () => {
     const catalog = new CodexCatalogCache<string>(3);
     const load = Array.from({ length: 5 }, () => Promise.withResolvers<string>());

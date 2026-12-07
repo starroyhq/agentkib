@@ -126,6 +126,14 @@ export function assertClaudeHostControlInput(value: Record<string, unknown>, boo
 
 // Only in-process Project Agent calls can request delegated dispatch.
 const workerControl = Symbol("claude-worker-control");
+const workerDecisionDispatch = Symbol("claude-worker-decision-dispatch");
+
+export function claudeWorkerDecisionInput(
+  value: Record<string, unknown>,
+  beforeDispatch: () => void,
+) {
+  return { ...value, [workerDecisionDispatch]: beforeDispatch };
+}
 
 export function claudeWorkerControlInput(value: Record<string, unknown>) {
   return ["send", "queue-add", "steer", "settings"].includes(String(value.operation))
@@ -212,15 +220,21 @@ export function claudeNativeDispatch(
   value: Record<string, unknown>,
   dispatch: () => void,
 ) {
-  if (!isClaudeWorkerControl(value)) return dispatch;
+  const worker = isClaudeWorkerControl(value);
+  const beforeDecisionDispatch = (value as { [workerDecisionDispatch]?: () => void })[
+    workerDecisionDispatch
+  ];
+  if (!worker && !beforeDecisionDispatch) return dispatch;
   return () => {
-    assertClaudeWorkerTaskWrite(
-      dataDir,
-      sessionId,
-      value.requestId,
-      value.deviceId,
-      value.operation === "send",
-    );
+    if (worker)
+      assertClaudeWorkerTaskWrite(
+        dataDir,
+        sessionId,
+        value.requestId,
+        value.deviceId,
+        value.operation === "send",
+      );
+    beforeDecisionDispatch?.();
     dispatch();
   };
 }

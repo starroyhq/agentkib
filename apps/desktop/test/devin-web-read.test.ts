@@ -571,8 +571,14 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
         reason: null,
         scope: defaultLeadScope(["workspace"]),
       });
-      const ended = Promise.withResolvers<void>();
-      f.web.observeLanes({ waiting: () => {}, turnEnded: () => ended.resolve() });
+      const initialEnded = Promise.withResolvers<string>();
+      const reportEnded = Promise.withResolvers<string>();
+      f.web.observeLanes({
+        waiting: () => {},
+        turnEnded: (_, turnId) => {
+          if (turnId) initialEnded.resolve(turnId);
+        },
+      });
       f.turn({ hold: true });
       await expect(f.send("Already running")).resolves.toMatchObject({ accepted: true });
       const reports = new MessageLeadReports({
@@ -592,7 +598,7 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
         operation: "queue-add",
       });
       f.turn();
-      await ended.promise;
+      const initialTurnId = await initialEnded.promise;
       const [session] = await f.web.serialScheduleList();
       const next = session!.next!;
       const attempt = {
@@ -604,6 +610,12 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
         deviceId,
       };
       const prepared = await f.web.serialSchedule({ operation: "schedule-prepare", ...attempt });
+      f.web.observeLanes({
+        waiting: () => {},
+        turnEnded: (_, turnId) => {
+          if (turnId && turnId !== initialTurnId) reportEnded.resolve(turnId);
+        },
+      });
       if (released) registry.remove(f.id);
       const result = await f.web.serialSchedule({
         ...attempt,
@@ -622,9 +634,8 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
         });
       } else {
         expect(result).toMatchObject({ accepted: true });
-        await vi.waitFor(() =>
-          expect(f.log("prompts.log")).toBe("Already running\nQueued report\n"),
-        );
+        await reportEnded.promise;
+        expect(f.log("prompts.log")).toBe("Already running\nQueued report\n");
       }
     },
   );

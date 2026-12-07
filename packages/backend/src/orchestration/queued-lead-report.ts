@@ -33,6 +33,7 @@ export function queuedLeadReportOrigin(
     )
     .get(originRequestId, sessionId);
   if (row?.marker) return typeof row.generation === "string" ? row.generation : null;
+  // Compatibility: Old queued reports may have only the original report request proof.
   const editedQueueItemId = row?.operation === "queue-update" ? itemId : undefined;
   return hasWorkerReportRequest(database, sessionId, originRequestId, editedQueueItemId)
     ? null

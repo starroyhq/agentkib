@@ -131,6 +131,35 @@ Claude 托管 Worker 的实时 `schedule.workerQueueRequiresResume` 说明宿主
 
 已结档案用 `GET /api/web/v1/user-todo`，带 `workspaceId`，可传 `kind`、`number`、`limit` 和上一页的 `nextCursor`（请求参数 `cursor`）。设备仅能读取已获授权的条目。[共享样例](../../packages/runtime-protocol/test/fixtures/user-todos.json)
 
+## 会话活动
+
+详情实时状态可带 `live.activities`。同一父会话内，同一个活动只占一个 `id`。主机归并实时观察和原生历史。状态补丁带此字段时整组替换，`[]` 清空，省略时保留当前组。完整快照省略此字段时，可以只用同一父会话中可用的旧 `live.subagents` 目录。只呈现目录已有的状态，有 `readable: true` 才提供该子代理的历史入口。旧目录可保留已报告的时序，客户端不从历史猜测终态。显式 `[]` 即便同时带了旧目录也保持为空。有 `activities` 时不把旧目录拼进去。旧宿主也可能发同形状的 `activities`，字段存在不保证主机已归并历史或补齐标题。
+
+宿主数组分两类：
+
+- 进行中（`starting`、`running`、`waiting-input`、`waiting-approval`）在前；
+- 其他（`completed`、`failed`、`stopped`、`unknown`）在后。
+
+同类内按活动时间倒序。活动时间取 `endedAt`，没有时取 `startedAt`。
+
+时间只用可核验的原生记录，不得用最后更新时间、观察时间或读取时间代替。没有可核验时间的活动排在本类最后；时间相同的保持宿主顺序。客户端不按时间重排。
+
+子代理的 `title` 依次取派发描述、子代理类型、截断后的首句。都不可用时传空字符串，由客户端显示本地化的「子代理」。后台命令取命令首段。继续沿用已登记的 `kind` 和 `status`。`unknown` 表示证据不足，活动面板不显示状态词。完成或失败需有对应的终态证据，派发工具返回不等于后台子代理结束。时间戳不可核实则省略，旧宿主的 `null` 同样视为缺少时间。
+
+桌面、Web 和手机按同一规则展示活动面板。产物来自原有产物接口，有产物时先展示「输出内容」。随后在「子代理」区域先展示 `subagent`，再展示 `background-task` 和 `terminal`。后两种共用一个顺序。客户端只做稳定分组，各组保持主机数组的相对顺序。共享样例中的 `panelOrder` 是分组后的预期活动 ID，仅用于验证展示顺序。
+
+`childId` 只在该子代理记录可读时给出，客户端以有无 `childId` 决定是否提供历史入口。它不必等于活动 `id`。
+
+同一次宿主启动内，一个活动从出现到结束只用一个 `id`：实时与历史之间、转录写入前后都不变。
+
+宿主重启后，同样的原生证据得出同样的 `id`。只有缺少调用 ID 的兜底情形，允许重启后变化一次。
+
+终端跟随的 `id` 只在一次绑定内稳定，不带 `childId`。
+
+选中项的 `id` 消失时，客户端关闭对应视图，不按名称或时间猜测对应关系。
+
+`actions.stop.available` 表示该项当前可请求停止，执行时仍由主机核权。终端事件沿用既有形状，产物继续走原有的产物读取接口。会话协议版本、旧子代理接口和活动字段形状均沿用原值。 [Claude Code、Codex 与 DeepSeek Harness 样例](../../packages/runtime-protocol/test/fixtures/session-activities.json)
+
 ## Worker 汇报事件
 
 `ConversationEvent.worker_reports` 是投递账本提供的可选字段。`reportId` 标识整次投递，`parts` 保存其中各条汇报，`omittedDetails` 表示合批时有内容超过投递上限。每条汇报包含 Worker 会话与名称、Agent、事件种类、实际发生时间和是否需要用户处理。用时以毫秒计，`reply` 是 Worker 的 Markdown 回复，`waitingItems` 提供等待事项的结构化预览。

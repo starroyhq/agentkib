@@ -34,7 +34,11 @@ vi.mock("../../../packages/backend/src/local-runtime-activity", async (importOri
   >()),
   localRuntimeSuspendedMs: (since: number, until?: number) => sleep.suspendedMs(since, until),
 }));
-import { PROJECT_AGENT_MAX_WORKERS, REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
+import {
+  PROJECT_AGENT_MAX_WORKERS,
+  REMOTE_ERROR_CODES as codes,
+  REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT,
+} from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import {
   ClaudeBridgeReportStore,
@@ -61,6 +65,7 @@ import {
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { projectCatalogRoles } from "../../../packages/backend/src/orchestration-notifications";
+import { DesktopSessionNotifier } from "../electron/main/push/desktop-session-notifier";
 import { sessionDeleteRequiresManage } from "../electron/main/web/session-capability-projection";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import {
@@ -68,6 +73,7 @@ import {
   authorizedLeadWorkspaces,
 } from "../../../packages/backend/src/orchestration-request";
 import type { ReportDelivery } from "../../../packages/backend/src/report-delivery";
+import { leadReportWait } from "../../../packages/backend/src/orchestration/lead-report-wait";
 import { workerTaskTerminalKey } from "../../../packages/backend/src/orchestration-worker-task-recovery";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import { serialQueuePrefix } from "../../../packages/backend/src/sessions/worker-queue-withdrawal";
@@ -350,6 +356,120 @@ it("keeps the batching deadline when a report is sealed for an unreachable Lead"
   expect(hostService.notificationReportWait(LEAD, ["other-workspace"])).toBeUndefined();
   hostService.pause(LEAD, "user-paused");
   expect(hostService.notificationReportWait(LEAD)).toBeUndefined();
+});
+
+const occupiedReport = (sourceLaneId: string, ready: number): ReportDelivery => ({
+  reportId: "outside-writer-report",
+  text: "Worker result",
+  occurredAt: ready - 60_000,
+  batchDeadline: ready,
+  sourceLaneIds: [sourceLaneId],
+  failure: { phase: "route", code: "session-open-elsewhere" },
+});
+
+it("counts occupied Lead reports from their eligibility and keeps the marker out of the overview", async () => {
+  const { lanes } = host({ managed: async () => true });
+  const subject = service(lanes);
+  await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+  const [visible, hidden] = subject.registry.get(LEAD)!.lanes;
+  const ready = Date.now() - 5_000;
+  subject.registry.update(LEAD, (lead) => {
+    lead.reportDeliveries = [
+      occupiedReport(visible!.id, ready),
+      { ...occupiedReport(hidden!.id, ready - 300_000), reportId: "hidden" },
+    ];
+  });
+
+  expect(subject.notificationReportWait(LEAD, ["w1"])).toEqual({
+    count: 1,
+    since: ready,
+    openElsewhere: true,
+  });
+  const { reportWait } = (await subject.overview(LEAD, "w1", ["w1"]))!;
+  expect(reportWait).toEqual({ count: 1, since: ready });
+  const contract = REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT.reportWait.value;
+  expect(contract.additionalProperties).toBe(false);
+  expect(Object.keys(reportWait as object).sort()).toEqual([...contract.required].sort());
+});
+
+it("uses the occupied reports' eligibility for a reachable Lead's occupation notice", async () => {
+  const { lanes } = host();
+  const subject = service(lanes);
+  await assignWorker(subject);
+  const lane = subject.registry.get(LEAD)!.lanes[0]!;
+  const ready = Date.now();
+  subject.registry.update(LEAD, (lead) => {
+    lead.reportDeliveries = [
+      {
+        ...occupiedReport(lane.id, ready - 660_000),
+        reportId: "old-unavailable",
+        failure: { phase: "route", code: "session-unavailable" },
+      },
+      { ...occupiedReport(lane.id, ready + 1000), reportId: "later-occupied" },
+      occupiedReport(lane.id, ready),
+    ];
+  });
+
+  expect(subject.notificationReportWait(LEAD)).toEqual({
+    count: 2,
+    since: ready,
+    openElsewhere: true,
+  });
+  expect((await subject.overview(LEAD))?.reportWait).toEqual({ count: 2, since: ready });
+});
+
+it.each(["unreachable", "manual quota"] as const)(
+  "gives an occupied Lead's %s notice priority over the open-elsewhere copy",
+  async (reason) => {
+    const { lanes } = host();
+    const subject = service(lanes);
+    await assignWorker(subject);
+    const lead = subject.registry.get(LEAD)!;
+    const ready = Date.now() - 600_000;
+    lead.reportDeliveries = [occupiedReport(lead.lanes[0]!.id, ready)];
+    const unavailableSince = reason === "unreachable" ? ready + 1000 : undefined;
+    if (reason === "manual quota") {
+      lead.paused = true;
+      lead.reason = "usage-limit";
+    }
+    const wait = leadReportWait(lead, {
+      unavailableSince,
+      manualQuota: () => reason === "manual quota",
+      terminalWait: () => [],
+    });
+    expect(wait).toEqual({ count: 1, since: ready });
+  },
+);
+
+it("reads a persisted unrecognized report failure without dropping the report or sending a reminder", async () => {
+  const { lanes } = host();
+  const root = directory();
+  const subject = service(lanes, root);
+  await assignWorker(subject);
+  const ready = Date.now() - 700_000;
+  subject.registry.update(LEAD, (lead) => {
+    lead.reportDeliveries = [
+      {
+        ...occupiedReport(lead.lanes[0]!.id, ready),
+        retryAt: ready + 1_000_000,
+        failure: {
+          phase: "route",
+          code: "newer-report-failure" as NonNullable<ReportDelivery["failure"]>["code"],
+        },
+      },
+    ];
+  });
+  await subject.close();
+
+  const reopened = service(lanes, root, "reopened-unknown-report");
+  expect(reopened.registry.get(LEAD)?.reportDeliveries).toMatchObject([
+    {
+      reportId: "outside-writer-report",
+      text: "Worker result",
+      failure: { code: "newer-report-failure" },
+    },
+  ]);
+  expect(reopened.notificationReportWait(LEAD)).toBeUndefined();
 });
 
 it("counts an old terminal queue only from the observed outage and starts a new clock after restart", async () => {
@@ -9776,6 +9896,186 @@ describe("orchestration service", () => {
       resolve(live);
       expect(await pending).toEqual({ worker: true, delegated: false });
       expect(await status("question")).toEqual({ worker: true, delegated: false });
+    });
+
+    it.each(["approval", "question"] as const)(
+      "notifies an occupied Lead's Worker directly for %s and restores delegation after one delivery",
+      async (kind) => {
+        let now = Date.now();
+        const time = vi.spyOn(Date, "now").mockImplementation(() => now);
+        cleanups.push(() => time.mockRestore());
+        const { lanes, lives, calls } = host();
+        const first = Promise.withResolvers<boolean>();
+        const delivered: string[] = [];
+        const send = vi
+          .fn<OrchestrationService["sendReport"]>((_, __, text) => {
+            delivered.push(text);
+            // A report merged into an existing turn does not increment automatic turns.
+            return true;
+          })
+          .mockReturnValueOnce(first.promise);
+        let subject: OrchestrationService;
+        const show = vi.fn(async () => true);
+        const desktop = new DesktopSessionNotifier({
+          platform: { show, dismiss: vi.fn(async () => {}) },
+          enabled: () => true,
+          permitted: () => true,
+          delivery: () => true,
+          workerResults: () => false,
+          workerStatus: (ids, notificationKind) =>
+            subject.workerNotificationStatus(ids, notificationKind),
+          isViewing: () => false,
+          silent: () => false,
+          locale: () => "zh-CN",
+        });
+        cleanups.push(() => desktop.stop());
+        const changed = vi.fn(() => desktop.refresh());
+        subject = new OrchestrationService(
+          directory(),
+          "occupied-notification",
+          lanes,
+          (id) => id === LEAD,
+          send,
+          undefined,
+          undefined,
+          () => void changed(),
+        );
+        cleanups.push(
+          () => subject.close(),
+          () => first.resolve(true),
+        );
+        subject.designate({ ...OWNER, scope: { approvals: ["command"], answers: true } });
+        const id = await assignWorker(subject);
+        const waiting = kind === "approval" ? "awaiting-approval" : "waiting-input";
+        lives.set(id, {
+          sessionId: id,
+          status: waiting,
+          approvals: kind === "approval" ? [approval(7)] : [],
+          questions: kind === "question" ? [question] : [],
+          turnId: "t5",
+        });
+        const status = () => subject.workerNotificationStatus([id], kind);
+        const decide = () =>
+          subject.call(
+            LEAD,
+            kind === "approval" ? "worker_approve" : "worker_answer",
+            kind === "approval"
+              ? { worker: "worker-1", approval: "7", decision: "accept" }
+              : { worker: "worker-1", question: "q1", answers: { target: "web" } },
+          );
+        await desktop.update([
+          {
+            id,
+            title: "Worker",
+            workspace_id: "w1",
+            agent: "codex",
+            availability: "readable",
+            updated_at: new Date(now).toISOString(),
+            continuation: { status: waiting },
+          },
+        ]);
+        await desktop.observeInteractions(id, { [kind]: ["pending"] });
+        expect(await status()).toEqual({ worker: true, delegated: true });
+        expect(show).not.toHaveBeenCalled();
+
+        await subject.laneWaiting(id, "t5", waiting);
+        await Promise.all(changed.mock.results.map(({ value }) => value));
+        expect(send).toHaveBeenCalledOnce();
+        expect(show).not.toHaveBeenCalled();
+        changed.mockClear();
+
+        first.reject(new LeadReportNotDispatched("session-open-elsewhere"));
+        await first.promise.catch(() => undefined);
+        expect(changed).toHaveBeenCalledOnce();
+        await changed.mock.results[0]?.value;
+        expect(await status()).toEqual({ worker: true, delegated: false });
+        expect(show).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            sessionId: id,
+            body: kind === "approval" ? "等待审批" : "等待回答",
+          }),
+          expect.any(Function),
+        );
+        expect(parse(await decide())).toMatchObject({
+          accepted: false,
+          reason: "delegation-paused",
+          controlOutcome: "not-dispatched",
+        });
+        expect(calls.filter(({ kind }) => kind === "control")).toEqual([]);
+        await subject.catchUp();
+        expect(send).toHaveBeenCalledOnce();
+
+        changed.mockClear();
+        now += 20_000;
+        await subject.catchUp();
+        await subject.catchUp();
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(delivered).toEqual([send.mock.calls[0]?.[2]]);
+        expect(subject.registry.get(LEAD)?.reportDeliveries).toEqual([]);
+        expect(changed).toHaveBeenCalledOnce();
+        await changed.mock.results[0]?.value;
+        expect(await status()).toEqual({ worker: true, delegated: true });
+        expect(parse(await decide())).toMatchObject({ accepted: true });
+        expect(calls.filter(({ kind }) => kind === "control")).toMatchObject([
+          { sessionId: id, operation: kind === "approval" ? "approve" : "answer" },
+        ]);
+        await desktop.observeInteractions(id, { [kind]: [] });
+        await desktop.observeInteractions(id, { [kind]: ["next"] });
+        expect(show).toHaveBeenCalledOnce();
+      },
+    );
+
+    it.each([
+      ["approval", "approve"],
+      ["question", "answer"],
+    ] as const)("rechecks the Lead's occupancy at the native %s write", async (kind, operation) => {
+      const { orchestration, session, waiting } = await deciding({
+        approvals: ["command"],
+        answers: true,
+      });
+      if (kind === "approval") waiting([approval(7)]);
+      else waiting([], [question]);
+      const write = vi.fn();
+      const control = vi
+        .spyOn(orchestration.lanes, "control")
+        .mockImplementation(async (request, _intent, _interaction, beforeDispatch) => {
+          expect(request.operation).toBe(operation);
+          const lane = orchestration.registry.get(LEAD)!.lanes[0]!;
+          orchestration.registry.update(LEAD, (lead) => {
+            lead.reportDeliveries = [occupiedReport(lane.id, Date.now())];
+          });
+          try {
+            beforeDispatch?.();
+          } catch (error) {
+            return {
+              accepted: false,
+              controlOutcome: "not-dispatched",
+              reason: (error as Error).message,
+            };
+          }
+          write();
+          return { accepted: true, controlOutcome: "accepted" };
+        });
+      const decide = () =>
+        orchestration.call(
+          LEAD,
+          kind === "approval" ? "worker_approve" : "worker_answer",
+          kind === "approval"
+            ? { worker: "worker-1", approval: "7", decision: "accept" }
+            : { worker: "worker-1", question: "q1", answers: { target: "web" } },
+        );
+
+      expect(await orchestration.workerNotificationStatus([session], kind)).toEqual({
+        worker: true,
+        delegated: true,
+      });
+      expect(parse(await decide())).toMatchObject({
+        accepted: false,
+        reason: "delegation-paused",
+        controlOutcome: "not-dispatched",
+      });
+      expect(control).toHaveBeenCalledOnce();
+      expect(write).not.toHaveBeenCalled();
     });
 
     it("lets a lead decide only the plain approvals and the answers the user allowed", async () => {

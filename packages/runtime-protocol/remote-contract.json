@@ -1718,6 +1718,17 @@
       }
     }
   },
+  "sessionActivities": {
+    "container": "live",
+    "field": "activities",
+    "legacyField": "subagents",
+    "optional": true,
+    "kinds": ["background-task", "subagent", "terminal"],
+    "activeStatuses": ["starting", "running", "waiting-input", "waiting-approval"],
+    "finishedStatuses": ["completed", "failed", "stopped"],
+    "unprovenStatus": "unknown",
+    "unnamedTitle": ""
+  },
   "sessionState": {
     "container": "live",
     "field": "state",

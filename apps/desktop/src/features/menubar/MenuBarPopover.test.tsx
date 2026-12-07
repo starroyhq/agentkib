@@ -758,11 +758,36 @@ describe("popover material hook", () => {
       "--mb-danger-bg",
       "--mb-danger-border",
     ];
+    const solidBorderTokens = [
+      "--mb-shell-border",
+      "--mb-tile-border",
+      "--mb-pill-border",
+      "--mb-menu-border",
+    ];
     for (const block of [solidLight, solidDark, mediaLight, mediaDark]) {
       expect(block).toBeTruthy();
       for (const token of opaqueStatusTokens) {
         expect(block).toMatch(new RegExp(`${token}:\\s*#[0-9a-fA-F]{6};`));
       }
+      for (const token of solidBorderTokens) {
+        expect(block).toMatch(new RegExp(`${token}:\\s*#64748b;`));
+      }
+    }
+
+    const contrastBlock = css.match(
+      /@media\s*\(prefers-contrast:\s*more\)\s*\{([\s\S]*?)\n\}/,
+    )?.[1];
+    const contrastLight = contrastBlock?.match(
+      /\.menubar-popover,\s*\n\s*\.menubar-popover\[data-material="solid"\]\s*\{([\s\S]*?)\}/,
+    )?.[1];
+    const contrastDark = contrastBlock?.match(
+      /:root\[data-theme="dark"\]\s+\.menubar-popover,\s*\n\s*:root\[data-theme="dark"\]\s+\.menubar-popover\[data-material="solid"\]\s*\{([\s\S]*?)\}/,
+    )?.[1];
+    expect(contrastLight).toBeTruthy();
+    expect(contrastDark).toBeTruthy();
+    for (const token of solidBorderTokens) {
+      expect(contrastLight).toMatch(new RegExp(`${token}:\\s*#475569;`));
+      expect(contrastDark).toMatch(new RegExp(`${token}:\\s*#94a3b8;`));
     }
   });
 });

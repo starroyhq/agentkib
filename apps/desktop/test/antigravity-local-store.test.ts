@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   readdirSync,
   realpathSync,
   rmSync,
@@ -169,19 +170,43 @@ describe("Antigravity App ownership without a per-session lock", () => {
       const cli = path.join(home, ".gemini", "antigravity-cli", "conversations");
       mkdirSync(cli, { recursive: true });
       const db = path.join(cli, `${ID}.db`);
-      expect(store.trajectoryVersion(ID)).toEqual({ cli: null, appIde: null });
+      expect(store.trajectoryVersion(ID)).toEqual({
+        cli: null,
+        cliDatabaseIdentity: null,
+        appIde: null,
+      });
       writeFileSync(db, "CLI content");
       const baseline = store.trajectoryVersion(ID);
-      expect(baseline).toEqual({ cli: expect.any(String), appIde: null });
+      expect(baseline).toEqual({
+        cli: expect.any(String),
+        cliDatabaseIdentity: expect.any(String),
+        appIde: null,
+      });
       writeFileSync(`${db}-shm`, "Reader touch");
       expect(store.trajectoryVersion(ID)).toEqual(baseline);
       writeFileSync(`${db}-wal`, "Committed content");
-      expect(store.trajectoryVersion(ID).cli).not.toBe(baseline.cli);
-      expect(store.trajectoryVersion(ID, false)).toEqual({ cli: null, appIde: null });
+      const advanced = store.trajectoryVersion(ID);
+      expect(advanced.cli).not.toBe(baseline.cli);
+      expect(advanced.cliDatabaseIdentity).toBe(baseline.cliDatabaseIdentity);
+      const nextDb = `${db}.replacement`;
+      writeFileSync(nextDb, "Same conversation path, different database");
+      renameSync(nextDb, db);
+      expect(store.trajectoryVersion(ID).cliDatabaseIdentity).not.toBe(
+        baseline.cliDatabaseIdentity,
+      );
+      expect(store.trajectoryVersion(ID, false)).toEqual({
+        cli: null,
+        cliDatabaseIdentity: null,
+        appIde: null,
+      });
       rmSync(`${db}-wal`);
       symlinkSync(db, `${db}-wal`);
       expect(() => store.trajectoryVersion(ID)).toThrow("Unsafe Antigravity history file");
-      expect(store.trajectoryVersion(ID, false)).toEqual({ cli: null, appIde: null });
+      expect(store.trajectoryVersion(ID, false)).toEqual({
+        cli: null,
+        cliDatabaseIdentity: null,
+        appIde: null,
+      });
     },
   );
 
@@ -616,7 +641,7 @@ describe("offline Antigravity histories", () => {
         warnings: ["history.warning.partial"],
       });
     await expect(readers.events({ sessionId: ids[2] })).rejects.toThrow(
-      !enabled ? "antigravity-acp-disabled" : "Conversation transcript is no longer available",
+      !enabled ? "antigravity-acp-disabled" : "antigravity-acp-list",
     );
     const texts = ["你好\n", "Reply\n", "Second", "Done"];
     const target = path.join(f.home, "opencode");

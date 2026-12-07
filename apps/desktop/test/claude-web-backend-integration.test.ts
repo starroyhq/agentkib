@@ -4869,12 +4869,214 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     );
 
     it.each([
+      "usage-limit",
+      "user-paused",
+      "scheduled-input-unconfirmed",
+      "upgrade-confirmation-required",
+      "authorization-changed",
+      "empty",
+      "legacy",
+      "old-runtime",
+    ] as const)(
+      "preserves the order of a %s queue when the person sends a new message",
+      async (scenario) => {
+        if (scenario === "old-runtime") {
+          service.options.scopeRuntime = () => ({ boot: "legacy-runtime", capabilities: [] });
+          expect((await http("/access")).body).not.toHaveProperty("sendQueueVersion");
+        }
+        const sessionId = await create();
+        await awaitTurnResult(sessionId, async () => {
+          expect(await send(sessionId, "first turn")).toMatchObject({ status: 200 });
+        });
+        if (scenario !== "empty") {
+          for (const text of ["older first", "older second"])
+            expect(await action(sessionId, "queue-add", { text })).toMatchObject({ status: 200 });
+        }
+        const current = await live(sessionId);
+        const host = new ClaudeHostStateStore(data, current.runtimeBootId);
+        if (scenario === "user-paused") {
+          expect(await action(sessionId, "queue-pause")).toMatchObject({ status: 200 });
+        } else if (["usage-limit", "empty", "legacy", "old-runtime"].includes(scenario)) {
+          const resetsAt = Date.now() + 60_000;
+          host.update(sessionId, (state) => {
+            state.paused = true;
+            state.reason = "usage-limit";
+            state.usageLimit = {
+              agent: "claude-code",
+              resetsAt,
+              continueAt: resetsAt,
+              kind: "five-hour",
+              scope: null,
+              message: "Synthetic quota hold",
+              manual: null,
+              autoContinues: 0,
+              deviceId: "agentkib-local-owner",
+              bootId: current.runtimeBootId,
+            };
+          });
+        } else if (scenario === "upgrade-confirmation-required") {
+          host.update(sessionId, (state) => {
+            state.paused = true;
+            state.reason = "cancelled";
+            for (const item of state.work) item.requiresUpgradeResume = true;
+          });
+        } else {
+          host.pause(sessionId, scenario);
+          if (scenario === "scheduled-input-unconfirmed")
+            host.update(sessionId, (state) => {
+              state.work[0]!.status = "unknown";
+            });
+        }
+
+        const requestId = randomUUID();
+        const revision = (await live(sessionId)).revision;
+        const submit = (allowQueue = scenario !== "legacy") =>
+          send(sessionId, "continue", {
+            requestId,
+            expectedRevision: revision,
+            ...(allowQueue && { allowQueue: true }),
+          });
+        if (scenario === "legacy" || scenario === "old-runtime") {
+          let direct: Awaited<ReturnType<typeof submit>> | undefined;
+          await awaitTurnResult(sessionId, async () => {
+            direct = await submit();
+            expect(direct).toMatchObject({ status: 200, body: { accepted: true } });
+            expect(direct.body.status).not.toBe("queued");
+          });
+          if (scenario === "legacy") {
+            const beforeReplay = host.read(sessionId).work;
+            expect(beforeReplay.map(({ input }) => input)).toEqual(["older first", "older second"]);
+            const replay = await submit(true);
+            expect(replay.status).toBe(200);
+            expect(replay.body).toEqual(direct!.body);
+            expect(host.read(sessionId).work).toEqual(beforeReplay);
+          }
+          expect(nativeUserInputs()).toEqual(["first turn", "continue"]);
+          return;
+        }
+        if (scenario !== "usage-limit") {
+          await awaitTurnResult(sessionId, async () => {
+            expect(await submit()).toMatchObject({ status: 200 });
+          });
+          await shared.claudeScheduler!.tick();
+          expect(nativeUserInputs()).toEqual(["first turn", "continue"]);
+          const after = host.read(sessionId);
+          expect(after).toMatchObject({
+            paused: scenario !== "empty",
+            reason:
+              scenario === "empty"
+                ? null
+                : scenario === "upgrade-confirmation-required"
+                  ? "cancelled"
+                  : scenario,
+          });
+          expect(after.work.map(({ status }) => status)).toEqual(
+            scenario === "empty"
+              ? []
+              : [scenario === "scheduled-input-unconfirmed" ? "unknown" : "pending", "pending"],
+          );
+          return;
+        }
+
+        const result = await submit();
+        expect(result).toMatchObject({
+          status: 200,
+          body: {
+            accepted: true,
+            completed: false,
+            status: "queued",
+            requestId,
+            queuedSubmission: { clientUserMessageId: requestId, status: "pending" },
+          },
+        });
+        const replay = await submit(false);
+        expect(replay.status).toBe(200);
+        expect(replay.body).toEqual(result.body);
+        expect(nativeUserInputs()).toEqual(["first turn"]);
+        expect(host.read(sessionId).work.map((item) => item.input)).toEqual([
+          "older first",
+          "older second",
+          "continue",
+        ]);
+        for (let index = 0; index < 3; index++) await awaitScheduledResult(sessionId);
+        expect(nativeUserInputs()).toEqual([
+          "first turn",
+          "older first",
+          "older second",
+          "continue",
+        ]);
+        expect(host.read(sessionId)).toMatchObject({
+          paused: false,
+          reason: null,
+          usageLimit: null,
+        });
+        expect(host.read(sessionId).work.map((item) => item.status)).toEqual([
+          "succeeded",
+          "succeeded",
+          "succeeded",
+        ]);
+        expect((await submit()).body).toEqual(result.body);
+        await shared.claudeScheduler!.tick();
+        expect(nativeUserInputs()).toHaveLength(4);
+      },
+    );
+
+    it("releases held Lead reports behind the person's newly queued send", async () => {
+      const sessionId = await createReportLead();
+      const current = await live(sessionId);
+      const registry = new LeadRegistry(data, current.runtimeBootId);
+      const host = new ClaudeHostStateStore(data, current.runtimeBootId);
+      const reportText = "Worker report held by the Project Agent";
+      expect(await action(sessionId, "queue-add", { text: "Older input" })).toMatchObject({
+        status: 200,
+      });
+      host.pause(sessionId, "usage-limit");
+      registry.update(sessionId, (lead) => {
+        lead.scope.maxAutoTurns = 2;
+        lead.autoTurns = 2;
+        lead.paused = true;
+        lead.reason = "auto-turn-limit";
+        lead.pendingReports.push(reportText);
+      });
+      expect(registry.get(sessionId)).toMatchObject({ paused: true, pendingReports: [reportText] });
+
+      const reportQueued = Promise.withResolvers<void>();
+      const addReport = ClaudeHostStateStore.prototype.addReport;
+      const report = vi
+        .spyOn(ClaudeHostStateStore.prototype, "addReport")
+        .mockImplementation(function (this: ClaudeHostStateStore, ...args) {
+          const merged = addReport.apply(this, args);
+          if (args[0] === sessionId && args[2] === reportText) reportQueued.resolve();
+          return merged;
+        });
+      try {
+        const submitted = await send(sessionId, "Continue after older input", { allowQueue: true });
+        expect(submitted).toMatchObject({ status: 200, body: { status: "queued" } });
+        expect(registry.get(sessionId)).toMatchObject({
+          paused: false,
+          reason: null,
+          autoTurns: 0,
+          pendingReports: [],
+        });
+        await reportQueued.promise;
+        const expected = ["Older input", "Continue after older input", reportText];
+        expect(host.read(sessionId).work.map(({ input }) => input)).toEqual(expected);
+        expect(nativeUserInputs()).toEqual([]);
+        for (const _ of expected) await awaitScheduledResult(sessionId);
+        expect(nativeUserInputs()).toEqual(expected);
+      } finally {
+        report.mockRestore();
+      }
+    });
+
+    it.each([
       "user",
       "empty-user-pause",
       "worker-stop",
       "system",
       "usage-limit",
       "expired-usage-limit",
+      "lead-held",
     ] as const)(
       "admits queued Worker tasks according to the %s pause while allowing the person's queue edit",
       async (pause) => {
@@ -5089,6 +5291,30 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             controlOutcome: "accepted",
             operation: "queue-add",
           });
+        if (pause === "lead-held") {
+          const registry = new LeadRegistry(data, state.runtimeBootId);
+          registry.update(lead, (record) => {
+            record.paused = true;
+            record.reason = "user-paused";
+          });
+          host.personSent(worker);
+          await awaitTurnResult(worker, async () => {
+            expect(
+              await send(worker, "Personal message while the Lead is paused", { allowQueue: true }),
+            ).toMatchObject({
+              status: 200,
+            });
+          });
+          await shared.claudeScheduler!.tick();
+          expect(taskInputs()).toEqual([
+            "The first Worker turn",
+            "Personal message while the Lead is paused",
+          ]);
+          expect(host.read(worker).work.filter(({ status }) => status === "pending")).toMatchObject(
+            [{ input: expect.stringContaining("Worker follow-up") }],
+          );
+          return;
+        }
         const read = await call(
           "tools/call",
           { name: "worker_read", arguments: { worker: "worker-1" } },

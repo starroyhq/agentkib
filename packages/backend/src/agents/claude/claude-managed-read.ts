@@ -73,6 +73,8 @@ import {
   verifyClaudeCatalogSelection,
 } from "./claude-host-state-projection";
 import { claudeProjectSkills, claudeResourceInput } from "./claude-resource-input";
+import * as claudePersonalQueue from "./claude-personal-send-queue-policy";
+import { appendSessionQueueInput, personalSendAdmission } from "../../sessions/queue-personal-send";
 import {
   CLAUDE_OWNER_DEVICES,
   ClaudeHostControlPreflightError,
@@ -1141,7 +1143,7 @@ export class ClaudeManagedReadOwner {
       live = await this.#live(id, true);
     }
 
-    const notePersonSent = () => {
+    const notePersonSent = (queued = false) => {
       try {
         this.continuation.userSent?.(id);
       } catch {
@@ -1152,17 +1154,16 @@ export class ClaudeManagedReadOwner {
         this.#continuationNotices.delete(id);
         this.#continuationNoticeIds.delete(id);
       }
-      // The person's message takes over from a continue armed after a usage limit.
-      this.#hostState.personSent(id);
-      const host = this.#hostState.read(id);
-      if (host.goal?.status === "active")
-        this.#hostState.update(id, (state) => {
-          state.goal!.status = "paused";
-          state.goal!.reason = "user-message";
-        });
+      if (!queued) {
+        // The person's direct message takes over from an armed continue after a usage limit.
+        this.#hostState.personSent(id);
+        if (this.#hostState.read(id).goal?.status === "active")
+          this.#hostState.update(id, (state) =>
+            claudePersonalQueue.pauseClaudeGoalForUserMessage(state.goal!),
+          );
+      }
       this.invalidateSchedulePermits(id);
     };
-    if (personalSend && !terminalAdoption) notePersonSent();
     let content: unknown;
     let executable: string | null | undefined;
     let sendProof: ClaudeResumeProof | undefined;
@@ -1185,6 +1186,21 @@ export class ClaudeManagedReadOwner {
       );
       if (content === undefined) throw new Error("missing-input");
       validateClaudeContent(content);
+      if (person && !terminalAdoption && value.allowQueue === true) {
+        if (this.#scheduleGeneration(undefined, value.deviceId) !== grantAtAdmission)
+          throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.authorizationChanged);
+        const queued = this.#hostState.tryQueuePersonalSend(
+          id,
+          personalSendAdmission(value, receipt.fingerprint, record.workspaceId, "claude-managed"),
+          () => ({ input: content, requiresAttachments: Array.isArray(value.input) }),
+          claudePersonalQueue.claudePersonalSendQueuePolicy(this.continuation.userDelegationPaused),
+        );
+        if (queued) {
+          if (queued.appended) notePersonSent(true);
+          return queued.ack;
+        }
+      }
+      if (personalSend && !terminalAdoption) notePersonSent();
       executable = await this.#installationExecutable();
       if (!scheduled && (quit || isClaudeWorkerControl(value)))
         await requireClaudeDispatchAuth(this, executable, record, this.#hostState);
@@ -2434,36 +2450,20 @@ export class ClaudeManagedReadOwner {
             );
             validateClaudeContent(input);
             assertClaudeCommandAllowed(input, value.deviceId, commands);
-            const item: ClaudeHostWork = {
-              id: randomUUID(),
-              requestId: randomUUID(),
-              originRequestId: value.requestId,
-              ...(workerReview && { workerReview }),
-              deviceId: value.deviceId,
-              originDeviceId: value.deviceId,
-              kind: "queue",
-              status: "pending",
-              input,
-              requiresAttachments: Array.isArray(value.input),
-              createdAt: new Date().toISOString(),
-              report: null,
-              usage: null,
-            };
-            if (
-              Buffer.byteLength(JSON.stringify(host.work)) +
-                Buffer.byteLength(JSON.stringify(item)) >
-              64 * 1024 * 1024
-            )
-              throw new Error("queue-storage-limit");
-            host.work.push(item);
             return {
               completed: false,
-              queuedSubmission: {
-                id: item.id,
-                requestId: item.requestId,
-                clientUserMessageId: item.originRequestId,
-                status: item.status,
-              },
+              queuedSubmission: appendSessionQueueInput(
+                host,
+                {
+                  id: randomUUID(),
+                  originRequestId: value.requestId,
+                  ...(workerReview && { workerReview }),
+                  deviceId: value.deviceId,
+                  input,
+                  requiresAttachments: Array.isArray(value.input),
+                },
+                "queue-storage-limit",
+              ),
             };
           }
           case "queue-update":

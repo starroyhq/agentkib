@@ -34,6 +34,8 @@ import { ACP_INLINE_ATTACHMENT_LIMIT } from "../../../packages/backend/src/acp-p
 import { Commands } from "../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { ConversationReadStates } from "../../../packages/backend/src/conversation-read-state";
+import * as runtimeDiagnostics from "../../../packages/backend/src/local-runtime-activity";
+import type { LocalRuntimeTraceEvent } from "../../../packages/backend/src/local-runtime-trace";
 import {
   acknowledgeDispatchedManagedCommand,
   readManagedUsageLimit,
@@ -1164,6 +1166,10 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
 
   it("explains a usage limit whose reset Devin's /usage does not tell, with no continue", async () => {
     const f = fixture();
+    const failure = Promise.withResolvers<LocalRuntimeTraceEvent>();
+    vi.spyOn(runtimeDiagnostics, "recordLocalRuntimeTrace").mockImplementation((event) => {
+      if (event.kind === "devin-usage-probe") failure.resolve(event);
+    });
     f.turn({ stderr: `Error: ${WEEKLY_QUOTA}\n`, code: 1 });
     await f.send("Hello");
     expect(await f.ended()).toMatchObject({
@@ -1178,7 +1184,13 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
       },
     });
     // `/usage` was asked once, in a terminal of its own, and said it has no data.
-    await vi.waitFor(() => expect(f.log("usage.log")).toBe("start\n"));
+    expect(await failure.promise).toEqual({
+      kind: "devin-usage-probe",
+      stage: "no-quota-data",
+      cliVersion: "3000.14.30833",
+    });
+    expect(f.log("usage.log")).toBe("start\n");
+    expect(f.log("version.log")).toBe("probe\n");
     const features = await f.features();
     expect(features["usage-limit-continue"]?.available).toBe(false);
     expect(features["usage-limit-cancel"]?.available).toBe(false);

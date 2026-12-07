@@ -3,6 +3,7 @@ import type { ClaudeBridge } from "./claude-bridge";
 import type { Commands } from "../../commands";
 import type { ClaudeTerminalHandoverCallbacks } from "./claude-lease-recovery";
 import type { ClaudeTranscriptObservation } from "./claude-context-usage";
+import type { ClaudeLoginCoordinator } from "./claude-login-hold";
 
 export type ClaudeContinuationOptions = {
   idleTimeoutMs?: number;
@@ -35,6 +36,7 @@ export type ClaudeContinuationOptions = {
   ) => ClaudeTranscriptObservation["usage"] | undefined;
   isCatalogObserved?: () => boolean;
   isProjectAgentMember?: (sessionId: string) => boolean;
+  login?: ClaudeLoginCoordinator;
 };
 
 export function claudeContinuationTiming(

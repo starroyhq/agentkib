@@ -6,7 +6,6 @@ import {
   openManagedLedger,
   readManagedRecord,
   readUnknownManagedCommands,
-  readUnknownManagedCommandsBySession,
 } from "../../managed-ledger";
 import { codexPromptRecorded, codexStopRecorded } from "../../native-control-evidence";
 import { canonicalize, pathIdentity } from "../../paths";
@@ -84,34 +83,42 @@ function settleDispatchedCodexReceipts(
 }
 
 /** The previous runtime's metadata app-server loses stdin. Its rename is never replayed. */
-export function retirePreviousCodexFollowerRenames(dataDir: string, runtimeBootId: string): void {
+function retirePreviousCodexFollowerRenames(
+  dataDir: string,
+  sessionId: string,
+  runtimeBootId: string,
+): boolean {
   try {
-    const commandsBySession = readUnknownManagedCommandsBySession(dataDir);
-    if (!commandsBySession) throw new Error("control-ledger-unavailable");
     const outcomes = [];
-    for (const [sessionId, commands] of commandsBySession) {
-      for (const { requestId, evidence } of commands) {
-        const previousBoot = evidence?.runtimeBootId;
-        if (
-          evidence?.operation === "rename" &&
-          evidence.executionMode === "codex-follower" &&
-          typeof previousBoot === "string" &&
-          previousBoot.length > 0 &&
-          previousBoot !== runtimeBootId
-        )
-          outcomes.push(
-            unconfirmedCodexFollowerRename({ sessionId, requestId, runtimeBootId: previousBoot }),
-          );
-      }
+    for (const { requestId, evidence } of readUnknownManagedCommands(dataDir, sessionId)) {
+      const previousBoot = evidence?.runtimeBootId;
+      if (
+        evidence?.operation === "rename" &&
+        evidence.executionMode === "codex-follower" &&
+        typeof previousBoot === "string" &&
+        previousBoot.length > 0 &&
+        previousBoot !== runtimeBootId
+      )
+        outcomes.push(
+          unconfirmedCodexFollowerRename({ sessionId, requestId, runtimeBootId: previousBoot }),
+        );
     }
-    if (outcomes.length) settleDispatchedCodexReceipts(dataDir, outcomes);
+    return outcomes.length > 0 && settleDispatchedCodexReceipts(dataDir, outcomes);
   } catch {
     console.warn("AgentKib could not settle previous follower rename receipts");
+    return false;
   }
 }
 
-/** Retire previous-runtime execution fences only after verifying the native writer has gone. */
 export function retireClosedCodexReceipts(record: ManagedRecord, context: Context): boolean {
+  const { dataDir, runtimeBootId, restart } = context;
+  const retiredRename =
+    !restart && retirePreviousCodexFollowerRenames(dataDir, record.id, runtimeBootId);
+  return retireClosedCodexExecutionReceipts(record, context) || retiredRename;
+}
+
+/** Retire previous-runtime execution fences only after verifying the native writer has gone. */
+function retireClosedCodexExecutionReceipts(record: ManagedRecord, context: Context): boolean {
   const { dataDir, runtimeBootId, transcript, restart } = context;
   const nativeId = record.native_id;
   if (!nativeId || record.released || record.archived) return false;

@@ -8375,8 +8375,8 @@ describe("Codex Desktop follow", () => {
     },
   );
 
-  it("settles previous-runtime follower rename receipts at startup", async () => {
-    const f = fixture();
+  it("settles previous-runtime follower rename receipts on the first control-capable read", async () => {
+    const f = fixture(true);
     await f.web.closeAsync();
     const { id: sessionId } = f.summary;
     const cases = [
@@ -8400,6 +8400,13 @@ describe("Codex Desktop follow", () => {
       if (!prepared) dispatchManagedCommand(f.root, requestId);
       return { requestId, runtimeBootId, resolve, prepared };
     });
+    const unrelated = randomUUID();
+    claimManagedCommand(f.root, unrelated, "unopened", unrelated, "fixture", {
+      operation: "rename",
+      executionMode: "codex-follower",
+      runtimeBootId: "previous-boot",
+    });
+    dispatchManagedCommand(f.root, unrelated);
     writeFileSync(
       path.join(f.root, "preferences.json"),
       JSON.stringify({ session_index_enabled: false, session_content_search_enabled: false }),
@@ -8420,6 +8427,19 @@ describe("Codex Desktop follow", () => {
     });
     expect(initialized.error).toBeUndefined();
     const retired = receipts.find(({ resolve }) => resolve)!;
+    expect(
+      readControlReceipt(f.root, { requestId: retired.requestId, deviceId: "fixture" }),
+    ).toMatchObject({ status: "unknown", ack: null });
+    const live = await backend.handleAsync({
+      jsonrpc: "2.0",
+      id: "live",
+      method: "session.request",
+      params: { host: { request: { operation: "live", sessionId, experimentalEnabled: true } } },
+    });
+    expect(live.error).toBeUndefined();
+    expect(readControlReceipt(f.root, { requestId: unrelated, deviceId: "fixture" })).toMatchObject(
+      { status: "unknown", ack: null },
+    );
     expect(
       readControlReceipt(f.root, { requestId: retired.requestId, deviceId: "fixture" }),
     ).toMatchObject({

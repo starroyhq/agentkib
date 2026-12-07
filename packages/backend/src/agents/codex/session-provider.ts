@@ -7533,9 +7533,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     if (!managed) {
       try {
         const record = await this.#inactiveRecord(sessionId, worker ? null : undefined);
-        let inactive = await this.#inactiveLive(record, experimentalEnabled, worker);
-        if (experimentalEnabled && inactive.reason === "control-outcome-unconfirmed")
-          inactive = (await this.#recoverCodexReceipts(record)) ?? inactive;
+        const inactive = await this.#coldLive(record, experimentalEnabled, worker);
         return (
           (await this.#desktopFollower.live(record, inactive, experimentalEnabled, worker)) ??
           (await this.#desktopFollower.handoffLive(

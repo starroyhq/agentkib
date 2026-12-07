@@ -106,6 +106,7 @@ const constants = {
     pageBytes: contract.sessionHistoryLimits.pageBytes,
     cacheBytes: contract.sessionHistoryLimits.cacheBytes,
   },
+  REMOTE_SESSION_HISTORY_PROJECTION_CONTRACT: contract.sessionHistoryProjection,
   REMOTE_ROUTE_BASE: routes.basePath,
   REMOTE_ROUTE: paths,
   REMOTE_REQUEST_PATH: Object.fromEntries(

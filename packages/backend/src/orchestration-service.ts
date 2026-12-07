@@ -107,7 +107,6 @@ import { readWorkerSendReceipt } from "./orchestration/worker-send-receipt";
 import {
   bounded,
   delegatedApproval,
-  workerApprovalDispatch,
   waitingItems,
   waitingReportDetails,
   workerReportPart,
@@ -158,6 +157,7 @@ import {
   workerTaskWithRole,
 } from "./orchestration-worker-role";
 import {
+  leadHasOccupiedReports,
   OrchestrationNotifications,
   type WorkerNotificationKind,
 } from "./orchestration-notifications";
@@ -1920,7 +1920,10 @@ export class OrchestrationService {
               current.reportDeliveries = current.reportDeliveries?.filter(
                 ({ reportId }) => reportId !== report.reportId,
               );
-              return !merged && countLeadAutoTurn(current);
+              return (
+                (!merged && countLeadAutoTurn(current)) ||
+                report.failure?.code === "session-open-elsewhere"
+              );
             })
           )
             this.delegationChanged();
@@ -2753,6 +2756,12 @@ export class OrchestrationService {
     return workerControlText(result);
   }
 
+  #decisionScope(lead: Lead, lane: Lane) {
+    const current = this.#currentAssignment(lead, lane, true);
+    if (leadHasOccupiedReports(current)) throw new Error(REMOTE_ERROR_CODES.delegationPaused);
+    return current.scope;
+  }
+
   /** Decides an approval where the provider offers a single-use choice and the user delegated it. */
   async #approve(lead: Lead, input: Record<string, unknown>): Promise<EndpointResult> {
     const lane = this.#lane(lead, input);
@@ -2761,8 +2770,7 @@ export class OrchestrationService {
     if (!id) return refuse("missing-approval");
     if (decision !== "accept" && decision !== "decline") return refuse("invalid-decision");
     const live = await this.#controlState(lane.sessionId);
-    const current = this.#currentAssignment(lead, lane, true);
-    const item = waitingItems(live, current.scope).find(
+    const item = waitingItems(live, this.#decisionScope(lead, lane)).find(
       (entry) => entry.kind === "approval" && entry.id === id,
     );
     if (!item) return refuse("approval-not-waiting");
@@ -2784,11 +2792,10 @@ export class OrchestrationService {
         decision: delegated[decision],
       },
       approval,
-      workerApprovalDispatch(
-        live,
-        delegated.kind,
-        () => this.#currentAssignment(lead, lane, true).scope,
-      ),
+      () => {
+        if (!this.#decisionScope(lead, lane).approvals?.includes(delegated.kind))
+          throw new Error(REMOTE_ERROR_CODES.approvalNotDelegated);
+      },
     );
   }
 
@@ -2806,8 +2813,7 @@ export class OrchestrationService {
     )
       return refuse("invalid-answers");
     const live = await this.#controlState(lane.sessionId);
-    const current = this.#currentAssignment(lead, lane, true);
-    const item = waitingItems(live, current.scope).find(
+    const item = waitingItems(live, this.#decisionScope(lead, lane)).find(
       (entry) => entry.kind === "question" && entry.id === id,
     );
     if (!item) return refuse("question-not-waiting");
@@ -2829,6 +2835,10 @@ export class OrchestrationService {
         ),
       },
       question,
+      () => {
+        if (this.#decisionScope(lead, lane).answers !== true)
+          throw new Error(REMOTE_ERROR_CODES.questionNotDelegated);
+      },
     );
   }
 
@@ -2838,7 +2848,7 @@ export class OrchestrationService {
     operation: "approve" | "answer",
     fields: Record<string, unknown>,
     interaction: Record<string, unknown>,
-    beforeAcpDispatch?: () => void,
+    beforeDispatch: () => void,
   ): Promise<EndpointResult> {
     const request = {
       operation,
@@ -2849,9 +2859,7 @@ export class OrchestrationService {
       ...fields,
     };
     return workerDecisionResult(this.registry, lead.sessionId, lane.id, request, () =>
-      beforeAcpDispatch
-        ? this.lanes.control(request, undefined, interaction, beforeAcpDispatch)
-        : this.lanes.control(request, undefined, interaction),
+      this.lanes.control(request, undefined, interaction, beforeDispatch),
     );
   }
 

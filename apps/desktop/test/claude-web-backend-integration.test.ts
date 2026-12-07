@@ -4302,9 +4302,15 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it.each(["approve", "answer", "settings"])(
-      "keeps %s not dispatched when its native state changes inside the write queue",
-      async (operation) => {
+    it.each([
+      ["approve", "native"],
+      ["answer", "native"],
+      ["settings", "native"],
+      ["approve", "delegation"],
+      ["answer", "delegation"],
+    ] as const)(
+      "keeps %s not dispatched when its %s state changes inside the write queue",
+      async (operation, changed) => {
         const status =
           operation === "settings"
             ? "idle"
@@ -4350,7 +4356,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         try {
           expect((await send(sessionId)).status).toBe(200);
           await waiting.promise;
+          const routedRead = vi.spyOn(ClaudeSessionProvider.prototype, "legacy");
           const state = await live(sessionId);
+          const provider = routedRead.mock.contexts.at(-1) as ClaudeSessionProvider;
           const initialFrames = frames();
           const worker = child!;
           const ready = worker.ready;
@@ -4376,7 +4384,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           } else gateWrite();
           const requestId = randomUUID();
           const requestDevice = "desktop-local";
-          const pending = rpc("claude.managed", {
+          let occupied = false;
+          const beforeDecisionDispatch = vi.fn(() => {
+            if (occupied) throw new Error(REMOTE_ERROR_CODES.delegationPaused);
+          });
+          const fields = {
             sessionId,
             requestId,
             operation,
@@ -4395,7 +4407,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
                         answers: { "Choose fixture?": ["A"] },
                       }),
                 }),
-          });
+          };
+          const pending =
+            changed === "delegation"
+              ? provider.native(fields, beforeDecisionDispatch)
+              : rpc("claude.managed", fields);
           try {
             await Promise.race([
               entered.promise,
@@ -4403,7 +4419,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
                 throw new Error("Control completed before the write barrier");
               }),
             ]);
-            runner!.state.revision++;
+            if (changed === "delegation") occupied = true;
+            else runner!.state.revision++;
           } finally {
             Object.defineProperty(worker, "ready", {
               configurable: true,
@@ -4412,11 +4429,17 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             });
             release.resolve();
           }
-          expect(await pending).toMatchObject({
+          const result = await pending;
+          expect(result).toMatchObject({
             accepted: false,
             requestId,
             controlOutcome: "not-dispatched",
+            ...(changed === "delegation" ? { error: REMOTE_ERROR_CODES.delegationPaused } : {}),
           });
+          if (changed === "delegation") {
+            expect(await provider.native(fields)).toEqual(result);
+            expect(beforeDecisionDispatch).toHaveBeenCalledOnce();
+          }
           expect(
             await rpc("control.receipt", { requestId, deviceId: requestDevice }),
           ).toMatchObject({

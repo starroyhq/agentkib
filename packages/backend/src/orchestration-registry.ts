@@ -1,3 +1,4 @@
+import { publishRoleChanges, roleSnapshot } from "./orchestration/role-changes";
 import {
   bindReleasedWorkerTurn,
   forgetReleasedWorkerSession,
@@ -355,6 +356,7 @@ export class LeadRegistry {
         .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
         .get(sessionId) as { record: string } | undefined;
       const stored = row ? this.#readRecord(row.record) : null;
+      const previousRoles = roleSnapshot(stored?.lead ?? null);
       const previousReports =
         this.recordsActivationWork && stored ? activationReportKeys(stored.lead) : undefined;
       const previousLanes = stored?.lead.lanes.slice() ?? [];
@@ -421,6 +423,7 @@ export class LeadRegistry {
       }
       if (deletedSessionId) forgetReleasedWorkerSession(database, deletedSessionId);
       database.exec("COMMIT");
+      publishRoleChanges(this.dataDir, previousRoles, roleSnapshot(lead));
       if (trimmed) console.warn(`AgentKib trimmed ${trimmed} released Worker task identities`);
       for (const id of settled) notifyManagedCommandResolution(this.dataDir, id);
       return value;
@@ -1055,14 +1058,21 @@ export class LeadRegistry {
     this.#assertRoleAdmission(request.sessionId);
     this.#assertRoleAdmission(request.targetSessionId);
     const database = this.#open();
+    let moved: { before: Map<string, string>; after: Map<string, string> } | undefined;
     try {
-      return commitLeadTransfer(
+      const result = commitLeadTransfer(
         database,
         request,
         context,
         (id) => this.#hasWorker(database, id),
-        prepare,
+        (source, next, connection, todos) => {
+          const before = roleSnapshot(source);
+          prepare?.(source, next, connection, todos);
+          moved = { before, after: roleSnapshot(next) };
+        },
       );
+      if (moved) publishRoleChanges(this.dataDir, moved.before, moved.after);
+      return result;
     } finally {
       database.close();
     }

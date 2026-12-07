@@ -191,6 +191,7 @@ beforeEach(() => {
   vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
   vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue({
     cli: "fixture",
+    cliDatabaseIdentity: "fixture-cli-db",
     appIde: null,
   });
 });

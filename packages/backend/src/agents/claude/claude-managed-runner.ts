@@ -52,6 +52,7 @@ import { claudeUsageLimitHit, isAutoContinueText, type UsageLimitHit } from "../
 import {
   claudeResultDetails,
   claudeResultError,
+  claudeResultObservation,
   interruptedClaudeResult,
   unsuccessfulClaudeResult,
 } from "./claude-runner-result";
@@ -98,6 +99,10 @@ import {
 } from "./claude-managed-io";
 import type { ClaudeProcessTree, SupervisedClaudeChild } from "./claude-runner-supervisor";
 import { ClaudeStreamBlocks, type ClaudeBlockScopeProof } from "./claude-block-identity";
+import {
+  ClaudeRunnerAuthEvidence,
+  type ClaudeTurnAuthFailure,
+} from "./claude-runner-auth-evidence";
 
 export { parseClaudeFrame, validateClaudeContent } from "./claude-managed-io";
 export { normalizeObservedPermissionMode } from "./claude-runner-options";
@@ -328,7 +333,7 @@ export class ClaudeRunnerState {
   // Where the worker's API key comes from, as its system/init reports it (`none` with a
   // claude.ai login). Diagnostic text only; never a credential.
   apiKeySource: string | null = null;
-  // The running turn's main-thread assistant frame reported `authentication_failed`.
+  #authEvidence = new ClaudeRunnerAuthEvidence();
   authFailed = false;
   // The turn ended on an authentication failure: the next worker must read the login afresh.
   retireRequested = false;
@@ -513,6 +518,13 @@ export class ClaudeRunnerState {
     };
   }
 
+  authFailure(turnId: string): ClaudeTurnAuthFailure | null {
+    if (this.turnId !== turnId) return null;
+    if (this.status === "outcome-unknown")
+      return this.#authEvidence.reported || this.#authEvidence.failure ? "execution-unknown" : null;
+    return this.#authEvidence.failure;
+  }
+
   begin(content: unknown, turnId: string = randomUUID()): JsonObject {
     validateClaudeContent(content);
     if (!uuidPattern.test(turnId)) throw new Error("invalid Claude turn ID");
@@ -554,6 +566,7 @@ export class ClaudeRunnerState {
     this.terminalResult = null;
     this.apiRetry = null;
     this.authFailed = false;
+    this.#authEvidence = new ClaudeRunnerAuthEvidence();
     this.retireRequested = false;
     this.limitHit = null;
     this.usageLimit = null;
@@ -874,6 +887,7 @@ export class ClaudeRunnerState {
         frame,
         this.initialized && ["running", "waiting-input", "waiting-approval"].includes(this.status),
       );
+    if (this.initialized && this.#turnActive()) this.#authEvidence.observe(frame, this.turnId);
     switch (frame.type) {
       case "command_lifecycle":
         this.#commandLifecycle(frame);
@@ -1029,10 +1043,8 @@ export class ClaudeRunnerState {
           this.#interruptEnded(frame);
           break;
         }
-        const failed = unsuccessfulClaudeResult(
-          frame,
-          this.turnOrigin === "host" && !this.#steering.started.size ? this.turnId : undefined,
-        );
+        const hostInput = this.turnOrigin === "host" && !this.#steering.started.size && this.turnId;
+        const failed = unsuccessfulClaudeResult(frame, hostInput || undefined);
         if (this.foregroundTasks.size && !failed)
           throw new Error("Claude result with unresolved foreground tasks");
         // result usage is a per-turn aggregate; only the latest main-loop API input
@@ -1070,9 +1082,8 @@ export class ClaudeRunnerState {
         if (frame.is_error === true || frame.subtype !== "success") {
           const { detail, status } = claudeResultError(frame);
           if (this.authFailed || status === 401) {
-            // The CLI ended the turn itself before doing anything on a rejected login or key, so
-            // the outcome is known and nothing is left running. The session stays usable once
-            // the login or key is fixed; the worker is retired so the next one reads it afresh.
+            // The CLI ended the rejected turn. Retire the worker so its replacement reads login afresh.
+            this.#authEvidence.finish(frame, hostInput, failed);
             const text = (typeof frame.result === "string" && frame.result) || detail;
             this.reason = formatTermination(
               "claude-auth-failed",
@@ -1935,6 +1946,7 @@ export class ClaudeManagedRunnerProcess {
   #reportedResult?: ClaudeRunnerTerminalResult;
   /** The current turn's last native agent message, which carries the turn end when it comes. */
   #lastAgentItem: Record<string, unknown> | null = null;
+  #lastModelReply: Record<string, unknown> | null = null;
   #lastCompletedToolItem?: Record<string, unknown>;
   #turnSummary?: TurnSummaryProjection;
   // A new session can have a live reply before Claude writes any native history.
@@ -2018,6 +2030,10 @@ export class ClaudeManagedRunnerProcess {
   snapshot(): ClaudeRunnerSnapshot {
     const snapshot = this.state.snapshot();
     return this.#closing ? { ...snapshot, sendEnabled: false, stopEnabled: false } : snapshot;
+  }
+
+  authFailure(turnId: string): ClaudeTurnAuthFailure | null {
+    return this.state.authFailure(turnId);
   }
 
   /** Read-only child transcript observed in this worker; never shares the parent's reducer. */
@@ -2425,6 +2441,7 @@ export class ClaudeManagedRunnerProcess {
     const user = this.state.begin(content, requestId);
     this.#steeringIds.clear();
     this.#lastAgentItem = null;
+    this.#lastModelReply = null;
     this.#lastCompletedToolItem = undefined;
     this.#turnSummary = undefined;
     // The ledger callback may be absent, or may throw before dispatch. Neither the callback's
@@ -3005,20 +3022,16 @@ export class ClaudeManagedRunnerProcess {
           const result = this.state.terminalResult;
           if (result && result !== this.#reportedResult) {
             this.#reportedResult = result;
-            const item =
-              this.#lastAgentItem?.turn_id === result.turnId ? this.#lastAgentItem : null;
-            this.options.onResult?.(structuredClone(result), {
-              durationMs:
-                frame.type === "result" &&
-                Number.isSafeInteger(frame.duration_ms) &&
-                frame.duration_ms >= 0
-                  ? frame.duration_ms
-                  : null,
-              ...(typeof item?.id === "string" ? { itemId: item.id } : {}),
-              ...(typeof item?.content === "string" && item.cli_output !== true
-                ? { replyText: item.content }
-                : {}),
-            });
+            const partial = this.authFailure(result.turnId) === "after-progress";
+            this.options.onResult?.(
+              structuredClone(result),
+              claudeResultObservation(
+                frame,
+                result.turnId,
+                this.#lastAgentItem,
+                partial ? this.#lastModelReply : null,
+              ),
+            );
             this.#emitTurnEnd(frame, result);
           }
         }
@@ -3226,6 +3239,7 @@ export class ClaudeManagedRunnerProcess {
         !item.id.startsWith("live:")
       ) {
         this.#lastAgentItem = { ...item };
+        if (item.cli_output !== true) this.#lastModelReply = this.#lastAgentItem;
         if (this.#firstTurnId && item.turn_id === this.#firstTurnId)
           this.#firstReplyItem = this.#lastAgentItem;
       }
@@ -3247,6 +3261,7 @@ export class ClaudeManagedRunnerProcess {
         : undefined);
     this.#turnSummary = undefined;
     this.#lastCompletedToolItem = undefined;
+    this.#lastModelReply = null;
     if (frame.type !== "result" || !item) return;
     const meta: Record<string, unknown> = {
       outcome:
@@ -3270,7 +3285,6 @@ export class ClaudeManagedRunnerProcess {
       // The turn already ended; its duration is presentation only.
     }
   }
-
   #conversationItems(frame: JsonObject): Array<{ index: number; item: Record<string, unknown> }> {
     const items: Array<{ index: number; item: Record<string, unknown> }> = [];
     const origin = frameOrigin(frame);
@@ -3427,7 +3441,6 @@ export class ClaudeManagedRunnerProcess {
     }
     return items;
   }
-
   async #write(input: JsonObject | (() => JsonObject), beforeWrite?: () => void): Promise<void> {
     const child = this.#child;
     if (!child?.stdin || this.#closed) throw new Error("Claude worker unavailable");
@@ -3519,7 +3532,6 @@ export class ClaudeManagedRunnerProcess {
       release();
     }
   }
-
   async #writeInteraction(
     prepare: (deferCommit: (commit: () => void) => void) => JsonObject,
     beforeDispatch?: () => void,
@@ -3540,7 +3552,6 @@ export class ClaudeManagedRunnerProcess {
       throw error;
     }
   }
-
   /**
    * Record the mode the CLI runs in. A mode that cannot be selected clears the effective
    * selection, so `settings.current` never shows a stale plan or default beside an observed
@@ -3550,7 +3561,6 @@ export class ClaudeManagedRunnerProcess {
     this.#observedPermissionMode = mode;
     this.#effectiveSettings.permissionMode = isClaudePermissionMode(mode) ? mode : null;
   }
-
   /**
    * Sends a control request and waits for its acknowledgement. Without its own `timeoutMs` a
    * request that goes unanswered ends the worker; with one, the caller decides what follows.
@@ -3590,7 +3600,6 @@ export class ClaudeManagedRunnerProcess {
       throw error;
     }
   }
-
   #controlResponse(frame: JsonObject): void {
     const response = frame.response;
     const requestId = response?.request_id;
@@ -3608,7 +3617,6 @@ export class ClaudeManagedRunnerProcess {
     }
     pending.resolve(response.response ?? {});
   }
-
   #rejectControls(error: Error): void {
     for (const pending of this.#controls.values()) {
       clearTimeout(pending.timer);
@@ -3616,7 +3624,6 @@ export class ClaudeManagedRunnerProcess {
     }
     this.#controls.clear();
   }
-
   #notify(deferPublish?: boolean): void {
     this.#steeringDeadline.watch(this.state.waitingForSteering, () =>
       this.#fail("claude-steering-start-unconfirmed"),
@@ -3631,7 +3638,6 @@ export class ClaudeManagedRunnerProcess {
       }
     }
   }
-
   /**
    * `code` marks a reason AgentKib can explain to the user; the stored reason is then
    * `<code>: <detail>` and the UI shows the explanation. Other failures keep their plain text.
@@ -3668,7 +3674,6 @@ export class ClaudeManagedRunnerProcess {
     this.#rejectInitialization?.(new Error(reason));
     void this.#killOnFailure();
   }
-
   async #killOnFailure(): Promise<void> {
     if (!this.#child || this.#stopping || this.#cleanupError) return;
     try {
@@ -3680,7 +3685,6 @@ export class ClaudeManagedRunnerProcess {
       this.#notify();
     }
   }
-
   async #terminate(): Promise<void> {
     // Failure cleanup and host shutdown can arrive together for the same owned process tree.
     if (this.#terminating) return this.#terminating;
@@ -3692,7 +3696,6 @@ export class ClaudeManagedRunnerProcess {
       if (this.#terminating === terminating) this.#terminating = undefined;
     }
   }
-
   /** Call only after the owned tree has been proved exited. */
   dropExitedWorker(): void {
     this.#child = undefined;
@@ -3705,7 +3708,6 @@ export class ClaudeManagedRunnerProcess {
     this.#initializing = undefined;
     this.#cleanupError = null;
   }
-
   async #terminateWorker(): Promise<void> {
     this.#steeringDeadline.clear();
     const child = this.#child;

@@ -1,0 +1,51 @@
+[data-session-disabled-action] {
+  position: relative;
+  color: var(--muted-foreground);
+  opacity: 1;
+}
+
+[data-session-disabled-action]:not([aria-checked="true"]):not([aria-pressed="true"]) {
+  background-color: var(--muted);
+}
+
+/* The leading mark stays visible in forced colors and leaves the selected fill intact. */
+[data-session-disabled-action]::before {
+  position: absolute;
+  inset-block: 25%;
+  inset-inline-start: 3px;
+  border-inline-start: 2px dashed var(--muted-foreground);
+  content: "";
+  pointer-events: none;
+}
+
+/* Pure-icon circular disabled buttons use a solid muted circle and faded icon instead of a dashed mark. */
+[data-session-disabled-icon] {
+  background-color: var(--muted);
+  color: #9ca3af;
+  opacity: 1;
+}
+
+.dark [data-session-disabled-icon],
+[data-theme="dark"] [data-session-disabled-icon] {
+  color: #64748b;
+}
+
+@media (prefers-contrast: more) {
+  [data-session-disabled-icon] {
+    color: #64748b;
+    outline: 1px solid currentColor;
+    outline-offset: -1px;
+  }
+
+  .dark [data-session-disabled-icon],
+  [data-theme="dark"] [data-session-disabled-icon] {
+    color: #7c8a9e;
+  }
+}
+
+@media (forced-colors: active) {
+  [data-session-disabled-icon] {
+    outline: 1px solid currentColor;
+    outline-offset: -1px;
+  }
+}

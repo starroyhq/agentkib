@@ -1,17 +1,27 @@
 {
-  "legacyAccess": { "status": "approved" },
+  "legacyAccess": {
+    "status": "approved"
+  },
   "capableAccess": {
     "status": "approved",
     "sessionHistoryOutline": true,
     "sessionSummary": true
   },
   "features": {
-    "historyOutline": { "available": true },
-    "historyChanges": { "available": true },
-    "historySources": { "available": true }
+    "historyOutline": {
+      "available": true
+    },
+    "historyChanges": {
+      "available": true
+    },
+    "historySources": {
+      "available": true
+    }
   },
   "outline": {
-    "request": { "sessionId": "parent-session" },
+    "request": {
+      "sessionId": "parent-session"
+    },
     "response": {
       "historyVersion": "snapshot-0",
       "complete": false,
@@ -23,7 +33,8 @@
           "timestamp": "2026-12-03T05:00:00Z",
           "userPreview": "补回归测试",
           "assistantPreview": "已加回归",
-          "pageCursor": "ho1-parent-page-evidence"
+          "pageCursor": "ho1-parent-page-evidence",
+          "kind": "user"
         }
       ],
       "nextCursor": "projection-outline-page-2"
@@ -40,20 +51,44 @@
         "timestamp": "2026-12-03T05:00:00Z",
         "userPreview": "补回归测试",
         "assistantPreview": "已加回归",
-        "pageCursor": "ho1-parent-page-evidence"
+        "pageCursor": "ho1-parent-page-evidence",
+        "kind": "user"
       },
       {
         "eventId": "event-32220",
         "turnId": null,
         "timestamp": null,
         "userPreview": "记录验收结果",
-        "pageCursor": "ho1-parent-later-evidence"
+        "pageCursor": "ho1-parent-later-evidence",
+        "kind": "user"
+      },
+      {
+        "kind": "report",
+        "eventId": "event-report",
+        "turnId": "turn-report",
+        "timestamp": null,
+        "report": {
+          "workerName": "Worker A",
+          "kind": "turn-ended",
+          "count": 1
+        },
+        "pageCursor": "ho1-report-page-evidence"
+      },
+      {
+        "kind": "user",
+        "eventId": "event-image",
+        "turnId": "turn-image",
+        "timestamp": null,
+        "userPreview": "screenshot.png",
+        "pageCursor": "ho1-image-page-evidence"
       }
     ],
     "nextCursor": null
   },
   "summary": {
-    "request": { "sessionId": "parent-session" },
+    "request": {
+      "sessionId": "parent-session"
+    },
     "response": {
       "historyVersion": "snapshot-1",
       "complete": true,
@@ -75,7 +110,9 @@
                 "added": 5,
                 "removed": 2,
                 "sessions": [
-                  { "sessionId": "parent-session" },
+                  {
+                    "sessionId": "parent-session"
+                  },
                   {
                     "sessionId": "parent-session",
                     "subagentId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -97,7 +134,16 @@
         "available": true,
         "total": 3,
         "rows": [
-          { "kind": "image", "title": "图片 1", "imageId": "history-image-1" },
+          {
+            "kind": "image",
+            "title": "",
+            "imageIndex": 0,
+            "anchor": {
+              "sessionId": "parent-session",
+              "eventId": "event-image",
+              "pageCursor": "ho1-image-page-evidence"
+            }
+          },
           {
             "kind": "link",
             "title": "验收",
@@ -108,7 +154,10 @@
               "pageCursor": "ho1-parent-page-evidence"
             }
           },
-          { "kind": "search", "title": "历史页回放" }
+          {
+            "kind": "search",
+            "title": "历史页回放"
+          }
         ],
         "nextCursor": null
       }
@@ -140,7 +189,11 @@
                 "path": "test/example_test.dart",
                 "added": 2,
                 "removed": 0,
-                "sessions": [{ "sessionId": "parent-session" }]
+                "sessions": [
+                  {
+                    "sessionId": "parent-session"
+                  }
+                ]
               }
             ]
           }
@@ -151,7 +204,10 @@
   },
   "parentJump": {
     "path": "/events",
-    "query": { "sessionId": "parent-session", "cursor": "ho1-parent-page-evidence" },
+    "query": {
+      "sessionId": "parent-session",
+      "cursor": "ho1-parent-page-evidence"
+    },
     "response": {
       "events": [
         {
@@ -194,7 +250,12 @@
     "historyVersion": "snapshot-3",
     "complete": true,
     "warnings": ["source-records-partial"],
-    "changes": { "available": true, "total": 0, "rows": [], "nextCursor": null },
+    "changes": {
+      "available": true,
+      "total": 0,
+      "rows": [],
+      "nextCursor": null
+    },
     "sources": {
       "available": false,
       "reason": "history-projection-unavailable",
@@ -205,13 +266,61 @@
   },
   "antigravityWithoutAcp": {
     "features": {
-      "historyOutline": { "available": false, "reason": "antigravity-acp-disabled" },
-      "historyChanges": { "available": false, "reason": "antigravity-acp-disabled" },
-      "historySources": { "available": false, "reason": "antigravity-acp-disabled" }
+      "historyOutline": {
+        "available": false,
+        "reason": "antigravity-acp-disabled"
+      },
+      "historyChanges": {
+        "available": false,
+        "reason": "antigravity-acp-disabled"
+      },
+      "historySources": {
+        "available": false,
+        "reason": "antigravity-acp-disabled"
+      }
     },
     "status": 404,
-    "body": { "error": "history-projection-unavailable" }
+    "body": {
+      "error": "history-projection-unavailable"
+    }
   },
-  "stalePage": { "status": 409, "body": { "error": "history-source-stale" } },
-  "staleJumpAfterBranchSwitch": { "status": 409, "body": { "error": "history-source-stale" } }
+  "stalePage": {
+    "status": 409,
+    "body": {
+      "error": "history-source-stale"
+    }
+  },
+  "staleJumpAfterBranchSwitch": {
+    "status": 409,
+    "body": {
+      "error": "history-source-stale"
+    }
+  },
+  "imageJump": {
+    "path": "/events",
+    "query": {
+      "sessionId": "parent-session",
+      "cursor": "ho1-image-page-evidence"
+    },
+    "response": {
+      "events": [
+        {
+          "id": "event-image",
+          "kind": "user-message",
+          "turn_id": "turn-image",
+          "content": "",
+          "attachment_count": 1,
+          "truncated": false,
+          "images": [
+            {
+              "id": "session-image-v1-18c19ecb-0833-46d1-a97f-cbb29f9a1322",
+              "name": "screenshot.png",
+              "mimeType": "image/png"
+            }
+          ]
+        }
+      ],
+      "warnings": []
+    }
+  }
 }

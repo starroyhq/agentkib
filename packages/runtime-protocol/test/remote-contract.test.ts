@@ -175,6 +175,21 @@ test("history outline keeps an issued jump cursor valid across append and uses t
   assert.ok(childJump.response.events.some(({ id }) => id === anchor.eventId));
 });
 
+test("history projection keeps report labels and resolves images through their event page", () => {
+  const { outlineAfterAppend, summary, imageJump } = historyProjection;
+  const report = outlineAfterAppend.items.find(({ kind }) => kind === "report");
+  assert.deepEqual(report?.report, { workerName: "Worker A", kind: "turn-ended", count: 1 });
+  assert.equal(report.userPreview, undefined);
+  const image = summary.response.sources.rows.find(({ kind }) => kind === "image");
+  const row = outlineAfterAppend.items.find(({ eventId }) => eventId === image.anchor.eventId);
+  assert.equal(row.userPreview, "screenshot.png");
+  assert.equal(image.title, "");
+  assert.equal(image.imageId, undefined);
+  assert.deepEqual(imageJump.query, { sessionId: image.anchor.sessionId, cursor: row.pageCursor });
+  const event = imageJump.response.events.find(({ id }) => id === image.anchor.eventId);
+  assert.match(event.images[image.imageIndex].id, /^session-image-v1-[a-f0-9-]{36}$/u);
+});
+
 test("history summary pages keep group totals and distinguish coverage warnings from route errors", () => {
   const { summary, changesNextPage, partiallyAvailable, antigravityWithoutAcp } = historyProjection;
   const first = summary.response;

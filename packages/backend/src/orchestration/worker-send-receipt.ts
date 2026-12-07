@@ -1,14 +1,46 @@
 import { z } from "zod";
-import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
+import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
+import { controlDeliveryTrace } from "../control-delivery-trace";
 import { readControlReceipt } from "../control-receipt";
+import { recordLocalRuntimeTrace } from "../local-runtime-activity";
 import { withManagedLedgerReader } from "../managed-ledger";
-import type { Lane, Lead } from "../orchestration-registry";
+import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
 import type { OrchestrationService } from "../orchestration-service";
-import { workerRefusal as refuse } from "../orchestration-tool-results";
+import {
+  recordWorkerControl,
+  workerRefusal as refuse,
+  workerToolReason,
+} from "../orchestration-tool-results";
 import { hasWorkerTasksTable } from "../orchestration-turn-sources";
-import { isObject } from "../orchestration-worker-state";
+import { isObject, workerReason } from "../orchestration-worker-state";
 
 type Context = Pick<OrchestrationService, "registry" | "lanes">;
+
+export function refuseWorkerQueueAppendWithoutScope(
+  registry: LeadRegistry,
+  lead: Lead,
+  lane: Lane,
+  requestId: string,
+  live: Record<string, unknown>,
+) {
+  const operation = "queue-add";
+  const trace = controlDeliveryTrace(requestId, {
+    stage: "claude-admission",
+    operation,
+    check: "queue-scope-unavailable",
+  });
+  if (trace) recordLocalRuntimeTrace(trace);
+  const recorded = recordWorkerControl(
+    registry,
+    lead.sessionId,
+    lane.id,
+    "send",
+    requestId,
+    REMOTE_CONTROL_OUTCOMES.notDispatched,
+  );
+  const reason = workerToolReason(workerReason(live)) ?? codes.staleClaudeRevision;
+  return refuse(reason, { operation, ...(recorded && { requestId }) });
+}
 
 export async function readWorkerSendReceipt(
   { registry, lanes }: Context,

@@ -63,11 +63,7 @@ import {
   settledWorkerRestart,
   unknownWorkerRestart,
 } from "./orchestration-worker-restart-recovery";
-import {
-  recordDelegationAuthorizationPause,
-  recordLocalRuntimeTrace,
-} from "./local-runtime-activity";
-import { controlDeliveryTrace } from "./control-delivery-trace";
+import { recordDelegationAuthorizationPause } from "./local-runtime-activity";
 import type { DelegationAuthorizationSource } from "./local-runtime-trace";
 import {
   quitWorkReportMetadata,
@@ -110,7 +106,10 @@ import {
 } from "./orchestration-report-content";
 export { workerReport } from "./orchestration-report-content";
 import { workerTaskTerminalKey, workerTaskUnknownKey } from "./orchestration-worker-task-recovery";
-import { readWorkerSendReceipt } from "./orchestration/worker-send-receipt";
+import {
+  readWorkerSendReceipt,
+  refuseWorkerQueueAppendWithoutScope,
+} from "./orchestration/worker-send-receipt";
 import {
   bounded,
   delegatedApproval,
@@ -2513,22 +2512,7 @@ export class OrchestrationService {
     if (managedQueueAppend && !queueAppendScope) {
       revalidate();
       if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
-      const trace = controlDeliveryTrace(requestId, {
-        stage: "claude-admission",
-        operation,
-        check: "queue-scope-unavailable",
-      });
-      if (trace) recordLocalRuntimeTrace(trace);
-      const recorded = recordWorkerControl(
-        this.registry,
-        lead.sessionId,
-        lane.id,
-        "send",
-        requestId,
-        REMOTE_CONTROL_OUTCOMES.notDispatched,
-      );
-      const reason = workerToolReason(workerReason(live)) ?? REMOTE_ERROR_CODES.staleClaudeRevision;
-      return refuse(reason, { operation, ...(recorded && { requestId }) });
+      return refuseWorkerQueueAppendWithoutScope(this.registry, lead, lane, requestId, live);
     }
     const generation = !review && lane.role ? workerRoleGeneration(live) : null;
     const events = generation

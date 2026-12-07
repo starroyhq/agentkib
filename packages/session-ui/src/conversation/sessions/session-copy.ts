@@ -159,7 +159,7 @@ export const sessionCopy: Record<Locale, Copy> = {
     pendingEmpty: "沒有待處理事項",
     refresh: "重新整理",
     advanced: "更多操作",
-    native: "原客戶端審批選項",
+    native: "原客戶端核准選項",
     mcpDeclineOnly:
       "這個 MCP 請求需要填寫內容或開啟連結，AgentKib 尚不支援，只能拒絕。拒絕後 Codex 會繼續這一輪。",
     once: "僅本次",
@@ -1081,11 +1081,11 @@ const webReasonOverrides: Record<Locale, Partial<Record<string, string>>> = {
   "zh-Hant": {
     "claude-follower-settings-unavailable": "終端連線期間無法修改設定。",
     "claude-background-task":
-      "Claude 啟動了背景任務。AgentKib 無法監管背景任務，已停止該會話以避免程序無人看管。先前的會話記錄已儲存（最後幾條訊息可能遺漏），目前保持唯讀。",
+      "Claude 啟動了背景任務。AgentKib 無法監管背景任務，已停止該對話以避免程序無人看管。先前的對話記錄已儲存（最後幾條訊息可能遺漏），目前保持唯讀。",
     "claude-unrequested-turn":
-      "本輪結束後 Claude 仍在繼續工作（例如背景子代理完成）。AgentKib 只追蹤自己發起的輪次，已停止會話以保持記錄一致，目前保持唯讀。",
+      "本輪結束後 Claude 仍在繼續工作（例如背景子代理完成）。AgentKib 只追蹤自己發起的輪次，已停止對話以保持記錄一致，目前保持唯讀。",
     "claude-protocol-violation":
-      "AgentKib 無法解析 Claude Code 的輸出，為安全起見已停止會話。先前的會話記錄已儲存（最後幾條訊息可能遺漏），目前保持唯讀。",
+      "AgentKib 無法解析 Claude Code 的輸出，為安全起見已停止對話。先前的對話記錄已儲存（最後幾條訊息可能遺漏），目前保持唯讀。",
     "claude-command-owner-only":
       "這條命令會變更電腦上的 Claude Code 設定或檔案，遠端存取無法使用。",
     "codex-command-agentkib": "AgentKib 用自己的操作代替這條 Codex 命令，但目前無法使用。",

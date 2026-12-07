@@ -12,15 +12,9 @@ export const validateAntigravityControl: ProviderControlValidator = (request, co
       available: true,
       ...(settings
         ? {
-            settings: validateProviderSettings(
+            settings: validateAntigravitySettings(
               settings.body,
               settings.state,
-              {
-                clearEffort: false,
-                clearServiceTier: true,
-                permissionModes: "native",
-                permissionRequiresFullAccess: antigravityPermissionRequiresFullAccess,
-              },
               context.requireFullAccess,
             ),
           }
@@ -29,3 +23,22 @@ export const validateAntigravityControl: ProviderControlValidator = (request, co
   if (!context.verifiedSerialQueue) return { available: false };
   return serialQueueAdmission(operation) ?? { available: false };
 };
+
+export function validateAntigravitySettings(
+  body: Record<string, unknown>,
+  state: unknown,
+  requireFullAccess: () => void,
+) {
+  return validateProviderSettings(
+    body,
+    state,
+    {
+      clearEffort: false,
+      useRevisionFloor: true,
+      clearServiceTier: true,
+      permissionModes: "native",
+      permissionRequiresFullAccess: antigravityPermissionRequiresFullAccess,
+    },
+    requireFullAccess,
+  );
+}

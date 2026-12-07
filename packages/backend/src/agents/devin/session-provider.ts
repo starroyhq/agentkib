@@ -739,6 +739,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     const read = executable
       ? readDevinUsage(executable, workspace, environment, {
           signal: this.#usageAbort.signal,
+          cliVersion: this.#roleReadiness.login.observedCliVersion(executable),
         }).catch(() => null)
       : Promise.resolve(null);
     const entry: DevinUsageRead = { at: Date.now(), read };

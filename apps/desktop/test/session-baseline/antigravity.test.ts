@@ -135,6 +135,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
     vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue({
       cli: "fixture",
+      cliDatabaseIdentity: "fixture-cli-db",
       appIde: null,
     });
     root = await realpath(await mkdtemp(join(tmpdir(), "ak-baseline-acp-")));

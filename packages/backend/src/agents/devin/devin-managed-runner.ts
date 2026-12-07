@@ -10,6 +10,7 @@ import {
 import type { AcpPromptAttachmentSupport, AcpPromptBlock } from "../../acp-prompt-attachments";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import { sanitizeHandoffExport } from "../../session-handoff";
+import { reportSessionLockEvidence } from "../../session-lock-evidence";
 import {
   AcpUndispatchedError,
   AntigravityAcp,
@@ -22,6 +23,7 @@ import {
 import { devinUsageLimitHit, type UsageLimitHit, type UsageLimitView } from "../../usage-limit";
 import { anchorWorkerReportMessage } from "../../worker-report-ledger";
 import { selectWorkerTurnReply } from "../../worker-turn-reply";
+import { devinWriterPid, registerDevinAcpProcess, shutdownDevinAcp } from "./devin-acp-processes";
 import { DevinRoleLogin } from "./devin-role-login";
 import { DEVIN_NATIVE_ID, devinSessionLock } from "./devin-session-lock";
 import type { DevinWorkspaceTrust } from "./devin-workspace-trust";
@@ -641,6 +643,7 @@ export class DevinManagedRunner {
         this.host.environment,
         {
           timeout: ACP_PROMPT_PROBE_MS,
+          onSpawn: registerDevinAcpProcess,
         },
       );
     } catch {
@@ -688,7 +691,7 @@ export class DevinManagedRunner {
     return this.#acp !== null;
   }
   get writerPid(): number | undefined {
-    return this.#acp?.childPid;
+    return devinWriterPid(this.#acp);
   }
 
   snapshot(): Record<string, unknown> {
@@ -739,7 +742,12 @@ export class DevinManagedRunner {
     if ((!text.trim() && !prepareInput) || Buffer.byteLength(text, "utf8") > DEVIN_MAX_PROMPT_BYTES)
       throw new Error("invalid-text");
     if (this.#nativeId) {
-      const lock = await devinSessionLock(this.host.environment, this.#nativeId);
+      const lock = await devinSessionLock(
+        this.host.environment,
+        this.#nativeId,
+        undefined,
+        "pre-send",
+      );
       if (lock === "external") throw new Error("session-open-elsewhere");
       if (lock === "unverified") throw new Error("session-unavailable");
     }
@@ -767,6 +775,7 @@ export class DevinManagedRunner {
     try {
       acp = AntigravityAcp.spawn(binding.ticket(), args, this.workspace, this.host.environment, {
         timeout: ACP_STEP_MS,
+        onSpawn: registerDevinAcpProcess,
       });
     } catch {
       throw new Error("devin-cli-unavailable");
@@ -814,10 +823,11 @@ export class DevinManagedRunner {
         startedAt = Date.now();
       });
     } catch (error) {
-      acp.shutdown();
+      await shutdownDevinAcp(acp);
       // Once the prompt went out, what happened to it is not known.
       if (startedAt || inputRejected || error instanceof AcpUndispatchedError) throw error;
       const reason = devinAcpFailure(error);
+      if (reason === "session-open-elsewhere") reportSessionLockEvidence({ stage: "native" });
       if (reason === "devin-workspace-untrusted") await trustResult?.(false);
       throw new Error(reason, { cause: error });
     }
@@ -1086,8 +1096,9 @@ export class DevinManagedRunner {
       // Devin's process ended without answering the prompt.
       outcome = { error: "devin-run-stopped" };
     }
-    acp.shutdown();
-    await this.#finish(outcome, startedAt);
+    const endedAt = Date.now();
+    await shutdownDevinAcp(acp);
+    await this.#finish(outcome, startedAt, endedAt);
   }
 
   async #permission(
@@ -1149,8 +1160,7 @@ export class DevinManagedRunner {
     }
   }
 
-  async #finish(outcome: DevinAcpOutcome, startedAt: number) {
-    const endedAt = Date.now();
+  async #finish(outcome: DevinAcpOutcome, startedAt: number, endedAt: number) {
     clearInterval(this.#timer);
     this.#timer = undefined;
     await this.#publishItems().catch(() => undefined);
@@ -1177,6 +1187,7 @@ export class DevinManagedRunner {
     this.#runningSettings = undefined;
     this.#status = failed ? "failed" : "idle";
     this.#reason = failed ? (error !== null ? devinAcpFailure(error) : "devin-run-failed") : null;
+    if (this.#reason === "session-open-elsewhere") reportSessionLockEvidence({ stage: "native" });
     // Devin says no reset time: the notice says so until the host learns more
     // (docs/agents/usage-limits.md).
     this.#usageLimit = limit

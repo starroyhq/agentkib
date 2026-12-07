@@ -12,6 +12,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentProps,
@@ -20,6 +21,8 @@ import {
 } from "react";
 import { SessionArtifactBrowser, type SessionArtifactBrowserProps } from "../../artifact-browser";
 import { ArtifactWorkspace } from "../../artifact-panel";
+import { artifactCopy } from "../../artifact-copy";
+import { loadInlineFileImage } from "../../inline-file-image";
 import { SessionActivities } from "../../session-activities";
 import { extractProjectAgentFailure } from "../../project-agent-reasons";
 import { sessionComposerSurface } from "../../session-composer-access";
@@ -170,7 +173,7 @@ export function SessionReader({
   Composer,
   ContextUsage,
 }: SessionReaderProps) {
-  const { kind } = useSessionPlatform();
+  const { kind, preview, desktop, notifications } = useSessionPlatform();
   const {
     historyReferences = [],
     t,
@@ -224,6 +227,52 @@ export function SessionReader({
     },
     [fileScope, setFilesOpen],
   );
+  const inlineArtifactScope = imageLoader?.inlineArtifactScope;
+  const fileLinks = useMemo(() => {
+    if (!canOpenFile) return;
+    const workspaceId = current.workspace_id;
+    const localAction = !session.origin && desktop?.artifactAction;
+    const canLoadInline =
+      preview.bundledArtifactHost && (!session.origin || session.origin === window.location.origin);
+    return {
+      open: openFile,
+      reveal: localAction
+        ? (reference: string) => {
+            void localAction({ action: "reveal", sessionId: selected, reference }).catch(() =>
+              notifications.error(artifactCopy(locale, kind).unavailable),
+            );
+          }
+        : undefined,
+      inlineImage:
+        canLoadInline && inlineArtifactScope
+          ? {
+              scope: inlineArtifactScope.key,
+              load: (path: string, signal: AbortSignal) =>
+                loadInlineFileImage(
+                  client,
+                  workspaceId,
+                  selected,
+                  path,
+                  signal,
+                  inlineArtifactScope,
+                ),
+            }
+          : undefined,
+    };
+  }, [
+    canOpenFile,
+    current?.workspace_id,
+    session.origin,
+    desktop?.artifactAction,
+    preview.bundledArtifactHost,
+    openFile,
+    selected,
+    locale,
+    kind,
+    notifications,
+    inlineArtifactScope,
+    client,
+  ]);
   useEffect(() => {
     if (!canOpenFile || !filesOpen || fileReference?.scope !== fileScope)
       setFileReference(undefined);
@@ -451,7 +500,7 @@ export function SessionReader({
   );
   return (
     <ArtifactWorkspace
-      onOpenFile={canOpenFile ? openFile : undefined}
+      onOpenFile={fileLinks}
       browser={
         <SessionArtifactBrowser
           session={session}

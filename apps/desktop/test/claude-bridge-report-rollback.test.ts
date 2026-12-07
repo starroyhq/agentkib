@@ -1,14 +1,20 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ClaudeBridgeReportStore,
   type QueuedReport,
+  type ReturnedTerminalReport,
 } from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { readManagedClaudeReportReplay } from "../../../packages/backend/src/agents/claude/claude-lead-report-transfer";
+import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
+import {
+  localRuntimeTracePaths,
+  parseLocalRuntimeTraceRow,
+} from "../../../packages/backend/src/local-runtime-trace";
 import { controlReceiptFingerprint } from "../../../packages/backend/src/sessions/control-receipts";
 import { ClaudeV0372ReportStore } from "./fixtures/claude-v0372-report-store";
 
@@ -57,7 +63,7 @@ function fixture() {
       },
     };
   };
-  return { bindingId, sessionId, older, newest };
+  return { dataDir, bindingId, sessionId, older, newest };
 }
 
 type Fixture = ReturnType<typeof fixture>;
@@ -154,6 +160,71 @@ function extendBatchAfterRollback(f: Fixture, alreadySent = false) {
   expect(older.queue(f.bindingId)).toEqual([batch]);
   return { first, second, batch };
 }
+
+it.each([
+  ["read", "failed"],
+  ["write", "failed"],
+  ["cleanup", "partial"],
+] as const)(
+  "traces an unoffered report restore %s failure without leaking payloads",
+  async (failedStage, outcome) => {
+    const f = fixture();
+    const { host, bridge, addToTerminal } = f.newest();
+    const item = report("private report fixture");
+    addToTerminal(item);
+    const fail = () => {
+      throw new Error("private error fixture");
+    };
+    const restore = vi.fn((pending: readonly ReturnedTerminalReport[]) => {
+      if (failedStage === "write") return fail();
+      return host.restoreTerminalReports(f.sessionId, deviceId, pending);
+    });
+    if (failedStage === "read") vi.spyOn(bridge, "queue").mockImplementationOnce(fail);
+    if (failedStage === "cleanup") vi.spyOn(bridge, "saveQueue").mockImplementationOnce(fail);
+
+    const diagnostics = startLocalRuntimeDiagnostics(f.dataDir);
+    try {
+      bridge.restoreUnoffered(f.bindingId, restore, () => host.ownedTerminalReportIds(f.sessionId));
+    } finally {
+      await diagnostics.close();
+    }
+
+    expect(f.older().queue(f.bindingId)).toEqual([item]);
+    expect(f.newest().host.peek(f.sessionId)?.work ?? []).toEqual(
+      failedStage === "cleanup"
+        ? [expect.objectContaining({ input: item.text, workerReportIds: [item.id] })]
+        : [],
+    );
+    expect(restore).toHaveBeenCalledTimes(failedStage === "read" ? 0 : 1);
+
+    const trace = readFileSync(localRuntimeTracePaths(f.dataDir)[0]!, "utf8");
+    for (const privateValue of [
+      item.text,
+      item.id,
+      f.bindingId,
+      f.sessionId,
+      "private error fixture",
+    ])
+      expect(trace).not.toContain(privateValue);
+    const reports = trace
+      .trim()
+      .split("\n")
+      .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)))
+      .filter((event) => event?.kind === "request" && event.method === "orchestration.report");
+    expect(reports).toEqual([
+      {
+        v: 1,
+        at: expect.any(Number),
+        kind: "request",
+        method: "orchestration.report",
+        durationMs: expect.any(Number),
+        stage: `report-restore-${failedStage}`,
+        outcome,
+        reason: "report-storage-unavailable",
+      },
+    ]);
+  },
+);
 
 describe("Claude report queue across v0.37.2 rollback and restart", () => {
   it("cleans a terminal batch after crashing between the host import and queue cleanup", () => {

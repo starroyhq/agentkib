@@ -6,6 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  validateSessionActionSnapshot,
+  type SessionActionSnapshot,
+} from "../electron/main/web/session-control-reasons";
+import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
@@ -13,6 +18,11 @@ import { AntigravitySessionProvider } from "../../../packages/backend/src/agents
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { Commands } from "../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
+import {
+  localRuntimeTracePaths,
+  parseLocalRuntimeTraceRow,
+} from "../../../packages/backend/src/local-runtime-trace";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import {
   leadReportReceiptReader,
@@ -39,6 +49,7 @@ type View = Record<string, unknown>;
 const deviceId = "local-test";
 const workspaceId = "fixture";
 const worker = { worker: "worker-1" };
+const effortChoices = ["low", "medium", "high"].map((value) => ({ value, name: value }));
 
 function matching<T>(items: T[], events: EventEmitter, predicate: (item: T) => boolean) {
   const current = items.find(predicate);
@@ -68,7 +79,9 @@ function acpPeer(
       options:
         id === "mode"
           ? ["request-review", "plan", "turbo"].map((value) => ({ value, name: value }))
-          : [],
+          : id === "thought_level"
+            ? effortChoices
+            : [],
     }));
   const incoming = new PassThrough();
   const outgoing = new PassThrough().setEncoding("utf8");
@@ -163,7 +176,8 @@ afterEach(async () => {
   }
 });
 
-async function fixture(leadFixture = false, loadHistory = false) {
+async function fixture(leadFixture: boolean | { offlineLead: true } = false, loadHistory = false) {
+  const offlineLead = typeof leadFixture === "object";
   const root = await realpath(await mkdtemp(join(tmpdir(), "agentkib-closed-acp-a3-")));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const workspace = join(root, "workspace");
@@ -178,9 +192,9 @@ async function fixture(leadFixture = false, loadHistory = false) {
     "healthy",
     "2026-12-02T00:00:00Z",
   );
-  const natives = ["test-lead", "test-worker"].map((ref): NativeSession => ({
+  const natives = ["test-lead", "test-worker"].map((ref, index): NativeSession => ({
     native_ref: ref,
-    agent: "antigravity",
+    agent: offlineLead && index === 0 ? "codex" : "antigravity",
     title: ref,
     origin: "interactive",
     created_at: null,
@@ -191,14 +205,23 @@ async function fixture(leadFixture = false, loadHistory = false) {
     sidechain: false,
     availability: "readable",
   }));
-  store.sessions.sync(workspaceId, "antigravity", natives);
+  store.sessions.sync(workspaceId, "antigravity", offlineLead ? natives.slice(1) : natives);
+  if (offlineLead) store.sessions.sync(workspaceId, "codex", natives.slice(0, 1));
   const ids = natives.map((native) => store.sessions.id(native.agent, native.native_ref));
   const [leadId, workerId] = ids;
-  if (leadFixture) {
+  if (leadFixture === true) {
     // Keep the ACP lead transport fixtures available while the product permits only Workers.
     vi.spyOn(AntigravitySessionProvider.prototype, "leadCapable").mockImplementation(
       (sessionId) => sessionId === leadId,
     );
+  }
+  if (offlineLead) {
+    vi.spyOn(WebReadRequests.prototype, "codexLeadReadiness").mockResolvedValue({
+      canDesignate: true,
+      toolsReady: true,
+      requiresAdoption: false,
+      workspaceId,
+    });
   }
   const environment = {
     HOME: root,
@@ -225,14 +248,18 @@ async function fixture(leadFixture = false, loadHistory = false) {
     .spyOn(AntigravityLocalStore.prototype, "trajectoryVersion")
     .mockReturnValue({
       cli: "fixture-v1",
+      cliDatabaseIdentity: "fixture-cli-db",
       appIde: null,
     });
   vi.spyOn(readers, "antigravityControlExecutable").mockReturnValue(
     join(root, "unexecutable-fake-agy"),
   );
   let beforeResolve: ((id: string) => Promise<void>) | undefined;
+  let useNativeResolution = false;
+  const resolveNative = readers.resolve.bind(readers);
   vi.spyOn(readers, "resolve").mockImplementation(async (id) => {
     if (beforeResolve) await beforeResolve(id);
+    if (useNativeResolution) return resolveNative(id);
     const native = natives[ids.indexOf(id)];
     const summary = store.sessions.get(id);
     if (!native || !summary) throw new Error("unknown fixture session");
@@ -295,17 +322,17 @@ async function fixture(leadFixture = false, loadHistory = false) {
       {
         antigravityAcpEnabled: true,
         session,
-        live,
+        live: (id, intent) => (intent === "send" ? web.projectAgentWorkerSendLive(id) : live(id)),
         control: async (request, _intent, _interaction, check) => {
           if (beforeWorkerControl) await beforeWorkerControl(request);
-          return web.managedControl(request, false, { beforeAcpDispatch: check });
+          return web.managedControl(request, false, { delegated: true, beforeAcpDispatch: check });
         },
         projectAgentRole: roles,
         workspaces: () => [{ id: workspaceId, name: "Fixture" }],
         endedTurns: async () => [], // ACP v1 history has no durable terminal outcome.
         events: async () => [],
       },
-      (id) => web.antigravityLeadCapable(id),
+      (id) => (offlineLead ? id === leadId : web.antigravityLeadCapable(id)),
       reports.send.bind(reports),
     );
     web.leadEndpoints((id) => orchestration.leadEndpoint(id));
@@ -355,7 +382,7 @@ async function fixture(leadFixture = false, loadHistory = false) {
         );
       },
       async assign() {
-        expect(await web.prepareAntigravityLead(leadId)).toBe(true);
+        if (!offlineLead) expect(await web.prepareAntigravityLead(leadId)).toBe(true);
         return orchestration.assignWorkers({
           deviceId,
           sessionId: leadId,
@@ -375,7 +402,17 @@ async function fixture(leadFixture = false, loadHistory = false) {
     beforeResolve: (barrier: typeof beforeResolve) => {
       beforeResolve = barrier;
     },
-    updateCliVersion: (cli: string) => trajectory.mockReturnValue({ cli, appIde: null }),
+    useNativeResolution: () => {
+      useNativeResolution = true;
+      const listing = {
+        sessions: [natives[1]!],
+        incomplete: false,
+      };
+      const list = vi.spyOn(AntigravitySessions.prototype, "list").mockResolvedValue(listing);
+      return { list, listing };
+    },
+    updateCliVersion: (cli: string, cliDatabaseIdentity = "fixture-cli-db") =>
+      trajectory.mockReturnValue({ cli, cliDatabaseIdentity, appIde: null }),
     setConfigureBehavior: (behavior: Parameters<typeof acpPeer>[2]) => {
       afterConfigure = behavior;
     },
@@ -786,6 +823,166 @@ it("keeps CLI Workers eligible while forbidding an Antigravity lead", async () =
   expect(f.peers).toHaveLength(0);
 });
 
+it.each(["healthy native lookup", "transient native lookup failure"] as const)(
+  "sends once from a newly assigned Codex Lead with %s",
+  async (lookup) => {
+    const f = await fixture({ offlineLead: true });
+    const { list, listing } = f.useNativeResolution();
+    const run = f.makeRuntime("step6");
+    await run.assign();
+    await run.web.sessionProviderSettingsState({
+      operation: "settings-state",
+      sessionId: f.workerId,
+    });
+    expect(await run.invoke("worker_list", {})).toMatchObject({
+      workers: [{ worker: "worker-1", agent: "antigravity", status: "idle" }],
+    });
+    if (lookup === "transient native lookup failure") {
+      let readingEligibility = false;
+      const refusal = run.web.antigravityWorkerRefusal.bind(run.web);
+      vi.spyOn(run.web, "antigravityWorkerRefusal").mockImplementation(async (id, live) => {
+        readingEligibility = true;
+        try {
+          return await refusal(id, live);
+        } finally {
+          readingEligibility = false;
+        }
+      });
+      list.mockImplementation(async () => {
+        if (readingEligibility) throw new Error("antigravity-cli-unavailable");
+        return listing;
+      });
+    }
+
+    const result = await run.invoke("worker_send", { ...worker, text: "Offline step 6 fixture" });
+    expect(result.accepted, JSON.stringify(result)).toBe(true);
+    expect(f.peers.flatMap((peer) => peer.prompts()).map(promptText)).toEqual([
+      "Offline step 6 fixture",
+    ]);
+  },
+);
+
+it.each(["unavailable", "missing-cli", "incomplete", "not-matched"] as const)(
+  "reports native directory result %s before a request is issued",
+  async (result) => {
+    const f = await fixture({ offlineLead: true });
+    const { list } = f.useNativeResolution();
+    const run = f.makeRuntime("step6-directory");
+    await run.assign();
+    list.mockClear();
+    if (result === "unavailable") list.mockRejectedValue(new Error("private native response"));
+    else
+      list.mockResolvedValue({
+        sessions: [],
+        incomplete: result === "incomplete",
+        ...(result === "missing-cli" && { noExecutable: true }),
+      });
+
+    const diagnostics = startLocalRuntimeDiagnostics(f.root);
+    try {
+      const refusal = await run.invoke("worker_send", { ...worker, text: "Private prompt" });
+      expect(refusal).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: result === "not-matched" ? "session-unavailable" : "antigravity-acp-list",
+      });
+      expect(refusal.requestId).toBeUndefined();
+      expect(list).toHaveBeenCalledTimes(1);
+      expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
+    } finally {
+      await diagnostics.close();
+    }
+
+    const trace = await readFile(localRuntimeTracePaths(f.root)[0]!, "utf8");
+    expect(trace).toContain('"stage":"eligibility"');
+    expect(trace).not.toContain("private native response");
+    expect(trace).not.toContain("Private prompt");
+    expect(trace).not.toContain(f.workerId);
+    expect(trace).not.toContain(f.root);
+    const { recentAntigravityAdmissions } = await readRuntimeDiagnostics(f.root);
+    expect(recentAntigravityAdmissions).toEqual([
+      expect.objectContaining({
+        stage: "eligibility",
+        result: "refused",
+        durationMs: expect.any(Number),
+      }),
+      expect.objectContaining({
+        stage: "initial-live",
+        result: "refused",
+        durationMs: expect.any(Number),
+      }),
+      expect.objectContaining({
+        stage: "native-list",
+        result: result === "missing-cli" ? "unavailable" : result,
+        durationMs: expect.any(Number),
+      }),
+    ]);
+    const [row] = recentAntigravityAdmissions;
+    expect(parseLocalRuntimeTraceRow({ ...row, sessionId: f.workerId, path: f.root })).toEqual(row);
+    expect(
+      parseLocalRuntimeTraceRow({ ...row, result: "private native response" }),
+    ).toBeUndefined();
+  },
+);
+
+it("refuses before the prompt when the same listing failure happens during dispatch", async () => {
+  const f = await fixture({ offlineLead: true });
+  const { list } = f.useNativeResolution();
+  const run = f.makeRuntime("step6-dispatch-directory", async () => {
+    list.mockRejectedValue(new Error("antigravity-cli-unavailable"));
+  });
+  await run.assign();
+  list.mockClear();
+  const refusal = await run.invoke("worker_send", { ...worker, text: "Must not reach ACP" });
+  expect(refusal).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "antigravity-acp-list",
+    requestId: expect.any(String),
+  });
+  expect(list).toHaveBeenCalledTimes(2);
+  expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
+});
+
+it("checks for a newly opened App again after the next task passes eligibility", async () => {
+  const f = await fixture({ offlineLead: true });
+  const { list } = f.useNativeResolution();
+  const run = f.makeRuntime("step6-late-app", async () => {
+    f.outsideWriter.mockImplementation(async (fresh) => (fresh ? "session-open-elsewhere" : null));
+  });
+  await run.assign();
+  await run.web.sessionProviderSettingsState({
+    operation: "settings-state",
+    sessionId: f.workerId,
+  });
+  list.mockClear();
+
+  const diagnostics = startLocalRuntimeDiagnostics(f.root);
+  try {
+    const refusal = await run.invoke("worker_send", { ...worker, text: "Must not reach ACP" });
+    expect(refusal).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "session-open-elsewhere",
+      requestId: expect.any(String),
+    });
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(f.outsideWriter).toHaveBeenLastCalledWith(true);
+    expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
+  } finally {
+    await diagnostics.close();
+  }
+  const { recentAntigravityAdmissions } = await readRuntimeDiagnostics(f.root);
+  expect(recentAntigravityAdmissions.map(({ stage, result }) => [stage, result])).toEqual([
+    ["dispatch-check", "refused"],
+    ["native-list", "matched"],
+    ["native-list", "matched"],
+    ["eligibility", "ready"],
+    ["initial-live", "read"],
+    ["native-list", "matched"],
+  ]);
+});
+
 it("rejects the send before the first prompt if a later setter resets the confirmed model", async () => {
   const f = await fixture();
   const original = f.makeRuntime("before-reset");
@@ -967,6 +1164,481 @@ it("reports the observed terminal once when history recovery reaches its deadlin
 });
 
 describe("Antigravity A3 over isolated ACP", () => {
+  it("rejects an unscoped old revision after an option is removed", async () => {
+    const f = await fixture();
+    const run = f.makeRuntime("direct-settings-removal");
+    await run.web.sessionProviderSettingsState({
+      operation: "settings-state",
+      sessionId: f.workerId,
+    });
+    const peer = f.peer("test-worker");
+    const updateModels = async (models: string[]) => {
+      const current = await run.live(f.workerId);
+      const advanced = run.waitLive(
+        f.workerId,
+        (live) => Number(live.revision) > Number(current.revision),
+      );
+      peer.update({
+        sessionUpdate: "config_option_update",
+        configOptions: [
+          {
+            id: "model",
+            currentValue: "native-model",
+            options: models.map((value) => ({ value })),
+          },
+          { id: "mode", currentValue: "request-review", options: [{ value: "request-review" }] },
+        ],
+      });
+      return advanced;
+    };
+    const clicked = await updateModels(["native-model", "removed-model"]);
+    await updateModels(["native-model"]);
+    expect(
+      await run.direct(f.workerId, "settings", {
+        model: "removed-model",
+        expectedRevision: clicked.revision,
+      }),
+    ).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "stale-or-disabled-control",
+    });
+    expect(peer.frames.filter(({ method }) => method === "session/set_config_option")).toEqual([]);
+  });
+
+  it("invalidates the old settings revision when assignment and release happen between reads", async () => {
+    const f = await fixture(true);
+    const run = f.makeRuntime("settings-role-roundtrip");
+    const settings = await run.web.sessionProviderSettingsState({
+      operation: "settings-state",
+      sessionId: f.workerId,
+    });
+    const peer = f.peer("test-worker");
+    expect(await run.assign()).toMatchObject({ designated: true });
+    expect(await run.orchestration.release(f.leadId)).toBe(true);
+    const advanced = run.waitLive(
+      f.workerId,
+      (live) => Number(live.revision) === Number(settings.revision) + 3,
+    );
+    peer.update({ sessionUpdate: "available_commands_update", availableCommands: [] });
+    const result = await run.direct(f.workerId, "settings", {
+      permissionMode: "plan",
+      expectedRevision: settings.revision,
+      expectedSettingsScope: settings.settingsScope,
+    });
+    expect(result).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "stale-or-disabled-control",
+    });
+    expect(peer.frames.filter(({ method }) => method === "session/set_config_option")).toEqual([]);
+    await advanced;
+  });
+
+  it.each([
+    "own confirmation",
+    "model resets effort in a notification and response",
+    "model resets effort in the response only",
+    "native effort notification after model confirmation",
+    "native effort in the response after model confirmation",
+    "native conversation change",
+    "native mode change",
+    "native mode change in the setter response",
+    "native conversation change during the last setter",
+    "native model reverts after announcing target",
+    "native trajectory change",
+    "caller revokes permission after the first setter",
+  ] as const)("rechecks every setter after %s", async (scenario) => {
+    const f = await fixture();
+    const resetsEffort = scenario.startsWith("model resets effort");
+    const effortChangesAfterConfirmation = scenario.startsWith("native effort ");
+    const includesEffort = resetsEffort || effortChangesAfterConfirmation;
+    const changeInLastSetter = scenario === "native conversation change during the last setter";
+    if (includesEffort) f.setNativeConfig({ thought_level: "high" });
+    let revoked = false;
+    const nativeOptions = (model: string, mode: string, effort?: string) => [
+      ...(effort ? [{ id: "thought_level", currentValue: effort, options: effortChoices }] : []),
+      {
+        id: "model",
+        currentValue: model,
+        options: [{ value: "native-model" }, { value: "new-model" }],
+      },
+      {
+        id: "mode",
+        currentValue: mode,
+        options: [{ value: "request-review" }, { value: "plan" }, { value: "turbo" }],
+      },
+    ];
+    f.setConfigureBehavior((id, config) => {
+      if (id !== (changeInLastSetter ? "mode" : "model") || config.model !== "new-model") return;
+      const peer = f.peer("test-worker");
+      const notifyOptions = () =>
+        peer.update({
+          sessionUpdate: "config_option_update",
+          configOptions: nativeOptions(config.model, config.mode!, config.thought_level),
+        });
+      if (includesEffort) config.thought_level = "medium";
+      if (scenario === "model resets effort in the response only") return;
+      if (scenario === "native mode change in the setter response") {
+        config.mode = "turbo";
+        return;
+      }
+      if (scenario === "caller revokes permission after the first setter") revoked = true;
+      if (scenario === "native conversation change" || changeInLastSetter)
+        peer.update({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Unrelated native output" },
+        });
+      else if (scenario === "native mode change")
+        peer.update({ sessionUpdate: "current_mode_update", currentModeId: "turbo" });
+      else if (scenario === "native model reverts after announcing target") {
+        peer.update({ sessionUpdate: "current_model_update", currentModelId: "new-model" });
+        peer.update({ sessionUpdate: "current_model_update", currentModelId: "native-model" });
+      } else if (scenario === "native trajectory change") f.updateCliVersion("new-trajectory");
+      else notifyOptions();
+      if (effortChangesAfterConfirmation) {
+        config.thought_level = "high";
+        if (scenario === "native effort notification after model confirmation") notifyOptions();
+      }
+    });
+    const run = f.makeRuntime("settings-per-write");
+    const settings = await run.web.sessionProviderSettingsState({
+      operation: "settings-state",
+      sessionId: f.workerId,
+    });
+    const peer = f.peer("test-worker");
+    const advanced = run.waitLive(
+      f.workerId,
+      (live) => Number(live.revision) > Number(settings.revision),
+    );
+    peer.update({
+      sessionUpdate: "config_option_update",
+      configOptions: nativeOptions(
+        "native-model",
+        "request-review",
+        includesEffort ? "high" : undefined,
+      ),
+    });
+    const clicked = await advanced;
+    const requestId = randomUUID();
+    const checkGrant = vi.fn(() => {
+      if (revoked) throw new Error("permission_denied");
+    });
+    const result = await run.web.managedControl(
+      {
+        operation: "settings",
+        sessionId: f.workerId,
+        deviceId,
+        experimentalEnabled: true,
+        runtimeBootId: clicked.runtimeBootId,
+        model: "new-model",
+        ...(includesEffort && { effort: "low" }),
+        permissionMode: "plan",
+        requestId,
+        expectedRevision: clicked.revision,
+        expectedSettingsScope: settings.settingsScope,
+      },
+      true,
+      { beforeAcpDispatch: checkGrant },
+    );
+    const writes = peer.frames
+      .filter(({ method }) => method === "session/set_config_option")
+      .map(({ params }) => params?.configId);
+    if (scenario === "own confirmation" || resetsEffort) {
+      expect(result).toMatchObject({ accepted: true, completed: true });
+      expect(writes).toEqual(resetsEffort ? ["model", "thought_level", "mode"] : ["model", "mode"]);
+      const persisted = JSON.parse(
+        await readFile(join(f.root, "antigravity-session-settings.json"), "utf8"),
+      );
+      expect(persisted["test-worker"]).toEqual({
+        model: "new-model",
+        ...(resetsEffort && { thought_level: "low" }),
+        mode: "plan",
+      });
+    } else {
+      expect(writes).toEqual(changeInLastSetter ? ["model", "mode"] : ["model"]);
+      expect(result).toMatchObject({
+        accepted: false,
+        controlOutcome: "unknown",
+        reason:
+          scenario === "native trajectory change"
+            ? "session-open-elsewhere"
+            : revoked
+              ? "permission_denied"
+              : "stale-or-disabled-control",
+      });
+      expect(receipt(f.root, requestId)).toMatchObject({ status: "unknown", ack: result });
+    }
+    expect(checkGrant).toHaveBeenCalledTimes(writes.length + Number(revoked));
+    expect(peer.prompts()).toEqual([]);
+  });
+
+  it.each([
+    { announced: "new-model", replyModel: "new-model", rejection: undefined },
+    {
+      announced: "another-model",
+      replyModel: "new-model",
+      rejection: "stale-or-disabled-control",
+    },
+    { announced: "new-model", replyModel: "native-model", rejection: "session-unavailable" },
+  ])(
+    "handles a model-only write announcing $announced before the reply reports $replyModel",
+    async ({ announced, replyModel, rejection }) => {
+      const f = await fixture();
+      f.setConfigureBehavior((id, config) => {
+        if (id !== "model") return;
+        f.peer("test-worker").update({
+          sessionUpdate: "current_model_update",
+          currentModelId: announced,
+        });
+        config.model = replyModel;
+      });
+      const run = f.makeRuntime("model-announcement");
+      const requestId = randomUUID();
+      const result = await run.direct(f.workerId, "settings", { model: "new-model", requestId });
+      expect(result).toMatchObject(
+        rejection
+          ? { accepted: false, controlOutcome: "unknown", reason: rejection }
+          : { accepted: true, completed: true },
+      );
+      const peer = f.peer("test-worker");
+      expect(
+        peer.frames
+          .filter(({ method }) => method === "session/set_config_option")
+          .map(({ params }) => [params?.configId, params?.value]),
+      ).toEqual([["model", "new-model"]]);
+      expect(peer.prompts()).toEqual([]);
+      const persisted = JSON.parse(
+        await readFile(join(f.root, "antigravity-session-settings.json"), "utf8"),
+      );
+      expect(persisted["test-worker"].model).toBe(rejection ? "native-model" : "new-model");
+      if (rejection)
+        expect(receipt(f.root, requestId)).toMatchObject({ status: "unknown", ack: result });
+    },
+  );
+
+  it.each([true, false])(
+    "keeps the restricted native policy with settings scope %s",
+    async (scoped) => {
+      const f = await fixture();
+      const run = f.makeRuntime("restricted-native-settings");
+      const settings = await run.web.sessionProviderSettingsState({
+        operation: "settings-state",
+        sessionId: f.workerId,
+      });
+      const result = await run.direct(
+        f.workerId,
+        "settings",
+        {
+          permissionMode: "turbo",
+          expectedRevision: settings.revision,
+          ...(scoped && { expectedSettingsScope: settings.settingsScope }),
+        },
+        true,
+      );
+      expect(result).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "permission_denied",
+      });
+      expect(
+        f.peer("test-worker").frames.filter(({ method }) => method === "session/set_config_option"),
+      ).toEqual([]);
+    },
+  );
+
+  it("admits a settings click when the CLI WAL changes and reloads only for the next turn", async () => {
+    const f = await fixture();
+    const run = f.makeRuntime("settings-with-new-wal");
+    const readSettings = () =>
+      run.web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.workerId });
+    const mounted = await readSettings();
+    const resident = f.peer("test-worker");
+    const choicesPublished = run.waitLive(
+      f.workerId,
+      (live) => Number(live.revision) > Number(mounted.revision),
+    );
+    resident.update({
+      sessionUpdate: "config_option_update",
+      configOptions: [
+        {
+          id: "model",
+          currentValue: "native-model",
+          options: [{ value: "native-model" }, { value: "new-model" }],
+        },
+        {
+          id: "mode",
+          currentValue: "request-review",
+          options: [{ value: "request-review" }, { value: "plan" }],
+        },
+      ],
+    });
+    await choicesPublished;
+    const form = await readSettings();
+    const live = await run.live(f.workerId);
+    expect(live.revision).toBe(form.revision);
+    expect(live.status).toBe("idle");
+    f.updateCliVersion("same-database-new-wal-stat");
+    const admission = await readSettings();
+    const body = { expectedRevision: form.revision, model: "new-model", permissionMode: "plan" };
+    validateSessionActionSnapshot(
+      { operation: "settings", body, workspaceId, sessionId: f.workerId },
+      admission as unknown as SessionActionSnapshot,
+      { available: true },
+      "acp-managed",
+    );
+    expect(admission.settingsScope).toBe(form.settingsScope);
+    expect(admission.settingsRevisionFloor).toBe(form.settingsRevisionFloor);
+    expect(f.peers).toEqual([resident]);
+
+    const result = await run.direct(f.workerId, "settings", {
+      ...body,
+      expectedSettingsScope: admission.settingsScope,
+    });
+    expect(result).toMatchObject({ accepted: true, completed: true });
+    expect(
+      resident.frames
+        .filter(({ method }) => method === "session/set_config_option")
+        .map(({ params }) => [params?.configId, params?.value]),
+    ).toEqual([
+      ["model", "new-model"],
+      ["mode", "plan"],
+    ]);
+    expect(await readSettings()).toMatchObject({
+      settingsScope: form.settingsScope,
+      current: { model: "new-model", permissionMode: "plan" },
+    });
+    expect(f.peers).toEqual([resident]);
+
+    expect(
+      await run.direct(f.workerId, "send", { text: "First turn after settings" }),
+    ).toMatchObject({
+      accepted: true,
+    });
+    const reloaded = f.peer("test-worker");
+    expect(reloaded).not.toBe(resident);
+    expect(resident.prompts()).toEqual([]);
+    expect(reloaded.prompts()).toHaveLength(1);
+    reloaded.finish(reloaded.prompts()[0]!.id);
+  });
+
+  it.each([
+    "display updates",
+    "settings change",
+    "target replacement",
+    "target replacement without a settings scope",
+    "completed turn",
+    "Worker assignment",
+    "change before native write",
+    "removed option before native write",
+  ])("revalidates the assembled settings scope across %s", async (change) => {
+    const f = await fixture(change === "Worker assignment");
+    const run = f.makeRuntime("settings-admission");
+    const readSettings = () =>
+      run.web.sessionProviderSettingsState({
+        operation: "settings-state",
+        sessionId: f.workerId,
+      });
+    const settings = await readSettings();
+    const initial = await run.live(f.workerId);
+    expect(initial.revision).toBe(settings.revision);
+    const lane = f.peer("test-worker");
+    const sendOption = {
+      permissionMode: "plan",
+      expectedRevision: initial.revision,
+      expectedSettingsScope: change.endsWith("without a settings scope")
+        ? undefined
+        : settings.settingsScope,
+    };
+    const update = async (update: View) => {
+      const current = await run.live(f.workerId);
+      const next = run.waitLive(
+        f.workerId,
+        (live) => Number(live.revision) > Number(current.revision),
+      );
+      lane.update(update);
+      await next;
+    };
+    if (change === "display updates") {
+      await update({ sessionUpdate: "available_commands_update", availableCommands: [] });
+      await update({ sessionUpdate: "usage_update", used: 20, size: 500 });
+      await update({ sessionUpdate: "current_mode_update", currentModeId: "request-review" });
+    } else if (change === "settings change") {
+      // A→B→A still invalidates the earlier request.
+      await update({ sessionUpdate: "current_mode_update", currentModeId: "plan" });
+      await update({ sessionUpdate: "current_mode_update", currentModeId: "request-review" });
+    } else if (change.startsWith("target replacement")) {
+      f.updateCliVersion("target-replaced", "replacement-cli-db");
+      expect((await readSettings()).settingsScope).not.toBe(settings.settingsScope);
+    } else if (change === "Worker assignment") {
+      expect(await run.assign()).toMatchObject({ designated: true });
+    } else if (change === "completed turn") {
+      expect(await run.direct(f.workerId, "send", { text: "A newer fixture turn" })).toMatchObject({
+        accepted: true,
+      });
+      const prompt = await lane.prompt();
+      lane.finish(prompt.id);
+      await run.waitLive(f.workerId, (live) => live.completedTurnId === String(prompt.id));
+    }
+    if (change.endsWith("before native write")) {
+      f.outsideWriter.mockImplementation(async (fresh) => {
+        if (fresh) {
+          f.outsideWriter.mockResolvedValue(null);
+          const next = run.waitLive(
+            f.workerId,
+            (live) => Number(live.revision) > Number(initial.revision),
+          );
+          lane.update(
+            change === "removed option before native write"
+              ? {
+                  sessionUpdate: "config_option_update",
+                  configOptions: [
+                    { id: "model", currentValue: "native-model" },
+                    {
+                      id: "mode",
+                      currentValue: "request-review",
+                      options: [{ value: "request-review" }],
+                    },
+                  ],
+                }
+              : { sessionUpdate: "current_mode_update", currentModeId: "turbo" },
+          );
+          await next;
+        }
+        return null;
+      });
+    } else {
+      expect((await readSettings()).revision).toBeGreaterThan(Number(initial.revision));
+    }
+    const setters = () =>
+      f.peers.flatMap((peer) =>
+        peer.frames.filter(({ method }) => method === "session/set_config_option"),
+      );
+    const beforeSubmit = setters().length;
+    const result = await run.direct(f.workerId, "settings", sendOption);
+    const writes = setters().slice(beforeSubmit);
+    if (change === "display updates") {
+      expect(result).toMatchObject({ accepted: true, completed: true });
+      expect(writes.map(({ params }) => [params?.configId, params?.value])).toEqual([
+        ["mode", "plan"],
+      ]);
+      expect(await readSettings()).toMatchObject({ current: { permissionMode: "plan" } });
+    } else {
+      expect(result).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason:
+          change === "removed option before native write"
+            ? "unsupported_permission_mode"
+            : "stale-or-disabled-control",
+      });
+      expect(writes).toEqual([]);
+    }
+    expect(f.peers.flatMap((peer) => peer.prompts())).toHaveLength(
+      change === "completed turn" ? 1 : 0,
+    );
+  });
+
   it.each(["cold attachment", "warm reload"])(
     "dispatches a Worker task once after a %s emits multiple revisions",
     async (scenario) => {

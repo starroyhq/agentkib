@@ -404,6 +404,7 @@
     "claudeOwnerBusy": "after-user-action",
     "codexOwnerBusy": "after-user-action",
     "sessionCompacting": "after-backoff",
+    "sessionRetiring": "after-refresh",
     "catalogReadTimeout": "after-backoff",
     "historyReadTimeout": "after-backoff",
     "historyRequestCancelled": "never",
@@ -5237,6 +5238,21 @@
         "id": "example",
         "result": {
           "reason": "session-released"
+        }
+      }
+    },
+    "sessionRetiring": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "session-retiring"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "reason": "session-retiring"
         }
       }
     },

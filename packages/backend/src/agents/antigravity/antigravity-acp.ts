@@ -328,7 +328,12 @@ export class AntigravityAcp {
     });
   }
   /** Sets one of the session's own options (`configOptions`), such as its mode or model. */
-  setConfigOption(value: string, configId: string, option: string): Promise<AcpId> {
+  setConfigOption(
+    value: string,
+    configId: string,
+    option: string,
+    beforeDispatch?: () => void,
+  ): Promise<AcpId> {
     return this.#serialize(() => {
       this.#ready();
       if (!this.#sessions.has(value)) throw new Error("ACP session is not attached");
@@ -337,6 +342,7 @@ export class AntigravityAcp {
         "session/set_config_option",
         { sessionId: value, configId, value: option },
         value,
+        beforeDispatch,
       );
     });
   }

@@ -30,6 +30,7 @@ import {
   resolveDevinModel,
   type DevinRunnerHost,
 } from "../../../packages/backend/src/agents/devin/devin-managed-runner";
+import { DevinRoleReadiness } from "../../../packages/backend/src/agents/devin/devin-role-readiness";
 import { devinSessionLock } from "../../../packages/backend/src/agents/devin/devin-session-lock";
 import { DevinSessionSettings } from "../../../packages/backend/src/agents/devin/devin-session-settings";
 import { fakeDevinAcp } from "./fixtures/fake-devin-acp";
@@ -845,6 +846,71 @@ describe("Devin run failures", () => {
   ])("maps %j", (output, code, reason) => {
     expect(devinRunFailure(output, code)).toBe(reason);
   });
+});
+
+async function withHostPlatform<T>(platform: NodeJS.Platform, run: () => Promise<T>): Promise<T> {
+  const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...original, value: platform });
+  try {
+    return await run();
+  } finally {
+    Object.defineProperty(process, "platform", original);
+  }
+}
+
+it("refuses Devin eligibility and send when Windows cannot verify a live lock owner", async () => {
+  const root = temp();
+  const nativeId = "known-session";
+  const locks = path.join(root, "cli", "session_locks");
+  mkdirSync(locks, { recursive: true });
+  writeFileSync(path.join(locks, `${nativeId}.lock`), String(process.pid));
+  const environment = {
+    DEVIN_SESSIONS_DIR: root,
+    HOME: root,
+    USERPROFILE: root,
+    APPDATA: root,
+    LOCALAPPDATA: root,
+    PATH: root,
+  };
+  const store = {
+    workspacePath: () => root,
+    sessions: {
+      get: vi
+        .fn()
+        .mockReturnValue({ agent: "devin", workspace_id: "workspace", availability: "readable" }),
+      id: vi.fn(),
+      nativeRefHint: () => nativeId,
+    },
+  };
+  const executable = vi.fn(() => null);
+  const runner = new DevinManagedRunner(root, nativeId, {
+    ...host(path.join(root, "devin"), () => [], []),
+    environment,
+    executable,
+  });
+  const beforeDispatch = vi.fn();
+  const facts = { processAlive: true, devinProcess: false };
+  try {
+    await withHostPlatform("win32", async () => {
+      await withSessionLockEvidence(async (read) => {
+        const readiness = new DevinRoleReadiness();
+        expect
+          .soft(await readiness.refusal({ environment, store }, "session", "dispatch"))
+          .toBe("session-unavailable");
+        expect(read()).toMatchObject({ stage: "eligibility", facts });
+      });
+      await withSessionLockEvidence(async (read) => {
+        await expect
+          .soft(runner.send("Try to send", 0, beforeDispatch))
+          .rejects.toThrow(/^session-unavailable$/);
+        expect(read()).toMatchObject({ stage: "pre-send", facts });
+      });
+    });
+    expect(executable).not.toHaveBeenCalled();
+    expect(beforeDispatch).not.toHaveBeenCalled();
+  } finally {
+    runner.close();
+  }
 });
 
 describe.runIf(posix)("Devin session locks", () => {

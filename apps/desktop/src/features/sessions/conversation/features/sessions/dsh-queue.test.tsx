@@ -213,7 +213,9 @@ it("keeps a single item visible through an automatic reread and retries a failed
   act(() => publishSessionInvalidation(state.client, state.selected, ["queue"]));
   await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
   expect(list).toHaveTextContent("run the tests next");
-  expect(screen.getByRole("button", { name: "Pause queue" })).toBeDisabled();
+  const pause = screen.getByRole("button", { name: "Pause queue" });
+  expect(pause).toBeDisabled();
+  expect(pause).not.toHaveAttribute("title");
   expect(screen.queryByRole("button", { name: /refresh|retry/i })).not.toBeInTheDocument();
 
   await act(async () => rejectRead(new Error("queue read failed")));

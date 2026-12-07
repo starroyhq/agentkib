@@ -34,7 +34,11 @@ import type {
   SessionModelEffortOptions,
   SessionProviderCapabilities,
 } from "@agentkib/web-client";
-import { composerModelCopy, type ComposerModelLocale } from "./composer-model-copy";
+import {
+  composerEffortText,
+  composerModelCopy,
+  type ComposerModelLocale,
+} from "./composer-model-copy";
 import { useDelayedBusy } from "./delayed-busy";
 import "./composer-model-picker.css";
 
@@ -397,8 +401,7 @@ export function ComposerModelPicker({
     (followsDefault ? defaultEffort : undefined);
   const effortIndex = effort ? efforts.indexOf(effort) : -1;
   const peak = effortIndex >= 0 && effortIndex === efforts.length - 1;
-  const effortLabels: Record<string, string> = copy.efforts;
-  const effortText = (value: string) => effortLabels[value] ?? value;
+  const effortText = (value: string) => composerEffortText(locale, value);
   const savedNextTurn =
     !activePreview &&
     !showDraftSelection &&
@@ -544,8 +547,16 @@ export function ComposerModelPicker({
       ? effortText(effort)
       : copy.effortLabel;
   const neutralEffort = defaultSelected || !hasKnownEffort;
-  const modelEffort = nextTurnEffort ?? displayEffort;
-  const triggerValue = `${modelLabel}${modelEffort ? ` · ${effortText(modelEffort)}` : ""}${displayFast ? ` · ${copy.fast}` : ""}`;
+  const modelEffort = terminalModel
+    ? undefined
+    : nextTurnModelId
+      ? (nextTurnEffort ?? (effortDefault ? findModel(nextTurnModelId)?.defaultEffort : undefined))
+      : (displayEffort ??
+        (followsDefault && displayModel === effortModelId ? defaultEffort : undefined));
+  const triggerEffort = modelEffort && effortText(modelEffort);
+  const triggerValue = [modelLabel, triggerEffort, displayFast && copy.fast]
+    .filter(Boolean)
+    .join(" · ");
   if (triggerLoading && !terminalModel && !nextTurnModelName && !displayModel)
     return <ComposerLoadingPlaceholder control="model" />;
   return (
@@ -578,7 +589,7 @@ export function ComposerModelPicker({
                 <Button
                   type="button"
                   variant="ghost"
-                  className={`h-8 min-w-8 max-w-64 gap-1.5 rounded-full px-2 text-sm font-normal pointer-coarse:h-11 pointer-coarse:min-w-11 ${hasDisplaySelection ? "" : "relative after:invisible after:ps-5 after:content-[attr(aria-label)]"}`}
+                  className={`h-8 min-w-8 max-w-64 gap-1.5 rounded-full px-2 text-sm font-normal pointer-coarse:h-11 pointer-coarse:min-w-11 ${hasDisplaySelection ? "composer-model-trigger" : "relative after:invisible after:ps-5 after:content-[attr(aria-label)]"}`}
                   aria-label={
                     !hasDisplaySelection ? copy.modelSettings : `${triggerLabel}: ${triggerValue}`
                   }
@@ -589,7 +600,14 @@ export function ComposerModelPicker({
           }
         >
           {hasDisplaySelection ? (
-            <span className="truncate">{modelLabel}</span>
+            <>
+              <span className="min-w-0 truncate">{modelLabel}</span>{" "}
+              {triggerEffort && (
+                <span className="composer-model-trigger-effort shrink-0 text-muted-foreground">
+                  {triggerEffort}
+                </span>
+              )}
+            </>
           ) : (
             !showWriting && (
               <SlidersHorizontal

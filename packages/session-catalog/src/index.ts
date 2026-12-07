@@ -217,6 +217,35 @@ export function groupWorkersUnderLeads<
   return entries;
 }
 
+/** Split an already ordered project without hiding any pinned or retained rows. */
+export function partitionProjectSessions<S extends { id: string; pinned?: boolean | null }>(
+  entries: OrchestratedSessionEntry<S>[],
+  retained: readonly (string | undefined)[],
+  focused?: string,
+) {
+  const regular: OrchestratedSessionEntry<S>[] = [];
+  const visible: OrchestratedSessionEntry<S>[] = [];
+  const hidden: OrchestratedSessionEntry<S>[] = [];
+  let hasOverflow = false;
+  for (const [index, entry] of entries.entries()) {
+    if (index < 5 || entry.session.pinned) {
+      regular.push(entry);
+      visible.push(entry);
+    } else if (
+      retained.includes(entry.session.id) ||
+      entry.workers.some(({ id }) => retained.includes(id))
+    ) {
+      visible.push(entry);
+    } else {
+      hasOverflow = true;
+      if (entry.session.id === focused || entry.workers.some(({ id }) => id === focused))
+        visible.push(entry);
+      else hidden.push(entry);
+    }
+  }
+  return { visible, hidden, regular, hasOverflow };
+}
+
 export function filterSessions<S extends CatalogSession>(
   sessions: readonly S[],
   workspaces: readonly CatalogWorkspace[],

@@ -33,7 +33,7 @@ export type LaneHost = {
     value: Record<string, unknown>,
     intent?: "desktop-owner-handoff" | "codex-worker-turn",
     interaction?: Record<string, unknown>,
-    beforeAcpDispatch?: () => void,
+    beforeDispatch?: () => void,
   ): Promise<unknown>;
   restart?(request: WorkerRestartRequest, beforeDispatch: () => void): Promise<WorkerRestartResult>;
   reconcileWorkerRestart?(lease: WorkerRestartLease): Promise<boolean>;

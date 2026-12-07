@@ -31,6 +31,7 @@ import {
   recordRefreshedHistory,
   historyBeforeRefresh,
   isOlderSourcePage,
+  mergeRefreshedHistoryEvents,
   useSessionHistoryRead,
   type EarlierHistoryFlight,
 } from "../../session-controller-history";
@@ -96,13 +97,11 @@ import { useSessionResourceDraft } from "./session-resource-draft";
 import type { ResolvedHistoryReference } from "@agentkib/web-client";
 import {
   createTranscriptPageCache,
-  mergeConversationItems,
   oldestIncompleteHistoryTurn,
   mergeLatestHistoryWarnings,
   mergeLatestPage,
   mergeOpeningHistory,
   mergeOrderedPersistedHistory,
-  removePersistedOverlays,
   retainHistoryForSource,
   observeNativeHistorySource,
   mergeNativeCoverage,
@@ -1318,13 +1317,12 @@ export function useSessionController<Words extends ControllerWords>(
               // item content or drop a reply appended while that read was pending.
               const result = {
                 ...merged,
-                events: mergeConversationItems(
+                events: mergeRefreshedHistoryEvents(
                   merged.events,
-                  removePersistedOverlays(
-                    sameDelivery ? previousItems.filter((item) => item.ephemeral) : previousItems,
-                    history.events,
-                    coverage.preserveItemsOutsideCoverage,
-                  ),
+                  previousItems,
+                  history.events,
+                  sameDelivery,
+                  coverage.preserveItemsOutsideCoverage,
                 ),
               };
               const nextCursor = recordRefreshedHistory(

@@ -50,6 +50,7 @@ on:
       - "packages/backend/src/history-search-store.ts"
       - "packages/backend/src/index.ts"
       - "packages/backend/src/local-runtime-trace.ts"
+      - "packages/backend/src/orchestration/worker-dispatch-ledger.ts"
       - "packages/backend/src/managed-ledger.ts"
       - "packages/backend/src/mcp-policy.ts"
       - "packages/backend/src/orchestration-registry.ts"

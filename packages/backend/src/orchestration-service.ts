@@ -14,6 +14,7 @@ import { UserTodoService } from "./orchestration/user-todo-service";
 import { completeSessionDeletion } from "./orchestration/session-deletion";
 import { leadOverview } from "./orchestration/lead-overview";
 import { dispatchContinuation } from "./orchestration/worker-continue";
+import { WorkerDispatchLedger } from "./orchestration/worker-dispatch-ledger";
 import { workerRoleDelivery, workerRoleGeneration } from "./orchestration/worker-role-delivery";
 import {
   clearLeadAutoTurns,
@@ -337,6 +338,7 @@ export class OrchestrationService {
   #notifications: OrchestrationNotifications;
   #reportPumps = new LeadReportPumps();
   #reportTransfers?: LeadReportTransfers;
+  #dispatches: WorkerDispatchLedger;
   #reservingReportTurn = new Set<string>();
   #readyUsageHolds = new Map<string, boolean>();
   #endedUsageHolds = new Set<string>();
@@ -378,6 +380,8 @@ export class OrchestrationService {
     ) => boolean = () => false,
   ) {
     this.registry = new LeadRegistry(dataDir, bootId, lanes.antigravityAcpEnabled === true);
+    this.#dispatches = new WorkerDispatchLedger(dataDir, lanes.dispatchHistoryChanged);
+    this.#dispatches.reconcile();
     if (lanes.reportTransfer)
       this.#reportTransfers = new LeadReportTransfers(this.registry, lanes.reportTransfer, (id) =>
         this.#kickReports(id),
@@ -803,6 +807,7 @@ export class OrchestrationService {
 
   /** AgentKib deleted a session: a worker it was is let go, and a lead it was ends. */
   async sessionGone(sessionId: string): Promise<void> {
+    this.#dispatches.removeLead(sessionId);
     return completeSessionDeletion(this, sessionId);
   }
 
@@ -1195,6 +1200,7 @@ export class OrchestrationService {
     return (this.#catchingUp ??= this.#scanWorkers(now)
       .then(() => {
         if (this.#closed) return;
+        this.#dispatches.reconcile();
         this.userTodos.reconcile(now);
         return this.#reviews.pump.run();
       })
@@ -1214,6 +1220,7 @@ export class OrchestrationService {
     updateTitle?: boolean,
     continuation?: boolean,
   ): void {
+    if (turnId) this.#dispatches.started(sessionId, requestId);
     if (!this.registry.taskStarted(sessionId, requestId, turnId, updateTitle) && !continuation)
       return;
     const owner = this.registry.leadOfLane(sessionId);
@@ -2113,6 +2120,7 @@ export class OrchestrationService {
   async close(): Promise<void> {
     this.#closed = true;
     clearInterval(this.#catchUp);
+    this.#dispatches.close();
     this.#workerWatch.clear();
     this.#workerSamples.clear();
     this.#reportWake.clear();
@@ -2559,6 +2567,7 @@ export class OrchestrationService {
           reason: REMOTE_ERROR_CODES.workerTaskRegistrationFailed,
         };
       }
+      this.#dispatches.remember(lead, assigned, request, title, body.length, Boolean(review));
       if (defer)
         return defer.call(
           this.lanes,
@@ -2578,6 +2587,7 @@ export class OrchestrationService {
       );
     const waiting =
       result.accepted && isObject(reply.raw) && reply.raw.status === "waiting-for-owner";
+    this.#dispatches.initial(request, result, isObject(reply.raw) ? reply.raw.status : undefined);
     if (result.accepted && !waiting && operation === "send") this.#clearStall(lane.id, null);
     recordWorkerControl(
       this.registry,

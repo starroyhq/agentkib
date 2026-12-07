@@ -2,7 +2,11 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { z } from "zod";
-import { beginManagedLedgerWrite, openManagedLedger } from "../../managed-ledger";
+import {
+  beginManagedLedgerWrite,
+  notifyManagedCommandResolution,
+  openManagedLedger,
+} from "../../managed-ledger";
 import { existingFileLeaseBusy } from "../../managed-session-lock";
 import type { DeferredCodexSendOwner, DeferredCodexSendResult } from "../../orchestration-service";
 import type { managedControlSchema } from "../../sessions/control-admission";
@@ -479,7 +483,7 @@ export class CodexOwnerWait {
     mode: "sent" | "cancel" | "dismiss" = "sent",
   ): boolean {
     const { request } = entry;
-    return (
+    const settled =
       this.#withTable(false, (db) => {
         beginManagedLedgerWrite(db);
         try {
@@ -511,8 +515,9 @@ export class CodexOwnerWait {
           db.exec("ROLLBACK");
           throw error;
         }
-      }) === true
-    );
+      }) === true;
+    if (settled) notifyManagedCommandResolution(this.deps.dataDir, request.requestId);
+    return settled;
   }
 
   #withTable<T>(create: boolean, run: (db: DatabaseSync) => T): T | undefined {

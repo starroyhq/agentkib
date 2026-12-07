@@ -2614,10 +2614,9 @@ export class TypeScriptBackend {
       terminalLeadOwnsEndpoint: (id) => this.#claudeBridge?.holdsLeadEndpoint(id) === true,
       reportTransfer: leadReportTransferAdapter((id) => {
         const provider = sessionProviderDeclaration(session(id)?.agent);
-        if (
-          this.#claudeManaged &&
-          (provider?.connection?.kind === "terminal-bridge" || this.#claudeBridge?.handles(id))
-        )
+        const terminal =
+          provider?.connection?.kind === "terminal-bridge" || this.#claudeBridge?.handles(id);
+        if (this.#claudeManaged && terminal)
           return { kind: "claude", bridge: this.#claudeBridge, managed: this.#claudeManaged };
         if (dsh(id) || provider?.connection?.kind === "plugin-bridge")
           return { kind: "message", reports: this.#dshLeadReports };
@@ -2633,6 +2632,8 @@ export class TypeScriptBackend {
         this.#claudeBridge?.leadChanged(id);
         this.#publishSession(id, "invalidate", { domains: ["queue"] });
       },
+      dispatchHistoryChanged: (id) =>
+        this.#publishSession(id, "invalidate", { domains: ["history"] }),
       workerQueueChanged: (id) =>
         this.#publishSession(id, "invalidate", { domains: ["queue", "receipts"] }),
       projectAgentPlatform: this.#providerPolicy?.projectAgentPlatform,
@@ -3658,7 +3659,6 @@ export class TypeScriptBackend {
     const activityBinding = this.#dshBridge?.activitySubagentScope(sessionId);
     return activityBinding ? { ...live, activityBinding } : undefined;
   }
-
   async #readStreamSubagents(sessionId: string, live: Record<string, unknown>) {
     const scope = this.#activityScope(sessionId, live);
     const readLegacy = async () =>

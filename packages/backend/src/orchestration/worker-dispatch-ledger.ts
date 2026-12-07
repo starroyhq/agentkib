@@ -1,0 +1,220 @@
+import { createHash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import {
+  parseRemoteErrorCode,
+  REMOTE_ERROR_CODES,
+  type RemoteErrorCode,
+  type WorkerDispatchStatus,
+} from "@agentkib/runtime-protocol";
+import {
+  observeManagedCommandResolutions,
+  openManagedLedger,
+  withManagedLedgerReader,
+} from "../managed-ledger";
+import type { Lane, Lead } from "../orchestration-registry";
+
+type DispatchOperation = "send" | "steer" | "queue-add";
+type DispatchOutcome = { status: WorkerDispatchStatus; reason?: RemoteErrorCode };
+type DispatchReceipt = {
+  request_id: string;
+  operation: DispatchOperation;
+  result: string;
+};
+
+const TABLE = `
+  CREATE TABLE IF NOT EXISTS worker_dispatches (
+    request_id TEXT PRIMARY KEY, lead_id TEXT NOT NULL, worker_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL, device_id TEXT NOT NULL, operation TEXT NOT NULL,
+    source TEXT NOT NULL, label TEXT NOT NULL, role TEXT, title TEXT,
+    body_start INTEGER NOT NULL, body_fingerprint TEXT NOT NULL, status TEXT NOT NULL,
+    reason TEXT, observed_receipt INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS worker_dispatches_lead ON worker_dispatches(lead_id);`;
+const RECEIPTS = `
+  SELECT dispatch.request_id, dispatch.operation, command.result
+  FROM worker_dispatches AS dispatch
+  JOIN managed_commands AS command ON command.request_id=dispatch.request_id
+    AND command.session_id=dispatch.worker_id AND command.device_id=dispatch.device_id
+    AND json_extract(command.evidence,'$.workspaceId')=dispatch.workspace_id
+    AND json_extract(command.evidence,'$.operation')=dispatch.operation
+  WHERE dispatch.status IN ('queued','unknown')
+    AND command.phase='resolved' AND command.result IS NOT NULL`;
+const READ_BATCH = 32;
+
+function receiptOutcome({ result, operation }: DispatchReceipt): DispatchOutcome | undefined {
+  let ack: Record<string, unknown>;
+  try {
+    const decoded: unknown = JSON.parse(result);
+    if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) return;
+    ack = decoded as Record<string, unknown>;
+  } catch {
+    return;
+  }
+  const reason = parseRemoteErrorCode(ack.reason ?? ack.error);
+  if (ack.controlOutcome === "unknown") return { status: "unknown", reason };
+  if (ack.status === "cancelled") return { status: "not-dispatched", reason };
+  if (ack.controlOutcome === "not-dispatched") return { status: "not-dispatched", reason };
+  if (ack.accepted !== true) return;
+  if (ack.status === "waiting-for-owner")
+    return { status: "queued", reason: REMOTE_ERROR_CODES.codexWaitingForOwner };
+  return { status: operation === "queue-add" || ack.status === "queued" ? "queued" : "sent" };
+}
+
+/** This ledger is a history projection. Bookkeeping never changes a dispatch or its receipt. */
+export class WorkerDispatchLedger {
+  #unsubscribe: () => void;
+  #cursor = "";
+
+  constructor(
+    private readonly dataDir: string,
+    private readonly changed?: (leadId: string) => void,
+  ) {
+    this.#unsubscribe = observeManagedCommandResolutions(dataDir, (id) => this.readReceipt(id));
+  }
+
+  remember(
+    lead: Pick<Lead, "sessionId" | "deviceId">,
+    worker: Lane,
+    request: { requestId: string; operation: DispatchOperation; text: string },
+    title: string | undefined,
+    bodyLength: number,
+    forwarded: boolean,
+  ): void {
+    this.#write((db) => {
+      db.exec(TABLE);
+      db.prepare(
+        `INSERT OR IGNORE INTO worker_dispatches(
+          request_id,lead_id,worker_id,workspace_id,device_id,operation,source,label,role,title,
+          body_start,body_fingerprint,status
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'unknown')`,
+      ).run(
+        request.requestId,
+        lead.sessionId,
+        worker.sessionId,
+        worker.workspaceId,
+        lead.deviceId,
+        request.operation,
+        forwarded ? "host-forwarded" : "worker-send",
+        worker.name,
+        worker.role?.label ?? null,
+        title ?? null,
+        request.text.length - bodyLength,
+        createHash("sha256").update(request.text.replaceAll("\r\n", "\n").trim()).digest("hex"),
+      );
+    }, true);
+  }
+
+  initial(
+    request: { requestId: string; operation: DispatchOperation },
+    result: { controlOutcome: "accepted" | "not-dispatched" | "unknown"; reason?: string },
+    ackStatus: unknown,
+  ): void {
+    const waitingForOwner = ackStatus === "waiting-for-owner";
+    this.#outcome(
+      request.requestId,
+      {
+        status:
+          result.controlOutcome === "accepted"
+            ? waitingForOwner || ackStatus === "queued" || request.operation === "queue-add"
+              ? "queued"
+              : "sent"
+            : result.controlOutcome,
+        reason: waitingForOwner
+          ? REMOTE_ERROR_CODES.codexWaitingForOwner
+          : parseRemoteErrorCode(result.reason),
+      },
+      false,
+    );
+  }
+
+  started(workerId: string, requestId: string): void {
+    this.#write(
+      (db) =>
+        db
+          .prepare(
+            `UPDATE worker_dispatches SET status='sent',reason=NULL
+        WHERE request_id=? AND worker_id=? AND status IN ('queued','unknown')
+        RETURNING lead_id`,
+          )
+          .get(requestId, workerId) as { lead_id: string } | undefined,
+    );
+  }
+
+  removeLead(leadId: string): void {
+    this.#write((db) => {
+      db.prepare("DELETE FROM worker_dispatches WHERE lead_id=?").run(leadId);
+    });
+  }
+
+  readReceipt(requestId: string): void {
+    this.#reconcile((db) => db.prepare(`${RECEIPTS} AND dispatch.request_id=?`).all(requestId));
+  }
+
+  reconcile(): void {
+    const rows = this.#reconcile((db) =>
+      db
+        .prepare(`${RECEIPTS} AND dispatch.request_id>? ORDER BY dispatch.request_id LIMIT ?`)
+        .all(this.#cursor, READ_BATCH),
+    );
+    this.#cursor = rows?.length === READ_BATCH ? rows.at(-1)!.request_id : "";
+  }
+
+  close(): void {
+    this.#unsubscribe();
+  }
+
+  #reconcile(read: (db: DatabaseSync) => unknown[]): DispatchReceipt[] | undefined {
+    try {
+      const rows = withManagedLedgerReader(this.dataDir, read) as DispatchReceipt[] | null;
+      if (!rows) return;
+      for (const row of rows) {
+        const outcome = receiptOutcome(row);
+        if (outcome) this.#outcome(row.request_id, outcome, true);
+      }
+      return rows;
+    } catch {
+      // Compatibility: Older ledgers have no dispatch projection table.
+      // An unreadable receipt proves no outcome.
+    }
+  }
+
+  #outcome(requestId: string, { status, reason }: DispatchOutcome, fromReceipt: boolean): void {
+    this.#write(
+      (db) =>
+        db
+          .prepare(
+            `UPDATE worker_dispatches SET status=?,reason=?,observed_receipt=?
+        WHERE request_id=? AND status IN ('queued','unknown')
+          AND (?=1 OR observed_receipt=0)
+          AND (status<>? OR reason IS NOT ? OR observed_receipt<?)
+        RETURNING lead_id`,
+          )
+          .get(
+            status,
+            reason ?? null,
+            Number(fromReceipt),
+            requestId,
+            Number(fromReceipt),
+            status,
+            reason ?? null,
+            Number(fromReceipt),
+          ) as { lead_id: string } | undefined,
+    );
+  }
+
+  #write(action: (db: DatabaseSync) => { lead_id: string } | void, create = false): void {
+    try {
+      const db = openManagedLedger(this.dataDir, create, 100);
+      if (!db) return;
+      let updated: { lead_id: string } | void;
+      try {
+        updated = action(db);
+      } finally {
+        db.close();
+      }
+      if (updated) this.changed?.(updated.lead_id);
+    } catch {
+      // The provider's control and raw history stay available if the projection cannot be saved.
+    }
+  }
+}

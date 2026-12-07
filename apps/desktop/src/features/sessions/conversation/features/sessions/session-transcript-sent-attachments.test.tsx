@@ -284,14 +284,24 @@ describe("sent message attachments", () => {
     // 2. Readable file attachment renders named file card with badge and byte size
     expect(cards[1]).toHaveAttribute("data-sent-attachment-state", "file");
     expect(cards[1]).toHaveTextContent("log.txt");
-    expect(cards[1]).toHaveTextContent("TXT");
+    expect(within(cards[1] as HTMLElement).getByText("TXT")).not.toHaveClass(
+      "bg-foreground/[0.07]",
+    );
     expect(cards[1]).toHaveTextContent("122 B");
 
     // 3. Unavailable attachment preserves filename as muted file card without fetching
     expect(cards[2]).toHaveAttribute("data-sent-attachment-state", "unavailable");
     expect(cards[2]).toHaveTextContent("older-screenshot.png");
-    expect(cards[2]).toHaveTextContent("PNG");
+    expect(within(cards[2] as HTMLElement).getByText("PNG")).not.toHaveClass(
+      "bg-foreground/[0.07]",
+    );
     expect(cards[2]).toHaveTextContent("22 KB");
+    const card = within(cards[2] as HTMLElement);
+    expect(card.getByText("22 KB")).toHaveClass("text-muted-foreground");
+    expect(card.getByText("22 KB").closest(".opacity-60")).toBeNull();
+    expect(card.getByText("older-screenshot.png").parentElement).toHaveClass(
+      "text-muted-foreground",
+    );
     expect(within(cards[2] as HTMLElement).queryByRole("button")).toBeNull();
 
     // No redundant attachment count pill when structured attachments cover all items

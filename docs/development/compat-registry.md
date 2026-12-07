@@ -10,6 +10,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/backend/src/agents/claude/claude-login-work.ts` | `Compatibility: Older Claude queues treat login continues as ordinary continues.` | 续跑沿用既有 `continue` 类型。新宿主用现有队列 ID 的保留前缀标识应先派发的登录续跑。旧宿主能读回该项，降级启动会按旧队列优先级派发。 | 支持从 P26 之前的宿主读写 v1 Claude 队列。 | 所有支持的降级版本均能保持登录续跑优先级后，重新核对往返夹具和登记。 |
 | `packages/backend/src/report-delivery.ts` | `Compatibility: Older hosts ignore the briefing marker and send it in queue order.` | 交接简报沿用现有报告队列和请求号，新增可选的简报标记，保留已封口的顺序。 | 移交前版本的报告队列和新版移交后读回的账本。 | 主机停用旧报告队列且兼容往返已验。 |
 | `packages/backend/src/report-delivery.ts`                               | `Compatibility: Older hosts cannot check a transferred report against its original target.`          | 新宿主对带 `verifyTarget` 的项只核旧目标，确认后才投递。移交后的投递请求号按主控代次派生。回退时旧宿主仍可解析，可能因旧回执不符而卡住，或重复投递。                                                                                                                                                                                               | 旧账本无该键可升级读取。开启移交前须验证支持版本的回退行为。                                         | 所有支持的回退版本都保留核对围栏和按代派生的回执。                                                                                                                                                                              |
 | `packages/backend/src/agents/claude/claude-bridge-reports.ts`           | `Compatibility: Older bridge queues strip the independent marker.`                                   | 终端桥队列的独立简报标记可选。旧宿主读取后可能让后续汇报并入简报。终端插件使用既有投递消息，无新字段。                                                                                                                                                                                                                                             | 移交前的桥队列和现有终端插件。                                                                       | 核实所有支持的回退宿主都保留独立标记后移除兼容登记。                                                                                                                                                                            |
@@ -215,7 +216,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/ui/src/button.tsx` | `legacyVariant` | 同上，按既有优先级将旧按钮 className 标记映射到按钮 `variant`。 | 仍通过 className 传递旧按钮标记的桌面页面 | 所有桌面调用方迁至显式 `variant` prop 后移除。 |
 | `packages/ui/src/button.tsx` | `legacySize` | 同上，将 `icon-button`/`icon-danger` 旧 className 标记映射到按钮 `size="icon"`。 | 仍通过 className 传递旧按钮标记的桌面页面 | 所有桌面调用方迁至显式 `size` prop 后移除。 |
 | `packages/web-client/src/conversation-event.ts` | `Compatibility: Older hosts omit input correlation.` | 历史 `clientUserMessageId` 和回执 `nativeMessageId` 均可选。旧客户端忽略；字段缺失时没有跨 UUID 的证据，旧插件也可省略原生消息 ID。显式空值结束预览等待并保留原回执的派发结果。 | 0.37.3 及较早宿主，未声明 `input-message-ids` 的桥接插件，及读取既有事件与回执形状的受支持客户端 | 所有受支持的宿主和桥接插件都能表达原生消息对应关系，并且混合版本验收通过后，才可删除旧端对字段缺失的处理。 |
-
+| `packages/session-ui/src/session-control.ts` | `Compatibility: Omit queue opt-in unless the host advertises it.` | 缺少发送入队公告时省略声明，沿用现有发送与回执路径。 | 未公告 `sendQueueVersion: 1` 的受支持宿主。 | 所有受支持宿主都公告该能力并验证运行时握手兼容后移除。 |
 
 ## 已停发的错误码
 

@@ -122,6 +122,45 @@ function fixture() {
   });
   return { home, workspace, app, ide, file, db, store, add, chunk };
 }
+function replayFixture(f: ReturnType<typeof fixture>, other: string) {
+  const log = path.join(f.home, "acp.log");
+  const script = path.join(f.home, "agy");
+  writeFileSync(
+    script,
+    `#!${process.execPath}
+const fs = require('node:fs');
+const readline = require('node:readline');
+const log = ${JSON.stringify(log)};
+const id = ${JSON.stringify(ID)};
+const cwd = ${JSON.stringify(f.workspace)};
+const other = ${JSON.stringify(other)};
+const send = (frame) => process.stdout.write(JSON.stringify({jsonrpc:'2.0', ...frame}) + '\\n');
+readline.createInterface({input:process.stdin}).on('line', (line) => {
+  const request = JSON.parse(line);
+  const reply = result => send({id:request.id, result});
+  const method = request.method;
+  fs.appendFileSync(log, method + '\\n');
+  if (method === 'initialize') reply({protocolVersion:1, agentInfo:{name:'Antigravity ACP Server',version:'1.5.14'}, agentCapabilities:{loadSession:true,sessionCapabilities:{list:{}}}});
+  if (method === 'session/list') reply({sessions:[{sessionId:id,cwd,title:'App thread'},...(cwd === other ? [] : [{sessionId:id,cwd:other,title:'Other thread'}])]});
+  if (method === 'session/load') {
+const own = request.params.cwd === cwd;
+for (const [sessionUpdate, text] of [['user_message_chunk', own ? '你好' : 'Foreign'], ['agent_message_chunk', own ? 'Replay answer' : 'Foreign reply']])
+  send({method:'session/update',params:{sessionId:id,update:{sessionUpdate,content:{type:'text',text}}}});
+reply({});
+  }
+});
+`,
+    { mode: 0o700 },
+  );
+  const environment = {
+    HOME: f.home,
+    PATH: f.home,
+    AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1",
+    AGENTKIB_ANTIGRAVITY_ACP_BIN: script,
+  };
+  return { environment, log };
+}
+
 describe("Antigravity App ownership without a per-session lock", () => {
   it("keeps App, IDE, external and detached ACP on the conservative side of process evidence", () => {
     const own = (pid: number) => pid === 99;
@@ -211,7 +250,7 @@ describe("Antigravity App ownership without a per-session lock", () => {
   );
 
   it.runIf(process.platform !== "win32")(
-    "keeps local pages while occupied and switches to one workspace-scoped ACP replay after release",
+    "keeps App pages local when the external writer closes and still enumerates for the catalog",
     async () => {
       const f = fixture();
       f.add();
@@ -226,41 +265,7 @@ describe("Antigravity App ownership without a per-session lock", () => {
         path.join(f.ide, "agyhub_summaries_proto.pb"),
         field(1, Buffer.concat([field(1, ID), field(2, summary(ID, other))])),
       );
-      const log = path.join(f.home, "acp.log");
-      const script = path.join(f.home, "agy");
-      writeFileSync(
-        script,
-        `#!${process.execPath}
-const fs = require('node:fs');
-const readline = require('node:readline');
-const log = ${JSON.stringify(log)};
-const id = ${JSON.stringify(ID)};
-const cwd = ${JSON.stringify(f.workspace)};
-const other = ${JSON.stringify(other)};
-const send = (frame) => process.stdout.write(JSON.stringify({jsonrpc:'2.0', ...frame}) + '\\n');
-readline.createInterface({input:process.stdin}).on('line', (line) => {
-  const request = JSON.parse(line);
-  const reply = result => send({id:request.id, result});
-  const method = request.method;
-  fs.appendFileSync(log, method + '\\n');
-  if (method === 'initialize') reply({protocolVersion:1, agentInfo:{name:'Antigravity ACP Server',version:'1.5.14'}, agentCapabilities:{loadSession:true,sessionCapabilities:{list:{}}}});
-  if (method === 'session/list') reply({sessions:[{sessionId:id,cwd,title:'App thread'},{sessionId:id,cwd:other,title:'Other thread'}]});
-  if (method === 'session/load') {
-    const own = request.params.cwd === cwd;
-    for (const [sessionUpdate, text] of [['user_message_chunk', own ? '你好' : 'Foreign'], ['agent_message_chunk', own ? 'Replay answer' : 'Foreign reply']])
-      send({method:'session/update',params:{sessionId:id,update:{sessionUpdate,content:{type:'text',text}}}});
-    reply({});
-  }
-});
-`,
-        { mode: 0o700 },
-      );
-      const environment = {
-        HOME: f.home,
-        PATH: f.home,
-        AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1",
-        AGENTKIB_ANTIGRAVITY_ACP_BIN: script,
-      };
+      const { environment, log } = replayFixture(f, other);
       const history = new AntigravityHistory(environment, {
         providerPolicy: new ProviderPolicy(f.home, environment),
       });
@@ -301,16 +306,137 @@ readline.createInterface({input:process.stdin}).on('line', (line) => {
         await expect(history.readEvents(ID, local.next_cursor, 2, f.workspace)).rejects.toThrow(
           "Invalid Antigravity local cursor",
         );
-        const replay = await history.readEvents(ID, null, 20, f.workspace);
-        expect(replay.events.map(({ content }) => content)).toEqual(["你好", "Replay answer"]);
+        const reopened = await history.readEvents(ID, null, 20, f.workspace);
+        expect(reopened.events.map(({ content }) => content)).toEqual([
+          "你好\n",
+          "Reply\n",
+          "Second",
+          "Done",
+        ]);
+        expect(existsSync(log)).toBe(false);
+        await expect(history.writer.refusal(true)).resolves.toBeNull();
         const directory = await history.list(f.workspace);
         expect(directory.sessions.map(({ native_ref }) => native_ref)).toEqual([ID]);
-        expect(readFileSync(log, "utf8").match(/session\/load/g)).toHaveLength(1);
+        expect(readFileSync(log, "utf8")).toContain("session/list");
+        expect(readFileSync(log, "utf8")).not.toContain("session/load");
         expect(readFileSync(log, "utf8")).not.toContain("session/prompt");
       } finally {
         await history.close();
         ps.mockRestore();
         probe.mockRestore();
+      }
+    },
+  );
+  it
+    .runIf(process.platform !== "win32")
+    .each([
+      "first page",
+      "document",
+      "search",
+      "search after writer refusal",
+      "ACP cursor",
+    ] as const)(
+    "uses the correct source for %s when a protobuf appears before native load",
+    async (read) => {
+      const f = fixture();
+      f.add();
+      f.chunk();
+      const trajectory = path.join(f.app, `conversations/${ID}.pb`);
+      const saved = `${trajectory}.moved`;
+      renameSync(trajectory, saved);
+      const { environment, log } = replayFixture(f, f.workspace);
+      const history = new AntigravityHistory(environment, {
+        providerPolicy: new ProviderPolicy(f.home, environment),
+      });
+      const writer = vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
+      if (read === "search after writer refusal")
+        writer.mockResolvedValueOnce(null).mockImplementationOnce(async () => {
+          renameSync(saved, trajectory);
+          return "session-open-elsewhere";
+        });
+      if (read === "ACP cursor") renameSync(saved, trajectory);
+      const loadSession = AntigravityAcp.prototype.loadSession;
+      const load = vi.spyOn(AntigravityAcp.prototype, "loadSession").mockImplementation(function (
+        this: AntigravityAcp,
+        ...args
+      ) {
+        if (existsSync(saved)) renameSync(saved, trajectory);
+        return loadSession.apply(this, args);
+      });
+      const source = {
+        agent: "antigravity" as const,
+        workspace_id: "workspace",
+        title: "Fixture",
+        created_at: null,
+        updated_at: null,
+        git_branch: null,
+      };
+      const backend = new BackendStore(path.join(f.home, "search-state.db"));
+      const id = backend.sessions.id("antigravity", ID);
+      const summary = {
+        ...source,
+        id,
+        availability: "readable" as const,
+        origin: "interactive" as const,
+        archived: false,
+        message_count: null,
+        sidechain: false,
+        collection: null,
+        spawned_by_session_id: null,
+        forked_from_session_id: null,
+      };
+      const resolution = vi.spyOn(SessionReaders.prototype, "resolve").mockResolvedValue({
+        workspace: f.workspace,
+        summary,
+        native: { ...summary, native_ref: ID },
+      });
+      try {
+        if (read === "ACP cursor") {
+          const page = await history.readEvents(ID, "antigravity-v1-2", 2, f.workspace);
+          expect(page.events.map(({ content }) => content)).toEqual(["你好", "Replay answer"]);
+          expect(readFileSync(log, "utf8")).toContain("session/load");
+          return;
+        }
+        if (read === "first page") {
+          const page = await history.readEvents(ID, null, 2, f.workspace);
+          expect(page.events.map(({ content }) => content)).toEqual(["Second", "Done"]);
+          expect(page.next_cursor).toMatch(/^antigravity-local-v1-/);
+        } else if (read === "document") {
+          const document = await history.readDocument(ID, source, f.workspace);
+          expect(JSON.stringify(document.turns)).toContain("Reply");
+          expect(JSON.stringify(document.turns)).not.toContain("Replay answer");
+          expect(document.losses).toContainEqual({ code: "source-content-truncated", count: 1 });
+        } else {
+          const records: string[] = [];
+          const result = await readHistorySearchSource(
+            {
+              sessionId: id,
+              summary,
+              workspacePath: f.workspace,
+              environment,
+              identitySalt: backend.sessions.identitySalt(),
+              providerPolicyDataDir: f.home,
+              profiles: [],
+            },
+            ({ content }) => {
+              records.push(content);
+            },
+          );
+          expect(result.status).toBe("partial");
+          expect(records).toEqual(["你好\n", "Reply\n", "Second", "Done"]);
+          if (read === "search after writer refusal") {
+            expect(writer).toHaveBeenCalledTimes(2);
+            expect(load).not.toHaveBeenCalled();
+          }
+        }
+        expect(readFileSync(log, "utf8")).toContain("session/list");
+        expect(readFileSync(log, "utf8")).not.toContain("session/load");
+      } finally {
+        await history.close();
+        resolution.mockRestore();
+        load.mockRestore();
+        writer.mockRestore();
+        backend.close();
       }
     },
   );
@@ -419,7 +545,7 @@ describe("offline Antigravity histories", () => {
       expect(spawn).toHaveBeenCalledTimes(1);
       spawn.mockClear();
       await history.readEvents(ID, null, 20, f.workspace);
-      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(spawn).not.toHaveBeenCalled();
     } finally {
       await history.close();
     }
@@ -453,7 +579,7 @@ describe("offline Antigravity histories", () => {
     }
   });
 
-  it("checks the host switch before the handoff worker starts ACP", async () => {
+  it("keeps App handoffs local regardless of the host switch", async () => {
     const f = fixture();
     f.add(ID);
     f.chunk(ID);
@@ -528,7 +654,7 @@ describe("offline Antigravity histories", () => {
       await expect(owner.run(task, () => readers.document(sessionId))).resolves.toEqual(
         localDocument,
       );
-      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(spawn).not.toHaveBeenCalled();
     } finally {
       task.dispose();
       spawn.mockRestore();

@@ -269,6 +269,23 @@ const claudeOwnerProbeFailures = [
 ] as const;
 export type ClaudeOwnerProbeFailure = (typeof claudeOwnerProbeFailures)[number];
 
+const devinUsageProbeFailures = [
+  "platform-unsupported",
+  "pty-unavailable",
+  "spawn-failed",
+  "workspace-trust-required",
+  "terminal-not-ready",
+  "terminal-exited",
+  "not-logged-in",
+  "no-quota-data",
+  "quota-fetch-timeout",
+  "response-timeout",
+  "panel-unrecognized",
+  "output-limit",
+  "cancelled",
+] as const;
+export type DevinUsageProbeFailure = (typeof devinUsageProbeFailures)[number];
+
 const reviewObservations = ["advanced", "finished", "no-verdict", "duplicate", "late"] as const;
 
 const antigravityAdmissionResults = {
@@ -338,6 +355,7 @@ export type LocalRuntimeTraceEvent =
   | RuntimeReadDeadlineTrace
   | LocalControlDeliveryTrace
   | ClaudeSendTimingTrace
+  | { kind: "devin-usage-probe"; stage: DevinUsageProbeFailure; cliVersion?: string }
   | {
       kind: "claude-owner-probe";
       reason: ClaudeOwnerProbeFailure;
@@ -514,6 +532,18 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
   switch (value.kind) {
     case "control-delivery":
       return projectControlDeliveryTrace(value);
+    case "devin-usage-probe": {
+      const stage = devinUsageProbeFailures.find((entry) => entry === value.stage);
+      if (!stage) break;
+      const { cliVersion } = value;
+      return {
+        kind: "devin-usage-probe",
+        stage,
+        ...(typeof cliVersion === "string" && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(cliVersion)
+          ? { cliVersion }
+          : {}),
+      };
+    }
     case "antigravity-worker-admission": {
       const { stage, result, durationMs } = value;
       const stages = Object.keys(

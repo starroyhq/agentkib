@@ -1,6 +1,8 @@
 import { lstatSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { isNetworkOrDevicePath } from "../../context-claude-sources";
+import { canonicalize } from "../../paths";
 
 /**
  * Where Claude Code keeps its files. Every Claude module takes its paths from here instead of
@@ -140,6 +142,14 @@ export function resolveClaudeConfig(
   return "dir" in result
     ? { dir: result.dir, overridden: true }
     : { dir: fallback, overridden: true, invalid: result.invalid };
+}
+
+/** The managed CLI writes session files here; invalid overrides must fail closed. */
+export function managedClaudeConfigDirectory(environment: NodeJS.ProcessEnv): string {
+  const config = resolveClaudeConfig(environment, environment.HOME ?? homedir());
+  assertClaudeConfigWritable(config);
+  if (lstatSync(config.dir, { throwIfNoEntry: false })) return canonicalize(config.dir);
+  return path.join(canonicalize(path.dirname(config.dir)), path.basename(config.dir));
 }
 
 /** The single place that joins names onto the configuration directory. */

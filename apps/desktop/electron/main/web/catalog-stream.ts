@@ -1,5 +1,9 @@
 import type { CatalogReadCaller } from "@agentkib/backend/local-runtime-trace";
-import { projectCatalogSourceIssues, sessionProviderDeclaration } from "@agentkib/runtime-protocol";
+import {
+  projectCatalogSourceIssues,
+  sessionProjectAgentPlatformSupported,
+  sessionProviderDeclaration,
+} from "@agentkib/runtime-protocol";
 import {
   conversationCatalogPatch,
   needsCatalogPatchV2,
@@ -142,14 +146,16 @@ export function projectCatalogReadScope(
 function projectRemoteRow<T>(session: T): T {
   const agent = snapshotField(session, "agent");
   if (typeof agent !== "string") return session;
-  const registration = sessionProviderDeclaration(agent);
+  const registration = sessionProjectAgentPlatformSupported(agent, process.platform)
+    ? sessionProviderDeclaration(agent)?.projectAgent
+    : undefined;
   const { orchestrationDeleteProtected: _deleteProtected, ...row } = session as Record<
     string,
     unknown
   >;
   return {
     ...row,
-    projectAgent: registration?.projectAgent ?? { lead: false, worker: false },
+    projectAgent: registration ?? { lead: false, worker: false },
   } as T;
 }
 

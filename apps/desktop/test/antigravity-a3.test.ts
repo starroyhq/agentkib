@@ -320,6 +320,7 @@ async function fixture(leadFixture: boolean | { offlineLead: true } = false, loa
       root,
       boot,
       {
+        projectAgentPlatform: "darwin",
         antigravityAcpEnabled: true,
         session,
         live: (id, intent) => (intent === "send" ? web.projectAgentWorkerSendLive(id) : live(id)),

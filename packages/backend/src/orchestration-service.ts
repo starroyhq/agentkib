@@ -34,6 +34,7 @@ import {
   REMOTE_CONTROL_OUTCOMES,
   PROJECT_AGENT_MAX_WORKERS,
   parseClaudeSlashCommand,
+  sessionProjectAgentPlatformSupported,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
   type RemoteErrorCode,
@@ -434,6 +435,13 @@ export class OrchestrationService {
   }
 
   #providerBlock(agent: string | undefined) {
+    if (
+      !sessionProjectAgentPlatformSupported(
+        agent,
+        this.lanes.projectAgentPlatform ?? process.platform,
+      )
+    )
+      return REMOTE_ERROR_CODES.platformUnsupported;
     if (this.lanes.providerEnabled?.(agent) === false) return REMOTE_ERROR_CODES.sessionUnavailable;
     if (agent === "antigravity" && this.lanes.antigravityAcpEnabled !== true)
       return REMOTE_ERROR_CODES.antigravityAcpDisabled;

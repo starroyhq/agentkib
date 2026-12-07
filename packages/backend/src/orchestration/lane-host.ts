@@ -25,6 +25,7 @@ export type LaneHost = {
   terminalLeadOwnsEndpoint?(id: string): boolean;
   resumeDueUsageLimit?(sessionId: string): void;
   workerQueueChanged?(sessionId: string): void;
+  projectAgentPlatform?: NodeJS.Platform;
   antigravityAcpEnabled?: boolean;
   providerEnabled?(agent: string | undefined): boolean;
   hostResources?(): Promise<HostResourceSummary>;

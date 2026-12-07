@@ -34,7 +34,10 @@ vi.mock("../../../packages/backend/src/local-runtime-activity", async (importOri
   >()),
   localRuntimeSuspendedMs: (since: number, until?: number) => sleep.suspendedMs(since, until),
 }));
-import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES as codes,
+  sessionProjectAgentPlatformSupported,
+} from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import {
   ClaudeBridgeReportStore,
@@ -210,6 +213,7 @@ function host(overrides: Partial<LaneHost> = {}) {
     questions: [],
   });
   const lanes: LaneHost = {
+    projectAgentPlatform: "darwin",
     control: async (value) => {
       calls.push({ kind: "control", ...value });
       return { accepted: true, controlOutcome: "accepted" };
@@ -7027,42 +7031,63 @@ describe("orchestration service", () => {
     });
   });
 
-  it("rejects Antigravity assignments before checking whether the Worker is reachable", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    cleanups.push(() => vi.useRealTimers());
-    const { lanes } = host();
-    const managed = vi.fn(async () => true);
-    const session: LaneHost["session"] = (id) =>
-      id === "agy-session"
-        ? { agent: "antigravity", workspaceId: "w1", title: null }
-        : lanes.session(id);
-    const orchestration = service(
-      { ...lanes, session, managed },
-      directory(),
-      "boot",
-      undefined,
-      () => true,
-    );
-    expect(await orchestration.assignmentOptions(LEAD, "w1", ["agy-session"])).toMatchObject({
-      capable: true,
-      candidates: [{ sessionId: "agy-session", reason: "antigravity-acp-disabled" }],
-    });
-    expect(await orchestration.assignmentOptions("agy-session", "w1", [])).toMatchObject({
-      capable: false,
-      remaining: 0,
-    });
-    await expect(assignWorker(orchestration, "agy-session")).rejects.toThrow(
-      "antigravity-acp-disabled",
-    );
-    expect(() => orchestration.designate({ ...OWNER, sessionId: "agy-session" })).toThrow(
-      "antigravity-acp-disabled",
-    );
-    await expect(
-      orchestration.assignWorkers({ ...OWNER, sessionId: "agy-session", workers: [WORKER] }),
-    ).rejects.toThrow("antigravity-acp-disabled");
-    expect(managed).not.toHaveBeenCalled();
-    expect(orchestration.registry.list()).toEqual([]);
-  });
+  it.each([
+    ["darwin", false, "antigravity-acp-disabled"],
+    ["win32", false, "platform-unsupported"],
+    ["win32", true, "platform-unsupported"],
+    ["linux", false, "platform-unsupported"],
+    ["linux", true, "platform-unsupported"],
+  ] as const)(
+    "rejects Antigravity assignments on %s with ACP enabled=%s",
+    async (platform, enabled, reason) => {
+      expect(sessionProjectAgentPlatformSupported("antigravity", platform)).toBe(
+        reason !== codes.platformUnsupported,
+      );
+      expect(sessionProjectAgentPlatformSupported("codex", platform)).toBe(true);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      cleanups.push(() => vi.useRealTimers());
+      const { lanes } = host();
+      const managed = vi.fn(async () => true);
+      const projectAgentRole = vi.fn<NonNullable<LaneHost["projectAgentRole"]>>(async () => ({
+        executionSide: null,
+      }));
+      const session: LaneHost["session"] = (id) =>
+        id === "agy-session"
+          ? { agent: "antigravity", workspaceId: "w1", title: null }
+          : lanes.session(id);
+      const orchestration = service(
+        {
+          ...lanes,
+          session,
+          managed,
+          projectAgentRole,
+          projectAgentPlatform: platform,
+          antigravityAcpEnabled: enabled,
+        },
+        directory(),
+        "boot",
+        undefined,
+        () => true,
+      );
+      expect(await orchestration.assignmentOptions(LEAD, "w1", ["agy-session"])).toMatchObject({
+        capable: true,
+        candidates: [{ sessionId: "agy-session", reason }],
+      });
+      expect(await orchestration.assignmentOptions("agy-session", "w1", [])).toMatchObject({
+        capable: false,
+        remaining: 0,
+        eligibility: { availability: { available: false, reason } },
+      });
+      await expect(assignWorker(orchestration, "agy-session")).rejects.toThrow(reason);
+      expect(() => orchestration.designate({ ...OWNER, sessionId: "agy-session" })).toThrow(reason);
+      await expect(
+        orchestration.assignWorkers({ ...OWNER, sessionId: "agy-session", workers: [WORKER] }),
+      ).rejects.toThrow(reason);
+      expect(projectAgentRole.mock.calls.map(([id]) => id)).toEqual([LEAD]);
+      expect(managed).not.toHaveBeenCalled();
+      expect(orchestration.registry.list()).toEqual([]);
+    },
+  );
 
   it("reports an observed final turn only once after the Worker Provider is disabled", async () => {
     let enabled = true;

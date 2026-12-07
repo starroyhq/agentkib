@@ -3492,6 +3492,10 @@ abstract final class AgentKibRemoteContract {
         "link",
         "search",
       ],
+      "rootStatuses": [
+        "outside-git",
+        "missing",
+      ],
     },
     "pageRows": 200,
     "cursorBytes": 1024,

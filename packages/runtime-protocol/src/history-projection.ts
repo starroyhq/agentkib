@@ -75,6 +75,8 @@ export interface HistorySummaryFile {
   path: string;
   added: number;
   removed: number;
+  /** True for a deletion. Removed lines can be zero when the original contents are unknown. */
+  deleted?: true;
   sessions: HistorySummarySession[];
   anchor?: HistorySummaryAnchor;
 }
@@ -84,6 +86,7 @@ export interface HistorySummaryChangeGroup {
   id: string;
   root: string;
   branch: string | null;
+  rootStatus?: Contract["summary"]["rootStatuses"][number];
   files: number;
   added: number;
   removed: number;

@@ -1639,7 +1639,8 @@
       "lan": true,
       "capability": "sessionSummary",
       "features": { "changes": "historyChanges", "sources": "historySources" },
-      "sourceKinds": ["image", "link", "search"]
+      "sourceKinds": ["image", "link", "search"],
+      "rootStatuses": ["outside-git", "missing"]
     },
     "pageRows": 200,
     "cursorBytes": 1024,

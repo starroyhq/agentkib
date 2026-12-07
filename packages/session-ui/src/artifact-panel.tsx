@@ -11,7 +11,7 @@ import {
 import type { Dialog } from "@base-ui/react/dialog";
 import type { GroupProps, PanelProps, SeparatorProps } from "react-resizable-panels";
 import { useSessionPlatform } from "./session-platform";
-import { TranscriptFileLinks } from "./transcript-file-links";
+import { TranscriptFileLinks, type OpenTranscriptFile } from "./transcript-file-links";
 
 export interface ArtifactPanelsUI {
   ResizablePanelGroup: ComponentType<GroupProps>;
@@ -41,7 +41,7 @@ export function ArtifactWorkspace({
 }: {
   children: ReactNode;
   browser: ReactNode;
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: OpenTranscriptFile;
 }) {
   const { ResizablePanelGroup, ResizablePanel } = useSessionPlatform().components;
   const width = useRef(360);

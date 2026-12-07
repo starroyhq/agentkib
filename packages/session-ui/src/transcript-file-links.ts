@@ -1,3 +1,7 @@
 import { createContext } from "react";
 
-export const TranscriptFileLinks = createContext<((path: string) => void) | undefined>(undefined);
+import type { FileReferenceLines } from "@agentkib/conversation-state";
+
+export type OpenTranscriptFile = (path: string, lines?: FileReferenceLines) => void;
+
+export const TranscriptFileLinks = createContext<OpenTranscriptFile | undefined>(undefined);

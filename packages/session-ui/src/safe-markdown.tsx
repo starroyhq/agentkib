@@ -1,5 +1,9 @@
 import { Check, Copy } from "lucide-react";
-import { fileReferencePath, looksLikeFilePath } from "@agentkib/conversation-state";
+import {
+  fileReferenceLines,
+  fileReferencePath,
+  looksLikeFilePath,
+} from "@agentkib/conversation-state";
 import { createContext, useContext, type ReactNode } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -103,7 +107,7 @@ function LocalPathChip({
           type="button"
           className="min-w-0 hover:underline"
           title={displayedPath}
-          onClick={() => open(path)}
+          onClick={() => open(path, fileReferenceLines(reference))}
         >
           {children}
         </button>

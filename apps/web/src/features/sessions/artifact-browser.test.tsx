@@ -143,6 +143,64 @@ describe("ArtifactBrowser", () => {
     expect(await screen.findByRole("button", { name: "report.txt" })).toBeVisible();
   });
 
+  it("jumps to the referenced source lines of an authorized Markdown file", async () => {
+    const readme = file("readme", "text", "README.md");
+    const source = Array.from({ length: 230 }, (_, index) => `- Line ${index + 1}`).join("\n");
+    vi.stubGlobal("matchMedia", () => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    session.client.request.mockImplementation(async (path: string) => {
+      if (path === "files/workspaces")
+        return { workspaces: [{ id: "workspace", name: "Project" }] };
+      if (path.startsWith("artifacts/resolve?")) return { artifact: readme };
+      if (path.startsWith("files/text?")) return { text: source };
+      throw new Error(`unexpected path ${path}`);
+    });
+    const rect = vi
+      .spyOn(Element.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: Element) {
+        return new DOMRect(0, this.tagName === "MARK" ? 326 : 10, 300, 10);
+      });
+    function Transcript() {
+      const [reference, setReference] = useState<ArtifactBrowserControls["reference"]>();
+      return (
+        <ArtifactWorkspace
+          onOpenFile={(path, lines) =>
+            setReference((previous) => ({ path, lines, serial: (previous?.serial ?? 0) + 1 }))
+          }
+          browser={<ArtifactBrowser open={!!reference} reference={reference} showTrigger={false} />}
+        >
+          <SafeMarkdown
+            text={
+              "[Range](file:///project/README.md#L190-L192) · [Line](file:///project/README.md#L3)"
+            }
+          />
+        </ArtifactWorkspace>
+      );
+    }
+    try {
+      render(<Transcript />);
+      fireEvent.click(screen.getByRole("button", { name: "Range" }));
+      const range = await screen.findByText("- Line 190 - Line 191 - Line 192");
+      expect(range.tagName).toBe("MARK");
+      expect(range.closest("pre")).toHaveProperty("scrollTop", 316);
+      expect(session.client.request.mock.calls.map(([path]) => path)).toEqual([
+        "files/workspaces",
+        "artifacts/resolve?workspaceId=workspace&sessionId=session-one&reference=file%3A%2F%2F%2Fproject%2FREADME.md",
+        "files/text?workspaceId=workspace&artifactId=readme&revision=revision-readme",
+      ]);
+
+      fireEvent.click(screen.getByRole("button", { name: "Line" }));
+      const line = await screen.findByText("- Line 3", { selector: "mark" });
+      expect(line.closest("pre")).toHaveProperty("scrollTop", 316);
+      expect(range).not.toBeInTheDocument();
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
   it("shows the same unavailable state when a reference does not resolve", async () => {
     session.client.request
       .mockResolvedValueOnce({ workspaces: [{ id: "workspace", name: "Project" }] })

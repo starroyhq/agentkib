@@ -20,6 +20,7 @@ import {
 } from "react";
 import { SessionArtifactBrowser, type SessionArtifactBrowserProps } from "../../artifact-browser";
 import { ArtifactWorkspace } from "../../artifact-panel";
+import type { OpenTranscriptFile } from "../../transcript-file-links";
 import { SessionActivities } from "../../session-activities";
 import { extractProjectAgentFailure } from "../../project-agent-reasons";
 import { sessionComposerSurface } from "../../session-composer-access";
@@ -196,11 +197,9 @@ export function SessionReader({
     liveContentVersion,
     client,
   } = session;
-  const [fileReference, setFileReference] = useState<{
-    scope: string;
-    path: string;
-    serial: number;
-  }>();
+  const [fileReference, setFileReference] = useState<
+    NonNullable<SessionArtifactBrowserProps["reference"]> & { scope: string }
+  >();
   const filesOpen = panels?.filesOpen ?? false;
   const setFilesOpen = panels?.setFilesOpen;
   const fileScope = JSON.stringify([
@@ -217,9 +216,14 @@ export function SessionReader({
     online &&
     current?.id === selected &&
     !!current.workspace_id;
-  const openFile = useCallback(
-    (path: string) => {
-      setFileReference((entry) => ({ scope: fileScope, path, serial: (entry?.serial ?? 0) + 1 }));
+  const openFile = useCallback<OpenTranscriptFile>(
+    (path, lines) => {
+      setFileReference((entry) => ({
+        scope: fileScope,
+        path,
+        lines,
+        serial: (entry?.serial ?? 0) + 1,
+      }));
       setFilesOpen?.(true);
     },
     [fileScope, setFilesOpen],

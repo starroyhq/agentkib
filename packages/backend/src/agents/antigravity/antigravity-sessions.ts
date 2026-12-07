@@ -116,19 +116,27 @@ export async function boundAntigravityHistoryRecovery<T>(read: () => Promise<T>)
   }
 }
 
+export class AntigravityLocalHistoryRequired extends Error {
+  constructor() {
+    super("Antigravity session must be read from local history");
+  }
+}
+
 export class AntigravitySessions {
   #clients = new Set<AntigravityAcp>();
   #closed = false;
   #paging = new AntigravityPaging({
     executable: () => JSON.stringify(this.#command()),
     resolve: (ref, deadline, workspace) => this.resolve(ref, deadline, workspace),
-    replay: (ref, deadline, workspace) => this.readReplay(ref, deadline, workspace),
+    replay: (ref, deadline, workspace, preserveCursorSource) =>
+      this.readReplay(ref, deadline, workspace, preserveCursorSource),
   });
   constructor(
     readonly env: NodeJS.ProcessEnv,
     private readonly launchRevision: () => number | undefined,
     private readonly beforeReplay?: () => Promise<void>,
     readonly executable?: string,
+    private readonly isLocalHistory?: (ref: string) => boolean,
   ) {}
   close(): void {
     this.#closed = true;
@@ -214,6 +222,7 @@ export class AntigravitySessions {
   async list(
     workspace: string,
     deadline = performance.now() + 30_000,
+    canStart: () => boolean = () => true,
   ): Promise<NativeListing & { noExecutable?: true }> {
     const started = performance.now();
     let command: AntigravityReadCommand | null;
@@ -234,7 +243,13 @@ export class AntigravitySessions {
     // App/IDE sessions are indexed independently of this provider.
     if (command === null) return { sessions: [], incomplete: false, noExecutable: true };
     const permit = traceAntigravityListCheck("list-permit", () => this.#readPermit(), true);
-    const collected = await this.#collect(command, workspace, deadline, permit, true);
+    const collected = await this.#collect(
+      command,
+      workspace,
+      deadline,
+      () => (canStart() ? permit() : undefined),
+      true,
+    );
     return {
       incomplete: collected.issues.some((issue) => issue.scope === "workspace"),
       ...(collected.issues.length ? { issues: collected.issues } : {}),
@@ -278,6 +293,7 @@ export class AntigravitySessions {
     nativeRef: string,
     deadline = performance.now() + 15_000,
     workspace?: string,
+    preserveCursorSource = false,
   ): Promise<{ session: AntigravitySession; updates: Record<string, unknown>[] }> {
     const permit = this.#readPermit();
     const session = await this.#resolve(nativeRef, deadline, workspace, permit),
@@ -286,8 +302,12 @@ export class AntigravitySessions {
       if (!client.compatibility!.loadSession)
         throw new Error("Antigravity ACP does not support session/load");
       await this.beforeReplay?.();
-      if (permit() === undefined) throw new Error(ANTIGRAVITY_ACP_DISABLED);
-      const request = await client.loadSession(session.id, session.workspace),
+      const request = await client.loadSession(session.id, session.workspace, [], () => {
+          if (permit() === undefined) throw new Error(ANTIGRAVITY_ACP_DISABLED);
+          // A cursor pins its original ACP source. New reads recheck local identity at the write.
+          if (!preserveCursorSource && this.isLocalHistory?.(nativeRef))
+            throw new AntigravityLocalHistoryRequired();
+        }),
         replayDeadline = Math.min(deadline, performance.now() + 10_000),
         updates: Record<string, unknown>[] = [];
       let bytes = 0;

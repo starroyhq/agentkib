@@ -19,17 +19,25 @@ export function claudePersonalSendQueuePolicy(
   reportsPaused?: (sessionId: string) => boolean,
 ): PersonalSendQueuePolicy {
   return {
-    resumes: (state) => state.reason === "usage-limit",
+    allowsWhilePaused: (state) => state.reason === "usage-limit",
     blocks: claudeUserScheduleStopped,
-    hasEarlierWork: (state, sessionId) =>
+    requiresQueue: (state, sessionId) =>
       !claudeScheduleBlocksWork(state, "report") &&
       !!pendingQueueReport(state) &&
       !reportsPaused?.(sessionId),
     storageLimitReason: REMOTE_ERROR_CODES.queueLimit,
-    afterQueue(state, resumed) {
+    afterQueue(state, wasPaused) {
       state.usageLimit = null;
-      if (resumed) clearClaudeSchedulePause(state);
+      if (wasPaused) clearClaudeSchedulePause(state);
       if (state.goal?.status === "active") pauseClaudeGoalForUserMessage(state.goal);
     },
   };
 }
+
+// Accept future work without resuming either the login hold or a pending quota recovery.
+export const claudeLoginHoldSendQueuePolicy: PersonalSendQueuePolicy = {
+  preservePause: true,
+  allowsWhilePaused: () => true,
+  requiresQueue: () => true,
+  storageLimitReason: REMOTE_ERROR_CODES.queueLimit,
+};

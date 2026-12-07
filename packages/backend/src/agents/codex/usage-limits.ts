@@ -495,11 +495,14 @@ export class CodexUsageLimits {
     };
     // The terminal event proves the limit before the account read supplies a reset time.
     // Publish after the account read so the ordered live events and Worker report agree.
-    const pendingRead = { cancelled: false };
-    this.#arm(sessionId, holdUsageLimit("codex", codexUsageLimitHit(null, message), context), {
-      publish: false,
-      pendingRead,
-    });
+    const pendingRead = {
+      // Codex can finish old native queue items after the person cancels this hold.
+      cancelled: held?.limit.manual === "cancelled" || held?.pendingRead?.cancelled === true,
+    };
+    const keepCancellation = (limit: UsageLimit): UsageLimit =>
+      pendingRead.cancelled ? { ...limit, continueAt: null, manual: "cancelled" } : limit;
+    const initial = holdUsageLimit("codex", codexUsageLimitHit(null, message), context);
+    this.#arm(sessionId, keepCancellation(initial), { publish: false, pendingRead });
     const read = await session
       .request(CODEX_ACCOUNT_LIMIT_METHOD, CODEX_ACCOUNT_LIMIT_PARAMS)
       .catch(() => null);
@@ -519,10 +522,7 @@ export class CodexUsageLimits {
       codexUsageLimitHit(currentAccount ? read : null, message),
       { ...context, accountKey: currentAccount ? accountKey : null },
     );
-    this.#arm(
-      sessionId,
-      pendingRead.cancelled ? { ...limit, continueAt: null, manual: "cancelled" } : limit,
-    );
+    this.#arm(sessionId, keepCancellation(limit));
     if (!currentAccount) this.observeAccount(true);
   }
 

@@ -457,6 +457,60 @@ describe("Codex quota reads after a terminal usage-limit error", () => {
     });
   });
 
+  it.each(["manual cancellation", "authorization revoked during the read"] as const)(
+    "keeps a Codex quota hold cancelled when another native turn reaches the limit (%s)",
+    async (cause) => {
+      const { dataDir, limits, open, hit, userSend } = await fixture();
+      userSend("paired-device");
+      const reset = Math.ceil(Date.now() / 1000) + 600;
+      const first = hit("first");
+      if (cause === "manual cancellation") {
+        first(reset);
+        await setImmediate();
+        const requestId = randomUUID();
+        expect(
+          limits.cancel(
+            {
+              operation: "usage-limit-cancel",
+              sessionId: "session",
+              requestId,
+              deviceId: "paired-device",
+              runtimeBootId: "boot",
+              expectedRevision: 9,
+            },
+            { workspace_id: "workspace" },
+            requestId,
+          ),
+        ).toMatchObject({ accepted: true });
+      } else {
+        limits.invalidateDevice("paired-device");
+      }
+
+      const second = hit("native-successor");
+      const paused = { continueAt: null, manual: "cancelled" };
+      expect(readManagedUsageLimit(dataDir, "session")?.limit).toMatchObject(paused);
+      const restarted = open("next-boot");
+      try {
+        expect(restarted.view("session")).toMatchObject(paused);
+      } finally {
+        restarted.stopTimers();
+      }
+      second(reset + 60);
+      first(reset);
+      await setImmediate();
+      expect(limits.view("session")).toMatchObject({ ...paused, resetsAt: (reset + 60) * 1_000 });
+
+      userSend("desktop-local");
+      hit("user-started")(reset + 120);
+      await setImmediate();
+      expect(limits.view("session")).toMatchObject({
+        manual: null,
+        resetsAt: (reset + 120) * 1_000,
+      });
+      expect(limits.view("session")?.continueAt).toBeGreaterThan((reset + 120) * 1_000);
+    },
+  );
+
   it("keeps the newest hold when an earlier quota read resolves later", async () => {
     const { limits, hit, publishLimit } = await fixture();
     const resolveEarlier = hit("first");

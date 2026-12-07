@@ -31,6 +31,7 @@ import {
   REMOTE_ROUTE_SPECS,
   REMOTE_SENT_ATTACHMENT_CONTRACT,
   REMOTE_SEND_QUEUE_CONTRACT,
+  REMOTE_SESSION_ACTIVITIES_CONTRACT,
   REMOTE_SESSION_HISTORY_PROJECTION_CONTRACT,
   REMOTE_SESSION_QUESTION_CONTRACT,
   REMOTE_SESSION_STATE_CONTRACT,
@@ -54,6 +55,7 @@ import {
 } from "../src/generated/remote-contract.ts";
 import { checkRemoteErrorRetry } from "../scripts/check-remote-error-retry.mjs";
 import type { ConversationQuestionnaire } from "../src/conversation-tools.ts";
+import type { SessionActivity } from "../src/session-providers.ts";
 import type {
   ProjectAgentAssignmentOptions,
   ProjectAgentAssignWorkersInput,
@@ -65,6 +67,7 @@ import type {
 } from "../../web-client/src/conversation-event.ts";
 import type {
   ControlReceipt,
+  Live,
   ProjectAgentState,
   SessionActionBody,
   SessionActionResult,
@@ -74,6 +77,102 @@ import type { ConversationTaskSummary } from "../../web-client/src/task-summary.
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
 );
+
+test("session activity samples separate host order and stable panel grouping", () => {
+  const samples = JSON.parse(
+    readFileSync(new URL("./fixtures/session-activities.json", import.meta.url), "utf8"),
+  ) as Record<
+    "legacy" | "legacyWithActivities" | "clear" | "claude-code" | "codex" | "deepseek-harness",
+    { live: Live }
+  > & {
+    "claude-code": { panelOrder: string[] };
+    statePatches: { type: "state"; payload: Partial<Live> }[];
+  };
+  const contract = REMOTE_SESSION_ACTIVITIES_CONTRACT;
+  const {
+    container,
+    field,
+    legacyField,
+    optional,
+    kinds,
+    activeStatuses,
+    finishedStatuses,
+    unprovenStatus,
+  } = contract;
+  const active = new Set<SessionActivity["status"]>(activeStatuses);
+  const statuses = new Set<SessionActivity["status"]>([
+    ...activeStatuses,
+    ...finishedStatuses,
+    unprovenStatus,
+  ]);
+  assert.equal(container, "live");
+  assert.equal(field, "activities");
+  assert.equal(optional, true);
+  assert.equal(Object.hasOwn(samples.legacy[container], field), false);
+  assert.equal(samples.legacy.live[legacyField]?.sessionId, samples.legacy.live.sessionId);
+  assert.deepEqual(
+    samples.legacy.live[legacyField]?.agents.map(({ readable }) => readable),
+    [true, false],
+  );
+  assert.equal(samples.legacyWithActivities.live[field]?.[0]?.startedAt, null);
+  assert.ok(samples.legacyWithActivities.live[legacyField]?.agents.length);
+  assert.equal(Object.hasOwn(samples.statePatches[0]!.payload, field), false);
+  assert.deepEqual(samples.statePatches[1]!.payload[field], []);
+  assert.deepEqual(samples.clear[container][field], []);
+  assert.equal(samples.clear.live.sessionId, samples["claude-code"].live.sessionId);
+  assert.ok(samples.clear.live.revision > samples["claude-code"].live.revision);
+
+  for (const agent of ["claude-code", "codex", "deepseek-harness"] as const) {
+    const activities = samples[agent][container][field];
+    assert.ok(activities?.length, agent);
+    assert.equal(new Set(activities.map(({ id }) => id)).size, activities.length, agent);
+    let previous = { running: true, time: Infinity };
+    for (const { kind, id, title, status, startedAt, endedAt, childId } of activities) {
+      assert.ok(id && kinds.includes(kind), agent);
+      assert.equal(title.trim(), title, agent);
+      assert.ok(statuses.has(status), status);
+      if (childId !== undefined) assert.equal(kind, "subagent");
+      const running = active.has(status);
+      const time = Date.parse(endedAt ?? startedAt ?? "");
+      assert.ok(previous.running || !running, agent);
+      if (running === previous.running)
+        assert.ok((Number.isNaN(time) ? -Infinity : time) <= previous.time, agent);
+      previous = { running, time: Number.isNaN(time) ? -Infinity : time };
+    }
+  }
+
+  const claude = samples["claude-code"].live.activities!;
+  assert.deepEqual(
+    claude.map(({ kind, title, status }) => [kind, title, status]),
+    [
+      ["background-task", "pnpm test", "running"],
+      ["subagent", "Review test evidence", "running"],
+      ["subagent", "Explore", "failed"],
+      ["background-task", "Build index", "completed"],
+      ["subagent", "Compare the two plans", "completed"],
+      ["subagent", contract.unnamedTitle, unprovenStatus],
+    ],
+  );
+  const hostOrder = claude.map(({ id }) => id);
+  const { panelOrder } = samples["claude-code"];
+  assert.notDeepEqual(panelOrder, hostOrder);
+  assert.deepEqual(
+    panelOrder,
+    [
+      ...claude.filter(({ kind }) => kind === "subagent"),
+      ...claude.filter(({ kind }) => kind !== "subagent"),
+    ].map(({ id }) => id),
+  );
+  assert.equal(claude.at(-1)?.childId, undefined);
+  const [first, second] = samples.codex.live.activities!;
+  assert.ok(first && second);
+  assert.equal(first.title, second.title);
+  assert.notEqual(first.id, second.id);
+  const dsh = samples["deepseek-harness"].live.activities!;
+  assert.equal(dsh.at(-1)?.title, contract.unnamedTitle);
+  assert.equal(dsh.at(-1)?.status, unprovenStatus);
+  assert.equal(dsh[0]?.endedAt, undefined);
+});
 
 const teamFixture = JSON.parse(
   readFileSync(new URL("./fixtures/project-agent-team-template.json", import.meta.url), "utf8"),
